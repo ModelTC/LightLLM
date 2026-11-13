@@ -420,6 +420,7 @@ def test_native_nvfp4_graph_replay_updates_paged_lengths_requests_and_scales(mon
     import lightllm.common.basemodel.attention.flashinfer.fp as fp_backend
     from lightllm.common.basemodel.flashinfer_kernel.nvfp4_decode import _has_repack_support
     from lightllm.common.basemodel.attention.flashinfer.nvfp4 import NVFP4FlashInferAttBackend
+    from lightllm.common.basemodel.infer_struct import GraphMode
 
     monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", str(torch.cuda.current_device()))
     monkeypatch.setattr(fp_backend, "get_dp_world_size", lambda: 2)
@@ -476,8 +477,7 @@ def test_native_nvfp4_graph_replay_updates_paged_lengths_requests_and_scales(mon
             b_seq_len=torch.tensor(lengths, device="cuda", dtype=torch.int32),
             b_req_idx=torch.tensor(requests, device="cuda", dtype=torch.int32),
             req_manager=SimpleNamespace(req_to_token_indexs=table),
-            is_cuda_graph_capture=capture,
-            is_cuda_graph_replay=replay,
+            graph_mode=GraphMode.REPLAY if replay else GraphMode.CAPTURE if capture else GraphMode.EAGER,
         )
 
     initial = infer([1, 255, 17], [0, 1, 2], capture=True)
