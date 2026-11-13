@@ -16,6 +16,7 @@ logger = init_logger(__name__)
 # PyTorch's caching pinned allocator rounds each allocation to a power of two.
 # Register large private pools directly to retain their exact CPU allocation size.
 _DIRECT_REGISTER_MIN_BYTES = 1024 ** 3
+
 # ========================================================================
 # 一、页池分配：普通存储或 DP fetch 所需的共享 pinned 存储
 # ========================================================================
