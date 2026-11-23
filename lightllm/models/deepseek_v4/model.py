@@ -19,11 +19,6 @@ from lightllm.models.deepseek_v4.layer_infer.post_layer_infer import (
 from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import (
     DeepseekV4TransformerLayerInfer,
 )
-from lightllm.common.basemodel.attention import get_nsa_prefill_att_backend_class, get_nsa_decode_att_backend_class
-from lightllm.common.basemodel.attention.nsa.dsv4_fp8_flashmla_sparse import (
-    DSV4_NSA_BACKENDS,
-    DeepseekV4FlashMlaFp8SparseAttBackend,
-)
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
 from lightllm.common.basemodel.triton_kernel.mhc import hc_contract, hc_post
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
@@ -67,9 +62,6 @@ class DeepseekV4LayerHiddenCollector(LayerHiddenCollector):
 
 
 class DeepseekV4TpPartModel(LlamaTpPartModel):
-    # Still on the attention adapters until its sparse attention layers migrate to AttentionGroups.
-    uses_attention_groups = False
-
     is_hybrid_att_model = True
     has_vision = False
 
@@ -221,18 +213,31 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         config = dict(self.config, n_layer=len(self.config["compress_ratios"]))
         self.quant_cfg = Quantcfg(config, self.quant_type, self.quant_cfg_path, self.expert_dtype)
 
-    def _init_att_backend(self):
+    def _init_attention(self):
         args = get_env_start_args()
         if args.llm_kv_type == "None":
             args.llm_kv_type = "fp8kv_dsa"
         # TODO: 支持其他 kv type
         if args.llm_kv_type != "fp8kv_dsa":
             raise RuntimeError("DeepSeek-V4 requires llm_kv_type=fp8kv_dsa for packed FlashMLA sparse attention")
-        self.prefill_att_backend = get_nsa_prefill_att_backend_class(index=0, backend_map=DSV4_NSA_BACKENDS)(model=self)
-        self.decode_att_backend = get_nsa_decode_att_backend_class(index=0, backend_map=DSV4_NSA_BACKENDS)(model=self)
+        from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowState
+        from lightllm.common.attention_state.full_att.compressed_att import CompressedAttentionState
 
-        tp_q_head_num = self.prefill_att_backend.tp_q_head_num
-        padded_q_head_num = self.prefill_att_backend.padded_q_head_num
+        role = self.att_state_role
+        (swa_state,) = (
+            state
+            for state in self.att_state_manager.get_bounded_attention_states(role)
+            if isinstance(state, FP8E8M0SlidingWindowState)
+        )
+        self.swa_cache_config = swa_state.config
+        self.compressed_cache_configs = {
+            state.config.compress_ratio: state.config
+            for state in self.att_state_manager.get_full_attention_states(role)
+            if isinstance(state, CompressedAttentionState)
+        }
+        tp_q_head_num = self.config["num_attention_heads"] // self.tp_world_size_
+        # Sparse FlashMLA uses 64-head tiles; TP can leave fewer local Q heads.
+        padded_q_head_num = ((tp_q_head_num + 63) // 64) * 64
         if not self.is_mtp_draft_model:
             # Drafts share this buffer after the main model has captured its CUDA graphs.
             self.dsv4_workspace.init_flashmla_prefill_q(
@@ -243,7 +248,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             )
         for layer_infer in self.layers_infer:
             layer_infer.flashmla_q_head_num_ = padded_q_head_num
-        return
+        super()._init_attention()
 
     def _init_custom(self):
         self._init_to_get_rotary()
