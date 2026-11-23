@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.common.basemodel.attention.qsa.fa3 import QSABatch
+from lightllm.common.attention.backends.qsa.execute import QSABatch
 from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.models.qwen3_5.infer_struct import Qwen35InferStateInfo
 from .triton_kernel.input_metadata import build_qwen4_decode_metadata, build_qwen4_prefill_metadata, combine_mrope
@@ -62,11 +62,8 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
     def prepare_decode(self):
         model = self._qwen4_moe_model()
         if self._decode_metadata_in_graph:
+            # 图捕获把这些 kernel 录进去；回放时写回同一块 metadata，attention 读 infer_state.qsa_batch。
             self._prepare_qwen_state(model)
-            if self.decode_att_state is not None:
-                # Graph warmup shallow-copies InferState. Bind QSA to this copy and its metadata.
-                self.decode_att_state = self.decode_att_state.backend.create_att_decode_state(self)
-                self.decode_att_state.init_state()
         if model.engram_prefetch is not None:
             rows = self.engram_embedding_row_ids
             layers = self.engram_layer_indices

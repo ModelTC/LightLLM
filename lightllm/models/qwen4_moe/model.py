@@ -1,7 +1,6 @@
 import torch
 
 from lightllm.common.attention_state.bounded_att.ple import PLEState, PLEStateConfig
-from lightllm.common.basemodel.attention.qsa.fa3 import QSAFa3AttBackend
 from lightllm.common.basemodel.layer_weights.meta_weights.engram import EngramPrefetch
 from lightllm.models.qwen3_5_moe.model import Qwen3_5MOETpPartModel
 from lightllm.utils.torch_dtype_utils import get_torch_dtype
@@ -133,16 +132,6 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
             )
         )
         return states
-
-    def _init_att_backend(self):
-        self.prefill_att_backend = self.decode_att_backend = QSAFa3AttBackend(model=self)
-
-    def _init_att_backend1(self):
-        states = self.att_state_manager.get_bounded_attention_states(self.att_state_role)
-        if not any(state.get_state_type().startswith("gdn_") for state in states):
-            self.prefill_att_backend1 = self.decode_att_backend1 = None
-            return
-        super()._init_att_backend1()
 
     def _init_engram(self):
         self.engram_hasher = self.engram_prefetch = None

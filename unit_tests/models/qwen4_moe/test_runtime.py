@@ -132,7 +132,7 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
     )
     state = model._create_inferstate(model_input)
     state.init_some_extra_state(model)
-    state.init_att_state()
+    state.init_att_state(model)
     actual = model._context_forward(state).logits
     torch.testing.assert_close(actual, expected, atol=0.025, rtol=0.025)
     assert model.engram_hasher.token_ids_by_slot[slots].tolist() == all_tokens[:2]
@@ -152,7 +152,7 @@ def test_mtp_draft_cached_graph_matches_fresh_prefill(runtime):
     with open(main.args.kv_quant_calibration_config_path) as calibration:
         scales = json.load(calibration)["scales"]
     for model, layer_scales in zip(runtime, scales):
-        (view,) = model.prefill_att_backend.layer_views.values()
+        (view,) = tuple(layer.qsa_execution for layer in model.layers_infer if hasattr(layer, "qsa_execution"))
         assert view.kv_descales[:, 0].tolist() == layer_scales
     hidden = torch.randn(5, 64, device="cuda", dtype=torch.bfloat16)
     tokens = [7, 11, 13, 17, 19]

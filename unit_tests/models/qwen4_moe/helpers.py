@@ -181,7 +181,11 @@ def make_model(config, args, main=None):
     model = cls.__new__(cls)
     model.config, model.args = config, args
     model.tp_world_size_, model.tp_rank_ = 1, 0
+    model.is_mtp_draft_model = main is not None
     model.max_req_num, model.max_total_token_num = 4, 64
+    model.max_seq_length = 64
+    model.graph_max_batch_size = 4
+    model.graph_max_len_in_batch = 64
     model.num_kv_heads = config["num_key_value_heads"]
     model.data_type = torch.bfloat16
     model.quant_cfg = Quantcfg(config)
@@ -263,8 +267,7 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     req.req_to_token_indexs[:4, :16] = torch.arange(64, device="cuda", dtype=torch.int32).view(4, 16)
     for item in models:
         item._init_engram()
-        item._init_att_backend()
-        item._init_att_backend1()
+        item._init_attention()
     yield models
     manager.get_state.cache_clear()
 
@@ -272,6 +275,7 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
 def make_state(model, requests, lengths, tokens, *, prefix=None, mode=GraphMode.EAGER, hidden=None):
     state = model.infer_state_class()
     state.graph_mode = mode
+    state.microbatch_index = 0
     state.req_manager = model.req_manager
     state.att_state_manager = model.att_state_manager
     state.att_state_role = model.att_state_role
@@ -292,13 +296,5 @@ def make_state(model, requests, lengths, tokens, *, prefix=None, mode=GraphMode.
     state.mtp_draft_input_hiddens = hidden
     state.hidden_collector = FinalHiddenCollector() if hidden is not None else NoopHiddenCollector()
     state.init_some_extra_state(model)
-    if state.is_prefill:
-        state.prefill_att_state = model.prefill_att_backend.create_att_prefill_state(state)
-        if model.prefill_att_backend1 is not None:
-            state.prefill_att_state1 = model.prefill_att_backend1.create_att_prefill_state(state)
-    else:
-        state.decode_att_state = model.decode_att_backend.create_att_decode_state(state)
-        if model.decode_att_backend1 is not None:
-            state.decode_att_state1 = model.decode_att_backend1.create_att_decode_state(state)
-    state.init_att_state()
+    state.init_att_state(model)
     return state
