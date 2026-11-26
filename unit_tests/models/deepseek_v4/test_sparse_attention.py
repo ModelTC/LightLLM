@@ -19,7 +19,7 @@ from lightllm.common.attention.backends.sparse_mla.flashmla_swa import (
 from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.common.basemodel.layer_weights.meta_weights import TpAttSinkWeight
 from lightllm.models.deepseek_v4 import swa_prefill_workspace
-from lightllm.models.deepseek_v4.config import create_attention_config
+from lightllm.models.deepseek_v4.config import create_attention_config, create_swa_config
 from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
 from lightllm.models.deepseek_v4.swa_prefill_workspace import reserve_swa_prefill_workspace
 
@@ -83,6 +83,37 @@ def test_swa_workspace_includes_decode_padding_prefill(monkeypatch: pytest.Monke
         assert workspace.shape == (3, capacity + 128, 585)
 
 
+def test_draft_models_reuse_the_main_swa_workspace_of_the_same_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils import workspace_utils
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", str(torch.cuda.current_device()))
+    monkeypatch.setattr(workspace_utils, "_workspace_buffers", {})
+
+    def reserve(role, layers, batch_max_tokens=512):
+        model = SimpleNamespace(
+            args=SimpleNamespace(run_mode="normal", enable_prefill_microbatch_overlap=False),
+            tp_world_size_=4,
+            batch_max_tokens=batch_max_tokens,
+            max_req_num=8,
+            att_state_role=role,
+        )
+        config = FP8E8M0SlidingWindowConfig(
+            logical_layer_ids=tuple(layers), window_size=128, kv_dim=512, rope_dim=64, tp_world_size=4
+        )
+        return reserve_swa_prefill_workspace(model, config)
+
+    main, capacity = reserve("main", range(3))
+    draft, draft_capacity = reserve("draft0", [0])
+    # The one-layer draft stages into the main model's first layer slice.
+    assert draft_capacity == capacity and draft.shape == (1, *main.shape[1:])
+    assert draft.data_ptr() == main.data_ptr()
+    # A draft with another layout gets its own buffer instead of a misaligned view.
+    other, _ = reserve("draft1", [0], batch_max_tokens=1024)
+    assert other.data_ptr() != main.data_ptr()
+
+
 def _pool(page_size, pages):
     stride = ((page_size * 584 + 575) // 576) * 576
     buffer = torch.zeros((pages, stride), dtype=torch.uint8, device="cuda")
@@ -112,7 +143,7 @@ def _case(heads, ratio):
     layer.compress_ratio = ratio
     layer.softmax_scale = 512 ** -0.5
     layer.alloc_tensor = lambda shape, dtype=None, device=None, **_: torch.empty(shape, dtype=dtype, device=device)
-    layer.swa_cache_config = config.create_swa_config()
+    layer.swa_cache_config = create_swa_config(model_config, (0, 1, 2))
     layer.compressed_cache_config = config.create_compressed_config(compress_ratio=ratio) if ratio else None
     layer_config = SWASparseMLALayerConfig(
         num_heads=padded_heads,
