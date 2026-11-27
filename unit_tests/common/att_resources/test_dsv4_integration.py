@@ -9,6 +9,7 @@ import torch
 
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowState
+from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
 from lightllm.utils.envs_utils import get_env_start_args
@@ -69,6 +70,8 @@ def cache(monkeypatch):
 
     model = TestModel(
         att_state_manager=manager,
+        attention_backend_manager=AttentionBackendManager(),
+        has_vision=False,
         config=config,
         tp_rank_=0,
         tp_world_size_=1,
@@ -83,8 +86,8 @@ def cache(monkeypatch):
     get_env_start_args.cache_clear()
 
 
-def make_infer(manager, window):
-    infer = DeepseekV4InferStateInfo()
+def make_infer(manager, window, infer_class=DeepseekV4InferStateInfo):
+    infer = infer_class()
     infer.att_state_manager = manager
     infer.att_state_role = "main"
     infer.first_logical_layer_id = window.config.logical_layer_ids[0]
@@ -184,20 +187,24 @@ def test_real_compressor_continues_after_checkpoint_restore(cache, ratio, layer,
         )
 
 
-def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache):
+@pytest.mark.parametrize("v41", [False, True], ids=["v4", "v4.1"])
+def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
     from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
     from lightllm.models.deepseek_v4.triton_kernel.norm_rope import fused_kv_norm_rope_to_swa
-    from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import build_swa_indices
+    from lightllm.models.deepseek_v41.infer_struct import DeepseekV41InferStateInfo
+    from lightllm.models.deepseek_v41.layer_infer.transformer_layer_infer import DeepseekV41TransformerLayerInfer
 
     manager, window, model = cache
     reference = torch.zeros((17, 74880), dtype=torch.uint8, device="cuda")
     kv = torch.randn((2048, 512), dtype=torch.bfloat16, device="cuda")
     weight, angles = torch.randn(512, dtype=torch.bfloat16, device="cuda"), torch.randn((2048, 32), device="cuda")
     freqs = torch.complex(angles.cos(), angles.sin())
-    layer = DeepseekV4TransformerLayerInfer.__new__(DeepseekV4TransformerLayerInfer)
+    layer_class = DeepseekV41TransformerLayerInfer if v41 else DeepseekV4TransformerLayerInfer
+    infer_class = DeepseekV41InferStateInfo if v41 else DeepseekV4InferStateInfo
+    layer = layer_class.__new__(layer_class)
     layer.layer_num_, layer.eps_, layer.freqs_cis = 2, 1e-6, freqs
     for start, end in ((0, 255), (255, 641), (641, 1100), (1100, 2048)):
-        infer = make_infer(manager, window)
+        infer = make_infer(manager, window, infer_class)
         positions = torch.arange(start, end, device="cuda", dtype=torch.int32)
         infer.is_prefill, infer.position_ids, infer.microbatch_index = True, positions, 0
         infer.b_req_idx = torch.zeros(1, dtype=torch.int32, device="cuda")
@@ -207,23 +214,13 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache):
         prefill = prepare_swa_prefill_workspace(infer, model)
         infer.swa_prefill_workspace = prefill
         infer.dsv4_layer_compress_ratios = dict(enumerate(model.config["compress_ratios"]))
-        indices = torch.empty((positions.numel(), 128), dtype=torch.int32, device="cuda")
-        lengths, writes, runtime = (torch.empty_like(positions) for _ in range(3))
-        build_swa_indices(
-            token_req_idx=torch.zeros_like(positions),
-            position_ids=positions,
-            swa_state=window,
-            swa_indices=indices,
-            swa_lengths=lengths,
-            swa_write_slots=writes,
-            prefill_state=prefill,
-            swa_runtime_write_slots=runtime,
-            token_to_batch_idx=torch.zeros_like(positions),
-            b_seq_len=infer.b_seq_len,
-        )
-        infer.dsv4_swa_write_slots, infer.dsv4_swa_runtime_write_slots = writes, runtime
+        infer.dsv4_sparse_req_idx = torch.zeros_like(positions)
+        infer._dsv4_token_to_batch_idx = torch.zeros_like(positions)
+        infer._init_swa_metadata(model)
         layer._norm_rope_and_cache_kv(kv[start:end], infer, SimpleNamespace(kv_norm_=SimpleNamespace(weight=weight)))
-        fused_kv_norm_rope_to_swa(kv[start:end], weight, 1e-6, freqs, positions, positions, reference, 128)
+        fused_kv_norm_rope_to_swa(
+            kv[start:end], weight, 1e-6, freqs, positions, positions, reference, 128, bf16_rounding=v41
+        )
         visible = torch.arange(max(0, start - 127), end, device="cuda")
         offset = prefill.swa_prefill_workspace_offsets[0] + visible - max(0, start - 127) // 128 * 128
         actual = read_packed_rows(prefill.swa_buffer[2].view(-1, 74880), offset.long(), 128)
@@ -236,10 +233,11 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache):
 @pytest.mark.parametrize("draft_kind", ["mtp", "dspark"])
 def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypatch):
     from contextlib import nullcontext
+    from lightllm.common.basemodel.basemodel import TpPartBaseModel
+    from lightllm.models.deepseek_v4 import model as model_module
+    from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
     from lightllm.models.deepseek_v4_mtp.model import DeepseekV4MTPModel
     from lightllm.models.deepseek_v4_dspark.model import DeepseekV4DSparkModel
-
-    from lightllm.models.deepseek_v4 import model as model_module
 
     _, _, model = cache
     reserve_workspace = model_module.reserve_swa_prefill_workspace
@@ -296,8 +294,6 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
     manager.allocate_storage(token_capacity=8192, page_size=256, big_page_tokens=2048, small_page_capacity=2)
     assert len(manager.get_full_attention_states()) == 2
     assert len(manager.get_bounded_attention_states()) == len(drafts) + 4
-    from lightllm.common.basemodel.basemodel import TpPartBaseModel
-    from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 
     monkeypatch.setattr(model_module, "get_env_start_args", lambda: args)
     monkeypatch.setattr(TpPartBaseModel, "_init_attention", lambda model: None)

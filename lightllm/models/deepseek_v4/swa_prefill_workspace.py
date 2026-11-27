@@ -6,11 +6,14 @@ workspace before sizing the KV cache.
 """
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import triton
 
-from lightllm.utils.workspace_utils import get_gpu_workspace_buffer
+if TYPE_CHECKING:
+    from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowConfig
+    from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 
 
 @dataclass
@@ -28,13 +31,17 @@ class SwaPrefillWorkspace:
     swa_prefill_workspace_offsets: torch.Tensor
 
 
-def reserve_swa_prefill_workspace(model, config):
+def reserve_swa_prefill_workspace(
+    model: "DeepseekV4TpPartModel", swa_config: "FP8E8M0SlidingWindowConfig"
+) -> tuple[torch.Tensor, int]:
     """Return the workspace buffer, shared with other model roles of the same layout, and the token capacity of
     each microbatch region."""
-    page_token_num = config.page_token_size
+    page_token_num = swa_config.page_token_size
     max_forward_tokens = max(model.batch_max_tokens, model.max_req_num) + 2 * model.tp_world_size_
     capacity = (
-        triton.cdiv(max_forward_tokens + model.max_req_num * (config.window_size + 2 * page_token_num), page_token_num)
+        triton.cdiv(
+            max_forward_tokens + model.max_req_num * (swa_config.window_size + 2 * page_token_num), page_token_num
+        )
         * page_token_num
     )
     if model.args.run_mode == "decode":
@@ -45,13 +52,13 @@ def reserve_swa_prefill_workspace(model, config):
     # 每个 microbatch 使用独立临时区；最后一页留给 HOLD 请求。
     token_num = regions * capacity + page_token_num
     # 物理行宽由 SWA 原子配置给出，这里仅决定 workspace 的 token 容量。
-    slot_bytes = config.get_packed_kv_bytes(page_token_num) // page_token_num
-    layer_count = len(config.logical_layer_ids)
+    slot_bytes = swa_config.get_packed_kv_bytes(page_token_num) // page_token_num
+    layer_count = len(swa_config.logical_layer_ids)
     # Named by the per-layer layout rather than the model role: main and draft models prefill one after
     # the other, so a draft whose layers have this layout reuses the main model's first layers.
-    buffer = get_gpu_workspace_buffer(
-        key_name=f"deepseek_v4_swa_prefill_{token_num}x{slot_bytes}",
-        workspace_size=layer_count * token_num * slot_bytes,
+    buffer = model.attention_backend_manager.get_workspace(
+        name=f"deepseek_v4_swa_prefill_{token_num}x{slot_bytes}",
+        numel=layer_count * token_num * slot_bytes,
         dtype=torch.uint8,
     )
     return buffer.view(layer_count, token_num, slot_bytes), capacity
@@ -62,7 +69,7 @@ def prepare_swa_prefill_workspace(infer_state, model) -> SwaPrefillWorkspace:
     from lightllm.models.deepseek_v4.triton_kernel.swa_cache import prepare_swa_prefill_workspace as stage
 
     swa_state = infer_state.swa_state
-    swa_buffer, capacity = reserve_swa_prefill_workspace(model, swa_state.config)
+    swa_buffer, capacity = reserve_swa_prefill_workspace(model=model, swa_config=swa_state.config)
     workspace = SwaPrefillWorkspace(
         swa_buffer=swa_buffer,
         HOLD_SWA_SLOT=swa_buffer.shape[1] - swa_state.config.page_token_size,
