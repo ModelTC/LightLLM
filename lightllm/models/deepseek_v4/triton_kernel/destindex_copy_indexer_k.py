@@ -15,10 +15,7 @@ def _destindex_copy_indexer_k_kernel(
     indexer_k_stride0,
     indexer_k_stride1,
     freqs_cis,
-    rms_norm_weight,
-    rms_norm_eps,
     APPLY_ROPE: tl.constexpr,
-    APPLY_RMS_NORM: tl.constexpr,
     ROUND_SCALE_TO_POWER_OF_TWO: tl.constexpr,
     FP8_MIN: tl.constexpr,
     FP8_MAX: tl.constexpr,
@@ -44,12 +41,6 @@ def _destindex_copy_indexer_k_kernel(
 
     offs_d = tl.arange(0, HEAD_DIM)
     vals = tl.load(indexer_k + cur_index * indexer_k_stride0 + offs_d * indexer_k_stride1).to(tl.float32)
-    if APPLY_RMS_NORM:
-        weight = tl.load(rms_norm_weight + offs_d).to(tl.float32)
-        variance = tl.sum(vals * vals, axis=0) / HEAD_DIM
-        rstd = 1 / tl.sqrt(variance + rms_norm_eps)
-        # Preserve the standalone RMSNorm's rounding before RoPE.
-        vals = (vals * rstd * weight).to(indexer_k.dtype.element_ty).to(tl.float32)
     if APPLY_ROPE:
         pair = tl.arange(0, HEAD_DIM // 2)
         real, imag = tl.split(tl.reshape(vals, (HEAD_DIM // 2, 2)))
@@ -86,15 +77,12 @@ def destindex_copy_indexer_k(
     compress_ratio: int = 4,
     freqs_cis: torch.Tensor = None,
     round_scale_to_power_of_two: bool = False,
-    *,
-    rms_norm_weight: torch.Tensor = None,
-    rms_norm_eps: float = 0.0,
 ):
     """Write closed compression groups to packed FP8 indexer K pages.
 
     indexer_k: [T, head_dim] BF16; indexer_k_buffer: [page, bytes] uint8.
     Each page contains 64-key slabs, with FP8 data followed by FP32 scales.
-    V4.1 can fuse the projected key's RMSNorm and RoPE before quantization.
+    V4.1 passes freqs_cis to apply RoPE before quantization.
     """
     token_num = mem_index.shape[0]
     if token_num == 0:
@@ -112,10 +100,7 @@ def destindex_copy_indexer_k(
         indexer_k.stride(0),
         indexer_k.stride(1),
         None if freqs_cis is None else torch.view_as_real(freqs_cis).flatten(-2),
-        rms_norm_weight,
-        rms_norm_eps,
         APPLY_ROPE=freqs_cis is not None,
-        APPLY_RMS_NORM=rms_norm_weight is not None,
         ROUND_SCALE_TO_POWER_OF_TWO=round_scale_to_power_of_two,
         FP8_MIN=torch.finfo(torch.float8_e4m3fn).min,
         FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,

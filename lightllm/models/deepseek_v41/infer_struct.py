@@ -8,20 +8,10 @@ from .triton_kernel.attention import bound_swa_replay, build_decoder_lengths, bu
 
 
 class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
-    capture_decode_metadata = False
     prefill_tail_token_num: int | None = None
 
     def init_some_extra_state(self, model):
-        self._init_decode_moe_mask(model)
-        self.capture_decode_metadata = (
-            model.capture_decode_metadata and not self.is_prefill and not model.args.enable_decode_microbatch_overlap
-        )
-        if self.capture_decode_metadata and (self.is_cuda_graph_capture or self.is_cuda_graph_replay):
-            return
-        self.prepare_metadata(model)
-
-    def prepare_metadata(self, model):
-        self._init_attention_metadata(model)
+        super().init_some_extra_state(model)
         self.global_kv_write_slots = self.mem_index
         if self.is_prefill and self.b_prefill_commit_start is not None:
             self.global_kv_write_slots = torch.empty_like(self.mem_index)

@@ -55,10 +55,7 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
     ):
         if self.is_v41:
             # V4.1's KV producer passes its normalized shared latent.
-            key = layer_weight.idx_wk_.mm(x)
-            norm_weight = layer_weight.idx_k_norm_.weight if infer_state.capture_decode_metadata else None
-            if norm_weight is None:
-                key = layer_weight.idx_k_norm_(key, eps=self.eps)
+            key = layer_weight.idx_k_norm_(layer_weight.idx_wk_.mm(x), eps=self.eps)
             destindex_copy_indexer_k(
                 key,
                 infer_state.global_kv_write_slots,
@@ -68,8 +65,6 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
                 compress_ratio=self.compress_ratio,
                 freqs_cis=self.freqs_cis,
                 round_scale_to_power_of_two=True,
-                rms_norm_weight=norm_weight,
-                rms_norm_eps=self.eps,
             )
             return
         if self.compress_ratio != 4:
