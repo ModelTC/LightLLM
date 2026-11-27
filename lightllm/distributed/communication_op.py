@@ -169,7 +169,6 @@ class DistributeGroupManager:
         self.ep_buffer = None
         self.ep_low_latency_buffer = None
         self.ep_decode_use_v2 = False
-        self.ep_decode_overlap_combine = False
         self.ep_prefill_moe_workspace = None
         self.ep_mega_moe_buffer = None
         self.ep_mega_moe_draft_buffer = None
@@ -238,8 +237,6 @@ class DistributeGroupManager:
         expert_quant_method_names: Set[str],
         num_experts_per_tok: int = 1,
         moe_intermediate_size: Optional[int] = None,
-        *,
-        overlap_decode_combine: bool = False,
     ):
         """初始化 DeepEP 通信组以及当前模型实际需要的 MoE buffer。
 
@@ -302,15 +299,6 @@ class DistributeGroupManager:
         # EPLB's redundant rows are a prefill-only physical layout; decode
         # always routes the logical expert space.
         self.ll_decode_num_experts = n_routed_experts
-        self.ep_decode_overlap_combine = (
-            overlap_decode_combine
-            and args.run_mode == "decode"
-            and args.ep_moe_backend == "deepep_v2"
-            and args.nnodes > 1
-            and is_sm90_gpu()
-            and expert_quant_method_names == {FP8_MOE_QUANT_METHOD}
-        )
-        buffer_options = {"prefer_overlap_with_compute": False} if self.ep_decode_overlap_combine else {}
         self.ep_buffer = deep_ep.ElasticBuffer(
             deepep_group,
             num_max_tokens_per_rank=(
@@ -320,7 +308,6 @@ class DistributeGroupManager:
             num_topk=num_experts_per_tok,
             use_fp8_dispatch=True,
             allow_multiple_reduction=True,
-            **buffer_options,
         )
         self.ep_mega_moe_buffer = None
         self.ep_triton_moe_buffer = None

@@ -40,8 +40,7 @@ def test_v2_dispatch_keeps_collective_capacity_and_compute_stream_ownership(monk
     assert result == (received, native_handle.psum_num_recv_tokens_per_expert, (native_handle, recv_weights))
 
 
-@pytest.mark.parametrize("overlap", [False, True])
-def test_v2_combine_uses_pre_reduced_output_and_compact_metadata(monkeypatch, overlap):
+def test_v2_combine_uses_pre_reduced_output_and_compact_metadata(monkeypatch):
     calls = []
     original_metadata, compact_metadata = object(), object()
     native_handle = SimpleNamespace(
@@ -59,19 +58,17 @@ def test_v2_combine_uses_pre_reduced_output_and_compact_metadata(monkeypatch, ov
         assert x is dense and handle is native_handle
         assert handle.recv_src_metadata is compact_metadata
         assert kwargs["topk_weights"] is None
-        assert kwargs["async_with_compute_stream"] is overlap
-        assert kwargs["allocate_on_comm_stream"] is overlap
+        assert kwargs["async_with_compute_stream"] is False
+        assert kwargs["allocate_on_comm_stream"] is False
         calls.append("combine")
-        event = SimpleNamespace(current_stream_wait=lambda: calls.append("join")) if overlap else None
-        return output, None, event
+        return output, None, None
 
     monkeypatch.setattr(moe, "ep_reduce_decode_output", reduce)
     monkeypatch.setattr(moe.dist_group_manager, "ep_buffer", SimpleNamespace(combine=combine))
-    actual, hook = moe.deepep_v2_decode_combine(gemm, (native_handle, weights), overlap_with_shared_expert=overlap)
+    actual, hook = moe.deepep_v2_decode_combine(gemm, (native_handle, weights))
     assert actual is output and calls == ["reduce", "combine"]
-    calls.append("shared expert")
     hook()
-    assert calls == ["reduce", "combine", "shared expert"] + (["join"] if overlap else [])
+    assert calls == ["reduce", "combine"]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -114,13 +111,11 @@ def test_v2_psum_activation_matches_v41_clamped_masked_path():
     assert torch.count_nonzero(expanded_scale[3:8]).item() == 0
 
 
-@pytest.mark.parametrize("overlap", [False, True])
-def test_v2_initialization_does_not_allocate_legacy_rdma_buffer(monkeypatch, overlap):
+def test_v2_initialization_does_not_allocate_legacy_rdma_buffer(monkeypatch):
     args = StartArgs()
     args.enable_ep_moe = True
     args.ep_moe_backend = "deepep_v2"
-    args.nnodes = 2
-    args.run_mode = "decode" if overlap else "normal"
+    args.run_mode = "normal"
     args.data_type = "bfloat16"
     allocations = []
 
@@ -157,10 +152,7 @@ def test_v2_initialization_does_not_allocate_legacy_rdma_buffer(monkeypatch, ove
     manager = communication_op.DistributeGroupManager()
     manager.groups = [object()]
     monkeypatch.setattr(manager, "_set_num_sms_for_deep_gemm", lambda *args: None)
-    monkeypatch.setattr(communication_op, "is_sm90_gpu", lambda: True)
-    manager.new_deepep_group(384, 5120, {"fp8w8a8-b128-deepgemm"}, 6, 2304, overlap_decode_combine=overlap)
-    assert manager.ep_decode_overlap_combine is overlap
-    assert allocations[0].get("prefer_overlap_with_compute") is (False if overlap else None)
+    manager.new_deepep_group(384, 5120, {"fp8w8a8-b128-deepgemm"}, 6, 2304)
     assert len(allocations) == 1
     assert manager.ep_decode_use_v2
     assert manager.ep_low_latency_buffer is None
