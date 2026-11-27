@@ -157,8 +157,14 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             expert_quant_method_names=dist_group_manager.get_moe_quant_methods(self.trans_layers_weight),
             num_experts_per_tok=self.config["num_experts_per_tok"],
             moe_intermediate_size=self.config["moe_intermediate_size"],
+            overlap_decode_combine=(
+                self.config.get("model_type") == "deepseek_v41"
+                and os.getenv("LIGHTLLM_DSV4_DECODE_COMBINE_OVERLAP") == "1"
+            ),
         )
-        self.moe_shared_stream = torch.cuda.Stream() if dist_group_manager.ep_decode_use_v2 else None
+        self.moe_shared_stream = None
+        if dist_group_manager.ep_decode_use_v2 and not dist_group_manager.ep_decode_overlap_combine:
+            self.moe_shared_stream = torch.cuda.Stream()
         for layer in self.layers_infer:
             layer.moe_shared_stream = self.moe_shared_stream
         return

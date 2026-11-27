@@ -267,9 +267,11 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
         topk_idx: torch.Tensor,
         topk_weights: torch.Tensor,
         handle: Any,
+        *,
+        overlap_with_shared_expert: bool = False,
     ):
         if dist_group_manager.ep_decode_use_v2:
-            return deepep_v2_decode_combine(gemm_out_b, handle)
+            return deepep_v2_decode_combine(gemm_out_b, handle, overlap_with_shared_expert=overlap_with_shared_expert)
         combined_x, event_overlap, hook = dist_group_manager.ep_low_latency_buffer.low_latency_combine(
             gemm_out_b, topk_idx, topk_weights, handle, async_finish=False, return_recv_hook=True
         )
@@ -398,9 +400,14 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
                 clamp_limit=limit,
                 alloc_tensor_func=alloc_tensor_func,
             )
-            routed, combine_hook = self.low_latency_combine(gemm_out, topk_ids, topk_weights, handle)
-            # This backend preserves input_tensor; shared compute can run while
-            # the combine send is in flight, before enqueuing its receive hook.
+            routed, combine_hook = self.low_latency_combine(
+                gemm_out,
+                topk_ids,
+                topk_weights,
+                handle,
+                overlap_with_shared_expert=dist_group_manager.ep_decode_overlap_combine,
+            )
+            # The shared expert callback runs before joining the combine stream.
             shared = shared_expert_func()
             combine_hook()
             return routed + shared

@@ -89,7 +89,7 @@ def deepep_v2_decode_dispatch(
     return recv_x, handle.psum_num_recv_tokens_per_expert, (handle, recv_weights)
 
 
-def deepep_v2_decode_combine(gemm_out, handle):
+def deepep_v2_decode_combine(gemm_out, handle, *, overlap_with_shared_expert: bool = False):
     native_handle, recv_weights = handle
     dense, metadata = ep_reduce_decode_output(
         gemm_out,
@@ -98,14 +98,16 @@ def deepep_v2_decode_combine(gemm_out, handle):
         native_handle.psum_num_recv_tokens_per_scaleup_rank[-1:],
     )
     native_handle.recv_src_metadata = metadata
-    output, _, _ = dist_group_manager.ep_buffer.combine(
+    output, _, event = dist_group_manager.ep_buffer.combine(
         dense,
         native_handle,
         topk_weights=None,
         num_sms=get_ep_num_sms(),
-        async_with_compute_stream=False,
-        allocate_on_comm_stream=False,
+        async_with_compute_stream=overlap_with_shared_expert,
+        allocate_on_comm_stream=overlap_with_shared_expert,
     )
+    if overlap_with_shared_expert:
+        return output, event.current_stream_wait
     return output, lambda: None
 
 
