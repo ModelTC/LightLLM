@@ -215,7 +215,7 @@ class ModeBackend:
         )
         # 初始化 dp 模式使用的通信 tensor, 对于非dp模式，不会使用到
         if self.dp_size > 1:
-            self.dp_control_tensor = torch.zeros(3, dtype=torch.int32, device="cpu", requires_grad=False)
+            self.dp_control_tensor = torch.zeros(4, dtype=torch.int32, device="cpu", requires_grad=False)
             self.dp_reduce_tensor = torch.tensor([0], dtype=torch.int32, device="cuda", requires_grad=False)
 
         # 用于协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
@@ -735,6 +735,7 @@ class ModeBackend:
         no_decode: bool = False,
         strict_prefill: bool = False,
         recover_paused: bool = False,
+        leased_req_indices: frozenset[int] = frozenset(),
     ) -> Tuple[List[InferReq], List[InferReq], int]:
         """按队列策略选择本轮可执行的请求，并为其分配 KV cache。
 
@@ -799,12 +800,13 @@ class ModeBackend:
         for req_obj in ready_reqs:
 
             if req_obj.filter_mark:
-                finished_reqs.append(req_obj)
+                if req_obj.req_idx not in leased_req_indices:
+                    finished_reqs.append(req_obj)
                 continue
 
             # ready_reqs 已经过后端的传输安全检查；终态请求不应再等待暂停恢复。
             if req_obj.infer_aborted or req_obj.finish_status.is_finished():
-                if support_overlap:
+                if support_overlap or req_obj.req_idx in leased_req_indices:
                     # 延迟处理
                     req_obj.filter_mark = True
                     continue
@@ -1083,8 +1085,8 @@ class ModeBackend:
         return next_token_ids, next_token_ids_cpu, next_token_logprobs_cpu, next_token_ranks_cpu
 
     def _dp_all_reduce_req_presence(
-        self, prefill_reqs: List[InferReq], decode_reqs: List[InferReq]
-    ) -> tuple[bool, bool]:
+        self, prefill_reqs: List[InferReq], decode_reqs: List[InferReq], allow_early_target: bool
+    ) -> tuple[bool, bool, bool]:
         """
         Return whether any DP rank has prefill or decode requests.
 
@@ -1096,13 +1098,14 @@ class ModeBackend:
         self.dp_control_tensor[0] = bool(prefill_reqs)
         self.dp_control_tensor[1] = bool(decode_reqs)
         self.dp_control_tensor[2] = self.shutdown_requested.is_set()
+        self.dp_control_tensor[3] = not allow_early_target
         all_reduce(
             self.dp_control_tensor,
             op=dist.ReduceOp.MAX,
             group=dist_group_manager.dp_control_group,
             async_op=False,
         )
-        return bool(self.dp_control_tensor[0]), bool(self.dp_control_tensor[1])
+        return bool(self.dp_control_tensor[0]), bool(self.dp_control_tensor[1]), not bool(self.dp_control_tensor[3])
 
     def _dp_all_reduce_decode_req_num(self, decode_reqs: List[InferReq]) -> int:
         """

@@ -244,6 +244,105 @@ def build_dspark_draft_rows(
 
 
 @triton.jit
+def _stage_next_dspark_target_rows(
+    req,
+    seq,
+    mtp,
+    delta,
+    shared,
+    radix,
+    source_groups,
+    accepted,
+    sampled,
+    remaining,
+    eos_enabled,
+    eos_ids,
+    token_table,
+    token_table_stride,
+    next_req,
+    next_seq,
+    next_mtp,
+    next_delta,
+    next_shared,
+    next_radix,
+    next_ids,
+    WIDTH: tl.constexpr,
+    HOLD: tl.constexpr,
+    EOS_COUNT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    REMAP: tl.constexpr,
+):
+    group = tl.program_id(0)
+    pos = tl.arange(0, BLOCK)
+    row = group * WIDTH + pos
+    in_group = pos < WIDTH
+    source = tl.load(source_groups + group) if REMAP else group
+    continuing = source >= 0
+    accepted_count = tl.load(accepted + source, continuing, 0)
+    tokens = tl.load(sampled + source * WIDTH + pos, in_group & continuing, -1)
+    is_eos = tl.full((BLOCK,), False, tl.int1)
+    for i in tl.static_range(EOS_COUNT):
+        is_eos |= tokens == tl.load(eos_ids + i)
+    stopped = (tl.sum((is_eos & (pos < accepted_count)).to(tl.int32), 0) > 0) & (tl.load(eos_enabled + group) != 0)
+    finished = continuing & (stopped | (accepted_count >= tl.load(remaining + group)))
+
+    req_id = tl.load(req + row, in_group, HOLD)
+    tl.store(next_req + row, tl.where(finished, HOLD, req_id), in_group)
+    tl.store(next_seq + row, tl.where(finished, 2, tl.load(seq + row, in_group, 0) + accepted_count), in_group)
+    tl.store(next_mtp + row, tl.where(finished, 0, tl.load(mtp + row, in_group, 0)), in_group)
+    tl.store(next_delta + row, tl.where(finished, 0, tl.load(delta + row, in_group, 0)), in_group)
+    tl.store(next_shared + row, tl.where(finished, 0, tl.load(shared + row, in_group, 0)), in_group)
+    tl.store(next_radix + row, tl.where(finished, -1, tl.load(radix + row, in_group, -1)), in_group)
+    token_id = tl.load(token_table + req_id * token_table_stride + pos, in_group & ~finished, 1)
+    tl.store(next_ids + row, token_id, in_group)
+
+
+def stage_next_dspark_target_rows(
+    row_metadata: tuple[torch.Tensor, ...],
+    accepted: torch.Tensor,
+    sampled: torch.Tensor,
+    remaining: torch.Tensor,
+    eos_enabled: torch.Tensor,
+    eos_ids: torch.Tensor,
+    token_table: torch.Tensor,
+    width: int,
+    hold_req_id: int,
+    source_groups: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, ...]:
+    """Advance continuing requests and keep the existing positions of new admissions.
+
+    The first five row tensors are int32, and radix IDs and token IDs are int64.
+    A source group of -1 means the request has no verification result in the
+    current batch. With no mapping the two request lists are identical.
+    """
+    rows = row_metadata[0].numel()
+    if not rows:
+        return (*row_metadata, sampled.new_empty((0,), dtype=torch.int64))
+    int32_rows = row_metadata[0].new_empty((5, rows))
+    int64_rows = sampled.new_empty((2, rows), dtype=torch.int64)
+    outputs = (*int32_rows.unbind(0), *int64_rows.unbind(0))
+    _stage_next_dspark_target_rows[(rows // width,)](
+        *row_metadata,
+        source_groups,
+        accepted,
+        sampled,
+        remaining,
+        eos_enabled,
+        eos_ids,
+        token_table,
+        token_table.stride(0),
+        *outputs,
+        width,
+        hold_req_id,
+        eos_ids.numel(),
+        triton.next_power_of_2(width),
+        source_groups is not None,
+        num_warps=1,
+    )
+    return outputs
+
+
+@triton.jit
 def _pack_dspark_confidence_kernel(
     hidden,
     anchors,
