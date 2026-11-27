@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 
+from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 
 from unit_tests.common.dsv4_test_utils import DeepseekV4MemoryManager, DeepseekV4CacheConfig, DeepseekV4ReqManager
@@ -257,6 +258,7 @@ def _test_model(requests, token_capacity=8192):
     model = type("TestModel", (), {})()
     model.req_manager = requests
     model.att_state_manager = requests.memory.manager
+    model.attention_backend_manager = AttentionBackendManager()
     model.layers_infer = [SimpleNamespace(layer_num_=i) for i in range(requests.cache_config.layer_num)]
     model.tp_rank_ = 0
     model.mtp_previous_draft_models = []
@@ -1427,6 +1429,7 @@ def test_dspark_swa_metadata_is_built_once(cache, monkeypatch, microbatch_index,
     model = type("TestModel", (), {})()
     vars(model).update(
         att_state_manager=requests.memory.manager,
+        attention_backend_manager=AttentionBackendManager(),
         config=config,
         batch_max_tokens=3,
         max_req_num=requests.max_request_num,

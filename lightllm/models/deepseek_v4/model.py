@@ -204,7 +204,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             self.tp_world_size_,
         )
         # 在统一容量规划前预留长 prefill 的 SWA 临时区，避免 KV 分配挤占计算所需空间。
-        reserve_swa_prefill_workspace(self, swa_config)
+        reserve_swa_prefill_workspace(model=self, swa_config=swa_config)
 
     def _init_quant(self):
         if not self.is_mtp_draft_model:
