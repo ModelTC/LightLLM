@@ -131,8 +131,9 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
         token_lookback=[(1, position, token) for position, token in enumerate(all_tokens[:2])],
     )
     state = model._create_inferstate(model_input)
+    state.attention_backend_manager = model.attention_backend_manager
     state.init_some_extra_state(model)
-    state.init_att_state(model)
+    state.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(state)
     actual = model._context_forward(state).logits
     torch.testing.assert_close(actual, expected, atol=0.025, rtol=0.025)
     assert model.engram_hasher.token_ids_by_slot[slots].tolist() == all_tokens[:2]

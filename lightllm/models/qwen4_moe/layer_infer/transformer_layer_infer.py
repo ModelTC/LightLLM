@@ -2,7 +2,9 @@ import torch
 
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.attention.backends.qsa.config import QSALayerConfig
-from lightllm.common.attention.backends.qsa.fa3 import QSALayerInputs, qsa_execution_state
+from lightllm.common.attention.backends.qsa.execute import QSALayerInputs
+from lightllm.common.attention.backends.qsa.fa3 import qsa_execution_state
+from lightllm.common.basemodel.attention_backend_manager import LayerAttentionConfig
 from lightllm.common.attention.backends.qsa.execute import QSAAttControl
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import grouped_gemma_rmsnorm
@@ -21,12 +23,12 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         if not self.is_linear_attention_layer:
             self.indexer = Qwen4QSAIndexer(network_config)
 
-    def init_attention(self, model, select_impls) -> None:
+    def attention_config(self, model) -> LayerAttentionConfig:
         if self.is_linear_attention_layer:
-            return super().init_attention(model, select_impls)
+            return super().attention_config(model)
         self.qsa_execution = qsa_execution_state(model=model, layer_num=self.layer_num_)
         config = QSALayerConfig()
-        self.prefill_impl, self.decode_impl = select_impls(prefill_config=config, decode_config=config)
+        return LayerAttentionConfig(prefill=config, decode=config)
 
     def _reduce_linear_output(self, output, infer_state):
         return self._tpsp_reduce(output, infer_state)
@@ -163,10 +165,13 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             key_norm_weight=layer_weight.indexer_k_norm.weight,
         )
         query = query.view(-1, self.tp_q_head_num_, self.head_dim_)
-        impl = self.prefill_impl if infer_state.is_prefill else self.decode_impl
+        phase = "prefill" if infer_state.is_prefill else "decode"
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role, phase=phase, logical_layer_id=self.layer_num_
+        )
         output = self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device)
-        impl.forward(
-            att_state=infer_state.att_states[impl],
+        backend.forward(
+            att_metadata=infer_state.att_metadata[backend.metadata_group_key],
             layer_inputs=QSALayerInputs(
                 query=query,
                 key=key,

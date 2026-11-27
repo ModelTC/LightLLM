@@ -155,6 +155,20 @@ class QSAExecutionState:
 
 
 @dataclass
+class QSALayerInputs:
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    execution: QSAExecutionState
+    control: "QSAAttControl"
+    batch: QSABatch
+    max_visible_length: int | None
+    tp_world_size: int
+    tp_rank: int
+    dist_group: object
+
+
+@dataclass
 class QSAAttControl:
     logical_layer_id: int = 0
     indexer: "Qwen4QSAIndexer | None" = None

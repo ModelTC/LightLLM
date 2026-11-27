@@ -265,7 +265,11 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     req.bind_hold_page(manager.full_att_allocator.hold_token_indices)
     # Use disjoint sixteen-token ranges so scratch prefills cannot overwrite cached requests.
     req.req_to_token_indexs[:4, :16] = torch.arange(64, device="cuda", dtype=torch.int32).view(4, 16)
+    from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+
+    attention_backends = AttentionBackendManager()
     for item in models:
+        item.attention_backend_manager = attention_backends
         item._init_engram()
         item._init_attention()
     yield models
@@ -295,6 +299,8 @@ def make_state(model, requests, lengths, tokens, *, prefix=None, mode=GraphMode.
     state.multimodal_params = []
     state.mtp_draft_input_hiddens = hidden
     state.hidden_collector = FinalHiddenCollector() if hidden is not None else NoopHiddenCollector()
+    state.attention_backend_manager = model.attention_backend_manager
     state.init_some_extra_state(model)
-    state.init_att_state(model)
+    if model.attention_backend_manager.has_attention(state.att_state_role):
+        state.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(state)
     return state

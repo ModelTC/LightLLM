@@ -1,36 +1,20 @@
-"""Qwen4 QSA attention through the shared backend layer.
+"""Qwen4 QSA attention on the shared backend.
 
-The indexer selection and FA3 call stay in the existing QSA execution state. This module only
-gives that call the same impl and step-builder shape as the other families.
+The indexer selection and FA3 call stay in execute.py. These backends only give that call the
+same metadata and forward shape as the other families. QSA metadata is the batch already built
+on the infer state, so build_att_metadata has nothing extra to prepare.
 """
-
-from dataclasses import dataclass
-from typing import Any
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionImpl, AttentionMetadata, AttentionStepBuilder
+from lightllm.common.attention.backend import AttentionBackend
 from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
 from lightllm.common.attention_state.full_att.qsa import FP8QSAFullAttentionState, QSAFullAttentionState
-from lightllm.common.attention.backends.qsa.execute import QSAAttControl, QSABatch, QSAExecutionState
 from lightllm.utils.device_utils import is_hopper
 from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
 from .config import QSALayerConfig
-
-
-@dataclass(frozen=True)
-class QSALayerInputs:
-    query: torch.Tensor
-    key: torch.Tensor
-    value: torch.Tensor
-    execution: QSAExecutionState
-    control: QSAAttControl
-    batch: QSABatch
-    max_visible_length: int | None
-    tp_world_size: int
-    tp_rank: int
-    dist_group: Any
+from .execute import QSAExecutionState, QSALayerInputs
 
 
 def qsa_execution_state(model, layer_num: int) -> QSAExecutionState:
@@ -54,20 +38,19 @@ def qsa_execution_state(model, layer_num: int) -> QSAExecutionState:
     raise RuntimeError(f"Qwen4 layer {layer_num} has no QSA cache")
 
 
-class _QSAStepBuilder(AttentionStepBuilder[None]):
-    def build(self, batch: AttentionMetadata) -> None:
+class _QSABackend(AttentionBackend[QSALayerConfig, None, QSALayerInputs]):
+    decode = False
+    requires_cpu_cache_sync = True
+
+    @classmethod
+    def _check_supported(cls, layer_config: QSALayerConfig) -> None:
+        if flash_attn_with_kvcache is None or not is_hopper():
+            raise NotImplementedError("Qwen4 QSA requires FlashAttention-3 on a Hopper GPU")
+
+    def build_att_metadata(self, infer_state) -> None:
         return None
 
-
-class _QSAImpl(AttentionImpl[QSALayerConfig, None, QSALayerInputs]):
-    decode = False
-
-    def __init__(self, layer_config: QSALayerConfig) -> None:
-        if flash_attn_with_kvcache is None or not is_hopper():
-            raise RuntimeError("Qwen4 QSA requires FlashAttention-3 on a Hopper GPU")
-        super().__init__(layer_config)
-
-    def forward(self, att_state: None, layer_inputs: QSALayerInputs, *, out: torch.Tensor, alloc_func=torch.empty):
+    def forward(self, att_metadata, layer_inputs: QSALayerInputs, *, out, alloc_func=torch.empty):
         result = layer_inputs.execution.attend(
             control=layer_inputs.control,
             query=layer_inputs.query,
@@ -85,53 +68,13 @@ class _QSAImpl(AttentionImpl[QSALayerConfig, None, QSALayerInputs]):
         return out
 
 
-class QSAPrefillImpl(_QSAImpl):
+class QSAPrefillBackend(_QSABackend):
+    name = "qsa_fa3_prefill"
+    phase = "prefill"
     decode = False
 
 
-class QSADecodeImpl(_QSAImpl):
-    decode = True
-
-
-class _QSABackend(AttentionBackend):
-    impl_cls = QSAPrefillImpl
-
-    @staticmethod
-    def get_step_builder_cls() -> type[AttentionStepBuilder]:
-        return _QSAStepBuilder
-
-    @staticmethod
-    def get_impl_cls() -> type[AttentionImpl]:
-        return _QSABackend.impl_cls
-
-    @classmethod
-    def create_step_builder(cls, layer_config: QSALayerConfig, ctx) -> AttentionStepBuilder:
-        return _QSAStepBuilder()
-
-    @classmethod
-    def requires_cpu_cache_sync(cls) -> bool:
-        return True
-
-
-class QSAPrefillBackend(_QSABackend):
-    impl_cls = QSAPrefillImpl
-
-    @staticmethod
-    def get_name() -> str:
-        return "qsa_fa3_prefill"
-
-    @staticmethod
-    def get_impl_cls() -> type[AttentionImpl]:
-        return QSAPrefillImpl
-
-
 class QSADecodeBackend(_QSABackend):
-    impl_cls = QSADecodeImpl
-
-    @staticmethod
-    def get_name() -> str:
-        return "qsa_fa3_decode"
-
-    @staticmethod
-    def get_impl_cls() -> type[AttentionImpl]:
-        return QSADecodeImpl
+    name = "qsa_fa3_decode"
+    phase = "decode"
+    decode = True
