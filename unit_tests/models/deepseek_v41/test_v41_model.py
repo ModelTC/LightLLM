@@ -192,6 +192,51 @@ def test_indexer_fp8_rope_matches_reference(tokens, heads, position_dtype, round
     torch.testing.assert_close(q.float() * scale, expected, atol=0, rtol=1e-6)
 
 
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_indexer_k_fused_rms_norm_preserves_packed_cache(ratio):
+    rows = 384
+    eps = 1e-6
+    page_size = 256 // ratio
+    page_bytes = page_size * (128 + 4)
+    reference = torch.full((2, page_bytes + 256), 165, dtype=torch.uint8, device="cuda")
+    fused = reference.clone()
+    key = torch.randn((rows, 128), dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn((128,), dtype=torch.bfloat16, device="cuda")
+    positions = torch.arange(rows, device="cuda")
+    slots = positions.int()
+    slots[::17] = -1
+    angles = torch.randn((rows, 32), device="cuda")
+    freqs = torch.polar(torch.ones_like(angles), angles)
+
+    def write_fused():
+        destindex_copy_indexer_k(
+            key,
+            slots,
+            positions,
+            fused[:, 256:],
+            page_size,
+            ratio,
+            freqs,
+            True,
+            rms_norm_weight=weight,
+            rms_norm_eps=eps,
+        )
+
+    write_fused()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        write_fused()
+
+    key.normal_()
+    fused.fill_(165)
+    graph.replay()
+    destindex_copy_indexer_k(
+        rmsnorm_forward(key, weight, eps), slots, positions, reference[:, 256:], page_size, ratio, freqs, True
+    )
+    torch.testing.assert_close(fused, reference, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("tokens", [1, 17, 513])
 @pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("runtime_tail", [False, True])

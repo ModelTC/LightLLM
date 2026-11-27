@@ -62,6 +62,21 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         self.indexer_metadata: PagedIndexerMetadata | None = None
 
     def init_some_extra_state(self, model):
+        self._init_decode_moe_mask(model)
+        self._init_attention_metadata(model)
+
+    def _init_decode_moe_mask(self, model):
+        if not self.is_prefill and model.args.enable_ep_moe and self.mtp_draft_input_hiddens is None:
+            # Capture/tuning uses HOLD requests for safe cache accesses, but
+            # must retain expert work for meaningful GEMM tuning and costs.
+            # Replay stages the real mask through copy_for_cuda_graph.
+            self.dsv4_moe_valid_rows = (
+                torch.ones_like(self.b_req_idx, dtype=torch.bool)
+                if self.is_cuda_graph_capture
+                else self.b_req_idx != self.req_manager.HOLD_REQUEST_ID
+            )
+
+    def _init_attention_metadata(self, model):
         self.indexer_metadata = None  # Rebuild for each eager forward or graph capture.
         self.dsv4_c4_indices = None
         self.dsv4_c4_lengths = None
@@ -93,15 +108,6 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         else:
             self.dsv4_sparse_req_idx = self.b_req_idx
             self._dsv4_token_to_batch_idx = None
-            if model.args.enable_ep_moe and self.mtp_draft_input_hiddens is None:
-                # Capture/tuning uses HOLD requests for safe cache accesses, but
-                # must retain expert work for meaningful GEMM tuning and costs.
-                # Replay stages the real mask through copy_for_cuda_graph.
-                self.dsv4_moe_valid_rows = (
-                    torch.ones_like(self.b_req_idx, dtype=torch.bool)
-                    if self.is_cuda_graph_capture
-                    else self.b_req_idx != self.req_manager.HOLD_REQUEST_ID
-                )
         self._init_swa_metadata(model)
 
         from lightllm.models.deepseek_v4.triton_kernel.build_compressed_kv_indices import build_compressed_kv_indices

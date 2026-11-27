@@ -1,5 +1,7 @@
 """V4.1 integration using the existing V4 model and service interfaces."""
 
+import os
+
 import torch
 
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel, DeepseekV4LayerHiddenCollector
@@ -106,6 +108,9 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         return infer_state
 
     def _token_forward(self, infer_state):
+        if not self.is_mtp_draft_model and infer_state.is_cuda_graph_capture and infer_state.capture_decode_metadata:
+            # Build positions, RoPE and SWA metadata from the graph's staged inputs.
+            infer_state.prepare_metadata(self)
         if not self.is_mtp_draft_model and self.engram_hasher is not None:
             # Stage inputs/history first; both hash kernels are replayed with decode.
             infer_state.engram_hashes = self.engram_hasher(infer_state)
@@ -117,6 +122,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         return super()._token_forward(infer_state)
 
     def _init_config(self):
+        self.capture_decode_metadata = os.getenv("LIGHTLLM_DSV41_CAPTURE_DECODE_METADATA") == "1"
         config = get_config_json(self.weight_dir_)
         self.config = {**config["text_config"], **config}
         self.config.setdefault("num_hash_layers", 0)

@@ -50,6 +50,7 @@ case "${1:-master}" in
         export LIGHTLLM_DSV41_BF16_PREFILL=1
         ;;
     decode)
+        export LIGHTLLM_DSV41_CAPTURE_DECODE_METADATA=1
         export LIGHTLLM_DSV4_DECODE_COMBINE_OVERLAP=1
         export PYTORCH_CUDA_ALLOC_CONF=graph_capture_record_stream_reuse:True
         export LIGHTLLM_DSV41_FAST_FLASHMLA_PLAN=1
