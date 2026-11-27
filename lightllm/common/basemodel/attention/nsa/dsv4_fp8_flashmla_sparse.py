@@ -1,15 +1,37 @@
 import dataclasses
+import functools
+import hashlib
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 import triton
 from vllm.v1.attention.ops import flashmla
 
+from lightllm.utils.device_utils import is_sm90_gpu
+
 from ..base_att import AttControl, BaseAttBackend, BaseDecodeAttState, BasePrefillAttState
 
 if TYPE_CHECKING:
     from vllm.third_party.flashmla.flash_mla_interface import FlashMLASchedMeta
     from lightllm.common.basemodel.infer_struct import InferStateInfo
+
+
+@functools.lru_cache(maxsize=1)
+def _load_v41_sparse_decode_planner():
+    from torch.utils.cpp_extension import load
+
+    source = Path(__file__).parent / "csrc" / "flashmla_v41_sparse_plan.cu"
+    cache_key = b"\0".join(
+        [source.read_bytes(), str(torch.__version__).encode(), torch.version.cuda.encode(), b"sm90a"]
+    )
+    return load(
+        name=f"lightllm_v41_flashmla_plan_{hashlib.sha256(cache_key).hexdigest()[:16]}",
+        sources=[str(source)],
+        extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a"],
+        verbose=False,
+    )
 
 
 class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
@@ -23,6 +45,17 @@ class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
         self.padded_q_head_num = ((self.tp_q_head_num + 63) // 64) * 64
         self._flashmla_workspace_op = getattr(torch.ops._flashmla_C, "sparse_decode_fwd_with_workspace", None)
         self.compress_ratios = tuple(dict.fromkeys(model.config["compress_ratios"]))
+        self.sparse_decode_planner = None
+        if (
+            os.getenv("LIGHTLLM_DSV41_FAST_FLASHMLA_PLAN") == "1"
+            and model.config.get("model_type") == "deepseek_v41"
+            and model.args.run_mode == "decode"
+            and self.padded_q_head_num == 64
+            and is_sm90_gpu()
+        ):
+            self.sparse_decode_planner = _load_v41_sparse_decode_planner()
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            self.sparse_decode_partitions = props.multi_processor_count
 
     @classmethod
     def get_swa_prefill_workspace(cls, model):
@@ -217,14 +250,26 @@ class _DecodeAttState(BaseDecodeAttState):
         sched_meta_by_ratio = (
             self.capture_sched_meta_by_ratio if torch.cuda.is_current_stream_capturing() else self.sched_meta_by_ratio
         )
+        sched_meta = sched_meta_by_ratio[nsa_dict["compress_ratio"]]
+        planner = self.backend.sparse_decode_planner
+        # The specialized planner writes FlashMLA's eight-int SM descriptors.
+        # Its shared memory is two int32 arrays, which fit below 48 KiB here.
+        if planner is not None and sched_meta.tile_scheduler_metadata is None and q.shape[0] <= 4096:
+            swa_lengths = nsa_dict["swa_lengths"]
+            extra_lengths = nsa_dict.get("extra_lengths")
+            sched_meta.tile_scheduler_metadata = torch.empty(
+                (self.backend.sparse_decode_partitions, 8), dtype=torch.int32, device=q.device
+            )
+            sched_meta.num_splits = torch.empty((q.shape[0] + 1,), dtype=torch.int32, device=q.device)
+            planner.plan(
+                swa_lengths,
+                extra_lengths if extra_lengths is not None else swa_lengths,
+                sched_meta.tile_scheduler_metadata,
+                sched_meta.num_splits,
+                extra_lengths is not None,
+            )
         out = alloc_func((q.shape[0], q.shape[1], nsa_dict["head_dim_v"]), dtype=q.dtype, device=q.device)
-        padded_out = self.backend._flashmla_att(
-            q,
-            k,
-            nsa_dict,
-            sched_meta_by_ratio[nsa_dict["compress_ratio"]],
-            out=out,
-        )
+        padded_out = self.backend._flashmla_att(q, k, nsa_dict, sched_meta, out=out)
         return padded_out[:, : self.backend.tp_q_head_num]
 
 

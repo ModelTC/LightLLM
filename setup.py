@@ -1,6 +1,12 @@
 from setuptools import setup, find_packages
 
-package_data = {"lightllm": ["common/all_kernel_configs/*/*.json", "common/triton_utils/*/*/*/*/*.json"]}
+package_data = {
+    "lightllm": [
+        "common/all_kernel_configs/*/*.json",
+        "common/triton_utils/*/*/*/*/*.json",
+        "common/basemodel/attention/nsa/csrc/flashmla_v41_sparse_plan.cu",
+    ],
+}
 setup(
     name="lightllm",
     version="1.2.0",
