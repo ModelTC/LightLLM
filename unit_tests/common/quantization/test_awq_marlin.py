@@ -46,33 +46,39 @@ def test_marlin_repacking_merged_awq_projection(dtype, height, widths, tokens):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "tokens,experts",
+    "tokens,experts,topk",
     [
-        (1, 8),
-        (16, 8),
-        (8, 32),
-        (9, 32),
-        (48, 8),
-        (48, 32),
-        (64, 32),
-        (95, 8),
-        (96, 8),
-        (96, 32),
-        (112, 32),
-        (113, 32),
-        (144, 32),
-        (145, 32),
-        (159, 32),
-        (160, 32),
-        (192, 32),
-        (193, 32),
-        (128, 8),
-        (128, 32),
-        (512, 8),
-        (513, 8),
+        (1, 8, 2),
+        (16, 8, 2),
+        (8, 32, 2),
+        (9, 32, 2),
+        (48, 8, 2),
+        (48, 32, 2),
+        (64, 32, 2),
+        (95, 8, 2),
+        (96, 8, 2),
+        (96, 32, 2),
+        (112, 32, 2),
+        (113, 32, 2),
+        (144, 32, 2),
+        (145, 32, 2),
+        (159, 32, 2),
+        (160, 32, 2),
+        (192, 32, 2),
+        (193, 32, 2),
+        (128, 8, 2),
+        (128, 32, 2),
+        (512, 8, 2),
+        (513, 8, 2),
+        (16, 128, 2),
+        (512, 128, 2),
+        (16, 128, 8),
+        (192, 128, 8),
+        (193, 128, 8),
+        (512, 128, 8),
     ],
 )
-def test_moe_marlin_awq_reduction(dtype, tokens, experts):
+def test_moe_marlin_awq_reduction(dtype, tokens, experts, topk):
     torch.manual_seed(12)
     hidden, intermediate = 2048, 768
     shifts = torch.tensor([0, 4, 1, 5, 2, 6, 3, 7], device="cuda", dtype=torch.int32) * 4
@@ -96,11 +102,11 @@ def test_moe_marlin_awq_reduction(dtype, tokens, experts):
     inputs = torch.randn(tokens, hidden, device="cuda", dtype=dtype)
     logits = torch.randn(tokens, experts, device="cuda")
     logits[:, 0] += 6
-    scores, ids = logits.softmax(dim=-1).topk(2)
+    scores, ids = logits.softmax(dim=-1).topk(topk)
     ids = ids.to(torch.int32)
 
     def reference():
-        expected = torch.empty(tokens, 2, hidden, device="cuda", dtype=dtype)
+        expected = torch.empty(tokens, topk, hidden, device="cuda", dtype=dtype)
         for expert in range(experts):
             rows, slots = (ids == expert).nonzero(as_tuple=True)
             projected = (inputs[rows].float() @ dense_gate[expert]).to(dtype)
@@ -129,7 +135,7 @@ def test_moe_marlin_awq_reduction(dtype, tokens, experts):
             inputs.normal_()
             logits.normal_()
             logits[:, replay % experts] += 6
-            next_scores, next_ids = logits.softmax(dim=-1).topk(2)
+            next_scores, next_ids = logits.softmax(dim=-1).topk(topk)
             scores.copy_(next_scores)
             ids.copy_(next_ids)
             graph.replay()
