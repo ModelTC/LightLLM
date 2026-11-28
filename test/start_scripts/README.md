@@ -181,9 +181,10 @@ curl http://server_ip:server_port/generate \
 
 ### Performance Benchmark Test
 
+Run the benchmark client from the repository root:
+
 ```bash
-cd test
-python benchmark_client.py \
+python test/benchmark/service/benchmark_client.py \
 --num_clients 100 \
 --input_num 2000 \
 --tokenizer_path /path/DeepSeek-R1/ \
