@@ -3,7 +3,7 @@ from typing import List, Optional, Tuple
 from lightllm.common.basemodel.triton_kernel.post_process.apply_penalty import apply_penalty
 from lightllm.common.basemodel.triton_kernel.post_process.apply_penalty_gpu_cache import apply_penalty_gpu_cache
 from lightllm.common.basemodel.triton_kernel.post_process.apply_invalid_token import apply_invalid_token_ids
-from lightllm.common.basemodel.triton_kernel.local_vocab_topk import local_vocab_greedy_logprob
+from lightllm.common.basemodel.triton_kernel.local_vocab_topk import local_vocab_greedy_logprob, local_vocab_ranked_topk
 from lightllm.common.basemodel.triton_kernel.post_process.apply_constraint_mask import apply_constraint_mask
 from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
@@ -135,6 +135,21 @@ def _top_p_top_k_sample(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     sampling_backend = get_env_start_args().sampling_backend
 
+    if sampling_backend == "flashinfer" and exist_req_use_random_seed and probs.is_cuda and torch.version.cuda:
+        max_k = max(req.sampling_param.shm_param.top_k for req in reqs)
+        if 1 < max_k <= 32 and probs.size(1) >= 32768 and probs.dtype == torch.float32 and probs.is_contiguous():
+            values, ids = local_vocab_ranked_topk(probs, max_k)
+            # Preserve the full-width CUDA cumsum layout at exact top-p boundaries.
+            dense = torch.zeros_like(probs)
+            dense[:, :max_k].copy_(values)
+            mass = dense.cumsum(dim=-1)[:, :max_k] - values
+            ranks = torch.arange(max_k, device=probs.device)
+            values.masked_fill_((mass > b_top_ps[:, None]) | (ranks >= b_top_ks[:, None]), 0)
+            # Preserve both global and per-request generator advancement, including
+            # repeated DSpark verification rows for the same request.
+            index = _random_sample(values, reqs, True, noise_like=probs).view(-1, 1)
+            return ids.gather(1, index).view(-1), values.gather(1, index).log().view(-1)
+
     # Keep explicit request generators on the seed-aware sampler.
     if sampling_backend == "triton" or (sampling_backend == "flashinfer" and exist_req_use_random_seed):
         probs_sort, probs_idx = _top_p_top_k(probs, b_top_ps, b_top_ks)
@@ -164,14 +179,14 @@ def _top_p_top_k_sample(
         assert False, "Unsupported sampling backend for top_p_top_k_sample"
 
 
-def _random_sample(probs: torch.Tensor, reqs: List[InferReq], exist_req_use_random_seed: bool):
-    q = torch.empty_like(probs)
+def _random_sample(probs: torch.Tensor, reqs: List[InferReq], exist_req_use_random_seed: bool, *, noise_like=None):
+    q = torch.empty_like(probs if noise_like is None else noise_like)
     q.exponential_()
     if exist_req_use_random_seed:
         for i, req in enumerate(reqs):
             if req.generator is not None:
                 q[i].exponential_(generator=req.generator)
-    return probs.div(q).argmax(dim=-1).view(-1)
+    return probs.div(q[:, : probs.size(1)] if noise_like is not None else q).argmax(dim=-1).view(-1)
 
 
 def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_output=None):

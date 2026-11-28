@@ -184,6 +184,40 @@ def _transpose_vocab_logits_kernel(
     tl.store(transposed_logits + output_offsets, values, mask=valid)
 
 
+@triton.jit
+def _rank_vocab_topk_tiles(
+    probs,
+    candidates,
+    vocab: tl.constexpr,
+    tiles: tl.constexpr,
+    width: tl.constexpr,
+    block: tl.constexpr,
+):
+    row, tile = tl.program_id(0), tl.program_id(1)
+    token = tile * block + tl.arange(0, block)
+    score = tl.load(probs + row * vocab + token, token < vocab, 0.0)
+    # FP32 nonnegative probabilities sort by their bits. Break ties by token ID,
+    # matching CUDA's large-vocabulary radix sort.
+    score_bits = score.to(tl.uint32, bitcast=True).to(tl.int64)
+    score_bits = tl.where(score != score, 0x7FC00000, tl.where(score == 0, 0, score_bits))
+    key = tl.where(token < vocab, (score_bits << 32) | (0x7FFFFFFF - token), -1)
+    winners = tl.topk(key, width)
+    tl.store(candidates + (row * tiles + tile) * width + tl.arange(0, width), winners)
+
+
+def local_vocab_ranked_topk(probs: torch.Tensor, top_k: int):
+    """Select a small ordered prefix from contiguous FP32 probability rows."""
+    rows, vocab = probs.shape
+    block = 1024
+    tiles = triton.cdiv(vocab, block)
+    width = triton.next_power_of_2(top_k)
+    candidates = probs.new_empty((rows, tiles * width), dtype=torch.int64)
+    _rank_vocab_topk_tiles[(rows, tiles)](probs, candidates, vocab, tiles, width, block)
+    keys = candidates.topk(top_k, dim=-1).values
+    token_ids = 0x7FFFFFFF - (keys & 0x7FFFFFFF)
+    return probs.gather(1, token_ids), token_ids
+
+
 @torch.no_grad()
 def local_vocab_topk(
     local_logits: torch.Tensor,
