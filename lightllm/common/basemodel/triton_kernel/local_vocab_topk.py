@@ -185,24 +185,42 @@ def _transpose_vocab_logits_kernel(
 
 
 @triton.jit
+def _probability_order_bits(score):
+    bits = score.to(tl.uint32, bitcast=True)
+    return tl.where(score != score, 0x7FC00000, tl.where(score == 0, 0, bits)).to(tl.uint32)
+
+
+@triton.jit
+def _rank_vocab_tile_maxima(probs, maxima, vocab: tl.constexpr, tiles: tl.constexpr, block: tl.constexpr):
+    row, tile = tl.program_id(0), tl.program_id(1)
+    token = tile * block + tl.arange(0, block)
+    score = tl.load(probs + row * vocab + token, token < vocab, 0.0)
+    maximum = tl.max(_probability_order_bits(score), axis=0)
+    # Tiles cover disjoint increasing token IDs. On equal maxima the earlier tile wins.
+    key = (maximum.to(tl.int64) << 32) | (0x7FFFFFFF - tile)
+    tl.store(maxima + row * tiles + tile, key)
+
+
+@triton.jit
 def _rank_vocab_topk_tiles(
     probs,
     candidates,
+    selected_tiles,
     vocab: tl.constexpr,
     tiles: tl.constexpr,
     width: tl.constexpr,
     block: tl.constexpr,
 ):
-    row, tile = tl.program_id(0), tl.program_id(1)
+    row, position = tl.program_id(0), tl.program_id(1)
+    tile = position
+    if selected_tiles is not None:
+        tile = tl.load(selected_tiles + row * tiles + position).to(tl.int32)
     token = tile * block + tl.arange(0, block)
     score = tl.load(probs + row * vocab + token, token < vocab, 0.0)
-    # FP32 nonnegative probabilities sort by their bits. Break ties by token ID,
-    # matching CUDA's large-vocabulary radix sort.
-    score_bits = score.to(tl.uint32, bitcast=True).to(tl.int64)
-    score_bits = tl.where(score != score, 0x7FC00000, tl.where(score == 0, 0, score_bits))
+    score_bits = _probability_order_bits(score).to(tl.int64)
     key = tl.where(token < vocab, (score_bits << 32) | (0x7FFFFFFF - token), -1)
     winners = tl.topk(key, width)
-    tl.store(candidates + (row * tiles + tile) * width + tl.arange(0, width), winners)
+    tl.store(candidates + (row * tiles + position) * width + tl.arange(0, width), winners)
 
 
 def local_vocab_ranked_topk(probs: torch.Tensor, top_k: int):
@@ -211,8 +229,16 @@ def local_vocab_ranked_topk(probs: torch.Tensor, top_k: int):
     block = 1024
     tiles = triton.cdiv(vocab, block)
     width = triton.next_power_of_2(top_k)
+    selected = None
+    if rows >= 64 and tiles >= 3 * top_k:
+        # Each of the top-k tiles contributes a distinct token ahead of every
+        # excluded tile's maximum, so only these tiles need an ordered prefix.
+        maxima = probs.new_empty((rows, tiles), dtype=torch.int64)
+        _rank_vocab_tile_maxima[(rows, tiles)](probs, maxima, vocab, tiles, block)
+        selected = maxima.topk(top_k, dim=-1, sorted=False).indices
+        tiles = top_k
     candidates = probs.new_empty((rows, tiles * width), dtype=torch.int64)
-    _rank_vocab_topk_tiles[(rows, tiles)](probs, candidates, vocab, tiles, width, block)
+    _rank_vocab_topk_tiles[(rows, tiles)](probs, candidates, selected, vocab, tiles, width, block)
     keys = candidates.topk(top_k, dim=-1).values
     token_ids = 0x7FFFFFFF - (keys & 0x7FFFFFFF)
     return probs.gather(1, token_ids), token_ids
