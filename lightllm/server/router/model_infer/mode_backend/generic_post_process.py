@@ -139,10 +139,13 @@ def _top_p_top_k_sample(
         max_k = max(req.sampling_param.shm_param.top_k for req in reqs)
         if 1 < max_k <= 32 and probs.size(1) >= 32768 and probs.dtype == torch.float32 and probs.is_contiguous():
             values, ids = local_vocab_ranked_topk(probs, max_k)
-            # Preserve the full-width CUDA cumsum layout at exact top-p boundaries.
-            dense = torch.zeros_like(probs)
-            dense[:, :max_k].copy_(values)
-            mass = dense.cumsum(dim=-1)[:, :max_k] - values
+            # CUDA's batched row scan uses the same reduction tree for its first 32 elements.
+            # A single row selects a separate CUB scan and needs its original width.
+            scan_input = values
+            if probs.size(0) == 1:
+                scan_input = torch.zeros_like(probs)
+                scan_input[:, :max_k].copy_(values)
+            mass = scan_input.cumsum(dim=-1)[:, :max_k] - values
             ranks = torch.arange(max_k, device=probs.device)
             values.masked_fill_((mass > b_top_ps[:, None]) | (ranks >= b_top_ks[:, None]), 0)
             # Preserve both global and per-request generator advancement, including
