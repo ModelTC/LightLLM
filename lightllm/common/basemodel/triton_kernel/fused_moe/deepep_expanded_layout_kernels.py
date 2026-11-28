@@ -140,6 +140,7 @@ def _ep_build_m_indices_kernel(
     num_experts: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_EXPERT_NUM: tl.constexpr,
+    WRITE_MASK: tl.constexpr,
 ):
     cur_expert = tl.program_id(0)
 
@@ -155,7 +156,6 @@ def _ep_build_m_indices_kernel(
     cur_expert_aligned_token_num = tl.cdiv(cur_expert_token_num, BLOCK_E) * BLOCK_E
 
     m_indices_start_ptr = m_indices + cur_expert_start
-    padding_mask_start_ptr = padding_mask + cur_expert_start
     off_expert = tl.arange(0, BLOCK_E)
 
     for start_m in tl.range(0, cur_expert_aligned_token_num, BLOCK_E, num_stages=4):
@@ -163,17 +163,18 @@ def _ep_build_m_indices_kernel(
             m_indices_start_ptr + start_m + off_expert,
             cur_expert,
         )
-        tl.store(
-            padding_mask_start_ptr + start_m + off_expert,
-            tl.where(start_m + off_expert >= cur_expert_token_num, 1, 0),
-        )
+        if WRITE_MASK:
+            tl.store(
+                padding_mask + cur_expert_start + start_m + off_expert,
+                tl.where(start_m + off_expert >= cur_expert_token_num, 1, 0),
+            )
 
 
 @torch.no_grad()
 def ep_build_m_indices(
     num_unaligned_recv_tokens_per_expert: torch.Tensor,  # [num_local_experts]
     m_indices: torch.Tensor,  # [num_expanded_tokens]
-    padding_mask: torch.Tensor,  # [num_expanded_tokens]
+    padding_mask: torch.Tensor | None,  # [num_expanded_tokens] for the dense zero-padding path
     expert_alignment: int,
 ):
     """Build the aligned expert layout used by contiguous grouped GEMM.
@@ -184,13 +185,14 @@ def ep_build_m_indices(
     dispatch.
 
     ``padding_mask`` is filled in-place with ``1`` for alignment-padding rows
-    and ``0`` for real token rows.
+    and ``0`` for real token rows when supplied.
     """
     assert expert_alignment >= 8, "expert_alignment must be at least the zero-padding BLOCK_M (8)"
     assert triton.next_power_of_2(expert_alignment) == expert_alignment, "expert_alignment must be a power of two"
     num_experts = num_unaligned_recv_tokens_per_expert.shape[0]
     assert m_indices.shape[0] % expert_alignment == 0
-    assert padding_mask.dtype == torch.int32 and padding_mask.shape == m_indices.shape
+    if padding_mask is not None:
+        assert padding_mask.dtype == torch.int32 and padding_mask.shape == m_indices.shape
 
     _ep_build_m_indices_kernel[(num_experts,)](
         num_unaligned_recv_tokens_per_expert,
@@ -200,6 +202,7 @@ def ep_build_m_indices(
         num_warps=8,
         BLOCK_E=expert_alignment,
         BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
+        WRITE_MASK=padding_mask is not None,
     )
 
 
@@ -212,9 +215,10 @@ def _ep_zero_padding_kernel(
     recv_x_scale_stride_m,
     recv_x_scale_stride_k,
     recv_topk_weights,
-    padding_mask,
+    padding_info,
     hidden_size: tl.constexpr,
     scale_hidden_size: tl.constexpr,
+    EXPERT_ALIGNMENT: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_SCALE_K: tl.constexpr,
@@ -222,7 +226,16 @@ def _ep_zero_padding_kernel(
     row_block_id = tl.program_id(0)
     hidden_block_id = tl.program_id(1)
     row_offsets = row_block_id * BLOCK_M + tl.arange(0, BLOCK_M)
-    row_mask = tl.load(padding_mask + row_offsets) == 1
+    if EXPERT_ALIGNMENT:
+        # DeepEP records the exclusive end of real rows in each aligned expert segment.
+        end = tl.load(padding_info + tl.program_id(2))
+        aligned_end = tl.cdiv(end, EXPERT_ALIGNMENT) * EXPERT_ALIGNMENT
+        if end + row_block_id * BLOCK_M >= aligned_end:
+            return
+        row_offsets = end + row_offsets
+        row_mask = row_offsets < aligned_end
+    else:
+        row_mask = tl.load(padding_info + row_offsets) == 1
     row_offsets = row_offsets.to(tl.int64)
 
     hidden_offsets = hidden_block_id * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -244,24 +257,34 @@ def ep_zero_padding(
     recv_x: torch.Tensor,  # [num_expanded_tokens, hidden_size]
     recv_x_scale: torch.Tensor,  # [num_expanded_tokens, scale_hidden_size]
     recv_topk_weights: torch.Tensor,  # [num_expanded_tokens]
-    padding_mask: torch.Tensor,  # [num_expanded_tokens], 1 for padding rows
+    padding_mask: torch.Tensor | None,  # [num_expanded_tokens], 1 for padding rows
+    *,
+    expert_ends: torch.Tensor | None = None,
+    expert_alignment: int = 0,
 ):
     """Zero the alignment-padding rows in DeepEP's expanded receive layout.
 
     Rows marked by ``padding_mask`` are cleared in-place in the FP8
     activations, activation scales, and routing weights. ``recv_x_scale`` may
-    use a column-major physical layout; its logical shape remains
+    use a column-major physical layout. With expert ends, visit only the last
+    partial alignment block of each expert. The scale tensor shape remains
     ``[num_expanded_tokens, scale_hidden_size]``.
     """
-    assert padding_mask.dtype == torch.int32 and padding_mask.shape == recv_topk_weights.shape
     block_m = 8
     block_k = 256
-    assert padding_mask.shape[0] % block_m == 0, "padding_mask rows must be divisible by BLOCK_M (8)"
+    hidden_blocks = triton.cdiv(recv_x.shape[1], block_k)
+    if expert_ends is None:
+        assert expert_alignment == 0 and padding_mask is not None
+        assert padding_mask.dtype == torch.int32 and padding_mask.shape == recv_topk_weights.shape
+        assert padding_mask.shape[0] % block_m == 0
+        grid = (triton.cdiv(padding_mask.shape[0], block_m), hidden_blocks)
+        padding_info = padding_mask
+    else:
+        assert padding_mask is None and expert_alignment >= block_m
+        assert expert_ends.ndim == 1 and expert_ends.stride(0) == 1
+        grid = (triton.cdiv(expert_alignment - 1, block_m), hidden_blocks, expert_ends.numel())
+        padding_info = expert_ends
     scale_hidden_size = recv_x_scale.shape[1]
-    grid = (
-        triton.cdiv(padding_mask.shape[0], block_m),
-        triton.cdiv(recv_x.shape[1], block_k),
-    )
     _ep_zero_padding_kernel[grid](
         recv_x,
         recv_x.stride(0),
@@ -270,7 +293,8 @@ def ep_zero_padding(
         recv_x_scale.stride(0),
         recv_x_scale.stride(1),
         recv_topk_weights,
-        padding_mask,
+        padding_info,
+        EXPERT_ALIGNMENT=expert_alignment,
         hidden_size=recv_x.shape[1],
         scale_hidden_size=scale_hidden_size,
         BLOCK_M=block_m,

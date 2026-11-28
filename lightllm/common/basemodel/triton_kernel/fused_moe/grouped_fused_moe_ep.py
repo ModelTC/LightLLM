@@ -515,7 +515,7 @@ def fused_experts_impl(
             alpha=alpha,
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
-            expert_ends=handle.psum_num_recv_tokens_per_expert if block_size_k == 32 else None,
+            expert_ends=getattr(handle, "psum_num_recv_tokens_per_expert", None),
             humming_gemms=humming_gemms,
             expert_alignment=alignment,
             humming_schedule=(0, 0) if run_config is None else run_config.get("humming_schedule", (0, 0)),
@@ -782,9 +782,24 @@ def chunked_expanded_moe_forward(
     else:
         m_indices = torch.empty(all_tokens, device=recv_x[0].device, dtype=torch.int32)
         # DeepGEMM computes every aligned row, so zero the incoming padding first.
-        padding_mask = torch.empty_like(m_indices)
+        compact_padding = (
+            block_size_k == 128
+            and expert_ends is not None
+            and expert_ends.ndim == 1
+            and expert_ends.stride(0) == 1
+            and all_tokens >= 2 * alignment * num_unaligned_recv_tokens_per_expert.numel()
+            and is_sm90_gpu()
+        )
+        padding_mask = None if compact_padding else torch.empty_like(m_indices)
         ep_build_m_indices(num_unaligned_recv_tokens_per_expert, m_indices, padding_mask, alignment)
-        ep_zero_padding(recv_x[0], recv_x[1], recv_topk_weights, padding_mask)
+        ep_zero_padding(
+            recv_x[0],
+            recv_x[1],
+            recv_topk_weights,
+            padding_mask,
+            expert_ends=expert_ends if compact_padding else None,
+            expert_alignment=alignment if compact_padding else 0,
+        )
         del padding_mask
 
     gather_rows = recv_src_metadata.shape[0]

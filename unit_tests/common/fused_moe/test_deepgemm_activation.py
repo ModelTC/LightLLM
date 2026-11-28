@@ -30,6 +30,91 @@ def test_prefill_gather_initializes_and_accumulates_chunks():
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("column_major", [False, True])
+def test_prefill_padding_from_expert_ends_matches_dense_layout(column_major):
+    alignment, hidden = 128, 384
+    counts = torch.tensor([0, 127, 128, 129, 1, 0, 1536, 0], device="cuda", dtype=torch.int32)
+    padded = (counts + alignment - 1) // alignment * alignment
+    starts = padded.cumsum(0, dtype=torch.int32) - padded
+    ends = starts + counts
+    rows = int(padded.sum().item())
+    expected_indices = torch.arange(len(counts), device="cuda", dtype=torch.int32).repeat_interleave(padded.long())
+    is_padding = torch.arange(rows, device="cuda") >= ends[expected_indices.long()]
+    dense_indices = torch.empty_like(expected_indices)
+    compact_indices = torch.empty_like(expected_indices)
+    mask = torch.empty_like(expected_indices)
+    ep.ep_build_m_indices(counts, dense_indices, mask, alignment)
+    ep.ep_build_m_indices(counts, compact_indices, None, alignment)
+    assert torch.equal(mask.bool(), is_padding)
+    assert torch.equal(dense_indices, expected_indices)
+    assert torch.equal(compact_indices, expected_indices)
+
+    def buffers():
+        scales = torch.ones((hidden // 128, rows) if column_major else (rows, hidden // 128), device="cuda")
+        return (
+            torch.ones((rows, hidden), dtype=torch.float8_e4m3fn, device="cuda"),
+            scales.T if column_major else scales,
+            torch.ones(rows, device="cuda"),
+        )
+
+    dense, compact = buffers(), buffers()
+    ep.ep_zero_padding(*dense, mask)
+    ep.ep_zero_padding(*compact, None, expert_ends=ends, expert_alignment=alignment)
+    for a, b in zip(dense, compact):
+        if a.dtype == torch.float8_e4m3fn:
+            a, b = a.view(torch.uint8), b.view(torch.uint8)
+        assert torch.equal(a, b)
+        assert torch.count_nonzero(b[is_padding]).item() == 0
+        assert torch.all(b[~is_padding] != 0)
+
+
+def test_b128_prefill_compact_padding_preserves_chunked_gather(monkeypatch):
+    if not ep.is_sm90_gpu():
+        pytest.skip("Hopper B128 prefill layout")
+    dim, alignment = 128, 128
+    counts = torch.tensor([0, 255, 257, 129, 768], dtype=torch.int32, device="cuda")
+    padded = (counts + alignment - 1) // alignment * alignment
+    starts = padded.cumsum(0, dtype=torch.int32) - padded
+    ends = starts + counts
+    rows = int(padded.sum().item())
+    experts = len(counts)
+    active = torch.arange(rows, device="cuda") < ends.repeat_interleave(padded.long())
+    slots = torch.arange(rows, device="cuda", dtype=torch.int32)[active]
+    # Route each dense output to two real rows, possibly from different workspace chunks.
+    meta = torch.zeros((len(slots), 4), device="cuda", dtype=torch.int32)
+    meta[:, 2], meta[:, 3] = slots, slots.flip(0)
+    rng = torch.Generator(device="cuda").manual_seed(915)
+    x = torch.randn((rows, dim), device="cuda", generator=rng).to(torch.float8_e4m3fn)
+    scales = torch.ones((1, rows), device="cuda").T
+    weights = torch.rand(rows, device="cuda", generator=rng)
+    w1 = torch.randn((experts, 2 * dim, dim), device="cuda", generator=rng).to(x.dtype)
+    w2 = torch.randn((experts, dim, dim), device="cuda", generator=rng).to(x.dtype)
+    w1_scale = torch.full((experts, 2, 1), 0.125, device="cuda")
+    w2_scale = torch.full((experts, 1, 1), 0.125, device="cuda")
+    monkeypatch.setattr(ep, "_get_max_chunk_rows", lambda **kwargs: 2 * alignment)
+    outputs = []
+    for expert_ends in (None, ends):
+        out = ep.chunked_expanded_moe_forward(
+            padded.tolist(),
+            counts,
+            (x.clone(), scales.clone()),
+            weights.clone(),
+            meta.clone(),
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            128,
+            torch.empty(16 << 20, device="cuda", dtype=torch.uint8),
+            torch.bfloat16,
+            limit=7.0,
+            expert_ends=expert_ends,
+        )
+        outputs.append(out.clone())
+    assert torch.isfinite(outputs[0]).all()
+    assert torch.equal(*outputs)
+
+
 @pytest.mark.parametrize("use_sgl", [False, True])
 def test_b128_prefill_fused_activation_matches_quantizer_bytes(monkeypatch, use_sgl):
     if use_sgl and not fp8act_quant_kernel.HAS_SGL_KERNEL:
