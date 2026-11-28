@@ -4,6 +4,7 @@ import triton.language as tl
 
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_num_warps
 from lightllm.common.kernel_config import KernelConfigs
+from lightllm.utils.device_utils import is_sm90_gpu
 from lightllm.utils.sgl_utils import HAS_SGL_KERNEL, sgl_ops
 from frozendict import frozendict
 from functools import lru_cache
@@ -182,6 +183,9 @@ def lightllm_per_token_group_quant_fp8(
     # Large Mega inputs otherwise launch one CTA per 128-element group.
     if use_packed_ue8m0:
         groups_per_cta = 32 if M >= 4096 else 4
+    elif not copy_topk and N == 128 and M >= 1024 and x.dtype == torch.bfloat16 and is_sm90_gpu():
+        # Amortize CTA scheduling across B128 groups once Decode has enough work.
+        groups_per_cta, num_warps = 8, 2
     else:
         groups_per_cta = 16 if copy_topk and M >= 4096 else 1
     if groups_per_cta >= 16:
