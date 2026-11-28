@@ -1,6 +1,7 @@
 import torch
 import triton
 import triton.language as tl
+from lightllm.utils.device_utils import is_sm90_gpu
 
 
 @triton.jit
@@ -39,8 +40,9 @@ def embedding_kernel(
 
 @torch.no_grad()
 def embedding(input_ids, weight: torch.Tensor, vob_start_id, vob_end_id, out: torch.Tensor):
-
-    BLOCK_N = 64
+    # A wide row has enough work for one CTA on Hopper, including small decode batches.
+    parallel_rows = weight.dtype == torch.bfloat16 and weight.shape[1] >= 4096 and is_sm90_gpu()
+    BLOCK_N = 1 if parallel_rows else 64
     BLOCK_NN = 1
     BLOCK_DMODEL = triton.next_power_of_2(weight.shape[1])
     n_ctx = input_ids.shape[0]
@@ -60,7 +62,7 @@ def embedding(input_ids, weight: torch.Tensor, vob_start_id, vob_end_id, out: to
         BLOCK_DMODEL=BLOCK_DMODEL,
         BLOCK_N=BLOCK_N,
         BLOCK_NN=BLOCK_NN,
-        num_warps=1,
+        num_warps=4 if parallel_rows else 1,
         num_stages=1,
     )
 
