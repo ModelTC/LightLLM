@@ -4,6 +4,7 @@ import pytest
 
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs import FinishStatus
+from lightllm.server.pd_io_struct import PDDecodeAllocationPolicy
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.server.router.model_infer.mode_backend.prefill_queue_strategy import (
@@ -54,9 +55,10 @@ def req(
     return request
 
 
-def strategy(name="default", processed_prefill_tokens=0):
+def strategy(name="default", processed_prefill_tokens=0, **args):
     backend = ModeBackend.__new__(ModeBackend)
-    backend.args = SimpleNamespace(prefill_queue_strategy=name)
+    backend.args = SimpleNamespace(prefill_queue_strategy=name, **args)
+    backend.disable_chunked_prefill = False
     backend.processed_prefill_tokens = processed_prefill_tokens
     return create_prefill_queue_strategy(backend)
 
@@ -415,6 +417,43 @@ def test_hrrn_resume_promotes_one_published_continuation_per_token_interval():
     assert policy.reorder(requests, no_decode=True)[:2] == [high, short]
     policy.backend.processed_prefill_tokens += 1
     assert policy.reorder(requests, no_decode=True)[:3] == [high, newer, short]
+
+
+def test_last_chunk_reorders_only_full_continuations_and_still_progresses_oldest():
+    chunk = 8192
+    args = dict(run_mode="prefill", chunked_prefill_size=chunk)
+    early = strategy("hrrn_resume", 3 * chunk, pd_decode_allocation_policy="early", **args)
+    last = strategy("hrrn_resume", 3 * chunk, pd_decode_allocation_policy="last_chunk", **args)
+    for policy in (early, last):
+        policy.backend.batch_max_tokens = chunk
+
+    high = req(1, 300, priority=-1)
+    far = req(2, 9 * chunk, kv_len=chunk)
+    near = req(3, 3 * chunk, kv_len=chunk)
+    boundary = req(4, 9 * chunk, kv_len=chunk)
+    # Next chunk stops early for a checkpoint, despite the long remaining prompt.
+    boundary.prefill_chunk_end = chunk + 256
+    first = req(5, 5 * chunk)
+    short = req(6, chunk + 1, kv_len=chunk)
+    requests = [far, near, boundary, first, short, high]
+    for request in requests:
+        request.args = last.backend.args
+        request.shm_req.sample_params.pd_decode_allocation_policy = PDDecodeAllocationPolicy.LAST_CHUNK
+        request.arrival_processed_prefill_tokens = 0
+    far.pd_resume_processed_tokens = 0
+    near.pd_resume_processed_tokens = 2 * chunk
+    boundary.pd_resume_processed_tokens = chunk
+    short.pd_resume_processed_tokens = chunk
+
+    before = early.reorder(requests, no_decode=True)
+    expected = before.copy()
+    i, j = before.index(far), before.index(near)
+    assert i < j
+    expected[i], expected[j] = near, far
+    assert last.reorder(requests, no_decode=True) == expected
+
+    last.backend.processed_prefill_tokens = 4 * chunk
+    assert last.reorder(requests, no_decode=True)[:2] == [high, far]
 
 
 @pytest.mark.parametrize("name", PREFILL_QUEUE_STRATEGIES)

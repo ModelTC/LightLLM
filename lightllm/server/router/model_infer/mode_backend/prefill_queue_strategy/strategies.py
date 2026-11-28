@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING, List
 
+from lightllm.server.pd_io_struct import PDDecodeAllocationPolicy
+
 from .base import PrefillQueueStrategy
 
 if TYPE_CHECKING:
@@ -93,15 +95,50 @@ class HRRNResumePrefillStrategy(HRRNPrefillStrategy):
 
     def __init__(self, backend):
         super().__init__(backend)
+        self.rank_full_continuations = (
+            getattr(backend.args, "run_mode", None) == "prefill"
+            and backend.args.pd_decode_allocation_policy == "last_chunk"
+            and not backend.disable_chunked_prefill
+        )
         # 下次允许额外提权的累计 prefill token 门槛；初始为 0，首次检查无需等待冷却。
         # 提权后会更新为当前累计值加间隔，并不是一直为 0。
         self.next_resume_priority_tokens = 0
+
+    def _order_full_continuations(self, ordered, processed):
+        # 只交换下一步计算量等于一个整块的续算请求。首块、短尾块、缓存边界和内部高优先级请求保留位置。
+        positions = []
+        candidates = []
+        chunk = self.backend.args.chunked_prefill_size
+        for index, req in enumerate(ordered):
+            if (
+                req.pd_resume_processed_tokens is None
+                or infer_priority(req) != 0
+                or req.shm_req.sample_params.pd_decode_allocation_policy != PDDecodeAllocationPolicy.LAST_CHUNK
+                or not 0 < req.cur_kv_len < req.shm_req.input_len
+            ):
+                continue
+            end = req.get_chuncked_input_token_len()
+            if end - req.cur_kv_len != chunk or req.get_prefill_input_start(end) != req.cur_kv_len:
+                continue
+            positions.append(index)
+            candidates.append(req)
+
+        if len(candidates) > 1:
+            # 以实际剩余工作量计算响应比。比值相同沿用原 HRRN 顺序，周期性防饥饿提权在此后执行。
+            candidates.sort(
+                key=lambda req: (processed - req.arrival_processed_prefill_tokens) / remaining_prefill_tokens(req),
+                reverse=True,
+            )
+            for index, req in zip(positions, candidates):
+                ordered[index] = req
 
     def reorder_prefill(self, prefill_reqs: List["InferReq"]) -> List["InferReq"]:
         # 先保留父类的高优先级分组及 HRRN 排序，再尝试额外提升一个普通请求。
         ordered = super().reorder_prefill(prefill_reqs)
         # 本后端累计提交执行的 prefill token 数，用作工作量时钟，不是墙上时间。
         processed = self.backend.processed_prefill_tokens
+        if self.rank_full_continuations:
+            self._order_full_continuations(ordered, processed)
         if processed < self.next_resume_priority_tokens:
             return ordered
 
