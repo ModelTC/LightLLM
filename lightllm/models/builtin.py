@@ -167,6 +167,9 @@ ModelRegistry.register(
 DraftModelRegistry.register("deepseek_v4", "eagle_with_att", "lightllm.models.deepseek_v4_mtp.model:DeepseekV4MTPModel")
 DraftModelRegistry.register("deepseek_v4", "dspark", "lightllm.models.deepseek_v4_dspark.model:DeepseekV4DSparkModel")
 DraftModelRegistry.register(
+    "deepseek_v41", "dspark", "lightllm.models.deepseek_v41_dspark.model:DeepseekV41DSparkModel"
+)
+DraftModelRegistry.register(
     "deepseek_v3",
     ("vanilla_with_att", "eagle_with_att"),
     "lightllm.models.deepseek_mtp.model:Deepseek3MTPModel",
