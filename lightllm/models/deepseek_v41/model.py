@@ -93,7 +93,10 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
     def _filter_hf_weight_keys(self, keys):
         if not self.args.enable_ep_moe or self.is_mtp_draft_model:
             return keys
-        owners = {layer.experts.weight_prefix: set(layer.experts.local_logic_expert_ids_list) for layer in self.trans_layers_weight}
+        owners = {
+            layer.experts.weight_prefix: set(layer.experts.local_logic_expert_ids_list)
+            for layer in self.trans_layers_weight
+        }
         local_keys = []
         for key in keys:
             prefix, separator, remainder = key.partition(".experts.")
