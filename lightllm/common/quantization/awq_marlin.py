@@ -201,7 +201,8 @@ def moe_awq_marlin(inputs, gate, down, route_weights, route_ids, alpha, limit, c
     expert_ids = torch.empty(triton.cdiv(maximum, block), device=device, dtype=torch.int32)
     padded = torch.empty(1, device=device, dtype=torch.int32)
     route_ids = route_ids.contiguous().to(torch.int32)
-    if experts in (8, 32, 128) and routes <= 8192:
+    histogram_limit = 16384 if experts == 128 else 8192
+    if experts in (8, 32, 128) and routes <= histogram_limit:
         _align_experts[(experts,)](
             route_ids,
             sorted_ids,

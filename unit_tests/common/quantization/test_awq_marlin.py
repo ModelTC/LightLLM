@@ -82,6 +82,7 @@ def test_marlin_repacking_merged_awq_projection(dtype, height, widths, tokens):
         (257, 128, 8),
         (512, 128, 8),
         (1025, 128, 8),
+        (2049, 128, 8),
     ],
 )
 def test_moe_marlin_awq_reduction(dtype, tokens, experts, topk):
