@@ -50,9 +50,13 @@ def test_marlin_repacking_merged_awq_projection(dtype, height, widths, tokens):
     [
         (1, 8, 2),
         (16, 8, 2),
+        (31, 8, 2),
+        (32, 8, 2),
         (8, 32, 2),
         (9, 32, 2),
         (48, 8, 2),
+        (64, 8, 2),
+        (65, 8, 2),
         (48, 32, 2),
         (64, 32, 2),
         (95, 8, 2),
@@ -129,7 +133,7 @@ def test_moe_marlin_awq_reduction(dtype, tokens, experts, topk):
             graph.replay()
             assert torch.equal(replayed, actual)
 
-    if tokens in (1, 8, 9, 16, 48, 64, 96, 112, 113, 144, 145, 159, 160, 192, 193, 257, 512, 513, 1025):
+    if tokens not in (95, 128):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             replayed = moe_awq_marlin(inputs.clone(), gate, down, scores, ids, None, None, False)

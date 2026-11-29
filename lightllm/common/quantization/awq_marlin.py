@@ -187,6 +187,8 @@ def moe_awq_marlin(inputs, gate, down, route_weights, route_ids, alpha, limit, c
         block = 8
     if topk == 2 and experts == 32 and 145 <= tokens <= 192 and hidden == 2048 and intermediate == 768:
         block = 16
+    if topk == 2 and experts == 8 and 32 <= tokens <= 64 and hidden == 2048 and intermediate == 768:
+        block = 16
     if experts == 128 and hidden == 2048 and intermediate == 768:
         if (topk == 2 and 16 <= tokens <= 512) or (topk == 8 and 8 <= tokens <= 256):
             block = 16
