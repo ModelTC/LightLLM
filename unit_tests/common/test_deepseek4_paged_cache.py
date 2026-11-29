@@ -1446,11 +1446,23 @@ def test_empty_dspark_commit_is_local_but_proposal_keeps_common_padding_path(mon
 
 
 @pytest.mark.parametrize(
-    "length,prefix", [(768, 0), (768, 256), (2816, 0), (2816, 2304), (4096, 0), (4096, 256), (4096, 2304)]
+    "length,prefix,extended",
+    [
+        (768, 0, False),
+        (768, 256, False),
+        (2816, 0, False),
+        (2816, 2304, False),
+        (4096, 0, False),
+        (4096, 256, False),
+        (4096, 2304, False),
+        (768, 0, True),
+        (2816, 0, True),
+        (2816, 2304, True),
+    ],
 )
 @pytest.mark.parametrize("exhaust_small_pool", [False, True])
 def test_standard_cpu_cache_offload_and_load_use_saved_checkpoints(
-    cache, monkeypatch, length, prefix, exhaust_small_pool
+    cache, monkeypatch, length, prefix, exhaust_small_pool, extended
 ):
     """Stage saved checkpoints independently of request teardown, then resume asynchronously."""
     from collections import deque
@@ -1617,6 +1629,19 @@ def test_standard_cpu_cache_offload_and_load_use_saved_checkpoints(
             token_hash_page_len_list=SimpleNamespace(get_all=lambda: ends),
         ),
     )
+    if extended:
+        # The consumer has a longer prompt. Its canonical page list omits the producer's tail.
+        next_end = ends[-1] + 512
+        restored.shm_req.input_len = next_end + 1
+        restored.hybrid_cache_len = next_end
+        restored.shm_req.token_hash_page_len_list.get_all = lambda: [*ends[:-1], next_end]
+        restored.shm_req.cpu_cache_match_page_indexes.get_all = lambda: list(range(1, len(ends)))
+        full_hashes = TokenHashList()
+        full_hashes.fill(range(1, next_end // 256 + 1))
+        restored.shm_req.hybrid_token_hash_list = full_hashes
+        restored.sampling_param.disable_prompt_cache = False
+        module.args.run_mode = "prefill"
+        client.query_one_page = lambda key: (len(ends), True) if key == length // 256 else (None, False)
     if prefix >= page_tokens:
         slot = manager.big_page_buffers.alloc_one_state_cache()
         manager.big_page_buffers.buffer[slot].copy_(expected_checkpoints[0])
@@ -1642,6 +1667,11 @@ def test_standard_cpu_cache_offload_and_load_use_saved_checkpoints(
     torch.cuda.current_stream().synchronize()
     assert restored.cur_kv_len == restored.hold_kv_len == length
     assert released == list(reversed(range(1, len(ends) + 1)))
+    if extended:
+        session = module.dsv4_sessions[restored.req_id]
+        assert session.next_page_index == len(ends) - 1
+        assert session.leased_pages == list(range(1, len(ends)))
+        assert session.extra_load_page == len(ends)
     assert module.offload_finished_reqs_to_cpu_cache([restored]) == [restored]
     assert released == list(reversed(range(1, len(ends) + 1))) * 2
     if length % page_tokens:
@@ -1651,7 +1681,7 @@ def test_standard_cpu_cache_offload_and_load_use_saved_checkpoints(
             rtol=0,
             atol=0,
         )
-        if exhaust_small_pool:
+        if exhaust_small_pool or extended:
             assert restored.tail_small_page_buffer_id is None
         else:
             assert restored.tail_small_page_buffer_id is not None
@@ -2174,3 +2204,37 @@ def test_cross_dp_probe_uses_current_multimodal_span_metadata(monkeypatch, whole
     manager.get_req_obj_by_index.assert_called_once_with(0)
     retain.assert_called_once_with(req, 8, [(1, 7)] if whole_mm_blocks else [], pin_checkpoint=True)
     manager.put_back_req_obj.assert_called_once_with(req)
+
+
+@pytest.mark.parametrize("idle,expected", [(63, None), (256, (2304, 8)), (512, (2560, 9)), (4096, (2560, 9))])
+def test_extended_cpu_checkpoint_obeys_free_token_budget(idle, expected):
+    from lightllm.server.router.model_infer.mode_backend.multi_level_kv_cache import MultiLevelKvCacheModule
+
+    module = MultiLevelKvCacheModule.__new__(MultiLevelKvCacheModule)
+    module.args = SimpleNamespace(
+        linear_att_hash_page_size=256,
+        cpu_cache_token_page_size=2048,
+        page_size=256,
+        disable_linear_att_small_page_cpu_cache=False,
+    )
+    keys = TokenHashList()
+    keys.fill(range(16))
+    pins = []
+
+    def lookup(key):
+        if key not in (8, 9):
+            return None, False
+        pins.append(key)
+        return key, True
+
+    module.cpu_cache_client = SimpleNamespace(
+        query_one_page=lookup, lock=SimpleNamespace(acquire_sleep1ms=lambda: None, release=lambda: None)
+    )
+    req = SimpleNamespace(
+        cur_kv_len=2048,
+        mm_input_spans=[],
+        sampling_param=SimpleNamespace(disable_prompt_cache=False),
+        shm_req=SimpleNamespace(input_len=4097, hybrid_token_hash_list=keys),
+    )
+    assert module._match_dsv4_cpu_tail(req, 2048, 4096, idle) == expected
+    assert pins == ([] if expected is None else [expected[1]])

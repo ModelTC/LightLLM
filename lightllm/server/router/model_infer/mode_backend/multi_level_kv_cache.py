@@ -67,6 +67,34 @@ class MultiLevelKvCacheModule(object):
         logger.info("MultiLevelKvCacheModule: no need sync compute stream.")
         return False
 
+    def _match_dsv4_cpu_tail(self, req, full_end, next_end, idle_tokens):
+        # A longer turn can extend a previous turn whose final CPU page was partial.
+        # Search only within the first missing page, with a restorable checkpoint at every hit.
+        granularity = self.args.linear_att_hash_page_size
+        if (
+            self.args.disable_linear_att_small_page_cpu_cache
+            or req.mm_input_spans
+            or req.sampling_param.disable_prompt_cache
+            or full_end % self.args.cpu_cache_token_page_size
+            or granularity < 128
+            or granularity % self.args.page_size
+        ):
+            return None
+        last = min(next_end - 1, req.shm_req.input_len - 1, req.cur_kv_len + idle_tokens) // granularity
+        first = max(full_end // granularity + 1, (req.cur_kv_len + 128 + granularity - 1) // granularity)
+        if last < first:
+            return None
+        keys = req.shm_req.hybrid_token_hash_list.get_range(first - 1, last)
+        self.cpu_cache_client.lock.acquire_sleep1ms()
+        try:
+            for offset in reversed(range(len(keys))):
+                page, _ = self.cpu_cache_client.query_one_page(keys[offset])
+                if page is not None:
+                    return (first + offset) * granularity, page
+        finally:
+            self.cpu_cache_client.lock.release()
+        return None
+
     def load_cpu_cache_to_reqs(self, reqs: List[InferReq]):
         idle_token_num = g_infer_context.get_can_alloc_token_num()
         all_page_list = []
@@ -109,6 +137,26 @@ class MultiLevelKvCacheModule(object):
                 req.shm_req.disk_prompt_cache_len = max(
                     0, req.shm_req.disk_prompt_cache_len - (original_match_tokens - match_tokens)
                 )
+
+            if (
+                matched_page_num < len(page_len_list)
+                and matched_page_num == len(page_list)
+                and self.backend.is_deepseek_v4
+                and self.backend.dp_world_size == 1
+                and self.args.run_mode == "prefill"
+                and req.shm_req.input_len >= 256
+            ):
+                tail = self._match_dsv4_cpu_tail(req, match_tokens, page_len_list[matched_page_num], idle_token_num)
+                if tail is not None:
+                    match_tokens, page = tail
+                    # Only the load uses this partial page. The canonical store chain must still
+                    # write the complete page at this index when the extended turn reaches its end.
+                    self.dsv4_sessions[req.req_id].extra_load_page = page
+                    page_list = [*page_list, page]
+                    page_len_list = [*page_len_list[:matched_page_num], match_tokens]
+                    matched_page_num += 1
+
+            if is_master_in_dp:
                 req.shm_req.cpu_prompt_cache_len = max(
                     0, match_tokens - req.cur_kv_len - req.shm_req.disk_prompt_cache_len
                 )
@@ -194,6 +242,15 @@ class MultiLevelKvCacheModule(object):
                 session.pending_tasks -= 1
 
         for req_id, session in list(self.dsv4_sessions.items()):
+            if session.extra_load_page is not None:
+                if session.load_event is None or not session.load_event.query():
+                    continue
+                self.cpu_cache_client.lock.acquire_sleep1ms()
+                try:
+                    self.cpu_cache_client.deref_pages([session.extra_load_page])
+                    session.extra_load_page = None
+                finally:
+                    self.cpu_cache_client.lock.release()
             if not session.closing or session.pending_tasks:
                 continue
             if session.load_event is not None and not session.load_event.query():
@@ -595,6 +652,7 @@ class Dsv4CpuCacheSession:
     closing: bool = False
     disk_offload_enable: bool = False
     load_event: Optional[torch.cuda.Event] = None
+    extra_load_page: Optional[int] = None
 
 
 @dataclasses.dataclass
