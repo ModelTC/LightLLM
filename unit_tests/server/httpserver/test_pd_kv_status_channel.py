@@ -1,11 +1,16 @@
 """Decode trans packs the KV handshake and pd_report forwards it to the PD master."""
 
 import asyncio
+import os
 import pickle
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import numpy as np
+import pytest
 
 from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
 from lightllm.server.pd_io_struct import (
@@ -183,6 +188,319 @@ def test_pd_report_reads_prefill_prompt_from_shared_memory(caplog, monkeypatch):
     assert "shm_index=3, input_len=2" in log
     assert "9876543" not in log
     assert "8765432" not in log
+
+
+def test_read_prefill_prompt_ids_follows_a_reused_slot(monkeypatch):
+    from lightllm.utils.envs_utils import get_unique_server_name
+    from lightllm.utils.shm_utils import create_or_link_shm
+
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "pdreportreuse_0")
+    get_unique_server_name.cache_clear()
+    shm = create_or_link_shm(name="shm_prompts_7", expected_size=32, force_mode="create")
+    manager = PdReportManager(args=SimpleNamespace(), pull=None)
+    try:
+        view = np.ndarray(shape=(4,), dtype=np.int64, buffer=shm.buf)
+        view[:] = np.array([1, 2, 3, 4], dtype=np.int64)
+        first = manager._read_prefill_prompt_ids(shm_index=7, input_len=3)
+        view[:] = np.array([9, 8, 7, 6], dtype=np.int64)
+        second = manager._read_prefill_prompt_ids(shm_index=7, input_len=3)
+        np.testing.assert_array_equal(first, np.array([1, 2, 3], dtype=np.int64))
+        np.testing.assert_array_equal(second, np.array([9, 8, 7], dtype=np.int64))
+    finally:
+        shm.close()
+        shm.unlink()
+        get_unique_server_name.cache_clear()
+
+
+def test_pd_report_keeps_reading_after_a_prompt_read_failure():
+    manager = PdReportManager(args=SimpleNamespace(), pull=None)
+
+    def _fail(shm_index: int, input_len: int) -> np.ndarray:
+        raise ValueError(f"shm gone, shm_index={shm_index}, input_len={input_len}")
+
+    manager._read_prefill_prompt_ids = _fail
+    manager._queues[100] = asyncio.Queue()
+    failed = PdPfPrefillPromptIdsRef(group_request_id=9, pd_master_node_id=100, shm_index=3, input_len=2)
+    prompt_ids = np.array([5, 6], dtype=np.int64)
+    followed = PdPfPrefillPromptIds(group_request_id=10, pd_master_node_id=100, prompt_ids=prompt_ids)
+
+    _deliver(manager, [failed, followed])
+
+    kind, group_request_id, error_info = manager._queues[100].get_nowait()
+    assert (kind, group_request_id) == (ObjType.PD_UPLOAD_GENERATE_ERROR, 9)
+    assert error_info.startswith("ValueError:")
+    kind, received = manager._queues[100].get_nowait()
+    assert kind == ObjType.PD_PF_PREFILL_PROMPT_IDS
+    assert received.group_request_id == 10
+    np.testing.assert_array_equal(received.prompt_ids, prompt_ids)
+
+
+def _gate_long_sleep(monkeypatch) -> tuple:
+    real_sleep = asyncio.sleep
+    release = asyncio.Event()
+
+    async def gated(seconds: float) -> None:
+        if seconds == 0:
+            await real_sleep(0)
+            return None
+        await release.wait()
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", gated)
+    return real_sleep, release
+
+
+def _prompt_ids_notice(master_id: int) -> PdPfPrefillPromptIds:
+    return PdPfPrefillPromptIds(
+        group_request_id=9,
+        pd_master_node_id=master_id,
+        prompt_ids=np.array([7, 8], dtype=np.int64),
+    )
+
+
+async def _queue_one_report(
+    manager: PdReportManager,
+    notice: PdPfPrefillPromptIds,
+    real_sleep,
+) -> asyncio.Task:
+    pending = [notice]
+
+    async def recv():
+        if pending:
+            return pending.pop(0)
+        await real_sleep(3600)
+
+    manager._pull = SimpleNamespace(recv=recv)
+    task = asyncio.create_task(manager._recv_reports())
+    for _ in range(50):
+        await real_sleep(0)
+        if notice.pd_master_node_id in manager._queues:
+            return task
+    raise AssertionError("prompt report did not create a master queue")
+
+
+def test_unconnected_master_queue_is_dropped_after_the_wait(monkeypatch):
+    real_sleep, release = _gate_long_sleep(monkeypatch)
+    notice = _prompt_ids_notice(master_id=404)
+
+    async def run():
+        manager = PdReportManager(args=SimpleNamespace(), pull=None)
+        task = await _queue_one_report(manager=manager, notice=notice, real_sleep=real_sleep)
+        assert manager._queues[404].qsize() == 1
+        release.set()
+        for _ in range(50):
+            await real_sleep(0)
+            if 404 not in manager._queues:
+                break
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert 404 not in manager._queues
+
+    asyncio.run(run())
+
+
+def test_stale_drop_leaves_a_replacement_queue(monkeypatch):
+    real_sleep, release = _gate_long_sleep(monkeypatch)
+    notice = _prompt_ids_notice(master_id=406)
+
+    async def run():
+        manager = PdReportManager(args=SimpleNamespace(), pull=None)
+        task = await _queue_one_report(manager=manager, notice=notice, real_sleep=real_sleep)
+        replacement = asyncio.Queue()
+        replacement.put_nowait(("kept",))
+        manager._queues[406] = replacement
+        release.set()
+        for _ in range(50):
+            await real_sleep(0)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert manager._queues[406] is replacement
+        assert manager._queues[406].get_nowait() == ("kept",)
+
+    asyncio.run(run())
+
+
+def test_stopped_master_connection_leaves_a_replacement_queue():
+    async def run():
+        manager = PdReportManager(args=SimpleNamespace(), pull=None)
+        outgoing = asyncio.Queue()
+        manager._queues[7] = outgoing
+        master = SimpleNamespace(node_id=7, host_ip_port="127.0.0.1:1")
+        task = asyncio.create_task(manager._serve_master(master=master, outgoing=outgoing))
+        await asyncio.sleep(0.05)
+        replacement = asyncio.Queue()
+        manager._queues[7] = replacement
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2)
+        assert manager._queues[7] is replacement
+
+        same = asyncio.Queue()
+        manager._queues[8] = same
+        master.node_id = 8
+        task = asyncio.create_task(manager._serve_master(master=master, outgoing=same))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2)
+        assert 8 not in manager._queues
+
+    asyncio.run(run())
+
+
+def test_prompt_ids_pickle_is_not_the_main_message_name():
+    reported = PdPfPrefillPromptIds(
+        group_request_id=9,
+        pd_master_node_id=100,
+        prompt_ids=np.array([1, 2], dtype=np.int64),
+    )
+    blob = pickle.dumps(reported)
+    assert b"PdPfPrefillPromptIds" in blob
+    assert b"PdPfPrefillKvReady" not in blob
+    main_repo = Path("/mtc/wzj/lightllm_dev2/lightllm_origin_main")
+    if not (main_repo / "lightllm/server/pd_io_struct.py").exists():
+        return
+    script = (
+        "import pickle,sys\n"
+        "try:\n"
+        "    pickle.loads(open(sys.argv[1],'rb').read())\n"
+        "except Exception as exc:\n"
+        "    print(type(exc).__name__)\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(2)\n"
+    )
+    blob_path = Path("/tmp/pd_pf_prompt_ids.pkl")
+    blob_path.write_bytes(blob)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(main_repo)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(blob_path)],
+        env=env,
+        cwd=str(main_repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Error" in result.stdout
+
+
+def test_prompt_ref_rejects_negative_fields_and_an_overlong_copy(monkeypatch):
+    from lightllm.utils.envs_utils import get_unique_server_name
+    from lightllm.utils.shm_utils import create_or_link_shm
+
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "pdreportedge_0")
+    get_unique_server_name.cache_clear()
+    manager = PdReportManager(args=SimpleNamespace(), pull=None)
+    with pytest.raises(ValueError, match="shm_index=-1"):
+        manager._read_prefill_prompt_ids(shm_index=-1, input_len=1)
+    with pytest.raises(ValueError, match="input_len=-1"):
+        manager._read_prefill_prompt_ids(shm_index=0, input_len=-1)
+
+    shm = create_or_link_shm(name="shm_prompts_8", expected_size=20, force_mode="create")
+    try:
+        view = np.ndarray(shape=(2,), dtype=np.int64, buffer=shm.buf)
+        view[:] = np.array([-(2 ** 63), 2 ** 63 - 1], dtype=np.int64)
+        copied = manager._read_prefill_prompt_ids(shm_index=8, input_len=2)
+        empty = manager._read_prefill_prompt_ids(shm_index=8, input_len=0)
+        with pytest.raises(ValueError, match="exceeds shared memory"):
+            manager._read_prefill_prompt_ids(shm_index=8, input_len=3)
+    finally:
+        shm.close()
+        shm.unlink()
+        get_unique_server_name.cache_clear()
+    np.testing.assert_array_equal(copied, np.array([-(2 ** 63), 2 ** 63 - 1], dtype=np.int64))
+    assert empty.shape == (0,)
+    assert empty.dtype == np.int64
+
+
+def test_missing_prompt_slot_is_reported_as_generate_error(monkeypatch):
+    from lightllm.utils.envs_utils import get_unique_server_name
+
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "pdreportmissing_0")
+    get_unique_server_name.cache_clear()
+    manager = PdReportManager(args=SimpleNamespace(), pull=None)
+    manager._queues[100] = asyncio.Queue()
+    notice = PdPfPrefillPromptIdsRef(group_request_id=9, pd_master_node_id=100, shm_index=909090, input_len=1)
+
+    _deliver(manager, [notice])
+
+    kind, group_request_id, error_info = manager._queues[100].get_nowait()
+    assert kind == ObjType.PD_UPLOAD_GENERATE_ERROR
+    assert group_request_id == 9
+    assert "909090" in error_info or "shm_prompts_909090" in error_info
+    get_unique_server_name.cache_clear()
+
+
+def test_cancelled_prompt_read_is_not_a_generate_error():
+    manager = PdReportManager(args=SimpleNamespace(), pull=None)
+
+    def _cancel(shm_index: int, input_len: int) -> np.ndarray:
+        raise asyncio.CancelledError()
+
+    manager._read_prefill_prompt_ids = _cancel
+    manager._queues[100] = asyncio.Queue()
+    notice = PdPfPrefillPromptIdsRef(group_request_id=9, pd_master_node_id=100, shm_index=3, input_len=1)
+
+    async def run():
+        pending = [notice]
+
+        async def recv():
+            if pending:
+                return pending.pop(0)
+            await asyncio.Event().wait()
+
+        manager._pull = SimpleNamespace(recv=recv)
+        task = asyncio.create_task(manager._recv_reports())
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert manager._queues[100].empty()
+
+
+def test_connected_master_queue_is_kept(monkeypatch):
+    real_sleep, release = _gate_long_sleep(monkeypatch)
+    notice = _prompt_ids_notice(master_id=405)
+
+    async def run():
+        manager = PdReportManager(args=SimpleNamespace(), pull=None)
+        manager._tasks[405] = object()
+        task = await _queue_one_report(manager, notice, real_sleep)
+        assert manager._queues[405].qsize() == 1
+        release.set()
+        for _ in range(50):
+            await real_sleep(0)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert manager._queues[405].qsize() == 1
+        queued = manager._queues[405].get_nowait()
+        assert queued[0] == ObjType.PD_PF_PREFILL_PROMPT_IDS
+        np.testing.assert_array_equal(queued[1].prompt_ids, np.array([7, 8], dtype=np.int64))
+
+    asyncio.run(run())
+
+
+def test_prompt_report_for_a_missing_request_does_not_raise():
+    from lightllm.server.httpserver_for_pd_master.manager import ReqStatus
+    from lightllm.server.httpserver_for_pd_master.pd_pf_master import HttpPdPrefillFirstManagerHelper
+
+    helper = SimpleNamespace(req_id_to_out_inf={})
+    reported = PdPfPrefillPromptIds(
+        group_request_id=404,
+        pd_master_node_id=1,
+        prompt_ids=np.array([1], dtype=np.int64),
+    )
+    HttpPdPrefillFirstManagerHelper.record_pf_prefill_prompt_ids(helper, reported=reported)
+    assert 404 not in helper.req_id_to_out_inf
+
+    status = ReqStatus(9, None, None, None, None)
+    helper.req_id_to_out_inf[9] = status
+
+    async def fail_and_wake():
+        await status.set_error(error_info="ValueError: shm gone")
+
+    asyncio.run(fail_and_wake())
+    assert status.pf_prefill_prompt_ids_event.is_set()
+    assert status.error_info == "ValueError: shm gone"
 
 
 def test_pd_report_reports_prefill_prompt_read_failure_to_master():
