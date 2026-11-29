@@ -120,6 +120,20 @@ def test_engram_host_embedding_uses_fp8_scales_and_zeroes_other_tp_rows(monkeypa
     torch.testing.assert_close(actual[:2], expected[[0, 3]], atol=0, rtol=0)
     assert actual[2:].count_nonzero() == 0
 
+    from lightllm.models.deepseek_v41.infer_struct import DeepseekV41InferStateInfo
+
+    state = DeepseekV41InferStateInfo()
+    state.engram_embedding_row_ids = ids[:, None]
+    state.engram_stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        state.prefetch_engram(SimpleNamespace(engram_embed_=embedding), 0)
+        gathered = state.take_engram_embedding().clone()
+    for row in (1, 3, 0):
+        ids.fill_(row)
+        graph.replay()
+        torch.testing.assert_close(gathered, embedding.lookup_rows(ids, None), atol=0, rtol=0)
+
 
 def _torch_indexer_topk(logits, lengths, pages, slots, selected_lengths, page_size, candidate_mask, candidate_topk):
     """Keep the latest candidate block, then map finite causal top-k entries to physical slots."""
