@@ -131,7 +131,7 @@ diff --git a/python/sglang/jit_kernel/csrc/gemm/marlin_moe/moe_wna16_marlin.cuh 
 +    exec_cfg = exec_config_t{4, thread_tfg};
 +  } else if (
 +      thread_m_blocks == 1 && !m_block_size_8 && num_experts == 32 && q_type == host::kU4 &&
-+      group_size == 128 && !is_ep && !has_act_order && !is_zp_float && prob_m * top_k >= 320 &&
++      group_size == 128 && !is_ep && !has_act_order && !is_zp_float && prob_m * top_k >= 290 &&
 +      prob_m * top_k <= 384 && ((prob_k == 2048 && prob_n == 1536) || (prob_k == 768 && prob_n == 2048)) &&
 +      is_valid_config(
 +          {64, 128, 128}, m_block_size_8, thread_m_blocks, prob_m, prob_n, prob_k, num_bits, group_size,
