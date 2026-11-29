@@ -96,7 +96,7 @@ diff --git a/python/sglang/jit_kernel/csrc/gemm/marlin_moe/marlin_template.h b/p
 @@ -1744,3 +1773,4 @@
      if (slice_iters == 0) {
        cp_async_wait<0>();
-+      if constexpr (awq_group_reuse) __syncthreads();
++      if constexpr (awq_group_reuse || (m_block_size_8 && w_type == host::kU4 && !is_zp_float)) __syncthreads();
        bool last = slice_idx == slice_count - 1;
 diff --git a/python/sglang/jit_kernel/csrc/gemm/marlin_moe/moe_wna16_marlin.cuh b/python/sglang/jit_kernel/csrc/gemm/marlin_moe/moe_wna16_marlin.cuh
 --- a/python/sglang/jit_kernel/csrc/gemm/marlin_moe/moe_wna16_marlin.cuh
