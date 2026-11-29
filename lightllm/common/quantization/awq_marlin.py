@@ -109,15 +109,22 @@ def dense_awq_marlin(inputs, pack: WeightPack, out=None):
 
 
 @triton.jit
-def _align_eight_experts(
-    ids, sorted_ids, expert_ids, padded, routes: tl.constexpr, lanes: tl.constexpr, block: tl.constexpr
+def _align_experts(
+    ids,
+    sorted_ids,
+    expert_ids,
+    padded,
+    routes: tl.constexpr,
+    lanes: tl.constexpr,
+    experts: tl.constexpr,
+    block: tl.constexpr,
 ):
     expert = tl.program_id(0)
     lane = tl.arange(0, lanes)
-    assignments = tl.load(ids + lane, lane < routes, other=8)
-    counts = tl.histogram(assignments, 8)
+    assignments = tl.load(ids + lane, lane < routes, other=experts)
+    counts = tl.histogram(assignments, experts, (lane < routes) & (assignments >= 0) & (assignments < experts))
     rounded = tl.cdiv(counts, block) * block
-    expert_lane = tl.arange(0, 8)
+    expert_lane = tl.arange(0, experts)
     start = tl.sum(tl.where(expert_lane < expert, rounded, 0), 0)
     end = tl.sum(tl.where(expert_lane <= expert, rounded, 0), 0)
     match = assignments == expert
@@ -130,8 +137,43 @@ def _align_eight_experts(
         tl.store(padded, tl.sum(rounded, 0))
 
 
+@triton.jit
+def _align_sorted_experts(
+    assignments,
+    order,
+    offsets,
+    block_ends,
+    sorted_ids,
+    expert_ids,
+    padded,
+    routes: tl.constexpr,
+    experts: tl.constexpr,
+    block: tl.constexpr,
+    lanes: tl.constexpr,
+):
+    program = tl.program_id(0)
+    lane = tl.arange(0, lanes)
+    index = program * lanes + lane
+    expert = tl.load(assignments + index, index < routes, other=-1)
+    valid = (expert >= 0) & (expert < experts)
+    start = tl.load(offsets + expert, valid, other=0)
+    first_block = tl.load(block_ends + expert - 1, valid & (expert > 0), other=0)
+    route = tl.load(order + index, valid, other=0)
+    tl.store(sorted_ids + first_block * block + index - start, route, valid)
+    if program < experts:
+        previous = tl.load(block_ends + program - 1, program > 0, other=0)
+        end = tl.load(block_ends + program)
+        count = tl.load(offsets + program + 1) - tl.load(offsets + program)
+        padding = previous * block + count + lane
+        tl.store(sorted_ids + padding, routes, padding < end * block)
+        for base in range(previous, end, lanes):
+            tl.store(expert_ids + base + lane, program, base + lane < end)
+        if program == experts - 1:
+            tl.store(padded, end * block)
+
+
 def moe_awq_marlin(inputs, gate, down, route_weights, route_ids, alpha, limit, clamp_up_add_one):
-    from sgl_kernel import moe_align_block_size, moe_sum_reduce, silu_and_mul
+    from sgl_kernel import moe_sum_reduce, silu_and_mul
     from sgl_kernel.scalar_type import scalar_types
 
     tokens, topk = route_ids.shape
@@ -146,7 +188,7 @@ def moe_awq_marlin(inputs, gate, down, route_weights, route_ids, alpha, limit, c
     if topk == 2 and experts == 32 and 145 <= tokens <= 192 and hidden == 2048 and intermediate == 768:
         block = 16
     if experts == 128 and hidden == 2048 and intermediate == 768:
-        if (topk == 2 and 16 <= tokens <= 512) or (topk == 8 and 16 <= tokens <= 192):
+        if (topk == 2 and 16 <= tokens <= 512) or (topk == 8 and 8 <= tokens <= 256):
             block = 16
     if topk == 2 and experts == 8 and 128 <= tokens <= 256 and hidden == 2048 and intermediate == 768:
         block = 32
@@ -157,13 +199,27 @@ def moe_awq_marlin(inputs, gate, down, route_weights, route_ids, alpha, limit, c
     expert_ids = torch.empty(triton.cdiv(maximum, block), device=device, dtype=torch.int32)
     padded = torch.empty(1, device=device, dtype=torch.int32)
     route_ids = route_ids.contiguous().to(torch.int32)
-    if experts == 8 and topk == 2 and 16 <= tokens <= 512 and hidden == 2048 and intermediate == 768:
-        _align_eight_experts[(8,)](
-            route_ids, sorted_ids, expert_ids, padded, routes, triton.next_power_of_2(routes), block
+    if experts in (8, 32, 128) and routes <= 8192:
+        _align_experts[(experts,)](
+            route_ids,
+            sorted_ids,
+            expert_ids,
+            padded,
+            routes,
+            triton.next_power_of_2(max(routes, block)),
+            experts,
+            block,
         )
     else:
-        cumsum = torch.empty(experts + 2, device=device, dtype=torch.int32)
-        moe_align_block_size(route_ids, experts + 1, block, sorted_ids, expert_ids, padded, cumsum, True)
+        assignments, order = route_ids.view(-1).sort()
+        experts_range = torch.arange(experts + 1, device=device, dtype=torch.int32)
+        offsets = torch.searchsorted(assignments, experts_range, out_int32=True)
+        blocks = torch.div(offsets.diff() + block - 1, block, rounding_mode="floor")
+        block_ends = blocks.cumsum(0, dtype=torch.int32)
+        lanes = 256
+        _align_sorted_experts[(max(triton.cdiv(routes, lanes), experts),)](
+            assignments, order, offsets, block_ends, sorted_ids, expert_ids, padded, routes, experts, block, lanes
+        )
     route_weights = route_weights.contiguous().to(torch.float32)
     empty_float = torch.empty(0, dtype=inputs.dtype, device=device)
     empty_int = torch.empty(0, dtype=torch.int32, device=device)
