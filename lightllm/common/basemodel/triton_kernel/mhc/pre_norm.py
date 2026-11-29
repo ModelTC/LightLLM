@@ -380,11 +380,13 @@ def _hc_post_pre_norm_decode(
     sinkhorn_iters,
     post_multiplier,
     run_config=None,
+    previous_pre=None,
 ):
     updated, gp, sp = _hc_post_prenorm_projection(
         layer_output, residual, residual_mix, post_mix, fn, run_config=run_config
     )
     norm_config = {"num_warps": run_config["norm_num_warps"] if run_config else 4, "unroll_sinkhorn": True}
+    next_pre = torch.empty_like(previous_pre) if previous_pre is not None else None
     x, mix, post = _finish_pre_norm(
         updated,
         gp,
@@ -399,7 +401,11 @@ def _hc_post_pre_norm_decode(
         sinkhorn_iters,
         post_multiplier,
         run_config=norm_config,
+        previous_pre=previous_pre,
+        next_pre=next_pre,
     )
+    if next_pre is not None:
+        return x, updated, mix, post, next_pre
     return x, updated, mix, post
 
 
@@ -529,17 +535,22 @@ def hc_post_pre_norm(
     hc_eps: float,
     sinkhorn_iters: int,
     post_multiplier: float = 2.0,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    previous_pre: torch.Tensor = None,
+) -> tuple[torch.Tensor, ...]:
     """Complete a deferred post and run the next pre + RMSNorm.
 
     Uses the same flat residuals and mix layout as hc_post / hc_pre_norm.
     Returns (layer_input [T, H], residual [T, S * H], residual_mix [T, S, S], post_mix [T, S]).
     Small decode batches fuse post with the projection; larger batches reuse
     hc_post and DeepGEMM. Both paths preserve bf16 rounding of the updated residual.
+    With previous_pre, use V4.1's shifted mixing and append the next pre coefficients.
     """
     tokens = layer_output.shape[0]
     assert streams == 4
-    if tokens <= 16 and not LIGHTLLM_DISABLE_DEEPGEMM_MHC:
+    # Shifted mixing saves a launch at small batches; from 16 rows the
+    # separate DeepGEMM projection is faster on Hopper.
+    fused_token_limit = 8 if previous_pre is not None else 16
+    if tokens <= fused_token_limit and not LIGHTLLM_DISABLE_DEEPGEMM_MHC:
         return _hc_post_pre_norm_decode(
             layer_output,
             residual,
@@ -555,9 +566,16 @@ def hc_post_pre_norm(
             hc_eps,
             sinkhorn_iters,
             post_multiplier,
+            previous_pre=previous_pre,
         )
     else:
         updated = hc_post(layer_output, residual, residual_mix, post_mix, streams)
+        if previous_pre is not None:
+            result = shifted_hc_pre_norm(
+                updated, fn, scale, base, norm_weight, streams, rms_eps, norm_eps, hc_eps, sinkhorn_iters,
+                previous_pre=previous_pre, post_multiplier=post_multiplier,
+            )
+            return result[0], updated, *result[1:]
         layer_input, next_residual_mix, next_post_mix = hc_pre_norm(
             updated,
             fn,
