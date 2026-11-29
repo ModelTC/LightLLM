@@ -20,7 +20,9 @@ def test_pd_uploads_cpu_indices_on_copy_stream_and_skips_runtime_pages(
     implementation = prefill_trans_process if prefill else decode_trans_process
     module_class = implementation._PrefillTransModule if prefill else implementation._DecodeTransModule
     device_id = torch.cuda.current_device()
-    args = SimpleNamespace(tp=2, dp=2, nnodes=1, pd_kv_page_num=2, pd_kv_page_size=4, pd_node_id=1)
+    args = SimpleNamespace(
+        pd_trans_mode="nixl", tp=2, dp=2, nnodes=1, pd_kv_page_num=2, pd_kv_page_size=4, pd_node_id=1
+    )
     resource = SimpleNamespace(
         get_pd_operator=lambda: SimpleNamespace(
             get_page_bytes=lambda: 64,
