@@ -572,8 +572,18 @@ def hc_post_pre_norm(
         updated = hc_post(layer_output, residual, residual_mix, post_mix, streams)
         if previous_pre is not None:
             result = shifted_hc_pre_norm(
-                updated, fn, scale, base, norm_weight, streams, rms_eps, norm_eps, hc_eps, sinkhorn_iters,
-                previous_pre=previous_pre, post_multiplier=post_multiplier,
+                updated,
+                fn,
+                scale,
+                base,
+                norm_weight,
+                streams,
+                rms_eps,
+                norm_eps,
+                hc_eps,
+                sinkhorn_iters,
+                previous_pre=previous_pre,
+                post_multiplier=post_multiplier,
             )
             return result[0], updated, *result[1:]
         layer_input, next_residual_mix, next_post_mix = hc_pre_norm(

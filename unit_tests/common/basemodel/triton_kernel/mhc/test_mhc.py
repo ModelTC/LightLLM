@@ -334,7 +334,9 @@ def test_shifted_post_pre_norm_preserves_rounding_and_graph_inputs(monkeypatch, 
 
     def reference():
         updated = hc_post(y, residual, mix, post, 4)
-        result = pre_norm.shifted_hc_pre_norm(updated, fn, scale, base, norm, 4, 1e-6, 1e-6, 1e-6, 20, previous_pre=previous)
+        result = pre_norm.shifted_hc_pre_norm(
+            updated, fn, scale, base, norm, 4, 1e-6, 1e-6, 1e-6, 20, previous_pre=previous
+        )
         return result[0], updated, *result[1:]
 
     def run():
