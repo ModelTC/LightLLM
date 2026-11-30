@@ -255,6 +255,7 @@ def test_12_filter_does_not_hold_an_old_mode_finished_request(monkeypatch):
 
 @pytest.mark.parametrize("backend_cls", [PDChunkedPrefillForPrefillNode, PDDPChunkedForPrefillNode])
 def test_prefill_overlap_skips_completed_prompt_before_post_handle(monkeypatch, runtime_start_args, backend_cls):
+    monkeypatch.setattr(base_backend.get_env_start_args(), "enable_prefill_overlap", True)
     monkeypatch.setattr(base_backend, "ShmReqManager", Mock())
     backend = backend_cls(info_queue=Mock())
     assert backend.support_overlap
