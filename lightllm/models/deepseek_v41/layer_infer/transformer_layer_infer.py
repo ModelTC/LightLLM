@@ -16,6 +16,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)
         self.is_kv_source = layer_num in network_config["kv_source_layer_ids"]
+        self.next_engram = None
         self.engram_layer_index = (
             network_config["engram_layer_ids"].index(layer_num)
             if layer_num in network_config["engram_layer_ids"]
@@ -93,6 +94,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
                 layer_weight,
                 self.eps_,
                 infer_state.dist_group,
+                local_embedding=None if infer_state.is_prefill else infer_state.take_engram_embedding(),
                 text_token_mask=infer_state.input_ids < self.vocab_size if self.has_vision else None,
             ).flatten(1)
         x, res_mix, post_mix, attn_pre = shifted_hc_pre_norm(
@@ -146,6 +148,8 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         self, input_embdings, infer_state: DeepseekV41InferStateInfo, layer_weight: DeepseekV41TransformerLayerWeight
     ):
         x, residual, res_mix, post_mix, attn_pre = self._hc_attn_in(input_embdings, infer_state, layer_weight)
+        if self.next_engram is not None:
+            infer_state.prefetch_engram(*self.next_engram)
         x = self.token_attention_forward(x, infer_state, layer_weight)
         x, residual, res_mix, post_mix, ffn_pre = self._hc_ffn_in(
             x, residual, res_mix, post_mix, attn_pre, layer_weight

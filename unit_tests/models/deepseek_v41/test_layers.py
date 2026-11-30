@@ -99,12 +99,12 @@ def test_shifted_mhc_uses_previous_pre_and_returns_new_coefficients(monkeypatch,
 
 
 def test_engram_host_embedding_uses_fp8_scales_and_zeroes_other_tp_rows(monkeypatch):
-    from lightllm.models.deepseek_v41.engram import EngramEmbeddingWeight
+    from lightllm.models.deepseek_v41 import engram
 
     monkeypatch.setenv("LIGHTLLM_DP_SIZE", "1")
     for key in ("GLOBAL_WORLD_SIZE", "DP_WORLD_SIZE"):
         monkeypatch.setenv("LIGHTLLM_" + key, "2")
-    embedding = EngramEmbeddingWeight("layers.1.engram.embed", num_embeddings=8, embedding_dim=64)
+    embedding = engram.EngramEmbeddingWeight("layers.1.engram.embed", num_embeddings=8, embedding_dim=64)
     raw = torch.randn(8, 64).to(torch.float8_e4m3fn)
     scale = torch.exp2(torch.randint(-4, 0, (8, 2)).float()).to(torch.float8_e8m0fnu)
     embedding.load_hf_weights({embedding.weight_prefix + ".scale": scale})
@@ -112,13 +112,33 @@ def test_engram_host_embedding_uses_fp8_scales_and_zeroes_other_tp_rows(monkeypa
     embedding.load_hf_weights({embedding.weight_prefix + ".weight": raw})
     assert embedding.verify_load()
     assert embedding.verify_load()  # Rechecking a loaded weight keeps its existing CUDA mapping.
-    # Inspect this rank's contribution before the normal TP sum.
-    embedding.tp_world_size_ = 1
+    # Inspect this rank's contribution and record the input to the TP sum.
+    reduced_shapes = []
+
+    def record_reduce_shape(embeddings, group):
+        reduced_shapes.append(tuple(embeddings.shape))
+
+    monkeypatch.setattr(engram, "all_reduce", record_reduce_shape)
     ids = torch.tensor([[0, 3, 4, 7]], dtype=torch.int64, device="cuda")
     actual = embedding.lookup_rows(ids, tp_group=None).view(4, 64)
     expected = (raw.float() * scale.float().repeat_interleave(32, -1)).bfloat16().cuda()
     torch.testing.assert_close(actual[:2], expected[[0, 3]], atol=0, rtol=0)
     assert actual[2:].count_nonzero() == 0
+
+    from lightllm.models.deepseek_v41.infer_struct import DeepseekV41InferStateInfo
+
+    state = DeepseekV41InferStateInfo()
+    state.engram_embedding_row_ids = ids[:, None]
+    state.engram_stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        state.prefetch_engram(SimpleNamespace(engram_embed_=embedding), 0)
+        gathered = embedding.reduce_embeddings(state.take_engram_embedding(), tp_group=None).clone()
+    assert reduced_shapes == [(1, 4, 64)] * 2
+    for row in (1, 3, 0):
+        ids.fill_(row)
+        graph.replay()
+        torch.testing.assert_close(gathered, embedding.lookup_rows(ids, None), atol=0, rtol=0)
 
 
 def _torch_indexer_topk(logits, lengths, pages, slots, selected_lengths, page_size, candidate_mask, candidate_topk):

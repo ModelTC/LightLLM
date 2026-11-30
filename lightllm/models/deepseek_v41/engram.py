@@ -358,8 +358,8 @@ class EngramEmbeddingWeight(BaseWeightTpl):
         register_cpu_tensor_storage(self._host_fp8_weights)
         return True
 
-    def lookup_rows(self, embedding_row_ids, tp_group):
-        """Look up [tokens, heads across n-gram orders] row IDs and concatenate each token's embeddings."""
+    def gather_local(self, embedding_row_ids):
+        """Gather this TP shard's contributions as [tokens, n-gram heads, embedding dim]."""
         embedding_row_ids = embedding_row_ids.contiguous()
         embeddings = torch.empty(
             (*embedding_row_ids.shape, self.embedding_dim), dtype=torch.bfloat16, device=embedding_row_ids.device
@@ -374,9 +374,16 @@ class EngramEmbeddingWeight(BaseWeightTpl):
             self.embedding_dim,
             triton.next_power_of_2(self.embedding_dim),
         )
+        return embeddings
+
+    def reduce_embeddings(self, embeddings, tp_group):
         if self.tp_world_size_ > 1:
+            # Preserve the original 3D input for all-reduce backend selection.
             all_reduce(embeddings, group=tp_group)
         return embeddings.flatten(1)
+
+    def lookup_rows(self, embedding_row_ids, tp_group):
+        return self.reduce_embeddings(self.gather_local(embedding_row_ids), tp_group)
 
 
 @triton.jit
@@ -430,10 +437,20 @@ def _add_gated_engram_value_kernel(
 
 
 def apply_engram_to_streams(
-    residual_streams, embedding_row_ids, layer_weight, rms_norm_eps, tp_group, text_token_mask=None
+    residual_streams,
+    embedding_row_ids,
+    layer_weight,
+    rms_norm_eps,
+    tp_group,
+    text_token_mask=None,
+    local_embedding=None,
 ):
     """Look up n-gram embeddings and add a gated memory value to each residual stream."""
-    embeddings = layer_weight.engram_embed_.lookup_rows(embedding_row_ids, tp_group)
+    embeddings = (
+        layer_weight.engram_embed_.lookup_rows(embedding_row_ids, tp_group)
+        if local_embedding is None
+        else layer_weight.engram_embed_.reduce_embeddings(local_embedding, tp_group)
+    )
     projected_key_value = layer_weight.engram_wkv_.mm(embeddings)
     num_streams, hidden_size = residual_streams.shape[-2:]
     output_streams = torch.empty(residual_streams.shape, dtype=residual_streams.dtype, device=residual_streams.device)
