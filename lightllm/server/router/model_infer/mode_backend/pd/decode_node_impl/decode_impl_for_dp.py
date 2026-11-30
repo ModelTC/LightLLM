@@ -1,3 +1,4 @@
+import numpy as np
 import torch.multiprocessing as mp
 from lightllm.server.router.model_infer.infer_batch import g_infer_context, InferReq
 from lightllm.utils.log_utils import init_logger
@@ -36,7 +37,7 @@ class PDDPForDecodeNode(DPChunkedPrefillBackend):
     def _create_pd_trans_task(
         self,
         req_obj: InferReq,
-        mem_indexes: List[int],
+        mem_indexes: np.ndarray,
         kv_start_index: int,
         kv_end_index: int,
         group: PDChunckedTransTaskGroup,
