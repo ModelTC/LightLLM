@@ -8,7 +8,9 @@ from transformers import PreTrainedTokenizerFast
 
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.models.deepseek_v4.config import create_swa_config
-from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
+from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
+from lightllm.common.basemodel.triton_kernel.mhc import hc_contract
+from lightllm.models.deepseek_v4.model import DeepseekV4LayerHiddenCollector, DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.layer_weights.pre_and_post_layer_weight import DeepseekV4EmbeddingAndHeadWeight
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from .config import create_compressed_configs, create_compressor_configs
@@ -23,6 +25,22 @@ if TYPE_CHECKING:
     from lightllm.common.attention_state.bounded_att.base_state import BoundedAttentionState
     from lightllm.common.attention_state.full_att.base_state import FullAttentionState
     from lightllm.server.core.objs.start_args_type import StartArgs
+
+
+class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
+    """V4.1 DSpark consumes the residual streams entering each selected layer."""
+
+    def _load_layer_ids(self):
+        layer_ids = super()._load_layer_ids()
+        assert min(layer_ids) > 0, "V4.1 DSpark target layers must follow a transformer layer"
+        return frozenset(layer - 1 for layer in layer_ids)
+
+    def add(self, layer_index, hidden):
+        if layer_index not in self.layer_ids:
+            return
+        # A layer's completed streams are the next layer's input; ignore the shifted pre-mix.
+        streams = hidden[0] if isinstance(hidden, tuple) else hidden
+        LayerHiddenCollector.add(self, layer_index, hc_contract(streams, self.model.config["hc_mult"]))
 
 
 class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
@@ -94,8 +112,8 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
 
     def _verify_params(self):
         super()._verify_params()
-        if self.args.mtp_mode is not None:
-            raise ValueError("DeepSeek-V4.1 does not support speculative decoding yet")
+        if self.args.mtp_mode not in (None, "dspark"):
+            raise ValueError("DeepSeek-V4.1 supports only DSpark speculative decoding")
         if (
             self.enable_tpsp_mix_mode
             or self.args.enable_prefill_microbatch_overlap
@@ -118,7 +136,15 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             moe_intermediate_size=self.config["moe_intermediate_size"],
         )
 
+    def _init_hidden_collector(self):
+        if not self.is_mtp_draft_model and self.args.mtp_mode == "dspark":
+            self.hidden_collector_prototype = DeepseekV41LayerHiddenCollector(self)
+        else:
+            super()._init_hidden_collector()
+
     def init_runtime(self):
+        if self.is_mtp_draft_model:
+            return super().init_runtime()
         # History uses the same physical token slots as full attention, including the HOLD page.
         allocator = self.att_state_manager.full_att_allocator
         tokenizer = PreTrainedTokenizerFast.from_pretrained(self.weight_dir_)
@@ -143,7 +169,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         return super()._token_forward(infer_state)
 
     def forward(self, model_input):
-        if model_input.token_lookback:
+        if not self.is_mtp_draft_model and model_input.token_lookback:
             self.engram_hasher.restore_token_history(model_input.token_lookback, self.req_manager.req_to_token_indexs)
         return super().forward(model_input)
 
