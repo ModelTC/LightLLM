@@ -197,7 +197,7 @@ class PDAgentMetadata:
     page_xfer_handles: Optional[Dict[str, int]] = None
 
 
-@dataclass
+@dataclass(eq=False)
 class PDChunckedTransTask:
     request_id: int
     start_kv_index: int
@@ -210,7 +210,7 @@ class PDChunckedTransTask:
     src_device_id: Optional[int]  # 传输设备 id
     dst_device_id: Optional[int]  # 接收设备 id
 
-    mem_indexes: List[int]
+    mem_indexes: np.ndarray  # 本地任务必填一维 int32 索引，跨节点通知副本用 None 省略索引。
 
     prefill_agent_name: Optional[str]
     prefill_agent_metadata: Optional[bytes]
@@ -253,11 +253,12 @@ class PDChunckedTransTask:
             error_info = "start_kv_index must >=0 and end_kv_index > start_kv_index"
             logger.error(error_info)
             raise ValueError(error_info)
+        assert self.mem_indexes.dtype == np.int32
         if self.page_kind == "kv":
-            assert len(self.mem_indexes) == (self.end_kv_index - self.start_kv_index)
+            assert self.mem_indexes.shape == (self.end_kv_index - self.start_kv_index,)
         elif self.page_kind == "att_state":
             assert self.start_kv_index == self.end_kv_index
-            assert len(self.mem_indexes) == 0
+            assert self.mem_indexes.shape == (0,)
         else:
             raise ValueError(f"unknown PD trans page kind {self.page_kind}")
         self.create_time = time.time()

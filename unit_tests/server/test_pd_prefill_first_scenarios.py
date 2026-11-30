@@ -12,6 +12,7 @@ import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -41,7 +42,7 @@ class _ShmReq:
 
 class _TokenIndex:
     def get_cpu_token_indexes(self, start: int, end: int):
-        return torch.arange(start, end)
+        return torch.arange(start, end, dtype=torch.int32)
 
 
 class _Req:
@@ -369,6 +370,9 @@ def test_18_first_token_is_on_the_last_task_including_att_state(monkeypatch, end
         (5, 6, "kv"),
         (6, 6, "att_state"),
     ]
+    for task in queued:
+        expected = np.arange(task.start_kv_index, task.end_kv_index, dtype=np.int32)
+        np.testing.assert_array_equal(task.mem_indexes, expected, strict=True)
     assert queued[-1].first_gen_token_id == 21
     assert queued[-1].first_gen_token_logprob == -0.4
     assert queued[0].first_gen_token_id is None
@@ -408,7 +412,7 @@ def test_20_decode_prefill_first_full_match_sends_a_real_page_and_the_old_path_d
             pd_task_num=0,
             shm_req=SimpleNamespace(input_len=8),
             kv_cache_alloc_need=lambda target: target - cur_kv_len,
-            alloc_kv_mem=lambda count: torch.arange(count),
+            alloc_kv_mem=lambda count: torch.arange(count, dtype=torch.int32),
         )
         getattr(backend, method_name)(req_obj=req)
         return recorded
