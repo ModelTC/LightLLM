@@ -1,7 +1,7 @@
 import torch
 
 from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
-from lightllm.common.basemodel.triton_kernel.mhc import hc_post, shifted_hc_pre_norm
+from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, shifted_hc_pre_norm
 from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
 from lightllm.common.quantization.w8a8 import FP8w8a8B128TritonQuantizationMethod
 from .indexer import DeepseekV41IndexInfer
@@ -113,9 +113,11 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         return x, streams, res_mix, post_mix, attn_pre
 
     def _hc_ffn_in(self, x, residual, res_mix, post_mix, attn_pre, layer_weight):
-        streams = hc_post(x, residual, res_mix, post_mix, streams=self.hc_mult)
-        x, res_mix, post_mix, ffn_pre = shifted_hc_pre_norm(
-            streams,
+        x, streams, res_mix, post_mix, ffn_pre = hc_post_pre_norm(
+            x,
+            residual,
+            res_mix,
+            post_mix,
             layer_weight.hc_ffn_fn_.weight,
             layer_weight.hc_ffn_scale_.weight,
             layer_weight.hc_ffn_base_.weight,
