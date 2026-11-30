@@ -1,13 +1,14 @@
 """Decode trans packs the KV handshake and pd_report forwards it to the PD master."""
 
 import asyncio
+import logging
 import os
 import pickle
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
@@ -547,17 +548,19 @@ def test_pd_report_holds_a_handshake_until_the_master_connects():
     assert manager._queues[300].get_nowait() == (ObjType.PD_UPLOAD_KV_STATUS, second)
 
 
-def test_failed_report_send_is_retried_after_reconnect(monkeypatch):
+def test_successful_report_send_resets_consecutive_failures(monkeypatch):
     sent = []
-    attempts = {"count": 0}
+    attempts = 0
 
     class FlakySocket:
         def __init__(self):
             self.transport = SimpleNamespace(get_extra_info=lambda key: None)
 
         async def send(self, payload):
-            attempts["count"] += 1
-            if attempts["count"] == 1:
+            nonlocal attempts
+            attempts += 1
+            # Each report succeeds after eleven failed attempts.
+            if attempts % 12 != 0:
                 raise ConnectionError("send failed")
             sent.append(payload)
 
@@ -579,20 +582,65 @@ def test_failed_report_send_is_retried_after_reconnect(monkeypatch):
     async def run():
         manager = PdReportManager(args=SimpleNamespace(), pull=None)
         outgoing = asyncio.Queue()
-        payload = (ObjType.PD_UPLOAD_KV_STATUS, PDUpKVStatus(8, 100, b"metadata"))
-        outgoing.put_nowait(payload)
+        for request_id in (8, 16):
+            outgoing.put_nowait((ObjType.PD_UPLOAD_KV_STATUS, PDUpKVStatus(request_id, 100, b"metadata")))
         task = asyncio.create_task(
             manager._serve_master(master=SimpleNamespace(node_id=100, host_ip_port="127.0.0.1:1"), outgoing=outgoing)
         )
         for _ in range(50):
-            if sent:
+            if len(sent) == 2:
                 break
             await asyncio.sleep(0)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
-    assert pickle.loads(sent[0]) == (ObjType.PD_UPLOAD_KV_STATUS, PDUpKVStatus(8, 100, b"metadata"))
+    assert [pickle.loads(payload) for payload in sent] == [
+        (ObjType.PD_UPLOAD_KV_STATUS, PDUpKVStatus(request_id, 100, b"metadata")) for request_id in (8, 16)
+    ]
+
+
+@pytest.mark.parametrize("failure_stage", ["connect", "send"])
+def test_twelve_failures_drop_only_the_stalled_masters_backlog(monkeypatch, caplog, failure_stage):
+    master = SimpleNamespace(node_id=100, host_ip_port="127.0.0.1:1")
+    manager = PdReportManager(args=SimpleNamespace(), pull=None)
+    outgoing = asyncio.Queue()
+    manager._queues = {100: outgoing, 200: asyncio.Queue()}
+    outgoing.put_nowait((ObjType.PD_PF_PREFILL_PROMPT_IDS, _prompt_ids_notice(master_id=100)))
+    outgoing.put_nowait((ObjType.PD_UPLOAD_KV_STATUS, PDUpKVStatus(16, 100, b"metadata")))
+    outgoing.put_nowait((ObjType.PD_UPLOAD_GENERATE_ERROR, 24, "ValueError: shm gone"))
+    manager._queues[200].put_nowait("other master")
+
+    websocket = MagicMock()
+    websocket.__aenter__.return_value = websocket
+    websocket.transport.get_extra_info.return_value = None
+    # Stop when the first report reaches the recovered connection.
+    websocket.send = AsyncMock(side_effect=asyncio.CancelledError)
+    failures = [ConnectionError] * 12
+    if failure_stage == "connect":
+        websocket.__aenter__.side_effect = [*failures, websocket]
+    else:
+        websocket.send.side_effect = [*failures, asyncio.CancelledError]
+    monkeypatch.setattr("websockets.connect", lambda **kwargs: websocket)
+
+    queue_sizes = []
+
+    async def retry(delay):
+        queue_sizes.append(outgoing.qsize())
+        assert len(queue_sizes) <= 12, "unexpected reconnect after recovery"
+        if len(queue_sizes) == 12:
+            manager._queues[100].put_nowait("fresh")
+
+    monkeypatch.setattr(asyncio, "sleep", retry)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(asyncio.wait_for(manager._serve_master(master=master, outgoing=outgoing), timeout=2))
+
+    waiting = 3 if failure_stage == "connect" else 2  # A failed send holds the first report in pending.
+    assert queue_sizes == [waiting] * 11 + [0]
+    assert pickle.loads(websocket.send.await_args.args[0]) == "fresh"
+    assert manager._queues[200].get_nowait() == "other master"
+    warning = "pd report dropped 3 reports for master 100 after 12 consecutive failures, group_request_ids=[9, 16, 24]"
+    assert (pd_report_logger.name, logging.WARNING, warning) in caplog.record_tuples
 
 
 def test_master_reports_kv_status_from_the_register_channel(monkeypatch):

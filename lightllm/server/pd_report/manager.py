@@ -55,7 +55,7 @@ class PdReportManager:
         """记下启动参数、本地 PULL，以及每个 Master 的发送队列和连接任务。
 
         _queues 的 key 是 pd_master_node_id。上报比连接更早到时，先建好队列把握手留住。
-        队列在对应的 _serve_master 任务里被消费。重连期间队列保留，没写成功的握手会先补发。
+        队列在对应的 _serve_master 任务里被消费。短暂断连后，优先补发没写成功的上报。
         """
         self._args = args
         self._pull = pull
@@ -188,8 +188,8 @@ class PdReportManager:
         """维持到一个 PD Master /pd_report 的 websocket，并把发送队列里的内容写出去。
 
         连上后打开 TCP_NODELAY。存活靠协议层 Ping：每 60 秒发一次，60 秒等不到 Pong 就断开。
-        已经从队列取出但没写成功的报告留在本地，重连后先发它。这条连接失败只重连这一个
-        Master，10 秒后再连。任务结束时，只有队列仍是自己这把才删掉，避免删掉后继任务新建的队列。
+        连接失败后等 10 秒再重连，优先重发上次没写成功的报告。有积压时连续 12 次连接或发送失败，
+        就清空这个 Master 的待发报告。任务结束时只删除自己使用的队列。
         """
         import websockets
 
@@ -197,6 +197,7 @@ class PdReportManager:
 
         logger.info(f"pd report serve master {master.node_id} {uri}")
         pending = None
+        consecutive_failures = 0
         try:
             while True:
                 try:
@@ -217,10 +218,14 @@ class PdReportManager:
                                 pending = await outgoing.get()
                             await websocket.send(pickle.dumps(pending))
                             pending = None
+                            consecutive_failures = 0
                 except asyncio.CancelledError:
                     raise
                 except BaseException as exc:
                     logger.exception(f"pd report master {master.node_id} failed: {exc}")
+                    pending, consecutive_failures = self._handle_master_failure(
+                        master.node_id, outgoing, pending, consecutive_failures
+                    )
                 logger.info(f"pd report reconnect master {master.node_id} in 10s")
                 await asyncio.sleep(10)
         finally:
@@ -229,6 +234,43 @@ class PdReportManager:
             # 只删除仍然是自己这把的队列，避免把新建的那把删掉。
             if self._queues.get(master.node_id) is outgoing:
                 self._queues.pop(master.node_id, None)
+
+    @staticmethod
+    def _handle_master_failure(
+        master_id: int, outgoing: asyncio.Queue, pending: tuple | None, consecutive_failures: int
+    ) -> tuple[tuple | None, int]:
+        """返回下次重连要补发的报告和连续失败次数。达到上限时清空该 Master 的积压。"""
+        max_consecutive_failures = 12
+        if pending is None and outgoing.empty():
+            return None, consecutive_failures
+
+        consecutive_failures += 1
+        if consecutive_failures < max_consecutive_failures:
+            return pending, consecutive_failures
+
+        def get_group_request_id(report: tuple) -> int:
+            report_type, payload, *_ = report
+            match report_type:
+                case ObjType.PD_UPLOAD_GENERATE_ERROR:
+                    return payload
+                case ObjType.PD_UPLOAD_KV_STATUS | ObjType.PD_PF_PREFILL_PROMPT_IDS:
+                    return payload.group_request_id
+                case _:
+                    error_info = f"unexpected pd report type: {report_type}"
+                    logger.error(f"{error_info}, master_id={master_id}")
+                    raise ValueError(error_info)
+
+        group_request_ids = []
+        if pending is not None:
+            group_request_ids.append(get_group_request_id(pending))
+        while not outgoing.empty():
+            group_request_ids.append(get_group_request_id(outgoing.get_nowait()))
+
+        logger.warning(
+            f"pd report dropped {len(group_request_ids)} reports for master {master_id} "
+            f"after {consecutive_failures} consecutive failures, group_request_ids={group_request_ids}"
+        )
+        return None, 0
 
     def _read_prefill_prompt_ids(self, shm_index: int, input_len: int) -> np.ndarray:
         """从 prefill 请求槽的 prompt 共享内存拷出 input_len 个 token。"""
