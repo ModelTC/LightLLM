@@ -9,10 +9,10 @@ import torch
 
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
 from . import (
-    MLADecodeLayerConfig,
-    MLADecodeLayerInputs,
-    MLAPrefillLayerConfig,
-    MLAPrefillLayerInputs,
+    MLADecodeAttConfig,
+    MLADecodeAttInputs,
+    MLAPrefillAttConfig,
+    MLAPrefillAttInputs,
     expand_mla_keys,
 )
 
@@ -37,7 +37,7 @@ class TritonMLAPrefillMetadata:
 class TritonMLADecodeMetadata:
     """At decode, request i reads physical slots req_to_token_indexs[b_req_idx[i], :b_seq_len[i]].
 
-    The split schedule was built for the layer config's head count, latent/rotary dims and dtype.
+    The split schedule was built for the att config's head count, latent/rotary dims and dtype.
     """
 
     req_to_token_indexs: torch.Tensor
@@ -46,13 +46,13 @@ class TritonMLADecodeMetadata:
     schedule: "MLADecodeSchedule"
 
 
-class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillLayerConfig, TritonMLAPrefillMetadata, MLAPrefillLayerInputs]):
+class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, TritonMLAPrefillMetadata, MLAPrefillAttInputs]):
     name = "triton_mla_prefill"
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, layer_config: MLAPrefillLayerConfig) -> None:
-        if not layer_config.causal:
+    def _check_supported(cls, att_config: MLAPrefillAttConfig) -> None:
+        if not att_config.causal:
             raise NotImplementedError("Triton MLA prefill supports only causal attention")
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonMLAPrefillMetadata:
@@ -67,22 +67,22 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillLayerConfig, TritonMLAP
     def forward(
         self,
         att_metadata: TritonMLAPrefillMetadata,
-        layer_inputs: MLAPrefillLayerInputs,
+        att_inputs: MLAPrefillAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
     ) -> torch.Tensor:
         """Write causal attention to out [query_tokens, num_heads, v_head_dim] and return it.
 
-        Operands share dtype/device and have unit last stride. out must be disjoint from layer_inputs.
+        Operands share dtype/device and have unit last stride. out must be disjoint from att_inputs.
         """
-        config, q = self.layer_config, layer_inputs.q
+        config, q = self.att_config, att_inputs.q
         nope_dim = config.qk_nope_head_dim
         assert q.shape[1:] == (
             config.num_heads,
             nope_dim + config.qk_rope_head_dim,
-        ), "q does not match the layer_config"
-        assert q.dtype == config.dtype, "q does not match the layer_config"
+        ), "q does not match the att_config"
+        assert q.dtype == config.dtype, "q does not match the att_config"
 
         if nope_dim + config.qk_rope_head_dim == 256:
             # 256-dim queries (GLM-4 MoE Lite: 192 nope + 64 rope) run the contiguous-KV GQA prefill
@@ -93,8 +93,8 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillLayerConfig, TritonMLAP
 
             context_attention_fwd_contiguous_kv(
                 q,
-                expand_mla_keys(layer_inputs, alloc_func),
-                layer_inputs.v,
+                expand_mla_keys(att_inputs, alloc_func),
+                att_inputs.v,
                 out,
                 att_metadata.b_q_start_loc,
                 att_metadata.cu_kv_seq_len,
@@ -111,9 +111,9 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillLayerConfig, TritonMLAP
             context_attention_fwd_with_v(
                 q_nope=q[:, :, :nope_dim],
                 q_rope=q[:, :, nope_dim:],
-                k_nope=layer_inputs.k_nope,
-                k_rope=layer_inputs.k_rope,
-                v=layer_inputs.v,
+                k_nope=att_inputs.k_nope,
+                k_rope=att_inputs.k_rope,
+                v=att_inputs.v,
                 o=out,
                 b_start_loc=att_metadata.b_q_start_loc,
                 b_kv_start_loc=att_metadata.cu_kv_seq_len,
@@ -125,24 +125,24 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillLayerConfig, TritonMLAP
         return out
 
 
-class TritonMLADecodeBackend(AttentionBackend[MLADecodeLayerConfig, TritonMLADecodeMetadata, MLADecodeLayerInputs]):
+class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecodeMetadata, MLADecodeAttInputs]):
     name = "triton_mla_decode"
     phase = "decode"
 
-    def __init__(self, layer_config: MLADecodeLayerConfig) -> None:
-        super().__init__(layer_config)
+    def __init__(self, att_config: MLADecodeAttConfig) -> None:
+        super().__init__(att_config)
         self._graph_schedules: dict[tuple[int, int], "MLADecodeSchedule"] = {}
 
     @classmethod
-    def _check_supported(cls, layer_config: MLADecodeLayerConfig) -> None:
+    def _check_supported(cls, att_config: MLADecodeAttConfig) -> None:
         # Each query row reads its own request prefix, which is causal across a request's rows.
-        if not layer_config.causal:
+        if not att_config.causal:
             raise NotImplementedError("Triton MLA decode supports only causal attention")
 
     @classmethod
-    def metadata_config_key(cls, layer_config: MLADecodeLayerConfig):
+    def metadata_config_key(cls, att_config: MLADecodeAttConfig):
         # The split schedule's kernel config depends on these.
-        c = layer_config
+        c = att_config
         return c.num_heads, c.kv_lora_rank, c.qk_rope_head_dim, c.dtype
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonMLADecodeMetadata:
@@ -162,7 +162,7 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeLayerConfig, TritonMLADec
         if schedule is not None:
             update_mla_decode_schedule(schedule, infer_state.b_seq_len)
         else:
-            config = self.layer_config
+            config = self.att_config
             if infer_state.uses_cuda_graph:
                 tuning_seq_len = infer_state.cuda_graph_max_kv_seq_len
             else:
@@ -188,7 +188,7 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeLayerConfig, TritonMLADec
     def forward(
         self,
         att_metadata: TritonMLADecodeMetadata,
-        layer_inputs: MLADecodeLayerInputs,
+        att_inputs: MLADecodeAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -201,8 +201,8 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeLayerConfig, TritonMLADec
             gqa_token_decode_attention_flash_decoding,
         )
 
-        config = self.layer_config
-        q_nope, q_rope, kv, rank = layer_inputs.q_nope, layer_inputs.q_rope, layer_inputs.kv_cache, config.kv_lora_rank
+        config = self.att_config
+        q_nope, q_rope, kv, rank = att_inputs.q_nope, att_inputs.q_rope, att_inputs.kv_cache, config.kv_lora_rank
         assert q_nope.shape[1:] == (config.num_heads, rank) and q_nope.dtype == config.dtype
         assert q_rope.shape[-1] == config.qk_rope_head_dim
         assert kv.shape[-1] == rank + config.qk_rope_head_dim

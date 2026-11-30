@@ -16,8 +16,8 @@ import dataclasses
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gqa import GQALayerConfig
-from lightllm.common.attention.backends.mla import MLADecodeLayerConfig
+from lightllm.common.attention.backends.gqa import GQAAttConfig
+from lightllm.common.attention.backends.mla import MLADecodeAttConfig
 from unit_tests.common.attention.backends.attention_runner import init_backend
 from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
@@ -83,18 +83,18 @@ def no_extra(step):
     return {}
 
 
-def ready(backend_cls, layer_config, **fields_override):
+def ready(backend_cls, att_config, **fields_override):
     """A backend set up as its state group's first create_att_metadata sets it up."""
     fields = dict(model_max_seq_len=MAX_LEN, max_cuda_graph_batch_size=8, max_decode_rows=8)
     return init_backend(
         backend_cls,
-        layer_config,
+        att_config,
         make_infer_state(b_seq_len=torch.empty(0, device="cuda"), **{**fields, **fields_override}),
     )
 
 
 def gqa_config(**fields):
-    return GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
+    return GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
 
 
 MLA_DECODE = dict(num_heads=16, kv_lora_rank=512, qk_rope_head_dim=64, softmax_scale=0.1, dtype=torch.bfloat16)
@@ -111,7 +111,7 @@ def flashinfer_mla():
     pytest.importorskip("flashinfer")
     from lightllm.common.attention.backends.mla.flashinfer import FlashInferMLADecodeBackend
 
-    return ready(FlashInferMLADecodeBackend, MLADecodeLayerConfig(**MLA_DECODE), page_size=1)
+    return ready(FlashInferMLADecodeBackend, MLADecodeAttConfig(**MLA_DECODE), page_size=1)
 
 
 def fa3_gqa(page_size):
@@ -139,22 +139,22 @@ def triton_quant_gqa_diverse():
 def triton_mla():
     from lightllm.common.attention.backends.mla.triton import TritonMLADecodeBackend
 
-    return ready(TritonMLADecodeBackend, MLADecodeLayerConfig(**MLA_DECODE))
+    return ready(TritonMLADecodeBackend, MLADecodeAttConfig(**MLA_DECODE))
 
 
 def fa3_sparse_mla():
-    from lightllm.common.attention.backends.sparse_mla import SparseMLALayerConfig
+    from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
     from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend
 
-    return ready(FA3SparseMLADecodeBackend, SparseMLALayerConfig(**MLA_DECODE, topk=64, kpool=4))
+    return ready(FA3SparseMLADecodeBackend, SparseMLAAttConfig(**MLA_DECODE, topk=64, kpool=4))
 
 
 def recurrent(replay):
     def factory():
-        from lightllm.common.attention.backends.gdn import GDNLayerConfig
+        from lightllm.common.attention.backends.gdn import GDNAttConfig
         from lightllm.common.attention.backends.gdn.triton import ReplayGDNDecodeBackend, TritonGDNDecodeBackend
 
-        config = GDNLayerConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, state_draft_capacity=2, use_ssm_replay=replay)
+        config = GDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, state_draft_capacity=2, use_ssm_replay=replay)
         return ready(ReplayGDNDecodeBackend if replay else TritonGDNDecodeBackend, config)
 
     return factory

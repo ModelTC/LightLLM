@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
-from . import SparseMLADecodeLayerInputs, SparseMLALayerConfig, SparseMLAPrefillLayerInputs
+from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -82,15 +82,15 @@ def _bf16_prefill(q, kv, indices, softmax_scale, out):
 
 
 class FlashMLASparsePrefillBackend(
-    AttentionBackend[SparseMLALayerConfig, FlashMLASparsePrefillMetadata, SparseMLAPrefillLayerInputs]
+    AttentionBackend[SparseMLAAttConfig, FlashMLASparsePrefillMetadata, SparseMLAPrefillAttInputs]
 ):
     name = "flashmla_sparse_mla_prefill"
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, layer_config: SparseMLALayerConfig) -> None:
-        if layer_config.kv_cache_format not in ("bf16", "fp8_ds_mla"):
-            raise NotImplementedError(f"FlashMLA sparse prefill does not support {layer_config.kv_cache_format!r}")
+    def _check_supported(cls, att_config: SparseMLAAttConfig) -> None:
+        if att_config.kv_cache_format not in ("bf16", "fp8_ds_mla"):
+            raise NotImplementedError(f"FlashMLA sparse prefill does not support {att_config.kv_cache_format!r}")
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
         return FlashMLASparsePrefillMetadata(
@@ -100,7 +100,7 @@ class FlashMLASparsePrefillBackend(
     def forward(
         self,
         att_metadata: FlashMLASparsePrefillMetadata,
-        layer_inputs: SparseMLAPrefillLayerInputs,
+        att_inputs: SparseMLAPrefillAttInputs,
         *,
         out: Optional[torch.Tensor] = None,
         alloc_func: TensorAllocator = torch.empty,
@@ -110,29 +110,29 @@ class FlashMLASparsePrefillBackend(
         A packed FP8 cache is not read directly: the step's own keys come from current_kv and, when
         some request has a cached prefix, the selected history is dequantized next to them.
         """
-        config, q = self.layer_config, layer_inputs.q
-        assert q.shape[1] == config.num_heads and q.dtype == config.dtype, "q does not match the layer_config"
+        config, q = self.att_config, att_inputs.q
+        assert q.shape[1] == config.num_heads and q.dtype == config.dtype, "q does not match the att_config"
         output_shape = (q.shape[0], q.shape[1], config.kv_lora_rank)
 
         if config.kv_cache_format == "bf16":
             if out is None:
                 out = alloc_func(output_shape, dtype=q.dtype, device=q.device)
-            indices = _as_flashmla_indices(layer_inputs.topk_cache_indices)
-            return _bf16_prefill(q, layer_inputs.kv_cache, indices, config.softmax_scale, out)
+            indices = _as_flashmla_indices(att_inputs.topk_cache_indices)
+            return _bf16_prefill(q, att_inputs.kv_cache, indices, config.softmax_scale, out)
 
         from flash_mla import flash_mla_sparse_fwd
 
-        current_kv = layer_inputs.current_kv
-        assert current_kv is not None and layer_inputs.topk_ragged_indices is not None
-        kv, indices = current_kv, layer_inputs.topk_ragged_indices
+        current_kv = att_inputs.current_kv
+        assert current_kv is not None and att_inputs.topk_ragged_indices is not None
+        kv, indices = current_kv, att_inputs.topk_ragged_indices
         if att_metadata.has_cached_prefix:
             from lightllm.common.basemodel.triton_kernel.kv_copy.prefill_compact_kv_flashmla_fp8 import (
                 get_prefill_kv_cache_and_remap_indices_triton,
             )
 
             kv, indices = get_prefill_kv_cache_and_remap_indices_triton(
-                packed_kv=layer_inputs.kv_cache,
-                topk_mem_indices=layer_inputs.topk_cache_indices,
+                packed_kv=att_inputs.kv_cache,
+                topk_mem_indices=att_inputs.topk_cache_indices,
                 prefill_mem_index=att_metadata.mem_index,
                 prefill_cache_kv=current_kv,
                 prefill_dtype=current_kv.dtype,
@@ -157,7 +157,7 @@ class FlashMLASparsePrefillBackend(
 
 
 class FP8SparseMLADecodeBackend(
-    AttentionBackend[SparseMLALayerConfig, FP8SparseMLADecodeMetadata, SparseMLADecodeLayerInputs]
+    AttentionBackend[SparseMLAAttConfig, FP8SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
 ):
     """direct_decode_topk_bound, when set, bounds the valid entries of every top-k row, which lets small
     CUDA graph steps over the "fp8_group64_e8m0" cache use a direct Triton kernel."""
@@ -165,22 +165,22 @@ class FP8SparseMLADecodeBackend(
     name = "fp8_sparse_mla_decode"
     phase = "decode"
 
-    def __init__(self, layer_config: SparseMLALayerConfig) -> None:
-        super().__init__(layer_config)
-        self.direct_decode_topk_bound = self.metadata_config_key(layer_config)
+    def __init__(self, att_config: SparseMLAAttConfig) -> None:
+        super().__init__(att_config)
+        self.direct_decode_topk_bound = self.metadata_config_key(att_config)
         self._graph_sched_meta: dict[tuple[int, int], object] = {}
 
     @classmethod
-    def _check_supported(cls, layer_config: SparseMLALayerConfig) -> None:
-        if layer_config.kv_cache_format not in ("fp8_ds_mla", "fp8_group64_e8m0"):
+    def _check_supported(cls, att_config: SparseMLAAttConfig) -> None:
+        if att_config.kv_cache_format not in ("fp8_ds_mla", "fp8_group64_e8m0"):
             raise NotImplementedError("FlashMLA sparse decode supports only the packed FP8 caches")
 
     @classmethod
-    def metadata_config_key(cls, layer_config: SparseMLALayerConfig) -> Optional[int]:
+    def metadata_config_key(cls, att_config: SparseMLAAttConfig) -> Optional[int]:
         """The direct decode bound: 2048 pooled entries plus at most three kpool remainder entries fit
         the 2112 rounded direct window."""
-        if (layer_config.topk, layer_config.kpool) == (2048, 4):
-            return layer_config.topk + layer_config.kpool - 1
+        if (att_config.topk, att_config.kpool) == (2048, 4):
+            return att_config.topk + att_config.kpool - 1
         return None
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:
@@ -199,7 +199,7 @@ class FP8SparseMLADecodeBackend(
     def forward(
         self,
         att_metadata: FP8SparseMLADecodeMetadata,
-        layer_inputs: SparseMLADecodeLayerInputs,
+        att_inputs: SparseMLADecodeAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -207,9 +207,9 @@ class FP8SparseMLADecodeBackend(
         """Fill and return out with q_nope's shape; each request has one query row."""
         import flash_mla
 
-        config, q_nope, packed = self.layer_config, layer_inputs.q_nope, layer_inputs.kv_cache
-        assert q_nope.shape[1] == config.num_heads and q_nope.dtype == config.dtype, "q does not match the layer_config"
-        indices = _as_flashmla_indices(layer_inputs.topk_cache_indices)
+        config, q_nope, packed = self.att_config, att_inputs.q_nope, att_inputs.kv_cache
+        assert q_nope.shape[1] == config.num_heads and q_nope.dtype == config.dtype, "q does not match the att_config"
+        indices = _as_flashmla_indices(att_inputs.topk_cache_indices)
         assert indices.shape[1] == 1, "FlashMLA sparse decode expects one query row per request"
         heads = q_nope.shape[1]
 
@@ -229,7 +229,7 @@ class FP8SparseMLADecodeBackend(
                 return out
             q = pad_query_heads(q_nope, is_cuda_graph_capture=att_metadata.uses_cuda_graph)
         else:
-            q = torch.cat([q_nope, layer_inputs.q_rope], dim=-1).unsqueeze(1).contiguous()
+            q = torch.cat([q_nope, att_inputs.q_rope], dim=-1).unsqueeze(1).contiguous()
 
         # One cache slot per page, so the top-k indices address slots directly.
         kv = torch.as_strided(

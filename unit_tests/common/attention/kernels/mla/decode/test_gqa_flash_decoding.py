@@ -6,7 +6,7 @@ import torch.nn.functional as F
 import flashinfer
 from lightllm.utils.log_utils import init_logger
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention.backends.mla import MLADecodeLayerInputs, MLADecodeLayerConfig
+from lightllm.common.attention.backends.mla import MLADecodeAttInputs, MLADecodeAttConfig
 from lightllm.common.attention.backends.mla.triton import TritonMLADecodeBackend
 
 logger = init_logger(__name__)
@@ -49,10 +49,10 @@ def test_gqa_flash_decoding(batch, seqlen, heads, nope_head, rope_head):
     o = torch.zeros((Z, H, D_HEAD), dtype=dtype, device="cuda")
     o1 = torch.zeros((Z, H, D_HEAD), dtype=dtype, device="cuda")
 
-    layer_config = MLADecodeLayerConfig(
+    att_config = MLADecodeAttConfig(
         num_heads=H, kv_lora_rank=D_HEAD, qk_rope_head_dim=ROPE_HEAD, softmax_scale=sm_scale, dtype=dtype
     )
-    backend = TritonMLADecodeBackend(layer_config)
+    backend = TritonMLADecodeBackend(att_config)
     # Every request has N_CTX tokens, so the eager tuning length (the average) is N_CTX.
     att_state = backend.build_att_metadata(
         make_infer_state(
@@ -64,7 +64,7 @@ def test_gqa_flash_decoding(batch, seqlen, heads, nope_head, rope_head):
             total_token_num=Z * N_CTX,
         )
     )
-    assert backend.forward(att_state, MLADecodeLayerInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv), out=o) is o
+    assert backend.forward(att_state, MLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv), out=o) is o
 
     kv_nope = kv[:, :, :D_HEAD]
     kv_rope = kv[:, :, D_HEAD:]

@@ -1,10 +1,10 @@
-"""Choose the attention implementation for a layer config and phase.
+"""Choose the attention implementation for an att config and phase.
 
 Implementations are named as on the command line, --att_backend FAMILY.PHASE=NAME (for example
 gqa.prefill=fa3 or gdn.prefill=flashqla): "triton", "fa3", "flashinfer" for GQA and MLA,
 "flashmla" or "fa3" for sparse MLA, and "triton", "flashqla" or "flashkda" for linear attention. One
 name can cover several backends of a family, such as the plain and quantized-KV Triton GQA backends;
-the first whose constructor accepts the layer config is used.
+the first whose constructor accepts the att config is used.
 """
 
 from dataclasses import dataclass, field
@@ -16,12 +16,12 @@ import torch.distributed as dist
 from lightllm.utils.backend_validator import validate as validate_library
 from lightllm.utils.log_utils import init_logger
 from .backend import AttentionBackend
-from .backends.gqa import GQALayerConfig
-from .backends.mla import MLADecodeLayerConfig, MLAPrefillLayerConfig
-from .backends.sparse_mla import SparseMLALayerConfig, SWASparseMLALayerConfig
-from .backends.gdn import GDNLayerConfig
-from .backends.kda import KDALayerConfig
-from .backends.qsa.config import QSALayerConfig
+from .backends.gqa import GQAAttConfig
+from .backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
+from .backends.sparse_mla import SparseMLAAttConfig, SWASparseMLAAttConfig
+from .backends.gdn import GDNAttConfig
+from .backends.kda import KDAAttConfig
+from .backends.qsa.config import QSAAttConfig
 
 logger = init_logger(__name__)
 
@@ -36,9 +36,9 @@ DEFAULT_PRIORITY = {
 
 @dataclass(frozen=True)
 class Family:
-    """The implementations registered for one layer config type."""
+    """The implementations registered for one att config type."""
 
-    # The family's name in --att_backend keys ("gqa" in gqa.prefill=fa3); layer config types of one
+    # The family's name in --att_backend keys ("gqa" in gqa.prefill=fa3); att config types of one
     # algorithm, such as MLA's prefill and decode configs, share it.
     name: str
     # phase -> implementation name -> backend_paths ("module:Class"), tried in order.
@@ -65,7 +65,7 @@ _QSA = "lightllm.common.attention.backends.qsa"
 _SPARSE_PRIORITY = {"prefill": ("flashmla_sparse",), "decode": ("flashmla_sparse",)}
 
 _REGISTRY: dict[type, Family] = {
-    GQALayerConfig: Family(
+    GQAAttConfig: Family(
         "gqa",
         {
             "prefill": {
@@ -86,7 +86,7 @@ _REGISTRY: dict[type, Family] = {
             },
         },
     ),
-    MLAPrefillLayerConfig: Family(
+    MLAPrefillAttConfig: Family(
         "mla",
         {
             "prefill": {
@@ -96,7 +96,7 @@ _REGISTRY: dict[type, Family] = {
             }
         },
     ),
-    MLADecodeLayerConfig: Family(
+    MLADecodeAttConfig: Family(
         "mla",
         {
             "decode": {
@@ -106,7 +106,7 @@ _REGISTRY: dict[type, Family] = {
             }
         },
     ),
-    SparseMLALayerConfig: Family(
+    SparseMLAAttConfig: Family(
         "sparse_mla",
         {
             "prefill": {
@@ -128,7 +128,7 @@ _REGISTRY: dict[type, Family] = {
         },
         priority=_SPARSE_PRIORITY,
     ),
-    SWASparseMLALayerConfig: Family(
+    SWASparseMLAAttConfig: Family(
         "sparse_mla",
         {
             "prefill": {
@@ -140,8 +140,8 @@ _REGISTRY: dict[type, Family] = {
         },
         priority=_SPARSE_PRIORITY,
     ),
-    # Linear attention: native or replay state, chosen by the layer config's use_ssm_replay.
-    GDNLayerConfig: Family(
+    # Linear attention: native or replay state, chosen by the att config's use_ssm_replay.
+    GDNAttConfig: Family(
         "gdn",
         {
             "prefill": {
@@ -154,9 +154,9 @@ _REGISTRY: dict[type, Family] = {
         legacy_arg_index=1,
         skip_validation=("triton",),
     ),
-    # FlashKDA is a fast path of the KDA prefill implementations, chosen by the layer config's
+    # FlashKDA is a fast path of the KDA prefill implementations, chosen by the att config's
     # prefill_kernel; "flashkda" therefore names the same backends as "triton".
-    KDALayerConfig: Family(
+    KDAAttConfig: Family(
         "kda",
         {
             "prefill": {
@@ -171,7 +171,7 @@ _REGISTRY: dict[type, Family] = {
         legacy_arg_index=1,
         skip_validation=("triton",),
     ),
-    QSALayerConfig: Family(
+    QSAAttConfig: Family(
         "qsa",
         {
             "prefill": {"fa3": (f"{_QSA}.fa3:QSAPrefillBackend",)},
@@ -191,15 +191,15 @@ class BackendSelector:
         if args.enable_ep_moe:
             logger.info("Expert parallelism with MoE enabled, excluding flashinfer from auto-selection")
 
-    def select(self, layer_config: Any, phase: str, required_backend_name: Optional[str] = None) -> AttentionBackend:
-        backend_name = required_backend_name or requested_backend_name(self.args, phase, layer_config)
-        key = (phase, layer_config, backend_name)
+    def select(self, att_config: Any, phase: str, required_backend_name: Optional[str] = None) -> AttentionBackend:
+        backend_name = required_backend_name or requested_backend_name(self.args, phase, att_config)
+        key = (phase, att_config, backend_name)
         if key not in self._selection_cache:
             self._selection_cache[key] = select(
-                layer_config,
+                att_config,
                 phase,
                 backend_name,
-                priority=auto_priority(layer_config, phase, self.args.mtp_step),
+                priority=auto_priority(att_config, phase, self.args.mtp_step),
                 excluded=("flashinfer",) if self.args.enable_ep_moe else (),
             )
         return self._selection_cache[key]
@@ -212,17 +212,17 @@ def _named_family(name: str) -> Family:
     raise ValueError(f"no attention family is named {name!r}")
 
 
-def _family(layer_config: Any) -> Family:
-    family = _REGISTRY.get(type(layer_config))
+def _family(att_config: Any) -> Family:
+    family = _REGISTRY.get(type(att_config))
     if family is None:
-        raise NotImplementedError(f"no attention implementations are registered for {type(layer_config).__name__}")
+        raise NotImplementedError(f"no attention implementations are registered for {type(att_config).__name__}")
     return family
 
 
 def requested_backend_name(args, phase: str, family: Any) -> str:
     """The implementation the command line requests for a family in phase.
 
-    family is a family name ("gqa", "kda", ...) or a layer config of the family. --att_backend
+    family is a family name ("gqa", "kda", ...) or an att config of the family. --att_backend
     FAMILY.PHASE=NAME takes precedence; otherwise the deprecated --llm_{prefill,decode}_att_backend
     flags give full-attention families their first value and linear-attention families their second.
     """
@@ -254,12 +254,12 @@ def validate_backend_overrides(overrides: dict[str, str]) -> None:
             raise ValueError(f"invalid attention backend {name!r} for {key}; choose from {', '.join(choices[key])}")
 
 
-def auto_priority(layer_config: Any, phase: str, mtp_step: int = 0) -> tuple[str, ...]:
-    """The order in which "auto" tries the implementations of layer_config's family in this phase.
+def auto_priority(att_config: Any, phase: str, mtp_step: int = 0) -> tuple[str, ...]:
+    """The order in which "auto" tries the implementations of att_config's family in this phase.
 
     With MTP, decode tries FA3 first, which makes better use of Tensor Cores.
     """
-    priority = _family(layer_config).priority[phase]
+    priority = _family(att_config).priority[phase]
     if phase == "decode" and mtp_step > 0 and "fa3" in priority:
         priority = ("fa3",) + tuple(name for name in priority if name != "fa3")
     return priority
@@ -277,9 +277,9 @@ def _gather_construction_failures(reason: Optional[str]) -> list[str]:
 
 
 def _construct(
-    paths: Sequence[str], layer_config: Any, phase: str, *, sync_across_ranks: bool = False
+    paths: Sequence[str], att_config: Any, phase: str, *, sync_across_ranks: bool = False
 ) -> tuple[Optional[AttentionBackend], list[str]]:
-    """Return the first backend in paths ("module:Class") whose constructor accepts layer_config, and why
+    """Return the first backend in paths ("module:Class") whose constructor accepts att_config, and why
     the others did not. A backend registered for a phase it does not run in raises TypeError."""
     reasons = []
     for path in paths:
@@ -291,7 +291,7 @@ def _construct(
             label = backend_cls.name
             if backend_cls.phase != phase:
                 raise TypeError(f"{label} is a {backend_cls.phase} backend, registered for {phase}")
-            backend = backend_cls(layer_config)
+            backend = backend_cls(att_config)
         except (NotImplementedError, ImportError, OSError) as error:
             reason = f"{label}: {error}"
         failures = _gather_construction_failures(reason) if sync_across_ranks else ([reason] if reason else [])
@@ -302,7 +302,7 @@ def _construct(
 
 
 def select(
-    layer_config: Any,
+    att_config: Any,
     phase: str,
     backend_name: str,
     *,
@@ -310,38 +310,36 @@ def select(
     excluded: Sequence[str] = (),
     validate: Callable[[str], bool] = validate_library,
 ) -> AttentionBackend:
-    """Construct the backend for layers with layer_config in phase ("prefill" or "decode").
+    """Construct the backend for att_config in phase ("prefill" or "decode").
 
     backend_name is an implementation name or "auto". A named implementation that does not accept
-    the layer config raises ValueError. "auto" takes the first name in priority (default
-    auto_priority(layer_config, phase)) outside excluded whose constructor accepts the layer config and
+    the att config raises ValueError. "auto" takes the first name in priority (default
+    auto_priority(att_config, phase)) outside excluded whose constructor accepts the att config and
     whose library passes validate(name); if none does, it falls back to Triton without validation.
     """
     if phase not in PHASES:
         raise ValueError(f"phase must be one of {PHASES}, got {phase!r}")
-    family = _family(layer_config)
+    family = _family(att_config)
     backend_paths = family.backend_paths.get(phase)
     if backend_paths is None:
-        raise ValueError(f"{type(layer_config).__name__} has no {phase} attention implementations")
+        raise ValueError(f"{type(att_config).__name__} has no {phase} attention implementations")
     if backend_name != "auto":
         if backend_name not in backend_paths:
             raise ValueError(
-                f"{phase} attention {backend_name!r} is not available for {layer_config}; "
+                f"{phase} attention {backend_name!r} is not available for {att_config}; "
                 f"choose from {tuple(backend_paths)}"
             )
-        backend, reasons = _construct(backend_paths[backend_name], layer_config, phase)
+        backend, reasons = _construct(backend_paths[backend_name], att_config, phase)
         if backend is None:
-            raise ValueError(
-                f"{phase} attention {backend_name!r} does not support {layer_config}: {'; '.join(reasons)}"
-            )
+            raise ValueError(f"{phase} attention {backend_name!r} does not support {att_config}: {'; '.join(reasons)}")
         return backend
 
-    priority = auto_priority(layer_config, phase) if priority is None else tuple(priority)
+    priority = auto_priority(att_config, phase) if priority is None else tuple(priority)
     candidates = [name for name in priority if name in backend_paths and name not in excluded]
     reasons = []
     fallback = None
     for name in dict.fromkeys([*candidates, "triton"]):
-        backend, failures = _construct(backend_paths.get(name, ()), layer_config, phase, sync_across_ranks=True)
+        backend, failures = _construct(backend_paths.get(name, ()), att_config, phase, sync_across_ranks=True)
         reasons.extend(failures)
         if backend is None:
             continue
@@ -354,6 +352,6 @@ def select(
             return backend
         reasons.append(f"{name}: validation failed")
     if fallback is None:
-        raise ValueError(f"no {phase} attention implementation supports {layer_config}: {'; '.join(reasons)}")
-    logger.warning(f"No validated {phase} attention implementation supports the layer; falling back to triton")
+        raise ValueError(f"no {phase} attention implementation supports {att_config}: {'; '.join(reasons)}")
+    logger.warning(f"No validated {phase} attention implementation supports the att config; falling back to triton")
     return fallback

@@ -11,10 +11,10 @@ import torch
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
 from ..gqa.fa3 import FA3DecodeMetadata, build_fa3_decode_metadata, FA3_CPU_CACHE_SYNC
 from . import (
-    MLADecodeLayerConfig,
-    MLADecodeLayerInputs,
-    MLAPrefillLayerConfig,
-    MLAPrefillLayerInputs,
+    MLADecodeAttConfig,
+    MLADecodeAttInputs,
+    MLAPrefillAttConfig,
+    MLAPrefillAttInputs,
     expand_mla_keys,
 )
 
@@ -32,7 +32,7 @@ class FA3MLAPrefillMetadata:
     max_seqlen_k: int
 
 
-class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillLayerConfig, FA3MLAPrefillMetadata, MLAPrefillLayerInputs]):
+class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMetadata, MLAPrefillAttInputs]):
     name = "fa3_mla_prefill"
     phase = "prefill"
     requires_cpu_cache_sync = FA3_CPU_CACHE_SYNC
@@ -48,7 +48,7 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillLayerConfig, FA3MLAPrefill
     def forward(
         self,
         att_metadata: FA3MLAPrefillMetadata,
-        layer_inputs: MLAPrefillLayerInputs,
+        att_inputs: MLAPrefillAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -59,11 +59,11 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillLayerConfig, FA3MLAPrefill
         """
         from lightllm.utils.sgl_utils import flash_attn_varlen_func
 
-        config = self.layer_config
+        config = self.att_config
         flash_attn_varlen_func(
-            q=layer_inputs.q,
-            k=expand_mla_keys(layer_inputs, alloc_func),
-            v=layer_inputs.v,
+            q=att_inputs.q,
+            k=expand_mla_keys(att_inputs, alloc_func),
+            v=att_inputs.v,
             cu_seqlens_q=att_metadata.cu_seqlens_q,
             cu_seqlens_k=att_metadata.cu_seqlens_k,
             max_seqlen_q=att_metadata.max_seqlen_q,
@@ -76,7 +76,7 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillLayerConfig, FA3MLAPrefill
         return out
 
 
-class FA3MLADecodeBackend(AttentionBackend[MLADecodeLayerConfig, FA3DecodeMetadata, MLADecodeLayerInputs]):
+class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata, MLADecodeAttInputs]):
     name = "fa3_mla_decode"
     phase = "decode"
     requires_cpu_cache_sync = FA3_CPU_CACHE_SYNC
@@ -91,7 +91,7 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeLayerConfig, FA3DecodeMetada
     def forward(
         self,
         att_metadata: FA3DecodeMetadata,
-        layer_inputs: MLADecodeLayerInputs,
+        att_inputs: MLADecodeAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -99,13 +99,13 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeLayerConfig, FA3DecodeMetada
         """Fill and return out with q_nope's shape. The rotary part is FA3's q/k and the latent part its qv/v."""
         from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
-        config = self.layer_config
-        kv, rank, page_size = layer_inputs.kv_cache, config.kv_lora_rank, att_metadata.page_size
+        config = self.att_config
+        kv, rank, page_size = att_inputs.kv_cache, config.kv_lora_rank, att_metadata.page_size
         flash_attn_with_kvcache(
-            q=layer_inputs.q_rope,
+            q=att_inputs.q_rope,
             k_cache=kv[:, :, rank:].view(-1, page_size, 1, config.qk_rope_head_dim),
             v_cache=kv[:, :, :rank].view(-1, page_size, 1, rank),
-            qv=layer_inputs.q_nope,
+            qv=att_inputs.q_nope,
             page_table=att_metadata.page_table,
             cache_seqlens=att_metadata.cache_seqlens,
             cu_seqlens_q=att_metadata.cu_seqlens_q,

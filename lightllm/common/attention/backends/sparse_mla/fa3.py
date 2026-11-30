@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import torch
 
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
-from . import SparseMLADecodeLayerInputs, SparseMLALayerConfig, SparseMLAPrefillLayerInputs
+from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -43,14 +43,14 @@ class FA3SparseMLADecodeMetadata:
 
 
 class FA3SparseMLAPrefillBackend(
-    AttentionBackend[SparseMLALayerConfig, FA3SparseMLAPrefillMetadata, SparseMLAPrefillLayerInputs]
+    AttentionBackend[SparseMLAAttConfig, FA3SparseMLAPrefillMetadata, SparseMLAPrefillAttInputs]
 ):
     name = "fa3_sparse_mla_prefill"
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, layer_config: SparseMLALayerConfig) -> None:
-        if layer_config.kv_cache_format != "fp8_group64_e8m0" or layer_config.qk_rope_head_dim != 0:
+    def _check_supported(cls, att_config: SparseMLAAttConfig) -> None:
+        if att_config.kv_cache_format != "fp8_group64_e8m0" or att_config.qk_rope_head_dim != 0:
             raise NotImplementedError("FA3 sparse MLA prefill supports only the NoPE fp8_group64_e8m0 cache")
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLAPrefillMetadata:
@@ -66,7 +66,7 @@ class FA3SparseMLAPrefillBackend(
     def forward(
         self,
         att_metadata: FA3SparseMLAPrefillMetadata,
-        layer_inputs: SparseMLAPrefillLayerInputs,
+        att_inputs: SparseMLAPrefillAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -84,10 +84,10 @@ class FA3SparseMLAPrefillBackend(
             _merge_att_output_kernel,
         )
 
-        q, packed_kv = layer_inputs.q, layer_inputs.kv_cache
-        current_kv, topk_token_positions = layer_inputs.current_kv, layer_inputs.topk_token_positions
-        assert current_kv is not None and topk_token_positions is not None and layer_inputs.q_kv_start_loc is not None
-        buffers = layer_inputs.fp8_workspace
+        q, packed_kv = att_inputs.q, att_inputs.kv_cache
+        current_kv, topk_token_positions = att_inputs.current_kv, att_inputs.topk_token_positions
+        assert current_kv is not None and topk_token_positions is not None and att_inputs.q_kv_start_loc is not None
+        buffers = att_inputs.fp8_workspace
         if buffers is None:
             raise ValueError("FA3 sparse MLA prefill requires the reserved FP8 workspace")
         q_token_num, q_head_num, _ = q.shape
@@ -140,7 +140,7 @@ class FA3SparseMLAPrefillBackend(
                 chunk_kv = current_kv[chunk_start : chunk_start + chunk_token_num].view(-1, 1, 1, 512)
             _compact_topk_indices_kernel[(q_token_num,)](
                 topk_token_positions,
-                layer_inputs.q_kv_start_loc,
+                att_inputs.q_kv_start_loc,
                 chunk_topk_indices,
                 chunk_cache_seqlens,
                 chunk_start,
@@ -160,7 +160,7 @@ class FA3SparseMLAPrefillBackend(
                 cache_seqlens=chunk_cache_seqlens,
                 cu_seqlens_q=cu_seqlens_q,
                 max_seqlen_q=1,
-                softmax_scale=self.layer_config.softmax_scale,
+                softmax_scale=self.att_config.softmax_scale,
                 causal=False,
                 only_qv=True,
                 num_splits=1,
@@ -190,23 +190,23 @@ class FA3SparseMLAPrefillBackend(
 
 
 class FA3SparseMLADecodeBackend(
-    AttentionBackend[SparseMLALayerConfig, FA3SparseMLADecodeMetadata, SparseMLADecodeLayerInputs]
+    AttentionBackend[SparseMLAAttConfig, FA3SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
 ):
-    """The layer config's causal is the kernel's mask mode, which does not change one-row decode."""
+    """The att config's causal is the kernel's mask mode, which does not change one-row decode."""
 
     name = "fa3_sparse_mla_decode"
     phase = "decode"
 
     @classmethod
-    def _check_supported(cls, layer_config: SparseMLALayerConfig) -> None:
-        if layer_config.kv_cache_format != "bf16":
+    def _check_supported(cls, att_config: SparseMLAAttConfig) -> None:
+        if att_config.kv_cache_format != "bf16":
             raise NotImplementedError("FA3 sparse MLA decode supports only the bf16 cache")
-        if layer_config.topk is None:
-            raise NotImplementedError("FA3 sparse MLA decode needs the layer config's topk")
+        if att_config.topk is None:
+            raise NotImplementedError("FA3 sparse MLA decode needs the att config's topk")
 
     @classmethod
-    def metadata_config_key(cls, layer_config: SparseMLALayerConfig):
-        return layer_config.topk, layer_config.kpool, layer_config.causal
+    def metadata_config_key(cls, att_config: SparseMLAAttConfig):
+        return att_config.topk, att_config.kpool, att_config.causal
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:
         """A CUDA graph step keeps the length tensors per (microbatch, batch size), rewritten in place.
@@ -214,7 +214,7 @@ class FA3SparseMLADecodeBackend(
         An indexer that scores pools of kpool keys selects whole pools within the top-k width plus the
         newest partial pool.
         """
-        lengths, topk, kpool = infer_state.b_seq_len, self.layer_config.topk, self.layer_config.kpool
+        lengths, topk, kpool = infer_state.b_seq_len, self.att_config.topk, self.att_config.kpool
         topk = torch.full((infer_state.batch_size,), topk, dtype=lengths.dtype, device=lengths.device)
         if kpool == 1:
             cache_seqlens = torch.minimum(topk, lengths)
@@ -233,7 +233,7 @@ class FA3SparseMLADecodeBackend(
     def forward(
         self,
         att_metadata: FA3SparseMLADecodeMetadata,
-        layer_inputs: SparseMLADecodeLayerInputs,
+        att_inputs: SparseMLADecodeAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -241,11 +241,11 @@ class FA3SparseMLADecodeBackend(
         """Fill and return out with q_nope's shape."""
         from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
-        config, q_nope = self.layer_config, layer_inputs.q_nope
-        assert q_nope.shape[1] == config.num_heads, "q does not match the layer_config"
-        kv, rank, rope = layer_inputs.kv_cache, config.kv_lora_rank, config.qk_rope_head_dim
+        config, q_nope = self.att_config, att_inputs.q_nope
+        assert q_nope.shape[1] == config.num_heads, "q does not match the att_config"
+        kv, rank, rope = att_inputs.kv_cache, config.kv_lora_rank, config.qk_rope_head_dim
         selected = dict(
-            page_table=layer_inputs.topk_cache_indices,
+            page_table=att_inputs.topk_cache_indices,
             cache_seqlens=att_metadata.cache_seqlens,
             cu_seqlens_q=att_metadata.cu_seqlens_q,
             cu_seqlens_k_new=att_metadata.cu_seqlens_k,
@@ -261,7 +261,7 @@ class FA3SparseMLADecodeBackend(
             )
         else:
             flash_attn_with_kvcache(
-                q=layer_inputs.q_rope,
+                q=att_inputs.q_rope,
                 k_cache=kv[:, :, rank:].view(-1, 1, 1, rope),
                 v_cache=kv[:, :, :rank].view(-1, 1, 1, rank),
                 qv=q_nope,

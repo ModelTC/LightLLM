@@ -22,7 +22,7 @@ def make_projection(layer, heads: int, inner: int, cols: int, dtype: torch.dtype
         layer.indexer = SimpleNamespace(_get_indices=lambda **kwargs: (None, None))
         # Attention returns the projected query it receives.
         backend = Mock()
-        backend.forward.side_effect = lambda att_state, layer_inputs, **kwargs: layer_inputs.q
+        backend.forward.side_effect = lambda att_state, att_inputs, **kwargs: att_inputs.q
         state = SimpleNamespace(
             att_state_role="main",
             att_state_manager=Mock(),

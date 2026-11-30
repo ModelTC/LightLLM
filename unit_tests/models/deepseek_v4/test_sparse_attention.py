@@ -11,7 +11,7 @@ import torch
 flash_mla = pytest.importorskip("flash_mla")
 
 from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_state import FP8E8M0SlidingWindowConfig
-from lightllm.common.attention.backends.sparse_mla import SWASparseMLALayerConfig
+from lightllm.common.attention.backends.sparse_mla import SWASparseMLAAttConfig
 from lightllm.common.attention.backends.sparse_mla.flashmla_swa import (
     FlashMLASWADecodeBackend,
     FlashMLASWAPrefillBackend,
@@ -146,7 +146,7 @@ def _case(heads, ratio):
     layer.alloc_tensor = lambda shape, dtype=None, device=None, **_: torch.empty(shape, dtype=dtype, device=device)
     layer.swa_cache_config = create_swa_config(model_config, (0, 1, 2))
     layer.compressed_cache_config = config.create_compressed_config(compress_ratio=ratio) if ratio else None
-    layer_config = SWASparseMLALayerConfig(
+    att_config = SWASparseMLAAttConfig(
         num_heads=padded_heads,
         v_head_dim=512,
         softmax_scale=layer.softmax_scale,
@@ -154,7 +154,7 @@ def _case(heads, ratio):
         compress_ratio=ratio,
         has_sinks=True,
     )
-    backends = {"prefill": FlashMLASWAPrefillBackend(layer_config), "decode": FlashMLASWADecodeBackend(layer_config)}
+    backends = {"prefill": FlashMLASWAPrefillBackend(att_config), "decode": FlashMLASWADecodeBackend(att_config)}
     q = torch.randn((tokens, padded_heads, 512), dtype=torch.bfloat16, device="cuda") * 0.1
     q[:, heads:] = 0
     pool, decoded = _pool(128, 2)
@@ -181,7 +181,7 @@ def _case(heads, ratio):
     layer._compress_and_index = lambda q_lora, x, infer_state, layer_weight: infer_state.attn_params
     return SimpleNamespace(
         layer=layer,
-        layer_config=layer_config,
+        att_config=att_config,
         backends=backends,
         layer_weight=layer_weight,
         q=q,

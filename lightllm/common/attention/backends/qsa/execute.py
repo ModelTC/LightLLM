@@ -155,7 +155,7 @@ class QSAExecutionState:
 
 
 @dataclass
-class QSALayerInputs:
+class QSAAttInputs:
     query: torch.Tensor
     key: torch.Tensor
     value: torch.Tensor

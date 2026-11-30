@@ -8,9 +8,9 @@ from lightllm.models.deepseek3_2.layer_weights.transformer_layer_weight import D
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
 from lightllm.models.deepseek2.triton_kernel.rotary_emb import rotary_emb_fwd
 from lightllm.common.attention.backends.sparse_mla import (
-    SparseMLADecodeLayerInputs,
-    SparseMLALayerConfig,
-    SparseMLAPrefillLayerInputs,
+    SparseMLADecodeAttInputs,
+    SparseMLAAttConfig,
+    SparseMLAPrefillAttInputs,
 )
 from lightllm.models.deepseek3_2.triton_kernel.act_quant import act_quant
 from lightllm.models.deepseek3_2.triton_kernel.destindex_copy_indexer_ks import destindex_copy_indexer_ks
@@ -35,7 +35,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
 
     def attention_config(self, model) -> LayerAttentionConfig:
         # Absorbed queries attend to the indexer's top-k slots of the latent cache in both phases.
-        config = SparseMLALayerConfig(
+        config = SparseMLAAttConfig(
             num_heads=self.tp_q_head_num_,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
@@ -109,7 +109,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
         del infer_state.get_topk_indices_params
 
         state = self._mla_state(infer_state.att_state_manager, infer_state.att_state_role)
-        inputs = SparseMLAPrefillLayerInputs(
+        inputs = SparseMLAPrefillAttInputs(
             q=q_all,
             kv_cache=state.get_layer_view(logical_layer_id=self.layer_num_).kv,
             topk_cache_indices=topk_cache_indices,
@@ -146,7 +146,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
         del infer_state.get_topk_indices_params
 
         state = self._mla_state(infer_state.att_state_manager, infer_state.att_state_role)
-        inputs = SparseMLADecodeLayerInputs(
+        inputs = SparseMLADecodeAttInputs(
             q_nope=q_nope,
             q_rope=q_rope,
             kv_cache=state.get_layer_view(logical_layer_id=self.layer_num_).kv,

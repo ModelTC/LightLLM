@@ -1,4 +1,4 @@
-"""Build KDA layer inputs and attention the way GLM-5-Next layers do (see _kda_layer_inputs)."""
+"""Build KDA att inputs and attention the way GLM-5-Next layers do (see _kda_att_inputs)."""
 
 from types import SimpleNamespace
 
@@ -54,7 +54,7 @@ def prefill_batch(max_q_seq_len, device="cpu"):
     )
 
 
-def kda_layer_config(
+def kda_att_config(
     *,
     heads,
     dim=128,
@@ -67,9 +67,9 @@ def kda_layer_config(
     dtype=torch.bfloat16,
 ):
     """The config for the linear attention branch of a GLM-5 layer."""
-    from lightllm.common.attention.backends.kda import KDALayerConfig
+    from lightllm.common.attention.backends.kda import KDAAttConfig
 
-    return KDALayerConfig(
+    return KDAAttConfig(
         num_heads=heads,
         head_dim=dim,
         conv_kernel_size=conv_kernel_size,
@@ -85,16 +85,16 @@ def kda_layer_config(
 class KDAAttention:
     """A KDA layer's attention outside a model: the set-up backends its layer group uses."""
 
-    def __init__(self, layer_config):
+    def __init__(self, att_config):
         from lightllm.common.attention.backends.kda import recurrent as kda
 
-        self.layer_config = layer_config
-        replay = layer_config.use_ssm_replay
+        self.att_config = att_config
+        replay = att_config.use_ssm_replay
         backend_classes = {
             "prefill": kda.ReplayKDAPrefillBackend if replay else kda.KDAPrefillBackend,
             "decode": kda.ReplayKDADecodeBackend if replay else kda.TritonKDADecodeBackend,
         }
-        self.backends = {phase: backend_cls(layer_config) for phase, backend_cls in backend_classes.items()}
+        self.backends = {phase: backend_cls(att_config) for phase, backend_cls in backend_classes.items()}
         for backend in self.backends.values():
             backend.init_runtime(None)
         self.flash_kda_fwd = self.backends["prefill"].flash_kda_fwd
@@ -118,10 +118,10 @@ class KDAStep:
 
     def run(self, params, alloc_func=torch.empty):
         """params is kda_params(...); returns [rows, num_heads, head_dim]."""
-        from lightllm.common.attention.backends.kda import KDALayerInputs
+        from lightllm.common.attention.backends.kda import KDAAttInputs
 
-        config = self.attention.layer_config
-        inputs = KDALayerInputs(
+        config = self.attention.att_config
+        inputs = KDAAttInputs(
             mixed_qkv=params["mixed_qkv"],
             raw_gate=params["raw_gate"],
             raw_beta=params["raw_beta"],

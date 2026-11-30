@@ -5,7 +5,7 @@ if not torch.cuda.is_available():
     pytest.skip("requires CUDA", allow_module_level=True)
 
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention.backends.gqa import GQALayerConfig
+from lightllm.common.attention.backends.gqa import GQAAttConfig
 from lightllm.common.attention.backends.gqa.triton_quant import TritonQuantGQADecodeBackend
 from lightllm.common.basemodel.triton_kernel import diverse_utils
 
@@ -47,7 +47,7 @@ def _batch(shared_len, node_ids, *, graph_capacity=None, microbatch_index=0):
 
 
 def _diverse_backend() -> TritonQuantGQADecodeBackend:
-    config = GQALayerConfig(
+    config = GQAAttConfig(
         num_heads=8, num_kv_heads=2, head_dim=128, dtype=torch.bfloat16, kv_quant="int8_group", kv_quant_group_size=8
     )
     backend = TritonQuantGQADecodeBackend(config)

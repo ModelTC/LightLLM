@@ -13,9 +13,9 @@ from lightllm.common.attention.backends.sparse_mla.flashmla import (
     FP8SparseMLADecodeMetadata,
 )
 from lightllm.common.attention.backends.sparse_mla import (
-    SparseMLADecodeLayerInputs,
-    SparseMLALayerConfig,
-    SparseMLAPrefillLayerInputs,
+    SparseMLADecodeAttInputs,
+    SparseMLAAttConfig,
+    SparseMLAPrefillAttInputs,
 )
 from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLAPrefillBackend
 from lightllm.models.glm5_next.infer_struct import build_glm5_nsa_metadata
@@ -46,9 +46,9 @@ def _make_infer_state(**attributes):
     return state
 
 
-def _layer_config(q, softmax_scale):
+def _att_config(q, softmax_scale):
     """A GLM-5 sparse layer's attention config over the packed FP8 cache."""
-    return SparseMLALayerConfig(
+    return SparseMLAAttConfig(
         num_heads=q.shape[1],
         kv_lora_rank=512,
         qk_rope_head_dim=0,
@@ -64,12 +64,12 @@ def _layer_config(q, softmax_scale):
 def _decode(att_metadata, q, kv, params, direct_decode_topk_bound=2051):
     """Run a GLM-5 layer's FP8 decode; params holds the indexer's topk_mem_indices and the softmax_scale.
 
-    direct_decode_topk_bound overrides the bound the backend takes from the layer config (2051 for topk 2048, kpool 4).
+    direct_decode_topk_bound overrides the bound the backend takes from the att config (2051 for topk 2048, kpool 4).
     """
     q_nope, q_rope = q
-    backend = FP8SparseMLADecodeBackend(_layer_config(q_nope, params["softmax_scale"]))
+    backend = FP8SparseMLADecodeBackend(_att_config(q_nope, params["softmax_scale"]))
     backend.direct_decode_topk_bound = direct_decode_topk_bound
-    inputs = SparseMLADecodeLayerInputs(
+    inputs = SparseMLADecodeAttInputs(
         q_nope=q_nope, q_rope=q_rope, kv_cache=kv, topk_cache_indices=params["topk_mem_indices"]
     )
     return backend.forward(
@@ -86,8 +86,8 @@ class _Fp8PrefillState:
         self.nsa_metadata = None
 
     def prefill_att(self, q, kv, params):
-        backend = FA3SparseMLAPrefillBackend(_layer_config(q, params["softmax_scale"]))
-        inputs = SparseMLAPrefillLayerInputs(
+        backend = FA3SparseMLAPrefillBackend(_att_config(q, params["softmax_scale"]))
+        inputs = SparseMLAPrefillAttInputs(
             q=q,
             kv_cache=kv,
             topk_cache_indices=params["topk_mem_indices"],
@@ -132,7 +132,7 @@ class _Fp8SparseAttention:
     def __init__(self, model):
         self.model = model
         self._prefill_workspaces = reserve_fp8_sparse_prefill_workspaces(model)
-        config = _layer_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), 1.0)
+        config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), 1.0)
         self.prefill_backend = FA3SparseMLAPrefillBackend(config)
         self.decode_backend = FP8SparseMLADecodeBackend(config)
 
@@ -315,7 +315,7 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     attention = AttentionBackendManager()
     attention.register_backends(model)
     role = model.att_state_role
-    assert attention.get_backend(role, "decode", 0).layer_config.causal is False
+    assert attention.get_backend(role, "decode", 0).att_config.causal is False
     # Sparse backends need no model capacities during init_runtime.
     for phase, name in zip(("prefill", "decode"), expected):
         (group,) = attention.group_backends[role][phase].values()
@@ -755,7 +755,7 @@ def test_fp8_decode_infer_state_graph_qpad_and_mutation(num_heads):
 def test_fp8_sparse_direct_decode_factory_bound_guard():
     def bound(index_topk, index_kpool):
         config = dataclasses.replace(
-            _layer_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), 0.0625), topk=index_topk, kpool=index_kpool
+            _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), 0.0625), topk=index_topk, kpool=index_kpool
         )
         return FP8SparseMLADecodeBackend(config).direct_decode_topk_bound
 
@@ -872,7 +872,7 @@ def test_fp8_sparse_direct_decode_general_graph_factory_entry(monkeypatch, num_h
         indices[3, 64:128] = indices[3, :64]  # duplicates
     assert torch.equal(indices[:, 2051:], torch.full_like(indices[:, 2051:], -1))
     control = {"topk_mem_indices": indices, "softmax_scale": 0.0625, "kv_lora_rank": 512}
-    assert FP8SparseMLADecodeBackend(_layer_config(q, 0.0625)).direct_decode_topk_bound == 2051
+    assert FP8SparseMLADecodeBackend(_att_config(q, 0.0625)).direct_decode_topk_bound == 2051
     infer_state = _make_infer_state(graph_mode=GraphMode.EAGER)
     state = _Fp8DecodeState(infer_state, sched_meta=flash_mla.get_mla_metadata()[0], bound=2051)
     native_state_owner = _make_infer_state(graph_mode=GraphMode.EAGER)

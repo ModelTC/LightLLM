@@ -82,7 +82,7 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(m
         assert layer.compressed_cache_config is {0: None, 1: c1.config, 2: c2.config}[layer.compress_ratio]
         for phase in ("prefill", "decode"):
             backend = model_instance.attention_backend_manager.get_backend("main", phase, layer.layer_num_)
-            assert backend.layer_config.compress_ratio == layer.compress_ratio
+            assert backend.att_config.compress_ratio == layer.compress_ratio
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

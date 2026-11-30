@@ -6,16 +6,16 @@ from typing import Any, Optional
 
 import torch
 
-from lightllm.common.attention.backends.gqa import GQAKVScales, GQALayerInputs
+from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttInputs
 from lightllm.common.basemodel.attention_backend_manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
 )
 
 
-def init_backend(backend_cls, layer_config, infer_state):
-    """A backend for layer_config whose storage is set up from the step, as its first create_att_metadata does."""
-    backend = backend_cls(layer_config)
+def init_backend(backend_cls, att_config, infer_state):
+    """A backend for att_config whose storage is set up from the step, as its first create_att_metadata does."""
+    backend = backend_cls(att_config)
     backend.init_runtime(infer_state)
     return backend
 
@@ -66,7 +66,7 @@ class ModelAttentionRunner:
     ) -> torch.Tensor:
         """Run the layer's GQA attention in infer_state's phase with infer_state's attention metadata."""
         backend = self.prefill_backend if infer_state.is_prefill else self.decode_backend
-        inputs = GQALayerInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
+        inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
         return backend.forward(
             infer_state.att_metadata[backend.metadata_group_key], inputs, out=out, alloc_func=alloc_func
@@ -91,5 +91,5 @@ class LayerAttention:
         phase = "prefill" if infer_state.is_prefill else "decode"
         return self.backends[phase].create_att_metadata(infer_state)
 
-    def run(self, phase: str, att_metadata, layer_inputs, *, out: torch.Tensor, alloc_func=torch.empty) -> torch.Tensor:
-        return self.backends[phase].forward(att_metadata, layer_inputs, out=out, alloc_func=alloc_func)
+    def run(self, phase: str, att_metadata, att_inputs, *, out: torch.Tensor, alloc_func=torch.empty) -> torch.Tensor:
+        return self.backends[phase].forward(att_metadata, att_inputs, out=out, alloc_func=alloc_func)

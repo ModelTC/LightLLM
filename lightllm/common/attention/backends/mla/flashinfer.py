@@ -11,10 +11,10 @@ import triton
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
 from .. import configure_flashinfer_jit_arch
 from . import (
-    MLADecodeLayerConfig,
-    MLADecodeLayerInputs,
-    MLAPrefillLayerConfig,
-    MLAPrefillLayerInputs,
+    MLADecodeAttConfig,
+    MLADecodeAttInputs,
+    MLAPrefillAttConfig,
+    MLAPrefillAttInputs,
     expand_mla_keys,
 )
 
@@ -37,7 +37,7 @@ class FlashInferMLADecodeMetadata:
 
 
 class FlashInferMLAPrefillBackend(
-    AttentionBackend[MLAPrefillLayerConfig, "BatchPrefillWithRaggedKVCacheWrapper", MLAPrefillLayerInputs]
+    AttentionBackend[MLAPrefillAttConfig, "BatchPrefillWithRaggedKVCacheWrapper", MLAPrefillAttInputs]
 ):
     """The attention state is a causal ragged-KV wrapper planned over the step's expanded keys and values."""
 
@@ -45,14 +45,14 @@ class FlashInferMLAPrefillBackend(
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, layer_config: MLAPrefillLayerConfig) -> None:
-        if not layer_config.causal:
+    def _check_supported(cls, att_config: MLAPrefillAttConfig) -> None:
+        if not att_config.causal:
             raise NotImplementedError("FlashInfer MLA prefill supports only causal attention")
 
     @classmethod
-    def metadata_config_key(cls, layer_config: MLAPrefillLayerConfig):
+    def metadata_config_key(cls, att_config: MLAPrefillAttConfig):
         # FlashInfer plans with every field but causal, which the backend requires.
-        return layer_config
+        return att_config
 
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         configure_flashinfer_jit_arch()
@@ -64,7 +64,7 @@ class FlashInferMLAPrefillBackend(
         """Plan a fresh wrapper for the step's query and kv offsets."""
         import flashinfer
 
-        config = self.layer_config
+        config = self.att_config
         wrapper = flashinfer.prefill.BatchPrefillWithRaggedKVCacheWrapper(self.workspace, "NHD")
         wrapper.plan(
             qo_indptr=infer_state.b1_cu_q_seq_len.int(),
@@ -82,32 +82,30 @@ class FlashInferMLAPrefillBackend(
     def forward(
         self,
         att_metadata: "BatchPrefillWithRaggedKVCacheWrapper",
-        layer_inputs: MLAPrefillLayerInputs,
+        att_inputs: MLAPrefillAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
     ) -> torch.Tensor:
         """Fill and return out [query_tokens, num_heads, v_head_dim]; keys are expanded into alloc_func scratch."""
-        att_metadata.run(layer_inputs.q, expand_mla_keys(layer_inputs, alloc_func), layer_inputs.v, out=out)
+        att_metadata.run(att_inputs.q, expand_mla_keys(att_inputs, alloc_func), att_inputs.v, out=out)
         return out
 
 
-class FlashInferMLADecodeBackend(
-    AttentionBackend[MLADecodeLayerConfig, FlashInferMLADecodeMetadata, MLADecodeLayerInputs]
-):
+class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInferMLADecodeMetadata, MLADecodeAttInputs]):
     name = "flashinfer_mla_decode"
     phase = "decode"
 
     @classmethod
-    def _check_supported(cls, layer_config: MLADecodeLayerConfig) -> None:
+    def _check_supported(cls, att_config: MLADecodeAttConfig) -> None:
         # Each query row reads its own request prefix, which is causal across a request's rows.
-        if not layer_config.causal:
+        if not att_config.causal:
             raise NotImplementedError("FlashInfer MLA decode supports only causal attention")
 
     @classmethod
-    def metadata_config_key(cls, layer_config: MLADecodeLayerConfig):
+    def metadata_config_key(cls, att_config: MLADecodeAttConfig):
         # FlashInfer plans with every field but causal, which the backend requires.
-        return layer_config
+        return att_config
 
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         """Keep one page-index buffer per microbatch for batches of up to the CUDA graph batch size."""
@@ -136,7 +134,7 @@ class FlashInferMLADecodeBackend(
         from lightllm.common.basemodel.triton_kernel.gen_prefill_params import gen_cumsum_pad0_tensor
         from lightllm.common.basemodel.triton_kernel.repack_kv_index import repack_kv_index
 
-        config, page_size = self.layer_config, self.page_size
+        config, page_size = self.att_config, self.page_size
         device = infer_state.b_seq_len.device
         # A partial final page still counts as one page.
         b_page_len = (infer_state.b_seq_len + (page_size - 1)) // page_size
@@ -205,17 +203,17 @@ class FlashInferMLADecodeBackend(
     def forward(
         self,
         att_metadata: FlashInferMLADecodeMetadata,
-        layer_inputs: MLADecodeLayerInputs,
+        att_inputs: MLADecodeAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
     ) -> torch.Tensor:
         """Fill and return out with q_nope's shape; the planned workspace holds the scratch."""
-        config = self.layer_config
-        kv, rank, page_size = layer_inputs.kv_cache, config.kv_lora_rank, att_metadata.page_size
+        config = self.att_config
+        kv, rank, page_size = att_inputs.kv_cache, config.kv_lora_rank, att_metadata.page_size
         att_metadata.wrapper.run(
-            layer_inputs.q_nope,
-            layer_inputs.q_rope,
+            att_inputs.q_nope,
+            att_inputs.q_rope,
             kv[:, :, :rank].view(-1, page_size, 1, rank),
             kv[:, :, rank:].view(-1, page_size, 1, config.qk_rope_head_dim),
             out=out,

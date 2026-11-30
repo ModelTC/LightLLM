@@ -334,7 +334,7 @@ def test_deferred_storage_preserves_real_fp8_calibration(kind: str):
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_int4_prefill_with_separate_storage(device, monkeypatch):
     from types import SimpleNamespace
-    from lightllm.common.attention.backends.gqa import GQALayerConfig, GQALayerInputs
+    from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
     from lightllm.common.attention.backends.gqa.triton_quant import TritonQuantGQAPrefillBackend
     from lightllm.common.attention.backends.gqa import gqa_kv_quant_fields
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -371,11 +371,11 @@ def test_int4_prefill_with_separate_storage(device, monkeypatch):
     owner.req_manager = SimpleNamespace(req_to_token_indexs=torch.arange(8, device=device).view(1, -1))
     owner.is_prefill, owner.batch_size = True, 1
     owner.b1_cu_q_seq_len = owner.b1_cu_kv_seq_len = torch.tensor([0, 2], dtype=torch.int32, device=device)
-    # The layer config a layer creates from the int4 cache, and the attention state of its group.
-    layer_config = GQALayerConfig(
+    # The att config a layer creates from the int4 cache, and the attention state of its group.
+    att_config = GQAAttConfig(
         num_heads=2, num_kv_heads=1, head_dim=64, dtype=torch.float32, **gqa_kv_quant_fields("int4kv", kv_scales, 64)
     )
-    backend = TritonQuantGQAPrefillBackend(layer_config)
+    backend = TritonQuantGQAPrefillBackend(att_config)
     att_metadata = backend.create_att_metadata(owner)
     if device == "cpu":
 
@@ -391,6 +391,6 @@ def test_int4_prefill_with_separate_storage(device, monkeypatch):
         monkeypatch.setattr(ppl_int4kv_copy_kv, "dequantize_int4kv", dequantize)
         monkeypatch.setattr(context_flashattention_nopad, "context_attention_fwd_contiguous_kv", attention)
     q = torch.randn(2, 2, 64, device=device)
-    inputs = GQALayerInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
+    inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
     output = backend.forward(att_metadata, inputs, out=torch.empty_like(q))
     torch.testing.assert_close(output, torch.ones_like(q))

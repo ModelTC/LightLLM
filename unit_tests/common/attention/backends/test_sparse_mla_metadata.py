@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention.backends.sparse_mla import SparseMLALayerConfig, SWASparseMLALayerConfig
+from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig, SWASparseMLAAttConfig
 from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend
 from lightllm.common.attention.backends.sparse_mla.flashmla_swa import FlashMLASWADecodeBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
@@ -18,7 +18,7 @@ TOPK = 2048
 
 def test_flashmla_swa_allocates_separate_metadata_only_for_capture(monkeypatch):
     monkeypatch.setitem(sys.modules, "flash_mla", SimpleNamespace(get_mla_metadata=lambda: (object(), None)))
-    config = SWASparseMLALayerConfig(
+    config = SWASparseMLAAttConfig(
         num_heads=64, v_head_dim=512, softmax_scale=0.1, dtype=torch.bfloat16, compress_ratio=4
     )
     backend = FlashMLASWADecodeBackend(config)
@@ -31,7 +31,7 @@ def test_flashmla_swa_allocates_separate_metadata_only_for_capture(monkeypatch):
 
 
 def fa3_decode(kpool, causal=True):
-    config = SparseMLALayerConfig(
+    config = SparseMLAAttConfig(
         num_heads=16,
         kv_lora_rank=512,
         qk_rope_head_dim=64,

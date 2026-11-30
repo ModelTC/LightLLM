@@ -7,7 +7,7 @@ import torch
 
 from lightllm.common.attention import selector
 from lightllm.common.attention.backend import AttentionBackend
-from lightllm.common.attention.backends.gqa import GQAKVScales, GQALayerConfig
+from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig
 from lightllm.common.basemodel import attention_backend_manager
 from lightllm.common.basemodel.attention_backend_manager import (
     AttentionBackendManager,
@@ -84,12 +84,12 @@ def backend_types(model, phase):
     return tuple(type(backend) for backend in groups.values())
 
 
-def gqa(**fields) -> GQALayerConfig:
-    return GQALayerConfig(**{"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "dtype": torch.bfloat16, **fields})
+def gqa(**fields) -> GQAAttConfig:
+    return GQAAttConfig(**{"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "dtype": torch.bfloat16, **fields})
 
 
-def test_triton_layers_share_one_group_across_layer_configs(monkeypatch):
-    # Gemma4-like: layers differ in head_dim and window, but Triton's metadata preparation ignore the layer config.
+def test_triton_layers_share_one_group_across_att_configs(monkeypatch):
+    # Gemma4-like: layers differ in head_dim and window, but Triton's metadata preparation ignore the att config.
     model = fake_model()
     sliding_config = gqa(sliding_window=(511, 0))
     full_config = LayerAttentionConfig(gqa(head_dim=128), gqa(head_dim=128))
@@ -140,13 +140,13 @@ def test_flashinfer_layers_with_different_head_dims_form_separate_groups():
 
 @pytest.mark.parametrize("backend, groups", [("flashinfer", 2), ("fa3", 1), ("triton", 1)])
 def test_mla_layers_group_by_metadata_configuration(backend, groups):
-    from lightllm.common.attention.backends.mla import MLADecodeLayerConfig, MLAPrefillLayerConfig
+    from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
 
     def mla(scale):
         common = dict(num_heads=16, qk_rope_head_dim=64, softmax_scale=scale, dtype=torch.bfloat16)
         return (
-            MLAPrefillLayerConfig(qk_nope_head_dim=128, v_head_dim=128, **common),
-            MLADecodeLayerConfig(kv_lora_rank=512, **common),
+            MLAPrefillAttConfig(qk_nope_head_dim=128, v_head_dim=128, **common),
+            MLADecodeAttConfig(kv_lora_rank=512, **common),
         )
 
     model = fake_model(llm_prefill_att_backend=[backend], llm_decode_att_backend=[backend])
@@ -155,13 +155,13 @@ def test_mla_layers_group_by_metadata_configuration(backend, groups):
 
 
 def test_sparse_mla_metadata_follow_the_layer_selection():
-    from lightllm.common.attention.backends.sparse_mla import SparseMLALayerConfig
+    from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
     from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend
     from lightllm.common.attention.backends.sparse_mla.flashmla import FP8SparseMLADecodeBackend
 
     def config(**fields):
         fields = {"num_heads": 64, "kv_lora_rank": 512, "qk_rope_head_dim": 0, "softmax_scale": 0.1, **fields}
-        return SparseMLALayerConfig(dtype=torch.bfloat16, **fields)
+        return SparseMLAAttConfig(dtype=torch.bfloat16, **fields)
 
     backend = FA3SparseMLADecodeBackend(config(topk=2048, kpool=4, causal=False))
     assert backend.metadata_group_key[1] == (2048, 4, False)
@@ -174,19 +174,19 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
 
 
 def test_layer_family_selects_its_command_line_argument():
-    from lightllm.common.attention.backends.gdn import GDNLayerConfig
+    from lightllm.common.attention.backends.gdn import GDNAttConfig
 
     model = fake_model(llm_prefill_att_backend=["fa3", "flashqla"])
     assert selector.requested_backend_name(model.args, "prefill", gqa()) == "fa3"
-    linear = GDNLayerConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
+    linear = GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
     assert selector.requested_backend_name(model.args, "prefill", linear) == "flashqla"
     assert selector.requested_backend_name(model.args, "decode", linear) == "auto"
 
 
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("prefill_kernel, flash_len", [("triton", None), ("flashkda", None), ("auto", 2048)])
-def test_kda_prefill_metadata_follows_the_layer_config(monkeypatch, replay, prefill_kernel, flash_len):
-    from lightllm.common.attention.backends.kda import KDALayerConfig
+def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefill_kernel, flash_len):
+    from lightllm.common.attention.backends.kda import KDAAttConfig
     from lightllm.common.attention.backends.kda import recurrent as kda_recurrent
 
     requests = []
@@ -194,7 +194,7 @@ def test_kda_prefill_metadata_follows_the_layer_config(monkeypatch, replay, pref
     monkeypatch.setattr(
         kda_recurrent, "load_flash_kda_fwd", lambda requested, **kwargs: requests.append((requested, kwargs)) or "fwd"
     )
-    config = KDALayerConfig(
+    config = KDAAttConfig(
         4,
         128,
         4,
@@ -232,7 +232,7 @@ class FakeConfig(SimpleNamespace):
 
 
 class FakeBackend(AttentionBackend):
-    def forward(self, att_metadata, layer_inputs, *, out, alloc_func=torch.empty):
+    def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
         return out
 
 
@@ -253,8 +253,8 @@ def fake_backend(backend_name, *, sync=False):
             return FakeAttMetadata(backend=self.name, batch=infer_state)
 
         @classmethod
-        def metadata_config_key(cls, layer_config):
-            return layer_config.key
+        def metadata_config_key(cls, att_config):
+            return att_config.key
 
         requires_cpu_cache_sync = sync
 
@@ -419,7 +419,7 @@ def test_roles_share_the_manager_but_not_backend_instances():
 def test_kv_quant_fields_follow_the_kv_type_and_the_cache_scales(kv_type, scales, expected):
     fields = gqa_kv_quant_fields(kv_type, scales, head_dim=64)
     assert fields == expected
-    GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
+    GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
 
 
 def test_kv_quant_fields_reject_mismatched_caches():
@@ -515,7 +515,7 @@ def test_llama_layer_creates_its_attention_from_its_cache(runtime_start_args):
     model.layers_infer = [llama_layer()]
     ((prefill, decode),) = layer_backends(register_model(model), "draft0", [3])
     expected = gqa(kv_quant="int8_group", kv_quant_group_size=8)
-    assert prefill.layer_config == decode.layer_config == expected
+    assert prefill.att_config == decode.att_config == expected
     assert backend_types(model, "decode")[0].name == "triton_quant_gqa_decode"
 
 
@@ -538,7 +538,7 @@ def test_block_draft_layers_are_not_causal(monkeypatch):
     assert layer.attention_config(model).decode == gqa(causal=False)
 
 
-def test_unsupported_layer_configs_fail_when_the_model_loads(runtime_start_args):
+def test_unsupported_att_configs_fail_when_the_model_loads(runtime_start_args):
     # FlashInfer cannot run the static FP8 per-head cache that only FA3 supports.
     scales = GQAKVScales(torch.ones(2), torch.ones(2))
     model = model_with_state(
@@ -591,7 +591,7 @@ def test_models_with_attention_states_create_their_layers_attention():
 
 @pytest.mark.parametrize("ssm_state_mode, decode", [("native", "triton_gdn_decode"), ("replay", "replay_gdn_decode")])
 def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_start_args, ssm_state_mode, decode):
-    from lightllm.common.attention.backends.gdn import GDNLayerConfig
+    from lightllm.common.attention.backends.gdn import GDNAttConfig
     from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import Qwen3NextTransformerLayerInfer
 
     net = {
@@ -613,10 +613,10 @@ def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_st
     )
     model.layers_infer = [Qwen3NextTransformerLayerInfer(i, net) for i in range(2)]
     ((linear_prefill, linear_decode),) = layer_backends(register_model(model), "draft0", [0])
-    expected = GDNLayerConfig(
+    expected = GDNAttConfig(
         2, 4, 64, 64, 4, "silu", torch.bfloat16, state_draft_capacity=1, use_ssm_replay=ssm_state_mode == "replay"
     )
-    assert linear_prefill.layer_config == linear_decode.layer_config == expected
+    assert linear_prefill.att_config == linear_decode.att_config == expected
     assert {backend.name for backend in backend_types(model, "decode")} == {
         "triton_gqa_decode",
         decode,

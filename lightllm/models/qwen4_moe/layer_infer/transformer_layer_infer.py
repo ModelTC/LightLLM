@@ -1,11 +1,10 @@
 import torch
 
 from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.attention.backends.qsa.config import QSALayerConfig
-from lightllm.common.attention.backends.qsa.execute import QSALayerInputs
+from lightllm.common.attention.backends.qsa.config import QSAAttConfig
+from lightllm.common.attention.backends.qsa.execute import QSAAttControl, QSAAttInputs
 from lightllm.common.attention.backends.qsa.fa3 import qsa_execution_state
 from lightllm.common.basemodel.attention_backend_manager import LayerAttentionConfig
-from lightllm.common.attention.backends.qsa.execute import QSAAttControl
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import grouped_gemma_rmsnorm
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
@@ -27,7 +26,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         if self.is_linear_attention_layer:
             return super().attention_config(model)
         self.qsa_execution = qsa_execution_state(model=model, layer_num=self.layer_num_)
-        config = QSALayerConfig()
+        config = QSAAttConfig()
         return LayerAttentionConfig(prefill=config, decode=config)
 
     def _reduce_linear_output(self, output, infer_state):
@@ -172,7 +171,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         output = self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device)
         backend.forward(
             att_metadata=infer_state.att_metadata[backend.metadata_group_key],
-            layer_inputs=QSALayerInputs(
+            att_inputs=QSAAttInputs(
                 query=query,
                 key=key,
                 value=value,

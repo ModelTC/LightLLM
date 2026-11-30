@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gqa import GQALayerConfig, GQALayerInputs
+from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
 from lightllm.common.attention.backends.gqa.fa3 import (
     FA3GQADecodeBackend,
     FA3DecodeMetadata,
@@ -27,16 +27,16 @@ class FP8Attention:
         self.backend, self.kv_type, self.att_metadata = backend, kv_type, att_metadata
 
     def run(self, *, q, k, v, kv_scales, alloc_func=torch.empty):
-        # The layer config a layer creates from its cache scales when the model loads.
-        layer_config = GQALayerConfig(
+        # The att config a layer creates from its cache scales when the model loads.
+        att_config = GQAAttConfig(
             num_heads=q.shape[1],
             num_kv_heads=k.shape[1],
             head_dim=q.shape[2],
             dtype=q.dtype,
             **gqa_kv_quant_fields(self.kv_type, kv_scales, q.shape[2]),
         )
-        backend = self.backend(layer_config)
-        inputs = GQALayerInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
+        backend = self.backend(att_config)
+        inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
         return backend.forward(self.att_metadata, inputs, out=out, alloc_func=alloc_func)
 

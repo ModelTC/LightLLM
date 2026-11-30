@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from lightllm.common.attention import selector
-from lightllm.common.attention.backends.gdn import GDNLayerConfig
+from lightllm.common.attention.backends.gdn import GDNAttConfig
 from lightllm.common.attention.backends.gdn.triton import (
     ReplayGDNDecodeBackend,
     TritonGDNDecodeBackend,
@@ -22,7 +22,7 @@ import lightllm.utils.backend_validator as backend_validator
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("use_out", [False, True])
 def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, use_out):
-    from lightllm.common.attention.backends.gdn import GDNLayerConfig, GDNLayerInputs
+    from lightllm.common.attention.backends.gdn import GDNAttConfig, GDNAttInputs
     from lightllm.common.attention.backends.gdn.triton import GDNPrefillMetadata
     from lightllm.common.attention.kernels.gdn import causal_conv1d, fused_gdn_gating
 
@@ -34,7 +34,7 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
     monkeypatch.setattr(
         TritonGDNPrefillBackend, "load_chunk_kernel", staticmethod(lambda: lambda **kwargs: (core, final_state))
     )
-    layer_config = GDNLayerConfig(
+    att_config = GDNAttConfig(
         num_k_heads=1,
         num_v_heads=1,
         k_head_dim=2,
@@ -44,7 +44,7 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
         dtype=cache_dtype,
     )
     zeros = torch.zeros((1, 1), dtype=cache_dtype)
-    layer_inputs = GDNLayerInputs(
+    att_inputs = GDNAttInputs(
         mixed_qkv=torch.zeros((1, 6), dtype=cache_dtype),
         a=zeros,
         b=zeros,
@@ -62,7 +62,7 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
     )
     out = torch.full((1, 1, 2), float("nan"), dtype=cache_dtype) if use_out else None
 
-    result = TritonGDNPrefillBackend(layer_config).forward(att_metadata, layer_inputs, out=out)
+    result = TritonGDNPrefillBackend(att_config).forward(att_metadata, att_inputs, out=out)
 
     assert result.data_ptr() == (out if use_out else core).data_ptr()
     assert torch.equal(result, core.squeeze(0))
@@ -152,8 +152,8 @@ def test_triton_prefill_uses_the_in_tree_chunk_kernel():
     assert TritonGDNPrefillBackend(gdn_config()).chunk_gated_delta_rule is fla_chunk.chunk_gated_delta_rule
 
 
-def gdn_config(**fields) -> GDNLayerConfig:
-    return GDNLayerConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16, **fields)
+def gdn_config(**fields) -> GDNAttConfig:
+    return GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16, **fields)
 
 
 def test_auto_selection_validates_flashqla(monkeypatch):

@@ -13,8 +13,8 @@ from lightllm.common.attention_state.full_att.qsa import FP8QSAFullAttentionStat
 from lightllm.utils.device_utils import is_hopper
 from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
-from .config import QSALayerConfig
-from .execute import QSAExecutionState, QSALayerInputs
+from .config import QSAAttConfig
+from .execute import QSAAttInputs, QSAExecutionState
 
 
 def qsa_execution_state(model, layer_num: int) -> QSAExecutionState:
@@ -38,30 +38,30 @@ def qsa_execution_state(model, layer_num: int) -> QSAExecutionState:
     raise RuntimeError(f"Qwen4 layer {layer_num} has no QSA cache")
 
 
-class _QSABackend(AttentionBackend[QSALayerConfig, None, QSALayerInputs]):
+class _QSABackend(AttentionBackend[QSAAttConfig, None, QSAAttInputs]):
     decode = False
     requires_cpu_cache_sync = True
 
     @classmethod
-    def _check_supported(cls, layer_config: QSALayerConfig) -> None:
+    def _check_supported(cls, att_config: QSAAttConfig) -> None:
         if flash_attn_with_kvcache is None or not is_hopper():
             raise NotImplementedError("Qwen4 QSA requires FlashAttention-3 on a Hopper GPU")
 
     def build_att_metadata(self, infer_state) -> None:
         return None
 
-    def forward(self, att_metadata, layer_inputs: QSALayerInputs, *, out, alloc_func=torch.empty):
-        result = layer_inputs.execution.attend(
-            control=layer_inputs.control,
-            query=layer_inputs.query,
-            key=layer_inputs.key,
-            value=layer_inputs.value,
-            batch=layer_inputs.batch,
+    def forward(self, att_metadata, att_inputs: QSAAttInputs, *, out, alloc_func=torch.empty):
+        result = att_inputs.execution.attend(
+            control=att_inputs.control,
+            query=att_inputs.query,
+            key=att_inputs.key,
+            value=att_inputs.value,
+            batch=att_inputs.batch,
             decode=self.decode,
-            max_visible_length=layer_inputs.max_visible_length,
-            tp_world_size=layer_inputs.tp_world_size,
-            tp_rank=layer_inputs.tp_rank,
-            dist_group=layer_inputs.dist_group,
+            max_visible_length=att_inputs.max_visible_length,
+            tp_world_size=att_inputs.tp_world_size,
+            tp_rank=att_inputs.tp_rank,
+            dist_group=att_inputs.dist_group,
         )
         if result.data_ptr() != out.data_ptr():
             out.copy_(result)

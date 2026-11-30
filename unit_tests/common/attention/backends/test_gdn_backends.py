@@ -7,7 +7,7 @@ from functools import partial
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gdn import GDNLayerConfig, GDNLayerInputs
+from lightllm.common.attention.backends.gdn import GDNAttConfig, GDNAttInputs
 from lightllm.common.attention.backends.gdn.flashqla import FlashQLAGDNPrefillBackend
 from lightllm.common.attention.backends.gdn.triton import (
     ReplayGDNDecodeBackend,
@@ -40,7 +40,7 @@ class GDNFamily:
     def __init__(self, mtp_step, shape=None):
         self.shape = shape or GDNShape()
         s = self.shape
-        self.config = GDNLayerConfig(
+        self.config = GDNAttConfig(
             s.hk, s.hv, s.dk, s.dv, s.width, "silu", torch.bfloat16, state_draft_capacity=mtp_step
         )
         self.params = {
@@ -71,8 +71,8 @@ class GDNFamily:
     def token_args(self, tensors, start, end):
         return tensors["mixed_qkv"][start:end], tensors["a"][start:end], tensors["b"][start:end]
 
-    def layer_inputs(self, tensors, conv, ssm, replay_state):
-        return GDNLayerInputs(
+    def att_inputs(self, tensors, conv, ssm, replay_state):
+        return GDNAttInputs(
             **tensors,
             conv_weight=self.params["conv_weight"],
             conv_bias=None,
@@ -141,7 +141,7 @@ FIELDS = ("conv_idx", "ssm_idx", "cu_seqlens", "num_accepted_tokens")
 @pytest.mark.parametrize("dynamic", [False, True], ids=["fixed", "dynamic"])
 def test_decode_backend_rewrites_graph_storage_in_place_per_microbatch(replay, dynamic):
     backend_cls = ReplayGDNDecodeBackend if replay else TritonGDNDecodeBackend
-    config = GDNLayerConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, state_draft_capacity=2, use_ssm_replay=replay)
+    config = GDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, state_draft_capacity=2, use_ssm_replay=replay)
     backend = backend_cls(config)
     first = backend.build_att_metadata(
         _graph_batch([2, 0, 3], [1, 2, 0], dynamic=dynamic, microbatch_index=0, lengths=[3, 1, 2])
@@ -174,7 +174,7 @@ def test_decode_backend_rewrites_graph_storage_in_place_per_microbatch(replay, d
 
 
 def test_replay_decode_without_speculation_keeps_its_row_offsets():
-    config = GDNLayerConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, use_ssm_replay=True)
+    config = GDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, use_ssm_replay=True)
     backend = ReplayGDNDecodeBackend(config)
     batch = decode_batch([2, 0, 3], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True)
     first = backend.build_att_metadata(batch)

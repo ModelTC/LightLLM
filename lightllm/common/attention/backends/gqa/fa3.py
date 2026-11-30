@@ -15,7 +15,7 @@ import triton
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
 from lightllm.utils.envs_utils import enable_env_vars
 from lightllm.utils.log_utils import init_logger
-from . import GQALayerConfig, GQALayerInputs
+from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -143,7 +143,7 @@ def _group_rows(infer_state: InferStateInfo):
     return cu_seqlens_q.int(), cu_seqlens_k.int(), cache_seqlens, att_req_idx
 
 
-def _check_gqa_config(config: GQALayerConfig) -> None:
+def _check_gqa_config(config: GQAAttConfig) -> None:
     if config.dtype not in (torch.float16, torch.bfloat16) or config.head_dim > 256:
         raise NotImplementedError(
             f"FA3 GQA supports FP16/BF16 with head_dim <= 256, got {config.dtype}, {config.head_dim}"
@@ -162,13 +162,13 @@ def _check_gqa_config(config: GQALayerConfig) -> None:
         raise NotImplementedError(f"FA3 GQA with an FP8 cache needs a BF16 model, got {config.dtype}")
 
 
-def _check_inputs(config: GQALayerConfig, layer_inputs: GQALayerInputs) -> None:
-    q, scales = layer_inputs.q, layer_inputs.kv_scales
+def _check_inputs(config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
+    q, scales = att_inputs.q, att_inputs.kv_scales
     assert q.shape[1:] == (config.num_heads, config.head_dim) and q.dtype == config.dtype
-    assert layer_inputs.k_cache.shape[1:] == (config.num_kv_heads, config.head_dim)
+    assert att_inputs.k_cache.shape[1:] == (config.num_kv_heads, config.head_dim)
     assert (
-        layer_inputs.sink_logits is not None
-    ) == config.has_sinks, "sinks must be given exactly when the layer has sinks"
+        att_inputs.sink_logits is not None
+    ) == config.has_sinks, "sinks must be given exactly when the att config has sinks"
     assert (scales is not None) == (config.kv_quant is not None), "kv_scales must be given exactly with kv_quant"
     if scales is not None:
         assert (scales.q_scale is not None) == config.has_q_scale
@@ -178,7 +178,7 @@ def _paged(cache: torch.Tensor, page_size: int) -> torch.Tensor:
     return cache.view(-1, page_size, cache.shape[1], cache.shape[2])
 
 
-def _fp8_attention(config: GQALayerConfig, layer_inputs: GQALayerInputs, att_metadata, out: torch.Tensor) -> None:
+def _fp8_attention(config: GQAAttConfig, att_inputs: GQAAttInputs, att_metadata, out: torch.Tensor) -> None:
     """Quantize q per KV head and run FA3 over the FP8 cache with [requests, kv_heads] descales."""
     from lightllm.common.basemodel.triton_kernel.quantization.q_per_head_fp8_quant import (
         q_per_head_fp8_quant,
@@ -186,9 +186,9 @@ def _fp8_attention(config: GQALayerConfig, layer_inputs: GQALayerInputs, att_met
     )
     from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
-    kv_heads, scales = config.num_kv_heads, layer_inputs.kv_scales
+    kv_heads, scales = config.num_kv_heads, att_inputs.kv_scales
     requests = att_metadata.cache_seqlens.shape[0]
-    q = layer_inputs.q.reshape(layer_inputs.q.shape[0], kv_heads, -1)
+    q = att_inputs.q.reshape(att_inputs.q.shape[0], kv_heads, -1)
     if scales.q_scale is None:
         # Without a static scale, quantize each request's queries with their own per-head scale.
         cu_seqlens_q = att_metadata.cu_seqlens_q
@@ -199,8 +199,8 @@ def _fp8_attention(config: GQALayerConfig, layer_inputs: GQALayerInputs, att_met
 
     flash_attn_with_kvcache(
         q=q.reshape(-1, config.num_heads, config.head_dim),
-        k_cache=_paged(layer_inputs.k_cache, att_metadata.page_size).view(torch.float8_e4m3fn),
-        v_cache=_paged(layer_inputs.v_cache, att_metadata.page_size).view(torch.float8_e4m3fn),
+        k_cache=_paged(att_inputs.k_cache, att_metadata.page_size).view(torch.float8_e4m3fn),
+        v_cache=_paged(att_inputs.v_cache, att_metadata.page_size).view(torch.float8_e4m3fn),
         q_descale=q_scale.view(requests, kv_heads),
         k_descale=scales.k_scale.view(1, kv_heads).expand(requests, kv_heads),
         v_descale=scales.v_scale.view(1, kv_heads).expand(requests, kv_heads),
@@ -217,7 +217,7 @@ def _fp8_attention(config: GQALayerConfig, layer_inputs: GQALayerInputs, att_met
     )
 
 
-class FA3GQAPrefillBackend(AttentionBackend[GQALayerConfig, FA3GQAPrefillMetadata, GQALayerInputs]):
+class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata, GQAAttInputs]):
     """Supports any scale, causal or non-causal attention, one- or two-sided windows and sinks.
 
     A per-head FP8 cache (kv_quant='fp8_per_head') supports the default scale without window or
@@ -227,9 +227,9 @@ class FA3GQAPrefillBackend(AttentionBackend[GQALayerConfig, FA3GQAPrefillMetadat
     name = "fa3_gqa_prefill"
     phase = "prefill"
 
-    def __init__(self, layer_config: GQALayerConfig) -> None:
-        super().__init__(layer_config)
-        if layer_config.bidirectional_image_spans:
+    def __init__(self, att_config: GQAAttConfig) -> None:
+        super().__init__(att_config)
+        if att_config.bidirectional_image_spans:
             from lightllm.utils.neo_fa3_utils import HAS_NEO_FA3, NEO_FA3_INSTALL_HINT
 
             if not HAS_NEO_FA3:
@@ -238,16 +238,16 @@ class FA3GQAPrefillBackend(AttentionBackend[GQALayerConfig, FA3GQAPrefillMetadat
                 )
 
     @classmethod
-    def _check_supported(cls, layer_config: GQALayerConfig) -> None:
-        _check_gqa_config(layer_config)
+    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+        _check_gqa_config(att_config)
 
     @classmethod
-    def metadata_config_key(cls, layer_config: GQALayerConfig):
-        return layer_config.kv_quant
+    def metadata_config_key(cls, att_config: GQAAttConfig):
+        return att_config.kv_quant
 
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         self.page_size = infer_state.page_size
-        if self.layer_config.kv_quant is not None:
+        if self.att_config.kv_quant is not None:
             # TODO: use the cache's page size once FP8 FA3 supports multi-token pages.
             logger.warning(f"FP8 FA3 temporarily uses page size 1 with model page_size={infer_state.page_size}")
             self.page_size = 1
@@ -280,7 +280,7 @@ class FA3GQAPrefillBackend(AttentionBackend[GQALayerConfig, FA3GQAPrefillMetadat
     def forward(
         self,
         att_metadata: FA3GQAPrefillMetadata,
-        layer_inputs: GQALayerInputs,
+        att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -291,16 +291,16 @@ class FA3GQAPrefillBackend(AttentionBackend[GQALayerConfig, FA3GQAPrefillMetadat
         Q/K/V are read-only; out must not overlap them. FA3 manages its own scratch, so forward
         does not call alloc_func.
         """
-        config = self.layer_config
-        _check_inputs(config, layer_inputs)
+        config = self.att_config
+        _check_inputs(config, att_inputs)
         if config.kv_quant is not None:
-            _fp8_attention(config, layer_inputs, att_metadata, out)
+            _fp8_attention(config, att_inputs, att_metadata, out)
             return out
 
         paged_cache = dict(
-            q=layer_inputs.q,
-            k_cache=_paged(layer_inputs.k_cache, att_metadata.page_size),
-            v_cache=_paged(layer_inputs.v_cache, att_metadata.page_size),
+            q=att_inputs.q,
+            k_cache=_paged(att_inputs.k_cache, att_metadata.page_size),
+            v_cache=_paged(att_inputs.v_cache, att_metadata.page_size),
             page_table=att_metadata.page_table,
             cache_seqlens=att_metadata.cache_seqlens,
             cu_seqlens_q=att_metadata.cu_seqlens_q,
@@ -328,7 +328,7 @@ class FA3GQAPrefillBackend(AttentionBackend[GQALayerConfig, FA3GQAPrefillMetadat
             from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
             flash_attn_with_kvcache(
-                **paged_cache, window_size=config.sliding_window, sinks=layer_inputs.sink_logits, out=out
+                **paged_cache, window_size=config.sliding_window, sinks=att_inputs.sink_logits, out=out
             )
         return out
 
@@ -338,9 +338,9 @@ class FA3GQADecodeBackend(FA3GQAPrefillBackend):
     phase = "decode"
 
     @classmethod
-    def _check_supported(cls, layer_config: GQALayerConfig) -> None:
-        _check_gqa_config(layer_config)
-        if layer_config.bidirectional_image_spans:
+    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+        _check_gqa_config(att_config)
+        if att_config.bidirectional_image_spans:
             raise NotImplementedError("bidirectional image spans apply to prefill only")
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> FA3DecodeMetadata:
@@ -349,7 +349,7 @@ class FA3GQADecodeBackend(FA3GQAPrefillBackend):
     def forward(
         self,
         att_metadata: FA3DecodeMetadata,
-        layer_inputs: GQALayerInputs,
+        att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -360,16 +360,16 @@ class FA3GQADecodeBackend(FA3GQAPrefillBackend):
         """
         from lightllm.utils.sgl_utils import flash_attn_with_kvcache_autotune
 
-        config = self.layer_config
-        _check_inputs(config, layer_inputs)
+        config = self.att_config
+        _check_inputs(config, att_inputs)
         if config.kv_quant is not None:
-            _fp8_attention(config, layer_inputs, att_metadata, out)
+            _fp8_attention(config, att_inputs, att_metadata, out)
             return out
 
         flash_attn_with_kvcache_autotune(
-            q=layer_inputs.q,
-            k_cache=_paged(layer_inputs.k_cache, att_metadata.page_size),
-            v_cache=_paged(layer_inputs.v_cache, att_metadata.page_size),
+            q=att_inputs.q,
+            k_cache=_paged(att_inputs.k_cache, att_metadata.page_size),
+            v_cache=_paged(att_inputs.v_cache, att_metadata.page_size),
             page_table=att_metadata.page_table,
             cache_seqlens=att_metadata.cache_seqlens,
             cu_seqlens_q=att_metadata.cu_seqlens_q,
@@ -382,7 +382,7 @@ class FA3GQADecodeBackend(FA3GQAPrefillBackend):
             window_size=config.sliding_window,
             softcap=0.0,
             return_softmax_lse=False,
-            sinks=layer_inputs.sink_logits,
+            sinks=att_inputs.sink_logits,
             out=out,
         )
         return out

@@ -202,7 +202,7 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
         cu_seqlens_k=F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)),
         max_seqlen_q=1,
     )
-    assert decode.layer_config.causal is False
+    assert decode.att_config.causal is False
     projected = torch.bmm(q.transpose(0, 1), kv_b.view(4, 256, 512)[:, :128]).transpose(0, 1)
     expected = []
     for row, length in enumerate(lengths.tolist()):

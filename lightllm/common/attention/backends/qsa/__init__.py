@@ -1,3 +1,3 @@
-from .config import QSALayerConfig
+from .config import QSAAttConfig
 
-__all__ = ["QSALayerConfig"]
+__all__ = ["QSAAttConfig"]

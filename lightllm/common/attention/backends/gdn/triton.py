@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
-from . import GDNLayerConfig, GDNLayerInputs, _split_qkv
+from . import GDNAttConfig, GDNAttInputs, _split_qkv
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -50,13 +50,13 @@ class RecurrentDecodeMetadata:
 
 
 def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
-    """Group decode rows into requests for a GDN or KDA decode backend (its layer config has use_ssm_replay).
+    """Group decode rows into requests for a GDN or KDA decode backend (its att config has use_ssm_replay).
 
     A CUDA graph step keeps derived tensors per (microbatch, batch size), rewritten in place.
     """
     from lightllm.common.attention.kernels.gdn.mtp_state_params import build_dynamic_mtp_linear_att_state_params
 
-    replay = backend.layer_config.use_ssm_replay
+    replay = backend.att_config.use_ssm_replay
     req, rows = infer_state.b_req_idx, infer_state.max_decode_rows_per_request
     if rows == 1:
         # Each row is its own request; replay decode still reads per-request row offsets.
@@ -99,7 +99,7 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
     )
 
 
-def _update_conv_and_pack_decode_inputs(config: GDNLayerConfig, inputs: GDNLayerInputs, conv_idx: torch.Tensor):
+def _update_conv_and_pack_decode_inputs(config: GDNAttConfig, inputs: GDNAttInputs, conv_idx: torch.Tensor):
     from lightllm.common.attention.kernels.gdn.gdn_decode_pack import conv_pack_gdn_decode_inputs
 
     # Fused conv update and q/k/v/gate packing, without materializing the post-conv qkv.
@@ -120,7 +120,7 @@ def _update_conv_and_pack_decode_inputs(config: GDNLayerConfig, inputs: GDNLayer
     )
 
 
-def _mtp_conv(config: GDNLayerConfig, inputs: GDNLayerInputs, att_metadata: RecurrentDecodeMetadata):
+def _mtp_conv(config: GDNAttConfig, inputs: GDNAttInputs, att_metadata: RecurrentDecodeMetadata):
     from lightllm.common.attention.kernels.gdn.causal_conv1d_mtp import causal_conv1d_update
 
     return causal_conv1d_update(
@@ -136,12 +136,12 @@ def _mtp_conv(config: GDNLayerConfig, inputs: GDNLayerInputs, att_metadata: Recu
     )
 
 
-class TritonGDNPrefillBackend(AttentionBackend[GDNLayerConfig, GDNPrefillMetadata, GDNLayerInputs]):
+class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata, GDNAttInputs]):
     name = "triton_gdn_prefill"
     phase = "prefill"
 
-    def __init__(self, layer_config: GDNLayerConfig) -> None:
-        super().__init__(layer_config)
+    def __init__(self, att_config: GDNAttConfig) -> None:
+        super().__init__(att_config)
         # Resolve the chunk kernel at model load so auto-selection can skip unavailable backends.
         try:
             self.chunk_gated_delta_rule = self.load_chunk_kernel()
@@ -155,11 +155,11 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNLayerConfig, GDNPrefillMetadat
         return chunk_gated_delta_rule
 
     @classmethod
-    def metadata_config_key(cls, layer_config: GDNLayerConfig):
-        return layer_config.use_ssm_replay, layer_config.state_draft_capacity
+    def metadata_config_key(cls, att_config: GDNAttConfig):
+        return att_config.use_ssm_replay, att_config.state_draft_capacity
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> GDNPrefillMetadata:
-        req, config = infer_state.b_req_idx, self.layer_config
+        req, config = infer_state.b_req_idx, self.att_config
         # Native state keeps a slot per speculative row; replay state keeps one per request.
         slots_per_request = 1 if config.use_ssm_replay else config.state_draft_capacity + 1
         return GDNPrefillMetadata(
@@ -172,7 +172,7 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNLayerConfig, GDNPrefillMetadat
     def forward(
         self,
         att_metadata: GDNPrefillMetadata,
-        layer_inputs: GDNLayerInputs,
+        att_inputs: GDNAttInputs,
         *,
         out: Optional[torch.Tensor],
         alloc_func: TensorAllocator = torch.empty,
@@ -181,7 +181,7 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNLayerConfig, GDNPrefillMetadat
         from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_fn
         from lightllm.common.attention.kernels.gdn.fused_gdn_gating import fused_gdn_gating
 
-        config, inputs = self.layer_config, layer_inputs
+        config, inputs = self.att_config, att_inputs
         g, beta = fused_gdn_gating(inputs.A_log, inputs.a, inputs.b, inputs.dt_bias)
         conv_states = inputs.conv_states
         if config.state_draft_capacity > 0:
@@ -219,21 +219,21 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNLayerConfig, GDNPrefillMetadat
         return out
 
 
-class TritonGDNDecodeBackend(AttentionBackend[GDNLayerConfig, RecurrentDecodeMetadata, GDNLayerInputs]):
+class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetadata, GDNAttInputs]):
     name = "triton_gdn_decode"
     phase = "decode"
-    # Which state layout the backend runs over; see GDNLayerConfig.use_ssm_replay.
+    # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
     use_ssm_replay = False
 
     @classmethod
-    def _check_supported(cls, layer_config: GDNLayerConfig) -> None:
-        if layer_config.use_ssm_replay != cls.use_ssm_replay:
-            state = "replay" if layer_config.use_ssm_replay else "native"
+    def _check_supported(cls, att_config: GDNAttConfig) -> None:
+        if att_config.use_ssm_replay != cls.use_ssm_replay:
+            state = "replay" if att_config.use_ssm_replay else "native"
             raise NotImplementedError(f"{cls.name} does not run over {state} state")
 
     @classmethod
-    def metadata_config_key(cls, layer_config: GDNLayerConfig):
-        return layer_config.use_ssm_replay
+    def metadata_config_key(cls, att_config: GDNAttConfig):
+        return att_config.use_ssm_replay
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
         return build_recurrent_decode_metadata(self, infer_state)
@@ -241,13 +241,13 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNLayerConfig, RecurrentDecodeMet
     def forward(
         self,
         att_metadata: RecurrentDecodeMetadata,
-        layer_inputs: GDNLayerInputs,
+        att_inputs: GDNAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
     ) -> torch.Tensor:
         """Fill and return out [rows, num_v_heads, v_head_dim]; update the conv and SSM states in place."""
-        config, inputs = self.layer_config, layer_inputs
+        config, inputs = self.att_config, att_inputs
         if att_metadata.max_draft_tokens == 0:
             from lightllm.common.attention.kernels.gdn.third_party_fla.ops.fused_recurrent import (
                 fused_recurrent_gated_delta_rule,
@@ -303,7 +303,7 @@ class ReplayGDNDecodeBackend(TritonGDNDecodeBackend):
     def forward(
         self,
         att_metadata: RecurrentDecodeMetadata,
-        layer_inputs: GDNLayerInputs,
+        att_inputs: GDNAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -314,7 +314,7 @@ class ReplayGDNDecodeBackend(TritonGDNDecodeBackend):
         """
         from lightllm.common.attention.kernels.gdn.replayssm.replay_gdn import replay
 
-        config, inputs = self.layer_config, layer_inputs
+        config, inputs = self.att_config, att_inputs
         assert (
             inputs.replay_state is not None and inputs.logical_layer_id is not None
         ), "replay decode needs replay_state"

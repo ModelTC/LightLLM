@@ -16,13 +16,13 @@ PREFILL_KERNELS = ("triton", "flashkda", "auto")
 
 
 @dataclass(frozen=True)
-class KDALayerConfig:
-    """Static configuration of KDA layers, per rank.
+class KDAAttConfig:
+    """Static configuration of a KDA attention, per rank.
 
     q, k and v each have num_heads heads of head_dim; conv_kernel_size is the conv width. Decay gates
     are clamped below at gate_lower_bound. state_draft_capacity is the speculative depth of the state layout
     (native SSM states keep state_draft_capacity + 1 slots per request). use_ssm_replay=True selects SSM replay state:
-    one SSM slot per request, and decode appends history to KDALayerInputs.replay_state. ssm_dtype is
+    one SSM slot per request, and decode appends history to KDAAttInputs.replay_state. ssm_dtype is
     the dtype of the SSM state.
 
     prefill_kernel chooses FlashKDA for prefill steps: "triton" never uses it, "flashkda" always does
@@ -49,13 +49,13 @@ class KDALayerConfig:
 
 
 @dataclass(frozen=True)
-class KDALayerInputs:
-    """One layer's operands in token (prefill) or row (decode) order.
+class KDAAttInputs:
+    """Operands of one KDA attention call, in token (prefill) or row (decode) order.
 
     mixed_qkv is [tokens, 3 * num_heads * head_dim] before the conv; raw_gate [tokens, num_heads *
     head_dim] and raw_beta [tokens, num_heads] are the raw decay and beta inputs. conv_weight is the
-    merged q/k/v conv weight, A_log and dt_bias the gate parameters. conv_states and ssm_states are the
-    layer's state views, updated in place; a SSM replay decode appends history through replay_state
+    merged q/k/v conv weight, A_log and dt_bias the gate parameters. conv_states and ssm_states are this
+    attention's state views, updated in place; a SSM replay decode appends history through replay_state
     and its storage layer for logical_layer_id instead.
     """
 

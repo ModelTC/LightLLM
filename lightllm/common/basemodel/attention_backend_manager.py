@@ -25,7 +25,7 @@ logger = init_logger(__name__)
 class LayerAttentionConfig:
     """A layer's prefill and decode configuration, as returned by attention_config(model)."""
 
-    # The layer configs of each phase; None for a phase the layer does not attend in.
+    # The att configs of each phase; None for a phase the layer does not attend in.
     prefill: Any
     decode: Any
     # Required backend names override the CLI for their respective phases.
@@ -37,7 +37,7 @@ class AttentionBackendManager:
     """Register each model role's layer backends and prepare their shared metadata each step.
 
     The main model creates one manager and its drafts share it, as with AttentionStateManager. Roles
-    (main, draft0 .. draft35) keep their own backends: identical layer configs share an instance within
+    (main, draft0 .. draft35) keep their own backends: identical att configs share an instance within
     a role, never across roles, because each instance owns its role's cross-step storage. Each phase's
     metadata groups hold the representative instance of each metadata_group_key.
     """
@@ -53,7 +53,7 @@ class AttentionBackendManager:
     def register_backends(self, model: TpPartBaseModel) -> None:
         """Select the backends of the model's layers from their attention_config and register them.
 
-        Runs once per role after KV allocation and before warmup, so unsupported layer configs fail at
+        Runs once per role after KV allocation and before warmup, so unsupported att configs fail at
         load time. A role without attention states (FFN-only drafts) registers no backends.
         """
         role = model.att_state_role
@@ -67,13 +67,13 @@ class AttentionBackendManager:
         selection = selector.BackendSelector(args)
         for layer in model.layers_infer:
             config = layer.attention_config(model)
-            for phase, layer_config, required_backend_name in (
+            for phase, att_config, required_backend_name in (
                 ("prefill", config.prefill, config.prefill_backend_name),
                 ("decode", config.decode, config.decode_backend_name),
             ):
-                if layer_config is None:
+                if att_config is None:
                     continue
-                backend = selection.select(layer_config, phase, required_backend_name)
+                backend = selection.select(att_config, phase, required_backend_name)
                 self._layer_backends[role, phase, layer.layer_num_] = backend
                 groups[phase].setdefault(backend.metadata_group_key, backend)
 
