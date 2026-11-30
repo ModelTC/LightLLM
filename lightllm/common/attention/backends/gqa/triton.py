@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
-from . import GQALayerConfig, GQALayerInputs
+from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -64,7 +64,7 @@ class TritonGQADecodeMetadata:
     b_mark_shared_group: Optional[torch.Tensor] = None
 
 
-def _check_gqa_config(config: GQALayerConfig) -> None:
+def _check_gqa_config(config: GQAAttConfig) -> None:
     if config.head_dim not in (16, 32, 64, 128, 256, 512):
         raise NotImplementedError(f"Triton GQA does not support head_dim={config.head_dim}")
     # The Triton GQA kernels compute 1/sqrt(head_dim) themselves and only look left of the query.
@@ -92,24 +92,24 @@ def _check_gqa_config(config: GQALayerConfig) -> None:
         )
 
 
-def _check_inputs(config: GQALayerConfig, layer_inputs: GQALayerInputs) -> None:
-    q, k = layer_inputs.q, layer_inputs.k_cache
-    assert q.shape[1:] == (config.num_heads, config.head_dim), "q does not match the layer_config"
-    assert q.dtype == config.dtype, "q does not match the layer_config"
-    assert k.shape[1:] == (config.num_kv_heads, config.head_dim), "KV cache does not match the layer_config"
-    # A quantized cache needs a kv_quant layer config and the quantized backends.
-    assert k.dtype == q.dtype and layer_inputs.v_cache.dtype == q.dtype, "Triton GQA needs a KV cache of q's dtype"
-    assert (layer_inputs.alibi_slopes is not None) == config.has_alibi, "alibi_slopes must match has_alibi"
+def _check_inputs(config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
+    q, k = att_inputs.q, att_inputs.k_cache
+    assert q.shape[1:] == (config.num_heads, config.head_dim), "q does not match the att_config"
+    assert q.dtype == config.dtype, "q does not match the att_config"
+    assert k.shape[1:] == (config.num_kv_heads, config.head_dim), "KV cache does not match the att_config"
+    # A quantized cache needs a kv_quant att config and the quantized backends.
+    assert k.dtype == q.dtype and att_inputs.v_cache.dtype == q.dtype, "Triton GQA needs a KV cache of q's dtype"
+    assert (att_inputs.alibi_slopes is not None) == config.has_alibi, "alibi_slopes must match has_alibi"
 
 
-class TritonGQAPrefillBackend(AttentionBackend[GQALayerConfig, TritonGQAPrefillMetadata, GQALayerInputs]):
+class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMetadata, GQAAttInputs]):
     name = "triton_gqa_prefill"
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, layer_config: GQALayerConfig) -> None:
+    def _check_supported(cls, att_config: GQAAttConfig) -> None:
         """Head dimensions 16, 32, 64, 128, 256 and 512 are supported, with softmax_scale 1/sqrt(head_dim)."""
-        _check_gqa_config(layer_config)
+        _check_gqa_config(att_config)
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonGQAPrefillMetadata:
         return TritonGQAPrefillMetadata(
@@ -126,7 +126,7 @@ class TritonGQAPrefillBackend(AttentionBackend[GQALayerConfig, TritonGQAPrefillM
     def forward(
         self,
         att_metadata: TritonGQAPrefillMetadata,
-        layer_inputs: GQALayerInputs,
+        att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -137,12 +137,12 @@ class TritonGQAPrefillBackend(AttentionBackend[GQALayerConfig, TritonGQAPrefillM
         unit head-dimension stride and non-overlapping token/head strides that
         may include padding. K/V may be disjoint slices of shared storage;
         arbitrary strided layouts are not supported. The caller must make q.device
-        the current CUDA device. out must not alias layer_inputs or att_metadata tensors.
+        the current CUDA device. out must not alias att_inputs or att_metadata tensors.
         Prefill needs no scratch and does not call alloc_func.
         """
-        config = self.layer_config
-        _check_inputs(config, layer_inputs)
-        q, k, v = layer_inputs.q, layer_inputs.k_cache, layer_inputs.v_cache
+        config = self.att_config
+        _check_inputs(config, att_inputs)
+        q, k, v = att_inputs.q, att_inputs.k_cache, att_inputs.v_cache
 
         if config.bidirectional_image_spans:
             assert att_metadata.b_image_token_end is not None, "bidirectional image spans need b_image_token_end"
@@ -186,7 +186,7 @@ class TritonGQAPrefillBackend(AttentionBackend[GQALayerConfig, TritonGQAPrefillM
                 v,
                 out,
                 att_metadata.b_req_idx,
-                layer_inputs.alibi_slopes,
+                att_inputs.alibi_slopes,
                 att_metadata.b_q_start_loc,
                 att_metadata.b_seq_len,
                 att_metadata.b_ready_cache_len,
@@ -214,24 +214,24 @@ class TritonGQAPrefillBackend(AttentionBackend[GQALayerConfig, TritonGQAPrefillM
         return out
 
 
-class TritonGQADecodeBackend(AttentionBackend[GQALayerConfig, TritonGQADecodeMetadata, GQALayerInputs]):
+class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetadata, GQAAttInputs]):
     name = "triton_gqa_decode"
     phase = "decode"
 
     @classmethod
-    def _check_supported(cls, layer_config: GQALayerConfig) -> None:
+    def _check_supported(cls, att_config: GQAAttConfig) -> None:
         """Head dimensions 16, 32, 64, 128 and 256 are supported, plus 512 for GQA, with softmax_scale 1/sqrt(head_dim).
 
         GQA (num_heads > num_kv_heads) supports sliding windows (-1, -1) and (left, 0);
         MHA (num_heads == num_kv_heads) supports only (-1, -1).
         """
-        _check_gqa_config(layer_config)
-        if layer_config.bidirectional_image_spans:
+        _check_gqa_config(att_config)
+        if att_config.bidirectional_image_spans:
             raise NotImplementedError("bidirectional image spans apply to prefill only")
-        if layer_config.num_heads == layer_config.num_kv_heads:
-            if layer_config.head_dim == 512:
+        if att_config.num_heads == att_config.num_kv_heads:
+            if att_config.head_dim == 512:
                 raise NotImplementedError("Triton MHA decode does not support head_dim=512")
-            if layer_config.sliding_window != (-1, -1):
+            if att_config.sliding_window != (-1, -1):
                 raise NotImplementedError("sliding_window is not supported by the MHA decode kernel")
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonGQADecodeMetadata:
@@ -265,7 +265,7 @@ class TritonGQADecodeBackend(AttentionBackend[GQALayerConfig, TritonGQADecodeMet
     def forward(
         self,
         att_metadata: TritonGQADecodeMetadata,
-        layer_inputs: GQALayerInputs,
+        att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -276,14 +276,14 @@ class TritonGQADecodeBackend(AttentionBackend[GQALayerConfig, TritonGQADecodeMet
         unit head-dimension stride and non-overlapping token/head strides that
         may include padding. K/V may be disjoint slices of shared storage;
         arbitrary strided layouts are not supported. The caller must make q.device
-        the current CUDA device. out must not alias layer_inputs or att_metadata tensors.
+        the current CUDA device. out must not alias att_inputs or att_metadata tensors.
         K and V must have identical strides.
         Scratch uses alloc_func on q.device. A serving allocator with a cache
         scoped to one device must be used only on that device.
         """
-        config = self.layer_config
-        _check_inputs(config, layer_inputs)
-        q, k, v = layer_inputs.q, layer_inputs.k_cache, layer_inputs.v_cache
+        config = self.att_config
+        _check_inputs(config, att_inputs)
+        q, k, v = att_inputs.q, att_inputs.k_cache, att_inputs.v_cache
         request_tensors = dict(
             req_to_token_indexs=att_metadata.req_to_token_indexs,
             b_req_idx=att_metadata.b_req_idx,
@@ -305,7 +305,7 @@ class TritonGQADecodeBackend(AttentionBackend[GQALayerConfig, TritonGQADecodeMet
                 k,
                 v,
                 out,
-                layer_inputs.alibi_slopes,
+                att_inputs.alibi_slopes,
                 att_metadata.req_to_token_indexs,
                 att_metadata.b_req_idx,
                 att_metadata.b_kv_start_loc,

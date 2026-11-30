@@ -1,4 +1,4 @@
-"""FlashInfer and FA3 MLA backends: numerics, CUDA graph state and supported layer configs."""
+"""FlashInfer and FA3 MLA backends: numerics, CUDA graph state and supported att configs."""
 
 import pytest
 import torch
@@ -7,10 +7,10 @@ from lightllm.common.basemodel.attention_backend_manager import AttentionBackend
 
 from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
 from lightllm.common.attention.backends.mla import (
-    MLADecodeLayerConfig,
-    MLADecodeLayerInputs,
-    MLAPrefillLayerConfig,
-    MLAPrefillLayerInputs,
+    MLADecodeAttConfig,
+    MLADecodeAttInputs,
+    MLAPrefillAttConfig,
+    MLAPrefillAttInputs,
 )
 from lightllm.common.attention.backends.mla.fa3 import FA3MLADecodeBackend, FA3MLAPrefillBackend
 from lightllm.common.attention.backends.mla.flashinfer import FlashInferMLADecodeBackend, FlashInferMLAPrefillBackend
@@ -20,11 +20,11 @@ RANK, ROPE, NOPE, V_DIM, SCALE = 512, 64, 128, 128, 0.1
 
 
 def prefill_config(heads=16, causal=True):
-    return MLAPrefillLayerConfig(heads, NOPE, ROPE, V_DIM, SCALE, torch.bfloat16, causal=causal)
+    return MLAPrefillAttConfig(heads, NOPE, ROPE, V_DIM, SCALE, torch.bfloat16, causal=causal)
 
 
 def decode_config(heads=16, causal=True):
-    return MLADecodeLayerConfig(heads, RANK, ROPE, SCALE, torch.bfloat16, causal=causal)
+    return MLADecodeAttConfig(heads, RANK, ROPE, SCALE, torch.bfloat16, causal=causal)
 
 
 def test_non_causal_mla_is_rejected_except_by_fa3():
@@ -103,7 +103,7 @@ def decode_reference(q_nope, q_rope, cache, token_map, req_ids, lengths):
 def prefill_inputs(lengths, ready, heads=16):
     rows = sum(n - r for n, r in zip(lengths, ready))
     kv_tokens = sum(lengths)
-    return MLAPrefillLayerInputs(
+    return MLAPrefillAttInputs(
         q=torch.randn(rows, heads, NOPE + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(2)),
         k_nope=torch.randn(kv_tokens, heads, NOPE, device="cuda", dtype=torch.bfloat16, generator=gen(3)),
         k_rope=torch.randn(kv_tokens, 1, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(4)),
@@ -159,7 +159,7 @@ def test_decode_matches_reference(backend, page_size):
     q_rope = torch.randn(4, 16, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(3))
     out = torch.empty_like(q_nope)
     att_metadata = backend.create_att_metadata(configure_infer_state(batch, **model_fields(page_size)))
-    backend.forward(att_metadata, MLADecodeLayerInputs(q_nope, q_rope, cache), out=out)
+    backend.forward(att_metadata, MLADecodeAttInputs(q_nope, q_rope, cache), out=out)
     expected = decode_reference(q_nope, q_rope, cache, token_map, req_ids, lengths)
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 
@@ -181,7 +181,7 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
     cache = torch.randn(batch_size * padded, 1, RANK + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(1))
     q_nope = torch.randn(batch_size, num_heads, RANK, device="cuda", dtype=torch.bfloat16, generator=gen(2))
     q_rope = torch.randn(batch_size, num_heads, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(3))
-    inputs = MLADecodeLayerInputs(q_nope, q_rope, cache)
+    inputs = MLADecodeAttInputs(q_nope, q_rope, cache)
     backend = FlashInferMLADecodeBackend(decode_config(num_heads))
     batch_fields = model_fields(page_size, max_seq_len=padded)
     req_ids = list(range(batch_size))
@@ -289,7 +289,7 @@ def test_fa3_decode_groups_speculative_rows_of_a_request():
         backend.create_att_metadata(
             configure_infer_state(make_batch(token_map, req_ids, lengths, rows=2), **model_fields())
         ),
-        MLADecodeLayerInputs(q_nope, q_rope, cache),
+        MLADecodeAttInputs(q_nope, q_rope, cache),
         out=out,
     )
     expected = decode_reference(q_nope, q_rope, cache, token_map, req_ids, lengths)

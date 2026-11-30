@@ -1,6 +1,6 @@
 import torch
 
-from lightllm.common.attention.backends.gqa import GQALayerConfig, GQALayerInputs, gqa_kv_quant_fields
+from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs, gqa_kv_quant_fields
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.basemodel.attention_backend_manager import LayerAttentionConfig, attention_is_causal
 from ...infer_struct import InferStateInfo
@@ -31,11 +31,11 @@ class GQATransformerLayerInferTpl(TransformerLayerInferTpl):
         """This layer's (keys, values) cache views."""
         return state.get_layer_view(logical_layer_id=self.layer_num_)
 
-    def _gqa_config(self, model, **fields) -> GQALayerConfig:
+    def _gqa_config(self, model, **fields) -> GQAAttConfig:
         state = self._gqa_cache_state(model.att_state_manager, model.att_state_role)
         keys, _ = self._gqa_kv_cache(state)
         scales = state.get_layer_kv_scales(self.layer_num_)
-        return GQALayerConfig(
+        return GQAAttConfig(
             num_heads=self.tp_q_head_num_,
             num_kv_heads=keys.shape[1],
             head_dim=self.head_dim_,
@@ -55,9 +55,9 @@ class GQATransformerLayerInferTpl(TransformerLayerInferTpl):
         backend = infer_state.attention_backend_manager.get_backend(infer_state.att_state_role, phase, self.layer_num_)
         state = self._gqa_cache_state(infer_state.att_state_manager, infer_state.att_state_role)
         keys, values = self._gqa_kv_cache(state)
-        config = backend.layer_config
+        config = backend.att_config
         query = q.view(-1, config.num_heads, config.head_dim)
-        inputs = GQALayerInputs(
+        inputs = GQAAttInputs(
             q=query,
             k_cache=keys,
             v_cache=values,

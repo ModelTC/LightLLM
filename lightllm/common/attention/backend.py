@@ -2,15 +2,15 @@
 
 Each type is named for how long it lives:
 
-- LayerConfig: one layer's static attention configuration, fixed when the model loads. An
+- AttConfig: the static configuration of one attention, fixed when the model loads. An
   AttentionBackend instance holds this config.
 - InferStateInfo: request layout and KV cache indices for one forward step.
 - AttentionMetadata: the attention metadata shared by compatible layers in one microbatch. Backends that
   prepare page tables, recurrent indices or wrappers keep them in their metadata.
-- LayerInputs: one layer call's tensors.
+- AttInputs: the tensors of one attention call.
 
 In each phase, one backend instance creates metadata for the layers whose metadata_group_key matches: the
-backend class plus metadata_config_key(layer_config). That instance sets up its storage on first use and
+backend class plus metadata_config_key(att_config). That instance sets up its storage on first use and
 keeps the storage CUDA graphs read.
 
 Attention metadata is built every step, including CUDA graph replay steps. The caller writes the KV cache
@@ -27,9 +27,9 @@ import torch
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
-LayerConfig = TypeVar("LayerConfig")
+AttConfig = TypeVar("AttConfig")
 AttentionMetadata = TypeVar("AttentionMetadata")
-LayerInputs = TypeVar("LayerInputs")
+AttInputs = TypeVar("AttInputs")
 
 
 class GraphMode(enum.Enum):
@@ -55,8 +55,8 @@ class TensorAllocator(Protocol):
         ...
 
 
-class AttentionBackend(ABC, Generic[LayerConfig, AttentionMetadata, LayerInputs]):
-    """Prepare shared metadata once per step and run attention with each layer's operands."""
+class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
+    """Prepare shared metadata once per step and run one attention call."""
 
     # The backend's name in logs and selection errors.
     name: ClassVar[str]
@@ -65,25 +65,25 @@ class AttentionBackend(ABC, Generic[LayerConfig, AttentionMetadata, LayerInputs]
     # Whether its kernels must not overlap CPU cache copies on the GPU.
     requires_cpu_cache_sync: ClassVar[bool] = False
 
-    def __init__(self, layer_config: LayerConfig) -> None:
-        self._check_supported(layer_config)
-        self.layer_config = layer_config
+    def __init__(self, att_config: AttConfig) -> None:
+        self._check_supported(att_config)
+        self.att_config = att_config
         self._runtime_initialized = False
         # Tensors CUDA graphs read, kept at fixed addresses per (microbatch, batch size, name).
         self._graph_tensors: dict[tuple, torch.Tensor] = {}
 
     @classmethod
-    def _check_supported(cls, layer_config: LayerConfig) -> None:
-        """Raise NotImplementedError if this backend cannot run the layer config."""
+    def _check_supported(cls, att_config: AttConfig) -> None:
+        """Raise NotImplementedError if this backend cannot run the att config."""
 
     @classmethod
-    def metadata_config_key(cls, layer_config: LayerConfig) -> Any:
+    def metadata_config_key(cls, att_config: AttConfig) -> Any:
         """Config fields read by init_runtime and build_att_metadata; equal keys share metadata."""
         return None
 
     @cached_property
     def metadata_group_key(self) -> tuple:
-        return type(self), self.metadata_config_key(self.layer_config)
+        return type(self), self.metadata_config_key(self.att_config)
 
     def create_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
         """Create this phase's shared metadata for one microbatch, setting up storage on first use."""
@@ -99,7 +99,7 @@ class AttentionBackend(ABC, Generic[LayerConfig, AttentionMetadata, LayerInputs]
     def build_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
         """Prepare metadata once per compatible set of layers before capture or replay.
 
-        Read only the layer config fields in metadata_config_key. Replay reads captured addresses and launch
+        Read only the att config fields in metadata_config_key. Replay reads captured addresses and launch
         parameters: keep graph storage for each (microbatch, batch size), update its contents in
         place and size launches for graph capacity.
         """
@@ -108,7 +108,7 @@ class AttentionBackend(ABC, Generic[LayerConfig, AttentionMetadata, LayerInputs]
     def forward(
         self,
         att_metadata: AttentionMetadata,
-        layer_inputs: LayerInputs,
+        att_inputs: AttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,

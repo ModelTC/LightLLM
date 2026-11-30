@@ -10,7 +10,7 @@ import torch
 from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.gqa import GQALayerConfig, GQALayerInputs
+from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
 from lightllm.common.attention.backends.gqa.fa3 import FA3GQAPrefillBackend
 from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
 from lightllm.utils import neo_fa3_utils, sgl_utils
@@ -91,7 +91,7 @@ def test_prefill_initializes_paged_kv_metadata_and_forwards_image_ends(monkeypat
     infer_state.req_manager = SimpleNamespace(req_to_token_indexs=req_to_token_indexs)
     infer_state.is_prefill = True
     # Prefill state does not depend on the image spans, so a text layer's backend builds it.
-    text_layer = GQALayerConfig(num_heads=2, num_kv_heads=1, head_dim=16, dtype=torch.bfloat16)
+    text_layer = GQAAttConfig(num_heads=2, num_kv_heads=1, head_dim=16, dtype=torch.bfloat16)
     att_metadata = FA3GQAPrefillBackend(text_layer).create_att_metadata(
         configure_infer_state(infer_state, attention_backend_manager=AttentionBackendManager(), page_size=page_size)
     )
@@ -119,18 +119,18 @@ def test_prefill_initializes_paged_kv_metadata_and_forwards_image_ends(monkeypat
 
     monkeypatch.setattr(neo_fa3_utils, "HAS_NEO_FA3", True)
     monkeypatch.setattr(neo_fa3_utils, "flash_attn_with_kvcache_neo", neo_attention)
-    layer_config = GQALayerConfig(
+    att_config = GQAAttConfig(
         num_heads=2, num_kv_heads=1, head_dim=16, dtype=torch.bfloat16, bidirectional_image_spans=True
     )
-    backend = FA3GQAPrefillBackend(layer_config)
-    actual = backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v), out=torch.empty_like(q))
+    backend = FA3GQAPrefillBackend(att_config)
+    actual = backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=torch.empty_like(q))
     torch.testing.assert_close(actual, output, rtol=0, atol=0)
 
 
 def test_prefill_missing_extension_reports_install_instructions(monkeypatch):
     monkeypatch.setattr(neo_fa3_utils, "HAS_NEO_FA3", False)
-    layer_config = GQALayerConfig(
+    att_config = GQAAttConfig(
         num_heads=2, num_kv_heads=1, head_dim=16, dtype=torch.bfloat16, bidirectional_image_spans=True
     )
     with pytest.raises(NotImplementedError, match="WANDY666/flash-attention"):
-        FA3GQAPrefillBackend(layer_config)
+        FA3GQAPrefillBackend(att_config)

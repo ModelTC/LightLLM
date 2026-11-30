@@ -514,9 +514,9 @@ def test_shared_chunk_kernel_preserves_gdn_natural_log_decay():
 @pytest.mark.parametrize("heads", [16, 64, 128])
 def test_nope_attention_native_512_and_cuda_graph(heads):
     from lightllm.common.attention.backends.sparse_mla import (
-        SparseMLADecodeLayerInputs,
-        SparseMLALayerConfig,
-        SparseMLAPrefillLayerInputs,
+        SparseMLADecodeAttInputs,
+        SparseMLAAttConfig,
+        SparseMLAPrefillAttInputs,
     )
     from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend, FA3SparseMLADecodeMetadata
     from lightllm.common.attention.backends.sparse_mla.flashmla import (
@@ -544,7 +544,7 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         return torch.stack(expected)
 
     expected = reference()
-    layer_config = SparseMLALayerConfig(
+    att_config = SparseMLAAttConfig(
         num_heads=heads,
         kv_lora_rank=512,
         qk_rope_head_dim=0,
@@ -553,10 +553,10 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         topk=indexes.shape[1],
         causal=False,
     )
-    prefill_backend = FlashMLASparsePrefillBackend(layer_config)
+    prefill_backend = FlashMLASparsePrefillBackend(att_config)
     prefill_args = FlashMLASparsePrefillMetadata(mem_index=None, has_cached_prefix=False)
-    prefill_inputs = SparseMLAPrefillLayerInputs(q=q, kv_cache=kv, topk_cache_indices=indexes)
-    decode_backend = FA3SparseMLADecodeBackend(layer_config)
+    prefill_inputs = SparseMLAPrefillAttInputs(q=q, kv_cache=kv, topk_cache_indices=indexes)
+    decode_backend = FA3SparseMLADecodeBackend(att_config)
     cu_seqlens_k = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
     decode_args = FA3SparseMLADecodeMetadata(
         cache_seqlens=lengths,
@@ -564,7 +564,7 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         cu_seqlens_k=cu_seqlens_k,
         max_seqlen_q=1,
     )
-    decode_inputs = SparseMLADecodeLayerInputs(q_nope=q, q_rope=q[..., :0], kv_cache=kv, topk_cache_indices=indexes)
+    decode_inputs = SparseMLADecodeAttInputs(q_nope=q, q_rope=q[..., :0], kv_cache=kv, topk_cache_indices=indexes)
 
     def prefill():
         return prefill_backend.forward(prefill_args, prefill_inputs, out=torch.empty_like(q))

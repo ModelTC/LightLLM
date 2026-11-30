@@ -144,7 +144,7 @@ def test_kpool_verify_and_draft_rewind_match_full_prefill(mtp_step, prefix):
 def test_kda_backend_routes_accepted_conv_and_ssm_states(dynamic, role: str, mode, mtp_step):
     from types import SimpleNamespace
 
-    from unit_tests.models.glm5_next.kda_test_utils import KDAAttention, kda_layer_config, kda_params
+    from unit_tests.models.glm5_next.kda_test_utils import KDAAttention, kda_att_config, kda_params
     from lightllm.common.attention_state.bounded_att.kda.replay_kda_state import (
         ReplayKDAState,
     )
@@ -203,8 +203,8 @@ def test_kda_backend_routes_accepted_conv_and_ssm_states(dynamic, role: str, mod
             expected.append(output.reshape(1, heads, dim))
             expected_ssm[req * width + token] = state[0]
             row += 1
-    layer_config = kda_layer_config(heads=heads, dim=dim, replay=mode == "replay", mtp_step=mtp_step)
-    backend = KDAAttention(layer_config)
+    att_config = kda_att_config(heads=heads, dim=dim, replay=mode == "replay", mtp_step=mtp_step)
+    backend = KDAAttention(att_config)
     resources = AttentionStateManager(request_capacity=4)
     config = ConvSSMStateConfig(
         logical_layer_ids=(0,),

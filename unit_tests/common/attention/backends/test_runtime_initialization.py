@@ -7,11 +7,11 @@ import weakref
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gqa import GQALayerConfig
+from lightllm.common.attention.backends.gqa import GQAAttConfig
 from lightllm.common.attention.backends.gqa import fa3 as gqa_fa3
 from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend, FA3GQAPrefillBackend
 from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecodeBackend, FlashInferGQAPrefillBackend
-from lightllm.common.attention.backends.mla import MLADecodeLayerConfig, MLAPrefillLayerConfig
+from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
 from lightllm.common.attention.backends.mla.fa3 import FA3MLADecodeBackend
 from lightllm.common.attention.backends.mla.flashinfer import FlashInferMLADecodeBackend, FlashInferMLAPrefillBackend
 from lightllm.common.basemodel import attention_backend_manager
@@ -29,8 +29,8 @@ def make_step_state(monkeypatch, **overrides):
     return make_infer_state(b_seq_len=torch.tensor([], dtype=torch.int32), **{**fields, **overrides})
 
 
-def gqa(**fields) -> GQALayerConfig:
-    return GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
+def gqa(**fields) -> GQAAttConfig:
+    return GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
 
 
 MLA_COMMON = dict(num_heads=16, qk_rope_head_dim=64, softmax_scale=0.1, dtype=torch.bfloat16)
@@ -52,7 +52,7 @@ def test_flashinfer_gqa_backends_share_one_workspace_and_mla_has_its_own(monkeyp
 
     fp = init_backend(FlashInferGQAPrefillBackend, gqa(), infer_state).workspace
     fp8 = init_backend(FlashInferGQAPrefillBackend, gqa(kv_quant="fp8_per_tensor"), infer_state).workspace
-    mla_config = MLAPrefillLayerConfig(qk_nope_head_dim=128, v_head_dim=128, **MLA_COMMON)
+    mla_config = MLAPrefillAttConfig(qk_nope_head_dim=128, v_head_dim=128, **MLA_COMMON)
     mla = init_backend(FlashInferMLAPrefillBackend, mla_config, infer_state).workspace
 
     assert fp8 is fp and mla is not fp
@@ -102,7 +102,7 @@ def test_flashinfer_pages_like_the_cache_except_fp8_which_uses_single_token_page
 
 def test_mla_decode_pages_like_the_cache(monkeypatch):
     infer_state = make_step_state(monkeypatch)
-    config = MLADecodeLayerConfig(kv_lora_rank=512, **MLA_COMMON)
+    config = MLADecodeAttConfig(kv_lora_rank=512, **MLA_COMMON)
     assert init_backend(FA3MLADecodeBackend, config, infer_state).page_size == 16
     assert init_backend(FlashInferMLADecodeBackend, config, infer_state).page_size == 16
 

@@ -10,7 +10,7 @@ import lightllm.common.basemodel.attention_backend_manager as attention_groups_m
 import lightllm.common.basemodel.hidden_collector as hidden_collector_module
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from lightllm.common.attention.backends.gqa.fa3 import _group_rows
-from lightllm.common.attention.backends.gqa import GQALayerConfig
+from lightllm.common.attention.backends.gqa import GQAAttConfig
 from lightllm.common.attention.backends.gqa.triton import TritonGQADecodeBackend
 from lightllm.models import get_draft_model_class
 from lightllm.models.qwen3_eagle.layer_weights.transformer_layer_weight import Qwen3EagleTransformerLayerWeight
@@ -85,7 +85,7 @@ def test_triton_mtp_decode_step_builds_group_markers():
     )
     # Fixed-layout speculative decode: three rows per request.
     infer_state.max_decode_rows_per_request = 3
-    config = GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
+    config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
     att_metadata = TritonGQADecodeBackend(config).build_att_metadata(infer_state)
 
     assert att_metadata.b_mark_shared_group.cpu().tolist() == [0, 2, 1, 1]

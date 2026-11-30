@@ -30,9 +30,9 @@ SLOTS, TOPK_WIDTH, SCALE = 8192, 2176, 0.0625
 def make_backend():
     """A GLM-5 FP8 layer group's decode backend."""
     pytest.importorskip("flash_mla")
-    from unit_tests.models.glm5_next.test_fp8_kv import _layer_config
+    from unit_tests.models.glm5_next.test_fp8_kv import _att_config
 
-    config = _layer_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), SCALE)
+    config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), SCALE)
     return FP8SparseMLADecodeBackend(config)
 
 

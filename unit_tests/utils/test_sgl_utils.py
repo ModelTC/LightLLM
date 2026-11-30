@@ -97,7 +97,7 @@ def test_fa3_runtime_matches_cached_config_by_actual_length(monkeypatch):
 
 @pytest.mark.parametrize("page_size, actual_kv_len", [(1, 8192), (16, 8191), (256, 8192)])
 def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, page_size, actual_kv_len):
-    from lightllm.common.attention.backends.gqa import GQALayerConfig, GQALayerInputs
+    from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
     from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend
     from lightllm.common.basemodel.triton_kernel import fa3_utils
     from lightllm.utils import sgl_utils
@@ -114,8 +114,8 @@ def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, pa
     infer_state.b_seq_len = torch.tensor([4096, actual_kv_len], dtype=torch.int32)
     infer_state.b1_cu_q_seq_len = torch.tensor([0, 1, 2], dtype=torch.int32)
     infer_state.b1_cu_kv_seq_len = torch.tensor([0, 4096, 4096 + actual_kv_len], dtype=torch.int32)
-    layer_config = GQALayerConfig(num_heads=4, num_kv_heads=2, head_dim=8, dtype=torch.bfloat16)
-    backend = FA3GQADecodeBackend(layer_config)
+    att_config = GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=8, dtype=torch.bfloat16)
+    backend = FA3GQADecodeBackend(att_config)
     backend.page_size = page_size
     infer_state.max_decode_rows = 2
     infer_state.model_max_seq_len = graph_capacity
@@ -137,7 +137,7 @@ def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, pa
     monkeypatch.setattr(sgl_utils, "flash_attn_with_kvcache_autotune", attention)
     q = torch.empty(2, 4, 8, dtype=torch.bfloat16)
     cache = torch.empty(page_size, 2, 8, dtype=torch.bfloat16)
-    backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=cache, v_cache=cache), out=torch.empty_like(q))
+    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=cache, v_cache=cache), out=torch.empty_like(q))
     assert calls[0]["max_seqlen_k"] == actual_kv_len
     assert calls[0]["page_table"].shape == (2, 32768 // page_size)
 

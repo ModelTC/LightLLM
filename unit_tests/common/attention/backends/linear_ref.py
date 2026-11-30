@@ -212,7 +212,7 @@ def run_prefill_then_decode(family, *, replay, mtp_step, dynamic, prefill_backen
     tensors = family.make_inputs(rows)
     step = prefill_backend.create_att_metadata(prefill_batch(REQS, lengths, ready))
     out = family.alloc_out(rows)
-    prefill_backend.forward(step, family.layer_inputs(_clones(tensors), conv, ssm, state if replay else None), out=out)
+    prefill_backend.forward(step, family.att_inputs(_clones(tensors), conv, ssm, state if replay else None), out=out)
     start = 0
     for i, (ref, n) in enumerate(zip(refs, lengths)):
         expected = ref.run(family.token_fn, *family.token_args(tensors, start, start + n))
@@ -229,9 +229,7 @@ def run_prefill_then_decode(family, *, replay, mtp_step, dynamic, prefill_backen
         step = decode_backend.create_att_metadata(batch)
         out = family.alloc_out(batch.batch_size)
         # A replay decode backend advances the replay cursors itself after the last layer.
-        decode_backend.forward(
-            step, family.layer_inputs(_clones(tensors), conv, ssm, state if replay else None), out=out
-        )
+        decode_backend.forward(step, family.att_inputs(_clones(tensors), conv, ssm, state if replay else None), out=out)
         start = 0
         for i, (ref, n) in enumerate(zip(refs, step_lengths)):
             expected = ref.run(family.token_fn, *family.token_args(tensors, start, start + n))

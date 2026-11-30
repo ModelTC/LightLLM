@@ -5,7 +5,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.kda import KDALayerConfig
+from lightllm.common.attention.backends.kda import KDAAttConfig
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import chunk_kda_with_fused_gate
 from lightllm.common.attention.kernels.kda.kda_prefill import kda_prefill
@@ -31,8 +31,8 @@ def make_model(backend="flashkda"):
     return model
 
 
-def layer_config(model) -> KDALayerConfig:
-    """The layer config a GLM-5 KDA layer of model creates from the server arguments."""
+def att_config(model) -> KDAAttConfig:
+    """The att config a GLM-5 KDA layer of model creates from the server arguments."""
     from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
 
     linear = model.config["linear_attn_config"]
@@ -46,7 +46,7 @@ def layer_config(model) -> KDALayerConfig:
 
 
 def kda_attention(model) -> KDAAttention:
-    return KDAAttention(layer_config(model))
+    return KDAAttention(att_config(model))
 
 
 def flash_kda_fwd(model):
@@ -70,7 +70,7 @@ def test_flashkda_selected_for_native_and_replay(flash_module, mode):
     model.args.ssm_state_mode = mode
     attention = kda_attention(model)
     assert attention.flash_kda_fwd is flash_module.fwd
-    assert attention.layer_config.num_heads == 2 and attention.layer_config.use_ssm_replay == (mode == "replay")
+    assert attention.att_config.num_heads == 2 and attention.att_config.use_ssm_replay == (mode == "replay")
 
 
 @pytest.mark.parametrize("backends", [["auto"], ["auto", "auto"], ["auto", "triton"]])
@@ -185,7 +185,7 @@ def test_fp8_sparse_kv_does_not_change_kda_selection(flash_module):
 
 def test_invalid_kda_backend_is_rejected():
     with pytest.raises(ValueError, match="prefill_kernel must be one of"):
-        layer_config(make_model("flashqla"))
+        att_config(make_model("flashqla"))
 
 
 def test_cli_accepts_flashkda_prefill():
@@ -426,7 +426,7 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
     triton_model = make_model("triton")
     triton_model.args.ssm_state_mode = mode
     triton_backend = kda_attention(triton_model)
-    config = backend.layer_config
+    config = backend.att_config
     heads, dim, channels = config.num_heads, config.head_dim, config.num_heads * config.head_dim * 3
     opts = dict(device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(channels, 4, **opts) * 0.125

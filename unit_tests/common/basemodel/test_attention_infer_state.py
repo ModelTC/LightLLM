@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gdn import GDNLayerConfig
+from lightllm.common.attention.backends.gdn import GDNAttConfig
 from lightllm.common.attention.backends.gdn.triton import TritonGDNDecodeBackend
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
@@ -117,7 +117,7 @@ def test_recurrent_decode_reads_each_roles_live_acceptance_index(make_model):
     model_input.b_req_idx = torch.tensor([2, 2, 2, 4, 4, 4], dtype=torch.int32)
     for model in models:
         role = model.att_state_role
-        backend = TritonGDNDecodeBackend(GDNLayerConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16))
+        backend = TritonGDNDecodeBackend(GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16))
         manager.group_backends[role]["decode"] = {backend.metadata_group_key: backend}
         for _ in range(2):
             infer = model._create_inferstate(model_input)

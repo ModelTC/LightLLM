@@ -1,4 +1,4 @@
-"""The selector chooses an implementation per layer config and phase, skipping implementations that reject it."""
+"""The selector chooses an implementation per att config and phase, skipping implementations that reject it."""
 
 import dataclasses
 from datetime import timedelta
@@ -10,11 +10,11 @@ import pytest
 import torch
 
 from lightllm.common.attention import selector
-from lightllm.common.attention.backends.gqa import GQALayerConfig
+from lightllm.common.attention.backends.gqa import GQAAttConfig
 
 
-def gqa(**fields) -> GQALayerConfig:
-    return GQALayerConfig(**{"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "dtype": torch.bfloat16, **fields})
+def gqa(**fields) -> GQAAttConfig:
+    return GQAAttConfig(**{"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "dtype": torch.bfloat16, **fields})
 
 
 def recorder(passing=("fa3", "flashinfer", "triton")):
@@ -78,7 +78,7 @@ def test_named_implementation_is_used_without_validation(phase, name):
     validated, validate = recorder(passing=())
     backend = selector.select(gqa(), phase, name, validate=validate)
     assert backend.name == f"{name}_gqa_{phase}"
-    assert backend.layer_config == gqa()
+    assert backend.att_config == gqa()
     assert validated == []
 
 
@@ -186,7 +186,7 @@ def test_auto_reports_all_rejected_backends():
 
 
 def _select_with_missing_flashqla(rank, store):
-    from lightllm.common.attention.backends.gdn import GDNLayerConfig
+    from lightllm.common.attention.backends.gdn import GDNAttConfig
     from lightllm.common.attention.backends.gdn.flashqla import FlashQLAGDNPrefillBackend
 
     torch.distributed.init_process_group(
@@ -203,7 +203,7 @@ def _select_with_missing_flashqla(rank, store):
             torch.distributed.barrier()
             return True
 
-        config = GDNLayerConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
+        config = GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
         with patch.object(FlashQLAGDNPrefillBackend, "load_chunk_kernel", staticmethod(load_kernel)):
             choice = selector.select(config, "prefill", "auto", validate=validate)
         assert choice.name == "triton_gdn_prefill"
@@ -231,29 +231,29 @@ def test_every_registered_backend_runs_in_the_phase_it_is_registered_for():
 
 
 def test_a_backend_registered_for_the_other_phase_is_rejected(monkeypatch):
-    family = selector._REGISTRY[GQALayerConfig]
+    family = selector._REGISTRY[GQAAttConfig]
     swapped = dataclasses.replace(family, backend_paths={"decode": family.backend_paths["prefill"]})
-    monkeypatch.setitem(selector._REGISTRY, GQALayerConfig, swapped)
+    monkeypatch.setitem(selector._REGISTRY, GQAAttConfig, swapped)
     with pytest.raises(TypeError, match="triton_gqa_prefill is a prefill backend, registered for decode"):
         selector.select(gqa(), "decode", "triton")
 
 
-def test_unregistered_layer_config_type_is_rejected():
+def test_unregistered_att_config_type_is_rejected():
     with pytest.raises(NotImplementedError, match="no attention implementations"):
         selector.select(object(), "prefill", "auto")
 
 
-def test_mla_phases_have_their_own_layer_config_types():
-    from lightllm.common.attention.backends.mla import MLADecodeLayerConfig, MLAPrefillLayerConfig
+def test_mla_phases_have_their_own_att_config_types():
+    from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
 
     common = dict(num_heads=16, qk_rope_head_dim=64, softmax_scale=0.1, dtype=torch.bfloat16)
-    prefill = MLAPrefillLayerConfig(qk_nope_head_dim=128, v_head_dim=128, **common)
-    decode = MLADecodeLayerConfig(kv_lora_rank=512, **common)
+    prefill = MLAPrefillAttConfig(qk_nope_head_dim=128, v_head_dim=128, **common)
+    decode = MLADecodeAttConfig(kv_lora_rank=512, **common)
     assert selector.select(prefill, "prefill", "flashinfer").name == "flashinfer_mla_prefill"
     assert selector.select(decode, "decode", "fa3").name == "fa3_mla_decode"
     triton = selector.select(decode, "decode", "triton")
     assert triton.name == "triton_mla_decode"
-    assert triton.layer_config is decode
+    assert triton.att_config is decode
     assert selector.auto_priority(decode, "decode", 1) == ("fa3", "flashinfer", "triton")
     with pytest.raises(ValueError, match="no decode attention implementations"):
         selector.select(prefill, "decode", "triton")
@@ -269,9 +269,9 @@ def test_mla_phases_have_their_own_layer_config_types():
     ],
 )
 def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(kv_cache_format, rope, expected):
-    from lightllm.common.attention.backends.sparse_mla import SparseMLALayerConfig
+    from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
 
-    config = SparseMLALayerConfig(
+    config = SparseMLAAttConfig(
         num_heads=64,
         kv_lora_rank=512,
         qk_rope_head_dim=rope,
@@ -298,9 +298,9 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
 
 
 def test_att_backend_names_each_family_and_phase_and_wins_over_the_deprecated_flags():
-    from lightllm.common.attention.backends.gdn import GDNLayerConfig
+    from lightllm.common.attention.backends.gdn import GDNAttConfig
 
-    gdn = GDNLayerConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
+    gdn = GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
     args = SimpleNamespace(
         att_backend={"gqa.prefill": "flashinfer", "gdn.prefill": "flashqla"},
         llm_prefill_att_backend=["fa3", "triton"],
@@ -316,9 +316,9 @@ def test_att_backend_names_each_family_and_phase_and_wins_over_the_deprecated_fl
 
 @pytest.mark.parametrize("phase", selector.PHASES)
 def test_swa_sparse_mla_accepts_explicit_flashmla_and_the_legacy_alias(phase):
-    from lightllm.common.attention.backends.sparse_mla import SWASparseMLALayerConfig
+    from lightllm.common.attention.backends.sparse_mla import SWASparseMLAAttConfig
 
-    config = SWASparseMLALayerConfig(64, 512, 0.1, torch.bfloat16)
+    config = SWASparseMLAAttConfig(64, 512, 0.1, torch.bfloat16)
     explicit = selector.select(config, phase, "flashmla")
     legacy = selector.select(config, phase, "flashmla_sparse")
     assert type(explicit) is type(legacy)
@@ -358,9 +358,9 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
 
 @pytest.mark.parametrize("replay, decode", [(False, "triton_gdn_decode"), (True, "replay_gdn_decode")])
 def test_linear_attention_takes_triton_without_validation_and_follows_the_state_kind(replay, decode):
-    from lightllm.common.attention.backends.gdn import GDNLayerConfig
+    from lightllm.common.attention.backends.gdn import GDNAttConfig
 
-    config = GDNLayerConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16, use_ssm_replay=replay)
+    config = GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16, use_ssm_replay=replay)
     # Linear families read the second value of the deprecated --llm_{prefill,decode}_att_backend flags.
     args = SimpleNamespace(llm_prefill_att_backend=["fa3", "triton"], llm_decode_att_backend=["fa3"])
     assert selector.requested_backend_name(args, "prefill", config) == "triton"
@@ -388,12 +388,12 @@ def _imports(module):
 @pytest.mark.parametrize("name", ["triton", "flashkda"])
 @pytest.mark.parametrize("replay", [False, True])
 def test_flashkda_names_the_kda_backends_of_the_state_kind(monkeypatch, name, replay):
-    from lightllm.common.attention.backends.kda import KDALayerConfig
+    from lightllm.common.attention.backends.kda import KDAAttConfig
     from lightllm.common.attention.backends.kda import recurrent as kda_recurrent
 
     # A requested FlashKDA must load at construction; pretend it does.
     monkeypatch.setattr(kda_recurrent, "import_flash_kda_fwd", lambda: None)
-    config = KDALayerConfig(4, 128, 4, -5.0, torch.bfloat16, use_ssm_replay=replay, prefill_kernel=name)
+    config = KDAAttConfig(4, 128, 4, -5.0, torch.bfloat16, use_ssm_replay=replay, prefill_kernel=name)
     expected = "replay_kda_prefill" if replay else "kda_prefill"
     assert selector.select(config, "prefill", name).name == expected
     with pytest.raises(ValueError, match="not available"):

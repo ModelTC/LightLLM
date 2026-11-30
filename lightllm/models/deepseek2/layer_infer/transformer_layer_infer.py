@@ -4,10 +4,10 @@ import torch
 import triton
 from lightllm.models.deepseek2.layer_weights.transformer_layer_weight import Deepseek2TransformerLayerWeight
 from lightllm.common.attention.backends.mla import (
-    MLADecodeLayerConfig,
-    MLADecodeLayerInputs,
-    MLAPrefillLayerConfig,
-    MLAPrefillLayerInputs,
+    MLADecodeAttConfig,
+    MLADecodeAttInputs,
+    MLAPrefillAttConfig,
+    MLAPrefillAttInputs,
 )
 from lightllm.common.basemodel.attention_backend_manager import LayerAttentionConfig, attention_is_causal
 from lightllm.models.deepseek2.triton_kernel.sample_kv import sample_kv
@@ -98,8 +98,8 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             causal=attention_is_causal(model),
         )
         return LayerAttentionConfig(
-            MLAPrefillLayerConfig(qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, **common),
-            MLADecodeLayerConfig(kv_lora_rank=self.kv_lora_rank, **common),
+            MLAPrefillAttConfig(qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, **common),
+            MLADecodeAttConfig(kv_lora_rank=self.kv_lora_rank, **common),
         )
 
     def _context_attention_kernel(
@@ -119,7 +119,7 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         )
         return backend.forward(
             infer_state.att_metadata[backend.metadata_group_key],
-            MLAPrefillLayerInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
+            MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
             out=self.alloc_tensor((q.shape[0], q.shape[1], v.shape[-1]), dtype=q.dtype, device=q.device),
             alloc_func=self.alloc_tensor,
         )
@@ -140,7 +140,7 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         )
         return backend.forward(
             infer_state.att_metadata[backend.metadata_group_key],
-            MLADecodeLayerInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv),
+            MLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv),
             out=self.alloc_tensor(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device),
             alloc_func=self.alloc_tensor,
         )

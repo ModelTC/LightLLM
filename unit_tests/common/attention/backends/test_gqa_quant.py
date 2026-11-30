@@ -6,7 +6,7 @@ import torch
 from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
 
 from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
-from lightllm.common.attention.backends.gqa import GQAKVScales, GQALayerConfig, GQALayerInputs
+from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig, GQAAttInputs
 from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend, FA3GQAPrefillBackend
 from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecodeBackend, FlashInferGQAPrefillBackend
 from lightllm.common.attention.backends.gqa.triton import TritonGQADecodeBackend, TritonGQAPrefillBackend
@@ -20,7 +20,7 @@ LENGTHS, READY, REQ_IDS = [33, 9, 259], [16, 5, 128], [2, 0, 1]
 
 
 def config(**fields):
-    return GQALayerConfig(num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=DIM, dtype=torch.bfloat16, **fields)
+    return GQAAttConfig(num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=DIM, dtype=torch.bfloat16, **fields)
 
 
 @pytest.mark.parametrize(
@@ -33,7 +33,7 @@ def config(**fields):
         (dict(kv_quant="fp8_per_tensor", has_q_scale=True), "has_q_scale applies only"),
     ],
 )
-def test_layer_config_rejects_malformed_kv_quant(fields, match):
+def test_att_config_rejects_malformed_kv_quant(fields, match):
     with pytest.raises(ValueError, match=match):
         config(**fields)
 
@@ -49,13 +49,13 @@ def test_layer_config_rejects_malformed_kv_quant(fields, match):
 )
 def test_backends_accept_exactly_their_kv_quant_kinds(backend_classes, supported):
     for kind in (None, "fp8_per_tensor", "fp8_per_head", "int8_group", "int4_group"):
-        layer_config = config(kv_quant=kind, kv_quant_group_size=8 if kind and kind.endswith("group") else None)
+        att_config = config(kv_quant=kind, kv_quant_group_size=8 if kind and kind.endswith("group") else None)
         for backend_cls in backend_classes:
             if kind in supported:
-                backend_cls(layer_config)
+                backend_cls(att_config)
             else:
                 with pytest.raises(NotImplementedError):
-                    backend_cls(layer_config)
+                    backend_cls(att_config)
 
 
 def test_fa3_fp8_rejects_window_and_sinks():
@@ -66,12 +66,12 @@ def test_fa3_fp8_rejects_window_and_sinks():
 
 def test_fa3_fp8_needs_a_bf16_model():
     # FA3 writes FP8 attention output only as BF16, so an FP16 model would get BF16 activations.
-    layer_config = GQALayerConfig(
+    att_config = GQAAttConfig(
         num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=DIM, dtype=torch.float16, kv_quant="fp8_per_head"
     )
     for backend_cls in (FA3GQAPrefillBackend, FA3GQADecodeBackend):
         with pytest.raises(NotImplementedError, match="BF16 model"):
-            backend_cls(layer_config)
+            backend_cls(att_config)
     FA3GQADecodeBackend(config(kv_quant="fp8_per_head"))
 
 
@@ -165,7 +165,7 @@ def test_triton_group_quant_matches_dequantized_reference(bits, prefill):
     )
     q = queries(prefill)
     out = torch.empty_like(q)
-    assert backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out) is out
+    assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out) is out
     torch.testing.assert_close(
         out.float(), reference(q, k_ref, v_ref, token_map, prefill=prefill), atol=0.03, rtol=0.03
     )
@@ -207,7 +207,7 @@ def test_fa3_fp8_per_head_matches_dequantized_reference(static_q, prefill):
     q = queries(prefill)
     out = torch.empty_like(q)
     scales = GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale)
-    backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
     k_ref = k.view(torch.float8_e4m3fn).float() * k_scale[None, :, None]
     v_ref = v.view(torch.float8_e4m3fn).float() * v_scale[None, :, None]
     # q is quantized to FP8 as well, so compare against the full-precision reference loosely.
@@ -236,7 +236,7 @@ def test_flashinfer_fp8_per_tensor_matches_dequantized_reference(prefill):
     q = queries(prefill)
     out = torch.empty_like(q)
     scales = GQAKVScales(k_scale=0.03, v_scale=0.05)
-    backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
     k_ref, v_ref = k.view(torch.float8_e4m3fn).float() * 0.03, v.view(torch.float8_e4m3fn).float() * 0.05
     torch.testing.assert_close(
         out.float(), reference(q, k_ref, v_ref, token_map, prefill=prefill), atol=0.03, rtol=0.03
@@ -262,4 +262,4 @@ def test_unquantized_triton_rejects_a_quantized_cache(prefill):
     att_metadata = backend.build_att_metadata(make_batch(token_map, prefill=prefill))
     q = queries(prefill)
     with pytest.raises(AssertionError, match="KV cache of q's dtype"):
-        backend.forward(att_metadata, GQALayerInputs(q, k, v), out=torch.empty_like(q))
+        backend.forward(att_metadata, GQAAttInputs(q, k, v), out=torch.empty_like(q))

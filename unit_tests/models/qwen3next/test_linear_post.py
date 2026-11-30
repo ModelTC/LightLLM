@@ -11,7 +11,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 TOKENS, HEADS, DIM = 5, 4, 128
 
 
-@pytest.mark.parametrize("gate_rank", [2, 3], ids=["graph_wrapper_2d", "layer_inputs_3d"])
+@pytest.mark.parametrize("gate_rank", [2, 3], ids=["graph_wrapper_2d", "att_inputs_3d"])
 def test_gate_reaches_the_norm_without_a_copy(gate_rank):
     torch.manual_seed(0)
     # The gate is a column slice of the packed input projection, as both callers pass it.

@@ -9,11 +9,11 @@ import torch
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.basemodel.attention_backend_manager import LayerAttentionConfig
 from lightllm.common.attention import selector
-from lightllm.common.attention.backends.kda import KDALayerConfig, KDALayerInputs
+from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
 from lightllm.common.attention.backends.sparse_mla import (
-    SparseMLADecodeLayerInputs,
-    SparseMLALayerConfig,
-    SparseMLAPrefillLayerInputs,
+    SparseMLADecodeAttInputs,
+    SparseMLAAttConfig,
+    SparseMLAPrefillAttInputs,
 )
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
@@ -84,7 +84,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             return LayerAttentionConfig(config, config)
         # NoPE sparse MLA: absorbed queries attend to the indexer's selected latent slots, which it
         # restricts to visible keys.
-        config = SparseMLALayerConfig(
+        config = SparseMLAAttConfig(
             num_heads=self.tp_q_head_num_,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=0,
@@ -248,7 +248,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             layer_weight=layer_weight,
         )
         del infer_state.get_topk_indices_params
-        inputs = SparseMLAPrefillLayerInputs(
+        inputs = SparseMLAPrefillAttInputs(
             q=q,
             kv_cache=self._sparse_kv_cache(infer_state),
             topk_cache_indices=topk_cache_indices,
@@ -343,7 +343,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             layer_weight=layer_weight,
         )
         del infer_state.get_topk_indices_params
-        inputs = SparseMLADecodeLayerInputs(
+        inputs = SparseMLADecodeAttInputs(
             q_nope=q_nope,
             q_rope=q_nope[..., :0],
             kv_cache=self._sparse_kv_cache(infer_state),
@@ -388,11 +388,11 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         raw_decay_gate, raw_output_gate = layer_weight.project_kda_fg_b(decay_gate_hidden, output_gate_hidden)
         return qkv, raw_decay_gate, beta_logits, raw_output_gate
 
-    def _kda_config(self, model) -> KDALayerConfig:
+    def _kda_config(self, model) -> KDAAttConfig:
         linear = self.network_config_["linear_attn_config"]
         assert linear["num_heads"] % self.tp_world_size_ == 0
         args = model.args
-        return KDALayerConfig(
+        return KDAAttConfig(
             num_heads=self.tp_linear_num_heads,
             head_dim=self.linear_head_dim,
             conv_kernel_size=linear["short_conv_kernel_size"],
@@ -405,13 +405,13 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             prefill_kernel=selector.requested_backend_name(args, "prefill", "kda"),
         )
 
-    def _kda_layer_inputs(self, mixed_qkv, raw_gate, raw_beta, infer_state, layer_weight) -> KDALayerInputs:
+    def _kda_att_inputs(self, mixed_qkv, raw_gate, raw_beta, infer_state, layer_weight) -> KDAAttInputs:
         """Gather the layer's KDA operands, parameters and recurrent state views."""
         state = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role, state_type_filter="kda", logical_layer_id=self.layer_num_
         )
         conv_states, ssm_states = state.get_layer_view(logical_layer_id=self.layer_num_)
-        return KDALayerInputs(
+        return KDAAttInputs(
             mixed_qkv=mixed_qkv,
             raw_gate=raw_gate,
             raw_beta=raw_beta,
@@ -424,7 +424,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             logical_layer_id=self.layer_num_,
         )
 
-    def _kda_attention(self, inputs: KDALayerInputs, infer_state, *, prefill: bool, out=None) -> torch.Tensor:
+    def _kda_attention(self, inputs: KDAAttInputs, infer_state, *, prefill: bool, out=None) -> torch.Tensor:
         x = inputs.mixed_qkv
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role, "prefill" if prefill else "decode", self.layer_num_
@@ -490,7 +490,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
 
         def kda_prefill_func(new_infer_state):
             # The replayed step's own attention state, built by model._create_inferstate().
-            inputs = self._kda_layer_inputs(_mixed_qkv, _raw_decay_gate, _beta_logits, new_infer_state, layer_weight)
+            inputs = self._kda_att_inputs(_mixed_qkv, _raw_decay_gate, _beta_logits, new_infer_state, layer_weight)
             self._kda_attention(inputs, new_infer_state, prefill=True, out=_output)
 
         infer_state.prefill_cuda_graph_add_cpu_runnning_func(
@@ -514,7 +514,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
                 layer_weight,
             )
         else:
-            inputs = self._kda_layer_inputs(qkv, raw_decay_gate, beta_logits, infer_state, layer_weight)
+            inputs = self._kda_att_inputs(qkv, raw_decay_gate, beta_logits, infer_state, layer_weight)
             core_output = self._kda_attention(inputs, infer_state, prefill=True)
         return self._kda_post(core_output, raw_output_gate, infer_state, layer_weight)
 
@@ -524,7 +524,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         qkv, raw_decay_gate, beta_logits, raw_output_gate = self._kda_projections(
             input_embeddings, infer_state, layer_weight
         )
-        inputs = self._kda_layer_inputs(qkv, raw_decay_gate, beta_logits, infer_state, layer_weight)
+        inputs = self._kda_att_inputs(qkv, raw_decay_gate, beta_logits, infer_state, layer_weight)
         core_output = self._kda_attention(inputs, infer_state, prefill=False)
         return self._kda_post(core_output, raw_output_gate, infer_state, layer_weight)
 

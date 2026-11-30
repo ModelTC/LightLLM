@@ -6,12 +6,12 @@ from .. import require_positive
 
 
 @dataclass(frozen=True)
-class MLAPrefillLayerConfig:
+class MLAPrefillAttConfig:
     """Static configuration of MLA prefill over expanded (non-absorbed) keys and values.
 
     Head counts are per rank. Queries and keys have qk_nope_head_dim + qk_rope_head_dim
-    channels; values and outputs have v_head_dim. Prefill and decode have separate layer configs
-    because they see different projections of the same layer. causal=False lets the queries of
+    channels; values and outputs have v_head_dim. Prefill and decode have separate att configs
+    because they see different projections of the same model layer. causal=False lets the queries of
     one request see all of its keys, as block-drafting models need.
     """
 
@@ -28,8 +28,8 @@ class MLAPrefillLayerConfig:
 
 
 @dataclass(frozen=True)
-class MLAPrefillLayerInputs:
-    """Per-layer projected keys/values in request order, including cached prefixes.
+class MLAPrefillAttInputs:
+    """Projected keys and values for one MLA prefill, in request order, including cached prefixes.
 
     q is [query_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]. k_nope is
     [kv_tokens, num_heads, qk_nope_head_dim], k_rope is [kv_tokens, 1, qk_rope_head_dim]
@@ -42,19 +42,19 @@ class MLAPrefillLayerInputs:
     v: torch.Tensor
 
 
-def expand_mla_keys(layer_inputs: MLAPrefillLayerInputs, alloc_func) -> torch.Tensor:
+def expand_mla_keys(att_inputs: MLAPrefillAttInputs, alloc_func) -> torch.Tensor:
     """Return the keys of a prefill as [kv_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]: each
     head's k_nope followed by the rotary part all heads share, in alloc_func scratch."""
-    q, k_nope = layer_inputs.q, layer_inputs.k_nope
+    q, k_nope = att_inputs.q, att_inputs.k_nope
     tokens, heads, nope_dim = k_nope.shape
     k = alloc_func((tokens, heads, q.shape[-1]), dtype=q.dtype, device=q.device)
     k[:, :, :nope_dim].copy_(k_nope)
-    k[:, :, nope_dim:].copy_(layer_inputs.k_rope.expand(-1, heads, -1))
+    k[:, :, nope_dim:].copy_(att_inputs.k_rope.expand(-1, heads, -1))
     return k
 
 
 @dataclass(frozen=True)
-class MLADecodeLayerConfig:
+class MLADecodeAttConfig:
     """Static configuration of MLA decode over the compressed latent cache.
 
     Head counts are per rank. The absorbed query has kv_lora_rank latent channels plus
@@ -74,7 +74,7 @@ class MLADecodeLayerConfig:
 
 
 @dataclass(frozen=True)
-class MLADecodeLayerInputs:
+class MLADecodeAttInputs:
     """Absorbed query rows, split into latent and rotary components.
 
     q_nope is [rows, num_heads, kv_lora_rank] and q_rope is [rows, num_heads,

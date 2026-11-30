@@ -10,11 +10,11 @@ import torch
 from lightllm.common.basemodel.cuda_graph import CudaGraph
 from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.gqa import GQALayerConfig
+from lightllm.common.attention.backends.gqa import GQAAttConfig
 from lightllm.common.attention.backends.gqa.triton import TritonGQAPrefillBackend
-from lightllm.common.attention.backends.mla import MLAPrefillLayerConfig
+from lightllm.common.attention.backends.mla import MLAPrefillAttConfig
 from lightllm.common.attention.backends.mla.triton import TritonMLAPrefillBackend
-from lightllm.common.attention.backends.sparse_mla import SparseMLALayerConfig
+from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
 from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLAPrefillBackend
 
 
@@ -83,11 +83,11 @@ def test_infer_state_without_attention_builds_no_att_metadata():
 @pytest.mark.parametrize(
     ("backend_cls", "config", "field"),
     [
-        (TritonGQAPrefillBackend, GQALayerConfig(8, 2, 64, torch.bfloat16), "b_req_idx"),
-        (TritonMLAPrefillBackend, MLAPrefillLayerConfig(8, 128, 64, 128, 0.125, torch.bfloat16), "b_seq_len"),
+        (TritonGQAPrefillBackend, GQAAttConfig(8, 2, 64, torch.bfloat16), "b_req_idx"),
+        (TritonMLAPrefillBackend, MLAPrefillAttConfig(8, 128, 64, 128, 0.125, torch.bfloat16), "b_seq_len"),
         (
             FA3SparseMLAPrefillBackend,
-            SparseMLALayerConfig(8, 512, 0, 0.125, torch.bfloat16, kv_cache_format="fp8_group64_e8m0"),
+            SparseMLAAttConfig(8, 512, 0, 0.125, torch.bfloat16, kv_cache_format="fp8_group64_e8m0"),
             "b_req_idx",
         ),
     ],

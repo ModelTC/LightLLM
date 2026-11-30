@@ -12,11 +12,11 @@ KV_QUANT_KINDS = (None, "fp8_per_tensor", "fp8_per_head", "int8_group", "int4_gr
 
 @dataclass(frozen=True)
 class GQAKVScales:
-    """One layer's dequantization scales for a quantized KV cache (see GQALayerConfig.kv_quant).
+    """One layer's dequantization scales for a quantized KV cache (see GQAAttConfig.kv_quant).
 
     - fp8_per_tensor: k_scale/v_scale are host floats.
     - fp8_per_head: k_scale/v_scale are float32 [num_kv_heads] tensors; q_scale is the
-      [num_kv_heads] static query scale when the layer config has has_q_scale, else None.
+      [num_kv_heads] static query scale when the att config has has_q_scale, else None.
     - int8_group/int4_group: k_scale/v_scale are [cache_slots, num_kv_heads,
       head_dim // kv_quant_group_size] tensors addressed like the cache.
     """
@@ -27,8 +27,8 @@ class GQAKVScales:
 
 
 @dataclass(frozen=True)
-class GQALayerConfig:
-    """Static configuration of grouped-query attention layers (including MHA and MQA).
+class GQAAttConfig:
+    """Static configuration of grouped-query attention (including MHA and MQA).
 
     Head counts are per rank; num_heads must be a positive multiple of num_kv_heads.
     softmax_scale defaults to 1/sqrt(head_dim).
@@ -41,17 +41,17 @@ class GQALayerConfig:
     a list loaded from a JSON model config compares equal to the tuple forms above.
 
     has_sinks=True adds one learned sink logit per query head to every softmax, supplied per
-    layer as GQALayerInputs.sink_logits.
+    layer as GQAAttInputs.sink_logits.
 
     kv_quant names how the cache stores K/V; None stores them in dtype. The quantized kinds are
     "fp8_per_tensor" and "fp8_per_head" (FP8 E4M3 with one static scale per layer or per KV
     head) and "int8_group"/"int4_group" (integers with one dynamic scale per token, KV head and
-    kv_quant_group_size channels). Scales come per layer in GQALayerInputs.kv_scales.
+    kv_quant_group_size channels). Scales come per layer in GQAAttInputs.kv_scales.
     has_q_scale applies to "fp8_per_head": True quantizes q with static per-KV-head scales,
     False quantizes it dynamically per request.
 
     has_alibi=True adds ALiBi position biases, one slope per query head, supplied per layer as
-    GQALayerInputs.alibi_slopes.
+    GQAAttInputs.alibi_slopes.
 
     bidirectional_image_spans=True (prefill) lets each query inside an image span also see the rest
     of its span, as given per step by InferStateInfo.b_image_token_end (and b_image_token_start with a
@@ -104,22 +104,22 @@ class GQALayerConfig:
 
 
 @dataclass(frozen=True)
-class GQALayerInputs:
-    """Borrowed per-layer operands for grouped-query attention.
+class GQAAttInputs:
+    """Borrowed operands for one grouped-query attention call.
 
     q is [total_query_tokens, num_heads, head_dim] in prefill, packed in batch order, or
     [decode_rows, num_heads, head_dim] in decode, one row per batch row (see
     InferStateInfo.max_decode_rows_per_request).
 
-    k_cache/v_cache are already populated per-layer physical cache views of shape
-    [cache_slots, num_kv_heads, head_dim], stored as the layer config's kv_quant: dtype, FP8 E4M3
+    k_cache/v_cache are already populated physical cache views of shape
+    [cache_slots, num_kv_heads, head_dim], stored as the att config's kv_quant: dtype, FP8 E4M3
     (or its uint8 bytes), int8, or int8 bytes packing two int4 values ([..., head_dim // 2]).
     Each implementation's attention state address their first dimension. The caller owns and populates
     the cache, including the current queries' KV; backends do not write q or K/V.
 
-    sink_logits is the layer's [num_heads] sink logits in q's dtype when the layer_config has has_sinks, else None.
-    kv_scales holds the cache's scales when the layer_config has kv_quant, else None.
-    alibi_slopes is the layer's float32 [num_heads] ALiBi slopes when the layer_config has has_alibi, else None.
+    sink_logits is this attention's [num_heads] sink logits in q's dtype when the att_config has has_sinks, else None.
+    kv_scales holds the cache's scales when the att_config has kv_quant, else None.
+    alibi_slopes is this attention's float32 [num_heads] ALiBi slopes when the att_config has has_alibi, else None.
     """
 
     q: torch.Tensor
@@ -140,7 +140,7 @@ _GQA_KV_QUANT = {
 
 
 def gqa_kv_quant_fields(llm_kv_type: str, kv_scales: Optional[GQAKVScales], head_dim: int) -> dict[str, Any]:
-    """Translate the configured cache format and layer scales into GQALayerConfig fields."""
+    """Translate the configured cache format and layer scales into GQAAttConfig fields."""
     if llm_kv_type not in _GQA_KV_QUANT:
         raise ValueError(f"--llm_kv_type {llm_kv_type!r} has no GQA KV cache layout; choose from {list(_GQA_KV_QUANT)}")
     kv_quant = _GQA_KV_QUANT[llm_kv_type]

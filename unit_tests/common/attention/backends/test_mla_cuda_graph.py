@@ -13,8 +13,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.mla import MLADecodeLayerConfig, MLADecodeLayerInputs
-from lightllm.common.attention.backends.mla import MLAPrefillLayerConfig
+from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLADecodeAttInputs
+from lightllm.common.attention.backends.mla import MLAPrefillAttConfig
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.utils.envs_utils import get_env_start_args
 from unit_tests.common.attention.backends.attention_runner import ModelAttentionRunner
@@ -48,8 +48,8 @@ def start_args(monkeypatch):
             mtp_manager=SimpleNamespace(get_decode_draft_step=lambda _: 0),
         )
         common = dict(num_heads=HEADS, qk_rope_head_dim=ROPE, softmax_scale=SCALE, dtype=torch.bfloat16)
-        prefill = MLAPrefillLayerConfig(qk_nope_head_dim=128, v_head_dim=128, **common)
-        return ModelAttentionRunner(model, prefill, MLADecodeLayerConfig(kv_lora_rank=LATENT, **common))
+        prefill = MLAPrefillAttConfig(qk_nope_head_dim=128, v_head_dim=128, **common)
+        return ModelAttentionRunner(model, prefill, MLADecodeAttConfig(kv_lora_rank=LATENT, **common))
 
     yield configure
     get_env_start_args.cache_clear()
@@ -92,7 +92,7 @@ class _Microbatch:
         backend = self.runner.decode_backend
         outputs = []
         for q_nope in self.q_nope:
-            inputs = MLADecodeLayerInputs(q_nope=q_nope, q_rope=self.q_rope, kv_cache=self.kv)
+            inputs = MLADecodeAttInputs(q_nope=q_nope, q_rope=self.q_rope, kv_cache=self.kv)
             out = torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device)
             outputs.append(backend.forward(state.att_metadata[backend.metadata_group_key], inputs, out=out))
         return outputs

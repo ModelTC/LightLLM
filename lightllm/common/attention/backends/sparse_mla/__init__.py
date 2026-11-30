@@ -14,8 +14,8 @@ KV_CACHE_FORMATS = ("bf16", "fp8_ds_mla", "fp8_group64_e8m0")
 
 
 @dataclass(frozen=True)
-class SparseMLALayerConfig:
-    """Static configuration of sparse MLA layers over the compressed latent cache.
+class SparseMLAAttConfig:
+    """Static configuration of sparse MLA attention over the compressed latent cache.
 
     Head counts are per rank. Queries carry kv_lora_rank latent plus qk_rope_head_dim rotary
     channels, like each cache row; the latent part supplies values. qk_rope_head_dim is 0 for NoPE
@@ -25,7 +25,7 @@ class SparseMLALayerConfig:
     followed by indexer fields).
 
     topk is the indexer's selection width, the number of cache slots a query reads at most; None
-    when the layer's implementations do not need it. An indexer that scores pools of kpool keys
+    when its implementations do not need it. An indexer that scores pools of kpool keys
     selects whole pools within the top-k width plus the newest, partial pool. causal=False lets each
     query see all of its selected keys, as GLM-5's indexer already restricts them to visible keys.
     """
@@ -51,8 +51,8 @@ class SparseMLALayerConfig:
 
 
 @dataclass(frozen=True)
-class SparseMLAPrefillLayerInputs:
-    """One layer's prefill operands.
+class SparseMLAPrefillAttInputs:
+    """Prefill operands of one sparse MLA attention.
 
     q is [query_tokens, num_heads, kv_lora_rank + qk_rope_head_dim]. topk_cache_indices is
     [query_tokens, topk] physical cache slots, -1 for unused entries. FP8 prefill also takes
@@ -74,8 +74,8 @@ class SparseMLAPrefillLayerInputs:
 
 
 @dataclass(frozen=True)
-class SparseMLADecodeLayerInputs:
-    """One layer's decode operands: q_nope [rows, num_heads, kv_lora_rank], q_rope [rows, num_heads,
+class SparseMLADecodeAttInputs:
+    """Decode operands of one sparse MLA attention: q_nope [rows, num_heads, kv_lora_rank], q_rope [rows, num_heads,
     qk_rope_head_dim], the cache and topk_cache_indices [rows, topk] cache slots (-1 unused)."""
 
     q_nope: torch.Tensor
@@ -85,7 +85,7 @@ class SparseMLADecodeLayerInputs:
 
 
 @dataclass(frozen=True)
-class SWASparseMLALayerConfig:
+class SWASparseMLAAttConfig:
     """Static configuration of sparse MLA over a sliding-window cache plus an optional compressed cache
     (DeepSeek V4).
 
@@ -109,10 +109,11 @@ class SWASparseMLALayerConfig:
 
 
 @dataclass(frozen=True)
-class SWASparseMLALayerInputs:
-    """One layer's operands: q [rows, num_heads, head_dim], FlashMLA attention views of the packed FP8
-    sliding-window cache and of the compressed cache (None without compression), per-row selected
-    indices with their valid lengths for each cache, and sink_logits [num_heads] when the layer has one."""
+class SWASparseMLAAttInputs:
+    """Operands of one sliding-window sparse MLA attention: q [rows, num_heads, head_dim], FlashMLA
+    attention views of the packed FP8 sliding-window cache and of the compressed cache (None without
+    compression), per-row selected indices with their valid lengths for each cache, and sink_logits
+    [num_heads] when this attention has sinks."""
 
     q: torch.Tensor
     swa_cache: torch.Tensor

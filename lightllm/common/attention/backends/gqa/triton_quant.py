@@ -1,4 +1,4 @@
-"""Triton GQA over an int8/int4 group-quantized KV cache (GQALayerConfig.kv_quant "int8_group"/"int4_group")."""
+"""Triton GQA over an int8/int4 group-quantized KV cache (GQAAttConfig.kv_quant "int8_group"/"int4_group")."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
-from . import GQALayerConfig, GQALayerInputs
+from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -54,7 +54,7 @@ class TritonQuantGQADecodeMetadata:
     b_mark_shared_group: Optional[torch.Tensor] = None
 
 
-def _check_gqa_config(config: GQALayerConfig, head_dims: tuple[int, ...]) -> None:
+def _check_gqa_config(config: GQAAttConfig, head_dims: tuple[int, ...]) -> None:
     if config.kv_quant not in _KINDS:
         raise NotImplementedError(f"Triton quantized GQA supports kv_quant {_KINDS}, got {config.kv_quant!r}")
     if config.head_dim not in head_dims:
@@ -74,25 +74,25 @@ def _check_gqa_config(config: GQALayerConfig, head_dims: tuple[int, ...]) -> Non
         )
 
 
-def _quantized_cache(config: GQALayerConfig, layer_inputs: GQALayerInputs):
-    """Check the layer's operands and return (k, k_scale, v, v_scale)."""
-    q, k, scales = layer_inputs.q, layer_inputs.k_cache, layer_inputs.kv_scales
+def _quantized_cache(config: GQAAttConfig, att_inputs: GQAAttInputs):
+    """Check the att inputs and return (k, k_scale, v, v_scale)."""
+    q, k, scales = att_inputs.q, att_inputs.k_cache, att_inputs.kv_scales
     assert q.shape[1:] == (config.num_heads, config.head_dim) and q.dtype == config.dtype
     packed_dim = config.head_dim // 2 if config.kv_quant == "int4_group" else config.head_dim
-    assert k.shape[1:] == (config.num_kv_heads, packed_dim), "KV cache does not match the layer_config"
+    assert k.shape[1:] == (config.num_kv_heads, packed_dim), "KV cache does not match the att_config"
     assert scales is not None, "a quantized KV cache needs kv_scales"
     groups = config.head_dim // config.kv_quant_group_size
-    assert scales.k_scale.shape[1:] == (config.num_kv_heads, groups), "scales do not match the layer_config"
-    return k, scales.k_scale, layer_inputs.v_cache, scales.v_scale
+    assert scales.k_scale.shape[1:] == (config.num_kv_heads, groups), "scales do not match the att_config"
+    return k, scales.k_scale, att_inputs.v_cache, scales.v_scale
 
 
-class TritonQuantGQAPrefillBackend(AttentionBackend[GQALayerConfig, TritonQuantGQAPrefillMetadata, GQALayerInputs]):
+class TritonQuantGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAPrefillMetadata, GQAAttInputs]):
     name = "triton_quant_gqa_prefill"
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, layer_config: GQALayerConfig) -> None:
-        _check_gqa_config(layer_config, (64, 128, 256))
+    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+        _check_gqa_config(att_config, (64, 128, 256))
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQAPrefillMetadata:
         b_seq_len = infer_state.b_seq_len
@@ -111,7 +111,7 @@ class TritonQuantGQAPrefillBackend(AttentionBackend[GQALayerConfig, TritonQuantG
     def forward(
         self,
         att_metadata: TritonQuantGQAPrefillMetadata,
-        layer_inputs: GQALayerInputs,
+        att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -121,13 +121,13 @@ class TritonQuantGQAPrefillBackend(AttentionBackend[GQALayerConfig, TritonQuantG
             context_attention_fwd_contiguous_kv,
         )
 
-        if self.layer_config.kv_quant == "int8_group":
+        if self.att_config.kv_quant == "int8_group":
             from lightllm.common.basemodel.triton_kernel.kv_copy.ppl_int8kv_copy_kv import dequantize_int8kv as dequant
         else:
             from lightllm.common.basemodel.triton_kernel.kv_copy.ppl_int4kv_copy_kv import dequantize_int4kv as dequant
 
-        config, q = self.layer_config, layer_inputs.q
-        k, k_scale, v, v_scale = _quantized_cache(config, layer_inputs)
+        config, q = self.att_config, att_inputs.q
+        k, k_scale, v, v_scale = _quantized_cache(config, att_inputs)
         shape = (att_metadata.total_token_num, config.num_kv_heads, config.head_dim)
         k_dequant = alloc_func(shape, dtype=q.dtype, device=q.device)
         v_dequant = alloc_func(shape, dtype=q.dtype, device=q.device)
@@ -159,23 +159,23 @@ class TritonQuantGQAPrefillBackend(AttentionBackend[GQALayerConfig, TritonQuantG
         return out
 
 
-class TritonQuantGQADecodeBackend(AttentionBackend[GQALayerConfig, TritonQuantGQADecodeMetadata, GQALayerInputs]):
+class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQADecodeMetadata, GQAAttInputs]):
     name = "triton_quant_gqa_decode"
     phase = "decode"
     # Whether build prepares the shared-prefix groups of the int8 diverse-sampling kernel; set by init_runtime.
     diverse = False
 
     @classmethod
-    def _check_supported(cls, layer_config: GQALayerConfig) -> None:
-        _check_gqa_config(layer_config, (16, 32, 64, 128, 256))
+    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+        _check_gqa_config(att_config, (16, 32, 64, 128, 256))
 
     @classmethod
-    def metadata_config_key(cls, layer_config: GQALayerConfig):
-        return layer_config.kv_quant
+    def metadata_config_key(cls, att_config: GQAAttConfig):
+        return att_config.kv_quant
 
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         # Only the int8 decode kernel has a diverse-sampling variant.
-        self.diverse = infer_state.diverse_decode and self.layer_config.kv_quant == "int8_group"
+        self.diverse = infer_state.diverse_decode and self.att_config.kv_quant == "int8_group"
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQADecodeMetadata:
         """A CUDA graph step bounds lengths by the graph capacity and keeps the group tensors per
@@ -208,16 +208,16 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQALayerConfig, TritonQuantGQ
     def forward(
         self,
         att_metadata: TritonQuantGQADecodeMetadata,
-        layer_inputs: GQALayerInputs,
+        att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
     ) -> torch.Tensor:
         """Fill and return out with q's shape; scratch uses alloc_func."""
-        config = self.layer_config
-        k, k_scale, v, v_scale = _quantized_cache(config, layer_inputs)
+        config = self.att_config
+        k, k_scale, v, v_scale = _quantized_cache(config, att_inputs)
         operands = dict(
-            q=layer_inputs.q,
+            q=att_inputs.q,
             req_to_token_indexs=att_metadata.req_to_token_indexs,
             b_req_idx=att_metadata.b_req_idx,
             b_seq_len=att_metadata.b_seq_len,

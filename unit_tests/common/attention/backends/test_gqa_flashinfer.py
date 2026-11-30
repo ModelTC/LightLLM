@@ -9,7 +9,7 @@ from lightllm.common.basemodel.attention_backend_manager import AttentionBackend
 import torch.nn.functional as F
 
 from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
-from lightllm.common.attention.backends.gqa import GQAKVScales, GQALayerConfig, GQALayerInputs
+from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig, GQAAttInputs
 from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecodeBackend, FlashInferGQAPrefillBackend
 from unit_tests.common.attention.backends.attention_runner import ModelAttentionRunner
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
@@ -82,27 +82,27 @@ def test_prefill_decode(dtype, q_heads, kv_heads, page_size, cached):
     batch_fields = dict(
         attention_backend_manager=AttentionBackendManager(), page_size=page_size, max_cuda_graph_batch_size=3
     )
-    layer_config = GQALayerConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype)
+    att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype)
 
-    backend = FlashInferGQAPrefillBackend(layer_config)
+    backend = FlashInferGQAPrefillBackend(att_config)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(make_batch(token_map, req_ids, lengths, query_lengths), **batch_fields)
     )
     assert att_metadata.page_size == page_size
     out = torch.empty_like(q)
-    assert backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v), out=out) is out
+    assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
     torch.testing.assert_close(
         out.float(), reference(q, k, v, token_map, req_ids, lengths, ready), atol=0.02, rtol=0.02
     )
     torch.testing.assert_close(q, q_before, atol=0, rtol=0)
 
-    backend = FlashInferGQADecodeBackend(layer_config)
+    backend = FlashInferGQADecodeBackend(att_config)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(make_batch(token_map, req_ids, lengths), **batch_fields)
     )
     q = torch.randn(3, q_heads, 64, device="cuda", dtype=dtype)
     out = torch.empty_like(q)
-    assert backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v), out=out) is out
+    assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
     expected = reference(q, k, v, token_map, req_ids, lengths, [x - 1 for x in lengths])
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
     torch.testing.assert_close(kv, before, atol=0, rtol=0)
@@ -126,37 +126,37 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
     batch_fields = dict(
         attention_backend_manager=AttentionBackendManager(), page_size=page_size, max_cuda_graph_batch_size=3
     )
-    layer_config = GQALayerConfig(
+    att_config = GQAAttConfig(
         num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=torch.bfloat16, kv_quant="fp8_per_tensor"
     )
     scales = GQAKVScales(k_scale=k_scale, v_scale=v_scale)
 
     query_lengths = [n - r for n, r in zip(lengths, ready)]
     q = torch.randn(sum(query_lengths), q_heads, 64, device="cuda", generator=generator).bfloat16()
-    backend = FlashInferGQAPrefillBackend(layer_config)
+    backend = FlashInferGQAPrefillBackend(att_config)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(make_batch(token_map, req_ids, lengths, query_lengths), **batch_fields)
     )
     assert att_metadata.page_size == 1
     out = torch.empty_like(q)
-    backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
     expected = reference(q, k_ref, v_ref, token_map, req_ids, lengths, ready)
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 
-    backend = FlashInferGQADecodeBackend(layer_config)
+    backend = FlashInferGQADecodeBackend(att_config)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(make_batch(token_map, req_ids, lengths), **batch_fields)
     )
     q = torch.randn(3, q_heads, 64, device="cuda", generator=generator).bfloat16()
     out = torch.empty_like(q)
-    backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
     expected = reference(q, k_ref, v_ref, token_map, req_ids, lengths, [x - 1 for x in lengths])
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 
 
 def test_decode_keeps_one_graph_wrapper_per_microbatch_and_batch_size():
     token_map = paged_token_map(2, 16, seed=1)
-    backend = FlashInferGQADecodeBackend(GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16))
+    backend = FlashInferGQADecodeBackend(GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16))
     batch_fields = dict(attention_backend_manager=AttentionBackendManager(), page_size=16, max_cuda_graph_batch_size=2)
 
     def wrapper(*args, **kwargs):
@@ -177,10 +177,10 @@ def test_decode_keeps_one_graph_wrapper_per_microbatch_and_batch_size():
     [dict(sliding_window=(15, 0)), dict(has_sinks=True), dict(causal=False), dict(softmax_scale=1.0)],
 )
 def test_backends_reject_unsupported_specs(fields):
-    layer_config = GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
+    att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
     for backend in (FlashInferGQAPrefillBackend, FlashInferGQADecodeBackend):
         with pytest.raises(NotImplementedError, match="FlashInfer GQA"):
-            backend(layer_config)
+            backend(att_config)
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
@@ -188,9 +188,9 @@ def test_backends_reject_unsupported_specs(fields):
 def test_layers_flashinfer_cannot_run_are_rejected_when_selected(phase, fields):
     from lightllm.common.attention import selector
 
-    layer_config = GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
+    att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
     with pytest.raises(ValueError, match="FlashInfer GQA"):
-        selector.select(layer_config, phase, "flashinfer")
+        selector.select(att_config, phase, "flashinfer")
 
 
 # ---- a layer group through LightLLM's CudaGraph ----
@@ -262,7 +262,7 @@ class _Microbatch:
 def test_layer_group_replays_through_cuda_graph(start_args, overlap, page_size):
     from lightllm.common.basemodel.cuda_graph import CudaGraph
 
-    config = GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
+    config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
     runner = ModelAttentionRunner(_Model(start_args(overlap=overlap), page_size), config, config)
     graph = CudaGraph(2, 2, 2, max_batch_size=2, max_len_in_batch=512)
     mbs = [_Microbatch(runner, page_size, torch.bfloat16, seed) for seed in (2, 3)]

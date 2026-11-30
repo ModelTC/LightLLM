@@ -8,7 +8,7 @@ import torch
 from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
 
 from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
-from lightllm.common.attention.backends.gqa import GQAKVScales, GQALayerConfig, GQALayerInputs
+from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig, GQAAttInputs
 from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend, FA3GQAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.utils.envs_utils import get_env_start_args
@@ -133,7 +133,7 @@ def test_prefill(page_size, causal, window, sinks, cached):
     query_lengths = [n - r for n, r in zip(lengths, ready)]
     q = torch.randn(sum(query_lengths), q_heads, 64, device="cuda", dtype=dtype)
     sink_logits = torch.randn(q_heads, device="cuda", dtype=dtype) if sinks else None
-    layer_config = GQALayerConfig(
+    att_config = GQAAttConfig(
         num_heads=q_heads,
         num_kv_heads=kv_heads,
         head_dim=64,
@@ -143,14 +143,13 @@ def test_prefill(page_size, causal, window, sinks, cached):
         has_sinks=sinks,
     )
     batch = make_batch(token_map, req_ids, lengths, query_lengths, b_ready_cache_len=torch.tensor(ready).cuda())
-    backend = FA3GQAPrefillBackend(layer_config)
+    backend = FA3GQAPrefillBackend(att_config)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager(), page_size=page_size)
     )
     out = torch.empty_like(q)
     assert (
-        backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v, sink_logits=sink_logits), out=out)
-        is out
+        backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, sink_logits=sink_logits), out=out) is out
     )
     rows = [(r, pos + 1, n) for r, n, c in zip(req_ids, lengths, ready) for pos in range(c, n)]
     expected = reference(q, k, v, token_map, rows, causal=causal, window=window, sinks=sink_logits)
@@ -168,7 +167,7 @@ def test_fp8_prefill(static_q):
     generator = torch.Generator(device="cuda").manual_seed(4)
     q = torch.randn(sum(query_lengths), q_heads, 64, device="cuda", generator=generator).bfloat16()
     q_scale = q.float().abs().view(q.shape[0], kv_heads, -1).amax(dim=(0, 2)) / FP8_MAX if static_q else None
-    layer_config = GQALayerConfig(
+    att_config = GQAAttConfig(
         num_heads=q_heads,
         num_kv_heads=kv_heads,
         head_dim=64,
@@ -177,16 +176,16 @@ def test_fp8_prefill(static_q):
         has_q_scale=static_q,
     )
     batch = make_batch(token_map, req_ids, lengths, query_lengths, b_ready_cache_len=torch.tensor(ready).cuda())
-    backend = FA3GQAPrefillBackend(layer_config)
+    backend = FA3GQAPrefillBackend(att_config)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager(), page_size=16)
     )
     assert att_metadata.page_size == 1, "an FP8 cache runs with single-token pages"
     out = torch.empty_like(q)
-    layer_inputs = GQALayerInputs(
+    att_inputs = GQAAttInputs(
         q=q, k_cache=k, v_cache=v, kv_scales=GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale)
     )
-    assert backend.forward(att_metadata, layer_inputs, out=out) is out
+    assert backend.forward(att_metadata, att_inputs, out=out) is out
     # Dynamic q scales are per prefill request.
     starts = [0, *torch.tensor(query_lengths).cumsum(0).tolist()]
     q_ref = fp8_round_q(q, kv_heads, [list(range(s, e)) for s, e in zip(starts, starts[1:])], q_scale)
@@ -237,18 +236,17 @@ def test_decode_layouts(layout, sinks, page_size):
     kv, k, v = make_cache(kv_heads, dtype, seed=3)
     q = torch.randn(len(req_ids), q_heads, 64, device="cuda", dtype=dtype)
     sink_logits = torch.randn(q_heads, device="cuda", dtype=dtype) if sinks else None
-    layer_config = GQALayerConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype, has_sinks=sinks)
+    att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype, has_sinks=sinks)
     batch = make_batch(
         token_map, req_ids, lengths, max_decode_rows_per_request=rows_per_request, is_dynamic_verify=dynamic
     )
-    backend = FA3GQADecodeBackend(layer_config)
+    backend = FA3GQADecodeBackend(att_config)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager(), page_size=page_size)
     )
     out = torch.empty_like(q)
     assert (
-        backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v, sink_logits=sink_logits), out=out)
-        is out
+        backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, sink_logits=sink_logits), out=out) is out
     )
     keep = [i for i, r in enumerate(req_ids) if r != PAD]
     expected = reference(q, k, v, token_map, decode_rows(req_ids, lengths, True), sinks=sink_logits)
@@ -266,18 +264,18 @@ def test_decode_non_causal(layout, window):
     _, k, v = make_cache(kv_heads, dtype, seed=3)
     generator = torch.Generator(device="cuda").manual_seed(4)
     q = torch.randn(len(req_ids), q_heads, 64, device="cuda", dtype=dtype, generator=generator)
-    layer_config = GQALayerConfig(
+    att_config = GQAAttConfig(
         num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype, causal=False, sliding_window=window
     )
     batch = make_batch(
         token_map, req_ids, lengths, max_decode_rows_per_request=rows_per_request, is_dynamic_verify=dynamic
     )
-    backend = FA3GQADecodeBackend(layer_config)
+    backend = FA3GQADecodeBackend(att_config)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager(), page_size=page_size)
     )
     out = torch.empty_like(q)
-    backend.forward(att_metadata, GQALayerInputs(q=q, k_cache=k, v_cache=v), out=out)
+    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out)
     keep = [i for i, r in enumerate(req_ids) if r != PAD]
     expected = reference(q, k, v, token_map, decode_rows(req_ids, lengths, False), causal=False, window=window)
     torch.testing.assert_close(out[keep].float(), expected[keep], atol=0.02, rtol=0.02)
@@ -293,7 +291,7 @@ def test_fp8_decode_layouts(layout, static_q):
     generator = torch.Generator(device="cuda").manual_seed(4)
     q = torch.randn(len(req_ids), q_heads, 64, device="cuda", generator=generator).bfloat16()
     q_scale = q.float().abs().view(q.shape[0], kv_heads, -1).amax(dim=(0, 2)) / FP8_MAX if static_q else None
-    layer_config = GQALayerConfig(
+    att_config = GQAAttConfig(
         num_heads=q_heads,
         num_kv_heads=kv_heads,
         head_dim=64,
@@ -304,16 +302,16 @@ def test_fp8_decode_layouts(layout, static_q):
     batch = make_batch(
         token_map, req_ids, lengths, max_decode_rows_per_request=rows_per_request, is_dynamic_verify=dynamic
     )
-    backend = FA3GQADecodeBackend(layer_config)
+    backend = FA3GQADecodeBackend(att_config)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager(), page_size=16)
     )
     assert att_metadata.page_size == 1, "an FP8 cache runs with single-token pages"
     out = torch.empty_like(q)
-    layer_inputs = GQALayerInputs(
+    att_inputs = GQAAttInputs(
         q=q, k_cache=k, v_cache=v, kv_scales=GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale)
     )
-    assert backend.forward(att_metadata, layer_inputs, out=out) is out
+    assert backend.forward(att_metadata, att_inputs, out=out) is out
     q_ref = fp8_round_q(q, kv_heads, decode_groups(req_ids, rows_per_request, dynamic), q_scale)
     keep = [i for i, r in enumerate(req_ids) if r != PAD]
     expected = reference(q_ref, k_ref, v_ref, token_map, decode_rows(req_ids, lengths, True))
@@ -322,7 +320,7 @@ def test_fp8_decode_layouts(layout, static_q):
 
 def test_decode_keeps_graph_tensors_per_microbatch_and_batch_size():
     token_map = paged_token_map(8, 16, seed=4)
-    backend = FA3GQADecodeBackend(GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16))
+    backend = FA3GQADecodeBackend(GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16))
     batch_fields = dict(attention_backend_manager=AttentionBackendManager(), page_size=16)
     req_ids = [2, 2, 0, 0]
 
@@ -355,7 +353,7 @@ def test_decode_keeps_graph_tensors_per_microbatch_and_batch_size():
 
 def test_backend_rejects_unsupported_specs():
     with pytest.raises(NotImplementedError, match="FA3 GQA"):
-        FA3GQADecodeBackend(GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=512, dtype=torch.bfloat16))
+        FA3GQADecodeBackend(GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=512, dtype=torch.bfloat16))
 
 
 # ---- adapter through LightLLM's CudaGraph ----
@@ -376,8 +374,8 @@ def start_args(monkeypatch):
     get_env_start_args.cache_clear()
 
 
-def gqa_config(**fields) -> GQALayerConfig:
-    return GQALayerConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
+def gqa_config(**fields) -> GQAAttConfig:
+    return GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
 
 
 class _Model:

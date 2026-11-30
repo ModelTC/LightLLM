@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.mla import MLADecodeLayerConfig, MLADecodeLayerInputs
-from lightllm.common.attention.backends.mla import MLAPrefillLayerConfig, MLAPrefillLayerInputs
+from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLADecodeAttInputs
+from lightllm.common.attention.backends.mla import MLAPrefillAttConfig, MLAPrefillAttInputs
 from lightllm.common.attention.backends.mla.triton import TritonMLADecodeBackend, TritonMLAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 
@@ -15,7 +15,7 @@ DECODE_SCALE = 576 ** -0.5
 
 
 def decode_config(scale=DECODE_SCALE):
-    return MLADecodeLayerConfig(
+    return MLADecodeAttConfig(
         num_heads=16, kv_lora_rank=512, qk_rope_head_dim=64, softmax_scale=scale, dtype=torch.bfloat16
     )
 
@@ -29,7 +29,7 @@ def decode_backend():
 def decode(att_metadata, q_nope, q_rope, kv):
     backend = TritonMLADecodeBackend(decode_config())
     out = torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device)
-    return backend.forward(att_metadata, MLADecodeLayerInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv), out=out)
+    return backend.forward(att_metadata, MLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv), out=out)
 
 
 def _decode_state(lengths, *, capture=False, replay=False):
@@ -64,7 +64,7 @@ def test_cached_prefill(nope_dim, v_dim):
     v = torch.randn((8, 8, v_dim), device="cuda", dtype=q.dtype)
     scale = 0.047
     out = torch.empty((5, 8, v_dim), device="cuda", dtype=q.dtype)
-    layer_config = MLAPrefillLayerConfig(
+    att_config = MLAPrefillAttConfig(
         num_heads=8,
         qk_nope_head_dim=nope_dim,
         qk_rope_head_dim=64,
@@ -72,11 +72,11 @@ def test_cached_prefill(nope_dim, v_dim):
         softmax_scale=scale,
         dtype=q.dtype,
     )
-    backend = TritonMLAPrefillBackend(layer_config)
+    backend = TritonMLAPrefillBackend(att_config)
     att_metadata = backend.build_att_metadata(state)
     actual = backend.forward(
         att_metadata,
-        MLAPrefillLayerInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
+        MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
         out=out,
         # The expanded-key path also allocates scratch keys.
         alloc_func=lambda shape, **kw: torch.empty(shape, **kw),
@@ -174,8 +174,8 @@ def test_decode_keeps_one_graph_schedule_per_microbatch_and_batch_size(decode_ba
 @pytest.mark.parametrize(
     "spec_cls,fields",
     [
-        ("MLAPrefillLayerConfig", dict(num_heads=8, qk_nope_head_dim=0, qk_rope_head_dim=64, v_head_dim=128)),
-        ("MLADecodeLayerConfig", dict(num_heads=16, kv_lora_rank=512, qk_rope_head_dim=-64)),
+        ("MLAPrefillAttConfig", dict(num_heads=8, qk_nope_head_dim=0, qk_rope_head_dim=64, v_head_dim=128)),
+        ("MLADecodeAttConfig", dict(num_heads=16, kv_lora_rank=512, qk_rope_head_dim=-64)),
     ],
 )
 def test_specs_reject_non_positive_dims(spec_cls, fields):

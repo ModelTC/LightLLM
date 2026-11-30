@@ -11,7 +11,7 @@ import triton
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
 from lightllm.utils.envs_utils import get_env_start_args
 from .. import configure_flashinfer_jit_arch
-from . import GQALayerConfig, GQALayerInputs
+from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -29,7 +29,7 @@ class FlashInferGQAMetadata:
     page_size: int
 
 
-def _check_gqa_config(config: GQALayerConfig) -> None:
+def _check_gqa_config(config: GQAAttConfig) -> None:
     supported = (
         config.causal
         and config.sliding_window == (-1, -1)
@@ -67,18 +67,18 @@ def _page_metadata(infer_state: InferStateInfo, page_size: int, kv_indices: torc
     return page_indptr, kv_last_page_len
 
 
-class FlashInferGQAPrefillBackend(AttentionBackend[GQALayerConfig, FlashInferGQAMetadata, GQALayerInputs]):
+class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
     name = "flashinfer_gqa_prefill"
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, layer_config: GQALayerConfig) -> None:
-        _check_gqa_config(layer_config)
+    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+        _check_gqa_config(att_config)
 
     @classmethod
-    def metadata_config_key(cls, layer_config: GQALayerConfig):
+    def metadata_config_key(cls, att_config: GQAAttConfig):
         # The wrappers are planned for these fields.
-        c = layer_config
+        c = att_config
         return c.num_heads, c.num_kv_heads, c.head_dim, c.dtype, c.kv_quant
 
     def init_runtime(self, infer_state: InferStateInfo) -> None:
@@ -86,7 +86,7 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQALayerConfig, FlashInferGQA
         if workspace_bytes <= 0:
             raise ValueError("the FlashInfer workspace size (--flashinfer_workspace_size) must be positive")
         configure_flashinfer_jit_arch()
-        config = self.layer_config
+        config = self.att_config
         fp8 = config.kv_quant == "fp8_per_tensor"
         # TODO: use the cache's page size once FP8 FlashInfer supports multi-token pages.
         self.page_size = 1 if fp8 else infer_state.page_size
@@ -130,7 +130,7 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQALayerConfig, FlashInferGQA
     def forward(
         self,
         att_metadata: FlashInferGQAMetadata,
-        layer_inputs: GQALayerInputs,
+        att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
         alloc_func: TensorAllocator = torch.empty,
@@ -143,19 +143,19 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQALayerConfig, FlashInferGQA
         the planned wrapper's workspace, so forward does not call alloc_func. Decode has one query per
         batch row.
         """
-        config, scales = self.layer_config, layer_inputs.kv_scales
-        assert layer_inputs.q.dtype == config.dtype, "q does not match the layer_config"
+        config, scales = self.att_config, att_inputs.kv_scales
+        assert att_inputs.q.dtype == config.dtype, "q does not match the att_config"
         assert (scales is not None) == (
             config.kv_quant is not None
-        ), "kv_scales must be given exactly when the layer_config has kv_quant"
-        k, v = layer_inputs.k_cache, layer_inputs.v_cache
+        ), "kv_scales must be given exactly when the att_config has kv_quant"
+        k, v = att_inputs.k_cache, att_inputs.v_cache
         k = k.view(-1, att_metadata.page_size, k.shape[1], k.shape[2])
         v = v.view(-1, att_metadata.page_size, v.shape[1], v.shape[2])
         if scales is None:
-            att_metadata.wrapper.run(q=layer_inputs.q, paged_kv_cache=(k, v), out=out)
+            att_metadata.wrapper.run(q=att_inputs.q, paged_kv_cache=(k, v), out=out)
         else:
             att_metadata.wrapper.run(
-                q=layer_inputs.q,
+                q=att_inputs.q,
                 paged_kv_cache=(k.view(torch.float8_e4m3fn), v.view(torch.float8_e4m3fn)),
                 k_scale=scales.k_scale,
                 v_scale=scales.v_scale,

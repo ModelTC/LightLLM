@@ -8,7 +8,7 @@ from functools import partial
 import pytest
 import torch
 
-from lightllm.common.attention.backends.kda import KDALayerConfig, KDALayerInputs
+from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
 from lightllm.common.attention.backends.kda.recurrent import (
     ReplayKDADecodeBackend,
     ReplayKDAPrefillBackend,
@@ -34,7 +34,7 @@ class KDAFamily:
     def __init__(self, mtp_step):
         self.shape = KDAShape()
         s = self.shape
-        self.config = KDALayerConfig(s.h, s.d, s.width, s.lower_bound, torch.bfloat16, state_draft_capacity=mtp_step)
+        self.config = KDAAttConfig(s.h, s.d, s.width, s.lower_bound, torch.bfloat16, state_draft_capacity=mtp_step)
         self.params = {
             "conv_weight": torch.randn(s.conv_channels, s.width, device="cuda").mul_(0.3).bfloat16(),
             "A_log": torch.randn(s.h, device="cuda").mul_(0.5),
@@ -70,8 +70,8 @@ class KDAFamily:
     def token_args(self, tensors, start, end):
         return tensors["mixed_qkv"][start:end], tensors["raw_gate"][start:end], tensors["raw_beta"][start:end]
 
-    def layer_inputs(self, tensors, conv, ssm, replay_state):
-        return KDALayerInputs(
+    def att_inputs(self, tensors, conv, ssm, replay_state):
+        return KDAAttInputs(
             **tensors,
             conv_weight=self.params["conv_weight"],
             A_log=self.params["A_log"],
