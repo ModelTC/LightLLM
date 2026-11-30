@@ -2,7 +2,7 @@
 per-channel gates (GLM-5-Next's linear layers).
 
 Like GDN, KDA keeps per-request recurrent state (conv and SSM) that backends update in place; the caller
-owns it and supplies each layer's views, so a forward runs exactly once per step and layer.
+owns it and supplies each model layer's views, so a forward runs exactly once per step and model layer.
 """
 
 from dataclasses import dataclass
@@ -26,7 +26,7 @@ class KDAAttConfig:
     the dtype of the SSM state.
 
     prefill_kernel chooses FlashKDA for prefill steps: "triton" never uses it, "flashkda" always does
-    and fails if it cannot load, and "auto" uses it for BF16 layers with a BF16 SSM state on SM90,
+    and fails if it cannot load, and "auto" uses it for BF16 model layers with a BF16 SSM state on SM90,
     for steps no longer than the lengths it was validated on.
     """
 
@@ -56,7 +56,7 @@ class KDAAttInputs:
     head_dim] and raw_beta [tokens, num_heads] are the raw decay and beta inputs. conv_weight is the
     merged q/k/v conv weight, A_log and dt_bias the gate parameters. conv_states and ssm_states are this
     attention's state views, updated in place; a SSM replay decode appends history through replay_state
-    and its storage layer for logical_layer_id instead.
+    instead of ssm_states. logical_layer_id is the model layer index into that storage.
     """
 
     mixed_qkv: torch.Tensor

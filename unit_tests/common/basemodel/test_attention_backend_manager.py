@@ -89,7 +89,7 @@ def gqa(**fields) -> GQAAttConfig:
 
 
 def test_triton_layers_share_one_group_across_att_configs(monkeypatch):
-    # Gemma4-like: layers differ in head_dim and window, but Triton's metadata preparation ignore the att config.
+    # Gemma4-like: layers differ in head_dim and window, but Triton's metadata preparation ignore the AttConfig.
     model = fake_model()
     sliding_config = gqa(sliding_window=(511, 0))
     full_config = LayerAttentionConfig(gqa(head_dim=128), gqa(head_dim=128))

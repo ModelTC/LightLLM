@@ -1,4 +1,4 @@
-"""Build KDA att inputs and attention the way GLM-5-Next layers do (see _kda_att_inputs)."""
+"""Build KDA AttInputs and attention the way GLM-5-Next layers do (see _kda_att_inputs)."""
 
 from types import SimpleNamespace
 

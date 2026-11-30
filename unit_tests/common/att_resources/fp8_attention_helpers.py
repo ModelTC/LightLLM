@@ -27,7 +27,7 @@ class FP8Attention:
         self.backend, self.kv_type, self.att_metadata = backend, kv_type, att_metadata
 
     def run(self, *, q, k, v, kv_scales, alloc_func=torch.empty):
-        # The att config a layer creates from its cache scales when the model loads.
+        # The AttConfig a layer creates from its cache scales when the model loads.
         att_config = GQAAttConfig(
             num_heads=q.shape[1],
             num_kv_heads=k.shape[1],

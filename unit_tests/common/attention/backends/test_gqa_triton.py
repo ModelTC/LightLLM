@@ -52,7 +52,7 @@ def reference(q, k, v, token_map, req_ids, lengths, ready, window):
 
 
 def _decode_backend() -> TritonGQADecodeBackend:
-    """A decode backend for building attention state; Triton decode state does not depend on the att config."""
+    """A decode backend for building attention state; Triton decode state does not depend on the AttConfig."""
     return TritonGQADecodeBackend(GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16))
 
 

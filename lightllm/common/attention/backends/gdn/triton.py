@@ -50,7 +50,7 @@ class RecurrentDecodeMetadata:
 
 
 def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
-    """Group decode rows into requests for a GDN or KDA decode backend (its att config has use_ssm_replay).
+    """Group decode rows into requests for a GDN or KDA decode backend (its AttConfig has use_ssm_replay).
 
     A CUDA graph step keeps derived tensors per (microbatch, batch size), rewritten in place.
     """
@@ -99,37 +99,37 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
     )
 
 
-def _update_conv_and_pack_decode_inputs(config: GDNAttConfig, inputs: GDNAttInputs, conv_idx: torch.Tensor):
+def _update_conv_and_pack_decode_inputs(att_config: GDNAttConfig, att_inputs: GDNAttInputs, conv_idx: torch.Tensor):
     from lightllm.common.attention.kernels.gdn.gdn_decode_pack import conv_pack_gdn_decode_inputs
 
     # Fused conv update and q/k/v/gate packing, without materializing the post-conv qkv.
     return conv_pack_gdn_decode_inputs(
-        inputs.mixed_qkv,
-        inputs.a,
-        inputs.b,
-        inputs.conv_states,
-        inputs.conv_weight,
-        inputs.conv_bias,
+        att_inputs.mixed_qkv,
+        att_inputs.a,
+        att_inputs.b,
+        att_inputs.conv_states,
+        att_inputs.conv_weight,
+        att_inputs.conv_bias,
         conv_idx,
-        config.activation,
-        config.conv_kernel_size,
-        config.num_k_heads,
-        config.k_head_dim,
-        config.num_v_heads,
-        config.v_head_dim,
+        att_config.activation,
+        att_config.conv_kernel_size,
+        att_config.num_k_heads,
+        att_config.k_head_dim,
+        att_config.num_v_heads,
+        att_config.v_head_dim,
     )
 
 
-def _mtp_conv(config: GDNAttConfig, inputs: GDNAttInputs, att_metadata: RecurrentDecodeMetadata):
+def _mtp_conv(att_config: GDNAttConfig, att_inputs: GDNAttInputs, att_metadata: RecurrentDecodeMetadata):
     from lightllm.common.attention.kernels.gdn.causal_conv1d_mtp import causal_conv1d_update
 
     return causal_conv1d_update(
-        inputs.mixed_qkv,
-        inputs.conv_states,
-        inputs.conv_weight,
+        att_inputs.mixed_qkv,
+        att_inputs.conv_states,
+        att_inputs.conv_weight,
         mtp_step=att_metadata.max_draft_tokens,
-        bias=inputs.conv_bias,
-        activation=config.activation,
+        bias=att_inputs.conv_bias,
+        activation=att_config.activation,
         conv_state_indices=att_metadata.conv_idx,
         num_accepted_tokens=att_metadata.num_accepted_tokens,
         query_start_loc=att_metadata.cu_seqlens,
@@ -181,15 +181,15 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
         from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_fn
         from lightllm.common.attention.kernels.gdn.fused_gdn_gating import fused_gdn_gating
 
-        config, inputs = self.att_config, att_inputs
-        g, beta = fused_gdn_gating(inputs.A_log, inputs.a, inputs.b, inputs.dt_bias)
-        conv_states = inputs.conv_states
+        config = self.att_config
+        g, beta = fused_gdn_gating(att_inputs.A_log, att_inputs.a, att_inputs.b, att_inputs.dt_bias)
+        conv_states = att_inputs.conv_states
         if config.state_draft_capacity > 0:
             conv_states = conv_states[:, :, : -config.state_draft_capacity]
         mixed_qkv = causal_conv1d_fn(
-            inputs.mixed_qkv.transpose(0, 1),
-            inputs.conv_weight,
-            bias=inputs.conv_bias,
+            att_inputs.mixed_qkv.transpose(0, 1),
+            att_inputs.conv_weight,
+            bias=att_inputs.conv_bias,
             query_start_loc=att_metadata.cu_seqlens,
             cache_indices=att_metadata.conv_idx,
             has_initial_state=att_metadata.has_initial_state,
@@ -198,7 +198,7 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
         ).transpose(0, 1)
         query, key, value = _split_qkv(config, mixed_qkv)
         tokens = query.shape[0]
-        ssm_states = inputs.ssm_states
+        ssm_states = att_inputs.ssm_states
         core, last_state = self.chunk_gated_delta_rule(
             q=query.view(1, tokens, config.num_k_heads, config.k_head_dim),
             k=key.view(1, tokens, config.num_k_heads, config.k_head_dim),
@@ -247,23 +247,23 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
         alloc_func: TensorAllocator = torch.empty,
     ) -> torch.Tensor:
         """Fill and return out [rows, num_v_heads, v_head_dim]; update the conv and SSM states in place."""
-        config, inputs = self.att_config, att_inputs
+        config = self.att_config
         if att_metadata.max_draft_tokens == 0:
             from lightllm.common.attention.kernels.gdn.third_party_fla.ops.fused_recurrent import (
                 fused_recurrent_gated_delta_rule,
             )
 
-            query, key, value, a, b = _update_conv_and_pack_decode_inputs(config, inputs, att_metadata.conv_idx)
+            query, key, value, a, b = _update_conv_and_pack_decode_inputs(config, att_inputs, att_metadata.conv_idx)
             fused_recurrent_gated_delta_rule(
                 q=query,
                 k=key,
                 v=value,
-                initial_state=inputs.ssm_states,
+                initial_state=att_inputs.ssm_states,
                 inplace_final_state=True,
                 ssm_state_indices=att_metadata.ssm_idx,
                 use_qk_l2norm_in_kernel=True,
-                A_log=inputs.A_log,
-                dt_bias=inputs.dt_bias,
+                A_log=att_inputs.A_log,
+                dt_bias=att_inputs.dt_bias,
                 a_raw=a,
                 b_raw=b,
                 out=out.view(value.shape),
@@ -271,7 +271,7 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
         else:
             from lightllm.common.attention.kernels.gdn.mtp_fused_recurrent import mtp_fused_recurrent_gated_delta_rule
 
-            mixed_qkv = _mtp_conv(config, inputs, att_metadata)
+            mixed_qkv = _mtp_conv(config, att_inputs, att_metadata)
             query, key, value = _split_qkv(config, mixed_qkv)
             rows = query.shape[0]
             # num_accepted_tokens >= 1 is guaranteed upstream: cache restore sets 1 and MTP decode
@@ -281,15 +281,15 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
                 q=query.view(1, rows, config.num_k_heads, config.k_head_dim),
                 k=key.view(1, rows, config.num_k_heads, config.k_head_dim),
                 v=values,
-                initial_state=inputs.ssm_states,
+                initial_state=att_inputs.ssm_states,
                 cu_seqlens=att_metadata.cu_seqlens.to(torch.long),
                 ssm_state_indices=att_metadata.ssm_idx,
                 ssm_state_write_indices=att_metadata.ssm_idx,
                 num_accepted_tokens=att_metadata.num_accepted_tokens,
-                A_log=inputs.A_log,
-                dt_bias=inputs.dt_bias,
-                a_raw=inputs.a,
-                b_raw=inputs.b,
+                A_log=att_inputs.A_log,
+                dt_bias=att_inputs.dt_bias,
+                a_raw=att_inputs.a,
+                b_raw=att_inputs.b,
                 out=out.view(values.shape),
             )
         return out
@@ -310,37 +310,37 @@ class ReplayGDNDecodeBackend(TritonGDNDecodeBackend):
     ) -> torch.Tensor:
         """Fill and return out [rows, num_v_heads, v_head_dim]; update the conv state and append history.
 
-        Every layer reads the cursors of the step's start; the last layer's call advances them.
+        Every model layer reads the cursors of the step's start; the last model layer's call advances them.
         """
         from lightllm.common.attention.kernels.gdn.replayssm.replay_gdn import replay
 
-        config, inputs = self.att_config, att_inputs
+        config = self.att_config
         assert (
-            inputs.replay_state is not None and inputs.logical_layer_id is not None
+            att_inputs.replay_state is not None and att_inputs.logical_layer_id is not None
         ), "replay decode needs replay_state"
         if att_metadata.max_draft_tokens == 0:
-            query, key, value, a, b = _update_conv_and_pack_decode_inputs(config, inputs, att_metadata.conv_idx)
+            query, key, value, a, b = _update_conv_and_pack_decode_inputs(config, att_inputs, att_metadata.conv_idx)
         else:
-            query, key, value = _split_qkv(config, _mtp_conv(config, inputs, att_metadata))
-            a, b = inputs.a, inputs.b
+            query, key, value = _split_qkv(config, _mtp_conv(config, att_inputs, att_metadata))
+            a, b = att_inputs.a, att_inputs.b
         query = query.view(-1, config.num_k_heads, config.k_head_dim)
         key = key.view(-1, config.num_k_heads, config.k_head_dim)
         value = value.view(-1, config.num_v_heads, config.v_head_dim)
 
-        state = inputs.replay_state
+        state = att_inputs.replay_state
         replay(
             state,
-            state.storage_layer(inputs.logical_layer_id),
+            state.storage_layer(att_inputs.logical_layer_id),
             query,
             key,
             value,
             a,
             b,
-            inputs.A_log,
-            inputs.dt_bias,
+            att_inputs.A_log,
+            att_inputs.dt_bias,
             att_metadata.conv_idx,
             att_metadata.cu_seqlens,
             out=out.view(value.shape),
         )
-        state.finish_decode_token(inputs.logical_layer_id, att_metadata.conv_idx, att_metadata.cu_seqlens)
+        state.finish_decode_token(att_inputs.logical_layer_id, att_metadata.conv_idx, att_metadata.cu_seqlens)
         return out

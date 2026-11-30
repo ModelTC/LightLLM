@@ -1,10 +1,10 @@
-"""Choose the attention implementation for an att config and phase.
+"""Choose the attention implementation for an AttConfig and phase.
 
 Implementations are named as on the command line, --att_backend FAMILY.PHASE=NAME (for example
 gqa.prefill=fa3 or gdn.prefill=flashqla): "triton", "fa3", "flashinfer" for GQA and MLA,
 "flashmla" or "fa3" for sparse MLA, and "triton", "flashqla" or "flashkda" for linear attention. One
 name can cover several backends of a family, such as the plain and quantized-KV Triton GQA backends;
-the first whose constructor accepts the att config is used.
+the first whose constructor accepts the AttConfig is used.
 """
 
 from dataclasses import dataclass, field
@@ -36,9 +36,9 @@ DEFAULT_PRIORITY = {
 
 @dataclass(frozen=True)
 class Family:
-    """The implementations registered for one att config type."""
+    """The implementations registered for one AttConfig type."""
 
-    # The family's name in --att_backend keys ("gqa" in gqa.prefill=fa3); att config types of one
+    # The family's name in --att_backend keys ("gqa" in gqa.prefill=fa3); AttConfig types of one
     # algorithm, such as MLA's prefill and decode configs, share it.
     name: str
     # phase -> implementation name -> backend_paths ("module:Class"), tried in order.
@@ -140,7 +140,7 @@ _REGISTRY: dict[type, Family] = {
         },
         priority=_SPARSE_PRIORITY,
     ),
-    # Linear attention: native or replay state, chosen by the att config's use_ssm_replay.
+    # Linear attention: native or replay state, chosen by the AttConfig's use_ssm_replay.
     GDNAttConfig: Family(
         "gdn",
         {
@@ -154,7 +154,7 @@ _REGISTRY: dict[type, Family] = {
         legacy_arg_index=1,
         skip_validation=("triton",),
     ),
-    # FlashKDA is a fast path of the KDA prefill implementations, chosen by the att config's
+    # FlashKDA is a fast path of the KDA prefill implementations, chosen by the AttConfig's
     # prefill_kernel; "flashkda" therefore names the same backends as "triton".
     KDAAttConfig: Family(
         "kda",
@@ -222,7 +222,7 @@ def _family(att_config: Any) -> Family:
 def requested_backend_name(args, phase: str, family: Any) -> str:
     """The implementation the command line requests for a family in phase.
 
-    family is a family name ("gqa", "kda", ...) or an att config of the family. --att_backend
+    family is a family name ("gqa", "kda", ...) or an AttConfig of the family. --att_backend
     FAMILY.PHASE=NAME takes precedence; otherwise the deprecated --llm_{prefill,decode}_att_backend
     flags give full-attention families their first value and linear-attention families their second.
     """
@@ -313,8 +313,8 @@ def select(
     """Construct the backend for att_config in phase ("prefill" or "decode").
 
     backend_name is an implementation name or "auto". A named implementation that does not accept
-    the att config raises ValueError. "auto" takes the first name in priority (default
-    auto_priority(att_config, phase)) outside excluded whose constructor accepts the att config and
+    the AttConfig raises ValueError. "auto" takes the first name in priority (default
+    auto_priority(att_config, phase)) outside excluded whose constructor accepts the AttConfig and
     whose library passes validate(name); if none does, it falls back to Triton without validation.
     """
     if phase not in PHASES:
@@ -353,5 +353,5 @@ def select(
         reasons.append(f"{name}: validation failed")
     if fallback is None:
         raise ValueError(f"no {phase} attention implementation supports {att_config}: {'; '.join(reasons)}")
-    logger.warning(f"No validated {phase} attention implementation supports the att config; falling back to triton")
+    logger.warning(f"No validated {phase} attention implementation supports {att_config}; falling back to triton")
     return fallback

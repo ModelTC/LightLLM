@@ -64,7 +64,7 @@ def _att_config(q, softmax_scale):
 def _decode(att_metadata, q, kv, params, direct_decode_topk_bound=2051):
     """Run a GLM-5 layer's FP8 decode; params holds the indexer's topk_mem_indices and the softmax_scale.
 
-    direct_decode_topk_bound overrides the bound the backend takes from the att config (2051 for topk 2048, kpool 4).
+    direct_decode_topk_bound overrides the bound the backend takes from the AttConfig (2051 for topk 2048, kpool 4).
     """
     q_nope, q_rope = q
     backend = FP8SparseMLADecodeBackend(_att_config(q_nope, params["softmax_scale"]))

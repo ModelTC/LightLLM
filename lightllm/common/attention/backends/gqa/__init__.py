@@ -12,11 +12,11 @@ KV_QUANT_KINDS = (None, "fp8_per_tensor", "fp8_per_head", "int8_group", "int4_gr
 
 @dataclass(frozen=True)
 class GQAKVScales:
-    """One layer's dequantization scales for a quantized KV cache (see GQAAttConfig.kv_quant).
+    """One model layer's dequantization scales for a quantized KV cache (see GQAAttConfig.kv_quant).
 
     - fp8_per_tensor: k_scale/v_scale are host floats.
     - fp8_per_head: k_scale/v_scale are float32 [num_kv_heads] tensors; q_scale is the
-      [num_kv_heads] static query scale when the att config has has_q_scale, else None.
+      [num_kv_heads] static query scale when the AttConfig has has_q_scale, else None.
     - int8_group/int4_group: k_scale/v_scale are [cache_slots, num_kv_heads,
       head_dim // kv_quant_group_size] tensors addressed like the cache.
     """
@@ -41,16 +41,16 @@ class GQAAttConfig:
     a list loaded from a JSON model config compares equal to the tuple forms above.
 
     has_sinks=True adds one learned sink logit per query head to every softmax, supplied per
-    layer as GQAAttInputs.sink_logits.
+    model layer as GQAAttInputs.sink_logits.
 
     kv_quant names how the cache stores K/V; None stores them in dtype. The quantized kinds are
-    "fp8_per_tensor" and "fp8_per_head" (FP8 E4M3 with one static scale per layer or per KV
+    "fp8_per_tensor" and "fp8_per_head" (FP8 E4M3 with one static scale per model layer or per KV
     head) and "int8_group"/"int4_group" (integers with one dynamic scale per token, KV head and
-    kv_quant_group_size channels). Scales come per layer in GQAAttInputs.kv_scales.
+    kv_quant_group_size channels). Scales come per model layer in GQAAttInputs.kv_scales.
     has_q_scale applies to "fp8_per_head": True quantizes q with static per-KV-head scales,
     False quantizes it dynamically per request.
 
-    has_alibi=True adds ALiBi position biases, one slope per query head, supplied per layer as
+    has_alibi=True adds ALiBi position biases, one slope per query head, supplied per model layer as
     GQAAttInputs.alibi_slopes.
 
     bidirectional_image_spans=True (prefill) lets each query inside an image span also see the rest
@@ -112,7 +112,7 @@ class GQAAttInputs:
     InferStateInfo.max_decode_rows_per_request).
 
     k_cache/v_cache are already populated physical cache views of shape
-    [cache_slots, num_kv_heads, head_dim], stored as the att config's kv_quant: dtype, FP8 E4M3
+    [cache_slots, num_kv_heads, head_dim], stored as the AttConfig's kv_quant: dtype, FP8 E4M3
     (or its uint8 bytes), int8, or int8 bytes packing two int4 values ([..., head_dim // 2]).
     Each implementation's attention state address their first dimension. The caller owns and populates
     the cache, including the current queries' KV; backends do not write q or K/V.
