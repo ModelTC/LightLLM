@@ -359,7 +359,7 @@ class EngramEmbeddingWeight(BaseWeightTpl):
         return True
 
     def gather_local(self, embedding_row_ids):
-        """Look up [tokens, heads across n-gram orders] row IDs and concatenate each token's embeddings."""
+        """Gather this TP shard's contributions as [tokens, n-gram heads, embedding dim]."""
         embedding_row_ids = embedding_row_ids.contiguous()
         embeddings = torch.empty(
             (*embedding_row_ids.shape, self.embedding_dim), dtype=torch.bfloat16, device=embedding_row_ids.device
@@ -374,12 +374,13 @@ class EngramEmbeddingWeight(BaseWeightTpl):
             self.embedding_dim,
             triton.next_power_of_2(self.embedding_dim),
         )
-        return embeddings.flatten(1)
+        return embeddings
 
     def reduce_embeddings(self, embeddings, tp_group):
         if self.tp_world_size_ > 1:
+            # Preserve the original 3D input for all-reduce backend selection.
             all_reduce(embeddings, group=tp_group)
-        return embeddings
+        return embeddings.flatten(1)
 
     def lookup_rows(self, embedding_row_ids, tp_group):
         return self.reduce_embeddings(self.gather_local(embedding_row_ids), tp_group)
