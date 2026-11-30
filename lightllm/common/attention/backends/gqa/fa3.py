@@ -143,42 +143,42 @@ def _group_rows(infer_state: InferStateInfo):
     return cu_seqlens_q.int(), cu_seqlens_k.int(), cache_seqlens, att_req_idx
 
 
-def _check_gqa_config(config: GQAAttConfig) -> None:
-    if config.dtype not in (torch.float16, torch.bfloat16) or config.head_dim > 256:
+def _check_gqa_config(att_config: GQAAttConfig) -> None:
+    if att_config.dtype not in (torch.float16, torch.bfloat16) or att_config.head_dim > 256:
         raise NotImplementedError(
-            f"FA3 GQA supports FP16/BF16 with head_dim <= 256, got {config.dtype}, {config.head_dim}"
+            f"FA3 GQA supports FP16/BF16 with head_dim <= 256, got {att_config.dtype}, {att_config.head_dim}"
         )
-    if config.has_alibi:
+    if att_config.has_alibi:
         raise NotImplementedError("FA3 GQA does not support ALiBi")
-    if config.kv_quant not in (None, "fp8_per_head"):
-        raise NotImplementedError(f"FA3 GQA supports kv_quant None or 'fp8_per_head', got {config.kv_quant!r}")
-    plain = config.sliding_window == (-1, -1) and not config.has_sinks
-    if config.bidirectional_image_spans and (config.kv_quant is not None or not plain):
+    if att_config.kv_quant not in (None, "fp8_per_head"):
+        raise NotImplementedError(f"FA3 GQA supports kv_quant None or 'fp8_per_head', got {att_config.kv_quant!r}")
+    plain = att_config.sliding_window == (-1, -1) and not att_config.has_sinks
+    if att_config.bidirectional_image_spans and (att_config.kv_quant is not None or not plain):
         raise NotImplementedError("FA3 GQA supports bidirectional image spans without KV quantization, window or sinks")
-    if config.kv_quant is not None and not (plain and config.has_default_scale):
+    if att_config.kv_quant is not None and not (plain and att_config.has_default_scale):
         raise NotImplementedError("FA3 GQA with an FP8 cache supports only the default scale without window or sinks")
-    if config.kv_quant is not None and config.dtype != torch.bfloat16:
+    if att_config.kv_quant is not None and att_config.dtype != torch.bfloat16:
         # FA3 writes FP8 attention output only as BF16.
-        raise NotImplementedError(f"FA3 GQA with an FP8 cache needs a BF16 model, got {config.dtype}")
+        raise NotImplementedError(f"FA3 GQA with an FP8 cache needs a BF16 model, got {att_config.dtype}")
 
 
-def _check_inputs(config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
+def _check_inputs(att_config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
     q, scales = att_inputs.q, att_inputs.kv_scales
-    assert q.shape[1:] == (config.num_heads, config.head_dim) and q.dtype == config.dtype
-    assert att_inputs.k_cache.shape[1:] == (config.num_kv_heads, config.head_dim)
+    assert q.shape[1:] == (att_config.num_heads, att_config.head_dim) and q.dtype == att_config.dtype
+    assert att_inputs.k_cache.shape[1:] == (att_config.num_kv_heads, att_config.head_dim)
     assert (
         att_inputs.sink_logits is not None
-    ) == config.has_sinks, "sinks must be given exactly when the att config has sinks"
-    assert (scales is not None) == (config.kv_quant is not None), "kv_scales must be given exactly with kv_quant"
+    ) == att_config.has_sinks, "sinks must be given exactly when the AttConfig has sinks"
+    assert (scales is not None) == (att_config.kv_quant is not None), "kv_scales must be given exactly with kv_quant"
     if scales is not None:
-        assert (scales.q_scale is not None) == config.has_q_scale
+        assert (scales.q_scale is not None) == att_config.has_q_scale
 
 
 def _paged(cache: torch.Tensor, page_size: int) -> torch.Tensor:
     return cache.view(-1, page_size, cache.shape[1], cache.shape[2])
 
 
-def _fp8_attention(config: GQAAttConfig, att_inputs: GQAAttInputs, att_metadata, out: torch.Tensor) -> None:
+def _fp8_attention(att_config: GQAAttConfig, att_inputs: GQAAttInputs, att_metadata, out: torch.Tensor) -> None:
     """Quantize q per KV head and run FA3 over the FP8 cache with [requests, kv_heads] descales."""
     from lightllm.common.basemodel.triton_kernel.quantization.q_per_head_fp8_quant import (
         q_per_head_fp8_quant,
@@ -186,7 +186,7 @@ def _fp8_attention(config: GQAAttConfig, att_inputs: GQAAttInputs, att_metadata,
     )
     from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
-    kv_heads, scales = config.num_kv_heads, att_inputs.kv_scales
+    kv_heads, scales = att_config.num_kv_heads, att_inputs.kv_scales
     requests = att_metadata.cache_seqlens.shape[0]
     q = att_inputs.q.reshape(att_inputs.q.shape[0], kv_heads, -1)
     if scales.q_scale is None:
@@ -198,7 +198,7 @@ def _fp8_attention(config: GQAAttConfig, att_inputs: GQAAttInputs, att_metadata,
         q_scale = scales.q_scale.view(1, kv_heads).expand(requests, kv_heads)
 
     flash_attn_with_kvcache(
-        q=q.reshape(-1, config.num_heads, config.head_dim),
+        q=q.reshape(-1, att_config.num_heads, att_config.head_dim),
         k_cache=_paged(att_inputs.k_cache, att_metadata.page_size).view(torch.float8_e4m3fn),
         v_cache=_paged(att_inputs.v_cache, att_metadata.page_size).view(torch.float8_e4m3fn),
         q_descale=q_scale.view(requests, kv_heads),
@@ -209,7 +209,7 @@ def _fp8_attention(config: GQAAttConfig, att_inputs: GQAAttInputs, att_metadata,
         cu_seqlens_q=att_metadata.cu_seqlens_q,
         cu_seqlens_k_new=att_metadata.cu_seqlens_k,
         max_seqlen_q=att_metadata.max_seqlen_q,
-        causal=config.causal,
+        causal=att_config.causal,
         window_size=(-1, -1),
         softcap=0.0,
         return_softmax_lse=False,

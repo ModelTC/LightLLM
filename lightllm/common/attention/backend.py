@@ -1,12 +1,18 @@
 """Attention backends and the inputs to create_att_metadata and forward.
 
+Family configuration and one call's tensors use Att. The AttConfig type parameter is implemented
+by GQAAttConfig, GDNAttConfig, and the other *AttConfig classes; AttInputs by the matching
+*AttInputs classes. A backend holds att_config, and forward receives att_inputs. The object shared
+by compatible model layers for one step stays AttentionMetadata; its field is att_metadata.
+LayerAttentionConfig is the model layer's prefill and decode pair of AttConfigs, not an AttConfig.
+
 Each type is named for how long it lives:
 
 - AttConfig: the static configuration of one attention, fixed when the model loads. An
   AttentionBackend instance holds this config.
 - InferStateInfo: request layout and KV cache indices for one forward step.
-- AttentionMetadata: the attention metadata shared by compatible layers in one microbatch. Backends that
-  prepare page tables, recurrent indices or wrappers keep them in their metadata.
+- AttentionMetadata: the attention metadata shared by compatible model layers in one microbatch.
+  Backends that prepare page tables, recurrent indices or wrappers keep them in their metadata.
 - AttInputs: the tensors of one attention call.
 
 In each phase, one backend instance creates metadata for the layers whose metadata_group_key matches: the
@@ -74,7 +80,7 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
 
     @classmethod
     def _check_supported(cls, att_config: AttConfig) -> None:
-        """Raise NotImplementedError if this backend cannot run the att config."""
+        """Raise NotImplementedError if this backend cannot run the AttConfig."""
 
     @classmethod
     def metadata_config_key(cls, att_config: AttConfig) -> Any:
@@ -99,7 +105,7 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     def build_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
         """Prepare metadata once per compatible set of layers before capture or replay.
 
-        Read only the att config fields in metadata_config_key. Replay reads captured addresses and launch
+        Read only the AttConfig fields in metadata_config_key. Replay reads captured addresses and launch
         parameters: keep graph storage for each (microbatch, batch size), update its contents in
         place and size launches for graph capacity.
         """

@@ -54,18 +54,20 @@ class TritonQuantGQADecodeMetadata:
     b_mark_shared_group: Optional[torch.Tensor] = None
 
 
-def _check_gqa_config(config: GQAAttConfig, head_dims: tuple[int, ...]) -> None:
-    if config.kv_quant not in _KINDS:
-        raise NotImplementedError(f"Triton quantized GQA supports kv_quant {_KINDS}, got {config.kv_quant!r}")
-    if config.head_dim not in head_dims:
-        raise NotImplementedError(f"Triton quantized GQA supports head dimensions {head_dims}, got {config.head_dim}")
+def _check_gqa_config(att_config: GQAAttConfig, head_dims: tuple[int, ...]) -> None:
+    if att_config.kv_quant not in _KINDS:
+        raise NotImplementedError(f"Triton quantized GQA supports kv_quant {_KINDS}, got {att_config.kv_quant!r}")
+    if att_config.head_dim not in head_dims:
+        raise NotImplementedError(
+            f"Triton quantized GQA supports head dimensions {head_dims}, got {att_config.head_dim}"
+        )
     plain_causal = (
-        config.causal
-        and config.sliding_window == (-1, -1)
-        and config.has_default_scale
-        and not config.has_sinks
-        and not config.has_alibi
-        and not config.bidirectional_image_spans
+        att_config.causal
+        and att_config.sliding_window == (-1, -1)
+        and att_config.has_default_scale
+        and not att_config.has_sinks
+        and not att_config.has_alibi
+        and not att_config.bidirectional_image_spans
     )
     if not plain_causal:
         raise NotImplementedError(
@@ -74,15 +76,15 @@ def _check_gqa_config(config: GQAAttConfig, head_dims: tuple[int, ...]) -> None:
         )
 
 
-def _quantized_cache(config: GQAAttConfig, att_inputs: GQAAttInputs):
-    """Check the att inputs and return (k, k_scale, v, v_scale)."""
+def _quantized_cache(att_config: GQAAttConfig, att_inputs: GQAAttInputs):
+    """Check the AttInputs and return (k, k_scale, v, v_scale)."""
     q, k, scales = att_inputs.q, att_inputs.k_cache, att_inputs.kv_scales
-    assert q.shape[1:] == (config.num_heads, config.head_dim) and q.dtype == config.dtype
-    packed_dim = config.head_dim // 2 if config.kv_quant == "int4_group" else config.head_dim
-    assert k.shape[1:] == (config.num_kv_heads, packed_dim), "KV cache does not match the att_config"
+    assert q.shape[1:] == (att_config.num_heads, att_config.head_dim) and q.dtype == att_config.dtype
+    packed_dim = att_config.head_dim // 2 if att_config.kv_quant == "int4_group" else att_config.head_dim
+    assert k.shape[1:] == (att_config.num_kv_heads, packed_dim), "KV cache does not match the att_config"
     assert scales is not None, "a quantized KV cache needs kv_scales"
-    groups = config.head_dim // config.kv_quant_group_size
-    assert scales.k_scale.shape[1:] == (config.num_kv_heads, groups), "scales do not match the att_config"
+    groups = att_config.head_dim // att_config.kv_quant_group_size
+    assert scales.k_scale.shape[1:] == (att_config.num_kv_heads, groups), "scales do not match the att_config"
     return k, scales.k_scale, att_inputs.v_cache, scales.v_scale
 
 

@@ -32,7 +32,7 @@ def make_model(backend="flashkda"):
 
 
 def att_config(model) -> KDAAttConfig:
-    """The att config a GLM-5 KDA layer of model creates from the server arguments."""
+    """The AttConfig a GLM-5 KDA layer of model creates from the server arguments."""
     from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
 
     linear = model.config["linear_attn_config"]

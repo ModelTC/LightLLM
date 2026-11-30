@@ -1,4 +1,4 @@
-"""The selector chooses an implementation per att config and phase, skipping implementations that reject it."""
+"""The selector chooses an implementation per AttConfig and phase, skipping implementations that reject it."""
 
 import dataclasses
 from datetime import timedelta

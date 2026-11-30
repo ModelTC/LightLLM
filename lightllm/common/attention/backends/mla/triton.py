@@ -37,7 +37,7 @@ class TritonMLAPrefillMetadata:
 class TritonMLADecodeMetadata:
     """At decode, request i reads physical slots req_to_token_indexs[b_req_idx[i], :b_seq_len[i]].
 
-    The split schedule was built for the att config's head count, latent/rotary dims and dtype.
+    The split schedule was built for the AttConfig's head count, latent/rotary dims and dtype.
     """
 
     req_to_token_indexs: torch.Tensor

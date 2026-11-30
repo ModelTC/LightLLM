@@ -1,4 +1,4 @@
-"""FlashInfer and FA3 MLA backends: numerics, CUDA graph state and supported att configs."""
+"""FlashInfer and FA3 MLA backends: numerics, CUDA graph state and supported AttConfigs."""
 
 import pytest
 import torch

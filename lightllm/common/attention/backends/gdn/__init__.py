@@ -2,8 +2,8 @@
 
 Unlike softmax attention, GDN keeps per-request recurrent state instead of a KV cache: a conv state
 holding the last conv inputs and an SSM state matrix per value head. A backend reads and updates that
-state in place; the caller owns it and supplies each layer's views. A forward must therefore run
-exactly once per step and layer.
+state in place; the caller owns it and supplies each model layer's views. A forward must therefore run
+exactly once per step and model layer.
 """
 
 from dataclasses import dataclass
@@ -53,7 +53,7 @@ class GDNAttInputs:
     v_head_dim], which decode kernels may read. conv_weight/conv_bias, A_log and dt_bias are this
     attention's parameters. conv_states and ssm_states are its state views, indexed by request
     slot, which forward updates in place. A SSM replay decode reads and appends history through
-    replay_state and its storage layer for logical_layer_id instead of ssm_states.
+    replay_state instead of ssm_states. logical_layer_id is the model layer index into that storage.
     """
 
     mixed_qkv: torch.Tensor

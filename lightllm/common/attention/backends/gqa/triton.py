@@ -64,42 +64,44 @@ class TritonGQADecodeMetadata:
     b_mark_shared_group: Optional[torch.Tensor] = None
 
 
-def _check_gqa_config(config: GQAAttConfig) -> None:
-    if config.head_dim not in (16, 32, 64, 128, 256, 512):
-        raise NotImplementedError(f"Triton GQA does not support head_dim={config.head_dim}")
+def _check_gqa_config(att_config: GQAAttConfig) -> None:
+    if att_config.head_dim not in (16, 32, 64, 128, 256, 512):
+        raise NotImplementedError(f"Triton GQA does not support head_dim={att_config.head_dim}")
     # The Triton GQA kernels compute 1/sqrt(head_dim) themselves and only look left of the query.
-    if not config.has_default_scale:
+    if not att_config.has_default_scale:
         raise NotImplementedError(
-            f"Triton GQA supports only softmax_scale=1/sqrt(head_dim), got {config.softmax_scale}"
+            f"Triton GQA supports only softmax_scale=1/sqrt(head_dim), got {att_config.softmax_scale}"
         )
-    if config.sliding_window[1] > 0:
+    if att_config.sliding_window[1] > 0:
         raise NotImplementedError(
-            f"Triton GQA supports only causal sliding windows (left, 0), got {config.sliding_window}"
+            f"Triton GQA supports only causal sliding windows (left, 0), got {att_config.sliding_window}"
         )
-    if not config.causal or config.has_sinks:
+    if not att_config.causal or att_config.has_sinks:
         raise NotImplementedError("Triton GQA supports only causal attention without sinks")
-    if config.kv_quant is not None:
-        raise NotImplementedError(f"Triton GQA does not support kv_quant={config.kv_quant!r}")
-    if config.has_alibi and config.bidirectional_image_spans:
+    if att_config.kv_quant is not None:
+        raise NotImplementedError(f"Triton GQA does not support kv_quant={att_config.kv_quant!r}")
+    if att_config.has_alibi and att_config.bidirectional_image_spans:
         raise NotImplementedError("Triton GQA does not combine ALiBi with bidirectional image spans")
-    if config.has_alibi and (config.num_heads != config.num_kv_heads or config.sliding_window != (-1, -1)):
+    if att_config.has_alibi and (
+        att_config.num_heads != att_config.num_kv_heads or att_config.sliding_window != (-1, -1)
+    ):
         raise NotImplementedError("Triton GQA supports ALiBi only for MHA without sliding window")
     # The ALiBi kernels and the unwindowed image-span kernel only go up to head_dim 256.
-    unwindowed_spans = config.bidirectional_image_spans and config.sliding_window == (-1, -1)
-    if config.head_dim > 256 and (config.has_alibi or unwindowed_spans):
+    unwindowed_spans = att_config.bidirectional_image_spans and att_config.sliding_window == (-1, -1)
+    if att_config.head_dim > 256 and (att_config.has_alibi or unwindowed_spans):
         raise NotImplementedError(
-            f"Triton GQA supports head_dim <= 256 for ALiBi and unwindowed image spans, got {config.head_dim}"
+            f"Triton GQA supports head_dim <= 256 for ALiBi and unwindowed image spans, got {att_config.head_dim}"
         )
 
 
-def _check_inputs(config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
+def _check_inputs(att_config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
     q, k = att_inputs.q, att_inputs.k_cache
-    assert q.shape[1:] == (config.num_heads, config.head_dim), "q does not match the att_config"
-    assert q.dtype == config.dtype, "q does not match the att_config"
-    assert k.shape[1:] == (config.num_kv_heads, config.head_dim), "KV cache does not match the att_config"
-    # A quantized cache needs a kv_quant att config and the quantized backends.
+    assert q.shape[1:] == (att_config.num_heads, att_config.head_dim), "q does not match the att_config"
+    assert q.dtype == att_config.dtype, "q does not match the att_config"
+    assert k.shape[1:] == (att_config.num_kv_heads, att_config.head_dim), "KV cache does not match the att_config"
+    # A quantized cache needs a kv_quant AttConfig and the quantized backends.
     assert k.dtype == q.dtype and att_inputs.v_cache.dtype == q.dtype, "Triton GQA needs a KV cache of q's dtype"
-    assert (att_inputs.alibi_slopes is not None) == config.has_alibi, "alibi_slopes must match has_alibi"
+    assert (att_inputs.alibi_slopes is not None) == att_config.has_alibi, "alibi_slopes must match has_alibi"
 
 
 class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMetadata, GQAAttInputs]):

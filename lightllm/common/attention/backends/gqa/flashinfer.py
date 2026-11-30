@@ -29,15 +29,15 @@ class FlashInferGQAMetadata:
     page_size: int
 
 
-def _check_gqa_config(config: GQAAttConfig) -> None:
+def _check_gqa_config(att_config: GQAAttConfig) -> None:
     supported = (
-        config.causal
-        and config.sliding_window == (-1, -1)
-        and config.has_default_scale
-        and not config.has_sinks
-        and config.kv_quant in (None, "fp8_per_tensor")
-        and not config.has_alibi
-        and not config.bidirectional_image_spans
+        att_config.causal
+        and att_config.sliding_window == (-1, -1)
+        and att_config.has_default_scale
+        and not att_config.has_sinks
+        and att_config.kv_quant in (None, "fp8_per_tensor")
+        and not att_config.has_alibi
+        and not att_config.bidirectional_image_spans
     )
     if not supported:
         raise NotImplementedError(

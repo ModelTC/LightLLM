@@ -10,7 +10,7 @@ class MLAPrefillAttConfig:
     """Static configuration of MLA prefill over expanded (non-absorbed) keys and values.
 
     Head counts are per rank. Queries and keys have qk_nope_head_dim + qk_rope_head_dim
-    channels; values and outputs have v_head_dim. Prefill and decode have separate att configs
+    channels; values and outputs have v_head_dim. Prefill and decode have separate AttConfigs
     because they see different projections of the same model layer. causal=False lets the queries of
     one request see all of its keys, as block-drafting models need.
     """

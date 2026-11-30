@@ -192,7 +192,7 @@ class FA3SparseMLAPrefillBackend(
 class FA3SparseMLADecodeBackend(
     AttentionBackend[SparseMLAAttConfig, FA3SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
 ):
-    """The att config's causal is the kernel's mask mode, which does not change one-row decode."""
+    """The AttConfig's causal is the kernel's mask mode, which does not change one-row decode."""
 
     name = "fa3_sparse_mla_decode"
     phase = "decode"
@@ -202,7 +202,7 @@ class FA3SparseMLADecodeBackend(
         if att_config.kv_cache_format != "bf16":
             raise NotImplementedError("FA3 sparse MLA decode supports only the bf16 cache")
         if att_config.topk is None:
-            raise NotImplementedError("FA3 sparse MLA decode needs the att config's topk")
+            raise NotImplementedError("FA3 sparse MLA decode needs the AttConfig's topk")
 
     @classmethod
     def metadata_config_key(cls, att_config: SparseMLAAttConfig):
