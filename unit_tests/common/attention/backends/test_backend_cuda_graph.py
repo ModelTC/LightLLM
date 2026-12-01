@@ -152,7 +152,8 @@ def fa3_sparse_mla():
 def recurrent(replay):
     def factory():
         from lightllm.common.attention.backends.gdn import GDNAttConfig
-        from lightllm.common.attention.backends.gdn.triton import ReplayGDNDecodeBackend, TritonGDNDecodeBackend
+        from lightllm.common.attention.backends.gdn.native.triton import TritonGDNDecodeBackend
+        from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend
 
         config = GDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, state_draft_capacity=2, use_ssm_replay=replay)
         return ready(ReplayGDNDecodeBackend if replay else TritonGDNDecodeBackend, config)

@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from lightllm.common.attention.backends.gdn import GDNAttConfig
-from lightllm.common.attention.backends.gdn.triton import TritonGDNDecodeBackend
+from lightllm.common.attention.backends.gdn.native.triton import TritonGDNDecodeBackend
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
 from lightllm.common.basemodel.basemodel import TpPartBaseModel

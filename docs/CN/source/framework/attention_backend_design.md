@@ -225,8 +225,8 @@ sequenceDiagram
 | `gqa` | `GQAAttConfig` | `triton`、`triton_quant`（int8/int4 分组量化 KV）、`flashinfer`、`fa3` | 覆盖 MHA/MQA/GQA、自定义 scale、因果/非因果、单侧/双侧滑窗、sinks、ALiBi、FP8 KV（FlashInfer 按 tensor、FA3 按 head）、图像 span 内双向注意力；decode 支持三种投机解码布局。 |
 | `mla` | `MLAPrefillAttConfig`、`MLADecodeAttConfig` | `triton`、`flashinfer`、`fa3` | softmax scale（含 YaRN mscale）由模型层计算并写入 `AttConfig`。Triton decode 的 split 调度由 `build_att_metadata` 在第一层之前生成；GLM 256 维 prefill 使用专用 kernel。 |
 | `sparse_mla` | `SparseMLAAttConfig`、`SWASparseMLAAttConfig` | `fa3`、`flashmla`、`flashmla_swa` | DeepSeek V3.2、GLM-5、DeepSeek V4。top-k、kpool 等 `build_att_metadata` 依赖的参数在 `AttConfig` 中。top-k 索引由模型层的 indexer 计算并通过 `AttInputs` 传入；indexer 元数据（如 `Glm5NextInferStateInfo.nsa_metadata`）属于模型，保存在各模型的 `InferStateInfo` 子类上。 |
-| `gdn` | `GDNAttConfig` | `triton`、`flashqla`（prefill）、`replay` | Gated DeltaNet（Qwen3-Next 等）。 |
-| `kda` | `KDAAttConfig` | `recurrent.py`（Triton / FlashKDA prefill、native / SSM replay decode） | Kimi Delta Attention（GLM-5-Next 线性层）。FlashKDA 由 `backends/kda/flashkda.py` 加载。 |
+| `gdn` | `GDNAttConfig` | `triton`、`flashqla`（prefill） | Gated DeltaNet（Qwen3-Next 等）。`native/` 更新 conv 与 SSM；`replay/` 的 prefill 继承 native，decode 追加 history。 |
+| `kda` | `KDAAttConfig` | `triton`、`flashkda` | Kimi Delta Attention（GLM-5-Next 线性层）。`flashkda` 继承 Triton prefill。`auto` 留在 Triton prefill 里，按步在 FlashKDA 和 Triton 之间切换。`replay/` 继承 `native/` 并替换 `forward`。 |
 
 ## 9. 目录和代码组织
 
@@ -246,12 +246,25 @@ lightllm/common/basemodel/
 └── infer_struct.py                 # GraphMode、当前 microbatch 的 att_metadata
 ```
 
+GDN 与 KDA 按状态方案再分目录。计算相同的 replay 类继承 native 类：
+
+```text
+gdn/
+├── native/triton.py、native/flashqla.py
+└── replay/triton.py、replay/flashqla.py
+kda/
+├── utils.py                        # native 与 replay 共用的函数
+├── flashkda.py                     # 加载 FlashKDA kernel
+├── native/triton.py、native/flashkda.py
+└── replay/triton.py、replay/flashkda.py
+```
+
 视觉编码器的 `attention_vit/` 不使用 KV cache，不属于本层。
 
 ## 10. 新增实现
 
 1. 若是新算法族，在 `backends/<family>/__init__.py` 定义 `AttConfig`（frozen、构造时校验）和 `AttInputs`，并写清张量布局。
-2. 在 `backends/<family>/<backend>.py` 定义 backend 和本步状态。backend 构造时检查配置，`metadata_config_key` 列出准备工作读取的配置字段，需要跨步存储时覆盖 `init_runtime`，`build_att_metadata` 遵守第 4.3 节的约束，`forward` 读取当前层的输入。与已有 backend 只差少量行为的实现（如 replay 状态、另一种 prefill kernel）以子类表达，不复制整个类。
+2. 在 `backends/<family>/<backend>.py` 定义 backend 和本步状态。backend 构造时检查配置，`metadata_config_key` 列出准备工作读取的配置字段，需要跨步存储时覆盖 `init_runtime`，`build_att_metadata` 遵守第 4.3 节的约束，`forward` 读取当前层的输入。GDN 与 KDA 把 native 与 replay 分到两个目录；replay 继承 native 类。计算相同的 prefill 子类只声明 `use_ssm_replay`，计算不同的子类替换 `forward`。另一种 prefill kernel（如 FlashQLA）同样以子类表达，不复制整个类。
 3. 在 `selector.py` 的注册表中登记该实现的名称、backend 和 `auto` 优先级。
 4. 模型层在 `attention_config()` 中返回两个阶段的配置。逐层数据在模型层解析后通过 `AttInputs` 传入。
 

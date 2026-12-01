@@ -187,12 +187,15 @@ def test_layer_family_selects_its_command_line_argument():
 @pytest.mark.parametrize("prefill_kernel, flash_len", [("triton", None), ("flashkda", None), ("auto", 2048)])
 def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefill_kernel, flash_len):
     from lightllm.common.attention.backends.kda import KDAAttConfig
-    from lightllm.common.attention.backends.kda import recurrent as kda_recurrent
+    from lightllm.common.attention.backends.kda.native import triton as kda_triton
+    from lightllm.common.attention.backends.kda.native.flashkda import FlashKDAPrefillBackend
+    from lightllm.common.attention.backends.kda.replay.flashkda import ReplayFlashKDAPrefillBackend
+    from lightllm.common.attention.backends.kda.replay.triton import ReplayKDAPrefillBackend
 
     requests = []
-    monkeypatch.setattr(kda_recurrent, "import_flash_kda_fwd", lambda: "fwd")
+    monkeypatch.setattr(kda_triton, "import_flash_kda_fwd", lambda: "fwd")
     monkeypatch.setattr(
-        kda_recurrent, "load_flash_kda_fwd", lambda requested, **kwargs: requests.append((requested, kwargs)) or "fwd"
+        kda_triton, "load_flash_kda_fwd", lambda requested, **kwargs: requests.append((requested, kwargs)) or "fwd"
     )
     config = KDAAttConfig(
         4,
@@ -205,7 +208,10 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
         ssm_dtype=torch.bfloat16,
         prefill_kernel=prefill_kernel,
     )
-    backend = kda_recurrent.ReplayKDAPrefillBackend if replay else kda_recurrent.KDAPrefillBackend
+    if prefill_kernel == "flashkda":
+        backend = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
+    else:
+        backend = ReplayKDAPrefillBackend if replay else kda_triton.KDAPrefillBackend
     backend = init_backend(backend, config, step(prefill=True))
     assert requests == [(prefill_kernel, {"dtype": torch.bfloat16, "ssm_dtype": torch.bfloat16})]
     assert backend.flash_kda_fwd == "fwd" and backend.max_flashkda_seq_len == flash_len
