@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class FA3SparseMLAPrefillMetadata:
     """The step's requests: request i's keys start at cu_kv_seq_len[i] of the step's ragged key layout and
-    its queries at cu_q_seq_len[i]; total_token_num is the number of keys over all requests."""
+    its queries at cu_q_seq_len[i]; total_token_num is the number of keys over all requests.
+    """
 
     req_to_token_indexs: torch.Tensor
     b_req_idx: torch.Tensor
@@ -49,9 +50,18 @@ class FA3SparseMLAPrefillBackend(
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
         if att_config.kv_cache_format != "fp8_group64_e8m0" or att_config.qk_rope_head_dim != 0:
             raise NotImplementedError("FA3 sparse MLA prefill supports only the NoPE fp8_group64_e8m0 cache")
+
+    @classmethod
+    def check_runtime_available(cls, att_config: SparseMLAAttConfig) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_fa3,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_fa3())
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLAPrefillMetadata:
         return FA3SparseMLAPrefillMetadata(
@@ -85,7 +95,10 @@ class FA3SparseMLAPrefillBackend(
         )
 
         q, packed_kv = att_inputs.q, att_inputs.kv_cache
-        current_kv, topk_token_positions = att_inputs.current_kv, att_inputs.topk_token_positions
+        current_kv, topk_token_positions = (
+            att_inputs.current_kv,
+            att_inputs.topk_token_positions,
+        )
         assert current_kv is not None and topk_token_positions is not None and att_inputs.q_kv_start_loc is not None
         buffers = att_inputs.fp8_workspace
         if buffers is None:
@@ -102,7 +115,10 @@ class FA3SparseMLAPrefillBackend(
         chunk_cache_seqlens = buffers["chunk_cache_seqlens"][:q_token_num]
         cu_seqlens_q = buffers["cu_seqlens_q"][: q_token_num + 1]
 
-        req_to_token_indexs, b_req_idx = att_metadata.req_to_token_indexs, att_metadata.b_req_idx
+        req_to_token_indexs, b_req_idx = (
+            att_metadata.req_to_token_indexs,
+            att_metadata.b_req_idx,
+        )
         total_token_num = att_metadata.total_token_num
         has_history = total_token_num > q_token_num
         if not has_history and current_kv.stride(-1) != 1:
@@ -198,11 +214,20 @@ class FA3SparseMLADecodeBackend(
     phase = "decode"
 
     @classmethod
-    def _check_supported(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
         if att_config.kv_cache_format != "bf16":
             raise NotImplementedError("FA3 sparse MLA decode supports only the bf16 cache")
         if att_config.topk is None:
             raise NotImplementedError("FA3 sparse MLA decode needs the AttConfig's topk")
+
+    @classmethod
+    def check_runtime_available(cls, att_config: SparseMLAAttConfig) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_fa3,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_fa3())
 
     @classmethod
     def metadata_config_key(cls, att_config: SparseMLAAttConfig):
@@ -214,7 +239,11 @@ class FA3SparseMLADecodeBackend(
         An indexer that scores pools of kpool keys selects whole pools within the top-k width plus the
         newest partial pool.
         """
-        lengths, topk, kpool = infer_state.b_seq_len, self.att_config.topk, self.att_config.kpool
+        lengths, topk, kpool = (
+            infer_state.b_seq_len,
+            self.att_config.topk,
+            self.att_config.kpool,
+        )
         topk = torch.full((infer_state.batch_size,), topk, dtype=lengths.dtype, device=lengths.device)
         if kpool == 1:
             cache_seqlens = torch.minimum(topk, lengths)
@@ -243,7 +272,11 @@ class FA3SparseMLADecodeBackend(
 
         config, q_nope = self.att_config, att_inputs.q_nope
         assert q_nope.shape[1] == config.num_heads, "q does not match the att_config"
-        kv, rank, rope = att_inputs.kv_cache, config.kv_lora_rank, config.qk_rope_head_dim
+        kv, rank, rope = (
+            att_inputs.kv_cache,
+            config.kv_lora_rank,
+            config.qk_rope_head_dim,
+        )
         selected = dict(
             page_table=att_inputs.topk_cache_indices,
             cache_seqlens=att_metadata.cache_seqlens,
@@ -257,7 +290,12 @@ class FA3SparseMLADecodeBackend(
         if rope == 0:
             # NoPE: only_qv attends with the latent query and cache alone.
             flash_attn_with_kvcache(
-                q=None, qv=q_nope, k_cache=None, v_cache=kv.view(-1, 1, 1, rank), only_qv=True, **selected
+                q=None,
+                qv=q_nope,
+                k_cache=None,
+                v_cache=kv.view(-1, 1, 1, rank),
+                only_qv=True,
+                **selected,
             )
         else:
             flash_attn_with_kvcache(

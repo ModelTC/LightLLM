@@ -37,6 +37,15 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMe
     phase = "prefill"
     requires_cpu_cache_sync = FA3_CPU_CACHE_SYNC
 
+    @classmethod
+    def check_runtime_available(cls, att_config: MLAPrefillAttConfig) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_fa3,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_fa3())
+
     def build_att_metadata(self, infer_state: InferStateInfo) -> FA3MLAPrefillMetadata:
         return FA3MLAPrefillMetadata(
             cu_seqlens_q=infer_state.b1_cu_q_seq_len.int(),
@@ -81,6 +90,15 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
     phase = "decode"
     requires_cpu_cache_sync = FA3_CPU_CACHE_SYNC
 
+    @classmethod
+    def check_runtime_available(cls, att_config: MLADecodeAttConfig) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_fa3,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_fa3())
+
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         # The latent cache is paged like an unquantized GQA cache.
         self.page_size = infer_state.page_size
@@ -100,7 +118,11 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
         from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
         config = self.att_config
-        kv, rank, page_size = att_inputs.kv_cache, config.kv_lora_rank, att_metadata.page_size
+        kv, rank, page_size = (
+            att_inputs.kv_cache,
+            config.kv_lora_rank,
+            att_metadata.page_size,
+        )
         flash_attn_with_kvcache(
             q=att_inputs.q_rope,
             k_cache=kv[:, :, rank:].view(-1, page_size, 1, config.qk_rope_head_dim),

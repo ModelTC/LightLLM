@@ -542,7 +542,7 @@ PD 分离模式参数
       ``fa3``、``flashinfer``、``triton``
     * ``sparse_mla.prefill``、``sparse_mla.decode``：``auto``、``flashmla_sparse``
     * ``gdn.prefill``：``auto``（flashqla > triton）、``flashqla``、``triton``
-    * ``kda.prefill``：``auto``（Hopper、BF16 状态且步长在验证范围内时使用 FlashKDA）、``triton``、``flashkda``
+    * ``kda.prefill``：``auto``（Hopper、BF16 计算和 BF16 状态且 FlashKDA 可加载时使用，选中后每步都走 FlashKDA）、``triton``、``flashkda``
     * ``gdn.decode``、``kda.decode``：``auto``、``triton``
 
     示例：``--att_backend gqa.prefill=fa3 gqa.decode=flashinfer gdn.prefill=flashqla``。

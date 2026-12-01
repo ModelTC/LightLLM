@@ -83,7 +83,7 @@ def test_fp32_auto_and_explicit_triton_do_not_import_flashkda(monkeypatch, flash
 
 def test_missing_explicit_flashkda_reports_install_command(monkeypatch, flash_module):
     monkeypatch.setitem(sys.modules, "flash_kda", None)
-    with pytest.raises(NotImplementedError, match="pip install --no-build-isolation"):
+    with pytest.raises(ImportError, match="pip install --no-build-isolation"):
         flash_kda_fwd(make_model())
 
 
@@ -124,9 +124,9 @@ def test_extension_load_failure_is_reported_or_falls_back(monkeypatch, flash_mod
     if requested == "auto":
         assert flash_kda_fwd(model) is None
     else:
-        with pytest.raises(NotImplementedError, match="PyTorch/CUDA") as exc:
+        with pytest.raises(ImportError, match="PyTorch/CUDA") as exc:
             flash_kda_fwd(model)
-        assert isinstance(exc.value.__cause__.__cause__, OSError)
+        assert isinstance(exc.value.__cause__, OSError)
 
 
 @pytest.mark.parametrize("mode", ["native", "replay"])
@@ -149,17 +149,14 @@ def test_prefill_metadata_is_rebuilt_for_each_forward(flash_module, mode):
     infer.b1_cu_q_seq_len = torch.tensor([0, 2049, 2050], dtype=torch.int32)
     infer.max_q_seq_len = 2049
     att.init_state()
-    assert att.att_metadata.flash_kda_fwd is None
-    assert att.att_metadata.attn_cu_seqlens is infer.b1_cu_q_seq_len
-    torch.testing.assert_close(first_cu, torch.tensor([0, 65, 68], dtype=torch.int64))
+    assert att.att_metadata.flash_kda_fwd is flash_module.fwd
+    assert att.att_metadata.attn_cu_seqlens.dtype == torch.int64
+    torch.testing.assert_close(att.att_metadata.attn_cu_seqlens, infer.b1_cu_q_seq_len.long())
 
 
-@pytest.mark.parametrize(
-    "heads,length,uses_flash",
-    [(8, 2048, True), (8, 2049, False), (16, 8192, True), (64, 8192, True), (64, 8193, False)],
-)
+@pytest.mark.parametrize("heads,length", [(8, 2048), (8, 2049), (16, 8192), (64, 8192), (64, 8193)])
 @pytest.mark.parametrize("mode", ["native", "replay"])
-def test_automatic_dispatch_accounts_for_heads_and_length(flash_module, heads, length, uses_flash, mode):
+def test_selected_flashkda_runs_for_every_query_length(flash_module, heads, length, mode):
     model = make_model("auto")
     model.args.linear_att_ssm_data_type = "bfloat16"
     model.args.ssm_state_mode = mode
@@ -167,7 +164,7 @@ def test_automatic_dispatch_accounts_for_heads_and_length(flash_module, heads, l
     model.tp_world_size_ = 64 // heads
     attention = kda_attention(model)
     att_metadata = attention.backends["prefill"].build_att_metadata(prefill_batch(length))
-    assert (att_metadata.flash_kda_fwd is flash_module.fwd) == uses_flash
+    assert att_metadata.flash_kda_fwd is flash_module.fwd
 
 
 def test_explicit_flashkda_overrides_performance_policy(flash_module):
@@ -464,7 +461,7 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
         att.init_state()
         att_ref.init_state()
         if requested == "auto":
-            assert (att.att_metadata.flash_kda_fwd is not None) == (max(lengths) <= 2048)
+            assert att.att_metadata.flash_kda_fwd is not None
         mixed_qkv = torch.randn(sum(lengths), channels + heads + 256, **opts)[:, :channels]
         params = kda_params(conv, ssm, layer_weight, mixed_qkv, inputs["raw_g"], inputs["raw_beta"])
         reference_params = kda_params(

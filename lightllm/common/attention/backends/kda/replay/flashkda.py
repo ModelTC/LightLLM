@@ -1,17 +1,11 @@
-"""KDA replay prefill that always runs FlashKDA. The forward is the replay Triton prefill."""
+"""KDA FlashKDA prefill over replay state."""
 
-from .. import KDAAttConfig
-from ..utils import _check_flashkda
-from .triton import ReplayKDAPrefillBackend
+from ..native.flashkda import FlashKDAPrefillBackend
 
 
-class ReplayFlashKDAPrefillBackend(ReplayKDAPrefillBackend):
-    """Explicit FlashKDA prefill over replay state."""
+class ReplayFlashKDAPrefillBackend(FlashKDAPrefillBackend):
+    """Prefill over replay state. It uses the native FlashKDA forward."""
 
     name = "replay_flashkda_prefill"
     phase = "prefill"
     use_ssm_replay = True
-
-    @classmethod
-    def _check_supported(cls, att_config: KDAAttConfig) -> None:
-        _check_flashkda(cls, att_config)

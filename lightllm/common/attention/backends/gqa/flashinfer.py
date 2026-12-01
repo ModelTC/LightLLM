@@ -48,7 +48,9 @@ def _check_gqa_config(att_config: GQAAttConfig) -> None:
 
 def _page_metadata(infer_state: InferStateInfo, page_size: int, kv_indices: torch.Tensor):
     """Return per-request page offsets and last-page lengths, writing page ids into kv_indices."""
-    from lightllm.common.basemodel.triton_kernel.gen_prefill_params import gen_cumsum_pad0_tensor
+    from lightllm.common.basemodel.triton_kernel.gen_prefill_params import (
+        gen_cumsum_pad0_tensor,
+    )
     from lightllm.common.basemodel.triton_kernel.repack_kv_index import repack_kv_index
 
     # A partial final page still counts as one page.
@@ -72,8 +74,17 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config)
+
+    @classmethod
+    def check_runtime_available(cls, att_config: GQAAttConfig) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_flashinfer,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_flashinfer())
 
     @classmethod
     def metadata_config_key(cls, att_config: GQAAttConfig):
@@ -92,8 +103,16 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
         self.page_size = 1 if fp8 else infer_state.page_size
         self.max_pages_per_request = triton.cdiv(infer_state.model_max_seq_len, self.page_size)
         # The arguments every plan of this group shares.
-        self._plan_args = (config.num_heads, config.num_kv_heads, config.head_dim, self.page_size)
-        self._dtypes = dict(q_data_type=config.dtype, kv_data_type=torch.float8_e4m3fn if fp8 else config.dtype)
+        self._plan_args = (
+            config.num_heads,
+            config.num_kv_heads,
+            config.head_dim,
+            self.page_size,
+        )
+        self._dtypes = dict(
+            q_data_type=config.dtype,
+            kv_data_type=torch.float8_e4m3fn if fp8 else config.dtype,
+        )
         self.workspace = infer_state.attention_backend_manager.get_workspace(
             "flashinfer_gqa", workspace_bytes, torch.int8
         )
@@ -104,7 +123,9 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
 
         q_starts = infer_state.b1_cu_q_seq_len.int()
         kv_indices = torch.empty(
-            infer_state.batch_size * self.max_pages_per_request, dtype=torch.int32, device=infer_state.b_seq_len.device
+            infer_state.batch_size * self.max_pages_per_request,
+            dtype=torch.int32,
+            device=infer_state.b_seq_len.device,
         )
         page_indptr, kv_last_page_len = _page_metadata(infer_state, self.page_size, kv_indices)
         wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
@@ -156,7 +177,10 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
         else:
             att_metadata.wrapper.run(
                 q=att_inputs.q,
-                paged_kv_cache=(k.view(torch.float8_e4m3fn), v.view(torch.float8_e4m3fn)),
+                paged_kv_cache=(
+                    k.view(torch.float8_e4m3fn),
+                    v.view(torch.float8_e4m3fn),
+                ),
                 k_scale=scales.k_scale,
                 v_scale=scales.v_scale,
                 out=out,
@@ -195,7 +219,11 @@ class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
         else:
             # Captured wrappers must read the fixed per-microbatch buffer.
             assert not infer_state.uses_cuda_graph, "CUDA graph batches must fit the page-index buffers"
-            kv_indices = torch.empty(page_indices_capacity, dtype=torch.int32, device=infer_state.b_seq_len.device)
+            kv_indices = torch.empty(
+                page_indices_capacity,
+                dtype=torch.int32,
+                device=infer_state.b_seq_len.device,
+            )
         page_indptr, kv_last_page_len = _page_metadata(infer_state, self.page_size, kv_indices)
 
         key = (infer_state.microbatch_index, infer_state.batch_size)
@@ -229,7 +257,14 @@ class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
             paged_kv_indices_buffer=kv_indices,
             paged_kv_last_page_len_buffer=kv_last_page_len,
         )
-        wrapper.plan(page_indptr, kv_indices, kv_last_page_len, *self._plan_args, **self._dtypes, non_blocking=True)
+        wrapper.plan(
+            page_indptr,
+            kv_indices,
+            kv_last_page_len,
+            *self._plan_args,
+            **self._dtypes,
+            non_blocking=True,
+        )
         if infer_state.uses_cuda_graph:
             self._graph_wrappers[key] = (wrapper, page_indptr, kv_last_page_len)
         return FlashInferGQAMetadata(wrapper=wrapper, page_size=self.page_size)

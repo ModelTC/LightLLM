@@ -120,7 +120,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 ### 4.1 `AttConfig` 与 backend 构造
 
 - `AttConfig` 只描述这次 attention 的静态形状和算法选项，不含任何每步数据。`require_positive` 等校验在 `__post_init__` 中执行。
-- `AttentionBackend.__init__` 调用子类的 `_check_supported(att_config)`。配置不受支持时抛出 `NotImplementedError`。例如 Triton GQA 不支持非默认 scale、右侧窗口、sinks 和非因果，FA3 GQA 的 FP8 KV 只支持 BF16 模型。显式要求 FlashKDA 时，KDA prefill backend 也会在构造时检查 kernel 能否加载。
+- `AttentionBackend.__init__` 调用子类的 `check_att_config_supported(att_config)`。配置不受支持时抛出 `NotImplementedError`。例如 Triton GQA 不支持非默认 scale、右侧窗口、sinks 和非因果，FA3 GQA 的 FP8 KV 只支持 BF16 模型，FlashKDA 的 conv 宽度只支持 4。构造成功后调用 `check_runtime_available(att_config)`，在子进程里确认库和 GPU 能跑这个实现。`auto` 失败则试下一个名字；显式指定的名字失败则在加载时抛出 `ValueError`。Triton 保持基类的空实现，不启子进程。
 - backend 只持有静态配置，相同 `AttConfig` 的所有层共用一个实例。
 - 模型层必须把模型要求的全部层属性（因果性、sinks、滑窗、量化方式等）写入 `AttConfig`，让 backend 拒绝无法执行的配置，而不是静默按默认行为计算。
 
@@ -161,10 +161,10 @@ backend.forward(att_metadata, att_inputs, *, out, alloc_func=torch.empty) -> out
 ## 5. 选择实现
 
 - 实现名称与命令行一致：`--att_backend FAMILY.PHASE=BACKEND` 按算法族和阶段指定实现，例如 `gqa.prefill=fa3`、`gdn.prefill=flashqla`；算法族名来自注册表中的 `Family.name`（`gqa`、`mla`、`sparse_mla`、`gdn`、`kda`），未指定的项为 `auto`。命令行解析时按注册表校验键和实现名。已弃用的 `--llm_prefill_att_backend` / `--llm_decode_att_backend` 仍可使用：第一个值用于全注意力族，第二个值用于线性注意力族，`--att_backend` 中的项优先。
-- 一个名称可以对应同一族的多个 backend，取第一个能用该 `AttConfig` 构造的 backend。例如 `triton` 包括普通与量化 KV 的 Triton GQA；稀疏 MLA 可显式选择 `flashmla` 或 `fa3`，不支持该 cache 格式时直接报错；兼容名称 `flashmla_sparse` 和 `auto` 保留原有的按格式选择 FlashMLA/FA3 的行为；KDA 的 `flashkda` 与 `triton` 对应同一组 backend，由 `AttConfig` 的 `prefill_kernel` 决定 prefill 是否使用 FlashKDA。
+- 一个名称可以对应同一族的多个 backend，取第一个能用该 `AttConfig` 构造的 backend。例如 `triton` 包括普通与量化 KV 的 Triton GQA；稀疏 MLA 可显式选择 `flashmla` 或 `fa3`，不支持该 cache 格式时直接报错；兼容名称 `flashmla_sparse` 和 `auto` 保留原有的按格式选择 FlashMLA/FA3 的行为；KDA 的 `flashkda` 与 `triton` 是各自的 prefill backend，选中 FlashKDA 之后每步都走 FlashKDA。
 - `--llm_kv_type` 决定 `AttConfig` 的 `kv_quant`，选择器只在接受该量化方式的实现中挑选。
-- `auto` 按优先级依次尝试：backend 能以该 `AttConfig` 构造（不抛出 `NotImplementedError`），且第三方库通过 `validate()`。先构造再验证，因为验证要启动子进程。都不满足时退回 Triton（不验证）。例如 Neo 的图像 span 不被 FlashInfer 支持，会被自动跳过。
-- 显式指定的实现不存在或不支持该配置时，在模型加载时抛出 `ValueError`，并列出各 backend 拒绝的原因。
+- `auto` 按优先级依次尝试：backend 能以该 `AttConfig` 构造（不抛出 `NotImplementedError`），且 `check_runtime_available` 通过。先构造再检查，因为检查要启动子进程。都不满足时退回 Triton（Triton 没有机器检查）。例如 Neo 的图像 span 不被 FlashInfer 支持，会被自动跳过。
+- 显式指定的实现同样做这次机器检查。实现不存在、配置不支持或机器检查失败时，在模型加载时抛出 `ValueError`。
 - `auto` 选择时，EP MoE 排除 FlashInfer；有 MTP 时 decode 优先 FA3。显式指定的实现不受这两条自动选择规则影响。
 - 层可以用 `LayerAttentionConfig.prefill_backend_name` 和 `decode_backend_name` 分别指定实现。Bloom 和 Gemma4 的 GQA 层在两个阶段都指定 `triton`。GLM-5 和 MTP 草稿模型在稀疏 MLA 分支按格式指定实现：BF16 为 prefill `flashmla` / decode `fa3`，FP8 为 prefill `fa3` / decode `flashmla`；KDA 分支使用命令行的 `kda.prefill` / `kda.decode`。
 
@@ -226,7 +226,7 @@ sequenceDiagram
 | `mla` | `MLAPrefillAttConfig`、`MLADecodeAttConfig` | `triton`、`flashinfer`、`fa3` | softmax scale（含 YaRN mscale）由模型层计算并写入 `AttConfig`。Triton decode 的 split 调度由 `build_att_metadata` 在第一层之前生成；GLM 256 维 prefill 使用专用 kernel。 |
 | `sparse_mla` | `SparseMLAAttConfig`、`SWASparseMLAAttConfig` | `fa3`、`flashmla`、`flashmla_swa` | DeepSeek V3.2、GLM-5、DeepSeek V4。top-k、kpool 等 `build_att_metadata` 依赖的参数在 `AttConfig` 中。top-k 索引由模型层的 indexer 计算并通过 `AttInputs` 传入；indexer 元数据（如 `Glm5NextInferStateInfo.nsa_metadata`）属于模型，保存在各模型的 `InferStateInfo` 子类上。 |
 | `gdn` | `GDNAttConfig` | `triton`、`flashqla`（prefill） | Gated DeltaNet（Qwen3-Next 等）。`native/` 更新 conv 与 SSM；`replay/` 的 prefill 继承 native，decode 追加 history。 |
-| `kda` | `KDAAttConfig` | `triton`、`flashkda` | Kimi Delta Attention（GLM-5-Next 线性层）。`flashkda` 继承 Triton prefill。`auto` 留在 Triton prefill 里，按步在 FlashKDA 和 Triton 之间切换。`replay/` 继承 `native/` 并替换 `forward`。 |
+| `kda` | `KDAAttConfig` | `triton`、`flashkda` | Kimi Delta Attention（GLM-5-Next 线性层）。Triton prefill 只走 Triton。FlashKDA prefill 自己加载 kernel，选中后每步都走 FlashKDA。`replay/` 继承同一种实现，conv 不同时才替换 `forward`。 |
 
 ## 9. 目录和代码组织
 

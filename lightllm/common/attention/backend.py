@@ -56,7 +56,12 @@ class TensorAllocator(Protocol):
     """
 
     def __call__(
-        self, shape: tuple[int, ...] | list[int], /, *, dtype: torch.dtype, device: torch.device
+        self,
+        shape: tuple[int, ...] | list[int],
+        /,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
     ) -> torch.Tensor:
         ...
 
@@ -72,15 +77,27 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     requires_cpu_cache_sync: ClassVar[bool] = False
 
     def __init__(self, att_config: AttConfig) -> None:
-        self._check_supported(att_config)
+        self.check_att_config_supported(att_config)
         self.att_config = att_config
         self._runtime_initialized = False
         # Tensors CUDA graphs read, kept at fixed addresses per (microbatch, batch size, name).
         self._graph_tensors: dict[tuple, torch.Tensor] = {}
 
     @classmethod
-    def _check_supported(cls, att_config: AttConfig) -> None:
-        """Raise NotImplementedError if this backend cannot run the AttConfig."""
+    def check_att_config_supported(cls, att_config: AttConfig) -> None:
+        """Raise NotImplementedError if this backend cannot run the AttConfig.
+
+        Called in the server process while the backend is constructed. It reads only the static
+        configuration: shapes, dtypes, windows, and state layout.
+        """
+
+    @classmethod
+    def check_runtime_available(cls, att_config: AttConfig) -> None:
+        """Raise if this backend cannot run the AttConfig on the current machine.
+
+        Auto selection calls this in a child process after construction. It covers library imports,
+        the GPU, and a short kernel run. Triton keeps this empty.
+        """
 
     @classmethod
     def metadata_config_key(cls, att_config: AttConfig) -> Any:

@@ -109,7 +109,7 @@ class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMet
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         """Head dimensions 16, 32, 64, 128, 256 and 512 are supported, with softmax_scale 1/sqrt(head_dim)."""
         _check_gqa_config(att_config)
 
@@ -221,7 +221,7 @@ class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetad
     phase = "decode"
 
     @classmethod
-    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         """Head dimensions 16, 32, 64, 128 and 256 are supported, plus 512 for GQA, with softmax_scale 1/sqrt(head_dim).
 
         GQA (num_heads > num_kv_heads) supports sliding windows (-1, -1) and (left, 0);

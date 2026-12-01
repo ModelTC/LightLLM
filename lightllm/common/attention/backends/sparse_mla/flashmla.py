@@ -62,7 +62,14 @@ def _bf16_prefill(q, kv, indices, softmax_scale, out):
     if heads == padded_heads and out.is_contiguous():
         kernel = _bf16_prefill_out_kernel()
         if kernel is not None:
-            kernel(q=q, kv=kv, indices=indices, sm_scale=softmax_scale, d_v=out.shape[2], out=out)
+            kernel(
+                q=q,
+                kv=kv,
+                indices=indices,
+                sm_scale=softmax_scale,
+                d_v=out.shape[2],
+                out=out,
+            )
             return out
 
     from sgl_kernel.flash_mla import flash_mla_sparse_fwd
@@ -74,7 +81,11 @@ def _bf16_prefill(q, kv, indices, softmax_scale, out):
         if heads != padded_heads:
             query_chunk = torch.nn.functional.pad(query_chunk, (0, 0, 0, padded_heads - heads))
         result = flash_mla_sparse_fwd(
-            q=query_chunk, kv=kv, indices=indices[rows], sm_scale=softmax_scale, d_v=out.shape[2]
+            q=query_chunk,
+            kv=kv,
+            indices=indices[rows],
+            sm_scale=softmax_scale,
+            d_v=out.shape[2],
         )[0]
         out[rows].copy_(result[:, :heads])
         del result
@@ -88,13 +99,23 @@ class FlashMLASparsePrefillBackend(
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
         if att_config.kv_cache_format not in ("bf16", "fp8_ds_mla"):
             raise NotImplementedError(f"FlashMLA sparse prefill does not support {att_config.kv_cache_format!r}")
 
+    @classmethod
+    def check_runtime_available(cls, att_config: SparseMLAAttConfig) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_flashmla_sparse,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_flashmla_sparse())
+
     def build_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
         return FlashMLASparsePrefillMetadata(
-            mem_index=infer_state.mem_index, has_cached_prefix=(infer_state.max_cache_len or 0) > 0
+            mem_index=infer_state.mem_index,
+            has_cached_prefix=(infer_state.max_cache_len or 0) > 0,
         )
 
     def forward(
@@ -171,9 +192,18 @@ class FP8SparseMLADecodeBackend(
         self._graph_sched_meta: dict[tuple[int, int], object] = {}
 
     @classmethod
-    def _check_supported(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
         if att_config.kv_cache_format not in ("fp8_ds_mla", "fp8_group64_e8m0"):
             raise NotImplementedError("FlashMLA sparse decode supports only the packed FP8 caches")
+
+    @classmethod
+    def check_runtime_available(cls, att_config: SparseMLAAttConfig) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_flashmla_sparse,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_flashmla_sparse())
 
     @classmethod
     def metadata_config_key(cls, att_config: SparseMLAAttConfig) -> Optional[int]:
@@ -215,7 +245,9 @@ class FP8SparseMLADecodeBackend(
 
         if config.kv_cache_format == "fp8_group64_e8m0":
             from lightllm.common.attention.kernels.sparse_mla import fp8_group64_decode
-            from lightllm.common.attention.kernels.sparse_mla.pad_query_heads import pad_query_heads
+            from lightllm.common.attention.kernels.sparse_mla.pad_query_heads import (
+                pad_query_heads,
+            )
 
             if fp8_group64_decode.can_use_fp8_sparse_direct_decode(
                 q_nope,
@@ -235,7 +267,12 @@ class FP8SparseMLADecodeBackend(
         kv = torch.as_strided(
             packed,
             size=(packed.shape[0], 1, 1, packed.shape[-1]),
-            stride=(packed.stride(0), packed.shape[-1], packed.shape[-1], packed.stride(-1)),
+            stride=(
+                packed.stride(0),
+                packed.shape[-1],
+                packed.shape[-1],
+                packed.stride(-1),
+            ),
         )
         kernel = flash_mla.flash_mla_with_kvcache
         # Padded heads or an older FlashMLA leave the result in the kernel's own output.

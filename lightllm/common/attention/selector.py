@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import torch.distributed as dist
 
-from lightllm.utils.backend_validator import validate as validate_library
+from lightllm.common.attention.runtime_check import runtime_is_available
 from lightllm.utils.log_utils import init_logger
 from .backend import AttentionBackend
 from .backends.gqa import GQAAttConfig
@@ -48,8 +48,6 @@ class Family:
     # The value of the deprecated --llm_{prefill,decode}_att_backend flags that names its
     # implementation: 0 for full-attention families, 1 for linear-attention families.
     legacy_arg_index: int = 0
-    # Names "auto" takes without validating the library.
-    skip_validation: tuple[str, ...] = ()
 
 
 _GQA = "lightllm.common.attention.backends.gqa"
@@ -163,10 +161,8 @@ _REGISTRY: dict[type, Family] = {
         },
         priority={"prefill": ("flashqla", "triton"), "decode": ("triton",)},
         legacy_arg_index=1,
-        skip_validation=("triton",),
     ),
-    # Explicit flashkda is its own prefill class. auto still uses the Triton class, which mixes
-    # FlashKDA and Triton inside one prefill.
+    # flashkda owns its prefill. Once selected, every step runs FlashKDA. triton prefill never loads it.
     KDAAttConfig: Family(
         "kda",
         {
@@ -187,9 +183,8 @@ _REGISTRY: dict[type, Family] = {
                 )
             },
         },
-        priority={"prefill": ("triton",), "decode": ("triton",)},
+        priority={"prefill": ("flashkda", "triton"), "decode": ("triton",)},
         legacy_arg_index=1,
-        skip_validation=("triton",),
     ),
     QSAAttConfig: Family(
         "qsa",
@@ -223,6 +218,21 @@ class BackendSelector:
                 excluded=("flashinfer",) if self.args.enable_ep_moe else (),
             )
         return self._selection_cache[key]
+
+
+def requested_attention_backends(args) -> set[str]:
+    """Backend names the command line can select.
+
+    An --att_backend entry for a phase replaces that phase's deprecated flag.
+    """
+    att_backend = getattr(args, "att_backend", None) or {}
+    overridden_phases = {key.split(".", 1)[1] for key in att_backend if "." in key}
+    names = set(att_backend.values())
+    if "prefill" not in overridden_phases:
+        names.update(getattr(args, "llm_prefill_att_backend", None) or ())
+    if "decode" not in overridden_phases:
+        names.update(getattr(args, "llm_decode_att_backend", None) or ())
+    return names
 
 
 def _named_family(name: str) -> Family:
@@ -321,6 +331,17 @@ def _construct(
     return None, reasons
 
 
+def _runtime_available(
+    name: str, backend: AttentionBackend, att_config: Any, runtime_available: Callable[..., bool]
+) -> bool:
+    """Whether this constructed backend can run here. Triton has no machine check."""
+    if type(backend).check_runtime_available.__func__ is AttentionBackend.check_runtime_available.__func__:
+        return True
+    if runtime_available is runtime_is_available:
+        return runtime_available(type(backend), att_config)
+    return runtime_available(name, type(backend), att_config)
+
+
 def select(
     att_config: Any,
     phase: str,
@@ -328,15 +349,18 @@ def select(
     *,
     priority: Optional[Sequence[str]] = None,
     excluded: Sequence[str] = (),
-    validate: Callable[[str], bool] = validate_library,
+    runtime_available: Optional[Callable[..., bool]] = None,
 ) -> AttentionBackend:
     """Construct the backend for att_config in phase ("prefill" or "decode").
 
     backend_name is an implementation name or "auto". A named implementation that does not accept
-    the AttConfig raises ValueError. "auto" takes the first name in priority (default
-    auto_priority(att_config, phase)) outside excluded whose constructor accepts the AttConfig and
-    whose library passes validate(name); if none does, it falls back to Triton without validation.
+    the AttConfig, or whose check_runtime_available fails, raises ValueError. "auto" takes the first
+    name in priority (default auto_priority(att_config, phase)) outside excluded whose constructor
+    accepts the AttConfig and whose check_runtime_available passes; if none does, it falls back to
+    Triton. Triton keeps the empty base check and does not start a child process.
     """
+    if runtime_available is None:
+        runtime_available = runtime_is_available
     if phase not in PHASES:
         raise ValueError(f"phase must be one of {PHASES}, got {phase!r}")
     family = _family(att_config)
@@ -352,6 +376,10 @@ def select(
         backend, reasons = _construct(backend_paths[backend_name], att_config, phase)
         if backend is None:
             raise ValueError(f"{phase} attention {backend_name!r} does not support {att_config}: {'; '.join(reasons)}")
+        if not _runtime_available(
+            name=backend_name, backend=backend, att_config=att_config, runtime_available=runtime_available
+        ):
+            raise ValueError(f"{phase} attention {backend_name!r} is not available on this machine for {att_config}")
         return backend
 
     priority = auto_priority(att_config, phase) if priority is None else tuple(priority)
@@ -367,11 +395,13 @@ def select(
             fallback = backend
         if name not in candidates:
             continue
-        if name in family.skip_validation or validate(name):
-            logger.info(f"Auto-selected {name} for {phase} attention (validated)")
+        if _runtime_available(name=name, backend=backend, att_config=att_config, runtime_available=runtime_available):
+            logger.info(f"Auto-selected {name} for {phase} attention")
             return backend
-        reasons.append(f"{name}: validation failed")
+        reasons.append(f"{name}: runtime check failed")
     if fallback is None:
         raise ValueError(f"no {phase} attention implementation supports {att_config}: {'; '.join(reasons)}")
-    logger.warning(f"No validated {phase} attention implementation supports {att_config}; falling back to triton")
+    logger.warning(
+        f"No {phase} attention implementation passed its runtime check for {att_config}; falling back to triton"
+    )
     return fallback

@@ -579,16 +579,12 @@ Performance Optimization Parameters
     ``kda.prefill`` (GLM-5.3-Flash linear attention):
 
     * ``auto`` (default): On Hopper with BF16 computation and BF16 recurrent state, use FlashKDA
-      when installed and compatible. Select it for query chunks up to 8192 tokens with at least
-      16 local KDA heads, or up to 2048 tokens with fewer heads. The longest query chunk in the
-      batch determines selection, before Q/K normalization. Other cases use Triton.
-      These conservative limits reflect measured H100/H200 performance; explicit selection
-      can override them for other workloads.
+      when installed and compatible. Once selected, every prefill step runs FlashKDA. Other cases use Triton.
     * ``triton``: Always use Triton, without importing FlashKDA.
     * ``flashkda``: Use the optional FlashKDA prefill kernel, in both native and replay SSM modes.
       The FlashKDA installation must support the current GPU and model inputs. Explicit selection
-      bypasses the automatic length policy; decode and MTP verification continue to use the selected
-      SSM mode's existing kernels.
+      runs the same machine check and reports an error when FlashKDA cannot load. Decode and MTP
+      verification continue to use the selected SSM mode's existing kernels.
 
     Install FlashKDA with CUDA 12.9 or newer:
 

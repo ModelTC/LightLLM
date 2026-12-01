@@ -93,7 +93,7 @@ class TritonQuantGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonQuantGQA
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config, (64, 128, 256))
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQAPrefillMetadata:
@@ -168,7 +168,7 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
     diverse = False
 
     @classmethod
-    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config, (16, 32, 64, 128, 256))
 
     @classmethod

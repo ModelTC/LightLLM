@@ -2,13 +2,33 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, Optional
+
+import torch
 
 from . import KDAAttConfig, KDAAttInputs
 
 if TYPE_CHECKING:
-    from lightllm.common.attention.backends.gdn.native.triton import RecurrentDecodeMetadata
-    from .native.triton import KDAPrefillMetadata
+    from lightllm.common.attention.backends.gdn.native.triton import (
+        RecurrentDecodeMetadata,
+    )
+
+
+@dataclass(frozen=True)
+class KDAPrefillMetadata:
+    """Packed prefill: request i's tokens start at attn_cu_seqlens[i] (int64 when FlashKDA runs), its conv
+    and SSM states are slots conv_idx[i] and ssm_idx[i], and b_ready_cache_len[i] tokens precede the
+    step. conv_cu_seqlens keeps the int32 offsets for the convolution. flash_kda_fwd is the FlashKDA
+    kernel chosen for this step, or None for Triton."""
+
+    conv_idx: torch.Tensor
+    ssm_idx: torch.Tensor
+    conv_cu_seqlens: torch.Tensor
+    attn_cu_seqlens: torch.Tensor
+    b_ready_cache_len: torch.Tensor
+    max_q_seq_len: int
+    flash_kda_fwd: Optional[Callable]
 
 
 def _prefill(
@@ -49,16 +69,11 @@ def _check_state(cls, att_config: KDAAttConfig) -> None:
         raise NotImplementedError(f"{cls.name} does not run over {state} state")
 
 
-def _check_flashkda(cls, att_config: KDAAttConfig) -> None:
-    """Accept only FlashKDA prefill on this backend's state layout."""
-    _check_state(cls, att_config)
-    if att_config.prefill_kernel != "flashkda":
-        raise NotImplementedError(f"{cls.name} does not run prefill_kernel {att_config.prefill_kernel!r}")
-
-
 def _conv_update(att_inputs: KDAAttInputs, att_metadata: RecurrentDecodeMetadata):
     from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_update
-    from lightllm.common.attention.kernels.gdn.causal_conv1d_mtp import causal_conv1d_update as causal_conv1d_update_mtp
+    from lightllm.common.attention.kernels.gdn.causal_conv1d_mtp import (
+        causal_conv1d_update as causal_conv1d_update_mtp,
+    )
 
     kwargs = dict(bias=None, activation="silu", conv_state_indices=att_metadata.conv_idx)
     update = causal_conv1d_update

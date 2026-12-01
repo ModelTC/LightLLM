@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Load FlashKDA's prefill kernel for the KDA prefill backend, or fall back to Triton."""
+"""Load FlashKDA's prefill kernel for a FlashKDA prefill backend."""
 
 from typing import Callable, Optional
 
@@ -26,10 +26,10 @@ def import_flash_kda_fwd() -> Callable:
 
 
 def load_flash_kda_fwd(requested: str, *, dtype: torch.dtype, ssm_dtype: torch.dtype) -> Optional[Callable]:
-    """Return FlashKDA's fwd for the requested prefill provider, or None to use Triton.
+    """Return FlashKDA's fwd, or None when an automatic request cannot run it.
 
-    requested is "auto", "flashkda" or "triton". "auto" uses FlashKDA only for BF16 models with a
-    BF16 SSM state on SM90 when it loads; "flashkda" raises if it cannot be loaded.
+    requested is "auto", "flashkda" or "triton". "auto" returns None unless this is a BF16 model with a
+    BF16 SSM state on SM90 and the library loads. "flashkda" raises if it cannot be loaded.
     """
     if requested == "triton":
         return None
@@ -47,10 +47,8 @@ def load_flash_kda_fwd(requested: str, *, dtype: torch.dtype, ssm_dtype: torch.d
         fwd = import_flash_kda_fwd()
     except ImportError as exc:
         if requested == "auto":
-            logger.info("KDA prefill uses Triton because FlashKDA could not be loaded: %s", exc.__cause__)
+            logger.info("FlashKDA could not be loaded: %s", exc.__cause__)
             return None
         raise
-    logger.info(
-        "KDA prefill attention backend: %s.", "automatic FlashKDA/Triton" if requested == "auto" else "flashkda"
-    )
+    logger.info("KDA prefill attention backend: flashkda (%s).", requested)
     return fwd
