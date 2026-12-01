@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from lightllm.common.attention.backends.gdn.native.triton import (
         RecurrentDecodeMetadata,
     )
+    from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,24 @@ class KDAPrefillMetadata:
     attn_cu_seqlens: torch.Tensor
     b_ready_cache_len: torch.Tensor
     max_q_seq_len: int
+
+
+def build_kda_prefill_metadata(
+    att_config: KDAAttConfig,
+    infer_state: InferStateInfo,
+    attn_cu_seqlens: torch.Tensor,
+) -> KDAPrefillMetadata:
+    """Pack one prefill step. Native state keeps a slot per speculative row; replay keeps one per request."""
+    req = infer_state.b_req_idx
+    slots_per_request = 1 if att_config.use_ssm_replay else att_config.state_draft_capacity + 1
+    return KDAPrefillMetadata(
+        conv_idx=req,
+        ssm_idx=req * slots_per_request,
+        conv_cu_seqlens=infer_state.b1_cu_q_seq_len,
+        attn_cu_seqlens=attn_cu_seqlens,
+        b_ready_cache_len=infer_state.b_ready_cache_len,
+        max_q_seq_len=infer_state.max_q_seq_len,
+    )
 
 
 def run_triton_prefill(
