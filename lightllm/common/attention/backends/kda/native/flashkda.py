@@ -12,7 +12,7 @@ import torch
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
 from .. import KDAAttConfig, KDAAttInputs
 from ..flashkda import import_flash_kda_fwd
-from ..utils import KDAPrefillMetadata, _check_state, run_flash_prefill
+from ..utils import KDAPrefillMetadata, _check_state, build_kda_prefill_metadata, run_flash_prefill
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -49,16 +49,11 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
         self.flash_kda_fwd = import_flash_kda_fwd()
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
-        config, req, cu = self.att_config, infer_state.b_req_idx, infer_state.b1_cu_q_seq_len
-        # Native state keeps a slot per speculative row; replay state keeps one per request.
-        slots_per_request = 1 if config.use_ssm_replay else config.state_draft_capacity + 1
-        return KDAPrefillMetadata(
-            conv_idx=req,
-            ssm_idx=req * slots_per_request,
-            conv_cu_seqlens=cu,
+        cu = infer_state.b1_cu_q_seq_len
+        return build_kda_prefill_metadata(
+            att_config=self.att_config,
+            infer_state=infer_state,
             attn_cu_seqlens=cu.to(torch.int64).contiguous(),
-            b_ready_cache_len=infer_state.b_ready_cache_len,
-            max_q_seq_len=infer_state.max_q_seq_len,
         )
 
     def forward(
