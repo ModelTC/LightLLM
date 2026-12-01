@@ -132,7 +132,6 @@ def test_backend_fused_conv_output_and_state(lengths):
         attn_cu_seqlens=cu_seqlens,
         b_ready_cache_len=b_ready_cache_len,
         max_q_seq_len=max(lengths),
-        flash_kda_fwd=None,
     )
     layer_weight = SimpleNamespace(
         get_merged_kda_conv_weight=lambda: weight,

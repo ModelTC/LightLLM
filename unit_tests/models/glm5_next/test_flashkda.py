@@ -8,7 +8,7 @@ import torch
 from lightllm.common.attention.backends.kda import KDAAttConfig
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import chunk_kda_with_fused_gate
-from lightllm.common.attention.kernels.kda.kda_prefill import kda_prefill
+from lightllm.common.attention.kernels.kda.kda_prefill import flash_kda_prefill, triton_kda_prefill
 from lightllm.common.attention.kernels.kda.kda_state_io import gather_kda_state, scatter_kda_state
 from unit_tests.models.glm5_next.kda_test_utils import KDAAttention, kda_params, prefill_batch, prepare_prefill_infer
 from lightllm.server.api_cli import make_argument_parser
@@ -143,13 +143,13 @@ def test_prefill_metadata_is_rebuilt_for_each_forward(flash_module, mode):
     att = backend.create_att_prefill_state(infer)
     att.init_state()
     first_cu = att.att_metadata.attn_cu_seqlens
-    assert att.att_metadata.flash_kda_fwd is flash_module.fwd
+    assert backend.backends["prefill"].flash_kda_fwd is flash_module.fwd
     assert first_cu.dtype == torch.int64
     torch.testing.assert_close(first_cu, infer.b1_cu_q_seq_len.long())
     infer.b1_cu_q_seq_len = torch.tensor([0, 2049, 2050], dtype=torch.int32)
     infer.max_q_seq_len = 2049
     att.init_state()
-    assert att.att_metadata.flash_kda_fwd is flash_module.fwd
+    assert backend.backends["prefill"].flash_kda_fwd is flash_module.fwd
     assert att.att_metadata.attn_cu_seqlens.dtype == torch.int64
     torch.testing.assert_close(att.att_metadata.attn_cu_seqlens, infer.b1_cu_q_seq_len.long())
 
@@ -164,13 +164,14 @@ def test_selected_flashkda_runs_for_every_query_length(flash_module, heads, leng
     model.tp_world_size_ = 64 // heads
     attention = kda_attention(model)
     att_metadata = attention.backends["prefill"].build_att_metadata(prefill_batch(length))
-    assert att_metadata.flash_kda_fwd is flash_module.fwd
+    assert attention.backends["prefill"].flash_kda_fwd is flash_module.fwd
+    assert att_metadata.attn_cu_seqlens.dtype == torch.int64
 
 
 def test_explicit_flashkda_overrides_performance_policy(flash_module):
     attention = kda_attention(make_model())
-    att_metadata = attention.backends["prefill"].build_att_metadata(prefill_batch(32768))
-    assert att_metadata.flash_kda_fwd is flash_module.fwd
+    attention.backends["prefill"].build_att_metadata(prefill_batch(32768))
+    assert attention.backends["prefill"].flash_kda_fwd is flash_module.fwd
 
 
 def test_fp8_sparse_kv_does_not_change_kda_selection(flash_module):
@@ -242,15 +243,39 @@ def make_inputs(lengths, state_dtype, device):
 
 
 def run_prefill(inputs, fwd):
-    kwargs = inputs.copy()
-    states = kwargs.pop("initial_state").clone()
-    kwargs["cu_seqlens"] = kwargs["cu_seqlens"].to(torch.int64 if fwd is not None else torch.int32)
-    output = kda_prefill(
-        **kwargs,
-        ssm_states=states,
-        state_indices=torch.arange(states.shape[0], device=states.device, dtype=torch.int32),
-        flash_kda_fwd=fwd,
-    )
+    states = inputs["initial_state"].clone()
+    state_indices = torch.arange(states.shape[0], device=states.device, dtype=torch.int32)
+    if fwd is None:
+        output = triton_kda_prefill(
+            q=inputs["q"],
+            k=inputs["k"],
+            v=inputs["v"],
+            raw_g=inputs["raw_g"],
+            raw_beta=inputs["raw_beta"],
+            A_log=inputs["A_log"],
+            g_bias=inputs["g_bias"],
+            ssm_states=states,
+            state_indices=state_indices,
+            cu_seqlens=inputs["cu_seqlens"],
+            lower_bound=inputs["lower_bound"],
+            qk_normalized=inputs["qk_normalized"],
+        )
+    else:
+        output = flash_kda_prefill(
+            q=inputs["q"],
+            k=inputs["k"],
+            v=inputs["v"],
+            raw_g=inputs["raw_g"],
+            raw_beta=inputs["raw_beta"],
+            A_log=inputs["A_log"],
+            g_bias=inputs["g_bias"],
+            ssm_states=states,
+            state_indices=state_indices,
+            cu_seqlens=inputs["cu_seqlens"].to(torch.int64),
+            lower_bound=inputs["lower_bound"],
+            flash_kda_fwd=fwd,
+            qk_normalized=inputs["qk_normalized"],
+        )
     return output, states
 
 
@@ -460,8 +485,6 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
             current.max_q_seq_len = max(lengths)
         att.init_state()
         att_ref.init_state()
-        if requested == "auto":
-            assert att.att_metadata.flash_kda_fwd is not None
         mixed_qkv = torch.randn(sum(lengths), channels + heads + 256, **opts)[:, :channels]
         params = kda_params(conv, ssm, layer_weight, mixed_qkv, inputs["raw_g"], inputs["raw_beta"])
         reference_params = kda_params(

@@ -14,7 +14,7 @@ from ..native.triton import (
     KDAPrefillMetadata,
     TritonKDADecodeBackend,
 )
-from ..utils import _conv_update, _prefill
+from ..utils import _conv_update, run_triton_prefill
 
 
 class ReplayKDAPrefillBackend(KDAPrefillBackend):
@@ -52,10 +52,10 @@ class ReplayKDAPrefillBackend(KDAPrefillBackend):
             x.view(1, -1, config.num_heads, config.head_dim)
             for x in mixed_qkv.split(config.num_heads * config.head_dim, -1)
         )
-        return _prefill(
-            config,
-            att_metadata,
-            att_inputs,
+        return run_triton_prefill(
+            att_config=config,
+            att_metadata=att_metadata,
+            att_inputs=att_inputs,
             q=q,
             k=k,
             v=v,
