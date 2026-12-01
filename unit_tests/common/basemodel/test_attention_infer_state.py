@@ -118,13 +118,13 @@ def test_recurrent_decode_reads_each_roles_live_acceptance_index(make_model):
     for model in models:
         role = model.att_state_role
         backend = TritonGDNDecodeBackend(GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16))
-        manager.group_backends[role]["decode"] = {backend.metadata_group_key: backend}
+        manager.group_backends[role]["decode"] = {backend.att_config: backend}
         for _ in range(2):
             infer = model._create_inferstate(model_input)
             index = recurrent[role].mtp_state_index
             assert infer.req_to_mtp_state_index is index
             torch.testing.assert_close(
-                infer.att_metadata[backend.metadata_group_key].num_accepted_tokens, index[torch.tensor([2, 4])] + 1
+                infer.att_metadata[backend.att_config].num_accepted_tokens, index[torch.tensor([2, 4])] + 1
             )
             index.copy_((index + 1) % 3)
         prefill = model._create_inferstate(_make_prefill_input([10, 11], 0, False))

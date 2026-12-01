@@ -66,10 +66,6 @@ class FlashInferMLAPrefillBackend(
         return "prefill"
 
     # --- 功能函数 ---
-    def metadata_config_key(self):
-        # FlashInfer plans with every field but causal, which the backend requires.
-        return self.att_config
-
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         configure_flashinfer_jit_arch()
         self.workspace = infer_state.attention_backend_manager.get_workspace(
@@ -135,10 +131,6 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
         return "decode"
 
     # --- 功能函数 ---
-    def metadata_config_key(self):
-        # FlashInfer plans with every field but causal, which the backend requires.
-        return self.att_config
-
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         """Keep one page-index buffer per microbatch for batches of up to the CUDA graph batch size."""
         configure_flashinfer_jit_arch()

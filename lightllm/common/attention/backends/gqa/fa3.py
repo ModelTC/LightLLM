@@ -260,9 +260,6 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
         return FA3_CPU_CACHE_SYNC
 
     # --- 功能函数 ---
-    def metadata_config_key(self):
-        return self.att_config.kv_quant
-
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         self.page_size = infer_state.page_size
         if self.att_config.kv_quant is not None:

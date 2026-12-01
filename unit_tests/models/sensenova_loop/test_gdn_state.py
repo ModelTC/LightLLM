@@ -121,7 +121,7 @@ def test_gdn_decode_keeps_logical_layer_state(
 
     def build_attention_states(backend):
         # The attention state the layers' group prepares for this step.
-        infer.att_metadata = {backend.metadata_group_key: backend.create_att_metadata(infer)}
+        infer.att_metadata = {backend.att_config: backend.create_att_metadata(infer)}
 
     if device == "cuda":
         infer.b1_cu_q_seq_len = torch.tensor([0, 5], device=device, dtype=torch.int32)

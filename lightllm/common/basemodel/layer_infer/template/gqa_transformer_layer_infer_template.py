@@ -66,7 +66,7 @@ class GQATransformerLayerInferTpl(TransformerLayerInferTpl):
             alibi_slopes=self._gqa_alibi_slopes(layer_weight),
         )
         output = backend.forward(
-            infer_state.att_metadata[backend.metadata_group_key],
+            infer_state.att_metadata[backend.att_config],
             inputs,
             out=self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device),
             alloc_func=self.alloc_tensor,

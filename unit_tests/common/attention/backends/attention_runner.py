@@ -68,9 +68,7 @@ class ModelAttentionRunner:
         backend = self.prefill_backend if infer_state.is_prefill else self.decode_backend
         inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
-        return backend.forward(
-            infer_state.att_metadata[backend.metadata_group_key], inputs, out=out, alloc_func=alloc_func
-        )
+        return backend.forward(infer_state.att_metadata[backend.att_config], inputs, out=out, alloc_func=alloc_func)
 
 
 class LayerAttention:

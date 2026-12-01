@@ -15,17 +15,15 @@ Each type is named for how long it lives:
   Backends that prepare page tables, recurrent indices or wrappers keep them in their metadata.
 - AttInputs: the tensors of one attention call.
 
-In each phase, one backend instance creates metadata for the layers whose metadata_group_key matches: the
-backend class plus metadata_config_key(). That instance sets up its storage on first use and
-keeps the storage CUDA graphs read.
+In each phase, layers with the same AttConfig share one backend. That instance creates the step's
+metadata, sets up its storage on first use, and keeps the storage CUDA graphs read.
 
 Attention metadata is built every step, including CUDA graph replay steps. The caller writes the KV cache
 before attention and passes the attention metadata explicitly rather than through a global forward context.
 """
 
 from abc import ABC, abstractmethod
-from functools import cached_property
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 import torch
 
@@ -81,15 +79,7 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         """Whether its kernels must not overlap CPU cache copies on the GPU."""
         return False
 
-    @cached_property
-    def metadata_group_key(self) -> tuple:
-        return type(self), self.metadata_config_key()
-
     # --- 功能函数 ---
-    def metadata_config_key(self) -> Any:
-        """Config fields read by init_runtime and build_att_metadata; equal keys share metadata."""
-        return None
-
     def create_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
         """Create this phase's shared metadata for one microbatch, setting up storage on first use."""
         if not self._runtime_initialized:
@@ -102,11 +92,10 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
 
     @abstractmethod
     def build_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
-        """Prepare metadata once per compatible set of layers before capture or replay.
+        """Prepare this AttConfig's metadata before capture or replay.
 
-        Read only the AttConfig fields in metadata_config_key. Replay reads captured addresses and launch
-        parameters: keep graph storage for each (microbatch, batch size), update its contents in
-        place and size launches for graph capacity.
+        Replay reads captured addresses and launch parameters: keep graph storage for each
+        (microbatch, batch size), update its contents in place and size launches for graph capacity.
         """
 
     @abstractmethod

@@ -142,7 +142,7 @@ def test_glm_reserves_prefill_workspace_during_resource_preparation(monkeypatch,
 
 def test_sparse_layer_passes_each_microbatch_its_reserved_workspace():
     class CapturePrefill:
-        metadata_group_key = object()
+        att_config = object()
 
         def forward(self, att_state, inputs, *, out):
             return inputs.fp8_workspace
@@ -166,7 +166,7 @@ def test_sparse_layer_passes_each_microbatch_its_reserved_workspace():
             microbatch_index=slot,
             att_state_role="main",
             attention_backend_manager=SimpleNamespace(get_backend=lambda role, phase, layer_id: backend),
-            att_metadata={backend.metadata_group_key: None},
+            att_metadata={backend.att_config: None},
             nsa_metadata=SimpleNamespace(q_kv_start_loc=None),
             get_topk_indices_params={"hidden_states": query, "q_lora": query},
         )

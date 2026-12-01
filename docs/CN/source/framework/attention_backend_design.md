@@ -8,7 +8,7 @@
 
 - kernel 不读写 `InferStateInfo`，所有输入通过显式类型传入。
 - `AttConfig` 在模型加载时确定，在加载时选择并构造 backend 实例；不支持的配置在 warmup 之前报错，而不是在第一次推理时。
-- 每步共用的派生参数（页表、累积偏移、split 调度、FlashInfer plan 等）在第一层之前计算一次，具有相同 `metadata_group_key` 的层共用一份。
+- 每步共用的派生参数（页表、累积偏移、split 调度、FlashInfer plan 等）在第一层之前计算一次，持有同一份 `AttConfig` 的层共用一份。
 - CUDA graph 的捕获和 replay 走同一条路径；replay 只改变 Tensor 内容，graph 依赖的地址和主机侧参数保持不变。
 - microbatch overlap 的两个并发步各自持有参数，互不共享存储。
 - 同一 attention 算法的不同实现（Triton、FlashInfer、FA3、FlashMLA、FlashKDA、FlashQLA 等）共用同一组 `AttConfig` 和 `AttInputs`。
@@ -21,7 +21,7 @@ flowchart TD
     Manager -->|get_backend：按角色、阶段和逻辑层取 backend| Layer
     Infer[model._create_inferstate] --> Batch[InferStateInfo]
     Batch -->|create_att_metadata| Manager
-    Manager -->|每个 metadata_group_key 一次 backend.create_att_metadata| AttentionMetadata[infer_state.att_metadata]
+    Manager -->|每份 AttConfig 一次 backend.create_att_metadata| AttentionMetadata[infer_state.att_metadata]
     Layer -->|写 KV cache / 解析逐层数据| State[AttentionStateManager]
     AttentionMetadata -->|按 backend 取本步参数| Layer
     Layer -->|forward| Impl[backend 实例]
@@ -46,9 +46,9 @@ GQA 层继承 `GQATransformerLayerInferTpl`（Llama、Bloom 及其派生模型�
 
 `AttentionBackendManager` 与 `AttentionStateManager` 的组织方式一致：主模型在 `prepare_attention_states` 中创建两个 manager，MTP 草稿模型引用同一实例；manager 内按模型角色（`att_state_role`，即 `main`、`draft0` … `draft35`）区分各模型，层按 `(角色, 阶段, 逻辑层号)` 查找 backend，与按 `(角色, 状态类型, 逻辑层号)` 查找 State 对应。
 
-- `register_backends(model)` 在 `init_runtime` 的 `_init_attention` 中为本角色调用一次，同一角色重复登记时报错。它对每层调用 `attention_config(model)`，显式遍历 prefill 和 decode 配置，交给本次注册独有的 `BackendSelector(args)` 选择和复用 backend。selector 集中处理层指定名称、CLI、auto 优先级和 EP 排除规则，manager 保存层绑定和状态分组。同一角色内阶段、`AttConfig` 和最终请求的 backend 名称都相同的层共用实例；不同角色不共用实例，因为实例持有本角色的跨步存储和 CUDA graph 张量。某阶段的 `AttConfig` 为 `None` 时该层在此阶段不登记，例如 DFlash 草稿层只在 decode 计算。每个阶段的每个 `metadata_group_key` 由第一个选出的实例负责创建状态。没有 attention State 的角色（纯 FFN 草稿模型）不登记 backend，`has_attention(role)` 为假。
+- `register_backends(model)` 在 `init_runtime` 的 `_init_attention` 中为本角色调用一次，同一角色重复登记时报错。它对每层调用 `attention_config(model)`，显式遍历 prefill 和 decode 配置，交给本次注册独有的 `BackendSelector(args)` 选择和复用 backend。selector 集中处理层指定名称、CLI、auto 优先级和 EP 排除规则，manager 保存层绑定和状态分组。同一角色内阶段和 `AttConfig` 都相同的层共用实例；不同角色不共用实例，因为实例持有本角色的跨步存储和 CUDA graph 张量。某阶段的 `AttConfig` 为 `None` 时该层在此阶段不登记，例如 DFlash 草稿层只在 decode 计算。注册先按 `AttConfig` 分组，再为每组构建一个 backend。没有 attention State 的角色（纯 FFN 草稿模型）不登记 backend，`has_attention(role)` 为假。
 - `get_backend(model_role, phase, logical_layer_id)` 返回该层在该阶段的 backend，层在每次调用 attention 时查找。
-- `create_att_metadata_by_group(infer_state)` 在每个 microbatch 对 `infer_state.att_state_role` 本阶段各组的代表实例调用一次 `backend.create_att_metadata`，返回 `{metadata_group_key: att_metadata}`。没有状态组的阶段返回空字典。
+- `create_att_metadata_by_group(infer_state)` 在每个 microbatch 对 `infer_state.att_state_role` 本阶段的每份 `AttConfig` 调用一次 `backend.create_att_metadata`，返回 `{att_config: att_metadata}`。没有状态组的阶段返回空字典。
 - `requires_cpu_cache_sync`：是否有任一角色登记的实现不能与 CPU cache 搬运在 GPU 上并行。
 
 `register_backends` 完成登记后不持有模型：
@@ -68,7 +68,7 @@ GQA 层继承 `GQATransformerLayerInferTpl`（Llama、Bloom 及其派生模型�
 model.attention_backend_manager.register_backends(model)  # 调用每层的 attention_config(model)
 # 每次调用
 backend = infer_state.attention_backend_manager.get_backend(infer_state.att_state_role, "decode", self.layer_num_)
-o = backend.forward(infer_state.att_metadata[backend.metadata_group_key], GQAAttInputs(...), out=..., alloc_func=...)
+o = backend.forward(infer_state.att_metadata[backend.att_config], GQAAttInputs(...), out=..., alloc_func=...)
 ```
 
 MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常相同。输出 `out` 由调用方分配，`alloc_func` 语义见第 4.4 节。
@@ -80,13 +80,12 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 `AttentionBackend` 实例提供创建本步状态的 `create_att_metadata` 和计算本层输出的 `forward`。
 
 - 实例属性 `name` 是实现名，`phase` 是运行阶段（`"prefill"` 或 `"decode"`）。选择器只把 backend 绑定到它声明的阶段，注册表登记到错误阶段时抛出 `TypeError`。
-- `metadata_config_key()` 声明哪些配置会改变本步准备工作。运行时用 `(backend 类, metadata_config_key())` 作为 `metadata_group_key`，prefill 和 decode 各有自己的状态表。
-- `create_att_metadata(infer_state)` 首次调用时执行 `init_runtime(infer_state)`，在实例上创建该组跨步复用的存储，随后调用 `build_att_metadata(infer_state)`。`init_runtime` 和 `build_att_metadata` 只能读取 `metadata_config_key` 包含的 `AttConfig` 字段；模型容量从 `infer_state` 读取。backend 可以保存需要的标量和缓冲区，不保存整份 `InferStateInfo`。
-- `build_att_metadata(infer_state)` 为当前 microbatch 生成一份 `AttentionMetadata`。所有持有同一 `metadata_group_key` 的层直接使用它；`forward` 所需而 `init_runtime` 才知道的值（如 page size）放在 `AttentionMetadata` 中，因为只有组的代表实例执行过 `init_runtime`。
+- `create_att_metadata(infer_state)` 首次调用时执行 `init_runtime(infer_state)`，在实例上创建该配置跨步复用的存储，随后调用 `build_att_metadata(infer_state)`。模型容量从 `infer_state` 读取。backend 可以保存需要的标量和缓冲区，不保存整份 `InferStateInfo`。
+- `build_att_metadata(infer_state)` 为当前 microbatch 生成一份 `AttentionMetadata`。持有同一份 `AttConfig` 的层直接使用它；`forward` 所需而 `init_runtime` 才知道的值（如 page size）放在 `AttentionMetadata` 中，因为这份配置只有一个实例执行过 `init_runtime`。
 - `forward(att_metadata, att_inputs, ...)` 使用实例持有的 `att_config`，结合当前层的张量计算输出。
 - 实例属性 `requires_cpu_cache_sync` 声明 CPU cache 搬运是否需要与该 backend 的计算同步。
 
-例如，两层 MLA decode 只有 `softmax_scale` 不同。Triton 可以为它们准备同一份切分计划，FlashInfer 在 `plan` 时就读取 scale，因此要准备两份。两种后端都从静态 `AttConfig` 获取 scale。
+例如，两层 MLA decode 只有 `softmax_scale` 不同，就是两份 `AttConfig`，各建一个 backend，也各准备一份 metadata。scale 从这份静态配置读取。
 
 ### 2.5 Kernel 层
 
@@ -102,11 +101,11 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 
 | 类型 | 生命周期 | 内容 |
 | --- | --- | --- |
-| `LayerAttentionConfig` | 模型加载时，由模型层 `attention_config` 返回 | 该模型层 prefill 与 decode 各自的 `AttConfig`，以及可选的指定实现。它本身不是 `AttConfig`。 |
+| `LayerAttentionConfig` | 模型加载时，由模型层 `attention_config` 返回 | 该模型层 prefill 与 decode 各自的 `AttConfig`。它本身不是 `AttConfig`。 |
 | `*AttConfig` | 模型加载时确定 | 一次 attention 的静态配置：head 数、维度、dtype、scale、因果性、滑窗、sinks、KV 量化方式等。frozen dataclass，可哈希，构造时校验字段。 |
 | `AttentionBackend` | 模型加载时创建 | 每层持有各阶段的 backend，相同阶段与 `AttConfig` 的层共用同一实例。 |
 | `InferStateInfo` | 每步一次 | 保存请求张量、累积偏移、prefill 的 cached prefix、投机解码的行布局、CUDA graph 容量和 microbatch 编号，以及本角色固定的 page size、模型序列容量、graph batch 容量、最大 decode 行数和 diverse 开关。 |
-| `att_metadata` | 属于当前 microbatch，兼容的层共用 | 层通过 `infer_state.att_metadata[backend.metadata_group_key]` 取出状态。各后端的状态只持有所需字段或预先准备的页表、索引和 wrapper。 |
+| `att_metadata` | 属于当前 microbatch，同一份 `AttConfig` 的层共用 | 层通过 `infer_state.att_metadata[backend.att_config]` 取出状态。各后端的状态只持有所需字段或预先准备的页表、索引和 wrapper。 |
 | `*AttInputs` | 每次 attention 调用 | 这次 attention 的张量：q、KV cache 视图、量化 scale、状态视图、稀疏索引等。 |
 
 其他约定：
@@ -144,7 +143,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 3. **eager 步可以使用新分配的存储**，但固定大小的缓冲（如 FlashInfer 的页索引）应按容量预分配、按 microbatch 切片复用，避免每个 graph batch size 各保存一份。
 4. 第三方库的有状态对象（FlashInfer wrapper、FlashMLA scheduler metadata）按 `(microbatch_index, batch_size)` 保存；replay 步原地改写其缓冲并在 GPU 上或用 `fast_decode_plan` 重新规划，不能创建新对象。
 
-启用 prefill CUDA graph 时，有状态的 prefill（线性注意力、稀疏 attention 的 CPU 步）作为 graph 段之间的 CPU 步执行，从 replay 步自己的 `new_infer_state.att_metadata[backend.metadata_group_key]` 读取参数。
+启用 prefill CUDA graph 时，有状态的 prefill（线性注意力、稀疏 attention 的 CPU 步）作为 graph 段之间的 CPU 步执行，从 replay 步自己的 `new_infer_state.att_metadata[backend.att_config]` 读取参数。
 
 ### 4.4 AttentionBackend.forward
 
@@ -172,7 +171,7 @@ backend.forward(att_metadata, att_inputs, *, out, alloc_func=torch.empty) -> out
 
 ### 6.1 分组
 
-prefill、decode 各自按 `(backend 类, backend.metadata_config_key())` 分组。例如，两层的 prefill 配置不同，但其 decode backend 和分组键相同，decode 时只准备一次参数。
+prefill、decode 各自按 `AttConfig` 分组。配置相同的层共用一个 backend，也只准备一次参数。
 
 | 模型 | 组 | 说明 |
 | --- | --- | --- |
@@ -195,7 +194,7 @@ main 与 MTP draft 模型不共用组的 attention state。
 
 `AttConfig` 在 KV 分配之后确定，因为 KV head 数、量化 KV 的 group size 和是否有静态 q scale 都来自该层的 attention state。
 
-每步由 `_create_inferstate` 创建完整的状态，其中 `attention_backend_manager.create_att_metadata_by_group` 为本角色本阶段的每个 `metadata_group_key` 创建一份状态。microbatch overlap 的两个 `InferStateInfo` 各自持有 `att_metadata`。
+每步由 `_create_inferstate` 创建完整的状态，其中 `attention_backend_manager.create_att_metadata_by_group` 为本角色本阶段的每份 `AttConfig` 创建一份状态。microbatch overlap 的两个 `InferStateInfo` 各自持有 `att_metadata`。
 
 ## 7. CUDA Graph 时序
 
@@ -264,7 +263,7 @@ kda/
 ## 10. 新增实现
 
 1. 若是新算法族，在 `backends/<family>/__init__.py` 定义 `AttConfig`（frozen、构造时校验）和 `AttInputs`，并写清张量布局。
-2. 在 `backends/<family>/<backend>.py` 定义 backend 和本步状态。backend 构造时检查配置，`metadata_config_key` 列出准备工作读取的配置字段，需要跨步存储时覆盖 `init_runtime`，`build_att_metadata` 遵守第 4.3 节的约束，`forward` 读取当前层的输入。GDN 与 KDA 把 native 与 replay 分到两个目录；replay 继承 native 类。计算相同的 prefill 子类只声明 `use_ssm_replay`，计算不同的子类替换 `forward`。另一种 prefill kernel（如 FlashQLA）同样以子类表达，不复制整个类。
+2. 在 `backends/<family>/<backend>.py` 定义 backend 和本步状态。backend 构造时检查配置，需要跨步存储时覆盖 `init_runtime`，`build_att_metadata` 遵守第 4.3 节的约束，`forward` 读取当前层的输入。同一份 `AttConfig` 的层共用这个实例和它建出的 metadata。GDN 与 KDA 把 native 与 replay 分到两个目录；replay 继承 native 类。计算相同的 prefill 子类只声明 `use_ssm_replay`，计算不同的子类替换 `forward`。另一种 prefill kernel（如 FlashQLA）同样以子类表达，不复制整个类。
 3. 在 `selector.py` 的注册表中登记该实现的名称、backend 和 `auto` 优先级。
 4. 模型层在 `attention_config()` 中返回两个阶段的配置。逐层数据在模型层解析后通过 `AttInputs` 传入。
 
@@ -273,7 +272,7 @@ kda/
 - backend 与独立的 torch 参考实现对比（量化路径对比反量化后的参考，容差需说明来源），覆盖 cached prefix、各 decode 布局和该实现声明支持的层属性。
 - 不支持的 `AttConfig` 在构造时被拒绝；选择器测试覆盖 `auto` 跳过不支持的配置、显式指定不支持时报错。
 - 新的 decode backend 加入 `unit_tests/common/attention/backends/test_backend_cuda_graph.py`：同一 `(microbatch, batch size)` 的捕获步与 replay 步保持地址和布局、值等于 eager 构造、主机字段除 hint 外不变、不同 microbatch 不共享存储。
-- 在 `unit_tests/common/basemodel/test_attention_backend_manager.py` 中验证新的 `metadata_config_key`。键相同的层共用 attention state，PD 节点只为所需阶段执行 `init_runtime`。
+- 在 `unit_tests/common/basemodel/test_attention_backend_manager.py` 中验证相同 `AttConfig` 的层共用 attention state，PD 节点只为所需阶段执行 `init_runtime`。
 - 至少一个测试通过 LightLLM 的 `CudaGraph.capture_decode` / `replay` 在长度变化后 replay。
 - 重构已有路径时，用相同输入与改动前对比各层输出逐位一致；有意改变行为的修复单独提交并附回归测试。
 

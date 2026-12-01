@@ -135,7 +135,7 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
     infer.attention_backend_manager = AttentionBackendManager()
     infer.attention_backend_manager.register_backends(model)
     backend = infer.attention_backend_manager.get_backend(role, operation, logical_layer_id)
-    infer.att_metadata = {backend.metadata_group_key: att_metadata}
+    infer.att_metadata = {backend.att_config: att_metadata}
     q = torch.ones((1, state.config.head_num, state.config.head_dim), dtype=torch.bfloat16)
     if operation == "prefill":
         output = layer._context_attention_kernel(

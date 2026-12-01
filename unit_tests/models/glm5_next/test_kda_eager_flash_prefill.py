@@ -121,7 +121,7 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
     infer.attention_backend_manager = SimpleNamespace(get_backend=lambda role, phase, layer_id: backend)
     # The attention state the layer's group prepares for this step.
     att_metadata = backend.create_att_metadata(infer)
-    infer.att_metadata = {backend.metadata_group_key: att_metadata}
+    infer.att_metadata = {backend.att_config: att_metadata}
     assert (getattr(backend, "flash_kda_fwd", None) is not None) == (requested == "flashkda")
     if graph:
         capture = InferStateInfo()

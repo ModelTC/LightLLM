@@ -260,7 +260,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             infer_state.att_state_role, "prefill", self.layer_num_
         )
         return backend.forward(
-            infer_state.att_metadata[backend.metadata_group_key],
+            infer_state.att_metadata[backend.att_config],
             inputs,
             out=torch.empty((q.shape[0], q.shape[1], self.kv_lora_rank), dtype=q.dtype, device=q.device),
         )
@@ -348,7 +348,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             infer_state.att_state_role, "decode", self.layer_num_
         )
         return backend.forward(
-            infer_state.att_metadata[backend.metadata_group_key],
+            infer_state.att_metadata[backend.att_config],
             inputs,
             out=torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device),
         )
@@ -429,7 +429,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
                 (x.shape[0], self.tp_linear_num_heads, self.linear_head_dim), dtype=x.dtype, device=x.device
             )
         return backend.forward(
-            infer_state.att_metadata[backend.metadata_group_key],
+            infer_state.att_metadata[backend.att_config],
             inputs,
             out=out,
             alloc_func=self.alloc_tensor,
