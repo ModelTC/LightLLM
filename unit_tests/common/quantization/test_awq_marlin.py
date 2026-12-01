@@ -81,7 +81,9 @@ def test_marlin_repacking_merged_awq_projection(dtype, height, widths, tokens):
         (193, 128, 8),
         (257, 128, 8),
         (512, 128, 8),
+        (1024, 128, 8),
         (1025, 128, 8),
+        (2048, 128, 8),
         (2049, 128, 8),
     ],
 )

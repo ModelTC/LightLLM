@@ -118,23 +118,39 @@ def _align_experts(
     lanes: tl.constexpr,
     experts: tl.constexpr,
     block: tl.constexpr,
+    block_ends=None,
 ):
     expert = tl.program_id(0)
     lane = tl.arange(0, lanes)
     assignments = tl.load(ids + lane, lane < routes, other=experts)
-    counts = tl.histogram(assignments, experts, (lane < routes) & (assignments >= 0) & (assignments < experts))
-    rounded = tl.cdiv(counts, block) * block
-    expert_lane = tl.arange(0, experts)
-    start = tl.sum(tl.where(expert_lane < expert, rounded, 0), 0)
-    end = tl.sum(tl.where(expert_lane <= expert, rounded, 0), 0)
+    if block_ends is None:
+        counts = tl.histogram(assignments, experts, (lane < routes) & (assignments >= 0) & (assignments < experts))
+        rounded = tl.cdiv(counts, block) * block
+        expert_lane = tl.arange(0, experts)
+        start = tl.sum(tl.where(expert_lane < expert, rounded, 0), 0)
+        end = tl.sum(tl.where(expert_lane <= expert, rounded, 0), 0)
+        if expert == 0:
+            tl.store(padded, tl.sum(rounded, 0))
+    else:
+        start = tl.load(block_ends + expert - 1, expert > 0, other=0)
+        end = tl.load(block_ends + expert)
     match = assignments == expert
     rank = tl.cumsum(match.to(tl.int32))
     count = tl.sum(match.to(tl.int32), 0)
     tl.store(sorted_ids + start + rank - 1, lane, match)
     tl.store(sorted_ids + start + count + lane, routes, lane < end - start - count)
     tl.store(expert_ids + start // block + lane, expert, lane < (end - start) // block)
-    if expert == 0:
-        tl.store(padded, tl.sum(rounded, 0))
+
+
+@triton.jit
+def _count_expert_blocks(ids, block_ends, padded, routes: tl.constexpr, lanes: tl.constexpr, block: tl.constexpr):
+    lane = tl.arange(0, lanes)
+    expert = tl.arange(0, 128)
+    assignments = tl.load(ids + lane, lane < routes, other=128)
+    counts = tl.histogram(assignments, 128, (lane < routes) & (assignments >= 0) & (assignments < 128))
+    rounded = tl.cdiv(counts, block) * block
+    tl.store(block_ends + expert, tl.cumsum(rounded))
+    tl.store(padded, tl.sum(rounded, 0))
 
 
 @triton.jit
@@ -203,15 +219,22 @@ def moe_awq_marlin(inputs, gate, down, route_weights, route_ids, alpha, limit, c
     route_ids = route_ids.contiguous().to(torch.int32)
     histogram_limit = 16384 if experts == 128 else 8192
     if experts in (8, 32, 128) and routes <= histogram_limit:
+        lanes = triton.next_power_of_2(max(routes, block))
+        block_ends = None
+        if routes > 8192:
+            block_ends = torch.empty(experts, dtype=torch.int32, device=device)
+            _count_expert_blocks[(1,)](route_ids, block_ends, padded, routes, lanes, block)
         _align_experts[(experts,)](
             route_ids,
             sorted_ids,
             expert_ids,
             padded,
             routes,
-            triton.next_power_of_2(max(routes, block)),
+            lanes,
             experts,
             block,
+            block_ends,
+            num_warps=8 if block_ends is not None else 4,
         )
     else:
         assignments, order = route_ids.view(-1).sort()
