@@ -163,14 +163,14 @@ def test_selected_flashkda_runs_for_every_query_length(flash_module, heads, leng
     model.config["linear_attn_config"]["num_heads"] = 64
     model.tp_world_size_ = 64 // heads
     attention = kda_attention(model)
-    att_metadata = attention.backends["prefill"].build_att_metadata(prefill_batch(length))
+    att_metadata = attention.backends["prefill"].create_att_metadata(prefill_batch(length))
     assert attention.backends["prefill"].flash_kda_fwd is flash_module.fwd
     assert att_metadata.attn_cu_seqlens.dtype == torch.int64
 
 
 def test_explicit_flashkda_overrides_performance_policy(flash_module):
     attention = kda_attention(make_model())
-    attention.backends["prefill"].build_att_metadata(prefill_batch(32768))
+    attention.backends["prefill"].create_att_metadata(prefill_batch(32768))
     assert attention.backends["prefill"].flash_kda_fwd is flash_module.fwd
 
 

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from . import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
@@ -63,7 +63,9 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, TritonMLAPre
         return "prefill"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> TritonMLAPrefillMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> TritonMLAPrefillMetadata:
         return TritonMLAPrefillMetadata(
             b_q_start_loc=infer_state.b_q_start_loc,
             cu_kv_seq_len=infer_state.b1_cu_kv_seq_len,
@@ -142,8 +144,8 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
             raise NotImplementedError("Triton MLA decode supports only causal attention")
 
     # --- 构造函数 ---
-    def __init__(self, att_config: MLADecodeAttConfig) -> None:
-        super().__init__(att_config)
+    def __init__(self, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
         self._graph_schedules: dict[tuple[int, int], "MLADecodeSchedule"] = {}
 
     # --- 属性 ---
@@ -156,7 +158,9 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
         return "decode"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> TritonMLADecodeMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> TritonMLADecodeMetadata:
         """Compute the split schedule from the current b_seq_len, shared by every layer of the step.
 
         A CUDA graph step reuses one schedule per (microbatch, batch size) and rewrites it in place, so

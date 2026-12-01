@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import torch
 
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
+from unit_tests.common.attention.build_info import build_info
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
@@ -123,7 +124,7 @@ class KDAAttention:
             # auto uses FlashKDA only when this process can run it, matching selector fallback.
             # The constructor runs the config check; the machine check stays on the class.
             try:
-                flash_cls(att_config=att_config)
+                flash_cls(att_config=att_config, build_info=build_info())
                 flash_cls.check_runtime_available(att_config=att_config)
             except (NotImplementedError, ImportError, OSError, RuntimeError):
                 prefill_cls = triton_cls
@@ -133,9 +134,10 @@ class KDAAttention:
             "prefill": prefill_cls,
             "decode": ReplayKDADecodeBackend if replay else TritonKDADecodeBackend,
         }
-        self.backends = {phase: backend_cls(att_config) for phase, backend_cls in backend_classes.items()}
-        for backend in self.backends.values():
-            backend.init_runtime(None)
+        self.backends = {
+            phase: backend_cls(att_config=att_config, build_info=build_info())
+            for phase, backend_cls in backend_classes.items()
+        }
         self.flash_kda_fwd = getattr(self.backends["prefill"], "flash_kda_fwd", None)
 
     def create_att_prefill_state(self, infer):
@@ -153,7 +155,7 @@ class KDAStep:
         self.att_metadata = None
 
     def init_state(self):
-        self.att_metadata = self.attention.backends[self.phase].build_att_metadata(self.infer)
+        self.att_metadata = self.attention.backends[self.phase].create_att_metadata(self.infer)
 
     def run(self, params, alloc_func=torch.empty):
         """params is kda_params(...); returns [rows, num_heads, head_dim]."""

@@ -18,6 +18,7 @@ from unit_tests.common.req_token_index_test_utils import attach_req_token_index
 from lightllm.models.deepseek_v4.triton_kernel.build_compressed_kv_indices import build_compressed_kv_indices
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.models.deepseek_v4.triton_kernel.swa_cache import get_swa_token_indices as _get_swa_token_indices
+from unit_tests.common.attention.build_info import build_info
 
 
 def _compressed_kv_pools(manager):
@@ -1000,7 +1001,7 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
     att_config = SWASparseMLAAttConfig(
         num_heads=64, v_head_dim=512, softmax_scale=512 ** -0.5, dtype=torch.bfloat16, has_sinks=True
     )
-    impl = FlashMLASWADecodeBackend(att_config)
+    impl = FlashMLASWADecodeBackend(att_config, build_info=build_info())
     # An eager step's scheduler metadata, filled on its first kernel call.
     eager_step = SimpleNamespace(graph_mode=GraphMode.EAGER)
     attn_sink = torch.zeros(64, device="cuda")
@@ -1016,7 +1017,7 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
         out = torch.empty((q.shape[0], 64, 512), dtype=q.dtype, device=q.device)
         return impl.forward(att_state, inputs, out=out)
 
-    att_state = impl.build_att_metadata(eager_step)
+    att_state = impl.create_att_metadata(eager_step)
     q = torch.randn((token_num, 64, 512), dtype=torch.bfloat16, device="cuda") * 0.1
     packed_kv = requests.get_att_input_params(2)
 
@@ -1033,7 +1034,7 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
     with torch.cuda.graph(graph, stream=stream):
         actual = forward()
 
-    reference_att_state = impl.build_att_metadata(eager_step)
+    reference_att_state = impl.create_att_metadata(eager_step)
     reference_kv = DeepseekV4InferStateInfo.get_att_kv(
         SimpleNamespace(
             req_manager=requests,

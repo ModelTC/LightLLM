@@ -41,7 +41,9 @@ class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAt
     use_ssm_replay = False
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> KDAPrefillMetadata:
         return build_kda_prefill_metadata(
             att_config=self.att_config,
             infer_state=infer_state,
@@ -102,7 +104,9 @@ class TritonKDADecodeBackend(AttentionBackend[KDAAttConfig, RecurrentDecodeMetad
     use_ssm_replay = False
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> RecurrentDecodeMetadata:
         return build_recurrent_decode_metadata(self, infer_state)
 
     def forward(

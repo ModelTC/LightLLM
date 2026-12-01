@@ -15,6 +15,7 @@ from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.mtp_manager import MtpManager
 from lightllm.server.core.objs.start_args_type import StartArgs
 from unit_tests.common.basemodel.test_overlap_utils import _make_decode_input, _make_prefill_input
+from unit_tests.common.attention.build_info import build_info
 
 
 @pytest.fixture
@@ -117,7 +118,7 @@ def test_recurrent_decode_reads_each_roles_live_acceptance_index(make_model):
     model_input.b_req_idx = torch.tensor([2, 2, 2, 4, 4, 4], dtype=torch.int32)
     for model in models:
         role = model.att_state_role
-        backend = TritonGDNDecodeBackend(GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16))
+        backend = TritonGDNDecodeBackend(GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16), build_info=build_info())
         manager.group_backends[role]["decode"] = {backend.att_config: backend}
         for _ in range(2):
             infer = model._create_inferstate(model_input)
@@ -177,7 +178,7 @@ def test_steps_without_attention_skip_preparation(make_model, build_attention):
 
 @pytest.mark.parametrize("role", ["main", "draft0"])
 @pytest.mark.parametrize("graph_batch", [4, 64])
-def test_model_supplies_capacities_before_init_runtime(make_model, role, graph_batch):
+def test_model_writes_capacities_onto_each_step(make_model, role, graph_batch):
     model = make_model(role=role, mtp_step=2)
     model.args.running_max_req_size = 7
     model.args.enable_tpsp_mix_mode = True

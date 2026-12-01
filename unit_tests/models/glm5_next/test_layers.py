@@ -21,6 +21,7 @@ from lightllm.models.glm5_next.model import Glm5NextTpPartModel
 from lightllm.models.glm5_next_mtp.model import Glm5NextMTPModel
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import get_env_start_args
+from unit_tests.common.attention.build_info import build_info
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -189,8 +190,8 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
         args=SimpleNamespace(llm_kv_type="None"),
     )
     spec = layer.attention_config(model)
-    prefill = selector.select(spec.prefill, "prefill", "auto")
-    decode = selector.select(spec.decode, "decode", "auto")
+    prefill = selector.select(spec.prefill, "prefill", "auto", build_info=build_info())
+    decode = selector.select(spec.decode, "decode", "auto", build_info=build_info())
     assert (type(prefill), type(decode)) == (FlashMLASparsePrefillBackend, FA3SparseMLADecodeBackend)
     backends = {"prefill": prefill, "decode": decode}
     state.attention_backend_manager = SimpleNamespace(get_backend=lambda role, phase, layer_id: backends[phase])

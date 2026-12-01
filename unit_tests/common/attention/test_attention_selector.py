@@ -11,6 +11,7 @@ import torch
 
 from lightllm.common.attention import selector
 from lightllm.common.attention.backends.gqa import GQAAttConfig
+from unit_tests.common.attention.build_info import build_info
 
 
 def gqa(**fields) -> GQAAttConfig:
@@ -53,7 +54,7 @@ def test_selector_reuses_instances_by_resolved_name_phase_and_config():
         mtp_step=0,
         enable_ep_moe=False,
     )
-    selection = selector.BackendSelector(args)
+    selection = selector.BackendSelector(args, build_info=build_info())
     config = gqa()
     decode = selection.select(config, "decode")
 
@@ -61,7 +62,7 @@ def test_selector_reuses_instances_by_resolved_name_phase_and_config():
     assert selection.select(gqa(), "decode") is decode
     assert selection.select(config, "prefill") is not decode
     assert selection.select(gqa(head_dim=128), "decode") is not decode
-    assert selector.BackendSelector(args).select(config, "decode") is not decode
+    assert selector.BackendSelector(args, build_info=build_info()).select(config, "decode") is not decode
 
 
 @pytest.mark.parametrize(
@@ -81,7 +82,7 @@ def test_selector_applies_model_policy_to_auto(monkeypatch, mtp_step, ep, expect
         "select",
         partial(selector.select, runtime_available=runtime_available),
     )
-    selection = selector.BackendSelector(args)
+    selection = selector.BackendSelector(args, build_info=build_info())
 
     backend = selection.select(gqa(), "decode")
     assert backend.name == f"{expected}_gqa_decode"
@@ -93,7 +94,7 @@ def test_selector_applies_model_policy_to_auto(monkeypatch, mtp_step, ep, expect
 @pytest.mark.parametrize("name", ["triton", "fa3", "flashinfer"])
 def test_named_implementation_checks_runtime_when_the_backend_defines_one(phase, name):
     validated, runtime_available = recorder()
-    backend = selector.select(gqa(), phase, name, runtime_available=runtime_available)
+    backend = selector.select(gqa(), phase, name, runtime_available=runtime_available, build_info=build_info())
     assert backend.name == f"{name}_gqa_{phase}"
     assert backend.att_config == gqa()
     assert validated == ([] if name == "triton" else [name])
@@ -102,7 +103,7 @@ def test_named_implementation_checks_runtime_when_the_backend_defines_one(phase,
 def test_named_implementation_that_fails_its_runtime_check_raises():
     _, runtime_available = recorder(passing=())
     with pytest.raises(ValueError, match="not available on this machine"):
-        selector.select(gqa(), "prefill", "fa3", runtime_available=runtime_available)
+        selector.select(gqa(), "prefill", "fa3", runtime_available=runtime_available, build_info=build_info())
 
 
 def test_requested_attention_backends_let_att_backend_replace_a_deprecated_phase():
@@ -128,58 +129,65 @@ def test_requested_attention_backends_let_att_backend_replace_a_deprecated_phase
 
 def test_named_implementation_that_rejects_the_config_raises():
     with pytest.raises(ValueError, match="flashinfer.*does not support"):
-        selector.select(gqa(sliding_window=(15, 0)), "prefill", "flashinfer")
+        selector.select(gqa(sliding_window=(15, 0)), "prefill", "flashinfer", build_info=build_info())
 
 
 def test_unknown_implementation_name_raises():
     with pytest.raises(ValueError, match="not available"):
-        selector.select(gqa(), "decode", "flashmla_sparse")
+        selector.select(gqa(), "decode", "flashmla_sparse", build_info=build_info())
 
 
 def test_one_name_covers_the_quantized_triton_backend():
     config = gqa(kv_quant="int8_group", kv_quant_group_size=8)
-    assert selector.select(config, "decode", "triton").name == "triton_quant_gqa_decode"
+    assert selector.select(config, "decode", "triton", build_info=build_info()).name == "triton_quant_gqa_decode"
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_triton_rejects_unsupported_head_dim_during_selection(phase):
     config = gqa(head_dim=96)
     with pytest.raises(ValueError, match="head_dim=96"):
-        selector.select(config, phase, "triton")
+        selector.select(config, phase, "triton", build_info=build_info())
     validated, validate = recorder()
-    selected = selector.select(config, phase, "auto", priority=("triton", "fa3"), runtime_available=validate)
+    selected = selector.select(
+        config, phase, "auto", priority=("triton", "fa3"), runtime_available=validate, build_info=build_info()
+    )
     assert selected.name == f"fa3_gqa_{phase}"
     assert validated == ["fa3"]
 
 
 def test_triton_512_head_dim_depends_on_decode_kernel():
     mha = gqa(head_dim=512, num_kv_heads=8)
-    assert selector.select(mha, "prefill", "triton").name == "triton_gqa_prefill"
+    assert selector.select(mha, "prefill", "triton", build_info=build_info()).name == "triton_gqa_prefill"
     with pytest.raises(ValueError, match="MHA decode does not support head_dim=512"):
-        selector.select(mha, "decode", "triton")
-    assert selector.select(gqa(head_dim=512), "decode", "triton").name == "triton_gqa_decode"
+        selector.select(mha, "decode", "triton", build_info=build_info())
+    assert selector.select(gqa(head_dim=512), "decode", "triton", build_info=build_info()).name == "triton_gqa_decode"
 
 
 @pytest.mark.parametrize("kind", ["int4_group", "int8_group"])
 def test_quantized_triton_checks_the_head_dims_of_each_kernel(kind):
     small = gqa(head_dim=32, kv_quant=kind, kv_quant_group_size=8)
-    assert selector.select(small, "decode", "triton").name == "triton_quant_gqa_decode"
+    assert selector.select(small, "decode", "triton", build_info=build_info()).name == "triton_quant_gqa_decode"
     with pytest.raises(ValueError, match="head dimensions"):
-        selector.select(small, "prefill", "triton")
+        selector.select(small, "prefill", "triton", build_info=build_info())
     for phase in ("prefill", "decode"):
         with pytest.raises(ValueError, match="head dimensions"):
-            selector.select(gqa(head_dim=96, kv_quant=kind, kv_quant_group_size=8), phase, "triton")
+            selector.select(
+                gqa(head_dim=96, kv_quant=kind, kv_quant_group_size=8), phase, "triton", build_info=build_info()
+            )
 
 
 def test_auto_follows_priority_and_validates_only_implementations_that_accept_the_config():
     validated, validate = recorder()
-    assert selector.select(gqa(), "prefill", "auto", runtime_available=validate).name == "fa3_gqa_prefill"
+    assert (
+        selector.select(gqa(), "prefill", "auto", runtime_available=validate, build_info=build_info()).name
+        == "fa3_gqa_prefill"
+    )
     assert validated == ["fa3"]
 
     # FA3 and FlashInfer reject an int8 cache, so neither is validated.
     validated, validate = recorder()
     config = gqa(kv_quant="int8_group", kv_quant_group_size=8)
-    backend = selector.select(config, "decode", "auto", runtime_available=validate)
+    backend = selector.select(config, "decode", "auto", runtime_available=validate, build_info=build_info())
     assert backend.name == "triton_quant_gqa_decode"
     assert validated == []
 
@@ -187,12 +195,17 @@ def test_auto_follows_priority_and_validates_only_implementations_that_accept_th
 def test_auto_skips_unsupported_configs_and_failed_validation():
     # FlashInfer has no sliding window, so decode moves on to FA3.
     validated, validate = recorder()
-    backend = selector.select(gqa(sliding_window=(15, 0)), "decode", "auto", runtime_available=validate)
+    backend = selector.select(
+        gqa(sliding_window=(15, 0)), "decode", "auto", runtime_available=validate, build_info=build_info()
+    )
     assert backend.name == "fa3_gqa_decode"
     assert validated == ["fa3"]
 
     validated, validate = recorder(passing=("triton",))
-    assert selector.select(gqa(), "decode", "auto", runtime_available=validate).name == "triton_gqa_decode"
+    assert (
+        selector.select(gqa(), "decode", "auto", runtime_available=validate, build_info=build_info()).name
+        == "triton_gqa_decode"
+    )
     assert validated == ["flashinfer", "fa3"]
 
 
@@ -204,15 +217,21 @@ def test_auto_honours_priority_and_exclusions():
         "auto",
         priority=selector.auto_priority(gqa(), "decode", 1),
         runtime_available=validate,
+        build_info=build_info(),
     )
     assert backend.name == "fa3_gqa_decode"
-    backend = selector.select(gqa(), "decode", "auto", excluded=("flashinfer",), runtime_available=validate)
+    backend = selector.select(
+        gqa(), "decode", "auto", excluded=("flashinfer",), runtime_available=validate, build_info=build_info()
+    )
     assert backend.name == "fa3_gqa_decode"
 
 
 def test_auto_falls_back_to_triton_without_validation():
     validated, validate = recorder(passing=())
-    assert selector.select(gqa(), "prefill", "auto", runtime_available=validate).name == "triton_gqa_prefill"
+    assert (
+        selector.select(gqa(), "prefill", "auto", runtime_available=validate, build_info=build_info()).name
+        == "triton_gqa_prefill"
+    )
     assert validated == ["fa3", "flashinfer"]
 
     # Only FA3 runs an FP8 per-head cache; without it nothing is left.
@@ -222,6 +241,7 @@ def test_auto_falls_back_to_triton_without_validation():
             "prefill",
             "auto",
             runtime_available=lambda name, backend_cls, att_config: False,
+            build_info=build_info(),
         )
 
 
@@ -237,7 +257,7 @@ def test_decode_priority_puts_fa3_first_with_mtp():
 
 def test_auto_reports_all_rejected_backends():
     with pytest.raises(ValueError) as error:
-        selector.select(gqa(dtype=torch.float16, kv_quant="fp8_per_head"), "prefill", "auto")
+        selector.select(gqa(dtype=torch.float16, kv_quant="fp8_per_head"), "prefill", "auto", build_info=build_info())
     for reason in (
         "needs a BF16 model",
         "flashinfer_gqa_prefill",
@@ -272,7 +292,9 @@ def _select_with_missing_flashqla(rank, store):
 
         config = GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
         with patch.object(FlashQLAGDNPrefillBackend, "load_chunk_kernel", staticmethod(load_kernel)):
-            choice = selector.select(config, "prefill", "auto", runtime_available=runtime_available)
+            choice = selector.select(
+                config, "prefill", "auto", runtime_available=runtime_available, build_info=build_info()
+            )
         assert choice.name == "triton_gdn_prefill"
     finally:
         torch.distributed.destroy_process_group()
@@ -305,12 +327,12 @@ def test_a_backend_registered_for_the_other_phase_is_rejected(monkeypatch):
         TypeError,
         match="triton_gqa_prefill is a prefill backend, registered for decode",
     ):
-        selector.select(gqa(), "decode", "triton")
+        selector.select(gqa(), "decode", "triton", build_info=build_info())
 
 
 def test_unregistered_att_config_type_is_rejected():
     with pytest.raises(NotImplementedError, match="no attention implementations"):
-        selector.select(object(), "prefill", "auto")
+        selector.select(object(), "prefill", "auto", build_info=build_info())
 
 
 def test_mla_phases_have_their_own_att_config_types():
@@ -322,9 +344,9 @@ def test_mla_phases_have_their_own_att_config_types():
     common = dict(num_heads=16, qk_rope_head_dim=64, softmax_scale=0.1, dtype=torch.bfloat16)
     prefill = MLAPrefillAttConfig(qk_nope_head_dim=128, v_head_dim=128, **common)
     decode = MLADecodeAttConfig(kv_lora_rank=512, **common)
-    assert selector.select(prefill, "prefill", "flashinfer").name == "flashinfer_mla_prefill"
-    assert selector.select(decode, "decode", "fa3").name == "fa3_mla_decode"
-    triton = selector.select(decode, "decode", "triton")
+    assert selector.select(prefill, "prefill", "flashinfer", build_info=build_info()).name == "flashinfer_mla_prefill"
+    assert selector.select(decode, "decode", "fa3", build_info=build_info()).name == "fa3_mla_decode"
+    triton = selector.select(decode, "decode", "triton", build_info=build_info())
     assert triton.name == "triton_mla_decode"
     assert triton.att_config is decode
     assert selector.auto_priority(decode, "decode", 1) == (
@@ -333,7 +355,7 @@ def test_mla_phases_have_their_own_att_config_types():
         "triton",
     )
     with pytest.raises(ValueError, match="no decode attention implementations"):
-        selector.select(prefill, "decode", "triton")
+        selector.select(prefill, "decode", "triton", build_info=build_info())
 
 
 @pytest.mark.parametrize(
@@ -357,19 +379,24 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
         kv_cache_format=kv_cache_format,
         topk=2048,
     )
-    names = tuple(selector.select(config, phase, "flashmla_sparse").name for phase in selector.PHASES)
+    names = tuple(
+        selector.select(config, phase, "flashmla_sparse", build_info=build_info()).name for phase in selector.PHASES
+    )
     assert names == expected
     assert selector.auto_priority(config, "decode", 2) == ("flashmla_sparse",)
     # Explicit providers preserve the same choice when supported and never switch libraries.
     for phase, expected_name in zip(selector.PHASES, expected):
         provider = "fa3" if expected_name.startswith("fa3") else "flashmla"
-        assert selector.select(config, phase, provider).name == expected_name
+        assert selector.select(config, phase, provider, build_info=build_info()).name == expected_name
         other = "flashmla" if provider == "fa3" else "fa3"
         with pytest.raises(ValueError, match="does not support"):
-            selector.select(config, phase, other)
+            selector.select(config, phase, other, build_info=build_info())
     validated, validate = recorder(passing=("flashmla_sparse",))
     assert (
-        tuple(selector.select(config, phase, "auto", runtime_available=validate).name for phase in selector.PHASES)
+        tuple(
+            selector.select(config, phase, "auto", runtime_available=validate, build_info=build_info()).name
+            for phase in selector.PHASES
+        )
         == expected
     )
     assert validated == ["flashmla_sparse", "flashmla_sparse"]
@@ -397,11 +424,11 @@ def test_swa_sparse_mla_accepts_explicit_flashmla_and_the_legacy_alias(phase):
     from lightllm.common.attention.backends.sparse_mla import SWASparseMLAAttConfig
 
     config = SWASparseMLAAttConfig(64, 512, 0.1, torch.bfloat16)
-    explicit = selector.select(config, phase, "flashmla")
-    legacy = selector.select(config, phase, "flashmla_sparse")
+    explicit = selector.select(config, phase, "flashmla", build_info=build_info())
+    legacy = selector.select(config, phase, "flashmla_sparse", build_info=build_info())
     assert type(explicit) is type(legacy)
     with pytest.raises(ValueError, match="not available"):
-        selector.select(config, phase, "fa3")
+        selector.select(config, phase, "fa3", build_info=build_info())
 
 
 def test_att_backend_choices_come_from_the_registry():
@@ -464,14 +491,14 @@ def test_linear_attention_takes_triton_without_validation_and_follows_the_state_
     assert selector.requested_backend_name(args, "decode", config) == "auto"
     validated, validate = recorder(passing=())
     # FlashQLA fails validation here; Triton is taken without validating it.
-    backend = selector.select(config, "prefill", "auto", runtime_available=validate)
+    backend = selector.select(config, "prefill", "auto", runtime_available=validate, build_info=build_info())
     assert backend.name == "replay_gdn_prefill" if replay else "triton_gdn_prefill"
     assert validated == (["flashqla"] if _imports("flash_qla") else [])
-    backend = selector.select(config, "decode", "auto", runtime_available=validate)
+    backend = selector.select(config, "decode", "auto", runtime_available=validate, build_info=build_info())
     assert backend.name == decode
     # Each decode backend runs over one kind of state.
     with pytest.raises(NotImplementedError, match="replay"):
-        type(backend)(dataclasses.replace(config, use_ssm_replay=not replay))
+        type(backend)(dataclasses.replace(config, use_ssm_replay=not replay), build_info=build_info())
 
 
 def _imports(module):
@@ -492,9 +519,9 @@ def test_flashkda_names_the_kda_backends_of_the_state_kind(name, replay):
         expected = "replay_flashkda_prefill" if replay else "flashkda_prefill"
     else:
         expected = "replay_kda_prefill" if replay else "kda_prefill"
-    assert selector.select(config, "prefill", name).name == expected
+    assert selector.select(config, "prefill", name, build_info=build_info()).name == expected
     with pytest.raises(ValueError, match="not available"):
-        selector.select(config, "decode", "flashkda")
+        selector.select(config, "decode", "flashkda", build_info=build_info())
 
 
 def test_importing_the_selector_loads_no_implementation(tmp_path):
@@ -518,5 +545,5 @@ def test_a_named_implementation_loads_only_its_backends(monkeypatch):
     loaded = []
     real_import = selector.import_module
     monkeypatch.setattr(selector, "import_module", lambda name: loaded.append(name) or real_import(name))
-    assert selector.select(gqa(), "decode", "fa3").name == "fa3_gqa_decode"
+    assert selector.select(gqa(), "decode", "fa3", build_info=build_info()).name == "fa3_gqa_decode"
     assert loaded == ["lightllm.common.attention.backends.gqa.fa3"]

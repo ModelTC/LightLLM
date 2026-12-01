@@ -48,7 +48,9 @@ class FlashMLASWAPrefillBackend(AttentionBackend[SWASparseMLAAttConfig, FlashMLA
         return "prefill"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASWAMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> FlashMLASWAMetadata:
         """Prepare scheduler objects whose GPU planning runs at the first kernel call."""
         import flash_mla
 

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import triton
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from lightllm.utils.envs_utils import enable_env_vars
 from lightllm.utils.log_utils import init_logger
 from . import GQAAttConfig, GQAAttInputs
@@ -67,7 +67,7 @@ FA3_CPU_CACHE_SYNC = enable_env_vars("LIGHTLLM_FA3_CPU_CACHE_SYNC")
 def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferStateInfo) -> FA3DecodeMetadata:
     """Group query rows into attention requests and fill their page-table rows.
 
-    backend's init_runtime set page_size. The page table is a view of one fixed buffer per
+    The constructor set page_size. The page table is a view of one fixed buffer per
     microbatch, shared by name with every FA3 decode backend of the manager and allocated on first
     use, so a prefill-only node never allocates it. A CUDA graph step uses a page table as wide as the
     graph capacity and keeps every derived tensor at a fixed address per (microbatch, batch size),
@@ -236,8 +236,8 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
         raise_unless_available(*_validate_fa3())
 
     # --- 构造函数 ---
-    def __init__(self, att_config: GQAAttConfig) -> None:
-        super().__init__(att_config)
+    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
         if att_config.bidirectional_image_spans:
             from lightllm.utils.neo_fa3_utils import HAS_NEO_FA3, NEO_FA3_INSTALL_HINT
 
@@ -245,6 +245,11 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
                 raise NotImplementedError(
                     "FA3 bidirectional image spans need FA3 with image_token_end support.\n" + NEO_FA3_INSTALL_HINT
                 )
+        self.page_size = build_info.page_size
+        if att_config.kv_quant is not None:
+            # TODO: use the cache's page size once FP8 FA3 supports multi-token pages.
+            logger.warning(f"FP8 FA3 temporarily uses page size 1 with model page_size={build_info.page_size}")
+            self.page_size = 1
 
     # --- 属性 ---
     @property
@@ -260,14 +265,9 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
         return FA3_CPU_CACHE_SYNC
 
     # --- 功能函数 ---
-    def init_runtime(self, infer_state: InferStateInfo) -> None:
-        self.page_size = infer_state.page_size
-        if self.att_config.kv_quant is not None:
-            # TODO: use the cache's page size once FP8 FA3 supports multi-token pages.
-            logger.warning(f"FP8 FA3 temporarily uses page size 1 with model page_size={infer_state.page_size}")
-            self.page_size = 1
-
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FA3GQAPrefillMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> FA3GQAPrefillMetadata:
         """Build a fresh page table for the step's requests."""
         from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
 
@@ -366,7 +366,9 @@ class FA3GQADecodeBackend(FA3GQAPrefillBackend):
         return "decode"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FA3DecodeMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> FA3DecodeMetadata:
         return build_fa3_decode_metadata(self, infer_state)
 
     def forward(

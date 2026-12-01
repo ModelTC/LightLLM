@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
@@ -104,7 +104,9 @@ class TritonQuantGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonQuantGQA
         return "prefill"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQAPrefillMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> TritonQuantGQAPrefillMetadata:
         b_seq_len = infer_state.b_seq_len
         return TritonQuantGQAPrefillMetadata(
             req_to_token_indexs=infer_state.req_to_token_indexs,
@@ -175,6 +177,12 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config, (16, 32, 64, 128, 256))
 
+    # --- 构造函数 ---
+    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
+        # Only the int8 decode kernel has a diverse-sampling variant.
+        self.diverse = build_info.diverse_mode and att_config.kv_quant == "int8_group"
+
     # --- 属性 ---
     @property
     def name(self) -> str:
@@ -184,15 +192,9 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
     def phase(self) -> str:
         return "decode"
 
-    # Whether build prepares the shared-prefix groups of the int8 diverse-sampling kernel; set by init_runtime.
-    diverse = False
-
-    # --- 功能函数 ---
-    def init_runtime(self, infer_state: InferStateInfo) -> None:
-        # Only the int8 decode kernel has a diverse-sampling variant.
-        self.diverse = infer_state.diverse_decode and self.att_config.kv_quant == "int8_group"
-
-    def build_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQADecodeMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> TritonQuantGQADecodeMetadata:
         """A CUDA graph step bounds lengths by the graph capacity and keeps the group tensors per
         (microbatch, batch size), rewriting them in place on replay."""
         b_shared_seq_len = b_mark_shared_group = None

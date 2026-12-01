@@ -22,6 +22,7 @@ from lightllm.common.attention.kernels.gqa.bf16.decode.mtp_diverse import (
 from lightllm.common.triton_utils import autotuner as autotuner_module
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType, AutotuneLevel
 from lightllm.utils.envs_utils import get_decode_attn_autotune_seq_len
+from unit_tests.common.attention.build_info import build_info
 
 
 @pytest.fixture(autouse=True)
@@ -146,9 +147,9 @@ def test_decode_passes_saved_length_and_selected_block_n(monkeypatch):
     # Fixed-layout speculative decode: three rows per request.
     q, k = inputs["q"], inputs["k"]
     att_config = GQAAttConfig(num_heads=q.shape[1], num_kv_heads=k.shape[1], head_dim=q.shape[2], dtype=q.dtype)
-    backend = TritonGQADecodeBackend(att_config)
+    backend = TritonGQADecodeBackend(att_config, build_info=build_info())
     infer_state.max_decode_rows_per_request = 3
-    att_state = backend.build_att_metadata(infer_state)
+    att_state = backend.create_att_metadata(infer_state)
     infer_state.max_kv_seq_len = 32768
     calls = []
 

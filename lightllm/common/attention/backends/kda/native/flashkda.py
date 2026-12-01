@@ -5,7 +5,7 @@ Once this backend is selected it always runs FlashKDA. Machine and conv-width ch
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
@@ -48,13 +48,20 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
     def phase(self) -> str:
         return "prefill"
 
+    @property
+    def flash_kda_fwd(self) -> Callable:
+        """FlashKDA's prefill kernel, loaded on first use so a rejected config probe does not import it."""
+        loaded = getattr(self, "_flash_kda_fwd", None)
+        if loaded is None:
+            loaded = self._flash_kda_fwd = import_flash_kda_fwd()
+        return loaded
+
     use_ssm_replay = False
 
     # --- 功能函数 ---
-    def init_runtime(self, infer_state: InferStateInfo) -> None:
-        self.flash_kda_fwd = import_flash_kda_fwd()
-
-    def build_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> KDAPrefillMetadata:
         cu = infer_state.b1_cu_q_seq_len
         return build_kda_prefill_metadata(
             att_config=self.att_config,

@@ -17,6 +17,7 @@ import lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk as fla_ch
 from lightllm.models.qwen3next.config import Qwen3NextResourceConfig
 from lightllm.server.api_cli import make_argument_parser
 import lightllm.utils.backend_validator as backend_validator
+from unit_tests.common.attention.build_info import build_info
 
 
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float32])
@@ -67,7 +68,7 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
     )
     out = torch.full((1, 1, 2), float("nan"), dtype=cache_dtype) if use_out else None
 
-    result = TritonGDNPrefillBackend(att_config).forward(att_metadata, att_inputs, out=out)
+    result = TritonGDNPrefillBackend(att_config, build_info=build_info()).forward(att_metadata, att_inputs, out=out)
 
     assert result.data_ptr() == (out if use_out else core).data_ptr()
     assert torch.equal(result, core.squeeze(0))
@@ -95,11 +96,15 @@ def _decode_batch(b_req_idx, *, rows=1, dynamic=False, req_to_mtp_state_index=No
 
 def test_decode_uses_request_slots_without_speculation():
     b_req_idx = torch.tensor([2, 4], dtype=torch.int32)
-    att_metadata = TritonGDNDecodeBackend(gdn_config()).build_att_metadata(_decode_batch(b_req_idx))
+    att_metadata = TritonGDNDecodeBackend(gdn_config(), build_info=build_info()).create_att_metadata(
+        _decode_batch(b_req_idx)
+    )
 
     assert att_metadata.conv_idx is b_req_idx and att_metadata.ssm_idx is b_req_idx
     assert att_metadata.cu_seqlens is None and att_metadata.num_accepted_tokens is None
-    replay_args = ReplayGDNDecodeBackend(gdn_config(use_ssm_replay=True)).build_att_metadata(_decode_batch(b_req_idx))
+    replay_args = ReplayGDNDecodeBackend(gdn_config(use_ssm_replay=True), build_info=build_info()).create_att_metadata(
+        _decode_batch(b_req_idx)
+    )
     torch.testing.assert_close(replay_args.cu_seqlens, torch.tensor([0, 1, 2], dtype=torch.int32))
 
 
@@ -108,7 +113,7 @@ def test_decode_groups_fixed_speculative_rows():
     req_to_mtp_state_index = torch.tensor([0, 0, 1, 0, 2, 0], dtype=torch.int32)
     batch = _decode_batch(b_req_idx, rows=3, req_to_mtp_state_index=req_to_mtp_state_index)
 
-    att_metadata = TritonGDNDecodeBackend(gdn_config()).build_att_metadata(batch)
+    att_metadata = TritonGDNDecodeBackend(gdn_config(), build_info=build_info()).create_att_metadata(batch)
 
     torch.testing.assert_close(att_metadata.cu_seqlens, torch.tensor([0, 3, 6], dtype=torch.int32))
     torch.testing.assert_close(att_metadata.conv_idx, torch.tensor([2, 4], dtype=torch.int32))
@@ -116,7 +121,9 @@ def test_decode_groups_fixed_speculative_rows():
     torch.testing.assert_close(att_metadata.ssm_idx, torch.tensor([[6, 7, 8], [12, 13, 14]], dtype=torch.int32))
     assert att_metadata.max_draft_tokens == 2
     # Replay state keeps one SSM slot per request.
-    replay_args = ReplayGDNDecodeBackend(gdn_config(use_ssm_replay=True)).build_att_metadata(batch)
+    replay_args = ReplayGDNDecodeBackend(gdn_config(use_ssm_replay=True), build_info=build_info()).create_att_metadata(
+        batch
+    )
     torch.testing.assert_close(replay_args.ssm_idx, torch.tensor([2, 4], dtype=torch.int32))
 
 
@@ -147,7 +154,7 @@ def test_decode_groups_dynamic_speculative_rows(monkeypatch):
         hold=5,
     )
 
-    att_metadata = TritonGDNDecodeBackend(gdn_config()).build_att_metadata(batch)
+    att_metadata = TritonGDNDecodeBackend(gdn_config(), build_info=build_info()).create_att_metadata(batch)
 
     assert att_metadata.cu_seqlens is expected_cu_q_seq_len
     assert att_metadata.conv_idx is expected_conv_buffer_idx
@@ -167,7 +174,10 @@ def test_decode_groups_dynamic_speculative_rows(monkeypatch):
 
 
 def test_triton_prefill_uses_the_in_tree_chunk_kernel():
-    assert TritonGDNPrefillBackend(gdn_config()).chunk_gated_delta_rule is fla_chunk.chunk_gated_delta_rule
+    assert (
+        TritonGDNPrefillBackend(gdn_config(), build_info=build_info()).chunk_gated_delta_rule
+        is fla_chunk.chunk_gated_delta_rule
+    )
 
 
 def gdn_config(**fields) -> GDNAttConfig:
@@ -185,6 +195,7 @@ def test_auto_selection_validates_flashqla(monkeypatch):
         "prefill",
         "auto",
         runtime_available=lambda name, backend_cls, att_config: validate_calls.append(name) or True,
+        build_info=build_info(),
     )
 
     assert backend.name == "flashqla_gdn_prefill"
@@ -201,6 +212,7 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
         "prefill",
         "auto",
         runtime_available=lambda name, backend_cls, att_config: False,
+        build_info=build_info(),
     )
     assert backend.name == "triton_gdn_prefill"
 
@@ -221,10 +233,11 @@ def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decod
             "prefill",
             "flashqla",
             runtime_available=lambda name, backend_cls, att_config: True,
+            build_info=build_info(),
         ).name
         == prefill
     )
-    assert selector.select(config, "decode", "triton").name == decode
+    assert selector.select(config, "decode", "triton", build_info=build_info()).name == decode
 
 
 def test_linear_layers_read_the_second_backend_value():

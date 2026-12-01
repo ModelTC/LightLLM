@@ -15,15 +15,17 @@ Each type is named for how long it lives:
   Backends that prepare page tables, recurrent indices or wrappers keep them in their metadata.
 - AttInputs: the tensors of one attention call.
 
-In each phase, layers with the same AttConfig share one backend. That instance creates the step's
-metadata, sets up its storage on first use, and keeps the storage CUDA graphs read.
+In each phase, layers with the same AttConfig share one backend. AttentionBuildInfo is the information
+already fixed when that instance is built. A backend copies the values it uses and does not keep the
+object. The instance creates the step's metadata and keeps the storage CUDA graphs read.
 
 Attention metadata is built every step, including CUDA graph replay steps. The caller writes the KV cache
 before attention and passes the attention metadata explicitly rather than through a global forward context.
 """
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Generic, TypeVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Generic, Optional, TypeVar
 
 import torch
 
@@ -33,6 +35,21 @@ if TYPE_CHECKING:
 AttConfig = TypeVar("AttConfig")
 AttentionMetadata = TypeVar("AttentionMetadata")
 AttInputs = TypeVar("AttInputs")
+
+
+@dataclass(frozen=True)
+class AttentionBuildInfo:
+    """Values already fixed when an attention backend is built.
+
+    page_size and diverse_mode come from the startup args. max_seq_len and graph_max_batch_size belong
+    to this model instance: a draft model can differ from the main model. A backend copies the fields
+    it uses and does not keep this object.
+    """
+
+    page_size: int
+    max_seq_len: int
+    graph_max_batch_size: int
+    diverse_mode: bool
 
 
 class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
@@ -56,10 +73,9 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         """
 
     # --- 构造函数 ---
-    def __init__(self, att_config: AttConfig) -> None:
+    def __init__(self, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
         self.check_att_config_supported(att_config)
         self.att_config = att_config
-        self._runtime_initialized = False
         # Tensors CUDA graphs read, kept at fixed addresses per (microbatch, batch size, name).
         self._graph_tensors: dict[tuple, torch.Tensor] = {}
 
@@ -80,22 +96,20 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         return False
 
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
-        """Create this phase's shared metadata for one microbatch, setting up storage on first use."""
-        if not self._runtime_initialized:
-            self.init_runtime(infer_state)
-            self._runtime_initialized = True
-        return self.build_att_metadata(infer_state)
-
-    def init_runtime(self, infer_state: "InferStateInfo") -> None:
-        """Initialize storage on first use; retain needed values and buffers, never the step itself."""
+    def get_shared_workspace_size(self) -> int:
+        """Bytes of the one scratch buffer shared by every backend, or 0 when this backend needs none."""
+        return 0
 
     @abstractmethod
-    def build_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
-        """Prepare this AttConfig's metadata before capture or replay.
+    def create_att_metadata(
+        self, infer_state: "InferStateInfo", *, workspace: Optional[torch.Tensor] = None
+    ) -> AttentionMetadata:
+        """Prepare this AttConfig's metadata for one microbatch, before capture or replay.
 
-        Replay reads captured addresses and launch parameters: keep graph storage for each
-        (microbatch, batch size), update its contents in place and size launches for graph capacity.
+        workspace is the manager's shared scratch, sized to the largest get_shared_workspace_size.
+        A backend that needs it reads the prefix it asked for. Replay reads captured addresses and
+        launch parameters: keep graph storage for each (microbatch, batch size), update its contents
+        in place and size launches for graph capacity.
         """
 
     @abstractmethod

@@ -247,13 +247,19 @@ def test_decode_backend_keeps_the_cuda_graph_contract(name, layout):
     capture_step, replay_step = LAYOUTS[layout]
     managers = {}
 
+    workspaces = {}
+
     def build(step, *, capacity=CAPACITY, microbatch=0, backend=backend):
         batch = make_batch(token_map, step, layout, capacity=capacity, microbatch=microbatch, extra=extra)
         # The eager reference has its own manager so it cannot overwrite the captured page table.
         if backend not in managers:
             managers[backend] = AttentionBackendManager()
         batch.attention_backend_manager = managers[backend]
-        return batch, backend.build_att_metadata(batch)
+        if backend.get_shared_workspace_size() <= 0:
+            return batch, backend.create_att_metadata(batch)
+        if backend not in workspaces:
+            workspaces[backend] = torch.empty(backend.get_shared_workspace_size(), dtype=torch.int8, device="cuda")
+        return batch, backend.create_att_metadata(batch, workspace=workspaces[backend])
 
     capture_batch, captured = build(capture_step)
     captured_leaves = dict(leaves(captured))
