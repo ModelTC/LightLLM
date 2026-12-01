@@ -45,9 +45,18 @@ class FlashInferMLAPrefillBackend(
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, att_config: MLAPrefillAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: MLAPrefillAttConfig) -> None:
         if not att_config.causal:
             raise NotImplementedError("FlashInfer MLA prefill supports only causal attention")
+
+    @classmethod
+    def check_runtime_available(cls, att_config: MLAPrefillAttConfig) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_flashinfer,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_flashinfer())
 
     @classmethod
     def metadata_config_key(cls, att_config: MLAPrefillAttConfig):
@@ -97,10 +106,19 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
     phase = "decode"
 
     @classmethod
-    def _check_supported(cls, att_config: MLADecodeAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: MLADecodeAttConfig) -> None:
         # Each query row reads its own request prefix, which is causal across a request's rows.
         if not att_config.causal:
             raise NotImplementedError("FlashInfer MLA decode supports only causal attention")
+
+    @classmethod
+    def check_runtime_available(cls, att_config: MLADecodeAttConfig) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_flashinfer,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_flashinfer())
 
     @classmethod
     def metadata_config_key(cls, att_config: MLADecodeAttConfig):
@@ -130,9 +148,15 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
         wrapper's plan tables on the GPU.
         """
         import flashinfer
-        from lightllm.common.basemodel.triton_kernel.flashinfer_mla_plan import fill_mla_decode_plan_for_cuda_graph
-        from lightllm.common.basemodel.triton_kernel.gen_prefill_params import gen_cumsum_pad0_tensor
-        from lightllm.common.basemodel.triton_kernel.repack_kv_index import repack_kv_index
+        from lightllm.common.basemodel.triton_kernel.flashinfer_mla_plan import (
+            fill_mla_decode_plan_for_cuda_graph,
+        )
+        from lightllm.common.basemodel.triton_kernel.gen_prefill_params import (
+            gen_cumsum_pad0_tensor,
+        )
+        from lightllm.common.basemodel.triton_kernel.repack_kv_index import (
+            repack_kv_index,
+        )
 
         config, page_size = self.att_config, self.page_size
         device = infer_state.b_seq_len.device
@@ -210,7 +234,11 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
     ) -> torch.Tensor:
         """Fill and return out with q_nope's shape; the planned workspace holds the scratch."""
         config = self.att_config
-        kv, rank, page_size = att_inputs.kv_cache, config.kv_lora_rank, att_metadata.page_size
+        kv, rank, page_size = (
+            att_inputs.kv_cache,
+            config.kv_lora_rank,
+            att_metadata.page_size,
+        )
         att_metadata.wrapper.run(
             att_inputs.q_nope,
             att_inputs.q_rope,

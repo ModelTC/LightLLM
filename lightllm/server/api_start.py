@@ -190,9 +190,10 @@ def _launch_subprocesses(args: StartArgs):
         )
 
     if args.enable_ep_moe:
-        # Expert parallelism runs without FlashInfer attention.
-        requested = [*args.att_backend.values(), *args.llm_prefill_att_backend, *args.llm_decode_att_backend]
-        assert "flashinfer" not in requested, "When --enable_ep_moe is enabled, flashinfer attention is not supported."
+        from lightllm.common.attention.selector import requested_attention_backends
+
+        if "flashinfer" in requested_attention_backends(args=args):
+            raise ValueError("When --enable_ep_moe is enabled, flashinfer attention is not supported.")
 
     if args.page_size < 1:
         raise ValueError(f"--page_size must be >= 1, got {args.page_size}")

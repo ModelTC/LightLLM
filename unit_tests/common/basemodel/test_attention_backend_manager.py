@@ -184,18 +184,18 @@ def test_layer_family_selects_its_command_line_argument():
 
 
 @pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize("prefill_kernel, flash_len", [("triton", None), ("flashkda", None), ("auto", 2048)])
-def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefill_kernel, flash_len):
+@pytest.mark.parametrize("prefill_kernel", ["triton", "flashkda", "auto"])
+def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefill_kernel):
     from lightllm.common.attention.backends.kda import KDAAttConfig
-    from lightllm.common.attention.backends.kda.native import triton as kda_triton
+    from lightllm.common.attention.backends.kda.native import flashkda as kda_flashkda
     from lightllm.common.attention.backends.kda.native.flashkda import FlashKDAPrefillBackend
+    from lightllm.common.attention.backends.kda.native.triton import KDAPrefillBackend
     from lightllm.common.attention.backends.kda.replay.flashkda import ReplayFlashKDAPrefillBackend
     from lightllm.common.attention.backends.kda.replay.triton import ReplayKDAPrefillBackend
 
     requests = []
-    monkeypatch.setattr(kda_triton, "import_flash_kda_fwd", lambda: "fwd")
     monkeypatch.setattr(
-        kda_triton, "load_flash_kda_fwd", lambda requested, **kwargs: requests.append((requested, kwargs)) or "fwd"
+        kda_flashkda, "load_flash_kda_fwd", lambda requested, **kwargs: requests.append((requested, kwargs)) or "fwd"
     )
     config = KDAAttConfig(
         4,
@@ -208,13 +208,11 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
         ssm_dtype=torch.bfloat16,
         prefill_kernel=prefill_kernel,
     )
-    if prefill_kernel == "flashkda":
-        backend = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
+    if prefill_kernel == "triton":
+        backend = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
     else:
-        backend = ReplayKDAPrefillBackend if replay else kda_triton.KDAPrefillBackend
+        backend = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
     backend = init_backend(backend, config, step(prefill=True))
-    assert requests == [(prefill_kernel, {"dtype": torch.bfloat16, "ssm_dtype": torch.bfloat16})]
-    assert backend.flash_kda_fwd == "fwd" and backend.max_flashkda_seq_len == flash_len
     req = torch.tensor([0, 1, 2])
     att_metadata = backend.build_att_metadata(
         SimpleNamespace(
@@ -225,7 +223,13 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
         )
     )
     assert att_metadata.ssm_idx.tolist() == (req * (1 if replay else 3)).tolist()
-    assert att_metadata.flash_kda_fwd == "fwd"
+    if prefill_kernel == "triton":
+        assert requests == []
+        assert att_metadata.flash_kda_fwd is None
+    else:
+        assert requests == [(prefill_kernel, {"dtype": torch.bfloat16, "ssm_dtype": torch.bfloat16})]
+        assert backend.flash_kda_fwd == "fwd"
+        assert att_metadata.flash_kda_fwd == "fwd"
 
 
 class FakeAttMetadata(SimpleNamespace):

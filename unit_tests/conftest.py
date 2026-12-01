@@ -13,6 +13,7 @@ import pytest
 def single_rank_environment(monkeypatch: pytest.MonkeyPatch):
     """Default standalone tests to one rank without overriding explicit settings."""
     for key, value in {
+        "LIGHTLLM_GLOBAL_RANK": "0",
         "LIGHTLLM_CURRENT_DEVICE_ID": "0",
         "LIGHTLLM_CURRENT_RANK_IN_DP": "0",
         "LIGHTLLM_CURRENT_RANK_IN_NODE": "0",

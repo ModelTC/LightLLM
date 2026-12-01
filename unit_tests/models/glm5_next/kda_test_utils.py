@@ -8,7 +8,17 @@ from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
-def kda_params(conv_states, ssm_states, layer_weight, mixed_qkv, raw_gate, raw_beta, *, state=None, logical_layer_id=0):
+def kda_params(
+    conv_states,
+    ssm_states,
+    layer_weight,
+    mixed_qkv,
+    raw_gate,
+    raw_beta,
+    *,
+    state=None,
+    logical_layer_id=0,
+):
     return dict(
         mixed_qkv=mixed_qkv,
         raw_gate=raw_gate,
@@ -86,17 +96,38 @@ class KDAAttention:
     """A KDA layer's attention outside a model: the set-up backends its layer group uses."""
 
     def __init__(self, att_config):
-        from lightllm.common.attention.backends.kda.native.flashkda import FlashKDAPrefillBackend
-        from lightllm.common.attention.backends.kda.native.triton import KDAPrefillBackend, TritonKDADecodeBackend
-        from lightllm.common.attention.backends.kda.replay.flashkda import ReplayFlashKDAPrefillBackend
-        from lightllm.common.attention.backends.kda.replay.triton import ReplayKDADecodeBackend, ReplayKDAPrefillBackend
+        from lightllm.common.attention.backends.kda.native.flashkda import (
+            FlashKDAPrefillBackend,
+        )
+        from lightllm.common.attention.backends.kda.native.triton import (
+            KDAPrefillBackend,
+            TritonKDADecodeBackend,
+        )
+        from lightllm.common.attention.backends.kda.replay.flashkda import (
+            ReplayFlashKDAPrefillBackend,
+        )
+        from lightllm.common.attention.backends.kda.replay.triton import (
+            ReplayKDADecodeBackend,
+            ReplayKDAPrefillBackend,
+        )
 
         self.att_config = att_config
         replay = att_config.use_ssm_replay
-        if att_config.prefill_kernel == "flashkda":
-            prefill_cls = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
+        triton_cls = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
+        flash_cls = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
+        if att_config.prefill_kernel == "triton":
+            prefill_cls = triton_cls
+        elif att_config.prefill_kernel == "flashkda":
+            prefill_cls = flash_cls
         else:
-            prefill_cls = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
+            # auto uses FlashKDA only when this process can run it, matching selector fallback.
+            try:
+                flash_cls.check_att_config_supported(att_config=att_config)
+                flash_cls.check_runtime_available(att_config=att_config)
+            except (NotImplementedError, ImportError, OSError, RuntimeError):
+                prefill_cls = triton_cls
+            else:
+                prefill_cls = flash_cls
         backend_classes = {
             "prefill": prefill_cls,
             "decode": ReplayKDADecodeBackend if replay else TritonKDADecodeBackend,
@@ -104,7 +135,7 @@ class KDAAttention:
         self.backends = {phase: backend_cls(att_config) for phase, backend_cls in backend_classes.items()}
         for backend in self.backends.values():
             backend.init_runtime(None)
-        self.flash_kda_fwd = self.backends["prefill"].flash_kda_fwd
+        self.flash_kda_fwd = getattr(self.backends["prefill"], "flash_kda_fwd", None)
 
     def create_att_prefill_state(self, infer):
         return KDAStep(self, infer, "prefill")
@@ -141,5 +172,9 @@ class KDAStep:
             logical_layer_id=params["logical_layer_id"],
         )
         x = inputs.mixed_qkv
-        out = alloc_func((x.shape[0], config.num_heads, config.head_dim), dtype=x.dtype, device=x.device)
+        out = alloc_func(
+            (x.shape[0], config.num_heads, config.head_dim),
+            dtype=x.dtype,
+            device=x.device,
+        )
         return self.attention.backends[self.phase].forward(self.att_metadata, inputs, out=out, alloc_func=alloc_func)

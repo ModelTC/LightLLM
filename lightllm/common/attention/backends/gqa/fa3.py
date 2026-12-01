@@ -226,6 +226,7 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
 
     name = "fa3_gqa_prefill"
     phase = "prefill"
+    requires_cpu_cache_sync = FA3_CPU_CACHE_SYNC
 
     def __init__(self, att_config: GQAAttConfig) -> None:
         super().__init__(att_config)
@@ -238,8 +239,14 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
                 )
 
     @classmethod
-    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config)
+
+    @classmethod
+    def check_runtime_available(cls, att_config: GQAAttConfig) -> None:
+        from lightllm.utils.backend_validator import _validate_fa3, raise_unless_available
+
+        raise_unless_available(*_validate_fa3())
 
     @classmethod
     def metadata_config_key(cls, att_config: GQAAttConfig):
@@ -338,7 +345,7 @@ class FA3GQADecodeBackend(FA3GQAPrefillBackend):
     phase = "decode"
 
     @classmethod
-    def _check_supported(cls, att_config: GQAAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config)
         if att_config.bidirectional_image_spans:
             raise NotImplementedError("bidirectional image spans apply to prefill only")

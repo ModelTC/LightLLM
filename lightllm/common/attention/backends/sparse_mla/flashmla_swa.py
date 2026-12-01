@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, GraphMode, TensorAllocator
+from lightllm.common.attention.backend import (
+    AttentionBackend,
+    GraphMode,
+    TensorAllocator,
+)
 from . import SWASparseMLAAttConfig, SWASparseMLAAttInputs
 
 if TYPE_CHECKING:
@@ -29,6 +33,15 @@ class FlashMLASWAMetadata:
 class FlashMLASWAPrefillBackend(AttentionBackend[SWASparseMLAAttConfig, FlashMLASWAMetadata, SWASparseMLAAttInputs]):
     name = "flashmla_swa_sparse_mla_prefill"
     phase = "prefill"
+
+    @classmethod
+    def check_runtime_available(cls, att_config: SWASparseMLAAttConfig) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_flashmla_sparse,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_flashmla_sparse())
 
     @classmethod
     def metadata_config_key(cls, att_config: SWASparseMLAAttConfig) -> int:

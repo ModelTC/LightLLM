@@ -25,9 +25,9 @@ class KDAAttConfig:
     one SSM slot per request, and decode appends history to KDAAttInputs.replay_state. ssm_dtype is
     the dtype of the SSM state.
 
-    prefill_kernel chooses FlashKDA for prefill steps: "triton" never uses it, "flashkda" always does
-    and fails if it cannot load, and "auto" uses it for BF16 model layers with a BF16 SSM state on SM90,
-    for steps no longer than the lengths it was validated on.
+    prefill_kernel names the prefill implementation: "triton" never loads FlashKDA, "flashkda" always
+    runs it, and "auto" selects it for a BF16 model with a BF16 SSM state on SM90 when the library loads.
+    Once FlashKDA is selected, every prefill step uses it.
     """
 
     num_heads: int

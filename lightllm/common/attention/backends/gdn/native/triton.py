@@ -155,7 +155,7 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
         return chunk_gated_delta_rule
 
     @classmethod
-    def _check_supported(cls, att_config: GDNAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: GDNAttConfig) -> None:
         if att_config.use_ssm_replay != cls.use_ssm_replay:
             state = "replay" if att_config.use_ssm_replay else "native"
             raise NotImplementedError(f"{cls.name} does not run over {state} state")
@@ -232,7 +232,7 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
     use_ssm_replay = False
 
     @classmethod
-    def _check_supported(cls, att_config: GDNAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: GDNAttConfig) -> None:
         if att_config.use_ssm_replay != cls.use_ssm_replay:
             state = "replay" if att_config.use_ssm_replay else "native"
             raise NotImplementedError(f"{cls.name} does not run over {state} state")

@@ -9,12 +9,16 @@ import torch
 from lightllm.common.attention.backend import TensorAllocator
 from lightllm.common.attention.backends.gdn.native.triton import RecurrentDecodeMetadata
 from .. import KDAAttInputs
-from ..native.triton import KDAPrefillBackend, KDAPrefillMetadata, TritonKDADecodeBackend
+from ..native.triton import (
+    KDAPrefillBackend,
+    KDAPrefillMetadata,
+    TritonKDADecodeBackend,
+)
 from ..utils import _conv_update, _prefill
 
 
 class ReplayKDAPrefillBackend(KDAPrefillBackend):
-    """Prefill over replay state, which keeps raw q/k: the fused conv runs only for FlashKDA with width 4."""
+    """Prefill over replay state. q and k stay raw; the Triton chunk kernel normalizes them."""
 
     name = "replay_kda_prefill"
     phase = "prefill"
@@ -32,37 +36,32 @@ class ReplayKDAPrefillBackend(KDAPrefillBackend):
         config = self.att_config
         # Prefill uses only the kernel window; speculative columns follow it.
         conv_states = att_inputs.conv_states[..., : config.conv_kernel_size - 1]
-        if att_metadata.flash_kda_fwd is not None and config.conv_kernel_size == 4:
-            from lightllm.common.attention.kernels.kda.causal_conv1d_qkv import causal_conv1d_qkv
+        from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_fn
 
-            q, k, v = causal_conv1d_qkv(
-                att_inputs.mixed_qkv,
-                att_inputs.conv_weight,
-                conv_states,
-                att_metadata.conv_cu_seqlens,
-                att_metadata.conv_idx,
-                att_metadata.b_ready_cache_len,
-                att_metadata.max_q_seq_len,
-                use_qk_l2norm=False,
-            )
-        else:
-            from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_fn
-
-            mixed_qkv = causal_conv1d_fn(
-                att_inputs.mixed_qkv.transpose(0, 1),
-                att_inputs.conv_weight,
-                bias=None,
-                query_start_loc=att_metadata.conv_cu_seqlens,
-                cache_indices=att_metadata.conv_idx,
-                has_initial_state=att_metadata.b_ready_cache_len > 0,
-                conv_states=conv_states,
-                activation="silu",
-            ).transpose(0, 1)
-            q, k, v = (
-                x.view(1, -1, config.num_heads, config.head_dim)
-                for x in mixed_qkv.split(config.num_heads * config.head_dim, -1)
-            )
-        return _prefill(config, att_metadata, att_inputs, q, k, v, qk_normalized=False, out=out)
+        mixed_qkv = causal_conv1d_fn(
+            att_inputs.mixed_qkv.transpose(0, 1),
+            att_inputs.conv_weight,
+            bias=None,
+            query_start_loc=att_metadata.conv_cu_seqlens,
+            cache_indices=att_metadata.conv_idx,
+            has_initial_state=att_metadata.b_ready_cache_len > 0,
+            conv_states=conv_states,
+            activation="silu",
+        ).transpose(0, 1)
+        q, k, v = (
+            x.view(1, -1, config.num_heads, config.head_dim)
+            for x in mixed_qkv.split(config.num_heads * config.head_dim, -1)
+        )
+        return _prefill(
+            config,
+            att_metadata,
+            att_inputs,
+            q=q,
+            k=k,
+            v=v,
+            qk_normalized=False,
+            out=out,
+        )
 
 
 class ReplayKDADecodeBackend(TritonKDADecodeBackend):

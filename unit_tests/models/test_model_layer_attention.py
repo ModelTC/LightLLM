@@ -309,11 +309,13 @@ def test_glm5_sparse_spec_describes_the_cache_without_a_workspace(kv_type, expec
 def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
     runtime_start_args, monkeypatch, prefill_backends, prefill_kernel, ssm_state_mode
 ):
+    from lightllm.common.attention import selector
     from lightllm.common.attention.backends.kda import KDAAttConfig
-    from lightllm.common.attention.backends.kda.native import triton as kda_triton
     from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
 
-    monkeypatch.setattr(kda_triton, "import_flash_kda_fwd", lambda: None)
+    # The layer records the requested kernel. Loading FlashKDA is a separate machine check.
+    monkeypatch.setattr(selector, "runtime_is_available", lambda backend_cls, att_config: True)
+
     layer = Glm5NextTransformerLayerInfer.__new__(Glm5NextTransformerLayerInfer)
     layer.layer_num_ = 0
     layer.is_linear_attention_layer = True

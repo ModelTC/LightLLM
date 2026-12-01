@@ -51,7 +51,7 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, TritonMLAPre
     phase = "prefill"
 
     @classmethod
-    def _check_supported(cls, att_config: MLAPrefillAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: MLAPrefillAttConfig) -> None:
         if not att_config.causal:
             raise NotImplementedError("Triton MLA prefill supports only causal attention")
 
@@ -134,7 +134,7 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
         self._graph_schedules: dict[tuple[int, int], "MLADecodeSchedule"] = {}
 
     @classmethod
-    def _check_supported(cls, att_config: MLADecodeAttConfig) -> None:
+    def check_att_config_supported(cls, att_config: MLADecodeAttConfig) -> None:
         # Each query row reads its own request prefix, which is causal across a request's rows.
         if not att_config.causal:
             raise NotImplementedError("Triton MLA decode supports only causal attention")
