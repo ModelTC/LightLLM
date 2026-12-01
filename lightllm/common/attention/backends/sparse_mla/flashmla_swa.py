@@ -7,11 +7,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import (
-    AttentionBackend,
-    GraphMode,
-    TensorAllocator,
-)
+from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.basemodel.infer_struct import GraphMode
 from . import SWASparseMLAAttConfig, SWASparseMLAAttInputs
 
 if TYPE_CHECKING:
@@ -72,7 +69,7 @@ class FlashMLASWAPrefillBackend(AttentionBackend[SWASparseMLAAttConfig, FlashMLA
         att_inputs: SWASparseMLAAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out [rows, num_heads, v_head_dim], written by FlashMLA in place."""
         import flash_mla

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
+from lightllm.common.attention.backend import AttentionBackend
 from . import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
@@ -78,7 +78,7 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, TritonMLAPre
         att_inputs: MLAPrefillAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Write causal attention to out [query_tokens, num_heads, v_head_dim] and return it.
 
@@ -208,7 +208,7 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
         att_inputs: MLADecodeAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out with q_nope's [requests, num_heads, kv_lora_rank] shape, dtype and device.
 

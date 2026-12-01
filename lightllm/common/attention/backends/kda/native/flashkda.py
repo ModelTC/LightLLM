@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
+from lightllm.common.attention.backend import AttentionBackend
 from .. import KDAAttConfig, KDAAttInputs
 from ..flashkda import import_flash_kda_fwd
 from ..utils import KDAPrefillMetadata, _check_state, build_kda_prefill_metadata, run_flash_prefill
@@ -72,7 +72,7 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
         att_inputs: KDAAttInputs,
         *,
         out: Optional[torch.Tensor],
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Return the chunk output, writing it into out when given; update the conv and SSM states in place."""
         from lightllm.common.attention.kernels.kda.causal_conv1d_qkv import causal_conv1d_qkv

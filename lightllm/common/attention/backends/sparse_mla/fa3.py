@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
+from lightllm.common.attention.backend import AttentionBackend
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
@@ -87,7 +87,7 @@ class FA3SparseMLAPrefillBackend(
         att_inputs: SparseMLAPrefillAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out [query_tokens, num_heads, kv_lora_rank].
 
@@ -281,7 +281,7 @@ class FA3SparseMLADecodeBackend(
         att_inputs: SparseMLADecodeAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out with q_nope's shape."""
         from sgl_kernel.flash_attn import flash_attn_with_kvcache
