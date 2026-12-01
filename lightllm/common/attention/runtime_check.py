@@ -31,8 +31,7 @@ def _child_check(module_name: str, class_name: str, att_config, pipe) -> None:
         devnull.close()
 
 
-def _spawn_check(backend_cls: type, att_config) -> bool:
-    label = backend_cls.name
+def _spawn_check(backend_cls: type, att_config, label: str) -> bool:
     try:
         ctx = mp.get_context("spawn")
         parent, child = ctx.Pipe(duplex=False)
@@ -63,16 +62,16 @@ def _spawn_check(backend_cls: type, att_config) -> bool:
         return False
 
 
-def runtime_is_available(backend_cls: type, att_config) -> bool:
+def runtime_is_available(backend_cls: type, att_config, *, label: str) -> bool:
     """Whether this constructed backend can run on this machine.
 
     Backends that use the base check are available without a child process. Rank 0 runs the
-    child process and the result is shared with the other ranks.
+    child process and the result is shared with the other ranks. label is the backend's name.
     """
     if backend_cls.check_runtime_available.__func__ is AttentionBackend.check_runtime_available.__func__:
         return True
     if get_global_rank() == 0:
-        available = _spawn_check(backend_cls, att_config)
+        available = _spawn_check(backend_cls, att_config, label=label)
         if torch.distributed.is_initialized():
             torch.distributed.broadcast_object_list([available], src=0)
         return available

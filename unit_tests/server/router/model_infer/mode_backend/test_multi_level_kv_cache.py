@@ -594,9 +594,9 @@ def test_fa3_cpu_cache_sync_defaults_off():
     from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend, FA3GQAPrefillBackend
     from lightllm.common.attention.backends.mla.fa3 import FA3MLADecodeBackend, FA3MLAPrefillBackend
 
-    assert AttentionBackend.requires_cpu_cache_sync is False
+    assert AttentionBackend.requires_cpu_cache_sync.fget(None) is False
     assert not any(
-        backend.requires_cpu_cache_sync
+        backend.requires_cpu_cache_sync.fget(None)
         for backend in (FA3GQAPrefillBackend, FA3GQADecodeBackend, FA3MLAPrefillBackend, FA3MLADecodeBackend)
     )
 

@@ -31,9 +31,7 @@ class FlashMLASWAMetadata:
 
 
 class FlashMLASWAPrefillBackend(AttentionBackend[SWASparseMLAAttConfig, FlashMLASWAMetadata, SWASparseMLAAttInputs]):
-    name = "flashmla_swa_sparse_mla_prefill"
-    phase = "prefill"
-
+    # --- 类方法 ---
     @classmethod
     def check_runtime_available(cls, att_config: SWASparseMLAAttConfig) -> None:
         from lightllm.utils.backend_validator import (
@@ -48,6 +46,16 @@ class FlashMLASWAPrefillBackend(AttentionBackend[SWASparseMLAAttConfig, FlashMLA
         # Layers with one compress ratio share the scheduler metadata of their kernel calls.
         return att_config.compress_ratio
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "flashmla_swa_sparse_mla_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASWAMetadata:
         """Prepare scheduler objects whose GPU planning runs at the first kernel call."""
         import flash_mla
@@ -99,5 +107,11 @@ class FlashMLASWAPrefillBackend(AttentionBackend[SWASparseMLAAttConfig, FlashMLA
 
 
 class FlashMLASWADecodeBackend(FlashMLASWAPrefillBackend):
-    name = "flashmla_swa_sparse_mla_decode"
-    phase = "decode"
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "flashmla_swa_sparse_mla_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"

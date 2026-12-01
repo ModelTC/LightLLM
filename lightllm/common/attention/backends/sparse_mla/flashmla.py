@@ -95,9 +95,7 @@ def _bf16_prefill(q, kv, indices, softmax_scale, out):
 class FlashMLASparsePrefillBackend(
     AttentionBackend[SparseMLAAttConfig, FlashMLASparsePrefillMetadata, SparseMLAPrefillAttInputs]
 ):
-    name = "flashmla_sparse_mla_prefill"
-    phase = "prefill"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
         if att_config.kv_cache_format not in ("bf16", "fp8_ds_mla"):
@@ -112,6 +110,16 @@ class FlashMLASparsePrefillBackend(
 
         raise_unless_available(*_validate_flashmla_sparse())
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "flashmla_sparse_mla_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
         return FlashMLASparsePrefillMetadata(
             mem_index=infer_state.mem_index,
@@ -183,14 +191,7 @@ class FP8SparseMLADecodeBackend(
     """direct_decode_topk_bound, when set, bounds the valid entries of every top-k row, which lets small
     CUDA graph steps over the "fp8_group64_e8m0" cache use a direct Triton kernel."""
 
-    name = "fp8_sparse_mla_decode"
-    phase = "decode"
-
-    def __init__(self, att_config: SparseMLAAttConfig) -> None:
-        super().__init__(att_config)
-        self.direct_decode_topk_bound = self.metadata_config_key(att_config)
-        self._graph_sched_meta: dict[tuple[int, int], object] = {}
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
         if att_config.kv_cache_format not in ("fp8_ds_mla", "fp8_group64_e8m0"):
@@ -213,6 +214,22 @@ class FP8SparseMLADecodeBackend(
             return att_config.topk + att_config.kpool - 1
         return None
 
+    # --- 构造函数 ---
+    def __init__(self, att_config: SparseMLAAttConfig) -> None:
+        super().__init__(att_config)
+        self.direct_decode_topk_bound = self.metadata_config_key(att_config)
+        self._graph_sched_meta: dict[tuple[int, int], object] = {}
+
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "fp8_sparse_mla_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:
         """A CUDA graph step keeps the captured scheduler metadata per (microbatch, batch size)."""
         import flash_mla

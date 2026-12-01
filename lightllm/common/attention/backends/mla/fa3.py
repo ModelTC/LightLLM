@@ -33,10 +33,7 @@ class FA3MLAPrefillMetadata:
 
 
 class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMetadata, MLAPrefillAttInputs]):
-    name = "fa3_mla_prefill"
-    phase = "prefill"
-    requires_cpu_cache_sync = FA3_CPU_CACHE_SYNC
-
+    # --- 类方法 ---
     @classmethod
     def check_runtime_available(cls, att_config: MLAPrefillAttConfig) -> None:
         from lightllm.utils.backend_validator import (
@@ -46,6 +43,20 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMe
 
         raise_unless_available(*_validate_fa3())
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "fa3_mla_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    @property
+    def requires_cpu_cache_sync(self) -> bool:
+        return FA3_CPU_CACHE_SYNC
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> FA3MLAPrefillMetadata:
         return FA3MLAPrefillMetadata(
             cu_seqlens_q=infer_state.b1_cu_q_seq_len.int(),
@@ -86,10 +97,7 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMe
 
 
 class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata, MLADecodeAttInputs]):
-    name = "fa3_mla_decode"
-    phase = "decode"
-    requires_cpu_cache_sync = FA3_CPU_CACHE_SYNC
-
+    # --- 类方法 ---
     @classmethod
     def check_runtime_available(cls, att_config: MLADecodeAttConfig) -> None:
         from lightllm.utils.backend_validator import (
@@ -99,6 +107,20 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
 
         raise_unless_available(*_validate_fa3())
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "fa3_mla_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    @property
+    def requires_cpu_cache_sync(self) -> bool:
+        return FA3_CPU_CACHE_SYNC
+
+    # --- 功能函数 ---
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         # The latent cache is paged like an unquantized GQA cache.
         self.page_size = infer_state.page_size

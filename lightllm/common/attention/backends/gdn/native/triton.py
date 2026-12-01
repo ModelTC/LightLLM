@@ -135,11 +135,22 @@ def _mtp_conv(att_config: GDNAttConfig, att_inputs: GDNAttInputs, att_metadata: 
 
 
 class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata, GDNAttInputs]):
-    name = "triton_gdn_prefill"
-    phase = "prefill"
-    # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
-    use_ssm_replay = False
+    # --- 类方法 ---
+    def check_att_config_supported(self, att_config: GDNAttConfig) -> None:
+        _check_state(backend=self, att_config=att_config)
 
+    @classmethod
+    def metadata_config_key(cls, att_config: GDNAttConfig):
+        return att_config.use_ssm_replay, att_config.state_draft_capacity
+
+    # --- 静态方法 ---
+    @staticmethod
+    def load_chunk_kernel():
+        from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import chunk_gated_delta_rule
+
+        return chunk_gated_delta_rule
+
+    # --- 构造函数 ---
     def __init__(self, att_config: GDNAttConfig) -> None:
         super().__init__(att_config)
         # Resolve the chunk kernel at model load so auto-selection can skip unavailable backends.
@@ -148,20 +159,19 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
         except Exception as e:
             raise NotImplementedError(f"{type(self).__name__} cannot load its chunk kernel: {e!r}") from e
 
-    @staticmethod
-    def load_chunk_kernel():
-        from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import chunk_gated_delta_rule
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "triton_gdn_prefill"
 
-        return chunk_gated_delta_rule
+    @property
+    def phase(self) -> str:
+        return "prefill"
 
-    @classmethod
-    def check_att_config_supported(cls, att_config: GDNAttConfig) -> None:
-        _check_state(cls=cls, att_config=att_config)
+    # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
+    use_ssm_replay = False
 
-    @classmethod
-    def metadata_config_key(cls, att_config: GDNAttConfig):
-        return att_config.use_ssm_replay, att_config.state_draft_capacity
-
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> GDNPrefillMetadata:
         req, config = infer_state.b_req_idx, self.att_config
         # Native state keeps a slot per speculative row; replay state keeps one per request.
@@ -224,19 +234,27 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
 
 
 class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetadata, GDNAttInputs]):
-    name = "triton_gdn_decode"
-    phase = "decode"
-    # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
-    use_ssm_replay = False
-
-    @classmethod
-    def check_att_config_supported(cls, att_config: GDNAttConfig) -> None:
-        _check_state(cls=cls, att_config=att_config)
+    # --- 类方法 ---
+    def check_att_config_supported(self, att_config: GDNAttConfig) -> None:
+        _check_state(backend=self, att_config=att_config)
 
     @classmethod
     def metadata_config_key(cls, att_config: GDNAttConfig):
         return att_config.use_ssm_replay
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "triton_gdn_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
+    use_ssm_replay = False
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
         return build_recurrent_decode_metadata(self, infer_state)
 
@@ -297,8 +315,8 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
         return out
 
 
-def _check_state(cls, att_config: GDNAttConfig) -> None:
+def _check_state(backend: AttentionBackend, att_config: GDNAttConfig) -> None:
     """Reject an AttConfig whose state layout (native or replay) differs from the backend's."""
-    if att_config.use_ssm_replay != cls.use_ssm_replay:
+    if att_config.use_ssm_replay != backend.use_ssm_replay:
         state = "replay" if att_config.use_ssm_replay else "native"
-        raise NotImplementedError(f"{cls.name} does not run over {state} state")
+        raise NotImplementedError(f"{backend.name} does not run over {state} state")

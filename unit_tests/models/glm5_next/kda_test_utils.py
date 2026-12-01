@@ -121,8 +121,9 @@ class KDAAttention:
             prefill_cls = flash_cls
         else:
             # auto uses FlashKDA only when this process can run it, matching selector fallback.
+            # The constructor runs the config check; the machine check stays on the class.
             try:
-                flash_cls.check_att_config_supported(att_config=att_config)
+                flash_cls(att_config=att_config)
                 flash_cls.check_runtime_available(att_config=att_config)
             except (NotImplementedError, ImportError, OSError, RuntimeError):
                 prefill_cls = triton_cls

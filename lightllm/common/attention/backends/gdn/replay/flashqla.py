@@ -6,6 +6,13 @@ from ..native.flashqla import FlashQLAGDNPrefillBackend
 class ReplayFlashQLAGDNPrefillBackend(FlashQLAGDNPrefillBackend):
     """Prefill over replay state. The computation is the native FlashQLA prefill."""
 
-    name = "replay_flashqla_gdn_prefill"
-    phase = "prefill"
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "replay_flashqla_gdn_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
     use_ssm_replay = True

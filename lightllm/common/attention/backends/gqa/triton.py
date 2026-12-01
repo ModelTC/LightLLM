@@ -105,14 +105,22 @@ def _check_inputs(att_config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
 
 
 class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMetadata, GQAAttInputs]):
-    name = "triton_gqa_prefill"
-    phase = "prefill"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         """Head dimensions 16, 32, 64, 128, 256 and 512 are supported, with softmax_scale 1/sqrt(head_dim)."""
         _check_gqa_config(att_config)
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "triton_gqa_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonGQAPrefillMetadata:
         return TritonGQAPrefillMetadata(
             b_req_idx=infer_state.b_req_idx,
@@ -217,9 +225,7 @@ class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMet
 
 
 class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetadata, GQAAttInputs]):
-    name = "triton_gqa_decode"
-    phase = "decode"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         """Head dimensions 16, 32, 64, 128 and 256 are supported, plus 512 for GQA, with softmax_scale 1/sqrt(head_dim).
@@ -236,6 +242,16 @@ class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetad
             if att_config.sliding_window != (-1, -1):
                 raise NotImplementedError("sliding_window is not supported by the MHA decode kernel")
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "triton_gqa_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonGQADecodeMetadata:
         """Kernels read the request tensors directly; a CUDA graph step bounds lengths by the graph
         capacity and keeps the speculative-decode groups per (microbatch, batch size)."""

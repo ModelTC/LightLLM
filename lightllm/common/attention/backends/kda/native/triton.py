@@ -24,19 +24,27 @@ if TYPE_CHECKING:
 class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
     """Prefill over native state. The fused conv L2-normalizes q and k, then the Triton chunk kernel runs."""
 
-    name = "kda_prefill"
-    phase = "prefill"
-    # Which state layout the backend runs over; see KDAAttConfig.use_ssm_replay.
-    use_ssm_replay = False
-
-    @classmethod
-    def check_att_config_supported(cls, att_config: KDAAttConfig) -> None:
-        _check_state(cls, att_config)
+    # --- 类方法 ---
+    def check_att_config_supported(self, att_config: KDAAttConfig) -> None:
+        _check_state(backend=self, att_config=att_config)
 
     @classmethod
     def metadata_config_key(cls, att_config: KDAAttConfig):
         return att_config.use_ssm_replay, att_config.state_draft_capacity
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "kda_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    # Which state layout the backend runs over; see KDAAttConfig.use_ssm_replay.
+    use_ssm_replay = False
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
         return build_kda_prefill_metadata(
             att_config=self.att_config,
@@ -82,18 +90,26 @@ class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAt
 
 
 class TritonKDADecodeBackend(AttentionBackend[KDAAttConfig, RecurrentDecodeMetadata, KDAAttInputs]):
-    name = "triton_kda_decode"
-    phase = "decode"
-    use_ssm_replay = False
-
-    @classmethod
-    def check_att_config_supported(cls, att_config: KDAAttConfig) -> None:
-        _check_state(cls, att_config)
+    # --- 类方法 ---
+    def check_att_config_supported(self, att_config: KDAAttConfig) -> None:
+        _check_state(backend=self, att_config=att_config)
 
     @classmethod
     def metadata_config_key(cls, att_config: KDAAttConfig):
         return att_config.use_ssm_replay
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "triton_kda_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    use_ssm_replay = False
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
         return build_recurrent_decode_metadata(self, infer_state)
 

@@ -70,9 +70,7 @@ def _page_metadata(infer_state: InferStateInfo, page_size: int, kv_indices: torc
 
 
 class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
-    name = "flashinfer_gqa_prefill"
-    phase = "prefill"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config)
@@ -92,6 +90,16 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
         c = att_config
         return c.num_heads, c.num_kv_heads, c.head_dim, c.dtype, c.kv_quant
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "flashinfer_gqa_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    # --- 功能函数 ---
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
         if workspace_bytes <= 0:
@@ -189,9 +197,16 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
 
 
 class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
-    name = "flashinfer_gqa_decode"
-    phase = "decode"
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "flashinfer_gqa_decode"
 
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    # --- 功能函数 ---
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         """Keep one page-index buffer per microbatch for batches of up to the CUDA graph batch size."""
         super().init_runtime(infer_state)
