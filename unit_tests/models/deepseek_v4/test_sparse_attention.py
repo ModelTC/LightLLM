@@ -18,7 +18,7 @@ from lightllm.common.attention.backends.sparse_mla.flashmla_swa import (
 )
 from lightllm.common.basemodel.infer_struct import GraphMode
 from unit_tests.common.attention.build_info import build_info
-from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.layer_weights.meta_weights import TpAttSinkWeight
 from lightllm.models.deepseek_v4 import swa_prefill_workspace
 from lightllm.models.deepseek_v4.config import create_attention_config, create_swa_config

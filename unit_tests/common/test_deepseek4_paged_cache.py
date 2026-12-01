@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 
 from unit_tests.common.dsv4_test_utils import DeepseekV4MemoryManager, DeepseekV4CacheConfig, DeepseekV4ReqManager

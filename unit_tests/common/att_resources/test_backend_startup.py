@@ -164,7 +164,9 @@ def test_backend_allocates_all_roles_before_warmup(
                             is state
                         )
         model.attention_backend_manager = SimpleNamespace(
-            has_attention=lambda role: False, requires_cpu_cache_sync=False
+            has_attention=lambda role: False,
+            requires_cpu_cache_sync=False,
+            init_shared_workspace=lambda: None,
         )
         model.backends_bound = True
 
@@ -279,9 +281,12 @@ def test_backend_allocates_all_roles_before_warmup(
                 args, token_capacity=main.max_total_token_num, mem_fraction=main.mem_fraction
             )
             assert all(item.max_total_token_num is None for item in models)
+            for item in models:
+                item._init_attention()
+            models[0].attention_backend_manager.init_shared_workspace()
+            assert all(item.backends_bound for item in models)
             for index, item in enumerate(models):
                 item.init_runtime()
-                assert all(not getattr(other, "backends_bound", False) for other in models[index + 1 :])
                 assert warmed == padded == captured == prefill_captured == {id(other) for other in models[: index + 1]}
 
     if via_backend and not main_linear:

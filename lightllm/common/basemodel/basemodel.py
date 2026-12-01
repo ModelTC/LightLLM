@@ -43,7 +43,7 @@ from lightllm.utils.torch_memory_saver_utils import (
     TorchMemorySaverWrapper,
     MemoryTag,
 )
-from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.manager import AttentionBackendManager
 
 if TYPE_CHECKING:
     from easydict import EasyDict
@@ -184,10 +184,9 @@ class TpPartBaseModel:
                 self.att_state_manager.register_state(self.att_state_role, state)
 
     def init_runtime(self) -> None:
-        """Initialize this model's backends, warmup and graphs after shared allocation."""
+        """Warm up this model and capture its graphs after the shared workspace is allocated."""
         self.req_manager.bind_hold_page(self.att_state_manager.full_att_allocator.hold_token_indices)
         self._check_mem_size()
-        self._init_attention()
         self._init_hidden_collector()
         self._autotune_warmup()
         self._init_padded_req()

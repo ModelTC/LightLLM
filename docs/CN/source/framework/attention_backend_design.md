@@ -40,13 +40,13 @@ backend 和 kernel 不导入模型。`AttentionBackendManager` 放在 `lightllm/
 
 GQA 层继承 `GQATransformerLayerInferTpl`（Llama、Bloom 及其派生模型），由它统一提供声明和调用：`attention_config()` 在两个阶段使用同一 GQA 配置，`_context_attention_kernel` / `_token_attention_kernel` 从 manager 取本层的 backend 并调用。通用的 `TransformerLayerInferTpl` 不假定 attention 类型。模型只覆盖与自身相关的部分：`_gqa_config(model, **fields)` 追加层属性，`_gqa_sinks` / `_gqa_alibi_slopes` 提供逐层权重（GPT-OSS 的 sinks、Bloom 的 ALiBi 斜率），`_gqa_kv_cache` 按本层的 head 布局切出 KV 视图（Gemma4、DFlash2）。Gemma4 在滑窗层的 prefill 配置中开启图像区间内双向 attention，DFlash 只声明 decode 配置。执行时，层从 KV 视图和权重组装 `GQAAttInputs`，连同当前步的 attention state 传给后端的 `forward()`。
 
-模型层不直接调用 attention kernel。`unit_tests/common/attention/test_attention_call_sites.py` 检查 layer infer、infer state、model 和 `attention_backend_manager.py` 不导入 attention kernel 模块（视觉编码器除外，它在单张图像内计算 attention，不使用 KV cache），并检查 `lightllm/common/attention/**` 在运行时不导入模型侧代码：backend 只在 `TYPE_CHECKING` 下为注解引用 `InferStateInfo`。`GraphMode` 定义在 `infer_struct.py`，FlashMLA 滑窗 prefill 在运行时从那里引入它来判断捕获步。
+模型层不直接调用 attention kernel。`unit_tests/common/attention/test_attention_call_sites.py` 检查 layer infer、infer state、model 和 `attention/manager.py` 不导入 attention kernel 模块（视觉编码器除外，它在单张图像内计算 attention，不使用 KV cache），并检查 `lightllm/common/attention/**` 在运行时不导入模型侧代码：backend 只在 `TYPE_CHECKING` 下为注解引用 `InferStateInfo`。`GraphMode` 定义在 `infer_struct.py`，FlashMLA 滑窗 prefill 在运行时从那里引入它来判断捕获步。
 
 ### 2.2 模型初始化与每步参数
 
 `AttentionBackendManager` 与 `AttentionStateManager` 的组织方式一致：主模型在 `prepare_attention_states` 中创建两个 manager，MTP 草稿模型引用同一实例；manager 内按模型角色（`att_state_role`，即 `main`、`draft0` … `draft35`）区分各模型，层按 `(角色, 阶段, 逻辑层号)` 查找 backend，与按 `(角色, 状态类型, 逻辑层号)` 查找 State 对应。
 
-- `register_backends(model)` 在模型 `init_runtime` 的 `_init_attention` 中为本角色调用一次，同一角色重复登记时报错。它对每层调用 `attention_config(model)`，显式遍历 prefill 和 decode 配置，先按 `AttConfig` 分组，再为每组构建一个 backend。构造时传入 `AttentionBuildInfo`：`page_size` 和 `diverse_mode` 来自启动参数，`max_seq_len` 与 `graph_max_batch_size` 来自这个模型实例（草稿可以和主模型不同）。选择交给本次注册独有的 `BackendSelector(args, build_info)`。selector 集中处理 CLI、auto 优先级和 EP 排除规则，manager 保存层绑定。同一角色内阶段和 `AttConfig` 都相同的层共用实例；不同角色不共用实例，因为实例持有本角色的跨步存储和 CUDA graph 张量。某阶段的 `AttConfig` 为 `None` 时该层在此阶段不登记，例如 DFlash 草稿层只在 decode 计算。没有 attention State 的角色（纯 FFN 草稿模型）不登记 backend，`has_attention(role)` 为假。登记结束后，manager 调用每个 backend 的 `get_shared_workspace_size()`，按最大字节数分配一块 int8 scratch，并在 `create_att_metadata` 时把这块张量传进去。backend 自己决定用不用、用前面多大一段。CUDA graph 捕获的页索引不进这块 scratch，由 FlashInfer decode 在构造时按本模型的 graph batch 私下分配。
+- `register_backends(model)` 在 `ModeBackend.init_model` 里、各模型 `init_runtime` 之前，由 `_init_attention` 为本角色调用一次，同一角色重复登记时报错。它对每层调用 `attention_config(model)`，显式遍历 prefill 和 decode 配置，先按 `AttConfig` 分组，再为每组构建一个 backend。构造时传入 `AttentionBuildInfo`：`page_size` 和 `diverse_mode` 来自启动参数，`max_seq_len` 与 `graph_max_batch_size` 来自这个模型实例（草稿可以和主模型不同）。选择交给本次注册独有的 `BackendSelector(args, build_info)`。selector 集中处理 CLI、auto 优先级和 EP 排除规则，manager 保存层绑定。同一角色内阶段和 `AttConfig` 都相同的层共用实例；不同角色不共用实例，因为实例持有本角色的跨步存储和 CUDA graph 张量。某阶段的 `AttConfig` 为 `None` 时该层在此阶段不登记，例如 DFlash 草稿层只在 decode 计算。没有 attention State 的角色（纯 FFN 草稿模型）不登记 backend，`has_attention(role)` 为假。全部角色登记后，`init_shared_workspace()` 调用每个 backend 的 `get_shared_workspace_size()`，按最大字节数分配一块 int8 scratch，只分配一次。每步 `get_shared_workspace()` 取出这块张量，经 `create_att_metadata` 传进去。backend 自己决定用不用、用前面多大一段。CUDA graph 捕获的页索引不进这块 scratch，由 FlashInfer decode 在构造时按本模型的 graph batch 私下分配。
 - `get_backend(model_role, phase, logical_layer_id)` 返回该层在该阶段的 backend，层在每次调用 attention 时查找。
 - `create_att_metadata_by_group(infer_state)` 在每个 microbatch 对 `infer_state.att_state_role` 本阶段的每份 `AttConfig` 调用一次 `backend.create_att_metadata`，返回 `{att_config: att_metadata}`。没有状态组的阶段返回空字典。
 - `requires_cpu_cache_sync`：是否有任一角色登记的实现不能与 CPU cache 搬运在 GPU 上并行。
@@ -95,7 +95,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 
 每步的主流程是 `InferStateInfo → backend.create_att_metadata → att_metadata → backend.forward`。模型为这一步提供请求长度和 KV 索引，各后端只在 `att_metadata` 中保留 kernel 所需的参数。
 
-需要跨步保存的标量和 CUDA graph 页索引在构造时准备，保存在这一份 `AttConfig` 的 backend 上。共享 scratch 只有一块：backend 用 `get_shared_workspace_size()` 报自己需要的字节数，manager 取最大值分配，并在每次 `create_att_metadata` 把这块张量传进去。FlashInfer 在这时用它建立 wrapper；`forward` 只跑已经 plan 好的 wrapper。GQA 的大小来自启动参数 `flashinfer_workspace_size`，MLA 使用实现内的固定大小，这些私有选项不放入 `InferStateInfo` 或 `AttentionBuildInfo`。不需要这块 scratch 的 backend 返回 0。
+需要跨步保存的标量和 CUDA graph 页索引在构造时准备，保存在这一份 `AttConfig` 的 backend 上。共享 scratch 只有一块：backend 用 `get_shared_workspace_size()` 报自己需要的字节数，全部角色登记后 `init_shared_workspace()` 取最大值分配一次，每步 `get_shared_workspace()` 取出并在 `create_att_metadata` 传进去。FlashInfer 在这时用它建立 wrapper；`forward` 只跑已经 plan 好的 wrapper。GQA 的大小来自启动参数 `flashinfer_workspace_size`，MLA 使用实现内的固定大小，这些私有选项不放入 `InferStateInfo` 或 `AttentionBuildInfo`。不需要这块 scratch 的 backend 返回 0。
 
 族的静态配置和一次调用的张量用 `Att`：具体类型是 `*AttConfig`、`*AttInputs`，字段是 `att_config`、`att_inputs`。一步里多个模型层共用的状态仍是 `AttentionMetadata`，字段是 `att_metadata`。`LayerAttentionConfig` 是模型层交出的 prefill 与 decode 那一对 `AttConfig`，本身不是 `AttConfig`。
 
@@ -191,7 +191,7 @@ main 与 MTP draft 模型不共用组的 attention state。
 
 1. 构造各层。
 2. `prepare_attention_states` 与 KV 容量 profiling。GLM-5 及其 MTP 草稿模型在这一步按 prefill microbatch 预留 FP8 KV 反量化 workspace。稀疏注意力层将当前 microbatch 的 workspace 作为 `SparseMLAPrefillAttInputs.fp8_workspace` 传给 FA3。
-3. `init_runtime` 中的 `_init_attention` 调用共享 manager 的 `register_backends(model)`：调用每层的 `attention_config()`，按本角色登记两个阶段的 backend 和各状态组的代表实例，随后执行 warmup 和 CUDA graph 捕获。
+3. 各模型的 `_init_attention` 调用共享 manager 的 `register_backends(model)`：调用每层的 `attention_config()`，按本角色登记两个阶段的 backend。全部角色登记后调用一次 `init_shared_workspace()`。随后各模型 `init_runtime` 执行 warmup 和 CUDA graph 捕获。
 
 `AttConfig` 在 KV 分配之后确定，因为 KV head 数、量化 KV 的 group size 和是否有静态 q scale 都来自该层的 attention state。
 
@@ -232,7 +232,7 @@ sequenceDiagram
 
 ```text
 lightllm/common/attention/
-├── attention_backend_manager.py    # AttentionBackendManager、LayerAttentionConfig
+├── manager.py                      # AttentionBackendManager、LayerAttentionConfig
 ├── backend.py                      # 公共接口：AttentionBackend、AttentionBuildInfo
 ├── selector.py                     # BackendSelector：选择规则与角色内的 backend 实例复用
 ├── backends/

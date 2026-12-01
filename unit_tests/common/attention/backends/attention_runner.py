@@ -8,7 +8,7 @@ import torch
 
 from lightllm.common.attention.backend import AttentionBuildInfo
 from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttInputs
-from lightllm.common.attention.attention_backend_manager import (
+from lightllm.common.attention.manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
 )
@@ -55,6 +55,7 @@ class ModelAttentionRunner:
         model.layers_infer = [SimpleNamespace(layer_num_=0, attention_config=lambda model: config)]
         manager = model.attention_backend_manager = AttentionBackendManager()
         manager.register_backends(model)
+        manager.init_shared_workspace()
         self.prefill_backend, self.decode_backend = (
             manager.get_backend(model.att_state_role, phase, 0) for phase in ("prefill", "decode")
         )

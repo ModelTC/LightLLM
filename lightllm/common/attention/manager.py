@@ -39,16 +39,24 @@ class AttentionBackendManager:
     groups hold the one backend built for each AttConfig.
     """
 
+    # --- 构造函数 ---
     def __init__(self):
         # (device, name, dtype) -> requested size -> buffer, shared by main and drafts.
         self._workspace_buffers: dict[tuple, dict[int, torch.Tensor]] = {}
         self._workspace_lock = threading.Lock()
         self._shared_workspace: Optional[torch.Tensor] = None
-        self._shared_workspace_device: Optional[int] = None
+        self._shared_workspace_initialized = False
         # By role and phase: the backend built for each AttConfig.
         self.group_backends: dict[str, dict[str, dict[Any, AttentionBackend]]] = {}
         self._layer_backends: dict[tuple[str, str, int], AttentionBackend] = {}
 
+    # --- 属性 ---
+    @property
+    def requires_cpu_cache_sync(self) -> bool:
+        """Whether some registered backend must not overlap CPU cache copies on the GPU."""
+        return any(backend.requires_cpu_cache_sync for backend in self._layer_backends.values())
+
+    # --- 登记 ---
     def register_backends(self, model: TpPartBaseModel) -> None:
         """Select the backends of the model's layers from their attention_config and register them.
 
@@ -83,17 +91,63 @@ class AttentionBackendManager:
                 groups[phase][att_config] = backend
                 for layer_id in layer_ids:
                     self._layer_backends[role, phase, layer_id] = backend
-        self.reserve_shared_workspace()
 
         for phase, phase_groups in groups.items():
             if phase_groups:
                 backend_names = ", ".join(backend.name for backend in phase_groups.values())
                 logger.info(f"{role} {phase} attention backends: {backend_names}")
 
+    # --- 共享 scratch ---
+    def init_shared_workspace(self) -> None:
+        """Allocate one int8 buffer of the largest get_shared_workspace_size.
+
+        Called once after every role has registered. Warmup and CUDA graph capture keep this address,
+        so a later call is an error.
+        """
+        if self._shared_workspace_initialized:
+            raise RuntimeError("shared workspace is already initialized")
+        size = 0
+        seen: set[int] = set()
+        for role_groups in self.group_backends.values():
+            for phase_groups in role_groups.values():
+                for backend in phase_groups.values():
+                    if id(backend) in seen:
+                        continue
+                    seen.add(id(backend))
+                    size = max(size, backend.get_shared_workspace_size())
+        if size <= 0:
+            self._shared_workspace = None
+            self._shared_workspace_initialized = True
+            return
+        device = get_current_device_id()
+        self._shared_workspace = torch.empty(size, dtype=torch.int8, device=device)
+        self._shared_workspace_initialized = True
+
+    def get_shared_workspace(self) -> Optional[torch.Tensor]:
+        """The scratch allocated by init_shared_workspace. None when every backend reported 0."""
+        if not self._shared_workspace_initialized:
+            raise RuntimeError("shared workspace is not initialized")
+        return self._shared_workspace
+
+    # --- 查询 ---
     def get_backend(self, model_role: str, phase: str, logical_layer_id: int) -> AttentionBackend:
         """The backend that runs the layer in this phase."""
         return self._layer_backends[model_role, phase, logical_layer_id]
 
+    def has_attention(self, model_role: str) -> bool:
+        return any(self.group_backends[model_role].values())
+
+    # --- 每步 ---
+    def create_att_metadata_by_group(self, infer_state: InferStateInfo) -> dict[Any, Any]:
+        """Build this microbatch's metadata, one entry per AttConfig of its role and phase."""
+        role = infer_state.att_state_role
+        groups = self.group_backends[role]["prefill" if infer_state.is_prefill else "decode"]
+        if not groups:
+            return {}
+        workspace = self.get_shared_workspace()
+        return {key: backend.create_att_metadata(infer_state, workspace=workspace) for key, backend in groups.items()}
+
+    # --- 命名缓冲区 ---
     def get_workspace(self, name: str, numel: int, dtype: torch.dtype = torch.int8) -> torch.Tensor:
         """Return shared storage on the current device, keeping repeated requests at one address.
 
@@ -114,52 +168,6 @@ class AttentionBackendManager:
                 buffer = larger[0][:numel] if larger else torch.empty(numel, dtype=dtype, device=device)
                 buffers[numel] = buffer
             return buffer
-
-    def create_att_metadata_by_group(self, infer_state: InferStateInfo) -> dict[Any, Any]:
-        """Build this microbatch's metadata, one entry per AttConfig of its role and phase."""
-        role = infer_state.att_state_role
-        groups = self.group_backends[role]["prefill" if infer_state.is_prefill else "decode"]
-        if not groups:
-            return {}
-        # The buffer is allocated when the role is registered. A step only hands it out.
-        return {
-            key: backend.create_att_metadata(infer_state, workspace=self._shared_workspace)
-            for key, backend in groups.items()
-        }
-
-    def has_attention(self, model_role: str) -> bool:
-        return any(self.group_backends[model_role].values())
-
-    @property
-    def requires_cpu_cache_sync(self) -> bool:
-        """Whether some registered backend must not overlap CPU cache copies on the GPU."""
-        return any(backend.requires_cpu_cache_sync for backend in self._layer_backends.values())
-
-    def reserve_shared_workspace(self) -> Optional[torch.Tensor]:
-        """Allocate one int8 buffer of the largest get_shared_workspace_size, and return it.
-
-        A later role that needs more replaces the buffer. A smaller request keeps the existing one.
-        """
-        size = 0
-        seen: set[int] = set()
-        for role_groups in self.group_backends.values():
-            for phase_groups in role_groups.values():
-                for backend in phase_groups.values():
-                    if id(backend) in seen:
-                        continue
-                    seen.add(id(backend))
-                    size = max(size, backend.get_shared_workspace_size())
-        if size <= 0:
-            self._shared_workspace = None
-            self._shared_workspace_device = None
-            return None
-        device = get_current_device_id()
-        current = self._shared_workspace
-        if current is not None and current.numel() >= size and self._shared_workspace_device == device:
-            return current
-        self._shared_workspace = torch.empty(size, dtype=torch.int8, device=device)
-        self._shared_workspace_device = device
-        return self._shared_workspace
 
 
 def attention_is_causal(model: TpPartBaseModel) -> bool:

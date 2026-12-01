@@ -10,7 +10,7 @@ from lightllm.common.attention.backends.gdn.native.triton import TritonGDNDecode
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
-from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.mtp_manager import MtpManager
 from lightllm.server.core.objs.start_args_type import StartArgs
@@ -46,8 +46,10 @@ def make_model(monkeypatch):
         )
         model._select_mem_indexes = lambda value: torch.zeros_like(value.b_req_idx)
         model._init_attention()
+        if not model.attention_backend_manager._shared_workspace_initialized:
+            model.attention_backend_manager.init_shared_workspace()
 
-        def record_inputs(infer):
+        def record_inputs(infer, *, workspace=None):
             return (
                 infer.max_decode_rows_per_request,
                 infer.is_dynamic_verify,
@@ -187,7 +189,7 @@ def test_model_writes_capacities_onto_each_step(make_model, role, graph_batch):
     model.tp_world_size_ = 4
     model.graph_max_batch_size = graph_batch
 
-    def check(infer):
+    def check(infer, *, workspace=None):
         assert infer.attention_backend_manager is model.attention_backend_manager
         assert infer.page_size == 16
         assert infer.model_max_seq_len == 1024

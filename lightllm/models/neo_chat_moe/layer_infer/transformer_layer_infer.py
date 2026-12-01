@@ -3,7 +3,7 @@ import torch
 from dataclasses import replace
 from functools import partial
 from typing import Tuple
-from lightllm.common.attention.attention_backend_manager import LayerAttentionConfig
+from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
 from lightllm.models.neo_chat_moe.infer_struct import NeoChatInferStateInfo
 from lightllm.models.qwen3_moe.layer_infer.transformer_layer_infer import Qwen3MOETransformerLayerInfer

@@ -2,7 +2,7 @@ import torch
 
 from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs, gqa_kv_quant_fields
 from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.attention.attention_backend_manager import LayerAttentionConfig, attention_is_causal
+from lightllm.common.attention.manager import LayerAttentionConfig, attention_is_causal
 from ...infer_struct import InferStateInfo
 from .transformer_layer_infer_template import TransformerLayerInferTpl
 

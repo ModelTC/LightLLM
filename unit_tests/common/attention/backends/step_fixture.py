@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import torch
 
-from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 
 

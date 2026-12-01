@@ -1,6 +1,6 @@
 import torch
 
-from lightllm.common.attention.attention_backend_manager import LayerAttentionConfig
+from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.basemodel.triton_kernel.norm.qk_norm import qk_rmsnorm_forward
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd

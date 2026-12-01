@@ -8,8 +8,8 @@ import torch
 from lightllm.common.attention import selector
 from lightllm.common.attention.backend import AttentionBackend
 from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig
-from lightllm.common.attention import attention_backend_manager
-from lightllm.common.attention.attention_backend_manager import (
+from lightllm.common.attention import manager as attention_backend_manager
+from lightllm.common.attention.manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
 )
@@ -98,13 +98,19 @@ def test_different_att_configs_build_separate_metadata(monkeypatch):
     )
     assert full == again
     prepared_by = []
-    create_att_metadata = AttentionBackend.create_att_metadata
 
-    def record_create_att_metadata(self, infer_state):
-        prepared_by.append(self)
-        return create_att_metadata(self, infer_state)
+    def record(backend):
+        original = backend.create_att_metadata
 
-    monkeypatch.setattr(AttentionBackend, "create_att_metadata", record_create_att_metadata)
+        def recorded(infer_state, *, workspace=None, backend=backend, original=original):
+            prepared_by.append(backend)
+            return original(infer_state, workspace=workspace)
+
+        monkeypatch.setattr(backend, "create_att_metadata", recorded)
+
+    for backend in (*sliding, *full):
+        record(backend)
+    model.attention_backend_manager.init_shared_workspace()
     for is_prefill, representative, other in zip((True, False), sliding, full):
         assert representative is not other
         state = step(is_prefill)
@@ -119,6 +125,7 @@ def test_layer_attention_state_belongs_to_its_microbatch(prefill):
     model = fake_model()
     (layer,) = register_layers(model, LayerAttentionConfig(gqa(), gqa()))
     backend = layer[0 if prefill else 1]
+    model.attention_backend_manager.init_shared_workspace()
     first = step(prefill)
     first.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(first)
     second = step(prefill)
@@ -350,6 +357,7 @@ def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
         ("fake_prefill", 2),
     ]
 
+    model.attention_backend_manager.init_shared_workspace()
     prefill = step(prefill=True)
     prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
     # Building one phase does not construct the other phase again.
@@ -394,6 +402,7 @@ def test_decode_only_layers_build_no_prefill_att_state(model_with_fake_backends)
 
     assert created == [("fake_decode", 1)]
 
+    model.attention_backend_manager.init_shared_workspace()
     prefill = step(prefill=True)
     prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
     assert prefill.att_metadata == {} and created == [("fake_decode", 1)]
@@ -437,6 +446,7 @@ def test_roles_share_the_manager_but_not_backend_instances():
     assert manager.get_backend("draft0", "decode", 0) is draft_decode
     with pytest.raises(RuntimeError, match="already registered"):
         manager.register_backends(draft)
+    manager.init_shared_workspace()
     # Each step builds its own role's states.
     state = step(prefill=False)
     state.att_state_role = "draft0"
