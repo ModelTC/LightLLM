@@ -46,9 +46,7 @@ class FA3SparseMLADecodeMetadata:
 class FA3SparseMLAPrefillBackend(
     AttentionBackend[SparseMLAAttConfig, FA3SparseMLAPrefillMetadata, SparseMLAPrefillAttInputs]
 ):
-    name = "fa3_sparse_mla_prefill"
-    phase = "prefill"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
         if att_config.kv_cache_format != "fp8_group64_e8m0" or att_config.qk_rope_head_dim != 0:
@@ -63,6 +61,16 @@ class FA3SparseMLAPrefillBackend(
 
         raise_unless_available(*_validate_fa3())
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "fa3_sparse_mla_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLAPrefillMetadata:
         return FA3SparseMLAPrefillMetadata(
             req_to_token_indexs=infer_state.req_to_token_indexs,
@@ -210,9 +218,7 @@ class FA3SparseMLADecodeBackend(
 ):
     """The AttConfig's causal is the kernel's mask mode, which does not change one-row decode."""
 
-    name = "fa3_sparse_mla_decode"
-    phase = "decode"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
         if att_config.kv_cache_format != "bf16":
@@ -233,6 +239,16 @@ class FA3SparseMLADecodeBackend(
     def metadata_config_key(cls, att_config: SparseMLAAttConfig):
         return att_config.topk, att_config.kpool, att_config.causal
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "fa3_sparse_mla_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:
         """A CUDA graph step keeps the length tensors per (microbatch, batch size), rewritten in place.
 

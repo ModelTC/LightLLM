@@ -28,7 +28,11 @@ def gqa(**fields) -> GQAAttConfig:
 @pytest.fixture(autouse=True)
 def runtime_checks_pass(monkeypatch):
     """Naming tests do not spawn a machine-check process. A test passes its own hook to record one."""
-    monkeypatch.setattr(selector, "runtime_is_available", lambda backend_cls, att_config: True)
+
+    def available(backend_cls, att_config, *, label):
+        return True
+
+    monkeypatch.setattr(selector, "runtime_is_available", available)
 
 
 def recorder(passing=("fa3", "flashinfer", "triton", "flashmla_sparse", "flashqla")):
@@ -295,7 +299,7 @@ def test_every_registered_backend_runs_in_the_phase_it_is_registered_for():
                         backend_cls = getattr(import_module(module_name), class_name)
                     except ImportError:
                         continue
-                    assert backend_cls.phase == phase, f"{path} is registered for {phase}"
+                    assert backend_cls.phase.fget(None) == phase, f"{path} is registered for {phase}"
 
 
 def test_a_backend_registered_for_the_other_phase_is_rejected(monkeypatch):

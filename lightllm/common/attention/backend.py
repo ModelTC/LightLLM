@@ -26,7 +26,7 @@ before attention and passes the attention metadata explicitly rather than throug
 import enum
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
 import torch
 
@@ -69,20 +69,7 @@ class TensorAllocator(Protocol):
 class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     """Prepare shared metadata once per step and run one attention call."""
 
-    # The backend's name in logs and selection errors.
-    name: ClassVar[str]
-    # The phase the backend runs in, "prefill" or "decode"; the selector binds it only to that phase.
-    phase: ClassVar[str]
-    # Whether its kernels must not overlap CPU cache copies on the GPU.
-    requires_cpu_cache_sync: ClassVar[bool] = False
-
-    def __init__(self, att_config: AttConfig) -> None:
-        self.check_att_config_supported(att_config)
-        self.att_config = att_config
-        self._runtime_initialized = False
-        # Tensors CUDA graphs read, kept at fixed addresses per (microbatch, batch size, name).
-        self._graph_tensors: dict[tuple, torch.Tensor] = {}
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: AttConfig) -> None:
         """Raise NotImplementedError if this backend cannot run the AttConfig.
@@ -104,10 +91,35 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         """Config fields read by init_runtime and build_att_metadata; equal keys share metadata."""
         return None
 
+    # --- 构造函数 ---
+    def __init__(self, att_config: AttConfig) -> None:
+        self.check_att_config_supported(att_config)
+        self.att_config = att_config
+        self._runtime_initialized = False
+        # Tensors CUDA graphs read, kept at fixed addresses per (microbatch, batch size, name).
+        self._graph_tensors: dict[tuple, torch.Tensor] = {}
+
+    # --- 属性 ---
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        """The backend's name in logs and selection errors."""
+
+    @property
+    @abstractmethod
+    def phase(self) -> str:
+        """The phase this backend runs, "prefill" or "decode"."""
+
+    @property
+    def requires_cpu_cache_sync(self) -> bool:
+        """Whether its kernels must not overlap CPU cache copies on the GPU."""
+        return False
+
     @cached_property
     def metadata_group_key(self) -> tuple:
         return type(self), self.metadata_config_key(self.att_config)
 
+    # --- 功能函数 ---
     def create_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
         """Create this phase's shared metadata for one microbatch, setting up storage on first use."""
         if not self._runtime_initialized:

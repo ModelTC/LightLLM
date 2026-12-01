@@ -41,9 +41,7 @@ class FlashInferMLAPrefillBackend(
 ):
     """The attention state is a causal ragged-KV wrapper planned over the step's expanded keys and values."""
 
-    name = "flashinfer_mla_prefill"
-    phase = "prefill"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: MLAPrefillAttConfig) -> None:
         if not att_config.causal:
@@ -63,6 +61,16 @@ class FlashInferMLAPrefillBackend(
         # FlashInfer plans with every field but causal, which the backend requires.
         return att_config
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "flashinfer_mla_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    # --- 功能函数 ---
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         configure_flashinfer_jit_arch()
         self.workspace = infer_state.attention_backend_manager.get_workspace(
@@ -102,9 +110,7 @@ class FlashInferMLAPrefillBackend(
 
 
 class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInferMLADecodeMetadata, MLADecodeAttInputs]):
-    name = "flashinfer_mla_decode"
-    phase = "decode"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: MLADecodeAttConfig) -> None:
         # Each query row reads its own request prefix, which is causal across a request's rows.
@@ -125,6 +131,16 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
         # FlashInfer plans with every field but causal, which the backend requires.
         return att_config
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "flashinfer_mla_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    # --- 功能函数 ---
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         """Keep one page-index buffer per microbatch for batches of up to the CUDA graph batch size."""
         configure_flashinfer_jit_arch()

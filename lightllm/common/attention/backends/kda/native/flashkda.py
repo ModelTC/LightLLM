@@ -21,15 +21,13 @@ if TYPE_CHECKING:
 class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
     """Prefill over native state. FlashKDA reads raw q/k."""
 
-    name = "flashkda_prefill"
-    phase = "prefill"
-    use_ssm_replay = False
-
-    @classmethod
-    def check_att_config_supported(cls, att_config: KDAAttConfig) -> None:
-        _check_state(cls, att_config)
+    # --- 类方法 ---
+    def check_att_config_supported(self, att_config: KDAAttConfig) -> None:
+        _check_state(backend=self, att_config=att_config)
         if att_config.conv_kernel_size != 4:
-            raise NotImplementedError(f"{cls.name} supports only conv_kernel_size 4, got {att_config.conv_kernel_size}")
+            raise NotImplementedError(
+                f"{self.name} supports only conv_kernel_size 4, got {att_config.conv_kernel_size}"
+            )
 
     @classmethod
     def check_runtime_available(cls, att_config: KDAAttConfig) -> None:
@@ -45,6 +43,18 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
     def metadata_config_key(cls, att_config: KDAAttConfig):
         return att_config.use_ssm_replay, att_config.state_draft_capacity
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "flashkda_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    use_ssm_replay = False
+
+    # --- 功能函数 ---
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         self.flash_kda_fwd = import_flash_kda_fwd()
 

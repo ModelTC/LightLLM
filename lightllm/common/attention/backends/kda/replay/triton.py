@@ -20,10 +20,18 @@ from ..utils import _conv_update, run_triton_prefill
 class ReplayKDAPrefillBackend(KDAPrefillBackend):
     """Prefill over replay state. q and k stay raw; the Triton chunk kernel normalizes them."""
 
-    name = "replay_kda_prefill"
-    phase = "prefill"
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "replay_kda_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
     use_ssm_replay = True
 
+    # --- 功能函数 ---
     def forward(
         self,
         att_metadata: KDAPrefillMetadata,
@@ -65,10 +73,18 @@ class ReplayKDAPrefillBackend(KDAPrefillBackend):
 
 
 class ReplayKDADecodeBackend(TritonKDADecodeBackend):
-    name = "replay_kda_decode"
-    phase = "decode"
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "replay_kda_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
     use_ssm_replay = True
 
+    # --- 功能函数 ---
     def forward(
         self,
         att_metadata: RecurrentDecodeMetadata,

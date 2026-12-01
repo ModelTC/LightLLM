@@ -89,13 +89,21 @@ def _quantized_cache(att_config: GQAAttConfig, att_inputs: GQAAttInputs):
 
 
 class TritonQuantGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAPrefillMetadata, GQAAttInputs]):
-    name = "triton_quant_gqa_prefill"
-    phase = "prefill"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config, (64, 128, 256))
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "triton_quant_gqa_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQAPrefillMetadata:
         b_seq_len = infer_state.b_seq_len
         return TritonQuantGQAPrefillMetadata(
@@ -162,11 +170,7 @@ class TritonQuantGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonQuantGQA
 
 
 class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQADecodeMetadata, GQAAttInputs]):
-    name = "triton_quant_gqa_decode"
-    phase = "decode"
-    # Whether build prepares the shared-prefix groups of the int8 diverse-sampling kernel; set by init_runtime.
-    diverse = False
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config, (16, 32, 64, 128, 256))
@@ -175,6 +179,19 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
     def metadata_config_key(cls, att_config: GQAAttConfig):
         return att_config.kv_quant
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "triton_quant_gqa_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    # Whether build prepares the shared-prefix groups of the int8 diverse-sampling kernel; set by init_runtime.
+    diverse = False
+
+    # --- 功能函数 ---
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         # Only the int8 decode kernel has a diverse-sampling variant.
         self.diverse = infer_state.diverse_decode and self.att_config.kv_quant == "int8_group"

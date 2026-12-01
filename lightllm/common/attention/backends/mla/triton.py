@@ -47,14 +47,22 @@ class TritonMLADecodeMetadata:
 
 
 class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, TritonMLAPrefillMetadata, MLAPrefillAttInputs]):
-    name = "triton_mla_prefill"
-    phase = "prefill"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: MLAPrefillAttConfig) -> None:
         if not att_config.causal:
             raise NotImplementedError("Triton MLA prefill supports only causal attention")
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "triton_mla_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonMLAPrefillMetadata:
         return TritonMLAPrefillMetadata(
             b_q_start_loc=infer_state.b_q_start_loc,
@@ -126,13 +134,7 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, TritonMLAPre
 
 
 class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecodeMetadata, MLADecodeAttInputs]):
-    name = "triton_mla_decode"
-    phase = "decode"
-
-    def __init__(self, att_config: MLADecodeAttConfig) -> None:
-        super().__init__(att_config)
-        self._graph_schedules: dict[tuple[int, int], "MLADecodeSchedule"] = {}
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: MLADecodeAttConfig) -> None:
         # Each query row reads its own request prefix, which is causal across a request's rows.
@@ -145,6 +147,21 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
         c = att_config
         return c.num_heads, c.kv_lora_rank, c.qk_rope_head_dim, c.dtype
 
+    # --- 构造函数 ---
+    def __init__(self, att_config: MLADecodeAttConfig) -> None:
+        super().__init__(att_config)
+        self._graph_schedules: dict[tuple[int, int], "MLADecodeSchedule"] = {}
+
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "triton_mla_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonMLADecodeMetadata:
         """Compute the split schedule from the current b_seq_len, shared by every layer of the step.
 

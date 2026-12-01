@@ -224,20 +224,7 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
     sinks; q is quantized per KV head with the static q scale, or dynamically per request.
     """
 
-    name = "fa3_gqa_prefill"
-    phase = "prefill"
-    requires_cpu_cache_sync = FA3_CPU_CACHE_SYNC
-
-    def __init__(self, att_config: GQAAttConfig) -> None:
-        super().__init__(att_config)
-        if att_config.bidirectional_image_spans:
-            from lightllm.utils.neo_fa3_utils import HAS_NEO_FA3, NEO_FA3_INSTALL_HINT
-
-            if not HAS_NEO_FA3:
-                raise NotImplementedError(
-                    "FA3 bidirectional image spans need FA3 with image_token_end support.\n" + NEO_FA3_INSTALL_HINT
-                )
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config)
@@ -252,6 +239,31 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
     def metadata_config_key(cls, att_config: GQAAttConfig):
         return att_config.kv_quant
 
+    # --- 构造函数 ---
+    def __init__(self, att_config: GQAAttConfig) -> None:
+        super().__init__(att_config)
+        if att_config.bidirectional_image_spans:
+            from lightllm.utils.neo_fa3_utils import HAS_NEO_FA3, NEO_FA3_INSTALL_HINT
+
+            if not HAS_NEO_FA3:
+                raise NotImplementedError(
+                    "FA3 bidirectional image spans need FA3 with image_token_end support.\n" + NEO_FA3_INSTALL_HINT
+                )
+
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "fa3_gqa_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    @property
+    def requires_cpu_cache_sync(self) -> bool:
+        return FA3_CPU_CACHE_SYNC
+
+    # --- 功能函数 ---
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         self.page_size = infer_state.page_size
         if self.att_config.kv_quant is not None:
@@ -341,15 +353,23 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
 
 
 class FA3GQADecodeBackend(FA3GQAPrefillBackend):
-    name = "fa3_gqa_decode"
-    phase = "decode"
-
+    # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config)
         if att_config.bidirectional_image_spans:
             raise NotImplementedError("bidirectional image spans apply to prefill only")
 
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "fa3_gqa_decode"
+
+    @property
+    def phase(self) -> str:
+        return "decode"
+
+    # --- 功能函数 ---
     def build_att_metadata(self, infer_state: InferStateInfo) -> FA3DecodeMetadata:
         return build_fa3_decode_metadata(self, infer_state)
 

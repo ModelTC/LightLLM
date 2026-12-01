@@ -238,6 +238,7 @@ class FakeConfig(SimpleNamespace):
 
 
 class FakeBackend(AttentionBackend):
+    # --- 功能函数 ---
     def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
         return out
 
@@ -247,9 +248,25 @@ created = []
 
 def fake_backend(backend_name, *, sync=False):
     class Backend(FakeBackend):
-        name = backend_name
-        phase = backend_name.rsplit("_", 1)[1]
+        # --- 类方法 ---
+        @classmethod
+        def metadata_config_key(cls, att_config):
+            return att_config.key
 
+        # --- 属性 ---
+        @property
+        def name(self) -> str:
+            return backend_name
+
+        @property
+        def phase(self) -> str:
+            return backend_name.rsplit("_", 1)[1]
+
+        @property
+        def requires_cpu_cache_sync(self) -> bool:
+            return sync
+
+        # --- 功能函数 ---
         def init_runtime(self, infer_state):
             created.append((backend_name, self.metadata_group_key[1]))
             self.prepared_batches = []
@@ -258,17 +275,51 @@ def fake_backend(backend_name, *, sync=False):
             self.prepared_batches.append(infer_state)
             return FakeAttMetadata(backend=self.name, batch=infer_state)
 
-        @classmethod
-        def metadata_config_key(cls, att_config):
-            return att_config.key
-
-        requires_cpu_cache_sync = sync
-
     return Backend
 
 
 FakePrefill = fake_backend("fake_prefill")
 FakeDecode = fake_backend("fake_decode", sync=True)
+
+
+def test_concrete_backend_must_define_name_and_phase():
+    class MissingName(AttentionBackend):
+        # --- 属性 ---
+        @property
+        def phase(self) -> str:
+            return "prefill"
+
+        # --- 功能函数 ---
+        def build_att_metadata(self, infer_state):
+            return None
+
+        def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
+            return out
+
+    with pytest.raises(TypeError, match="abstract method name"):
+        MissingName(object())
+
+    class Ready(AttentionBackend):
+        # --- 属性 ---
+        @property
+        def name(self) -> str:
+            return "ready_prefill"
+
+        @property
+        def phase(self) -> str:
+            return "prefill"
+
+        # --- 功能函数 ---
+        def build_att_metadata(self, infer_state):
+            return None
+
+        def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
+            return out
+
+    backend = Ready(object())
+    assert backend.name == "ready_prefill"
+    assert backend.phase == "prefill"
+    assert backend.requires_cpu_cache_sync is False
 
 
 @pytest.fixture
@@ -357,7 +408,7 @@ def test_layer_override_is_independent_for_identical_configs():
     assert prefill_pinned == (pinned[0], default[1])
     assert decode_pinned == (default[0], pinned[1])
     for phase in selector.PHASES:
-        assert [backend.name for backend in backend_types(model, phase)] == [
+        assert [backend.name.fget(None) for backend in backend_types(model, phase)] == [
             f"triton_gqa_{phase}",
             f"fa3_gqa_{phase}",
         ]
@@ -522,7 +573,7 @@ def test_llama_layer_creates_its_attention_from_its_cache(runtime_start_args):
     ((prefill, decode),) = layer_backends(register_model(model), "draft0", [3])
     expected = gqa(kv_quant="int8_group", kv_quant_group_size=8)
     assert prefill.att_config == decode.att_config == expected
-    assert backend_types(model, "decode")[0].name == "triton_quant_gqa_decode"
+    assert backend_types(model, "decode")[0].name.fget(None) == "triton_quant_gqa_decode"
 
 
 def test_only_prefill_attends_inside_image_spans(runtime_start_args):
@@ -623,7 +674,7 @@ def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_st
         2, 4, 64, 64, 4, "silu", torch.bfloat16, state_draft_capacity=1, use_ssm_replay=ssm_state_mode == "replay"
     )
     assert linear_prefill.att_config == linear_decode.att_config == expected
-    assert {backend.name for backend in backend_types(model, "decode")} == {
+    assert {backend.name.fget(None) for backend in backend_types(model, "decode")} == {
         "triton_gqa_decode",
         decode,
     }

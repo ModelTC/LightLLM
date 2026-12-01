@@ -318,10 +318,11 @@ def _construct(
         try:
             module_name, class_name = path.split(":")
             backend_cls = getattr(import_module(module_name), class_name)
-            label = backend_cls.name
-            if backend_cls.phase != phase:
-                raise TypeError(f"{label} is a {backend_cls.phase} backend, registered for {phase}")
+            # name is an instance property; the constructor can reject the config before an instance exists.
+            label = backend_cls.name.fget(None)
             backend = backend_cls(att_config)
+            if backend.phase != phase:
+                raise TypeError(f"{label} is a {backend.phase} backend, registered for {phase}")
         except (NotImplementedError, ImportError, OSError) as error:
             reason = f"{label}: {error}"
         failures = _gather_construction_failures(reason) if sync_across_ranks else ([reason] if reason else [])
@@ -338,7 +339,7 @@ def _runtime_available(
     if type(backend).check_runtime_available.__func__ is AttentionBackend.check_runtime_available.__func__:
         return True
     if runtime_available is runtime_is_available:
-        return runtime_available(type(backend), att_config)
+        return runtime_available(type(backend), att_config, label=backend.name)
     return runtime_available(name, type(backend), att_config)
 
 
