@@ -8,7 +8,7 @@ from lightllm.server.multi_level_kv_cache.manager import MultiLevelKVCacheManage
 from lightllm.utils.kv_cache_utils import CpuKVCacheMeta
 
 
-def test_disk_suffix_keeps_the_block_containing_the_cpu_hit_boundary():
+def test_disk_load_uses_block_aligned_suffix_after_full_query():
     light_mem = pytest.importorskip("light_mem")
     from lightllm.server.multi_level_kv_cache.disk_cache_worker import DiskCacheWorker
 
@@ -17,8 +17,9 @@ def test_disk_suffix_keeps_the_block_containing_the_cpu_hit_boundary():
     worker = DiskCacheWorker.__new__(DiskCacheWorker)
 
     def query(hash_128s):
-        assert hash_128s == hashes[3:]
-        return [True, True, False]
+        assert hash_128s == hashes
+        # A disk miss before the CPU hit boundary does not limit the loadable suffix.
+        return [False, True, True, False]
 
     def create(hash_128s, kv_page_indexer, mode):
         assert hash_128s == hashes[3:9]
