@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 import torch
 import triton
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
 from .. import configure_flashinfer_jit_arch
 from . import GQAAttConfig, GQAAttInputs
@@ -69,6 +70,12 @@ def _page_metadata(infer_state: InferStateInfo, page_size: int, kv_indices: torc
     return page_indptr, kv_last_page_len
 
 
+def _graph_page_indices(numel: int) -> list[torch.Tensor]:
+    """One page-index buffer per microbatch, at a fixed address for CUDA graph capture."""
+    device = torch.device("cuda", get_current_device_id()) if torch.cuda.is_available() else torch.device("cpu")
+    return [torch.empty(numel, dtype=torch.int32, device=device) for _ in range(2)]
+
+
 class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
     # --- 类方法 ---
     @classmethod
@@ -84,26 +91,14 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
 
         raise_unless_available(*_validate_flashinfer())
 
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "flashinfer_gqa_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
-
-    # --- 功能函数 ---
-    def init_runtime(self, infer_state: InferStateInfo) -> None:
-        workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
-        if workspace_bytes <= 0:
-            raise ValueError("the FlashInfer workspace size (--flashinfer_workspace_size) must be positive")
-        configure_flashinfer_jit_arch()
-        config = self.att_config
+    # --- 构造函数 ---
+    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
+        config = att_config
         fp8 = config.kv_quant == "fp8_per_tensor"
         # TODO: use the cache's page size once FP8 FlashInfer supports multi-token pages.
-        self.page_size = 1 if fp8 else infer_state.page_size
-        self.max_pages_per_request = triton.cdiv(infer_state.model_max_seq_len, self.page_size)
+        self.page_size = 1 if fp8 else build_info.page_size
+        self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.page_size)
         # The arguments every plan of this group shares.
         self._plan_args = (
             config.num_heads,
@@ -115,12 +110,30 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
             q_data_type=config.dtype,
             kv_data_type=torch.float8_e4m3fn if fp8 else config.dtype,
         )
-        self.workspace = infer_state.attention_backend_manager.get_workspace(
-            "flashinfer_gqa", workspace_bytes, torch.int8
-        )
 
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FlashInferGQAMetadata:
+    # --- 属性 ---
+    @property
+    def name(self) -> str:
+        return "flashinfer_gqa_prefill"
+
+    @property
+    def phase(self) -> str:
+        return "prefill"
+
+    # --- 功能函数 ---
+    def get_shared_workspace_size(self) -> int:
+        workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
+        if workspace_bytes <= 0:
+            raise ValueError("the FlashInfer workspace size (--flashinfer_workspace_size) must be positive")
+        configure_flashinfer_jit_arch()
+        return workspace_bytes
+
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: Optional[torch.Tensor] = None
+    ) -> FlashInferGQAMetadata:
         """Build and plan a prefill wrapper for the step's packed queries and paged cache."""
+        if workspace is None:
+            raise RuntimeError("FlashInfer GQA needs the shared workspace")
         import flashinfer
 
         q_starts = infer_state.b1_cu_q_seq_len.int()
@@ -131,7 +144,7 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
         )
         page_indptr, kv_last_page_len = _page_metadata(infer_state, self.page_size, kv_indices)
         wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
-            self.workspace,
+            workspace,
             qo_indptr_buf=q_starts,
             paged_kv_indptr_buf=page_indptr,
             paged_kv_indices_buf=kv_indices,
@@ -191,6 +204,15 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
 
 
 class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
+    # --- 构造函数 ---
+    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        """Keep one page-index buffer per microbatch for batches of up to the CUDA graph batch size."""
+        super().__init__(att_config=att_config, build_info=build_info)
+        self.max_graph_batch_size = build_info.graph_max_batch_size
+        numel = self.max_graph_batch_size * self.max_pages_per_request
+        self._page_indices = _graph_page_indices(numel=numel)
+        self._graph_wrappers: dict[tuple[int, int], tuple] = {}
+
     # --- 属性 ---
     @property
     def name(self) -> str:
@@ -201,17 +223,9 @@ class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
         return "decode"
 
     # --- 功能函数 ---
-    def init_runtime(self, infer_state: InferStateInfo) -> None:
-        """Keep one page-index buffer per microbatch for batches of up to the CUDA graph batch size."""
-        super().init_runtime(infer_state)
-        self.max_graph_batch_size = infer_state.max_cuda_graph_batch_size
-        numel = self.max_graph_batch_size * self.max_pages_per_request
-        self._page_indices = [
-            torch.empty(numel, dtype=torch.int32, device=infer_state.b_seq_len.device) for _ in range(2)
-        ]
-        self._graph_wrappers: dict[tuple[int, int], tuple] = {}
-
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FlashInferGQAMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: Optional[torch.Tensor] = None
+    ) -> FlashInferGQAMetadata:
         """Build the attention state, planning FlashInfer's decode wrapper for this step.
 
         Each row is planned as its own request, so speculative decode rows need no regrouping. A
@@ -219,6 +233,8 @@ class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
         captured. Its replay steps rewrite those buffers in place and re-plan it with fast_decode_plan,
         which schedules every request as if it had the step's longest length.
         """
+        if workspace is None:
+            raise RuntimeError("FlashInfer GQA needs the shared workspace")
         import flashinfer
         from flashinfer.decode import fast_decode_plan
 
@@ -258,7 +274,7 @@ class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
             return FlashInferGQAMetadata(wrapper=wrapper, page_size=self.page_size)
 
         wrapper = flashinfer.decode.BatchDecodeWithPagedKVCacheWrapper(
-            self.workspace,
+            workspace,
             "NHD",
             use_cuda_graph=True,
             use_tensor_cores=True,

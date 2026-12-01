@@ -6,18 +6,35 @@ from typing import Any, Optional
 
 import torch
 
+from lightllm.common.attention.backend import AttentionBuildInfo
 from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttInputs
 from lightllm.common.basemodel.attention_backend_manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
 )
+from unit_tests.common.attention.build_info import build_info
 
 
 def init_backend(backend_cls, att_config, infer_state):
-    """A backend for att_config whose storage is set up from the step, as its first create_att_metadata does."""
-    backend = backend_cls(att_config)
-    backend.init_runtime(infer_state)
-    return backend
+    """A backend built with the capacities recorded on the step, as register_backends builds one."""
+    info = AttentionBuildInfo(
+        page_size=infer_state.page_size or 1,
+        max_seq_len=infer_state.model_max_seq_len or 1,
+        graph_max_batch_size=infer_state.max_cuda_graph_batch_size or 1,
+        diverse_mode=bool(getattr(infer_state, "diverse_decode", False)),
+    )
+    return backend_cls(att_config=att_config, build_info=info)
+
+
+def shared_workspace(backend) -> Optional[torch.Tensor]:
+    """The scratch this backend reports, for a test that builds metadata without a manager."""
+    size = backend.get_shared_workspace_size()
+    if size <= 0:
+        return None
+    from lightllm.utils.dist_utils import get_current_device_id
+
+    device = get_current_device_id() if torch.cuda.is_available() else "cpu"
+    return torch.empty(size, dtype=torch.int8, device=device)
 
 
 class ModelAttentionRunner:
@@ -79,7 +96,11 @@ class LayerAttention:
         from lightllm.common.attention import selector
 
         configs = {"prefill": prefill_config, "decode": decode_config}
-        self.backends = {phase: selector.select(config, phase, name) for phase, config in configs.items()}
+        info = build_info()
+        self.backends = {
+            phase: selector.select(att_config=config, phase=phase, backend_name=name, build_info=info)
+            for phase, config in configs.items()
+        }
 
     def backend_name(self, phase: str) -> str:
         return self.backends[phase].name

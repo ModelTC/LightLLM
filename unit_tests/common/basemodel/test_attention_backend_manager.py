@@ -16,6 +16,7 @@ from lightllm.common.basemodel.attention_backend_manager import (
 from lightllm.common.attention.backends.gqa import gqa_kv_quant_fields
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from unit_tests.common.attention.backends.attention_runner import init_backend
+from unit_tests.common.attention.build_info import build_info
 
 
 def start_args(**overrides):
@@ -129,6 +130,7 @@ def test_layer_attention_state_belongs_to_its_microbatch(prefill):
     assert second.att_metadata[backend.att_config].b_req_idx is second.b_req_idx
 
 
+@pytest.mark.usefixtures("runtime_start_args")
 def test_flashinfer_layers_with_different_head_dims_form_separate_groups():
     model = fake_model(llm_prefill_att_backend=["flashinfer"], llm_decode_att_backend=["flashinfer"])
     register_layers(
@@ -163,11 +165,11 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
         return SparseMLAAttConfig(dtype=torch.bfloat16, **fields)
 
     with pytest.raises(NotImplementedError, match="topk"):
-        FA3SparseMLADecodeBackend(config())
+        FA3SparseMLADecodeBackend(config(), build_info=build_info())
     # 2048 pooled entries plus at most three kpool remainder entries bound the direct decode window.
     fp8 = dict(kv_cache_format="fp8_group64_e8m0", topk=2048)
-    assert FP8SparseMLADecodeBackend(config(kpool=4, **fp8)).direct_decode_topk_bound == 2051
-    assert FP8SparseMLADecodeBackend(config(kpool=1, **fp8)).direct_decode_topk_bound is None
+    assert FP8SparseMLADecodeBackend(config(kpool=4, **fp8), build_info=build_info()).direct_decode_topk_bound == 2051
+    assert FP8SparseMLADecodeBackend(config(kpool=1, **fp8), build_info=build_info()).direct_decode_topk_bound is None
 
 
 def test_layer_family_selects_its_command_line_argument():
@@ -209,7 +211,7 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
         backend = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
     backend = init_backend(backend, config, step(prefill=True))
     req = torch.tensor([0, 1, 2])
-    att_metadata = backend.build_att_metadata(
+    att_metadata = backend.create_att_metadata(
         SimpleNamespace(
             b_req_idx=req,
             b1_cu_q_seq_len=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
@@ -221,8 +223,8 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
     if prefill_kernel == "triton":
         assert loaded == []
     else:
-        assert loaded == ["fwd"]
         assert backend.flash_kda_fwd == "fwd"
+        assert loaded == ["fwd"]
 
 
 class FakeAttMetadata(SimpleNamespace):
@@ -245,6 +247,12 @@ created = []
 
 def fake_backend(backend_name, *, sync=False):
     class Backend(FakeBackend):
+        # --- 构造函数 ---
+        def __init__(self, att_config, build_info):
+            super().__init__(att_config=att_config, build_info=build_info)
+            created.append((backend_name, self.att_config.key))
+            self.prepared_batches = []
+
         # --- 属性 ---
         @property
         def name(self) -> str:
@@ -259,11 +267,7 @@ def fake_backend(backend_name, *, sync=False):
             return sync
 
         # --- 功能函数 ---
-        def init_runtime(self, infer_state):
-            created.append((backend_name, self.att_config.key))
-            self.prepared_batches = []
-
-        def build_att_metadata(self, infer_state):
+        def create_att_metadata(self, infer_state, *, workspace=None):
             self.prepared_batches.append(infer_state)
             return FakeAttMetadata(backend=self.name, batch=infer_state)
 
@@ -282,14 +286,14 @@ def test_concrete_backend_must_define_name_and_phase():
             return "prefill"
 
         # --- 功能函数 ---
-        def build_att_metadata(self, infer_state):
+        def create_att_metadata(self, infer_state, *, workspace=None):
             return None
 
         def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
             return out
 
     with pytest.raises(TypeError, match="abstract method name"):
-        MissingName(object())
+        MissingName(object(), build_info=build_info())
 
     class Ready(AttentionBackend):
         # --- 属性 ---
@@ -302,13 +306,13 @@ def test_concrete_backend_must_define_name_and_phase():
             return "prefill"
 
         # --- 功能函数 ---
-        def build_att_metadata(self, infer_state):
+        def create_att_metadata(self, infer_state, *, workspace=None):
             return None
 
         def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
             return out
 
-    backend = Ready(object())
+    backend = Ready(object(), build_info=build_info())
     assert backend.name == "ready_prefill"
     assert backend.phase == "prefill"
     assert backend.requires_cpu_cache_sync is False
@@ -339,12 +343,22 @@ def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
         LayerAttentionConfig(FakeConfig(key=1), FakeConfig(key=1)),
         LayerAttentionConfig(FakeConfig(key=2), FakeConfig(key=1, other=2)),
     )
-    assert created == []
+    assert sorted(created) == [
+        ("fake_decode", 1),
+        ("fake_decode", 1),
+        ("fake_prefill", 1),
+        ("fake_prefill", 2),
+    ]
 
     prefill = step(prefill=True)
     prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
-    # A prefill-only node never creates decode runtime buffers.
-    assert sorted(created) == [("fake_prefill", 1), ("fake_prefill", 2)]
+    # Building one phase does not construct the other phase again.
+    assert sorted(created) == [
+        ("fake_decode", 1),
+        ("fake_decode", 1),
+        ("fake_prefill", 1),
+        ("fake_prefill", 2),
+    ]
     assert set(prefill.att_metadata) == {first_prefill.att_config, second_prefill.att_config}
     assert prefill.att_metadata[first_prefill.att_config] is not prefill.att_metadata[second_prefill.att_config]
     # Every group's backend saw the same batch, built once for the step.
@@ -378,9 +392,11 @@ def test_decode_only_layers_build_no_prefill_att_state(model_with_fake_backends)
     assert prefill_backend is None
     assert backend_types(model, "prefill") == () and backend_types(model, "decode") == (FakeDecode,)
 
+    assert created == [("fake_decode", 1)]
+
     prefill = step(prefill=True)
     prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
-    assert prefill.att_metadata == {} and created == []
+    assert prefill.att_metadata == {} and created == [("fake_decode", 1)]
 
     decode = step(prefill=False)
     decode.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(decode)
@@ -507,15 +523,15 @@ def test_fa3_decode_page_tables_allocate_lazily_per_microbatch_and_check_capacit
         state.b1_cu_kv_seq_len = torch.arange(rows + 1, dtype=torch.int32) * max_kv_len
         return state
 
-    view = backend.build_att_metadata(decode_step(rows=3, max_kv_len=100, microbatch_index=1)).page_table
+    view = backend.create_att_metadata(decode_step(rows=3, max_kv_len=100, microbatch_index=1)).page_table
     assert view.shape == (3, 7) and view.is_contiguous()
     rows = max(infer_state.max_decode_rows, infer_state.max_cuda_graph_batch_size)
     # Only the step's microbatch buffer is requested; the workspace shares it by name.
     assert requests == [("fa3_page_table_1", rows * 64, torch.int32)]
     with pytest.raises(RuntimeError, match="batch size"):
-        backend.build_att_metadata(decode_step(rows=rows + 1, max_kv_len=16, microbatch_index=0))
+        backend.create_att_metadata(decode_step(rows=rows + 1, max_kv_len=16, microbatch_index=0))
     with pytest.raises(RuntimeError, match="max KV sequence length"):
-        backend.build_att_metadata(
+        backend.create_att_metadata(
             decode_step(rows=1, max_kv_len=infer_state.model_max_seq_len + 1, microbatch_index=0)
         )
 

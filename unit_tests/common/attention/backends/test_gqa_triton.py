@@ -9,6 +9,7 @@ from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
 from lightllm.common.attention.backends.gqa.triton import TritonGQADecodeBackend, TritonGQAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
+from unit_tests.common.attention.build_info import build_info
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -52,7 +53,9 @@ def reference(q, k, v, token_map, req_ids, lengths, ready, window):
 
 def _decode_backend() -> TritonGQADecodeBackend:
     """A decode backend for building attention state; Triton decode state does not depend on the AttConfig."""
-    return TritonGQADecodeBackend(GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16))
+    return TritonGQADecodeBackend(
+        GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16), build_info=build_info()
+    )
 
 
 def make_batch(token_map, req_ids, lengths, **kwargs) -> InferStateInfo:
@@ -83,7 +86,7 @@ def test_prefill_decode(dtype, q_heads, kv_heads, window, cached):
     q = torch.randn(int(query_lengths.sum()), q_heads + 1, 64, device="cuda", dtype=dtype)[:, :q_heads]
     q_before = q.clone()
     att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype, sliding_window=window)
-    att_metadata = TritonGQAPrefillBackend(att_config).build_att_metadata(
+    att_metadata = TritonGQAPrefillBackend(att_config, build_info=build_info()).create_att_metadata(
         make_batch(
             token_map,
             req_ids,
@@ -94,7 +97,7 @@ def test_prefill_decode(dtype, q_heads, kv_heads, window, cached):
         ),
     )
     out = torch.empty(q.shape[0], q_heads + 1, 64, device=q.device, dtype=q.dtype)[:, :q_heads]
-    backend = TritonGQAPrefillBackend(att_config)
+    backend = TritonGQAPrefillBackend(att_config, build_info=build_info())
     assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
     torch.testing.assert_close(
         out.float(), reference(q, k, v, token_map, req_ids, lengths, ready, window), atol=0.02, rtol=0.02
@@ -109,9 +112,9 @@ def test_prefill_decode(dtype, q_heads, kv_heads, window, cached):
         lengths += 1
         q = torch.randn(3, q_heads + 1, 64, device="cuda", dtype=dtype)[:, :q_heads]
         q_before = q.clone()
-        att_metadata = _decode_backend().build_att_metadata(make_batch(token_map, req_ids, lengths))
+        att_metadata = _decode_backend().create_att_metadata(make_batch(token_map, req_ids, lengths))
         out = torch.empty(3, q_heads + 1, 64, device=q.device, dtype=q.dtype)[:, :q_heads]
-        backend = TritonGQADecodeBackend(att_config)
+        backend = TritonGQADecodeBackend(att_config, build_info=build_info())
         assert (
             backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out, alloc_func=allocate) is out
         )
@@ -136,12 +139,12 @@ def test_decode_graph_built_from_the_step(q_heads, kv_heads, allocator):
     token_map = torch.randperm(2 * 512, device="cuda", dtype=torch.int32).view(2, 512)
     owner.req_manager = SimpleNamespace(req_to_token_indexs=token_map)
     att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=torch.bfloat16)
-    backend = TritonGQADecodeBackend(att_config)
+    backend = TritonGQADecodeBackend(att_config, build_info=build_info())
     # As in the serving decode path, the capture flag is set before the attention state are built and
     # capture raises max_kv_seq_len to the graph capacity only afterwards.
     owner.graph_mode = GraphMode.CAPTURE
     owner.cuda_graph_max_kv_seq_len = 512
-    att_metadata = backend.build_att_metadata(owner)
+    att_metadata = backend.create_att_metadata(owner)
     owner.max_kv_seq_len = 512
     q = torch.randn(2, q_heads, 64, device="cuda", dtype=torch.bfloat16)
     kv = torch.randn(1024, 2 * kv_heads, 64, device="cuda", dtype=q.dtype)
@@ -179,8 +182,8 @@ def test_list_sliding_window_matches_tuple():
     token_map = torch.arange(64, device="cuda", dtype=torch.int32).view(2, 32)
     lengths = torch.tensor([5, 9], device="cuda", dtype=torch.int32)
     req_ids = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
-    att_metadata = _decode_backend().build_att_metadata(make_batch(token_map, req_ids, lengths))
-    backend = TritonGQADecodeBackend(att_config)
+    att_metadata = _decode_backend().create_att_metadata(make_batch(token_map, req_ids, lengths))
+    backend = TritonGQADecodeBackend(att_config, build_info=build_info())
     out = backend.forward(
         att_metadata, GQAAttInputs(q=q, k_cache=kv[:, :4], v_cache=kv[:, 4:]), out=torch.empty_like(q)
     )
@@ -199,7 +202,7 @@ def test_spec_rejects_heads_not_multiple_of_kv_heads(q_heads, kv_heads):
 def test_mha_decode_rejects_sliding_window_at_construction():
     att_config = GQAAttConfig(num_heads=4, num_kv_heads=4, head_dim=64, dtype=torch.bfloat16, sliding_window=(15, 0))
     with pytest.raises(NotImplementedError, match="MHA decode"):
-        TritonGQADecodeBackend(att_config)
+        TritonGQADecodeBackend(att_config, build_info=build_info())
 
 
 def test_graph_decode_bounds_lengths_by_capacity():
@@ -207,8 +210,8 @@ def test_graph_decode_bounds_lengths_by_capacity():
     req_ids = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
     token_map = torch.zeros(2, 512, device="cuda", dtype=torch.int32)
     backend = _decode_backend()
-    eager = backend.build_att_metadata(make_batch(token_map, req_ids, lengths))
-    graph = backend.build_att_metadata(make_batch(token_map, req_ids, lengths, cuda_graph_max_kv_seq_len=512))
+    eager = backend.create_att_metadata(make_batch(token_map, req_ids, lengths))
+    graph = backend.create_att_metadata(make_batch(token_map, req_ids, lengths, cuda_graph_max_kv_seq_len=512))
     assert (eager.kv_seq_len_bound, eager.max_kv_seq_len) == (33, 33)
     assert (graph.kv_seq_len_bound, graph.max_kv_seq_len) == (512, 33)
 
@@ -248,7 +251,7 @@ def test_layers_triton_cannot_run_are_rejected_when_selected(phase, fields):
 
     att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
     with pytest.raises(ValueError, match="causal attention without sinks"):
-        selector.select(att_config, phase, "triton")
+        selector.select(att_config, phase, "triton", build_info=build_info())
 
 
 # The shared-group kernel has no window, so windowed layers must take the per-row kernel.
@@ -268,13 +271,15 @@ def test_speculative_decode_rows_share_request_kv(q_heads, kv_heads, window, hea
     batch = make_batch(
         token_map, req_ids, lengths, b1_cu_kv_seq_len=None, max_decode_rows_per_request=2, pad_req_idx=pad
     )
-    att_metadata = _decode_backend().build_att_metadata(batch)
+    att_metadata = _decode_backend().create_att_metadata(batch)
     assert att_metadata.b_mark_shared_group.cpu().tolist() == [0, 2, 0, 2, 1, 1]
     att_config = GQAAttConfig(
         num_heads=q_heads, num_kv_heads=kv_heads, head_dim=head_dim, dtype=torch.bfloat16, sliding_window=window
     )
     out = torch.empty_like(q)
-    TritonGQADecodeBackend(att_config).forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out)
+    TritonGQADecodeBackend(att_config, build_info=build_info()).forward(
+        att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out
+    )
     expected = reference(q, k, v, token_map, req_ids, lengths, (lengths - 1).tolist(), window)
     torch.testing.assert_close(out[:4].float(), expected[:4], atol=0.02, rtol=0.02)
 
@@ -287,7 +292,7 @@ def test_speculative_decode_groups_are_kept_per_microbatch_and_batch_size():
     def build(req_ids, **kwargs):
         req_ids = torch.tensor(req_ids, device="cuda", dtype=torch.int32)
         batch = make_batch(token_map, req_ids, lengths, max_decode_rows_per_request=2, pad_req_idx=7, **kwargs)
-        return backend.build_att_metadata(batch)
+        return backend.create_att_metadata(batch)
 
     captured = build([1, 1, 2, 2], cuda_graph_max_kv_seq_len=512)
     assert captured.b_mark_shared_group.cpu().tolist() == [0, 2, 0, 2]
@@ -337,8 +342,8 @@ def test_alibi_prefill_and_decode_match_reference():
         max_q_seq_len=max(q_lens),
     )
     out = torch.empty_like(q)
-    TritonGQAPrefillBackend(att_config).forward(
-        TritonGQAPrefillBackend(att_config).build_att_metadata(batch),
+    TritonGQAPrefillBackend(att_config, build_info=build_info()).forward(
+        TritonGQAPrefillBackend(att_config, build_info=build_info()).create_att_metadata(batch),
         GQAAttInputs(q=q, k_cache=k, v_cache=v, alibi_slopes=slopes),
         out=out,
     )
@@ -347,9 +352,11 @@ def test_alibi_prefill_and_decode_match_reference():
 
     q = torch.randn(3, heads, 64, device="cuda", dtype=torch.bfloat16)
     cu_kv = torch.tensor([0, *lengths.tolist()], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
-    att_metadata = _decode_backend().build_att_metadata(make_batch(token_map, req_ids, lengths, b1_cu_kv_seq_len=cu_kv))
+    att_metadata = _decode_backend().create_att_metadata(
+        make_batch(token_map, req_ids, lengths, b1_cu_kv_seq_len=cu_kv)
+    )
     out = torch.empty_like(q)
-    TritonGQADecodeBackend(att_config).forward(
+    TritonGQADecodeBackend(att_config, build_info=build_info()).forward(
         att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, alibi_slopes=slopes), out=out
     )
     expected = alibi_reference(q, k, v, token_map, req_ids, lengths, (lengths - 1).tolist(), slopes)
@@ -373,7 +380,7 @@ def test_alibi_is_supported_only_for_triton_mha_without_window():
 
     for fields in (dict(num_kv_heads=2), dict(sliding_window=(15, 0))):
         with pytest.raises(NotImplementedError, match="ALiBi"):
-            TritonGQAPrefillBackend(att_config(**fields))
+            TritonGQAPrefillBackend(att_config(**fields), build_info=build_info())
     for backend in (FA3GQAPrefillBackend, FlashInferGQAPrefillBackend):
         with pytest.raises(NotImplementedError):
             backend(att_config())
@@ -433,8 +440,8 @@ def test_bidirectional_image_spans_prefill_matches_reference(window, head_dim, s
         bidirectional_image_spans=True,
     )
     out = torch.empty_like(q)
-    TritonGQAPrefillBackend(att_config).forward(
-        TritonGQAPrefillBackend(att_config).build_att_metadata(batch),
+    TritonGQAPrefillBackend(att_config, build_info=build_info()).forward(
+        TritonGQAPrefillBackend(att_config, build_info=build_info()).create_att_metadata(batch),
         GQAAttInputs(q=q, k_cache=k, v_cache=v),
         out=out,
     )
@@ -463,9 +470,9 @@ def test_bidirectional_image_spans_are_prefill_only():
     att_config = GQAAttConfig(
         num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, bidirectional_image_spans=True
     )
-    TritonGQAPrefillBackend(att_config)
+    TritonGQAPrefillBackend(att_config, build_info=build_info())
     with pytest.raises(NotImplementedError, match="prefill only"):
-        TritonGQADecodeBackend(att_config)
+        TritonGQADecodeBackend(att_config, build_info=build_info())
 
 
 def test_head_dim_limit_of_alibi_and_unwindowed_image_span_kernels_is_checked_at_construction():
@@ -474,10 +481,11 @@ def test_head_dim_limit_of_alibi_and_unwindowed_image_span_kernels_is_checked_at
         return GQAAttConfig(**{"num_heads": 8, "num_kv_heads": 8, "dtype": torch.bfloat16, **fields})
 
     for fields in (dict(has_alibi=True), dict(num_kv_heads=2, bidirectional_image_spans=True)):
-        TritonGQAPrefillBackend(att_config(head_dim=256, **fields))
+        TritonGQAPrefillBackend(att_config(head_dim=256, **fields), build_info=build_info())
         with pytest.raises(NotImplementedError, match="head_dim <= 256"):
-            TritonGQAPrefillBackend(att_config(head_dim=512, **fields))
+            TritonGQAPrefillBackend(att_config(head_dim=512, **fields), build_info=build_info())
     TritonGQAPrefillBackend(
-        att_config(head_dim=512, num_kv_heads=2, bidirectional_image_spans=True, sliding_window=(1023, 0))
+        att_config(head_dim=512, num_kv_heads=2, bidirectional_image_spans=True, sliding_window=(1023, 0)),
+        build_info=build_info(),
     )
-    TritonGQAPrefillBackend(att_config(head_dim=512, num_kv_heads=2))
+    TritonGQAPrefillBackend(att_config(head_dim=512, num_kv_heads=2), build_info=build_info())

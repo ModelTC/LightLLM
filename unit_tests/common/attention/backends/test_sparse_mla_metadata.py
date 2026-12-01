@@ -11,6 +11,7 @@ from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig, SW
 from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend
 from lightllm.common.attention.backends.sparse_mla.flashmla_swa import FlashMLASWADecodeBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
+from unit_tests.common.attention.build_info import build_info
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 TOPK = 2048
@@ -21,9 +22,9 @@ def test_flashmla_swa_allocates_separate_metadata_only_for_capture(monkeypatch):
     config = SWASparseMLAAttConfig(
         num_heads=64, v_head_dim=512, softmax_scale=0.1, dtype=torch.bfloat16, compress_ratio=4
     )
-    backend = FlashMLASWADecodeBackend(config)
+    backend = FlashMLASWADecodeBackend(config, build_info=build_info())
     for mode in (GraphMode.EAGER, GraphMode.CAPTURE, GraphMode.REPLAY):
-        state = backend.build_att_metadata(SimpleNamespace(graph_mode=mode))
+        state = backend.create_att_metadata(SimpleNamespace(graph_mode=mode))
         if mode is GraphMode.CAPTURE:
             assert state.capture_sched_meta is not state.sched_meta
         else:
@@ -41,7 +42,7 @@ def fa3_decode(kpool, causal=True):
         kpool=kpool,
         causal=causal,
     )
-    return FA3SparseMLADecodeBackend(config)
+    return FA3SparseMLADecodeBackend(config, build_info=build_info())
 
 
 def make_batch(lengths, *, capacity=None, microbatch=0):
@@ -80,7 +81,7 @@ def assert_att_state(att_metadata, lengths, kpool):
 @pytest.mark.parametrize("kpool", [1, 4])
 def test_fa3_sparse_decode_lengths_follow_the_indexer_selection(kpool):
     lengths = [1, 3, 5, 2047, 2048, 2049, 2051, 2052, 9000]
-    att_metadata = fa3_decode(kpool, causal=kpool == 1).build_att_metadata(make_batch(lengths))
+    att_metadata = fa3_decode(kpool, causal=kpool == 1).create_att_metadata(make_batch(lengths))
     assert_att_state(att_metadata, lengths, kpool)
     assert att_metadata.max_seqlen_q == 1
 
@@ -89,27 +90,27 @@ def test_fa3_sparse_decode_lengths_follow_the_indexer_selection(kpool):
 def test_fa3_sparse_decode_replay_rewrites_captured_storage_in_place(kpool):
     backend = fa3_decode(kpool)
     captured_lengths = [7, 2049, 4096, 2]
-    captured = backend.build_att_metadata(make_batch(captured_lengths, capacity=8192))
+    captured = backend.create_att_metadata(make_batch(captured_lengths, capacity=8192))
     assert_att_state(captured, captured_lengths, kpool)
     pointers = (captured.cache_seqlens.data_ptr(), captured.cu_seqlens_k.data_ptr())
 
     # A replay step of the same (microbatch, batch size) writes its lengths into the captured storage.
     replay_lengths = [3000, 5, 2051, 64]
-    replay = backend.build_att_metadata(make_batch(replay_lengths, capacity=8192))
+    replay = backend.create_att_metadata(make_batch(replay_lengths, capacity=8192))
     assert (replay.cache_seqlens.data_ptr(), replay.cu_seqlens_k.data_ptr()) == pointers
     assert_att_state(captured, replay_lengths, kpool)
 
     # Eager steps never touch the captured storage.
-    eager = backend.build_att_metadata(make_batch([1, 1, 1, 1]))
+    eager = backend.create_att_metadata(make_batch([1, 1, 1, 1]))
     assert eager.cache_seqlens.data_ptr() not in pointers and eager.cu_seqlens_k.data_ptr() not in pointers
     assert_att_state(captured, replay_lengths, kpool)
 
 
 def test_fa3_sparse_decode_keeps_storage_per_microbatch_and_batch_size():
     backend = fa3_decode(kpool=4)
-    first = backend.build_att_metadata(make_batch([9, 10], capacity=8192, microbatch=0))
-    second = backend.build_att_metadata(make_batch([2049, 4096], capacity=8192, microbatch=1))
-    wider = backend.build_att_metadata(make_batch([9, 10, 11], capacity=8192, microbatch=0))
+    first = backend.create_att_metadata(make_batch([9, 10], capacity=8192, microbatch=0))
+    second = backend.create_att_metadata(make_batch([2049, 4096], capacity=8192, microbatch=1))
+    wider = backend.create_att_metadata(make_batch([9, 10, 11], capacity=8192, microbatch=0))
     tensors = [
         t for att_metadata in (first, second, wider) for t in (att_metadata.cache_seqlens, att_metadata.cu_seqlens_k)
     ]

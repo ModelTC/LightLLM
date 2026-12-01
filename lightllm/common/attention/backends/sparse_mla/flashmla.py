@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
@@ -120,7 +120,9 @@ class FlashMLASparsePrefillBackend(
         return "prefill"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> FlashMLASparsePrefillMetadata:
         return FlashMLASparsePrefillMetadata(
             mem_index=infer_state.mem_index,
             has_cached_prefix=(infer_state.max_cache_len or 0) > 0,
@@ -207,8 +209,8 @@ class FP8SparseMLADecodeBackend(
         raise_unless_available(*_validate_flashmla_sparse())
 
     # --- 构造函数 ---
-    def __init__(self, att_config: SparseMLAAttConfig) -> None:
-        super().__init__(att_config)
+    def __init__(self, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
         # 2048 pooled entries plus at most three kpool remainder entries fit the direct window.
         topk, kpool = att_config.topk, att_config.kpool
         self.direct_decode_topk_bound = topk + kpool - 1 if (topk, kpool) == (2048, 4) else None
@@ -224,7 +226,9 @@ class FP8SparseMLADecodeBackend(
         return "decode"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> FP8SparseMLADecodeMetadata:
         """A CUDA graph step keeps the captured scheduler metadata per (microbatch, batch size)."""
         import flash_mla
 

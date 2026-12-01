@@ -23,6 +23,7 @@ from lightllm.common.attention.kernels.gqa.int8kv.int8kv_flash_decoding_stage2 i
 from lightllm.common.triton_utils import autotuner as autotuner_module
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType, AutotuneLevel
 from lightllm.utils.envs_utils import get_decode_attn_autotune_seq_len
+from unit_tests.common.attention.build_info import build_info
 
 
 @pytest.fixture(autouse=True)
@@ -154,8 +155,8 @@ def test_decode_passes_saved_length_to_stage1(monkeypatch):
         kv_quant_group_size=q.shape[2] // kv_scales.k_scale.shape[-1],
     )
     att_inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
-    backend = TritonQuantGQADecodeBackend(att_config)
-    att_state = backend.build_att_metadata(infer_state)
+    backend = TritonQuantGQADecodeBackend(att_config, build_info=build_info())
+    att_state = backend.create_att_metadata(infer_state)
     infer_state.max_kv_seq_len = 32768
     calls = []
     monkeypatch.setattr(decode_module, "flash_decode_stage1", lambda **kwargs: calls.append(kwargs))

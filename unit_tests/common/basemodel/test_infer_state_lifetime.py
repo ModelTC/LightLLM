@@ -16,6 +16,7 @@ from lightllm.common.attention.backends.mla import MLAPrefillAttConfig
 from lightllm.common.attention.backends.mla.triton import TritonMLAPrefillBackend
 from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
 from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLAPrefillBackend
+from unit_tests.common.attention.build_info import build_info
 
 
 class _AttMetadata:
@@ -98,7 +99,7 @@ def test_prefill_backend_state_outlives_step(no_cycle_gc, backend_cls, config, f
     owner.req_manager = SimpleNamespace(req_to_token_indexs=None)
     tensor = torch.arange(4)
     setattr(owner, field, tensor)
-    backend = backend_cls(config)
+    backend = backend_cls(config, build_info=build_info())
     runtime = _runtime({"prefill": {backend.att_config: backend}})
     owner.att_metadata = runtime.create_att_metadata_by_group(owner)
     att_metadata = owner.att_metadata[backend.att_config]

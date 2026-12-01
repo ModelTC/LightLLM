@@ -13,6 +13,7 @@ from lightllm.common.attention.backends.gdn.native.triton import TritonGDNDecode
 from lightllm.common.attention.backends.gdn.replay.flashqla import ReplayFlashQLAGDNPrefillBackend
 from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend, ReplayGDNPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
+from unit_tests.common.attention.build_info import build_info
 from unit_tests.common.attention.backends.linear_ref import (
     CAPACITY,
     HOLD,
@@ -143,8 +144,8 @@ FIELDS = ("conv_idx", "ssm_idx", "cu_seqlens", "num_accepted_tokens")
 def test_decode_backend_rewrites_graph_storage_in_place_per_microbatch(replay, dynamic):
     backend_cls = ReplayGDNDecodeBackend if replay else TritonGDNDecodeBackend
     config = GDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, state_draft_capacity=2, use_ssm_replay=replay)
-    backend = backend_cls(config)
-    first = backend.build_att_metadata(
+    backend = backend_cls(config, build_info=build_info())
+    first = backend.create_att_metadata(
         _graph_batch([2, 0, 3], [1, 2, 0], dynamic=dynamic, microbatch_index=0, lengths=[3, 1, 2])
     )
     captured = {name: getattr(first, name) for name in FIELDS}
@@ -152,11 +153,11 @@ def test_decode_backend_rewrites_graph_storage_in_place_per_microbatch(replay, d
 
     # A replay of the same graph: same microbatch and batch size, different requests and acceptance.
     batch = _graph_batch([1, 3, 2], [2, 0, 1], dynamic=dynamic, microbatch_index=0, lengths=[2, 3, 1])
-    replayed = backend.build_att_metadata(batch)
+    replayed = backend.create_att_metadata(batch)
     eager_batch = copy(batch)
     eager_batch.graph_mode = GraphMode.EAGER
     eager_batch.cuda_graph_max_kv_seq_len = None
-    eager = backend_cls(config).build_att_metadata(eager_batch)
+    eager = backend_cls(config, build_info=build_info()).create_att_metadata(eager_batch)
     for name in FIELDS:
         kept = getattr(replayed, name)
         assert kept.data_ptr() == ptrs[name], f"{name} moved between graph steps"
@@ -166,7 +167,7 @@ def test_decode_backend_rewrites_graph_storage_in_place_per_microbatch(replay, d
 
     # The other microbatch of an overlapped step has its own storage, and building it leaves microbatch 0 alone.
     before = {name: getattr(replayed, name).clone() for name in FIELDS}
-    other = backend.build_att_metadata(
+    other = backend.create_att_metadata(
         _graph_batch([0, 2, 3], [0, 0, 2], dynamic=dynamic, microbatch_index=1, lengths=[1, 2, 3])
     )
     for name in FIELDS:
@@ -176,14 +177,16 @@ def test_decode_backend_rewrites_graph_storage_in_place_per_microbatch(replay, d
 
 def test_replay_decode_without_speculation_keeps_its_row_offsets():
     config = GDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, use_ssm_replay=True)
-    backend = ReplayGDNDecodeBackend(config)
+    backend = ReplayGDNDecodeBackend(config, build_info=build_info())
     batch = decode_batch([2, 0, 3], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True)
-    first = backend.build_att_metadata(batch)
-    again = backend.build_att_metadata(decode_batch([1, 3, 2], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True))
+    first = backend.create_att_metadata(batch)
+    again = backend.create_att_metadata(decode_batch([1, 3, 2], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True))
     assert again.cu_seqlens.data_ptr() == first.cu_seqlens.data_ptr()
     assert torch.equal(again.cu_seqlens, torch.arange(4, dtype=torch.int32, device="cuda"))
     # Native state needs no derived tensors: the graph reads b_req_idx, which the caller rewrites in place.
-    native = TritonGDNDecodeBackend(replace(config, use_ssm_replay=False)).build_att_metadata(batch)
+    native = TritonGDNDecodeBackend(replace(config, use_ssm_replay=False), build_info=build_info()).create_att_metadata(
+        batch
+    )
     assert native.conv_idx is batch.b_req_idx and native.cu_seqlens is None
 
 

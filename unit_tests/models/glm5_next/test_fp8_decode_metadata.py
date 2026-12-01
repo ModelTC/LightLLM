@@ -15,6 +15,7 @@ from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_wri
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.triton_kernel.gen_decode_params import gen_decode_params
 from unit_tests.models.glm5_next.test_fp8_kv import _decode
+from unit_tests.common.attention.build_info import build_info
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
@@ -33,7 +34,7 @@ def make_backend():
     from unit_tests.models.glm5_next.test_fp8_kv import _att_config
 
     config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), SCALE)
-    return FP8SparseMLADecodeBackend(config)
+    return FP8SparseMLADecodeBackend(config, build_info=build_info())
 
 
 def gen(seed):

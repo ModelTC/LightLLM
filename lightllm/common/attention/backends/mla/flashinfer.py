@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import triton
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.utils.dist_utils import get_current_device_id
 from .. import configure_flashinfer_jit_arch
 from . import (
     MLADecodeAttConfig,
@@ -25,6 +26,12 @@ if TYPE_CHECKING:
 
 # FlashInfer MLA's workspace has a fixed size, separate from the GQA one (--flashinfer_workspace_size).
 _WORKSPACE_BYTES = 256 * 1024 * 1024
+
+
+def _graph_page_indices(numel: int) -> list[torch.Tensor]:
+    """One page-index buffer per microbatch, at a fixed address for CUDA graph capture."""
+    device = torch.device("cuda", get_current_device_id()) if torch.cuda.is_available() else torch.device("cpu")
+    return [torch.empty(numel, dtype=torch.int32, device=device) for _ in range(2)]
 
 
 @dataclass(frozen=True)
@@ -66,18 +73,20 @@ class FlashInferMLAPrefillBackend(
         return "prefill"
 
     # --- 功能函数 ---
-    def init_runtime(self, infer_state: InferStateInfo) -> None:
+    def get_shared_workspace_size(self) -> int:
         configure_flashinfer_jit_arch()
-        self.workspace = infer_state.attention_backend_manager.get_workspace(
-            "flashinfer_mla", _WORKSPACE_BYTES, torch.int8
-        )
+        return _WORKSPACE_BYTES
 
-    def build_att_metadata(self, infer_state: InferStateInfo) -> "BatchPrefillWithRaggedKVCacheWrapper":
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: Optional[torch.Tensor] = None
+    ) -> "BatchPrefillWithRaggedKVCacheWrapper":
         """Plan a fresh wrapper for the step's query and kv offsets."""
+        if workspace is None:
+            raise RuntimeError("FlashInfer MLA needs the shared workspace")
         import flashinfer
 
         config = self.att_config
-        wrapper = flashinfer.prefill.BatchPrefillWithRaggedKVCacheWrapper(self.workspace, "NHD")
+        wrapper = flashinfer.prefill.BatchPrefillWithRaggedKVCacheWrapper(workspace, "NHD")
         wrapper.plan(
             qo_indptr=infer_state.b1_cu_q_seq_len.int(),
             kv_indptr=infer_state.b1_cu_kv_seq_len.int(),
@@ -121,6 +130,17 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
 
         raise_unless_available(*_validate_flashinfer())
 
+    # --- 构造函数 ---
+    def __init__(self, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+        """Keep one page-index buffer per microbatch for batches of up to the CUDA graph batch size."""
+        super().__init__(att_config=att_config, build_info=build_info)
+        self.page_size = build_info.page_size
+        self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.page_size)
+        self.max_graph_batch_size = build_info.graph_max_batch_size
+        numel = self.max_graph_batch_size * self.max_pages_per_request
+        self._page_indices = _graph_page_indices(numel=numel)
+        self._graph_wrappers: dict[tuple[int, int], "BatchMLAPagedAttentionWrapper"] = {}
+
     # --- 属性 ---
     @property
     def name(self) -> str:
@@ -131,28 +151,21 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
         return "decode"
 
     # --- 功能函数 ---
-    def init_runtime(self, infer_state: InferStateInfo) -> None:
-        """Keep one page-index buffer per microbatch for batches of up to the CUDA graph batch size."""
+    def get_shared_workspace_size(self) -> int:
         configure_flashinfer_jit_arch()
-        self.workspace = infer_state.attention_backend_manager.get_workspace(
-            "flashinfer_mla", _WORKSPACE_BYTES, torch.int8
-        )
-        self.page_size = infer_state.page_size
-        self.max_pages_per_request = triton.cdiv(infer_state.model_max_seq_len, self.page_size)
-        self.max_graph_batch_size = infer_state.max_cuda_graph_batch_size
-        numel = self.max_graph_batch_size * self.max_pages_per_request
-        self._page_indices = [
-            torch.empty(numel, dtype=torch.int32, device=infer_state.b_seq_len.device) for _ in range(2)
-        ]
-        self._graph_wrappers: dict[tuple[int, int], "BatchMLAPagedAttentionWrapper"] = {}
+        return _WORKSPACE_BYTES
 
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FlashInferMLADecodeMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: Optional[torch.Tensor] = None
+    ) -> FlashInferMLADecodeMetadata:
         """Plan the step's wrapper; every query row is its own request.
 
         A CUDA graph step keeps one wrapper and its index buffers per (microbatch, batch size).
         The first build plans it on the host; replays rewrite the buffers in place and refill the
         wrapper's plan tables on the GPU.
         """
+        if workspace is None:
+            raise RuntimeError("FlashInfer MLA needs the shared workspace")
         import flashinfer
         from lightllm.common.basemodel.triton_kernel.flashinfer_mla_plan import (
             fill_mla_decode_plan_for_cuda_graph,
@@ -204,7 +217,7 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
             )
             return FlashInferMLADecodeMetadata(wrapper=wrapper, page_size=page_size)
         wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(
-            self.workspace,
+            workspace,
             use_cuda_graph=True,
             qo_indptr=q_indptr,
             kv_indices=kv_indices,

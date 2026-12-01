@@ -14,6 +14,7 @@ from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
 from lightllm.common.attention.backends.gqa.fa3 import FA3GQAPrefillBackend
 from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
 from lightllm.utils import neo_fa3_utils, sgl_utils
+from unit_tests.common.attention.build_info import build_info
 
 
 def _load_neo(monkeypatch, attention_func):
@@ -92,7 +93,7 @@ def test_prefill_initializes_paged_kv_metadata_and_forwards_image_ends(monkeypat
     infer_state.is_prefill = True
     # Prefill state does not depend on the image spans, so a text layer's backend builds it.
     text_layer = GQAAttConfig(num_heads=2, num_kv_heads=1, head_dim=16, dtype=torch.bfloat16)
-    att_metadata = FA3GQAPrefillBackend(text_layer).create_att_metadata(
+    att_metadata = FA3GQAPrefillBackend(text_layer, build_info=build_info(page_size=page_size)).create_att_metadata(
         configure_infer_state(infer_state, attention_backend_manager=AttentionBackendManager(), page_size=page_size)
     )
 
@@ -122,7 +123,7 @@ def test_prefill_initializes_paged_kv_metadata_and_forwards_image_ends(monkeypat
     att_config = GQAAttConfig(
         num_heads=2, num_kv_heads=1, head_dim=16, dtype=torch.bfloat16, bidirectional_image_spans=True
     )
-    backend = FA3GQAPrefillBackend(att_config)
+    backend = FA3GQAPrefillBackend(att_config, build_info=build_info())
     actual = backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=torch.empty_like(q))
     torch.testing.assert_close(actual, output, rtol=0, atol=0)
 
@@ -133,4 +134,4 @@ def test_prefill_missing_extension_reports_install_instructions(monkeypatch):
         num_heads=2, num_kv_heads=1, head_dim=16, dtype=torch.bfloat16, bidirectional_image_spans=True
     )
     with pytest.raises(NotImplementedError, match="WANDY666/flash-attention"):
-        FA3GQAPrefillBackend(att_config)
+        FA3GQAPrefillBackend(att_config, build_info=build_info())

@@ -121,7 +121,9 @@ class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMet
         return "prefill"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> TritonGQAPrefillMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> TritonGQAPrefillMetadata:
         return TritonGQAPrefillMetadata(
             b_req_idx=infer_state.b_req_idx,
             b_q_start_loc=infer_state.b_q_start_loc,
@@ -252,7 +254,9 @@ class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetad
         return "decode"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> TritonGQADecodeMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> TritonGQADecodeMetadata:
         """Kernels read the request tensors directly; a CUDA graph step bounds lengths by the graph
         capacity and keeps the speculative-decode groups per (microbatch, batch size)."""
         if infer_state.uses_cuda_graph:

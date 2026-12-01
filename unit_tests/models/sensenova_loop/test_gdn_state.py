@@ -11,6 +11,7 @@ from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import Qwen3NextTransformerLayerInfer
 from lightllm.models.sensenova_loop.config import get_loop_layer_indices, get_loop_layer_types
 from lightllm.server.core.objs.start_args_type import StartArgs
+from unit_tests.common.attention.build_info import build_info
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -44,8 +45,8 @@ def test_gdn_decode_keeps_logical_layer_state(
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     # The GDN layers' attention: Triton prefill and decode over native state.
     att_config = GDNAttConfig(1, 2, 32, 32, 4, "silu", dtype, state_draft_capacity=mtp_step)
-    prefill_backend = selector.select(att_config, "prefill", "triton")
-    decode_backend = selector.select(att_config, "decode", "triton")
+    prefill_backend = selector.select(att_config, "prefill", "triton", build_info=build_info())
+    decode_backend = selector.select(att_config, "decode", "triton", build_info=build_info())
     layout = ConvSSMStateConfig(layers, 1, 2, 32, 32, 3, dtype, torch.float32)
     resource = GDNState(layout, request_capacity=3, mtp_step=mtp_step, device=device)
     resources = AttentionStateManager(request_capacity=3)

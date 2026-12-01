@@ -1,4 +1,4 @@
-"""Runtime initialization reads step capacities and shares workspace through the model's manager."""
+"""Construction reads model capacities and shares workspace through the model's manager."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,30 +36,36 @@ def gqa(**fields) -> GQAAttConfig:
 MLA_COMMON = dict(num_heads=16, qk_rope_head_dim=64, softmax_scale=0.1, dtype=torch.bfloat16)
 
 
-def test_flashinfer_gqa_backends_share_one_workspace_and_mla_has_its_own(monkeypatch):
+def test_manager_allocates_one_workspace_of_the_largest_request(monkeypatch):
     allocations = []
     current_device_id = 0
 
     def fake_empty(size, dtype, device):
-        workspace = object()
-        allocations.append((workspace, size, dtype, device))
-        return workspace
+        allocations.append((size, dtype, device))
+        return torch.zeros(size, dtype=dtype)
 
     monkeypatch.setattr(attention_backend_manager.torch, "empty", fake_empty)
     infer_state = make_step_state(monkeypatch)
-    # The manager shares workspaces within one device.
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: current_device_id)
 
-    fp = init_backend(FlashInferGQAPrefillBackend, gqa(), infer_state).workspace
-    fp8 = init_backend(FlashInferGQAPrefillBackend, gqa(kv_quant="fp8_per_tensor"), infer_state).workspace
+    fp = init_backend(FlashInferGQAPrefillBackend, gqa(), infer_state)
+    fp8 = init_backend(FlashInferGQAPrefillBackend, gqa(kv_quant="fp8_per_tensor"), infer_state)
     mla_config = MLAPrefillAttConfig(qk_nope_head_dim=128, v_head_dim=128, **MLA_COMMON)
-    mla = init_backend(FlashInferMLAPrefillBackend, mla_config, infer_state).workspace
+    mla = init_backend(FlashInferMLAPrefillBackend, mla_config, infer_state)
+    assert fp.get_shared_workspace_size() == fp8.get_shared_workspace_size() == 512 * 1024 * 1024
+    assert mla.get_shared_workspace_size() == 256 * 1024 * 1024
 
-    assert fp8 is fp and mla is not fp
-    assert [allocation[1] for allocation in allocations] == [512 * 1024 * 1024, 256 * 1024 * 1024]
+    manager = AttentionBackendManager()
+    manager.group_backends["main"] = {
+        "prefill": {fp.att_config: fp, mla.att_config: mla},
+        "decode": {fp8.att_config: fp8},
+    }
+    shared = manager.reserve_shared_workspace()
+    assert shared.numel() == 512 * 1024 * 1024 and manager.reserve_shared_workspace() is shared
+    assert [allocation[0] for allocation in allocations] == [512 * 1024 * 1024]
     current_device_id = 1
-    assert init_backend(FlashInferGQAPrefillBackend, gqa(), infer_state).workspace is not fp
-    assert allocations[-1][3] == 1
+    assert manager.reserve_shared_workspace() is not shared
+    assert allocations[-1][2] == 1
 
 
 def test_workspace_requests_of_one_name_share_the_largest_storage(monkeypatch):
@@ -108,9 +114,8 @@ def test_mla_decode_pages_like_the_cache(monkeypatch):
 
 
 @pytest.mark.parametrize("backend_cls", [FA3GQADecodeBackend, FlashInferGQADecodeBackend])
-def test_init_runtime_does_not_retain_the_step(monkeypatch, backend_cls):
+def test_construction_does_not_retain_the_step(monkeypatch, backend_cls):
     step = make_step_state(monkeypatch)
-    monkeypatch.setattr(step.attention_backend_manager, "get_workspace", lambda *args: torch.empty(1))
     step_ref = weakref.ref(step)
     backend = init_backend(backend_cls, gqa(), step)
     del step
@@ -124,7 +129,10 @@ def test_flashinfer_rejects_invalid_workspace_size_before_allocation(monkeypatch
     monkeypatch.setattr(
         gqa_flashinfer, "get_env_start_args", lambda: SimpleNamespace(flashinfer_workspace_size=workspace_mb)
     )
-    with patch.object(step.attention_backend_manager, "get_workspace") as allocate:
+    backend = init_backend(FlashInferGQAPrefillBackend, gqa(), step)
+    manager = AttentionBackendManager()
+    manager.group_backends["main"] = {"prefill": {backend.att_config: backend}, "decode": {}}
+    with patch.object(attention_backend_manager.torch, "empty") as allocate:
         with pytest.raises(ValueError, match="must be positive"):
-            init_backend(FlashInferGQAPrefillBackend, gqa(), step)
+            manager.reserve_shared_workspace()
     allocate.assert_not_called()

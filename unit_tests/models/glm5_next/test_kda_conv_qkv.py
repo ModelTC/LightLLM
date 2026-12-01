@@ -12,6 +12,7 @@ from lightllm.common.attention.kernels.kda.causal_conv1d_qkv import (
 )
 from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import chunk_kda_with_fused_gate
 from lightllm.common.attention.kernels.gdn.third_party_fla.ops.l2norm import l2norm_fwd, USE_DEFAULT_FLA_NORM
+from unit_tests.common.attention.build_info import build_info
 
 
 pytestmark = pytest.mark.skipif(
@@ -146,7 +147,7 @@ def test_backend_fused_conv_output_and_state(lengths):
         torch.randn(tokens, heads * 128, **opts) * 0.1,
         torch.randn(tokens, heads, **opts),
     )
-    backend = KDAPrefillBackend(KDAAttConfig(heads, 128, 4, -5.0, torch.bfloat16))
+    backend = KDAPrefillBackend(KDAAttConfig(heads, 128, 4, -5.0, torch.bfloat16), build_info=build_info())
     expected_conv, expected_ssm = conv_states.clone(), ssm_states.clone()
     q, k, v = reference(
         projection[:, :channels],

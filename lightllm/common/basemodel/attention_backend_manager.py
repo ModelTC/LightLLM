@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
 from lightllm.common.attention import selector
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
@@ -43,6 +43,8 @@ class AttentionBackendManager:
         # (device, name, dtype) -> requested size -> buffer, shared by main and drafts.
         self._workspace_buffers: dict[tuple, dict[int, torch.Tensor]] = {}
         self._workspace_lock = threading.Lock()
+        self._shared_workspace: Optional[torch.Tensor] = None
+        self._shared_workspace_device: Optional[int] = None
         # By role and phase: the backend built for each AttConfig.
         self.group_backends: dict[str, dict[str, dict[Any, AttentionBackend]]] = {}
         self._layer_backends: dict[tuple[str, str, int], AttentionBackend] = {}
@@ -62,19 +64,26 @@ class AttentionBackendManager:
         groups = self.group_backends[role] = {phase: {} for phase in selector.PHASES}
         if not (states.get_full_attention_states(role) or states.get_bounded_attention_states(role)):
             return
+        build_info = AttentionBuildInfo(
+            page_size=args.page_size,
+            max_seq_len=model.max_seq_length,
+            graph_max_batch_size=model.graph_max_batch_size,
+            diverse_mode=args.diverse_mode,
+        )
         for layer in model.layers_infer:
             config = layer.attention_config(model)
             for phase, att_config in (("prefill", config.prefill), ("decode", config.decode)):
                 if att_config is None:
                     continue
                 grouped[phase].setdefault(att_config, []).append(layer.layer_num_)
-        selection = selector.BackendSelector(args)
+        selection = selector.BackendSelector(args, build_info=build_info)
         for phase, layers_by_config in grouped.items():
             for att_config, layer_ids in layers_by_config.items():
                 backend = selection.select(att_config=att_config, phase=phase)
                 groups[phase][att_config] = backend
                 for layer_id in layer_ids:
                     self._layer_backends[role, phase, layer_id] = backend
+        self.reserve_shared_workspace()
 
         for phase, phase_groups in groups.items():
             if phase_groups:
@@ -112,7 +121,11 @@ class AttentionBackendManager:
         groups = self.group_backends[role]["prefill" if infer_state.is_prefill else "decode"]
         if not groups:
             return {}
-        return {key: backend.create_att_metadata(infer_state) for key, backend in groups.items()}
+        # The buffer is allocated when the role is registered. A step only hands it out.
+        return {
+            key: backend.create_att_metadata(infer_state, workspace=self._shared_workspace)
+            for key, backend in groups.items()
+        }
 
     def has_attention(self, model_role: str) -> bool:
         return any(self.group_backends[model_role].values())
@@ -121,6 +134,32 @@ class AttentionBackendManager:
     def requires_cpu_cache_sync(self) -> bool:
         """Whether some registered backend must not overlap CPU cache copies on the GPU."""
         return any(backend.requires_cpu_cache_sync for backend in self._layer_backends.values())
+
+    def reserve_shared_workspace(self) -> Optional[torch.Tensor]:
+        """Allocate one int8 buffer of the largest get_shared_workspace_size, and return it.
+
+        A later role that needs more replaces the buffer. A smaller request keeps the existing one.
+        """
+        size = 0
+        seen: set[int] = set()
+        for role_groups in self.group_backends.values():
+            for phase_groups in role_groups.values():
+                for backend in phase_groups.values():
+                    if id(backend) in seen:
+                        continue
+                    seen.add(id(backend))
+                    size = max(size, backend.get_shared_workspace_size())
+        if size <= 0:
+            self._shared_workspace = None
+            self._shared_workspace_device = None
+            return None
+        device = get_current_device_id()
+        current = self._shared_workspace
+        if current is not None and current.numel() >= size and self._shared_workspace_device == device:
+            return current
+        self._shared_workspace = torch.empty(size, dtype=torch.int8, device=device)
+        self._shared_workspace_device = device
+        return self._shared_workspace
 
 
 def attention_is_causal(model: TpPartBaseModel) -> bool:

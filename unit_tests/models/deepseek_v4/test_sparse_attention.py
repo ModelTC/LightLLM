@@ -17,6 +17,7 @@ from lightllm.common.attention.backends.sparse_mla.flashmla_swa import (
     FlashMLASWAPrefillBackend,
 )
 from lightllm.common.basemodel.infer_struct import GraphMode
+from unit_tests.common.attention.build_info import build_info
 from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
 from lightllm.common.basemodel.layer_weights.meta_weights import TpAttSinkWeight
 from lightllm.models.deepseek_v4 import swa_prefill_workspace
@@ -154,7 +155,10 @@ def _case(heads, ratio):
         compress_ratio=ratio,
         has_sinks=True,
     )
-    backends = {"prefill": FlashMLASWAPrefillBackend(att_config), "decode": FlashMLASWADecodeBackend(att_config)}
+    backends = {
+        "prefill": FlashMLASWAPrefillBackend(att_config, build_info=build_info()),
+        "decode": FlashMLASWADecodeBackend(att_config, build_info=build_info()),
+    }
     q = torch.randn((tokens, padded_heads, 512), dtype=torch.bfloat16, device="cuda") * 0.1
     q[:, heads:] = 0
     pool, decoded = _pool(128, 2)
@@ -203,7 +207,7 @@ def _infer_state(case, phase, *, params=None, infer_state=None, graph_mode=Graph
         get_backend=lambda role, phase, layer_id: case.backends[phase]
     )
     backend = case.backends[phase]
-    infer_state.att_metadata = {backend.att_config: backend.build_att_metadata(infer_state)}
+    infer_state.att_metadata = {backend.att_config: backend.create_att_metadata(infer_state)}
     return infer_state
 
 

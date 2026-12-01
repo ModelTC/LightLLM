@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from .. import GDNAttConfig, GDNAttInputs, _split_qkv
 
 if TYPE_CHECKING:
@@ -147,8 +147,8 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
         return chunk_gated_delta_rule
 
     # --- 构造函数 ---
-    def __init__(self, att_config: GDNAttConfig) -> None:
-        super().__init__(att_config)
+    def __init__(self, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
         # Resolve the chunk kernel at model load so auto-selection can skip unavailable backends.
         try:
             self.chunk_gated_delta_rule = self.load_chunk_kernel()
@@ -168,7 +168,9 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
     use_ssm_replay = False
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> GDNPrefillMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> GDNPrefillMetadata:
         req, config = infer_state.b_req_idx, self.att_config
         # Native state keeps a slot per speculative row; replay state keeps one per request.
         slots_per_request = 1 if config.use_ssm_replay else config.state_draft_capacity + 1
@@ -247,7 +249,9 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
     use_ssm_replay = False
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> RecurrentDecodeMetadata:
         return build_recurrent_decode_metadata(self, infer_state)
 
     def forward(

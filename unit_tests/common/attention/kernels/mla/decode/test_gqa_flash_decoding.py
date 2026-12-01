@@ -8,6 +8,7 @@ from lightllm.utils.log_utils import init_logger
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from lightllm.common.attention.backends.mla import MLADecodeAttInputs, MLADecodeAttConfig
 from lightllm.common.attention.backends.mla.triton import TritonMLADecodeBackend
+from unit_tests.common.attention.build_info import build_info
 
 logger = init_logger(__name__)
 
@@ -52,9 +53,9 @@ def test_gqa_flash_decoding(batch, seqlen, heads, nope_head, rope_head):
     att_config = MLADecodeAttConfig(
         num_heads=H, kv_lora_rank=D_HEAD, qk_rope_head_dim=ROPE_HEAD, softmax_scale=sm_scale, dtype=dtype
     )
-    backend = TritonMLADecodeBackend(att_config)
+    backend = TritonMLADecodeBackend(att_config, build_info=build_info())
     # Every request has N_CTX tokens, so the eager tuning length (the average) is N_CTX.
-    att_state = backend.build_att_metadata(
+    att_state = backend.create_att_metadata(
         make_infer_state(
             req_to_token_indexs=req_to_token_indexs,
             b_req_idx=b_req_idx,

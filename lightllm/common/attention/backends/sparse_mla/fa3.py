@@ -71,7 +71,9 @@ class FA3SparseMLAPrefillBackend(
         return "prefill"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLAPrefillMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> FA3SparseMLAPrefillMetadata:
         return FA3SparseMLAPrefillMetadata(
             req_to_token_indexs=infer_state.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
@@ -245,7 +247,9 @@ class FA3SparseMLADecodeBackend(
         return "decode"
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> FA3SparseMLADecodeMetadata:
         """A CUDA graph step keeps the length tensors per (microbatch, batch size), rewritten in place.
 
         An indexer that scores pools of kpool keys selects whole pools within the top-k width plus the

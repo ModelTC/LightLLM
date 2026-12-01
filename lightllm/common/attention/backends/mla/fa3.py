@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from ..gqa.fa3 import FA3DecodeMetadata, build_fa3_decode_metadata, FA3_CPU_CACHE_SYNC
 from . import (
     MLADecodeAttConfig,
@@ -57,7 +57,9 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMe
         return FA3_CPU_CACHE_SYNC
 
     # --- 功能函数 ---
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FA3MLAPrefillMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> FA3MLAPrefillMetadata:
         return FA3MLAPrefillMetadata(
             cu_seqlens_q=infer_state.b1_cu_q_seq_len.int(),
             cu_seqlens_k=infer_state.b1_cu_kv_seq_len.int(),
@@ -107,6 +109,12 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
 
         raise_unless_available(*_validate_fa3())
 
+    # --- 构造函数 ---
+    def __init__(self, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
+        # The latent cache is paged like an unquantized GQA cache.
+        self.page_size = build_info.page_size
+
     # --- 属性 ---
     @property
     def name(self) -> str:
@@ -121,11 +129,9 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
         return FA3_CPU_CACHE_SYNC
 
     # --- 功能函数 ---
-    def init_runtime(self, infer_state: InferStateInfo) -> None:
-        # The latent cache is paged like an unquantized GQA cache.
-        self.page_size = infer_state.page_size
-
-    def build_att_metadata(self, infer_state: InferStateInfo) -> FA3DecodeMetadata:
+    def create_att_metadata(
+        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
+    ) -> FA3DecodeMetadata:
         return build_fa3_decode_metadata(self, infer_state)
 
     def forward(
