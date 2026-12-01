@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -28,9 +28,6 @@ class LayerAttentionConfig:
     # The AttConfigs of each phase; None for a phase the model layer does not attend in.
     prefill: Any
     decode: Any
-    # Required backend names override the CLI for their respective phases.
-    prefill_backend_name: Optional[str] = None
-    decode_backend_name: Optional[str] = None
 
 
 class AttentionBackendManager:
@@ -67,13 +64,10 @@ class AttentionBackendManager:
         selection = selector.BackendSelector(args)
         for layer in model.layers_infer:
             config = layer.attention_config(model)
-            for phase, att_config, required_backend_name in (
-                ("prefill", config.prefill, config.prefill_backend_name),
-                ("decode", config.decode, config.decode_backend_name),
-            ):
+            for phase, att_config in (("prefill", config.prefill), ("decode", config.decode)):
                 if att_config is None:
                     continue
-                backend = selection.select(att_config, phase, required_backend_name)
+                backend = selection.select(att_config, phase)
                 self._layer_backends[role, phase, layer.layer_num_] = backend
                 groups[phase].setdefault(backend.metadata_group_key, backend)
 

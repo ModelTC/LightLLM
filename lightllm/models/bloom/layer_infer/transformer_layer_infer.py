@@ -23,9 +23,7 @@ class BloomTransformerLayerInfer(GQATransformerLayerInferTpl):
     def attention_config(self, model) -> LayerAttentionConfig:
         # Only the Triton backend implements ALiBi.
         config = self._gqa_config(model, has_alibi=True)
-        return LayerAttentionConfig(
-            prefill=config, decode=config, prefill_backend_name="triton", decode_backend_name="triton"
-        )
+        return LayerAttentionConfig(prefill=config, decode=config)
 
     def _gqa_alibi_slopes(self, layer_weight: BloomTransformerLayerWeight):
         return layer_weight.tp_alibi

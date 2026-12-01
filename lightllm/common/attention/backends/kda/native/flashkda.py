@@ -39,10 +39,6 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
             raise RuntimeError("FlashKDA requires an SM90 GPU")
         import_flash_kda_fwd()
 
-    @classmethod
-    def metadata_config_key(cls, att_config: KDAAttConfig):
-        return att_config.use_ssm_replay, att_config.state_draft_capacity
-
     # --- 属性 ---
     @property
     def name(self) -> str:
@@ -55,6 +51,10 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
     use_ssm_replay = False
 
     # --- 功能函数 ---
+    def metadata_config_key(self):
+        config = self.att_config
+        return config.use_ssm_replay, config.state_draft_capacity
+
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         self.flash_kda_fwd = import_flash_kda_fwd()
 

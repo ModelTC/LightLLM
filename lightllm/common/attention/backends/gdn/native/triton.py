@@ -139,10 +139,6 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
     def check_att_config_supported(self, att_config: GDNAttConfig) -> None:
         _check_state(backend=self, att_config=att_config)
 
-    @classmethod
-    def metadata_config_key(cls, att_config: GDNAttConfig):
-        return att_config.use_ssm_replay, att_config.state_draft_capacity
-
     # --- 静态方法 ---
     @staticmethod
     def load_chunk_kernel():
@@ -172,6 +168,10 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
     use_ssm_replay = False
 
     # --- 功能函数 ---
+    def metadata_config_key(self):
+        config = self.att_config
+        return config.use_ssm_replay, config.state_draft_capacity
+
     def build_att_metadata(self, infer_state: InferStateInfo) -> GDNPrefillMetadata:
         req, config = infer_state.b_req_idx, self.att_config
         # Native state keeps a slot per speculative row; replay state keeps one per request.
@@ -238,10 +238,6 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
     def check_att_config_supported(self, att_config: GDNAttConfig) -> None:
         _check_state(backend=self, att_config=att_config)
 
-    @classmethod
-    def metadata_config_key(cls, att_config: GDNAttConfig):
-        return att_config.use_ssm_replay
-
     # --- 属性 ---
     @property
     def name(self) -> str:
@@ -255,6 +251,9 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
     use_ssm_replay = False
 
     # --- 功能函数 ---
+    def metadata_config_key(self):
+        return self.att_config.use_ssm_replay
+
     def build_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
         return build_recurrent_decode_metadata(self, infer_state)
 
