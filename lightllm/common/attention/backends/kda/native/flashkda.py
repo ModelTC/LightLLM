@@ -51,10 +51,6 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
     use_ssm_replay = False
 
     # --- 功能函数 ---
-    def metadata_config_key(self):
-        config = self.att_config
-        return config.use_ssm_replay, config.state_draft_capacity
-
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         self.flash_kda_fwd = import_flash_kda_fwd()
 

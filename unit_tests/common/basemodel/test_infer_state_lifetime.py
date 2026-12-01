@@ -99,9 +99,9 @@ def test_prefill_backend_state_outlives_step(no_cycle_gc, backend_cls, config, f
     tensor = torch.arange(4)
     setattr(owner, field, tensor)
     backend = backend_cls(config)
-    runtime = _runtime({"prefill": {backend.metadata_group_key: backend}})
+    runtime = _runtime({"prefill": {backend.att_config: backend}})
     owner.att_metadata = runtime.create_att_metadata_by_group(owner)
-    att_metadata = owner.att_metadata[backend.metadata_group_key]
+    att_metadata = owner.att_metadata[backend.att_config]
     owner_ref = weakref.ref(owner)
     del owner
     assert owner_ref() is None

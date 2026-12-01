@@ -31,7 +31,7 @@ class InferStateInfo:
     """
 
     def __init__(self):
-        # 用 backend.metadata_group_key 保存当前 microbatch 跨层共享的参数。
+        # 用 AttConfig 保存当前 microbatch 跨层共享的参数。
         # attention metadata 不持有 InferStateInfo，因此不会形成引用环。
         self.att_metadata: dict = {}
 

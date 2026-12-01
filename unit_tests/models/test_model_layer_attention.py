@@ -92,7 +92,7 @@ def decode_inputs(monkeypatch, model, layer, weights):
         att_state_manager=model.att_state_manager,
         attention_backend_manager=model.attention_backend_manager,
         att_state_role=model.att_state_role,
-        att_metadata={backend.metadata_group_key: state},
+        att_metadata={backend.att_config: state},
     )
     query = torch.empty(3, layer.tp_q_head_num_ * layer.head_dim_)
     result = layer._token_attention_kernel(query, infer_state, weights)

@@ -209,7 +209,9 @@ class FP8SparseMLADecodeBackend(
     # --- 构造函数 ---
     def __init__(self, att_config: SparseMLAAttConfig) -> None:
         super().__init__(att_config)
-        self.direct_decode_topk_bound = self.metadata_config_key()
+        # 2048 pooled entries plus at most three kpool remainder entries fit the direct window.
+        topk, kpool = att_config.topk, att_config.kpool
+        self.direct_decode_topk_bound = topk + kpool - 1 if (topk, kpool) == (2048, 4) else None
         self._graph_sched_meta: dict[tuple[int, int], object] = {}
 
     # --- 属性 ---
@@ -222,14 +224,6 @@ class FP8SparseMLADecodeBackend(
         return "decode"
 
     # --- 功能函数 ---
-    def metadata_config_key(self) -> Optional[int]:
-        """The direct decode bound: 2048 pooled entries plus at most three kpool remainder entries fit
-        the 2112 rounded direct window."""
-        config = self.att_config
-        if (config.topk, config.kpool) == (2048, 4):
-            return config.topk + config.kpool - 1
-        return None
-
     def build_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:
         """A CUDA graph step keeps the captured scheduler metadata per (microbatch, batch size)."""
         import flash_mla

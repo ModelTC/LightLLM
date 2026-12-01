@@ -188,9 +188,6 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
     diverse = False
 
     # --- 功能函数 ---
-    def metadata_config_key(self):
-        return self.att_config.kv_quant
-
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         # Only the int8 decode kernel has a diverse-sampling variant.
         self.diverse = infer_state.diverse_decode and self.att_config.kv_quant == "int8_group"

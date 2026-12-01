@@ -94,11 +94,6 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
         return "prefill"
 
     # --- 功能函数 ---
-    def metadata_config_key(self):
-        # The wrappers are planned for these fields.
-        c = self.att_config
-        return c.num_heads, c.num_kv_heads, c.head_dim, c.dtype, c.kv_quant
-
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
         if workspace_bytes <= 0:

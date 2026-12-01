@@ -48,10 +48,6 @@ class FlashMLASWAPrefillBackend(AttentionBackend[SWASparseMLAAttConfig, FlashMLA
         return "prefill"
 
     # --- 功能函数 ---
-    def metadata_config_key(self) -> int:
-        # Layers with one compress ratio share the scheduler metadata of their kernel calls.
-        return self.att_config.compress_ratio
-
     def build_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASWAMetadata:
         """Prepare scheduler objects whose GPU planning runs at the first kernel call."""
         import flash_mla

@@ -156,11 +156,6 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
         return "decode"
 
     # --- 功能函数 ---
-    def metadata_config_key(self):
-        # The split schedule's kernel config depends on these.
-        c = self.att_config
-        return c.num_heads, c.kv_lora_rank, c.qk_rope_head_dim, c.dtype
-
     def build_att_metadata(self, infer_state: InferStateInfo) -> TritonMLADecodeMetadata:
         """Compute the split schedule from the current b_seq_len, shared by every layer of the step.
 

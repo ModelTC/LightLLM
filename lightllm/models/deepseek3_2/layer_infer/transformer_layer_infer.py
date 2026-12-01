@@ -120,7 +120,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             infer_state.att_state_role, "prefill", self.layer_num_
         )
         return backend.forward(
-            infer_state.att_metadata[backend.metadata_group_key],
+            infer_state.att_metadata[backend.att_config],
             inputs,
             out=out,
         )
@@ -156,7 +156,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             infer_state.att_state_role, "decode", self.layer_num_
         )
         return backend.forward(
-            infer_state.att_metadata[backend.metadata_group_key],
+            infer_state.att_metadata[backend.att_config],
             inputs,
             out=torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device),
         )

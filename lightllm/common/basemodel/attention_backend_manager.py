@@ -36,15 +36,15 @@ class AttentionBackendManager:
     The main model creates one manager and its drafts share it, as with AttentionStateManager. Roles
     (main, draft0 .. draft35) keep their own backends: identical AttConfigs share an instance within
     a role, never across roles, because each instance owns its role's cross-step storage. Each phase's
-    metadata groups hold the representative instance of each metadata_group_key.
+    groups hold the one backend built for each AttConfig.
     """
 
     def __init__(self):
         # (device, name, dtype) -> requested size -> buffer, shared by main and drafts.
         self._workspace_buffers: dict[tuple, dict[int, torch.Tensor]] = {}
         self._workspace_lock = threading.Lock()
-        # By role and phase: the backend that builds each metadata_group_key's metadata.
-        self.group_backends: dict[str, dict[str, dict[tuple, AttentionBackend]]] = {}
+        # By role and phase: the backend built for each AttConfig.
+        self.group_backends: dict[str, dict[str, dict[Any, AttentionBackend]]] = {}
         self._layer_backends: dict[tuple[str, str, int], AttentionBackend] = {}
 
     def register_backends(self, model: TpPartBaseModel) -> None:
@@ -58,18 +58,23 @@ class AttentionBackendManager:
             raise RuntimeError(f"attention backends of {role} are already registered")
         args = model.args
         states = model.att_state_manager
+        grouped: dict[str, dict[Any, list[int]]] = {phase: {} for phase in selector.PHASES}
         groups = self.group_backends[role] = {phase: {} for phase in selector.PHASES}
         if not (states.get_full_attention_states(role) or states.get_bounded_attention_states(role)):
             return
-        selection = selector.BackendSelector(args)
         for layer in model.layers_infer:
             config = layer.attention_config(model)
             for phase, att_config in (("prefill", config.prefill), ("decode", config.decode)):
                 if att_config is None:
                     continue
-                backend = selection.select(att_config, phase)
-                self._layer_backends[role, phase, layer.layer_num_] = backend
-                groups[phase].setdefault(backend.metadata_group_key, backend)
+                grouped[phase].setdefault(att_config, []).append(layer.layer_num_)
+        selection = selector.BackendSelector(args)
+        for phase, layers_by_config in grouped.items():
+            for att_config, layer_ids in layers_by_config.items():
+                backend = selection.select(att_config=att_config, phase=phase)
+                groups[phase][att_config] = backend
+                for layer_id in layer_ids:
+                    self._layer_backends[role, phase, layer_id] = backend
 
         for phase, phase_groups in groups.items():
             if phase_groups:
@@ -101,8 +106,8 @@ class AttentionBackendManager:
                 buffers[numel] = buffer
             return buffer
 
-    def create_att_metadata_by_group(self, infer_state: InferStateInfo) -> dict[tuple, Any]:
-        """Build this microbatch's metadata by metadata_group_key for the layers of its role and phase."""
+    def create_att_metadata_by_group(self, infer_state: InferStateInfo) -> dict[Any, Any]:
+        """Build this microbatch's metadata, one entry per AttConfig of its role and phase."""
         role = infer_state.att_state_role
         groups = self.group_backends[role]["prefill" if infer_state.is_prefill else "decode"]
         if not groups:

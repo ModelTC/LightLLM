@@ -88,8 +88,7 @@ def gqa(**fields) -> GQAAttConfig:
     return GQAAttConfig(**{"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "dtype": torch.bfloat16, **fields})
 
 
-def test_triton_layers_share_one_group_across_att_configs(monkeypatch):
-    # Gemma4-like: layers differ in head_dim and window, but Triton's metadata preparation ignore the AttConfig.
+def test_different_att_configs_build_separate_metadata(monkeypatch):
     model = fake_model()
     sliding_config = gqa(sliding_window=(511, 0))
     full_config = LayerAttentionConfig(gqa(head_dim=128), gqa(head_dim=128))
@@ -109,9 +108,9 @@ def test_triton_layers_share_one_group_across_att_configs(monkeypatch):
         assert representative is not other
         state = step(is_prefill)
         state.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(state)
-        assert list(state.att_metadata) == [representative.metadata_group_key]
-        assert state.att_metadata[representative.metadata_group_key] is state.att_metadata[other.metadata_group_key]
-    assert prepared_by == list(sliding)
+        assert set(state.att_metadata) == {representative.att_config, other.att_config}
+        assert state.att_metadata[representative.att_config] is not state.att_metadata[other.att_config]
+    assert prepared_by == [sliding[0], full[0], sliding[1], full[1]]
 
 
 @pytest.mark.parametrize("prefill", [True, False])
@@ -124,10 +123,10 @@ def test_layer_attention_state_belongs_to_its_microbatch(prefill):
     second = step(prefill)
     second.microbatch_index = 1
     second.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(second)
-    state = first.att_metadata[backend.metadata_group_key]
-    assert state is not second.att_metadata[backend.metadata_group_key]
+    state = first.att_metadata[backend.att_config]
+    assert state is not second.att_metadata[backend.att_config]
     assert state.b_req_idx is first.b_req_idx
-    assert second.att_metadata[backend.metadata_group_key].b_req_idx is second.b_req_idx
+    assert second.att_metadata[backend.att_config].b_req_idx is second.b_req_idx
 
 
 def test_flashinfer_layers_with_different_head_dims_form_separate_groups():
@@ -138,8 +137,8 @@ def test_flashinfer_layers_with_different_head_dims_form_separate_groups():
     assert all(len(backend_types(model, phase)) == 2 for phase in selector.PHASES)
 
 
-@pytest.mark.parametrize("backend, groups", [("flashinfer", 2), ("fa3", 1), ("triton", 1)])
-def test_mla_layers_group_by_metadata_configuration(backend, groups):
+@pytest.mark.parametrize("backend", ["flashinfer", "fa3", "triton"])
+def test_mla_layers_with_different_scales_form_separate_groups(backend):
     from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
 
     def mla(scale):
@@ -151,7 +150,7 @@ def test_mla_layers_group_by_metadata_configuration(backend, groups):
 
     model = fake_model(llm_prefill_att_backend=[backend], llm_decode_att_backend=[backend])
     register_layers(model, *(LayerAttentionConfig(*mla(scale)) for scale in (0.1, 0.1, 0.2)))
-    assert all(len(backend_types(model, phase)) == groups for phase in selector.PHASES)
+    assert all(len(backend_types(model, phase)) == 2 for phase in selector.PHASES)
 
 
 def test_sparse_mla_metadata_follow_the_layer_selection():
@@ -163,8 +162,6 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
         fields = {"num_heads": 64, "kv_lora_rank": 512, "qk_rope_head_dim": 0, "softmax_scale": 0.1, **fields}
         return SparseMLAAttConfig(dtype=torch.bfloat16, **fields)
 
-    backend = FA3SparseMLADecodeBackend(config(topk=2048, kpool=4, causal=False))
-    assert backend.metadata_group_key[1] == (2048, 4, False)
     with pytest.raises(NotImplementedError, match="topk"):
         FA3SparseMLADecodeBackend(config())
     # 2048 pooled entries plus at most three kpool remainder entries bound the direct decode window.
@@ -262,11 +259,8 @@ def fake_backend(backend_name, *, sync=False):
             return sync
 
         # --- 功能函数 ---
-        def metadata_config_key(self):
-            return self.att_config.key
-
         def init_runtime(self, infer_state):
-            created.append((backend_name, self.metadata_group_key[1]))
+            created.append((backend_name, self.att_config.key))
             self.prepared_batches = []
 
         def build_att_metadata(self, infer_state):
@@ -351,30 +345,30 @@ def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
     prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
     # A prefill-only node never creates decode runtime buffers.
     assert sorted(created) == [("fake_prefill", 1), ("fake_prefill", 2)]
-    assert set(prefill.att_metadata) == {first_prefill.metadata_group_key, second_prefill.metadata_group_key}
-    assert (
-        prefill.att_metadata[first_prefill.metadata_group_key]
-        is not prefill.att_metadata[second_prefill.metadata_group_key]
-    )
+    assert set(prefill.att_metadata) == {first_prefill.att_config, second_prefill.att_config}
+    assert prefill.att_metadata[first_prefill.att_config] is not prefill.att_metadata[second_prefill.att_config]
     # Every group's backend saw the same batch, built once for the step.
     batches = {id(args.batch) for args in prefill.att_metadata.values()}
     assert len(batches) == 1
 
     decode = step(prefill=False)
     decode.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(decode)
-    first_metadata = decode.att_metadata[first_decode.metadata_group_key]
+    first_metadata = decode.att_metadata[first_decode.att_config]
     assert first_decode is not second_decode
-    assert first_metadata is decode.att_metadata[second_decode.metadata_group_key]
+    assert first_metadata is not decode.att_metadata[second_decode.att_config]
     overlap = step(prefill=False, batch_size=3)
     overlap.microbatch_index = 1
     overlap.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(overlap)
-    assert (
-        overlap.att_metadata[first_decode.metadata_group_key] is overlap.att_metadata[second_decode.metadata_group_key]
-    )
-    assert overlap.att_metadata[first_decode.metadata_group_key].batch.microbatch_index == 1
-    assert decode.att_metadata[first_decode.metadata_group_key] is first_metadata
+    assert overlap.att_metadata[first_decode.att_config] is not overlap.att_metadata[second_decode.att_config]
+    assert overlap.att_metadata[first_decode.att_config].batch.microbatch_index == 1
+    assert decode.att_metadata[first_decode.att_config] is first_metadata
     assert first_metadata.batch.batch_size == 2
-    assert sorted(created) == [("fake_decode", 1), ("fake_prefill", 1), ("fake_prefill", 2)]
+    assert sorted(created) == [
+        ("fake_decode", 1),
+        ("fake_decode", 1),
+        ("fake_prefill", 1),
+        ("fake_prefill", 2),
+    ]
     assert model.attention_backend_manager.requires_cpu_cache_sync
 
 
@@ -390,7 +384,7 @@ def test_decode_only_layers_build_no_prefill_att_state(model_with_fake_backends)
 
     decode = step(prefill=False)
     decode.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(decode)
-    assert set(decode.att_metadata) == {decode_backend.metadata_group_key} and created == [("fake_decode", 1)]
+    assert set(decode.att_metadata) == {decode_backend.att_config} and created == [("fake_decode", 1)]
 
 
 def test_identical_configs_share_one_backend():
@@ -431,7 +425,7 @@ def test_roles_share_the_manager_but_not_backend_instances():
     state = step(prefill=False)
     state.att_state_role = "draft0"
     state.att_metadata = manager.create_att_metadata_by_group(state)
-    assert list(state.att_metadata) == [draft_decode.metadata_group_key]
+    assert list(state.att_metadata) == [draft_decode.att_config]
 
 
 @pytest.mark.parametrize(
