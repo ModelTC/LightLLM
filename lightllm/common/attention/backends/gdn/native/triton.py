@@ -156,9 +156,7 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
 
     @classmethod
     def check_att_config_supported(cls, att_config: GDNAttConfig) -> None:
-        if att_config.use_ssm_replay != cls.use_ssm_replay:
-            state = "replay" if att_config.use_ssm_replay else "native"
-            raise NotImplementedError(f"{cls.name} does not run over {state} state")
+        _check_state(cls=cls, att_config=att_config)
 
     @classmethod
     def metadata_config_key(cls, att_config: GDNAttConfig):
@@ -233,9 +231,7 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
 
     @classmethod
     def check_att_config_supported(cls, att_config: GDNAttConfig) -> None:
-        if att_config.use_ssm_replay != cls.use_ssm_replay:
-            state = "replay" if att_config.use_ssm_replay else "native"
-            raise NotImplementedError(f"{cls.name} does not run over {state} state")
+        _check_state(cls=cls, att_config=att_config)
 
     @classmethod
     def metadata_config_key(cls, att_config: GDNAttConfig):
@@ -299,3 +295,10 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
                 out=out.view(values.shape),
             )
         return out
+
+
+def _check_state(cls, att_config: GDNAttConfig) -> None:
+    """Reject an AttConfig whose state layout (native or replay) differs from the backend's."""
+    if att_config.use_ssm_replay != cls.use_ssm_replay:
+        state = "replay" if att_config.use_ssm_replay else "native"
+        raise NotImplementedError(f"{cls.name} does not run over {state} state")
