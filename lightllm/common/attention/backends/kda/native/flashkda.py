@@ -11,7 +11,7 @@ import torch
 
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
 from .. import KDAAttConfig, KDAAttInputs
-from ..flashkda import load_flash_kda_fwd
+from ..flashkda import import_flash_kda_fwd
 from ..utils import KDAPrefillMetadata, _check_state, _prefill
 
 if TYPE_CHECKING:
@@ -39,8 +39,6 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
             raise RuntimeError("FlashKDA requires CUDA")
         if torch.cuda.get_device_capability() != (9, 0):
             raise RuntimeError("FlashKDA requires an SM90 GPU")
-        from ..flashkda import import_flash_kda_fwd
-
         import_flash_kda_fwd()
 
     @classmethod
@@ -48,11 +46,7 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
         return att_config.use_ssm_replay, att_config.state_draft_capacity
 
     def init_runtime(self, infer_state: InferStateInfo) -> None:
-        config = self.att_config
-        fwd = load_flash_kda_fwd(requested=config.prefill_kernel, dtype=config.dtype, ssm_dtype=config.ssm_dtype)
-        if fwd is None:
-            raise RuntimeError("FlashKDA kernel is not available")
-        self.flash_kda_fwd = fwd
+        self.flash_kda_fwd = import_flash_kda_fwd()
 
     def build_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
         config, req, cu = self.att_config, infer_state.b_req_idx, infer_state.b1_cu_q_seq_len

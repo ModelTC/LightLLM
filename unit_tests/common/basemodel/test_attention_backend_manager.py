@@ -193,10 +193,8 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
     from lightllm.common.attention.backends.kda.replay.flashkda import ReplayFlashKDAPrefillBackend
     from lightllm.common.attention.backends.kda.replay.triton import ReplayKDAPrefillBackend
 
-    requests = []
-    monkeypatch.setattr(
-        kda_flashkda, "load_flash_kda_fwd", lambda requested, **kwargs: requests.append((requested, kwargs)) or "fwd"
-    )
+    loaded = []
+    monkeypatch.setattr(kda_flashkda, "import_flash_kda_fwd", lambda: loaded.append("fwd") or "fwd")
     config = KDAAttConfig(
         4,
         128,
@@ -224,10 +222,10 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
     )
     assert att_metadata.ssm_idx.tolist() == (req * (1 if replay else 3)).tolist()
     if prefill_kernel == "triton":
-        assert requests == []
+        assert loaded == []
         assert att_metadata.flash_kda_fwd is None
     else:
-        assert requests == [(prefill_kernel, {"dtype": torch.bfloat16, "ssm_dtype": torch.bfloat16})]
+        assert loaded == ["fwd"]
         assert backend.flash_kda_fwd == "fwd"
         assert att_metadata.flash_kda_fwd == "fwd"
 
