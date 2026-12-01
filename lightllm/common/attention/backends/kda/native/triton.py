@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
+from lightllm.common.attention.backend import AttentionBackend
 from lightllm.common.attention.backends.gdn.native.triton import (
     RecurrentDecodeMetadata,
     build_recurrent_decode_metadata,
@@ -58,7 +58,7 @@ class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAt
         att_inputs: KDAAttInputs,
         *,
         out: Optional[torch.Tensor],
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Return the chunk output, writing it into out when given; update the conv and SSM states in place."""
         from lightllm.common.attention.kernels.kda.causal_conv1d_qkv import (
@@ -119,7 +119,7 @@ class TritonKDADecodeBackend(AttentionBackend[KDAAttConfig, RecurrentDecodeMetad
         att_inputs: KDAAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out [rows, num_heads, head_dim]; update the conv and SSM states in place."""
         from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda_decode import (

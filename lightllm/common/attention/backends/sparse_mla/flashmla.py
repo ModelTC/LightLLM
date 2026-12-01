@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
+from lightllm.common.attention.backend import AttentionBackend
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
@@ -132,7 +132,7 @@ class FlashMLASparsePrefillBackend(
         att_inputs: SparseMLAPrefillAttInputs,
         *,
         out: Optional[torch.Tensor] = None,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Return [query_tokens, num_heads, kv_lora_rank], filling out if supplied.
 
@@ -249,7 +249,7 @@ class FP8SparseMLADecodeBackend(
         att_inputs: SparseMLADecodeAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out with q_nope's shape; each request has one query row."""
         import flash_mla

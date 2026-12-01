@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import triton
 
-from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
+from lightllm.common.attention.backend import AttentionBackend
 from lightllm.utils.envs_utils import enable_env_vars
 from lightllm.utils.log_utils import init_logger
 from . import GQAAttConfig, GQAAttInputs
@@ -302,7 +302,7 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
         att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out with q's shape, dtype and device.
 
@@ -379,7 +379,7 @@ class FA3GQADecodeBackend(FA3GQAPrefillBackend):
         att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out with q's shape; layout rules match prefill.
 

@@ -6,7 +6,6 @@ from typing import Optional
 
 import torch
 
-from lightllm.common.attention.backend import TensorAllocator
 from lightllm.common.attention.backends.gdn.native.triton import RecurrentDecodeMetadata
 from .. import KDAAttInputs
 from ..native.triton import (
@@ -38,7 +37,7 @@ class ReplayKDAPrefillBackend(KDAPrefillBackend):
         att_inputs: KDAAttInputs,
         *,
         out: Optional[torch.Tensor],
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Like native prefill, but replay state keeps the raw q/k, so they are not L2-normalized."""
         config = self.att_config
@@ -91,7 +90,7 @@ class ReplayKDADecodeBackend(TritonKDADecodeBackend):
         att_inputs: KDAAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out [rows, num_heads, head_dim]; update the conv state and append history.
 

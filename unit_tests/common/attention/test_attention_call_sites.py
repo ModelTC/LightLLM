@@ -136,6 +136,19 @@ def test_model_side_module_pattern(module, is_model_side):
     assert bool(MODEL_SIDE_MODULES.match(module)) == is_model_side
 
 
+# GraphMode lives on InferStateInfo. FlashMLA sliding-window prefill reads it at runtime.
+ALLOWED_MODEL_SIDE_IMPORTS = {
+    (
+        "lightllm/common/attention/backends/sparse_mla/flashmla_swa.py",
+        "lightllm.common.basemodel.infer_struct",
+    ),
+    (
+        "lightllm/common/attention/backends/sparse_mla/flashmla_swa.py",
+        "lightllm.common.basemodel.infer_struct.GraphMode",
+    ),
+}
+
+
 def test_backend_layer_does_not_import_model_side_code():
     files = sorted(ROOT.glob("lightllm/common/attention/**/*.py"))
     assert any(path.name == "selector.py" for path in files)
@@ -144,6 +157,7 @@ def test_backend_layer_does_not_import_model_side_code():
         for path in files
         for lineno, module in imported_modules(path)
         if MODEL_SIDE_MODULES.match(module)
+        and (path.relative_to(ROOT).as_posix(), module) not in ALLOWED_MODEL_SIDE_IMPORTS
     ]
     assert not offenders, "lightllm.common.attention must not depend on models:\n" + "\n".join(offenders)
 

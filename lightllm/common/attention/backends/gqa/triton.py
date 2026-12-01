@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
+from lightllm.common.attention.backend import AttentionBackend
 from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
@@ -139,7 +139,7 @@ class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMet
         att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out, with q's shape, dtype and device.
 
@@ -286,7 +286,7 @@ class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetad
         att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out, with q's shape, dtype and device.
 

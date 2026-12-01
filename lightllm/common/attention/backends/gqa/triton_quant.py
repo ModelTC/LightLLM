@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
+from lightllm.common.attention.backend import AttentionBackend
 from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
@@ -124,7 +124,7 @@ class TritonQuantGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonQuantGQA
         att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Dequantize the batch's KV into alloc_func scratch, then run contiguous-KV prefill into out."""
         from lightllm.common.attention.kernels.gqa.bf16.prefill.context_flashattention_nopad import (
@@ -230,7 +230,7 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
         att_inputs: GQAAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out with q's shape; scratch uses alloc_func."""
         config = self.att_config

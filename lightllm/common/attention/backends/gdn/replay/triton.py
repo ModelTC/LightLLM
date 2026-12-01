@@ -6,7 +6,6 @@ from typing import Optional
 
 import torch
 
-from lightllm.common.attention.backend import TensorAllocator
 from .. import GDNAttInputs, _split_qkv
 from ..native.triton import (
     RecurrentDecodeMetadata,
@@ -51,7 +50,7 @@ class ReplayGDNDecodeBackend(TritonGDNDecodeBackend):
         att_inputs: GDNAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out [rows, num_v_heads, v_head_dim]; update the conv state and append history.
 

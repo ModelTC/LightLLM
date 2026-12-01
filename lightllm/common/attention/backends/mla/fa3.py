@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
+from lightllm.common.attention.backend import AttentionBackend
 from ..gqa.fa3 import FA3DecodeMetadata, build_fa3_decode_metadata, FA3_CPU_CACHE_SYNC
 from . import (
     MLADecodeAttConfig,
@@ -71,7 +71,7 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMe
         att_inputs: MLAPrefillAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out [query_tokens, num_heads, v_head_dim]; keys are expanded into alloc_func scratch.
 
@@ -134,7 +134,7 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
         att_inputs: MLADecodeAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out with q_nope's shape. The rotary part is FA3's q/k and the latent part its qv/v."""
         from lightllm.utils.sgl_utils import flash_attn_with_kvcache

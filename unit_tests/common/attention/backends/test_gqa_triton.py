@@ -5,7 +5,6 @@ from typing import Iterator
 import pytest
 import torch
 
-from lightllm.common.attention.backend import TensorAllocator
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
 from lightllm.common.attention.backends.gqa.triton import TritonGQADecodeBackend, TritonGQAPrefillBackend
@@ -16,7 +15,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is r
 
 
 @pytest.fixture(params=["torch", "serving"])
-def allocator(request: pytest.FixtureRequest) -> Iterator[TensorAllocator]:
+def allocator(request: pytest.FixtureRequest) -> Iterator:
     if request.param == "torch":
         yield torch.empty
         return

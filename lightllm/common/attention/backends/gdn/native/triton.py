@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
+from lightllm.common.attention.backend import AttentionBackend
 from .. import GDNAttConfig, GDNAttInputs, _split_qkv
 
 if TYPE_CHECKING:
@@ -189,7 +189,7 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
         att_inputs: GDNAttInputs,
         *,
         out: Optional[torch.Tensor],
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Return the chunk output, copying into out if supplied, and update the conv and SSM states in place."""
         from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_fn
@@ -264,7 +264,7 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
         att_inputs: GDNAttInputs,
         *,
         out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
+        alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Fill and return out [rows, num_v_heads, v_head_dim]; update the conv and SSM states in place."""
         config = self.att_config
