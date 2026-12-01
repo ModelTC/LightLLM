@@ -1,4 +1,4 @@
-from lightllm.common.basemodel.attention_backend_manager import LayerAttentionConfig
+from lightllm.common.attention.attention_backend_manager import LayerAttentionConfig
 from lightllm.models.bloom.layer_infer.transformer_layer_infer import BloomTransformerLayerInfer
 
 

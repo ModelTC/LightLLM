@@ -1,5 +1,5 @@
 from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.basemodel.attention_backend_manager import LayerAttentionConfig
+from lightllm.common.attention.attention_backend_manager import LayerAttentionConfig
 import torch
 from typing import TYPE_CHECKING, Any
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo

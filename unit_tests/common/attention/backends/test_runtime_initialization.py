@@ -14,8 +14,8 @@ from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecod
 from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
 from lightllm.common.attention.backends.mla.fa3 import FA3MLADecodeBackend
 from lightllm.common.attention.backends.mla.flashinfer import FlashInferMLADecodeBackend, FlashInferMLAPrefillBackend
-from lightllm.common.basemodel import attention_backend_manager
-from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention import attention_backend_manager
+from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
 from unit_tests.common.attention.backends.attention_runner import init_backend
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from lightllm.common.attention.backends.gqa import flashinfer as gqa_flashinfer

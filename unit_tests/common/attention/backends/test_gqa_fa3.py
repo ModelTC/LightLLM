@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
 
 from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
 from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig, GQAAttInputs

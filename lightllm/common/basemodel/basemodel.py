@@ -43,7 +43,7 @@ from lightllm.utils.torch_memory_saver_utils import (
     TorchMemorySaverWrapper,
     MemoryTag,
 )
-from .attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
 
 if TYPE_CHECKING:
     from easydict import EasyDict

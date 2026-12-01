@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from lightllm.common.basemodel.cuda_graph import CudaGraph
-from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.backends.gqa import GQAAttConfig
 from lightllm.common.attention.backends.gqa.triton import TritonGQAPrefillBackend

@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
 from lightllm.models import get_model_class
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from lightllm.models.deepseek_v41.infer_struct import DeepseekV41InferStateInfo

@@ -9,7 +9,7 @@ import torch
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention.backends.gqa.fa3 import FA3DecodeMetadata, FA3GQAPrefillMetadata
 from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQAMetadata
-from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from unit_tests.common.att_resources.model_helpers import rebuild_full_state

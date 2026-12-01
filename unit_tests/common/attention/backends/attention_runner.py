@@ -8,7 +8,7 @@ import torch
 
 from lightllm.common.attention.backend import AttentionBuildInfo
 from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttInputs
-from lightllm.common.basemodel.attention_backend_manager import (
+from lightllm.common.attention.attention_backend_manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
 )
