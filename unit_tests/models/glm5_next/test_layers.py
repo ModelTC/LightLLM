@@ -189,8 +189,8 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
         args=SimpleNamespace(llm_kv_type="None"),
     )
     spec = layer.attention_config(model)
-    prefill = selector.select(spec.prefill, "prefill", spec.prefill_backend_name)
-    decode = selector.select(spec.decode, "decode", spec.decode_backend_name)
+    prefill = selector.select(spec.prefill, "prefill", "auto")
+    decode = selector.select(spec.decode, "decode", "auto")
     assert (type(prefill), type(decode)) == (FlashMLASparsePrefillBackend, FA3SparseMLADecodeBackend)
     backends = {"prefill": prefill, "decode": decode}
     state.attention_backend_manager = SimpleNamespace(get_backend=lambda role, phase, layer_id: backends[phase])

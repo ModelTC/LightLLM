@@ -28,10 +28,6 @@ class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAt
     def check_att_config_supported(self, att_config: KDAAttConfig) -> None:
         _check_state(backend=self, att_config=att_config)
 
-    @classmethod
-    def metadata_config_key(cls, att_config: KDAAttConfig):
-        return att_config.use_ssm_replay, att_config.state_draft_capacity
-
     # --- 属性 ---
     @property
     def name(self) -> str:
@@ -45,6 +41,10 @@ class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAt
     use_ssm_replay = False
 
     # --- 功能函数 ---
+    def metadata_config_key(self):
+        config = self.att_config
+        return config.use_ssm_replay, config.state_draft_capacity
+
     def build_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
         return build_kda_prefill_metadata(
             att_config=self.att_config,
@@ -94,10 +94,6 @@ class TritonKDADecodeBackend(AttentionBackend[KDAAttConfig, RecurrentDecodeMetad
     def check_att_config_supported(self, att_config: KDAAttConfig) -> None:
         _check_state(backend=self, att_config=att_config)
 
-    @classmethod
-    def metadata_config_key(cls, att_config: KDAAttConfig):
-        return att_config.use_ssm_replay
-
     # --- 属性 ---
     @property
     def name(self) -> str:
@@ -110,6 +106,9 @@ class TritonKDADecodeBackend(AttentionBackend[KDAAttConfig, RecurrentDecodeMetad
     use_ssm_replay = False
 
     # --- 功能函数 ---
+    def metadata_config_key(self):
+        return self.att_config.use_ssm_replay
+
     def build_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
         return build_recurrent_decode_metadata(self, infer_state)
 

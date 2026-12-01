@@ -16,7 +16,7 @@ Each type is named for how long it lives:
 - AttInputs: the tensors of one attention call.
 
 In each phase, one backend instance creates metadata for the layers whose metadata_group_key matches: the
-backend class plus metadata_config_key(att_config). That instance sets up its storage on first use and
+backend class plus metadata_config_key(). That instance sets up its storage on first use and
 keeps the storage CUDA graphs read.
 
 Attention metadata is built every step, including CUDA graph replay steps. The caller writes the KV cache
@@ -57,11 +57,6 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         the GPU, and a short kernel run. Triton keeps this empty.
         """
 
-    @classmethod
-    def metadata_config_key(cls, att_config: AttConfig) -> Any:
-        """Config fields read by init_runtime and build_att_metadata; equal keys share metadata."""
-        return None
-
     # --- 构造函数 ---
     def __init__(self, att_config: AttConfig) -> None:
         self.check_att_config_supported(att_config)
@@ -88,9 +83,13 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
 
     @cached_property
     def metadata_group_key(self) -> tuple:
-        return type(self), self.metadata_config_key(self.att_config)
+        return type(self), self.metadata_config_key()
 
     # --- 功能函数 ---
+    def metadata_config_key(self) -> Any:
+        """Config fields read by init_runtime and build_att_metadata; equal keys share metadata."""
+        return None
+
     def create_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
         """Create this phase's shared metadata for one microbatch, setting up storage on first use."""
         if not self._runtime_initialized:

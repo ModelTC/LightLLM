@@ -206,8 +206,8 @@ class BackendSelector:
         if args.enable_ep_moe:
             logger.info("Expert parallelism with MoE enabled, excluding flashinfer from auto-selection")
 
-    def select(self, att_config: Any, phase: str, required_backend_name: Optional[str] = None) -> AttentionBackend:
-        backend_name = required_backend_name or requested_backend_name(self.args, phase, att_config)
+    def select(self, att_config: Any, phase: str) -> AttentionBackend:
+        backend_name = requested_backend_name(self.args, phase, att_config)
         key = (phase, att_config, backend_name)
         if key not in self._selection_cache:
             self._selection_cache[key] = select(

@@ -235,10 +235,6 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
 
         raise_unless_available(*_validate_fa3())
 
-    @classmethod
-    def metadata_config_key(cls, att_config: GQAAttConfig):
-        return att_config.kv_quant
-
     # --- 构造函数 ---
     def __init__(self, att_config: GQAAttConfig) -> None:
         super().__init__(att_config)
@@ -264,6 +260,9 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
         return FA3_CPU_CACHE_SYNC
 
     # --- 功能函数 ---
+    def metadata_config_key(self):
+        return self.att_config.kv_quant
+
     def init_runtime(self, infer_state: InferStateInfo) -> None:
         self.page_size = infer_state.page_size
         if self.att_config.kv_quant is not None:

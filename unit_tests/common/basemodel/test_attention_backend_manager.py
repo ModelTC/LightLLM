@@ -248,11 +248,6 @@ created = []
 
 def fake_backend(backend_name, *, sync=False):
     class Backend(FakeBackend):
-        # --- 类方法 ---
-        @classmethod
-        def metadata_config_key(cls, att_config):
-            return att_config.key
-
         # --- 属性 ---
         @property
         def name(self) -> str:
@@ -267,6 +262,9 @@ def fake_backend(backend_name, *, sync=False):
             return sync
 
         # --- 功能函数 ---
+        def metadata_config_key(self):
+            return self.att_config.key
+
         def init_runtime(self, infer_state):
             created.append((backend_name, self.metadata_group_key[1]))
             self.prepared_batches = []
@@ -395,23 +393,17 @@ def test_decode_only_layers_build_no_prefill_att_state(model_with_fake_backends)
     assert set(decode.att_metadata) == {decode_backend.metadata_group_key} and created == [("fake_decode", 1)]
 
 
-def test_layer_override_is_independent_for_identical_configs():
-    model = fake_model(llm_prefill_att_backend=["fa3"], llm_decode_att_backend=["fa3"])
+def test_identical_configs_share_one_backend():
+    model = fake_model()
     config = gqa()
-    pinned, default, prefill_pinned, decode_pinned = register_layers(
+    first, second = register_layers(
         model,
-        LayerAttentionConfig(config, config, prefill_backend_name="triton", decode_backend_name="triton"),
         LayerAttentionConfig(config, config),
-        LayerAttentionConfig(config, config, prefill_backend_name="triton"),
-        LayerAttentionConfig(config, config, decode_backend_name="triton"),
+        LayerAttentionConfig(config, config),
     )
-    assert prefill_pinned == (pinned[0], default[1])
-    assert decode_pinned == (default[0], pinned[1])
+    assert first == second
     for phase in selector.PHASES:
-        assert [backend.name.fget(None) for backend in backend_types(model, phase)] == [
-            f"triton_gqa_{phase}",
-            f"fa3_gqa_{phase}",
-        ]
+        assert [backend.name.fget(None) for backend in backend_types(model, phase)] == [f"triton_gqa_{phase}"]
 
 
 def test_models_without_layers_build_no_att_state(model_with_fake_backends):

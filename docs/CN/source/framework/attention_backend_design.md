@@ -80,7 +80,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 `AttentionBackend` 实例提供创建本步状态的 `create_att_metadata` 和计算本层输出的 `forward`。
 
 - 实例属性 `name` 是实现名，`phase` 是运行阶段（`"prefill"` 或 `"decode"`）。选择器只把 backend 绑定到它声明的阶段，注册表登记到错误阶段时抛出 `TypeError`。
-- `metadata_config_key(att_config)` 声明哪些配置会改变本步准备工作。运行时用 `(backend 类, metadata_config_key)` 作为 `metadata_group_key`，prefill 和 decode 各有自己的状态表。
+- `metadata_config_key()` 声明哪些配置会改变本步准备工作。运行时用 `(backend 类, metadata_config_key())` 作为 `metadata_group_key`，prefill 和 decode 各有自己的状态表。
 - `create_att_metadata(infer_state)` 首次调用时执行 `init_runtime(infer_state)`，在实例上创建该组跨步复用的存储，随后调用 `build_att_metadata(infer_state)`。`init_runtime` 和 `build_att_metadata` 只能读取 `metadata_config_key` 包含的 `AttConfig` 字段；模型容量从 `infer_state` 读取。backend 可以保存需要的标量和缓冲区，不保存整份 `InferStateInfo`。
 - `build_att_metadata(infer_state)` 为当前 microbatch 生成一份 `AttentionMetadata`。所有持有同一 `metadata_group_key` 的层直接使用它；`forward` 所需而 `init_runtime` 才知道的值（如 page size）放在 `AttentionMetadata` 中，因为只有组的代表实例执行过 `init_runtime`。
 - `forward(att_metadata, att_inputs, ...)` 使用实例持有的 `att_config`，结合当前层的张量计算输出。
@@ -166,13 +166,13 @@ backend.forward(att_metadata, att_inputs, *, out, alloc_func=torch.empty) -> out
 - `auto` 按优先级依次尝试：backend 能以该 `AttConfig` 构造（不抛出 `NotImplementedError`），且 `check_runtime_available` 通过。先构造再检查，因为检查要启动子进程。都不满足时退回 Triton（Triton 没有机器检查）。例如 Neo 的图像 span 不被 FlashInfer 支持，会被自动跳过。
 - 显式指定的实现同样做这次机器检查。实现不存在、配置不支持或机器检查失败时，在模型加载时抛出 `ValueError`。
 - `auto` 选择时，EP MoE 排除 FlashInfer；有 MTP 时 decode 优先 FA3。显式指定的实现不受这两条自动选择规则影响。
-- 层可以用 `LayerAttentionConfig.prefill_backend_name` 和 `decode_backend_name` 分别指定实现。Bloom 和 Gemma4 的 GQA 层在两个阶段都指定 `triton`。GLM-5 和 MTP 草稿模型在稀疏 MLA 分支按格式指定实现：BF16 为 prefill `flashmla` / decode `fa3`，FP8 为 prefill `fa3` / decode `flashmla`；KDA 分支使用命令行的 `kda.prefill` / `kda.decode`。
+- 层只在 `LayerAttentionConfig` 里给出两个阶段的 `AttConfig`。实现由命令行和「哪个 backend 接受这份配置」决定，层在执行时从 `attention_backend_manager.get_backend` 取到已选好的 backend。Bloom 的 ALiBi、Gemma4 滑窗里的图像双向 attention 不被 FA3 和 FlashInfer 接受，`auto` 会落到 Triton。稀疏 MLA 的 `auto` / `flashmla_sparse` 按 cache 格式在 FlashMLA 和 FA3 之间选择：BF16 为 prefill FlashMLA、decode FA3，FP8 group64 则相反。KDA 仍由命令行的 `kda.prefill` / `kda.decode` 选择。
 
 ## 6. 分组与时序
 
 ### 6.1 分组
 
-prefill、decode 各自按 `(backend 类, backend.metadata_config_key(att_config))` 分组。例如，两层的 prefill 配置不同，但其 decode backend 和分组键相同，decode 时只准备一次参数。
+prefill、decode 各自按 `(backend 类, backend.metadata_config_key())` 分组。例如，两层的 prefill 配置不同，但其 decode backend 和分组键相同，decode 时只准备一次参数。
 
 | 模型 | 组 | 说明 |
 | --- | --- | --- |

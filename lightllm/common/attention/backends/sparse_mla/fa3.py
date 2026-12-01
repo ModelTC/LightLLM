@@ -235,10 +235,6 @@ class FA3SparseMLADecodeBackend(
 
         raise_unless_available(*_validate_fa3())
 
-    @classmethod
-    def metadata_config_key(cls, att_config: SparseMLAAttConfig):
-        return att_config.topk, att_config.kpool, att_config.causal
-
     # --- 属性 ---
     @property
     def name(self) -> str:
@@ -249,6 +245,10 @@ class FA3SparseMLADecodeBackend(
         return "decode"
 
     # --- 功能函数 ---
+    def metadata_config_key(self):
+        config = self.att_config
+        return config.topk, config.kpool, config.causal
+
     def build_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:
         """A CUDA graph step keeps the length tensors per (microbatch, batch size), rewritten in place.
 

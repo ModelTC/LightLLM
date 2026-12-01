@@ -59,8 +59,6 @@ def test_selector_reuses_instances_by_resolved_name_phase_and_config():
 
     assert decode.name == "triton_gqa_decode"
     assert selection.select(gqa(), "decode") is decode
-    assert selection.select(config, "decode", "triton") is decode
-    assert selection.select(config, "decode", "fa3").name == "fa3_gqa_decode"
     assert selection.select(config, "prefill") is not decode
     assert selection.select(gqa(head_dim=128), "decode") is not decode
     assert selector.BackendSelector(args).select(config, "decode") is not decode
@@ -89,9 +87,6 @@ def test_selector_applies_model_policy_to_auto(monkeypatch, mtp_step, ep, expect
     assert backend.name == f"{expected}_gqa_decode"
     assert selection.select(gqa(), "decode") is backend
     assert validated == [expected]
-    # Explicit requirements still take precedence over automatic selection policy.
-    assert selection.select(gqa(), "decode", "flashinfer").name == "flashinfer_gqa_decode"
-    assert validated == [expected, "flashinfer"]
 
 
 @pytest.mark.parametrize("phase", selector.PHASES)

@@ -95,12 +95,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             kpool=self.network_config_["index_kpool"],
             causal=False,
         )
-        return LayerAttentionConfig(
-            config,
-            config,
-            prefill_backend_name="fa3" if config.kv_cache_format == "fp8_group64_e8m0" else "flashmla",
-            decode_backend_name="flashmla" if config.kv_cache_format == "fp8_group64_e8m0" else "fa3",
-        )
+        return LayerAttentionConfig(config, config)
 
     def _att_norm(self, input, infer_state, layer_weight):
         return layer_weight.att_norm_weight_(input=input, eps=self.eps_, alloc_func=self.alloc_tensor)
