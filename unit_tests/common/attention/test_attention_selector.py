@@ -187,7 +187,7 @@ def test_auto_reports_all_rejected_backends():
 
 def _select_with_missing_flashqla(rank, store):
     from lightllm.common.attention.backends.gdn import GDNAttConfig
-    from lightllm.common.attention.backends.gdn.flashqla import FlashQLAGDNPrefillBackend
+    from lightllm.common.attention.backends.gdn.native.flashqla import FlashQLAGDNPrefillBackend
 
     torch.distributed.init_process_group(
         "gloo", init_method=store, rank=rank, world_size=2, timeout=timedelta(seconds=20)
@@ -368,7 +368,7 @@ def test_linear_attention_takes_triton_without_validation_and_follows_the_state_
     validated, validate = recorder(passing=())
     # FlashQLA fails validation here; Triton is taken without validating it.
     backend = selector.select(config, "prefill", "auto", validate=validate)
-    assert backend.name == "triton_gdn_prefill"
+    assert backend.name == "replay_gdn_prefill" if replay else "triton_gdn_prefill"
     assert validated == (["flashqla"] if _imports("flash_qla") else [])
     backend = selector.select(config, "decode", "auto", validate=validate)
     assert backend.name == decode
@@ -389,12 +389,15 @@ def _imports(module):
 @pytest.mark.parametrize("replay", [False, True])
 def test_flashkda_names_the_kda_backends_of_the_state_kind(monkeypatch, name, replay):
     from lightllm.common.attention.backends.kda import KDAAttConfig
-    from lightllm.common.attention.backends.kda import recurrent as kda_recurrent
+    from lightllm.common.attention.backends.kda.native import triton as kda_triton
 
     # A requested FlashKDA must load at construction; pretend it does.
-    monkeypatch.setattr(kda_recurrent, "import_flash_kda_fwd", lambda: None)
+    monkeypatch.setattr(kda_triton, "import_flash_kda_fwd", lambda: None)
     config = KDAAttConfig(4, 128, 4, -5.0, torch.bfloat16, use_ssm_replay=replay, prefill_kernel=name)
-    expected = "replay_kda_prefill" if replay else "kda_prefill"
+    if name == "flashkda":
+        expected = "replay_flashkda_prefill" if replay else "flashkda_prefill"
+    else:
+        expected = "replay_kda_prefill" if replay else "kda_prefill"
     assert selector.select(config, "prefill", name).name == expected
     with pytest.raises(ValueError, match="not available"):
         selector.select(config, "decode", "flashkda")

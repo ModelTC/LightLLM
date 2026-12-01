@@ -1,9 +1,7 @@
-"""GDN implementations: chunked Triton prefill (flashqla.py subclasses it) and decode over native or replay
-recurrent state.
+"""GDN Triton prefill and decode over native state.
 
-Replay decode appends rows to a per-layer history that the replay kernel reads from each request's
-cursor, instead of updating SSM states every token. Prefill is the regular chunked prefill with one
-SSM slot per request.
+FlashQLA prefill subclasses this prefill. Replay prefill subclasses it and only selects replay state;
+replay decode replaces forward and lives in replay/triton.py.
 """
 
 from __future__ import annotations
@@ -14,7 +12,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
-from . import GDNAttConfig, GDNAttInputs, _split_qkv
+from .. import GDNAttConfig, GDNAttInputs, _split_qkv
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -139,6 +137,8 @@ def _mtp_conv(att_config: GDNAttConfig, att_inputs: GDNAttInputs, att_metadata: 
 class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata, GDNAttInputs]):
     name = "triton_gdn_prefill"
     phase = "prefill"
+    # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
+    use_ssm_replay = False
 
     def __init__(self, att_config: GDNAttConfig) -> None:
         super().__init__(att_config)
@@ -153,6 +153,12 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
         from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import chunk_gated_delta_rule
 
         return chunk_gated_delta_rule
+
+    @classmethod
+    def _check_supported(cls, att_config: GDNAttConfig) -> None:
+        if att_config.use_ssm_replay != cls.use_ssm_replay:
+            state = "replay" if att_config.use_ssm_replay else "native"
+            raise NotImplementedError(f"{cls.name} does not run over {state} state")
 
     @classmethod
     def metadata_config_key(cls, att_config: GDNAttConfig):
@@ -292,55 +298,4 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
                 b_raw=att_inputs.b,
                 out=out.view(values.shape),
             )
-        return out
-
-
-class ReplayGDNDecodeBackend(TritonGDNDecodeBackend):
-    name = "replay_gdn_decode"
-    phase = "decode"
-    use_ssm_replay = True
-
-    def forward(
-        self,
-        att_metadata: RecurrentDecodeMetadata,
-        att_inputs: GDNAttInputs,
-        *,
-        out: torch.Tensor,
-        alloc_func: TensorAllocator = torch.empty,
-    ) -> torch.Tensor:
-        """Fill and return out [rows, num_v_heads, v_head_dim]; update the conv state and append history.
-
-        Every model layer reads the cursors of the step's start; the last model layer's call advances them.
-        """
-        from lightllm.common.attention.kernels.gdn.replayssm.replay_gdn import replay
-
-        config = self.att_config
-        assert (
-            att_inputs.replay_state is not None and att_inputs.logical_layer_id is not None
-        ), "replay decode needs replay_state"
-        if att_metadata.max_draft_tokens == 0:
-            query, key, value, a, b = _update_conv_and_pack_decode_inputs(config, att_inputs, att_metadata.conv_idx)
-        else:
-            query, key, value = _split_qkv(config, _mtp_conv(config, att_inputs, att_metadata))
-            a, b = att_inputs.a, att_inputs.b
-        query = query.view(-1, config.num_k_heads, config.k_head_dim)
-        key = key.view(-1, config.num_k_heads, config.k_head_dim)
-        value = value.view(-1, config.num_v_heads, config.v_head_dim)
-
-        state = att_inputs.replay_state
-        replay(
-            state,
-            state.storage_layer(att_inputs.logical_layer_id),
-            query,
-            key,
-            value,
-            a,
-            b,
-            att_inputs.A_log,
-            att_inputs.dt_bias,
-            att_metadata.conv_idx,
-            att_metadata.cu_seqlens,
-            out=out.view(value.shape),
-        )
-        state.finish_decode_token(att_inputs.logical_layer_id, att_metadata.conv_idx, att_metadata.cu_seqlens)
         return out

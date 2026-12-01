@@ -9,12 +9,10 @@ import pytest
 import torch
 
 from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
-from lightllm.common.attention.backends.kda.recurrent import (
-    ReplayKDADecodeBackend,
-    ReplayKDAPrefillBackend,
-    TritonKDADecodeBackend,
-    KDAPrefillBackend,
-)
+from lightllm.common.attention.backends.kda.native.flashkda import FlashKDAPrefillBackend
+from lightllm.common.attention.backends.kda.native.triton import KDAPrefillBackend, TritonKDADecodeBackend
+from lightllm.common.attention.backends.kda.replay.flashkda import ReplayFlashKDAPrefillBackend
+from lightllm.common.attention.backends.kda.replay.triton import ReplayKDADecodeBackend, ReplayKDAPrefillBackend
 from unit_tests.common.attention.backends.linear_ref import CAPACITY, KDAShape, kda_token, run_prefill_then_decode
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -103,7 +101,10 @@ def test_kda_prefill_then_speculative_decode_matches_reference(prefill, replay, 
     torch.manual_seed(13)
     family = KDAFamily(mtp_step)
     family.config = dataclasses.replace(family.config, use_ssm_replay=replay)
-    prefill_cls = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
+    if prefill == "flashkda":
+        prefill_cls = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
+    else:
+        prefill_cls = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
     decode_cls = ReplayKDADecodeBackend if replay else TritonKDADecodeBackend
     run_prefill_then_decode(
         family,

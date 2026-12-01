@@ -8,11 +8,8 @@ import torch
 
 from lightllm.common.attention import selector
 from lightllm.common.attention.backends.gdn import GDNAttConfig
-from lightllm.common.attention.backends.gdn.triton import (
-    ReplayGDNDecodeBackend,
-    TritonGDNDecodeBackend,
-    TritonGDNPrefillBackend,
-)
+from lightllm.common.attention.backends.gdn.native.triton import TritonGDNDecodeBackend, TritonGDNPrefillBackend
+from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend
 import lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk as fla_chunk
 from lightllm.models.qwen3next.config import Qwen3NextResourceConfig
 from lightllm.server.api_cli import make_argument_parser
@@ -23,7 +20,7 @@ import lightllm.utils.backend_validator as backend_validator
 @pytest.mark.parametrize("use_out", [False, True])
 def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, use_out):
     from lightllm.common.attention.backends.gdn import GDNAttConfig, GDNAttInputs
-    from lightllm.common.attention.backends.gdn.triton import GDNPrefillMetadata
+    from lightllm.common.attention.backends.gdn.native.triton import GDNPrefillMetadata
     from lightllm.common.attention.kernels.gdn import causal_conv1d, fused_gdn_gating
 
     ssm_states = torch.zeros((1, 1, 2, 2), dtype=cache_dtype)
@@ -177,11 +174,17 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(monk
     assert backend.name == "triton_gdn_prefill"
 
 
-@pytest.mark.parametrize("replay, decode", [(False, "triton_gdn_decode"), (True, "replay_gdn_decode")])
-def test_replay_state_selects_replay_decode(monkeypatch, replay, decode):
+@pytest.mark.parametrize(
+    "replay, prefill, decode",
+    [
+        (False, "flashqla_gdn_prefill", "triton_gdn_decode"),
+        (True, "replay_flashqla_gdn_prefill", "replay_gdn_decode"),
+    ],
+)
+def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decode):
     monkeypatch.setitem(sys.modules, "flash_qla", SimpleNamespace(chunk_gated_delta_rule=None))
     config = gdn_config(use_ssm_replay=replay)
-    assert selector.select(config, "prefill", "flashqla").name == "flashqla_gdn_prefill"
+    assert selector.select(config, "prefill", "flashqla").name == prefill
     assert selector.select(config, "decode", "triton").name == decode
 
 

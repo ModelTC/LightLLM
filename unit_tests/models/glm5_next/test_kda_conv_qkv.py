@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
-from lightllm.common.attention.backends.kda.recurrent import KDAPrefillMetadata, KDAPrefillBackend
+from lightllm.common.attention.backends.kda.native.triton import KDAPrefillBackend, KDAPrefillMetadata
 from unit_tests.models.glm5_next.kda_test_utils import kda_params
 from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_fn
 from lightllm.common.attention.kernels.kda.causal_conv1d_qkv import (

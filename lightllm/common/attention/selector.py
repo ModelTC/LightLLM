@@ -145,26 +145,46 @@ _REGISTRY: dict[type, Family] = {
         "gdn",
         {
             "prefill": {
-                "flashqla": (f"{_GDN}.flashqla:FlashQLAGDNPrefillBackend",),
-                "triton": (f"{_GDN}.triton:TritonGDNPrefillBackend",),
+                "flashqla": (
+                    f"{_GDN}.native.flashqla:FlashQLAGDNPrefillBackend",
+                    f"{_GDN}.replay.flashqla:ReplayFlashQLAGDNPrefillBackend",
+                ),
+                "triton": (
+                    f"{_GDN}.native.triton:TritonGDNPrefillBackend",
+                    f"{_GDN}.replay.triton:ReplayGDNPrefillBackend",
+                ),
             },
-            "decode": {"triton": (f"{_GDN}.triton:TritonGDNDecodeBackend", f"{_GDN}.triton:ReplayGDNDecodeBackend")},
+            "decode": {
+                "triton": (
+                    f"{_GDN}.native.triton:TritonGDNDecodeBackend",
+                    f"{_GDN}.replay.triton:ReplayGDNDecodeBackend",
+                )
+            },
         },
         priority={"prefill": ("flashqla", "triton"), "decode": ("triton",)},
         legacy_arg_index=1,
         skip_validation=("triton",),
     ),
-    # FlashKDA is a fast path of the KDA prefill implementations, chosen by the AttConfig's
-    # prefill_kernel; "flashkda" therefore names the same backends as "triton".
+    # Explicit flashkda is its own prefill class. auto still uses the Triton class, which mixes
+    # FlashKDA and Triton inside one prefill.
     KDAAttConfig: Family(
         "kda",
         {
             "prefill": {
-                name: (f"{_KDA}.recurrent:KDAPrefillBackend", f"{_KDA}.recurrent:ReplayKDAPrefillBackend")
-                for name in ("triton", "flashkda")
+                "triton": (
+                    f"{_KDA}.native.triton:KDAPrefillBackend",
+                    f"{_KDA}.replay.triton:ReplayKDAPrefillBackend",
+                ),
+                "flashkda": (
+                    f"{_KDA}.native.flashkda:FlashKDAPrefillBackend",
+                    f"{_KDA}.replay.flashkda:ReplayFlashKDAPrefillBackend",
+                ),
             },
             "decode": {
-                "triton": (f"{_KDA}.recurrent:TritonKDADecodeBackend", f"{_KDA}.recurrent:ReplayKDADecodeBackend")
+                "triton": (
+                    f"{_KDA}.native.triton:TritonKDADecodeBackend",
+                    f"{_KDA}.replay.triton:ReplayKDADecodeBackend",
+                )
             },
         },
         priority={"prefill": ("triton",), "decode": ("triton",)},
