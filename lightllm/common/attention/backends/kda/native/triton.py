@@ -15,7 +15,7 @@ from lightllm.common.attention.backends.gdn.native.triton import (
     build_recurrent_decode_metadata,
 )
 from .. import KDAAttConfig, KDAAttInputs
-from ..utils import KDAPrefillMetadata, _check_state, _conv_update, _prefill
+from ..utils import KDAPrefillMetadata, _check_state, _conv_update, run_triton_prefill
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -52,7 +52,6 @@ class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAt
             attn_cu_seqlens=cu,
             b_ready_cache_len=infer_state.b_ready_cache_len,
             max_q_seq_len=infer_state.max_q_seq_len,
-            flash_kda_fwd=None,
         )
 
     def forward(
@@ -80,7 +79,16 @@ class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAt
             att_metadata.max_q_seq_len,
             use_qk_l2norm=True,
         )
-        return _prefill(config, att_metadata, att_inputs, q=q, k=k, v=v, qk_normalized=True, out=out)
+        return run_triton_prefill(
+            att_config=config,
+            att_metadata=att_metadata,
+            att_inputs=att_inputs,
+            q=q,
+            k=k,
+            v=v,
+            qk_normalized=True,
+            out=out,
+        )
 
 
 class TritonKDADecodeBackend(AttentionBackend[KDAAttConfig, RecurrentDecodeMetadata, KDAAttInputs]):

@@ -17,10 +17,9 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class KDAPrefillMetadata:
-    """Packed prefill: request i's tokens start at attn_cu_seqlens[i] (int64 when FlashKDA runs), its conv
-    and SSM states are slots conv_idx[i] and ssm_idx[i], and b_ready_cache_len[i] tokens precede the
-    step. conv_cu_seqlens keeps the int32 offsets for the convolution. flash_kda_fwd is the FlashKDA
-    kernel chosen for this step, or None for Triton."""
+    """Packed prefill: request i's tokens start at attn_cu_seqlens[i], its conv and SSM states are slots
+    conv_idx[i] and ssm_idx[i], and b_ready_cache_len[i] tokens precede the step. conv_cu_seqlens keeps
+    the int32 offsets for the convolution. Triton keeps attn_cu_seqlens int32; FlashKDA uses int64."""
 
     conv_idx: torch.Tensor
     ssm_idx: torch.Tensor
@@ -28,22 +27,22 @@ class KDAPrefillMetadata:
     attn_cu_seqlens: torch.Tensor
     b_ready_cache_len: torch.Tensor
     max_q_seq_len: int
-    flash_kda_fwd: Optional[Callable]
 
 
-def _prefill(
+def run_triton_prefill(
     att_config: KDAAttConfig,
     att_metadata: KDAPrefillMetadata,
     att_inputs: KDAAttInputs,
-    q,
-    k,
-    v,
-    qk_normalized,
-    out,
-):
-    from lightllm.common.attention.kernels.kda.kda_prefill import kda_prefill
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    qk_normalized: bool,
+    out: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Run the Triton KDA chunk kernel and return the token output."""
+    from lightllm.common.attention.kernels.kda.kda_prefill import triton_kda_prefill
 
-    result = kda_prefill(
+    result = triton_kda_prefill(
         q=q,
         k=k,
         v=v,
@@ -56,7 +55,38 @@ def _prefill(
         qk_normalized=qk_normalized,
         cu_seqlens=att_metadata.attn_cu_seqlens,
         lower_bound=att_config.gate_lower_bound,
-        flash_kda_fwd=att_metadata.flash_kda_fwd,
+        out=None if out is None else out.view(v.shape),
+    )
+    return result.squeeze(0) if out is None else out
+
+
+def run_flash_prefill(
+    att_config: KDAAttConfig,
+    att_metadata: KDAPrefillMetadata,
+    att_inputs: KDAAttInputs,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    flash_kda_fwd: Callable,
+    out: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Run the FlashKDA kernel selected for this backend and return the token output."""
+    from lightllm.common.attention.kernels.kda.kda_prefill import flash_kda_prefill
+
+    result = flash_kda_prefill(
+        q=q,
+        k=k,
+        v=v,
+        raw_g=att_inputs.raw_gate.view(1, -1, att_config.num_heads, att_config.head_dim),
+        raw_beta=att_inputs.raw_beta.view(1, -1, att_config.num_heads),
+        A_log=att_inputs.A_log,
+        g_bias=att_inputs.dt_bias,
+        ssm_states=att_inputs.ssm_states,
+        state_indices=att_metadata.ssm_idx,
+        cu_seqlens=att_metadata.attn_cu_seqlens,
+        lower_bound=att_config.gate_lower_bound,
+        flash_kda_fwd=flash_kda_fwd,
+        qk_normalized=False,
         out=None if out is None else out.view(v.shape),
     )
     return result.squeeze(0) if out is None else out

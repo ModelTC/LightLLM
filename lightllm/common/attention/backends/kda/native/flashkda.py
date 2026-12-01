@@ -12,7 +12,7 @@ import torch
 from lightllm.common.attention.backend import AttentionBackend, TensorAllocator
 from .. import KDAAttConfig, KDAAttInputs
 from ..flashkda import import_flash_kda_fwd
-from ..utils import KDAPrefillMetadata, _check_state, _prefill
+from ..utils import KDAPrefillMetadata, _check_state, run_flash_prefill
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -59,7 +59,6 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
             attn_cu_seqlens=cu.to(torch.int64).contiguous(),
             b_ready_cache_len=infer_state.b_ready_cache_len,
             max_q_seq_len=infer_state.max_q_seq_len,
-            flash_kda_fwd=self.flash_kda_fwd,
         )
 
     def forward(
@@ -85,4 +84,13 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
             att_metadata.max_q_seq_len,
             use_qk_l2norm=False,
         )
-        return _prefill(config, att_metadata, att_inputs, q=q, k=k, v=v, qk_normalized=False, out=out)
+        return run_flash_prefill(
+            att_config=config,
+            att_metadata=att_metadata,
+            att_inputs=att_inputs,
+            q=q,
+            k=k,
+            v=v,
+            flash_kda_fwd=self.flash_kda_fwd,
+            out=out,
+        )

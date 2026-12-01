@@ -223,11 +223,9 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
     assert att_metadata.ssm_idx.tolist() == (req * (1 if replay else 3)).tolist()
     if prefill_kernel == "triton":
         assert loaded == []
-        assert att_metadata.flash_kda_fwd is None
     else:
         assert loaded == ["fwd"]
         assert backend.flash_kda_fwd == "fwd"
-        assert att_metadata.flash_kda_fwd == "fwd"
 
 
 class FakeAttMetadata(SimpleNamespace):

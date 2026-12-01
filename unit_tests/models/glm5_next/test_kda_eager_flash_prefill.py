@@ -122,7 +122,7 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
     # The attention state the layer's group prepares for this step.
     att_metadata = backend.create_att_metadata(infer)
     infer.att_metadata = {backend.metadata_group_key: att_metadata}
-    assert (att_metadata.flash_kda_fwd is not None) == (requested == "flashkda")
+    assert (getattr(backend, "flash_kda_fwd", None) is not None) == (requested == "flashkda")
     if graph:
         capture = InferStateInfo()
         capture.mem_pool = torch.cuda.graph_pool_handle()

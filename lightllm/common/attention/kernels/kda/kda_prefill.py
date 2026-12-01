@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""KDA chunked prefill with the Triton kernel or FlashKDA, updating the SSM states of the step's requests."""
+"""KDA chunked prefill. Triton and FlashKDA each have their own entry and update the step's SSM states."""
+
+from typing import Callable, Optional
 
 import torch
 
@@ -7,52 +9,65 @@ from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import chunk_
 from lightllm.common.attention.kernels.kda.kda_state_io import gather_kda_state, scatter_kda_state
 
 
-def kda_prefill(
-    q,
-    k,
-    v,
-    raw_g,
-    raw_beta,
-    A_log,
-    g_bias,
-    ssm_states,
-    state_indices,
-    cu_seqlens,
-    lower_bound,
-    qk_normalized,
-    flash_kda_fwd=None,
-    out=None,
-):
-    """Return the output [1, tokens, heads, dim], written into out when given (contiguous, shaped like v).
+def triton_kda_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    lower_bound: float,
+    qk_normalized: bool,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Return the Triton chunk output [1, tokens, heads, dim], written into out when given."""
+    finished = _finished_kda_prefill(q=q, v=v, out=out)
+    if finished is not None:
+        return finished
+    output, final_state = chunk_kda_with_fused_gate(
+        q=q,
+        k=k,
+        v=v,
+        raw_g=raw_g,
+        beta=raw_beta.float().sigmoid(),
+        A_log=A_log,
+        g_bias=g_bias,
+        initial_state=ssm_states[state_indices],
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=not qk_normalized,
+        cu_seqlens=cu_seqlens,
+        safe_gate=True,
+        lower_bound=lower_bound,
+        out=out,
+    )
+    ssm_states[state_indices] = final_state.to(ssm_states.dtype, copy=False)
+    return output
 
-    Both kernels write directly to out when supplied.
-    """
-    if out is not None:
-        assert (
-            out.shape == v.shape and out.dtype == v.dtype and out.is_contiguous()
-        ), "out must be contiguous, shaped like v"
-    if q.shape[1] == 0:
-        return torch.empty_like(v, memory_format=torch.contiguous_format) if out is None else out
-    if flash_kda_fwd is None:
-        output, final_state = chunk_kda_with_fused_gate(
-            q=q,
-            k=k,
-            v=v,
-            raw_g=raw_g,
-            beta=raw_beta.float().sigmoid(),
-            A_log=A_log,
-            g_bias=g_bias,
-            initial_state=ssm_states[state_indices],
-            output_final_state=True,
-            use_qk_l2norm_in_kernel=not qk_normalized,
-            cu_seqlens=cu_seqlens,
-            safe_gate=True,
-            lower_bound=lower_bound,
-            out=out,
-        )
-        ssm_states[state_indices] = final_state.to(ssm_states.dtype, copy=False)
-        return output
 
+def flash_kda_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    lower_bound: float,
+    flash_kda_fwd: Callable,
+    qk_normalized: bool,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Return the FlashKDA output [1, tokens, heads, dim]. q and k are raw; FlashKDA normalizes them."""
+    finished = _finished_kda_prefill(q=q, v=v, out=out)
+    if finished is not None:
+        return finished
     assert not qk_normalized, "FlashKDA requires raw Q/K because it applies L2 normalization internally"
     assert cu_seqlens.dtype == torch.int64
     if out is None:
@@ -77,3 +92,14 @@ def kda_prefill(
     )
     scatter_kda_state(final_state, ssm_states, state_indices, cu_seqlens)
     return out
+
+
+def _finished_kda_prefill(q: torch.Tensor, v: torch.Tensor, out: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    """Return the step output when there are no tokens. A provided out must be contiguous and shaped like v."""
+    if out is not None:
+        assert (
+            out.shape == v.shape and out.dtype == v.dtype and out.is_contiguous()
+        ), "out must be contiguous, shaped like v"
+    if q.shape[1] == 0:
+        return torch.empty_like(v, memory_format=torch.contiguous_format) if out is None else out
+    return None
