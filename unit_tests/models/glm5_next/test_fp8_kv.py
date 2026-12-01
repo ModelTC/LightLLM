@@ -7,7 +7,7 @@ import torch
 import triton
 
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
-from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
 from lightllm.common.attention.backends.sparse_mla.flashmla import (
     FP8SparseMLADecodeBackend,
     FP8SparseMLADecodeMetadata,
@@ -270,7 +270,7 @@ class _PrefillCase:
     ],
 )
 def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_type, expected):
-    from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+    from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
     from lightllm.models.glm5_next.model import Glm5NextTpPartModel
     from lightllm.models.glm5_next_mtp.model import Glm5NextMTPModel
 

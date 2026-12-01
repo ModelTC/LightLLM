@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from lightllm.common.attention.backends.gqa import GQAAttConfig
-from lightllm.common.basemodel import attention_backend_manager
+from lightllm.common.attention import attention_backend_manager
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 
 H, D = 8, 64

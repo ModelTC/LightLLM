@@ -28,7 +28,7 @@ flowchart TD
     Impl --> Kernels[lightllm/common/attention/kernels 与第三方库]
 ```
 
-依赖方向只有一个：`lightllm/common/basemodel` 和 `lightllm/models` 可以导入 `lightllm/common/attention`，反之不行。`lightllm/common/attention/**` 不导入 `InferStateInfo`、模型或 `lightllm.common.basemodel`。
+backend 和 kernel 不导入模型。`AttentionBackendManager` 放在 `lightllm/common/attention/` 根目录，负责按模型登记 backend；它只在 `TYPE_CHECKING` 里为注解引用 `TpPartBaseModel` 和 `InferStateInfo`。
 
 ### 2.1 模型层
 
@@ -231,7 +231,8 @@ sequenceDiagram
 ## 9. 目录和代码组织
 
 ```text
-lightllm/common/attention/          # 不知道模型的存在
+lightllm/common/attention/
+├── attention_backend_manager.py    # AttentionBackendManager、LayerAttentionConfig
 ├── backend.py                      # 公共接口：AttentionBackend、AttentionBuildInfo
 ├── selector.py                     # BackendSelector：选择规则与角色内的 backend 实例复用
 ├── backends/
@@ -241,7 +242,6 @@ lightllm/common/attention/          # 不知道模型的存在
 │       └── <backend>.py            # AttentionMetadata、Backend
 └── kernels/<family>/               # Triton kernel 与封装
 lightllm/common/basemodel/
-├── attention_backend_manager.py    # AttentionBackendManager、LayerAttentionConfig
 ├── basemodel.py                    # _init_attention、_create_inferstate
 └── infer_struct.py                 # GraphMode、当前 microbatch 的 att_metadata
 ```

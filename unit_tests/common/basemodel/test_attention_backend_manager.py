@@ -8,8 +8,8 @@ import torch
 from lightllm.common.attention import selector
 from lightllm.common.attention.backend import AttentionBackend
 from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig
-from lightllm.common.basemodel import attention_backend_manager
-from lightllm.common.basemodel.attention_backend_manager import (
+from lightllm.common.attention import attention_backend_manager
+from lightllm.common.attention.attention_backend_manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
 )

@@ -1,5 +1,5 @@
 import torch
-from lightllm.common.basemodel.attention_backend_manager import LayerAttentionConfig
+from lightllm.common.attention.attention_backend_manager import LayerAttentionConfig
 from lightllm.models.gpt_oss.layer_weights.transformer_layer_weight import GptOssTransformerLayerWeight
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.utils.log_utils import init_logger

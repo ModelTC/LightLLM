@@ -9,7 +9,7 @@ from lightllm.common.attention.backends.mla import (
     MLAPrefillAttConfig,
     MLAPrefillAttInputs,
 )
-from lightllm.common.basemodel.attention_backend_manager import LayerAttentionConfig, attention_is_causal
+from lightllm.common.attention.attention_backend_manager import LayerAttentionConfig, attention_is_causal
 from lightllm.models.deepseek2.triton_kernel.sample_kv import sample_kv
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.models.deepseek2.triton_kernel.rotary_emb import rotary_emb_fwd

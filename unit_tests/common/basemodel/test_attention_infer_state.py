@@ -10,7 +10,7 @@ from lightllm.common.attention.backends.gdn.native.triton import TritonGDNDecode
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
-from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.mtp_manager import MtpManager
 from lightllm.server.core.objs.start_args_type import StartArgs

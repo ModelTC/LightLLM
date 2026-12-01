@@ -19,7 +19,7 @@ import torch
 from lightllm.common.attention.backends.gqa import GQAAttConfig
 from lightllm.common.attention.backends.mla import MLADecodeAttConfig
 from unit_tests.common.attention.backends.attention_runner import init_backend
-from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 
 pytestmark = [
