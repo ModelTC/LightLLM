@@ -14,8 +14,8 @@ from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecod
 from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
 from lightllm.common.attention.backends.mla.fa3 import FA3MLADecodeBackend
 from lightllm.common.attention.backends.mla.flashinfer import FlashInferMLADecodeBackend, FlashInferMLAPrefillBackend
-from lightllm.common.attention import attention_backend_manager
-from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention import manager as attention_backend_manager
+from lightllm.common.attention.manager import AttentionBackendManager
 from unit_tests.common.attention.backends.attention_runner import init_backend
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from lightllm.common.attention.backends.gqa import flashinfer as gqa_flashinfer
@@ -60,12 +60,12 @@ def test_manager_allocates_one_workspace_of_the_largest_request(monkeypatch):
         "prefill": {fp.att_config: fp, mla.att_config: mla},
         "decode": {fp8.att_config: fp8},
     }
-    shared = manager.reserve_shared_workspace()
-    assert shared.numel() == 512 * 1024 * 1024 and manager.reserve_shared_workspace() is shared
+    manager.init_shared_workspace()
+    shared = manager.get_shared_workspace()
+    assert shared.numel() == 512 * 1024 * 1024 and manager.get_shared_workspace() is shared
     assert [allocation[0] for allocation in allocations] == [512 * 1024 * 1024]
-    current_device_id = 1
-    assert manager.reserve_shared_workspace() is not shared
-    assert allocations[-1][2] == 1
+    with pytest.raises(RuntimeError, match="already initialized"):
+        manager.init_shared_workspace()
 
 
 def test_workspace_requests_of_one_name_share_the_largest_storage(monkeypatch):
@@ -134,5 +134,5 @@ def test_flashinfer_rejects_invalid_workspace_size_before_allocation(monkeypatch
     manager.group_backends["main"] = {"prefill": {backend.att_config: backend}, "decode": {}}
     with patch.object(attention_backend_manager.torch, "empty") as allocate:
         with pytest.raises(ValueError, match="must be positive"):
-            manager.reserve_shared_workspace()
+            manager.init_shared_workspace()
     allocate.assert_not_called()

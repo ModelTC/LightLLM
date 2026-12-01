@@ -13,7 +13,7 @@ CALLER_GLOBS = (
     "lightllm/models/*/layer_infer/**/*.py",
     "lightllm/models/*/infer_struct.py",
     "lightllm/models/*/model.py",
-    "lightllm/common/attention/attention_backend_manager.py",
+    "lightllm/common/attention/manager.py",
     "lightllm/common/basemodel/layer_infer/**/*.py",
 )
 
@@ -82,7 +82,7 @@ def test_caller_globs_find_the_attention_callers():
         "lightllm/models/llama/layer_infer/transformer_layer_infer.py",
         "lightllm/models/deepseek2/layer_infer/transformer_layer_infer.py",
         "lightllm/models/qwen3next/layer_infer/transformer_layer_infer.py",
-        "lightllm/common/attention/attention_backend_manager.py",
+        "lightllm/common/attention/manager.py",
         "lightllm/common/basemodel/layer_infer/template/transformer_layer_infer_template.py",
         "lightllm/common/basemodel/layer_infer/template/gqa_transformer_layer_infer_template.py",
     ):
@@ -128,7 +128,7 @@ MODEL_SIDE_MODULES = re.compile(r"^lightllm\.(models|common\.basemodel)(\.|$)(?!
         ("lightllm.common.basemodel", True),
         ("lightllm.common.basemodel.infer_struct", True),
         ("lightllm.common.basemodel.basemodel", True),
-        ("lightllm.common.attention.attention_backend_manager", False),
+        ("lightllm.common.attention.manager", False),
         ("lightllm.common.basemodel.triton_kernel.fa3_utils", False),
         ("lightllm.common.attention.backend", False),
     ],

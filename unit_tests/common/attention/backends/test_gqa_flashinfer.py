@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.manager import AttentionBackendManager
 import torch.nn.functional as F
 
 from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state

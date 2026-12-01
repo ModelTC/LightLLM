@@ -7,7 +7,7 @@ from lightllm.common.attention_state.full_att import FullAttentionState
 import torch
 
 from lightllm.common.basemodel import TransformerLayerInferTpl
-from lightllm.common.attention.attention_backend_manager import LayerAttentionConfig
+from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.attention import selector
 from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
 from lightllm.common.attention.backends.sparse_mla import (

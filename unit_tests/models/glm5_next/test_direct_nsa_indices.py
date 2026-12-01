@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from lightllm.models.glm5_next.infer_struct import build_glm5_nsa_metadata
-from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import write_fp8_e8m0_packed_kv
 from lightllm.models.glm5_next import prefill_workspace

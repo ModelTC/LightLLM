@@ -13,7 +13,7 @@ from unit_tests.common.att_resources.test_bounded_state import make_state
 from unit_tests.common.att_resources.test_window_compressor_state import make_window
 from unit_tests.common.att_resources.test_capacity import definition
 from unit_tests.common.att_resources.model_helpers import replace_logical_layer_groups
-from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.common.basemodel.layer_infer.transformer_layer_infer import TransformerLayerInfer

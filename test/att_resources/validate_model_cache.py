@@ -357,6 +357,9 @@ def main():
                 model.args, token_capacity=model.max_total_token_num, mem_fraction=model.mem_fraction
             )
         for item in models:
+            item._init_attention()
+        model.attention_backend_manager.init_shared_workspace()
+        for item in models:
             item.init_runtime()
         torch.cuda.empty_cache()
         set_model_init_status(True)

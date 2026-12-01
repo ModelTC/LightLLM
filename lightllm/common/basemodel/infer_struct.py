@@ -14,7 +14,7 @@ from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.dist_utils import get_global_dp_rank, get_dp_world_size
 
 if TYPE_CHECKING:
-    from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+    from lightllm.common.attention.manager import AttentionBackendManager
 
 
 class GraphMode(enum.Enum):

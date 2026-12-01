@@ -9,7 +9,7 @@ from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 from lightllm.common.attention.backends.gdn import GDNAttConfig, GDNAttInputs
-from lightllm.common.attention.attention_backend_manager import LayerAttentionConfig
+from lightllm.common.attention.manager import LayerAttentionConfig
 from typing import Optional, Tuple
 from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
 from lightllm.distributed import all_reduce

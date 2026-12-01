@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from lightllm.common.basemodel.cuda_graph import CudaGraph
-from lightllm.common.attention.attention_backend_manager import AttentionBackendManager
+from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.backends.gqa import GQAAttConfig
 from lightllm.common.attention.backends.gqa.triton import TritonGQAPrefillBackend
@@ -41,6 +41,7 @@ def _runtime(groups: dict) -> AttentionBackendManager:
     """A manager whose main role has the given state groups per phase, without registering layers."""
     runtime = AttentionBackendManager()
     runtime.group_backends["main"] = {"prefill": {}, "decode": {}, **groups}
+    runtime.init_shared_workspace()
     return runtime
 
 
@@ -50,7 +51,10 @@ def _create_state(is_prefill):
     owner.position_ids = torch.arange(4)
     owner.b_req_idx = owner.position_ids
     owner.req_manager = SimpleNamespace(req_to_token_indexs=None)
-    backend = SimpleNamespace(create_att_metadata=lambda metadata: _AttMetadata(metadata.b_req_idx))
+    backend = SimpleNamespace(
+        create_att_metadata=lambda infer_state, *, workspace=None: _AttMetadata(infer_state.b_req_idx),
+        get_shared_workspace_size=lambda: 0,
+    )
     phase = "prefill" if is_prefill else "decode"
     runtime = _runtime({phase: {"group": backend}})
     owner.att_metadata = runtime.create_att_metadata_by_group(owner)
