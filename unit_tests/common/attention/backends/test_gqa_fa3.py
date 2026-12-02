@@ -17,9 +17,12 @@ from unit_tests.common.attention.backends.attention_runner import ModelAttention
 from unit_tests.common.attention.build_info import build_info
 
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or flash_attn_with_kvcache is None, reason="FA3 (sgl_kernel) is required"
-)
+pytestmark = [
+    pytest.mark.usefixtures("runtime_start_args"),
+    pytest.mark.skipif(
+        not torch.cuda.is_available() or flash_attn_with_kvcache is None, reason="FA3 (sgl_kernel) is required"
+    ),
+]
 PAD = 7  # padding request id; its token-map row is valid but its output is ignored
 FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 # The FP8 references use the same dequantized K/V and FP8-rounded q as the kernel, but FA3's FP8 path also
@@ -319,7 +322,7 @@ def test_fp8_decode_layouts(layout, static_q):
     torch.testing.assert_close(out[keep].float(), expected[keep], atol=FP8_TOL, rtol=FP8_TOL)
 
 
-def test_decode_keeps_graph_tensors_per_microbatch_and_batch_size():
+def test_decode_reuses_the_page_table_per_microbatch():
     token_map = paged_token_map(8, 16, seed=4)
     backend = FA3GQADecodeBackend(
         GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16),
@@ -328,7 +331,7 @@ def test_decode_keeps_graph_tensors_per_microbatch_and_batch_size():
     batch_fields = dict(attention_backend_manager=AttentionBackendManager(), page_size=16)
     req_ids = [2, 2, 0, 0]
 
-    def build(lengths, microbatch_index=0, graph=True):
+    def build(lengths, microbatch_index=0):
         return backend.create_att_metadata(
             configure_infer_state(
                 make_batch(
@@ -336,7 +339,7 @@ def test_decode_keeps_graph_tensors_per_microbatch_and_batch_size():
                     req_ids,
                     lengths,
                     max_decode_rows_per_request=2,
-                    cuda_graph_max_kv_seq_len=512 if graph else None,
+                    cuda_graph_max_kv_seq_len=512,
                     microbatch_index=microbatch_index,
                 ),
                 **batch_fields,
@@ -345,14 +348,9 @@ def test_decode_keeps_graph_tensors_per_microbatch_and_batch_size():
 
     captured = build([33, 34, 9, 10])
     replayed = build([299, 300, 63, 64])
-    for name in ("cache_seqlens", "cu_seqlens_q", "page_table"):
-        assert getattr(replayed, name).data_ptr() == getattr(captured, name).data_ptr()
-    assert captured.cache_seqlens.tolist() == [300, 64], "a replay rewrites the captured tensors in place"
+    assert replayed.page_table.data_ptr() == captured.page_table.data_ptr()
     other = build([33, 34, 9, 10], microbatch_index=1)
-    assert other.cache_seqlens.data_ptr() != captured.cache_seqlens.data_ptr()
     assert other.page_table.data_ptr() != captured.page_table.data_ptr()
-    eager = build([33, 34, 9, 10], graph=False)
-    assert eager.cache_seqlens.data_ptr() != captured.cache_seqlens.data_ptr()
 
 
 def test_backend_rejects_unsupported_specs():

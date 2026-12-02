@@ -182,7 +182,10 @@ class ModeBackend:
         for item in models:
             item._init_attention()
         # 全部角色登记后分配一次。warmup 和 CUDA graph 会记下这块地址。
+        self.model.attention_backend_manager.finish_backend_registration()
         self.model.attention_backend_manager.init_shared_workspace()
+        for item in models:
+            item.bind_shared_workspace()
         for item in models:
             item.init_runtime()
         torch.cuda.empty_cache()

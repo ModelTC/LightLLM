@@ -26,15 +26,20 @@ def init_backend(backend_cls, att_config, infer_state):
     return backend_cls(att_config=att_config, build_info=info)
 
 
-def shared_workspace(backend) -> Optional[torch.Tensor]:
-    """The scratch this backend reports, for a test that builds metadata without a manager."""
-    size = backend.get_shared_workspace_size()
+def shared_workspace(backend, infer_state) -> Optional[torch.Tensor]:
+    """Put this backend's scratch on the step's manager and return it."""
+    size = backend.get_scratch_buffer_bytes()
     if size <= 0:
         return None
     from lightllm.utils.dist_utils import get_current_device_id
 
     device = get_current_device_id() if torch.cuda.is_available() else "cpu"
-    return torch.empty(size, dtype=torch.int8, device=device)
+    tensor = torch.empty(size, dtype=torch.int8, device=device)
+    manager = infer_state.attention_backend_manager
+    if not manager._backend_registration_finished:
+        manager.finish_backend_registration()
+    manager._scratch = tensor
+    return tensor
 
 
 class ModelAttentionRunner:
@@ -55,6 +60,7 @@ class ModelAttentionRunner:
         model.layers_infer = [SimpleNamespace(layer_num_=0, attention_config=lambda model: config)]
         manager = model.attention_backend_manager = AttentionBackendManager()
         manager.register_backends(model)
+        manager.finish_backend_registration()
         manager.init_shared_workspace()
         self.prefill_backend, self.decode_backend = (
             manager.get_backend(model.att_state_role, phase, 0) for phase in ("prefill", "decode")

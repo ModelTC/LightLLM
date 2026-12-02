@@ -121,9 +121,7 @@ class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMet
         return "prefill"
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> TritonGQAPrefillMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> TritonGQAPrefillMetadata:
         return TritonGQAPrefillMetadata(
             b_req_idx=infer_state.b_req_idx,
             b_q_start_loc=infer_state.b_q_start_loc,
@@ -254,11 +252,8 @@ class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetad
         return "decode"
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> TritonGQADecodeMetadata:
-        """Kernels read the request tensors directly; a CUDA graph step bounds lengths by the graph
-        capacity and keeps the speculative-decode groups per (microbatch, batch size)."""
+    def create_att_metadata(self, infer_state: InferStateInfo) -> TritonGQADecodeMetadata:
+        """Kernels read the request tensors directly. A CUDA graph step bounds lengths by the graph capacity."""
         if infer_state.uses_cuda_graph:
             bound = infer_state.cuda_graph_max_kv_seq_len
             total_bound = bound * infer_state.batch_size
@@ -270,7 +265,6 @@ class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetad
             from lightllm.common.basemodel.triton_kernel.mtp_utils import build_mtp_shared_group_markers
 
             markers = build_mtp_shared_group_markers(infer_state.b_req_idx, hold_req_id=infer_state.pad_req_idx)
-            markers = self.update_graph_tensor(infer_state, "mtp_groups", markers)
 
         cu_kv = infer_state.b1_cu_kv_seq_len
         return TritonGQADecodeMetadata(

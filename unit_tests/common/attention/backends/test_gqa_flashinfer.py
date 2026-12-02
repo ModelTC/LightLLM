@@ -87,7 +87,8 @@ def test_prefill_decode(dtype, q_heads, kv_heads, page_size, cached):
 
     prefill_state = configure_infer_state(make_batch(token_map, req_ids, lengths, query_lengths), **batch_fields)
     backend = init_backend(FlashInferGQAPrefillBackend, att_config, prefill_state)
-    att_metadata = backend.create_att_metadata(prefill_state, workspace=shared_workspace(backend))
+    shared_workspace(backend, prefill_state)
+    att_metadata = backend.create_att_metadata(prefill_state)
     assert att_metadata.page_size == page_size
     out = torch.empty_like(q)
     assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
@@ -98,7 +99,8 @@ def test_prefill_decode(dtype, q_heads, kv_heads, page_size, cached):
 
     decode_state = configure_infer_state(make_batch(token_map, req_ids, lengths), **batch_fields)
     backend = init_backend(FlashInferGQADecodeBackend, att_config, decode_state)
-    att_metadata = backend.create_att_metadata(decode_state, workspace=shared_workspace(backend))
+    shared_workspace(backend, decode_state)
+    att_metadata = backend.create_att_metadata(decode_state)
     q = torch.randn(3, q_heads, 64, device="cuda", dtype=dtype)
     out = torch.empty_like(q)
     assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
@@ -134,7 +136,8 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
     q = torch.randn(sum(query_lengths), q_heads, 64, device="cuda", generator=generator).bfloat16()
     prefill_state = configure_infer_state(make_batch(token_map, req_ids, lengths, query_lengths), **batch_fields)
     backend = init_backend(FlashInferGQAPrefillBackend, att_config, prefill_state)
-    att_metadata = backend.create_att_metadata(prefill_state, workspace=shared_workspace(backend))
+    shared_workspace(backend, prefill_state)
+    att_metadata = backend.create_att_metadata(prefill_state)
     assert att_metadata.page_size == 1
     out = torch.empty_like(q)
     backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
@@ -143,7 +146,8 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
 
     decode_state = configure_infer_state(make_batch(token_map, req_ids, lengths), **batch_fields)
     backend = init_backend(FlashInferGQADecodeBackend, att_config, decode_state)
-    att_metadata = backend.create_att_metadata(decode_state, workspace=shared_workspace(backend))
+    shared_workspace(backend, decode_state)
+    att_metadata = backend.create_att_metadata(decode_state)
     q = torch.randn(3, q_heads, 64, device="cuda", generator=generator).bfloat16()
     out = torch.empty_like(q)
     backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
@@ -155,18 +159,14 @@ def test_decode_keeps_one_graph_wrapper_per_microbatch_and_batch_size():
     token_map = paged_token_map(2, 16, seed=1)
     att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
     batch_fields = dict(attention_backend_manager=AttentionBackendManager(), page_size=16, max_cuda_graph_batch_size=2)
-    backend = init_backend(
-        FlashInferGQADecodeBackend,
-        att_config,
-        configure_infer_state(make_batch(token_map, [0, 1], [33, 17]), **batch_fields),
-    )
+    state = configure_infer_state(make_batch(token_map, [0, 1], [33, 17]), **batch_fields)
+    backend = init_backend(FlashInferGQADecodeBackend, att_config, state)
 
-    workspace = shared_workspace(backend)
+    shared_workspace(backend, state)
 
     def wrapper(*args, **kwargs):
         return backend.create_att_metadata(
             configure_infer_state(make_batch(token_map, *args, **kwargs), **batch_fields),
-            workspace=workspace,
         ).wrapper
 
     captured = wrapper([0, 1], [33, 17], graph_capacity=512)

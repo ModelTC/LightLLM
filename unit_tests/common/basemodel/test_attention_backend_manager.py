@@ -102,14 +102,15 @@ def test_different_att_configs_build_separate_metadata(monkeypatch):
     def record(backend):
         original = backend.create_att_metadata
 
-        def recorded(infer_state, *, workspace=None, backend=backend, original=original):
+        def recorded(infer_state, backend=backend, original=original):
             prepared_by.append(backend)
-            return original(infer_state, workspace=workspace)
+            return original(infer_state)
 
         monkeypatch.setattr(backend, "create_att_metadata", recorded)
 
     for backend in (*sliding, *full):
         record(backend)
+    model.attention_backend_manager.finish_backend_registration()
     model.attention_backend_manager.init_shared_workspace()
     for is_prefill, representative, other in zip((True, False), sliding, full):
         assert representative is not other
@@ -125,6 +126,7 @@ def test_layer_attention_state_belongs_to_its_microbatch(prefill):
     model = fake_model()
     (layer,) = register_layers(model, LayerAttentionConfig(gqa(), gqa()))
     backend = layer[0 if prefill else 1]
+    model.attention_backend_manager.finish_backend_registration()
     model.attention_backend_manager.init_shared_workspace()
     first = step(prefill)
     first.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(first)
@@ -274,7 +276,7 @@ def fake_backend(backend_name, *, sync=False):
             return sync
 
         # --- 功能函数 ---
-        def create_att_metadata(self, infer_state, *, workspace=None):
+        def create_att_metadata(self, infer_state):
             self.prepared_batches.append(infer_state)
             return FakeAttMetadata(backend=self.name, batch=infer_state)
 
@@ -293,7 +295,7 @@ def test_concrete_backend_must_define_name_and_phase():
             return "prefill"
 
         # --- 功能函数 ---
-        def create_att_metadata(self, infer_state, *, workspace=None):
+        def create_att_metadata(self, infer_state):
             return None
 
         def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
@@ -313,7 +315,7 @@ def test_concrete_backend_must_define_name_and_phase():
             return "prefill"
 
         # --- 功能函数 ---
-        def create_att_metadata(self, infer_state, *, workspace=None):
+        def create_att_metadata(self, infer_state):
             return None
 
         def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
@@ -357,6 +359,7 @@ def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
         ("fake_prefill", 2),
     ]
 
+    model.attention_backend_manager.finish_backend_registration()
     model.attention_backend_manager.init_shared_workspace()
     prefill = step(prefill=True)
     prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
@@ -402,6 +405,7 @@ def test_decode_only_layers_build_no_prefill_att_state(model_with_fake_backends)
 
     assert created == [("fake_decode", 1)]
 
+    model.attention_backend_manager.finish_backend_registration()
     model.attention_backend_manager.init_shared_workspace()
     prefill = step(prefill=True)
     prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
@@ -427,7 +431,9 @@ def test_identical_configs_share_one_backend():
 
 def test_models_without_layers_build_no_att_state(model_with_fake_backends):
     state = step(prefill=True)
-    state.att_metadata = register_model(model_with_fake_backends).create_att_metadata_by_group(state)
+    manager = register_model(model_with_fake_backends)
+    manager.finish_backend_registration()
+    state.att_metadata = manager.create_att_metadata_by_group(state)
     assert state.att_metadata == {}
 
 
@@ -442,9 +448,12 @@ def test_roles_share_the_manager_but_not_backend_instances():
     ((draft_prefill, draft_decode),) = layer_backends(manager, "draft0", [0])
     # Each instance keeps its own role's cross-step and CUDA graph storage.
     assert draft_prefill is not main_prefill and draft_decode is not main_decode
+    with pytest.raises(RuntimeError, match="already registered"):
+        manager.register_backends(draft)
+    manager.finish_backend_registration()
     assert manager.get_backend("main", "decode", 0) is main_decode
     assert manager.get_backend("draft0", "decode", 0) is draft_decode
-    with pytest.raises(RuntimeError, match="already registered"):
+    with pytest.raises(RuntimeError, match="already finished"):
         manager.register_backends(draft)
     manager.init_shared_workspace()
     # Each step builds its own role's states.
@@ -498,15 +507,41 @@ def test_kv_quant_fields_reject_mismatched_caches():
         gqa_kv_quant_fields("fp8kv_dsa", None, head_dim=64)
 
 
-def test_fa3_decode_page_tables_allocate_lazily_per_microbatch_and_check_capacity(monkeypatch):
+def test_initialized_workspace_without_reused_buffer_rejects_private_page_storage():
+    from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend
+    from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecodeBackend
+
+    manager = AttentionBackendManager()
+    manager.finish_backend_registration()
+    manager.init_shared_workspace()
+    infer_state = step(prefill=False)
+    (
+        infer_state.attention_backend_manager,
+        infer_state.page_size,
+        infer_state.model_max_seq_len,
+        infer_state.max_decode_rows,
+        infer_state.max_cuda_graph_batch_size,
+        infer_state.microbatch_index,
+    ) = (manager, 16, 1024, 8, 4, 0)
+    fa3 = init_backend(FA3GQADecodeBackend, gqa(), infer_state)
+    flashinfer = init_backend(FlashInferGQADecodeBackend, gqa(), infer_state)
+    with pytest.raises(RuntimeError, match="no reused buffer"):
+        fa3.get_page_table(infer_state)
+    with pytest.raises(RuntimeError, match="no reused buffer"):
+        flashinfer._fixed_page_indices(infer_state)
+
+    manager._reused = torch.empty(64, dtype=torch.int8)
+    fa3.get_reused_buffer_bytes = lambda: 0
+    flashinfer.get_reused_buffer_bytes = lambda: 0
+    with pytest.raises(RuntimeError, match="no reused buffer"):
+        fa3.get_page_table(infer_state)
+    with pytest.raises(RuntimeError, match="no reused buffer"):
+        flashinfer._fixed_page_indices(infer_state)
+
+
+def test_fa3_decode_page_tables_are_created_on_first_use(monkeypatch):
     from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend
     from lightllm.common.basemodel.triton_kernel import fa3_utils
-
-    requests = []
-
-    def get_workspace(name, numel, dtype):
-        requests.append((name, numel, dtype))
-        return torch.zeros(numel, dtype=dtype)
 
     monkeypatch.setattr(fa3_utils, "page_table_copy", lambda **kwargs: None)
     infer_state = step(prefill=False)
@@ -516,14 +551,10 @@ def test_fa3_decode_page_tables_allocate_lazily_per_microbatch_and_check_capacit
         infer_state.max_decode_rows,
         infer_state.max_cuda_graph_batch_size,
     ) = (16, 1024, 8, 4)
-    manager = AttentionBackendManager()
-    monkeypatch.setattr(manager, "get_workspace", get_workspace)
     backend = init_backend(FA3GQADecodeBackend, gqa(), infer_state)
-    assert requests == []
 
     def decode_step(rows, max_kv_len, microbatch_index):
         state = step(prefill=False, batch_size=rows)
-        state.attention_backend_manager = manager
         state.model_max_seq_len = infer_state.model_max_seq_len
         state.max_decode_rows = infer_state.max_decode_rows
         state.microbatch_index = microbatch_index
@@ -535,11 +566,14 @@ def test_fa3_decode_page_tables_allocate_lazily_per_microbatch_and_check_capacit
 
     view = backend.create_att_metadata(decode_step(rows=3, max_kv_len=100, microbatch_index=1)).page_table
     assert view.shape == (3, 7) and view.is_contiguous()
-    rows = max(infer_state.max_decode_rows, infer_state.max_cuda_graph_batch_size)
-    # Only the step's microbatch buffer is requested; the workspace shares it by name.
-    assert requests == [("fa3_page_table_1", rows * 64, torch.int32)]
+    again = backend.create_att_metadata(decode_step(rows=3, max_kv_len=100, microbatch_index=1)).page_table
+    assert again.data_ptr() == view.data_ptr()
+    other = backend.create_att_metadata(decode_step(rows=2, max_kv_len=32, microbatch_index=0)).page_table
+    assert other.data_ptr() != view.data_ptr()
     with pytest.raises(RuntimeError, match="batch size"):
-        backend.create_att_metadata(decode_step(rows=rows + 1, max_kv_len=16, microbatch_index=0))
+        backend.create_att_metadata(
+            decode_step(rows=infer_state.max_decode_rows + 1, max_kv_len=16, microbatch_index=0)
+        )
     with pytest.raises(RuntimeError, match="max KV sequence length"):
         backend.create_att_metadata(
             decode_step(rows=1, max_kv_len=infer_state.model_max_seq_len + 1, microbatch_index=0)
@@ -645,7 +679,6 @@ def test_models_with_attention_states_create_their_layers_attention():
     manager = model.attention_backend_manager = AttentionBackendManager()
 
     model._init_attention()
-    assert manager.has_attention("main")
     assert all(layer.models == [model] for layer in model.layers_infer)
     (first_prefill, first_decode), (second_prefill, second_decode) = layer_backends(manager, "main", [0, 1])
     assert first_prefill is second_prefill is None
@@ -655,6 +688,7 @@ def test_models_with_attention_states_create_their_layers_attention():
     states.clear()
     model.is_mtp_draft_model, model.mtp_previous_draft_models = True, []
     model._init_attention()
+    manager.finish_backend_registration()
     assert manager.has_attention("main") and not manager.has_attention("draft0")
 
 

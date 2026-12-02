@@ -134,6 +134,7 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
     model.layers_infer = [layer]
     infer.attention_backend_manager = AttentionBackendManager()
     infer.attention_backend_manager.register_backends(model)
+    infer.attention_backend_manager.finish_backend_registration()
     backend = infer.attention_backend_manager.get_backend(role, operation, logical_layer_id)
     infer.att_metadata = {backend.att_config: att_metadata}
     q = torch.ones((1, state.config.head_num, state.config.head_dim), dtype=torch.bfloat16)

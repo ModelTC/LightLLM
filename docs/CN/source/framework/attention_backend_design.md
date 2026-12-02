@@ -46,14 +46,14 @@ GQA 层继承 `GQATransformerLayerInferTpl`（Llama、Bloom 及其派生模型�
 
 `AttentionBackendManager` 与 `AttentionStateManager` 的组织方式一致：主模型在 `prepare_attention_states` 中创建两个 manager，MTP 草稿模型引用同一实例；manager 内按模型角色（`att_state_role`，即 `main`、`draft0` … `draft35`）区分各模型，层按 `(角色, 阶段, 逻辑层号)` 查找 backend，与按 `(角色, 状态类型, 逻辑层号)` 查找 State 对应。
 
-- `register_backends(model)` 在 `ModeBackend.init_model` 里、各模型 `init_runtime` 之前，由 `_init_attention` 为本角色调用一次，同一角色重复登记时报错。它对每层调用 `attention_config(model)`，显式遍历 prefill 和 decode 配置，先按 `AttConfig` 分组，再为每组构建一个 backend。构造时传入 `AttentionBuildInfo`：`page_size` 和 `diverse_mode` 来自启动参数，`max_seq_len` 与 `graph_max_batch_size` 来自这个模型实例（草稿可以和主模型不同）。选择交给本次注册独有的 `BackendSelector(args, build_info)`。selector 集中处理 CLI、auto 优先级和 EP 排除规则，manager 保存层绑定。同一角色内阶段和 `AttConfig` 都相同的层共用实例；不同角色不共用实例，因为实例持有本角色的跨步存储和 CUDA graph 张量。某阶段的 `AttConfig` 为 `None` 时该层在此阶段不登记，例如 DFlash 草稿层只在 decode 计算。没有 attention State 的角色（纯 FFN 草稿模型）不登记 backend，`has_attention(role)` 为假。全部角色登记后，`init_shared_workspace()` 调用每个 backend 的 `get_shared_workspace_size()`，按最大字节数分配一块 int8 scratch，只分配一次。每步 `get_shared_workspace()` 取出这块张量，经 `create_att_metadata` 传进去。backend 自己决定用不用、用前面多大一段。CUDA graph 捕获的页索引不进这块 scratch，由 FlashInfer decode 在构造时按本模型的 graph batch 私下分配。
+- `register_backends(model)` 在 `ModeBackend.init_model` 里、各模型 `init_runtime` 之前，由 `_init_attention` 为本角色调用一次，同一角色重复登记时报错。它对每层调用 `attention_config(model)`，显式遍历 prefill 和 decode 配置，先按 `AttConfig` 分组，再为每组构建一个 backend。构造时传入 `AttentionBuildInfo`：`page_size` 和 `diverse_mode` 来自启动参数，`max_seq_len` 与 `graph_max_batch_size` 来自这个模型实例（草稿可以和主模型不同）。选择交给本次注册独有的 `BackendSelector(args, build_info)`。selector 集中处理 CLI、auto 优先级和 EP 排除规则，manager 保存层绑定。同一角色内阶段和 `AttConfig` 都相同的层共用实例；不同角色不共用实例，因为实例持有本角色的跨步存储和 CUDA graph 张量。某阶段的 `AttConfig` 为 `None` 时该层在此阶段不登记，例如 DFlash 草稿层只在 decode 计算。没有 attention State 的角色（纯 FFN 草稿模型）不登记 backend，`has_attention(role)` 为假。KV 规划前，`hold_shared_claims()` 先占住已经声明的字节。全部角色登记后调用 `finish_backend_registration()`，再由 `init_shared_workspace()` 分配 scratch 和 reused，只分配一次。未完成登记就分配、查询或建步状态会直接报错。每层都会重写的 scratch 用 `get_scratch_buffer_bytes()` 上报，manager 取最大值单独放一块 tensor，backend 用的时候再调用 `scratch_tensor`。一步写一次、各层复用的缓冲在推理第一次用到时由 backend 调用 `alloc_reused_bytes` 切。每个 (role, phase) 从缓冲开头往下切，role 之间以及 prefill 和 decode 之间因此重叠。每个 role 阶段先调用 `reset_reused_bytes`，大家共用一个游标。缓冲长度取这些合值的最大值，超出这块长度的分配直接报错。`alloc_reused_bytes` 返回这块里的 tensor。模型自己保存要跨 role 复用的切片。每段按 256 字节对齐，排在草稿后面。FA3 decode 页表和 FlashInfer 的页索引属于只读区；GLM-5 反复 gather 的 KV、topk、seqlens 属于草稿区，`cu_seqlens_q` 和 DeepSeek V4 的 SWA 属于只读区。CUDA graph 捕获的 FlashInfer 页索引不进这块缓冲，由 decode backend 在构造时私下分配。
 - `get_backend(model_role, phase, logical_layer_id)` 返回该层在该阶段的 backend，层在每次调用 attention 时查找。
 - `create_att_metadata_by_group(infer_state)` 在每个 microbatch 对 `infer_state.att_state_role` 本阶段的每份 `AttConfig` 调用一次 `backend.create_att_metadata`，返回 `{att_config: att_metadata}`。没有状态组的阶段返回空字典。
 - `requires_cpu_cache_sync`：是否有任一角色登记的实现不能与 CPU cache 搬运在 GPU 上并行。
 
 `register_backends` 完成登记后不持有模型：
 
-- manager 持有共享 workspace 的缓存，通过 `get_workspace(name, numel, dtype)` 提供缓冲区；main 与 draft 共用 manager，独立 manager 之间不共享缓冲区。
+- manager 持有一块共享 workspace。main 与 draft 共用 manager，独立 manager 之间不共享。同一 key 的声明取较大的字节数，草稿读取主模型区域的前缀。
 - 模型在 `_create_inferstate` 中把 page size、模型序列容量、graph batch 容量、最大 decode 行数和 diverse 开关写入 `InferStateInfo`，同时准备本步的 decode 行数、dynamic verify 布局、投机状态索引和 CUDA graph KV 长度容量。manager 只分派到本角色、本阶段的 backend。
 - `graph_max_len_in_batch` 的 MTP 余量调整在模型构造函数中完成，首次准备 graph 步之前就已确定。
 
@@ -95,7 +95,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 
 每步的主流程是 `InferStateInfo → backend.create_att_metadata → att_metadata → backend.forward`。模型为这一步提供请求长度和 KV 索引，各后端只在 `att_metadata` 中保留 kernel 所需的参数。
 
-需要跨步保存的标量和 CUDA graph 页索引在构造时准备，保存在这一份 `AttConfig` 的 backend 上。共享 scratch 只有一块：backend 用 `get_shared_workspace_size()` 报自己需要的字节数，全部角色登记后 `init_shared_workspace()` 取最大值分配一次，每步 `get_shared_workspace()` 取出并在 `create_att_metadata` 传进去。FlashInfer 在这时用它建立 wrapper；`forward` 只跑已经 plan 好的 wrapper。GQA 的大小来自启动参数 `flashinfer_workspace_size`，MLA 使用实现内的固定大小，这些私有选项不放入 `InferStateInfo` 或 `AttentionBuildInfo`。不需要这块 scratch 的 backend 返回 0。
+需要跨步保存的标量和 CUDA graph 页索引在构造时准备，保存在这一份 `AttConfig` 的 backend 上。共享缓冲只有一块。backend scratch 用 `get_scratch_buffer_bytes()` 报字节数，manager 取最大值单独放一块 tensor。`create_att_metadata` 时 backend 调用 `scratch_tensor`，用自己的前缀。FlashInfer 在这时用它建立 wrapper；`forward` 只跑已经 plan 好的 wrapper。GQA 的大小来自启动参数 `flashinfer_workspace_size`，MLA 使用实现内的固定大小，这些私有选项不放入 `InferStateInfo` 或 `AttentionBuildInfo`。不需要这段 scratch 的 backend 返回 0。一步写一次、各层复用的缓冲由 backend 的 `alloc_reused_bytes` 自己向 manager 申请。进入一个 role 阶段时，`create_att_metadata_by_group` 把游标拨回开头，backend 再调用 `alloc_reused_bytes` 往下切。两个 microbatch 同时活着时走 `create_microbatch_overlap_att_metadata`，只重置一次，第二个 microbatch 接着往下切。各 role 阶段共用一个游标，缓冲取各 (role, phase) 合值的最大值。
 
 族的静态配置和一次调用的张量用 `Att`：具体类型是 `*AttConfig`、`*AttInputs`，字段是 `att_config`、`att_inputs`。一步里多个模型层共用的状态仍是 `AttentionMetadata`，字段是 `att_metadata`。`LayerAttentionConfig` 是模型层交出的 prefill 与 decode 那一对 `AttConfig`，本身不是 `AttConfig`。
 
@@ -113,7 +113,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 
 - KV cache 由模型层在 attention 之前写入，不由 backend 写入。
 - attention state 显式传参，不经过全局 forward context；microbatch overlap 的两个并发步各自持有 attention state。
-- workspace 在同一 `AttentionBackendManager` 内按 (设备, 名称, dtype) 共享（`get_workspace`）：不大于已有缓冲区的请求得到其前缀视图，因此草稿模型复用主模型的预留，不再各自分配。同一名称同一时刻只能有一个使用者，同时存活的缓冲区（如两个 microbatch 的区域）使用不同名称；GLM-5 的 FP8 prefill 区域按 microbatch 命名，DeepSeek V4 的 SWA 暂存区按每层布局命名。
+- 共享 workspace 是一块 int8 缓冲。开头是每层重写的草稿，长度取最大值。后面是只读区，各段相加并按 256 字节对齐。同一 key 取较大的声明，草稿模型读取前缀。
 
 ## 4. 接口契约
 
@@ -139,7 +139,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 
 `backend.create_att_metadata(infer_state)` 对每个状态组每步执行一次，包括 CUDA graph 的捕获步和 replay 步，在第一层之前、捕获之外运行。跨步复用的缓冲区保存在组的代表实例上，由 `create_att_metadata` 生成本步状态。约束：
 
-1. **graph 步的派生状态按 `(microbatch_index, batch_size)` 保存并原地改写。** 使用 `self.update_graph_tensor(infer_state, name, value)`：eager 步原样返回；graph 步第一次保存副本，之后 `copy_` 到同一地址。graph 捕获时读取的是这个地址；replay 步新建的张量 graph 看不到。microbatch overlap 的两个微批是不同的 graph，不能共享存储。
+1. **replay 把新 metadata 的张量抄进捕获时的 metadata。** `copy_for_cuda_graph` 对 `att_metadata` 里每个张量字段做 `copy_`，和原来 decode state 的 `copy_for_decode_cuda_graph` 一样。graph 捕获的是这些地址；本步新建的张量要先抄进去，replay 才读得到。
 2. **主机侧字段在 replay 时保持捕获时的值，且必须对每次 replay 有效。** 网格大小、scratch 大小和 kernel 配置被固化在 graph 中，graph 步应按容量而不是捕获步的实际长度确定。只用于选择 kernel 配置、kernel 自己在 GPU 上读取实际长度的字段称为 hint，可以取本步实际值，必须在 docstring 中注明。例如 Triton GQA decode 的 `kv_seq_len_bound` 是界，`max_kv_seq_len` 是 hint。
 3. **eager 步可以使用新分配的存储**，但固定大小的缓冲（如 FlashInfer 的页索引）应按容量预分配、按 microbatch 切片复用，避免每个 graph batch size 各保存一份。
 4. 第三方库的有状态对象（FlashInfer wrapper、FlashMLA scheduler metadata）按 `(microbatch_index, batch_size)` 保存；replay 步原地改写其缓冲并在 GPU 上或用 `fast_decode_plan` 重新规划，不能创建新对象。
@@ -191,7 +191,7 @@ main 与 MTP draft 模型不共用组的 attention state。
 
 1. 构造各层。
 2. `prepare_attention_states` 与 KV 容量 profiling。GLM-5 及其 MTP 草稿模型在这一步按 prefill microbatch 预留 FP8 KV 反量化 workspace。稀疏注意力层将当前 microbatch 的 workspace 作为 `SparseMLAPrefillAttInputs.fp8_workspace` 传给 FA3。
-3. 各模型的 `_init_attention` 调用共享 manager 的 `register_backends(model)`：调用每层的 `attention_config()`，按本角色登记两个阶段的 backend。全部角色登记后调用一次 `init_shared_workspace()`。随后各模型 `init_runtime` 执行 warmup 和 CUDA graph 捕获。
+3. 各模型的 `_init_attention` 调用共享 manager 的 `register_backends(model)`：调用每层的 `attention_config()`，按本角色登记两个阶段的 backend。全部角色登记后调用 `finish_backend_registration()`，再调用一次 `init_shared_workspace()`。随后各模型 `init_runtime` 执行 warmup 和 CUDA graph 捕获。
 
 `AttConfig` 在 KV 分配之后确定，因为 KV head 数、量化 KV 的 group size 和是否有静态 q scale 都来自该层的 attention state。
 
@@ -264,7 +264,7 @@ kda/
 ## 10. 新增实现
 
 1. 若是新算法族，在 `backends/<family>/__init__.py` 定义 `AttConfig`（frozen、构造时校验）和 `AttInputs`，并写清张量布局。
-2. 在 `backends/<family>/<backend>.py` 定义 backend 和本步状态。backend 构造时检查配置，并从 `AttentionBuildInfo` 写入 page size 等容量。需要共享 scratch 时覆盖 `get_shared_workspace_size`，并在 `create_att_metadata` 里使用传入的张量。`create_att_metadata` 遵守第 4.3 节的约束，`forward` 读取当前层的输入。同一份 `AttConfig` 的层共用这个实例和它建出的 metadata。GDN 与 KDA 把 native 与 replay 分到两个目录；replay 继承 native 类。计算相同的 prefill 子类只声明 `use_ssm_replay`，计算不同的子类替换 `forward`。另一种 prefill kernel（如 FlashQLA）同样以子类表达，不复制整个类。
+2. 在 `backends/<family>/<backend>.py` 定义 backend 和本步状态。backend 构造时检查配置，并从 `AttentionBuildInfo` 写入 page size 等容量。需要共享 scratch 时覆盖 `get_scratch_buffer_bytes`，并在 `create_att_metadata` 里使用传入的张量。需要层间复用的缓冲时直接调用 `manager.alloc_reused_bytes`，把返回的 tensor 留在 backend 上。`create_att_metadata` 遵守第 4.3 节的约束，`forward` 读取当前层的输入。同一份 `AttConfig` 的层共用这个实例和它建出的 metadata。GDN 与 KDA 把 native 与 replay 分到两个目录；replay 继承 native 类。计算相同的 prefill 子类只声明 `use_ssm_replay`，计算不同的子类替换 `forward`。另一种 prefill kernel（如 FlashQLA）同样以子类表达，不复制整个类。
 3. 在 `selector.py` 的注册表中登记该实现的名称、backend 和 `auto` 优先级。
 4. 模型层在 `attention_config()` 中返回两个阶段的配置。逐层数据在模型层解析后通过 `AttInputs` 传入。
 

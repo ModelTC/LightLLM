@@ -76,6 +76,7 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(m
         layer.softmax_scale = layer.v_head_dim ** -0.5
         model_instance.layers_infer.append(layer)
     model_instance._init_attention()
+    model_instance.attention_backend_manager.finish_backend_registration()
 
     for layer in model_instance.layers_infer:
         assert layer.swa_cache_config is swa.config

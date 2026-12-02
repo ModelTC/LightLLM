@@ -25,7 +25,7 @@ before attention and passes the attention metadata explicitly rather than throug
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, Optional, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 import torch
 
@@ -76,8 +76,6 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     def __init__(self, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
         self.check_att_config_supported(att_config)
         self.att_config = att_config
-        # Tensors CUDA graphs read, kept at fixed addresses per (microbatch, batch size, name).
-        self._graph_tensors: dict[tuple, torch.Tensor] = {}
 
     # --- 属性 ---
     @property
@@ -95,21 +93,33 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         """Whether its kernels must not overlap CPU cache copies on the GPU."""
         return False
 
-    # --- 功能函数 ---
-    def get_shared_workspace_size(self) -> int:
-        """Bytes of the one scratch buffer shared by every backend, or 0 when this backend needs none."""
+    # --- 缓冲 ---
+    def get_scratch_buffer_bytes(self) -> int:
+        """Bytes of the scratch buffer rewritten on every layer, or 0 when this backend needs none.
+
+        The manager keeps the maximum. A backend asks for that tensor when it builds a step,
+        uses its own prefix, and overwrites it before the next use. Prefill and decode share it.
+        """
         return 0
 
+    def get_reused_buffer_bytes(self) -> int:
+        """Bytes of the reused buffer written once and read by every layer of this backend, or 0.
+
+        This is the largest reused block this backend needs, including microbatches that are
+        alive together. The manager sums these within one role and phase, then keeps the largest
+        of those sums.
+        """
+        return 0
+
+    # --- 每步 ---
     @abstractmethod
-    def create_att_metadata(
-        self, infer_state: "InferStateInfo", *, workspace: Optional[torch.Tensor] = None
-    ) -> AttentionMetadata:
+    def create_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
         """Prepare this AttConfig's metadata for one microbatch, before capture or replay.
 
-        workspace is the manager's shared scratch, sized to the largest get_shared_workspace_size.
-        A backend that needs it reads the prefix it asked for. Replay reads captured addresses and
-        launch parameters: keep graph storage for each (microbatch, batch size), update its contents
-        in place and size launches for graph capacity.
+        Replay reads captured addresses and launch parameters: keep graph storage for each
+        (microbatch, batch size), update its contents in place and size launches for graph capacity.
+        Scratch comes from manager.scratch_tensor. Reused bytes are cut from the manager on
+        first use, with alloc_reused_bytes.
         """
 
     @abstractmethod
@@ -126,19 +136,3 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         Kernels write into out directly. Compute elsewhere and copy only where a kernel cannot: it has
         no out parameter, it needs padded heads, or partial results merge at higher precision first.
         """
-
-    def update_graph_tensor(self, infer_state: "InferStateInfo", name: str, value: torch.Tensor) -> torch.Tensor:
-        """Return value, or for a CUDA graph step its copy at a fixed address per (microbatch, batch size).
-
-        The first call for a key keeps a clone; later calls copy value into it in place, so tensors a
-        captured CUDA graph reads see each replayed step's values.
-        """
-        if not infer_state.uses_cuda_graph:
-            return value
-        key = (infer_state.microbatch_index, infer_state.batch_size, name)
-        kept = self._graph_tensors.get(key)
-        if kept is None:
-            kept = self._graph_tensors[key] = value.clone()
-        else:
-            kept.copy_(value)
-        return kept

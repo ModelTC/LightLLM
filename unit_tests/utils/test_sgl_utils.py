@@ -96,6 +96,7 @@ def test_fa3_runtime_matches_cached_config_by_actual_length(monkeypatch):
     assert set(kernel.fast_match_configs[static_key]) == {str(base_key + 8192), str(base_key + 15360)}
 
 
+@pytest.mark.usefixtures("runtime_start_args")
 @pytest.mark.parametrize("page_size, actual_kv_len", [(1, 8192), (16, 8191), (256, 8192)])
 def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, page_size, actual_kv_len):
     from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
@@ -120,9 +121,6 @@ def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, pa
     backend.page_size = page_size
     infer_state.max_decode_rows = 2
     infer_state.model_max_seq_len = graph_capacity
-    infer_state.attention_backend_manager = SimpleNamespace(
-        get_workspace=lambda name, numel, dtype: torch.zeros(numel, dtype=dtype),
-    )
     copy_calls = []
     monkeypatch.setattr(fa3_utils, "page_table_copy", lambda **kwargs: copy_calls.append(kwargs))
     infer_state.cuda_graph_max_kv_seq_len = graph_capacity

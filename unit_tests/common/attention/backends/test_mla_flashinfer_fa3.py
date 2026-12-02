@@ -136,14 +136,14 @@ def test_prefill_with_cached_prefix_matches_reference(backend):
         backend = init_backend(FA3MLAPrefillBackend, prefill_config(), state)
     inputs = prefill_inputs(lengths, ready)
     out = torch.empty(inputs.q.shape[0], 16, V_DIM, device="cuda", dtype=torch.bfloat16)
-    assert (
-        backend.forward(backend.create_att_metadata(state, workspace=shared_workspace(backend)), inputs, out=out) is out
-    )
+    shared_workspace(backend, state)
+    assert backend.forward(backend.create_att_metadata(state), inputs, out=out) is out
     expected = prefill_reference(inputs.q, inputs.k_nope, inputs.k_rope, inputs.v, lengths, ready)
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 
 
 @pytestmark_cuda
+@pytest.mark.usefixtures("runtime_start_args")
 @pytest.mark.parametrize("backend,page_size", [("flashinfer", 1), ("flashinfer", 16), ("fa3", 1), ("fa3", 16)])
 def test_decode_matches_reference(backend, page_size):
     token_map = paged_token_map(8, page_size, 512)
@@ -159,7 +159,8 @@ def test_decode_matches_reference(backend, page_size):
     q_nope = torch.randn(4, 16, RANK, device="cuda", dtype=torch.bfloat16, generator=gen(2))
     q_rope = torch.randn(4, 16, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(3))
     out = torch.empty_like(q_nope)
-    att_metadata = backend.create_att_metadata(state, workspace=shared_workspace(backend))
+    shared_workspace(backend, state)
+    att_metadata = backend.create_att_metadata(state)
     backend.forward(att_metadata, MLADecodeAttInputs(q_nope, q_rope, cache), out=out)
     expected = decode_reference(q_nope, q_rope, cache, token_map, req_ids, lengths)
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
@@ -193,8 +194,8 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
     captured_batch = graph_batch([2] * batch_size)
     captured_state = configure_infer_state(captured_batch, **batch_fields)
     backend = init_backend(FlashInferMLADecodeBackend, decode_config(num_heads), captured_state)
-    workspace = shared_workspace(backend)
-    att_metadata = backend.create_att_metadata(captured_state, workspace=workspace)
+    shared_workspace(backend, captured_state)
+    att_metadata = backend.create_att_metadata(captured_state)
     graph_out = torch.empty_like(q_nope)
     backend.forward(att_metadata, inputs, out=graph_out)
     torch.cuda.synchronize()
@@ -204,18 +205,13 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
 
     # The eager reference plans with its own workspace and buffers, which the graph does not read.
     eager_fields = model_fields(page_size, max_seq_len=padded)
-    eager_backend = init_backend(
-        FlashInferMLADecodeBackend,
-        decode_config(num_heads),
-        configure_infer_state(make_batch(token_map, req_ids, [2] * batch_size), **eager_fields),
-    )
-    eager_workspace = shared_workspace(eager_backend)
+    eager_state = configure_infer_state(make_batch(token_map, req_ids, [2] * batch_size), **eager_fields)
+    eager_backend = init_backend(FlashInferMLADecodeBackend, decode_config(num_heads), eager_state)
+    shared_workspace(eager_backend, eager_state)
     for replay_lengths in (lengths, [1] * batch_size, lengths):
         replay_batch = graph_batch(replay_lengths)
         assert (
-            backend.create_att_metadata(
-                configure_infer_state(replay_batch, **batch_fields), workspace=workspace
-            ).wrapper
+            backend.create_att_metadata(configure_infer_state(replay_batch, **batch_fields)).wrapper
             is att_metadata.wrapper
         )
         captured_batch.b_seq_len.copy_(replay_batch.b_seq_len)
@@ -224,7 +220,6 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
         backend.forward(
             eager_backend.create_att_metadata(
                 configure_infer_state(make_batch(token_map, req_ids, replay_lengths), **eager_fields),
-                workspace=eager_workspace,
             ),
             inputs,
             out=expected,
@@ -237,18 +232,14 @@ def test_flashinfer_decode_keeps_one_graph_wrapper_per_microbatch_and_batch_size
     pytest.importorskip("flashinfer")
     token_map = paged_token_map(2, 16, 512)
     batch_fields = model_fields()
-    backend = init_backend(
-        FlashInferMLADecodeBackend,
-        decode_config(),
-        configure_infer_state(make_batch(token_map, [0, 1], [33, 17]), **batch_fields),
-    )
+    state = configure_infer_state(make_batch(token_map, [0, 1], [33, 17]), **batch_fields)
+    backend = init_backend(FlashInferMLADecodeBackend, decode_config(), state)
 
-    workspace = shared_workspace(backend)
+    shared_workspace(backend, state)
 
     def wrapper(*args, **kwargs):
         return backend.create_att_metadata(
             configure_infer_state(make_batch(token_map, *args, **kwargs), **batch_fields),
-            workspace=workspace,
         ).wrapper
 
     captured = wrapper([0, 1], [33, 17], capacity=512)
@@ -268,16 +259,12 @@ def test_flashinfer_decode_shares_one_page_index_buffer_per_microbatch():
     pytest.importorskip("flashinfer")
     token_map = paged_token_map(8, 16, 512)
     batch_fields = model_fields()
-    backend = init_backend(
-        FlashInferMLADecodeBackend,
-        decode_config(),
-        configure_infer_state(make_batch(token_map, [0], [33]), **batch_fields),
-    )
-    workspace = shared_workspace(backend)
+    state = configure_infer_state(make_batch(token_map, [0], [33]), **batch_fields)
+    backend = init_backend(FlashInferMLADecodeBackend, decode_config(), state)
+    shared_workspace(backend, state)
     buffers = [
         backend.create_att_metadata(
             configure_infer_state(make_batch(token_map, [0], [33], microbatch=mb), **batch_fields),
-            workspace=workspace,
         ).wrapper._kv_indices_buf
         for mb in (0, 1)
     ]
@@ -289,7 +276,7 @@ def test_flashinfer_decode_shares_one_page_index_buffer_per_microbatch():
                 batch = make_batch(token_map, req_ids, [33] * batch_size, capacity=capacity, microbatch=microbatch)
                 assert (
                     backend.create_att_metadata(
-                        configure_infer_state(batch, **batch_fields), workspace=workspace
+                        configure_infer_state(batch, **batch_fields)
                     ).wrapper._kv_indices_buf.data_ptr()
                     == buffers[microbatch].data_ptr()
                 )
@@ -298,11 +285,11 @@ def test_flashinfer_decode_shares_one_page_index_buffer_per_microbatch():
             configure_infer_state(
                 make_batch(paged_token_map(9, 16, 512), list(range(9)), [33] * 9, capacity=512), **batch_fields
             ),
-            workspace=workspace,
         )
 
 
 @pytestmark_cuda
+@pytest.mark.usefixtures("runtime_start_args")
 def test_fa3_decode_groups_speculative_rows_of_a_request():
     # Two rows per request: the first sees its request's prefix without the last token.
     token_map = paged_token_map(8, 16, 512)

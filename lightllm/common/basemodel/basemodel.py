@@ -183,6 +183,10 @@ class TpPartBaseModel:
             for state in (*full_states, *bounded_states):
                 self.att_state_manager.register_state(self.att_state_role, state)
 
+    def bind_shared_workspace(self) -> None:
+        """Slice this model's regions out of the shared workspace after it is initialized."""
+        return
+
     def init_runtime(self) -> None:
         """Warm up this model and capture its graphs after the shared workspace is allocated."""
         self.req_manager.bind_hold_page(self.att_state_manager.full_att_allocator.hold_token_indices)
@@ -422,6 +426,7 @@ class TpPartBaseModel:
         microbatch_index: int = 0,
         graph_mode: GraphMode = GraphMode.EAGER,
         build_attention: bool = True,
+        attach_metadata: bool = True,
     ) -> InferStateInfo:
         """Create the step's InferStateInfo with its index tensors and attention states.
 
@@ -470,37 +475,51 @@ class TpPartBaseModel:
 
         infer_state.init_some_extra_state(self)
         if build_attention and self.attention_backend_manager.has_attention(infer_state.att_state_role):
-            infer_state.page_size = self.args.page_size
-            infer_state.model_max_seq_len = self.max_seq_length
-            infer_state.max_cuda_graph_batch_size = self.graph_max_batch_size
-            # Include all verification rows, TPSP padding and the largest captured batch.
-            max_decode_rows = self.args.running_max_req_size * (self.args.mtp_step + 1)
-            if self.args.enable_tpsp_mix_mode:
-                max_decode_rows = triton.cdiv(max_decode_rows, self.tp_world_size_) * self.tp_world_size_
-            infer_state.max_decode_rows = max(max_decode_rows, self.graph_max_batch_size)
-            infer_state.diverse_decode = self.args.diverse_mode
-            if infer_state.uses_cuda_graph:
-                if self.graph_max_len_in_batch is None:
-                    raise ValueError(f"a {graph_mode.value} step needs the CUDA graph kv length capacity")
-                infer_state.cuda_graph_max_kv_seq_len = self.graph_max_len_in_batch
-            if not infer_state.is_prefill:
-                rows = self.mtp_manager.get_decode_tokens_per_request(self.is_mtp_draft_model)
-                infer_state.max_decode_rows_per_request = rows
-                infer_state.is_dynamic_verify = (
-                    rows > 1 and not self.is_mtp_draft_model and self.args.mtp_dynamic_verify
-                )
-                if rows > 1:
-                    infer_state.req_to_mtp_state_index = next(
-                        (
-                            state.mtp_state_index
-                            for state in self.att_state_manager.get_bounded_attention_states(infer_state.att_state_role)
-                            if getattr(state, "mtp_state_index", None) is not None
-                            and state.get_state_type().startswith(("gdn", "kda"))
-                        ),
-                        None,
-                    )
-            infer_state.att_metadata = self.attention_backend_manager.create_att_metadata_by_group(infer_state)
+            self._prepare_attention_step(infer_state)
+            if attach_metadata:
+                infer_state.att_metadata = self.attention_backend_manager.create_att_metadata_by_group(infer_state)
         return infer_state
+
+    def _prepare_attention_step(self, infer_state: InferStateInfo) -> None:
+        infer_state.page_size = self.args.page_size
+        infer_state.model_max_seq_len = self.max_seq_length
+        infer_state.max_cuda_graph_batch_size = self.graph_max_batch_size
+        # Include all verification rows, TPSP padding and the largest captured batch.
+        max_decode_rows = self.args.running_max_req_size * (self.args.mtp_step + 1)
+        if self.args.enable_tpsp_mix_mode:
+            max_decode_rows = triton.cdiv(max_decode_rows, self.tp_world_size_) * self.tp_world_size_
+        infer_state.max_decode_rows = max(max_decode_rows, self.graph_max_batch_size)
+        infer_state.diverse_decode = self.args.diverse_mode
+        if infer_state.uses_cuda_graph:
+            if self.graph_max_len_in_batch is None:
+                raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
+            infer_state.cuda_graph_max_kv_seq_len = self.graph_max_len_in_batch
+        if not infer_state.is_prefill:
+            rows = self.mtp_manager.get_decode_tokens_per_request(self.is_mtp_draft_model)
+            infer_state.max_decode_rows_per_request = rows
+            infer_state.is_dynamic_verify = rows > 1 and not self.is_mtp_draft_model and self.args.mtp_dynamic_verify
+            if rows > 1:
+                infer_state.req_to_mtp_state_index = next(
+                    (
+                        state.mtp_state_index
+                        for state in self.att_state_manager.get_bounded_attention_states(infer_state.att_state_role)
+                        if getattr(state, "mtp_state_index", None) is not None
+                        and state.get_state_type().startswith(("gdn", "kda"))
+                    ),
+                    None,
+                )
+
+    def _attach_microbatch_overlap_att_metadata(
+        self, infer_state: InferStateInfo, infer_state1: InferStateInfo
+    ) -> None:
+        if not self.attention_backend_manager.has_attention(infer_state.att_state_role):
+            return
+        metadata, metadata1 = self.attention_backend_manager.create_microbatch_overlap_att_metadata(
+            infer_state=infer_state,
+            infer_state1=infer_state1,
+        )
+        infer_state.att_metadata = metadata
+        infer_state1.att_metadata = metadata1
 
     def _create_padded_decode_model_input(self, model_input: ModelInput, new_batch_size: int):
         if model_input.batch_size == new_batch_size:
@@ -856,8 +875,9 @@ class TpPartBaseModel:
             model_input=model_input1, new_handle_token_num=infer_handle_token_num1
         )
 
-        infer_state0 = self._create_inferstate(model_input0, 0)
-        infer_state1 = self._create_inferstate(model_input1, 1)
+        infer_state0 = self._create_inferstate(model_input0, 0, attach_metadata=False)
+        infer_state1 = self._create_inferstate(model_input1, 1, attach_metadata=False)
+        self._attach_microbatch_overlap_att_metadata(infer_state=infer_state0, infer_state1=infer_state1)
 
         prefill_mem_indexes_ready_event = torch.cuda.Event()
         prefill_mem_indexes_ready_event.record()
@@ -916,8 +936,9 @@ class TpPartBaseModel:
             padded_model_input0 = self._create_padded_decode_model_input(model_input0, infer_batch_size)
             padded_model_input1 = self._create_padded_decode_model_input(model_input1, infer_batch_size)
             graph_mode = GraphMode.CAPTURE if need_capture else GraphMode.REPLAY
-            infer_state0 = self._create_inferstate(padded_model_input0, 0, graph_mode=graph_mode)
-            infer_state1 = self._create_inferstate(padded_model_input1, 1, graph_mode=graph_mode)
+            infer_state0 = self._create_inferstate(padded_model_input0, 0, graph_mode=graph_mode, attach_metadata=False)
+            infer_state1 = self._create_inferstate(padded_model_input1, 1, graph_mode=graph_mode, attach_metadata=False)
+            self._attach_microbatch_overlap_att_metadata(infer_state=infer_state0, infer_state1=infer_state1)
 
             if need_capture:
                 model_output0, model_output1 = self.graph.capture_decode(
@@ -936,8 +957,9 @@ class TpPartBaseModel:
         else:
             model_input0 = self._create_padded_decode_model_input(model_input0, infer_batch_size)
             model_input1 = self._create_padded_decode_model_input(model_input1, infer_batch_size)
-            infer_state0 = self._create_inferstate(model_input0, 0)
-            infer_state1 = self._create_inferstate(model_input1, 1)
+            infer_state0 = self._create_inferstate(model_input0, 0, attach_metadata=False)
+            infer_state1 = self._create_inferstate(model_input1, 1, attach_metadata=False)
+            self._attach_microbatch_overlap_att_metadata(infer_state=infer_state0, infer_state1=infer_state1)
 
             model_output0, model_output1 = self._overlap_tpsp_token_forward(infer_state0, infer_state1=infer_state1)
             model_output0 = self._create_unpad_decode_model_output(model_output0, origin_batch_size=origin_batch_size0)

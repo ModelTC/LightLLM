@@ -48,10 +48,7 @@ class RecurrentDecodeMetadata:
 
 
 def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
-    """Group decode rows into requests for a GDN or KDA decode backend (its AttConfig has use_ssm_replay).
-
-    A CUDA graph step keeps derived tensors per (microbatch, batch size), rewritten in place.
-    """
+    """Group decode rows into requests for a GDN or KDA decode backend (its AttConfig has use_ssm_replay)."""
     from lightllm.common.attention.kernels.gdn.mtp_state_params import build_dynamic_mtp_linear_att_state_params
 
     replay = backend.att_config.use_ssm_replay
@@ -61,7 +58,6 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
         cu = None
         if replay:
             cu = torch.arange(req.numel() + 1, dtype=torch.int32, device=req.device)
-            cu = backend.update_graph_tensor(infer_state, "cu", cu)
         return RecurrentDecodeMetadata(
             conv_idx=req, ssm_idx=req, cu_seqlens=cu, num_accepted_tokens=None, max_draft_tokens=0
         )
@@ -82,16 +78,13 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
         cu = torch.arange(0, infer_state.batch_size + 1, rows, dtype=torch.int32, device=req.device)
         conv_idx = req.view(-1, rows)[:, 0].contiguous()
         accepted = infer_state.req_to_mtp_state_index[conv_idx] + 1
-    cu = backend.update_graph_tensor(infer_state, "cu", cu)
-    conv_idx = backend.update_graph_tensor(infer_state, "conv_idx", conv_idx)
-    accepted = backend.update_graph_tensor(infer_state, "accepted", accepted)
 
     if replay:
         ssm_idx = conv_idx
     else:
         # Each request owns rows consecutive recurrent-state slots.
         offsets = torch.arange(rows, device=req.device, dtype=req.dtype).view(1, rows)
-        ssm_idx = backend.update_graph_tensor(infer_state, "ssm_idx", (conv_idx * rows).view(-1, 1) + offsets)
+        ssm_idx = (conv_idx * rows).view(-1, 1) + offsets
     return RecurrentDecodeMetadata(
         conv_idx=conv_idx, ssm_idx=ssm_idx, cu_seqlens=cu, num_accepted_tokens=accepted, max_draft_tokens=rows - 1
     )
@@ -168,9 +161,7 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
     use_ssm_replay = False
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> GDNPrefillMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> GDNPrefillMetadata:
         req, config = infer_state.b_req_idx, self.att_config
         # Native state keeps a slot per speculative row; replay state keeps one per request.
         slots_per_request = 1 if config.use_ssm_replay else config.state_draft_capacity + 1
@@ -249,9 +240,7 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
     use_ssm_replay = False
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> RecurrentDecodeMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
         return build_recurrent_decode_metadata(self, infer_state)
 
     def forward(

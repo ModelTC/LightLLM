@@ -7,9 +7,12 @@ workspace before sizing the KV cache.
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 import torch
 import triton
+
+from lightllm.utils.dist_utils import get_current_device_id
 
 if TYPE_CHECKING:
     from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowConfig
@@ -31,11 +34,52 @@ class SwaPrefillWorkspace:
     swa_prefill_workspace_offsets: torch.Tensor
 
 
+# One slice per manager and token layout. A draft with fewer layers reads a prefix.
+_SWA_SPANS: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def claim_swa_prefill_workspace(model: "DeepseekV4TpPartModel", swa_config: "FP8E8M0SlidingWindowConfig") -> None:
+    """Reserve this layout's bytes. A draft with fewer layers later reads a prefix of the same slice."""
+    key, nbytes, _capacity, _layers, _tokens, _slot_bytes = _swa_prefill_spec(model=model, swa_config=swa_config)
+    manager = model.attention_backend_manager
+    table = _SWA_SPANS.get(manager)
+    if table is None:
+        table = {}
+        _SWA_SPANS[manager] = table
+    span = table.get(key)
+    if span is None or (nbytes > span[1] and not manager._workspace_initialized):
+        span = [None, nbytes]
+        table[key] = span
+    elif nbytes > span[1]:
+        raise RuntimeError(f"reused swa workspace is {span[1]} bytes and cannot grow to {nbytes}")
+    model._swa_span = span
+
+
+def view_swa_prefill_workspace(
+    model: "DeepseekV4TpPartModel", swa_config: "FP8E8M0SlidingWindowConfig"
+) -> tuple[torch.Tensor, int]:
+    """Return this model's slice of the shared region and the token capacity of each microbatch."""
+    _key, nbytes, capacity, layer_count, token_num, slot_bytes = _swa_prefill_spec(model=model, swa_config=swa_config)
+    region = _ensure_owned(model._swa_span)[:nbytes]
+    return region.view(torch.uint8).view(layer_count, token_num, slot_bytes), capacity
+
+
 def reserve_swa_prefill_workspace(
     model: "DeepseekV4TpPartModel", swa_config: "FP8E8M0SlidingWindowConfig"
 ) -> tuple[torch.Tensor, int]:
-    """Return the workspace buffer, shared with other model roles of the same layout, and the token capacity of
-    each microbatch region."""
+    """Claim, allocate when this manager has not initialized yet, and return the slice."""
+    claim_swa_prefill_workspace(model=model, swa_config=swa_config)
+    manager = model.attention_backend_manager
+    if not manager._backend_registration_finished:
+        manager.finish_backend_registration()
+    if not manager._workspace_initialized:
+        manager.init_shared_workspace()
+    return view_swa_prefill_workspace(model=model, swa_config=swa_config)
+
+
+def _swa_prefill_spec(
+    model: "DeepseekV4TpPartModel", swa_config: "FP8E8M0SlidingWindowConfig"
+) -> tuple[str, int, int, int, int, int]:
     page_token_num = swa_config.page_token_size
     max_forward_tokens = max(model.batch_max_tokens, model.max_req_num) + 2 * model.tp_world_size_
     capacity = (
@@ -54,14 +98,9 @@ def reserve_swa_prefill_workspace(
     # 物理行宽由 SWA 原子配置给出，这里仅决定 workspace 的 token 容量。
     slot_bytes = swa_config.get_packed_kv_bytes(page_token_num) // page_token_num
     layer_count = len(swa_config.logical_layer_ids)
-    # Named by the per-layer layout rather than the model role: main and draft models prefill one after
-    # the other, so a draft whose layers have this layout reuses the main model's first layers.
-    buffer = model.attention_backend_manager.get_workspace(
-        name=f"deepseek_v4_swa_prefill_{token_num}x{slot_bytes}",
-        numel=layer_count * token_num * slot_bytes,
-        dtype=torch.uint8,
-    )
-    return buffer.view(layer_count, token_num, slot_bytes), capacity
+    # The key is the token layout, not the model role. A draft with fewer layers reads a prefix.
+    key = f"deepseek_v4_swa_prefill_{token_num}x{slot_bytes}"
+    return key, layer_count * token_num * slot_bytes, capacity, layer_count, token_num, slot_bytes
 
 
 def prepare_swa_prefill_workspace(infer_state, model) -> SwaPrefillWorkspace:
@@ -69,7 +108,11 @@ def prepare_swa_prefill_workspace(infer_state, model) -> SwaPrefillWorkspace:
     from lightllm.models.deepseek_v4.triton_kernel.swa_cache import prepare_swa_prefill_workspace as stage
 
     swa_state = infer_state.swa_state
-    swa_buffer, capacity = reserve_swa_prefill_workspace(model=model, swa_config=swa_state.config)
+    if getattr(model, "swa_prefill_scratch", None) is None:
+        model.swa_prefill_scratch, model.swa_prefill_capacity = reserve_swa_prefill_workspace(
+            model=model, swa_config=swa_state.config
+        )
+    swa_buffer, capacity = model.swa_prefill_scratch, model.swa_prefill_capacity
     workspace = SwaPrefillWorkspace(
         swa_buffer=swa_buffer,
         HOLD_SWA_SLOT=swa_buffer.shape[1] - swa_state.config.page_token_size,
@@ -87,3 +130,11 @@ def prepare_swa_prefill_workspace(infer_state, model) -> SwaPrefillWorkspace:
         workspace_base=infer_state.microbatch_index * capacity,
     )
     return workspace
+
+
+def _ensure_owned(record: list) -> torch.Tensor:
+    tensor = record[0]
+    if tensor is None:
+        tensor = torch.empty(record[1], dtype=torch.int8, device=get_current_device_id())
+        record[0] = tensor
+    return tensor

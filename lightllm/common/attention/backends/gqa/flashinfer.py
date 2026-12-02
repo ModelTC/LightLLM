@@ -120,20 +120,18 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
     def phase(self) -> str:
         return "prefill"
 
-    # --- 功能函数 ---
-    def get_shared_workspace_size(self) -> int:
+    # --- 缓冲 ---
+    def get_scratch_buffer_bytes(self) -> int:
         workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
         if workspace_bytes <= 0:
             raise ValueError("the FlashInfer workspace size (--flashinfer_workspace_size) must be positive")
         configure_flashinfer_jit_arch()
         return workspace_bytes
 
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: Optional[torch.Tensor] = None
-    ) -> FlashInferGQAMetadata:
+    # --- 每步 ---
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashInferGQAMetadata:
         """Build and plan a prefill wrapper for the step's packed queries and paged cache."""
-        if workspace is None:
-            raise RuntimeError("FlashInfer GQA needs the shared workspace")
+        workspace = _scratch_tensor(self, infer_state)
         import flashinfer
 
         q_starts = infer_state.b1_cu_q_seq_len.int()
@@ -209,8 +207,7 @@ class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
         """Keep one page-index buffer per microbatch for batches of up to the CUDA graph batch size."""
         super().__init__(att_config=att_config, build_info=build_info)
         self.max_graph_batch_size = build_info.graph_max_batch_size
-        numel = self.max_graph_batch_size * self.max_pages_per_request
-        self._page_indices = _graph_page_indices(numel=numel)
+        self._page_indices = None
         self._graph_wrappers: dict[tuple[int, int], tuple] = {}
 
     # --- 属性 ---
@@ -222,10 +219,27 @@ class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
     def phase(self) -> str:
         return "decode"
 
-    # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: Optional[torch.Tensor] = None
-    ) -> FlashInferGQAMetadata:
+    # --- 缓冲 ---
+    def get_reused_buffer_bytes(self) -> int:
+        return 2 * self.max_graph_batch_size * self.max_pages_per_request * torch.int32.itemsize
+
+    def _fixed_page_indices(self, infer_state: InferStateInfo) -> torch.Tensor:
+        """Page indices written once per step. The reused slice is cut on first use.
+
+        A step with no initialized manager keeps its own buffers.
+        """
+        capacity = infer_state.batch_size * self.max_pages_per_request
+        stride = self.max_graph_batch_size * self.max_pages_per_request
+        region = _shared_reused_region(self, infer_state)
+        if region is not None:
+            start = infer_state.microbatch_index * stride
+            return region.view(torch.int32)[start : start + capacity]
+        if self._page_indices is None:
+            self._page_indices = _graph_page_indices(numel=stride)
+        return self._page_indices[infer_state.microbatch_index][:capacity]
+
+    # --- 每步 ---
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashInferGQAMetadata:
         """Build the attention state, planning FlashInfer's decode wrapper for this step.
 
         Each row is planned as its own request, so speculative decode rows need no regrouping. A
@@ -233,14 +247,13 @@ class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
         captured. Its replay steps rewrite those buffers in place and re-plan it with fast_decode_plan,
         which schedules every request as if it had the step's longest length.
         """
-        if workspace is None:
-            raise RuntimeError("FlashInfer GQA needs the shared workspace")
+        workspace = _scratch_tensor(self, infer_state)
         import flashinfer
         from flashinfer.decode import fast_decode_plan
 
         page_indices_capacity = infer_state.batch_size * self.max_pages_per_request
         if infer_state.batch_size <= self.max_graph_batch_size:
-            kv_indices = self._page_indices[infer_state.microbatch_index][:page_indices_capacity]
+            kv_indices = self._fixed_page_indices(infer_state)
         else:
             # Captured wrappers must read the fixed per-microbatch buffer.
             assert not infer_state.uses_cuda_graph, "CUDA graph batches must fit the page-index buffers"
@@ -293,3 +306,34 @@ class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
         if infer_state.uses_cuda_graph:
             self._graph_wrappers[key] = (wrapper, page_indptr, kv_last_page_len)
         return FlashInferGQAMetadata(wrapper=wrapper, page_size=self.page_size)
+
+
+def _shared_reused_region(backend, infer_state: "InferStateInfo") -> Optional[torch.Tensor]:
+    """The slice this backend takes on first use, after the reused tensor exists.
+
+    No manager, or a manager whose workspace is not initialized, returns None so a unit test can
+    allocate its own buffer. An initialized workspace without this buffer is a production error.
+    """
+    region = getattr(backend, "_reused_span", None)
+    if region is not None:
+        return region
+    manager = getattr(infer_state, "attention_backend_manager", None)
+    if manager is None or not manager._workspace_initialized:
+        return None
+    if manager._reused is None:
+        raise RuntimeError(f"{backend.name} has no reused buffer after the attention workspace was initialized")
+    nbytes = backend.get_reused_buffer_bytes()
+    if nbytes <= 0:
+        raise RuntimeError(f"{backend.name} has no reused buffer after the attention workspace was initialized")
+    region = manager.alloc_reused_bytes(nbytes=nbytes)
+    backend._reused_span = region
+    return region
+
+
+def _scratch_tensor(backend, infer_state: "InferStateInfo") -> torch.Tensor:
+    """This backend's prefix of the scratch tensor it asks from the manager."""
+    workspace = infer_state.attention_backend_manager.scratch_tensor()
+    own = backend.get_scratch_buffer_bytes()
+    if workspace.numel() > own:
+        return workspace[:own]
+    return workspace

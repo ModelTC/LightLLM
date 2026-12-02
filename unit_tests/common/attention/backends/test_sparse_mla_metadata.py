@@ -84,39 +84,3 @@ def test_fa3_sparse_decode_lengths_follow_the_indexer_selection(kpool):
     att_metadata = fa3_decode(kpool, causal=kpool == 1).create_att_metadata(make_batch(lengths))
     assert_att_state(att_metadata, lengths, kpool)
     assert att_metadata.max_seqlen_q == 1
-
-
-@pytest.mark.parametrize("kpool", [1, 4])
-def test_fa3_sparse_decode_replay_rewrites_captured_storage_in_place(kpool):
-    backend = fa3_decode(kpool)
-    captured_lengths = [7, 2049, 4096, 2]
-    captured = backend.create_att_metadata(make_batch(captured_lengths, capacity=8192))
-    assert_att_state(captured, captured_lengths, kpool)
-    pointers = (captured.cache_seqlens.data_ptr(), captured.cu_seqlens_k.data_ptr())
-
-    # A replay step of the same (microbatch, batch size) writes its lengths into the captured storage.
-    replay_lengths = [3000, 5, 2051, 64]
-    replay = backend.create_att_metadata(make_batch(replay_lengths, capacity=8192))
-    assert (replay.cache_seqlens.data_ptr(), replay.cu_seqlens_k.data_ptr()) == pointers
-    assert_att_state(captured, replay_lengths, kpool)
-
-    # Eager steps never touch the captured storage.
-    eager = backend.create_att_metadata(make_batch([1, 1, 1, 1]))
-    assert eager.cache_seqlens.data_ptr() not in pointers and eager.cu_seqlens_k.data_ptr() not in pointers
-    assert_att_state(captured, replay_lengths, kpool)
-
-
-def test_fa3_sparse_decode_keeps_storage_per_microbatch_and_batch_size():
-    backend = fa3_decode(kpool=4)
-    first = backend.create_att_metadata(make_batch([9, 10], capacity=8192, microbatch=0))
-    second = backend.create_att_metadata(make_batch([2049, 4096], capacity=8192, microbatch=1))
-    wider = backend.create_att_metadata(make_batch([9, 10, 11], capacity=8192, microbatch=0))
-    tensors = [
-        t for att_metadata in (first, second, wider) for t in (att_metadata.cache_seqlens, att_metadata.cu_seqlens_k)
-    ]
-    storage = {t.data_ptr() for t in tensors}
-    assert len(storage) == 6
-    # Building microbatch 1 must not overwrite the lengths microbatch 0's graph reads.
-    assert_att_state(first, [9, 10], 4)
-    assert_att_state(second, [2049, 4096], 4)
-    assert_att_state(wider, [9, 10, 11], 4)

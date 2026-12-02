@@ -72,17 +72,15 @@ class FlashInferMLAPrefillBackend(
     def phase(self) -> str:
         return "prefill"
 
-    # --- 功能函数 ---
-    def get_shared_workspace_size(self) -> int:
+    # --- 缓冲 ---
+    def get_scratch_buffer_bytes(self) -> int:
         configure_flashinfer_jit_arch()
         return _WORKSPACE_BYTES
 
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: Optional[torch.Tensor] = None
-    ) -> "BatchPrefillWithRaggedKVCacheWrapper":
+    # --- 每步 ---
+    def create_att_metadata(self, infer_state: InferStateInfo) -> "BatchPrefillWithRaggedKVCacheWrapper":
         """Plan a fresh wrapper for the step's query and kv offsets."""
-        if workspace is None:
-            raise RuntimeError("FlashInfer MLA needs the shared workspace")
+        workspace = _scratch_tensor(self, infer_state)
         import flashinfer
 
         config = self.att_config
@@ -137,9 +135,8 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
         self.page_size = build_info.page_size
         self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.page_size)
         self.max_graph_batch_size = build_info.graph_max_batch_size
-        numel = self.max_graph_batch_size * self.max_pages_per_request
-        self._page_indices = _graph_page_indices(numel=numel)
-        self._graph_wrappers: dict[tuple[int, int], "BatchMLAPagedAttentionWrapper"] = {}
+        self._page_indices = None
+        self._graph_wrappers: dict[tuple[int, int], tuple] = {}
 
     # --- 属性 ---
     @property
@@ -150,22 +147,38 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
     def phase(self) -> str:
         return "decode"
 
-    # --- 功能函数 ---
-    def get_shared_workspace_size(self) -> int:
+    # --- 缓冲 ---
+    def get_scratch_buffer_bytes(self) -> int:
         configure_flashinfer_jit_arch()
         return _WORKSPACE_BYTES
 
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: Optional[torch.Tensor] = None
-    ) -> FlashInferMLADecodeMetadata:
+    def get_reused_buffer_bytes(self) -> int:
+        return 2 * self.max_graph_batch_size * self.max_pages_per_request * torch.int32.itemsize
+
+    def _fixed_page_indices(self, infer_state: InferStateInfo) -> torch.Tensor:
+        """Page indices written once per step. The reused slice is cut on first use.
+
+        A step with no initialized manager keeps its own buffers.
+        """
+        capacity = infer_state.batch_size * self.max_pages_per_request
+        stride = self.max_graph_batch_size * self.max_pages_per_request
+        region = _shared_reused_region(self, infer_state)
+        if region is not None:
+            start = infer_state.microbatch_index * stride
+            return region.view(torch.int32)[start : start + capacity]
+        if self._page_indices is None:
+            self._page_indices = _graph_page_indices(numel=stride)
+        return self._page_indices[infer_state.microbatch_index][:capacity]
+
+    # --- 每步 ---
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashInferMLADecodeMetadata:
         """Plan the step's wrapper; every query row is its own request.
 
-        A CUDA graph step keeps one wrapper and its index buffers per (microbatch, batch size).
-        The first build plans it on the host; replays rewrite the buffers in place and refill the
-        wrapper's plan tables on the GPU.
+        A CUDA graph step keeps one wrapper per (microbatch, batch size). The first build plans it
+        on the host. Replays copy this step's indptr into the buffers that wrapper captured, then
+        refill its plan tables on the GPU.
         """
-        if workspace is None:
-            raise RuntimeError("FlashInfer MLA needs the shared workspace")
+        workspace = _scratch_tensor(self, infer_state)
         import flashinfer
         from lightllm.common.basemodel.triton_kernel.flashinfer_mla_plan import (
             fill_mla_decode_plan_for_cuda_graph,
@@ -184,17 +197,19 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
         page_indptr, _ = gen_cumsum_pad0_tensor(b_page_len, b_page_len)
         page_indices_capacity = infer_state.batch_size * self.max_pages_per_request
         if infer_state.batch_size <= self.max_graph_batch_size:
-            kv_indices = self._page_indices[infer_state.microbatch_index][:page_indices_capacity]
+            kv_indices = self._fixed_page_indices(infer_state)
         else:
             # Captured wrappers must read the fixed per-microbatch buffer.
             assert not infer_state.uses_cuda_graph, "CUDA graph batches must fit the page-index buffers"
             kv_indices = torch.empty(page_indices_capacity, dtype=torch.int32, device=device)
         q_indptr = torch.arange(infer_state.batch_size + 1, dtype=torch.int32, device=device)
         key = (infer_state.microbatch_index, infer_state.batch_size)
-        page_indptr = self.update_graph_tensor(infer_state, "page_indptr", page_indptr)
-        if infer_state.uses_cuda_graph:
-            # The row offsets are constant, so the captured tensor needs no rewrite.
-            q_indptr = self._graph_tensors.setdefault((*key, "q_indptr"), q_indptr)
+        captured = self._graph_wrappers.get(key) if infer_state.uses_cuda_graph else None
+        if captured is not None:
+            _wrapper, captured_page_indptr, captured_q_indptr = captured
+            captured_page_indptr.copy_(page_indptr)
+            captured_q_indptr.copy_(q_indptr)
+            page_indptr, q_indptr = captured_page_indptr, captured_q_indptr
         repack_kv_index(
             req_to_token_indexs=infer_state.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
@@ -204,7 +219,7 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
             out_page_indices=kv_indices,
             page_size=page_size,
         )
-        wrapper = self._graph_wrappers.get(key) if infer_state.uses_cuda_graph else None
+        wrapper = captured[0] if captured is not None else None
         if wrapper is not None:
             # Prefer the GPU-generated split plan for long decode; exact non-split for short decode.
             fill_mla_decode_plan_for_cuda_graph(
@@ -240,7 +255,7 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
             config.dtype,
         )
         if infer_state.uses_cuda_graph:
-            self._graph_wrappers[key] = wrapper
+            self._graph_wrappers[key] = (wrapper, page_indptr, q_indptr)
         return FlashInferMLADecodeMetadata(wrapper=wrapper, page_size=page_size)
 
     def forward(
@@ -267,3 +282,34 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
             return_lse=False,
         )
         return out
+
+
+def _shared_reused_region(backend, infer_state: "InferStateInfo") -> Optional[torch.Tensor]:
+    """The slice this backend takes on first use, after the reused tensor exists.
+
+    No manager, or a manager whose workspace is not initialized, returns None so a unit test can
+    allocate its own buffer. An initialized workspace without this buffer is a production error.
+    """
+    region = getattr(backend, "_reused_span", None)
+    if region is not None:
+        return region
+    manager = getattr(infer_state, "attention_backend_manager", None)
+    if manager is None or not manager._workspace_initialized:
+        return None
+    if manager._reused is None:
+        raise RuntimeError(f"{backend.name} has no reused buffer after the attention workspace was initialized")
+    nbytes = backend.get_reused_buffer_bytes()
+    if nbytes <= 0:
+        raise RuntimeError(f"{backend.name} has no reused buffer after the attention workspace was initialized")
+    region = manager.alloc_reused_bytes(nbytes=nbytes)
+    backend._reused_span = region
+    return region
+
+
+def _scratch_tensor(backend, infer_state: "InferStateInfo") -> torch.Tensor:
+    """This backend's prefix of the scratch tensor it asks from the manager."""
+    workspace = infer_state.attention_backend_manager.scratch_tensor()
+    own = backend.get_scratch_buffer_bytes()
+    if workspace.numel() > own:
+        return workspace[:own]
+    return workspace

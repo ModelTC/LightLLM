@@ -284,27 +284,6 @@ def test_speculative_decode_rows_share_request_kv(q_heads, kv_heads, window, hea
     torch.testing.assert_close(out[:4].float(), expected[:4], atol=0.02, rtol=0.02)
 
 
-def test_speculative_decode_groups_are_kept_per_microbatch_and_batch_size():
-    token_map = torch.zeros(8, 512, device="cuda", dtype=torch.int32)
-    lengths = torch.tensor([5, 6, 5, 6], device="cuda", dtype=torch.int32)
-    backend = _decode_backend()
-
-    def build(req_ids, **kwargs):
-        req_ids = torch.tensor(req_ids, device="cuda", dtype=torch.int32)
-        batch = make_batch(token_map, req_ids, lengths, max_decode_rows_per_request=2, pad_req_idx=7, **kwargs)
-        return backend.create_att_metadata(batch)
-
-    captured = build([1, 1, 2, 2], cuda_graph_max_kv_seq_len=512)
-    assert captured.b_mark_shared_group.cpu().tolist() == [0, 2, 0, 2]
-    # A replay rewrites the captured groups in place, so the graph reads the new layout.
-    replayed = build([3, 4, 4, 7], cuda_graph_max_kv_seq_len=512)
-    assert replayed.b_mark_shared_group is captured.b_mark_shared_group
-    assert captured.b_mark_shared_group.cpu().tolist() == [1, 0, 2, 1]
-    other = build([1, 1, 2, 2], cuda_graph_max_kv_seq_len=512, microbatch_index=1)
-    assert other.b_mark_shared_group is not captured.b_mark_shared_group
-    assert build([1, 1, 2, 2]).b_mark_shared_group is not captured.b_mark_shared_group
-
-
 def alibi_reference(q, k, v, token_map, req_ids, lengths, ready, slopes):
     outputs, offset = [], 0
     for req_id, length, cached in zip(req_ids.tolist(), lengths.tolist(), ready):

@@ -315,6 +315,7 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     model.layers_infer = [SimpleNamespace(layer_num_=0, attention_config=lambda model: spec)]
     attention = AttentionBackendManager()
     attention.register_backends(model)
+    attention.finish_backend_registration()
     role = model.att_state_role
     assert attention.get_backend(role, "decode", 0).att_config.causal is False
     for phase, name in zip(("prefill", "decode"), expected):

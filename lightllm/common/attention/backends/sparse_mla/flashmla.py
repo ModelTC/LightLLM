@@ -120,9 +120,7 @@ class FlashMLASparsePrefillBackend(
         return "prefill"
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> FlashMLASparsePrefillMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
         return FlashMLASparsePrefillMetadata(
             mem_index=infer_state.mem_index,
             has_cached_prefix=(infer_state.max_cache_len or 0) > 0,
@@ -226,9 +224,7 @@ class FP8SparseMLADecodeBackend(
         return "decode"
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> FP8SparseMLADecodeMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:
         """A CUDA graph step keeps the captured scheduler metadata per (microbatch, batch size)."""
         import flash_mla
 

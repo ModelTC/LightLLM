@@ -180,6 +180,7 @@ def fp8_cache():
 
 
 @cuda
+@pytest.mark.usefixtures("runtime_start_args")
 @pytest.mark.parametrize("static_q", [False, True])
 @pytest.mark.parametrize("prefill", [True, False])
 def test_fa3_fp8_per_head_matches_dequantized_reference(static_q, prefill):
@@ -196,10 +197,11 @@ def test_fa3_fp8_per_head_matches_dequantized_reference(static_q, prefill):
     backend_cls = FA3GQAPrefillBackend if prefill else FA3GQADecodeBackend
     backend = backend_cls(config(kv_quant="fp8_per_head", has_q_scale=static_q), build_info=build_info())
     # An FP8 cache runs with single-token pages.
+    manager = AttentionBackendManager()
     att_metadata = backend.create_att_metadata(
         configure_infer_state(
             batch,
-            attention_backend_manager=AttentionBackendManager(),
+            attention_backend_manager=manager,
             page_size=16,
             model_max_seq_len=CAP,
             max_decode_rows=3,
@@ -231,7 +233,8 @@ def test_flashinfer_fp8_per_tensor_matches_dequantized_reference(prefill):
     )
     state = configure_infer_state(make_batch(token_map, prefill=prefill), **batch_fields)
     backend = init_backend(backend_cls, config(kv_quant="fp8_per_tensor"), state)
-    att_metadata = backend.create_att_metadata(state, workspace=shared_workspace(backend))
+    shared_workspace(backend, state)
+    att_metadata = backend.create_att_metadata(state)
     # An FP8 cache runs with single-token pages.
     assert att_metadata.page_size == 1
     q = queries(prefill)
