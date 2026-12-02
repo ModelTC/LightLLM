@@ -174,7 +174,32 @@ class InferStateInfo:
                 attr_ = getattr(self, attr_name, None)
                 if attr_ is not None and attr_.data_ptr() != attr_value.data_ptr():
                     attr_.copy_(attr_value, non_blocking=True)
+            elif attr_name == "att_metadata":
+                self._copy_att_metadata(attr_value)
         return
+
+    def _copy_att_metadata(self, new_metadata: dict) -> None:
+        """Copy attention-metadata tensors into the buffers the captured graph reads.
+
+        A replay builds a new metadata, the same way a decode state is initialized on main, then this
+        copies each tensor field into the captured metadata.
+        """
+        old_metadata = getattr(self, "att_metadata", None)
+        if not isinstance(old_metadata, dict) or not isinstance(new_metadata, dict):
+            return
+        for key, new_state in new_metadata.items():
+            old_state = old_metadata.get(key)
+            if old_state is None or new_state is None or old_state is new_state:
+                continue
+            new_fields = getattr(new_state, "__dict__", None)
+            if not isinstance(new_fields, dict):
+                continue
+            for name, value in new_fields.items():
+                if not isinstance(value, torch.Tensor):
+                    continue
+                kept = getattr(old_state, name, None)
+                if isinstance(kept, torch.Tensor) and kept.data_ptr() != value.data_ptr():
+                    kept.copy_(value, non_blocking=True)
 
     def call_overlap_hook(self):
         """

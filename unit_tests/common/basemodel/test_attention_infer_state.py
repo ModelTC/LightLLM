@@ -23,7 +23,7 @@ def make_model(monkeypatch):
     monkeypatch.setattr(InferStateInfo, "init_some_extra_state", lambda self, model: None)
     monkeypatch.setattr("lightllm.common.basemodel.basemodel.dist_group_manager.get_group", lambda index: None)
 
-    def create(*, role="main", mode="dflash2", mtp_step=2, dynamic=False, states=None, manager=None):
+    def create(*, role="main", mode="dflash2", mtp_step=2, dynamic=False, states=None, manager=None, finish=True):
         model = TpPartBaseModel.__new__(TpPartBaseModel)
         model.args = StartArgs(mtp_mode=mode, mtp_step=mtp_step, mtp_dynamic_verify=dynamic)
         model.is_mtp_draft_model = role != "main"
@@ -46,10 +46,8 @@ def make_model(monkeypatch):
         )
         model._select_mem_indexes = lambda value: torch.zeros_like(value.b_req_idx)
         model._init_attention()
-        if not model.attention_backend_manager._shared_workspace_initialized:
-            model.attention_backend_manager.init_shared_workspace()
 
-        def record_inputs(infer, *, workspace=None):
+        def record_inputs(infer):
             return (
                 infer.max_decode_rows_per_request,
                 infer.is_dynamic_verify,
@@ -57,9 +55,17 @@ def make_model(monkeypatch):
                 infer.cuda_graph_max_kv_seq_len,
             )
 
-        backend = SimpleNamespace(create_att_metadata=record_inputs)
+        backend = SimpleNamespace(
+            create_att_metadata=record_inputs,
+            get_scratch_buffer_bytes=lambda: 0,
+            get_reused_buffer_bytes=lambda: 0,
+        )
         for phase in ("prefill", "decode"):
             model.attention_backend_manager.group_backends[role][phase] = {("inputs",): backend}
+        if finish and not model.attention_backend_manager._backend_registration_finished:
+            model.attention_backend_manager.finish_backend_registration()
+        if finish and not model.attention_backend_manager._workspace_initialized:
+            model.attention_backend_manager.init_shared_workspace()
         return model
 
     return create
@@ -115,7 +121,9 @@ def test_recurrent_decode_reads_each_roles_live_acceptance_index(make_model):
         recurrent[role] = state
     states.finish_state_registration()
     manager = AttentionBackendManager()
-    models = [make_model(role=role, states=states, manager=manager) for role in recurrent]
+    models = [make_model(role=role, states=states, manager=manager, finish=False) for role in recurrent]
+    manager.finish_backend_registration()
+    manager.init_shared_workspace()
     model_input = _make_decode_input()
     model_input.b_req_idx = torch.tensor([2, 2, 2, 4, 4, 4], dtype=torch.int32)
     for model in models:
@@ -189,7 +197,7 @@ def test_model_writes_capacities_onto_each_step(make_model, role, graph_batch):
     model.tp_world_size_ = 4
     model.graph_max_batch_size = graph_batch
 
-    def check(infer, *, workspace=None):
+    def check(infer):
         assert infer.attention_backend_manager is model.attention_backend_manager
         assert infer.page_size == 16
         assert infer.model_max_seq_len == 1024

@@ -127,15 +127,31 @@ def test_glm_reserves_prefill_workspace_during_resource_preparation(monkeypatch,
 
     workspaces = [{"gathered_kv": object()}]
 
-    def reserve(prepared_model):
+    def claim(prepared_model):
         assert prepared_model is model
-        calls.append("reserve_workspace")
-        return workspaces
+        calls.append("claim_workspace")
+
+    def bind(prepared_model):
+        assert prepared_model is model
+        calls.append("bind_workspace")
+        if prepared_model.args.llm_kv_type != "fp8kv_dsa":
+            return
+        for layer in prepared_model.layers_infer:
+            if not layer.is_linear_attention_layer:
+                layer.fp8_sparse_prefill_workspaces = workspaces
 
     monkeypatch.setattr(TpPartBaseModel, "prepare_attention_states", prepare)
-    monkeypatch.setattr(prefill_workspace, "reserve_fp8_sparse_prefill_workspaces", reserve)
+    monkeypatch.setattr(prefill_workspace, "claim_fp8_sparse_prefill_workspaces", claim)
+    monkeypatch.setattr(prefill_workspace, "bind_sparse_prefill_workspaces", bind)
     model.prepare_attention_states()
-    assert calls == (["prepare_states", "reserve_workspace"] if kv_type == "fp8kv_dsa" else ["prepare_states"])
+    assert calls == (["prepare_states", "claim_workspace"] if kv_type == "fp8kv_dsa" else ["prepare_states"])
+    assert not hasattr(sparse, "fp8_sparse_prefill_workspaces")
+    model.bind_shared_workspace()
+    assert calls == (
+        ["prepare_states", "claim_workspace", "bind_workspace"]
+        if kv_type == "fp8kv_dsa"
+        else ["prepare_states", "bind_workspace"]
+    )
     assert getattr(sparse, "fp8_sparse_prefill_workspaces", None) is (workspaces if kv_type == "fp8kv_dsa" else None)
     assert not hasattr(linear, "fp8_sparse_prefill_workspaces")
 

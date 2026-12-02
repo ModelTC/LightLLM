@@ -63,9 +63,7 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, TritonMLAPre
         return "prefill"
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> TritonMLAPrefillMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> TritonMLAPrefillMetadata:
         return TritonMLAPrefillMetadata(
             b_q_start_loc=infer_state.b_q_start_loc,
             cu_kv_seq_len=infer_state.b1_cu_kv_seq_len,
@@ -158,9 +156,7 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
         return "decode"
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> TritonMLADecodeMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> TritonMLADecodeMetadata:
         """Compute the split schedule from the current b_seq_len, shared by every layer of the step.
 
         A CUDA graph step reuses one schedule per (microbatch, batch size) and rewrites it in place, so

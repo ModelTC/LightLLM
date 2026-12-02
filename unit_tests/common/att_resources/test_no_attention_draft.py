@@ -52,6 +52,7 @@ def test_ffn_only_draft_has_no_state_or_attention(monkeypatch: pytest.MonkeyPatc
     draft.max_seq_length, draft.graph_max_batch_size, draft.graph_max_len_in_batch = 64, 1, 64
     draft.mtp_manager = SimpleNamespace(get_decode_draft_step=lambda is_draft: 0)
     draft._init_attention()
+    draft.attention_backend_manager.finish_backend_registration()
     # The draft shares the main model's manager and registers no backends in it.
     assert draft.attention_backend_manager is draft.main_model.attention_backend_manager
     assert not draft.attention_backend_manager.has_attention("draft0")

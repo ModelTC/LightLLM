@@ -1293,7 +1293,10 @@ def run_worker(args_dict: Dict, case_dicts: List[Dict], rank_id: int, ans_queue)
             )
         for item in models:
             item._init_attention()
+        model.attention_backend_manager.finish_backend_registration()
         model.attention_backend_manager.init_shared_workspace()
+        for item in models:
+            item.bind_shared_workspace()
         for item in models:
             item.init_runtime()
         torch.cuda.empty_cache()

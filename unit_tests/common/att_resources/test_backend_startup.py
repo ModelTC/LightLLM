@@ -166,7 +166,9 @@ def test_backend_allocates_all_roles_before_warmup(
         model.attention_backend_manager = SimpleNamespace(
             has_attention=lambda role: False,
             requires_cpu_cache_sync=False,
+            finish_backend_registration=lambda: None,
             init_shared_workspace=lambda: None,
+            group_backends={},
         )
         model.backends_bound = True
 
@@ -283,7 +285,10 @@ def test_backend_allocates_all_roles_before_warmup(
             assert all(item.max_total_token_num is None for item in models)
             for item in models:
                 item._init_attention()
+            models[0].attention_backend_manager.finish_backend_registration()
             models[0].attention_backend_manager.init_shared_workspace()
+            for item in models:
+                item.bind_shared_workspace()
             assert all(item.backends_bound for item in models)
             for index, item in enumerate(models):
                 item.init_runtime()

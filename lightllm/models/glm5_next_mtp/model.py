@@ -172,5 +172,11 @@ class Glm5NextMTPModel(TpPartBaseModel):
         super().prepare_attention_states()
         prepare_sparse_prefill_workspaces(self)
 
+    def bind_shared_workspace(self) -> None:
+        from lightllm.models.glm5_next.prefill_workspace import bind_sparse_prefill_workspaces
+
+        super().bind_shared_workspace()
+        bind_sparse_prefill_workspaces(self)
+
     def autotune_layers(self):
         return 1

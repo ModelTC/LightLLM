@@ -9,7 +9,13 @@ from dataclasses import dataclass
 import torch
 
 from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
-from ..gqa.fa3 import FA3DecodeMetadata, build_fa3_decode_metadata, FA3_CPU_CACHE_SYNC
+from ..gqa.fa3 import (
+    FA3DecodeMetadata,
+    build_fa3_decode_metadata,
+    FA3_CPU_CACHE_SYNC,
+    _fa3_decode_page_table,
+    fa3_decode_readonly_bytes,
+)
 from . import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
@@ -57,9 +63,7 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMe
         return FA3_CPU_CACHE_SYNC
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> FA3MLAPrefillMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FA3MLAPrefillMetadata:
         return FA3MLAPrefillMetadata(
             cu_seqlens_q=infer_state.b1_cu_q_seq_len.int(),
             cu_seqlens_k=infer_state.b1_cu_kv_seq_len.int(),
@@ -114,6 +118,8 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
         super().__init__(att_config=att_config, build_info=build_info)
         # The latent cache is paged like an unquantized GQA cache.
         self.page_size = build_info.page_size
+        self._max_seq_len = build_info.max_seq_len
+        self._graph_max_batch_size = build_info.graph_max_batch_size
 
     # --- 属性 ---
     @property
@@ -128,10 +134,16 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
     def requires_cpu_cache_sync(self) -> bool:
         return FA3_CPU_CACHE_SYNC
 
-    # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> FA3DecodeMetadata:
+    # --- 缓冲 ---
+    def get_reused_buffer_bytes(self) -> int:
+        return fa3_decode_readonly_bytes(self)
+
+    # --- 每步 ---
+    def get_page_table(self, infer_state: InferStateInfo) -> torch.Tensor:
+        """This microbatch's page table, allocated on first use and kept at that address."""
+        return _fa3_decode_page_table(self, infer_state)
+
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FA3DecodeMetadata:
         return build_fa3_decode_metadata(self, infer_state)
 
     def forward(

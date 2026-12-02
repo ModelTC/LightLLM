@@ -201,6 +201,14 @@ def leaves(value, path=()):
                 yield (*path, name), item
 
 
+def _byte_spans_overlap(left: torch.Tensor, right: torch.Tensor) -> bool:
+    left_start = left.data_ptr()
+    right_start = right.data_ptr()
+    left_end = left_start + left.numel() * left.element_size()
+    right_end = right_start + right.numel() * right.element_size()
+    return left_start < right_end and right_start < left_end
+
+
 def batch_storage(batch):
     return {
         tensor.untyped_storage().data_ptr()
@@ -254,12 +262,14 @@ def test_decode_backend_keeps_the_cuda_graph_contract(name, layout):
         # The eager reference has its own manager so it cannot overwrite the captured page table.
         if backend not in managers:
             managers[backend] = AttentionBackendManager()
+            managers[backend].finish_backend_registration()
         batch.attention_backend_manager = managers[backend]
-        if backend.get_shared_workspace_size() <= 0:
+        if backend.get_scratch_buffer_bytes() <= 0:
             return batch, backend.create_att_metadata(batch)
         if backend not in workspaces:
-            workspaces[backend] = torch.empty(backend.get_shared_workspace_size(), dtype=torch.int8, device="cuda")
-        return batch, backend.create_att_metadata(batch, workspace=workspaces[backend])
+            workspaces[backend] = torch.empty(backend.get_scratch_buffer_bytes(), dtype=torch.int8, device="cuda")
+        managers[backend]._scratch = workspaces[backend]
+        return batch, backend.create_att_metadata(batch)
 
     capture_batch, captured = build(capture_step)
     captured_leaves = dict(leaves(captured))
@@ -299,7 +309,10 @@ def test_decode_backend_keeps_the_cuda_graph_contract(name, layout):
     # (4) The other microbatch's graph keeps its own storage, and capturing it leaves this one's values.
     snapshot = {path: t.clone() for path, t in owned_tensors(replayed, capture_batch, replay_batch).items()}
     other_batch, other = build(capture_step, microbatch=1)
-    other_storage = {t.untyped_storage().data_ptr() for t in owned_tensors(other, other_batch).values()}
-    for path, t in owned_tensors(replayed, capture_batch, replay_batch).items():
-        assert t.untyped_storage().data_ptr() not in other_storage, f"{name}: {path} shared across microbatches"
-        torch.testing.assert_close(t, snapshot[path], rtol=0, atol=0)
+    other_tensors = list(owned_tensors(other, other_batch).values())
+    for path, tensor in owned_tensors(replayed, capture_batch, replay_batch).items():
+        # One shared allocation may hold both microbatches. Their bytes must still be disjoint.
+        assert all(
+            not _byte_spans_overlap(tensor, other) for other in other_tensors
+        ), f"{name}: {path} overlaps the other microbatch"
+        torch.testing.assert_close(tensor, snapshot[path], rtol=0, atol=0)

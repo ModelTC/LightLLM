@@ -59,9 +59,7 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
     use_ssm_replay = False
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> KDAPrefillMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
         cu = infer_state.b1_cu_q_seq_len
         return build_kda_prefill_metadata(
             att_config=self.att_config,

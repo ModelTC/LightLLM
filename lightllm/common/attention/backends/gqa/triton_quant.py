@@ -104,9 +104,7 @@ class TritonQuantGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonQuantGQA
         return "prefill"
 
     # --- 功能函数 ---
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> TritonQuantGQAPrefillMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQAPrefillMetadata:
         b_seq_len = infer_state.b_seq_len
         return TritonQuantGQAPrefillMetadata(
             req_to_token_indexs=infer_state.req_to_token_indexs,
@@ -192,11 +190,8 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
     def phase(self) -> str:
         return "decode"
 
-    def create_att_metadata(
-        self, infer_state: InferStateInfo, *, workspace: torch.Tensor | None = None
-    ) -> TritonQuantGQADecodeMetadata:
-        """A CUDA graph step bounds lengths by the graph capacity and keeps the group tensors per
-        (microbatch, batch size), rewriting them in place on replay."""
+    def create_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQADecodeMetadata:
+        """A CUDA graph step bounds lengths by the graph capacity."""
         b_shared_seq_len = b_mark_shared_group = None
         if self.diverse:
             from lightllm.common.basemodel.triton_kernel.diverse_utils import build_diverse_shared_group_markers
@@ -207,8 +202,6 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
             )
             # A one-row group has no cross-request prefix sharing to accelerate.
             b_shared_seq_len = torch.where(b_mark_shared_group == 1, 0, infer_state.b_shared_seq_len)
-            b_mark_shared_group = self.update_graph_tensor(infer_state, "mark", b_mark_shared_group)
-            b_shared_seq_len = self.update_graph_tensor(infer_state, "shared_len", b_shared_seq_len)
 
         return TritonQuantGQADecodeMetadata(
             req_to_token_indexs=infer_state.req_to_token_indexs,

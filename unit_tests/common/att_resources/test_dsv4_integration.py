@@ -240,15 +240,15 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
     from lightllm.models.deepseek_v4_dspark.model import DeepseekV4DSparkModel
 
     _, _, model = cache
-    reserve_workspace = model_module.reserve_swa_prefill_workspace
+    claim_workspace = model_module.claim_swa_prefill_workspace
     reserved_layouts = {}
 
-    def reserve_owned_workspace(model, swa_config):
+    def claim_owned_workspace(model, swa_config):
         assert model.att_state_manager.full_att_allocator is None
         reserved_layouts[model.att_state_role] = swa_config
-        return reserve_workspace(model, swa_config)
+        return claim_workspace(model=model, swa_config=swa_config)
 
-    monkeypatch.setattr(model_module, "reserve_swa_prefill_workspace", reserve_owned_workspace)
+    monkeypatch.setattr(model_module, "claim_swa_prefill_workspace", claim_owned_workspace)
     config = dict(
         model.config,
         compress_ratios=[4, 128, 0, 0, 0],

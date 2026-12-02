@@ -160,6 +160,7 @@ def check_decode_and_graph(attention, cache, reference_cache, heads):
 
     graph_infer = make_infer(req_to_token, first, capture=True)
     graph_att_state = decode_att_state(attention, graph_infer)
+    graph_infer.att_metadata = {None: graph_att_state}
     graph, graph_out = capture(lambda: run(graph_att_state))
     graph.replay()
     assert torch.equal(graph_out, first_eager)
@@ -168,7 +169,7 @@ def check_decode_and_graph(attention, cache, reference_cache, heads):
     select(req_to_token, second, indices, seed=20)
     q_nope.normal_(generator=gen(3)).mul_(0.5)
     replay_infer = make_infer(req_to_token, second, replay=True)
-    decode_att_state(attention, replay_infer)
+    replay_infer.att_metadata = {None: decode_att_state(attention, replay_infer)}
     graph_infer.copy_for_cuda_graph(replay_infer)
     graph.replay()
     replayed = graph_out.clone()
