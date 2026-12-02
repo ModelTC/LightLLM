@@ -242,7 +242,7 @@ class ChatCompletionRequest(BaseModel):
             Annotated[int, Field(strict=True, ge=1, le=100)],
         ]
     ] = None
-    thinking_token_budget: Optional[int] = Field(default=None, ge=-1, le=2**31 - 1, strict=True)
+    thinking_token_budget: Optional[int] = Field(default=None, ge=-1, le=2 ** 31 - 1, strict=True)
     chat_template_kwargs: Optional[Dict] = None
     separate_reasoning: Optional[bool] = True
     stream_reasoning: Optional[bool] = False
