@@ -2,7 +2,7 @@ import time
 from typing_extensions import deprecated
 import uuid
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
 from typing import Annotated, Any, Dict, List, Optional, Union, Literal, ClassVar
 
 from lightllm.utils.config_utils import get_generation_config_dict
@@ -93,6 +93,14 @@ class ToolCall(BaseModel):
     function: FunctionResponse
 
 
+class FunctionCallParam(FunctionResponse):
+    arguments: JsonValue = None
+
+
+class ToolCallParam(ToolCall):
+    function: FunctionCallParam
+
+
 class ChatCompletionMessageGenericParam(BaseModel):
     role: Literal["system", "assistant", "tool", "function"]
     content: Union[str, List[MessageContent], None] = Field(default=None)
@@ -100,7 +108,7 @@ class ChatCompletionMessageGenericParam(BaseModel):
     name: Optional[str] = None
     reasoning: Optional[str] = None
     reasoning_content: Optional[str] = None
-    tool_calls: Optional[List[ToolCall]] = Field(default=None, examples=[None])
+    tool_calls: Optional[List[ToolCallParam]] = Field(default=None, examples=[None])
 
     @field_validator("role", mode="before")
     @classmethod
