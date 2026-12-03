@@ -35,6 +35,8 @@ RUN test -n "${VCS_REF}" \
     && test "$(git rev-parse HEAD)" = "${VCS_REF}" \
     && test -z "$(git status --porcelain)" \
     && /opt/conda/bin/python -m pip install --no-cache-dir --no-deps --no-build-isolation -e /lightllm \
+    && /opt/conda/bin/python -m pip install --no-cache-dir --force-reinstall --no-deps -r docker/requirements.hypercorn.txt \
+    && /opt/conda/bin/python docker/verify_hypercorn.py \
     && ln -s /lightllm/test/start_scripts/glm53/glm53_pd_2p2d.sh /usr/local/bin/glm53-pd \
     && mkdir -p /opt/lightllm-build \
     && printf '%s\n' "${VCS_REF}" > /opt/lightllm-build/source_revision

@@ -21,6 +21,7 @@ import collections
 import time
 
 import uvloop
+from anyio import create_task_group
 import requests
 import base64
 import os
@@ -159,6 +160,16 @@ class _AccessLogMiddleware:
                 logger.info(msg)
 
 
+async def _discard_request_body(receive):
+    """Release request chunks as they arrive. Return False on disconnect."""
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            return False
+        if not message.get("more_body", False):
+            return True
+
+
 class _PDRequestAdmission:
     # Reserve before FastAPI parses the body. The ASGI application returns only after
     # the response (including SSE) finishes or the request is cancelled.
@@ -198,13 +209,9 @@ class _PDRequestAdmission:
             # Finishing an HTTP/1 response while the client is still uploading can
             # reset the connection and lose the 429. Discard chunks without parsing
             # JSON or buffering the request body.
-            if scope.get("http_version", "1.1").startswith("1") and scope["method"] == "POST":
-                while True:
-                    message = await receive()
-                    if message["type"] == "http.disconnect":
-                        return
-                    if not message.get("more_body", False):
-                        break
+            http_version = scope.get("http_version", "1.1")
+            if http_version.startswith("1") and not await _discard_request_body(receive):
+                return
             if scope["path"].startswith("/v1/messages"):
                 from .api_anthropic import _anthropic_error_response
 
@@ -212,6 +219,13 @@ class _PDRequestAdmission:
                 response = _anthropic_error_response(HTTPStatus.TOO_MANY_REQUESTS, SERVER_BUSY_MESSAGE)
             else:
                 response = create_server_busy_response(ServerBusyError("PD master request or prompt capacity reached"))
+            if http_version == "2":
+                # Hypercorn can block its connection reader on a full ASGI input
+                # queue. Drain it while sending the 429, until EOF or disconnect.
+                async with create_task_group() as tasks:
+                    tasks.start_soon(_discard_request_body, receive)
+                    await response(scope, receive, send)
+                return
             return await response(scope, receive, send)
 
         self.in_flight += 1

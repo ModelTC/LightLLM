@@ -1,0 +1,2 @@
+# Hypercorn PR 391. The patched distribution also reports version 0.18.0.
+hypercorn @ https://codeload.github.com/mayuriphad/hypercorn/tar.gz/52f4134ec2c1366b36246f5a01b219136d1ec454#sha256=ed82db9986a45b422a0d11d497f38a6a282840df3648ec080dc208cf3e1d7534

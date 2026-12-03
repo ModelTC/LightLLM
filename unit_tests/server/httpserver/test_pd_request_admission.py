@@ -62,7 +62,84 @@ def test_pd_template_render_runs_outside_the_event_loop(monkeypatch):
     assert asyncio.run(build_prompt.build_prompt(None, None)) != threading.get_ident()
 
 
-def test_http1_client_disconnect_while_shedding_returns_without_response(monkeypatch):
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_http1_rejected_tokens_upload_finishes_before_429(monkeypatch, method):
+    gate = api_http._PDRequestAdmission(AsyncMock())
+    gate.in_flight = 1
+    monkeypatch.setattr(
+        api_http,
+        "g_objs",
+        SimpleNamespace(args=SimpleNamespace(run_mode="pd_master", running_max_req_size=1), metric_client=Mock()),
+    )
+    body = json.dumps({"text": "a" * (65536 - len('{"text": ""}'))}).encode()
+    remaining = [
+        {"type": "http.request", "body": body[i : i + 4096], "more_body": i + 4096 < len(body)}
+        for i in range(0, len(body), 4096)
+    ]
+
+    async def receive():
+        return remaining.pop(0)
+
+    sent = []
+
+    async def send(message):
+        sent.append(message["type"])
+        assert not remaining
+        if message["type"] == "http.response.start":
+            assert message["status"] == 429
+        else:
+            assert json.loads(message["body"])["error"]["type"] == "RateLimitError"
+
+    asyncio.run(gate(dict(type="http", http_version="1.1", path="/tokens", method=method), receive, send))
+    assert sent == ["http.response.start", "http.response.body"]
+    gate.app.assert_not_awaited()
+
+
+@pytest.mark.parametrize("last", [{"type": "http.disconnect"}, {"type": "http.request", "more_body": False}])
+def test_http2_rejection_releases_input_queue_and_sibling_before_upload_finishes(monkeypatch, last):
+    async def run():
+        gate = api_http._PDRequestAdmission(AsyncMock())
+        gate.in_flight = 1
+        monkeypatch.setattr(
+            api_http,
+            "g_objs",
+            SimpleNamespace(args=SimpleNamespace(run_mode="pd_master", running_max_req_size=1), metric_client=Mock()),
+        )
+        queue = asyncio.Queue(maxsize=1)
+        chunk = {"type": "http.request", "body": b"part", "more_body": True}
+        queue.put_nowait(chunk)
+        replied = asyncio.Event()
+        sibling_done = asyncio.Event()
+        scope = dict(type="http", http_version="2", method="POST", path="/tokens")
+
+        async def deliver():
+            # A single connection reader must deliver this chunk before it can
+            # dispatch the next stream. The rejected upload is still open.
+            await queue.put(chunk)
+            await gate(dict(scope, method="GET", path="/liveness"), AsyncMock(), AsyncMock())
+            sibling_done.set()
+            await replied.wait()
+            await queue.put(last)
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                assert message["status"] == 429
+            else:
+                assert json.loads(message["body"])["error"]["type"] == "RateLimitError"
+                replied.set()
+                await sibling_done.wait()
+
+        await asyncio.gather(deliver(), gate(scope, queue.get, send))
+        assert replied.is_set() and queue.empty()
+        gate.app.assert_awaited_once()
+        assert gate.app.await_args.args[0]["path"] == "/liveness"
+        assert gate.in_flight == 1
+
+    asyncio.run(asyncio.wait_for(run(), timeout=2))
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_http1_client_disconnect_while_shedding_returns_without_response(monkeypatch, method):
     gate = api_http._PDRequestAdmission(AsyncMock())
     gate.in_flight = 1
     monkeypatch.setattr(
@@ -70,7 +147,7 @@ def test_http1_client_disconnect_while_shedding_returns_without_response(monkeyp
     )
     send = AsyncMock()
     receive = AsyncMock(return_value={"type": "http.disconnect"})
-    asyncio.run(gate(dict(type="http", path="/v1/chat/completions", method="POST"), receive, send))
+    asyncio.run(gate(dict(type="http", path="/tokens", method=method), receive, send))
     gate.app.assert_not_awaited()
     send.assert_not_awaited()
     assert gate.in_flight == 1
