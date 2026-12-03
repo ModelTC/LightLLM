@@ -50,6 +50,7 @@ RUN case ${TARGETPLATFORM} in \
 WORKDIR /lightllm
 
 COPY ./requirements.txt /lightllm/requirements.txt
+COPY docker/requirements.hypercorn.txt /lightllm/docker/requirements.hypercorn.txt
 RUN pip install -U pip
 RUN pip install --no-cache-dir \
     -i https://pypi.org/simple \
@@ -145,4 +146,6 @@ RUN if [ "${ENABLE_NIXL}" = "1" ]; then \
     fi
 
 COPY . /lightllm
-RUN pip install -e /lightllm --no-cache-dir
+RUN pip install -e /lightllm --no-cache-dir \
+    && python -m pip install --no-cache-dir --force-reinstall --no-deps -r docker/requirements.hypercorn.txt \
+    && python lightllm/utils/verify_hypercorn.py

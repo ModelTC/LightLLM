@@ -142,6 +142,8 @@ HAProxy。依赖已固定在 ``requirements.txt``：
 .. code-block:: bash
 
    pip install -r requirements.txt
+   python -m pip install --force-reinstall --no-deps -r docker/requirements.hypercorn.txt
+   python lightllm/utils/verify_hypercorn.py
 
 .. code-block:: bash
 
