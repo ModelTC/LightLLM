@@ -46,3 +46,20 @@ def test_pd_nodes_reject_custom_hypercorn_config(run_mode):
 
     with pytest.raises(ValueError, match="not supported in PD mode"):
         _validate_pd_features(args)
+
+
+def test_pd_worker_rejects_unpatched_handler_before_initializing(monkeypatch, tmp_path):
+    import asyncio
+
+    from hypercorn.protocol import h2
+    from lightllm.server import api_http
+
+    stale = tmp_path / "h2.py"
+    stale.write_text("# stale handler")
+    monkeypatch.setattr(h2, "__file__", str(stale))
+    state = api_http.G_Objs()
+    monkeypatch.setattr(api_http, "g_objs", state)
+    monkeypatch.setattr(api_http, "get_env_start_args", lambda: StartArgs(run_mode="pd_master"))
+    with pytest.raises(RuntimeError, match="--force-reinstall"):
+        asyncio.run(api_http.startup_event())
+    assert state.args is None and state.httpserver_manager is None
