@@ -13,6 +13,10 @@ from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
+# PyTorch's caching pinned allocator rounds each allocation to a power of two.
+# Register large private pools directly to retain their exact CPU allocation size.
+_DIRECT_REGISTER_MIN_BYTES = 1024 ** 3
+
 # ========================================================================
 # 一、页池分配：普通存储或 DP fetch 所需的共享 pinned 存储
 # ========================================================================
@@ -37,16 +41,20 @@ def create_page_pool_tensor(
 
     # 阶段一：未启用 DP fetch 时沿用 torch 分配；GPU 页池也保持原设备分配方式。
     if not shared:
+        direct_register = pin_memory and nbytes >= _DIRECT_REGISTER_MIN_BYTES
         tensor = torch.empty(
             size=size,
             dtype=dtype,
             device=device,
-            pin_memory=pin_memory,
+            pin_memory=pin_memory and not direct_register,
         )
+        if direct_register:
+            register_cpu_tensor_storage(tensor)
         reason = "GPU device allocation" if device.type != "cpu" else "DP prompt cache fetch disabled"
         logger.info(
             f"Allocated bounded attention page pool: shape={size}, dtype={dtype}, bytes={nbytes}, "
-            f"device={device}, shared=False, pin_memory={pin_memory}, allocator=torch.empty, reason={reason}"
+            f"device={device}, shared=False, pin_memory={pin_memory}, "
+            f"allocator={'torch.empty+cudaHostRegister' if direct_register else 'torch.empty'}, reason={reason}"
         )
         return tensor
 
