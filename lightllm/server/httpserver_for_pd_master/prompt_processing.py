@@ -20,10 +20,10 @@ def _cpu_quota(directory, unified):
         quota, period = int(quota), int(period)
     except (OSError, ValueError):
         return None
-    return max(1, quota // period) if quota > 0 and period > 0 else None
+    return quota / period if quota > 0 and period > 0 else None
 
 
-def _prompt_workers(cgroups=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgroup")):
+def _cpu_budget(cgroups=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgroup")):
     available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     try:
         entries = membership.read_text().splitlines()
@@ -49,14 +49,15 @@ def _prompt_workers(cgroups=Path("/sys/fs/cgroup"), membership=Path("/proc/self/
                 if directory == root:
                     break
                 directory = directory.parent
-    # Leave room for control-plane I/O when multiple CPUs are available.
-    return max(1, min(4, available - 1))
+    return available
 
 
 class PDPromptPool:
-    def __init__(self, workers):
-        self.workers = workers
-        self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pd-prompt")
+    def __init__(self, cpu_budget):
+        self.subcore = cpu_budget < 1
+        # Leave room for HTTP and socket callbacks when multiple CPUs are available.
+        self.workers = max(1, min(4, int(cpu_budget) - 1))
+        self.executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="pd-prompt")
         self.pending = {}
 
     def backed_up(self):
@@ -77,4 +78,4 @@ class PDPromptPool:
 
 @lru_cache(maxsize=1)
 def get_pd_prompt_pool():
-    return PDPromptPool(_prompt_workers())
+    return PDPromptPool(_cpu_budget())

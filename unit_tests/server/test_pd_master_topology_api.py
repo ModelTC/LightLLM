@@ -94,3 +94,25 @@ def test_kv_status_keeps_existing_wire_protocol(monkeypatch):
         with client.websocket_connect("/kv_move_status") as websocket:
             websocket.send_bytes(pickle.dumps(PDUpKVStatus(8, 100, b"metadata")))
             client.portal.call(_wait_until, lambda: manager.update_req_status.await_count == 1)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_health_rechecks_registration_after_downstream_io(monkeypatch, replace):
+    args, manager = _install(monkeypatch, ready=True, healthy=True)
+    args.pd_master_mode = "1p1d"
+    pd = manager.pd_manager
+
+    async def check_old_peers():
+        pd.decode_nodes.clear()
+        if replace:
+            pd.decode_nodes.append(SimpleNamespace(node_id=201))
+        pd.is_pd_nodes_ready.return_value = replace
+        return True
+
+    pd.check_pd_nodes_health = check_old_peers
+    response = asyncio.run(api_http.healthcheck(None))
+    body = json.loads(response.body)
+    assert response.status_code == 503
+    assert body["pd_nodes_ready"] is replace
+    assert not body["pd_nodes_healthy"]
+    assert body["registered_decode_nodes"] == int(replace)

@@ -35,15 +35,22 @@ class PDHeartbeatMonitor:
     def __init__(self):
         self.last_sample = time.monotonic()
         self.last_stall_end = float("-inf")
+        self.last_slow_sample = float("-inf")
 
     async def run(self):
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
+            if now - self.last_sample >= 1.5:
+                self.last_slow_sample = now
             # A peer normally sends at least once every 15 seconds.
             if now - self.last_sample >= _PD_HEARTBEAT_INTERVAL:
                 self.last_stall_end = now
             self.last_sample = now
+
+    def recently_delayed(self):
+        now = time.monotonic()
+        return now - self.last_slow_sample < 5 or now - self.last_sample >= 1.5
 
     def stalled_since(self, started):
         # The receive deadline can run before the overdue sampler on the same loop turn.

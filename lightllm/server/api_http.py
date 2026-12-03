@@ -191,7 +191,10 @@ class _PDRequestAdmission:
         ):
             return await self.app(scope, receive, send)
 
-        if self.in_flight >= g_objs.args.running_max_req_size or get_pd_prompt_pool().backed_up():
+        pool = get_pd_prompt_pool()
+        if self.in_flight >= g_objs.args.running_max_req_size or (
+            pool.backed_up() and (pool.subcore or g_objs.pd_heartbeat_monitor.recently_delayed())
+        ):
             # Finishing an HTTP/1 response while the client is still uploading can
             # reset the connection and lose the 429. Discard chunks without parsing
             # JSON or buffering the request body.
@@ -322,9 +325,20 @@ async def healthcheck(request: Request):
         else:
             inference_is_healthy = httpserver_manager.is_healthy()
             pd_nodes_are_ready = pd_manager.is_pd_nodes_ready()
-            pd_nodes_are_healthy = (
-                inference_is_healthy and pd_nodes_are_ready and await pd_manager.check_pd_nodes_health()
-            )
+            pd_nodes_are_healthy = False
+            if inference_is_healthy and pd_nodes_are_ready:
+                checked = (*pd_manager.prefill_nodes, *pd_manager.decode_nodes)
+                reachable = await pd_manager.check_pd_nodes_health()
+                # Registration changes while the downstream HTTP requests are in flight.
+                # Report the current snapshot, and only certify peers we actually checked.
+                inference_is_healthy = httpserver_manager.is_healthy()
+                pd_nodes_are_ready = pd_manager.is_pd_nodes_ready()
+                pd_nodes_are_healthy = (
+                    reachable
+                    and inference_is_healthy
+                    and pd_nodes_are_ready
+                    and checked == (*pd_manager.prefill_nodes, *pd_manager.decode_nodes)
+                )
             is_healthy = pd_nodes_are_healthy
             health_info = {
                 "inference_healthy": inference_is_healthy,

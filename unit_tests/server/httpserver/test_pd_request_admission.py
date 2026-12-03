@@ -115,14 +115,14 @@ def test_prompt_executor_obeys_leaf_parent_and_mount_root_quotas(monkeypatch, tm
             (directory / "cpu.cfs_period_us").write_text("100000")
 
     set_quota(leaf, "max" if unified else -1)
-    assert prompt_processing._prompt_workers(tmp_path, membership) == 4
+    assert prompt_processing._cpu_budget(tmp_path, membership) == 16
     set_quota(mount / "pod", 300000)
-    assert prompt_processing._prompt_workers(tmp_path, membership) == 2
+    assert prompt_processing._cpu_budget(tmp_path, membership) == 3
     set_quota(leaf, 7500)
-    assert prompt_processing._prompt_workers(tmp_path, membership) == 1
+    assert prompt_processing._cpu_budget(tmp_path, membership) == 0.075
     leaf.rename(mount / "pod" / "hidden")
     set_quota(mount, 5000)
-    assert prompt_processing._prompt_workers(tmp_path, membership) == 1
+    assert prompt_processing._cpu_budget(tmp_path, membership) == 0.05
 
 
 def test_preprocessing_backpressure_ignores_bursts_and_clears_after_drain(monkeypatch):
@@ -145,7 +145,7 @@ def test_backed_up_prompt_pool_rejects_before_dispatch(monkeypatch):
         "g_objs",
         SimpleNamespace(args=SimpleNamespace(run_mode="pd_master", running_max_req_size=128), metric_client=Mock()),
     )
-    monkeypatch.setattr(api_http, "get_pd_prompt_pool", lambda: SimpleNamespace(backed_up=lambda: True))
+    monkeypatch.setattr(api_http, "get_pd_prompt_pool", lambda: SimpleNamespace(backed_up=lambda: True, subcore=True))
     send = AsyncMock()
     asyncio.run(
         gate(
@@ -156,3 +156,29 @@ def test_backed_up_prompt_pool_rejects_before_dispatch(monkeypatch):
     )
     assert send.await_args_list[0].args[0]["status"] == 429
     gate.app.assert_not_awaited()
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_full_cpu_worker_sheds_backlog_only_when_scheduling_is_delayed(monkeypatch, delayed):
+    app, send = AsyncMock(), AsyncMock()
+    gate = api_http._PDRequestAdmission(app)
+    monkeypatch.setattr(
+        api_http,
+        "g_objs",
+        SimpleNamespace(
+            args=SimpleNamespace(run_mode="pd_master", running_max_req_size=128),
+            metric_client=Mock(),
+            pd_heartbeat_monitor=SimpleNamespace(recently_delayed=lambda: delayed),
+        ),
+    )
+    monkeypatch.setattr(api_http, "get_pd_prompt_pool", lambda: SimpleNamespace(backed_up=lambda: True, subcore=False))
+    asyncio.run(
+        gate(
+            dict(type="http", method="POST", path="/v1/completions"),
+            AsyncMock(return_value={"type": "http.request"}),
+            send,
+        )
+    )
+    assert app.await_count == int(not delayed)
+    if delayed:
+        assert send.await_args_list[0].args[0]["status"] == 429
