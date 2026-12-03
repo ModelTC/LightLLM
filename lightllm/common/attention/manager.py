@@ -97,6 +97,13 @@ class AttentionBackendManager:
             max_seq_len=model.max_seq_length,
             graph_max_batch_size=model.graph_max_batch_size,
             diverse_mode=args.diverse_mode,
+            max_decode_rows=decode_row_capacity(
+                running_max_req_size=args.running_max_req_size,
+                mtp_step=args.mtp_step,
+                tp_world_size=model.tp_world_size_,
+                enable_tpsp_mix_mode=args.enable_tpsp_mix_mode,
+                graph_max_batch_size=model.graph_max_batch_size,
+            ),
         )
         for layer in model.layers_infer:
             config = layer.attention_config(model)
@@ -251,6 +258,25 @@ class AttentionBackendManager:
 def attention_is_causal(model: TpPartBaseModel) -> bool:
     """Only parallel block-draft models attend non-causally within a block."""
     return not model.is_mtp_draft_model or get_env_start_args().mtp_mode not in ("dspark", "dflash", "dflash2")
+
+
+def decode_row_capacity(
+    *,
+    running_max_req_size: int,
+    mtp_step: int,
+    tp_world_size: int,
+    enable_tpsp_mix_mode: bool,
+    graph_max_batch_size: int,
+) -> int:
+    """The most decode rows one step can hold.
+
+    Registration stores this on AttentionBuildInfo. Each step writes the same number onto infer_state,
+    so eager and CUDA graph steps share one buffer. A graph batch is a prefix of it.
+    """
+    rows = running_max_req_size * (mtp_step + 1)
+    if enable_tpsp_mix_mode:
+        rows = (rows + tp_world_size - 1) // tp_world_size * tp_world_size
+    return max(rows, graph_max_batch_size)
 
 
 def _align_bytes(nbytes: int) -> int:

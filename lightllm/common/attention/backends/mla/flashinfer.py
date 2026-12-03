@@ -123,11 +123,11 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
 
     # --- 构造函数 ---
     def __init__(self, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Decode page indices are cut from the reused buffer, wide enough for the CUDA graph batch."""
+        """Decode page indices are a prefix of the reused buffer, sized to the decode row capacity."""
         super().__init__(att_config=att_config, build_info=build_info)
         self.page_size = build_info.page_size
         self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.page_size)
-        self.max_graph_batch_size = build_info.graph_max_batch_size
+        self.max_decode_rows = build_info.max_decode_rows
         self._graph_wrappers: dict[tuple[int, int], tuple] = {}
 
     # --- 属性 ---
@@ -145,14 +145,18 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
         return _WORKSPACE_BYTES
 
     def get_reused_buffer_bytes(self) -> int:
-        one = self.max_graph_batch_size * self.max_pages_per_request * torch.int32.itemsize
-        aligned = (one + 255) // 256 * 256
-        return 2 * aligned
+        # Two live microbatches; each cut is 256-byte aligned.
+        one = self.max_decode_rows * self.max_pages_per_request * torch.int32.itemsize
+        return 2 * ((one + 255) // 256 * 256)
 
     def _fixed_page_indices(self, infer_state: InferStateInfo) -> torch.Tensor:
-        """This step's page indices, cut from the reused buffer and viewed as int32."""
+        """This step's page indices, a prefix of the decode-row buffer viewed as int32."""
+        stride = self.max_decode_rows * self.max_pages_per_request
         capacity = infer_state.batch_size * self.max_pages_per_request
-        stride = self.max_graph_batch_size * self.max_pages_per_request
+        if capacity > stride:
+            raise RuntimeError(
+                f"decode batch {infer_state.batch_size} exceeds the page-index capacity {self.max_decode_rows}"
+            )
         flat = infer_state.attention_backend_manager.alloc_reused_bytes(nbytes=stride * torch.int32.itemsize)
         return flat.view(dtype=torch.int32)[:capacity]
 
@@ -181,13 +185,7 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
         # A partial final page still counts as one page.
         b_page_len = (infer_state.b_seq_len + (page_size - 1)) // page_size
         page_indptr, _ = gen_cumsum_pad0_tensor(b_page_len, b_page_len)
-        page_indices_capacity = infer_state.batch_size * self.max_pages_per_request
-        if infer_state.batch_size <= self.max_graph_batch_size:
-            kv_indices = self._fixed_page_indices(infer_state)
-        else:
-            # Captured wrappers must read the fixed per-microbatch buffer.
-            assert not infer_state.uses_cuda_graph, "CUDA graph batches must fit the page-index buffers"
-            kv_indices = torch.empty(page_indices_capacity, dtype=torch.int32, device=device)
+        kv_indices = self._fixed_page_indices(infer_state)
         q_indptr = torch.arange(infer_state.batch_size + 1, dtype=torch.int32, device=device)
         key = (infer_state.microbatch_index, infer_state.batch_size)
         captured = self._graph_wrappers.get(key) if infer_state.uses_cuda_graph else None
