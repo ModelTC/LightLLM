@@ -123,3 +123,36 @@ def test_prompt_executor_obeys_leaf_parent_and_mount_root_quotas(monkeypatch, tm
     leaf.rename(mount / "pod" / "hidden")
     set_quota(mount, 5000)
     assert prompt_processing._prompt_workers(tmp_path, membership) == 1
+
+
+def test_preprocessing_backpressure_ignores_bursts_and_clears_after_drain(monkeypatch):
+    from lightllm.server.httpserver_for_pd_master import prompt_processing
+
+    pool = prompt_processing.PDPromptPool(1)
+    monkeypatch.setattr(prompt_processing, "time", SimpleNamespace(monotonic=lambda: 10))
+    pool.pending = {"executing": 1, "buffered": 2, "excess": 9.5}
+    assert not pool.backed_up()
+    pool.pending["excess"] = 8
+    assert pool.backed_up()
+    del pool.pending["executing"]
+    assert not pool.backed_up()
+
+
+def test_backed_up_prompt_pool_rejects_before_dispatch(monkeypatch):
+    gate = api_http._PDRequestAdmission(AsyncMock())
+    monkeypatch.setattr(
+        api_http,
+        "g_objs",
+        SimpleNamespace(args=SimpleNamespace(run_mode="pd_master", running_max_req_size=128), metric_client=Mock()),
+    )
+    monkeypatch.setattr(api_http, "get_pd_prompt_pool", lambda: SimpleNamespace(backed_up=lambda: True))
+    send = AsyncMock()
+    asyncio.run(
+        gate(
+            dict(type="http", method="POST", path="/v1/completions"),
+            AsyncMock(return_value={"type": "http.request"}),
+            send,
+        )
+    )
+    assert send.await_args_list[0].args[0]["status"] == 429
+    gate.app.assert_not_awaited()

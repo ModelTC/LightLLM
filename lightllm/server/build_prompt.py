@@ -1,6 +1,6 @@
 import os
 import json
-from lightllm.server.httpserver_for_pd_master.prompt_processing import run_pd_prompt_work
+from lightllm.server.httpserver_for_pd_master.prompt_processing import get_pd_prompt_pool
 from lightllm.server.tokenizer import get_tokenizer
 from lightllm.utils.log_utils import init_logger
 from functools import lru_cache
@@ -155,7 +155,7 @@ def _redact_message_image_data_in_place(messages: list) -> None:
 
 async def run_tokenizer_work(function, *args):
     if _pd_master:
-        return await run_pd_prompt_work(function, *args)
+        return await get_pd_prompt_pool().run(function, *args)
     return function(*args)
 
 

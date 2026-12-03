@@ -2,9 +2,11 @@
 
 import asyncio
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import lru_cache, partial
+from itertools import islice
 from pathlib import Path
 
 
@@ -51,11 +53,28 @@ def _prompt_workers(cgroups=Path("/sys/fs/cgroup"), membership=Path("/proc/self/
     return max(1, min(4, available - 1))
 
 
+class PDPromptPool:
+    def __init__(self, workers):
+        self.workers = workers
+        self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pd-prompt")
+        self.pending = {}
+
+    def backed_up(self):
+        # At most 'workers' jobs can be executing. Allow one more per worker
+        # to absorb bursts. Shed new HTTP requests if the excess persists for a second.
+        if len(self.pending) <= 2 * self.workers:
+            return False
+        excess_since = next(islice(self.pending.values(), 2 * self.workers, None))
+        return time.monotonic() - excess_since >= 1
+
+    async def run(self, function, *args):
+        call = partial(copy_context().run, function, *args)
+        future = asyncio.get_running_loop().run_in_executor(self.executor, call)
+        self.pending[future] = time.monotonic()
+        future.add_done_callback(self.pending.pop)
+        return await future
+
+
 @lru_cache(maxsize=1)
-def _prompt_executor():
-    return ThreadPoolExecutor(max_workers=_prompt_workers(), thread_name_prefix="pd-prompt")
-
-
-async def run_pd_prompt_work(function, *args):
-    call = partial(copy_context().run, function, *args)
-    return await asyncio.get_running_loop().run_in_executor(_prompt_executor(), call)
+def get_pd_prompt_pool():
+    return PDPromptPool(_prompt_workers())

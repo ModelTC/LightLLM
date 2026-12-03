@@ -47,7 +47,7 @@ from lightllm.utils.envs_utils import (
 )
 from lightllm.utils.shm_port_args import get_shm_port_args
 from lightllm.utils.pd_timeout_utils import get_pd_handshake_timeout_seconds
-from .prompt_processing import run_pd_prompt_work
+from .prompt_processing import get_pd_prompt_pool
 from .pd_selector import PDSelectionExtraInfo, create_selector
 
 logger = init_logger(__name__)
@@ -241,7 +241,7 @@ class HttpServerManagerForPDMaster:
         await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
         # sampling_params 的参数进行修正。
-        input_token_num, prefill_prompt_ids = await run_pd_prompt_work(
+        input_token_num, prefill_prompt_ids = await get_pd_prompt_pool().run(
             self._prepare_prefill_prompt, prompt, multimodal_params, sampling_params
         )
         from lightllm.server.httpserver.manager import HttpServerManager
@@ -466,7 +466,7 @@ class HttpServerManagerForPDMaster:
                     )
                 sampling_params.constraint_out_params.pd_previous_output_len = 0
                 if history_gen_token_strs and sampling_params.constraint_out_params.has_constraint():
-                    block_token_num = await run_pd_prompt_work(
+                    block_token_num = await get_pd_prompt_pool().run(
                         self.tokens, block_prompt, multimodal_params, sampling_params
                     )
                     # 原始输入长度已在准入时计算；长度差作为重新编码后的历史输出长度。

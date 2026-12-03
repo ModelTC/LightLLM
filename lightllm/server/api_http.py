@@ -43,6 +43,7 @@ from lightllm.server.core.objs import StartArgs
 from .multimodal_params import MultimodalParams
 from .httpserver.manager import HttpServerManager
 from .httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
+from .httpserver_for_pd_master.prompt_processing import get_pd_prompt_pool
 from .api_lightllm import lightllm_get_score
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
@@ -190,7 +191,7 @@ class _PDRequestAdmission:
         ):
             return await self.app(scope, receive, send)
 
-        if self.in_flight >= g_objs.args.running_max_req_size:
+        if self.in_flight >= g_objs.args.running_max_req_size or get_pd_prompt_pool().backed_up():
             # Finishing an HTTP/1 response while the client is still uploading can
             # reset the connection and lose the 429. Discard chunks without parsing
             # JSON or buffering the request body.
@@ -207,7 +208,7 @@ class _PDRequestAdmission:
                 g_objs.metric_client.counter_inc("lightllm_request_failure")
                 response = _anthropic_error_response(HTTPStatus.TOO_MANY_REQUESTS, SERVER_BUSY_MESSAGE)
             else:
-                response = create_server_busy_response(ServerBusyError("PD master request limit reached"))
+                response = create_server_busy_response(ServerBusyError("PD master request or prompt capacity reached"))
             return await response(scope, receive, send)
 
         self.in_flight += 1
