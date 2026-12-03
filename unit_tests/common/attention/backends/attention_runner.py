@@ -68,6 +68,22 @@ class ModelAttentionRunner:
 
     def prepare_att_metadata(self, infer_state) -> None:
         model = self.model
+        self._bind_attention_step(infer_state)
+        infer_state.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(infer_state)
+
+    def prepare_overlap_att_metadata(self, infer_state, infer_state1) -> None:
+        """Build both microbatches on one reused cursor, as an overlap step does."""
+        model = self.model
+        self._bind_attention_step(infer_state)
+        self._bind_attention_step(infer_state1)
+        metadata, metadata1 = model.attention_backend_manager.create_microbatch_overlap_att_metadata(
+            infer_state=infer_state, infer_state1=infer_state1
+        )
+        infer_state.att_metadata = metadata
+        infer_state1.att_metadata = metadata1
+
+    def _bind_attention_step(self, infer_state) -> None:
+        model = self.model
         infer_state.attention_backend_manager = model.attention_backend_manager
         infer_state.page_size = model.args.page_size
         infer_state.model_max_seq_len = model.max_seq_length
@@ -76,7 +92,6 @@ class ModelAttentionRunner:
             model.args.running_max_req_size * (model.args.mtp_step + 1), model.graph_max_batch_size
         )
         infer_state.diverse_decode = model.args.diverse_mode
-        infer_state.att_metadata = self.model.attention_backend_manager.create_att_metadata_by_group(infer_state)
 
     def run_gqa(
         self,

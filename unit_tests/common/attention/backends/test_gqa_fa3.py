@@ -349,8 +349,14 @@ def test_decode_reuses_the_page_table_per_microbatch():
     captured = build([33, 34, 9, 10])
     replayed = build([299, 300, 63, 64])
     assert replayed.page_table.data_ptr() == captured.page_table.data_ptr()
-    other = build([33, 34, 9, 10], microbatch_index=1)
-    assert other.page_table.data_ptr() != captured.page_table.data_ptr()
+    # The next cut, without resetting the cursor, is the other microbatch's table.
+    other_state = make_batch(
+        token_map, req_ids, [33, 34, 9, 10], max_decode_rows_per_request=2, cuda_graph_max_kv_seq_len=512
+    )
+    other_state.attention_backend_manager = batch_fields["attention_backend_manager"]
+    other_state.microbatch_index = 1
+    other = backend.create_att_metadata(other_state).page_table
+    assert other.data_ptr() != captured.page_table.data_ptr()
 
 
 def test_backend_rejects_unsupported_specs():
@@ -397,7 +403,7 @@ class _Model:
         self.rows_per_request = rows_per_request
 
 
-def _decode_state(runner, token_map, req_ids, lengths, microbatch_index=0, *, capture=False, replay=False):
+def _decode_state(runner, token_map, req_ids, lengths, microbatch_index=0, *, capture=False, replay=False, attach=True):
     s = InferStateInfo()
     s.is_prefill = False
     s.graph_mode = GraphMode.CAPTURE if capture else GraphMode.REPLAY if replay else GraphMode.EAGER
@@ -412,7 +418,10 @@ def _decode_state(runner, token_map, req_ids, lengths, microbatch_index=0, *, ca
     s.b1_cu_q_seq_len = torch.arange(len(lengths) + 1, device="cuda", dtype=torch.int32)
     s.b1_cu_kv_seq_len = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
     s.req_manager = SimpleNamespace(req_to_token_indexs=token_map, HOLD_REQUEST_ID=PAD)
-    runner.prepare_att_metadata(s)
+    if attach:
+        runner.prepare_att_metadata(s)
+    else:
+        runner._bind_attention_step(s)
     return s
 
 
@@ -453,13 +462,21 @@ def test_layer_group_replays_through_cuda_graph(start_args, overlap, rows_per_re
         req_ids, steps = [2, 0, 1, 3], [(34, 10, 260, 3), (300, 512, 2, 77), (1, 1, 1, 1)]
     mbs = [_Microbatch(runner, 16, req_ids, seed) for seed in (5, 6)]
     if overlap:
-        graph.capture_decode(
-            lambda s0, s1: (mbs[0].forward(s0), mbs[1].forward(s1)),
-            mbs[0].state(steps[0], 0, capture=True),
-            mbs[1].state(steps[1], 1, capture=True),
-        )
+
+        def pair(lengths0, lengths1, *, capture=False, replay=False):
+            s0 = _decode_state(
+                runner, mbs[0].token_map, mbs[0].req_ids, lengths0, 0, capture=capture, replay=replay, attach=False
+            )
+            s1 = _decode_state(
+                runner, mbs[1].token_map, mbs[1].req_ids, lengths1, 1, capture=capture, replay=replay, attach=False
+            )
+            runner.prepare_overlap_att_metadata(s0, s1)
+            return s0, s1
+
+        s0, s1 = pair(steps[0], steps[1], capture=True)
+        graph.capture_decode(lambda left, right: (mbs[0].forward(left), mbs[1].forward(right)), s0, s1)
         for lengths0, lengths1 in [(steps[1], steps[2]), (steps[2], steps[0])]:
-            out0, out1 = graph.replay(mbs[0].state(lengths0, 0, replay=True), mbs[1].state(lengths1, 1, replay=True))
+            out0, out1 = graph.replay(*pair(lengths0, lengths1, replay=True))
             mbs[0].check(out0, lengths0)
             mbs[1].check(out1, lengths1)
     else:

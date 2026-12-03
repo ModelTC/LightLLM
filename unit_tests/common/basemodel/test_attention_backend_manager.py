@@ -507,7 +507,7 @@ def test_kv_quant_fields_reject_mismatched_caches():
         gqa_kv_quant_fields("fp8kv_dsa", None, head_dim=64)
 
 
-def test_initialized_workspace_without_reused_buffer_rejects_private_page_storage():
+def test_decode_page_table_is_a_view_of_the_reused_buffer():
     from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend
     from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecodeBackend
 
@@ -524,51 +524,59 @@ def test_initialized_workspace_without_reused_buffer_rejects_private_page_storag
         infer_state.microbatch_index,
     ) = (manager, 16, 1024, 8, 4, 0)
     fa3 = init_backend(FA3GQADecodeBackend, gqa(), infer_state)
+    with pytest.raises(RuntimeError, match="reused workspace is not initialized"):
+        fa3.get_page_table(infer_state)
+
+    manager._reused = torch.empty(1 << 20, dtype=torch.int8)
+    manager._workspace_initialized = True
+    table = fa3.get_page_table(infer_state)
+    assert table.dtype == torch.int32
+    assert table.untyped_storage().data_ptr() == manager._reused.data_ptr()
     flashinfer = init_backend(FlashInferGQADecodeBackend, gqa(), infer_state)
-    with pytest.raises(RuntimeError, match="no reused buffer"):
-        fa3.get_page_table(infer_state)
-    with pytest.raises(RuntimeError, match="no reused buffer"):
-        flashinfer._fixed_page_indices(infer_state)
-
-    manager._reused = torch.empty(64, dtype=torch.int8)
-    fa3.get_reused_buffer_bytes = lambda: 0
-    flashinfer.get_reused_buffer_bytes = lambda: 0
-    with pytest.raises(RuntimeError, match="no reused buffer"):
-        fa3.get_page_table(infer_state)
-    with pytest.raises(RuntimeError, match="no reused buffer"):
-        flashinfer._fixed_page_indices(infer_state)
+    manager._reused_cursor = 0
+    indices = flashinfer._fixed_page_indices(infer_state)
+    assert indices.dtype == torch.int32
+    assert indices.untyped_storage().data_ptr() == manager._reused.data_ptr()
 
 
-def test_fa3_decode_page_tables_are_created_on_first_use(monkeypatch):
+def test_fa3_decode_page_tables_are_cut_from_the_reused_buffer(monkeypatch):
     from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend
     from lightllm.common.basemodel.triton_kernel import fa3_utils
 
     monkeypatch.setattr(fa3_utils, "page_table_copy", lambda **kwargs: None)
+    manager = AttentionBackendManager()
+    manager.finish_backend_registration()
+    manager._reused = torch.empty(1 << 20, dtype=torch.int8)
+    manager._workspace_initialized = True
     infer_state = step(prefill=False)
     (
         infer_state.page_size,
         infer_state.model_max_seq_len,
         infer_state.max_decode_rows,
         infer_state.max_cuda_graph_batch_size,
-    ) = (16, 1024, 8, 4)
+        infer_state.attention_backend_manager,
+    ) = (16, 1024, 8, 4, manager)
     backend = init_backend(FA3GQADecodeBackend, gqa(), infer_state)
 
-    def decode_step(rows, max_kv_len, microbatch_index):
+    def decode_step(rows, max_kv_len, microbatch_index, *, reset=True):
         state = step(prefill=False, batch_size=rows)
         state.model_max_seq_len = infer_state.model_max_seq_len
         state.max_decode_rows = infer_state.max_decode_rows
         state.microbatch_index = microbatch_index
         state.max_kv_seq_len = max_kv_len
+        state.attention_backend_manager = manager
         state.b_seq_len.fill_(max_kv_len)
         state.b1_cu_q_seq_len = torch.arange(rows + 1, dtype=torch.int32)
         state.b1_cu_kv_seq_len = torch.arange(rows + 1, dtype=torch.int32) * max_kv_len
+        if reset:
+            manager._reused_cursor = 0
         return state
 
     view = backend.create_att_metadata(decode_step(rows=3, max_kv_len=100, microbatch_index=1)).page_table
     assert view.shape == (3, 7) and view.is_contiguous()
     again = backend.create_att_metadata(decode_step(rows=3, max_kv_len=100, microbatch_index=1)).page_table
     assert again.data_ptr() == view.data_ptr()
-    other = backend.create_att_metadata(decode_step(rows=2, max_kv_len=32, microbatch_index=0)).page_table
+    other = backend.create_att_metadata(decode_step(rows=2, max_kv_len=32, microbatch_index=0, reset=False)).page_table
     assert other.data_ptr() != view.data_ptr()
     with pytest.raises(RuntimeError, match="batch size"):
         backend.create_att_metadata(
