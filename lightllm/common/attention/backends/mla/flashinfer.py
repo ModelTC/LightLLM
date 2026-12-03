@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import torch
 import triton
 
 from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
-from lightllm.utils.dist_utils import get_current_device_id
 from .. import configure_flashinfer_jit_arch
 from . import (
     MLADecodeAttConfig,
@@ -26,12 +25,6 @@ if TYPE_CHECKING:
 
 # FlashInfer MLA's workspace has a fixed size, separate from the GQA one (--flashinfer_workspace_size).
 _WORKSPACE_BYTES = 256 * 1024 * 1024
-
-
-def _graph_page_indices(numel: int) -> list[torch.Tensor]:
-    """One page-index buffer per microbatch, at a fixed address for CUDA graph capture."""
-    device = torch.device("cuda", get_current_device_id()) if torch.cuda.is_available() else torch.device("cpu")
-    return [torch.empty(numel, dtype=torch.int32, device=device) for _ in range(2)]
 
 
 @dataclass(frozen=True)
@@ -130,12 +123,11 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
 
     # --- 构造函数 ---
     def __init__(self, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Keep one page-index buffer per microbatch for batches of up to the CUDA graph batch size."""
+        """Decode page indices are cut from the reused buffer, wide enough for the CUDA graph batch."""
         super().__init__(att_config=att_config, build_info=build_info)
         self.page_size = build_info.page_size
         self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.page_size)
         self.max_graph_batch_size = build_info.graph_max_batch_size
-        self._page_indices = None
         self._graph_wrappers: dict[tuple[int, int], tuple] = {}
 
     # --- 属性 ---
@@ -153,22 +145,16 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
         return _WORKSPACE_BYTES
 
     def get_reused_buffer_bytes(self) -> int:
-        return 2 * self.max_graph_batch_size * self.max_pages_per_request * torch.int32.itemsize
+        one = self.max_graph_batch_size * self.max_pages_per_request * torch.int32.itemsize
+        aligned = (one + 255) // 256 * 256
+        return 2 * aligned
 
     def _fixed_page_indices(self, infer_state: InferStateInfo) -> torch.Tensor:
-        """Page indices written once per step. The reused slice is cut on first use.
-
-        A step with no initialized manager keeps its own buffers.
-        """
+        """This step's page indices, cut from the reused buffer and viewed as int32."""
         capacity = infer_state.batch_size * self.max_pages_per_request
         stride = self.max_graph_batch_size * self.max_pages_per_request
-        region = _shared_reused_region(self, infer_state)
-        if region is not None:
-            start = infer_state.microbatch_index * stride
-            return region.view(torch.int32)[start : start + capacity]
-        if self._page_indices is None:
-            self._page_indices = _graph_page_indices(numel=stride)
-        return self._page_indices[infer_state.microbatch_index][:capacity]
+        flat = infer_state.attention_backend_manager.alloc_reused_bytes(nbytes=stride * torch.int32.itemsize)
+        return flat.view(dtype=torch.int32)[:capacity]
 
     # --- 每步 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashInferMLADecodeMetadata:
@@ -282,28 +268,6 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
             return_lse=False,
         )
         return out
-
-
-def _shared_reused_region(backend, infer_state: "InferStateInfo") -> Optional[torch.Tensor]:
-    """The slice this backend takes on first use, after the reused tensor exists.
-
-    No manager, or a manager whose workspace is not initialized, returns None so a unit test can
-    allocate its own buffer. An initialized workspace without this buffer is a production error.
-    """
-    region = getattr(backend, "_reused_span", None)
-    if region is not None:
-        return region
-    manager = getattr(infer_state, "attention_backend_manager", None)
-    if manager is None or not manager._workspace_initialized:
-        return None
-    if manager._reused is None:
-        raise RuntimeError(f"{backend.name} has no reused buffer after the attention workspace was initialized")
-    nbytes = backend.get_reused_buffer_bytes()
-    if nbytes <= 0:
-        raise RuntimeError(f"{backend.name} has no reused buffer after the attention workspace was initialized")
-    region = manager.alloc_reused_bytes(nbytes=nbytes)
-    backend._reused_span = region
-    return region
 
 
 def _scratch_tensor(backend, infer_state: "InferStateInfo") -> torch.Tensor:

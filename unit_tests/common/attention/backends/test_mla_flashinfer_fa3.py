@@ -250,8 +250,8 @@ def test_flashinfer_decode_keeps_one_graph_wrapper_per_microbatch_and_batch_size
 
 
 @pytestmark_cuda
-def test_flashinfer_decode_shares_one_page_index_buffer_per_microbatch():
-    """Every batch that fits, eager or captured at any batch size, uses its microbatch's fixed buffer.
+def test_flashinfer_decode_page_indices_are_a_prefix_of_one_reused_cut():
+    """Every batch that fits views a prefix of the same cut. A second cut in the same session is separate.
 
     A buffer per captured batch size would hold batch_size * max_pages entries for each size, which
     for a long context and a large graph batch range costs gigabytes after the KV cache is sized.
@@ -259,27 +259,28 @@ def test_flashinfer_decode_shares_one_page_index_buffer_per_microbatch():
     pytest.importorskip("flashinfer")
     token_map = paged_token_map(8, 16, 512)
     batch_fields = model_fields()
+    manager = batch_fields["attention_backend_manager"]
     state = configure_infer_state(make_batch(token_map, [0], [33]), **batch_fields)
     backend = init_backend(FlashInferMLADecodeBackend, decode_config(), state)
     shared_workspace(backend, state)
-    buffers = [
-        backend.create_att_metadata(
-            configure_infer_state(make_batch(token_map, [0], [33], microbatch=mb), **batch_fields),
-        ).wrapper._kv_indices_buf
-        for mb in (0, 1)
-    ]
-    assert buffers[0].data_ptr() != buffers[1].data_ptr()
-    for microbatch in (0, 1):
-        for batch_size in (1, 2, 5, 8):
+
+    def cut(*, reset):
+        if reset:
+            manager._reused_cursor = 0
+        batch = make_batch(token_map, [0], [33], capacity=512)
+        batch.attention_backend_manager = manager
+        return backend._fixed_page_indices(batch)
+
+    first = cut(reset=True)
+    second = cut(reset=False)
+    assert first.data_ptr() != second.data_ptr()
+    for batch_size in (1, 2, 5, 8):
+        for capacity in (None, 512):
+            manager._reused_cursor = 0
             req_ids = list(range(batch_size))
-            for capacity in (None, 512):
-                batch = make_batch(token_map, req_ids, [33] * batch_size, capacity=capacity, microbatch=microbatch)
-                assert (
-                    backend.create_att_metadata(
-                        configure_infer_state(batch, **batch_fields)
-                    ).wrapper._kv_indices_buf.data_ptr()
-                    == buffers[microbatch].data_ptr()
-                )
+            batch = make_batch(token_map, req_ids, [33] * batch_size, capacity=capacity)
+            batch.attention_backend_manager = manager
+            assert backend._fixed_page_indices(batch).data_ptr() == first.data_ptr()
     with pytest.raises(AssertionError, match="CUDA graph batches must fit"):
         backend.create_att_metadata(
             configure_infer_state(

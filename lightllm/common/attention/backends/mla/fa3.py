@@ -140,7 +140,7 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
 
     # --- 每步 ---
     def get_page_table(self, infer_state: InferStateInfo) -> torch.Tensor:
-        """This microbatch's page table, allocated on first use and kept at that address."""
+        """This microbatch's page table, cut from the reused buffer."""
         return _fa3_decode_page_table(self, infer_state)
 
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3DecodeMetadata:

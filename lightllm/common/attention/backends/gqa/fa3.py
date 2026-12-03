@@ -67,10 +67,9 @@ FA3_CPU_CACHE_SYNC = enable_env_vars("LIGHTLLM_FA3_CPU_CACHE_SYNC")
 def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferStateInfo) -> FA3DecodeMetadata:
     """Group query rows into attention requests and fill their page-table rows.
 
-    The constructor set page_size. The page table is a prefix of the buffer from get_page_table,
-    created on first use for that microbatch and kept at that address. A CUDA graph step uses a page
-    table as wide as the graph capacity. Length tensors are this step's values; replay copies them
-    into the metadata the graph captured.
+    The constructor set page_size. The page table is this microbatch's cut of the reused buffer.
+    A CUDA graph step uses a page table as wide as the graph capacity. Length tensors are this step's
+    values; replay copies them into the metadata the graph captured.
     """
     from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
 
@@ -106,7 +105,11 @@ def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferState
 
 
 def fa3_decode_readonly_bytes(backend) -> int:
-    """Two microbatch page tables, or 0 on a prefill-only node."""
+    """Room for two microbatch page tables, or 0 on a prefill-only node.
+
+    Each step cuts one table. Overlap cuts the second after the first, so the reservation is two
+    aligned tables.
+    """
     from lightllm.utils.envs_utils import get_env_start_args
 
     args = get_env_start_args()
@@ -117,58 +120,16 @@ def fa3_decode_readonly_bytes(backend) -> int:
         rows = triton.cdiv(rows, args.tp) * args.tp
     rows = max(rows, backend._graph_max_batch_size)
     pages = triton.cdiv(backend._max_seq_len, backend.page_size)
-    return 2 * rows * pages * torch.int32.itemsize
-
-
-def _shared_reused_region(backend, infer_state: InferStateInfo) -> Optional[torch.Tensor]:
-    """The slice this backend takes on first use, after the reused tensor exists.
-
-    No manager, or a manager whose workspace is not initialized, returns None so a unit test can
-    allocate its own buffer. An initialized workspace without this buffer is a production error.
-    """
-    region = getattr(backend, "_reused_span", None)
-    if region is not None:
-        return region
-    manager = getattr(infer_state, "attention_backend_manager", None)
-    if manager is None or not manager._workspace_initialized:
-        return None
-    if manager._reused is None:
-        raise RuntimeError(f"{backend.name} has no reused buffer after the attention workspace was initialized")
-    nbytes = backend.get_reused_buffer_bytes()
-    if nbytes <= 0:
-        raise RuntimeError(f"{backend.name} has no reused buffer after the attention workspace was initialized")
-    region = manager.alloc_reused_bytes(nbytes=nbytes)
-    backend._reused_span = region
-    return region
+    one = rows * pages * torch.int32.itemsize
+    aligned = (one + 255) // 256 * 256
+    return 2 * aligned
 
 
 def _fa3_decode_page_table(backend, infer_state: InferStateInfo) -> torch.Tensor:
-    """This microbatch's int32 page table at a fixed address.
-
-    The shared slice is cut on first use. A step with no initialized manager keeps its own tensor
-    from the first call.
-    """
+    """This microbatch's int32 page table, cut from the manager's reused buffer."""
     numel = infer_state.max_decode_rows * triton.cdiv(infer_state.model_max_seq_len, backend.page_size)
-    region = _shared_reused_region(backend, infer_state)
-    if region is not None:
-        if infer_state.microbatch_index not in (0, 1):
-            raise RuntimeError(f"FA3 page table microbatch must be 0 or 1, got {infer_state.microbatch_index}")
-        table_bytes = region.numel() // 2
-        start = infer_state.microbatch_index * table_bytes
-        piece = region[start : start + table_bytes]
-        need = numel * torch.int32.itemsize
-        if need > piece.numel():
-            raise RuntimeError(f"FA3 page table needs {need} bytes and the shared region has {piece.numel()}")
-        return piece[:need].view(torch.int32)
-    tables: dict[int, torch.Tensor] = getattr(backend, "_page_tables", None)
-    if tables is None:
-        tables = backend._page_tables = {}
-    buffer = tables.get(infer_state.microbatch_index)
-    if buffer is None or buffer.numel() < numel:
-        buffer = tables[infer_state.microbatch_index] = torch.empty(
-            numel, dtype=torch.int32, device=infer_state.b_seq_len.device
-        )
-    return buffer[:numel]
+    flat = infer_state.attention_backend_manager.alloc_reused_bytes(nbytes=numel * torch.int32.itemsize)
+    return flat.view(dtype=torch.int32)
 
 
 def _group_rows(infer_state: InferStateInfo):
@@ -433,7 +394,7 @@ class FA3GQADecodeBackend(FA3GQAPrefillBackend):
 
     # --- 每步 ---
     def get_page_table(self, infer_state: InferStateInfo) -> torch.Tensor:
-        """This microbatch's page table, allocated on first use and kept at that address."""
+        """This microbatch's page table, cut from the reused buffer."""
         return _fa3_decode_page_table(self, infer_state)
 
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3DecodeMetadata:

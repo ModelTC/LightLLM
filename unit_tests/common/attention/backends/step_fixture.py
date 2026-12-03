@@ -26,4 +26,20 @@ def configure_infer_state(state: InferStateInfo, **fields) -> InferStateInfo:
     for name, value in fields.items():
         assert hasattr(state, name), name
         setattr(state, name, value)
+    manager = getattr(state, "attention_backend_manager", None)
+    if manager is None:
+        return state
+    _ensure_reused(manager)
+    manager._reused_cursor = 0
     return state
+
+
+def _ensure_reused(manager: AttentionBackendManager) -> None:
+    """Give a test manager a reused tensor so decode can cut page tables and page indices."""
+    if manager is None or manager._workspace_initialized:
+        return
+    if not manager._backend_registration_finished:
+        manager.finish_backend_registration()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    manager._reused = torch.zeros(64 << 20, dtype=torch.int8, device=device)
+    manager._workspace_initialized = True
