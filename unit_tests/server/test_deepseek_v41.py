@@ -31,7 +31,7 @@ def test_reasoning_effort_reaches_checkpoint_encoder(tmp_path, effort):
     )
 
 
-@pytest.mark.parametrize("effort,expected", [("none", None), ("minimal", "high"), ("medium", "low"), ("xhigh", "high")])
+@pytest.mark.parametrize("effort,expected", [("none", None), ("minimal", "low"), ("medium", "high"), ("xhigh", "high")])
 def test_api_effort_aliases_reach_checkpoint(tmp_path, effort, expected):
     encoder = tmp_path / "encoding"
     encoder.mkdir()
