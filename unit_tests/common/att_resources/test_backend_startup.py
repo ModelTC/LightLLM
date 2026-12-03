@@ -163,8 +163,13 @@ def test_backend_allocates_all_roles_before_warmup(
                             )
                             is state
                         )
-        model.prefill_att_backend = model.decode_att_backend = object()
-        model.prefill_att_backend1 = model.decode_att_backend1 = None
+        model.attention_backend_manager = SimpleNamespace(
+            has_attention=lambda role: False,
+            requires_cpu_cache_sync=False,
+            finish_backend_registration=lambda: None,
+            init_shared_workspace=lambda: None,
+            group_backends={},
+        )
         model.backends_bound = True
 
     def warmup(model: TpPartBaseModel):
@@ -203,8 +208,8 @@ def test_backend_allocates_all_roles_before_warmup(
         model.torch_memory_saver = SimpleNamespace(region=lambda **_: nullcontext())
         if index:
             model.main_model, model.mtp_previous_draft_models = models[0], models[1:].copy()
-        model._init_att_backend = lambda model=model: mark_backends(model)
-        model._init_att_backend1 = lambda: None
+        # The layers are stand-ins, so creating their Attention is stubbed.
+        model._init_attention = lambda model=model: mark_backends(model)
         model._init_hidden_collector = lambda: None
         model._autotune_warmup = lambda model=model: warmup(model)
         model._init_padded_req = lambda model=model: padded.add(id(model))
@@ -278,9 +283,15 @@ def test_backend_allocates_all_roles_before_warmup(
                 args, token_capacity=main.max_total_token_num, mem_fraction=main.mem_fraction
             )
             assert all(item.max_total_token_num is None for item in models)
+            for item in models:
+                item._init_attention()
+            models[0].attention_backend_manager.finish_backend_registration()
+            models[0].attention_backend_manager.init_shared_workspace()
+            for item in models:
+                item.bind_shared_workspace()
+            assert all(item.backends_bound for item in models)
             for index, item in enumerate(models):
                 item.init_runtime()
-                assert all(not getattr(other, "backends_bound", False) for other in models[index + 1 :])
                 assert warmed == padded == captured == prefill_captured == {id(other) for other in models[: index + 1]}
 
     if via_backend and not main_linear:

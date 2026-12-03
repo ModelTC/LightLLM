@@ -42,8 +42,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         from lightllm.models.deepseek_v4.triton_kernel.norm_rope import fused_kv_norm_rope_to_swa
 
         state = infer_state.swa_state
-        att_state = infer_state.prefill_att_state if infer_state.is_prefill else infer_state.decode_att_state
-        swa, _ = att_state.backend.get_att_input_params(infer_state, self.layer_num_)
+        swa, _ = infer_state.get_att_kv(self.layer_num_)
         fused_kv_norm_rope_to_swa(
             kv=kv,
             kv_norm_weight=layer_weight.kv_norm_.weight,

@@ -19,14 +19,13 @@ from lightllm.models.deepseek_v4.layer_infer.post_layer_infer import (
 from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import (
     DeepseekV4TransformerLayerInfer,
 )
-from lightllm.common.basemodel.attention import get_nsa_prefill_att_backend_class, get_nsa_decode_att_backend_class
-from lightllm.common.basemodel.attention.nsa.dsv4_fp8_flashmla_sparse import (
-    DSV4_NSA_BACKENDS,
-    DeepseekV4FlashMlaFp8SparseAttBackend,
-)
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
 from lightllm.common.basemodel.triton_kernel.mhc import hc_contract, hc_post
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
+from lightllm.models.deepseek_v4.swa_prefill_workspace import (
+    claim_swa_prefill_workspace,
+    view_swa_prefill_workspace,
+)
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from lightllm.models.llama.yarn_rotary_utils import (
     find_correction_range,
@@ -205,8 +204,14 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             self.tp_rank_,
             self.tp_world_size_,
         )
-        # 在统一容量规划前预留长 prefill 的 SWA 临时区，避免 KV 分配挤占计算所需空间。
-        DeepseekV4FlashMlaFp8SparseAttBackend.get_swa_prefill_workspace(self, swa_config)
+        # 在统一容量规划前声明长 prefill 的 SWA 临时区，避免 KV 分配挤占计算所需空间。
+        claim_swa_prefill_workspace(model=self, swa_config=swa_config)
+
+    def bind_shared_workspace(self) -> None:
+        super().bind_shared_workspace()
+        self.swa_prefill_scratch, self.swa_prefill_capacity = view_swa_prefill_workspace(
+            model=self, swa_config=self.swa_cache_config
+        )
 
     def _init_quant(self):
         if not self.is_mtp_draft_model:
@@ -217,18 +222,32 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         config = dict(self.config, n_layer=len(self.config["compress_ratios"]))
         self.quant_cfg = Quantcfg(config, self.quant_type, self.quant_cfg_path, self.expert_dtype)
 
-    def _init_att_backend(self):
+    def _init_attention(self):
         args = get_env_start_args()
         if args.llm_kv_type == "None":
             args.llm_kv_type = "fp8kv_dsa"
         # TODO: 支持其他 kv type
         if args.llm_kv_type != "fp8kv_dsa":
             raise RuntimeError("DeepSeek-V4 requires llm_kv_type=fp8kv_dsa for packed FlashMLA sparse attention")
-        self.prefill_att_backend = get_nsa_prefill_att_backend_class(index=0, backend_map=DSV4_NSA_BACKENDS)(model=self)
-        self.decode_att_backend = get_nsa_decode_att_backend_class(index=0, backend_map=DSV4_NSA_BACKENDS)(model=self)
+        from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowState
+        from lightllm.common.attention_state.full_att.compressed_att import CompressedAttentionState
 
-        tp_q_head_num = self.prefill_att_backend.tp_q_head_num
-        padded_q_head_num = self.prefill_att_backend.padded_q_head_num
+        role = self.att_state_role
+        (swa_state,) = (
+            state
+            for state in self.att_state_manager.get_bounded_attention_states(role)
+            if isinstance(state, FP8E8M0SlidingWindowState)
+        )
+        self.swa_cache_config = swa_state.config
+        claim_swa_prefill_workspace(model=self, swa_config=self.swa_cache_config)
+        self.compressed_cache_configs = {
+            state.config.compress_ratio: state.config
+            for state in self.att_state_manager.get_full_attention_states(role)
+            if isinstance(state, CompressedAttentionState)
+        }
+        tp_q_head_num = self.config["num_attention_heads"] // self.tp_world_size_
+        # Sparse FlashMLA uses 64-head tiles; TP can leave fewer local Q heads.
+        padded_q_head_num = ((tp_q_head_num + 63) // 64) * 64
         if not self.is_mtp_draft_model:
             # Drafts share this buffer after the main model has captured its CUDA graphs.
             self.dsv4_workspace.init_flashmla_prefill_q(
@@ -239,7 +258,9 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             )
         for layer_infer in self.layers_infer:
             layer_infer.flashmla_q_head_num_ = padded_q_head_num
-        return
+            layer_infer.swa_cache_config = self.swa_cache_config
+            layer_infer.compressed_cache_config = self.compressed_cache_configs.get(layer_infer.compress_ratio)
+        super()._init_attention()
 
     def _init_custom(self):
         self._init_to_get_rotary()

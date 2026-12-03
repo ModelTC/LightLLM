@@ -1,18 +1,21 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
 
 from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.basemodel.attention.nsa.dsv4_fp8_flashmla_sparse import DeepseekV4FlashMlaFp8SparseAttBackend
+from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.models import get_model_class
+from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from lightllm.models.deepseek_v41.infer_struct import DeepseekV41InferStateInfo
 from lightllm.models.deepseek_v41.model import DeepseekV41TpPartModel
+from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.server.router.model_infer.infer_batch import InferReq, InferenceContext, g_infer_context
 
 
-def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens():
+def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(monkeypatch):
     model_config = {
         "model_type": "deepseek_v41",
         "quantization_config": {"expert_dtype": "fp4"},
@@ -34,7 +37,12 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens()
     config = model.normalize_model_config(model_config)
     assert config["model_type"] == "deepseek_v41"
     assert config["expert_dtype"] == "fp4"
-    args = SimpleNamespace(llm_kv_type="fp8kv_dsa", page_size=256, mtp_step=0)
+    args = StartArgs(
+        llm_kv_type="fp8kv_dsa",
+        page_size=256,
+        att_backend={"sparse_mla.prefill": "flashmla", "sparse_mla.decode": "flashmla"},
+    )
+    monkeypatch.setattr("lightllm.models.deepseek_v4.model.get_env_start_args", lambda: args)
     layers = tuple(range(config["num_hidden_layers"]))
     c1, c2 = model.create_full_att_states(config, args, layers)
     assert c2.config.logical_layer_groups == ((1, 2), (3,))
@@ -55,11 +63,27 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens()
     model_instance.config = config
     model_instance.tp_world_size_ = 1
     model_instance.att_state_manager = manager
-    backend = DeepseekV4FlashMlaFp8SparseAttBackend(model_instance)
-    assert backend.swa_config is swa.config
-    assert backend.compressed_configs[1] is c1.config
-    assert backend.compressed_configs[2] is c2.config
-    assert backend.compress_ratios == (0, 2, 1)
+    model_instance.args = args
+    model_instance.data_type = torch.bfloat16
+    model_instance.dsv4_workspace = Mock(spec=DeepseekV4Workspace)
+    model_instance.attention_backend_manager = AttentionBackendManager()
+    layer_type = model.transformer_layer_infer_class
+    model_instance.layers_infer = []
+    for layer_id, ratio in enumerate(config["compress_ratios"]):
+        layer = layer_type.__new__(layer_type)
+        layer.layer_num_, layer.compress_ratio = layer_id, ratio
+        layer.v_head_dim = config["head_dim"]
+        layer.softmax_scale = layer.v_head_dim ** -0.5
+        model_instance.layers_infer.append(layer)
+    model_instance._init_attention()
+    model_instance.attention_backend_manager.finish_backend_registration()
+
+    for layer in model_instance.layers_infer:
+        assert layer.swa_cache_config is swa.config
+        assert layer.compressed_cache_config is {0: None, 1: c1.config, 2: c2.config}[layer.compress_ratio]
+        for phase in ("prefill", "decode"):
+            backend = model_instance.attention_backend_manager.get_backend("main", phase, layer.layer_num_)
+            assert backend.att_config.compress_ratio == layer.compress_ratio
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

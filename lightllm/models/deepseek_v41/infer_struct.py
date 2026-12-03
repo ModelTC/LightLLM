@@ -70,7 +70,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             swa_lengths=self.dsv4_swa_lengths,
             swa_write_slots=self.dsv4_swa_write_slots,
             sliding_window=window_size,
-            prefill_state=self.prefill_att_state if self.is_prefill else None,
+            prefill_state=self.swa_prefill_workspace,
             swa_runtime_write_slots=self.dsv4_swa_runtime_write_slots,
             token_to_batch_idx=self._dsv4_token_to_batch_idx,
             b_seq_len=self.b_seq_len,

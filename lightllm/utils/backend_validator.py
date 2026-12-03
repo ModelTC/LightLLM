@@ -55,7 +55,10 @@ def _validate_fa3():
     torch.cuda.synchronize()
 
     if not torch.allclose(out, expected, rtol=1e-2, atol=1e-2):
-        return False, f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}"
+        return (
+            False,
+            f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}",
+        )
     return True, None
 
 
@@ -88,7 +91,10 @@ def _validate_flashinfer():
     torch.cuda.synchronize()
 
     if not torch.allclose(out, expected, rtol=1e-2, atol=1e-2):
-        return False, f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}"
+        return (
+            False,
+            f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}",
+        )
     return True, None
 
 
@@ -140,7 +146,10 @@ def _validate_flashqla():
         ("final state", final_state, expected_state),
     ):
         if not torch.allclose(actual, expected, rtol=1e-2, atol=1e-2):
-            return False, f"{name} mismatch: max diff {(actual - expected).abs().max().item():.6f}"
+            return (
+                False,
+                f"{name} mismatch: max diff {(actual - expected).abs().max().item():.6f}",
+            )
     return True, None
 
 
@@ -169,7 +178,10 @@ def _validate_triton():
     torch.cuda.synchronize()
 
     if not torch.allclose(out, expected, rtol=1e-3, atol=1e-3):
-        return False, f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}"
+        return (
+            False,
+            f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}",
+        )
     return True, None
 
 
@@ -208,7 +220,10 @@ def _validate_xformers():
     out = out.transpose(1, 2).contiguous()
 
     if not torch.allclose(out, expected, rtol=1e-2, atol=1e-2):
-        return False, f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}"
+        return (
+            False,
+            f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}",
+        )
 
     return True, None
 
@@ -234,7 +249,10 @@ def _validate_sdpa():
     out = scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
 
     if not torch.allclose(out, expected, rtol=1e-2, atol=1e-2):
-        return False, f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}"
+        return (
+            False,
+            f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}",
+        )
 
     return True, None
 
@@ -280,6 +298,12 @@ def _validate_flashmla_sparse():
         return False, f"flash_mla_sparse_fwd run failed: {type(e).__name__}: {e}"
 
     return True, None
+
+
+def raise_unless_available(success: bool, err: str | None) -> None:
+    """Raise when a backend's machine check reported failure."""
+    if not success:
+        raise RuntimeError(err or "backend runtime check failed")
 
 
 def _run_in_subprocess(backend_name, pipe):

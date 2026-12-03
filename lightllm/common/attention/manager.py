@@ -1,0 +1,284 @@
+"""Register each model role's layer backends at load time and prepare their shared metadata each step."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Optional
+
+import torch
+
+from lightllm.common.attention import selector
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.utils.dist_utils import get_current_device_id
+from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.log_utils import init_logger
+
+if TYPE_CHECKING:
+    from lightllm.common.basemodel.basemodel import TpPartBaseModel
+    from lightllm.common.basemodel.infer_struct import InferStateInfo
+
+logger = init_logger(__name__)
+
+
+@dataclass(frozen=True)
+class LayerAttentionConfig:
+    """A layer's prefill and decode configuration, as returned by attention_config(model)."""
+
+    # The AttConfigs of each phase; None for a phase the model layer does not attend in.
+    prefill: Any
+    decode: Any
+
+
+class AttentionBackendManager:
+    """Register each model role's layer backends and prepare their shared metadata each step.
+
+    The main model creates one manager and its drafts share it, as with AttentionStateManager. Roles
+    (main, draft0 .. draft35) keep their own backends: identical AttConfigs share an instance within
+    a role, never across roles, because each instance owns its role's cross-step storage. Each phase's
+    groups hold the one backend built for each AttConfig.
+    """
+
+    # --- 构造函数 ---
+    def __init__(self):
+        # Scratch is one tensor, the max of get_scratch_buffer_bytes. Reused is a separate tensor.
+        self._scratch: Optional[torch.Tensor] = None
+        self._reused: Optional[torch.Tensor] = None
+        self._reused_cursor = 0
+        self._backend_registration_finished = False
+        self._workspace_initialized = False
+        # role → phase → AttConfig → the one backend for that config.
+        #
+        # group_backends
+        # ├── "main"
+        # │   ├── "prefill"
+        # │   │   └── AttConfig → AttentionBackend
+        # │   └── "decode"
+        # │       └── AttConfig → AttentionBackend
+        # └── "draft0"
+        #     ├── "prefill" → {}
+        #     └── "decode"
+        #         └── AttConfig → AttentionBackend
+        #
+        # Layers with the same AttConfig in one role and phase share that backend. A None AttConfig
+        # is not registered. A role with no attention states keeps both phase dicts empty.
+        self.group_backends: dict[str, dict[str, dict[Any, AttentionBackend]]] = {}
+        self._layer_backends: dict[tuple[str, str, int], AttentionBackend] = {}
+
+    # --- 属性 ---
+    @property
+    def requires_cpu_cache_sync(self) -> bool:
+        """Whether some registered backend must not overlap CPU cache copies on the GPU."""
+        self._require_backend_registration()
+        return any(backend.requires_cpu_cache_sync for backend in self._layer_backends.values())
+
+    # --- 登记 ---
+    def register_backends(self, model: TpPartBaseModel) -> None:
+        """Select the backends of the model's layers from their attention_config and register them.
+
+        Runs once per role after KV allocation and before warmup, so unsupported AttConfigs fail at
+        load time. A role without attention states (FFN-only drafts) registers no backends.
+        """
+        if self._backend_registration_finished:
+            raise RuntimeError("attention backend registration is already finished")
+        role = model.att_state_role
+        if role in self.group_backends:
+            raise RuntimeError(f"attention backends of {role} are already registered")
+        # Scratch size is cached per manager. A new role changes it.
+        AttentionBackendManager._max_backend_scratch_bytes.cache_clear()
+        args = model.args
+        states = model.att_state_manager
+        grouped: dict[str, dict[Any, list[int]]] = {phase: {} for phase in ("prefill", "decode")}
+        groups = self.group_backends[role] = {phase: {} for phase in ("prefill", "decode")}
+        if not (states.get_full_attention_states(role) or states.get_bounded_attention_states(role)):
+            return
+        build_info = AttentionBuildInfo(
+            page_size=args.page_size,
+            max_seq_len=model.max_seq_length,
+            graph_max_batch_size=model.graph_max_batch_size,
+            diverse_mode=args.diverse_mode,
+            max_decode_rows=decode_row_capacity(
+                running_max_req_size=args.running_max_req_size,
+                mtp_step=args.mtp_step,
+                tp_world_size=model.tp_world_size_,
+                enable_tpsp_mix_mode=args.enable_tpsp_mix_mode,
+                graph_max_batch_size=model.graph_max_batch_size,
+            ),
+        )
+        for layer in model.layers_infer:
+            config = layer.attention_config(model)
+            for phase, att_config in (("prefill", config.prefill), ("decode", config.decode)):
+                if att_config is None:
+                    continue
+                grouped[phase].setdefault(att_config, []).append(layer.layer_num_)
+        selection = selector.BackendSelector(args, build_info=build_info)
+        for phase, layers_by_config in grouped.items():
+            for att_config, layer_ids in layers_by_config.items():
+                backend = selection.select(att_config=att_config, phase=phase)
+                groups[phase][att_config] = backend
+                for layer_id in layer_ids:
+                    self._layer_backends[role, phase, layer_id] = backend
+
+        for phase, phase_groups in groups.items():
+            if phase_groups:
+                backend_names = ", ".join(backend.name for backend in phase_groups.values())
+                logger.info(f"{role} {phase} attention backends: {backend_names}")
+
+    def finish_backend_registration(self) -> None:
+        """Mark that every role has registered its backends.
+
+        register_backends fails after this. Allocating the workspace and serving a step require it.
+        """
+        if self._backend_registration_finished:
+            raise RuntimeError("attention backend registration is already finished")
+        self._backend_registration_finished = True
+
+    # --- 层间复用 ---
+    def scratch_tensor(self) -> torch.Tensor:
+        """The scratch tensor. A backend asks for it when building a step and uses its own prefix."""
+        self._require_backend_registration()
+        if self._scratch is None:
+            raise RuntimeError("scratch workspace is not initialized")
+        return self._scratch
+
+    def alloc_reused_bytes(self, nbytes: int) -> torch.Tensor:
+        """Cut nbytes from the reused cursor. Call after init_shared_workspace, when the backend uses it.
+
+        A role phase resets the cursor when its metadata is built, then its backends cut forward
+        from the start. Role phases do not run at the same time, so they share this one cursor. The
+        cut has to fit in the reused tensor allocated for the largest (role, phase) sum.
+        """
+        self._require_backend_registration()
+        if not self._workspace_initialized or self._reused is None:
+            raise RuntimeError("reused workspace is not initialized")
+        if nbytes <= 0:
+            raise ValueError(f"reused bytes must be positive, got {nbytes}")
+        offset = self._reused_cursor
+        end = _align_bytes(offset + nbytes)
+        if end > self._reused.numel():
+            raise RuntimeError(f"reused allocation needs {end} bytes but the workspace has {self._reused.numel()}")
+        self._reused_cursor = end
+        return self._reused[offset : offset + nbytes]
+
+    def init_shared_workspace(self) -> None:
+        """Allocate the scratch tensor and the reused tensor.
+
+        Scratch is the max of get_scratch_buffer_bytes. A backend asks for that tensor when it builds a step.
+        Reused is a separate tensor. Its size is the biggest (role, phase) sum of get_reused_buffer_bytes.
+        Called once after every role has registered. Warmup and CUDA graph capture keep these addresses.
+        """
+        self._require_backend_registration()
+        if self._workspace_initialized:
+            raise RuntimeError("shared workspace is already initialized")
+        scratch_size = self._max_backend_scratch_bytes()
+        reused_size = self._max_role_phase_reused_bytes()
+        device = get_current_device_id()
+        self._scratch = torch.empty(scratch_size, dtype=torch.int8, device=device) if scratch_size else None
+        self._reused = torch.empty(reused_size, dtype=torch.int8, device=device) if reused_size else None
+        self._workspace_initialized = True
+
+    # --- 查询 ---
+    @lru_cache(maxsize=8192)
+    def get_backend(self, model_role: str, phase: str, logical_layer_id: int) -> AttentionBackend:
+        """The backend that runs the layer in this phase."""
+        self._require_backend_registration()
+        return self._layer_backends[model_role, phase, logical_layer_id]
+
+    @lru_cache(maxsize=64)
+    def has_attention(self, model_role: str) -> bool:
+        """Whether this role registered any backend. Stable after finish_backend_registration."""
+        self._require_backend_registration()
+        return any(self.group_backends[model_role].values())
+
+    # --- 每步 ---
+    def create_att_metadata_by_group(self, infer_state: InferStateInfo) -> dict[Any, Any]:
+        """Build this microbatch's metadata, one entry per AttConfig of its role and phase."""
+        self._require_backend_registration()
+        self._reset_reused_bytes()
+        return self._create_att_metadata(infer_state)
+
+    def create_microbatch_overlap_att_metadata(
+        self,
+        infer_state: InferStateInfo,
+        infer_state1: InferStateInfo,
+    ) -> tuple[dict[Any, Any], dict[Any, Any]]:
+        """Build both microbatches of one role phase before the reused cursor returns to the start.
+
+        The two states share a role and a phase. Their microbatch indexes are 0 and 1. Backends
+        that cut reused bytes while building the second state continue after the first state.
+        """
+        self._require_backend_registration()
+        assert infer_state.att_state_role == infer_state1.att_state_role, "overlap microbatches must share one role"
+        assert infer_state.is_prefill == infer_state1.is_prefill, "overlap microbatches must share one phase"
+        assert (infer_state.microbatch_index, infer_state1.microbatch_index) == (
+            0,
+            1,
+        ), "overlap microbatches must use indexes 0 and 1"
+        self._reset_reused_bytes()
+        return self._create_att_metadata(infer_state), self._create_att_metadata(infer_state1)
+
+    @lru_cache(maxsize=1)
+    def _max_backend_scratch_bytes(self) -> int:
+        """Largest get_scratch_buffer_bytes among the registered backends."""
+        scratch_bytes = 0
+        for role_groups in self.group_backends.values():
+            for phase_groups in role_groups.values():
+                for backend in phase_groups.values():
+                    scratch_bytes = max(scratch_bytes, backend.get_scratch_buffer_bytes())
+        return scratch_bytes
+
+    def _max_role_phase_reused_bytes(self) -> int:
+        """Sum get_reused_buffer_bytes inside one role and phase, then keep the largest group."""
+        high = 0
+        for role_groups in self.group_backends.values():
+            for phase in ("prefill", "decode"):
+                cursor = 0
+                for backend in role_groups.get(phase, {}).values():
+                    nbytes = backend.get_reused_buffer_bytes()
+                    if nbytes > 0:
+                        cursor = _align_bytes(cursor + nbytes)
+                high = max(high, cursor)
+        return high
+
+    def _create_att_metadata(self, infer_state: InferStateInfo) -> dict[Any, Any]:
+        role = infer_state.att_state_role
+        groups = self.group_backends[role]["prefill" if infer_state.is_prefill else "decode"]
+        if not groups:
+            return {}
+        return {key: backend.create_att_metadata(infer_state) for key, backend in groups.items()}
+
+    def _reset_reused_bytes(self) -> None:
+        self._reused_cursor = 0
+
+    def _require_backend_registration(self) -> None:
+        if not self._backend_registration_finished:
+            raise RuntimeError("attention backend registration is not finished")
+
+
+def attention_is_causal(model: TpPartBaseModel) -> bool:
+    """Only parallel block-draft models attend non-causally within a block."""
+    return not model.is_mtp_draft_model or get_env_start_args().mtp_mode not in ("dspark", "dflash", "dflash2")
+
+
+def decode_row_capacity(
+    *,
+    running_max_req_size: int,
+    mtp_step: int,
+    tp_world_size: int,
+    enable_tpsp_mix_mode: bool,
+    graph_max_batch_size: int,
+) -> int:
+    """The most decode rows one step can hold.
+
+    Registration stores this on AttentionBuildInfo. Each step writes the same number onto infer_state,
+    so eager and CUDA graph steps share one buffer. A graph batch is a prefix of it.
+    """
+    rows = running_max_req_size * (mtp_step + 1)
+    if enable_tpsp_mix_mode:
+        rows = (rows + tp_world_size - 1) // tp_world_size * tp_world_size
+    return max(rows, graph_max_batch_size)
+
+
+def _align_bytes(nbytes: int) -> int:
+    """Round up to 256 so an int32 or bf16 view of a slice stays aligned."""
+    return (nbytes + 255) // 256 * 256

@@ -1231,10 +1231,7 @@ def init_deferred_cudagraph(args: SimpleNamespace, cases: Sequence[BenchmarkCase
             flush=True,
         )
     model.disable_cudagraph = False
-    # Attention backends may size persistent graph buffers during construction.
-    # Rebuild them after replacing the temporary profile-time batch limit.
-    model._init_att_backend()
-    model._init_att_backend1()
+    # Graph buffers are sized from the model capacities on first use. The backends are already registered.
     torch.cuda.empty_cache()
     model._init_cudagraph()
 
@@ -1295,6 +1292,12 @@ def run_worker(args_dict: Dict, case_dicts: List[Dict], rank_id: int, ans_queue)
                 model.args, token_capacity=model.max_total_token_num, mem_fraction=model.mem_fraction
             )
         for item in models:
+            item._init_attention()
+        model.attention_backend_manager.finish_backend_registration()
+        model.attention_backend_manager.init_shared_workspace()
+        for item in models:
+            item.bind_shared_workspace()
+        for item in models:
             item.init_runtime()
         torch.cuda.empty_cache()
         set_model_init_status(True)
@@ -1309,8 +1312,6 @@ def run_worker(args_dict: Dict, case_dicts: List[Dict], rank_id: int, ans_queue)
                 batch_size *= draft.mtp_manager.get_decode_tokens_per_request(True)
                 draft.graph_max_batch_size = draft._align_decode_batch_size(batch_size)
                 draft.disable_cudagraph = False
-                draft._init_att_backend()
-                draft._init_att_backend1()
                 draft._init_cudagraph()
         token_source = TokenSource(args)
         executor = StaticBenchmarkExecutor(args, model, draft_models, token_source)

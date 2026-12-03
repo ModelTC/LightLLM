@@ -3,6 +3,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from lightllm.common.attention_state import AttentionStateManager
+from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowConfig, create_sliding_window_state
+from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.workspace import DeepseekV4C4PrefillWorkspace, DeepseekV4Workspace
 from lightllm.models.deepseek_v4_dspark.model import DeepseekV4DSparkModel
@@ -16,16 +19,19 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, draft_class):
     args = SimpleNamespace(llm_kv_type="fp8kv_dsa")
     monkeypatch.setattr("lightllm.models.deepseek_v4.model.get_env_start_args", lambda: args)
-
-    def backend_class(**kwargs):
-        return lambda model: SimpleNamespace(tp_q_head_num=2, padded_q_head_num=4)
-
-    monkeypatch.setattr("lightllm.models.deepseek_v4.model.get_nsa_prefill_att_backend_class", backend_class)
-    monkeypatch.setattr("lightllm.models.deepseek_v4.model.get_nsa_decode_att_backend_class", backend_class)
+    manager = AttentionStateManager(request_capacity=1)
+    config = FP8E8M0SlidingWindowConfig(logical_layer_ids=(0,), window_size=128, kv_dim=512, rope_dim=64)
+    for role in ("main", "draft0"):
+        state = create_sliding_window_state(config=config, request_capacity=1, mtp_step=0, device="meta")
+        manager.register_state(role, state)
+    manager.finish_state_registration()
+    # Only the model's own attention setup is under test; its layers create no Attention here.
+    monkeypatch.setattr(TpPartBaseModel, "_init_attention", lambda model: None)
     main = DeepseekV4TpPartModel.__new__(DeepseekV4TpPartModel)
-    main.batch_max_tokens, main.tp_world_size_, main.data_type = 8, 1, torch.bfloat16
-    main.config = {"head_dim": 512, "block_size": 3, "dspark_noise_token_id": 1}
-    main.layers_infer = [SimpleNamespace(compress_ratio=0)]
+    main.batch_max_tokens, main.tp_world_size_, main.tp_rank_, main.data_type = 8, 1, 0, torch.bfloat16
+    main.config = {"head_dim": 512, "block_size": 3, "dspark_noise_token_id": 1, "num_attention_heads": 2}
+    main.layers_infer = [SimpleNamespace(layer_num_=0, compress_ratio=0)]
+    main.att_state_manager = manager
     main.dsv4_workspace = DeepseekV4Workspace(main)
     for name in (
         "_freqs_cis_sliding",
@@ -36,7 +42,7 @@ def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, dra
         "_sin_cached_compress",
     ):
         setattr(main, name, torch.ones((1, 32), device="cuda"))
-    main._init_att_backend()
+    main._init_attention()
     buffer = main.dsv4_workspace.flashmla_prefill_q
     buffer[:, :2].fill_(2)
     graph = torch.cuda.CUDAGraph()
@@ -45,14 +51,18 @@ def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, dra
 
     draft = draft_class.__new__(draft_class)
     draft.main_model, draft.config, draft.data_type = main, main.config, main.data_type
-    draft.layers_infer = [SimpleNamespace(compress_ratio=0)]
+    draft.tp_world_size_, draft.tp_rank_ = 1, 0
+    draft.layers_infer = [SimpleNamespace(layer_num_=0, compress_ratio=0)]
+    draft.mtp_previous_draft_models = []
+    draft.att_state_manager = manager
     draft.context_wkv_weight = object()
     draft._init_custom()
-    draft._init_att_backend()
+    draft._init_attention()
 
     assert draft.dsv4_workspace is main.dsv4_workspace
     assert main.dsv4_workspace.flashmla_prefill_q is buffer
-    assert draft.layers_infer[0].flashmla_q_head_num_ == 4
+    # Two local heads pad to one 64-head FlashMLA tile.
+    assert draft.layers_infer[0].flashmla_q_head_num_ == 64
     main.dsv4_workspace.flashmla_prefill_q[:, :2].fill_(4)
     graph.replay()
     torch.testing.assert_close(result[:, :2], torch.full_like(result[:, :2], 5), rtol=0, atol=0)
