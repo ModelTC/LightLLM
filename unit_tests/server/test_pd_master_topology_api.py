@@ -27,6 +27,7 @@ def _install(monkeypatch, *, ready=False, healthy=False):
     manager.__dict__.update(
         args=args,
         pd_manager=SimpleNamespace(
+            registration_version=0,
             prefill_nodes=[SimpleNamespace(node_id=199)],
             decode_nodes=[SimpleNamespace(node_id=200)],
             is_pd_nodes_ready=Mock(return_value=ready),
@@ -35,7 +36,8 @@ def _install(monkeypatch, *, ready=False, healthy=False):
         is_healthy=Mock(return_value=healthy),
         update_req_status=AsyncMock(),
     )
-    monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(args=args, httpserver_manager=manager))
+    state = SimpleNamespace(args=args, httpserver_manager=manager, pd_heartbeat_monitor=api_http.PDHeartbeatMonitor())
+    monkeypatch.setattr(api_http, "g_objs", state)
     return args, manager
 
 
@@ -99,3 +101,13 @@ def test_kv_status_is_accepted_on_the_register_connection(monkeypatch):
             websocket.send_bytes(pickle.dumps((ObjType.PD_UPLOAD_KV_STATUS, status)))
             client.portal.call(_wait_until, lambda: manager.put_to_handle_queue.await_count == 1)
     manager.put_to_handle_queue.assert_awaited_once_with((ObjType.PD_UPLOAD_KV_STATUS, status))
+
+
+def test_health_rechecks_inference_after_downstream_io(monkeypatch):
+    args, manager = _install(monkeypatch, ready=True, healthy=True)
+    args.pd_master_mode = "1p1d"
+    manager.is_healthy.side_effect = [True, False]
+    response = asyncio.run(api_http.healthcheck(None))
+    body = json.loads(response.body)
+    assert response.status_code == 503
+    assert body["pd_nodes_ready"] and not body["inference_healthy"] and not body["pd_nodes_healthy"]
