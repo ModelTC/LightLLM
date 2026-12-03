@@ -58,6 +58,7 @@ from lightllm.utils.error_utils import (
 from lightllm.server.metrics.manager import MetricClient
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.shm_port_args import get_shm_port_args
+from lightllm.utils.verify_hypercorn import verify_hypercorn
 from dataclasses import asdict, dataclass, is_dataclass
 
 from .api_errors import create_error_response, create_server_busy_response
@@ -92,6 +93,8 @@ class G_Objs:
     model_created: int = None
 
     def set_args(self, args: StartArgs):
+        if args.run_mode == "pd_master":
+            verify_hypercorn()
         self.args = args
         from .api_lightllm import lightllm_generate, lightllm_generate_stream
         from .api_tgi import tgi_generate_impl, tgi_generate_stream_impl

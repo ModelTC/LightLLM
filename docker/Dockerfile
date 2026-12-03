@@ -148,4 +148,4 @@ RUN if [ "${ENABLE_NIXL}" = "1" ]; then \
 COPY . /lightllm
 RUN pip install -e /lightllm --no-cache-dir \
     && python -m pip install --no-cache-dir --force-reinstall --no-deps -r docker/requirements.hypercorn.txt \
-    && python docker/verify_hypercorn.py
+    && python lightllm/utils/verify_hypercorn.py

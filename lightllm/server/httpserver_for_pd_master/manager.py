@@ -1,6 +1,7 @@
 import sys
 import os
 import asyncio
+import threading
 import uvloop
 import time
 import datetime
@@ -53,7 +54,26 @@ from .pd_selector import PDSelectionExtraInfo, create_selector
 logger = init_logger(__name__)
 
 
+class _PDTokenizer:
+    """Resolve a model-specific tokenizer on the thread actually using it."""
+
+    def __get__(self, manager, owner=None):
+        if manager is None:
+            return self
+        local = manager._thread_local
+        if not hasattr(local, "tokenizer"):
+            args = manager.args
+            local.tokenizer = get_tokenizer(
+                args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code
+            )
+        return local.tokenizer
+
+
 class HttpServerManagerForPDMaster:
+    # Fast tokenizers change padding/truncation state during encode. The event
+    # loop and each prompt worker own separate backends, including multimodal wrappers.
+    tokenizer = _PDTokenizer()
+
     def __init__(
         self,
         args: StartArgs,
@@ -88,11 +108,7 @@ class HttpServerManagerForPDMaster:
         self.pd_cache_high_priority_min_prompt_tokens = get_pd_cache_high_priority_min_prompt_tokens()
         self.disable_pd_cache_high_priority = args.disable_pd_cache_high_priority
 
-        self.tokenizer = get_tokenizer(
-            args.model_dir,
-            args.tokenizer_mode,
-            trust_remote_code=args.trust_remote_code,
-        )
+        self._thread_local = threading.local()
         self.output_grammar_compiler = create_output_grammar_compiler(args, self.tokenizer)
 
         self.first_time_costs = MovingAverage()
