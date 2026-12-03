@@ -183,6 +183,7 @@ def test_prefill_kv_move_manager_routes_abort_to_target_device():
 def test_prefill_trans_process_handles_abort_without_allocating_page(monkeypatch):
     abort_req = PDAbortReq(request_id=123, device_id=0)
     module = _PrefillTransModule.__new__(_PrefillTransModule)
+    module.use_write_quiescence = False
     module.device_id = 0
     module.task_in_queue = _SequenceQueue(abort_req)
     module.page_index_queue = MagicMock()
@@ -201,6 +202,7 @@ def test_prefill_abort_only_fails_tasks_not_submitted_to_transporter():
     active_task = SimpleNamespace(request_id=123, xfer_handle=object(), error_info=None)
     unrelated_task = SimpleNamespace(request_id=456, xfer_handle=None, error_info=None)
     module = _PrefillTransModule.__new__(_PrefillTransModule)
+    module.use_write_quiescence = False
     module.waiting_dict_lock = threading.Lock()
     module.waiting_dict = {
         "pending": pending_task,
