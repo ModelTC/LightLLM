@@ -22,6 +22,7 @@ def init_backend(backend_cls, att_config, infer_state):
         max_seq_len=infer_state.model_max_seq_len or 1,
         graph_max_batch_size=infer_state.max_cuda_graph_batch_size or 1,
         diverse_mode=bool(getattr(infer_state, "diverse_decode", False)),
+        max_decode_rows=infer_state.max_decode_rows or infer_state.max_cuda_graph_batch_size or 1,
     )
     return backend_cls(att_config=att_config, build_info=info)
 

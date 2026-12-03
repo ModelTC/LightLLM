@@ -50,6 +50,8 @@ class AttentionBuildInfo:
     max_seq_len: int
     graph_max_batch_size: int
     diverse_mode: bool
+    # Decode rows a step may contain: requests times MTP rows, TP-aligned, and at least the CUDA graph batch.
+    max_decode_rows: int
 
 
 class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):

@@ -105,30 +105,27 @@ def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferState
 
 
 def fa3_decode_readonly_bytes(backend) -> int:
-    """Room for two microbatch page tables, or 0 on a prefill-only node.
-
-    Each step cuts one table. Overlap cuts the second after the first, so the reservation is two
-    aligned tables.
-    """
+    """Room for two microbatch page tables, or 0 on a prefill-only node."""
     from lightllm.utils.envs_utils import get_env_start_args
 
     args = get_env_start_args()
     if args.run_mode == "prefill":
         return 0
-    rows = args.running_max_req_size * (args.mtp_step + 1)
-    if args.enable_tpsp_mix_mode:
-        rows = triton.cdiv(rows, args.tp) * args.tp
-    rows = max(rows, backend._graph_max_batch_size)
-    pages = triton.cdiv(backend._max_seq_len, backend.page_size)
-    one = rows * pages * torch.int32.itemsize
-    aligned = (one + 255) // 256 * 256
-    return 2 * aligned
+    # Two live microbatches; each cut is 256-byte aligned.
+    one = _fa3_page_table_numel(backend) * torch.int32.itemsize
+    return 2 * ((one + 255) // 256 * 256)
+
+
+def _fa3_page_table_numel(backend) -> int:
+    """One page table: every decode row, out to the model's maximum sequence length."""
+    return backend.max_decode_rows * triton.cdiv(backend._max_seq_len, backend.page_size)
 
 
 def _fa3_decode_page_table(backend, infer_state: InferStateInfo) -> torch.Tensor:
     """This microbatch's int32 page table, cut from the manager's reused buffer."""
-    numel = infer_state.max_decode_rows * triton.cdiv(infer_state.model_max_seq_len, backend.page_size)
-    flat = infer_state.attention_backend_manager.alloc_reused_bytes(nbytes=numel * torch.int32.itemsize)
+    flat = infer_state.attention_backend_manager.alloc_reused_bytes(
+        nbytes=_fa3_page_table_numel(backend) * torch.int32.itemsize
+    )
     return flat.view(dtype=torch.int32)
 
 
@@ -270,7 +267,7 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
                 )
         self.page_size = build_info.page_size
         self._max_seq_len = build_info.max_seq_len
-        self._graph_max_batch_size = build_info.graph_max_batch_size
+        self.max_decode_rows = build_info.max_decode_rows
         if att_config.kv_quant is not None:
             # TODO: use the cache's page size once FP8 FA3 supports multi-token pages.
             logger.warning(f"FP8 FA3 temporarily uses page size 1 with model page_size={build_info.page_size}")

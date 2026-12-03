@@ -119,7 +119,7 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
         # The latent cache is paged like an unquantized GQA cache.
         self.page_size = build_info.page_size
         self._max_seq_len = build_info.max_seq_len
-        self._graph_max_batch_size = build_info.graph_max_batch_size
+        self.max_decode_rows = build_info.max_decode_rows
 
     # --- 属性 ---
     @property
