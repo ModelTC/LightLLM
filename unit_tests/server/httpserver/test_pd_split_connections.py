@@ -203,6 +203,7 @@ def test_connection_registers_rank_binds_requests_and_reports_rank_load(monkeypa
         manager = SimpleNamespace(
             args=args,
             host_ip="p",
+            abort=AsyncMock(),
             pd_mode=pd_loop.NodeRole.P,
         )
         monkeypatch.setattr(

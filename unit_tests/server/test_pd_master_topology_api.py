@@ -93,6 +93,7 @@ def test_fixed_topology_health_failure_has_consistent_payload(monkeypatch):
 def test_kv_status_is_accepted_on_the_register_connection(monkeypatch):
     _, manager = _install(monkeypatch)
     manager.register_pd = AsyncMock()
+    manager.remove_pd = AsyncMock()
     manager.put_to_handle_queue = AsyncMock()
     status = PDUpKVStatus(8, 100, b"metadata")
     with TestClient(api_http.app) as client:
