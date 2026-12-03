@@ -28,17 +28,28 @@ class PDNodeStatsState(rpyc.Service):
     def __init__(self):
         self.lock = threading.Lock()
         self.stats: OrderedDict[str, NodeStats] = OrderedDict()
+        self.worker_sequences: dict[str, int] = {}
+
+    @rpyc.exposed
+    def sync_dispatched_info(self, worker: str, sequence: int, changes: tuple, keys: tuple) -> tuple:
+        with self.lock:
+            if changes and sequence > self.worker_sequences.get(worker, 0):
+                for key, chars, requests, floor_chars, floor_requests in changes:
+                    entry = self._get_stats(key)
+                    entry.pending_chars = max(floor_chars, entry.pending_chars + chars)
+                    entry.pending_requests = max(floor_requests, entry.pending_requests + requests)
+                self.worker_sequences[worker] = sequence
+            return self._snapshot(keys)
 
     @rpyc.exposed
     def get_dispatched_info(self, connection_keys: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
         connection_keys = obtain(connection_keys)
         with self.lock:
-            # tuple 可由 RPyC 的 brine 直接按值传输，避免 dict/list Netref 带来的额外远程访问。
-            snapshot = []
-            for key in connection_keys:
-                entry = self._get_stats(key)
-                snapshot.append((entry.pending_chars, entry.pending_requests))
-            return tuple(snapshot)
+            return self._snapshot(connection_keys)
+
+    def _snapshot(self, keys):
+        entries = (self._get_stats(key) for key in keys)
+        return tuple((entry.pending_chars, entry.pending_requests) for entry in entries)
 
     @rpyc.exposed
     def add_dispatched_info(self, connection_key, chars, req_num) -> None:
