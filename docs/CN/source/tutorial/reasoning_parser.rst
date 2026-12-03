@@ -286,6 +286,14 @@ Responses API 会在 ``usage.output_tokens_details.reasoning_tokens`` 中返回�
   非 ``none`` 级别的实际支持情况取决于模型的聊天模板。
   对于兼容的聊天模板，``none`` 会自动关闭思考模式；``chat_template_kwargs`` 中显式设置的
   ``thinking`` 或 ``enable_thinking`` 优先级更高。
+  DeepSeek V4.1 将 ``minimal`` 映射为 ``low``，将 ``medium`` 和 ``xhigh`` 映射为
+  ``high``，也接受 1 到 100 之间的整数。
+
+**thinking** (对象, 可选)
+  对于支持切换思考模式的模型，``/v1/chat/completions`` 接受 ``{"type": "enabled"}``
+  和 ``{"type": "disabled"}``。通过 OpenAI SDK 关闭思考时，传入
+  ``extra_body={"thinking": {"type": "disabled"}}``。如果同时在 ``chat_template_kwargs``
+  里设置思考开关，两处的值必须一致。
 
 **chat_template_kwargs** (对象)
   - ``enable_thinking``: 启用推理（Qwen3, GLM45）

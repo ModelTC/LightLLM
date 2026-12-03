@@ -15,9 +15,9 @@ class DeepSeekV41Tokenizer(DeepSeekV4Tokenizer):
     def apply_chat_template(self, conversation=None, messages=None, *args, **kwargs):
         # Accept legacy OpenAI effort names at the model's tokenizer boundary.
         effort = kwargs.get("reasoning_effort")
-        if effort == "medium":
+        if effort == "minimal":
             kwargs["reasoning_effort"] = "low"
-        elif effort in ("minimal", "xhigh"):
+        elif effort in ("medium", "xhigh"):
             kwargs["reasoning_effort"] = "high"
         msgs = self._copy_chat_messages(conversation, messages)
         return self._render_chat_template(msgs, *args, **kwargs)
