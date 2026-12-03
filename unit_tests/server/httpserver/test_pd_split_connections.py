@@ -278,11 +278,12 @@ def test_reported_load_key_matches_registered_connection_without_rewriting(monke
         api_http,
         "g_objs",
         SimpleNamespace(
+            pd_heartbeat_monitor=api_http_pd.PDHeartbeatMonitor(),
             httpserver_manager=SimpleNamespace(
                 register_pd=AsyncMock(side_effect=manager.register_pd),
                 remove_pd=AsyncMock(side_effect=manager.remove_pd),
                 put_to_handle_queue=handle,
-            )
+            ),
         ),
     )
     asyncio.run(api_http_pd.register_and_keep_alive(websocket))
