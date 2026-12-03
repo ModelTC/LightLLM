@@ -23,6 +23,7 @@ class StartArgs:
     pd_master_ip: str = field(default="0.0.0.0")
     pd_master_port: int = field(default=1212)
     pd_master_mode: str = field(default="elastic")
+    pd_prefill_first: bool = field(default=False)
     use_dp_split_mode_connect_pd_master: bool = field(default=False)
     disable_pd_node_self_request_limit: bool = field(default=False)
     disable_pd_cache_high_priority: bool = field(default=False)
@@ -56,6 +57,7 @@ class StartArgs:
                 "deepseekv31",
                 "deepseekv32",
                 "deepseekv4",
+                "deepseekv41",
                 "glm47",
                 "kimi_k2",
                 "qwen3_coder",
@@ -118,6 +120,7 @@ class StartArgs:
         default=None, metadata={"choices": [2, 8, 16, 32, 64, 128, 256, 512]}
     )
     output_constraint_mode: str = field(default="xgrammar", metadata={"choices": ["xgrammar", "none"]})
+    disable_thinking_budget: bool = field(default=False)
     grammar_compile_timeout: float = field(default=30.0)
     enable_multimodal: bool = field(default=False)
     disable_vision: Optional[bool] = field(default=None)
@@ -165,6 +168,7 @@ class StartArgs:
     enable_monitor_auth: bool = field(default=False)
     disable_cudagraph: bool = field(default=False)
     enable_prefill_cudagraph: bool = field(default=False)
+    enable_prefill_overlap: bool = field(default=False)
     prefill_cudagraph_max_handle_token: int = field(default=8192)
     graph_max_batch_size: int = field(default=256)
     graph_split_batch_size: int = field(default=32)
@@ -242,7 +246,7 @@ class StartArgs:
     enable_fused_shared_experts: bool = field(default=False)
     enable_mps: bool = field(default=False)
     multinode_router_gloo_port: int = field(default=20001)
-    schedule_time_interval: float = field(default=0.03)
+    schedule_time_interval: float = field(default=0.005)
     use_dynamic_prompt_cache: bool = field(default=False)
     enable_rl: bool = field(default=False)
     enable_torch_memory_saver: bool = field(default=False)

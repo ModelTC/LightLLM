@@ -10,7 +10,9 @@ import copy
 import hashlib
 import datetime
 import pickle
+import numpy as np
 from array import array
+from itertools import repeat
 from frozendict import frozendict
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
@@ -321,7 +323,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
     def generate(
         self,
-        prompt: Union[str, List[int]],
+        prompt: Union[str, Sequence[int], np.ndarray],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -336,7 +338,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
     async def _generate(
         self,
-        prompt: Union[str, List[int]],
+        prompt: Union[str, Sequence[int], np.ndarray],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -639,7 +641,10 @@ class HttpServerManager(HttpRlManagerHelper, object):
         return
 
     async def _encode(
-        self, prompt: Union[str, List[int]], multimodal_params: MultimodalParams, sampling_params: SamplingParams
+        self,
+        prompt: Union[str, Sequence[int], np.ndarray],
+        multimodal_params: MultimodalParams,
+        sampling_params: SamplingParams,
     ):
         if isinstance(prompt, str):
             # pre-verify prompt length
@@ -676,8 +681,13 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 )
             return prompt_ids
 
+        if isinstance(prompt, np.ndarray):
+            if self.pd_mode.is_D() and prompt.ndim == 1 and prompt.dtype == np.int64:
+                return prompt
+            raise InvalidRequestError("PD Decode prompt arrays must be one-dimensional int64 arrays.")
+
         # 这里的校验对多模态不是很充分, to do
-        if all(isinstance(e, int) for e in prompt):
+        if all(map(isinstance, prompt, repeat(int))):
             if not self.enable_multimodal and self.pd_mode.is_P_or_NORMAL():
                 if all(e < self.vocab_size for e in prompt):
                     return prompt
@@ -714,10 +724,12 @@ class HttpServerManager(HttpRlManagerHelper, object):
             self.max_req_total_len,
         )
 
-    async def _check_and_repair_length(self, prompt_ids: Sequence[int], sampling_params: SamplingParams):
-        if not prompt_ids:
-            raise InvalidRequestError("The input prompt must not be empty.")
+    async def _check_and_repair_length(
+        self, prompt_ids: Union[Sequence[int], np.ndarray], sampling_params: SamplingParams
+    ):
         prompt_tokens = len(prompt_ids)
+        if prompt_tokens == 0:
+            raise InvalidRequestError("The input prompt must not be empty.")
         # -36 用于保留通用边界余量，MTP overlap 所需的额外 KV 窗口由
         # get_real_supported_max_req_total_len 单独扣除。
         real_supported_max_req_total_len = self.get_real_supported_max_req_total_len()
@@ -801,6 +813,13 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         if self.pd_mode.is_D():
             # 在 D 模式下，不需要传输真的多模态参数，因为其已经被 P 处理好了
+            if self.args.enable_cpu_cache:
+                self.send_to_multi_level_kv_cache.send_pyobj(
+                    group_req_objs.to_group_req_index(),
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+                return
+
             self.send_to_router.send_pyobj(
                 group_req_objs.to_group_req_index(),
                 protocol=pickle.HIGHEST_PROTOCOL,
@@ -813,7 +832,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
     async def _wait_to_token_package(
         self,
         start_time,
-        prompt_ids: List[int],
+        prompt_ids: Union[Sequence[int], np.ndarray],
         group_request_id: int,
         sampling_params: SamplingParams,
         req_status: "ReqStatus",
@@ -858,6 +877,20 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 req_status.out_token_info_list = []
 
             for sub_req_id, out_str, metadata, finish_status in token_batch:
+                if (
+                    self.pd_mode.is_D()
+                    and finish_status.is_finished_pd_decode_capacity()
+                    and metadata.get("count_output_tokens") == 1
+                ):
+                    # D 命中 CPU cache 后先等待异步 H2D，再为未命中的 KV 分配空间并提交 PD 接收任务。
+                    # 等待期间其他请求可能消耗容量，导致 H2D 完成后无法补齐 KV，在提交接收任务前就结束。
+                    # 清理流程通过 mark_simulated_finished 追加一个模拟 EOS：此前真实输出为 0，
+                    # 所以 count_output_tokens 为 1；这里也覆盖其他首 token 前的容量失败。
+                    # 未提交接收任务就不会上报 KV 握手，Master 可能仍在等待 up_status_event；
+                    # 普通终态 token 只唤醒输出事件，会让 Master 一直等到握手超时。
+                    # 转为 ServerBusyError 后，经 PD_UPLOAD_SERVER_BUSY 通知 Master 设置错误并唤醒握手等待。
+                    # 已有真实输出时，模拟 EOS 的计数至少为 2，仍走原来的容量不足分段续跑流程。
+                    raise ServerBusyError("PD decode node is busy: insufficient KV capacity before the first token")
                 # pd master 节点需要这个做统计信息， 所以放在元数据中返回给 pd master 节点
                 metadata["prompt_tokens"] = prompt_tokens
 

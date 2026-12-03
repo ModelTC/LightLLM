@@ -1,25 +1,31 @@
+import numpy as np
+import torch
 import torch.multiprocessing as mp
 from typing import List
+from lightllm.distributed.communication_op import broadcast
 from lightllm.server.router.model_infer.infer_batch import InferReq
 from lightllm.server.pd_io_struct import PDAbortReq, PDChunckedTransTask
-from lightllm.utils.log_utils import init_logger
 from lightllm.utils.device_utils import kv_trans_use_p2p
+from lightllm.utils.dist_utils import create_new_group_for_current_dp
+from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
+from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.server.router.model_infer.mode_backend.chunked_prefill.impl import ChunkedPrefillBackend
-
-logger = init_logger(__name__)
 
 
 class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
     def __init__(self, info_queue: mp.Queue) -> None:
         super().__init__()
-        self.support_overlap = False
+        self.support_overlap = get_env_start_args().enable_prefill_overlap
         self.info_queue: mp.Queue = info_queue
         self.classed_req_no_decode = True
         self.pd_prefill_chunked_handle_func = self._prefill_chuncked_handle_func
 
     def init_custom(self):
         assert kv_trans_use_p2p()
+        if self.dp_world_size > 1:
+            self._pd_decode_kv_ready_tensor = torch.empty(1, dtype=torch.int32, device="cuda")
+            self._pd_decode_kv_ready_group = create_new_group_for_current_dp("nccl")
         return
 
     def _filter_not_ready_reqs(self, req_ids: List[int]) -> List[InferReq]:
@@ -28,10 +34,11 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
         主要用于在 nixl pd 分离模式下, 由子类继承重载, prefill 和 decode 节点过滤 kv 传输错误，或者 kv
         传输没有完成的请求。
         """
+        # 先确认 CPU load/offload 已完成，再处理 PD 状态，包括取消和资源回收。
+        # DP 后端通过显式转调复用此方法，因此直接调用共同基类。
+        ready_reqs = ModeBackend._filter_not_ready_reqs(self, req_ids)
         ans_list: List[InferReq] = []
-        for request_id in req_ids:
-            req_obj: InferReq = g_infer_context.requests_mapping[request_id]
-
+        for req_obj in ready_reqs:
             # P 节点的推理请求收到 abort 后，主动通知 KV 传输层停止该请求
             # 尚未完成的传输任务，避免只能等待 D 节点上报错误或传输超时。
             pd_abort_req_send_count = getattr(req_obj, "pd_abort_req_send_count", 0)
@@ -43,12 +50,6 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
             ):
                 self.info_queue.put(PDAbortReq(request_id=req_obj.req_id, device_id=req_obj.pd_trans_device_id))
                 req_obj.pd_abort_req_send_count = pd_abort_req_send_count + 1
-
-            # CPU cache 还在搬运时，cur_kv_len 已经记成命中长度，但 KV 还不能读。
-            if self.args.enable_cpu_cache and (
-                req_obj.cpu_cache_load_task_status.is_running() or req_obj.cpu_cache_offload_task_status.is_running()
-            ):
-                continue
 
             prefill_finished = req_obj.shm_req.input_len <= req_obj.cur_kv_len
             if prefill_finished:
@@ -63,15 +64,47 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                         continue
                 else:
                     ans_list.append(req_obj)
-        return ans_list
+
+        # 上面先按老路径收齐可以结束的请求。挂着 pd_wait_decode_kv_info_ready 表示还在等
+        # decode 端点，这里再把它们留在推理进程里。没挂这个属性的请求不需要等。
+        # 已经 abort 的不再拦，留在名单里走后面的结束路径释放 KV。
+        ready_list: List[InferReq] = []
+        for req_obj in ans_list:
+            prefill_finished = req_obj.shm_req.input_len <= req_obj.cur_kv_len
+            waiting_decode_kv_info = (
+                prefill_finished
+                and req_obj.sampling_param.shm_param.pd_prefill_first
+                and hasattr(req_obj, "pd_wait_decode_kv_info_ready")
+            )
+            if waiting_decode_kv_info and not req_obj.infer_aborted:
+                continue
+            ready_list.append(req_obj)
+        return ready_list
 
     def _prefill_chuncked_handle_func(
         self, req_obj: InferReq, next_token_id: int, next_token_prob: float, output_len: int
     ):
-        """
-        在每一步chuncked prefill 后，尝试生成chuncked 传输任务，发个 kv_move_manager 进行处理。
-        """
+        """在每一步 chuncked prefill 后，按模式选择传输处理。"""
+        if req_obj.sampling_param.shm_param.pd_prefill_first:
+            self._pf_prefill_chuncked_handle_func(
+                req_obj=req_obj,
+                next_token_id=next_token_id,
+                next_token_prob=next_token_prob,
+                output_len=output_len,
+            )
+            return
+        self._normal_prefill_chuncked_handle_func(
+            req_obj=req_obj,
+            next_token_id=next_token_id,
+            next_token_prob=next_token_prob,
+            output_len=output_len,
+        )
+        return
 
+    def _normal_prefill_chuncked_handle_func(
+        self, req_obj: InferReq, next_token_id: int, next_token_prob: float, output_len: int
+    ) -> None:
+        """老路径边算边传，把已经算完的页交给 kv move。"""
         assert req_obj.cur_kv_len <= req_obj.shm_req.input_len
         input_len = req_obj.shm_req.input_len
         page_size = self.args.pd_kv_page_size
@@ -111,6 +144,70 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                 self.info_queue.put(trans_task)
         return
 
+    def _pf_prefill_chuncked_handle_func(
+        self, req_obj: InferReq, next_token_id: int, next_token_prob: float, output_len: int
+    ) -> None:
+        """PD 分离的 Prefill 先推理模式的请求不算边传。算完后把建传输任务的闭包挂到等待属性上。
+
+        端点若已经写入共享内存，本 DP 组的 master 读 ``data_len`` 并广播给同组其他 rank，
+        大家一起建传输任务。否则仍挂闭包，等 Router 的通知。
+        """
+        prefill_finished = req_obj.cur_kv_len == req_obj.shm_req.input_len
+        if not prefill_finished or output_len < 1:
+            return
+        if hasattr(req_obj, "pd_wait_decode_kv_info_ready"):
+            return
+        if self._prefill_first_decode_kv_is_ready(req_obj=req_obj):
+            if not req_obj.infer_aborted:
+                from ..helper import submit_prefill_first_tasks_if_ready
+
+                submit_prefill_first_tasks_if_ready(
+                    backend=self,
+                    req_obj=req_obj,
+                    next_token_id=next_token_id,
+                    next_token_logprob=next_token_prob,
+                )
+            return
+
+        def wait_decode_kv_info_ready(backend, req_obj: InferReq) -> None:
+            from ..helper import submit_prefill_first_tasks_if_ready
+
+            submit_prefill_first_tasks_if_ready(
+                backend=backend,
+                req_obj=req_obj,
+                next_token_id=next_token_id,
+                next_token_logprob=next_token_prob,
+            )
+            return
+
+        req_obj.pd_wait_decode_kv_info_ready = wait_decode_kv_info_ready
+        return
+
+    def _prefill_first_decode_kv_is_ready(self, req_obj: InferReq) -> bool:
+        """本 DP 组的 master 读共享内存，再把结果广播给同组其他 rank。"""
+        if self.dp_world_size == 1:
+            return req_obj.sampling_param.shm_param.pd_kv_trans_params.data_len > 0
+        if self.is_master_in_dp:
+            ready = req_obj.sampling_param.shm_param.pd_kv_trans_params.data_len > 0
+            self._pd_decode_kv_ready_tensor.fill_(int(ready))
+        broadcast(
+            tensor=self._pd_decode_kv_ready_tensor,
+            src=self.global_rank - self.rank_in_dp,
+            group=self._pd_decode_kv_ready_group,
+            async_op=False,
+        )
+        return bool(self._pd_decode_kv_ready_tensor.item())
+
+    def _on_pf_decode_kv_ready(self, req_id: int) -> None:
+        """Router 通知 decode KV 已就绪。调用等待闭包建传输任务，然后去掉这个属性。"""
+        req_obj: InferReq = g_infer_context.requests_mapping.get(req_id)
+        if req_obj is None or not hasattr(req_obj, "pd_wait_decode_kv_info_ready"):
+            return
+        if not req_obj.infer_aborted:
+            req_obj.pd_wait_decode_kv_info_ready(backend=self, req_obj=req_obj)
+        delattr(req_obj, "pd_wait_decode_kv_info_ready")
+        return
+
     def _create_pd_trans_task(
         self,
         req_obj: InferReq,
@@ -127,10 +224,10 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
 
         pd_decode_node_info = req_obj.sampling_param.pd_decode_node
         if page_kind == "kv":
-            mem_indexes = req_obj.token_index.get_cpu_token_indexes(kv_start_index, kv_end_index).tolist()
+            mem_indexes = req_obj.token_index.get_cpu_token_indexes(kv_start_index, kv_end_index).numpy()
             req_idx = None
         elif page_kind == "att_state":
-            mem_indexes = []
+            mem_indexes = np.empty(shape=0, dtype=np.int32)
             req_idx = req_obj.req_idx
         else:
             raise ValueError(f"unknown PD trans page kind {page_kind}")

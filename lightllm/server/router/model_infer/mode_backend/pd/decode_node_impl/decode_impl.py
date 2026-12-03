@@ -1,5 +1,7 @@
+import numpy as np
 import torch.multiprocessing as mp
 from lightllm.server.pd_io_struct import PDChunckedTransTask, PDChunckedTransTaskGroup, PDAbortReq
+from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.server.router.model_infer.mode_backend.chunked_prefill.impl import ChunkedPrefillBackend
 from typing import List, Tuple
 from lightllm.server.router.model_infer.infer_batch import g_infer_context, InferReq
@@ -32,27 +34,41 @@ class PDDecodeNode(ChunkedPrefillBackend):
 
         uninit_reqs = g_infer_context.add_reqs(reqs, init_prefix_cache=True)
         # 匹配radix cache，并更新一些资源的管理。
-        self._post_init_reqs(uninit_reqs=uninit_reqs)
-
-        # pd nixl 的 decode 节点模式下当前不支持 cpu cache, 未来可能会支持。
-        assert not self.args.enable_cpu_cache
-
         req_ids = [e[0] for e in reqs]
+        if self.args.enable_cpu_cache:
+            # 先完成 CPU 前缀恢复，再续接原有 PD 初始化；miss / 跳过加载也会立即回调。
+            for req_obj in uninit_reqs:
+                req_obj.cpu_cache_load_finished_callback = self._init_pd_receive_tasks
+            self._load_cpu_cache_to_reqs(req_ids)
+        else:
+            for req_obj in uninit_reqs:
+                self._init_pd_receive_tasks(req_obj)
+
         return req_ids
 
-    def _post_init_reqs(self, uninit_reqs: List[InferReq]):
-        """
-        检查请求的 kv len 将可能有问题的请求立即结束掉
-        """
-        if len(uninit_reqs) == 0:
+    def _init_pd_receive_tasks(self, req_obj: InferReq):
+        """前缀恢复完成后，为该请求建立 PD 接收任务，包括完全命中时的握手。"""
+        # 异步加载期间请求可能已被取消或结束，不再提交接收任务。
+        if req_obj.infer_aborted or req_obj.filter_mark:
+            return
+        if req_obj.finish_status.is_finished():
             return
 
-        for req_obj in uninit_reqs:
-            req_obj: InferReq = req_obj  # for easy typing
-            # 构建 chuncked trans task
-            self._decode_node_gen_trans_tasks(req_obj=req_obj)
+        prefill_first = req_obj.sampling_param.shm_param.pd_prefill_first
+        needs_receive = prefill_first or req_obj.cur_kv_len < req_obj.shm_req.input_len - 1
+        # H2D 可能跨调度轮次。提交前重新检查容量，不能依赖入队时的预算。
+        if needs_receive and req_obj.kv_cache_alloc_need(req_obj.shm_req.input_len) > (
+            g_infer_context.get_can_alloc_token_num()
+        ):
+            req_obj.finished_by_pd_decode_capacity = True
+            req_obj.filter_mark = True
+            logger.info(f"force early finish for PD decode req_id={req_obj.req_id} before KV receive: capacity")
+            return
 
-        return
+        if prefill_first:
+            self._pf_decode_node_gen_trans_tasks(req_obj=req_obj)
+        else:
+            self._normal_decode_node_gen_trans_tasks(req_obj=req_obj)
 
     def _filter_not_ready_reqs(self, req_ids: List[int]) -> List[InferReq]:
         """
@@ -60,10 +76,11 @@ class PDDecodeNode(ChunkedPrefillBackend):
         主要用于在 nixl pd 分离模式下, 由子类继承重载, prefill 和 decode 节点过滤 kv 传输错误，或者 kv
         传输没有完成的请求。
         """
+        # 先确认 CPU load/offload 已完成，再处理 PD 状态，包括取消和资源回收。
+        # DP 后端通过显式转调复用此方法，因此直接调用共同基类。
+        ready_reqs = ModeBackend._filter_not_ready_reqs(self, req_ids)
         ans_list: List[InferReq] = []
-        for request_id in req_ids:
-            req_obj: InferReq = g_infer_context.requests_mapping[request_id]
-
+        for req_obj in ready_reqs:
             # D 节点的请求未结束时会反复进入该过滤逻辑，最多发送 6 次
             # PDAbortReq，既提高 abort 消息被传输层处理的概率，也避免持续重复发送。
             pd_abort_req_send_count = getattr(req_obj, "pd_abort_req_send_count", 0)
@@ -108,7 +125,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
             ans_list.append(req_obj)
         return ans_list
 
-    def _decode_node_gen_trans_tasks(self, req_obj: InferReq):
+    def _normal_decode_node_gen_trans_tasks(self, req_obj: InferReq):
         """
         decode node 生成所有的传输任务对象。
         """
@@ -124,7 +141,8 @@ class PDDecodeNode(ChunkedPrefillBackend):
             mem_indexes = req_obj.alloc_kv_mem(need_mem_size)
             assert mem_indexes is not None
             # 传输只覆盖真实 KV；最后一个模型页面中尚未使用的部分继续留在请求索引里。
-            mem_indexes = mem_indexes[: input_len - req_obj.cur_kv_len]
+            # 各传输页共享本请求的快照，异步队列无需持有分配器的整块 pinned 内存。
+            mem_indexes = mem_indexes.numpy()[: input_len - req_obj.cur_kv_len].copy()
 
             while req_obj.pd_trans_kv_start_index < input_len:
                 cur_page_size = min(trans_page_size, input_len - req_obj.pd_trans_kv_start_index)
@@ -134,7 +152,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
                 page_mem_indexes = mem_indexes[start_index - req_obj.cur_kv_len : end_index - req_obj.cur_kv_len]
                 self._create_pd_trans_task(
                     req_obj=req_obj,
-                    mem_indexes=page_mem_indexes.tolist(),
+                    mem_indexes=page_mem_indexes,
                     kv_start_index=start_index,
                     kv_end_index=end_index,
                     group=group,
@@ -150,7 +168,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
             if g_infer_context.is_hybrid_att_model:
                 self._create_pd_trans_task(
                     req_obj=req_obj,
-                    mem_indexes=[],
+                    mem_indexes=np.empty(shape=0, dtype=np.int32),
                     kv_start_index=input_len,
                     kv_end_index=input_len,
                     group=group,
@@ -165,7 +183,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
             # 缺了这个任务，握手不会发出，推理流程走不完。
             self._create_pd_trans_task(
                 req_obj=req_obj,
-                mem_indexes=[],
+                mem_indexes=np.empty(shape=0, dtype=np.int32),
                 kv_start_index=req_obj.cur_kv_len,
                 kv_end_index=req_obj.cur_kv_len,
                 group=group,
@@ -175,10 +193,69 @@ class PDDecodeNode(ChunkedPrefillBackend):
             self.info_queue.put(group)
         return
 
+    def _pf_decode_node_gen_trans_tasks(self, req_obj: InferReq) -> None:
+        """PD 分离的 Prefill 先推理模式里，decode 为未命中区间建真实传输页。
+
+        老路径在缺口只剩一个 token 时改走 0 长度任务。这里始终把 `[ready_kv_len, input_len)` 建成页，
+        满匹配也包含最后一个 token。
+        """
+        from ..helper import iter_kv_spans
+
+        input_len = req_obj.shm_req.input_len
+        ready_kv_len = req_obj.cur_kv_len
+        assert input_len - ready_kv_len >= 1, (
+            f"prefill-first decode expect at least one token to receive, "
+            f"request_id={req_obj.req_id} ready_kv_len={ready_kv_len} input_len={input_len}"
+        )
+
+        page_size = self.args.pd_kv_page_size
+        assert page_size % self.args.page_size == 0, "pd_kv_page_size must be divisible by page_size"
+
+        req_obj.pd_trans_kv_start_index = ready_kv_len
+        assert req_obj.hold_kv_len == req_obj.cur_kv_len, (
+            f"prefill-first decode hold_kv_len {req_obj.hold_kv_len} != cur_kv_len {req_obj.cur_kv_len}, "
+            f"request_id={req_obj.req_id}"
+        )
+        need_mem_size = req_obj.kv_cache_alloc_need(input_len)
+        mem_indexes = req_obj.alloc_kv_mem(need_mem_size)
+        assert mem_indexes is not None, f"prefill-first decode failed to allocate kv, request_id={req_obj.req_id}"
+        mem_indexes = mem_indexes.numpy()[: input_len - ready_kv_len].copy()
+
+        group = PDChunckedTransTaskGroup()
+        for span_start, span_end in iter_kv_spans(start=ready_kv_len, end=input_len, page_size=page_size):
+            page_mem_indexes = mem_indexes[span_start - ready_kv_len : span_end - ready_kv_len]
+            self._create_pd_trans_task(
+                req_obj=req_obj,
+                mem_indexes=page_mem_indexes,
+                kv_start_index=span_start,
+                kv_end_index=span_end,
+                group=group,
+            )
+
+        req_obj.cur_kv_len += len(mem_indexes)
+        assert req_obj.cur_kv_len == input_len, (
+            f"prefill-first decode kv len {req_obj.cur_kv_len} != input_len {input_len}, "
+            f"request_id={req_obj.req_id}"
+        )
+
+        if g_infer_context.is_hybrid_att_model:
+            self._create_pd_trans_task(
+                req_obj=req_obj,
+                mem_indexes=np.empty(shape=0, dtype=np.int32),
+                kv_start_index=input_len,
+                kv_end_index=input_len,
+                group=group,
+                page_kind="att_state",
+            )
+
+        if self.is_master_in_dp:
+            self.info_queue.put(group)
+        return
+
     def _create_pd_trans_task(
         self,
         req_obj: InferReq,
-        mem_indexes: List[int],
+        mem_indexes: np.ndarray,
         kv_start_index: int,
         kv_end_index: int,
         group: PDChunckedTransTaskGroup,

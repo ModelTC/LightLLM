@@ -202,8 +202,12 @@ class DiskCacheWorker:
         #     logger.warning("disk cache worker is busy writing, skip load_pages")
         #     return False
 
+        start_pos -= start_pos % self.service._n
+        if start_pos:
+            hashs = hashs[start_pos:]
+            page_indexes = page_indexes[start_pos:]
         kv_indexer = torch.tensor(page_indexes, dtype=torch.int32, device="cpu")
-        task = self.service.create(hash_128s=hashs, kv_page_indexer=kv_indexer, mode="r", start_pos=start_pos)
+        task = self.service.create(hash_128s=hashs, kv_page_indexer=kv_indexer, mode="r")
         if not self._wait_task(task, "ready"):
             return False
         return all(state == PyState.Finished for state in task.state())

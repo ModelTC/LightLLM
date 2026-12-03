@@ -101,6 +101,17 @@ def get_env_start_args():
     return start_args
 
 
+def cpu_cache_need_store_bounded_state(args) -> bool:
+    """是否允许 CPU cache 保存 bounded 快照；Decode 只缓存 full-att KV。"""
+    return args.run_mode != "decode"
+
+
+def enable_thinking_budget() -> bool:
+    """Whether thinking budgets are enabled with a configured reasoning parser."""
+    args = get_env_start_args()
+    return not args.disable_thinking_budget and bool(args.reasoning_parser)
+
+
 @lru_cache(maxsize=None)
 def get_model_infer_recursion_limit() -> int:
     return int(os.getenv("LIGHTLLM_MODEL_INFER_RECURSION_LIMIT", "4000"))
@@ -346,6 +357,17 @@ def get_disk_cache_prompt_limit_length():
     return int(os.getenv("LIGHTLLM_DISK_CACHE_PROMPT_LIMIT_LENGTH", 2048))
 
 
+@lru_cache(maxsize=None)
+def get_cpu_cache_min_load_tokens(run_mode: str) -> int:
+    """Decode 默认加载阈值为 2048，可通过环境变量调整；其他角色固定使用 128。"""
+    if run_mode != "decode":
+        return 128
+    threshold = int(os.getenv("LIGHTLLM_DECODE_CPU_CACHE_MIN_LOAD_TOKENS", "2048"))
+    if threshold <= 0:
+        raise ValueError("LIGHTLLM_DECODE_CPU_CACHE_MIN_LOAD_TOKENS must be a positive integer")
+    return threshold
+
+
 def get_cache_placement_gpu_capacity_ratio() -> float:
     ratio = float(os.getenv("LIGHTLLM_CACHE_PLACEMENT_GPU_CAPACITY_RATIO", 0.8))
     assert 0 < ratio <= 1
@@ -415,8 +437,9 @@ def _get_mtp_draft_backbone_layer_num(draft_model_dir: str) -> int:
     with open(os.path.join(draft_model_dir, "config.json"), "r") as json_file:
         draft_config = json.load(json_file)
 
-    if draft_config.get("model_type") == "deepseek_v4":
-        return len(draft_config["dspark_target_layer_ids"])
+    if draft_config.get("model_type") in ("deepseek_v4", "deepseek_v41"):
+        text_config = draft_config.get("text_config", draft_config)
+        return len(text_config["dspark_target_layer_ids"])
 
     # Use the effective draft backbone config when the checkpoint stores it nested.
     draft_config.update(draft_config.get("dflash_config", {}))

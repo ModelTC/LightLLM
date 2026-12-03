@@ -367,6 +367,13 @@ def test_qwen35_dflash_added_kv_layers_come_from_nested_draft_config(tmp_path):
         ({"num_hidden_layers": 6}, 6),
         (
             {
+                "model_type": "deepseek_v41",
+                "text_config": {"num_hidden_layers": 40, "dspark_target_layer_ids": [37, 38, 39]},
+            },
+            3,
+        ),
+        (
+            {
                 "model_type": "deepseek_v4",
                 "num_hidden_layers": 61,
                 "compress_ratios": [4] * 61 + [0] * 3,

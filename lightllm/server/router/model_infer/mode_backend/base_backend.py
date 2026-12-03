@@ -5,6 +5,7 @@ import threading
 import torch.distributed as dist
 from typing import List, Tuple, Callable, Optional
 from transformers.configuration_utils import PretrainedConfig
+from lightllm.utils.config_utils import is_hybrid_att_model
 from lightllm.utils.infer_utils import set_random_seed
 from lightllm.utils.log_utils import init_logger
 from lightllm.models import get_draft_model_class, get_model
@@ -20,7 +21,10 @@ from lightllm.server.router.dynamic_prompt.radix_cache import RadixCache
 from lightllm.common.basemodel.batch_objs import ModelOutput, ModelInput
 from lightllm.utils.dist_utils import init_distributed_env
 from lightllm.server.core.objs import ShmReqManager, StartArgs
-from lightllm.server.core.objs.io_objs import AbortedReqCmd
+from lightllm.server.core.objs.io_objs import AbortedReqCmd, PdPfDecodeKvReadyCmd
+from lightllm.server.embed_cache.utils import MULTIMODAL_TOKEN_ID_START
+from lightllm.server.pd_io_struct import PdPfPrefillPromptIdsRef
+from lightllm.server.pd_report.ipc import ReportIpc
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 from lightllm.utils.dist_utils import get_global_rank, get_global_world_size, get_dp_size
@@ -180,7 +184,13 @@ class ModeBackend:
         torch.cuda.empty_cache()
         set_model_init_status(True)
         set_random_seed(2147483647)
+        # 请求侧按模型配置生成 Hybrid 哈希，必须与推理侧选择的缓存路径一致。
         self.is_hybrid_att_model = bool(self.model.att_state_manager.get_bounded_attention_states())
+        configured_hybrid = is_hybrid_att_model(self.args.model_dir)
+        assert self.is_hybrid_att_model == configured_hybrid, (
+            f"Hybrid attention mismatch for {self.args.model_dir}: "
+            f"config={configured_hybrid}, registered bounded attention states={self.is_hybrid_att_model}"
+        )
 
         if not self.use_dynamic_prompt_cache:
             self.radix_cache = None
@@ -215,6 +225,7 @@ class ModeBackend:
             shm_req_manager=self.shm_req_manager,
             vocab_size=self.model.vocab_size,
             cache_placement_controller=cache_placement_controller,
+            token_lookback_depth=getattr(self.model, "token_lookback_depth", 0),
         )
         # 初始化 dp 模式使用的通信 tensor, 对于非dp模式，不会使用到
         if self.dp_size > 1:
@@ -570,6 +581,8 @@ class ModeBackend:
                     if obj.req_id in g_infer_context.requests_mapping:
                         req: InferReq = g_infer_context.requests_mapping[obj.req_id]
                         req.infer_aborted = True
+                elif isinstance(obj, PdPfDecodeKvReadyCmd):
+                    self._on_pf_decode_kv_ready(req_id=obj.req_id)
                 elif isinstance(obj, ProfilerCmd):
                     if self.profiler is not None:
                         self.profiler.cmd(obj)
@@ -577,6 +590,10 @@ class ModeBackend:
                     assert False, f"error type {type(obj)}"
             if init_reqs:
                 self._init_reqs(reqs=init_reqs)
+        return
+
+    def _on_pf_decode_kv_ready(self, req_id: int) -> None:
+        """PD 分离的 Prefill 先推理模式才处理这条命令。其他模式收到时忽略。"""
         return
 
     def _read_pd_trans_io_buffer_and_update_req_status(self):
@@ -600,6 +617,9 @@ class ModeBackend:
                                     self.model.req_manager.req_sampling_params_manager.req_to_next_token_ids
                                 )
                                 req_to_next_token_ids[req.req_idx, 0:1].fill_(obj.first_gen_token_id)
+                                # TODO: 低优先级，补齐 P 首 token 的 repetition/frequency/presence 输出计数。
+                                # 历史路径漏计该 token，可能与 D 本地产生首 token 的完整命中路径采样不一致；
+                                # 本次仅记录，保持现有采样行为，后续单独处理。
                                 InferReqUpdatePack(req_obj=req, output_len=req.cur_output_len).handle(
                                     next_token_id=obj.first_gen_token_id,
                                     next_token_logprob=obj.first_gen_token_logprob,
@@ -673,9 +693,9 @@ class ModeBackend:
         if not is_decode:
             return False
 
-        if strict_prefill:
-            is_at_prompt_boundary = req.cur_kv_len + 1 == req.shm_req.input_len
-            if is_at_prompt_boundary:
+        if req.cur_output_len == 0:
+            # The decode embedding only accepts text. A cached/chunked prompt may end in an image or audio slot.
+            if strict_prefill or req.shm_req.shm_prompt_ids.arr[req.cur_kv_len] >= MULTIMODAL_TOKEN_ID_START:
                 return False
 
         return True
@@ -695,7 +715,7 @@ class ModeBackend:
                 用于 PD Prefill 节点，确保缓存命中后仅剩一个 token 的 prompt 仍执行 prefill。
             strict_prefill: 为 True 时，满足 decode 判定但位于 prompt 边界
                 （cur_kv_len + 1 == input_len）的请求仍按 prefill 处理；
-                为 False 时，该请求按 decode 处理。no_decode=True 时优先遵循 no_decode。
+                为 False 时，末尾为文本 token 的请求按 decode 处理。no_decode=True 时优先遵循 no_decode。
             recover_paused: 是否在本轮请求选择完成后尝试恢复已暂停的请求。
                 恢复后的请求从后续调度轮次开始参与选择。
 
@@ -803,6 +823,10 @@ class ModeBackend:
                 if req_obj.is_slave_req():
                     continue
 
+                # 折叠时 KV 长度先更新，首 token 的后处理可能尚未完成。
+                if self.args.run_mode == "prefill" and req_obj.cur_kv_len == req_obj.shm_req.input_len:
+                    continue
+
                 # 计算预算按本轮实际处理的 token 数累计，KV 预算按需要额外分配的页容量扣减。
                 token_num, alloc_token_num = req_obj.prefill_need_token_num(
                     is_chuncked_prefill=not self.disable_chunked_prefill
@@ -814,6 +838,8 @@ class ModeBackend:
                     prefill_tokens += token_num
                     prefill_reqs.append(req_obj)
                     can_alloc_token_num -= alloc_token_num
+                    # 已经选进本轮 prefill，后面一定会执行。最后一段在这里上报。
+                    self._report_prefill_first_last_chunk(req_obj=req_obj)
                 elif wait_pause_count < pause_max_req_num:
                     req_obj.wait_pause = True
                     wait_pause_count += 1
@@ -872,6 +898,40 @@ class ModeBackend:
 
         self._copy_req_token_indexes_to_gpu(prefill_reqs + decode_reqs)
         return prefill_reqs, decode_reqs, prefill_tokens
+
+    def _report_prefill_first_last_chunk(self, req_obj: InferReq) -> None:
+        """选进本轮 prefill 且这段会算完 prompt 时，由本 DP 组的 master 上报一次。
+
+        标记写在本进程的请求上，其他 rank 不写。预算不够没被选中的请求不会进到这里。
+        """
+        if self.args.run_mode != "prefill":
+            return
+        if not req_obj.shm_req.sample_params.pd_prefill_first:
+            return
+        if self.disable_chunked_prefill:
+            scheduled_len = req_obj.get_cur_total_len()
+        else:
+            scheduled_len = req_obj.get_chuncked_input_token_len()
+        if scheduled_len != req_obj.shm_req.input_len:
+            return
+        if not self.is_master_in_dp or hasattr(req_obj, "pd_prefill_prompt_ids_reported"):
+            return
+        req_obj.pd_prefill_prompt_ids_reported = True
+        if not hasattr(self, "pd_prefill_prompt_ids_push"):
+            setattr(self, "pd_prefill_prompt_ids_push", ReportIpc.Push())
+        # 槽位还被本请求占用。pd_report 收到后立刻从共享内存拷出 prompt，再交给 Master 下发 decode。
+        reported = PdPfPrefillPromptIdsRef(
+            group_request_id=int(req_obj.shm_req.sample_params.group_request_id),
+            pd_master_node_id=int(req_obj.sampling_param.pd_master_node_id),
+            shm_index=int(req_obj.shm_req.index_in_shm_mem),
+            input_len=int(req_obj.shm_req.input_len),
+        )
+        self.pd_prefill_prompt_ids_push.send(message=reported)
+        self.logger.debug(
+            f"prefill-first stage=report-prefill-prompt-ids, group_request_id={reported.group_request_id}, "
+            f"shm_index={reported.shm_index}, input_len={reported.input_len}"
+        )
+        return
 
     def _copy_req_token_indexes_to_gpu(self, run_reqs: List[InferReq]):
         """选择本批请求；索引对象统一管理上传区间、提交进度和流依赖。"""

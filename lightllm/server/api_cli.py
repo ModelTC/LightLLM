@@ -77,6 +77,17 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="when run_mode set to prefill or decode, you need set this pd_mater_port",
     )
     parser.add_argument(
+        "--pd_prefill_first",
+        action="store_true",
+        help=(
+            "PD disaggregation prefill-first mode. Enable it only on the PD master. "
+            "Decode reserves KV pages when prefill schedules the final prompt chunk. "
+            "KV transfer starts after prefill finishes and decode reports its endpoint. "
+            "A single-output request finishes on prefill and skips decode allocation. "
+            "On a full cache match, prefill still sends the last reserved token."
+        ),
+    )
+    parser.add_argument(
         "--pd_master_mode",
         type=str,
         default="elastic",
@@ -231,6 +242,7 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "deepseekv31",
             "deepseekv32",
             "deepseekv4",
+            "deepseekv41",
             "glm47",
             "kimi_k2",
             "qwen3_coder",
@@ -439,6 +451,12 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         choices=["xgrammar", "none"],
         default="xgrammar",
         help="Output constraint backend used on demand in the regular inference pipeline; none rejects constraints.",
+    )
+    parser.add_argument(
+        "--disable_thinking_budget",
+        action="store_true",
+        default=False,
+        help="Disable per-request thinking token budgets.",
     )
     parser.add_argument(
         "--grammar_compile_timeout",
@@ -700,6 +718,15 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         " currently only for llama and qwen model, not support ep moe model",
     )
     parser.add_argument(
+        "--enable_prefill_overlap",
+        action="store_true",
+        help=(
+            "Overlap successive prefill steps on a prefill node. Disabled by default. "
+            "Leave it off when low concurrency needs a lower time to first token. "
+            "Decode and normal modes ignore this flag."
+        ),
+    )
+    parser.add_argument(
         "--prefill_cudagraph_max_handle_token",
         type=int,
         default=8192,
@@ -895,8 +922,8 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         "--schedule_time_interval",
         type=float,
-        default=0.03,
-        help="""The interval of the schedule time, default is 30ms.""",
+        default=0.005,
+        help="""The interval of the schedule time, default is 5ms.""",
     )
     parser.add_argument(
         "--afs_image_embed_dir",
@@ -918,8 +945,9 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--enable_cpu_cache",
         action="store_true",
         help="""enable cpu cache to store kv cache. prefer to use hugepages for better performance.
-        For linear attention cache reuse constraints, cpu cache token page size will be forced to
-        linear_att_page_block_num * linear_att_hash_page_size when cpu cache is enabled.""",
+        Normal/Prefill hybrid pages include KV and bounded state checkpoints.
+        PD Decode pages store full-attention KV only; hybrid requests still need matching runtime state.
+        Decode CPU cache cannot be combined with --enable_dp_prompt_cache_fetch when dp > 1.""",
     )
     parser.add_argument(
         "--cpu_cache_storage_size",
@@ -931,9 +959,9 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--cpu_cache_token_page_size",
         type=int,
         default=None,
-        help="""The token page size of cpu cache. Non-hybrid models default to 256.
-        Hybrid models use linear_att_hash_page_size * linear_att_page_block_num;
-        configure --linear_att_page_block_num to set their checkpoint interval.""",
+        help="""The token page size of cpu cache. Decode defaults to 2048 rounded up to a multiple of --page_size.
+        Normal/Prefill non-hybrid models default to 256. Normal/Prefill hybrid models use
+        linear_att_hash_page_size * linear_att_page_block_num; Decode KV-only pages are independent.""",
     )
     parser.add_argument(
         "--cache_placement_strategy",
@@ -972,7 +1000,8 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--enable_dp_prompt_cache_fetch",
         action="store_true",
         default=False,
-        help="""Enable prefix prompt cache fetch for data parallel inference, disabled by default.""",
+        help="""Enable prefix prompt cache fetch for data parallel inference, disabled by default.
+        Not supported together with Decode CPU cache when dp > 1.""",
     )
     parser.add_argument(
         "--linear_att_hash_page_size",

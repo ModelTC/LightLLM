@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from queue import Queue
 
+import numpy as np
 import pytest
 import torch
 
@@ -71,7 +72,11 @@ def test_pd_uploads_cpu_indices_on_copy_stream_and_skips_runtime_pages(
             end_kv_index=7,
             xfer_handle=None,
         )
-        for page, kind, indices in [(0, "kv", [5, 1, 7]), (1, "kv", [2]), (0, "att_state", None)]
+        for page, kind, indices in [
+            (0, "kv", np.array([5, 1, 7], dtype=np.int32)),
+            (1, "kv", np.array([2], dtype=np.int32)),
+            (0, "att_state", np.empty(shape=0, dtype=np.int32)),
+        ]
     ]
     task_queue = module.local_copy_kv_queue if prefill else module.ready_page_task_queue
     copy_loop = module.local_copy_kv_loop if prefill else module.read_page_to_mems_loop
@@ -85,7 +90,7 @@ def test_pd_uploads_cpu_indices_on_copy_stream_and_skips_runtime_pages(
     assert len(uploads) == 4  # 两次预热、两次 KV 上传；运行态任务不访问 mem_indexes。
 
     # 下一批使用较短的索引，验证上传的数据与本次任务一致。
-    tasks[0].mem_indexes = [9, 8]
+    tasks[0].mem_indexes = np.array([9, 8], dtype=np.int32)
     monkeypatch.setattr(task_queue, "get", Mock(side_effect=[tasks[0], _StopLoop()]))
     with pytest.raises(_StopLoop):
         copy_loop()
