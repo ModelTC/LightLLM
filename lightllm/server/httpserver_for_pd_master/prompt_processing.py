@@ -5,9 +5,10 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from functools import lru_cache, partial
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
+from threading import Lock
 
 
 def _cpu_quota(directory, unified):
@@ -59,23 +60,46 @@ class PDPromptPool:
         self.workers = max(1, min(4, int(cpu_budget) - 1))
         self.executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="pd-prompt")
         self.pending = {}
+        self._pending_lock = Lock()
 
     def backed_up(self):
         # At most 'workers' jobs can be executing. Allow one more per worker
         # to absorb bursts. Shed new HTTP requests if the excess persists for a second.
-        if len(self.pending) <= 2 * self.workers:
-            return False
-        excess_since = next(islice(self.pending.values(), 2 * self.workers, None))
+        with self._pending_lock:
+            if len(self.pending) <= 2 * self.workers:
+                return False
+            excess_since = next(islice(self.pending.values(), 2 * self.workers, None))
         return time.monotonic() - excess_since >= 1
 
+    def _finished(self, job):
+        with self._pending_lock:
+            del self.pending[job]
+
     async def run(self, function, *args):
-        call = partial(copy_context().run, function, *args)
-        future = asyncio.get_running_loop().run_in_executor(self.executor, call)
-        self.pending[future] = time.monotonic()
-        future.add_done_callback(self.pending.pop)
-        return await future
+        # Cancelling the HTTP task can cancel a queued job. A running thread
+        # still occupies capacity until its executor future actually finishes.
+        job = self.executor.submit(copy_context().run, function, *args)
+        with self._pending_lock:
+            self.pending[job] = time.monotonic()
+        job.add_done_callback(self._finished)
+        return await asyncio.wrap_future(job)
 
 
 @lru_cache(maxsize=1)
 def get_pd_prompt_pool():
     return PDPromptPool(_cpu_budget())
+
+
+_use_pd_prompt_pool = False
+
+
+def configure_prompt_processing(run_mode):
+    global _use_pd_prompt_pool
+    _use_pd_prompt_pool = run_mode == "pd_master"
+
+
+async def run_prompt_work(function, *args):
+    """Run synchronous prompt work in the PD worker's pool when configured."""
+    if _use_pd_prompt_pool:
+        return await get_pd_prompt_pool().run(function, *args)
+    return function(*args)

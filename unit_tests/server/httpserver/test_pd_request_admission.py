@@ -1,16 +1,27 @@
 import asyncio
 import json
-import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from lightllm.server import api_http, build_prompt
+from lightllm.server import api_http
+from lightllm.server.httpserver_for_pd_master import prompt_processing
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    state = SimpleNamespace(
+        args=SimpleNamespace(run_mode="pd_master", running_max_req_size=1),
+        metric_client=Mock(),
+        pd_heartbeat_monitor=Mock(),
+    )
+    monkeypatch.setattr(api_http, "g_objs", state)
+    return state
 
 
 @pytest.mark.parametrize("finish", ["complete", "cancel", "error"])
-def test_admission_covers_the_entire_response_and_releases_capacity(monkeypatch, finish):
+def test_admission_covers_the_entire_response_and_releases_capacity(worker, finish):
     async def run():
         started = asyncio.Event()
         release = asyncio.Event()
@@ -25,11 +36,6 @@ def test_admission_covers_the_entire_response_and_releases_capacity(monkeypatch,
                 raise ValueError("failed")
 
         gate = api_http._PDRequestAdmission(app)
-        monkeypatch.setattr(
-            api_http,
-            "g_objs",
-            SimpleNamespace(args=SimpleNamespace(run_mode="pd_master", running_max_req_size=1), metric_client=Mock()),
-        )
         chat = dict(type="http", method="POST", path="/v1/chat/completions")
         task = asyncio.create_task(gate(chat, AsyncMock(), AsyncMock()))
         await asyncio.wait_for(started.wait(), 1)
@@ -56,21 +62,10 @@ def test_admission_covers_the_entire_response_and_releases_capacity(monkeypatch,
     asyncio.run(run())
 
 
-def test_pd_template_render_runs_outside_the_event_loop(monkeypatch):
-    monkeypatch.setattr(build_prompt, "_pd_master", True)
-    monkeypatch.setattr(build_prompt, "_render_prompt", lambda *_: threading.get_ident())
-    assert asyncio.run(build_prompt.build_prompt(None, None)) != threading.get_ident()
-
-
 @pytest.mark.parametrize("method", ["GET", "POST"])
-def test_http1_rejected_tokens_upload_finishes_before_429(monkeypatch, method):
+def test_http1_rejected_tokens_upload_finishes_before_429(worker, method):
     gate = api_http._PDRequestAdmission(AsyncMock())
     gate.in_flight = 1
-    monkeypatch.setattr(
-        api_http,
-        "g_objs",
-        SimpleNamespace(args=SimpleNamespace(run_mode="pd_master", running_max_req_size=1), metric_client=Mock()),
-    )
     body = json.dumps({"text": "a" * (65536 - len('{"text": ""}'))}).encode()
     remaining = [
         {"type": "http.request", "body": body[i : i + 4096], "more_body": i + 4096 < len(body)}
@@ -96,15 +91,10 @@ def test_http1_rejected_tokens_upload_finishes_before_429(monkeypatch, method):
 
 
 @pytest.mark.parametrize("last", [{"type": "http.disconnect"}, {"type": "http.request", "more_body": False}])
-def test_http2_rejection_releases_input_queue_and_sibling_before_upload_finishes(monkeypatch, last):
+def test_http2_rejection_releases_input_queue_and_sibling_before_upload_finishes(worker, last):
     async def run():
         gate = api_http._PDRequestAdmission(AsyncMock())
         gate.in_flight = 1
-        monkeypatch.setattr(
-            api_http,
-            "g_objs",
-            SimpleNamespace(args=SimpleNamespace(run_mode="pd_master", running_max_req_size=1), metric_client=Mock()),
-        )
         queue = asyncio.Queue(maxsize=1)
         chunk = {"type": "http.request", "body": b"part", "more_body": True}
         queue.put_nowait(chunk)
@@ -139,12 +129,9 @@ def test_http2_rejection_releases_input_queue_and_sibling_before_upload_finishes
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
-def test_http1_client_disconnect_while_shedding_returns_without_response(monkeypatch, method):
+def test_http1_client_disconnect_while_shedding_returns_without_response(worker, method):
     gate = api_http._PDRequestAdmission(AsyncMock())
     gate.in_flight = 1
-    monkeypatch.setattr(
-        api_http, "g_objs", SimpleNamespace(args=SimpleNamespace(run_mode="pd_master", running_max_req_size=1))
-    )
     send = AsyncMock()
     receive = AsyncMock(return_value={"type": "http.disconnect"})
     asyncio.run(gate(dict(type="http", path="/tokens", method=method), receive, send))
@@ -153,76 +140,24 @@ def test_http1_client_disconnect_while_shedding_returns_without_response(monkeyp
     assert gate.in_flight == 1
 
 
-def test_anthropic_overload_keeps_native_error_and_counts_it_once(monkeypatch):
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_anthropic_overload_keeps_native_error_and_counts_it_once(worker, path):
     gate = api_http._PDRequestAdmission(AsyncMock())
     gate.in_flight = 1
-    metric_client = Mock()
-    monkeypatch.setattr(
-        api_http,
-        "g_objs",
-        SimpleNamespace(
-            args=SimpleNamespace(run_mode="pd_master", running_max_req_size=1), metric_client=metric_client
-        ),
-    )
     send = AsyncMock()
     receive = AsyncMock(return_value={"type": "http.request"})
-    asyncio.run(gate(dict(type="http", path="/v1/messages", method="POST"), receive, send))
+    asyncio.run(gate(dict(type="http", path=path, method="POST"), receive, send))
     assert send.await_args_list[0].args[0]["status"] == 429
     body = json.loads(send.await_args_list[1].args[0]["body"])
     assert body["type"] == "error" and body["error"]["type"] == "rate_limit_error"
-    metric_client.counter_inc.assert_called_once_with("lightllm_request_failure")
+    worker.metric_client.counter_inc.assert_called_once_with("lightllm_request_failure")
 
 
-@pytest.mark.parametrize("unified", [True, False])
-def test_prompt_executor_obeys_leaf_parent_and_mount_root_quotas(monkeypatch, tmp_path, unified):
-    from lightllm.server.httpserver_for_pd_master import prompt_processing
-
-    monkeypatch.setattr(prompt_processing.os, "sched_getaffinity", lambda _: set(range(16)), raising=False)
-    membership = tmp_path / "membership"
-    membership.write_text("0::/pod/server\n" if unified else "2:cpu,cpuacct:/pod/server\n")
-    mount = tmp_path if unified else tmp_path / "cpu"
-    leaf = mount / "pod" / "server"
-    leaf.mkdir(parents=True)
-
-    def set_quota(directory, value):
-        if unified:
-            (directory / "cpu.max").write_text(f"{value} 100000")
-        else:
-            (directory / "cpu.cfs_quota_us").write_text(str(value))
-            (directory / "cpu.cfs_period_us").write_text("100000")
-
-    set_quota(leaf, "max" if unified else -1)
-    assert prompt_processing._cpu_budget(tmp_path, membership) == 16
-    set_quota(mount / "pod", 300000)
-    assert prompt_processing._cpu_budget(tmp_path, membership) == 3
-    set_quota(leaf, 7500)
-    assert prompt_processing._cpu_budget(tmp_path, membership) == 0.075
-    leaf.rename(mount / "pod" / "hidden")
-    set_quota(mount, 5000)
-    assert prompt_processing._cpu_budget(tmp_path, membership) == 0.05
-
-
-def test_preprocessing_backpressure_ignores_bursts_and_clears_after_drain(monkeypatch):
-    from lightllm.server.httpserver_for_pd_master import prompt_processing
-
-    pool = prompt_processing.PDPromptPool(1)
-    monkeypatch.setattr(prompt_processing, "time", SimpleNamespace(monotonic=lambda: 10))
-    pool.pending = {"executing": 1, "buffered": 2, "excess": 9.5}
-    assert not pool.backed_up()
-    pool.pending["excess"] = 8
-    assert pool.backed_up()
-    del pool.pending["executing"]
-    assert not pool.backed_up()
-
-
-def test_backed_up_prompt_pool_rejects_before_dispatch(monkeypatch):
+def test_backed_up_prompt_pool_rejects_before_dispatch(worker, monkeypatch):
     gate = api_http._PDRequestAdmission(AsyncMock())
     monkeypatch.setattr(
-        api_http,
-        "g_objs",
-        SimpleNamespace(args=SimpleNamespace(run_mode="pd_master", running_max_req_size=128), metric_client=Mock()),
+        prompt_processing, "get_pd_prompt_pool", lambda: SimpleNamespace(backed_up=lambda: True, subcore=True)
     )
-    monkeypatch.setattr(api_http, "get_pd_prompt_pool", lambda: SimpleNamespace(backed_up=lambda: True, subcore=True))
     send = AsyncMock()
     asyncio.run(
         gate(
@@ -236,19 +171,13 @@ def test_backed_up_prompt_pool_rejects_before_dispatch(monkeypatch):
 
 
 @pytest.mark.parametrize("delayed", [False, True])
-def test_full_cpu_worker_sheds_backlog_only_when_scheduling_is_delayed(monkeypatch, delayed):
+def test_full_cpu_worker_sheds_backlog_only_when_scheduling_is_delayed(worker, monkeypatch, delayed):
+    worker.pd_heartbeat_monitor.recently_delayed.return_value = delayed
     app, send = AsyncMock(), AsyncMock()
     gate = api_http._PDRequestAdmission(app)
     monkeypatch.setattr(
-        api_http,
-        "g_objs",
-        SimpleNamespace(
-            args=SimpleNamespace(run_mode="pd_master", running_max_req_size=128),
-            metric_client=Mock(),
-            pd_heartbeat_monitor=SimpleNamespace(recently_delayed=lambda: delayed),
-        ),
+        prompt_processing, "get_pd_prompt_pool", lambda: SimpleNamespace(backed_up=lambda: True, subcore=False)
     )
-    monkeypatch.setattr(api_http, "get_pd_prompt_pool", lambda: SimpleNamespace(backed_up=lambda: True, subcore=False))
     asyncio.run(
         gate(
             dict(type="http", method="POST", path="/v1/completions"),

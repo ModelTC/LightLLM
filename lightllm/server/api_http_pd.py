@@ -27,6 +27,9 @@ router = APIRouter()
 
 _PD_HEARTBEAT_TIMEOUT = 30
 _PD_HEARTBEAT_INTERVAL = 15
+_SAMPLE_INTERVAL = 1
+_SLOW_SAMPLE_INTERVAL = 1.5
+_RECENT_DELAY_WINDOW = 5
 
 
 class PDHeartbeatMonitor:
@@ -39,18 +42,19 @@ class PDHeartbeatMonitor:
 
     async def run(self):
         while True:
-            await asyncio.sleep(1)
+            await asyncio.sleep(_SAMPLE_INTERVAL)
             now = time.monotonic()
-            if now - self.last_sample >= 1.5:
+            elapsed = now - self.last_sample
+            if elapsed >= _SLOW_SAMPLE_INTERVAL:
                 self.last_slow_sample = now
             # A peer normally sends at least once every 15 seconds.
-            if now - self.last_sample >= _PD_HEARTBEAT_INTERVAL:
+            if elapsed >= _PD_HEARTBEAT_INTERVAL:
                 self.last_stall_end = now
             self.last_sample = now
 
     def recently_delayed(self):
         now = time.monotonic()
-        return now - self.last_slow_sample < 5 or now - self.last_sample >= 1.5
+        return now - self.last_slow_sample < _RECENT_DELAY_WINDOW or now - self.last_sample >= _SLOW_SAMPLE_INTERVAL
 
     def stalled_since(self, started):
         # The receive deadline can run before the overdue sampler on the same loop turn.
@@ -105,13 +109,10 @@ async def register_and_keep_alive(websocket: WebSocket):
                 continue
             await g_objs.httpserver_manager.put_to_handle_queue(obj)
 
-    except asyncio.CancelledError:
-        raise
     except WebSocketDisconnect as e:
         logger.info(f"client {regist_json} disconnected: {str(e)}")
-    except BaseException as e:
-        logger.error(f"client {regist_json} has error {str(e)}")
-        logger.exception(str(e))
+    except Exception:
+        logger.exception("PD registration failed for %s", regist_json)
     finally:
         logger.error(f"client {regist_json} removed")
         await g_objs.httpserver_manager.remove_pd(pd_client)

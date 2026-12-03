@@ -52,10 +52,8 @@ def test_rejected_registration_does_not_remove_an_existing_connection(monkeypatc
 
 def test_heartbeat_wait_is_bounded(monkeypatch):
     async def run():
-        original_wait_for = asyncio.wait_for
         original_fail_after = api_http_pd.fail_after
         timeouts = []
-        from anyio import fail_after
 
         async def wait_forever():
             await asyncio.Event().wait()
@@ -67,7 +65,7 @@ def test_heartbeat_wait_is_bounded(monkeypatch):
         manager = _manager(monkeypatch)
         monkeypatch.setattr(api_http_pd, "fail_after", short_heartbeat_wait)
         websocket = _websocket(receive_bytes=wait_forever)
-        await original_wait_for(api_http_pd.register_and_keep_alive(websocket), timeout=1)
+        await asyncio.wait_for(api_http_pd.register_and_keep_alive(websocket), timeout=1)
         assert timeouts == [30]
         assert websocket.close.await_args.kwargs["code"] == 1011
         manager.remove_pd.assert_awaited_once()

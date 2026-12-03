@@ -26,6 +26,7 @@ import requests
 import base64
 import os
 from io import BytesIO
+from itertools import zip_longest
 import setproctitle
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
@@ -44,7 +45,7 @@ from lightllm.server.core.objs import StartArgs
 from .multimodal_params import MultimodalParams
 from .httpserver.manager import HttpServerManager
 from .httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
-from .httpserver_for_pd_master.prompt_processing import get_pd_prompt_pool
+from .httpserver_for_pd_master import prompt_processing
 from .api_lightllm import lightllm_get_score
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
@@ -71,7 +72,7 @@ from .api_models import (
     ModelCard,
     ModelListResponse,
 )
-from .build_prompt import build_prompt, init_tokenizer, run_tokenizer_work
+from .build_prompt import build_prompt, init_tokenizer
 from .api_http_pd import PDHeartbeatMonitor, router as pd_router
 
 logger = init_logger(__name__)
@@ -95,6 +96,7 @@ class G_Objs:
     def set_args(self, args: StartArgs):
         if args.run_mode == "pd_master":
             verify_hypercorn()
+        prompt_processing.configure_prompt_processing(args.run_mode)
         self.args = args
         from .api_lightllm import lightllm_generate, lightllm_generate_stream
         from .api_tgi import tgi_generate_impl, tgi_generate_stream_impl
@@ -173,21 +175,46 @@ async def _discard_request_body(receive):
             return True
 
 
+async def _reject_pd_request(scope, receive, send):
+    # Finishing an HTTP/1 response while the client is still uploading can
+    # reset the connection and lose the 429. Discard chunks without parsing
+    # JSON or buffering the request body.
+    http_version = scope.get("http_version", "1.1")
+    if http_version.startswith("1") and not await _discard_request_body(receive):
+        return
+    if scope["path"].startswith("/v1/messages"):
+        from .api_anthropic import _anthropic_error_response
+
+        g_objs.metric_client.counter_inc("lightllm_request_failure")
+        response = _anthropic_error_response(HTTPStatus.TOO_MANY_REQUESTS, SERVER_BUSY_MESSAGE)
+    else:
+        response = create_server_busy_response(ServerBusyError("PD master request or prompt capacity reached"))
+    if http_version == "2":
+        # Hypercorn can block its connection reader on a full ASGI input
+        # queue. Drain it while sending the 429, until EOF or disconnect.
+        async with create_task_group() as tasks:
+            tasks.start_soon(_discard_request_body, receive)
+            await response(scope, receive, send)
+        return
+    return await response(scope, receive, send)
+
+
 class _PDRequestAdmission:
     # Reserve before FastAPI parses the body. The ASGI application returns only after
     # the response (including SSE) finishes or the request is cancelled.
-    paths = frozenset(
+    routes = frozenset(
         {
-            "/",
-            "/generate",
-            "/generate_stream",
-            "/get_score",
-            "/v1/chat/completions",
-            "/v1/completions",
-            "/v1/responses",
-            "/v1/messages",
-            "/v1/messages/count_tokens",
-            "/tokens",
+            ("POST", "/"),
+            ("POST", "/generate"),
+            ("POST", "/generate_stream"),
+            ("POST", "/get_score"),
+            ("POST", "/v1/chat/completions"),
+            ("POST", "/v1/completions"),
+            ("POST", "/v1/responses"),
+            ("POST", "/v1/messages"),
+            ("POST", "/v1/messages/count_tokens"),
+            ("POST", "/tokens"),
+            ("GET", "/tokens"),
         }
     )
 
@@ -198,38 +225,17 @@ class _PDRequestAdmission:
     async def __call__(self, scope, receive, send):
         if (
             scope["type"] != "http"
-            or scope["path"] not in self.paths
-            or (scope["method"] != "POST" and not (scope["path"] == "/tokens" and scope["method"] == "GET"))
+            or (scope["method"], scope["path"]) not in self.routes
             or g_objs.args is None
             or g_objs.args.run_mode != "pd_master"
         ):
             return await self.app(scope, receive, send)
 
-        pool = get_pd_prompt_pool()
+        pool = prompt_processing.get_pd_prompt_pool()
         if self.in_flight >= g_objs.args.running_max_req_size or (
             pool.backed_up() and (pool.subcore or g_objs.pd_heartbeat_monitor.recently_delayed())
         ):
-            # Finishing an HTTP/1 response while the client is still uploading can
-            # reset the connection and lose the 429. Discard chunks without parsing
-            # JSON or buffering the request body.
-            http_version = scope.get("http_version", "1.1")
-            if http_version.startswith("1") and not await _discard_request_body(receive):
-                return
-            if scope["path"].startswith("/v1/messages"):
-                from .api_anthropic import _anthropic_error_response
-
-                g_objs.metric_client.counter_inc("lightllm_request_failure")
-                response = _anthropic_error_response(HTTPStatus.TOO_MANY_REQUESTS, SERVER_BUSY_MESSAGE)
-            else:
-                response = create_server_busy_response(ServerBusyError("PD master request or prompt capacity reached"))
-            if http_version == "2":
-                # Hypercorn can block its connection reader on a full ASGI input
-                # queue. Drain it while sending the 429, until EOF or disconnect.
-                async with create_task_group() as tasks:
-                    tasks.start_soon(_discard_request_body, receive)
-                    await response(scope, receive, send)
-                return
-            return await response(scope, receive, send)
+            return await _reject_pd_request(scope, receive, send)
 
         self.in_flight += 1
         try:
@@ -331,46 +337,31 @@ async def healthcheck(request: Request):
     if g_objs.args.run_mode == "pd_master":
         httpserver_manager = g_objs.httpserver_manager
         pd_manager = httpserver_manager.pd_manager
-        if g_objs.args.pd_master_mode == "elastic":
-            inference_is_healthy = httpserver_manager.is_healthy()
-            pd_nodes_are_ready = pd_manager.is_pd_nodes_ready()
-            is_healthy = inference_is_healthy and pd_nodes_are_ready
-            health_info = {
-                "inference_healthy": inference_is_healthy,
-                "pd_nodes_ready": pd_nodes_are_ready,
-            }
-        else:
-            inference_is_healthy = httpserver_manager.is_healthy()
-            pd_nodes_are_ready = pd_manager.is_pd_nodes_ready()
-            pd_nodes_are_healthy = False
-            if inference_is_healthy and pd_nodes_are_ready:
-                checked = (*pd_manager.prefill_nodes, *pd_manager.decode_nodes)
-                reachable = await pd_manager.check_pd_nodes_health()
-                # Registration changes while the downstream HTTP requests are in flight.
-                # Report the current snapshot, and only certify peers we actually checked.
-                inference_is_healthy = httpserver_manager.is_healthy()
-                pd_nodes_are_ready = pd_manager.is_pd_nodes_ready()
-                pd_nodes_are_healthy = (
-                    reachable
-                    and inference_is_healthy
-                    and pd_nodes_are_ready
-                    and checked == (*pd_manager.prefill_nodes, *pd_manager.decode_nodes)
-                )
-            is_healthy = pd_nodes_are_healthy
-            health_info = {
-                "inference_healthy": inference_is_healthy,
-                "pd_nodes_ready": pd_nodes_are_ready,
-                "pd_nodes_healthy": pd_nodes_are_healthy,
-            }
+        mode = g_objs.args.pd_master_mode
+        inference_healthy = httpserver_manager.is_healthy()
+        nodes_ready = pd_manager.is_pd_nodes_ready()
+        is_healthy = inference_healthy and nodes_ready
+        if is_healthy and mode != "elastic":
+            checked = (*pd_manager.prefill_nodes, *pd_manager.decode_nodes)
+            reachable = await pd_manager.check_pd_nodes_health()
+            # A new registration at the same address has a different socket.
+            # Only report success for the registrations we actually probed.
+            current = (*pd_manager.prefill_nodes, *pd_manager.decode_nodes)
+            same_nodes = all(old is new for old, new in zip_longest(checked, current))
+            inference_healthy = httpserver_manager.is_healthy()
+            nodes_ready = pd_manager.is_pd_nodes_ready()
+            is_healthy = reachable and same_nodes and inference_healthy and nodes_ready
 
-        health_info.update(
-            {
-                "message": "Ok" if is_healthy else "Error",
-                "pd_master_mode": g_objs.args.pd_master_mode,
-                "registered_prefill_nodes": len(pd_manager.prefill_nodes),
-                "registered_decode_nodes": len(pd_manager.decode_nodes),
-            }
-        )
+        health_info = {
+            "inference_healthy": inference_healthy,
+            "pd_nodes_ready": nodes_ready,
+            "message": "Ok" if is_healthy else "Error",
+            "pd_master_mode": mode,
+            "registered_prefill_nodes": len(pd_manager.prefill_nodes),
+            "registered_decode_nodes": len(pd_manager.decode_nodes),
+        }
+        if mode != "elastic":
+            health_info["pd_nodes_healthy"] = is_healthy
         return JSONResponse(health_info, status_code=200 if is_healthy else 503)
 
     from lightllm.utils.health_check import health_check
@@ -615,14 +606,10 @@ async def tokens(request: Request):
         multimodal_params_dict = request_dict.get("multimodal_params", {})
         multimodal_params = MultimodalParams(**multimodal_params_dict)
         await multimodal_params.verify_and_preload(request)
-        return JSONResponse(
-            {
-                "ntokens": await run_tokenizer_work(
-                    g_objs.httpserver_manager.tokens, prompt, multimodal_params, sampling_params, sample_params_dict
-                )
-            },
-            status_code=200,
+        ntokens = await prompt_processing.run_prompt_work(
+            g_objs.httpserver_manager.tokens, prompt, multimodal_params, sampling_params, sample_params_dict
         )
+        return JSONResponse({"ntokens": ntokens})
     except ValueError as e:
         return create_error_response(HTTPStatus.BAD_REQUEST, str(e))
     except ClientDisconnected as e:

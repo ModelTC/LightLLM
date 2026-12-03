@@ -1,6 +1,6 @@
 import os
 import json
-from lightllm.server.httpserver_for_pd_master.prompt_processing import get_pd_prompt_pool
+from lightllm.server.httpserver_for_pd_master.prompt_processing import run_prompt_work
 from lightllm.server.tokenizer import get_tokenizer
 from lightllm.utils.log_utils import init_logger
 from functools import lru_cache
@@ -9,12 +9,10 @@ from lightllm.utils.config_utils import get_model_type_v1
 logger = init_logger(__name__)
 
 tokenizer = None
-_pd_master = False
 
 
 def init_tokenizer(args):
-    global tokenizer, _pd_master
-    _pd_master = args.run_mode == "pd_master"
+    global tokenizer
 
     tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
     chat_path = args.chat_template
@@ -153,14 +151,8 @@ def _redact_message_image_data_in_place(messages: list) -> None:
                 image_url["url"] = f"{media_type}{separator}<redacted>" if separator else "<redacted>"
 
 
-async def run_tokenizer_work(function, *args):
-    if _pd_master:
-        return await get_pd_prompt_pool().run(function, *args)
-    return function(*args)
-
-
 async def build_prompt(request, tools) -> str:
-    return await run_tokenizer_work(_render_prompt, request, tools)
+    return await run_prompt_work(_render_prompt, request, tools)
 
 
 def _render_prompt(request, tools) -> str:

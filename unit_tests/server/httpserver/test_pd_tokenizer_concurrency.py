@@ -8,10 +8,10 @@ import httpx
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from lightllm.server import api_http, build_prompt
+from lightllm.server import api_http
 from lightllm.server.core.objs import StartArgs
 from lightllm.server.httpserver_for_pd_master import manager as pd_manager
-from lightllm.server.httpserver_for_pd_master.prompt_processing import PDPromptPool
+from lightllm.server.httpserver_for_pd_master import prompt_processing
 
 
 def test_concurrent_token_counts_keep_truncation_local_to_the_worker(monkeypatch, tmp_path):
@@ -25,10 +25,9 @@ def test_concurrent_token_counts_keep_truncation_local_to_the_worker(monkeypatch
         monkeypatch.setattr(pd_manager, service, Mock())
     manager = pd_manager.HttpServerManagerForPDMaster(args)
     monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(args=args, httpserver_manager=manager))
-    pool = PDPromptPool(cpu_budget=3)
-    monkeypatch.setattr(api_http, "get_pd_prompt_pool", lambda: pool)
-    monkeypatch.setattr(build_prompt, "get_pd_prompt_pool", lambda: pool)
-    monkeypatch.setattr(build_prompt, "_pd_master", True)
+    pool = prompt_processing.PDPromptPool(cpu_budget=3)
+    monkeypatch.setattr(prompt_processing, "get_pd_prompt_pool", lambda: pool)
+    monkeypatch.setattr(prompt_processing, "_use_pd_prompt_pool", True)
 
     # Rendezvous at the real encode call so both pool threads are exercised
     # even when one request could otherwise finish before the other starts.

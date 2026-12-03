@@ -105,7 +105,8 @@ def test_health_rechecks_registration_after_downstream_io(monkeypatch, replace):
     async def check_old_peers():
         pd.decode_nodes.clear()
         if replace:
-            pd.decode_nodes.append(SimpleNamespace(node_id=201))
+            # Same advertised identity on a new registration.
+            pd.decode_nodes.append(SimpleNamespace(node_id=200))
         pd.is_pd_nodes_ready.return_value = replace
         return True
 
@@ -116,3 +117,13 @@ def test_health_rechecks_registration_after_downstream_io(monkeypatch, replace):
     assert body["pd_nodes_ready"] is replace
     assert not body["pd_nodes_healthy"]
     assert body["registered_decode_nodes"] == int(replace)
+
+
+def test_health_rechecks_inference_after_downstream_io(monkeypatch):
+    args, manager = _install(monkeypatch, ready=True, healthy=True)
+    args.pd_master_mode = "1p1d"
+    manager.is_healthy.side_effect = [True, False]
+    response = asyncio.run(api_http.healthcheck(None))
+    body = json.loads(response.body)
+    assert response.status_code == 503
+    assert body["pd_nodes_ready"] and not body["inference_healthy"] and not body["pd_nodes_healthy"]
