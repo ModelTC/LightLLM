@@ -1323,7 +1323,7 @@ async def anthropic_count_tokens_impl(raw_request: Request) -> Response:
     from .api_http import g_objs
     from .api_models import ChatCompletionRequest
     from .api_openai import _build_multimodal_params, _select_chat_template_tools
-    from .build_prompt import build_prompt
+    from .build_prompt import build_prompt, run_tokenizer_work
     from .core.objs.sampling_params import SamplingParams
 
     raw_body = await raw_request.json()
@@ -1340,7 +1340,8 @@ async def anthropic_count_tokens_impl(raw_request: Request) -> Response:
 
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=g_objs.httpserver_manager.tokenizer, add_special_tokens=False)
-    input_tokens = g_objs.httpserver_manager.tokens(
+    input_tokens = await run_tokenizer_work(
+        g_objs.httpserver_manager.tokens,
         prompt,
         multimodal_params,
         sampling_params,

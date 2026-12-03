@@ -47,6 +47,7 @@ from lightllm.utils.envs_utils import (
 )
 from lightllm.utils.shm_port_args import get_shm_port_args
 from lightllm.utils.pd_timeout_utils import get_pd_handshake_timeout_seconds
+from .prompt_processing import run_pd_prompt_work
 from .pd_selector import PDSelectionExtraInfo, create_selector
 
 logger = init_logger(__name__)
@@ -240,7 +241,7 @@ class HttpServerManagerForPDMaster:
         await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
         # sampling_params 的参数进行修正。
-        input_token_num, prefill_prompt_ids = await asyncio.to_thread(
+        input_token_num, prefill_prompt_ids = await run_pd_prompt_work(
             self._prepare_prefill_prompt, prompt, multimodal_params, sampling_params
         )
         from lightllm.server.httpserver.manager import HttpServerManager
@@ -465,7 +466,7 @@ class HttpServerManagerForPDMaster:
                     )
                 sampling_params.constraint_out_params.pd_previous_output_len = 0
                 if history_gen_token_strs and sampling_params.constraint_out_params.has_constraint():
-                    block_token_num = await asyncio.to_thread(
+                    block_token_num = await run_pd_prompt_work(
                         self.tokens, block_prompt, multimodal_params, sampling_params
                     )
                     # 原始输入长度已在准入时计算；长度差作为重新编码后的历史输出长度。
@@ -1157,7 +1158,8 @@ class PDManager:
             return False
 
     async def check_pd_nodes_health(self):
-        pd_nodes = [*self.prefill_nodes, *self.decode_nodes]
+        # Prefill DP slots on the same HTTP endpoint share one health response.
+        pd_nodes = list({node.client_ip_port: node for node in (*self.prefill_nodes, *self.decode_nodes)}.values())
         if not pd_nodes:
             return True
 

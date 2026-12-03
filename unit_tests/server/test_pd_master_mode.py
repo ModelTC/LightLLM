@@ -370,10 +370,12 @@ def test_pd_manager_checks_all_connected_node_health(monkeypatch):
 
     manager = PDManager(StartArgs())
     manager.prefill_nodes = [SimpleNamespace(mode="prefill", client_ip_port="10.0.0.1:8000")]
+    # Two Prefill DP slots share one HTTP endpoint.
+    manager.prefill_nodes.append(SimpleNamespace(mode="prefill", client_ip_port="10.0.0.1:8000"))
     manager.decode_nodes = [SimpleNamespace(mode="decode", client_ip_port="10.0.0.2:8000")]
 
     assert asyncio.run(manager.check_pd_nodes_health()) is True
-    assert set(requested_urls) == set(responses)
+    assert sorted(requested_urls) == sorted(responses)
 
     responses["http://10.0.0.2:8000/health"] = SimpleNamespace(status_code=503)
     assert asyncio.run(manager.check_pd_nodes_health()) is False

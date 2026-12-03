@@ -68,7 +68,8 @@ from .api_models import (
     ModelCard,
     ModelListResponse,
 )
-from .build_prompt import build_prompt, init_tokenizer
+from .build_prompt import build_prompt, init_tokenizer, run_tokenizer_work
+from .api_http_pd import PDHeartbeatMonitor, router as pd_router
 
 logger = init_logger(__name__)
 
@@ -76,6 +77,8 @@ logger = init_logger(__name__)
 @dataclass
 class G_Objs:
     app: FastAPI = None
+    pd_heartbeat_monitor: PDHeartbeatMonitor = None
+    pd_heartbeat_task: asyncio.Task = None
     metric_client: MetricClient = None
     args: StartArgs = None
     g_generate_func: Callable = None
@@ -155,6 +158,66 @@ class _AccessLogMiddleware:
                 logger.info(msg)
 
 
+class _PDRequestAdmission:
+    # Reserve before FastAPI parses the body. The ASGI application returns only after
+    # the response (including SSE) finishes or the request is cancelled.
+    paths = frozenset(
+        {
+            "/",
+            "/generate",
+            "/generate_stream",
+            "/get_score",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/tokens",
+        }
+    )
+
+    def __init__(self, app):
+        self.app = app
+        self.in_flight = 0
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope["type"] != "http"
+            or scope["path"] not in self.paths
+            or (scope["method"] != "POST" and not (scope["path"] == "/tokens" and scope["method"] == "GET"))
+            or g_objs.args is None
+            or g_objs.args.run_mode != "pd_master"
+        ):
+            return await self.app(scope, receive, send)
+
+        if self.in_flight >= g_objs.args.running_max_req_size:
+            # Finishing an HTTP/1 response while the client is still uploading can
+            # reset the connection and lose the 429. Discard chunks without parsing
+            # JSON or buffering the request body.
+            if scope.get("http_version", "1.1").startswith("1") and scope["method"] == "POST":
+                while True:
+                    message = await receive()
+                    if message["type"] == "http.disconnect":
+                        return
+                    if not message.get("more_body", False):
+                        break
+            if scope["path"].startswith("/v1/messages"):
+                from .api_anthropic import _anthropic_error_response
+
+                g_objs.metric_client.counter_inc("lightllm_request_failure")
+                response = _anthropic_error_response(HTTPStatus.TOO_MANY_REQUESTS, SERVER_BUSY_MESSAGE)
+            else:
+                response = create_server_busy_response(ServerBusyError("PD master request limit reached"))
+            return await response(scope, receive, send)
+
+        self.in_flight += 1
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            self.in_flight -= 1
+
+
+app.add_middleware(_PDRequestAdmission)
 app.add_middleware(_AccessLogMiddleware)
 
 
@@ -192,7 +255,7 @@ async def generation_exception_handler(request: Request, exc: GenerationError) -
 
 @app.get("/liveness")
 @app.post("/liveness")
-def liveness():
+async def liveness():
     return {"status": "ok"}
 
 
@@ -522,8 +585,8 @@ async def tokens(request: Request):
         await multimodal_params.verify_and_preload(request)
         return JSONResponse(
             {
-                "ntokens": g_objs.httpserver_manager.tokens(
-                    prompt, multimodal_params, sampling_params, sample_params_dict
+                "ntokens": await run_tokenizer_work(
+                    g_objs.httpserver_manager.tokens, prompt, multimodal_params, sampling_params, sample_params_dict
                 )
             },
             status_code=200,
@@ -551,7 +614,6 @@ from .api_http_rl import router as rl_router
 app.include_router(rl_router)
 
 # PD 分离控制面接口（worker 发现、P/D 注册与 KV 状态上报），见 api_http_pd.py
-from .api_http_pd import router as pd_router
 
 app.include_router(pd_router)
 
@@ -577,6 +639,9 @@ async def profiler_stop() -> Response:
 @app.on_event("shutdown")
 async def shutdown():
     logger.info("Received signal to shutdown. Performing graceful shutdown...")
+    if g_objs.pd_heartbeat_task is not None:
+        g_objs.pd_heartbeat_task.cancel()
+        await asyncio.gather(g_objs.pd_heartbeat_task, return_exceptions=True)
     await asyncio.sleep(3)
 
     # 杀掉所有子进程
@@ -596,6 +661,9 @@ async def startup_event():
     logger.info("server start up")
     loop = asyncio.get_event_loop()
     g_objs.set_args(get_env_start_args())
+    if g_objs.args.run_mode == "pd_master":
+        g_objs.pd_heartbeat_monitor = PDHeartbeatMonitor()
+        g_objs.pd_heartbeat_task = loop.create_task(g_objs.pd_heartbeat_monitor.run())
     loop.create_task(g_objs.httpserver_manager.handle_loop())
     logger.info(f"server start up ok, loop use is {asyncio.get_event_loop()}")
     return

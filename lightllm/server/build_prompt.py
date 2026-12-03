@@ -1,5 +1,6 @@
 import os
 import json
+from lightllm.server.httpserver_for_pd_master.prompt_processing import run_pd_prompt_work
 from lightllm.server.tokenizer import get_tokenizer
 from lightllm.utils.log_utils import init_logger
 from functools import lru_cache
@@ -8,10 +9,12 @@ from lightllm.utils.config_utils import get_model_type_v1
 logger = init_logger(__name__)
 
 tokenizer = None
+_pd_master = False
 
 
 def init_tokenizer(args):
-    global tokenizer
+    global tokenizer, _pd_master
+    _pd_master = args.run_mode == "pd_master"
 
     tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
     chat_path = args.chat_template
@@ -150,7 +153,17 @@ def _redact_message_image_data_in_place(messages: list) -> None:
                 image_url["url"] = f"{media_type}{separator}<redacted>" if separator else "<redacted>"
 
 
+async def run_tokenizer_work(function, *args):
+    if _pd_master:
+        return await run_pd_prompt_work(function, *args)
+    return function(*args)
+
+
 async def build_prompt(request, tools) -> str:
+    return await run_tokenizer_work(_render_prompt, request, tools)
+
+
+def _render_prompt(request, tools) -> str:
     # pydantic格式转成dict， 否则，当根据tokenizer_config.json拼template时，Jinja判断无法识别
     messages = [m.model_dump(by_alias=True, exclude_none=True) for m in request.messages]
     _normalize_tool_call_arguments(messages)
