@@ -205,6 +205,68 @@ def test_rpc_failure_terminates_the_worker(monkeypatch):
     terminate.assert_called_once_with(os.getpid(), signal.SIGTERM)
 
 
+@pytest.mark.parametrize("applied_before_timeout", [False, True])
+def test_timed_out_subtraction_is_eventually_applied_once(monkeypatch, applied_before_timeout):
+    state = PDNodeStatsState()
+    node = _node()
+    state.add_dispatched_info(node.connection_key, 100, 10)
+    monkeypatch.setattr(pd_node_stats_client, "unix_connect", Mock())
+    monkeypatch.setattr(pd_node_stats_client, "RPC_RETRY_SECONDS", 0.02)
+    terminate = Mock()
+    monkeypatch.setattr(pd_node_stats_client.os, "kill", terminate)
+    client = _remote_client()
+    changes_seen = []
+
+    def sync(worker, sequence, changes, keys):
+        if changes:
+            changes_seen.append((sequence, changes))
+        if len(changes_seen) == 1:
+            if applied_before_timeout:
+                state.sync_dispatched_info(worker, sequence, changes, keys)
+            raise TimeoutError("result expired")
+        return state.sync_dispatched_info(worker, sequence, changes, keys)
+
+    client.connection.root.sync_dispatched_info.side_effect = sync
+
+    async def run():
+        await client.sub_dispatched_info(node, 20, 2)
+        await client.add_dispatched_info(node, 30, 3)
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if _query(state, node.connection_key)[node.connection_key] == (110, 11):
+                break
+        assert _query(state, node.connection_key)[node.connection_key] == (110, 11)
+        await client.update_dispatched_info([node])
+
+    asyncio.run(run())
+    assert _counts(node) == (110, 11)
+    assert changes_seen[0] == changes_seen[1]
+    terminate.assert_not_called()
+
+
+def test_read_timeout_keeps_snapshot_and_coalesced_updates_preserve_clamping(monkeypatch):
+    monkeypatch.setattr(pd_node_stats_client, "unix_connect", Mock())
+    client = _remote_client()
+    state = PDNodeStatsState()
+    node = _node()
+    node.dispatched_prompt_chars, node.dispatched_req_num = 20, 2
+    rpc = client.connection.root.sync_dispatched_info
+    rpc.side_effect = TimeoutError("result expired")
+
+    async def run():
+        await client.update_dispatched_info([node])
+        assert _counts(node) == (20, 2)
+        await client.sub_dispatched_info(node, 10, 1)
+        await client.add_dispatched_info(node, 5, 1)
+        assert rpc.call_count == 1
+        client.retry_at = 0
+        rpc.side_effect = state.sync_dispatched_info
+        await client.update_dispatched_info([node])
+        assert _counts(node) == (5, 1)
+
+    asyncio.run(run())
+
+
 def test_rpc_failure_after_cancellation_still_terminates_the_worker(monkeypatch):
     monkeypatch.setattr(pd_node_stats_client, "unix_connect", Mock())
     terminate = Mock()
@@ -266,6 +328,44 @@ def test_real_rpc_clients_share_statistics(rpc_stats_cluster):
         assert _counts(node) == (0, 0)
 
     asyncio.run(run())
+
+
+def test_real_rpc_late_reply_does_not_stop_worker_or_repeat_subtraction(rpc_stats_cluster, monkeypatch):
+    state, clients = rpc_stats_cluster
+    client, observer = clients[:2]
+    node = _node()
+    state.add_dispatched_info(node.connection_key, 100, 10)
+    applied, release = threading.Event(), threading.Event()
+    terminate = Mock()
+    monkeypatch.setattr(pd_node_stats_client.os, "kill", terminate)
+    monkeypatch.setattr(pd_node_stats_client, "RPC_RETRY_SECONDS", 0.02)
+    client.connection._config["sync_request_timeout"] = 0.1
+
+    def delayed_ack(worker, sequence, changes, keys):
+        result = state.sync_dispatched_info(worker, sequence, changes, keys)
+        if changes and not applied.is_set():
+            applied.set()
+            assert release.wait(3)
+        return result
+
+    monkeypatch.setattr(state, "exposed_sync_dispatched_info", delayed_ack)
+
+    async def run():
+        try:
+            await client.sub_dispatched_info(node, 20, 2)
+            assert applied.is_set() and client.batch
+        finally:
+            release.set()
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if not client.batch:
+                break
+        assert not client.batch
+        await observer.update_dispatched_info([node])
+        assert _counts(node) == (80, 8)
+
+    asyncio.run(run())
+    terminate.assert_not_called()
 
 
 def test_abstract_socket_is_released_after_server_close():

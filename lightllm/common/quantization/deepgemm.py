@@ -55,6 +55,8 @@ class DeepGEMMBaseQuantizationMethod(QuantizationMethod):
 
 @QUANTMETHODS.register("fp8w8a8-b128-deepgemm", platform="cuda")
 class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
+    dense_groups_per_cta = 1
+
     def __init__(self):
         super().__init__()
         self.block_size = 128
@@ -139,6 +141,7 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
                 alloc_func=alloc_func,
                 use_ue8m0_scales=self.use_ue8m0_scales,
                 use_packed_ue8m0=self.use_packed_ue8m0,
+                dense_groups_per_cta=self.dense_groups_per_cta,
             )
 
         if out is None:
@@ -216,6 +219,67 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
             weight_scale_split_dim=-2,
         )
         return mm_param, mm_param_list
+
+
+STEP927_DENSE_B128_G16 = "step927-prefill-dense-b128-g16"
+
+
+@QUANTMETHODS.register(STEP927_DENSE_B128_G16, platform="cuda")
+class Step927PrefillDenseB128G16(DeepGEMMFP8w8a8B128QuantizationMethod):
+    dense_groups_per_cta = 16
+
+    @property
+    def method_name(self):
+        return STEP927_DENSE_B128_G16
+
+    def __init__(self):
+        super().__init__()
+        self.weight_scale_suffix = "weight_scale"
+        self.use_ue8m0_scales = True
+        self.use_packed_ue8m0 = False
+
+    def _create_weight(self, out_dims, in_dim, dtype, device_id, num_experts=1):
+        if num_experts != 1 or in_dim % 128 or any(width % 128 for width in out_dims):
+            raise ValueError(f"Expected 128-aligned dense projections, got {out_dims} x {in_dim}")
+        device = torch.device("cuda", device_id)
+        weight = torch.empty((sum(out_dims), in_dim), dtype=torch.float8_e4m3fn, device=device)
+        exponent = torch.empty((sum(out_dims), in_dim // 32), dtype=torch.uint8, device=device)
+        pack = WeightPack(weight, exponent)
+        return pack, self._split_weight_pack(pack, out_dims, 0, out_dims, 0)
+
+    def load_weight(self, weight, weight_pack):
+        if weight.dtype != torch.float8_e4m3fn or weight.shape != weight_pack.weight.shape:
+            raise ValueError("Expected serialized E4M3 projection weights")
+        QuantizationMethod.load_weight(self, weight, weight_pack)
+
+    def load_weight_scale(self, weight_scale, weight_pack):
+        if weight_scale.dtype not in (torch.uint8, torch.float8_e8m0fnu) or weight_scale.shape != weight_pack.weight_scale.shape:
+            raise ValueError("Expected row-wise UE8M0 projection scales with K groups of 32")
+        QuantizationMethod.load_weight_scale(self, weight_scale.view(torch.uint8), weight_pack)
+
+    def finalize_dense_weight(self, pack, children):
+        if pack.weight_scale.dtype == torch.float32:
+            return
+        rows, width = pack.weight.shape
+        if (pack.weight_scale == 255).any().item():
+            raise ValueError("Invalid UE8M0 scale in MXFP8 projection")
+        runtime = torch.empty_like(pack.weight)
+        scales = torch.empty((rows // 128, width // 128), dtype=torch.float32, device=runtime.device)
+        for start in range(0, rows, 256):
+            source = pack.weight[start : start + 256]
+            exponent = pack.weight_scale[start : start + 256].float()
+            restored = source.float().view(-1, width // 32, 32) * (exponent - 127).exp2().unsqueeze(-1)
+            tiles = restored.view(-1, 128, width // 128, 128)
+            scale = (tiles.abs().amax((1, 3)).clamp_min(1e-30) / 448).log2().ceil().exp2()
+            runtime[start : start + 256].copy_((tiles / scale[:, None, :, None]).reshape_as(source))
+            scales[start // 128 : start // 128 + scale.shape[0]].copy_(scale)
+        pack.weight, pack.weight_scale = runtime, scales
+        start = 0
+        for child in children:
+            stop = start + child.weight.shape[0]
+            child.weight = runtime[start:stop]
+            child.weight_scale = scales[start // 128 : stop // 128]
+            start = stop
 
 
 @QUANTMETHODS.register("fp8w8a8-b32-deepgemm", platform="cuda")

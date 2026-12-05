@@ -1,3 +1,5 @@
+import time
+from collections import Counter
 from typing import TYPE_CHECKING, List
 
 from .base import PrefillQueueStrategy
@@ -99,6 +101,7 @@ class HRRNResumePrefillStrategy(HRRNPrefillStrategy):
 
     def reorder_prefill(self, prefill_reqs: List["InferReq"]) -> List["InferReq"]:
         # 先保留父类的高优先级分组及 HRRN 排序，再尝试额外提升一个普通请求。
+        self.resume_candidate = None
         ordered = super().reorder_prefill(prefill_reqs)
         # 本后端累计提交执行的 prefill token 数，用作工作量时钟，不是墙上时间。
         processed = self.backend.processed_prefill_tokens
@@ -124,7 +127,24 @@ class HRRNResumePrefillStrategy(HRRNPrefillStrategy):
             # 这不等于固定经过四轮调度：每轮实际提交的 token 数可能不足 batch_max_tokens。
             interval = 4 * self.backend.batch_max_tokens
             if processed - last_progress_tokens >= interval:
-                ordered.insert(first_normal, ordered.pop(index))
-                # 本次调整顺序后就进入冷却，不等待请求实际执行；没有合格候选时不更新门槛。
-                self.next_resume_priority_tokens = processed + interval
+                self.resume_candidate = ordered.pop(index)
+                ordered.insert(first_normal, self.resume_candidate)
         return ordered
+
+    def record_resume_skip(self, reason: str) -> None:
+        req = self.resume_candidate
+        if not hasattr(req, "pd_resume_wait"):
+            req.pd_resume_wait = (time.monotonic(), Counter())
+            self.backend.logger.info(f"PD resume blocked req_id={req.req_id} reason={reason}")
+        req.pd_resume_wait[1][reason] += 1
+
+    def on_prefill_dispatch(self, req: "InferReq") -> None:
+        if req is self.resume_candidate:
+            self.next_resume_priority_tokens = self.backend.processed_prefill_tokens + 4 * self.backend.batch_max_tokens
+            self.resume_candidate = None
+        if hasattr(req, "pd_resume_wait"):
+            started, skips = req.pd_resume_wait
+            self.backend.logger.info(
+                f"PD resume dispatched req_id={req.req_id} wait_s={time.monotonic() - started:.6f} skips={dict(skips)}"
+            )
+            del req.pd_resume_wait

@@ -20,6 +20,9 @@ class PrefillQueueStrategy(ABC):
     def __init__(self, backend: "ModeBackend") -> None:
         self.backend = backend
 
+    def on_prefill_dispatch(self, req: "InferReq") -> None:
+        pass
+
     def reorder(
         self,
         ready_reqs: List["InferReq"],

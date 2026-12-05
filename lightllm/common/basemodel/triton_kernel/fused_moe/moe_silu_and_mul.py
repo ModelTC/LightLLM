@@ -13,6 +13,7 @@ def _silu_and_mul_quant_fp8(
     input_ptr,
     quant_ptr,
     scale_ptr,
+    route_weights,
     input_stride: tl.constexpr,
     size_n: tl.constexpr,
     groups,
@@ -55,9 +56,13 @@ def _silu_and_mul_quant_fp8(
         gate = 0.5 * gate * (1.0 + (2.0 / (1.0 + tl.exp(-2.0 * arg)) - 1.0))
     else:
         gate = gate / (1 + tl.exp(-gate))
-    gate = gate.to(input_ptr.dtype.element_ty)
-    # Preserve both rounding boundaries of activation -> BF16 buffer -> FP8.
-    value = (up * gate.to(tl.float32)).to(input_ptr.dtype.element_ty).to(tl.float32)
+    if route_weights is None:
+        gate = gate.to(input_ptr.dtype.element_ty)
+        value = up * gate.to(tl.float32)
+    else:
+        coefficient = tl.load(route_weights + rows, valid, 0).to(tl.float32)
+        value = (gate * up) * coefficient[:, None]
+    value = value.to(input_ptr.dtype.element_ty).to(tl.float32)
     amax = tl.maximum(tl.max(tl.abs(value), axis=1), eps)
     scale = amax / fp8_max
     if USE_UE8M0_SCALE or USE_PACKED_UE8M0:
@@ -105,6 +110,7 @@ def silu_and_mul_quant_fp8_out(
     use_packed_ue8m0=False,
     eps=1e-10,
     run_config=None,
+    route_weights=None,
 ):
     """Write the FP8 activation and its column-major scales into caller-owned buffers."""
     m, n = quant.shape
@@ -121,6 +127,7 @@ def silu_and_mul_quant_fp8_out(
         input,
         quant,
         scale,
+        route_weights,
         input.stride(0),
         n,
         m * groups_per_row,

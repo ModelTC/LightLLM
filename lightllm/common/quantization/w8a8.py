@@ -562,6 +562,47 @@ class FP8w8a8B32TritonQuantizationMethod(FP8w8a8B128TritonQuantizationMethod):
 
 FP8_MOE_B32_QUANT_METHOD = "fp8w8a8-moe-1x32-triton"
 MXFP8_LINEAR_QUANT_METHOD = "mxfp8-flashinfer"
+MXFP8_SM90_LINEAR_QUANT_METHOD = "mxfp8-sm90-triton"
+
+
+@QUANTMETHODS.register(MXFP8_SM90_LINEAR_QUANT_METHOD, platform="cuda")
+class MXFP8SM90LinearQuantizationMethod(FP8w8a8B32TritonQuantizationMethod):
+    def __init__(self):
+        super().__init__()
+        self.weight_scale_suffix = "weight_scale"
+
+    @property
+    def method_name(self):
+        return MXFP8_SM90_LINEAR_QUANT_METHOD
+
+    def _create_weight(self, out_dims, in_dim, dtype, device_id, num_experts=1):
+        if in_dim % 32:
+            raise ValueError("MXFP8 input width must be divisible by 32")
+        device = torch.device("cuda", device_id)
+        pack = WeightPack(
+            weight=torch.empty((sum(out_dims), in_dim), dtype=torch.float8_e4m3fn, device=device),
+            weight_scale=torch.empty((sum(out_dims), in_dim // 32), dtype=torch.uint8, device=device),
+        )
+        return pack, self._split_weight_pack(pack, out_dims, 0, out_dims, 0)
+
+    def load_weight(self, weight, weight_pack):
+        if weight.dtype != torch.float8_e4m3fn:
+            raise ValueError("MXFP8 linear expects serialized E4M3 weights")
+        super().load_weight(weight, weight_pack)
+
+    def load_weight_scale(self, weight_scale, weight_pack):
+        if weight_scale.dtype not in (torch.uint8, torch.float8_e8m0fnu) or weight_scale.shape != weight_pack.weight_scale.shape:
+            raise ValueError("MXFP8 linear expects a [N, K/32] UE8M0 weight scale")
+        super().load_weight_scale(weight_scale.view(torch.uint8), weight_pack)
+
+    def apply(self, input_tensor, weight_pack, out=None, workspace=None, use_custom_tensor_mananger=True, bias=None):
+        inputs, weights, scales, weight_scales, out = self._dynamic_quant_input(
+            input_tensor, weight_pack, out, use_custom_tensor_mananger
+        )
+        w8a8_block_fp8_matmul(inputs, weights, scales, weight_scales, out, (32, 1), dtype=input_tensor.dtype)
+        if bias is not None:
+            out.add_(bias)
+        return out
 
 
 @QUANTMETHODS.register(MXFP8_LINEAR_QUANT_METHOD, platform="cuda")
@@ -659,6 +700,48 @@ class FP8w8a8MoEB32TritonQuantizationMethod(BaseQuantizationMethod):
         super().load_weight(weight, weight_pack)
 
     def load_weight_scale(self, weight_scale, weight_pack):
-        if weight_scale.dtype != torch.float8_e8m0fnu or weight_scale.shape != weight_pack.weight_scale.shape:
+        if weight_scale.dtype not in (torch.uint8, torch.float8_e8m0fnu) or weight_scale.shape != weight_pack.weight_scale.shape:
             raise ValueError("1x32 FP8 routed experts require one UE8M0 scale per row and 32 input values")
         super().load_weight_scale(weight_scale.view(torch.uint8), weight_pack)
+
+
+STEP927_POW2_B128_MOE_QUANT_METHOD = "fp8w8a8-moe-1x32-pow2tile-b128"
+
+
+def _pow2_tile_b128_(weight, weight_scale):
+    experts, n, k = weight.shape
+    if n % 128 or k % 128 or tuple(weight_scale.shape) != (experts, n, k // 32):
+        raise ValueError(f"pow2 tile conversion needs [E,N,K] with N,K multiples of 128 and [E,N,K/32] scales, got {tuple(weight.shape)} {tuple(weight_scale.shape)}")
+    scale = torch.empty((experts, n // 128, k // 128), dtype=torch.float32, device=weight.device)
+    for e in range(experts):
+        exponent = weight_scale[e].view(n // 128, 128, k // 128, 4).float()
+        tile = exponent.amax(dim=(1, 3), keepdim=True)
+        values = weight[e].float().view(n // 128, 128, k // 128, 4, 32) * torch.exp2(exponent - tile).unsqueeze(-1)
+        weight[e].copy_(values.to(torch.float8_e4m3fn).view(n, k))
+        scale[e].copy_(torch.exp2(tile.view(n // 128, k // 128) - 127))
+    return scale
+
+
+@QUANTMETHODS.register(STEP927_POW2_B128_MOE_QUANT_METHOD, platform="cuda")
+class Step927Pow2TileB128MoEQuantizationMethod(FP8w8a8MoEB32TritonQuantizationMethod):
+    def __init__(self):
+        super().__init__()
+        self.load_block_size = 32
+        self.block_size = 128
+
+    @property
+    def method_name(self):
+        return STEP927_POW2_B128_MOE_QUANT_METHOD
+
+    def _create_weight(self, out_dims, in_dim, dtype, device_id, num_experts=1):
+        device = torch.device("cuda", device_id)
+        shape = (num_experts, sum(out_dims))
+        weight_pack = WeightPack(
+            weight=torch.empty((*shape, in_dim // self.weight_pack_factor), device=device, dtype=self.weight_dtype),
+            weight_scale=torch.empty((*shape, in_dim // self.load_block_size), device=device, dtype=torch.uint8),
+        )
+        return weight_pack, self._split_weight_pack(weight_pack, out_dims, -2, out_dims, -2)
+
+    def finalize_moe_weight(self, moe_weight):
+        for pack in (moe_weight.w13, moe_weight.w2):
+            pack.weight_scale = _pow2_tile_b128_(pack.weight, pack.weight_scale)

@@ -1,12 +1,13 @@
 """Fused MoE kernel."""
 
+import os
 import torch
 import triton
 import triton.language as tl
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from lightllm.distributed import dist_group_manager
 from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
-from lightllm.common.quantization.w8a8 import FP8_MOE_B32_QUANT_METHOD
+from lightllm.common.quantization.w8a8 import FP8_MOE_B32_QUANT_METHOD, STEP927_POW2_B128_MOE_QUANT_METHOD
 from lightllm.common.quantization.deepgemm import MXFP8_MOE_QUANT_METHOD
 from lightllm.common.basemodel.triton_kernel.quantization.fp8w8a8_block_gemm_kernel import expanded_grouped_fp8_gemm
 from lightllm.utils.log_utils import init_logger
@@ -43,7 +44,8 @@ from lightllm.utils.tensor_buffer_manager import TensorBufferManager
 
 logger = init_logger(__name__)
 GROUP32_EP_METHODS = HUMMING_QUANT_METHODS | {FP8_MOE_B32_QUANT_METHOD, MXFP8_MOE_QUANT_METHOD}
-SUPPORTED_EP_EXPERT_DTYPES = GROUP32_EP_METHODS | {"fp8w8a8-b128-deepgemm", "fp4fp8-b32-deepgemm"}
+SUPPORTED_EP_EXPERT_DTYPES = GROUP32_EP_METHODS | {"fp8w8a8-b128-deepgemm", "fp4fp8-b32-deepgemm", STEP927_POW2_B128_MOE_QUANT_METHOD}
+STEP927_EARLY_ROUTE = os.getenv("LIGHTLLM_STEP927_PREFILL_EARLY_ROUTE") == "1"
 
 
 try:
@@ -340,7 +342,7 @@ def quantize_fused_experts_input(
         hidden_states,
         block_size_k,
         dtype=torch.float8_e4m3fn if group32 else w13.weight.dtype,
-        use_ue8m0_scales=group32 or is_sm100_gpu(),
+        use_ue8m0_scales=group32 or is_sm100_gpu() or quant_method.method_name == STEP927_POW2_B128_MOE_QUANT_METHOD,
     )
 
 
@@ -387,6 +389,7 @@ def fused_experts(
     humming = quant_method.method_name in HUMMING_QUANT_METHODS
     forward = humming_prefill_experts if is_prefill and humming else fused_experts_impl
     return forward(
+        **({"prefill_b128": True} if is_prefill and quant_method.method_name == STEP927_POW2_B128_MOE_QUANT_METHOD else {}),
         hidden_states=hidden_states,
         w1=w13.weight,
         w2=w2.weight,
@@ -435,6 +438,7 @@ def fused_experts_impl(
     block_size_k: int = 128,
     humming_gemms=None,
     run_config=None,
+    prefill_b128=False,
 ):
     assert clamp_limit is None or limit is None
     if clamp_limit is not None:
@@ -458,7 +462,7 @@ def fused_experts_impl(
             block_size_k,
             dtype=w1.dtype if humming_gemms is None else torch.float8_e4m3fn,
             alloc_func=alloc_tensor_func,
-            use_ue8m0_scales=block_size_k == 32 or is_sm100_gpu(),
+            use_ue8m0_scales=block_size_k == 32 or is_sm100_gpu() or prefill_b128,
         )
         allocate_on_comm_stream = previous_event is not None
         alignment = 128 if run_config is None else run_config["expert_alignment"]
@@ -517,6 +521,7 @@ def fused_experts_impl(
             clamp_up_add_one=clamp_up_add_one,
             expert_ends=handle.psum_num_recv_tokens_per_expert if block_size_k == 32 else None,
             humming_gemms=humming_gemms,
+            prefill_b128=prefill_b128,
             expert_alignment=alignment,
             humming_schedule=(0, 0) if run_config is None else run_config.get("humming_schedule", (0, 0)),
         )
@@ -748,6 +753,7 @@ def chunked_expanded_moe_forward(
     humming_gemms=None,
     expert_alignment: int = 128,
     humming_schedule=(0, 0),
+    prefill_b128=False,
 ):
     """Run bounded expanded MoE and rewrite metadata for dense DeepEP combine."""
     assert clamp_limit is None or limit is None
@@ -760,13 +766,21 @@ def chunked_expanded_moe_forward(
     mxfp8_deepgemm = group32 and w1_scale.dtype == torch.int32
     use_group32_layout = group32 and not mxfp8_deepgemm
     fused_activation = alpha is None and (group32 or is_sm90_gpu())
+    early_route = (
+        STEP927_EARLY_ROUTE and fused_activation and alpha is None and limit == 10
+        and hidden_dtype == torch.bfloat16 and w1.dtype == torch.float8_e4m3fn
+        and (hidden_size, intermediate_size) == (5120, 2304)
+        and prefill_b128 and block_size_k == 128 and humming_gemms is None
+    )
+    if early_route:
+        assert recv_topk_weights.ndim == 1 and recv_topk_weights.is_contiguous()
     is_autotune_warmup = Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL)
     if all_tokens == 0:
         # Empty ranks must join the same activation autotuner as the first chunk on their peers.
         if is_autotune_warmup:
             dummy = torch.zeros((1, intermediate_twice), device=recv_x[0].device, dtype=hidden_dtype)
             if fused_activation:
-                silu_and_mul_quant_fp8(dummy, block_size_k, recv_x[0].dtype, limit=limit, use_ue8m0_scales=group32)
+                silu_and_mul_quant_fp8(dummy, block_size_k, recv_x[0].dtype, limit=limit, use_ue8m0_scales=group32 or prefill_b128)
             else:
                 out = dummy.new_empty((1, intermediate_size))
                 silu_and_mul_fwd(dummy, out, alpha=alpha, limit=limit, clamp_up_add_one=clamp_up_add_one)
@@ -856,7 +870,9 @@ def chunked_expanded_moe_forward(
                 )
             if fused_activation:
                 silu_and_mul_quant_fp8_out(
-                    gemm_out_a, qsilu_out, qsilu_out_scale, block_size_k, limit=limit, use_ue8m0_scales=group32
+                    gemm_out_a, qsilu_out, qsilu_out_scale, block_size_k, limit=limit,
+                    use_ue8m0_scales=group32 or prefill_b128,
+                    route_weights=recv_topk_weights[chunk_start:chunk_end] if early_route else None,
                 )
             else:
                 silu_and_mul_fwd(gemm_out_a, silu_out, alpha=alpha, limit=limit, clamp_up_add_one=clamp_up_add_one)
@@ -880,7 +896,7 @@ def chunked_expanded_moe_forward(
                     column_major_scales=True,
                     scale_tma_aligned=True,
                     alloc_func=workspace_quant_alloc,
-                    use_ue8m0_scales=group32 or is_sm100_gpu(),
+                    use_ue8m0_scales=group32 or is_sm100_gpu() or prefill_b128,
                 )
                 workspace_manager.free(silu_out)
                 del silu_out
@@ -912,7 +928,8 @@ def chunked_expanded_moe_forward(
                 workspace_manager.free(quant_buffer)
 
             ep_gather_chunk(
-                gemm_out_b, chunk_start, recv_topk_weights, recv_src_metadata, gather_out, initialize=chunk_index == 0
+                gemm_out_b, chunk_start, None if early_route else recv_topk_weights, recv_src_metadata, gather_out,
+                initialize=chunk_index == 0,
             )
             workspace_manager.free(gemm_out_b)
     finally:

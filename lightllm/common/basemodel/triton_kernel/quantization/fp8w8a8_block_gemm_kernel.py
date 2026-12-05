@@ -369,8 +369,8 @@ def w8a8_block_fp8_matmul(
     if not run_config:
         run_config = {
             "BLOCK_M": 64,
-            "BLOCK_N": block_size[0],
-            "BLOCK_K": block_size[1],
+            "BLOCK_N": max(32, block_n),
+            "BLOCK_K": block_k,
             "GROUP_M": 32,
             "num_warps": 4,
             "num_stages": 3,

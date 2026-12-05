@@ -86,6 +86,7 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
 
     def _before_pd_prefill(self, prefill_reqs: List[InferReq]):
         for req in prefill_reqs:
+            self.prefill_queue_strategy.on_prefill_dispatch(req)
             if req.shm_req.sample_params.pd_decode_allocation_policy == PDDecodeAllocationPolicy.LAST_CHUNK:
                 if req.get_chuncked_input_token_len() == req.shm_req.input_len:
                     self._notify_pd_allocation_ready(req)

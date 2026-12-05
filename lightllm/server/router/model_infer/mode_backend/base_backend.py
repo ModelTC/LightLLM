@@ -780,6 +780,7 @@ class ModeBackend:
             no_decode=no_decode,
             strict_prefill=strict_prefill,
         )
+        resume_candidate = getattr(self.prefill_queue_strategy, "resume_candidate", None)
 
         wait_pause_reqs = []
         paused_reqs = []
@@ -866,6 +867,8 @@ class ModeBackend:
 
                 remaining = self.batch_max_tokens - prefill_tokens
                 if no_decode and remaining == 0 and req_obj.cur_kv_len < req_obj.shm_req.input_len:
+                    if req_obj is resume_candidate:
+                        self.prefill_queue_strategy.record_resume_skip("token_budget")
                     continue
 
                 # 计算预算按本轮实际处理的 token 数累计，KV 预算按需要额外分配的页容量扣减。
@@ -882,6 +885,8 @@ class ModeBackend:
                         and not partial_first_chunk_scheduled
                         and req_obj.shm_req.input_len > self.args.chunked_prefill_size
                     ):
+                        if req_obj is resume_candidate:
+                            self.prefill_queue_strategy.record_resume_skip("token_budget")
                         continue
                     fitted = req_obj.fit_prefill_chunk(remaining, can_alloc_token_num)
                     if fitted is None:
@@ -896,6 +901,8 @@ class ModeBackend:
                     prefill_reqs.append(req_obj)
                     can_alloc_token_num -= alloc_token_num
                 else:
+                    if req_obj is resume_candidate:
+                        self.prefill_queue_strategy.record_resume_skip("kv_capacity")
                     if wait_pause_count < pause_max_req_num:
                         req_obj.wait_pause = True
                         wait_pause_count += 1

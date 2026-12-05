@@ -231,6 +231,16 @@ class TpPartBaseModel:
             self.expert_dtype,
             enable_ep_moe=self.args.enable_ep_moe,
             ep_moe_backend=self.args.ep_moe_backend,
+            prefill_dense_b128=(
+                os.getenv("LIGHTLLM_STEP927_PREFILL_DENSE_B128") == "1"
+                and self.args.run_mode == "prefill"
+                and not self.is_mtp_draft_model
+            ),
+            prefill_b128=(
+                os.getenv("LIGHTLLM_STEP927_PREFILL_MOE_B128") == "1"
+                and self.args.run_mode == "prefill"
+                and not self.is_mtp_draft_model
+            ),
         )
         logger.info(f"Initial quantization. " f"The default quantization method is {self.quant_cfg.quant_type}")
 

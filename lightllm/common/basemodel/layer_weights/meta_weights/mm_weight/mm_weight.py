@@ -172,6 +172,10 @@ class MMWeightTpl(BaseWeightTpl):
     def verify_load(self):
         mm_param_load_ok = all(all(_mm_param.load_ok) for _mm_param in self.mm_param_list)
         bias_load_ok = True if self.bias is None else all(sub_bias.load_ok for sub_bias in self.bias_list)
+        if mm_param_load_ok and bias_load_ok:
+            finalize = getattr(self.quant_method, "finalize_dense_weight", None)
+            if finalize is not None:
+                finalize(self.mm_param, self.mm_param_list)
         if not (mm_param_load_ok and bias_load_ok):
             logger.warning(f"mm_param_load_ok: {self.mm_param_list[0].load_ok}")
         return mm_param_load_ok and bias_load_ok

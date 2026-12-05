@@ -314,8 +314,10 @@ def _ep_gather_chunk_kernel(
         in_chunk = (slot >= chunk_start) & (slot < chunk_end)
         local_row = (slot - chunk_start).to(tl.int64)
         value = tl.load(chunk + local_row * chunk_stride_m + cols * chunk_stride_k, mask=in_chunk & valid_cols, other=0)
-        weight = tl.load(weights + slot, mask=in_chunk, other=0)
-        accumulator += value.to(tl.float32) * weight
+        if weights is not None:
+            weight = tl.load(weights + slot, mask=in_chunk, other=0)
+            value = value.to(tl.float32) * weight
+        accumulator += value.to(tl.float32)
     tl.store(output_ptrs, accumulator, mask=valid_cols)
 
 

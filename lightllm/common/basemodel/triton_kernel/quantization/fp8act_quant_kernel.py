@@ -142,6 +142,7 @@ def lightllm_per_token_group_quant_fp8(
     topk_ids_out: Optional[torch.Tensor] = None,
     topk_weights_out: Optional[torch.Tensor] = None,
     use_packed_ue8m0: bool = False,
+    dense_groups_per_cta: int = 1,
 ):
     """group-wise, per-token quantization on input tensor `x`.
     Args:
@@ -183,7 +184,7 @@ def lightllm_per_token_group_quant_fp8(
     if use_packed_ue8m0:
         groups_per_cta = 32 if M >= 4096 else 4
     else:
-        groups_per_cta = 16 if copy_topk and M >= 4096 else 1
+        groups_per_cta = 16 if copy_topk and M >= 4096 else dense_groups_per_cta
     if groups_per_cta >= 16:
         num_warps = 4
     if use_packed_ue8m0:
@@ -288,6 +289,7 @@ def per_token_group_quant_fp8(
     alloc_func: Callable = torch.empty,
     use_ue8m0_scales: bool = False,
     use_packed_ue8m0: bool = False,
+    dense_groups_per_cta: int = 1,
 ):
     x_q = alloc_func(x.shape, dtype=dtype, device=x.device)
     if use_packed_ue8m0:
@@ -333,6 +335,7 @@ def per_token_group_quant_fp8(
             dtype=dtype,
             use_ue8m0_scales=use_ue8m0_scales,
             use_packed_ue8m0=use_packed_ue8m0,
+            dense_groups_per_cta=dense_groups_per_cta,
         )
     return x_q, x_s
 

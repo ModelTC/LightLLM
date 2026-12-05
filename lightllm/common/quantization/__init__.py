@@ -8,7 +8,7 @@ from .deepgemm import *
 from .awq import *
 from .no_quant import *
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.device_utils import is_sm100_gpu
+from lightllm.utils.device_utils import is_sm90_gpu, is_sm100_gpu
 
 logger = init_logger(__name__)
 
@@ -30,7 +30,10 @@ class Quantcfg:
         *,
         enable_ep_moe=False,
         ep_moe_backend="auto",
+        prefill_b128=False,
+        prefill_dense_b128=False,
     ):
+        self.prefill_b128 = prefill_b128
         self.layer_num = network_config["n_layer"]
         self.quant_type = quant_type
         self.start_args_expert_dtype = expert_dtype
@@ -53,12 +56,23 @@ class Quantcfg:
         # an explicit startup argument is applied afterward and overrides every layer.
         self._parse_custom_cfg(custom_cfg_path)
         self._parse_network_config(network_config)
+        if prefill_dense_b128:
+            if self.quant_type != MXFP8_SM90_LINEAR_QUANT_METHOD or self.model_type != "deepseek_v41":
+                raise ValueError("Step927 dense block-FP8 requires a DeepSeek-V4.1 MXFP8 checkpoint on SM90")
+            for layer_num in range(self.layer_num):
+                for name in ("wq_a", "wq_b", "wo_b"):
+                    self.quant_cfg[layer_num].setdefault(name, STEP927_DENSE_B128_G16)
+            logger.info(f"Prefill attention projections default to {STEP927_DENSE_B128_G16}")
 
     def _get_expert_quant_type(self, expert_dtype):
         quant_config = self.hf_quantization_config or {}
         if quant_config.get("quant_method") == "mxfp8":
             if expert_dtype != "fp8":
                 raise ValueError("MXFP8 checkpoints require expert_dtype=fp8")
+            if self.quant_type == MXFP8_SM90_LINEAR_QUANT_METHOD:
+                if self.use_humming and self.prefill_b128:
+                    return STEP927_POW2_B128_MOE_QUANT_METHOD
+                return HUMMING_FP8_QUANT_METHOD if self.use_humming else FP8_MOE_B32_QUANT_METHOD
             return MXFP8_MOE_QUANT_METHOD
         expert_block_size = quant_config.get("expert_weight_block_size")
         if expert_block_size == [1, 32]:
@@ -148,9 +162,14 @@ class Quantcfg:
         elif self.hf_quantization_method == "mxfp8":
             block_size = self.hf_quantization_config.get("weight_block_size")
             scale_fmt = self.hf_quantization_config.get("scale_fmt")
-            if not is_sm100_gpu() or block_size != [1, 32] or scale_fmt != "ue8m0":
-                raise ValueError("MXFP8 requires Blackwell with weight_block_size [1, 32] and UE8M0 scales")
-            self.quant_type = MXFP8_LINEAR_QUANT_METHOD
+            if block_size != [1, 32] or scale_fmt != "ue8m0":
+                raise ValueError("MXFP8 requires weight_block_size [1, 32] and UE8M0 scales")
+            if is_sm100_gpu():
+                self.quant_type = MXFP8_LINEAR_QUANT_METHOD
+            elif is_sm90_gpu():
+                self.quant_type = MXFP8_SM90_LINEAR_QUANT_METHOD
+            else:
+                raise ValueError("MXFP8 requires SM90 or SM100")
             self._mapping_expert_quant_method()
         elif self.hf_quantization_method == "awq":
             self.quant_type = "awq"
@@ -188,4 +207,6 @@ class Quantcfg:
         quant_type = self.get_quant_type(layer_num, name)
         quant_method = QUANTMETHODS.get(quant_type)
         quant_method.hf_quantization_config = self.hf_quantization_config
+        if self.quant_type == MXFP8_SM90_LINEAR_QUANT_METHOD and name == "fused_moe":
+            quant_method.weight_scale_suffix = "weight_scale"
         return quant_method

@@ -22,6 +22,7 @@ from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep impo
     check_ep_expert_dtype,
     deepep_v2_decode_dispatch,
     deepep_v2_decode_combine,
+    STEP927_POW2_B128_MOE_QUANT_METHOD,
     GROUP32_EP_METHODS,
 )
 
@@ -250,6 +251,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             w1_scale=w13_scale,
             w2=w2_weight,
             w2_scale=w2_scale,
+            prefill_b128=self.quant_method.method_name == STEP927_POW2_B128_MOE_QUANT_METHOD,
             block_size_k=self.quant_method.block_size,
             workspace=dist_group_manager.get_deep_ep_prefill_moe_workspace(microbatch_index),
             hidden_dtype=hidden_dtype,
