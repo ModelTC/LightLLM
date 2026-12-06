@@ -199,12 +199,41 @@ class FA3SparseMLAPrefillBackend(
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_fa3,
-            raise_unless_available,
+        """Run one request with no cached prefix through FA3 sparse MLA prefill."""
+        tokens, heads, rank = 2, att_config.num_heads, att_config.kv_lora_rank
+        topk = att_config.topk or 4
+        q = torch.randn(tokens, heads, rank, dtype=att_config.dtype, device="cuda")
+        current_kv = torch.randn(tokens, 1, rank, dtype=att_config.dtype, device="cuda")
+        positions = torch.full((tokens, topk), -1, dtype=torch.int32, device="cuda")
+        positions[:, : min(tokens, topk)] = torch.arange(min(tokens, topk), dtype=torch.int32, device="cuda")
+        out = torch.empty_like(q)
+        cls(role=role, att_config=att_config, build_info=build_info).forward(
+            FA3SparseMLAPrefillMetadata(
+                req_to_token_indexs=torch.zeros(1, tokens, dtype=torch.int32, device="cuda"),
+                b_req_idx=torch.zeros(1, dtype=torch.int32, device="cuda"),
+                total_token_num=tokens,
+                cu_kv_seq_len=torch.tensor([0, tokens], dtype=torch.int32, device="cuda"),
+                cu_q_seq_len=torch.tensor([0, tokens], dtype=torch.int32, device="cuda"),
+            ),
+            SparseMLAPrefillAttInputs(
+                q=q,
+                kv_cache=current_kv,
+                topk_cache_indices=positions,
+                topk_token_positions=positions,
+                current_kv=current_kv,
+                q_kv_start_loc=torch.zeros(tokens, dtype=torch.int32, device="cuda"),
+                fp8_workspace={
+                    "gathered_kv": torch.empty(tokens, 1, rank, dtype=att_config.dtype, device="cuda"),
+                    "chunk_topk_indices": torch.empty(tokens, topk, dtype=torch.int32, device="cuda"),
+                    "chunk_cache_seqlens": torch.empty(tokens, dtype=torch.int32, device="cuda"),
+                    "cu_seqlens_q": torch.arange(tokens + 1, dtype=torch.int32, device="cuda"),
+                },
+            ),
+            out=out,
         )
-
-        raise_unless_available(*_validate_fa3())
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
 
 
 class FA3SparseMLADecodeBackend(
@@ -298,9 +327,41 @@ class FA3SparseMLADecodeBackend(
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_fa3,
-            raise_unless_available,
-        )
+        """Run one query row of this AttConfig through FA3 sparse MLA decode."""
+        from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
-        raise_unless_available(*_validate_fa3())
+        heads, rank, rope = att_config.num_heads, att_config.kv_lora_rank, att_config.qk_rope_head_dim
+        topk = att_config.topk
+        q_nope = torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda")
+        kv = torch.randn(topk, 1, rank + rope, dtype=att_config.dtype, device="cuda")
+        page_table = torch.arange(topk, dtype=torch.int32, device="cuda").view(1, topk)
+        selected = dict(
+            page_table=page_table,
+            cache_seqlens=torch.tensor([topk], dtype=torch.int32, device="cuda"),
+            cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+            cu_seqlens_k_new=torch.tensor([0, topk], dtype=torch.int32, device="cuda"),
+            max_seqlen_q=1,
+            softmax_scale=att_config.softmax_scale,
+            causal=att_config.causal,
+            out=torch.empty_like(q_nope),
+        )
+        if rope == 0:
+            flash_attn_with_kvcache(
+                q=None,
+                qv=q_nope,
+                k_cache=None,
+                v_cache=kv.view(-1, 1, 1, rank),
+                only_qv=True,
+                **selected,
+            )
+        else:
+            flash_attn_with_kvcache(
+                q=torch.randn(1, heads, rope, dtype=att_config.dtype, device="cuda"),
+                k_cache=kv[:, :, rank:].view(-1, 1, 1, rope),
+                v_cache=kv[:, :, :rank].view(-1, 1, 1, rank),
+                qv=q_nope,
+                **selected,
+            )
+        torch.cuda.synchronize()
+        if not torch.isfinite(selected["out"]).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
