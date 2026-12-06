@@ -85,12 +85,46 @@ class FlashMLASWAPrefillBackend(
     def check_runtime_available(
         cls, role: str, att_config: SWASparseMLAAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_flashmla_sparse,
-            raise_unless_available,
-        )
+        """Run one query row of this AttConfig through FlashMLA sliding-window sparse attention."""
+        import flash_mla
 
-        raise_unless_available(*_validate_flashmla_sparse())
+        heads, rank = att_config.num_heads, att_config.v_head_dim
+        # One FP8/E8M0 page: token data, then one E8M0 scale byte-group per token.
+        page_tokens, data_bytes, kv_bytes = 128, 576, 584
+        packed_bytes = ((page_tokens * kv_bytes + data_bytes - 1) // data_bytes) * data_bytes
+        packed = torch.zeros(1, packed_bytes, dtype=torch.uint8, device="cuda")
+        packed[:, page_tokens * data_bytes : page_tokens * kv_bytes].view(page_tokens, 8)[:, :7] = 127
+        swa_cache = packed[:, : page_tokens * kv_bytes].view(1, page_tokens, 1, kv_bytes)
+        indices = torch.full((1, 1, page_tokens), -1, dtype=torch.int32, device="cuda")
+        indices[:, :, 0] = 0
+        lengths = torch.ones(1, dtype=torch.int32, device="cuda")
+        compressed_cache = compressed_indices = compressed_lengths = None
+        if att_config.compress_ratio != 0:
+            entries = 256 // att_config.compress_ratio
+            extra_bytes = ((entries * kv_bytes + data_bytes - 1) // data_bytes) * data_bytes
+            extra = torch.zeros(1, extra_bytes, dtype=torch.uint8, device="cuda")
+            extra[:, entries * data_bytes : entries * kv_bytes].view(entries, 8)[:, :7] = 127
+            compressed_cache = extra[:, : entries * kv_bytes].view(1, entries, 1, kv_bytes)
+            compressed_indices = indices.clone()
+            compressed_lengths = lengths.clone()
+        out = torch.empty(1, heads, rank, dtype=att_config.dtype, device="cuda")
+        cls(role=role, att_config=att_config, build_info=build_info).forward(
+            FlashMLASWAMetadata(sched_meta=flash_mla.get_mla_metadata()[0]),
+            SWASparseMLAAttInputs(
+                q=torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda"),
+                swa_cache=swa_cache,
+                swa_indices=indices,
+                swa_lengths=lengths,
+                compressed_cache=compressed_cache,
+                compressed_indices=compressed_indices,
+                compressed_lengths=compressed_lengths,
+                sink_logits=torch.zeros(heads, dtype=torch.float32, device="cuda") if att_config.has_sinks else None,
+            ),
+            out=out,
+        )
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
 
 
 class FlashMLASWADecodeBackend(
