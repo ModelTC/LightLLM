@@ -23,6 +23,7 @@ from lightllm.utils.redis_utils import start_redis_service
 from lightllm.utils.shm_size_check import check_recommended_shm_size
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.config_utils import (
+    QWEN4_MODEL_TYPES,
     has_audio_module,
     has_vision_module,
     is_hybrid_att_model,
@@ -33,6 +34,7 @@ from lightllm.utils.config_utils import (
     auto_set_response_parsers,
     get_running_max_req_size_per_dp,
     get_default_disable_chunked_mm_input,
+    get_model_type,
 )
 from lightllm.utils.dist_check_utils import auto_configure_allreduce_flags_from_args
 
@@ -163,7 +165,8 @@ def _launch_subprocesses(args: StartArgs):
         assert args.disable_dynamic_prompt_cache is True, "need add --disable_dynamic_prompt_cache"
         assert args.disable_chunked_prefill is True, "need add --disable_chunked_prefill"
     # FP8 KV cache mode checks
-    if args.llm_kv_type in ["fp8kv_sph", "fp8kv_spt"]:
+    unit_scale_qsa = args.llm_kv_type == "fp8kv_spt" and get_model_type(args.model_dir) in QWEN4_MODEL_TYPES
+    if args.llm_kv_type in ["fp8kv_sph", "fp8kv_spt"] and not unit_scale_qsa:
         assert (
             args.kv_quant_calibration_config_path is not None
         ), "fp8kv inference mode requires --kv_quant_calibration_config_path. "
@@ -802,6 +805,7 @@ def _validate_and_normalize_ssm_config(args: StartArgs):
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",
+        *QWEN4_MODEL_TYPES,
         "sensenova_loop",
     )
     if is_gdn_or_kda:
