@@ -154,6 +154,32 @@ def _count_expert_blocks(ids, block_ends, padded, routes: tl.constexpr, lanes: t
 
 
 @triton.jit
+def _sorted_expert_offsets(
+    assignments,
+    offsets,
+    block_ends,
+    routes: tl.constexpr,
+    experts: tl.constexpr,
+    lanes: tl.constexpr,
+    steps: tl.constexpr,
+    block: tl.constexpr,
+):
+    expert = tl.arange(0, lanes)
+    lower = tl.full((lanes,), 0, tl.int32)
+    upper = tl.full((lanes,), routes, tl.int32)
+    for _ in range(steps):
+        middle = (lower + upper) // 2
+        value = tl.load(assignments + middle, middle < routes, other=2147483647)
+        move_right = value < expert
+        lower = tl.where(move_right, middle + 1, lower)
+        upper = tl.where(move_right, upper, middle)
+    next_offset = tl.gather(lower, tl.minimum(expert + 1, lanes - 1), axis=0)
+    blocks = tl.where(expert < experts, tl.cdiv(next_offset - lower, block), 0)
+    tl.store(offsets + expert, lower, expert <= experts)
+    tl.store(block_ends + expert, tl.cumsum(blocks), expert < experts)
+
+
+@triton.jit
 def _align_sorted_experts(
     assignments,
     order,
@@ -239,10 +265,18 @@ def moe_awq_marlin(inputs, gate, down, route_weights, route_ids, alpha, limit, c
         )
     else:
         assignments, order = route_ids.view(-1).sort()
-        experts_range = torch.arange(experts + 1, device=device, dtype=torch.int32)
-        offsets = torch.searchsorted(assignments, experts_range, out_int32=True)
-        blocks = torch.div(offsets.diff() + block - 1, block, rounding_mode="floor")
-        block_ends = blocks.cumsum(0, dtype=torch.int32)
+        offsets = torch.empty(experts + 1, device=device, dtype=torch.int32)
+        block_ends = torch.empty(experts, device=device, dtype=torch.int32)
+        _sorted_expert_offsets[(1,)](
+            assignments,
+            offsets,
+            block_ends,
+            routes,
+            experts,
+            triton.next_power_of_2(experts + 1),
+            routes.bit_length(),
+            block,
+        )
         lanes = 256
         _align_sorted_experts[(max(triton.cdiv(routes, lanes), experts),)](
             assignments, order, offsets, block_ends, sorted_ids, expert_ids, padded, routes, experts, block, lanes

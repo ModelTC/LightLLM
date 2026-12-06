@@ -1,9 +1,43 @@
 import pytest
 import torch
+import triton
 
 import lightllm.common.basemodel
-from lightllm.common.quantization.awq_marlin import can_prepare_awq, dense_awq_marlin, moe_awq_marlin, prepare_awq
+from lightllm.common.quantization.awq_marlin import (
+    _sorted_expert_offsets,
+    can_prepare_awq,
+    dense_awq_marlin,
+    moe_awq_marlin,
+    prepare_awq,
+)
 from lightllm.common.quantization.quantize_method import WeightPack
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("experts,block,routes", [(128, 64, 16392), (33, 48, 8192)])
+def test_sorted_expert_offsets_include_empty_experts(experts, block, routes):
+    assignments = torch.arange(routes, device="cuda", dtype=torch.int32) % experts
+    assignments[assignments == 1] = -1
+    assignments[assignments == experts - 1] = experts
+    assignments = assignments.sort().values
+    offsets = torch.empty(experts + 1, device="cuda", dtype=torch.int32)
+    block_ends = torch.empty(experts, device="cuda", dtype=torch.int32)
+    _sorted_expert_offsets[(1,)](
+        assignments,
+        offsets,
+        block_ends,
+        routes,
+        experts,
+        triton.next_power_of_2(experts + 1),
+        routes.bit_length(),
+        block,
+    )
+
+    boundaries = torch.arange(experts + 1, device="cuda", dtype=torch.int32)
+    expected_offsets = torch.searchsorted(assignments, boundaries, out_int32=True)
+    expected_ends = ((expected_offsets.diff() + block - 1) // block).cumsum(0, dtype=torch.int32)
+    torch.testing.assert_close(offsets, expected_offsets, rtol=0, atol=0)
+    torch.testing.assert_close(block_ends, expected_ends, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
