@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING
 import torch
 import triton
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from .. import configure_flashinfer_jit_arch
 from . import (
     MLADecodeAttConfig,
@@ -37,7 +41,7 @@ class FlashInferMLADecodeMetadata:
 
 
 class FlashInferMLAPrefillBackend(
-    AttentionBackend[MLAPrefillAttConfig, "BatchPrefillWithRaggedKVCacheWrapper", MLAPrefillAttInputs]
+    PrefillAttentionBackend[MLAPrefillAttConfig, "BatchPrefillWithRaggedKVCacheWrapper", MLAPrefillAttInputs]
 ):
     """The attention state is a causal ragged-KV wrapper planned over the step's expanded keys and values."""
 
@@ -60,10 +64,6 @@ class FlashInferMLAPrefillBackend(
     @property
     def name(self) -> str:
         return "flashinfer_mla_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
@@ -104,7 +104,9 @@ class FlashInferMLAPrefillBackend(
         return out
 
 
-class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInferMLADecodeMetadata, MLADecodeAttInputs]):
+class FlashInferMLADecodeBackend(
+    DecodeAttentionBackend[MLADecodeAttConfig, FlashInferMLADecodeMetadata, MLADecodeAttInputs]
+):
     # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: MLADecodeAttConfig) -> None:
@@ -122,9 +124,9 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
         raise_unless_available(*_validate_flashinfer())
 
     # --- 构造函数 ---
-    def __init__(self, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+    def __init__(self, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
         """Decode page indices are a prefix of the reused buffer, sized to the decode row capacity."""
-        super().__init__(att_config=att_config, build_info=build_info)
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
         self.page_size = build_info.page_size
         self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.page_size)
         self.max_decode_rows = build_info.max_decode_rows
@@ -134,10 +136,6 @@ class FlashInferMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FlashInfer
     @property
     def name(self) -> str:
         return "flashinfer_mla_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:

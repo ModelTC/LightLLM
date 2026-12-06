@@ -15,7 +15,7 @@ import torch.distributed as dist
 
 from lightllm.common.attention.runtime_check import runtime_is_available
 from lightllm.utils.log_utils import init_logger
-from .backend import AttentionBackend, AttentionBuildInfo
+from .backend import AttentionBackend, AttentionBuildInfo, DecodeAttentionBackend, PrefillAttentionBackend
 from .backends.gqa import GQAAttConfig
 from .backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
 from .backends.sparse_mla import SparseMLAAttConfig, SWASparseMLAAttConfig
@@ -200,9 +200,10 @@ _REGISTRY: dict[type, Family] = {
 class BackendSelector:
     """Select and reuse backend instances while registering one model role."""
 
-    def __init__(self, args, build_info: AttentionBuildInfo):
+    def __init__(self, args, build_info: AttentionBuildInfo, *, role: str = "main"):
         self.args = args
         self.build_info = build_info
+        self.role = role
         self._selection_cache: dict[tuple, AttentionBackend] = {}
         if args.enable_ep_moe:
             logger.info("Expert parallelism with MoE enabled, excluding flashinfer from auto-selection")
@@ -216,6 +217,7 @@ class BackendSelector:
                 phase,
                 backend_name,
                 build_info=self.build_info,
+                role=self.role,
                 priority=auto_priority(att_config, phase, self.args.mtp_step),
                 excluded=("flashinfer",) if self.args.enable_ep_moe else (),
             )
@@ -314,6 +316,7 @@ def _construct(
     phase: str,
     build_info: AttentionBuildInfo,
     *,
+    role: str,
     sync_across_ranks: bool = False,
 ) -> tuple[Optional[AttentionBackend], list[str]]:
     """Return the first backend in paths ("module:Class") whose constructor accepts att_config, and why
@@ -327,9 +330,16 @@ def _construct(
             backend_cls = getattr(import_module(module_name), class_name)
             # name is an instance property; the constructor can reject the config before an instance exists.
             label = backend_cls.name.fget(None)
-            backend = backend_cls(att_config=att_config, build_info=build_info)
-            if backend.phase != phase:
-                raise TypeError(f"{label} is a {backend.phase} backend, registered for {phase}")
+            expected = PrefillAttentionBackend if phase == "prefill" else DecodeAttentionBackend
+            if not issubclass(backend_cls, expected):
+                if issubclass(backend_cls, PrefillAttentionBackend):
+                    actual = "prefill"
+                elif issubclass(backend_cls, DecodeAttentionBackend):
+                    actual = "decode"
+                else:
+                    actual = backend_cls.__name__
+                raise TypeError(f"{label} is a {actual} backend, registered for {phase}")
+            backend = backend_cls(role=role, att_config=att_config, build_info=build_info)
         except (NotImplementedError, ImportError, OSError) as error:
             reason = f"{label}: {error}"
         failures = _gather_construction_failures(reason) if sync_across_ranks else ([reason] if reason else [])
@@ -356,6 +366,7 @@ def select(
     backend_name: str,
     *,
     build_info: AttentionBuildInfo,
+    role: str = "main",
     priority: Optional[Sequence[str]] = None,
     excluded: Sequence[str] = (),
     runtime_available: Optional[Callable[..., bool]] = None,
@@ -382,7 +393,7 @@ def select(
                 f"{phase} attention {backend_name!r} is not available for {att_config}; "
                 f"choose from {tuple(backend_paths)}"
             )
-        backend, reasons = _construct(backend_paths[backend_name], att_config, phase, build_info)
+        backend, reasons = _construct(backend_paths[backend_name], att_config, phase, build_info, role=role)
         if backend is None:
             raise ValueError(f"{phase} attention {backend_name!r} does not support {att_config}: {'; '.join(reasons)}")
         if not _runtime_available(
@@ -397,7 +408,7 @@ def select(
     fallback = None
     for name in dict.fromkeys([*candidates, "triton"]):
         backend, failures = _construct(
-            backend_paths.get(name, ()), att_config, phase, build_info, sync_across_ranks=True
+            backend_paths.get(name, ()), att_config, phase, build_info, role=role, sync_across_ranks=True
         )
         reasons.extend(failures)
         if backend is None:

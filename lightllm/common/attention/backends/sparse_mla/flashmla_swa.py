@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import DecodeAttentionBackend, PrefillAttentionBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
 from . import SWASparseMLAAttConfig, SWASparseMLAAttInputs
 
@@ -27,7 +27,9 @@ class FlashMLASWAMetadata:
     capture_sched_meta: Optional[object] = None
 
 
-class FlashMLASWAPrefillBackend(AttentionBackend[SWASparseMLAAttConfig, FlashMLASWAMetadata, SWASparseMLAAttInputs]):
+class FlashMLASWAPrefillBackend(
+    PrefillAttentionBackend[SWASparseMLAAttConfig, FlashMLASWAMetadata, SWASparseMLAAttInputs]
+):
     # --- 类方法 ---
     @classmethod
     def check_runtime_available(cls, att_config: SWASparseMLAAttConfig) -> None:
@@ -42,10 +44,6 @@ class FlashMLASWAPrefillBackend(AttentionBackend[SWASparseMLAAttConfig, FlashMLA
     @property
     def name(self) -> str:
         return "flashmla_swa_sparse_mla_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASWAMetadata:
@@ -98,12 +96,16 @@ class FlashMLASWAPrefillBackend(AttentionBackend[SWASparseMLAAttConfig, FlashMLA
         return out
 
 
-class FlashMLASWADecodeBackend(FlashMLASWAPrefillBackend):
+class FlashMLASWADecodeBackend(
+    DecodeAttentionBackend[SWASparseMLAAttConfig, FlashMLASWAMetadata, SWASparseMLAAttInputs]
+):
+    """Decode runs the same FlashMLA kernel as prefill; only the registered phase differs."""
+
+    check_runtime_available = FlashMLASWAPrefillBackend.check_runtime_available
+    create_att_metadata = FlashMLASWAPrefillBackend.create_att_metadata
+    forward = FlashMLASWAPrefillBackend.forward
+
     # --- 属性 ---
     @property
     def name(self) -> str:
         return "flashmla_swa_sparse_mla_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"

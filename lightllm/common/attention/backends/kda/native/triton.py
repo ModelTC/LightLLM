@@ -9,7 +9,11 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from lightllm.common.attention.backends.gdn.native.triton import (
     RecurrentDecodeMetadata,
     build_recurrent_decode_metadata,
@@ -21,7 +25,7 @@ if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
-class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
+class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
     """Prefill over native state. The fused conv L2-normalizes q and k, then the Triton chunk kernel runs."""
 
     # --- 类方法 ---
@@ -32,10 +36,6 @@ class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAt
     @property
     def name(self) -> str:
         return "kda_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     # Which state layout the backend runs over; see KDAAttConfig.use_ssm_replay.
     use_ssm_replay = False
@@ -85,14 +85,14 @@ class KDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAt
         )
 
 
-class TritonKDADecodeBackend(AttentionBackend[KDAAttConfig, RecurrentDecodeMetadata, KDAAttInputs]):
+class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, RecurrentDecodeMetadata, KDAAttInputs]):
     # --- 类方法 ---
     def check_att_config_supported(self, att_config: KDAAttConfig) -> None:
         _check_state(backend=self, att_config=att_config)
 
     # --- 构造函数 ---
-    def __init__(self, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
+    def __init__(self, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
         self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
         self.dynamic_verify = build_info.dynamic_verify
 
@@ -100,10 +100,6 @@ class TritonKDADecodeBackend(AttentionBackend[KDAAttConfig, RecurrentDecodeMetad
     @property
     def name(self) -> str:
         return "triton_kda_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     use_ssm_replay = False
 

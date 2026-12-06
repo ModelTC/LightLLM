@@ -24,10 +24,6 @@ class ReplayKDAPrefillBackend(KDAPrefillBackend):
     def name(self) -> str:
         return "replay_kda_prefill"
 
-    @property
-    def phase(self) -> str:
-        return "prefill"
-
     use_ssm_replay = True
 
     # --- 功能函数 ---
@@ -76,10 +72,6 @@ class ReplayKDADecodeBackend(TritonKDADecodeBackend):
     @property
     def name(self) -> str:
         return "replay_kda_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     use_ssm_replay = True
 

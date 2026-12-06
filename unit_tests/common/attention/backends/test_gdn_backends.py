@@ -113,9 +113,10 @@ def test_gdn_prefill_then_speculative_decode_matches_reference(prefill, replay, 
         replay=replay,
         mtp_step=mtp_step,
         dynamic=dynamic,
-        prefill_backend=prefill_cls(family.config, build_info=build_info()),
+        prefill_backend=prefill_cls(role="main", att_config=family.config, build_info=build_info()),
         decode_backend=decode_cls(
-            family.config,
+            role="main",
+            att_config=family.config,
             build_info=build_info(max_decode_rows_per_request=mtp_step + 1, dynamic_verify=dynamic),
         ),
     )
@@ -123,14 +124,14 @@ def test_gdn_prefill_then_speculative_decode_matches_reference(prefill, replay, 
 
 def test_replay_decode_without_speculation_keeps_its_row_offsets():
     config = GDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, use_ssm_replay=True)
-    backend = ReplayGDNDecodeBackend(config, build_info=build_info())
+    backend = ReplayGDNDecodeBackend(role="main", att_config=config, build_info=build_info())
     batch = decode_batch([2, 0, 3], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True)
     again = backend.create_att_metadata(decode_batch([1, 3, 2], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True))
     assert torch.equal(again.cu_seqlens, torch.arange(4, dtype=torch.int32, device="cuda"))
     # Native state needs no derived tensors: the graph reads b_req_idx, which the caller rewrites in place.
-    native = TritonGDNDecodeBackend(replace(config, use_ssm_replay=False), build_info=build_info()).create_att_metadata(
-        batch
-    )
+    native = TritonGDNDecodeBackend(
+        role="main", att_config=replace(config, use_ssm_replay=False), build_info=build_info()
+    ).create_att_metadata(batch)
     assert native.conv_idx is batch.b_req_idx and native.cu_seqlens is None
 
 

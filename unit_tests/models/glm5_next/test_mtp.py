@@ -204,7 +204,7 @@ def test_kda_backend_routes_accepted_conv_and_ssm_states(dynamic, role: str, mod
             expected_ssm[req * width + token] = state[0]
             row += 1
     att_config = kda_att_config(heads=heads, dim=dim, replay=mode == "replay", mtp_step=mtp_step)
-    backend = KDAAttention(att_config, max_decode_rows_per_request=mtp_step + 1, dynamic_verify=dynamic)
+    backend = KDAAttention(att_config, role=role, max_decode_rows_per_request=mtp_step + 1, dynamic_verify=dynamic)
     resources = AttentionStateManager(request_capacity=4)
     config = ConvSSMStateConfig(
         logical_layer_ids=(0,),

@@ -68,7 +68,9 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
     )
     out = torch.full((1, 1, 2), float("nan"), dtype=cache_dtype) if use_out else None
 
-    result = TritonGDNPrefillBackend(att_config, build_info=build_info()).forward(att_metadata, att_inputs, out=out)
+    result = TritonGDNPrefillBackend(role="main", att_config=att_config, build_info=build_info()).forward(
+        att_metadata, att_inputs, out=out
+    )
 
     assert result.data_ptr() == (out if use_out else core).data_ptr()
     assert torch.equal(result, core.squeeze(0))
@@ -98,15 +100,15 @@ def _decode_batch(b_req_idx, *, req_to_mtp_state_index=None, hold=-1):
 
 def test_decode_uses_request_slots_without_speculation():
     b_req_idx = torch.tensor([2, 4], dtype=torch.int32)
-    att_metadata = TritonGDNDecodeBackend(gdn_config(), build_info=build_info()).create_att_metadata(
-        _decode_batch(b_req_idx)
-    )
+    att_metadata = TritonGDNDecodeBackend(
+        role="main", att_config=gdn_config(), build_info=build_info()
+    ).create_att_metadata(_decode_batch(b_req_idx))
 
     assert att_metadata.conv_idx is b_req_idx and att_metadata.ssm_idx is b_req_idx
     assert att_metadata.cu_seqlens is None and att_metadata.num_accepted_tokens is None
-    replay_args = ReplayGDNDecodeBackend(gdn_config(use_ssm_replay=True), build_info=build_info()).create_att_metadata(
-        _decode_batch(b_req_idx)
-    )
+    replay_args = ReplayGDNDecodeBackend(
+        role="main", att_config=gdn_config(use_ssm_replay=True), build_info=build_info()
+    ).create_att_metadata(_decode_batch(b_req_idx))
     torch.testing.assert_close(replay_args.cu_seqlens, torch.tensor([0, 1, 2], dtype=torch.int32))
 
 
@@ -116,7 +118,7 @@ def test_decode_groups_fixed_speculative_rows():
     batch = _decode_batch(b_req_idx, req_to_mtp_state_index=req_to_mtp_state_index)
 
     att_metadata = TritonGDNDecodeBackend(
-        gdn_config(), build_info=build_info(max_decode_rows_per_request=3)
+        role="main", att_config=gdn_config(), build_info=build_info(max_decode_rows_per_request=3)
     ).create_att_metadata(batch)
 
     torch.testing.assert_close(att_metadata.cu_seqlens, torch.tensor([0, 3, 6], dtype=torch.int32))
@@ -126,7 +128,7 @@ def test_decode_groups_fixed_speculative_rows():
     assert att_metadata.max_draft_tokens == 2
     # Replay state keeps one SSM slot per request.
     replay_args = ReplayGDNDecodeBackend(
-        gdn_config(use_ssm_replay=True), build_info=build_info(max_decode_rows_per_request=3)
+        role="main", att_config=gdn_config(use_ssm_replay=True), build_info=build_info(max_decode_rows_per_request=3)
     ).create_att_metadata(batch)
     torch.testing.assert_close(replay_args.ssm_idx, torch.tensor([2, 4], dtype=torch.int32))
 
@@ -153,7 +155,7 @@ def test_decode_groups_dynamic_speculative_rows(monkeypatch):
     batch = _decode_batch(b_req_idx, req_to_mtp_state_index=req_to_mtp_state_index, hold=5)
 
     att_metadata = TritonGDNDecodeBackend(
-        gdn_config(), build_info=build_info(max_decode_rows_per_request=3, dynamic_verify=True)
+        role="main", att_config=gdn_config(), build_info=build_info(max_decode_rows_per_request=3, dynamic_verify=True)
     ).create_att_metadata(batch)
 
     assert att_metadata.cu_seqlens is expected_cu_q_seq_len
@@ -175,7 +177,7 @@ def test_decode_groups_dynamic_speculative_rows(monkeypatch):
 
 def test_triton_prefill_uses_the_in_tree_chunk_kernel():
     assert (
-        TritonGDNPrefillBackend(gdn_config(), build_info=build_info()).chunk_gated_delta_rule
+        TritonGDNPrefillBackend(role="main", att_config=gdn_config(), build_info=build_info()).chunk_gated_delta_rule
         is fla_chunk.chunk_gated_delta_rule
     )
 

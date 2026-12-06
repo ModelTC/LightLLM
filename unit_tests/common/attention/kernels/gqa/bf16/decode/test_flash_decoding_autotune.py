@@ -135,7 +135,9 @@ def test_state_retains_actual_length_before_graph_capture(monkeypatch, q_heads):
     infer_state.b_req_idx = torch.arange(2, dtype=torch.int32)
     infer_state.b_seq_len = torch.full((2,), 8193, dtype=torch.int32)
     att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=2, head_dim=64, dtype=torch.float32)
-    backend = TritonGQADecodeBackend(att_config, build_info=build_info(graph_max_kv_seq_len=32768))
+    backend = TritonGQADecodeBackend(
+        role="main", att_config=att_config, build_info=build_info(graph_max_kv_seq_len=32768)
+    )
     att_state = backend.create_att_metadata(infer_state)
     # Graph capture raises max_kv_seq_len only after the attention state are built.
     infer_state.max_kv_seq_len = 32768

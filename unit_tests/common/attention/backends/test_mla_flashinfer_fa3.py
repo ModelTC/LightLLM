@@ -36,8 +36,8 @@ def test_non_causal_mla_is_rejected_except_by_fa3():
     for backend in (TritonMLADecodeBackend, FlashInferMLADecodeBackend):
         with pytest.raises(NotImplementedError, match="causal"):
             backend(decode_config(causal=False))
-    FA3MLAPrefillBackend(prefill_config(causal=False), build_info=build_info())
-    FA3MLADecodeBackend(decode_config(causal=False), build_info=build_info())
+    FA3MLAPrefillBackend(role="main", att_config=prefill_config(causal=False), build_info=build_info())
+    FA3MLADecodeBackend(role="main", att_config=decode_config(causal=False), build_info=build_info())
 
 
 # ---- GPU ----

@@ -11,8 +11,4 @@ class ReplayFlashQLAGDNPrefillBackend(FlashQLAGDNPrefillBackend):
     def name(self) -> str:
         return "replay_flashqla_gdn_prefill"
 
-    @property
-    def phase(self) -> str:
-        return "prefill"
-
     use_ssm_replay = True

@@ -15,9 +15,11 @@ Each type is named for how long it lives:
   Backends that prepare page tables, recurrent indices or wrappers keep them in their metadata.
 - AttInputs: the tensors of one attention call.
 
-In each phase, layers with the same AttConfig share one backend. AttentionBuildInfo is the information
-already fixed when that instance is built. A backend copies the values it uses and does not keep the
-object. The instance creates the step's metadata and keeps the storage CUDA graphs read.
+In each phase, layers with the same AttConfig share one backend. A prefill backend is a
+PrefillAttentionBackend and a decode backend is a DecodeAttentionBackend; the class is the phase.
+AttentionBuildInfo is the information already fixed when that instance is built, and the constructor
+also records the model role the instance serves. A backend copies the build values it uses and does
+not keep the object. The instance creates the step's metadata and keeps the storage CUDA graphs read.
 
 Attention metadata is built every step, including CUDA graph replay steps. The caller writes the KV cache
 before attention and passes the attention metadata explicitly rather than through a global forward context.
@@ -81,20 +83,17 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         """
 
     # --- 构造函数 ---
-    def __init__(self, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
+    def __init__(self, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
         self.check_att_config_supported(att_config)
         self.att_config = att_config
+        # main, or draft0 .. draft35. One instance serves one model role.
+        self.role = role
 
     # --- 属性 ---
     @property
     @abstractmethod
     def name(self) -> str:
         """The backend's name in logs and selection errors."""
-
-    @property
-    @abstractmethod
-    def phase(self) -> str:
-        """The phase this backend runs, "prefill" or "decode"."""
 
     @property
     def requires_cpu_cache_sync(self) -> bool:
@@ -144,3 +143,11 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         Kernels write into out directly. Compute elsewhere and copy only where a kernel cannot: it has
         no out parameter, it needs padded heads, or partial results merge at higher precision first.
         """
+
+
+class PrefillAttentionBackend(AttentionBackend[AttConfig, AttentionMetadata, AttInputs]):
+    """A backend that runs prefill. Subclassing this, not a phase field, says so."""
+
+
+class DecodeAttentionBackend(AttentionBackend[AttConfig, AttentionMetadata, AttInputs]):
+    """A backend that runs decode. Subclassing this, not a phase field, says so."""

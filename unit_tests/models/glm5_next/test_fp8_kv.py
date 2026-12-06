@@ -68,7 +68,9 @@ def _decode(att_metadata, q, kv, params, direct_decode_topk_bound=2051):
     direct_decode_topk_bound overrides the bound the backend takes from the AttConfig (2051 for topk 2048, kpool 4).
     """
     q_nope, q_rope = q
-    backend = FP8SparseMLADecodeBackend(_att_config(q_nope, params["softmax_scale"]), build_info=build_info())
+    backend = FP8SparseMLADecodeBackend(
+        role="main", att_config=_att_config(q_nope, params["softmax_scale"]), build_info=build_info()
+    )
     backend.direct_decode_topk_bound = direct_decode_topk_bound
     inputs = SparseMLADecodeAttInputs(
         q_nope=q_nope, q_rope=q_rope, kv_cache=kv, topk_cache_indices=params["topk_mem_indices"]
@@ -87,7 +89,9 @@ class _Fp8PrefillState:
         self.nsa_metadata = None
 
     def prefill_att(self, q, kv, params):
-        backend = FA3SparseMLAPrefillBackend(_att_config(q, params["softmax_scale"]), build_info=build_info())
+        backend = FA3SparseMLAPrefillBackend(
+            role="main", att_config=_att_config(q, params["softmax_scale"]), build_info=build_info()
+        )
         inputs = SparseMLAPrefillAttInputs(
             q=q,
             kv_cache=kv,
@@ -134,8 +138,8 @@ class _Fp8SparseAttention:
         self.model = model
         self._prefill_workspaces = reserve_fp8_sparse_prefill_workspaces(model)
         config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), 1.0)
-        self.prefill_backend = FA3SparseMLAPrefillBackend(config, build_info=build_info())
-        self.decode_backend = FP8SparseMLADecodeBackend(config, build_info=build_info())
+        self.prefill_backend = FA3SparseMLAPrefillBackend(role="main", att_config=config, build_info=build_info())
+        self.decode_backend = FP8SparseMLADecodeBackend(role="main", att_config=config, build_info=build_info())
 
     def create_att_prefill_state(self, infer):
         att_metadata = self.prefill_backend.create_att_metadata(infer)
@@ -759,7 +763,9 @@ def test_fp8_sparse_direct_decode_factory_bound_guard():
         config = dataclasses.replace(
             _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), 0.0625), topk=index_topk, kpool=index_kpool
         )
-        return FP8SparseMLADecodeBackend(config, build_info=build_info()).direct_decode_topk_bound
+        return FP8SparseMLADecodeBackend(
+            role="main", att_config=config, build_info=build_info()
+        ).direct_decode_topk_bound
 
     assert bound(index_topk=2048, index_kpool=4) == 2051
     assert bound(index_topk=2048, index_kpool=8) is None
@@ -874,7 +880,12 @@ def test_fp8_sparse_direct_decode_general_graph_factory_entry(monkeypatch, num_h
         indices[3, 64:128] = indices[3, :64]  # duplicates
     assert torch.equal(indices[:, 2051:], torch.full_like(indices[:, 2051:], -1))
     control = {"topk_mem_indices": indices, "softmax_scale": 0.0625, "kv_lora_rank": 512}
-    assert FP8SparseMLADecodeBackend(_att_config(q, 0.0625), build_info=build_info()).direct_decode_topk_bound == 2051
+    assert (
+        FP8SparseMLADecodeBackend(
+            role="main", att_config=_att_config(q, 0.0625), build_info=build_info()
+        ).direct_decode_topk_bound
+        == 2051
+    )
     infer_state = _make_infer_state(graph_mode=GraphMode.EAGER)
     state = _Fp8DecodeState(infer_state, sched_meta=flash_mla.get_mla_metadata()[0], bound=2051)
     native_state_owner = _make_infer_state(graph_mode=GraphMode.EAGER)

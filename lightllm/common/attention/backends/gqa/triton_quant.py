@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
@@ -88,7 +92,7 @@ def _quantized_cache(att_config: GQAAttConfig, att_inputs: GQAAttInputs):
     return k, scales.k_scale, att_inputs.v_cache, scales.v_scale
 
 
-class TritonQuantGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAPrefillMetadata, GQAAttInputs]):
+class TritonQuantGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonQuantGQAPrefillMetadata, GQAAttInputs]):
     # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
@@ -98,10 +102,6 @@ class TritonQuantGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonQuantGQA
     @property
     def name(self) -> str:
         return "triton_quant_gqa_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQAPrefillMetadata:
@@ -169,15 +169,15 @@ class TritonQuantGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonQuantGQA
         return out
 
 
-class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQADecodeMetadata, GQAAttInputs]):
+class TritonQuantGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonQuantGQADecodeMetadata, GQAAttInputs]):
     # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config, (16, 32, 64, 128, 256))
 
     # --- 构造函数 ---
-    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
+    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
         # Only the int8 decode kernel has a diverse-sampling variant.
         self.diverse = build_info.diverse_mode and att_config.kv_quant == "int8_group"
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
@@ -186,10 +186,6 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
     @property
     def name(self) -> str:
         return "triton_quant_gqa_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQADecodeMetadata:
         """A CUDA graph step bounds lengths by the graph capacity."""

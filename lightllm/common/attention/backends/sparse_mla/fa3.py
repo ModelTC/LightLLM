@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import DecodeAttentionBackend, PrefillAttentionBackend
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
@@ -44,7 +44,7 @@ class FA3SparseMLADecodeMetadata:
 
 
 class FA3SparseMLAPrefillBackend(
-    AttentionBackend[SparseMLAAttConfig, FA3SparseMLAPrefillMetadata, SparseMLAPrefillAttInputs]
+    PrefillAttentionBackend[SparseMLAAttConfig, FA3SparseMLAPrefillMetadata, SparseMLAPrefillAttInputs]
 ):
     # --- 类方法 ---
     @classmethod
@@ -65,10 +65,6 @@ class FA3SparseMLAPrefillBackend(
     @property
     def name(self) -> str:
         return "fa3_sparse_mla_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLAPrefillMetadata:
@@ -214,7 +210,7 @@ class FA3SparseMLAPrefillBackend(
 
 
 class FA3SparseMLADecodeBackend(
-    AttentionBackend[SparseMLAAttConfig, FA3SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
+    DecodeAttentionBackend[SparseMLAAttConfig, FA3SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
 ):
     """The AttConfig's causal is the kernel's mask mode, which does not change one-row decode."""
 
@@ -239,10 +235,6 @@ class FA3SparseMLADecodeBackend(
     @property
     def name(self) -> str:
         return "fa3_sparse_mla_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:

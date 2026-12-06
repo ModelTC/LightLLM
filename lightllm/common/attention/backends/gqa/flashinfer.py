@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING, Union
 import torch
 import triton
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from lightllm.utils.envs_utils import get_env_start_args
 from .. import configure_flashinfer_jit_arch
 from . import GQAAttConfig, GQAAttInputs
@@ -17,6 +21,27 @@ if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
     from flashinfer.decode import BatchDecodeWithPagedKVCacheWrapper
     from flashinfer.prefill import BatchPrefillWithPagedKVCacheWrapper
+
+
+def _init_flashinfer_gqa(backend, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+    """Page size and the plan arguments shared by this group's prefill and decode."""
+    fp8 = att_config.kv_quant == "fp8_per_tensor"
+    # TODO: use the cache's page size once FP8 FlashInfer supports multi-token pages.
+    backend.page_size = 1 if fp8 else build_info.page_size
+    backend.max_pages_per_request = triton.cdiv(build_info.max_seq_len, backend.page_size)
+    backend._plan_args = (att_config.num_heads, att_config.num_kv_heads, att_config.head_dim, backend.page_size)
+    backend._dtypes = dict(
+        q_data_type=att_config.dtype,
+        kv_data_type=torch.float8_e4m3fn if fp8 else att_config.dtype,
+    )
+
+
+def _flashinfer_scratch_bytes() -> int:
+    workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
+    if workspace_bytes <= 0:
+        raise ValueError("the FlashInfer workspace size (--flashinfer_workspace_size) must be positive")
+    configure_flashinfer_jit_arch()
+    return workspace_bytes
 
 
 @dataclass(frozen=True)
@@ -69,7 +94,7 @@ def _page_metadata(infer_state: InferStateInfo, page_size: int, kv_indices: torc
     return page_indptr, kv_last_page_len
 
 
-class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
+class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
     # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
@@ -85,41 +110,18 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
         raise_unless_available(*_validate_flashinfer())
 
     # --- 构造函数 ---
-    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
-        config = att_config
-        fp8 = config.kv_quant == "fp8_per_tensor"
-        # TODO: use the cache's page size once FP8 FlashInfer supports multi-token pages.
-        self.page_size = 1 if fp8 else build_info.page_size
-        self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.page_size)
-        # The arguments every plan of this group shares.
-        self._plan_args = (
-            config.num_heads,
-            config.num_kv_heads,
-            config.head_dim,
-            self.page_size,
-        )
-        self._dtypes = dict(
-            q_data_type=config.dtype,
-            kv_data_type=torch.float8_e4m3fn if fp8 else config.dtype,
-        )
+    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
+        _init_flashinfer_gqa(self, att_config, build_info)
 
     # --- 属性 ---
     @property
     def name(self) -> str:
         return "flashinfer_gqa_prefill"
 
-    @property
-    def phase(self) -> str:
-        return "prefill"
-
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
-        workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
-        if workspace_bytes <= 0:
-            raise ValueError("the FlashInfer workspace size (--flashinfer_workspace_size) must be positive")
-        configure_flashinfer_jit_arch()
-        return workspace_bytes
+        return _flashinfer_scratch_bytes()
 
     # --- 每步 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashInferGQAMetadata:
@@ -194,11 +196,18 @@ class FlashInferGQAPrefillBackend(AttentionBackend[GQAAttConfig, FlashInferGQAMe
         return out
 
 
-class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
+class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
+    # --- 类方法 ---
+    check_att_config_supported = FlashInferGQAPrefillBackend.check_att_config_supported
+    check_runtime_available = FlashInferGQAPrefillBackend.check_runtime_available
+    # Prefill and decode run the same wrapper; only the plan differs.
+    forward = FlashInferGQAPrefillBackend.forward
+
     # --- 构造函数 ---
-    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         """Decode page indices are a prefix of the reused buffer, sized to the decode row capacity."""
-        super().__init__(att_config=att_config, build_info=build_info)
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
+        _init_flashinfer_gqa(self, att_config, build_info)
         self.max_decode_rows = build_info.max_decode_rows
         self._graph_wrappers: dict[tuple[int, int], tuple] = {}
 
@@ -207,11 +216,10 @@ class FlashInferGQADecodeBackend(FlashInferGQAPrefillBackend):
     def name(self) -> str:
         return "flashinfer_gqa_decode"
 
-    @property
-    def phase(self) -> str:
-        return "decode"
-
     # --- 缓冲 ---
+    def get_scratch_buffer_bytes(self) -> int:
+        return _flashinfer_scratch_bytes()
+
     def get_reused_buffer_bytes(self) -> int:
         # Two live microbatches; each cut is 256-byte aligned.
         one = self.max_decode_rows * self.max_pages_per_request * torch.int32.itemsize

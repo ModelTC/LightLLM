@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend, PrefillAttentionBackend
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
@@ -93,7 +93,7 @@ def _bf16_prefill(q, kv, indices, softmax_scale, out):
 
 
 class FlashMLASparsePrefillBackend(
-    AttentionBackend[SparseMLAAttConfig, FlashMLASparsePrefillMetadata, SparseMLAPrefillAttInputs]
+    PrefillAttentionBackend[SparseMLAAttConfig, FlashMLASparsePrefillMetadata, SparseMLAPrefillAttInputs]
 ):
     # --- 类方法 ---
     @classmethod
@@ -114,10 +114,6 @@ class FlashMLASparsePrefillBackend(
     @property
     def name(self) -> str:
         return "flashmla_sparse_mla_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
@@ -186,7 +182,7 @@ class FlashMLASparsePrefillBackend(
 
 
 class FP8SparseMLADecodeBackend(
-    AttentionBackend[SparseMLAAttConfig, FP8SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
+    DecodeAttentionBackend[SparseMLAAttConfig, FP8SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
 ):
     """direct_decode_topk_bound, when set, bounds the valid entries of every top-k row, which lets small
     CUDA graph steps over the "fp8_group64_e8m0" cache use a direct Triton kernel."""
@@ -207,8 +203,8 @@ class FP8SparseMLADecodeBackend(
         raise_unless_available(*_validate_flashmla_sparse())
 
     # --- 构造函数 ---
-    def __init__(self, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
+    def __init__(self, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
         # 2048 pooled entries plus at most three kpool remainder entries fit the direct window.
         topk, kpool = att_config.topk, att_config.kpool
         self.direct_decode_topk_bound = topk + kpool - 1 if (topk, kpool) == (2048, 4) else None
@@ -218,10 +214,6 @@ class FP8SparseMLADecodeBackend(
     @property
     def name(self) -> str:
         return "fp8_sparse_mla_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:

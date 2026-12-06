@@ -51,7 +51,7 @@ def _diverse_backend() -> TritonQuantGQADecodeBackend:
     config = GQAAttConfig(
         num_heads=8, num_kv_heads=2, head_dim=128, dtype=torch.bfloat16, kv_quant="int8_group", kv_quant_group_size=8
     )
-    return TritonQuantGQADecodeBackend(att_config=config, build_info=build_info(diverse_mode=True))
+    return TritonQuantGQADecodeBackend(role="main", att_config=config, build_info=build_info(diverse_mode=True))
 
 
 def test_int8kv_decode_backend_rebuilds_diverse_metadata(monkeypatch):

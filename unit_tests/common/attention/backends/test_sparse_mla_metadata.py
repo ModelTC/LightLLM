@@ -22,7 +22,7 @@ def test_flashmla_swa_allocates_separate_metadata_only_for_capture(monkeypatch):
     config = SWASparseMLAAttConfig(
         num_heads=64, v_head_dim=512, softmax_scale=0.1, dtype=torch.bfloat16, compress_ratio=4
     )
-    backend = FlashMLASWADecodeBackend(config, build_info=build_info())
+    backend = FlashMLASWADecodeBackend(role="main", att_config=config, build_info=build_info())
     for mode in (GraphMode.EAGER, GraphMode.CAPTURE, GraphMode.REPLAY):
         state = backend.create_att_metadata(SimpleNamespace(graph_mode=mode))
         if mode is GraphMode.CAPTURE:
@@ -42,7 +42,7 @@ def fa3_decode(kpool, causal=True):
         kpool=kpool,
         causal=causal,
     )
-    return FA3SparseMLADecodeBackend(config, build_info=build_info())
+    return FA3SparseMLADecodeBackend(role="main", att_config=config, build_info=build_info())
 
 
 def make_batch(lengths, *, capacity=None, microbatch=0):

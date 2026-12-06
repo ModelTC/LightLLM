@@ -554,10 +554,10 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         topk=indexes.shape[1],
         causal=False,
     )
-    prefill_backend = FlashMLASparsePrefillBackend(att_config, build_info=build_info())
+    prefill_backend = FlashMLASparsePrefillBackend(role="main", att_config=att_config, build_info=build_info())
     prefill_args = FlashMLASparsePrefillMetadata(mem_index=None, has_cached_prefix=False)
     prefill_inputs = SparseMLAPrefillAttInputs(q=q, kv_cache=kv, topk_cache_indices=indexes)
-    decode_backend = FA3SparseMLADecodeBackend(att_config, build_info=build_info())
+    decode_backend = FA3SparseMLADecodeBackend(role="main", att_config=att_config, build_info=build_info())
     cu_seqlens_k = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
     decode_args = FA3SparseMLADecodeMetadata(
         cache_seqlens=lengths,

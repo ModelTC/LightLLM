@@ -377,7 +377,7 @@ def test_int4_prefill_with_separate_storage(device, monkeypatch):
     att_config = GQAAttConfig(
         num_heads=2, num_kv_heads=1, head_dim=64, dtype=torch.float32, **gqa_kv_quant_fields("int4kv", kv_scales, 64)
     )
-    backend = TritonQuantGQAPrefillBackend(att_config, build_info=build_info())
+    backend = TritonQuantGQAPrefillBackend(role="main", att_config=att_config, build_info=build_info())
     att_metadata = backend.create_att_metadata(owner)
     if device == "cpu":
 

@@ -34,7 +34,7 @@ def make_backend():
     from unit_tests.models.glm5_next.test_fp8_kv import _att_config
 
     config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), SCALE)
-    return FP8SparseMLADecodeBackend(config, build_info=build_info())
+    return FP8SparseMLADecodeBackend(role="main", att_config=config, build_info=build_info())
 
 
 def gen(seed):

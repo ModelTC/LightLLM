@@ -161,8 +161,8 @@ def _case(heads, ratio):
         has_sinks=True,
     )
     backends = {
-        "prefill": FlashMLASWAPrefillBackend(att_config, build_info=build_info()),
-        "decode": FlashMLASWADecodeBackend(att_config, build_info=build_info()),
+        "prefill": FlashMLASWAPrefillBackend(role="main", att_config=att_config, build_info=build_info()),
+        "decode": FlashMLASWADecodeBackend(role="main", att_config=att_config, build_info=build_info()),
     }
     q = torch.randn((tokens, padded_heads, 512), dtype=torch.bfloat16, device="cuda") * 0.1
     q[:, heads:] = 0

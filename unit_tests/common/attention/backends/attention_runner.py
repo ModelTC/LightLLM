@@ -16,7 +16,7 @@ from unit_tests.common.attention.build_info import build_info
 
 def init_backend(backend_cls, att_config, **capacities):
     """A backend built with these capacities, as register_backends builds one."""
-    return backend_cls(att_config=att_config, build_info=build_info(**capacities))
+    return backend_cls(role="main", att_config=att_config, build_info=build_info(**capacities))
 
 
 def shared_workspace(backend, infer_state) -> Optional[torch.Tensor]:

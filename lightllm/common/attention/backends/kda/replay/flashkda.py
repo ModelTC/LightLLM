@@ -11,8 +11,4 @@ class ReplayFlashKDAPrefillBackend(FlashKDAPrefillBackend):
     def name(self) -> str:
         return "replay_flashkda_prefill"
 
-    @property
-    def phase(self) -> str:
-        return "prefill"
-
     use_ssm_replay = True

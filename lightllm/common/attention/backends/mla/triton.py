@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from . import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
@@ -46,7 +50,9 @@ class TritonMLADecodeMetadata:
     schedule: "MLADecodeSchedule"
 
 
-class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, TritonMLAPrefillMetadata, MLAPrefillAttInputs]):
+class TritonMLAPrefillBackend(
+    PrefillAttentionBackend[MLAPrefillAttConfig, TritonMLAPrefillMetadata, MLAPrefillAttInputs]
+):
     # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: MLAPrefillAttConfig) -> None:
@@ -57,10 +63,6 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, TritonMLAPre
     @property
     def name(self) -> str:
         return "triton_mla_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonMLAPrefillMetadata:
@@ -133,7 +135,7 @@ class TritonMLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, TritonMLAPre
         return out
 
 
-class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecodeMetadata, MLADecodeAttInputs]):
+class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonMLADecodeMetadata, MLADecodeAttInputs]):
     # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: MLADecodeAttConfig) -> None:
@@ -142,8 +144,8 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
             raise NotImplementedError("Triton MLA decode supports only causal attention")
 
     # --- 构造函数 ---
-    def __init__(self, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
+    def __init__(self, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
         self._graph_schedules: dict[tuple[int, int], "MLADecodeSchedule"] = {}
 
@@ -151,10 +153,6 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
     @property
     def name(self) -> str:
         return "triton_mla_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonMLADecodeMetadata:

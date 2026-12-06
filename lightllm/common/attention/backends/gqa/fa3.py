@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import triton
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backend import (
+    AttentionBackend,
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from lightllm.utils.envs_utils import enable_env_vars
 from lightllm.utils.log_utils import init_logger
 from . import GQAAttConfig, GQAAttInputs
@@ -240,7 +245,7 @@ def _fp8_attention(att_config: GQAAttConfig, att_inputs: GQAAttInputs, att_metad
     )
 
 
-class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata, GQAAttInputs]):
+class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata, GQAAttInputs]):
     """Supports any scale, causal or non-causal attention, one- or two-sided windows and sinks.
 
     A per-head FP8 cache (kv_quant='fp8_per_head') supports the default scale without window or
@@ -259,8 +264,8 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
         raise_unless_available(*_validate_fa3())
 
     # --- 构造函数 ---
-    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
+    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
         if att_config.bidirectional_image_spans:
             from lightllm.utils.neo_fa3_utils import HAS_NEO_FA3, NEO_FA3_INSTALL_HINT
 
@@ -280,10 +285,6 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
     @property
     def name(self) -> str:
         return "fa3_gqa_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     @property
     def requires_cpu_cache_sync(self) -> bool:
@@ -371,8 +372,10 @@ class FA3GQAPrefillBackend(AttentionBackend[GQAAttConfig, FA3GQAPrefillMetadata,
         return out
 
 
-class FA3GQADecodeBackend(FA3GQAPrefillBackend):
+class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata, GQAAttInputs]):
     # --- 类方法 ---
+    check_runtime_available = FA3GQAPrefillBackend.check_runtime_available
+
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
         _check_gqa_config(att_config)
@@ -380,20 +383,25 @@ class FA3GQADecodeBackend(FA3GQAPrefillBackend):
             raise NotImplementedError("bidirectional image spans apply to prefill only")
 
     # --- 构造函数 ---
-    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
+    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
+        self.page_size = build_info.page_size
+        self._max_seq_len = build_info.max_seq_len
+        self.max_decode_rows = build_info.max_decode_rows
+        if att_config.kv_quant is not None:
+            # TODO: use the cache's page size once FP8 FA3 supports multi-token pages.
+            logger.warning(f"FP8 FA3 temporarily uses page size 1 with model page_size={build_info.page_size}")
+            self.page_size = 1
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
         self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
         self.dynamic_verify = build_info.dynamic_verify
 
     # --- 属性 ---
+    requires_cpu_cache_sync = FA3GQAPrefillBackend.requires_cpu_cache_sync
+
     @property
     def name(self) -> str:
         return "fa3_gqa_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     # --- 缓冲 ---
     def get_reused_buffer_bytes(self) -> int:

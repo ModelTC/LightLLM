@@ -24,11 +24,13 @@ def decode_config(scale=DECODE_SCALE):
 @pytest.fixture
 def decode_backend():
     # One decode backend builds the state of the step's MLA layers.
-    return TritonMLADecodeBackend(decode_config(), build_info=build_info(graph_max_kv_seq_len=192))
+    return TritonMLADecodeBackend(
+        role="main", att_config=decode_config(), build_info=build_info(graph_max_kv_seq_len=192)
+    )
 
 
 def decode(att_metadata, q_nope, q_rope, kv):
-    backend = TritonMLADecodeBackend(decode_config(), build_info=build_info())
+    backend = TritonMLADecodeBackend(role="main", att_config=decode_config(), build_info=build_info())
     out = torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device)
     return backend.forward(att_metadata, MLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv), out=out)
 
@@ -72,7 +74,7 @@ def test_cached_prefill(nope_dim, v_dim):
         softmax_scale=scale,
         dtype=q.dtype,
     )
-    backend = TritonMLAPrefillBackend(att_config, build_info=build_info())
+    backend = TritonMLAPrefillBackend(role="main", att_config=att_config, build_info=build_info())
     att_metadata = backend.create_att_metadata(state)
     actual = backend.forward(
         att_metadata,

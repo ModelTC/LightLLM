@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import PrefillAttentionBackend
 from .. import KDAAttConfig, KDAAttInputs
 from ..flashkda import import_flash_kda_fwd
 from ..utils import KDAPrefillMetadata, _check_state, build_kda_prefill_metadata, run_flash_prefill
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
-class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
+class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
     """Prefill over native state. FlashKDA reads raw q/k."""
 
     # --- 类方法 ---
@@ -43,10 +43,6 @@ class FlashKDAPrefillBackend(AttentionBackend[KDAAttConfig, KDAPrefillMetadata, 
     @property
     def name(self) -> str:
         return "flashkda_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     @property
     def flash_kda_fwd(self) -> Callable:

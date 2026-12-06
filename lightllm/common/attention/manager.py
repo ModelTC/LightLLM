@@ -119,7 +119,7 @@ class AttentionBackendManager:
                 if att_config is None:
                     continue
                 grouped[phase].setdefault(att_config, []).append(layer.layer_num_)
-        selection = selector.BackendSelector(args, build_info=build_info)
+        selection = selector.BackendSelector(args, build_info=build_info, role=role)
         for phase, layers_by_config in grouped.items():
             for att_config, layer_ids in layers_by_config.items():
                 backend = selection.select(att_config=att_config, phase=phase)

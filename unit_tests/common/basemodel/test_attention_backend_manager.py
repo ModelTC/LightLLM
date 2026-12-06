@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from lightllm.common.attention import selector
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import DecodeAttentionBackend, PrefillAttentionBackend
 from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig
 from lightllm.common.attention import manager as attention_backend_manager
 from lightllm.common.attention.manager import (
@@ -176,11 +176,21 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
         return SparseMLAAttConfig(dtype=torch.bfloat16, **fields)
 
     with pytest.raises(NotImplementedError, match="topk"):
-        FA3SparseMLADecodeBackend(config(), build_info=build_info())
+        FA3SparseMLADecodeBackend(role="main", att_config=config(), build_info=build_info())
     # 2048 pooled entries plus at most three kpool remainder entries bound the direct decode window.
     fp8 = dict(kv_cache_format="fp8_group64_e8m0", topk=2048)
-    assert FP8SparseMLADecodeBackend(config(kpool=4, **fp8), build_info=build_info()).direct_decode_topk_bound == 2051
-    assert FP8SparseMLADecodeBackend(config(kpool=1, **fp8), build_info=build_info()).direct_decode_topk_bound is None
+    assert (
+        FP8SparseMLADecodeBackend(
+            role="main", att_config=config(kpool=4, **fp8), build_info=build_info()
+        ).direct_decode_topk_bound
+        == 2051
+    )
+    assert (
+        FP8SparseMLADecodeBackend(
+            role="main", att_config=config(kpool=1, **fp8), build_info=build_info()
+        ).direct_decode_topk_bound
+        is None
+    )
 
 
 def test_layer_family_selects_its_command_line_argument():
@@ -247,20 +257,16 @@ class FakeConfig(SimpleNamespace):
         return hash(tuple(sorted(vars(self).items())))
 
 
-class FakeBackend(AttentionBackend):
-    # --- 功能函数 ---
-    def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
-        return out
-
-
 created = []
 
 
 def fake_backend(backend_name, *, sync=False):
-    class Backend(FakeBackend):
+    base = PrefillAttentionBackend if backend_name.endswith("prefill") else DecodeAttentionBackend
+
+    class Backend(base):
         # --- 构造函数 ---
-        def __init__(self, att_config, build_info):
-            super().__init__(att_config=att_config, build_info=build_info)
+        def __init__(self, role: str, att_config, build_info):
+            super().__init__(role=role, att_config=att_config, build_info=build_info)
             created.append((backend_name, self.att_config.key))
             self.prepared_batches = []
 
@@ -268,10 +274,6 @@ def fake_backend(backend_name, *, sync=False):
         @property
         def name(self) -> str:
             return backend_name
-
-        @property
-        def phase(self) -> str:
-            return backend_name.rsplit("_", 1)[1]
 
         @property
         def requires_cpu_cache_sync(self) -> bool:
@@ -282,6 +284,9 @@ def fake_backend(backend_name, *, sync=False):
             self.prepared_batches.append(infer_state)
             return FakeAttMetadata(backend=self.name, batch=infer_state)
 
+        def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
+            return out
+
     return Backend
 
 
@@ -289,13 +294,8 @@ FakePrefill = fake_backend("fake_prefill")
 FakeDecode = fake_backend("fake_decode", sync=True)
 
 
-def test_concrete_backend_must_define_name_and_phase():
-    class MissingName(AttentionBackend):
-        # --- 属性 ---
-        @property
-        def phase(self) -> str:
-            return "prefill"
-
+def test_concrete_backend_must_define_name():
+    class MissingName(PrefillAttentionBackend):
         # --- 功能函数 ---
         def create_att_metadata(self, infer_state):
             return None
@@ -304,17 +304,13 @@ def test_concrete_backend_must_define_name_and_phase():
             return out
 
     with pytest.raises(TypeError, match="abstract method name"):
-        MissingName(object(), build_info=build_info())
+        MissingName(role="main", att_config=object(), build_info=build_info())
 
-    class Ready(AttentionBackend):
+    class Ready(PrefillAttentionBackend):
         # --- 属性 ---
         @property
         def name(self) -> str:
             return "ready_prefill"
-
-        @property
-        def phase(self) -> str:
-            return "prefill"
 
         # --- 功能函数 ---
         def create_att_metadata(self, infer_state):
@@ -323,9 +319,10 @@ def test_concrete_backend_must_define_name_and_phase():
         def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
             return out
 
-    backend = Ready(object(), build_info=build_info())
+    backend = Ready(role="main", att_config=object(), build_info=build_info())
     assert backend.name == "ready_prefill"
-    assert backend.phase == "prefill"
+    assert isinstance(backend, PrefillAttentionBackend)
+    assert backend.role == "main"
     assert backend.requires_cpu_cache_sync is False
 
 

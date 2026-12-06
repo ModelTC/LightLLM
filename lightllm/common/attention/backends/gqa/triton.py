@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
@@ -104,7 +108,7 @@ def _check_inputs(att_config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
     assert (att_inputs.alibi_slopes is not None) == att_config.has_alibi, "alibi_slopes must match has_alibi"
 
 
-class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMetadata, GQAAttInputs]):
+class TritonGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonGQAPrefillMetadata, GQAAttInputs]):
     # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
@@ -115,10 +119,6 @@ class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMet
     @property
     def name(self) -> str:
         return "triton_gqa_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonGQAPrefillMetadata:
@@ -224,7 +224,7 @@ class TritonGQAPrefillBackend(AttentionBackend[GQAAttConfig, TritonGQAPrefillMet
         return out
 
 
-class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetadata, GQAAttInputs]):
+class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecodeMetadata, GQAAttInputs]):
     # --- 类方法 ---
     @classmethod
     def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
@@ -243,8 +243,8 @@ class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetad
                 raise NotImplementedError("sliding_window is not supported by the MHA decode kernel")
 
     # --- 构造函数 ---
-    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
+    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
         self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
 
@@ -252,10 +252,6 @@ class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetad
     @property
     def name(self) -> str:
         return "triton_gqa_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonGQADecodeMetadata:

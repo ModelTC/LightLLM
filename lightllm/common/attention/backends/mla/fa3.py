@@ -8,7 +8,11 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from ..gqa.fa3 import (
     FA3DecodeMetadata,
     build_fa3_decode_metadata,
@@ -38,7 +42,7 @@ class FA3MLAPrefillMetadata:
     max_seqlen_k: int
 
 
-class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMetadata, MLAPrefillAttInputs]):
+class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMetadata, MLAPrefillAttInputs]):
     # --- 类方法 ---
     @classmethod
     def check_runtime_available(cls, att_config: MLAPrefillAttConfig) -> None:
@@ -53,10 +57,6 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMe
     @property
     def name(self) -> str:
         return "fa3_mla_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     @property
     def requires_cpu_cache_sync(self) -> bool:
@@ -102,7 +102,7 @@ class FA3MLAPrefillBackend(AttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMe
         return out
 
 
-class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata, MLADecodeAttInputs]):
+class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata, MLADecodeAttInputs]):
     # --- 类方法 ---
     @classmethod
     def check_runtime_available(cls, att_config: MLADecodeAttConfig) -> None:
@@ -114,8 +114,8 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
         raise_unless_available(*_validate_fa3())
 
     # --- 构造函数 ---
-    def __init__(self, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
+    def __init__(self, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
         # The latent cache is paged like an unquantized GQA cache.
         self.page_size = build_info.page_size
         self._max_seq_len = build_info.max_seq_len
@@ -128,10 +128,6 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
     @property
     def name(self) -> str:
         return "fa3_mla_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     @property
     def requires_cpu_cache_sync(self) -> bool:

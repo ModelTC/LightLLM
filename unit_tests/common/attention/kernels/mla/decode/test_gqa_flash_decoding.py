@@ -53,7 +53,7 @@ def test_gqa_flash_decoding(batch, seqlen, heads, nope_head, rope_head):
     att_config = MLADecodeAttConfig(
         num_heads=H, kv_lora_rank=D_HEAD, qk_rope_head_dim=ROPE_HEAD, softmax_scale=sm_scale, dtype=dtype
     )
-    backend = TritonMLADecodeBackend(att_config, build_info=build_info())
+    backend = TritonMLADecodeBackend(role="main", att_config=att_config, build_info=build_info())
     # Every request has N_CTX tokens, so the eager tuning length (the average) is N_CTX.
     att_state = backend.create_att_metadata(
         make_infer_state(

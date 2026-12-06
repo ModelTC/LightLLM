@@ -135,7 +135,8 @@ def test_recurrent_decode_reads_each_roles_live_acceptance_index(make_model):
     for model in models:
         role = model.att_state_role
         backend = TritonGDNDecodeBackend(
-            GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16),
+            role=role,
+            att_config=GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16),
             build_info=build_info(max_decode_rows_per_request=3),
         )
         manager.group_backends[role]["decode"] = {backend.att_config: backend}

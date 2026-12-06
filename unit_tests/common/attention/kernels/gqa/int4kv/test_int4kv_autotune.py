@@ -155,7 +155,7 @@ def test_decode_passes_saved_length_to_stage1(monkeypatch):
         kv_quant_group_size=q.shape[2] // kv_scales.k_scale.shape[-1],
     )
     att_inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
-    backend = TritonQuantGQADecodeBackend(att_config, build_info=build_info())
+    backend = TritonQuantGQADecodeBackend(role="main", att_config=att_config, build_info=build_info())
     att_state = backend.create_att_metadata(infer_state)
     infer_state.max_kv_seq_len = 32768
     calls = []

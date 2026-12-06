@@ -25,7 +25,3 @@ class FlashQLAGDNPrefillBackend(TritonGDNPrefillBackend):
     @property
     def name(self) -> str:
         return "flashqla_gdn_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"

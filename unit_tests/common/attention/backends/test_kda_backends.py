@@ -112,6 +112,6 @@ def test_kda_prefill_then_speculative_decode_matches_reference(prefill, replay, 
         mtp_step=mtp_step,
         dynamic=dynamic,
         # A requested FlashKDA runs on every prefill step; "triton" never uses it.
-        prefill_backend=prefill_cls(dataclasses.replace(family.config, prefill_kernel=prefill)),
-        decode_backend=decode_cls(family.config),
+        prefill_backend=prefill_cls(role="main", att_config=dataclasses.replace(family.config, prefill_kernel=prefill)),
+        decode_backend=decode_cls(role="main", att_config=family.config),
     )

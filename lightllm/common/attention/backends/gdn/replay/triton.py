@@ -24,10 +24,6 @@ class ReplayGDNPrefillBackend(TritonGDNPrefillBackend):
     def name(self) -> str:
         return "replay_gdn_prefill"
 
-    @property
-    def phase(self) -> str:
-        return "prefill"
-
     use_ssm_replay = True
 
 
@@ -36,10 +32,6 @@ class ReplayGDNDecodeBackend(TritonGDNDecodeBackend):
     @property
     def name(self) -> str:
         return "replay_gdn_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     use_ssm_replay = True
 

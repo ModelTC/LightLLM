@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backend import (
+    AttentionBackend,
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from .. import GDNAttConfig, GDNAttInputs, _split_qkv
 
 if TYPE_CHECKING:
@@ -65,7 +70,7 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
     # 接受下标由该角色的 recurrent state 持有，每步原地更新。
     indexes = [
         state.mtp_state_index
-        for state in infer_state.att_state_manager.get_bounded_attention_states(infer_state.att_state_role)
+        for state in infer_state.att_state_manager.get_bounded_attention_states(backend.role)
         if getattr(state, "mtp_state_index", None) is not None
         and state.get_state_type().startswith(("gdn", "kda"))
     ]
@@ -135,7 +140,7 @@ def _mtp_conv(att_config: GDNAttConfig, att_inputs: GDNAttInputs, att_metadata: 
     )
 
 
-class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata, GDNAttInputs]):
+class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMetadata, GDNAttInputs]):
     # --- 类方法 ---
     def check_att_config_supported(self, att_config: GDNAttConfig) -> None:
         _check_state(backend=self, att_config=att_config)
@@ -148,8 +153,8 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
         return chunk_gated_delta_rule
 
     # --- 构造函数 ---
-    def __init__(self, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
+    def __init__(self, role: str, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
         # Resolve the chunk kernel at model load so auto-selection can skip unavailable backends.
         try:
             self.chunk_gated_delta_rule = self.load_chunk_kernel()
@@ -160,10 +165,6 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
     @property
     def name(self) -> str:
         return "triton_gdn_prefill"
-
-    @property
-    def phase(self) -> str:
-        return "prefill"
 
     # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
     use_ssm_replay = False
@@ -230,14 +231,14 @@ class TritonGDNPrefillBackend(AttentionBackend[GDNAttConfig, GDNPrefillMetadata,
         return out
 
 
-class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetadata, GDNAttInputs]):
+class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, RecurrentDecodeMetadata, GDNAttInputs]):
     # --- 类方法 ---
     def check_att_config_supported(self, att_config: GDNAttConfig) -> None:
         _check_state(backend=self, att_config=att_config)
 
     # --- 构造函数 ---
-    def __init__(self, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(att_config=att_config, build_info=build_info)
+    def __init__(self, role: str, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(role=role, att_config=att_config, build_info=build_info)
         self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
         self.dynamic_verify = build_info.dynamic_verify
 
@@ -245,10 +246,6 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
     @property
     def name(self) -> str:
         return "triton_gdn_decode"
-
-    @property
-    def phase(self) -> str:
-        return "decode"
 
     # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
     use_ssm_replay = False

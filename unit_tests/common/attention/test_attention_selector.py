@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from lightllm.common.attention import selector
+from lightllm.common.attention.backend import DecodeAttentionBackend, PrefillAttentionBackend
 from lightllm.common.attention.backends.gqa import GQAAttConfig
 from unit_tests.common.attention.build_info import build_info
 
@@ -316,7 +317,8 @@ def test_every_registered_backend_runs_in_the_phase_it_is_registered_for():
                         backend_cls = getattr(import_module(module_name), class_name)
                     except ImportError:
                         continue
-                    assert backend_cls.phase.fget(None) == phase, f"{path} is registered for {phase}"
+                    base = PrefillAttentionBackend if phase == "prefill" else DecodeAttentionBackend
+                    assert issubclass(backend_cls, base), f"{path} is registered for {phase}"
 
 
 def test_a_backend_registered_for_the_other_phase_is_rejected(monkeypatch):

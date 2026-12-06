@@ -118,7 +118,8 @@ def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, pa
     infer_state.b1_cu_kv_seq_len = torch.tensor([0, 4096, 4096 + actual_kv_len], dtype=torch.int32)
     att_config = GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=8, dtype=torch.bfloat16)
     backend = FA3GQADecodeBackend(
-        att_config,
+        role="main",
+        att_config=att_config,
         build_info=build_info(
             page_size=page_size,
             max_seq_len=graph_capacity,

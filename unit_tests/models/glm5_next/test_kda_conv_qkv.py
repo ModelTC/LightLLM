@@ -147,7 +147,9 @@ def test_backend_fused_conv_output_and_state(lengths):
         torch.randn(tokens, heads * 128, **opts) * 0.1,
         torch.randn(tokens, heads, **opts),
     )
-    backend = KDAPrefillBackend(KDAAttConfig(heads, 128, 4, -5.0, torch.bfloat16), build_info=build_info())
+    backend = KDAPrefillBackend(
+        role="main", att_config=KDAAttConfig(heads, 128, 4, -5.0, torch.bfloat16), build_info=build_info()
+    )
     expected_conv, expected_ssm = conv_states.clone(), ssm_states.clone()
     q, k, v = reference(
         projection[:, :channels],

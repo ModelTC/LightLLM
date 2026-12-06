@@ -105,7 +105,7 @@ def test_prefill_backend_state_outlives_step(no_cycle_gc, backend_cls, config, f
     owner.req_manager = SimpleNamespace(req_to_token_indexs=None)
     tensor = torch.arange(4)
     setattr(owner, field, tensor)
-    backend = backend_cls(config, build_info=build_info())
+    backend = backend_cls(role="main", att_config=config, build_info=build_info())
     runtime = _runtime({"prefill": {backend.att_config: backend}})
     owner.att_metadata = runtime.create_att_metadata_by_group(owner)
     att_metadata = owner.att_metadata[backend.att_config]

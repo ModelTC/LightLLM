@@ -147,7 +147,7 @@ def test_prefill(page_size, causal, window, sinks, cached):
         has_sinks=sinks,
     )
     batch = make_batch(token_map, req_ids, lengths, query_lengths, b_ready_cache_len=torch.tensor(ready).cuda())
-    backend = FA3GQAPrefillBackend(att_config, build_info=build_info(page_size=page_size))
+    backend = FA3GQAPrefillBackend(role="main", att_config=att_config, build_info=build_info(page_size=page_size))
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
@@ -180,7 +180,7 @@ def test_fp8_prefill(static_q):
         has_q_scale=static_q,
     )
     batch = make_batch(token_map, req_ids, lengths, query_lengths, b_ready_cache_len=torch.tensor(ready).cuda())
-    backend = FA3GQAPrefillBackend(att_config, build_info=build_info())
+    backend = FA3GQAPrefillBackend(role="main", att_config=att_config, build_info=build_info())
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
@@ -243,7 +243,8 @@ def test_decode_layouts(layout, sinks, page_size):
     att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype, has_sinks=sinks)
     batch = make_batch(token_map, req_ids, lengths)
     backend = FA3GQADecodeBackend(
-        att_config,
+        role="main",
+        att_config=att_config,
         build_info=build_info(
             page_size=page_size, max_decode_rows_per_request=rows_per_request, dynamic_verify=dynamic
         ),
@@ -276,7 +277,8 @@ def test_decode_non_causal(layout, window):
     )
     batch = make_batch(token_map, req_ids, lengths)
     backend = FA3GQADecodeBackend(
-        att_config,
+        role="main",
+        att_config=att_config,
         build_info=build_info(
             page_size=page_size, max_decode_rows_per_request=rows_per_request, dynamic_verify=dynamic
         ),
@@ -311,7 +313,8 @@ def test_fp8_decode_layouts(layout, static_q):
     )
     batch = make_batch(token_map, req_ids, lengths)
     backend = FA3GQADecodeBackend(
-        att_config,
+        role="main",
+        att_config=att_config,
         build_info=build_info(max_decode_rows_per_request=rows_per_request, dynamic_verify=dynamic),
     )
     att_metadata = backend.create_att_metadata(
@@ -332,7 +335,8 @@ def test_fp8_decode_layouts(layout, static_q):
 def test_decode_reuses_the_page_table_per_microbatch():
     token_map = paged_token_map(8, 16, seed=4)
     backend = FA3GQADecodeBackend(
-        GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16),
+        role="main",
+        att_config=GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16),
         build_info=build_info(page_size=16, max_decode_rows_per_request=2, graph_max_kv_seq_len=512),
     )
     manager = AttentionBackendManager()
@@ -366,7 +370,9 @@ def test_decode_reuses_the_page_table_per_microbatch():
 def test_backend_rejects_unsupported_specs():
     with pytest.raises(NotImplementedError, match="FA3 GQA"):
         FA3GQADecodeBackend(
-            GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=512, dtype=torch.bfloat16), build_info=build_info()
+            role="main",
+            att_config=GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=512, dtype=torch.bfloat16),
+            build_info=build_info(),
         )
 
 

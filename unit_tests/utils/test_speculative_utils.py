@@ -87,7 +87,7 @@ def test_triton_mtp_decode_step_builds_group_markers():
     # Fixed-layout speculative decode: three rows per request.
     config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
     att_metadata = TritonGQADecodeBackend(
-        config, build_info=build_info(max_decode_rows_per_request=3)
+        role="main", att_config=config, build_info=build_info(max_decode_rows_per_request=3)
     ).create_att_metadata(infer_state)
 
     assert att_metadata.b_mark_shared_group.cpu().tolist() == [0, 2, 1, 1]

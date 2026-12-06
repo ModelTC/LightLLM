@@ -54,16 +54,18 @@ def test_backends_accept_exactly_their_kv_quant_kinds(backend_classes, supported
         att_config = config(kv_quant=kind, kv_quant_group_size=8 if kind and kind.endswith("group") else None)
         for backend_cls in backend_classes:
             if kind in supported:
-                backend_cls(att_config, build_info=build_info())
+                backend_cls(role="main", att_config=att_config, build_info=build_info())
             else:
                 with pytest.raises(NotImplementedError):
-                    backend_cls(att_config, build_info=build_info())
+                    backend_cls(role="main", att_config=att_config, build_info=build_info())
 
 
 def test_fa3_fp8_rejects_window_and_sinks():
     for fields in (dict(sliding_window=(15, 0)), dict(has_sinks=True), dict(softmax_scale=1.0)):
         with pytest.raises(NotImplementedError, match="FP8"):
-            FA3GQADecodeBackend(config(kv_quant="fp8_per_head", **fields), build_info=build_info())
+            FA3GQADecodeBackend(
+                role="main", att_config=config(kv_quant="fp8_per_head", **fields), build_info=build_info()
+            )
 
 
 def test_fa3_fp8_needs_a_bf16_model():
@@ -73,8 +75,8 @@ def test_fa3_fp8_needs_a_bf16_model():
     )
     for backend_cls in (FA3GQAPrefillBackend, FA3GQADecodeBackend):
         with pytest.raises(NotImplementedError, match="BF16 model"):
-            backend_cls(att_config, build_info=build_info())
-    FA3GQADecodeBackend(config(kv_quant="fp8_per_head"), build_info=build_info())
+            backend_cls(role="main", att_config=att_config, build_info=build_info())
+    FA3GQADecodeBackend(role="main", att_config=config(kv_quant="fp8_per_head"), build_info=build_info())
 
 
 # ---- numerics on GPU ----
@@ -159,7 +161,9 @@ def test_triton_group_quant_matches_dequantized_reference(bits, prefill):
     k, v, scales, k_ref, v_ref = group_cache(bits)
     token_map = torch.randperm(3 * CAP, device="cuda", dtype=torch.int32, generator=gen(0)).view(3, CAP)
     backend_cls = TritonQuantGQAPrefillBackend if prefill else TritonQuantGQADecodeBackend
-    backend = backend_cls(config(kv_quant=f"int{bits}_group", kv_quant_group_size=8), build_info=build_info())
+    backend = backend_cls(
+        role="main", att_config=config(kv_quant=f"int{bits}_group", kv_quant_group_size=8), build_info=build_info()
+    )
     att_metadata = backend.create_att_metadata(
         configure_infer_state(
             make_batch(token_map, prefill=prefill), attention_backend_manager=AttentionBackendManager()
@@ -196,7 +200,8 @@ def test_fa3_fp8_per_head_matches_dequantized_reference(static_q, prefill):
     batch = make_batch(token_map, prefill=prefill)
     backend_cls = FA3GQAPrefillBackend if prefill else FA3GQADecodeBackend
     backend = backend_cls(
-        config(kv_quant="fp8_per_head", has_q_scale=static_q),
+        role="main",
+        att_config=config(kv_quant="fp8_per_head", has_q_scale=static_q),
         build_info=build_info(page_size=16, max_seq_len=CAP, max_decode_rows=3),
     )
     # An FP8 cache runs with single-token pages.
@@ -245,7 +250,11 @@ def test_quant_triton_rejects_non_causal_layers(prefill):
     # A non-causal (block-draft) layer must be rejected, not run causally over the int8 cache.
     backend_cls = TritonQuantGQAPrefillBackend if prefill else TritonQuantGQADecodeBackend
     with pytest.raises(NotImplementedError, match="causal"):
-        backend_cls(config(kv_quant="int8_group", kv_quant_group_size=8, causal=False), build_info=build_info())
+        backend_cls(
+            role="main",
+            att_config=config(kv_quant="int8_group", kv_quant_group_size=8, causal=False),
+            build_info=build_info(),
+        )
 
 
 @cuda
@@ -255,7 +264,7 @@ def test_unquantized_triton_rejects_a_quantized_cache(prefill):
     k, v, _, _, _ = group_cache(8)
     token_map = torch.randperm(3 * CAP, device="cuda", dtype=torch.int32, generator=gen(0)).view(3, CAP)
     backend_cls = TritonGQAPrefillBackend if prefill else TritonGQADecodeBackend
-    backend = backend_cls(config(), build_info=build_info())
+    backend = backend_cls(role="main", att_config=config(), build_info=build_info())
     att_metadata = backend.create_att_metadata(make_batch(token_map, prefill=prefill))
     q = queries(prefill)
     with pytest.raises(AssertionError, match="KV cache of q's dtype"):

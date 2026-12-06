@@ -96,7 +96,9 @@ def kda_att_config(
 class KDAAttention:
     """A KDA layer's attention outside a model: the set-up backends its layer group uses."""
 
-    def __init__(self, att_config, *, max_decode_rows_per_request: int = 1, dynamic_verify: bool = False):
+    def __init__(
+        self, att_config, *, role: str = "main", max_decode_rows_per_request: int = 1, dynamic_verify: bool = False
+    ):
         from lightllm.common.attention.backends.kda.native.flashkda import (
             FlashKDAPrefillBackend,
         )
@@ -124,7 +126,7 @@ class KDAAttention:
             # auto uses FlashKDA only when this process can run it, matching selector fallback.
             # The constructor runs the config check; the machine check stays on the class.
             try:
-                flash_cls(att_config=att_config, build_info=build_info())
+                flash_cls(role="main", att_config=att_config, build_info=build_info())
                 flash_cls.check_runtime_available(att_config=att_config)
             except (NotImplementedError, ImportError, OSError, RuntimeError):
                 prefill_cls = triton_cls
@@ -136,7 +138,8 @@ class KDAAttention:
         }
         info = build_info(max_decode_rows_per_request=max_decode_rows_per_request, dynamic_verify=dynamic_verify)
         self.backends = {
-            phase: backend_cls(att_config=att_config, build_info=info) for phase, backend_cls in backend_classes.items()
+            phase: backend_cls(role=role, att_config=att_config, build_info=info)
+            for phase, backend_cls in backend_classes.items()
         }
         self.flash_kda_fwd = getattr(self.backends["prefill"], "flash_kda_fwd", None)
 
