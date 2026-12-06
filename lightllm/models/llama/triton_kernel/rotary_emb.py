@@ -26,6 +26,7 @@ def _rotary_kernel(
     HAS_K: tl.constexpr,
     BLOCK_HEAD: tl.constexpr,
     BLOCK_SEQ: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
     BLOCK_DMODEL: tl.constexpr,
 ):
     cur_head_index = tl.program_id(0)
@@ -35,7 +36,10 @@ def _rotary_kernel(
     cur_seq_range = cur_seq_index * BLOCK_SEQ + tl.arange(0, BLOCK_SEQ)
 
     dim_range0 = tl.arange(0, BLOCK_DMODEL // 2)
-    dim_range1 = tl.arange(BLOCK_DMODEL // 2, BLOCK_DMODEL)
+    # Split at the logical half, not the padded block's half.
+    dim_range1 = dim_range0 + ROTARY_DIM // 2
+    cos_sin_mask = (cur_seq_range[:, None, None] < max_total_len) & (dim_range0[None, None, :] < ROTARY_DIM // 2)
+    q_mask = cos_sin_mask & (cur_head_range[None, :, None] < HEAD_Q)
 
     off_q0 = (
         cur_seq_range[:, None, None] * stride_qbs
@@ -52,29 +56,26 @@ def _rotary_kernel(
 
     q0 = tl.load(
         Q + off_q0,
-        mask=(cur_seq_range[:, None, None] < max_total_len) & (cur_head_range[None, :, None] < HEAD_Q),
+        mask=q_mask,
         other=0.0,
     )
     q1 = tl.load(
         Q + off_q1,
-        mask=(cur_seq_range[:, None, None] < max_total_len) & (cur_head_range[None, :, None] < HEAD_Q),
+        mask=q_mask,
         other=0.0,
     )
 
-    cos = tl.load(Cos + off_dimcos_sin, mask=cur_seq_range[:, None, None] < max_total_len, other=0.0)
-    sin = tl.load(Sin + off_dimcos_sin, mask=cur_seq_range[:, None, None] < max_total_len, other=0.0)
+    cos = tl.load(Cos + off_dimcos_sin, mask=cos_sin_mask, other=0.0)
+    sin = tl.load(Sin + off_dimcos_sin, mask=cos_sin_mask, other=0.0)
 
     out0 = q0 * cos - q1 * sin
     out1 = q0 * sin + q1 * cos
 
-    tl.store(
-        Q + off_q0, out0, mask=(cur_seq_range[:, None, None] < max_total_len) & (cur_head_range[None, :, None] < HEAD_Q)
-    )
-    tl.store(
-        Q + off_q1, out1, mask=(cur_seq_range[:, None, None] < max_total_len) & (cur_head_range[None, :, None] < HEAD_Q)
-    )
+    tl.store(Q + off_q0, out0, mask=q_mask)
+    tl.store(Q + off_q1, out1, mask=q_mask)
 
     if HAS_K:
+        k_mask = cos_sin_mask & (cur_head_range[None, :, None] < HEAD_K)
         off_k0 = (
             cur_seq_range[:, None, None] * stride_kbs
             + cur_head_range[None, :, None] * stride_kh
@@ -90,16 +91,16 @@ def _rotary_kernel(
 
         k0 = tl.load(
             K + off_k0,
-            mask=(cur_seq_range[:, None, None] < max_total_len) & (cur_head_range[None, :, None] < HEAD_K),
+            mask=k_mask,
             other=0.0,
         )
         k1 = tl.load(
             K + off_k1,
-            mask=(cur_seq_range[:, None, None] < max_total_len) & (cur_head_range[None, :, None] < HEAD_K),
+            mask=k_mask,
             other=0.0,
         )
-        cos = tl.load(Cos + off_dimcos_sin, mask=cur_seq_range[:, None, None] < max_total_len, other=0.0)
-        sin = tl.load(Sin + off_dimcos_sin, mask=cur_seq_range[:, None, None] < max_total_len, other=0.0)
+        cos = tl.load(Cos + off_dimcos_sin, mask=cos_sin_mask, other=0.0)
+        sin = tl.load(Sin + off_dimcos_sin, mask=cos_sin_mask, other=0.0)
 
         out_k0 = k0 * cos - k1 * sin
         out_k1 = k0 * sin + k1 * cos
@@ -107,12 +108,12 @@ def _rotary_kernel(
         tl.store(
             K + off_k0,
             out_k0,
-            mask=(cur_seq_range[:, None, None] < max_total_len) & (cur_head_range[None, :, None] < HEAD_K),
+            mask=k_mask,
         )
         tl.store(
             K + off_k1,
             out_k1,
-            mask=(cur_seq_range[:, None, None] < max_total_len) & (cur_head_range[None, :, None] < HEAD_K),
+            mask=k_mask,
         )
     return
 
@@ -124,6 +125,7 @@ def rotary_emb_fwd(q, k, cos, sin, partial_rotary_factor=1.0):
     head_num_q = q.shape[1]
     head_num_k = k.shape[1] if has_k else 0
     head_dim = int(q.shape[2] * partial_rotary_factor)
+    assert 0 < head_dim <= q.shape[2] and head_dim % 2 == 0, "rotary dimension must be positive, even and <= head size"
     assert q.shape[0] == cos.shape[0] and q.shape[0] == sin.shape[0], f"q shape {q.shape} cos shape {cos.shape}"
     if has_k:
         assert k.shape[0] == cos.shape[0] and k.shape[0] == sin.shape[0], f"k shape {k.shape} cos shape {cos.shape}"
@@ -157,7 +159,8 @@ def rotary_emb_fwd(q, k, cos, sin, partial_rotary_factor=1.0):
         HAS_K=has_k,
         BLOCK_HEAD=BLOCK_HEAD,
         BLOCK_SEQ=BLOCK_SEQ,
-        BLOCK_DMODEL=head_dim,
+        ROTARY_DIM=head_dim,
+        BLOCK_DMODEL=triton.next_power_of_2(head_dim),
         num_warps=num_warps,
         num_stages=1,
     )
