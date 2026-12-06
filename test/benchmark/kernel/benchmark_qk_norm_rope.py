@@ -20,13 +20,17 @@ GPU correctness and performance are pending until actually measured: the script
 does not ship performance results or imply an end-to-end improvement. JSON
 validation statuses start as pending and change only after a successful run.
 
-Each sample times ONE computation with CUDA events. Input restoration happens
-before the start event, including for graph replay; a graph contains computation
-only. Thus repeated calls always consume the same unnormalized, unrotated input.
-Reported intervals include device-side idle gaps between eager kernel launches,
-but exclude input restoration and synchronization after the stop event. Resets
-warm the input cache equally for both providers. This is a hot-input operator
-benchmark, not an end-to-end service throughput measurement.
+Each sample times ONE computation with CUDA events. For graph mode, start/stop
+are external event nodes INSIDE the captured graph, surrounding computation;
+Python's graph submission latency is outside that interval. PyTorch 2.8+ uses
+Event(external=True); older versions use CUDA's equivalent driver API. Eager
+intervals include device-side idle gaps during Python/kernel/event submission.
+Input restoration happens before graph replay or the eager start event, so
+every call consumes the same unnormalized, unrotated input. Neither reset nor
+post-computation synchronization is timed. Resets warm the input cache equally
+for both providers. Event instrumentation still has overhead/resolution limits
+for very short kernels. This is a hot-input operator benchmark, not an end-to-end
+service throughput measurement.
 
 The default kv_slice layout models Qwen3 dense: a contiguous Q projection and
 K sliced from the separate KV projection. The optional split layout models Q
@@ -36,6 +40,7 @@ or profiler range, and again for graph replay.
 """
 
 import argparse
+import ctypes
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -128,7 +133,12 @@ def metadata(torch, triton, args):
         "dirty": bool(status) if status is not None else None,
         "git_status": status,
         "arguments": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
-        "timing": "CUDA event interval for one computation; reset before start event; graph captures computation only",
+        "timing_version": 2,
+        "timing": {
+            "graph": "external event nodes captured around computation; excludes host graph submission and reset",
+            "eager": "host-submitted CUDA events around computation; includes Python/kernel/event submission gaps",
+            "sample": "one computation per sample; input reset before measured interval; no overhead subtraction",
+        },
         "cache_state": "hot input after copy_ reset; no explicit L2 flush",
         "baseline": "qk_rmsnorm_fused_forward(fp32_multiply=False) + rotary_emb_fwd(partial_rotary_factor=1.0)",
         "implementation": {
@@ -204,20 +214,73 @@ def check_output(torch, actual, expected, dtype_name):
     return {"passed": True, "rtol": tolerance[0], "atol": tolerance[1], **errors}
 
 
+class CapturedRunner:
+    """Keep the graph and its timestamp events alive across every replay."""
+
+    def __init__(self, graph, start, stop, event_backend):
+        self.graph = graph
+        self.start = start
+        self.stop = stop
+        self.event_backend = event_backend
+
+    def __call__(self):
+        self.graph.replay()
+
+
+def graph_timing_events(torch):
+    """Use real event-record graph nodes, also on PyTorch 2.7 / CUDA 11.8."""
+    try:
+        start = torch.cuda.Event(enable_timing=True, external=True)
+        stop = torch.cuda.Event(enable_timing=True, external=True)
+        return start, stop, lambda event, stream: event.record(stream), "torch_external"
+    except TypeError:
+        # external= was added in PyTorch 2.8. CUDA 11.8 already supports
+        # cuEventRecordWithFlags(CU_EVENT_RECORD_EXTERNAL); use it without
+        # requiring an environment upgrade or another Python dependency.
+        # CUDA documents runtime/driver event and stream handle interchange:
+        # https://docs.nvidia.com/cuda/archive/11.8.0/cuda-runtime-api/group__CUDART__DRIVER.html
+        start = torch.cuda.Event(enable_timing=True)
+        stop = torch.cuda.Event(enable_timing=True)
+        try:
+            driver = ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
+            record_external = driver.cuEventRecordWithFlags
+        except (OSError, AttributeError) as error:
+            raise RuntimeError(
+                "Graph timing needs PyTorch Event(external=True) or CUDA cuEventRecordWithFlags; "
+                "use a supported CUDA driver/PyTorch version or --mode eager."
+            ) from error
+        record_external.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+        record_external.restype = ctypes.c_int
+
+        def record(event, stream):
+            # Only called DURING capture. Events are initialized via normal
+            # record() beforehand, so cuda_event is a valid, PyTorch-owned handle.
+            code = record_external(event.cuda_event, stream.cuda_stream, 0x1)  # CU_EVENT_RECORD_EXTERNAL
+            if code:
+                raise RuntimeError(f"cuEventRecordWithFlags(CU_EVENT_RECORD_EXTERNAL) failed: CUDA error {code}")
+
+        return start, stop, record, "cuda_driver_external"
+
+
 def capture_runner(torch, reset, function):
+    start, stop, record, event_backend = graph_timing_events(torch)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         reset()
         function()
+        # Materialize both event handles outside capture (required by the
+        # driver fallback), and complete the warmup before recording the graph.
+        start.record(stream)
+        stop.record(stream)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
+        record(start, stream)
         function()
+        record(stop, stream)
     torch.cuda.current_stream().wait_stream(stream)
-    # The bound method keeps the graph alive. Its Q/K buffers are the same ones
-    # reset() restores before every replay, outside the measured interval.
-    return graph.replay
+    return CapturedRunner(graph, start, stop, event_backend)
 
 
 def distribution(samples):
@@ -241,14 +304,19 @@ def distribution(samples):
 
 
 def time_runners(torch, reset, runners, args):
-    events = {name: (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for name in runners}
+    events = {
+        name: (runner.start, runner.stop)
+        if isinstance(runner, CapturedRunner)
+        else (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        for name, runner in runners.items()
+    }
     for name, runner in runners.items():
         for _ in range(args.warmup):
             reset()
             runner()
-        # Materialize each event before collecting samples.
-        for event in events[name]:
-            event.record()
+        if not isinstance(runner, CapturedRunner):
+            for event in events[name]:
+                event.record()
     torch.cuda.synchronize()
     samples = {name: [] for name in runners}
     names = list(runners)
@@ -257,10 +325,20 @@ def time_runners(torch, reset, runners, args):
         for name in names if index % 2 == 0 else names[::-1]:
             start, stop = events[name]
             reset()
-            start.record()
-            runners[name]()
-            stop.record()
-            stop.synchronize()
+            runner = runners[name]
+            if isinstance(runner, CapturedRunner):
+                # Do not record timestamps from Python around replay: the GPU
+                # can otherwise idle between those host API submissions. The
+                # graph records its own timestamps without host intervention.
+                runner()
+                # Synchronize the replay stream before reading timestamps; this
+                # also avoids observing an event's previous replay occurrence.
+                torch.cuda.current_stream().synchronize()
+            else:
+                start.record()
+                runner()
+                stop.record()
+                stop.synchronize()
             samples[name].append(start.elapsed_time(stop) * 1000.0)
     return {name: distribution(values) for name, values in samples.items()}
 
@@ -335,6 +413,13 @@ def main():
                                 runner()
                                 graph_checks[name] = check_output(torch, (q, k), expected, dtype_name)
                         result = {**case, "mode": mode, "correctness": check, "graph_correctness": graph_checks}
+                        result["timing_method"] = (
+                            "graph_internal_external_events" if mode == "graph" else "eager_host_submitted_events"
+                        )
+                        if mode == "graph":
+                            result["graph_event_backend"] = {
+                                name: runner.event_backend for name, runner in runners.items()
+                            }
                         if args.profile:
                             profile_runner(torch, reset, runners[args.provider], args)
                             result["profile"] = {"provider": args.provider, "iterations": args.profile_iterations}

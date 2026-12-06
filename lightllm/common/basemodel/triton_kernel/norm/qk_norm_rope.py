@@ -27,32 +27,38 @@ def _qk_rmsnorm_rope_kernel(
 ):
     row = tl.program_id(0)
     head = tl.program_id(1)
-    cols = tl.arange(0, HEAD_DIM)
+    half_cols = tl.arange(0, HEAD_DIM // 2)
     if head < Q_HEADS:
-        ptrs = Q + row * stride_q_row + (head * HEAD_DIM + cols) * stride_q_col
-        weight = tl.load(WQ + cols)
+        head_ptr = Q + row * stride_q_row + head * HEAD_DIM * stride_q_col
+        stride_col = stride_q_col
+        weight_ptr = WQ
     else:
-        ptrs = K + row * stride_k_row + ((head - Q_HEADS) * HEAD_DIM + cols) * stride_k_col
-        weight = tl.load(WK + cols)
+        head_ptr = K + row * stride_k_row + (head - Q_HEADS) * HEAD_DIM * stride_k_col
+        stride_col = stride_k_col
+        weight_ptr = WK
 
-    x = tl.load(ptrs).to(tl.float32)
-    variance = tl.sum(x * x, axis=0) / HEAD_DIM
+    # Each lane owns matching RoPE halves, avoiding gathers and the layout
+    # conversions between HEAD_DIM and HEAD_DIM // 2 tensors.
+    low_ptrs = head_ptr + half_cols * stride_col
+    high_ptrs = low_ptrs + (HEAD_DIM // 2) * stride_col
+    low = tl.load(low_ptrs).to(tl.float32)
+    high = tl.load(high_ptrs).to(tl.float32)
+    variance = (tl.sum(low * low, axis=0) + tl.sum(high * high, axis=0)) / HEAD_DIM
     rstd = 1 / tl.sqrt(variance + eps)
     # Match qk_rmsnorm_fused_forward(fp32_multiply=False), including the
     # rounding before multiplying the learned weight and before applying RoPE.
-    normalized = (x * rstd).to(Q.dtype.element_ty)
-    normalized = (normalized * weight).to(Q.dtype.element_ty)
+    low = (low * rstd).to(Q.dtype.element_ty)
+    high = (high * rstd).to(Q.dtype.element_ty)
+    weight_low = tl.load(weight_ptr + half_cols)
+    weight_high = tl.load(weight_ptr + half_cols + HEAD_DIM // 2)
+    low = (low * weight_low).to(Q.dtype.element_ty)
+    high = (high * weight_high).to(Q.dtype.element_ty)
 
-    half_cols = tl.arange(0, HEAD_DIM // 2)
-    low = tl.gather(normalized, half_cols, axis=0)
-    high = tl.gather(normalized, half_cols + HEAD_DIM // 2, axis=0)
     cos = tl.load(Cos + row * stride_cos_row + half_cols * stride_cos_col)
     sin = tl.load(Sin + row * stride_sin_row + half_cols * stride_sin_col)
     # Keep the operand order and dtype of rotary_emb_fwd for both halves.
     out_low = low * cos - high * sin
     out_high = low * sin + high * cos
-    low_ptrs = tl.gather(ptrs, half_cols, axis=0)
-    high_ptrs = tl.gather(ptrs, half_cols + HEAD_DIM // 2, axis=0)
     tl.store(low_ptrs, out_low)
     tl.store(high_ptrs, out_high)
 
@@ -114,6 +120,8 @@ def qk_rmsnorm_rope_forward(
         eps,
         Q_HEADS=q.shape[1] // head_dim,
         HEAD_DIM=head_dim,
-        num_warps=4,
+        # Supported heads contain at most 128 pairs; a single warp keeps the
+        # reductions and both halves local without cross-warp communication.
+        num_warps=1,
     )
     return q, k
