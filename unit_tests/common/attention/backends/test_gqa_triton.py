@@ -51,10 +51,11 @@ def reference(q, k, v, token_map, req_ids, lengths, ready, window):
     return torch.cat(outputs)
 
 
-def _decode_backend() -> TritonGQADecodeBackend:
+def _decode_backend(**capacities) -> TritonGQADecodeBackend:
     """A decode backend for building attention state; Triton decode state does not depend on the AttConfig."""
     return TritonGQADecodeBackend(
-        GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16), build_info=build_info()
+        GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16),
+        build_info=build_info(**capacities),
     )
 
 
@@ -139,11 +140,10 @@ def test_decode_graph_built_from_the_step(q_heads, kv_heads, allocator):
     token_map = torch.randperm(2 * 512, device="cuda", dtype=torch.int32).view(2, 512)
     owner.req_manager = SimpleNamespace(req_to_token_indexs=token_map)
     att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=torch.bfloat16)
-    backend = TritonGQADecodeBackend(att_config, build_info=build_info())
+    backend = TritonGQADecodeBackend(att_config, build_info=build_info(graph_max_kv_seq_len=512))
     # As in the serving decode path, the capture flag is set before the attention state are built and
     # capture raises max_kv_seq_len to the graph capacity only afterwards.
     owner.graph_mode = GraphMode.CAPTURE
-    owner.cuda_graph_max_kv_seq_len = 512
     att_metadata = backend.create_att_metadata(owner)
     owner.max_kv_seq_len = 512
     q = torch.randn(2, q_heads, 64, device="cuda", dtype=torch.bfloat16)
@@ -209,7 +209,7 @@ def test_graph_decode_bounds_lengths_by_capacity():
     lengths = torch.tensor([33, 17], device="cuda", dtype=torch.int32)
     req_ids = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
     token_map = torch.zeros(2, 512, device="cuda", dtype=torch.int32)
-    backend = _decode_backend()
+    backend = _decode_backend(graph_max_kv_seq_len=512)
     eager = backend.create_att_metadata(make_batch(token_map, req_ids, lengths))
     graph = backend.create_att_metadata(make_batch(token_map, req_ids, lengths, cuda_graph_max_kv_seq_len=512))
     assert (eager.kv_seq_len_bound, eager.max_kv_seq_len) == (33, 33)
@@ -268,10 +268,8 @@ def test_speculative_decode_rows_share_request_kv(q_heads, kv_heads, window, hea
     kv = torch.randn(8 * 512, 2 * kv_heads, head_dim, device="cuda", dtype=torch.bfloat16)
     k, v = kv[:, :kv_heads], kv[:, kv_heads:]
     q = torch.randn(6, q_heads, head_dim, device="cuda", dtype=torch.bfloat16)
-    batch = make_batch(
-        token_map, req_ids, lengths, b1_cu_kv_seq_len=None, max_decode_rows_per_request=2, pad_req_idx=pad
-    )
-    att_metadata = _decode_backend().create_att_metadata(batch)
+    batch = make_batch(token_map, req_ids, lengths, b1_cu_kv_seq_len=None, pad_req_idx=pad)
+    att_metadata = _decode_backend(max_decode_rows_per_request=2).create_att_metadata(batch)
     assert att_metadata.b_mark_shared_group.cpu().tolist() == [0, 2, 0, 2, 1, 1]
     att_config = GQAAttConfig(
         num_heads=q_heads, num_kv_heads=kv_heads, head_dim=head_dim, dtype=torch.bfloat16, sliding_window=window

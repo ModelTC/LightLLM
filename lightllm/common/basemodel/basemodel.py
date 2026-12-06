@@ -43,7 +43,7 @@ from lightllm.utils.torch_memory_saver_utils import (
     TorchMemorySaverWrapper,
     MemoryTag,
 )
-from lightllm.common.attention.manager import AttentionBackendManager, decode_row_capacity
+from lightllm.common.attention.manager import AttentionBackendManager
 
 if TYPE_CHECKING:
     from easydict import EasyDict
@@ -481,35 +481,8 @@ class TpPartBaseModel:
         return infer_state
 
     def _prepare_attention_step(self, infer_state: InferStateInfo) -> None:
-        infer_state.page_size = self.args.page_size
-        infer_state.model_max_seq_len = self.max_seq_length
-        infer_state.max_cuda_graph_batch_size = self.graph_max_batch_size
-        infer_state.max_decode_rows = decode_row_capacity(
-            running_max_req_size=self.args.running_max_req_size,
-            mtp_step=self.args.mtp_step,
-            tp_world_size=self.tp_world_size_,
-            enable_tpsp_mix_mode=self.args.enable_tpsp_mix_mode,
-            graph_max_batch_size=self.graph_max_batch_size,
-        )
-        infer_state.diverse_decode = self.args.diverse_mode
-        if infer_state.uses_cuda_graph:
-            if self.graph_max_len_in_batch is None:
-                raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
-            infer_state.cuda_graph_max_kv_seq_len = self.graph_max_len_in_batch
-        if not infer_state.is_prefill:
-            rows = self.mtp_manager.get_decode_tokens_per_request(self.is_mtp_draft_model)
-            infer_state.max_decode_rows_per_request = rows
-            infer_state.is_dynamic_verify = rows > 1 and not self.is_mtp_draft_model and self.args.mtp_dynamic_verify
-            if rows > 1:
-                infer_state.req_to_mtp_state_index = next(
-                    (
-                        state.mtp_state_index
-                        for state in self.att_state_manager.get_bounded_attention_states(infer_state.att_state_role)
-                        if getattr(state, "mtp_state_index", None) is not None
-                        and state.get_state_type().startswith(("gdn", "kda"))
-                    ),
-                    None,
-                )
+        if infer_state.uses_cuda_graph and self.graph_max_len_in_batch is None:
+            raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
 
     def _attach_microbatch_overlap_att_metadata(
         self, infer_state: InferStateInfo, infer_state1: InferStateInfo

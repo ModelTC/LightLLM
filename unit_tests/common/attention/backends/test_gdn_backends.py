@@ -113,8 +113,11 @@ def test_gdn_prefill_then_speculative_decode_matches_reference(prefill, replay, 
         replay=replay,
         mtp_step=mtp_step,
         dynamic=dynamic,
-        prefill_backend=prefill_cls(family.config),
-        decode_backend=decode_cls(family.config),
+        prefill_backend=prefill_cls(family.config, build_info=build_info()),
+        decode_backend=decode_cls(
+            family.config,
+            build_info=build_info(max_decode_rows_per_request=mtp_step + 1, dynamic_verify=dynamic),
+        ),
     )
 
 

@@ -124,7 +124,9 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
         max_seq_length=8,
         graph_max_batch_size=1,
         graph_max_len_in_batch=8,
-        mtp_manager=SimpleNamespace(get_decode_draft_step=lambda is_draft: 0),
+        mtp_manager=SimpleNamespace(
+            get_decode_draft_step=lambda is_draft: 0, get_decode_tokens_per_request=lambda is_draft: 1
+        ),
     )
     layer = LlamaTransformerLayerInfer.__new__(LlamaTransformerLayerInfer)
     layer.layer_num_ = logical_layer_id

@@ -180,6 +180,7 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
         super().__init__(att_config=att_config, build_info=build_info)
         # Only the int8 decode kernel has a diverse-sampling variant.
         self.diverse = build_info.diverse_mode and att_config.kv_quant == "int8_group"
+        self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
 
     # --- 属性 ---
     @property
@@ -203,13 +204,17 @@ class TritonQuantGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonQuantGQAD
             # A one-row group has no cross-request prefix sharing to accelerate.
             b_shared_seq_len = torch.where(b_mark_shared_group == 1, 0, infer_state.b_shared_seq_len)
 
+        if infer_state.uses_cuda_graph:
+            bound = self.graph_max_kv_seq_len
+            if bound is None:
+                raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
+        else:
+            bound = infer_state.max_kv_seq_len
         return TritonQuantGQADecodeMetadata(
             req_to_token_indexs=infer_state.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             b_seq_len=infer_state.b_seq_len,
-            kv_seq_len_bound=(
-                infer_state.cuda_graph_max_kv_seq_len if infer_state.uses_cuda_graph else infer_state.max_kv_seq_len
-            ),
+            kv_seq_len_bound=bound,
             max_kv_seq_len=infer_state.max_kv_seq_len,
             b_shared_seq_len=b_shared_seq_len,
             b_mark_shared_group=b_mark_shared_group,

@@ -6,7 +6,6 @@ from typing import Any, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBuildInfo
 from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttInputs
 from lightllm.common.attention.manager import (
     AttentionBackendManager,
@@ -15,16 +14,9 @@ from lightllm.common.attention.manager import (
 from unit_tests.common.attention.build_info import build_info
 
 
-def init_backend(backend_cls, att_config, infer_state):
-    """A backend built with the capacities recorded on the step, as register_backends builds one."""
-    info = AttentionBuildInfo(
-        page_size=infer_state.page_size or 1,
-        max_seq_len=infer_state.model_max_seq_len or 1,
-        graph_max_batch_size=infer_state.max_cuda_graph_batch_size or 1,
-        diverse_mode=bool(getattr(infer_state, "diverse_decode", False)),
-        max_decode_rows=infer_state.max_decode_rows or infer_state.max_cuda_graph_batch_size or 1,
-    )
-    return backend_cls(att_config=att_config, build_info=info)
+def init_backend(backend_cls, att_config, **capacities):
+    """A backend built with these capacities, as register_backends builds one."""
+    return backend_cls(att_config=att_config, build_info=build_info(**capacities))
 
 
 def shared_workspace(backend, infer_state) -> Optional[torch.Tensor]:
@@ -86,13 +78,6 @@ class ModelAttentionRunner:
     def _bind_attention_step(self, infer_state) -> None:
         model = self.model
         infer_state.attention_backend_manager = model.attention_backend_manager
-        infer_state.page_size = model.args.page_size
-        infer_state.model_max_seq_len = model.max_seq_length
-        infer_state.max_cuda_graph_batch_size = model.graph_max_batch_size
-        infer_state.max_decode_rows = max(
-            model.args.running_max_req_size * (model.args.mtp_step + 1), model.graph_max_batch_size
-        )
-        infer_state.diverse_decode = model.args.diverse_mode
 
     def run_gqa(
         self,

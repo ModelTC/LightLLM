@@ -94,7 +94,7 @@ def test_prefill_initializes_paged_kv_metadata_and_forwards_image_ends(monkeypat
     # Prefill state does not depend on the image spans, so a text layer's backend builds it.
     text_layer = GQAAttConfig(num_heads=2, num_kv_heads=1, head_dim=16, dtype=torch.bfloat16)
     att_metadata = FA3GQAPrefillBackend(text_layer, build_info=build_info(page_size=page_size)).create_att_metadata(
-        configure_infer_state(infer_state, attention_backend_manager=AttentionBackendManager(), page_size=page_size)
+        configure_infer_state(infer_state, attention_backend_manager=AttentionBackendManager())
     )
 
     q = torch.randn(3, 2, 16, device="cuda", dtype=torch.bfloat16)

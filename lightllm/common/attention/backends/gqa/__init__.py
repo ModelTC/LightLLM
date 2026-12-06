@@ -109,7 +109,7 @@ class GQAAttInputs:
 
     q is [total_query_tokens, num_heads, head_dim] in prefill, packed in batch order, or
     [decode_rows, num_heads, head_dim] in decode, one row per batch row (see
-    InferStateInfo.max_decode_rows_per_request).
+    AttentionBuildInfo.max_decode_rows_per_request).
 
     k_cache/v_cache are already populated physical cache views of shape
     [cache_slots, num_kv_heads, head_dim], stored as the AttConfig's kv_quant: dtype, FP8 E4M3

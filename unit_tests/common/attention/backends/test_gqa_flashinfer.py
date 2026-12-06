@@ -80,13 +80,11 @@ def test_prefill_decode(dtype, q_heads, kv_heads, page_size, cached):
     kv = torch.randn(3 * 512, 2 * kv_heads, 64, device="cuda", dtype=dtype)
     k, v = kv[:, :kv_heads], kv[:, kv_heads:]
     before, q_before = kv.clone(), q.clone()
-    batch_fields = dict(
-        attention_backend_manager=AttentionBackendManager(), page_size=page_size, max_cuda_graph_batch_size=3
-    )
+    batch_fields = dict(attention_backend_manager=AttentionBackendManager())
     att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype)
 
     prefill_state = configure_infer_state(make_batch(token_map, req_ids, lengths, query_lengths), **batch_fields)
-    backend = init_backend(FlashInferGQAPrefillBackend, att_config, prefill_state)
+    backend = init_backend(FlashInferGQAPrefillBackend, att_config, page_size=page_size)
     shared_workspace(backend, prefill_state)
     att_metadata = backend.create_att_metadata(prefill_state)
     assert att_metadata.page_size == page_size
@@ -98,7 +96,7 @@ def test_prefill_decode(dtype, q_heads, kv_heads, page_size, cached):
     torch.testing.assert_close(q, q_before, atol=0, rtol=0)
 
     decode_state = configure_infer_state(make_batch(token_map, req_ids, lengths), **batch_fields)
-    backend = init_backend(FlashInferGQADecodeBackend, att_config, decode_state)
+    backend = init_backend(FlashInferGQADecodeBackend, att_config, page_size=page_size)
     shared_workspace(backend, decode_state)
     att_metadata = backend.create_att_metadata(decode_state)
     q = torch.randn(3, q_heads, 64, device="cuda", dtype=dtype)
@@ -124,9 +122,7 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
     k, v = encoded[:, 0].view(torch.uint8), encoded[:, 1].view(torch.uint8)
     k_ref, v_ref = encoded[:, 0].float() * k_scale, encoded[:, 1].float() * v_scale
     # The cache's pages hold page_size slots; FP8 FlashInfer runs with single-token pages.
-    batch_fields = dict(
-        attention_backend_manager=AttentionBackendManager(), page_size=page_size, max_cuda_graph_batch_size=3
-    )
+    batch_fields = dict(attention_backend_manager=AttentionBackendManager())
     att_config = GQAAttConfig(
         num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=torch.bfloat16, kv_quant="fp8_per_tensor"
     )
@@ -135,7 +131,7 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
     query_lengths = [n - r for n, r in zip(lengths, ready)]
     q = torch.randn(sum(query_lengths), q_heads, 64, device="cuda", generator=generator).bfloat16()
     prefill_state = configure_infer_state(make_batch(token_map, req_ids, lengths, query_lengths), **batch_fields)
-    backend = init_backend(FlashInferGQAPrefillBackend, att_config, prefill_state)
+    backend = init_backend(FlashInferGQAPrefillBackend, att_config, page_size=page_size)
     shared_workspace(backend, prefill_state)
     att_metadata = backend.create_att_metadata(prefill_state)
     assert att_metadata.page_size == 1
@@ -145,7 +141,7 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 
     decode_state = configure_infer_state(make_batch(token_map, req_ids, lengths), **batch_fields)
-    backend = init_backend(FlashInferGQADecodeBackend, att_config, decode_state)
+    backend = init_backend(FlashInferGQADecodeBackend, att_config, page_size=page_size)
     shared_workspace(backend, decode_state)
     att_metadata = backend.create_att_metadata(decode_state)
     q = torch.randn(3, q_heads, 64, device="cuda", generator=generator).bfloat16()
@@ -158,9 +154,9 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
 def test_decode_keeps_one_graph_wrapper_per_microbatch_and_batch_size():
     token_map = paged_token_map(2, 16, seed=1)
     att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
-    batch_fields = dict(attention_backend_manager=AttentionBackendManager(), page_size=16, max_cuda_graph_batch_size=2)
+    batch_fields = dict(attention_backend_manager=AttentionBackendManager())
     state = configure_infer_state(make_batch(token_map, [0, 1], [33, 17]), **batch_fields)
-    backend = init_backend(FlashInferGQADecodeBackend, att_config, state)
+    backend = init_backend(FlashInferGQADecodeBackend, att_config, page_size=16)
 
     shared_workspace(backend, state)
 
@@ -228,7 +224,9 @@ class _Model:
         self.graph_max_batch_size = 2
         self.tp_world_size_ = 1
         self.is_mtp_draft_model = False
-        self.mtp_manager = SimpleNamespace(get_decode_draft_step=lambda _: 0)
+        self.mtp_manager = SimpleNamespace(
+            get_decode_draft_step=lambda _: 0, get_decode_tokens_per_request=lambda is_draft: 1
+        )
 
 
 class _Microbatch:
@@ -244,7 +242,6 @@ class _Microbatch:
         state = InferStateInfo()
         state.is_prefill = False
         state.graph_mode = GraphMode.CAPTURE if capture else GraphMode.REPLAY if replay else GraphMode.EAGER
-        state.cuda_graph_max_kv_seq_len = 512 if state.uses_cuda_graph else None
         state.input_ids = torch.zeros(2, device="cuda", dtype=torch.int64)
         state.batch_size, state.microbatch_index = 2, microbatch_index
         state.b_req_idx = torch.tensor([1, 0], device="cuda", dtype=torch.int32)

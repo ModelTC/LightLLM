@@ -2,6 +2,7 @@
 prefill, speculative decode steps and acceptance commits the way the serving loop does."""
 
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
@@ -108,21 +109,23 @@ def decode_batch(reqs, lengths, width, hold, req_to_mtp_state_index, *, dynamic,
         pad = width * len(reqs) - len(rows)
         rows, mtp_index = rows + [hold] * pad, mtp_index + [0] * pad
     b_req_idx = torch.tensor(rows, dtype=torch.int32, device="cuda")
-    return make_infer_state(
+    state = make_infer_state(
         req_to_token_indexs=None,
         b_req_idx=b_req_idx,
         b_seq_len=torch.full_like(b_req_idx, 64),
         batch_size=b_req_idx.numel(),
         max_kv_seq_len=64,
         total_token_num=64 * b_req_idx.numel(),
-        max_decode_rows_per_request=width,
-        is_dynamic_verify=dynamic and width > 1,
         pad_req_idx=hold,
         b_mtp_index=torch.tensor(mtp_index, dtype=torch.int32, device="cuda"),
-        req_to_mtp_state_index=req_to_mtp_state_index if width > 1 else None,
         cuda_graph_max_kv_seq_len=64 if graph else None,
         microbatch_index=microbatch_index,
     )
+    if req_to_mtp_state_index is not None:
+        state.att_state_manager = SimpleNamespace(
+            get_bounded_attention_states=lambda role: (SimpleNamespace(mtp_state_index=req_to_mtp_state_index),)
+        )
+    return state
 
 
 def prefill_batch(reqs, lengths, ready):

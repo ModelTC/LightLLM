@@ -72,16 +72,6 @@ class InferStateInfo:
         self.multimodal_params: dict = None
         # 本步的执行方式：eager、捕获 decode CUDA Graph，或为回放准备输入。
         self.graph_mode: GraphMode = GraphMode.EAGER
-        self.cuda_graph_max_kv_seq_len: Optional[int] = None
-        # Model capacities stay fixed across steps, including capture and replay.
-        self.page_size: int = None
-        self.model_max_seq_len: int = None
-        self.max_cuda_graph_batch_size: int = None
-        self.max_decode_rows: int = None
-        self.diverse_decode: bool = False
-        self.max_decode_rows_per_request: int = 1
-        self.is_dynamic_verify: bool = False
-        self.req_to_mtp_state_index: Optional[torch.Tensor] = None
         self.dist_group: CustomProcessGroup = None
 
         # 在microbatch overlap的运行模式下，用于标记当前 microbatch 的 index 序号
@@ -171,8 +161,6 @@ class InferStateInfo:
 
     def copy_for_cuda_graph(self, new_infer_state: "InferStateInfo"):
         for attr_name, attr_value in vars(new_infer_state).items():
-            if attr_name == "req_to_mtp_state_index":
-                continue
             if isinstance(attr_value, torch.Tensor):
                 attr_ = getattr(self, attr_name, None)
                 if attr_ is not None and attr_.data_ptr() != attr_value.data_ptr():

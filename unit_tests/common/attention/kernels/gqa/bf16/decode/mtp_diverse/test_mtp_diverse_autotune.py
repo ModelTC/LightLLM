@@ -147,8 +147,7 @@ def test_decode_passes_saved_length_and_selected_block_n(monkeypatch):
     # Fixed-layout speculative decode: three rows per request.
     q, k = inputs["q"], inputs["k"]
     att_config = GQAAttConfig(num_heads=q.shape[1], num_kv_heads=k.shape[1], head_dim=q.shape[2], dtype=q.dtype)
-    backend = TritonGQADecodeBackend(att_config, build_info=build_info())
-    infer_state.max_decode_rows_per_request = 3
+    backend = TritonGQADecodeBackend(att_config, build_info=build_info(max_decode_rows_per_request=3))
     att_state = backend.create_att_metadata(infer_state)
     infer_state.max_kv_seq_len = 32768
     calls = []

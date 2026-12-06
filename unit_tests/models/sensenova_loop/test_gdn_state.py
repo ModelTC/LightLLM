@@ -46,7 +46,12 @@ def test_gdn_decode_keeps_logical_layer_state(
     # The GDN layers' attention: Triton prefill and decode over native state.
     att_config = GDNAttConfig(1, 2, 32, 32, 4, "silu", dtype, state_draft_capacity=mtp_step)
     prefill_backend = selector.select(att_config, "prefill", "triton", build_info=build_info())
-    decode_backend = selector.select(att_config, "decode", "triton", build_info=build_info())
+    decode_backend = selector.select(
+        att_config,
+        "decode",
+        "triton",
+        build_info=build_info(max_decode_rows_per_request=mtp_step + 1),
+    )
     layout = ConvSSMStateConfig(layers, 1, 2, 32, 32, 3, dtype, torch.float32)
     resource = GDNState(layout, request_capacity=3, mtp_step=mtp_step, device=device)
     resources = AttentionStateManager(request_capacity=3)
@@ -135,8 +140,6 @@ def test_gdn_decode_keeps_logical_layer_state(
     infer.batch_size = mtp_step + 1
     infer.b_req_idx = infer.b_req_idx.repeat(infer.batch_size)
     infer.is_prefill = False
-    infer.max_decode_rows_per_request = mtp_step + 1
-    infer.req_to_mtp_state_index = resource.mtp_state_index if mtp_step else None
     infer.b_seq_len = torch.ones_like(infer.b_req_idx)
     untouched = [i for i in range(len(layers)) if i != storage_layer]
     for _ in range(2):

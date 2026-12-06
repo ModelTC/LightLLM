@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
@@ -242,6 +242,12 @@ class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetad
             if att_config.sliding_window != (-1, -1):
                 raise NotImplementedError("sliding_window is not supported by the MHA decode kernel")
 
+    # --- 构造函数 ---
+    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
+        self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
+        self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
+
     # --- 属性 ---
     @property
     def name(self) -> str:
@@ -255,13 +261,15 @@ class TritonGQADecodeBackend(AttentionBackend[GQAAttConfig, TritonGQADecodeMetad
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonGQADecodeMetadata:
         """Kernels read the request tensors directly. A CUDA graph step bounds lengths by the graph capacity."""
         if infer_state.uses_cuda_graph:
-            bound = infer_state.cuda_graph_max_kv_seq_len
+            bound = self.graph_max_kv_seq_len
+            if bound is None:
+                raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
             total_bound = bound * infer_state.batch_size
         else:
             bound, total_bound = infer_state.max_kv_seq_len, infer_state.total_token_num
 
         markers = None
-        if infer_state.max_decode_rows_per_request > 1:
+        if self.max_decode_rows_per_request > 1:
             from lightllm.common.basemodel.triton_kernel.mtp_utils import build_mtp_shared_group_markers
 
             markers = build_mtp_shared_group_markers(infer_state.b_req_idx, hold_req_id=infer_state.pad_req_idx)

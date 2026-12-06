@@ -76,22 +76,24 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
     assert torch.equal(ssm_states, final_state.to(cache_dtype))
 
 
-def _decode_batch(b_req_idx, *, rows=1, dynamic=False, req_to_mtp_state_index=None, hold=-1):
+def _decode_batch(b_req_idx, *, req_to_mtp_state_index=None, hold=-1):
     from unit_tests.common.attention.backends.step_fixture import make_infer_state
 
-    return make_infer_state(
+    state = make_infer_state(
         req_to_token_indexs=torch.zeros((8, 4), dtype=torch.int32),
         b_req_idx=b_req_idx,
         b_seq_len=torch.ones_like(b_req_idx),
         batch_size=b_req_idx.shape[0],
         max_kv_seq_len=1,
         total_token_num=b_req_idx.shape[0],
-        max_decode_rows_per_request=rows,
-        is_dynamic_verify=dynamic,
         pad_req_idx=hold,
         b_mtp_index=torch.zeros_like(b_req_idx),
-        req_to_mtp_state_index=req_to_mtp_state_index,
     )
+    if req_to_mtp_state_index is not None:
+        state.att_state_manager = SimpleNamespace(
+            get_bounded_attention_states=lambda role: (SimpleNamespace(mtp_state_index=req_to_mtp_state_index),)
+        )
+    return state
 
 
 def test_decode_uses_request_slots_without_speculation():
@@ -111,9 +113,11 @@ def test_decode_uses_request_slots_without_speculation():
 def test_decode_groups_fixed_speculative_rows():
     b_req_idx = torch.tensor([2, 2, 2, 4, 4, 4], dtype=torch.int32)
     req_to_mtp_state_index = torch.tensor([0, 0, 1, 0, 2, 0], dtype=torch.int32)
-    batch = _decode_batch(b_req_idx, rows=3, req_to_mtp_state_index=req_to_mtp_state_index)
+    batch = _decode_batch(b_req_idx, req_to_mtp_state_index=req_to_mtp_state_index)
 
-    att_metadata = TritonGDNDecodeBackend(gdn_config(), build_info=build_info()).create_att_metadata(batch)
+    att_metadata = TritonGDNDecodeBackend(
+        gdn_config(), build_info=build_info(max_decode_rows_per_request=3)
+    ).create_att_metadata(batch)
 
     torch.testing.assert_close(att_metadata.cu_seqlens, torch.tensor([0, 3, 6], dtype=torch.int32))
     torch.testing.assert_close(att_metadata.conv_idx, torch.tensor([2, 4], dtype=torch.int32))
@@ -121,9 +125,9 @@ def test_decode_groups_fixed_speculative_rows():
     torch.testing.assert_close(att_metadata.ssm_idx, torch.tensor([[6, 7, 8], [12, 13, 14]], dtype=torch.int32))
     assert att_metadata.max_draft_tokens == 2
     # Replay state keeps one SSM slot per request.
-    replay_args = ReplayGDNDecodeBackend(gdn_config(use_ssm_replay=True), build_info=build_info()).create_att_metadata(
-        batch
-    )
+    replay_args = ReplayGDNDecodeBackend(
+        gdn_config(use_ssm_replay=True), build_info=build_info(max_decode_rows_per_request=3)
+    ).create_att_metadata(batch)
     torch.testing.assert_close(replay_args.ssm_idx, torch.tensor([2, 4], dtype=torch.int32))
 
 
@@ -146,15 +150,11 @@ def test_decode_groups_dynamic_speculative_rows(monkeypatch):
         )
 
     monkeypatch.setattr(mtp_state_params, "build_dynamic_mtp_linear_att_state_params", build_params)
-    batch = _decode_batch(
-        b_req_idx,
-        rows=3,
-        dynamic=True,
-        req_to_mtp_state_index=req_to_mtp_state_index,
-        hold=5,
-    )
+    batch = _decode_batch(b_req_idx, req_to_mtp_state_index=req_to_mtp_state_index, hold=5)
 
-    att_metadata = TritonGDNDecodeBackend(gdn_config(), build_info=build_info()).create_att_metadata(batch)
+    att_metadata = TritonGDNDecodeBackend(
+        gdn_config(), build_info=build_info(max_decode_rows_per_request=3, dynamic_verify=True)
+    ).create_att_metadata(batch)
 
     assert att_metadata.cu_seqlens is expected_cu_q_seq_len
     assert att_metadata.conv_idx is expected_conv_buffer_idx

@@ -92,6 +92,7 @@ class AttentionBackendManager:
         groups = self.group_backends[role] = {phase: {} for phase in ("prefill", "decode")}
         if not (states.get_full_attention_states(role) or states.get_bounded_attention_states(role)):
             return
+        rows_per_request = model.mtp_manager.get_decode_tokens_per_request(model.is_mtp_draft_model)
         build_info = AttentionBuildInfo(
             page_size=args.page_size,
             max_seq_len=model.max_seq_length,
@@ -103,6 +104,13 @@ class AttentionBackendManager:
                 tp_world_size=model.tp_world_size_,
                 enable_tpsp_mix_mode=args.enable_tpsp_mix_mode,
                 graph_max_batch_size=model.graph_max_batch_size,
+            ),
+            graph_max_kv_seq_len=model.graph_max_len_in_batch,
+            max_decode_rows_per_request=rows_per_request,
+            dynamic_verify=(
+                rows_per_request > 1
+                and not model.is_mtp_draft_model
+                and bool(getattr(args, "mtp_dynamic_verify", False))
             ),
         )
         for layer in model.layers_infer:

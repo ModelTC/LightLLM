@@ -149,7 +149,7 @@ def test_prefill(page_size, causal, window, sinks, cached):
     batch = make_batch(token_map, req_ids, lengths, query_lengths, b_ready_cache_len=torch.tensor(ready).cuda())
     backend = FA3GQAPrefillBackend(att_config, build_info=build_info(page_size=page_size))
     att_metadata = backend.create_att_metadata(
-        configure_infer_state(batch, attention_backend_manager=AttentionBackendManager(), page_size=page_size)
+        configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
     out = torch.empty_like(q)
     assert (
@@ -182,7 +182,7 @@ def test_fp8_prefill(static_q):
     batch = make_batch(token_map, req_ids, lengths, query_lengths, b_ready_cache_len=torch.tensor(ready).cuda())
     backend = FA3GQAPrefillBackend(att_config, build_info=build_info())
     att_metadata = backend.create_att_metadata(
-        configure_infer_state(batch, attention_backend_manager=AttentionBackendManager(), page_size=16)
+        configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
     assert att_metadata.page_size == 1, "an FP8 cache runs with single-token pages"
     out = torch.empty_like(q)
@@ -241,12 +241,15 @@ def test_decode_layouts(layout, sinks, page_size):
     q = torch.randn(len(req_ids), q_heads, 64, device="cuda", dtype=dtype)
     sink_logits = torch.randn(q_heads, device="cuda", dtype=dtype) if sinks else None
     att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype, has_sinks=sinks)
-    batch = make_batch(
-        token_map, req_ids, lengths, max_decode_rows_per_request=rows_per_request, is_dynamic_verify=dynamic
+    batch = make_batch(token_map, req_ids, lengths)
+    backend = FA3GQADecodeBackend(
+        att_config,
+        build_info=build_info(
+            page_size=page_size, max_decode_rows_per_request=rows_per_request, dynamic_verify=dynamic
+        ),
     )
-    backend = FA3GQADecodeBackend(att_config, build_info=build_info(page_size=page_size))
     att_metadata = backend.create_att_metadata(
-        configure_infer_state(batch, attention_backend_manager=AttentionBackendManager(), page_size=page_size)
+        configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
     out = torch.empty_like(q)
     assert (
@@ -271,12 +274,15 @@ def test_decode_non_causal(layout, window):
     att_config = GQAAttConfig(
         num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype, causal=False, sliding_window=window
     )
-    batch = make_batch(
-        token_map, req_ids, lengths, max_decode_rows_per_request=rows_per_request, is_dynamic_verify=dynamic
+    batch = make_batch(token_map, req_ids, lengths)
+    backend = FA3GQADecodeBackend(
+        att_config,
+        build_info=build_info(
+            page_size=page_size, max_decode_rows_per_request=rows_per_request, dynamic_verify=dynamic
+        ),
     )
-    backend = FA3GQADecodeBackend(att_config, build_info=build_info(page_size=page_size))
     att_metadata = backend.create_att_metadata(
-        configure_infer_state(batch, attention_backend_manager=AttentionBackendManager(), page_size=page_size)
+        configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
     out = torch.empty_like(q)
     backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out)
@@ -303,12 +309,13 @@ def test_fp8_decode_layouts(layout, static_q):
         kv_quant="fp8_per_head",
         has_q_scale=static_q,
     )
-    batch = make_batch(
-        token_map, req_ids, lengths, max_decode_rows_per_request=rows_per_request, is_dynamic_verify=dynamic
+    batch = make_batch(token_map, req_ids, lengths)
+    backend = FA3GQADecodeBackend(
+        att_config,
+        build_info=build_info(max_decode_rows_per_request=rows_per_request, dynamic_verify=dynamic),
     )
-    backend = FA3GQADecodeBackend(att_config, build_info=build_info())
     att_metadata = backend.create_att_metadata(
-        configure_infer_state(batch, attention_backend_manager=AttentionBackendManager(), page_size=16)
+        configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
     assert att_metadata.page_size == 1, "an FP8 cache runs with single-token pages"
     out = torch.empty_like(q)
@@ -326,9 +333,9 @@ def test_decode_reuses_the_page_table_per_microbatch():
     token_map = paged_token_map(8, 16, seed=4)
     backend = FA3GQADecodeBackend(
         GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16),
-        build_info=build_info(page_size=16),
+        build_info=build_info(page_size=16, max_decode_rows_per_request=2, graph_max_kv_seq_len=512),
     )
-    batch_fields = dict(attention_backend_manager=AttentionBackendManager(), page_size=16)
+    manager = AttentionBackendManager()
     req_ids = [2, 2, 0, 0]
 
     def build(lengths, microbatch_index=0):
@@ -338,11 +345,10 @@ def test_decode_reuses_the_page_table_per_microbatch():
                     token_map,
                     req_ids,
                     lengths,
-                    max_decode_rows_per_request=2,
                     cuda_graph_max_kv_seq_len=512,
                     microbatch_index=microbatch_index,
                 ),
-                **batch_fields,
+                attention_backend_manager=manager,
             )
         )
 
@@ -350,10 +356,8 @@ def test_decode_reuses_the_page_table_per_microbatch():
     replayed = build([299, 300, 63, 64])
     assert replayed.page_table.data_ptr() == captured.page_table.data_ptr()
     # The next cut, without resetting the cursor, is the other microbatch's table.
-    other_state = make_batch(
-        token_map, req_ids, [33, 34, 9, 10], max_decode_rows_per_request=2, cuda_graph_max_kv_seq_len=512
-    )
-    other_state.attention_backend_manager = batch_fields["attention_backend_manager"]
+    other_state = make_batch(token_map, req_ids, [33, 34, 9, 10], cuda_graph_max_kv_seq_len=512)
+    other_state.attention_backend_manager = manager
     other_state.microbatch_index = 1
     other = backend.create_att_metadata(other_state).page_table
     assert other.data_ptr() != captured.page_table.data_ptr()
@@ -401,15 +405,13 @@ class _Model:
         self.tp_world_size_ = 1
         self.is_mtp_draft_model = False
         self.rows_per_request = rows_per_request
+        self.mtp_manager = SimpleNamespace(get_decode_tokens_per_request=lambda is_draft: rows_per_request)
 
 
 def _decode_state(runner, token_map, req_ids, lengths, microbatch_index=0, *, capture=False, replay=False, attach=True):
     s = InferStateInfo()
     s.is_prefill = False
     s.graph_mode = GraphMode.CAPTURE if capture else GraphMode.REPLAY if replay else GraphMode.EAGER
-    s.cuda_graph_max_kv_seq_len = 512 if s.uses_cuda_graph else None
-    s.max_decode_rows_per_request = runner.model.rows_per_request
-    s.is_dynamic_verify = runner.model.args.mtp_dynamic_verify
     s.input_ids = torch.zeros(len(lengths), device="cuda", dtype=torch.int64)
     s.batch_size, s.microbatch_index = len(lengths), microbatch_index
     s.b_req_idx = torch.tensor(req_ids, device="cuda", dtype=torch.int32)

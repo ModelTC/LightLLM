@@ -25,7 +25,7 @@ before attention and passes the attention metadata explicitly rather than throug
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, Optional, TypeVar
 
 import torch
 
@@ -41,9 +41,9 @@ AttInputs = TypeVar("AttInputs")
 class AttentionBuildInfo:
     """Values already fixed when an attention backend is built.
 
-    page_size and diverse_mode come from the startup args. max_seq_len and graph_max_batch_size belong
-    to this model instance: a draft model can differ from the main model. A backend copies the fields
-    it uses and does not keep this object.
+    page_size and diverse_mode come from the startup args. max_seq_len, the CUDA graph limits and the
+    speculative decode layout belong to this model instance: a draft model can differ from the main model.
+    A backend copies the fields it uses and does not keep this object.
     """
 
     page_size: int
@@ -52,6 +52,12 @@ class AttentionBuildInfo:
     diverse_mode: bool
     # Decode rows a step may contain: requests times MTP rows, TP-aligned, and at least the CUDA graph batch.
     max_decode_rows: int
+    # KV length a CUDA graph step may reach. None when this model has no decode graph.
+    graph_max_kv_seq_len: Optional[int]
+    # Query rows one request contributes during decode.
+    max_decode_rows_per_request: int
+    # The main model accepts a variable number of draft tokens per request.
+    dynamic_verify: bool
 
 
 class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):

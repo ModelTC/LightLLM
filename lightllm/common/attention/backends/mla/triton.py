@@ -144,6 +144,7 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
     # --- 构造函数 ---
     def __init__(self, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
         super().__init__(att_config=att_config, build_info=build_info)
+        self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
         self._graph_schedules: dict[tuple[int, int], "MLADecodeSchedule"] = {}
 
     # --- 属性 ---
@@ -175,7 +176,9 @@ class TritonMLADecodeBackend(AttentionBackend[MLADecodeAttConfig, TritonMLADecod
         else:
             config = self.att_config
             if infer_state.uses_cuda_graph:
-                tuning_seq_len = infer_state.cuda_graph_max_kv_seq_len
+                tuning_seq_len = self.graph_max_kv_seq_len
+                if tuning_seq_len is None:
+                    raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
             else:
                 tuning_seq_len = infer_state.total_token_num // infer_state.batch_size
             schedule = plan_mla_decode_schedule(

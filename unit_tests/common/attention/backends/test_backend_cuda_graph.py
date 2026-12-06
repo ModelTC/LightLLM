@@ -12,6 +12,7 @@ replay step of the same (microbatch, batch size) but different requests and leng
 """
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -59,14 +60,16 @@ def make_batch(token_map, step, layout, *, capacity, microbatch, extra):
         pad_req_idx=PAD,
         cuda_graph_max_kv_seq_len=capacity,
         microbatch_index=microbatch,
-        # Each request's last accepted draft position, read by speculative recurrent-state decode.
-        req_to_mtp_state_index=torch.arange(REQUESTS, device=device, dtype=torch.int32) % 2,
     )
-    if layout == "fixed_rows":
-        fields.update(max_decode_rows_per_request=2)
-    elif layout == "dynamic_rows":
-        fields.update(max_decode_rows_per_request=3, is_dynamic_verify=True, b_mtp_index=as_tensor(mtp_index))
-    return make_infer_state(**{**fields, **extra(step)})
+    if layout == "dynamic_rows":
+        fields.update(b_mtp_index=as_tensor(mtp_index))
+    state = make_infer_state(**{**fields, **extra(step)})
+    # Speculative recurrent decode reads the acceptance index from this role's state.
+    index = torch.arange(REQUESTS, device=device, dtype=torch.int32) % 2
+    state.att_state_manager = SimpleNamespace(
+        get_bounded_attention_states=lambda role: (SimpleNamespace(mtp_state_index=index),)
+    )
+    return state
 
 
 def diverse_groups(step):
@@ -83,14 +86,15 @@ def no_extra(step):
     return {}
 
 
-def ready(backend_cls, att_config, **fields_override):
-    """A backend set up as its state group's first create_att_metadata sets it up."""
-    fields = dict(model_max_seq_len=MAX_LEN, max_cuda_graph_batch_size=8, max_decode_rows=8)
-    return init_backend(
-        backend_cls,
-        att_config,
-        make_infer_state(b_seq_len=torch.empty(0, device="cuda"), **{**fields, **fields_override}),
-    )
+def ready(backend_cls, att_config, **capacities):
+    """A backend built with the capacities its state group fixes at registration."""
+    renamed = {"diverse_decode": "diverse_mode"}
+    capacities = {renamed.get(name, name): value for name, value in capacities.items()}
+    capacities.setdefault("max_seq_len", MAX_LEN)
+    capacities.setdefault("graph_max_batch_size", 8)
+    capacities.setdefault("max_decode_rows", 8)
+    capacities.setdefault("graph_max_kv_seq_len", CAPACITY)
+    return init_backend(backend_cls, att_config, **capacities)
 
 
 def gqa_config(**fields):
@@ -245,12 +249,19 @@ def valid_part(att_state_leaves, path, tensor):
 
 
 PARAMS = [(name, layout) for name, (_, layouts, _, _) in CASES.items() for layout in layouts]
+LAYOUT_ROWS = {"one_row": 1, "fixed_rows": 2, "dynamic_rows": 3}
+
+
+def _apply_layout(backend, layout):
+    backend.max_decode_rows_per_request = LAYOUT_ROWS[layout]
+    backend.dynamic_verify = layout == "dynamic_rows"
 
 
 @pytest.mark.parametrize("name,layout", PARAMS, ids=[f"{name}-{layout}" for name, layout in PARAMS])
 def test_decode_backend_keeps_the_cuda_graph_contract(name, layout):
     factory, _, extra, hints = CASES[name]
     backend = factory()
+    _apply_layout(backend, layout)
     token_map = torch.randperm(REQUESTS * MAX_LEN, device="cuda", dtype=torch.int32).view(REQUESTS, MAX_LEN)
     capture_step, replay_step = LAYOUTS[layout]
     managers = {}
@@ -306,7 +317,9 @@ def test_decode_backend_keeps_the_cuda_graph_contract(name, layout):
             assert new is value, f"{name}: {path} is a new object on replay"
 
     # (2) The kept tensors hold what an eager build of the replay step computes.
-    _, eager = build(replay_step, capacity=None, backend=factory())
+    eager_backend = factory()
+    _apply_layout(eager_backend, layout)
+    _, eager = build(replay_step, capacity=None, backend=eager_backend)
     eager_leaves = dict(leaves(eager))
     for path, kept in owned_tensors(replayed, capture_batch, replay_batch).items():
         expected = eager_leaves[path]

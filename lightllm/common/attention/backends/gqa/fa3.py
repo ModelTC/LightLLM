@@ -74,15 +74,18 @@ def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferState
     from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
 
     page_size = backend.page_size
-    cu_seqlens_q, cu_seqlens_k, cache_seqlens, att_req_idx = _group_rows(infer_state)
+    cu_seqlens_q, cu_seqlens_k, cache_seqlens, att_req_idx = _group_rows(backend, infer_state)
     rows = att_req_idx.shape[0]
-    width = infer_state.cuda_graph_max_kv_seq_len if infer_state.uses_cuda_graph else infer_state.max_kv_seq_len
-    if rows > infer_state.max_decode_rows:
-        raise RuntimeError(f"FA3 attention batch size {rows} exceeds page-table capacity {infer_state.max_decode_rows}")
-    if width > infer_state.model_max_seq_len:
-        raise RuntimeError(
-            f"FA3 max KV sequence length {width} exceeds page-table capacity {infer_state.model_max_seq_len}"
-        )
+    if infer_state.uses_cuda_graph:
+        width = backend.graph_max_kv_seq_len
+        if width is None:
+            raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
+    else:
+        width = infer_state.max_kv_seq_len
+    if rows > backend.max_decode_rows:
+        raise RuntimeError(f"FA3 attention batch size {rows} exceeds page-table capacity {backend.max_decode_rows}")
+    if width > backend._max_seq_len:
+        raise RuntimeError(f"FA3 max KV sequence length {width} exceeds page-table capacity {backend._max_seq_len}")
 
     buffer = backend.get_page_table(infer_state)
     max_pages = triton.cdiv(width, page_size)
@@ -98,7 +101,7 @@ def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferState
         cache_seqlens=cache_seqlens,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=infer_state.max_decode_rows_per_request,
+        max_seqlen_q=backend.max_decode_rows_per_request,
         max_seqlen_k=infer_state.max_kv_seq_len,
         page_size=page_size,
     )
@@ -129,12 +132,12 @@ def _fa3_decode_page_table(backend, infer_state: InferStateInfo) -> torch.Tensor
     return flat.view(dtype=torch.int32)
 
 
-def _group_rows(infer_state: InferStateInfo):
+def _group_rows(backend: AttentionBackend, infer_state: InferStateInfo):
     """Return int32 query/kv offsets, kv lengths and request slots per attention request."""
     from lightllm.common.basemodel.triton_kernel.gen_prefill_params import gen_cumsum_pad0_tensor
 
-    rows, batch_size = infer_state.max_decode_rows_per_request, infer_state.batch_size
-    if infer_state.is_dynamic_verify:
+    rows, batch_size = backend.max_decode_rows_per_request, infer_state.batch_size
+    if backend.dynamic_verify:
         from lightllm.common.basemodel.triton_kernel.fa3_utils import build_dynamic_spec_fa3_decode_params
         from lightllm.common.basemodel.triton_kernel.mtp_utils import build_mtp_shared_group_markers
 
@@ -375,6 +378,13 @@ class FA3GQADecodeBackend(FA3GQAPrefillBackend):
         _check_gqa_config(att_config)
         if att_config.bidirectional_image_spans:
             raise NotImplementedError("bidirectional image spans apply to prefill only")
+
+    # --- 构造函数 ---
+    def __init__(self, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
+        self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
+        self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
+        self.dynamic_verify = build_info.dynamic_verify
 
     # --- 属性 ---
     @property

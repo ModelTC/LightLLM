@@ -297,7 +297,9 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     model.data_type = torch.bfloat16
     model.graph_max_batch_size = 4
     model.graph_max_len_in_batch = model.max_seq_length = 128
-    model.mtp_manager = SimpleNamespace(get_decode_draft_step=lambda is_draft: 0)
+    model.mtp_manager = SimpleNamespace(
+        get_decode_draft_step=lambda is_draft: 0, get_decode_tokens_per_request=lambda is_draft: 1
+    )
     model.att_state_manager = SimpleNamespace(
         get_full_attention_states=lambda role: (object(),), get_bounded_attention_states=lambda role: ()
     )

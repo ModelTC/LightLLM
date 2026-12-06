@@ -55,7 +55,7 @@ def paged_token_map(requests, page_size, max_len, seed=0):
     return (pages[:, :, None] * page_size + torch.arange(page_size, device="cuda")).reshape(requests, max_len)
 
 
-def make_batch(token_map, req_ids, lengths, *, prefill=False, ready=None, rows=1, capacity=None, microbatch=0):
+def make_batch(token_map, req_ids, lengths, *, prefill=False, ready=None, capacity=None, microbatch=0):
     q_lens = [n - r for n, r in zip(lengths, ready)] if prefill else [1] * len(lengths)
     cu = lambda xs: torch.tensor([0, *xs], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)  # noqa: E731
     return make_infer_state(
@@ -70,7 +70,6 @@ def make_batch(token_map, req_ids, lengths, *, prefill=False, ready=None, rows=1
         b_q_start_loc=cu(q_lens)[:-1],
         b_ready_cache_len=torch.tensor(ready or [n - 1 for n in lengths], device="cuda", dtype=torch.int32),
         max_q_seq_len=max(q_lens),
-        max_decode_rows_per_request=rows,
         pad_req_idx=7,
         cuda_graph_max_kv_seq_len=capacity,
         microbatch_index=microbatch,
@@ -113,14 +112,13 @@ def prefill_inputs(lengths, ready, heads=16):
     )
 
 
-def model_fields(page_size=16, max_seq_len=512):
-    # FlashInfer decode page indices cover every decode row, not only a CUDA graph batch.
-    return dict(
-        attention_backend_manager=AttentionBackendManager(),
-        page_size=page_size,
-        model_max_seq_len=max_seq_len,
-        max_cuda_graph_batch_size=8,
-    )
+def model_capacities(page_size=16, max_seq_len=512, **extra):
+    """Capacities register_backends would copy onto a backend. Page indices cover every decode row."""
+    return dict(page_size=page_size, max_seq_len=max_seq_len, graph_max_batch_size=8, max_decode_rows=8, **extra)
+
+
+def model_fields():
+    return dict(attention_backend_manager=AttentionBackendManager())
 
 
 @pytestmark_cuda
@@ -128,12 +126,13 @@ def model_fields(page_size=16, max_seq_len=512):
 def test_prefill_with_cached_prefix_matches_reference(backend):
     lengths, ready = [33, 9, 259], [16, 5, 128]
     batch = make_batch(paged_token_map(3, 1, 512), [2, 0, 1], lengths, prefill=True, ready=ready)
-    state = configure_infer_state(batch, **model_fields(page_size=1))
+    state = configure_infer_state(batch, **model_fields())
+    capacities = model_capacities(page_size=1)
     if backend == "flashinfer":
         pytest.importorskip("flashinfer")
-        backend = init_backend(FlashInferMLAPrefillBackend, prefill_config(), state)
+        backend = init_backend(FlashInferMLAPrefillBackend, prefill_config(), **capacities)
     else:
-        backend = init_backend(FA3MLAPrefillBackend, prefill_config(), state)
+        backend = init_backend(FA3MLAPrefillBackend, prefill_config(), **capacities)
     inputs = prefill_inputs(lengths, ready)
     out = torch.empty(inputs.q.shape[0], 16, V_DIM, device="cuda", dtype=torch.bfloat16)
     shared_workspace(backend, state)
@@ -150,12 +149,13 @@ def test_decode_matches_reference(backend, page_size):
     cache = torch.randn(8 * 512, 1, RANK + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(1))
     req_ids, lengths = [2, 0, 1, 3], [34, 10, 260, 512]
     batch = make_batch(token_map, req_ids, lengths)
-    state = configure_infer_state(batch, **model_fields(page_size))
+    state = configure_infer_state(batch, **model_fields())
+    capacities = model_capacities(page_size=page_size)
     if backend == "flashinfer":
         pytest.importorskip("flashinfer")
-        backend = init_backend(FlashInferMLADecodeBackend, decode_config(), state)
+        backend = init_backend(FlashInferMLADecodeBackend, decode_config(), **capacities)
     else:
-        backend = init_backend(FA3MLADecodeBackend, decode_config(), state)
+        backend = init_backend(FA3MLADecodeBackend, decode_config(), **capacities)
     q_nope = torch.randn(4, 16, RANK, device="cuda", dtype=torch.bfloat16, generator=gen(2))
     q_rope = torch.randn(4, 16, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(3))
     out = torch.empty_like(q_nope)
@@ -184,7 +184,8 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
     q_nope = torch.randn(batch_size, num_heads, RANK, device="cuda", dtype=torch.bfloat16, generator=gen(2))
     q_rope = torch.randn(batch_size, num_heads, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(3))
     inputs = MLADecodeAttInputs(q_nope, q_rope, cache)
-    batch_fields = model_fields(page_size, max_seq_len=padded)
+    batch_fields = model_fields()
+    capacities = model_capacities(page_size=page_size, max_seq_len=padded)
     req_ids = list(range(batch_size))
 
     def graph_batch(step_lengths):
@@ -193,7 +194,7 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
     # The caller rewrites the captured step's b_seq_len in place before each replay.
     captured_batch = graph_batch([2] * batch_size)
     captured_state = configure_infer_state(captured_batch, **batch_fields)
-    backend = init_backend(FlashInferMLADecodeBackend, decode_config(num_heads), captured_state)
+    backend = init_backend(FlashInferMLADecodeBackend, decode_config(num_heads), **capacities)
     shared_workspace(backend, captured_state)
     att_metadata = backend.create_att_metadata(captured_state)
     graph_out = torch.empty_like(q_nope)
@@ -204,9 +205,8 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
         backend.forward(att_metadata, inputs, out=graph_out)
 
     # The eager reference plans with its own workspace and buffers, which the graph does not read.
-    eager_fields = model_fields(page_size, max_seq_len=padded)
-    eager_state = configure_infer_state(make_batch(token_map, req_ids, [2] * batch_size), **eager_fields)
-    eager_backend = init_backend(FlashInferMLADecodeBackend, decode_config(num_heads), eager_state)
+    eager_state = configure_infer_state(make_batch(token_map, req_ids, [2] * batch_size), **batch_fields)
+    eager_backend = init_backend(FlashInferMLADecodeBackend, decode_config(num_heads), **capacities)
     shared_workspace(eager_backend, eager_state)
     for replay_lengths in (lengths, [1] * batch_size, lengths):
         replay_batch = graph_batch(replay_lengths)
@@ -219,7 +219,7 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
         expected = torch.empty_like(q_nope)
         backend.forward(
             eager_backend.create_att_metadata(
-                configure_infer_state(make_batch(token_map, req_ids, replay_lengths), **eager_fields),
+                configure_infer_state(make_batch(token_map, req_ids, replay_lengths), **batch_fields),
             ),
             inputs,
             out=expected,
@@ -233,7 +233,7 @@ def test_flashinfer_decode_keeps_one_graph_wrapper_per_microbatch_and_batch_size
     token_map = paged_token_map(2, 16, 512)
     batch_fields = model_fields()
     state = configure_infer_state(make_batch(token_map, [0, 1], [33, 17]), **batch_fields)
-    backend = init_backend(FlashInferMLADecodeBackend, decode_config(), state)
+    backend = init_backend(FlashInferMLADecodeBackend, decode_config(), **model_capacities())
 
     shared_workspace(backend, state)
 
@@ -261,7 +261,7 @@ def test_flashinfer_decode_page_indices_are_a_prefix_of_one_reused_cut():
     batch_fields = model_fields()
     manager = batch_fields["attention_backend_manager"]
     state = configure_infer_state(make_batch(token_map, [0], [33]), **batch_fields)
-    backend = init_backend(FlashInferMLADecodeBackend, decode_config(), state)
+    backend = init_backend(FlashInferMLADecodeBackend, decode_config(), **model_capacities())
     shared_workspace(backend, state)
 
     def cut(*, reset):
@@ -296,15 +296,12 @@ def test_fa3_decode_groups_speculative_rows_of_a_request():
     token_map = paged_token_map(8, 16, 512)
     cache = torch.randn(8 * 512, 1, RANK + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(1))
     req_ids, lengths = [2, 2, 0, 0], [40, 41, 299, 300]
-    state = configure_infer_state(make_batch(token_map, req_ids, lengths, rows=2), **model_fields())
-    backend = init_backend(FA3MLADecodeBackend, decode_config(), state)
+    backend = init_backend(FA3MLADecodeBackend, decode_config(), **model_capacities(max_decode_rows_per_request=2))
     q_nope = torch.randn(4, 16, RANK, device="cuda", dtype=torch.bfloat16, generator=gen(2))
     q_rope = torch.randn(4, 16, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(3))
     out = torch.empty_like(q_nope)
     backend.forward(
-        backend.create_att_metadata(
-            configure_infer_state(make_batch(token_map, req_ids, lengths, rows=2), **model_fields())
-        ),
+        backend.create_att_metadata(configure_infer_state(make_batch(token_map, req_ids, lengths), **model_fields())),
         MLADecodeAttInputs(q_nope, q_rope, cache),
         out=out,
     )

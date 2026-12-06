@@ -45,7 +45,9 @@ def start_args(monkeypatch):
             graph_max_batch_size=BATCH,
             tp_world_size_=1,
             is_mtp_draft_model=False,
-            mtp_manager=SimpleNamespace(get_decode_draft_step=lambda _: 0),
+            mtp_manager=SimpleNamespace(
+                get_decode_draft_step=lambda _: 0, get_decode_tokens_per_request=lambda is_draft: 1
+            ),
         )
         common = dict(num_heads=HEADS, qk_rope_head_dim=ROPE, softmax_scale=SCALE, dtype=torch.bfloat16)
         prefill = MLAPrefillAttConfig(qk_nope_head_dim=128, v_head_dim=128, **common)
@@ -77,7 +79,6 @@ class _Microbatch:
         state = InferStateInfo()
         state.is_prefill = False
         state.graph_mode = GraphMode.CAPTURE if capture else GraphMode.REPLAY if replay else GraphMode.EAGER
-        state.cuda_graph_max_kv_seq_len = CAPACITY if state.uses_cuda_graph else None
         state.input_ids = torch.zeros(BATCH, device="cuda", dtype=torch.int64)
         state.batch_size, state.microbatch_index = BATCH, microbatch_index
         state.b_req_idx = torch.arange(BATCH, device="cuda", dtype=torch.int32)

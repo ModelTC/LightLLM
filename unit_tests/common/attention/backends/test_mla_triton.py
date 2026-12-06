@@ -24,7 +24,7 @@ def decode_config(scale=DECODE_SCALE):
 @pytest.fixture
 def decode_backend():
     # One decode backend builds the state of the step's MLA layers.
-    return TritonMLADecodeBackend(decode_config(), build_info=build_info())
+    return TritonMLADecodeBackend(decode_config(), build_info=build_info(graph_max_kv_seq_len=192))
 
 
 def decode(att_metadata, q_nope, q_rope, kv):
@@ -36,7 +36,6 @@ def decode(att_metadata, q_nope, q_rope, kv):
 def _decode_state(lengths, *, capture=False, replay=False):
     state = InferStateInfo()
     state.graph_mode = GraphMode.CAPTURE if capture else GraphMode.REPLAY if replay else GraphMode.EAGER
-    state.cuda_graph_max_kv_seq_len = 192 if state.uses_cuda_graph else None
     state.batch_size, state.total_token_num = len(lengths), sum(lengths)
     state.b_req_idx = torch.arange(len(lengths), device="cuda", dtype=torch.int32)
     state.b_seq_len = torch.tensor(lengths, device="cuda", dtype=torch.int32)

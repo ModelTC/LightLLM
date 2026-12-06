@@ -46,7 +46,9 @@ def fake_model(**args):
         graph_max_len_in_batch=1024,
         tp_world_size_=1,
         is_mtp_draft_model=False,
-        mtp_manager=SimpleNamespace(get_decode_draft_step=lambda _: 0),
+        mtp_manager=SimpleNamespace(
+            get_decode_draft_step=lambda _: 0, get_decode_tokens_per_request=lambda is_draft: 1
+        ),
         att_state_role="main",
         att_state_manager=SimpleNamespace(
             get_full_attention_states=lambda role: (object(),), get_bounded_attention_states=lambda role: ()
@@ -218,7 +220,7 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
         backend = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
     else:
         backend = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
-    backend = init_backend(backend, config, step(prefill=True))
+    backend = init_backend(backend, config)
     req = torch.tensor([0, 1, 2])
     att_metadata = backend.create_att_metadata(
         SimpleNamespace(
@@ -515,15 +517,10 @@ def test_decode_page_table_is_a_view_of_the_reused_buffer():
     manager.finish_backend_registration()
     manager.init_shared_workspace()
     infer_state = step(prefill=False)
-    (
-        infer_state.attention_backend_manager,
-        infer_state.page_size,
-        infer_state.model_max_seq_len,
-        infer_state.max_decode_rows,
-        infer_state.max_cuda_graph_batch_size,
-        infer_state.microbatch_index,
-    ) = (manager, 16, 1024, 8, 4, 0)
-    fa3 = init_backend(FA3GQADecodeBackend, gqa(), infer_state)
+    infer_state.attention_backend_manager = manager
+    infer_state.microbatch_index = 0
+    capacities = dict(page_size=16, max_seq_len=1024, max_decode_rows=8, graph_max_batch_size=4)
+    fa3 = init_backend(FA3GQADecodeBackend, gqa(), **capacities)
     with pytest.raises(RuntimeError, match="reused workspace is not initialized"):
         fa3.get_page_table(infer_state)
 
@@ -532,7 +529,7 @@ def test_decode_page_table_is_a_view_of_the_reused_buffer():
     table = fa3.get_page_table(infer_state)
     assert table.dtype == torch.int32
     assert table.untyped_storage().data_ptr() == manager._reused.data_ptr()
-    flashinfer = init_backend(FlashInferGQADecodeBackend, gqa(), infer_state)
+    flashinfer = init_backend(FlashInferGQADecodeBackend, gqa(), **capacities)
     manager._reused_cursor = 0
     indices = flashinfer._fixed_page_indices(infer_state)
     assert indices.dtype == torch.int32
@@ -549,19 +546,12 @@ def test_fa3_decode_page_tables_are_cut_from_the_reused_buffer(monkeypatch):
     manager._reused = torch.empty(1 << 20, dtype=torch.int8)
     manager._workspace_initialized = True
     infer_state = step(prefill=False)
-    (
-        infer_state.page_size,
-        infer_state.model_max_seq_len,
-        infer_state.max_decode_rows,
-        infer_state.max_cuda_graph_batch_size,
-        infer_state.attention_backend_manager,
-    ) = (16, 1024, 8, 4, manager)
-    backend = init_backend(FA3GQADecodeBackend, gqa(), infer_state)
+    infer_state.attention_backend_manager = manager
+    capacities = dict(page_size=16, max_seq_len=1024, max_decode_rows=8, graph_max_batch_size=4)
+    backend = init_backend(FA3GQADecodeBackend, gqa(), **capacities)
 
     def decode_step(rows, max_kv_len, microbatch_index, *, reset=True):
         state = step(prefill=False, batch_size=rows)
-        state.model_max_seq_len = infer_state.model_max_seq_len
-        state.max_decode_rows = infer_state.max_decode_rows
         state.microbatch_index = microbatch_index
         state.max_kv_seq_len = max_kv_len
         state.attention_backend_manager = manager
@@ -580,12 +570,10 @@ def test_fa3_decode_page_tables_are_cut_from_the_reused_buffer(monkeypatch):
     assert other.data_ptr() != view.data_ptr()
     with pytest.raises(RuntimeError, match="batch size"):
         backend.create_att_metadata(
-            decode_step(rows=infer_state.max_decode_rows + 1, max_kv_len=16, microbatch_index=0)
+            decode_step(rows=capacities["max_decode_rows"] + 1, max_kv_len=16, microbatch_index=0)
         )
     with pytest.raises(RuntimeError, match="max KV sequence length"):
-        backend.create_att_metadata(
-            decode_step(rows=1, max_kv_len=infer_state.model_max_seq_len + 1, microbatch_index=0)
-        )
+        backend.create_att_metadata(decode_step(rows=1, max_kv_len=capacities["max_seq_len"] + 1, microbatch_index=0))
 
 
 class FakeState:

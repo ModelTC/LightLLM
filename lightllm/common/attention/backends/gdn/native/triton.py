@@ -52,7 +52,7 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
     from lightllm.common.attention.kernels.gdn.mtp_state_params import build_dynamic_mtp_linear_att_state_params
 
     replay = backend.att_config.use_ssm_replay
-    req, rows = infer_state.b_req_idx, infer_state.max_decode_rows_per_request
+    req, rows = infer_state.b_req_idx, backend.max_decode_rows_per_request
     if rows == 1:
         # Each row is its own request; replay decode still reads per-request row offsets.
         cu = None
@@ -62,12 +62,20 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
             conv_idx=req, ssm_idx=req, cu_seqlens=cu, num_accepted_tokens=None, max_draft_tokens=0
         )
 
-    assert infer_state.req_to_mtp_state_index is not None, "speculative GDN decode needs req_to_mtp_state_index"
-    if infer_state.is_dynamic_verify:
+    # 接受下标由该角色的 recurrent state 持有，每步原地更新。
+    indexes = [
+        state.mtp_state_index
+        for state in infer_state.att_state_manager.get_bounded_attention_states(infer_state.att_state_role)
+        if getattr(state, "mtp_state_index", None) is not None
+        and state.get_state_type().startswith(("gdn", "kda"))
+    ]
+    assert len(indexes) == 1, "speculative recurrent decode needs this role's mtp_state_index"
+    accepted_index = indexes[0]
+    if backend.dynamic_verify:
         cu, conv_idx, accepted = build_dynamic_mtp_linear_att_state_params(
             b_req_idx=req,
             b_mtp_index=infer_state.b_mtp_index,
-            req_to_mtp_state_index=infer_state.req_to_mtp_state_index,
+            req_to_mtp_state_index=accepted_index,
             hold_req_id=infer_state.pad_req_idx,
         )
     else:
@@ -77,7 +85,7 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
         )
         cu = torch.arange(0, infer_state.batch_size + 1, rows, dtype=torch.int32, device=req.device)
         conv_idx = req.view(-1, rows)[:, 0].contiguous()
-        accepted = infer_state.req_to_mtp_state_index[conv_idx] + 1
+        accepted = accepted_index[conv_idx] + 1
 
     if replay:
         ssm_idx = conv_idx
@@ -226,6 +234,12 @@ class TritonGDNDecodeBackend(AttentionBackend[GDNAttConfig, RecurrentDecodeMetad
     # --- 类方法 ---
     def check_att_config_supported(self, att_config: GDNAttConfig) -> None:
         _check_state(backend=self, att_config=att_config)
+
+    # --- 构造函数 ---
+    def __init__(self, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
+        self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
+        self.dynamic_verify = build_info.dynamic_verify
 
     # --- 属性 ---
     @property

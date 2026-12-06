@@ -44,7 +44,10 @@ def make_model(state, backend="fa3", draft=False):
         graph_max_len_in_batch=1024,
         tp_world_size_=1,
         is_mtp_draft_model=draft,
-        mtp_manager=SimpleNamespace(get_decode_draft_step=lambda _: 1 if draft else 0),
+        mtp_manager=SimpleNamespace(
+            get_decode_draft_step=lambda _: 1 if draft else 0,
+            get_decode_tokens_per_request=lambda is_draft: 1,
+        ),
         data_type=torch.bfloat16,
         att_state_role="main",
         att_state_manager=SimpleNamespace(

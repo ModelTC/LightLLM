@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from lightllm.common.attention.backends.gdn.native.triton import (
     RecurrentDecodeMetadata,
     build_recurrent_decode_metadata,
@@ -89,6 +89,12 @@ class TritonKDADecodeBackend(AttentionBackend[KDAAttConfig, RecurrentDecodeMetad
     # --- 类方法 ---
     def check_att_config_supported(self, att_config: KDAAttConfig) -> None:
         _check_state(backend=self, att_config=att_config)
+
+    # --- 构造函数 ---
+    def __init__(self, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
+        super().__init__(att_config=att_config, build_info=build_info)
+        self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
+        self.dynamic_verify = build_info.dynamic_verify
 
     # --- 属性 ---
     @property

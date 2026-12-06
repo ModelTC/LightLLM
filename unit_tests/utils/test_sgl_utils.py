@@ -117,13 +117,17 @@ def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, pa
     infer_state.b1_cu_q_seq_len = torch.tensor([0, 1, 2], dtype=torch.int32)
     infer_state.b1_cu_kv_seq_len = torch.tensor([0, 4096, 4096 + actual_kv_len], dtype=torch.int32)
     att_config = GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=8, dtype=torch.bfloat16)
-    backend = FA3GQADecodeBackend(att_config, build_info=build_info())
-    backend.page_size = page_size
-    infer_state.max_decode_rows = 2
-    infer_state.model_max_seq_len = graph_capacity
+    backend = FA3GQADecodeBackend(
+        att_config,
+        build_info=build_info(
+            page_size=page_size,
+            max_seq_len=graph_capacity,
+            max_decode_rows=2,
+            graph_max_kv_seq_len=graph_capacity,
+        ),
+    )
     copy_calls = []
     monkeypatch.setattr(fa3_utils, "page_table_copy", lambda **kwargs: copy_calls.append(kwargs))
-    infer_state.cuda_graph_max_kv_seq_len = graph_capacity
     att_metadata = backend.create_att_metadata(infer_state)
     # 模拟 CudaGraph._capture_decode 对 infer_state 的修改。
     infer_state.max_kv_seq_len = graph_capacity

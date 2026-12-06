@@ -120,6 +120,9 @@ class FA3MLADecodeBackend(AttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata
         self.page_size = build_info.page_size
         self._max_seq_len = build_info.max_seq_len
         self.max_decode_rows = build_info.max_decode_rows
+        self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
+        self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
+        self.dynamic_verify = build_info.dynamic_verify
 
     # --- 属性 ---
     @property

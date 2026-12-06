@@ -85,9 +85,10 @@ def test_triton_mtp_decode_step_builds_group_markers():
         req_to_token_indexs=torch.zeros(8, 8, dtype=torch.int32), HOLD_REQUEST_ID=-1
     )
     # Fixed-layout speculative decode: three rows per request.
-    infer_state.max_decode_rows_per_request = 3
     config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
-    att_metadata = TritonGQADecodeBackend(config, build_info=build_info()).create_att_metadata(infer_state)
+    att_metadata = TritonGQADecodeBackend(
+        config, build_info=build_info(max_decode_rows_per_request=3)
+    ).create_att_metadata(infer_state)
 
     assert att_metadata.b_mark_shared_group.cpu().tolist() == [0, 2, 1, 1]
 
@@ -102,12 +103,11 @@ def test_fa3_gqa_decode_metadata_groups_dynamic_rows():
         batch_size=4,
         max_kv_seq_len=4,
         total_token_num=11,
-        max_decode_rows_per_request=3,
-        is_dynamic_verify=True,
         pad_req_idx=-1,
     )
 
-    cu_seqlens_q, _, cache_seqlens, att_req_idx = _group_rows(batch)
+    layout = SimpleNamespace(max_decode_rows_per_request=3, dynamic_verify=True)
+    cu_seqlens_q, _, cache_seqlens, att_req_idx = _group_rows(layout, batch)
     torch.cuda.synchronize()
 
     assert att_req_idx.cpu().tolist() == [7, -1, -1, -1]
