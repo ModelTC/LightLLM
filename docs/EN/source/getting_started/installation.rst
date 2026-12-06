@@ -84,6 +84,13 @@ You can also install Lightllm from source:
     $ # Install Lightllm dependencies (Moore Threads GPU)
     $ ./generate_requirements_musa.sh
     $ pip install -r requirements-musa.txt
+
+For both CUDA and Moore Threads, finish the installation or upgrade with the following commands. The patched and stock Hypercorn distributions have the same version.
+
+.. code-block:: console
+
+    $ python -m pip install --force-reinstall --no-deps -r docker/requirements.hypercorn.txt
+    $ python lightllm/utils/verify_hypercorn.py
     $
     $ # Install Lightllm
     $ python setup.py install
@@ -101,6 +108,10 @@ You can also install Lightllm with `uv <https://docs.astral.sh/uv/>`_:
     $
     $ # Install Lightllm dependencies (CUDA 13.0)
     $ uv pip install -r requirements.txt --torch-backend=cu130
+    $
+    $ # Replace and verify the HTTP/2 handler on source installs and upgrades. Both Hypercorn builds report 0.18.0.
+    $ uv pip install --reinstall --no-deps -r docker/requirements.hypercorn.txt
+    $ python lightllm/utils/verify_hypercorn.py
     $
     $ # Install Lightllm
     $ uv pip install -e .

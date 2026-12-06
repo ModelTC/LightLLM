@@ -2,7 +2,7 @@ import time
 from typing_extensions import deprecated
 import uuid
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
 from typing import Annotated, Any, Dict, List, Optional, Union, Literal, ClassVar
 
 from lightllm.utils.config_utils import get_generation_config_dict
@@ -33,7 +33,7 @@ class Message(BaseModel):
 class Function(BaseModel):
     """Function descriptions."""
 
-    name: Optional[str] = None
+    name: str = Field(min_length=1)
     description: Optional[str] = Field(default=None, examples=[None])
     parameters: Optional[dict] = None
 
@@ -48,7 +48,7 @@ class Tool(BaseModel):
 class ToolChoiceFuncName(BaseModel):
     """The name of tool choice function."""
 
-    name: Optional[str] = None
+    name: str = Field(min_length=1)
 
 
 class ToolChoice(BaseModel):
@@ -60,6 +60,10 @@ class ToolChoice(BaseModel):
 
 class StreamOptions(BaseModel):
     include_usage: Optional[bool] = False
+
+
+class ThinkingConfig(BaseModel):
+    type: Literal["enabled", "disabled"]
 
 
 class JsonSchemaResponseFormat(BaseModel):
@@ -93,6 +97,14 @@ class ToolCall(BaseModel):
     function: FunctionResponse
 
 
+class FunctionCallParam(FunctionResponse):
+    arguments: JsonValue = None
+
+
+class ToolCallParam(ToolCall):
+    function: FunctionCallParam
+
+
 class ChatCompletionMessageGenericParam(BaseModel):
     role: Literal["system", "assistant", "tool", "function"]
     content: Union[str, List[MessageContent], None] = Field(default=None)
@@ -100,7 +112,7 @@ class ChatCompletionMessageGenericParam(BaseModel):
     name: Optional[str] = None
     reasoning: Optional[str] = None
     reasoning_content: Optional[str] = None
-    tool_calls: Optional[List[ToolCall]] = Field(default=None, examples=[None])
+    tool_calls: Optional[List[ToolCallParam]] = Field(default=None, examples=[None])
 
     @field_validator("role", mode="before")
     @classmethod
@@ -113,6 +125,12 @@ class ChatCompletionMessageGenericParam(BaseModel):
                 )
             return v_lower
         raise ValueError("'role' must be a string")
+
+    @model_validator(mode="after")
+    def require_message_content(self):
+        if self.role in ("system", "tool") and self.content is None:
+            raise ValueError(f"{self.role} messages require content")
+        return self
 
 
 ChatCompletionMessageParam = Union[ChatCompletionMessageGenericParam, Message]
@@ -228,6 +246,7 @@ class ChatCompletionRequest(BaseModel):
     parallel_tool_calls: Optional[bool] = True
 
     # OpenAI parameters for reasoning and others
+    thinking: Optional[ThinkingConfig] = None
     reasoning_effort: Optional[
         Union[
             Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"],
@@ -282,19 +301,22 @@ class ChatCompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def sync_thinking_chat_template_kwargs(self):
-        """Resolve reasoning effort and mirror the thinking template aliases."""
-        if self.reasoning_effort is not None:
-            if self.chat_template_kwargs is None:
-                self.chat_template_kwargs = {}
-            if "thinking" not in self.chat_template_kwargs and "enable_thinking" not in self.chat_template_kwargs:
-                self.chat_template_kwargs["enable_thinking"] = self.reasoning_effort != "none"
+        """Use one explicit switch for both prompt rendering and reasoning parsing."""
+        kwargs = self.chat_template_kwargs or {}
+        enabled = self.thinking.type == "enabled" if self.thinking is not None else None
+        for key in ("thinking", "enable_thinking"):
+            if key in kwargs:
+                value = kwargs[key]
+                if not isinstance(value, bool):
+                    raise ValueError(f"chat_template_kwargs.{key} must be a boolean")
+                if enabled is not None and value != enabled:
+                    raise ValueError("Explicit thinking settings must agree")
+                enabled = value
 
-        if not self.chat_template_kwargs:
-            return self
-        if "thinking" not in self.chat_template_kwargs and "enable_thinking" in self.chat_template_kwargs:
-            self.chat_template_kwargs["thinking"] = self.chat_template_kwargs["enable_thinking"]
-        elif "enable_thinking" not in self.chat_template_kwargs and "thinking" in self.chat_template_kwargs:
-            self.chat_template_kwargs["enable_thinking"] = self.chat_template_kwargs["thinking"]
+        if enabled is None and self.reasoning_effort is not None:
+            enabled = self.reasoning_effort != "none"
+        if enabled is not None:
+            self.chat_template_kwargs = {**kwargs, "thinking": enabled, "enable_thinking": enabled}
         return self
 
     @model_validator(mode="after")
