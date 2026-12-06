@@ -7,6 +7,9 @@ from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
+QWEN4_MULTIMODAL_MODEL_TYPES = ("qwen4_exp", "qwen4_moe")
+QWEN4_MODEL_TYPES = QWEN4_MULTIMODAL_MODEL_TYPES + ("qwen4_exp_text", "qwen4_moe_text")
+
 
 def get_config_json(model_path: str):
     with open(os.path.join(model_path, "config.json"), "r") as file:
@@ -220,6 +223,7 @@ def auto_set_fused_shared_experts(args) -> None:
         "qwen3_5_text",
         "qwen3_5_moe",
         "qwen3_5_moe_text",
+        *QWEN4_MODEL_TYPES,
     }
     if model_type not in supported_model_types:
         logger.info(f"do not enable fused shared experts: unsupported model_type={model_type}")
@@ -292,13 +296,23 @@ def get_eos_token_ids(model_path: str) -> Optional[List[int]]:
     try:
         config_json = get_config_json(model_path)
         model_type = config_json.get("model_type") or config_json.get("text_config", {}).get("model_type")
-        if model_type in {"qwen3_5", "sensenova_loop", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"}:
+        if model_type in {
+            "qwen3_5",
+            "sensenova_loop",
+            "qwen3_5_text",
+            "qwen3_5_moe",
+            "qwen3_5_moe_text",
+            *QWEN4_MODEL_TYPES,
+        }:
             from transformers import AutoTokenizer
 
             eos_token_ids = []
 
-            tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
-            if tokenizer.eos_token_id is not None:
+            try:
+                tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
+            except Exception:
+                tokenizer = None
+            if tokenizer is not None and tokenizer.eos_token_id is not None:
                 eos_token_ids.append(int(tokenizer.eos_token_id))
 
             generation_config_path = os.path.join(model_path, "generation_config.json")
@@ -425,6 +439,8 @@ def has_vision_module(model_path: str) -> bool:
             return True
         elif model_type == "neo_chat":
             return True
+        elif model_type in QWEN4_MULTIMODAL_MODEL_TYPES:
+            return model_cfg.get("vision_config") is not None
         elif model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe"]:
             return True
         else:
@@ -471,6 +487,7 @@ def is_linear_att_mixed_model(model_path: str) -> bool:
             "qwen3_5_moe",
             "qwen3_5_text",
             "qwen3_5_moe_text",
+            *QWEN4_MODEL_TYPES,
             "glm5_next",
             "glm5_next_text",
         ]
@@ -512,7 +529,14 @@ def get_tool_call_parser_for_model(model_path: str) -> Optional[str]:
         return None
 
     # Qwen3.5 series
-    if model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"]:
+    if model_type in [
+        "qwen3_5",
+        "sensenova_loop",
+        "qwen3_5_moe",
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+        *QWEN4_MODEL_TYPES,
+    ]:
         return "qwen3_coder"
 
     # Qwen3 series
@@ -568,6 +592,7 @@ def get_reasoning_parser_for_model(model_path: str) -> Optional[str]:
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",
+        *QWEN4_MODEL_TYPES,
     ]:
         return "qwen3"
 
