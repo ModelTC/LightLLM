@@ -10,7 +10,7 @@ class from AttConfig.use_ssm_replay.
 
 from dataclasses import dataclass, field
 from importlib import import_module
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import torch.distributed as dist
 
@@ -358,19 +358,17 @@ def _construct(
     return None, reasons
 
 
-def _runtime_available(
-    name: str,
-    backend: AttentionBackend,
-    att_config: Any,
-    build_info: AttentionBuildInfo,
-    runtime_available: Callable[..., bool],
-) -> bool:
+def _runtime_available(backend: AttentionBackend, att_config: Any, build_info: AttentionBuildInfo) -> bool:
     """Whether this constructed backend can run here. Triton has no machine check."""
     if type(backend).check_runtime_available.__func__ is AttentionBackend.check_runtime_available.__func__:
         return True
-    if runtime_available is runtime_is_available:
-        return runtime_available(type(backend), backend.role, att_config, build_info, label=type(backend).__name__)
-    return runtime_available(name, type(backend), att_config)
+    return runtime_is_available(
+        backend_cls=type(backend),
+        role=backend.role,
+        att_config=att_config,
+        build_info=build_info,
+        label=type(backend).__name__,
+    )
 
 
 def select(
@@ -382,7 +380,6 @@ def select(
     role: str = "main",
     priority: Optional[Sequence[str]] = None,
     excluded: Sequence[str] = (),
-    runtime_available: Optional[Callable[..., bool]] = None,
 ) -> AttentionBackend:
     """Construct the backend for att_config in phase ("prefill" or "decode").
 
@@ -392,8 +389,6 @@ def select(
     accepts the AttConfig and whose check_runtime_available passes; if none does, it falls back to
     Triton. Triton keeps the empty base check and does not start a child process.
     """
-    if runtime_available is None:
-        runtime_available = runtime_is_available
     if phase not in PHASES:
         raise ValueError(f"phase must be one of {PHASES}, got {phase!r}")
     family = _family(att_config)
@@ -415,13 +410,7 @@ def select(
         )
         if backend is None:
             raise ValueError(f"{phase} attention {backend_name!r} does not support {att_config}: {'; '.join(reasons)}")
-        if not _runtime_available(
-            name=backend_name,
-            backend=backend,
-            att_config=att_config,
-            build_info=build_info,
-            runtime_available=runtime_available,
-        ):
+        if not _runtime_available(backend=backend, att_config=att_config, build_info=build_info):
             raise ValueError(f"{phase} attention {backend_name!r} is not available on this machine for {att_config}")
         return backend
 
@@ -445,13 +434,7 @@ def select(
             fallback = backend
         if name not in candidates:
             continue
-        if _runtime_available(
-            name=name,
-            backend=backend,
-            att_config=att_config,
-            build_info=build_info,
-            runtime_available=runtime_available,
-        ):
+        if _runtime_available(backend=backend, att_config=att_config, build_info=build_info):
             logger.info(f"Auto-selected {name} for {phase} attention")
             return backend
         reasons.append(f"{name}: runtime check failed")

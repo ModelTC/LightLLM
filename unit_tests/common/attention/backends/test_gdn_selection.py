@@ -179,29 +179,27 @@ def test_auto_selection_validates_flashqla(monkeypatch):
     flashqla.chunk_gated_delta_rule = lambda **kwargs: ("flashqla", kwargs)
     monkeypatch.setitem(sys.modules, "flash_qla", flashqla)
 
-    backend = selector.select(
-        gdn_config(),
-        "prefill",
-        "auto",
-        runtime_available=lambda name, backend_cls, att_config: validate_calls.append(name) or True,
-        build_info=build_info(),
-    )
+    def available(backend_cls, role, att_config, build_info, *, label):
+        validate_calls.append(label)
+        return True
+
+    monkeypatch.setattr(selector, "runtime_is_available", available)
+    backend = selector.select(gdn_config(), "prefill", "auto", build_info=build_info())
 
     assert type(backend).__name__ == "FlashQLAGDNPrefillBackend"
-    assert validate_calls == ["flashqla"]
+    assert validate_calls == ["FlashQLAGDNPrefillBackend"]
 
 
 def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
     monkeypatch,
 ):
     monkeypatch.setitem(sys.modules, "flash_qla", SimpleNamespace(chunk_gated_delta_rule=None))
-    backend = selector.select(
-        gdn_config(),
-        "prefill",
-        "auto",
-        runtime_available=lambda name, backend_cls, att_config: False,
-        build_info=build_info(),
+    monkeypatch.setattr(
+        selector,
+        "runtime_is_available",
+        lambda backend_cls, role, att_config, build_info, *, label: False,
     )
+    backend = selector.select(gdn_config(), "prefill", "auto", build_info=build_info())
     assert type(backend).__name__ == "TritonGDNPrefillBackend"
 
 
@@ -214,19 +212,13 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
 )
 def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decode):
     monkeypatch.setitem(sys.modules, "flash_qla", SimpleNamespace(chunk_gated_delta_rule=None))
-    config = gdn_config(use_ssm_replay=replay)
-    assert (
-        type(
-            selector.select(
-                config,
-                "prefill",
-                "flashqla",
-                runtime_available=lambda name, backend_cls, att_config: True,
-                build_info=build_info(),
-            )
-        ).__name__
-        == prefill
+    monkeypatch.setattr(
+        selector,
+        "runtime_is_available",
+        lambda backend_cls, role, att_config, build_info, *, label: True,
     )
+    config = gdn_config(use_ssm_replay=replay)
+    assert type(selector.select(config, "prefill", "flashqla", build_info=build_info())).__name__ == prefill
     assert type(selector.select(config, "decode", "triton", build_info=build_info())).__name__ == decode
 
 
