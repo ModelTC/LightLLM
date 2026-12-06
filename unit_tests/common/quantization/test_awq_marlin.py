@@ -4,6 +4,7 @@ import triton
 
 import lightllm.common.basemodel
 from lightllm.common.quantization.awq_marlin import (
+    _encode_expert_sort_keys,
     _sorted_expert_offsets,
     can_prepare_awq,
     dense_awq_marlin,
@@ -14,12 +15,24 @@ from lightllm.common.quantization.quantize_method import WeightPack
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("experts,block,routes", [(128, 64, 16392), (33, 48, 8192)])
-def test_sorted_expert_offsets_include_empty_experts(experts, block, routes):
+@pytest.mark.parametrize("experts,block,routes,compact", [(128, 64, 16392, True), (33, 48, 8192, False)])
+def test_sorted_expert_offsets_include_empty_experts(experts, block, routes, compact):
     assignments = torch.arange(routes, device="cuda", dtype=torch.int32) % experts
-    assignments[assignments == 1] = -1
-    assignments[assignments == experts - 1] = experts
-    assignments = assignments.sort().values
+    assignments[assignments == 1] = torch.iinfo(torch.int32).min
+    assignments[assignments == 2] = torch.iinfo(torch.int32).max
+    if compact:
+        keys = torch.empty_like(assignments, dtype=torch.int8)
+        _encode_expert_sort_keys[(triton.cdiv(routes, 256),)](assignments, keys, routes, 256)
+        valid = (assignments >= 0) & (assignments < experts)
+        expected_keys = assignments.masked_fill(~valid, -1)
+        torch.testing.assert_close(keys.to(torch.int32), expected_keys)
+        assignments, order = keys.sort(stable=True)
+        expected_order = expected_keys.sort(stable=True).indices
+        torch.testing.assert_close(order, expected_order)
+        expected_assignments = expected_keys.sort().values
+    else:
+        assignments = assignments.sort().values
+        expected_assignments = assignments
     offsets = torch.empty(experts + 1, device="cuda", dtype=torch.int32)
     block_ends = torch.empty(experts, device="cuda", dtype=torch.int32)
     _sorted_expert_offsets[(1,)](
@@ -34,7 +47,7 @@ def test_sorted_expert_offsets_include_empty_experts(experts, block, routes):
     )
 
     boundaries = torch.arange(experts + 1, device="cuda", dtype=torch.int32)
-    expected_offsets = torch.searchsorted(assignments, boundaries, out_int32=True)
+    expected_offsets = torch.searchsorted(expected_assignments, boundaries, out_int32=True)
     expected_ends = ((expected_offsets.diff() + block - 1) // block).cumsum(0, dtype=torch.int32)
     torch.testing.assert_close(offsets, expected_offsets, rtol=0, atol=0)
     torch.testing.assert_close(block_ends, expected_ends, rtol=0, atol=0)

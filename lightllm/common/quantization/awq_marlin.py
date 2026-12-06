@@ -154,6 +154,14 @@ def _count_expert_blocks(ids, block_ends, padded, routes: tl.constexpr, lanes: t
 
 
 @triton.jit
+def _encode_expert_sort_keys(ids, keys, routes: tl.constexpr, lanes: tl.constexpr):
+    index = tl.program_id(0) * lanes + tl.arange(0, lanes)
+    expert = tl.load(ids + index, index < routes, other=-1)
+    key = tl.where((expert >= 0) & (expert < 128), expert, -1)
+    tl.store(keys + index, key, index < routes)
+
+
+@triton.jit
 def _sorted_expert_offsets(
     assignments,
     offsets,
@@ -169,8 +177,8 @@ def _sorted_expert_offsets(
     upper = tl.full((lanes,), routes, tl.int32)
     for _ in range(steps):
         middle = (lower + upper) // 2
-        value = tl.load(assignments + middle, middle < routes, other=2147483647)
-        move_right = value < expert
+        value = tl.load(assignments + middle, middle < routes, other=0).to(tl.int32)
+        move_right = (middle < routes) & (value < expert)
         lower = tl.where(move_right, middle + 1, lower)
         upper = tl.where(move_right, upper, middle)
     next_offset = tl.gather(lower, tl.minimum(expert + 1, lanes - 1), axis=0)
@@ -196,7 +204,7 @@ def _align_sorted_experts(
     program = tl.program_id(0)
     lane = tl.arange(0, lanes)
     index = program * lanes + lane
-    expert = tl.load(assignments + index, index < routes, other=-1)
+    expert = tl.load(assignments + index, index < routes, other=-1).to(tl.int32)
     valid = (expert >= 0) & (expert < experts)
     start = tl.load(offsets + expert, valid, other=0)
     first_block = tl.load(block_ends + expert - 1, valid & (expert > 0), other=0)
@@ -264,7 +272,12 @@ def moe_awq_marlin(inputs, gate, down, route_weights, route_ids, alpha, limit, c
             num_warps=8 if block_ends is not None else 4,
         )
     else:
-        assignments, order = route_ids.view(-1).sort()
+        if experts == 128:
+            keys = torch.empty(routes, dtype=torch.int8, device=device)
+            _encode_expert_sort_keys[(triton.cdiv(routes, 256),)](route_ids, keys, routes, 256)
+            assignments, order = keys.sort(stable=True)
+        else:
+            assignments, order = route_ids.view(-1).sort()
         offsets = torch.empty(experts + 1, device=device, dtype=torch.int32)
         block_ends = torch.empty(experts, device=device, dtype=torch.int32)
         _sorted_expert_offsets[(1,)](
