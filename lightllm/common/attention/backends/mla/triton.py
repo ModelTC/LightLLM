@@ -53,14 +53,6 @@ class TritonMLADecodeMetadata:
 class TritonMLAPrefillBackend(
     PrefillAttentionBackend[MLAPrefillAttConfig, TritonMLAPrefillMetadata, MLAPrefillAttInputs]
 ):
-    # --- 类方法 ---
-    @classmethod
-    def check_att_config_supported(
-        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
-    ) -> None:
-        if not att_config.causal:
-            raise NotImplementedError("Triton MLA prefill supports only causal attention")
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonMLAPrefillMetadata:
         return TritonMLAPrefillMetadata(
@@ -131,17 +123,16 @@ class TritonMLAPrefillBackend(
             )
         return out
 
-
-class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonMLADecodeMetadata, MLADecodeAttInputs]):
-    # --- 类方法 ---
+    # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(
-        cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo
+        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        # Each query row reads its own request prefix, which is causal across a request's rows.
         if not att_config.causal:
-            raise NotImplementedError("Triton MLA decode supports only causal attention")
+            raise NotImplementedError("Triton MLA prefill supports only causal attention")
 
+
+class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonMLADecodeMetadata, MLADecodeAttInputs]):
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
         super().__init__(role=role, att_config=att_config, build_info=build_info)
@@ -226,3 +217,12 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
             alloc_tensor_func=alloc_func,
         )
         return out
+
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(
+        cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
+        # Each query row reads its own request prefix, which is causal across a request's rows.
+        if not att_config.causal:
+            raise NotImplementedError("Triton MLA decode supports only causal attention")

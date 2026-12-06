@@ -141,22 +141,6 @@ def _mtp_conv(att_config: GDNAttConfig, att_inputs: GDNAttInputs, att_metadata: 
 
 
 class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMetadata, GDNAttInputs]):
-    # --- 静态方法 ---
-    @staticmethod
-    def load_chunk_kernel():
-        from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import chunk_gated_delta_rule
-
-        return chunk_gated_delta_rule
-
-    # --- 构造函数 ---
-    def __init__(self, role: str, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
-        # Resolve the chunk kernel at model load so auto-selection can skip unavailable backends.
-        try:
-            self.chunk_gated_delta_rule = self.load_chunk_kernel()
-        except Exception as e:
-            raise NotImplementedError(f"{type(self).__name__} cannot load its chunk kernel: {e!r}") from e
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> GDNPrefillMetadata:
         req, config = infer_state.b_req_idx, self.att_config
@@ -199,7 +183,12 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMe
         query, key, value = _split_qkv(config, mixed_qkv)
         tokens = query.shape[0]
         ssm_states = att_inputs.ssm_states
-        core, last_state = self.chunk_gated_delta_rule(
+        if type(self).__name__ == "FlashQLAGDNPrefillBackend":
+            from flash_qla import chunk_gated_delta_rule
+        else:
+            from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import chunk_gated_delta_rule
+
+        core, last_state = chunk_gated_delta_rule(
             q=query.view(1, tokens, config.num_k_heads, config.k_head_dim),
             k=key.view(1, tokens, config.num_k_heads, config.k_head_dim),
             v=value.view(1, tokens, config.num_v_heads, config.v_head_dim),

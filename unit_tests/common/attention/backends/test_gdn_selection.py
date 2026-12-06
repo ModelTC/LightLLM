@@ -32,11 +32,7 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
     monkeypatch.setattr(fused_gdn_gating, "fused_gdn_gating", lambda _log, a, b, _bias: (a, b))
     monkeypatch.setattr(causal_conv1d, "causal_conv1d_fn", lambda mixed, *args, **kwargs: mixed)
     core = torch.zeros((1, 1, 1, 2), dtype=cache_dtype)
-    monkeypatch.setattr(
-        TritonGDNPrefillBackend,
-        "load_chunk_kernel",
-        staticmethod(lambda: lambda **kwargs: (core, final_state)),
-    )
+    monkeypatch.setattr(fla_chunk, "chunk_gated_delta_rule", lambda **kwargs: (core, final_state))
     att_config = GDNAttConfig(
         num_k_heads=1,
         num_v_heads=1,
@@ -175,13 +171,6 @@ def test_decode_groups_dynamic_speculative_rows(monkeypatch):
     assert build_calls[0]["hold_req_id"] == 5
 
 
-def test_triton_prefill_uses_the_in_tree_chunk_kernel():
-    assert (
-        TritonGDNPrefillBackend(role="main", att_config=gdn_config(), build_info=build_info()).chunk_gated_delta_rule
-        is fla_chunk.chunk_gated_delta_rule
-    )
-
-
 def gdn_config(**fields) -> GDNAttConfig:
     return GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16, **fields)
 
@@ -201,7 +190,6 @@ def test_auto_selection_validates_flashqla(monkeypatch):
     )
 
     assert type(backend).__name__ == "FlashQLAGDNPrefillBackend"
-    assert backend.chunk_gated_delta_rule(q="q")[0] == "flashqla"
     assert validate_calls == ["flashqla"]
 
 

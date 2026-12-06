@@ -45,25 +45,6 @@ class FlashInferMLAPrefillBackend(
 ):
     """The attention state is a causal ragged-KV wrapper planned over the step's expanded keys and values."""
 
-    # --- 类方法 ---
-    @classmethod
-    def check_att_config_supported(
-        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
-    ) -> None:
-        if not att_config.causal:
-            raise NotImplementedError("FlashInfer MLA prefill supports only causal attention")
-
-    @classmethod
-    def check_runtime_available(
-        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
-    ) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_flashinfer,
-            raise_unless_available,
-        )
-
-        raise_unless_available(*_validate_flashinfer())
-
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
         configure_flashinfer_jit_arch()
@@ -102,21 +83,19 @@ class FlashInferMLAPrefillBackend(
         att_metadata.run(att_inputs.q, expand_mla_keys(att_inputs, alloc_func), att_inputs.v, out=out)
         return out
 
-
-class FlashInferMLADecodeBackend(
-    DecodeAttentionBackend[MLADecodeAttConfig, FlashInferMLADecodeMetadata, MLADecodeAttInputs]
-):
-    # --- 类方法 ---
+    # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(
-        cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo
+        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        # Each query row reads its own request prefix, which is causal across a request's rows.
         if not att_config.causal:
-            raise NotImplementedError("FlashInfer MLA decode supports only causal attention")
+            raise NotImplementedError("FlashInfer MLA prefill supports only causal attention")
 
+    # --- 机器检查 ---
     @classmethod
-    def check_runtime_available(cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+    def check_runtime_available(
+        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         from lightllm.utils.backend_validator import (
             _validate_flashinfer,
             raise_unless_available,
@@ -124,6 +103,10 @@ class FlashInferMLADecodeBackend(
 
         raise_unless_available(*_validate_flashinfer())
 
+
+class FlashInferMLADecodeBackend(
+    DecodeAttentionBackend[MLADecodeAttConfig, FlashInferMLADecodeMetadata, MLADecodeAttInputs]
+):
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
         """Decode page indices are a prefix of the reused buffer, sized to the decode row capacity."""
@@ -260,6 +243,25 @@ class FlashInferMLADecodeBackend(
             return_lse=False,
         )
         return out
+
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(
+        cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
+        # Each query row reads its own request prefix, which is causal across a request's rows.
+        if not att_config.causal:
+            raise NotImplementedError("FlashInfer MLA decode supports only causal attention")
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_flashinfer,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_flashinfer())
 
 
 def _scratch_tensor(backend, infer_state: "InferStateInfo") -> torch.Tensor:

@@ -95,23 +95,6 @@ def _bf16_prefill(q, kv, indices, softmax_scale, out):
 class FlashMLASparsePrefillBackend(
     PrefillAttentionBackend[SparseMLAAttConfig, FlashMLASparsePrefillMetadata, SparseMLAPrefillAttInputs]
 ):
-    # --- 类方法 ---
-    @classmethod
-    def check_att_config_supported(
-        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
-    ) -> None:
-        if att_config.kv_cache_format not in ("bf16", "fp8_ds_mla"):
-            raise NotImplementedError(f"FlashMLA sparse prefill does not support {att_config.kv_cache_format!r}")
-
-    @classmethod
-    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_flashmla_sparse,
-            raise_unless_available,
-        )
-
-        raise_unless_available(*_validate_flashmla_sparse())
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
         return FlashMLASparsePrefillMetadata(
@@ -177,21 +160,15 @@ class FlashMLASparsePrefillBackend(
             out.copy_(result)
         return out
 
-
-class FP8SparseMLADecodeBackend(
-    DecodeAttentionBackend[SparseMLAAttConfig, FP8SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
-):
-    """direct_decode_topk_bound, when set, bounds the valid entries of every top-k row, which lets small
-    CUDA graph steps over the "fp8_group64_e8m0" cache use a direct Triton kernel."""
-
-    # --- 类方法 ---
+    # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(
         cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        if att_config.kv_cache_format not in ("fp8_ds_mla", "fp8_group64_e8m0"):
-            raise NotImplementedError("FlashMLA sparse decode supports only the packed FP8 caches")
+        if att_config.kv_cache_format not in ("bf16", "fp8_ds_mla"):
+            raise NotImplementedError(f"FlashMLA sparse prefill does not support {att_config.kv_cache_format!r}")
 
+    # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
         from lightllm.utils.backend_validator import (
@@ -200,6 +177,13 @@ class FP8SparseMLADecodeBackend(
         )
 
         raise_unless_available(*_validate_flashmla_sparse())
+
+
+class FP8SparseMLADecodeBackend(
+    DecodeAttentionBackend[SparseMLAAttConfig, FP8SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
+):
+    """direct_decode_topk_bound, when set, bounds the valid entries of every top-k row, which lets small
+    CUDA graph steps over the "fp8_group64_e8m0" cache use a direct Triton kernel."""
 
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
@@ -290,3 +274,21 @@ class FP8SparseMLADecodeBackend(
         if not writes_out:
             out.copy_(result[:, 0, :heads])
         return out
+
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(
+        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
+        if att_config.kv_cache_format not in ("fp8_ds_mla", "fp8_group64_e8m0"):
+            raise NotImplementedError("FlashMLA sparse decode supports only the packed FP8 caches")
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_flashmla_sparse,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_flashmla_sparse())

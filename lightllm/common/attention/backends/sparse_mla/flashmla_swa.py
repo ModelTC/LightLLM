@@ -30,18 +30,6 @@ class FlashMLASWAMetadata:
 class FlashMLASWAPrefillBackend(
     PrefillAttentionBackend[SWASparseMLAAttConfig, FlashMLASWAMetadata, SWASparseMLAAttInputs]
 ):
-    # --- 类方法 ---
-    @classmethod
-    def check_runtime_available(
-        cls, role: str, att_config: SWASparseMLAAttConfig, build_info: AttentionBuildInfo
-    ) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_flashmla_sparse,
-            raise_unless_available,
-        )
-
-        raise_unless_available(*_validate_flashmla_sparse())
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASWAMetadata:
         """Prepare scheduler objects whose GPU planning runs at the first kernel call."""
@@ -92,12 +80,26 @@ class FlashMLASWAPrefillBackend(
         )
         return out
 
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(
+        cls, role: str, att_config: SWASparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_flashmla_sparse,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_flashmla_sparse())
+
 
 class FlashMLASWADecodeBackend(
     DecodeAttentionBackend[SWASparseMLAAttConfig, FlashMLASWAMetadata, SWASparseMLAAttInputs]
 ):
     """Decode runs the same FlashMLA kernel as prefill; only the registered phase differs."""
 
-    check_runtime_available = FlashMLASWAPrefillBackend.check_runtime_available
     create_att_metadata = FlashMLASWAPrefillBackend.create_att_metadata
     forward = FlashMLASWAPrefillBackend.forward
+
+    # --- 机器检查 ---
+    check_runtime_available = FlashMLASWAPrefillBackend.check_runtime_available

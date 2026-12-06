@@ -109,12 +109,6 @@ def _check_inputs(att_config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
 
 
 class TritonGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonGQAPrefillMetadata, GQAAttInputs]):
-    # --- 类方法 ---
-    @classmethod
-    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Head dimensions 16, 32, 64, 128, 256 and 512 are supported, with softmax_scale 1/sqrt(head_dim)."""
-        _check_gqa_config(att_config)
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonGQAPrefillMetadata:
         return TritonGQAPrefillMetadata(
@@ -218,25 +212,14 @@ class TritonGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonGQAPre
             )
         return out
 
-
-class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecodeMetadata, GQAAttInputs]):
-    # --- 类方法 ---
+    # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Head dimensions 16, 32, 64, 128 and 256 are supported, plus 512 for GQA, with softmax_scale 1/sqrt(head_dim).
-
-        GQA (num_heads > num_kv_heads) supports sliding windows (-1, -1) and (left, 0);
-        MHA (num_heads == num_kv_heads) supports only (-1, -1).
-        """
+        """Head dimensions 16, 32, 64, 128, 256 and 512 are supported, with softmax_scale 1/sqrt(head_dim)."""
         _check_gqa_config(att_config)
-        if att_config.bidirectional_image_spans:
-            raise NotImplementedError("bidirectional image spans apply to prefill only")
-        if att_config.num_heads == att_config.num_kv_heads:
-            if att_config.head_dim == 512:
-                raise NotImplementedError("Triton MHA decode does not support head_dim=512")
-            if att_config.sliding_window != (-1, -1):
-                raise NotImplementedError("sliding_window is not supported by the MHA decode kernel")
 
+
+class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecodeMetadata, GQAAttInputs]):
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         super().__init__(role=role, att_config=att_config, build_info=build_info)
@@ -376,3 +359,20 @@ class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecod
                 sliding_window=config.sliding_window,
             )
         return out
+
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        """Head dimensions 16, 32, 64, 128 and 256 are supported, plus 512 for GQA, with softmax_scale 1/sqrt(head_dim).
+
+        GQA (num_heads > num_kv_heads) supports sliding windows (-1, -1) and (left, 0);
+        MHA (num_heads == num_kv_heads) supports only (-1, -1).
+        """
+        _check_gqa_config(att_config)
+        if att_config.bidirectional_image_spans:
+            raise NotImplementedError("bidirectional image spans apply to prefill only")
+        if att_config.num_heads == att_config.num_kv_heads:
+            if att_config.head_dim == 512:
+                raise NotImplementedError("Triton MHA decode does not support head_dim=512")
+            if att_config.sliding_window != (-1, -1):
+                raise NotImplementedError("sliding_window is not supported by the MHA decode kernel")

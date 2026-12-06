@@ -303,17 +303,16 @@ def _select_with_missing_flashqla(rank, store):
     )
     try:
 
-        def load_kernel():
+        def reject_flashqla(cls, role, att_config, build_info):
             if rank == 1:
                 raise ImportError("missing FlashQLA")
-            return object()
 
         def runtime_available(name, backend_cls, att_config):
             torch.distributed.barrier()
             return True
 
         config = GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
-        with patch.object(FlashQLAGDNPrefillBackend, "load_chunk_kernel", staticmethod(load_kernel)):
+        with patch.object(FlashQLAGDNPrefillBackend, "check_att_config_supported", reject_flashqla):
             choice = selector.select(
                 config, "prefill", "auto", runtime_available=runtime_available, build_info=build_info()
             )
@@ -517,20 +516,12 @@ def test_linear_attention_takes_triton_without_validation_and_follows_the_state_
     assert selector.requested_backend_name(args, "prefill", config) == "triton"
     assert selector.requested_backend_name(args, "decode", config) == "auto"
     validated, validate = recorder(passing=())
-    # FlashQLA fails validation here; Triton is taken without validating it.
+    # FlashQLA is constructed, then this runtime check rejects it. Triton is taken without one.
     backend = selector.select(config, "prefill", "auto", runtime_available=validate, build_info=build_info())
     assert type(backend).__name__ == "TritonGDNPrefillBackend"
-    assert validated == (["flashqla"] if _imports("flash_qla") else [])
+    assert validated == ["flashqla"]
     backend = selector.select(config, "decode", "auto", runtime_available=validate, build_info=build_info())
     assert type(backend).__name__ == decode
-
-
-def _imports(module):
-    try:
-        __import__(module)
-    except Exception:
-        return False
-    return True
 
 
 @pytest.mark.parametrize("name", ["triton", "flashkda"])

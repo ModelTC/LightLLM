@@ -65,24 +65,6 @@ class AttentionBuildInfo:
 class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     """Prepare shared metadata once per step and run one attention call."""
 
-    # --- 类方法 ---
-    @classmethod
-    def check_att_config_supported(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
-        """Raise NotImplementedError if this backend cannot run the AttConfig for this role.
-
-        Called in the server process while the backend is constructed. It reads the static
-        configuration together with the role and the build info: shapes, dtypes, windows, the causal
-        mask, and the capacities already fixed for this model.
-        """
-
-    @classmethod
-    def check_runtime_available(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
-        """Raise if this backend cannot run the AttConfig for this role on the current machine.
-
-        Auto selection calls this in a child process after construction. It covers library imports,
-        the GPU, and a short kernel run. Triton keeps this empty.
-        """
-
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
         self.check_att_config_supported(role, att_config, build_info)
@@ -139,6 +121,25 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
 
         Kernels write into out directly. Compute elsewhere and copy only where a kernel cannot: it has
         no out parameter, it needs padded heads, or partial results merge at higher precision first.
+        """
+
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
+        """Raise NotImplementedError if this backend cannot run the AttConfig for this role.
+
+        Called in the server process while the backend is constructed. It reads the static
+        configuration together with the role and the build info: shapes, dtypes, windows, the causal
+        mask, and the capacities already fixed for this model.
+        """
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
+        """Raise if this backend cannot run the AttConfig for this role on the current machine.
+
+        Auto selection calls this in a child process. The backend builds a short input from the
+        AttConfig and runs its own kernel. Triton keeps this empty.
         """
 
 

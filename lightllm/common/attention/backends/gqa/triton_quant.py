@@ -93,11 +93,6 @@ def _quantized_cache(att_config: GQAAttConfig, att_inputs: GQAAttInputs):
 
 
 class TritonQuantGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonQuantGQAPrefillMetadata, GQAAttInputs]):
-    # --- 类方法 ---
-    @classmethod
-    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        _check_gqa_config(att_config, (64, 128, 256))
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQAPrefillMetadata:
         b_seq_len = infer_state.b_seq_len
@@ -163,13 +158,13 @@ class TritonQuantGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonQ
         )
         return out
 
-
-class TritonQuantGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonQuantGQADecodeMetadata, GQAAttInputs]):
-    # --- 类方法 ---
+    # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        _check_gqa_config(att_config, (16, 32, 64, 128, 256))
+        _check_gqa_config(att_config, (64, 128, 256))
 
+
+class TritonQuantGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonQuantGQADecodeMetadata, GQAAttInputs]):
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         super().__init__(role=role, att_config=att_config, build_info=build_info)
@@ -256,3 +251,8 @@ class TritonQuantGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonQua
 
             token_decode_attention_flash_decoding(**operands, max_kv_seq_len=att_metadata.max_kv_seq_len)
         return out
+
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        _check_gqa_config(att_config, (16, 32, 64, 128, 256))

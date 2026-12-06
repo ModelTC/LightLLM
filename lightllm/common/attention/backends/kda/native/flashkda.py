@@ -22,24 +22,6 @@ if TYPE_CHECKING:
 class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
     """Prefill. FlashKDA reads raw q/k; the AttConfig selects native or replay state."""
 
-    # --- 类方法 ---
-    @classmethod
-    def check_att_config_supported(cls, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
-        if att_config.conv_kernel_size != 4:
-            raise NotImplementedError(
-                f"{cls.__name__} supports only conv_kernel_size 4, got {att_config.conv_kernel_size}"
-            )
-
-    @classmethod
-    def check_runtime_available(cls, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
-        if att_config.dtype != torch.bfloat16 or att_config.ssm_dtype != torch.bfloat16:
-            raise RuntimeError("FlashKDA requires a BF16 model and a BF16 SSM state")
-        if torch.version.hip is not None or not torch.cuda.is_available():
-            raise RuntimeError("FlashKDA requires CUDA")
-        if torch.cuda.get_device_capability() != (9, 0):
-            raise RuntimeError("FlashKDA requires an SM90 GPU")
-        import_flash_kda_fwd()
-
     # --- 属性 ---
 
     @property
@@ -92,3 +74,22 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
             flash_kda_fwd=self.flash_kda_fwd,
             out=out,
         )
+
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(cls, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
+        if att_config.conv_kernel_size != 4:
+            raise NotImplementedError(
+                f"{cls.__name__} supports only conv_kernel_size 4, got {att_config.conv_kernel_size}"
+            )
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
+        if att_config.dtype != torch.bfloat16 or att_config.ssm_dtype != torch.bfloat16:
+            raise RuntimeError("FlashKDA requires a BF16 model and a BF16 SSM state")
+        if torch.version.hip is not None or not torch.cuda.is_available():
+            raise RuntimeError("FlashKDA requires CUDA")
+        if torch.cuda.get_device_capability() != (9, 0):
+            raise RuntimeError("FlashKDA requires an SM90 GPU")
+        import_flash_kda_fwd()

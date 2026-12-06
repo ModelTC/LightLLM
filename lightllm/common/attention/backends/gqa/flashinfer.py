@@ -95,20 +95,6 @@ def _page_metadata(infer_state: InferStateInfo, page_size: int, kv_indices: torc
 
 
 class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
-    # --- 类方法 ---
-    @classmethod
-    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        _check_gqa_config(att_config)
-
-    @classmethod
-    def check_runtime_available(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_flashinfer,
-            raise_unless_available,
-        )
-
-        raise_unless_available(*_validate_flashinfer())
-
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         super().__init__(role=role, att_config=att_config, build_info=build_info)
@@ -190,11 +176,23 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
             )
         return out
 
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        _check_gqa_config(att_config)
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_flashinfer,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_flashinfer())
+
 
 class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
-    # --- 类方法 ---
-    check_att_config_supported = FlashInferGQAPrefillBackend.check_att_config_supported
-    check_runtime_available = FlashInferGQAPrefillBackend.check_runtime_available
     # Prefill and decode run the same wrapper; only the plan differs.
     forward = FlashInferGQAPrefillBackend.forward
 
@@ -284,6 +282,12 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         if infer_state.uses_cuda_graph:
             self._graph_wrappers[key] = (wrapper, page_indptr, kv_last_page_len)
         return FlashInferGQAMetadata(wrapper=wrapper, page_size=self.page_size)
+
+    # --- 配置检查 ---
+    check_att_config_supported = FlashInferGQAPrefillBackend.check_att_config_supported
+
+    # --- 机器检查 ---
+    check_runtime_available = FlashInferGQAPrefillBackend.check_runtime_available
 
 
 def _scratch_tensor(backend, infer_state: "InferStateInfo") -> torch.Tensor:

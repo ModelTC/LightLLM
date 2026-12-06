@@ -20,7 +20,7 @@ from lightllm.common.attention.backend import (
 )
 from lightllm.utils.envs_utils import enable_env_vars
 from lightllm.utils.log_utils import init_logger
-from . import GQAAttConfig, GQAAttInputs
+from . import GQAAttConfig, GQAAttInputs, GQAKVScales
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -252,17 +252,6 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
     sinks; q is quantized per KV head with the static q scale, or dynamically per request.
     """
 
-    # --- 类方法 ---
-    @classmethod
-    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        _check_gqa_config(att_config)
-
-    @classmethod
-    def check_runtime_available(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import _validate_fa3, raise_unless_available
-
-        raise_unless_available(*_validate_fa3())
-
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         super().__init__(role=role, att_config=att_config, build_info=build_info)
@@ -366,17 +355,99 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
             )
         return out
 
-
-class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata, GQAAttInputs]):
-    # --- 类方法 ---
-    check_runtime_available = FA3GQAPrefillBackend.check_runtime_available
-
+    # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         _check_gqa_config(att_config)
-        if att_config.bidirectional_image_spans:
-            raise NotImplementedError("bidirectional image spans apply to prefill only")
 
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        """Run one request of this AttConfig through FA3 prefill."""
+        page_size = 1 if att_config.kv_quant is not None else build_info.page_size
+        heads, kv_heads, dim = att_config.num_heads, att_config.num_kv_heads, att_config.head_dim
+        q = torch.randn(page_size, heads, dim, dtype=att_config.dtype, device="cuda")
+        cache_shape = (page_size, kv_heads, dim)
+        if att_config.kv_quant is None:
+            k_cache = torch.randn(cache_shape, dtype=att_config.dtype, device="cuda")
+            v_cache = torch.randn(cache_shape, dtype=att_config.dtype, device="cuda")
+        else:
+            k_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+            v_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+        page_table = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
+        cache_seqlens = torch.tensor([page_size], dtype=torch.int32, device="cuda")
+        cu = torch.tensor([0, page_size], dtype=torch.int32, device="cuda")
+        out = torch.empty_like(q)
+        sinks = torch.zeros(heads, dtype=att_config.dtype, device="cuda") if att_config.has_sinks else None
+        if att_config.kv_quant is not None:
+            scales = torch.ones(kv_heads, dtype=torch.float32, device="cuda")
+            q_scale = scales if att_config.has_q_scale else None
+            _fp8_attention(
+                att_config,
+                GQAAttInputs(
+                    q=q,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    kv_scales=GQAKVScales(k_scale=scales, v_scale=scales, q_scale=q_scale),
+                ),
+                FA3GQAPrefillMetadata(
+                    page_table=page_table,
+                    cache_seqlens=cache_seqlens,
+                    cu_seqlens_q=cu,
+                    cu_seqlens_k=cu,
+                    max_seqlen_q=page_size,
+                    page_size=page_size,
+                ),
+                out,
+            )
+        elif att_config.bidirectional_image_spans:
+            from lightllm.utils.neo_fa3_utils import flash_attn_with_kvcache_neo
+
+            result = flash_attn_with_kvcache_neo(
+                q=q,
+                k_cache=_paged(k_cache, page_size),
+                v_cache=_paged(v_cache, page_size),
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu,
+                cu_seqlens_k_new=cu,
+                max_seqlen_q=page_size,
+                softmax_scale=att_config.softmax_scale,
+                causal=att_config.causal,
+                window_size=(-1, -1),
+                softcap=0.0,
+                return_softmax_lse=False,
+                k_descale=None,
+                v_descale=None,
+                image_token_end=torch.full((page_size,), page_size, dtype=torch.int32, device="cuda"),
+            )
+            out.copy_(result)
+        else:
+            from lightllm.utils.sgl_utils import flash_attn_with_kvcache
+
+            flash_attn_with_kvcache(
+                q=q,
+                k_cache=_paged(k_cache, page_size),
+                v_cache=_paged(v_cache, page_size),
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu,
+                cu_seqlens_k_new=cu,
+                max_seqlen_q=page_size,
+                softmax_scale=att_config.softmax_scale,
+                causal=att_config.causal,
+                window_size=att_config.sliding_window,
+                softcap=0.0,
+                return_softmax_lse=False,
+                sinks=sinks,
+                out=out,
+            )
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
+
+
+class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata, GQAAttInputs]):
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         super().__init__(role=role, att_config=att_config, build_info=build_info)
@@ -446,3 +517,77 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
             out=out,
         )
         return out
+
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        _check_gqa_config(att_config)
+        if att_config.bidirectional_image_spans:
+            raise NotImplementedError("bidirectional image spans apply to prefill only")
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        """Run one query row of this AttConfig through FA3 decode."""
+        page_size = 1 if att_config.kv_quant is not None else build_info.page_size
+        heads, kv_heads, dim = att_config.num_heads, att_config.num_kv_heads, att_config.head_dim
+        q = torch.randn(1, heads, dim, dtype=att_config.dtype, device="cuda")
+        cache_shape = (page_size, kv_heads, dim)
+        if att_config.kv_quant is None:
+            k_cache = torch.randn(cache_shape, dtype=att_config.dtype, device="cuda")
+            v_cache = torch.randn(cache_shape, dtype=att_config.dtype, device="cuda")
+        else:
+            k_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+            v_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+        page_table = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
+        cache_seqlens = torch.tensor([page_size], dtype=torch.int32, device="cuda")
+        cu_q = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        cu_k = torch.tensor([0, page_size], dtype=torch.int32, device="cuda")
+        out = torch.empty_like(q)
+        sinks = torch.zeros(heads, dtype=att_config.dtype, device="cuda") if att_config.has_sinks else None
+        if att_config.kv_quant is not None:
+            scales = torch.ones(kv_heads, dtype=torch.float32, device="cuda")
+            q_scale = scales if att_config.has_q_scale else None
+            _fp8_attention(
+                att_config,
+                GQAAttInputs(
+                    q=q,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    kv_scales=GQAKVScales(k_scale=scales, v_scale=scales, q_scale=q_scale),
+                ),
+                FA3DecodeMetadata(
+                    page_table=page_table,
+                    cache_seqlens=cache_seqlens,
+                    cu_seqlens_q=cu_q,
+                    cu_seqlens_k=cu_k,
+                    max_seqlen_q=1,
+                    max_seqlen_k=page_size,
+                    page_size=page_size,
+                ),
+                out,
+            )
+        else:
+            from lightllm.utils.sgl_utils import flash_attn_with_kvcache_autotune
+
+            flash_attn_with_kvcache_autotune(
+                q=q,
+                k_cache=_paged(k_cache, page_size),
+                v_cache=_paged(v_cache, page_size),
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_q,
+                cu_seqlens_k_new=None,
+                max_seqlen_q=1,
+                max_seqlen_k=page_size,
+                softmax_scale=att_config.softmax_scale,
+                causal=att_config.causal,
+                window_size=att_config.sliding_window,
+                softcap=0.0,
+                return_softmax_lse=False,
+                sinks=sinks,
+                out=out,
+            )
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")

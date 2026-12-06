@@ -46,23 +46,6 @@ class FA3SparseMLADecodeMetadata:
 class FA3SparseMLAPrefillBackend(
     PrefillAttentionBackend[SparseMLAAttConfig, FA3SparseMLAPrefillMetadata, SparseMLAPrefillAttInputs]
 ):
-    # --- 类方法 ---
-    @classmethod
-    def check_att_config_supported(
-        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
-    ) -> None:
-        if att_config.kv_cache_format != "fp8_group64_e8m0" or att_config.qk_rope_head_dim != 0:
-            raise NotImplementedError("FA3 sparse MLA prefill supports only the NoPE fp8_group64_e8m0 cache")
-
-    @classmethod
-    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_fa3,
-            raise_unless_available,
-        )
-
-        raise_unless_available(*_validate_fa3())
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLAPrefillMetadata:
         return FA3SparseMLAPrefillMetadata(
@@ -205,22 +188,15 @@ class FA3SparseMLAPrefillBackend(
             out.copy_(output)
         return out
 
-
-class FA3SparseMLADecodeBackend(
-    DecodeAttentionBackend[SparseMLAAttConfig, FA3SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
-):
-    """The AttConfig's causal is the kernel's mask mode, which does not change one-row decode."""
-
-    # --- 类方法 ---
+    # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(
         cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        if att_config.kv_cache_format != "bf16":
-            raise NotImplementedError("FA3 sparse MLA decode supports only the bf16 cache")
-        if att_config.topk is None:
-            raise NotImplementedError("FA3 sparse MLA decode needs the AttConfig's topk")
+        if att_config.kv_cache_format != "fp8_group64_e8m0" or att_config.qk_rope_head_dim != 0:
+            raise NotImplementedError("FA3 sparse MLA prefill supports only the NoPE fp8_group64_e8m0 cache")
 
+    # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
         from lightllm.utils.backend_validator import (
@@ -229,6 +205,12 @@ class FA3SparseMLADecodeBackend(
         )
 
         raise_unless_available(*_validate_fa3())
+
+
+class FA3SparseMLADecodeBackend(
+    DecodeAttentionBackend[SparseMLAAttConfig, FA3SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
+):
+    """The AttConfig's causal is the kernel's mask mode, which does not change one-row decode."""
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:
@@ -302,3 +284,23 @@ class FA3SparseMLADecodeBackend(
                 **selected,
             )
         return out
+
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(
+        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
+        if att_config.kv_cache_format != "bf16":
+            raise NotImplementedError("FA3 sparse MLA decode supports only the bf16 cache")
+        if att_config.topk is None:
+            raise NotImplementedError("FA3 sparse MLA decode needs the AttConfig's topk")
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_fa3,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_fa3())

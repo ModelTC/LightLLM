@@ -43,18 +43,6 @@ class FA3MLAPrefillMetadata:
 
 
 class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMetadata, MLAPrefillAttInputs]):
-    # --- 类方法 ---
-    @classmethod
-    def check_runtime_available(
-        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
-    ) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_fa3,
-            raise_unless_available,
-        )
-
-        raise_unless_available(*_validate_fa3())
-
     # --- 属性 ---
 
     @property
@@ -100,11 +88,11 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
         )
         return out
 
-
-class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata, MLADecodeAttInputs]):
-    # --- 类方法 ---
+    # --- 机器检查 ---
     @classmethod
-    def check_runtime_available(cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+    def check_runtime_available(
+        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         from lightllm.utils.backend_validator import (
             _validate_fa3,
             raise_unless_available,
@@ -112,6 +100,8 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMe
 
         raise_unless_available(*_validate_fa3())
 
+
+class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata, MLADecodeAttInputs]):
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
         super().__init__(role=role, att_config=att_config, build_info=build_info)
@@ -178,3 +168,13 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMe
             out=out,
         )
         return out
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+        from lightllm.utils.backend_validator import (
+            _validate_fa3,
+            raise_unless_available,
+        )
+
+        raise_unless_available(*_validate_fa3())
