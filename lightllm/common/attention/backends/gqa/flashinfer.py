@@ -184,12 +184,51 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_flashinfer,
-            raise_unless_available,
-        )
+        """Run one request of this AttConfig through FlashInfer paged prefill."""
+        configure_flashinfer_jit_arch()
+        import flashinfer
 
-        raise_unless_available(*_validate_flashinfer())
+        page_size = 1 if att_config.kv_quant is not None else build_info.page_size
+        heads, kv_heads, dim = att_config.num_heads, att_config.num_kv_heads, att_config.head_dim
+        kv_dtype = torch.float8_e4m3fn if att_config.kv_quant is not None else att_config.dtype
+        q = torch.randn(page_size, heads, dim, dtype=att_config.dtype, device="cuda")
+        k = torch.randn(1, page_size, kv_heads, dim, device="cuda").to(kv_dtype)
+        v = torch.randn(1, page_size, kv_heads, dim, device="cuda").to(kv_dtype)
+        qo = torch.tensor([0, page_size], dtype=torch.int32, device="cuda")
+        page_indptr = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        kv_indices = torch.zeros(1, dtype=torch.int32, device="cuda")
+        last_page = torch.tensor([page_size], dtype=torch.int32, device="cuda")
+        workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
+            workspace,
+            qo_indptr_buf=qo,
+            paged_kv_indptr_buf=page_indptr,
+            paged_kv_indices_buf=kv_indices,
+            paged_kv_last_page_len_buf=last_page,
+        )
+        wrapper.plan(
+            qo,
+            page_indptr,
+            kv_indices,
+            last_page,
+            heads,
+            kv_heads,
+            dim,
+            page_size,
+            causal=True,
+            pos_encoding_mode="NONE",
+            logits_soft_cap=0.0,
+            q_data_type=att_config.dtype,
+            kv_data_type=kv_dtype,
+        )
+        out = torch.empty_like(q)
+        if att_config.kv_quant is None:
+            wrapper.run(q=q, paged_kv_cache=(k, v), out=out)
+        else:
+            wrapper.run(q=q, paged_kv_cache=(k, v), k_scale=1.0, v_scale=1.0, out=out)
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
 
 
 class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
@@ -287,7 +326,51 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
     check_att_config_supported = FlashInferGQAPrefillBackend.check_att_config_supported
 
     # --- 机器检查 ---
-    check_runtime_available = FlashInferGQAPrefillBackend.check_runtime_available
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+        """Run one query row of this AttConfig through FlashInfer decode."""
+        configure_flashinfer_jit_arch()
+        import flashinfer
+
+        page_size = 1 if att_config.kv_quant is not None else build_info.page_size
+        heads, kv_heads, dim = att_config.num_heads, att_config.num_kv_heads, att_config.head_dim
+        kv_dtype = torch.float8_e4m3fn if att_config.kv_quant is not None else att_config.dtype
+        q = torch.randn(1, heads, dim, dtype=att_config.dtype, device="cuda")
+        k = torch.randn(1, page_size, kv_heads, dim, device="cuda").to(kv_dtype)
+        v = torch.randn(1, page_size, kv_heads, dim, device="cuda").to(kv_dtype)
+        page_indptr = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        kv_indices = torch.zeros(1, dtype=torch.int32, device="cuda")
+        last_page = torch.tensor([page_size], dtype=torch.int32, device="cuda")
+        workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        wrapper = flashinfer.decode.BatchDecodeWithPagedKVCacheWrapper(
+            workspace,
+            "NHD",
+            use_cuda_graph=True,
+            use_tensor_cores=True,
+            paged_kv_indptr_buffer=page_indptr,
+            paged_kv_indices_buffer=kv_indices,
+            paged_kv_last_page_len_buffer=last_page,
+        )
+        wrapper.plan(
+            page_indptr,
+            kv_indices,
+            last_page,
+            heads,
+            kv_heads,
+            dim,
+            page_size,
+            q_data_type=att_config.dtype,
+            kv_data_type=kv_dtype,
+            non_blocking=True,
+        )
+        out = torch.empty_like(q)
+        if att_config.kv_quant is None:
+            wrapper.run(q=q, paged_kv_cache=(k, v), out=out)
+        else:
+            wrapper.run(q=q, paged_kv_cache=(k, v), k_scale=1.0, v_scale=1.0, out=out)
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
 
 
 def _scratch_tensor(backend, infer_state: "InferStateInfo") -> torch.Tensor:
