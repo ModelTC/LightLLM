@@ -1,4 +1,4 @@
-"""GDN backends, how GDN layers choose them, and the FlashQLA validator."""
+"""GDN backends and how GDN layers choose them."""
 
 import sys
 from types import ModuleType, SimpleNamespace
@@ -14,9 +14,7 @@ from lightllm.common.attention.backends.gdn.native.triton import (
 )
 from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend
 import lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk as fla_chunk
-from lightllm.models.qwen3next.config import Qwen3NextResourceConfig
 from lightllm.server.api_cli import make_argument_parser
-import lightllm.utils.backend_validator as backend_validator
 from unit_tests.common.attention.build_info import build_info
 
 
@@ -241,68 +239,6 @@ def test_linear_layers_read_the_second_backend_value():
         assert selector.requested_backend_name(args, phase, gdn_config()) == "triton"
     args.llm_prefill_att_backend = ["fa3"]
     assert selector.requested_backend_name(args, "prefill", gdn_config()) == "auto"
-
-
-def test_flashqla_validation_loads_linear_cache_config(monkeypatch):
-    linear_config = SimpleNamespace(
-        tp_world_size=2,
-        global_linear_k_heads=4,
-        global_linear_v_heads=8,
-        head_linear_k_dim=8,
-        head_linear_v_dim=16,
-        conv_state_dtype=torch.bfloat16,
-        ssm_state_dtype=torch.float32,
-    )
-    load_calls = []
-    monkeypatch.setattr(
-        Qwen3NextResourceConfig,
-        "load_from_args",
-        staticmethod(lambda: load_calls.append(True) or linear_config),
-    )
-
-    kernel_calls = []
-
-    def kernel(**kwargs):
-        kernel_calls.append(kwargs)
-        return kwargs["q"], kwargs["initial_state"]
-
-    flashqla = ModuleType("flash_qla")
-    flashqla.chunk_gated_delta_rule = kernel
-    monkeypatch.setitem(sys.modules, "flash_qla", flashqla)
-    monkeypatch.setattr(fla_chunk, "chunk_gated_delta_rule", kernel)
-
-    original_randn = torch.randn
-    original_rand = torch.rand
-    original_tensor = torch.tensor
-
-    def cpu_randn(*args, **kwargs):
-        kwargs.pop("device", None)
-        return original_randn(*args, **kwargs)
-
-    def cpu_rand(*args, **kwargs):
-        kwargs.pop("device", None)
-        return original_rand(*args, **kwargs)
-
-    def cpu_tensor(*args, **kwargs):
-        kwargs.pop("device", None)
-        return original_tensor(*args, **kwargs)
-
-    monkeypatch.setattr(backend_validator.torch, "randn", cpu_randn)
-    monkeypatch.setattr(backend_validator.torch, "rand", cpu_rand)
-    monkeypatch.setattr(backend_validator.torch, "tensor", cpu_tensor)
-    monkeypatch.setattr(backend_validator.torch.cuda, "synchronize", lambda: None)
-
-    success, error = backend_validator._validate_flashqla()
-
-    assert success is True
-    assert error is None
-    assert load_calls == [True]
-    assert len(kernel_calls) == 2
-    assert kernel_calls[0]["q"].shape == (1, 64, 2, 8)
-    assert kernel_calls[0]["v"].shape == (1, 64, 4, 16)
-    assert kernel_calls[0]["q"].dtype == torch.bfloat16
-    assert kernel_calls[0]["initial_state"].shape == (1, 4, 8, 16)
-    assert kernel_calls[0]["initial_state"].dtype == torch.float32
 
 
 def test_cli_accepts_linear_backend_at_index_one():

@@ -4,8 +4,6 @@ import multiprocessing as mp
 import os
 import torch
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.dist_utils import get_global_rank
-from functools import lru_cache
 
 logger = init_logger(__name__)
 
@@ -59,97 +57,6 @@ def _validate_fa3():
             False,
             f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}",
         )
-    return True, None
-
-
-def _validate_flashinfer():
-    """Validate FlashInfer with ground truth."""
-    capability = torch.cuda.get_device_capability()
-    arch = f"{capability[0]}.{capability[1]}"
-    os.environ["TORCH_CUDA_ARCH_LIST"] = f"{arch}{'+PTX' if arch == '9.0' else ''}"
-
-    import flashinfer
-
-    batch, heads, seq, dim = 1, 4, 8, 64
-    q = torch.randn(batch, heads, seq, dim, dtype=torch.float16, device="cuda")
-    k = torch.randn(batch, heads, seq, dim, dtype=torch.float16, device="cuda")
-    v = torch.randn(batch, heads, seq, dim, dtype=torch.float16, device="cuda")
-
-    expected = _compute_ground_truth(q, k, v)
-
-    q_flat = q.transpose(1, 2).reshape(batch * seq, heads, dim)
-    k_flat = k.transpose(1, 2).reshape(batch * seq, heads, dim)
-    v_flat = v.transpose(1, 2).reshape(batch * seq, heads, dim)
-
-    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
-    qo_indptr = torch.arange(0, batch * seq + 1, seq, dtype=torch.int32, device="cuda")
-
-    wrapper = flashinfer.prefill.BatchPrefillWithRaggedKVCacheWrapper(workspace, kv_layout="NHD")
-    wrapper.plan(qo_indptr, qo_indptr, heads, heads, dim, causal=True)
-    out = wrapper.run(q_flat, k_flat, v_flat)
-    out = out.reshape(batch, seq, heads, dim).transpose(1, 2)
-    torch.cuda.synchronize()
-
-    if not torch.allclose(out, expected, rtol=1e-2, atol=1e-2):
-        return (
-            False,
-            f"Output mismatch: max diff {(out - expected).abs().max().item():.6f}",
-        )
-    return True, None
-
-
-def _validate_flashqla():
-    """Validate FlashQLA against LightLLM's vendored FLA kernel."""
-    from flash_qla import chunk_gated_delta_rule as flashqla_chunk_gated_delta_rule
-
-    from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import (
-        chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
-    )
-    from lightllm.models.qwen3next.config import Qwen3NextResourceConfig
-
-    linear_config = Qwen3NextResourceConfig.load_from_args()
-    # 配置只保存全局 head 数，校验算子的输入按当前 TP 大小计算本地分片。
-    num_k_heads = max(1, linear_config.global_linear_k_heads // linear_config.tp_world_size)
-    num_v_heads = max(1, linear_config.global_linear_v_heads // linear_config.tp_world_size)
-    head_k_dim = linear_config.head_linear_k_dim
-    head_v_dim = linear_config.head_linear_v_dim
-    qkv_dtype = linear_config.conv_state_dtype
-    state_dtype = linear_config.ssm_state_dtype
-
-    batch, seq = 1, 64
-    torch.manual_seed(0)
-    q = torch.randn(batch, seq, num_k_heads, head_k_dim, dtype=qkv_dtype, device="cuda")
-    k = torch.randn_like(q)
-    v = torch.randn(batch, seq, num_v_heads, head_v_dim, dtype=qkv_dtype, device="cuda")
-    g = -torch.rand(batch, seq, num_v_heads, dtype=torch.float32, device="cuda")
-    beta = torch.rand(batch, seq, num_v_heads, dtype=torch.float32, device="cuda")
-    initial_state = torch.randn(batch, num_v_heads, head_k_dim, head_v_dim, dtype=state_dtype, device="cuda")
-    cu_seqlens = torch.tensor([0, seq], dtype=torch.int32, device="cuda")
-    kwargs = {
-        "q": q,
-        "k": k,
-        "v": v,
-        "g": g,
-        "beta": beta,
-        "initial_state": initial_state,
-        "output_final_state": True,
-        "cu_seqlens": cu_seqlens,
-        "use_qk_l2norm_in_kernel": True,
-    }
-
-    expected_out, expected_state = fla_chunk_gated_delta_rule(**kwargs)
-    out, final_state = flashqla_chunk_gated_delta_rule(**kwargs)
-    torch.cuda.synchronize()
-
-    for name, actual, expected in (
-        ("output", out, expected_out),
-        ("final state", final_state, expected_state),
-    ):
-        if not torch.allclose(actual, expected, rtol=1e-2, atol=1e-2):
-            return (
-                False,
-                f"{name} mismatch: max diff {(actual - expected).abs().max().item():.6f}",
-            )
     return True, None
 
 
@@ -257,55 +164,6 @@ def _validate_sdpa():
     return True, None
 
 
-def _validate_flashmla_sparse():
-    """Validate flashmla_sparse (NSA) with ground truth."""
-    try:
-        from sgl_kernel.flash_mla import flash_mla_sparse_fwd
-
-        # need sgl-kernel version >= 0.3.21 and torch >= 2.9.1
-    except Exception as e:
-        return False, f"sgl_kernel.flash_mla import failed: {type(e).__name__}: {e}"
-
-    batch, heads, seq = 1, 64, 128
-    kv_lora_rank = 512
-    qk_rope_head_dim = 64
-    qk_dim = kv_lora_rank + qk_rope_head_dim
-    dtype = torch.bfloat16
-    device = "cuda"
-
-    q = torch.randn(batch * seq, heads, qk_dim, dtype=dtype, device=device)
-    kv = torch.zeros(batch * seq, 1, qk_dim, dtype=dtype, device=device)
-
-    index_topk = 128
-    topk_indices = torch.zeros(batch * seq, index_topk, dtype=torch.int32, device=device)
-    for i in range(seq):
-        topk_indices[i, :] = torch.arange(index_topk, dtype=torch.int32, device=device)
-
-    topk_indices = topk_indices.view(batch * seq, 1, index_topk)
-
-    softmax_scale = 1.0 / (qk_dim ** 0.5)
-
-    try:
-        mla_out, _, _ = flash_mla_sparse_fwd(
-            q=q,
-            kv=kv,
-            indices=topk_indices,
-            sm_scale=softmax_scale,
-            d_v=kv_lora_rank,
-        )
-        torch.cuda.synchronize()
-    except Exception as e:
-        return False, f"flash_mla_sparse_fwd run failed: {type(e).__name__}: {e}"
-
-    return True, None
-
-
-def raise_unless_available(success: bool, err: str | None) -> None:
-    """Raise when a backend's machine check reported failure."""
-    if not success:
-        raise RuntimeError(err or "backend runtime check failed")
-
-
 def _run_in_subprocess(backend_name, pipe):
     """Run validation in subprocess with suppressed output."""
     import sys
@@ -322,14 +180,8 @@ def _run_in_subprocess(backend_name, pipe):
             success, err = _validate_xformers()
         elif backend_name == "sdpa":
             success, err = _validate_sdpa()
-        elif backend_name == "flashinfer":
-            success, err = _validate_flashinfer()
-        elif backend_name == "flashqla":
-            success, err = _validate_flashqla()
         elif backend_name == "triton":
             success, err = _validate_triton()
-        elif backend_name == "flashmla_sparse":
-            success, err = _validate_flashmla_sparse()
         else:
             success, err = False, f"Unknown backend: {backend_name}"
         pipe.send((success, err))
@@ -337,18 +189,6 @@ def _run_in_subprocess(backend_name, pipe):
         pipe.send((False, str(e)))
     finally:
         devnull.close()
-
-
-@lru_cache(maxsize=None)
-def validate(backend_name: str) -> bool:
-    if get_global_rank() == 0:
-        validate_ok = _validate(backend_name)
-        torch.distributed.broadcast_object_list([validate_ok], src=0)
-    else:
-        validate_ok = [None]
-        torch.distributed.broadcast_object_list(validate_ok, src=0)
-        validate_ok = validate_ok[0]
-    return validate_ok
 
 
 def _validate(backend_name: str) -> bool:
