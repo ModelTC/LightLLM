@@ -191,6 +191,7 @@ def _align_sorted_experts(
 def moe_awq_marlin(inputs, gate, down, route_weights, route_ids, alpha, limit, clamp_up_add_one):
     from sgl_kernel import moe_sum_reduce, silu_and_mul
     from sgl_kernel.scalar_type import scalar_types
+    from lightllm.common.basemodel.triton_kernel.fused_moe import moe_silu_and_mul
 
     tokens, topk = route_ids.shape
     if tokens == 0:
@@ -294,13 +295,13 @@ def moe_awq_marlin(inputs, gate, down, route_weights, route_ids, alpha, limit, c
         return out
 
     gate_out = gemm(inputs.contiguous(), gate, 2 * intermediate, topk, False)
-    if alpha is None and limit is None:
+    if alpha is None and limit is None and not moe_silu_and_mul.ffn_use_tanh_approximate_gelu():
         activated = silu_and_mul(gate_out)
     else:
-        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe import silu_and_mul_fwd
-
         activated = torch.empty((routes, intermediate), dtype=inputs.dtype, device=device)
-        silu_and_mul_fwd(gate_out, activated, limit=limit, alpha=alpha, clamp_up_add_one=clamp_up_add_one)
+        moe_silu_and_mul.silu_and_mul_fwd(
+            gate_out, activated, limit=limit, alpha=alpha, clamp_up_add_one=clamp_up_add_one
+        )
     expert_out = gemm(activated, down, hidden, 1, True)
     moe_sum_reduce(expert_out.view(tokens, topk, hidden), inputs, 1.0)
     return inputs

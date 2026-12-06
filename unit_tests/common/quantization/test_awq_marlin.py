@@ -87,7 +87,7 @@ def test_marlin_repacking_merged_awq_projection(dtype, height, widths, tokens):
         (2049, 128, 8),
     ],
 )
-def test_moe_marlin_awq_reduction(dtype, tokens, experts, topk):
+def test_moe_marlin_awq_reduction(dtype, tokens, experts, topk, monkeypatch):
     torch.manual_seed(12)
     hidden, intermediate = 2048, 768
     shifts = torch.tensor([0, 4, 1, 5, 2, 6, 3, 7], device="cuda", dtype=torch.int32) * 4
@@ -114,13 +114,13 @@ def test_moe_marlin_awq_reduction(dtype, tokens, experts, topk):
     scores, ids = logits.softmax(dim=-1).topk(topk)
     ids = ids.to(torch.int32)
 
-    def reference():
+    def reference(activation=torch.nn.functional.silu):
         expected = torch.empty(tokens, topk, hidden, device="cuda", dtype=dtype)
         for expert in range(experts):
             rows, slots = (ids == expert).nonzero(as_tuple=True)
             projected = (inputs[rows].float() @ dense_gate[expert]).to(dtype)
             gated, values = projected.chunk(2, dim=-1)
-            activated = (torch.nn.functional.silu(gated.float()) * values.float()).to(dtype)
+            activated = (activation(gated.float()) * values.float()).to(dtype)
             expected[rows, slots] = ((activated.float() @ dense_down[expert]) * scores[rows, slots, None]).to(dtype)
         return expected.float().sum(dim=1).to(dtype).float()
 
@@ -151,3 +151,12 @@ def test_moe_marlin_awq_reduction(dtype, tokens, experts, topk):
             expected = reference()
             tolerance = 0.002 if dtype == torch.float16 else 0.01
             assert (replayed.float() - expected).norm() / expected.norm() < tolerance
+
+    if (tokens, experts, topk) == (32, 8, 2):
+        monkeypatch.setattr(
+            "lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul.ffn_use_tanh_approximate_gelu",
+            lambda: True,
+        )
+        expected = reference(lambda value: torch.nn.functional.gelu(value, approximate="tanh"))
+        actual = moe_awq_marlin(inputs.clone(), gate, down, scores, ids, None, None, False)
+        assert (actual.float() - expected).norm() / expected.norm() < 0.012
