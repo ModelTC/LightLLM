@@ -93,12 +93,34 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
     def check_runtime_available(
         cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_fa3,
-            raise_unless_available,
-        )
+        """Run one request of this AttConfig through FA3 MLA prefill."""
+        from lightllm.utils.sgl_utils import flash_attn_varlen_func
 
-        raise_unless_available(*_validate_fa3())
+        tokens = 4
+        heads = att_config.num_heads
+        qk_dim = att_config.qk_nope_head_dim + att_config.qk_rope_head_dim
+        q = torch.randn(tokens, heads, qk_dim, dtype=att_config.dtype, device="cuda")
+        k_nope = torch.randn(tokens, heads, att_config.qk_nope_head_dim, dtype=att_config.dtype, device="cuda")
+        k_rope = torch.randn(tokens, 1, att_config.qk_rope_head_dim, dtype=att_config.dtype, device="cuda")
+        v = torch.randn(tokens, heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
+        cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
+        out = torch.empty(tokens, heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
+        flash_attn_varlen_func(
+            q=q,
+            k=expand_mla_keys(MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v), torch.empty),
+            v=v,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=tokens,
+            max_seqlen_k=tokens,
+            softmax_scale=att_config.softmax_scale,
+            causal=att_config.causal,
+            return_softmax_lse=False,
+            out=out,
+        )
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
 
 
 class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata, MLADecodeAttInputs]):
@@ -172,9 +194,38 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMe
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_fa3,
-            raise_unless_available,
-        )
+        """Run one query row of this AttConfig through FA3 MLA decode."""
+        from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
-        raise_unless_available(*_validate_fa3())
+        page_size = build_info.page_size
+        heads, rank, rope = att_config.num_heads, att_config.kv_lora_rank, att_config.qk_rope_head_dim
+        q_nope = torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda")
+        q_rope = torch.randn(1, heads, rope, dtype=att_config.dtype, device="cuda")
+        kv = torch.randn(page_size, 1, rank + rope, dtype=att_config.dtype, device="cuda")
+        page_table = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
+        cache_seqlens = torch.tensor([page_size], dtype=torch.int32, device="cuda")
+        cu_q = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        cu_k = torch.tensor([0, page_size], dtype=torch.int32, device="cuda")
+        out = torch.empty_like(q_nope)
+        flash_attn_with_kvcache(
+            q=q_rope,
+            k_cache=kv[:, :, rank:].view(-1, page_size, 1, rope),
+            v_cache=kv[:, :, :rank].view(-1, page_size, 1, rank),
+            qv=q_nope,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k_new=cu_k,
+            max_seqlen_q=1,
+            softmax_scale=att_config.softmax_scale,
+            causal=att_config.causal,
+            window_size=(-1, -1),
+            softcap=0.0,
+            k_descale=None,
+            v_descale=None,
+            return_softmax_lse=False,
+            out=out,
+        )
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
