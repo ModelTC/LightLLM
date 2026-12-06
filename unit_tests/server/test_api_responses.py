@@ -74,6 +74,49 @@ def test_content_array_function_output_is_preserved():
     ]
 
 
+def test_text_only_content_reaches_the_chat_template_as_strings():
+    # Text-only chat templates (Qwen3, DeepSeek-V3, Qwen3-Coder) concatenate content as a string.
+    request = _responses_to_chat_request(
+        {
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "<environment_context>"},
+                        {"type": "input_text", "text": "List the files."},
+                    ],
+                },
+                {"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": '{"command": ["ls"]}'},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [{"type": "input_text", "text": "a.py"}],
+                },
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "One file."}]},
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "What is in it?"},
+                        {"type": "input_image", "image_url": "https://example.com/a.png"},
+                    ],
+                },
+            ]
+        }
+    )
+
+    messages = request["messages"]
+    assert messages[0] == {"role": "user", "content": "<environment_context>\nList the files."}
+    assert messages[2] == {"role": "tool", "tool_call_id": "call_1", "content": "a.py"}
+    assert messages[3] == {"role": "assistant", "content": "One file."}
+    assert messages[4]["content"] == [
+        {"type": "text", "text": "What is in it?"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+    ]
+    ChatCompletionRequest(**request)
+
+
 def test_replayed_function_call_preserves_content_after_validation():
     request = _responses_to_chat_request(
         {
@@ -190,10 +233,10 @@ def test_replayed_reasoning_is_attached_to_assistant_message():
     assert request["messages"] == [
         {
             "role": "assistant",
-            "content": [{"type": "text", "text": "It is sunny."}],
+            "content": "It is sunny.",
             "reasoning_content": "I found the answer.",
         },
-        {"role": "user", "content": [{"type": "text", "text": "Thanks"}]},
+        {"role": "user", "content": "Thanks"},
     ]
 
 
