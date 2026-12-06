@@ -21,6 +21,7 @@ from typing import Union
 from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 from transformers.configuration_utils import PretrainedConfig
 from lightllm.utils.log_utils import init_logger
+from lightllm.utils.config_utils import QWEN4_MULTIMODAL_MODEL_TYPES
 
 logger = init_logger(__name__)
 
@@ -127,6 +128,15 @@ def get_tokenizer(
         processor = AutoProcessor.from_pretrained(tokenizer_name)
         tokenizer = QWen3VLTokenizer(
             tokenizer=tokenizer, image_processor=processor.image_processor, model_cfg=model_cfg
+        )
+    elif model_type in QWEN4_MULTIMODAL_MODEL_TYPES and "vision_config" in model_cfg:
+        from ..models.qwen4_exp.image_processing import Qwen4ExpImageProcessor
+        from ..models.qwen4_exp.tokenizer import Qwen4ExpTokenizer
+
+        tokenizer = Qwen4ExpTokenizer(
+            tokenizer=tokenizer,
+            image_processor=Qwen4ExpImageProcessor.from_pretrained(tokenizer_name),
+            model_cfg=model_cfg,
         )
     elif model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe"] and "vision_config" in model_cfg:
         from ..models.qwen3_5.model import QWen3_5Tokenizer

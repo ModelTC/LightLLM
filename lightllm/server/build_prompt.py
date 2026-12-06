@@ -1,5 +1,7 @@
 import os
 import json
+import inspect
+from transformers import PreTrainedTokenizerBase
 from lightllm.server.httpserver_for_pd_master.prompt_processing import run_prompt_work
 from lightllm.utils.log_utils import init_logger
 from functools import lru_cache
@@ -14,6 +16,7 @@ def init_tokenizer(args, loaded_tokenizer):
     global tokenizer
 
     tokenizer = loaded_tokenizer
+    tokenizer_supports_force_thinking.cache_clear()
     chat_path = args.chat_template
     if chat_path is not None:
         with open(chat_path, "r", encoding="utf-8") as f:
@@ -47,6 +50,19 @@ def init_tokenizer(args, loaded_tokenizer):
     return
 
 
+def _native_chat_encoder():
+    base = getattr(tokenizer, "tokenizer", tokenizer)
+    if base is None or getattr(base, "chat_template", None):
+        return None
+    cls = type(base)
+    if not cls.__module__.startswith("transformers_modules."):
+        return None
+    implementation = getattr(cls, "apply_chat_template", None)
+    if implementation is not None and implementation is not PreTrainedTokenizerBase.apply_chat_template:
+        return base.apply_chat_template
+    return None
+
+
 @lru_cache(maxsize=1)
 def tokenizer_supports_force_thinking() -> bool:
     """Whether this tokenizer supports thinking / reasoning."""
@@ -58,6 +74,10 @@ def tokenizer_supports_force_thinking() -> bool:
     # explicit attribute instead.
     if getattr(tokenizer, "supports_thinking", False):
         logger.info("tokenizer_supports_force_thinking : True (explicit attribute)")
+        return True
+
+    encoder = _native_chat_encoder()
+    if encoder is not None and {"thinking", "enable_thinking"} & inspect.signature(encoder).parameters.keys():
         return True
 
     try:
@@ -143,17 +163,17 @@ def _normalize_multimodal_content_types(messages: list) -> None:
                 part["type"] = "audio"
 
 
-async def build_prompt(request, tools) -> str:
+async def build_prompt(request, tools) -> str | list[int]:
     return await run_prompt_work(_render_prompt, request, tools)
 
 
-def _render_prompt(request, tools) -> str:
+def _render_prompt(request, tools) -> str | list[int]:
     # pydantic格式转成dict， 否则，当根据tokenizer_config.json拼template时，Jinja判断无法识别
     messages = [m.model_dump(by_alias=True, exclude_none=True) for m in request.messages]
     _normalize_tool_call_arguments(messages)
     _alias_reasoning_to_reasoning_content(messages)
-    if get_model_type_v1() == "gemma4":
-        # gemma4 的 tokenizer 不支持 multimodal 内容类型，所以需要手动转换
+    encoder = _native_chat_encoder()
+    if encoder is not None or get_model_type_v1() == "gemma4":
         _normalize_multimodal_content_types(messages)
 
     kwargs = {"conversation": messages}
@@ -182,7 +202,12 @@ def _render_prompt(request, tools) -> str:
     # 上判断能支持的思考模式种类，再进行设置，才能具备更完备的处理。
 
     try:
-        input_str = tokenizer.apply_chat_template(**kwargs, tokenize=False, add_generation_prompt=True, tools=tools)
+        if encoder is not None:
+            parameters = inspect.signature(encoder).parameters
+            for name in ("thinking", "enable_thinking"):
+                if name not in parameters:
+                    kwargs.pop(name, None)
+            return encoder(**kwargs, tokenize=True, add_generation_prompt=True, tools=tools)
+        return tokenizer.apply_chat_template(**kwargs, tokenize=False, add_generation_prompt=True, tools=tools)
     except Exception as e:
         raise ValueError(f"Failed to build prompt: {e}") from None
-    return input_str

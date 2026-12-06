@@ -33,6 +33,7 @@ from lightllm.server.embed_cache.embed_cache_client import CpuEmbedCacheClient
 from lightllm.server.visualserver import set_vit_att_backend
 from lightllm.server.embed_cache.afs_utils import SepEmbedHandler
 from lightllm.utils.log_utils import init_logger
+from lightllm.utils.config_utils import QWEN4_MULTIMODAL_MODEL_TYPES
 from lightllm.server.visualserver.model_infer.vision_peak_vram_hold import VisionPeakVramHolder
 
 
@@ -93,6 +94,10 @@ class VisualModelRpcServer(rpyc.Service):
                 self.model = (
                     Qwen2_5_VisionTransformerPretrainedModel(kvargs, **model_cfg["vision_config"]).eval().bfloat16()
                 )
+            elif self.model_type in QWEN4_MULTIMODAL_MODEL_TYPES:
+                from lightllm.models.qwen4_exp.vision import Qwen4ExpVisionTransformer
+
+                self.model = Qwen4ExpVisionTransformer(kvargs, **model_cfg["vision_config"]).eval().bfloat16()
             elif self.model_type in ["qwen3_vl", "qwen3_vl_moe", "qwen3_5", "sensenova_loop", "qwen3_5_moe"]:
                 self.model = (
                     Qwen3VisionTransformerPretrainedModel(kvargs, **model_cfg["vision_config"]).eval().bfloat16()
