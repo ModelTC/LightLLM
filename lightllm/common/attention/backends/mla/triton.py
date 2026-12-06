@@ -55,7 +55,9 @@ class TritonMLAPrefillBackend(
 ):
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: MLAPrefillAttConfig) -> None:
+    def check_att_config_supported(
+        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         if not att_config.causal:
             raise NotImplementedError("Triton MLA prefill supports only causal attention")
 
@@ -138,7 +140,9 @@ class TritonMLAPrefillBackend(
 class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonMLADecodeMetadata, MLADecodeAttInputs]):
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: MLADecodeAttConfig) -> None:
+    def check_att_config_supported(
+        cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         # Each query row reads its own request prefix, which is causal across a request's rows.
         if not att_config.causal:
             raise NotImplementedError("Triton MLA decode supports only causal attention")

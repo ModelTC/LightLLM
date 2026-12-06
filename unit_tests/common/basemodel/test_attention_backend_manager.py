@@ -626,14 +626,6 @@ def test_only_prefill_attends_inside_image_spans(runtime_start_args):
     assert layer.attention_config(model) == LayerAttentionConfig(gqa(bidirectional_image_spans=True), gqa())
 
 
-def test_block_draft_layers_are_not_causal(monkeypatch):
-    monkeypatch.setattr(attention_backend_manager, "get_env_start_args", lambda: SimpleNamespace(mtp_mode="dflash"))
-    model = model_with_state(FakeState(), llm_prefill_att_backend=["fa3"], llm_decode_att_backend=["fa3"])
-    model.is_mtp_draft_model = True
-    layer = llama_layer()
-    assert layer.attention_config(model).decode == gqa(causal=False)
-
-
 def test_unsupported_att_configs_fail_when_the_model_loads(runtime_start_args):
     # FlashInfer cannot run the static FP8 per-head cache that only FA3 supports.
     scales = GQAKVScales(torch.ones(2), torch.ones(2))

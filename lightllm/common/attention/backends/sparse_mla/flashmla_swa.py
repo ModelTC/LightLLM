@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import DecodeAttentionBackend, PrefillAttentionBackend
+from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend, PrefillAttentionBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
 from . import SWASparseMLAAttConfig, SWASparseMLAAttInputs
 
@@ -32,7 +32,9 @@ class FlashMLASWAPrefillBackend(
 ):
     # --- 类方法 ---
     @classmethod
-    def check_runtime_available(cls, att_config: SWASparseMLAAttConfig) -> None:
+    def check_runtime_available(
+        cls, role: str, att_config: SWASparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         from lightllm.utils.backend_validator import (
             _validate_flashmla_sparse,
             raise_unless_available,

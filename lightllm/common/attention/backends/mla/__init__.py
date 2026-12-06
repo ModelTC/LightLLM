@@ -60,6 +60,7 @@ class MLADecodeAttConfig:
     Head counts are per rank. The absorbed query has kv_lora_rank latent channels plus
     qk_rope_head_dim rotary channels, matching each cache row. causal applies when speculative
     decoding gives a request several query rows (see AttentionBuildInfo.max_decode_rows_per_request).
+    causal=False lets those rows see all of the request's keys, as block-drafting models need.
     """
 
     num_heads: int

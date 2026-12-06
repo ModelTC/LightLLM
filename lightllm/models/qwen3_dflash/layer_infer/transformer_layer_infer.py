@@ -19,7 +19,7 @@ class Qwen3DFlashTransformerLayerInfer(LlamaTransformerLayerInfer):
     """
 
     def attention_config(self, model) -> LayerAttentionConfig:
-        return LayerAttentionConfig(prefill=None, decode=self._gqa_config(model))
+        return LayerAttentionConfig(prefill=None, decode=self._gqa_config(model, causal=False))
 
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)

@@ -33,12 +33,12 @@ class GQAAttConfig:
     Head counts are per rank; num_heads must be a positive multiple of num_kv_heads.
     softmax_scale defaults to 1/sqrt(head_dim).
 
-    causal=True limits each query to keys up to its own position; causal=False lets the queries
-    of one request see all of its keys, as block-drafting models need. sliding_window=(-1, -1)
-    attends to every visible key. (left, right), with both sides >= 0, limits keys to positions
-    [query_pos - left, query_pos + right]; causal attention uses (left, 0), and only non-causal
-    attention (block drafting) may look right. Any two-element sequence is accepted and stored as a tuple, so
-    a list loaded from a JSON model config compares equal to the tuple forms above.
+    causal=True limits each query to keys up to its own position. causal=False lets the queries of one
+    request see all of its keys: block-draft models (dspark, dflash, dflash2) attend that way inside a
+    block. sliding_window=(-1, -1) attends to every visible key. (left, right), with both sides >= 0,
+    limits keys to positions [query_pos - left, query_pos + right]. Causal attention uses (left, 0);
+    only non-causal attention may look right. Any two-element sequence is accepted and stored as a
+    tuple, so a list loaded from a JSON model config compares equal to the tuple forms above.
 
     has_sinks=True adds one learned sink logit per query head to every softmax, supplied per
     model layer as GQAAttInputs.sink_logits.

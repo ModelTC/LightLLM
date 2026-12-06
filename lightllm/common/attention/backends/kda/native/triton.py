@@ -29,7 +29,7 @@ class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata
     """Prefill over native state. The fused conv L2-normalizes q and k, then the Triton chunk kernel runs."""
 
     # --- 类方法 ---
-    def check_att_config_supported(self, att_config: KDAAttConfig) -> None:
+    def check_att_config_supported(self, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
         _check_state(backend=self, att_config=att_config)
 
     # --- 属性 ---
@@ -87,7 +87,7 @@ class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata
 
 class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, RecurrentDecodeMetadata, KDAAttInputs]):
     # --- 类方法 ---
-    def check_att_config_supported(self, att_config: KDAAttConfig) -> None:
+    def check_att_config_supported(self, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
         _check_state(backend=self, att_config=att_config)
 
     # --- 构造函数 ---

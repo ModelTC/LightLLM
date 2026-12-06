@@ -11,7 +11,6 @@ import torch
 from lightllm.common.attention import selector
 from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from lightllm.utils.dist_utils import get_current_device_id
-from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
 if TYPE_CHECKING:
@@ -261,11 +260,6 @@ class AttentionBackendManager:
     def _require_backend_registration(self) -> None:
         if not self._backend_registration_finished:
             raise RuntimeError("attention backend registration is not finished")
-
-
-def attention_is_causal(model: TpPartBaseModel) -> bool:
-    """Only parallel block-draft models attend non-causally within a block."""
-    return not model.is_mtp_draft_model or get_env_start_args().mtp_mode not in ("dspark", "dflash", "dflash2")
 
 
 def decode_row_capacity(

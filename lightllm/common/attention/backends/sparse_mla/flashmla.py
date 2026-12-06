@@ -97,12 +97,14 @@ class FlashMLASparsePrefillBackend(
 ):
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_att_config_supported(
+        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         if att_config.kv_cache_format not in ("bf16", "fp8_ds_mla"):
             raise NotImplementedError(f"FlashMLA sparse prefill does not support {att_config.kv_cache_format!r}")
 
     @classmethod
-    def check_runtime_available(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
         from lightllm.utils.backend_validator import (
             _validate_flashmla_sparse,
             raise_unless_available,
@@ -189,12 +191,14 @@ class FP8SparseMLADecodeBackend(
 
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_att_config_supported(
+        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         if att_config.kv_cache_format not in ("fp8_ds_mla", "fp8_group64_e8m0"):
             raise NotImplementedError("FlashMLA sparse decode supports only the packed FP8 caches")
 
     @classmethod
-    def check_runtime_available(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
         from lightllm.utils.backend_validator import (
             _validate_flashmla_sparse,
             raise_unless_available,

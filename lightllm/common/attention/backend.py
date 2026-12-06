@@ -67,16 +67,17 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
 
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: AttConfig) -> None:
-        """Raise NotImplementedError if this backend cannot run the AttConfig.
+    def check_att_config_supported(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
+        """Raise NotImplementedError if this backend cannot run the AttConfig for this role.
 
-        Called in the server process while the backend is constructed. It reads only the static
-        configuration: shapes, dtypes, windows, and state layout.
+        Called in the server process while the backend is constructed. It reads the static
+        configuration together with the role and the build info: shapes, dtypes, windows, the causal
+        mask, and the capacities already fixed for this model.
         """
 
     @classmethod
-    def check_runtime_available(cls, att_config: AttConfig) -> None:
-        """Raise if this backend cannot run the AttConfig on the current machine.
+    def check_runtime_available(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
+        """Raise if this backend cannot run the AttConfig for this role on the current machine.
 
         Auto selection calls this in a child process after construction. It covers library imports,
         the GPU, and a short kernel run. Triton keeps this empty.
@@ -84,7 +85,7 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
 
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
-        self.check_att_config_supported(att_config)
+        self.check_att_config_supported(role, att_config, build_info)
         self.att_config = att_config
         # main, or draft0 .. draft35. One instance serves one model role.
         self.role = role

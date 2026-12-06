@@ -6,7 +6,6 @@ import pytest
 import torch
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-import lightllm.common.attention.manager as attention_groups_module
 import lightllm.common.basemodel.hidden_collector as hidden_collector_module
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from lightllm.common.attention.backends.gqa.fa3 import _group_rows
@@ -48,29 +47,6 @@ def test_qwen3_eagle_uses_layers_checkpoint_prefix():
 
     assert layer_weight._q_weight_name == "layers.2.self_attn.q_proj.weight"
     assert layer_weight._hidden_norm_weight_name == "layers.2.hidden_norm.weight"
-
-
-@pytest.mark.parametrize(
-    "mtp_mode, is_draft_model, expected",
-    [
-        (None, False, True),
-        ("dflash", False, True),
-        ("dflash", True, False),
-        ("dflash2", True, False),
-        ("dspark", True, False),
-        ("eagle3", True, True),
-        ("vanilla_with_att", True, True),
-    ],
-)
-def test_model_selects_causality(monkeypatch, mtp_mode, is_draft_model, expected):
-    monkeypatch.setattr(
-        attention_groups_module,
-        "get_env_start_args",
-        lambda: SimpleNamespace(mtp_mode=mtp_mode),
-    )
-    model = SimpleNamespace(is_mtp_draft_model=is_draft_model)
-
-    assert attention_groups_module.attention_is_causal(model) is expected
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

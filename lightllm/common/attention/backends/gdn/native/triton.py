@@ -142,7 +142,7 @@ def _mtp_conv(att_config: GDNAttConfig, att_inputs: GDNAttInputs, att_metadata: 
 
 class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMetadata, GDNAttInputs]):
     # --- 类方法 ---
-    def check_att_config_supported(self, att_config: GDNAttConfig) -> None:
+    def check_att_config_supported(self, role: str, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
         _check_state(backend=self, att_config=att_config)
 
     # --- 静态方法 ---
@@ -233,7 +233,7 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMe
 
 class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, RecurrentDecodeMetadata, GDNAttInputs]):
     # --- 类方法 ---
-    def check_att_config_supported(self, att_config: GDNAttConfig) -> None:
+    def check_att_config_supported(self, role: str, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
         _check_state(backend=self, att_config=att_config)
 
     # --- 构造函数 ---

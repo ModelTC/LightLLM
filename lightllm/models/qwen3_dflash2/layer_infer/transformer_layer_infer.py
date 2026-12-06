@@ -17,7 +17,9 @@ class Qwen3DFlash2TransformerLayerInfer(Qwen3DFlashTransformerLayerInfer):
         # DFlash2 attention is non-causal, so its local window must retain both
         # the visible prefix on the left and the complete draft block on the right.
         window = max(self.sliding_window_, 0) - 1
-        return LayerAttentionConfig(prefill=None, decode=self._gqa_config(model, sliding_window=(window, window)))
+        return LayerAttentionConfig(
+            prefill=None, decode=self._gqa_config(model, causal=False, sliding_window=(window, window))
+        )
 
     def _gqa_kv_cache(self, state: FullAttentionState):
         k, v = state.get_layer_view(logical_layer_id=self.layer_num_)

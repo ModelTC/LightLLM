@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.common.attention.backend import DecodeAttentionBackend, PrefillAttentionBackend
+from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend, PrefillAttentionBackend
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
@@ -48,12 +48,14 @@ class FA3SparseMLAPrefillBackend(
 ):
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_att_config_supported(
+        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         if att_config.kv_cache_format != "fp8_group64_e8m0" or att_config.qk_rope_head_dim != 0:
             raise NotImplementedError("FA3 sparse MLA prefill supports only the NoPE fp8_group64_e8m0 cache")
 
     @classmethod
-    def check_runtime_available(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
         from lightllm.utils.backend_validator import (
             _validate_fa3,
             raise_unless_available,
@@ -216,14 +218,16 @@ class FA3SparseMLADecodeBackend(
 
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_att_config_supported(
+        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         if att_config.kv_cache_format != "bf16":
             raise NotImplementedError("FA3 sparse MLA decode supports only the bf16 cache")
         if att_config.topk is None:
             raise NotImplementedError("FA3 sparse MLA decode needs the AttConfig's topk")
 
     @classmethod
-    def check_runtime_available(cls, att_config: SparseMLAAttConfig) -> None:
+    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
         from lightllm.utils.backend_validator import (
             _validate_fa3,
             raise_unless_available,

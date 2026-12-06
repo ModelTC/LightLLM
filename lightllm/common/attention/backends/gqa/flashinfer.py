@@ -97,11 +97,11 @@ def _page_metadata(infer_state: InferStateInfo, page_size: int, kv_indices: torc
 class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
+    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         _check_gqa_config(att_config)
 
     @classmethod
-    def check_runtime_available(cls, att_config: GQAAttConfig) -> None:
+    def check_runtime_available(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         from lightllm.utils.backend_validator import (
             _validate_flashinfer,
             raise_unless_available,

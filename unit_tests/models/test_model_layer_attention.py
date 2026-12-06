@@ -44,12 +44,12 @@ def make_model(state, backend="fa3", draft=False):
         graph_max_len_in_batch=1024,
         tp_world_size_=1,
         is_mtp_draft_model=draft,
+        att_state_role="draft0" if draft else "main",
         mtp_manager=SimpleNamespace(
             get_decode_draft_step=lambda _: 1 if draft else 0,
             get_decode_tokens_per_request=lambda is_draft: 1,
         ),
         data_type=torch.bfloat16,
-        att_state_role="main",
         att_state_manager=SimpleNamespace(
             get_state=lambda **query: state,
             get_bounded_attention_states=lambda role: (),
@@ -189,10 +189,9 @@ def test_neo_layers_attend_inside_image_spans_in_prefill_only(runtime_start_args
 
 
 @pytest.mark.parametrize("sliding_window, expected", [(0, (-1, -1)), (40, (39, 39))])
-def test_dflash_layers_attend_only_in_decode_and_not_causally(monkeypatch, sliding_window, expected):
+def test_dflash_layers_attend_only_in_decode_and_not_causally(sliding_window, expected):
     from lightllm.models.qwen3_dflash2.layer_infer.transformer_layer_infer import Qwen3DFlash2TransformerLayerInfer
 
-    monkeypatch.setattr(attention_backend_manager, "get_env_start_args", lambda: SimpleNamespace(mtp_mode="dflash2"))
     net = dict(
         num_attention_heads=H,
         num_key_value_heads=2,
@@ -210,10 +209,9 @@ def test_dflash_layers_attend_only_in_decode_and_not_causally(monkeypatch, slidi
     assert type(layer_backend(model, layer, "decode")).__name__ == "FA3GQADecodeBackend"
 
 
-def test_dflash_decode_needs_an_implementation_of_non_causal_attention(monkeypatch):
+def test_dflash_decode_needs_an_implementation_of_non_causal_attention():
     from lightllm.models.qwen3_dflash.layer_infer.transformer_layer_infer import Qwen3DFlashTransformerLayerInfer
 
-    monkeypatch.setattr(attention_backend_manager, "get_env_start_args", lambda: SimpleNamespace(mtp_mode="dflash"))
     net = dict(num_attention_heads=H, num_key_value_heads=2, hidden_size=H * D, head_dim=D, rms_norm_eps=1e-6)
     layer = Qwen3DFlashTransformerLayerInfer(0, net)
     model = make_model(FakeState(2), backend="triton", draft=True)

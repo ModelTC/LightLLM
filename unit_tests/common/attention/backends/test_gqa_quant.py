@@ -1,5 +1,7 @@
 """GQA over quantized KV caches: FP8 (FlashInfer per tensor, FA3 per head) and int8/int4 groups (Triton)."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -246,12 +248,16 @@ def test_flashinfer_fp8_per_tensor_matches_dequantized_reference(prefill):
 
 
 @pytest.mark.parametrize("prefill", [True, False])
-def test_quant_triton_rejects_non_causal_layers(prefill):
+def test_quant_triton_rejects_non_causal_layers(monkeypatch, prefill):
     # A non-causal (block-draft) layer must be rejected, not run causally over the int8 cache.
+    monkeypatch.setattr(
+        "lightllm.common.attention.backend.get_env_start_args",
+        lambda: SimpleNamespace(mtp_mode="dflash"),
+    )
     backend_cls = TritonQuantGQAPrefillBackend if prefill else TritonQuantGQADecodeBackend
     with pytest.raises(NotImplementedError, match="causal"):
         backend_cls(
-            role="main",
+            role="draft0",
             att_config=config(kv_quant="int8_group", kv_quant_group_size=8, causal=False),
             build_info=build_info(),
         )

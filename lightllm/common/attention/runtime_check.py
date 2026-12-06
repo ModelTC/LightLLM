@@ -16,14 +16,14 @@ logger = init_logger(__name__)
 _CHECK_TIMEOUT_SECONDS = 30 * 60
 
 
-def _child_check(module_name: str, class_name: str, att_config, pipe) -> None:
+def _child_check(module_name: str, class_name: str, role: str, att_config, build_info, pipe) -> None:
     """Import the backend and run its machine check, reporting the outcome to the parent."""
     devnull = open(os.devnull, "w")
     sys.stdout = devnull
     sys.stderr = devnull
     try:
         backend_cls = getattr(import_module(module_name), class_name)
-        backend_cls.check_runtime_available(att_config)
+        backend_cls.check_runtime_available(role, att_config, build_info)
         pipe.send((True, None))
     except Exception as exc:
         pipe.send((False, f"{type(exc).__name__}: {exc}"))
@@ -31,14 +31,14 @@ def _child_check(module_name: str, class_name: str, att_config, pipe) -> None:
         devnull.close()
 
 
-def _spawn_check(backend_cls: type, att_config, label: str) -> bool:
+def _spawn_check(backend_cls: type, role: str, att_config, build_info, label: str) -> bool:
     try:
         ctx = mp.get_context("spawn")
         parent, child = ctx.Pipe(duplex=False)
         logger.info(f"Checking {label} on this machine, please wait ...")
         proc = ctx.Process(
             target=_child_check,
-            args=(backend_cls.__module__, backend_cls.__name__, att_config, child),
+            args=(backend_cls.__module__, backend_cls.__name__, role, att_config, build_info, child),
         )
         proc.start()
         proc.join(timeout=_CHECK_TIMEOUT_SECONDS)
@@ -62,7 +62,7 @@ def _spawn_check(backend_cls: type, att_config, label: str) -> bool:
         return False
 
 
-def runtime_is_available(backend_cls: type, att_config, *, label: str) -> bool:
+def runtime_is_available(backend_cls: type, role: str, att_config, build_info, *, label: str) -> bool:
     """Whether this constructed backend can run on this machine.
 
     Backends that use the base check are available without a child process. Rank 0 runs the
@@ -71,7 +71,7 @@ def runtime_is_available(backend_cls: type, att_config, *, label: str) -> bool:
     if backend_cls.check_runtime_available.__func__ is AttentionBackend.check_runtime_available.__func__:
         return True
     if get_global_rank() == 0:
-        available = _spawn_check(backend_cls, att_config, label=label)
+        available = _spawn_check(backend_cls, role, att_config, build_info, label=label)
         if torch.distributed.is_initialized():
             torch.distributed.broadcast_object_list([available], src=0)
         return available

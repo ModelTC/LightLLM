@@ -9,7 +9,7 @@ from lightllm.common.attention.backends.mla import (
     MLAPrefillAttConfig,
     MLAPrefillAttInputs,
 )
-from lightllm.common.attention.manager import LayerAttentionConfig, attention_is_causal
+from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.models.deepseek2.triton_kernel.sample_kv import sample_kv
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.models.deepseek2.triton_kernel.rotary_emb import rotary_emb_fwd
@@ -95,7 +95,6 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             qk_rope_head_dim=self.qk_rope_head_dim,
             softmax_scale=self.softmax_scale,
             dtype=model.data_type,
-            causal=attention_is_causal(model),
         )
         return LayerAttentionConfig(
             MLAPrefillAttConfig(qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, **common),

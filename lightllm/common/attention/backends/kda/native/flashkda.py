@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
-from lightllm.common.attention.backend import PrefillAttentionBackend
+from lightllm.common.attention.backend import AttentionBuildInfo, PrefillAttentionBackend
 from .. import KDAAttConfig, KDAAttInputs
 from ..flashkda import import_flash_kda_fwd
 from ..utils import KDAPrefillMetadata, _check_state, build_kda_prefill_metadata, run_flash_prefill
@@ -22,7 +22,7 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
     """Prefill over native state. FlashKDA reads raw q/k."""
 
     # --- 类方法 ---
-    def check_att_config_supported(self, att_config: KDAAttConfig) -> None:
+    def check_att_config_supported(self, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
         _check_state(backend=self, att_config=att_config)
         if att_config.conv_kernel_size != 4:
             raise NotImplementedError(
@@ -30,7 +30,7 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
             )
 
     @classmethod
-    def check_runtime_available(cls, att_config: KDAAttConfig) -> None:
+    def check_runtime_available(cls, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
         if att_config.dtype != torch.bfloat16 or att_config.ssm_dtype != torch.bfloat16:
             raise RuntimeError("FlashKDA requires a BF16 model and a BF16 SSM state")
         if torch.version.hip is not None or not torch.cuda.is_available():

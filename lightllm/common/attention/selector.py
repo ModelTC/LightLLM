@@ -350,13 +350,17 @@ def _construct(
 
 
 def _runtime_available(
-    name: str, backend: AttentionBackend, att_config: Any, runtime_available: Callable[..., bool]
+    name: str,
+    backend: AttentionBackend,
+    att_config: Any,
+    build_info: AttentionBuildInfo,
+    runtime_available: Callable[..., bool],
 ) -> bool:
     """Whether this constructed backend can run here. Triton has no machine check."""
     if type(backend).check_runtime_available.__func__ is AttentionBackend.check_runtime_available.__func__:
         return True
     if runtime_available is runtime_is_available:
-        return runtime_available(type(backend), att_config, label=backend.name)
+        return runtime_available(type(backend), backend.role, att_config, build_info, label=backend.name)
     return runtime_available(name, type(backend), att_config)
 
 
@@ -397,7 +401,11 @@ def select(
         if backend is None:
             raise ValueError(f"{phase} attention {backend_name!r} does not support {att_config}: {'; '.join(reasons)}")
         if not _runtime_available(
-            name=backend_name, backend=backend, att_config=att_config, runtime_available=runtime_available
+            name=backend_name,
+            backend=backend,
+            att_config=att_config,
+            build_info=build_info,
+            runtime_available=runtime_available,
         ):
             raise ValueError(f"{phase} attention {backend_name!r} is not available on this machine for {att_config}")
         return backend
@@ -417,7 +425,13 @@ def select(
             fallback = backend
         if name not in candidates:
             continue
-        if _runtime_available(name=name, backend=backend, att_config=att_config, runtime_available=runtime_available):
+        if _runtime_available(
+            name=name,
+            backend=backend,
+            att_config=att_config,
+            build_info=build_info,
+            runtime_available=runtime_available,
+        ):
             logger.info(f"Auto-selected {name} for {phase} attention")
             return backend
         reasons.append(f"{name}: runtime check failed")

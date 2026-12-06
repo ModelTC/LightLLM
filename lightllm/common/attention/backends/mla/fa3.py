@@ -45,7 +45,9 @@ class FA3MLAPrefillMetadata:
 class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMetadata, MLAPrefillAttInputs]):
     # --- 类方法 ---
     @classmethod
-    def check_runtime_available(cls, att_config: MLAPrefillAttConfig) -> None:
+    def check_runtime_available(
+        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         from lightllm.utils.backend_validator import (
             _validate_fa3,
             raise_unless_available,
@@ -105,7 +107,7 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
 class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata, MLADecodeAttInputs]):
     # --- 类方法 ---
     @classmethod
-    def check_runtime_available(cls, att_config: MLADecodeAttConfig) -> None:
+    def check_runtime_available(cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
         from lightllm.utils.backend_validator import (
             _validate_fa3,
             raise_unless_available,

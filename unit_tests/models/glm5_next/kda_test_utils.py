@@ -127,7 +127,7 @@ class KDAAttention:
             # The constructor runs the config check; the machine check stays on the class.
             try:
                 flash_cls(role="main", att_config=att_config, build_info=build_info())
-                flash_cls.check_runtime_available(att_config=att_config)
+                flash_cls.check_runtime_available(role, att_config, build_info())
             except (NotImplementedError, ImportError, OSError, RuntimeError):
                 prefill_cls = triton_cls
             else:

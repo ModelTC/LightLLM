@@ -47,12 +47,16 @@ class FlashInferMLAPrefillBackend(
 
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: MLAPrefillAttConfig) -> None:
+    def check_att_config_supported(
+        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         if not att_config.causal:
             raise NotImplementedError("FlashInfer MLA prefill supports only causal attention")
 
     @classmethod
-    def check_runtime_available(cls, att_config: MLAPrefillAttConfig) -> None:
+    def check_runtime_available(
+        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         from lightllm.utils.backend_validator import (
             _validate_flashinfer,
             raise_unless_available,
@@ -109,13 +113,15 @@ class FlashInferMLADecodeBackend(
 ):
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: MLADecodeAttConfig) -> None:
+    def check_att_config_supported(
+        cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         # Each query row reads its own request prefix, which is causal across a request's rows.
         if not att_config.causal:
             raise NotImplementedError("FlashInfer MLA decode supports only causal attention")
 
     @classmethod
-    def check_runtime_available(cls, att_config: MLADecodeAttConfig) -> None:
+    def check_runtime_available(cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
         from lightllm.utils.backend_validator import (
             _validate_flashinfer,
             raise_unless_available,

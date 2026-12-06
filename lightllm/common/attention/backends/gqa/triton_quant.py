@@ -95,7 +95,7 @@ def _quantized_cache(att_config: GQAAttConfig, att_inputs: GQAAttInputs):
 class TritonQuantGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonQuantGQAPrefillMetadata, GQAAttInputs]):
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
+    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         _check_gqa_config(att_config, (64, 128, 256))
 
     # --- 属性 ---
@@ -172,7 +172,7 @@ class TritonQuantGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonQ
 class TritonQuantGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonQuantGQADecodeMetadata, GQAAttInputs]):
     # --- 类方法 ---
     @classmethod
-    def check_att_config_supported(cls, att_config: GQAAttConfig) -> None:
+    def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         _check_gqa_config(att_config, (16, 32, 64, 128, 256))
 
     # --- 构造函数 ---

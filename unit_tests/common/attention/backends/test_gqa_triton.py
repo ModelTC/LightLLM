@@ -231,15 +231,21 @@ def test_spec_defaults_scale_and_triton_rejects_other_scales_and_right_windows()
     att_config = GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
     assert att_config.softmax_scale == 0.125 and att_config.has_default_scale
     for backend in (TritonGQAPrefillBackend, TritonGQADecodeBackend):
-        backend(att_config)
+        backend(role="main", att_config=att_config, build_info=build_info())
         with pytest.raises(NotImplementedError, match="softmax_scale"):
-            backend(GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, softmax_scale=1.0))
-        # A two-sided window is a valid att_config (non-causal block drafting) but not a Triton GQA mode.
+            backend(
+                role="main",
+                att_config=GQAAttConfig(
+                    num_heads=4, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, softmax_scale=1.0
+                ),
+                build_info=build_info(),
+            )
+        # A two-sided window is a valid att_config (block drafting) but not a Triton GQA mode.
         two_sided = GQAAttConfig(
             num_heads=4, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, sliding_window=(7, 7), causal=False
         )
         with pytest.raises(NotImplementedError, match="causal sliding windows"):
-            backend(two_sided)
+            backend(role="main", att_config=two_sided, build_info=build_info())
 
 
 def test_spec_rejects_causal_window_that_looks_right():
@@ -249,11 +255,12 @@ def test_spec_rejects_causal_window_that_looks_right():
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-@pytest.mark.parametrize("fields", [{"causal": False}, {"has_sinks": True}])
-def test_layers_triton_cannot_run_are_rejected_when_selected(phase, fields):
+@pytest.mark.parametrize("non_causal", [False, True])
+def test_layers_triton_cannot_run_are_rejected_when_selected(phase, non_causal):
     # Rather than silently running causal attention without sinks.
     from lightllm.common.attention import selector
 
+    fields = {"causal": False} if non_causal else {"has_sinks": True}
     att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
     with pytest.raises(ValueError, match="causal attention without sinks"):
         selector.select(att_config, phase, "triton", build_info=build_info())
