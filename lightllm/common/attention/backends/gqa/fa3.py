@@ -274,8 +274,6 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
                     "FA3 bidirectional image spans need FA3 with image_token_end support.\n" + NEO_FA3_INSTALL_HINT
                 )
         self.page_size = build_info.page_size
-        self._max_seq_len = build_info.max_seq_len
-        self.max_decode_rows = build_info.max_decode_rows
         if att_config.kv_quant is not None:
             # TODO: use the cache's page size once FP8 FA3 supports multi-token pages.
             logger.warning(f"FP8 FA3 temporarily uses page size 1 with model page_size={build_info.page_size}")
