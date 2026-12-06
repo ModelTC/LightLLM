@@ -4,7 +4,8 @@ Implementations are named as on the command line, --att_backend FAMILY.PHASE=NAM
 gqa.prefill=fa3 or gdn.prefill=flashqla): "triton", "fa3", "flashinfer" for GQA and MLA,
 "flashmla" or "fa3" for sparse MLA, and "triton", "flashqla" or "flashkda" for linear attention. One
 name can cover several backends of a family, such as the plain and quantized-KV Triton GQA backends;
-the first whose constructor accepts the AttConfig is used.
+the first whose constructor accepts the AttConfig is used. GDN and KDA choose the native or replay
+class from AttConfig.use_ssm_replay.
 """
 
 from dataclasses import dataclass, field
@@ -48,6 +49,8 @@ class Family:
     # The value of the deprecated --llm_{prefill,decode}_att_backend flags that names its
     # implementation: 0 for full-attention families, 1 for linear-attention families.
     legacy_arg_index: int = 0
+    # Each implementation lists (native class, replay class). Selection reads AttConfig.use_ssm_replay.
+    by_replay_state: bool = False
 
 
 _GQA = "lightllm.common.attention.backends.gqa"
@@ -56,6 +59,12 @@ _SPARSE = "lightllm.common.attention.backends.sparse_mla"
 _GDN = "lightllm.common.attention.backends.gdn"
 _KDA = "lightllm.common.attention.backends.kda"
 _QSA = "lightllm.common.attention.backends.qsa"
+
+
+def _layouts(native: str, replay: Optional[str] = None) -> tuple[str, str]:
+    """The native class and the replay class. One class serves both layouts when replay is omitted."""
+    return (native, native if replay is None else replay)
+
 # Keep the legacy mixed-provider selection and its validation behavior for auto.
 # Explicit flashmla/fa3 selections below never switch between FlashMLA and FA3.
 # Sparse MLA has one name: each phase runs FlashMLA where it supports the cache format and FA3
@@ -143,17 +152,11 @@ _REGISTRY: dict[type, Family] = {
         "gdn",
         {
             "prefill": {
-                "flashqla": (
-                    f"{_GDN}.native.flashqla:FlashQLAGDNPrefillBackend",
-                    f"{_GDN}.replay.flashqla:ReplayFlashQLAGDNPrefillBackend",
-                ),
-                "triton": (
-                    f"{_GDN}.native.triton:TritonGDNPrefillBackend",
-                    f"{_GDN}.replay.triton:ReplayGDNPrefillBackend",
-                ),
+                "flashqla": _layouts(f"{_GDN}.native.flashqla:FlashQLAGDNPrefillBackend"),
+                "triton": _layouts(f"{_GDN}.native.triton:TritonGDNPrefillBackend"),
             },
             "decode": {
-                "triton": (
+                "triton": _layouts(
                     f"{_GDN}.native.triton:TritonGDNDecodeBackend",
                     f"{_GDN}.replay.triton:ReplayGDNDecodeBackend",
                 )
@@ -161,23 +164,21 @@ _REGISTRY: dict[type, Family] = {
         },
         priority={"prefill": ("flashqla", "triton"), "decode": ("triton",)},
         legacy_arg_index=1,
+        by_replay_state=True,
     ),
     # flashkda owns its prefill. Once selected, every step runs FlashKDA. triton prefill never loads it.
     KDAAttConfig: Family(
         "kda",
         {
             "prefill": {
-                "triton": (
+                "triton": _layouts(
                     f"{_KDA}.native.triton:KDAPrefillBackend",
                     f"{_KDA}.replay.triton:ReplayKDAPrefillBackend",
                 ),
-                "flashkda": (
-                    f"{_KDA}.native.flashkda:FlashKDAPrefillBackend",
-                    f"{_KDA}.replay.flashkda:ReplayFlashKDAPrefillBackend",
-                ),
+                "flashkda": _layouts(f"{_KDA}.native.flashkda:FlashKDAPrefillBackend"),
             },
             "decode": {
-                "triton": (
+                "triton": _layouts(
                     f"{_KDA}.native.triton:TritonKDADecodeBackend",
                     f"{_KDA}.replay.triton:ReplayKDADecodeBackend",
                 )
@@ -185,6 +186,7 @@ _REGISTRY: dict[type, Family] = {
         },
         priority={"prefill": ("flashkda", "triton"), "decode": ("triton",)},
         legacy_arg_index=1,
+        by_replay_state=True,
     ),
     QSAAttConfig: Family(
         "qsa",
@@ -310,6 +312,14 @@ def _gather_construction_failures(reason: Optional[str]) -> list[str]:
     return [f"rank {rank}: {report}" for rank, report in enumerate(reports) if report]
 
 
+def _candidate_paths(family: Family, att_config: Any, paths: Sequence[str]) -> tuple[str, ...]:
+    """The classes to try. A replay-state family lists (native, replay) and the AttConfig picks one."""
+    if not paths or not family.by_replay_state:
+        return tuple(paths)
+    native, replay = paths
+    return (replay if att_config.use_ssm_replay else native,)
+
+
 def _construct(
     paths: Sequence[str],
     att_config: Any,
@@ -396,7 +406,13 @@ def select(
                 f"{phase} attention {backend_name!r} is not available for {att_config}; "
                 f"choose from {tuple(backend_paths)}"
             )
-        backend, reasons = _construct(backend_paths[backend_name], att_config, phase, build_info, role=role)
+        backend, reasons = _construct(
+            _candidate_paths(family, att_config, backend_paths[backend_name]),
+            att_config,
+            phase,
+            build_info,
+            role=role,
+        )
         if backend is None:
             raise ValueError(f"{phase} attention {backend_name!r} does not support {att_config}: {'; '.join(reasons)}")
         if not _runtime_available(
@@ -415,7 +431,12 @@ def select(
     fallback = None
     for name in dict.fromkeys([*candidates, "triton"]):
         backend, failures = _construct(
-            backend_paths.get(name, ()), att_config, phase, build_info, role=role, sync_across_ranks=True
+            _candidate_paths(family, att_config, backend_paths.get(name, ())),
+            att_config,
+            phase,
+            build_info,
+            role=role,
+            sync_across_ranks=True,
         )
         reasons.extend(failures)
         if backend is None:

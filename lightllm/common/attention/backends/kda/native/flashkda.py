@@ -1,6 +1,7 @@
-"""KDA FlashKDA prefill over native state.
+"""KDA FlashKDA prefill.
 
-Once this backend is selected it always runs FlashKDA. Machine and conv-width checks happen at selection.
+Native and replay state share this class; the AttConfig selects the layout. Once this backend is
+selected it always runs FlashKDA. Machine and conv-width checks happen at selection.
 """
 
 from __future__ import annotations
@@ -12,21 +13,21 @@ import torch
 from lightllm.common.attention.backend import AttentionBuildInfo, PrefillAttentionBackend
 from .. import KDAAttConfig, KDAAttInputs
 from ..flashkda import import_flash_kda_fwd
-from ..utils import KDAPrefillMetadata, _check_state, build_kda_prefill_metadata, run_flash_prefill
+from ..utils import KDAPrefillMetadata, build_kda_prefill_metadata, run_flash_prefill
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
 class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
-    """Prefill over native state. FlashKDA reads raw q/k."""
+    """Prefill. FlashKDA reads raw q/k; the AttConfig selects native or replay state."""
 
     # --- 类方法 ---
-    def check_att_config_supported(self, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
-        _check_state(backend=self, att_config=att_config)
+    @classmethod
+    def check_att_config_supported(cls, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
         if att_config.conv_kernel_size != 4:
             raise NotImplementedError(
-                f"{type(self).__name__} supports only conv_kernel_size 4, got {att_config.conv_kernel_size}"
+                f"{cls.__name__} supports only conv_kernel_size 4, got {att_config.conv_kernel_size}"
             )
 
     @classmethod
@@ -48,8 +49,6 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
         if loaded is None:
             loaded = self._flash_kda_fwd = import_flash_kda_fwd()
         return loaded
-
-    use_ssm_replay = False
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:

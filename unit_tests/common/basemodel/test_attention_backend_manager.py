@@ -210,7 +210,6 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
     from lightllm.common.attention.backends.kda.native import flashkda as kda_flashkda
     from lightllm.common.attention.backends.kda.native.flashkda import FlashKDAPrefillBackend
     from lightllm.common.attention.backends.kda.native.triton import KDAPrefillBackend
-    from lightllm.common.attention.backends.kda.replay.flashkda import ReplayFlashKDAPrefillBackend
     from lightllm.common.attention.backends.kda.replay.triton import ReplayKDAPrefillBackend
 
     loaded = []
@@ -224,12 +223,11 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
         state_draft_capacity=2,
         use_ssm_replay=replay,
         ssm_dtype=torch.bfloat16,
-        prefill_kernel=prefill_kernel,
     )
     if prefill_kernel == "triton":
         backend = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
     else:
-        backend = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
+        backend = FlashKDAPrefillBackend
     backend = init_backend(backend, config)
     req = torch.tensor([0, 1, 2])
     att_metadata = backend.create_att_metadata(

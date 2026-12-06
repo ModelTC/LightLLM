@@ -19,7 +19,7 @@ from lightllm.common.attention.backends.gdn.native.triton import (
     build_recurrent_decode_metadata,
 )
 from .. import KDAAttConfig, KDAAttInputs
-from ..utils import KDAPrefillMetadata, _check_state, _conv_update, build_kda_prefill_metadata, run_triton_prefill
+from ..utils import KDAPrefillMetadata, _conv_update, build_kda_prefill_metadata, run_triton_prefill
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -27,15 +27,6 @@ if TYPE_CHECKING:
 
 class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
     """Prefill over native state. The fused conv L2-normalizes q and k, then the Triton chunk kernel runs."""
-
-    # --- 类方法 ---
-    def check_att_config_supported(self, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
-        _check_state(backend=self, att_config=att_config)
-
-    # --- 属性 ---
-
-    # Which state layout the backend runs over; see KDAAttConfig.use_ssm_replay.
-    use_ssm_replay = False
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
@@ -83,19 +74,11 @@ class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata
 
 
 class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, RecurrentDecodeMetadata, KDAAttInputs]):
-    # --- 类方法 ---
-    def check_att_config_supported(self, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
-        _check_state(backend=self, att_config=att_config)
-
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
         super().__init__(role=role, att_config=att_config, build_info=build_info)
         self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
         self.dynamic_verify = build_info.dynamic_verify
-
-    # --- 属性 ---
-
-    use_ssm_replay = False
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:

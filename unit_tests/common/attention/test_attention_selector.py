@@ -519,17 +519,10 @@ def test_linear_attention_takes_triton_without_validation_and_follows_the_state_
     validated, validate = recorder(passing=())
     # FlashQLA fails validation here; Triton is taken without validating it.
     backend = selector.select(config, "prefill", "auto", runtime_available=validate, build_info=build_info())
-    assert type(backend).__name__ == ("ReplayGDNPrefillBackend" if replay else "TritonGDNPrefillBackend")
+    assert type(backend).__name__ == "TritonGDNPrefillBackend"
     assert validated == (["flashqla"] if _imports("flash_qla") else [])
     backend = selector.select(config, "decode", "auto", runtime_available=validate, build_info=build_info())
     assert type(backend).__name__ == decode
-    # Each decode backend runs over one kind of state.
-    with pytest.raises(NotImplementedError, match="does not run over"):
-        type(backend)(
-            role="main",
-            att_config=dataclasses.replace(config, use_ssm_replay=not replay),
-            build_info=build_info(),
-        )
 
 
 def _imports(module):
@@ -545,9 +538,9 @@ def _imports(module):
 def test_flashkda_names_the_kda_backends_of_the_state_kind(name, replay):
     from lightllm.common.attention.backends.kda import KDAAttConfig
 
-    config = KDAAttConfig(4, 128, 4, -5.0, torch.bfloat16, use_ssm_replay=replay, prefill_kernel=name)
+    config = KDAAttConfig(4, 128, 4, -5.0, torch.bfloat16, use_ssm_replay=replay)
     if name == "flashkda":
-        expected = "ReplayFlashKDAPrefillBackend" if replay else "FlashKDAPrefillBackend"
+        expected = "FlashKDAPrefillBackend"
     else:
         expected = "ReplayKDAPrefillBackend" if replay else "KDAPrefillBackend"
     assert type(selector.select(config, "prefill", name, build_info=build_info())).__name__ == expected

@@ -1,1 +1,1 @@
-"""GDN backends over replay state. Prefill inherits the native class; decode appends history."""
+"""GDN decode over replay state. Prefill uses the native class."""

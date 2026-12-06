@@ -246,17 +246,17 @@ lightllm/common/basemodel/
 └── infer_struct.py                 # GraphMode、当前 microbatch 的 att_metadata
 ```
 
-GDN 与 KDA 按状态方案再分目录。计算相同的 replay 类继承 native 类：
+GDN 与 KDA 里计算不同的 replay 类放在 replay/，并继承 native 类。计算相同的 prefill 直接用 native 类，由 AttConfig.use_ssm_replay 选择状态布局：
 
 ```text
 gdn/
 ├── native/triton.py、native/flashqla.py
-└── replay/triton.py、replay/flashqla.py
+└── replay/triton.py                # replay decode
 kda/
 ├── utils.py                        # native 与 replay 共用的函数
 ├── flashkda.py                     # 加载 FlashKDA kernel
 ├── native/triton.py、native/flashkda.py
-└── replay/triton.py、replay/flashkda.py
+└── replay/triton.py                # replay prefill 与 decode
 ```
 
 视觉编码器的 `attention_vit/` 不使用 KV cache，不属于本层。
@@ -264,7 +264,7 @@ kda/
 ## 10. 新增实现
 
 1. 若是新算法族，在 `backends/<family>/__init__.py` 定义 `AttConfig`（frozen、构造时校验）和 `AttInputs`，并写清张量布局。
-2. 在 `backends/<family>/<backend>.py` 定义 backend 和本步状态。backend 构造时检查配置，并从 `AttentionBuildInfo` 写入 page size 等容量。需要共享 scratch 时覆盖 `get_scratch_buffer_bytes`，并在 `create_att_metadata` 里使用传入的张量。需要层间复用的缓冲时直接调用 `manager.alloc_reused_bytes`，把返回的 tensor 留在 backend 上。`create_att_metadata` 遵守第 4.3 节的约束，`forward` 读取当前层的输入。同一份 `AttConfig` 的层共用这个实例和它建出的 metadata。GDN 与 KDA 把 native 与 replay 分到两个目录；replay 继承 native 类。计算相同的 prefill 子类只声明 `use_ssm_replay`，计算不同的子类替换 `forward`。另一种 prefill kernel（如 FlashQLA）同样以子类表达，不复制整个类。
+2. 在 `backends/<family>/<backend>.py` 定义 backend 和本步状态。backend 构造时检查配置，并从 `AttentionBuildInfo` 写入 page size 等容量。需要共享 scratch 时覆盖 `get_scratch_buffer_bytes`，并在 `create_att_metadata` 里使用传入的张量。需要层间复用的缓冲时直接调用 `manager.alloc_reused_bytes`，把返回的 tensor 留在 backend 上。`create_att_metadata` 遵守第 4.3 节的约束，`forward` 读取当前层的输入。同一份 `AttConfig` 的层共用这个实例和它建出的 metadata。GDN 与 KDA 由 AttConfig.use_ssm_replay 选择 native 或 replay 类。计算相同的 prefill 共用 native 类；计算不同的 replay 类继承 native 并替换 `forward`。另一种 prefill kernel（如 FlashQLA）同样以子类表达，不复制整个类。
 3. 在 `selector.py` 的注册表中登记该实现的名称、backend 和 `auto` 优先级。
 4. 模型层在 `attention_config()` 中返回两个阶段的配置。逐层数据在模型层解析后通过 `AttInputs` 传入。
 

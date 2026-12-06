@@ -71,7 +71,6 @@ def kda_att_config(
     dim=128,
     replay=False,
     mtp_step=0,
-    prefill_kernel="triton",
     ssm_dtype=torch.float32,
     conv_kernel_size=4,
     lower_bound=-5.0,
@@ -89,7 +88,6 @@ def kda_att_config(
         state_draft_capacity=mtp_step,
         use_ssm_replay=replay,
         ssm_dtype=ssm_dtype,
-        prefill_kernel=prefill_kernel,
     )
 
 
@@ -97,7 +95,13 @@ class KDAAttention:
     """A KDA layer's attention outside a model: the set-up backends its layer group uses."""
 
     def __init__(
-        self, att_config, *, role: str = "main", max_decode_rows_per_request: int = 1, dynamic_verify: bool = False
+        self,
+        att_config,
+        *,
+        role: str = "main",
+        prefill: str = "triton",
+        max_decode_rows_per_request: int = 1,
+        dynamic_verify: bool = False,
     ):
         from lightllm.common.attention.backends.kda.native.flashkda import (
             FlashKDAPrefillBackend,
@@ -105,9 +109,6 @@ class KDAAttention:
         from lightllm.common.attention.backends.kda.native.triton import (
             KDAPrefillBackend,
             TritonKDADecodeBackend,
-        )
-        from lightllm.common.attention.backends.kda.replay.flashkda import (
-            ReplayFlashKDAPrefillBackend,
         )
         from lightllm.common.attention.backends.kda.replay.triton import (
             ReplayKDADecodeBackend,
@@ -117,12 +118,12 @@ class KDAAttention:
         self.att_config = att_config
         replay = att_config.use_ssm_replay
         triton_cls = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
-        flash_cls = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
-        if att_config.prefill_kernel == "triton":
+        flash_cls = FlashKDAPrefillBackend
+        if prefill == "triton":
             prefill_cls = triton_cls
-        elif att_config.prefill_kernel == "flashkda":
+        elif prefill == "flashkda":
             prefill_cls = flash_cls
-        else:
+        elif prefill == "auto":
             # auto uses FlashKDA only when this process can run it, matching selector fallback.
             # The constructor runs the config check; the machine check stays on the class.
             try:
@@ -132,6 +133,8 @@ class KDAAttention:
                 prefill_cls = triton_cls
             else:
                 prefill_cls = flash_cls
+        else:
+            raise ValueError(f"kda prefill implementation must be triton, flashkda, or auto, got {prefill!r}")
         backend_classes = {
             "prefill": prefill_cls,
             "decode": ReplayKDADecodeBackend if replay else TritonKDADecodeBackend,

@@ -11,8 +11,8 @@ import torch
 from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
 from lightllm.common.attention.backends.kda.native.flashkda import FlashKDAPrefillBackend
 from lightllm.common.attention.backends.kda.native.triton import KDAPrefillBackend, TritonKDADecodeBackend
-from lightllm.common.attention.backends.kda.replay.flashkda import ReplayFlashKDAPrefillBackend
 from lightllm.common.attention.backends.kda.replay.triton import ReplayKDADecodeBackend, ReplayKDAPrefillBackend
+from unit_tests.common.attention.build_info import build_info
 from unit_tests.common.attention.backends.linear_ref import CAPACITY, KDAShape, kda_token, run_prefill_then_decode
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -102,7 +102,7 @@ def test_kda_prefill_then_speculative_decode_matches_reference(prefill, replay, 
     family = KDAFamily(mtp_step)
     family.config = dataclasses.replace(family.config, use_ssm_replay=replay)
     if prefill == "flashkda":
-        prefill_cls = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
+        prefill_cls = FlashKDAPrefillBackend
     else:
         prefill_cls = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
     decode_cls = ReplayKDADecodeBackend if replay else TritonKDADecodeBackend
@@ -112,6 +112,14 @@ def test_kda_prefill_then_speculative_decode_matches_reference(prefill, replay, 
         mtp_step=mtp_step,
         dynamic=dynamic,
         # A requested FlashKDA runs on every prefill step; "triton" never uses it.
-        prefill_backend=prefill_cls(role="main", att_config=dataclasses.replace(family.config, prefill_kernel=prefill)),
-        decode_backend=decode_cls(role="main", att_config=family.config),
+        prefill_backend=prefill_cls(
+            role="main",
+            att_config=family.config,
+            build_info=build_info(),
+        ),
+        decode_backend=decode_cls(
+            role="main",
+            att_config=family.config,
+            build_info=build_info(max_decode_rows_per_request=mtp_step + 1, dynamic_verify=dynamic),
+        ),
     )

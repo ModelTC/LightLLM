@@ -9,8 +9,7 @@ import torch
 from lightllm.common.attention.backends.gdn import GDNAttConfig, GDNAttInputs
 from lightllm.common.attention.backends.gdn.native.flashqla import FlashQLAGDNPrefillBackend
 from lightllm.common.attention.backends.gdn.native.triton import TritonGDNDecodeBackend, TritonGDNPrefillBackend
-from lightllm.common.attention.backends.gdn.replay.flashqla import ReplayFlashQLAGDNPrefillBackend
-from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend, ReplayGDNPrefillBackend
+from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend
 from unit_tests.common.attention.build_info import build_info
 from unit_tests.common.attention.backends.linear_ref import (
     CAPACITY,
@@ -103,10 +102,7 @@ def test_gdn_prefill_then_speculative_decode_matches_reference(prefill, replay, 
     # FlashQLA's chunk kernel supports only 128-dim key heads, as in Qwen3-Next.
     family = GDNFamily(mtp_step, GDNShape(dk=128, dv=128) if prefill == "flashqla" else None)
     family.config = replace(family.config, use_ssm_replay=replay)
-    if replay:
-        prefill_cls = ReplayFlashQLAGDNPrefillBackend if prefill == "flashqla" else ReplayGDNPrefillBackend
-    else:
-        prefill_cls = FlashQLAGDNPrefillBackend if prefill == "flashqla" else TritonGDNPrefillBackend
+    prefill_cls = FlashQLAGDNPrefillBackend if prefill == "flashqla" else TritonGDNPrefillBackend
     decode_cls = ReplayGDNDecodeBackend if replay else TritonGDNDecodeBackend
     run_prefill_then_decode(
         family,

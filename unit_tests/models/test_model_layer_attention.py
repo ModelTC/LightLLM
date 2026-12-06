@@ -311,8 +311,12 @@ def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
     from lightllm.common.attention.backends.kda import KDAAttConfig
     from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
 
-    # The layer records the requested kernel. Loading FlashKDA is a separate machine check.
-    monkeypatch.setattr(selector, "runtime_is_available", lambda backend_cls, att_config: True)
+    # Loading FlashKDA is a machine check. This test only reads the config the layer builds.
+    monkeypatch.setattr(
+        selector,
+        "runtime_is_available",
+        lambda backend_cls, role, att_config, build_info, *, label: True,
+    )
 
     layer = Glm5NextTransformerLayerInfer.__new__(Glm5NextTransformerLayerInfer)
     layer.layer_num_ = 0
@@ -331,6 +335,6 @@ def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
         torch.bfloat16,
         use_ssm_replay=ssm_state_mode == "replay",
         ssm_dtype=torch.bfloat16,
-        prefill_kernel=prefill_kernel,
     )
     assert att_configs(model, layer) == (expected, expected)
+    assert selector.requested_backend_name(model.args, "prefill", expected) == prefill_kernel

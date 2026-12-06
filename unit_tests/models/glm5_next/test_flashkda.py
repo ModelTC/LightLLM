@@ -46,7 +46,10 @@ def att_config(model) -> KDAAttConfig:
 
 
 def kda_attention(model) -> KDAAttention:
-    return KDAAttention(att_config(model))
+    from lightllm.common.attention import selector
+
+    config = att_config(model)
+    return KDAAttention(config, prefill=selector.requested_backend_name(model.args, "prefill", config))
 
 
 def flash_kda_fwd(model):
@@ -182,8 +185,11 @@ def test_fp8_sparse_kv_does_not_change_kda_selection(flash_module):
 
 
 def test_invalid_kda_backend_is_rejected():
-    with pytest.raises(ValueError, match="prefill_kernel must be one of"):
-        att_config(make_model("flashqla"))
+    from lightllm.common.attention import selector
+    from unit_tests.common.attention.build_info import build_info
+
+    with pytest.raises(ValueError, match="not available"):
+        selector.select(att_config(make_model()), "prefill", "flashqla", build_info=build_info())
 
 
 def test_cli_accepts_flashkda_prefill():

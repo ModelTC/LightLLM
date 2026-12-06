@@ -223,7 +223,7 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
     "replay, prefill, decode",
     [
         (False, "FlashQLAGDNPrefillBackend", "TritonGDNDecodeBackend"),
-        (True, "ReplayFlashQLAGDNPrefillBackend", "ReplayGDNDecodeBackend"),
+        (True, "FlashQLAGDNPrefillBackend", "ReplayGDNDecodeBackend"),
     ],
 )
 def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decode):

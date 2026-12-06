@@ -12,8 +12,6 @@ import torch
 
 from .. import require_positive
 
-PREFILL_KERNELS = ("triton", "flashkda", "auto")
-
 
 @dataclass(frozen=True)
 class KDAAttConfig:
@@ -24,10 +22,6 @@ class KDAAttConfig:
     (native SSM states keep state_draft_capacity + 1 slots per request). use_ssm_replay=True selects SSM replay state:
     one SSM slot per request, and decode appends history to KDAAttInputs.replay_state. ssm_dtype is
     the dtype of the SSM state.
-
-    prefill_kernel names the prefill implementation: "triton" never loads FlashKDA, "flashkda" always
-    runs it, and "auto" selects it for a BF16 model with a BF16 SSM state on SM90 when the library loads.
-    Once FlashKDA is selected, every prefill step uses it.
     """
 
     num_heads: int
@@ -38,14 +32,11 @@ class KDAAttConfig:
     state_draft_capacity: int = 0
     use_ssm_replay: bool = False
     ssm_dtype: torch.dtype = torch.float32
-    prefill_kernel: str = "triton"
 
     def __post_init__(self) -> None:
         require_positive(self, "num_heads", "head_dim", "conv_kernel_size")
         if self.state_draft_capacity < 0:
             raise ValueError("state_draft_capacity must be >= 0")
-        if self.prefill_kernel not in PREFILL_KERNELS:
-            raise ValueError(f"prefill_kernel must be one of {PREFILL_KERNELS}, got {self.prefill_kernel!r}")
 
 
 @dataclass(frozen=True)

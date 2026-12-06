@@ -1,8 +1,6 @@
-"""GDN replay. Prefill inherits the native Triton prefill; decode appends history instead of updating SSM."""
+"""GDN replay decode. It appends history instead of updating the SSM state."""
 
 from __future__ import annotations
-
-from typing import Optional
 
 import torch
 
@@ -10,25 +8,12 @@ from .. import GDNAttInputs, _split_qkv
 from ..native.triton import (
     RecurrentDecodeMetadata,
     TritonGDNDecodeBackend,
-    TritonGDNPrefillBackend,
     _mtp_conv,
     _update_conv_and_pack_decode_inputs,
 )
 
 
-class ReplayGDNPrefillBackend(TritonGDNPrefillBackend):
-    """Prefill over replay state. The computation is the native Triton prefill."""
-
-    # --- 属性 ---
-
-    use_ssm_replay = True
-
-
 class ReplayGDNDecodeBackend(TritonGDNDecodeBackend):
-    # --- 属性 ---
-
-    use_ssm_replay = True
-
     # --- 功能函数 ---
     def forward(
         self,

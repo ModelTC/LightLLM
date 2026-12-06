@@ -1,7 +1,7 @@
-"""GDN Triton prefill and decode over native state.
+"""GDN Triton prefill and decode.
 
-FlashQLA prefill subclasses this prefill. Replay prefill subclasses it and only selects replay state;
-replay decode replaces forward and lives in replay/triton.py.
+Prefill reads the AttConfig's state layout. FlashQLA prefill subclasses it. Replay decode replaces
+forward and lives in replay/triton.py.
 """
 
 from __future__ import annotations
@@ -141,10 +141,6 @@ def _mtp_conv(att_config: GDNAttConfig, att_inputs: GDNAttInputs, att_metadata: 
 
 
 class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMetadata, GDNAttInputs]):
-    # --- 类方法 ---
-    def check_att_config_supported(self, role: str, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
-        _check_state(backend=self, att_config=att_config)
-
     # --- 静态方法 ---
     @staticmethod
     def load_chunk_kernel():
@@ -160,11 +156,6 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMe
             self.chunk_gated_delta_rule = self.load_chunk_kernel()
         except Exception as e:
             raise NotImplementedError(f"{type(self).__name__} cannot load its chunk kernel: {e!r}") from e
-
-    # --- 属性 ---
-
-    # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
-    use_ssm_replay = False
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> GDNPrefillMetadata:
@@ -229,20 +220,11 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMe
 
 
 class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, RecurrentDecodeMetadata, GDNAttInputs]):
-    # --- 类方法 ---
-    def check_att_config_supported(self, role: str, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
-        _check_state(backend=self, att_config=att_config)
-
     # --- 构造函数 ---
     def __init__(self, role: str, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
         super().__init__(role=role, att_config=att_config, build_info=build_info)
         self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
         self.dynamic_verify = build_info.dynamic_verify
-
-    # --- 属性 ---
-
-    # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
-    use_ssm_replay = False
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
@@ -303,10 +285,3 @@ class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, RecurrentDecod
                 out=out.view(values.shape),
             )
         return out
-
-
-def _check_state(backend: AttentionBackend, att_config: GDNAttConfig) -> None:
-    """Reject an AttConfig whose state layout (native or replay) differs from the backend's."""
-    if att_config.use_ssm_replay != backend.use_ssm_replay:
-        state = "replay" if att_config.use_ssm_replay else "native"
-        raise NotImplementedError(f"{type(backend).__name__} does not run over {state} state")

@@ -8,7 +8,6 @@ import torch
 
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.attention.manager import LayerAttentionConfig
-from lightllm.common.attention import selector
 from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
 from lightllm.common.attention.backends.sparse_mla import (
     SparseMLADecodeAttInputs,
@@ -396,8 +395,6 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             state_draft_capacity=args.mtp_step,
             use_ssm_replay=args.ssm_state_mode == "replay",
             ssm_dtype=getattr(torch, args.linear_att_ssm_data_type),
-            # The requested KDA prefill implementation (kda.prefill) chooses whether prefill runs FlashKDA.
-            prefill_kernel=selector.requested_backend_name(args, "prefill", "kda"),
         )
 
     def _kda_att_inputs(self, mixed_qkv, raw_gate, raw_beta, infer_state, layer_weight) -> KDAAttInputs:
