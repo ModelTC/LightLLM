@@ -96,12 +96,37 @@ class FlashInferMLAPrefillBackend(
     def check_runtime_available(
         cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_flashinfer,
-            raise_unless_available,
-        )
+        """Run one request of this AttConfig through FlashInfer ragged MLA prefill."""
+        configure_flashinfer_jit_arch()
+        import flashinfer
 
-        raise_unless_available(*_validate_flashinfer())
+        tokens, heads = 4, att_config.num_heads
+        qk_dim = att_config.qk_nope_head_dim + att_config.qk_rope_head_dim
+        q = torch.randn(tokens, heads, qk_dim, dtype=att_config.dtype, device="cuda")
+        k_nope = torch.randn(tokens, heads, att_config.qk_nope_head_dim, dtype=att_config.dtype, device="cuda")
+        k_rope = torch.randn(tokens, 1, att_config.qk_rope_head_dim, dtype=att_config.dtype, device="cuda")
+        v = torch.randn(tokens, heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
+        cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
+        workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device="cuda")
+        wrapper = flashinfer.prefill.BatchPrefillWithRaggedKVCacheWrapper(workspace, "NHD")
+        wrapper.plan(
+            qo_indptr=cu,
+            kv_indptr=cu,
+            num_qo_heads=heads,
+            num_kv_heads=heads,
+            head_dim_qk=qk_dim,
+            head_dim_vo=att_config.v_head_dim,
+            q_data_type=att_config.dtype,
+            causal=True,
+            sm_scale=att_config.softmax_scale,
+        )
+        out = torch.empty(tokens, heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
+        wrapper.run(
+            q, expand_mla_keys(MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v), torch.empty), v, out=out
+        )
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
 
 
 class FlashInferMLADecodeBackend(
@@ -256,12 +281,55 @@ class FlashInferMLADecodeBackend(
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_flashinfer,
-            raise_unless_available,
-        )
+        """Run one query row of this AttConfig through FlashInfer paged MLA decode."""
+        configure_flashinfer_jit_arch()
+        import flashinfer
 
-        raise_unless_available(*_validate_flashinfer())
+        page_size = build_info.page_size
+        heads, rank, rope = att_config.num_heads, att_config.kv_lora_rank, att_config.qk_rope_head_dim
+        q_nope = torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda")
+        q_rope = torch.randn(1, heads, rope, dtype=att_config.dtype, device="cuda")
+        kv = torch.randn(page_size, 1, rank + rope, dtype=att_config.dtype, device="cuda")
+        q_indptr = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        page_indptr = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        kv_indices = torch.zeros(1, dtype=torch.int32, device="cuda")
+        kv_lens = torch.tensor([page_size], dtype=torch.int32, device="cuda")
+        workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device="cuda")
+        wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(
+            workspace,
+            use_cuda_graph=True,
+            qo_indptr=q_indptr,
+            kv_indices=kv_indices,
+            kv_indptr=page_indptr,
+            kv_len_arr=kv_lens,
+        )
+        wrapper.plan(
+            q_indptr,
+            page_indptr,
+            kv_indices,
+            kv_lens,
+            heads,
+            rank,
+            rope,
+            page_size,
+            # Each row is its own request, so causality across a request's rows comes from the lengths.
+            False,
+            att_config.softmax_scale,
+            att_config.dtype,
+            att_config.dtype,
+        )
+        out = torch.empty_like(q_nope)
+        wrapper.run(
+            q_nope,
+            q_rope,
+            kv[:, :, :rank].view(-1, page_size, 1, rank),
+            kv[:, :, rank:].view(-1, page_size, 1, rope),
+            out=out,
+            return_lse=False,
+        )
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
 
 
 def _scratch_tensor(backend, infer_state: "InferStateInfo") -> torch.Tensor:
