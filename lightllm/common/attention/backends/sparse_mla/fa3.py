@@ -63,11 +63,6 @@ class FA3SparseMLAPrefillBackend(
 
         raise_unless_available(*_validate_fa3())
 
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "fa3_sparse_mla_prefill"
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLAPrefillMetadata:
         return FA3SparseMLAPrefillMetadata(
@@ -234,11 +229,6 @@ class FA3SparseMLADecodeBackend(
         )
 
         raise_unless_available(*_validate_fa3())
-
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "fa3_sparse_mla_decode"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:

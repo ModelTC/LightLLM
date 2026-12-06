@@ -328,8 +328,7 @@ def _construct(
         try:
             module_name, class_name = path.split(":")
             backend_cls = getattr(import_module(module_name), class_name)
-            # name is an instance property; the constructor can reject the config before an instance exists.
-            label = backend_cls.name.fget(None)
+            label = backend_cls.__name__
             expected = PrefillAttentionBackend if phase == "prefill" else DecodeAttentionBackend
             if not issubclass(backend_cls, expected):
                 if issubclass(backend_cls, PrefillAttentionBackend):
@@ -360,7 +359,7 @@ def _runtime_available(
     if type(backend).check_runtime_available.__func__ is AttentionBackend.check_runtime_available.__func__:
         return True
     if runtime_available is runtime_is_available:
-        return runtime_available(type(backend), backend.role, att_config, build_info, label=backend.name)
+        return runtime_available(type(backend), backend.role, att_config, build_info, label=type(backend).__name__)
     return runtime_available(name, type(backend), att_config)
 
 

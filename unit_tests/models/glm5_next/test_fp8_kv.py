@@ -269,8 +269,8 @@ class _PrefillCase:
 @pytest.mark.parametrize(
     "kv_type, expected",
     [
-        ("None", ("flashmla_sparse_mla_prefill", "fa3_sparse_mla_decode")),
-        ("fp8kv_dsa", ("fa3_sparse_mla_prefill", "fp8_sparse_mla_decode")),
+        ("None", ("FlashMLASparsePrefillBackend", "FA3SparseMLADecodeBackend")),
+        ("fp8kv_dsa", ("FA3SparseMLAPrefillBackend", "FP8SparseMLADecodeBackend")),
     ],
 )
 def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_type, expected):
@@ -326,7 +326,7 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     assert attention.get_backend(role, "decode", 0).att_config.causal is False
     for phase, name in zip(("prefill", "decode"), expected):
         (group,) = attention.group_backends[role][phase].values()
-        assert group.name == name
+        assert type(group).__name__ == name
 
 
 def _dequantize_kv_cache(packed_kv):

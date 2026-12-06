@@ -112,11 +112,6 @@ class FlashMLASparsePrefillBackend(
 
         raise_unless_available(*_validate_flashmla_sparse())
 
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "flashmla_sparse_mla_prefill"
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
         return FlashMLASparsePrefillMetadata(
@@ -213,11 +208,6 @@ class FP8SparseMLADecodeBackend(
         topk, kpool = att_config.topk, att_config.kpool
         self.direct_decode_topk_bound = topk + kpool - 1 if (topk, kpool) == (2048, 4) else None
         self._graph_sched_meta: dict[tuple[int, int], object] = {}
-
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "fp8_sparse_mla_decode"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:

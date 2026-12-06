@@ -272,17 +272,13 @@ def fake_backend(backend_name, *, sync=False):
 
         # --- 属性 ---
         @property
-        def name(self) -> str:
-            return backend_name
-
-        @property
         def requires_cpu_cache_sync(self) -> bool:
             return sync
 
         # --- 功能函数 ---
         def create_att_metadata(self, infer_state):
             self.prepared_batches.append(infer_state)
-            return FakeAttMetadata(backend=self.name, batch=infer_state)
+            return FakeAttMetadata(backend=backend_name, batch=infer_state)
 
         def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
             return out
@@ -294,24 +290,8 @@ FakePrefill = fake_backend("fake_prefill")
 FakeDecode = fake_backend("fake_decode", sync=True)
 
 
-def test_concrete_backend_must_define_name():
-    class MissingName(PrefillAttentionBackend):
-        # --- 功能函数 ---
-        def create_att_metadata(self, infer_state):
-            return None
-
-        def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
-            return out
-
-    with pytest.raises(TypeError, match="abstract method name"):
-        MissingName(role="main", att_config=object(), build_info=build_info())
-
+def test_concrete_backend_records_its_role():
     class Ready(PrefillAttentionBackend):
-        # --- 属性 ---
-        @property
-        def name(self) -> str:
-            return "ready_prefill"
-
         # --- 功能函数 ---
         def create_att_metadata(self, infer_state):
             return None
@@ -320,7 +300,6 @@ def test_concrete_backend_must_define_name():
             return out
 
     backend = Ready(role="main", att_config=object(), build_info=build_info())
-    assert backend.name == "ready_prefill"
     assert isinstance(backend, PrefillAttentionBackend)
     assert backend.role == "main"
     assert backend.requires_cpu_cache_sync is False
@@ -425,7 +404,7 @@ def test_identical_configs_share_one_backend():
     )
     assert first == second
     for phase in selector.PHASES:
-        assert [backend.name.fget(None) for backend in backend_types(model, phase)] == [f"triton_gqa_{phase}"]
+        assert [backend.__name__ for backend in backend_types(model, phase)] == [f"TritonGQA{phase.title()}Backend"]
 
 
 def test_models_without_layers_build_no_att_state(model_with_fake_backends):
@@ -612,7 +591,7 @@ def test_llama_layer_creates_its_attention_from_its_cache(runtime_start_args):
     ((prefill, decode),) = layer_backends(register_model(model), "draft0", [3])
     expected = gqa(kv_quant="int8_group", kv_quant_group_size=8)
     assert prefill.att_config == decode.att_config == expected
-    assert backend_types(model, "decode")[0].name.fget(None) == "triton_quant_gqa_decode"
+    assert backend_types(model, "decode")[0].__name__ == "TritonQuantGQADecodeBackend"
 
 
 def test_only_prefill_attends_inside_image_spans(runtime_start_args):
@@ -677,7 +656,9 @@ def test_models_with_attention_states_create_their_layers_attention():
     assert manager.has_attention("main") and not manager.has_attention("draft0")
 
 
-@pytest.mark.parametrize("ssm_state_mode, decode", [("native", "triton_gdn_decode"), ("replay", "replay_gdn_decode")])
+@pytest.mark.parametrize(
+    "ssm_state_mode, decode", [("native", "TritonGDNDecodeBackend"), ("replay", "ReplayGDNDecodeBackend")]
+)
 def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_start_args, ssm_state_mode, decode):
     from lightllm.common.attention.backends.gdn import GDNAttConfig
     from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import Qwen3NextTransformerLayerInfer
@@ -705,7 +686,7 @@ def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_st
         2, 4, 64, 64, 4, "silu", torch.bfloat16, state_draft_capacity=1, use_ssm_replay=ssm_state_mode == "replay"
     )
     assert linear_prefill.att_config == linear_decode.att_config == expected
-    assert {backend.name.fget(None) for backend in backend_types(model, "decode")} == {
-        "triton_gqa_decode",
+    assert {backend.__name__ for backend in backend_types(model, "decode")} == {
+        "TritonGQADecodeBackend",
         decode,
     }

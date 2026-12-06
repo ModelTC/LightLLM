@@ -20,18 +20,12 @@ class ReplayGDNPrefillBackend(TritonGDNPrefillBackend):
     """Prefill over replay state. The computation is the native Triton prefill."""
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "replay_gdn_prefill"
 
     use_ssm_replay = True
 
 
 class ReplayGDNDecodeBackend(TritonGDNDecodeBackend):
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "replay_gdn_decode"
 
     use_ssm_replay = True
 

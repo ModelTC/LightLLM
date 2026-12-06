@@ -56,9 +56,6 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
         raise_unless_available(*_validate_fa3())
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "fa3_mla_prefill"
 
     @property
     def requires_cpu_cache_sync(self) -> bool:
@@ -127,9 +124,6 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMe
         self.dynamic_verify = build_info.dynamic_verify
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "fa3_mla_decode"
 
     @property
     def requires_cpu_cache_sync(self) -> bool:

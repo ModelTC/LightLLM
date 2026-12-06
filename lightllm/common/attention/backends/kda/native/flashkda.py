@@ -26,7 +26,7 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
         _check_state(backend=self, att_config=att_config)
         if att_config.conv_kernel_size != 4:
             raise NotImplementedError(
-                f"{self.name} supports only conv_kernel_size 4, got {att_config.conv_kernel_size}"
+                f"{type(self).__name__} supports only conv_kernel_size 4, got {att_config.conv_kernel_size}"
             )
 
     @classmethod
@@ -40,9 +40,6 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
         import_flash_kda_fwd()
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "flashkda_prefill"
 
     @property
     def flash_kda_fwd(self) -> Callable:

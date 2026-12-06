@@ -91,10 +91,6 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         self.role = role
 
     # --- 属性 ---
-    @property
-    @abstractmethod
-    def name(self) -> str:
-        """The backend's name in logs and selection errors."""
 
     @property
     def requires_cpu_cache_sync(self) -> bool:

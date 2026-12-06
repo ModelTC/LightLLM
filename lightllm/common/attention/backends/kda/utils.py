@@ -116,7 +116,7 @@ def _check_state(backend: AttentionBackend, att_config: KDAAttConfig) -> None:
     """Reject an AttConfig whose state layout (native or replay) differs from the backend's."""
     if att_config.use_ssm_replay != backend.use_ssm_replay:
         state = "replay" if att_config.use_ssm_replay else "native"
-        raise NotImplementedError(f"{backend.name} does not run over {state} state")
+        raise NotImplementedError(f"{type(backend).__name__} does not run over {state} state")
 
 
 def _conv_update(att_inputs: KDAAttInputs, att_metadata: RecurrentDecodeMetadata):

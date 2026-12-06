@@ -111,7 +111,7 @@ class LayerAttention:
         }
 
     def backend_name(self, phase: str) -> str:
-        return self.backends[phase].name
+        return type(self.backends[phase]).__name__
 
     def create_att_metadata(self, infer_state) -> Any:
         """Build attention metadata from the microbatch's prepared inputs."""

@@ -64,11 +64,6 @@ class FlashInferMLAPrefillBackend(
 
         raise_unless_available(*_validate_flashinfer())
 
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "flashinfer_mla_prefill"
-
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
         configure_flashinfer_jit_arch()
@@ -137,11 +132,6 @@ class FlashInferMLADecodeBackend(
         self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.page_size)
         self.max_decode_rows = build_info.max_decode_rows
         self._graph_wrappers: dict[tuple[int, int], tuple] = {}
-
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "flashinfer_mla_decode"
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:

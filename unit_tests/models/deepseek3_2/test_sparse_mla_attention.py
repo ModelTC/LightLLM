@@ -180,7 +180,7 @@ def check_decode_and_graph(attention, cache, reference_cache, heads):
 def test_bf16_fa3_decode_with_rope_matches_reference_and_cuda_graph_replay():
     pytest.importorskip("sgl_kernel.flash_attn")
     attention = layer_attention(16, "bf16")
-    assert attention.backend_name("decode") == "fa3_sparse_mla_decode"
+    assert attention.backend_name("decode") == "FA3SparseMLADecodeBackend"
 
     kv = torch.randn(SLOTS, 1, RANK + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(0)) * 0.5
     check_decode_and_graph(attention, kv, kv[:, 0].float(), heads=16)
@@ -252,7 +252,7 @@ def flashmla_api(request, monkeypatch):
 def test_fp8_ds_mla_flashmla_decode_matches_reference_and_cuda_graph_replay(flashmla_api):
     # FlashMLA's sparse FP8 decode runs 64-head tiles.
     attention = layer_attention(64, "fp8_ds_mla")
-    assert attention.backend_name("decode") == "fp8_sparse_mla_decode"
+    assert attention.backend_name("decode") == "FP8SparseMLADecodeBackend"
 
     kv = torch.randn(SLOTS, 1, RANK + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(0)) * 0.5
     packed = write_fp8_ds_mla(kv)

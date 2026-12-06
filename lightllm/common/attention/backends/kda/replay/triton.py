@@ -20,9 +20,6 @@ class ReplayKDAPrefillBackend(KDAPrefillBackend):
     """Prefill over replay state. q and k stay raw; the Triton chunk kernel normalizes them."""
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "replay_kda_prefill"
 
     use_ssm_replay = True
 
@@ -69,9 +66,6 @@ class ReplayKDAPrefillBackend(KDAPrefillBackend):
 
 class ReplayKDADecodeBackend(TritonKDADecodeBackend):
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "replay_kda_decode"
 
     use_ssm_replay = True
 

@@ -128,7 +128,7 @@ class AttentionBackendManager:
 
         for phase, phase_groups in groups.items():
             if phase_groups:
-                backend_names = ", ".join(backend.name for backend in phase_groups.values())
+                backend_names = ", ".join(type(backend).__name__ for backend in phase_groups.values())
                 logger.info(f"{role} {phase} attention backends: {backend_names}")
 
     def finish_backend_registration(self) -> None:

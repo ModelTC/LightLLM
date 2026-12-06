@@ -7,8 +7,5 @@ class ReplayFlashQLAGDNPrefillBackend(FlashQLAGDNPrefillBackend):
     """Prefill over replay state. The computation is the native FlashQLA prefill."""
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "replay_flashqla_gdn_prefill"
 
     use_ssm_replay = True

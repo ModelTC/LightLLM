@@ -66,7 +66,7 @@ def runtime_is_available(backend_cls: type, role: str, att_config, build_info, *
     """Whether this constructed backend can run on this machine.
 
     Backends that use the base check are available without a child process. Rank 0 runs the
-    child process and the result is shared with the other ranks. label is the backend's name.
+    child process and the result is shared with the other ranks. label is the backend class name.
     """
     if backend_cls.check_runtime_available.__func__ is AttentionBackend.check_runtime_available.__func__:
         return True

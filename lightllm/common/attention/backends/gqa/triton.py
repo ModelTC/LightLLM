@@ -115,11 +115,6 @@ class TritonGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonGQAPre
         """Head dimensions 16, 32, 64, 128, 256 and 512 are supported, with softmax_scale 1/sqrt(head_dim)."""
         _check_gqa_config(att_config)
 
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "triton_gqa_prefill"
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonGQAPrefillMetadata:
         return TritonGQAPrefillMetadata(
@@ -247,11 +242,6 @@ class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecod
         super().__init__(role=role, att_config=att_config, build_info=build_info)
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
         self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
-
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "triton_gqa_decode"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonGQADecodeMetadata:

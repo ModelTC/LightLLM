@@ -282,9 +282,6 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
             self.page_size = 1
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "fa3_gqa_prefill"
 
     @property
     def requires_cpu_cache_sync(self) -> bool:
@@ -398,10 +395,6 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
 
     # --- 属性 ---
     requires_cpu_cache_sync = FA3GQAPrefillBackend.requires_cpu_cache_sync
-
-    @property
-    def name(self) -> str:
-        return "fa3_gqa_decode"
 
     # --- 缓冲 ---
     def get_reused_buffer_bytes(self) -> int:

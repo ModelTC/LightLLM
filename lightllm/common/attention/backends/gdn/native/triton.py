@@ -162,9 +162,6 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMe
             raise NotImplementedError(f"{type(self).__name__} cannot load its chunk kernel: {e!r}") from e
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "triton_gdn_prefill"
 
     # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
     use_ssm_replay = False
@@ -243,9 +240,6 @@ class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, RecurrentDecod
         self.dynamic_verify = build_info.dynamic_verify
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "triton_gdn_decode"
 
     # Which state layout the backend runs over; see GDNAttConfig.use_ssm_replay.
     use_ssm_replay = False
@@ -315,4 +309,4 @@ def _check_state(backend: AttentionBackend, att_config: GDNAttConfig) -> None:
     """Reject an AttConfig whose state layout (native or replay) differs from the backend's."""
     if att_config.use_ssm_replay != backend.use_ssm_replay:
         state = "replay" if att_config.use_ssm_replay else "native"
-        raise NotImplementedError(f"{backend.name} does not run over {state} state")
+        raise NotImplementedError(f"{type(backend).__name__} does not run over {state} state")

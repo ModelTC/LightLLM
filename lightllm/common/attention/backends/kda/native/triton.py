@@ -33,9 +33,6 @@ class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata
         _check_state(backend=self, att_config=att_config)
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "kda_prefill"
 
     # Which state layout the backend runs over; see KDAAttConfig.use_ssm_replay.
     use_ssm_replay = False
@@ -97,9 +94,6 @@ class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, RecurrentDecod
         self.dynamic_verify = build_info.dynamic_verify
 
     # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "triton_kda_decode"
 
     use_ssm_replay = False
 

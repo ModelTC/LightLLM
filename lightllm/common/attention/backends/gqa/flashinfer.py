@@ -114,11 +114,6 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
         super().__init__(role=role, att_config=att_config, build_info=build_info)
         _init_flashinfer_gqa(self, att_config, build_info)
 
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "flashinfer_gqa_prefill"
-
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
         return _flashinfer_scratch_bytes()
@@ -210,11 +205,6 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         _init_flashinfer_gqa(self, att_config, build_info)
         self.max_decode_rows = build_info.max_decode_rows
         self._graph_wrappers: dict[tuple[int, int], tuple] = {}
-
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "flashinfer_gqa_decode"
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:

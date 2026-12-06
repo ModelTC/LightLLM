@@ -61,11 +61,6 @@ class TritonMLAPrefillBackend(
         if not att_config.causal:
             raise NotImplementedError("Triton MLA prefill supports only causal attention")
 
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "triton_mla_prefill"
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonMLAPrefillMetadata:
         return TritonMLAPrefillMetadata(
@@ -152,11 +147,6 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
         super().__init__(role=role, att_config=att_config, build_info=build_info)
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
         self._graph_schedules: dict[tuple[int, int], "MLADecodeSchedule"] = {}
-
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "triton_mla_decode"
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonMLADecodeMetadata:

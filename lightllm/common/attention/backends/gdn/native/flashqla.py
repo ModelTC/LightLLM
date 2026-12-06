@@ -21,8 +21,3 @@ class FlashQLAGDNPrefillBackend(TritonGDNPrefillBackend):
         from flash_qla import chunk_gated_delta_rule
 
         return chunk_gated_delta_rule
-
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "flashqla_gdn_prefill"

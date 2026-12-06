@@ -98,11 +98,6 @@ class TritonQuantGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonQ
     def check_att_config_supported(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         _check_gqa_config(att_config, (64, 128, 256))
 
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "triton_quant_gqa_prefill"
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQAPrefillMetadata:
         b_seq_len = infer_state.b_seq_len
@@ -181,11 +176,6 @@ class TritonQuantGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonQua
         # Only the int8 decode kernel has a diverse-sampling variant.
         self.diverse = build_info.diverse_mode and att_config.kv_quant == "int8_group"
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
-
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "triton_quant_gqa_decode"
 
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQADecodeMetadata:
         """A CUDA graph step bounds lengths by the graph capacity."""

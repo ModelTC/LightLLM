@@ -42,11 +42,6 @@ class FlashMLASWAPrefillBackend(
 
         raise_unless_available(*_validate_flashmla_sparse())
 
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "flashmla_swa_sparse_mla_prefill"
-
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASWAMetadata:
         """Prepare scheduler objects whose GPU planning runs at the first kernel call."""
@@ -106,8 +101,3 @@ class FlashMLASWADecodeBackend(
     check_runtime_available = FlashMLASWAPrefillBackend.check_runtime_available
     create_att_metadata = FlashMLASWAPrefillBackend.create_att_metadata
     forward = FlashMLASWAPrefillBackend.forward
-
-    # --- 属性 ---
-    @property
-    def name(self) -> str:
-        return "flashmla_swa_sparse_mla_decode"

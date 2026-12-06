@@ -200,7 +200,7 @@ def test_auto_selection_validates_flashqla(monkeypatch):
         build_info=build_info(),
     )
 
-    assert backend.name == "flashqla_gdn_prefill"
+    assert type(backend).__name__ == "FlashQLAGDNPrefillBackend"
     assert backend.chunk_gated_delta_rule(q="q")[0] == "flashqla"
     assert validate_calls == ["flashqla"]
 
@@ -216,30 +216,32 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
         runtime_available=lambda name, backend_cls, att_config: False,
         build_info=build_info(),
     )
-    assert backend.name == "triton_gdn_prefill"
+    assert type(backend).__name__ == "TritonGDNPrefillBackend"
 
 
 @pytest.mark.parametrize(
     "replay, prefill, decode",
     [
-        (False, "flashqla_gdn_prefill", "triton_gdn_decode"),
-        (True, "replay_flashqla_gdn_prefill", "replay_gdn_decode"),
+        (False, "FlashQLAGDNPrefillBackend", "TritonGDNDecodeBackend"),
+        (True, "ReplayFlashQLAGDNPrefillBackend", "ReplayGDNDecodeBackend"),
     ],
 )
 def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decode):
     monkeypatch.setitem(sys.modules, "flash_qla", SimpleNamespace(chunk_gated_delta_rule=None))
     config = gdn_config(use_ssm_replay=replay)
     assert (
-        selector.select(
-            config,
-            "prefill",
-            "flashqla",
-            runtime_available=lambda name, backend_cls, att_config: True,
-            build_info=build_info(),
-        ).name
+        type(
+            selector.select(
+                config,
+                "prefill",
+                "flashqla",
+                runtime_available=lambda name, backend_cls, att_config: True,
+                build_info=build_info(),
+            )
+        ).__name__
         == prefill
     )
-    assert selector.select(config, "decode", "triton", build_info=build_info()).name == decode
+    assert type(selector.select(config, "decode", "triton", build_info=build_info())).__name__ == decode
 
 
 def test_linear_layers_read_the_second_backend_value():
