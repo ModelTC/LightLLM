@@ -171,12 +171,33 @@ class FlashMLASparsePrefillBackend(
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_flashmla_sparse,
-            raise_unless_available,
+        """Run two query tokens with no cached prefix through this AttConfig's FlashMLA sparse prefill."""
+        tokens, heads, rank, rope = 2, att_config.num_heads, att_config.kv_lora_rank, att_config.qk_rope_head_dim
+        topk = att_config.topk or 4
+        width = rank + rope
+        q = torch.randn(tokens, heads, width, dtype=att_config.dtype, device="cuda")
+        keys = torch.randn(tokens, 1, width, dtype=att_config.dtype, device="cuda")
+        indices = torch.full((tokens, topk), -1, dtype=torch.int32, device="cuda")
+        indices[:, : min(tokens, topk)] = torch.arange(min(tokens, topk), dtype=torch.int32, device="cuda")
+        out = torch.empty(tokens, heads, rank, dtype=att_config.dtype, device="cuda")
+        if att_config.kv_cache_format == "bf16":
+            att_inputs = SparseMLAPrefillAttInputs(q=q, kv_cache=keys, topk_cache_indices=indices)
+        else:
+            att_inputs = SparseMLAPrefillAttInputs(
+                q=q,
+                kv_cache=keys,
+                topk_cache_indices=indices,
+                topk_ragged_indices=indices,
+                current_kv=keys,
+            )
+        result = cls(role=role, att_config=att_config, build_info=build_info).forward(
+            FlashMLASparsePrefillMetadata(mem_index=None, has_cached_prefix=False),
+            att_inputs,
+            out=out,
         )
-
-        raise_unless_available(*_validate_flashmla_sparse())
+        torch.cuda.synchronize()
+        if not torch.isfinite(result).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
 
 
 class FP8SparseMLADecodeBackend(
@@ -286,9 +307,39 @@ class FP8SparseMLADecodeBackend(
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        from lightllm.utils.backend_validator import (
-            _validate_flashmla_sparse,
-            raise_unless_available,
-        )
+        """Run one query row of this AttConfig through FlashMLA sparse decode."""
+        import triton
 
-        raise_unless_available(*_validate_flashmla_sparse())
+        import flash_mla
+
+        heads, rank, rope = att_config.num_heads, att_config.kv_lora_rank, att_config.qk_rope_head_dim
+        backend = cls(role=role, att_config=att_config, build_info=build_info)
+        q_nope = torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda")
+        q_rope = torch.randn(1, heads, rope, dtype=att_config.dtype, device="cuda")
+        direct = att_config.kv_cache_format == "fp8_group64_e8m0" and backend.direct_decode_topk_bound is not None
+        if att_config.kv_cache_format == "fp8_group64_e8m0":
+            packed = torch.zeros(4, 1, 584, dtype=torch.uint8, device="cuda")
+            packed[:, :, 576:583] = 127
+            index_width = (
+                triton.cdiv(att_config.topk + att_config.kpool - 1, 128) * 128 if direct else (att_config.topk or 4)
+            )
+        else:
+            packed = torch.zeros(4, 1, rank + 16 + rope * 2, dtype=torch.uint8, device="cuda")
+            packed[:, :, rank : rank + 16].copy_(
+                torch.ones(4, 1, 4, dtype=torch.float32, device="cuda").view(dtype=torch.uint8)
+            )
+            index_width = att_config.topk or 4
+        indices = torch.full((1, index_width), -1, dtype=torch.int32, device="cuda")
+        indices[:, 0] = 0
+        out = torch.empty_like(q_nope)
+        result = backend.forward(
+            FP8SparseMLADecodeMetadata(
+                sched_meta=flash_mla.get_mla_metadata()[0],
+                uses_cuda_graph=direct,
+            ),
+            SparseMLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=packed, topk_cache_indices=indices),
+            out=out,
+        )
+        torch.cuda.synchronize()
+        if not torch.isfinite(result).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
