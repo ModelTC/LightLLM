@@ -3,7 +3,12 @@
 The indexer selection and FA3 call stay in execute.py. These backends only give that call the
 same metadata and forward shape as the other families. QSA metadata is the batch already built
 on the infer state, so create_att_metadata has nothing extra to prepare.
+
+execute.py reaches basemodel while it loads, and basemodel loads the selector. The selector
+imports this module, so those imports stay inside the functions that use them.
 """
+
+from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
@@ -14,23 +19,25 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
-from lightllm.common.attention_state.full_att.qsa import FP8QSAFullAttentionState, QSAFullAttentionState
-from lightllm.utils.device_utils import is_hopper
 from lightllm.utils.envs_utils import enable_env_vars
-from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
-from .config import QSAAttConfig
-from .execute import QSAAttInputs, QSAExecutionState
+from .config import QSAAttConfig, QSAAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
+
+    from .execute import QSAExecutionState
 
 FA3_CPU_CACHE_SYNC = enable_env_vars("LIGHTLLM_FA3_CPU_CACHE_SYNC")
 
 
 def qsa_execution_state(model, layer_num: int) -> QSAExecutionState:
     """The layer's pooled indexer keys and optional FP8 KV scales, after cache allocation."""
+    from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
+    from lightllm.common.attention_state.full_att.qsa import FP8QSAFullAttentionState, QSAFullAttentionState
+
+    from .execute import QSAExecutionState
+
     manager = model.att_state_manager
     role = model.att_state_role
     tail = None
@@ -81,6 +88,9 @@ class _QSABackend:
 
     @classmethod
     def check_runtime_available(cls, role: str, att_config: QSAAttConfig, build_info: AttentionBuildInfo) -> None:
+        from lightllm.utils.device_utils import is_hopper
+        from lightllm.utils.sgl_utils import flash_attn_with_kvcache
+
         if flash_attn_with_kvcache is None or not is_hopper():
             raise NotImplementedError("Qwen4 QSA requires FlashAttention-3 on a Hopper GPU")
 

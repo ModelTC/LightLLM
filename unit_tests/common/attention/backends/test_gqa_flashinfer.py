@@ -28,7 +28,7 @@ from unit_tests.common.attention.backends.attention_runner import (
 )
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.utils.envs_utils import get_env_start_args
-from unit_tests.common.attention.build_info import build_info
+from unit_tests.common.attention.build_info import build_info, select_backend
 
 
 flashinfer = pytest.importorskip("flashinfer")
@@ -236,11 +236,9 @@ def test_backends_reject_unsupported_specs(fields):
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 @pytest.mark.parametrize("fields", [{"causal": False}, {"has_sinks": True}])
 def test_layers_flashinfer_cannot_run_are_rejected_when_selected(phase, fields):
-    from lightllm.common.attention import selector
-
     att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
     with pytest.raises(ValueError, match="FlashInfer GQA"):
-        selector.select(att_config, phase, "flashinfer", build_info=build_info(), microbatch_index=0)
+        select_backend(att_config, phase, "flashinfer", build_info=build_info(), microbatch_index=0)
 
 
 # ---- a layer group through LightLLM's CudaGraph ----

@@ -13,7 +13,7 @@ import torch
 
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import get_env_start_args
-from unit_tests.common.attention.build_info import build_info
+from unit_tests.common.attention.build_info import build_info, select_backend
 
 H, D, HIDDEN, LAYER = 2, 128, 256, 0
 
@@ -119,10 +119,8 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
     infer.req_manager = SimpleNamespace(req_to_token_indexs=None)
     prepare_prefill_infer(infer)
     model = _model(requested)
-    from lightllm.common.attention import selector
-
     spec = layer.attention_config(model)
-    backend = selector.select(spec.prefill, "prefill", requested, build_info=build_info(), microbatch_index=0)
+    backend = select_backend(spec.prefill, "prefill", requested, build_info=build_info(), microbatch_index=0)
     infer.attention_backend_manager = SimpleNamespace(get_backend=lambda role, phase, layer_id: backend)
     # The attention state the layer's group prepares for this step.
     att_metadata = backend.create_att_metadata(infer)

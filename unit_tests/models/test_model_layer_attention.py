@@ -406,4 +406,5 @@ def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
         ssm_dtype=torch.bfloat16,
     )
     assert att_configs(model, layer) == (expected, expected)
-    assert selector.requested_backend_name(model.args, "prefill", expected) == prefill_kernel
+    family = selector._REGISTRY[type(expected)]
+    assert model.args.att_backend.get(f"{family.name}.prefill", "auto") == prefill_kernel

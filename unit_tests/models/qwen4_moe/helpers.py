@@ -218,7 +218,12 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     (tmp_path / "config.json").write_text(json.dumps(dict(config, model_type="qwen4_moe_text")))
     args.model_dir = str(tmp_path)
     args.data_type = "bfloat16"
-    args.llm_prefill_att_backend = args.llm_decode_att_backend = ["fa3", "triton"]
+    args.att_backend = {
+        "qsa.prefill": "fa3",
+        "qsa.decode": "fa3",
+        "gdn.prefill": "triton",
+        "gdn.decode": "triton",
+    }
     args.linear_att_ssm_data_type = "float32"
     args.cpu_cache_token_page_size = args.linear_att_hash_page_size * args.linear_att_page_block_num
     for name, value in getattr(request, "param", {}).items():

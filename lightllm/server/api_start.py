@@ -188,11 +188,8 @@ def _launch_subprocesses(args: StartArgs):
     if args.enable_dp_prefill_balance:
         assert args.enable_tpsp_mix_mode and args.dp > 1, "need set --enable_tpsp_mix_mode firstly and --dp > 1"
 
-    if args.enable_ep_moe:
-        from lightllm.common.attention.selector import requested_attention_backends
-
-        if "flashinfer" in requested_attention_backends(args=args):
-            raise ValueError("When --enable_ep_moe is enabled, flashinfer attention is not supported.")
+    if args.enable_ep_moe and "flashinfer" in args.att_backend.values():
+        raise ValueError("When --enable_ep_moe is enabled, flashinfer attention is not supported.")
 
     if args.page_size < 1:
         raise ValueError(f"--page_size must be >= 1, got {args.page_size}")

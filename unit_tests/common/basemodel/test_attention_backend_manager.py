@@ -257,10 +257,15 @@ def test_layer_family_selects_its_command_line_argument():
     from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
 
     model = fake_model(att_backend={"gqa.prefill": "fa3", "gdn.prefill": "flashqla"})
-    assert selector.requested_backend_name(model.args, "prefill", gqa()) == "fa3"
+
+    def chosen(phase, att_config):
+        family = selector._REGISTRY[type(att_config)]
+        return model.args.att_backend.get(f"{family.name}.{phase}", "auto")
+
+    assert chosen("prefill", gqa()) == "fa3"
     linear = NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
-    assert selector.requested_backend_name(model.args, "prefill", linear) == "flashqla"
-    assert selector.requested_backend_name(model.args, "decode", linear) == "auto"
+    assert chosen("prefill", linear) == "flashqla"
+    assert chosen("decode", linear) == "auto"
 
 
 @pytest.mark.parametrize("replay", [False, True])
@@ -376,8 +381,8 @@ def test_concrete_backend_records_its_role():
 def model_with_fake_backends(monkeypatch):
     created.clear()
     backend_paths = {
-        "prefill": {"fake": (f"{__name__}:FakePrefill",)},
-        "decode": {"fake": (f"{__name__}:FakeDecode",)},
+        "prefill": {"fake": (FakePrefill,)},
+        "decode": {"fake": (FakeDecode,)},
     }
     monkeypatch.setitem(
         selector._REGISTRY,

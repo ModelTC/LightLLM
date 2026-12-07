@@ -12,7 +12,6 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from lightllm.common.basemodel.infer_struct import GraphMode
 from . import SWASparseMLAAttConfig, SWASparseMLAAttInputs
 
 if TYPE_CHECKING:
@@ -38,6 +37,7 @@ class FlashMLASWAPrefillBackend(
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASWAMetadata:
         """Prepare scheduler objects whose GPU planning runs at the first kernel call."""
         import flash_mla
+        from lightllm.common.basemodel.infer_struct import GraphMode
 
         will_capture = infer_state.graph_mode is GraphMode.CAPTURE
         return FlashMLASWAMetadata(

@@ -64,7 +64,9 @@ def kda_attention(model) -> KDAAttention:
     from lightllm.common.attention import selector
 
     config = att_config(model)
-    return KDAAttention(config, prefill=selector.requested_backend_name(model.args, "prefill", config))
+    family = selector._REGISTRY[type(config)]
+    prefill = (getattr(model.args, "att_backend", None) or {}).get(f"{family.name}.prefill", "auto")
+    return KDAAttention(config, prefill=prefill)
 
 
 def flash_kda_fwd(model):
@@ -207,11 +209,10 @@ def test_fp8_sparse_kv_does_not_change_kda_selection(flash_module):
 
 
 def test_invalid_kda_backend_is_rejected():
-    from lightllm.common.attention import selector
-    from unit_tests.common.attention.build_info import build_info
+    from unit_tests.common.attention.build_info import build_info, select_backend
 
     with pytest.raises(ValueError, match="not available"):
-        selector.select(
+        select_backend(
             att_config(make_model()),
             "prefill",
             "flashqla",

@@ -16,7 +16,6 @@ from lightllm.common.attention.backends.sparse_mla.flashmla import (
     FlashMLASparsePrefillBackend,
     FlashMLASparsePrefillMetadata,
 )
-from lightllm.common.attention import selector
 from lightllm.common.quantization import Quantcfg
 from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import (
     Glm5NextTransformerLayerInfer,
@@ -28,7 +27,7 @@ from lightllm.models.glm5_next.model import Glm5NextTpPartModel
 from lightllm.models.glm5_next_mtp.model import Glm5NextMTPModel
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import get_env_start_args
-from unit_tests.common.attention.build_info import build_info
+from unit_tests.common.attention.build_info import build_info, select_backend
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -221,8 +220,8 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
         args=SimpleNamespace(llm_kv_type="None"),
     )
     spec = layer.attention_config(model)
-    prefill = selector.select(spec.prefill, "prefill", "auto", build_info=build_info(), microbatch_index=0)
-    decode = selector.select(spec.decode, "decode", "auto", build_info=build_info(), microbatch_index=0)
+    prefill = select_backend(spec.prefill, "prefill", "auto", build_info=build_info(), microbatch_index=0)
+    decode = select_backend(spec.decode, "decode", "auto", build_info=build_info(), microbatch_index=0)
     assert (type(prefill), type(decode)) == (
         FlashMLASparsePrefillBackend,
         FA3SparseMLADecodeBackend,

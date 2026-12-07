@@ -3,7 +3,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention import selector
 from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
@@ -16,7 +15,7 @@ from lightllm.models.sensenova_loop.config import (
     get_loop_layer_types,
 )
 from lightllm.server.core.objs.start_args_type import StartArgs
-from unit_tests.common.attention.build_info import build_info
+from unit_tests.common.attention.build_info import build_info, select_backend
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -50,8 +49,8 @@ def test_gdn_decode_keeps_logical_layer_state(
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     # The GDN layers' attention: Triton prefill and decode over native state.
     att_config = NativeGDNAttConfig(1, 2, 32, 32, 4, "silu", dtype, state_draft_capacity=mtp_step)
-    prefill_backend = selector.select(att_config, "prefill", "triton", build_info=build_info(), microbatch_index=0)
-    decode_backend = selector.select(
+    prefill_backend = select_backend(att_config, "prefill", "triton", build_info=build_info(), microbatch_index=0)
+    decode_backend = select_backend(
         att_config,
         "decode",
         "triton",

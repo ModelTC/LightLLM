@@ -1,8 +1,8 @@
 import torch
 
 from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.attention.backends.qsa.config import QSAAttConfig
-from lightllm.common.attention.backends.qsa.execute import QSAAttControl, QSAAttInputs
+from lightllm.common.attention.backends.qsa.config import QSAAttConfig, QSAAttInputs
+from lightllm.common.attention.backends.qsa.execute import QSAAttControl
 from lightllm.common.attention.backends.qsa.fa3 import qsa_execution_state
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post

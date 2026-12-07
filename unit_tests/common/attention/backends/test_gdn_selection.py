@@ -15,7 +15,7 @@ from lightllm.common.attention.backends.gdn.native.triton import (
 from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend
 import lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk as fla_chunk
 from lightllm.server.api_cli import make_argument_parser
-from unit_tests.common.attention.build_info import build_info
+from unit_tests.common.attention.build_info import build_info, select_backend
 
 
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float32])
@@ -199,7 +199,7 @@ def test_auto_selection_validates_flashqla(monkeypatch):
         return True
 
     monkeypatch.setattr(selector, "runtime_is_available", available)
-    backend = selector.select(gdn_config(), "prefill", "auto", build_info=build_info(), microbatch_index=0)
+    backend = select_backend(gdn_config(), "prefill", "auto", build_info=build_info(), microbatch_index=0)
 
     assert type(backend).__name__ == "FlashQLAGDNPrefillBackend"
     assert validate_calls == ["FlashQLAGDNPrefillBackend"]
@@ -214,7 +214,7 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
         "runtime_is_available",
         lambda backend_cls, role, att_config, build_info: False,
     )
-    backend = selector.select(gdn_config(), "prefill", "auto", build_info=build_info(), microbatch_index=0)
+    backend = select_backend(gdn_config(), "prefill", "auto", build_info=build_info(), microbatch_index=0)
     assert type(backend).__name__ == "TritonGDNPrefillBackend"
 
 
@@ -237,7 +237,7 @@ def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decod
     config = ReplayGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16) if replay else gdn_config()
     assert (
         type(
-            selector.select(
+            select_backend(
                 config,
                 "prefill",
                 "flashqla",
@@ -248,17 +248,17 @@ def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decod
         == prefill
     )
     assert (
-        type(selector.select(config, "decode", "triton", build_info=build_info(), microbatch_index=0)).__name__
-        == decode
+        type(select_backend(config, "decode", "triton", build_info=build_info(), microbatch_index=0)).__name__ == decode
     )
 
 
 def test_linear_layers_read_their_family_backend():
     args = SimpleNamespace(att_backend={"gdn.prefill": "triton", "gdn.decode": "triton"})
+    family = selector._REGISTRY[type(gdn_config())]
     for phase in ("prefill", "decode"):
-        assert selector.requested_backend_name(args, phase, gdn_config()) == "triton"
+        assert args.att_backend.get(f"{family.name}.{phase}", "auto") == "triton"
     args.att_backend = {}
-    assert selector.requested_backend_name(args, "prefill", gdn_config()) == "auto"
+    assert args.att_backend.get(f"{family.name}.prefill", "auto") == "auto"
 
 
 def test_cli_accepts_family_phase_backends():

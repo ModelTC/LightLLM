@@ -12,7 +12,7 @@ from lightllm.common.attention.backends.gqa.triton import (
     TritonGQAPrefillBackend,
 )
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
-from unit_tests.common.attention.build_info import build_info
+from unit_tests.common.attention.build_info import build_info, select_backend
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -362,12 +362,10 @@ def test_spec_rejects_causal_window_that_looks_right():
 @pytest.mark.parametrize("non_causal", [False, True])
 def test_layers_triton_cannot_run_are_rejected_when_selected(phase, non_causal):
     # Rather than silently running causal attention without sinks.
-    from lightllm.common.attention import selector
-
     fields = {"causal": False} if non_causal else {"has_sinks": True}
     att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
     with pytest.raises(ValueError, match="causal attention without sinks"):
-        selector.select(att_config, phase, "triton", build_info=build_info(), microbatch_index=0)
+        select_backend(att_config, phase, "triton", build_info=build_info(), microbatch_index=0)
 
 
 # The shared-group kernel has no window, so windowed layers must take the per-row kernel.

@@ -11,7 +11,7 @@ from lightllm.common.attention.manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
 )
-from unit_tests.common.attention.build_info import build_info
+from unit_tests.common.attention.build_info import build_info, select_backend
 
 
 def init_backend(backend_cls, att_config, *, microbatch_index: int = 0, **capacities):
@@ -118,12 +118,10 @@ class LayerAttention:
     preparing attention metadata from an InferStateInfo as its state group would."""
 
     def __init__(self, prefill_config: Any, decode_config: Any, name: str) -> None:
-        from lightllm.common.attention import selector
-
         configs = {"prefill": prefill_config, "decode": decode_config}
         info = build_info()
         self.backends = {
-            phase: selector.select(
+            phase: select_backend(
                 att_config=config,
                 phase=phase,
                 backend_name=name,
