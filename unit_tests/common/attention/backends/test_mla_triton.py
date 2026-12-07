@@ -3,9 +3,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLADecodeAttInputs
-from lightllm.common.attention.backends.mla import MLAPrefillAttConfig, MLAPrefillAttInputs
-from lightllm.common.attention.backends.mla.triton import TritonMLADecodeBackend, TritonMLAPrefillBackend
+from lightllm.common.attention.backends.mla import (
+    MLADecodeAttConfig,
+    MLADecodeAttInputs,
+)
+from lightllm.common.attention.backends.mla import (
+    MLAPrefillAttConfig,
+    MLAPrefillAttInputs,
+)
+from lightllm.common.attention.backends.mla.triton import (
+    TritonMLADecodeBackend,
+    TritonMLAPrefillBackend,
+)
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from unit_tests.common.attention.build_info import build_info
 
@@ -17,7 +26,11 @@ DECODE_SCALE = 576 ** -0.5
 
 def decode_config(scale=DECODE_SCALE):
     return MLADecodeAttConfig(
-        num_heads=16, kv_lora_rank=512, qk_rope_head_dim=64, softmax_scale=scale, dtype=torch.bfloat16
+        num_heads=16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        softmax_scale=scale,
+        dtype=torch.bfloat16,
     )
 
 
@@ -25,14 +38,26 @@ def decode_config(scale=DECODE_SCALE):
 def decode_backend():
     # One decode backend builds the state of the step's MLA layers.
     return TritonMLADecodeBackend(
-        role="main", att_config=decode_config(), build_info=build_info(graph_max_kv_seq_len=192)
+        role="main",
+        att_config=decode_config(),
+        build_info=build_info(graph_max_kv_seq_len=192),
+        microbatch_index=0,
     )
 
 
 def decode(att_metadata, q_nope, q_rope, kv):
-    backend = TritonMLADecodeBackend(role="main", att_config=decode_config(), build_info=build_info())
+    backend = TritonMLADecodeBackend(
+        role="main",
+        att_config=decode_config(),
+        build_info=build_info(),
+        microbatch_index=0,
+    )
     out = torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device)
-    return backend.forward(att_metadata, MLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv), out=out)
+    return backend.forward(
+        att_metadata,
+        MLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv),
+        out=out,
+    )
 
 
 def _decode_state(lengths, *, capture=False, replay=False):
@@ -74,7 +99,7 @@ def test_cached_prefill(nope_dim, v_dim):
         softmax_scale=scale,
         dtype=q.dtype,
     )
-    backend = TritonMLAPrefillBackend(role="main", att_config=att_config, build_info=build_info())
+    backend = TritonMLAPrefillBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
     att_metadata = backend.create_att_metadata(state)
     actual = backend.forward(
         att_metadata,
@@ -161,8 +186,14 @@ def test_decode_keeps_one_graph_schedule_per_microbatch_and_batch_size(decode_ba
         )
 
     first = decode_backend.create_att_metadata(make_batch((7, 5))).schedule
-    # Concurrent microbatches of microbatch overlap must not share captured buffers.
-    other_microbatch = decode_backend.create_att_metadata(make_batch((7, 5), microbatch_index=1)).schedule
+    # The other microbatch is another instance, so its captured schedule is separate storage.
+    other_backend = TritonMLADecodeBackend(
+        role="main",
+        att_config=decode_config(),
+        build_info=build_info(graph_max_kv_seq_len=192),
+        microbatch_index=1,
+    )
+    other_microbatch = other_backend.create_att_metadata(make_batch((7, 5), microbatch_index=1)).schedule
     other_batch_size = decode_backend.create_att_metadata(make_batch((7, 5, 3))).schedule
     assert first is not other_microbatch and first is not other_batch_size
     starts = first.batch_start_index.clone()
@@ -176,8 +207,14 @@ def test_decode_keeps_one_graph_schedule_per_microbatch_and_batch_size(decode_ba
 @pytest.mark.parametrize(
     "spec_cls,fields",
     [
-        ("MLAPrefillAttConfig", dict(num_heads=8, qk_nope_head_dim=0, qk_rope_head_dim=64, v_head_dim=128)),
-        ("MLADecodeAttConfig", dict(num_heads=16, kv_lora_rank=512, qk_rope_head_dim=-64)),
+        (
+            "MLAPrefillAttConfig",
+            dict(num_heads=8, qk_nope_head_dim=0, qk_rope_head_dim=64, v_head_dim=128),
+        ),
+        (
+            "MLADecodeAttConfig",
+            dict(num_heads=16, kv_lora_rank=512, qk_rope_head_dim=-64),
+        ),
     ],
 )
 def test_specs_reject_non_positive_dims(spec_cls, fields):

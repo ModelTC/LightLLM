@@ -9,7 +9,11 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend, PrefillAttentionBackend
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
@@ -172,7 +176,12 @@ class FlashMLASparsePrefillBackend(
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
         """Run two query tokens with no cached prefix through this AttConfig's FlashMLA sparse prefill."""
-        tokens, heads, rank, rope = 2, att_config.num_heads, att_config.kv_lora_rank, att_config.qk_rope_head_dim
+        tokens, heads, rank, rope = (
+            2,
+            att_config.num_heads,
+            att_config.kv_lora_rank,
+            att_config.qk_rope_head_dim,
+        )
         topk = att_config.topk or 4
         width = rank + rope
         q = torch.randn(tokens, heads, width, dtype=att_config.dtype, device="cuda")
@@ -190,7 +199,7 @@ class FlashMLASparsePrefillBackend(
                 topk_ragged_indices=indices,
                 current_kv=keys,
             )
-        result = cls(role=role, att_config=att_config, build_info=build_info).forward(
+        result = cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
             FlashMLASparsePrefillMetadata(mem_index=None, has_cached_prefix=False),
             att_inputs,
             out=out,
@@ -207,20 +216,31 @@ class FP8SparseMLADecodeBackend(
     CUDA graph steps over the "fp8_group64_e8m0" cache use a direct Triton kernel."""
 
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: SparseMLAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         # 2048 pooled entries plus at most three kpool remainder entries fit the direct window.
         topk, kpool = att_config.topk, att_config.kpool
         self.direct_decode_topk_bound = topk + kpool - 1 if (topk, kpool) == (2048, 4) else None
-        self._graph_sched_meta: dict[tuple[int, int], object] = {}
+        self._graph_sched_meta: dict[int, object] = {}
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:
-        """A CUDA graph step keeps the captured scheduler metadata per (microbatch, batch size)."""
+        """A CUDA graph step keeps the captured scheduler metadata per batch size."""
         import flash_mla
 
         if infer_state.uses_cuda_graph:
-            key = (infer_state.microbatch_index, infer_state.batch_size)
+            key = infer_state.batch_size
             if key not in self._graph_sched_meta:
                 self._graph_sched_meta[key] = flash_mla.get_mla_metadata()[0]
             sched_meta = self._graph_sched_meta[key]
@@ -312,8 +332,12 @@ class FP8SparseMLADecodeBackend(
 
         import flash_mla
 
-        heads, rank, rope = att_config.num_heads, att_config.kv_lora_rank, att_config.qk_rope_head_dim
-        backend = cls(role=role, att_config=att_config, build_info=build_info)
+        heads, rank, rope = (
+            att_config.num_heads,
+            att_config.kv_lora_rank,
+            att_config.qk_rope_head_dim,
+        )
+        backend = cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0)
         q_nope = torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda")
         q_rope = torch.randn(1, heads, rope, dtype=att_config.dtype, device="cuda")
         direct = att_config.kv_cache_format == "fp8_group64_e8m0" and backend.direct_decode_topk_bound is not None
@@ -337,7 +361,12 @@ class FP8SparseMLADecodeBackend(
                 sched_meta=flash_mla.get_mla_metadata()[0],
                 uses_cuda_graph=direct,
             ),
-            SparseMLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=packed, topk_cache_indices=indices),
+            SparseMLADecodeAttInputs(
+                q_nope=q_nope,
+                q_rope=q_rope,
+                kv_cache=packed,
+                topk_cache_indices=indices,
+            ),
             out=out,
         )
         torch.cuda.synchronize()

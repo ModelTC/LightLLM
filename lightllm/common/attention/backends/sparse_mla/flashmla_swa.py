@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend, PrefillAttentionBackend
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from lightllm.common.basemodel.infer_struct import GraphMode
 from . import SWASparseMLAAttConfig, SWASparseMLAAttInputs
 
@@ -83,7 +87,10 @@ class FlashMLASWAPrefillBackend(
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(
-        cls, role: str, att_config: SWASparseMLAAttConfig, build_info: AttentionBuildInfo
+        cls,
+        role: str,
+        att_config: SWASparseMLAAttConfig,
+        build_info: AttentionBuildInfo,
     ) -> None:
         """Run one query row of this AttConfig through FlashMLA sliding-window sparse attention."""
         import flash_mla
@@ -108,7 +115,7 @@ class FlashMLASWAPrefillBackend(
             compressed_indices = indices.clone()
             compressed_lengths = lengths.clone()
         out = torch.empty(1, heads, rank, dtype=att_config.dtype, device="cuda")
-        cls(role=role, att_config=att_config, build_info=build_info).forward(
+        cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
             FlashMLASWAMetadata(sched_meta=flash_mla.get_mla_metadata()[0]),
             SWASparseMLAAttInputs(
                 q=torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda"),

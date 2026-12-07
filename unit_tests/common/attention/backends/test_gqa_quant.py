@@ -7,16 +7,35 @@ import torch
 
 from lightllm.common.attention.manager import AttentionBackendManager
 
-from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
-from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend, FA3GQAPrefillBackend
-from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecodeBackend, FlashInferGQAPrefillBackend
-from lightllm.common.attention.backends.gqa.triton import TritonGQADecodeBackend, TritonGQAPrefillBackend
+from unit_tests.common.attention.backends.step_fixture import (
+    configure_infer_state,
+    make_infer_state,
+)
+from lightllm.common.attention.backends.gqa import (
+    GQAKVScales,
+    GQAAttConfig,
+    GQAAttInputs,
+)
+from lightllm.common.attention.backends.gqa.fa3 import (
+    FA3GQADecodeBackend,
+    FA3GQAPrefillBackend,
+)
+from lightllm.common.attention.backends.gqa.flashinfer import (
+    FlashInferGQADecodeBackend,
+    FlashInferGQAPrefillBackend,
+)
+from lightllm.common.attention.backends.gqa.triton import (
+    TritonGQADecodeBackend,
+    TritonGQAPrefillBackend,
+)
 from lightllm.common.attention.backends.gqa.triton_quant import (
     TritonQuantGQADecodeBackend,
     TritonQuantGQAPrefillBackend,
 )
-from unit_tests.common.attention.backends.attention_runner import init_backend, shared_workspace
+from unit_tests.common.attention.backends.attention_runner import (
+    init_backend,
+    shared_workspace,
+)
 from unit_tests.common.attention.build_info import build_info
 
 HEADS, KV_HEADS, DIM, CAP = 8, 2, 64, 512
@@ -24,7 +43,13 @@ LENGTHS, READY, REQ_IDS = [33, 9, 259], [16, 5, 128], [2, 0, 1]
 
 
 def config(**fields):
-    return GQAAttConfig(num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=DIM, dtype=torch.bfloat16, **fields)
+    return GQAAttConfig(
+        num_heads=HEADS,
+        num_kv_heads=KV_HEADS,
+        head_dim=DIM,
+        dtype=torch.bfloat16,
+        **fields,
+    )
 
 
 @pytest.mark.parametrize(
@@ -32,7 +57,10 @@ def config(**fields):
     [
         (dict(kv_quant="fp4"), "kv_quant must be one of"),
         (dict(kv_quant="int8_group"), "kv_quant_group_size must be given"),
-        (dict(kv_quant="fp8_per_head", kv_quant_group_size=8), "kv_quant_group_size must be given"),
+        (
+            dict(kv_quant="fp8_per_head", kv_quant_group_size=8),
+            "kv_quant_group_size must be given",
+        ),
         (dict(kv_quant="int8_group", kv_quant_group_size=7), "must divide head_dim"),
         (dict(kv_quant="fp8_per_tensor", has_q_scale=True), "has_q_scale applies only"),
     ],
@@ -46,39 +74,79 @@ def test_att_config_rejects_malformed_kv_quant(fields, match):
     "backend_classes,supported",
     [
         ((TritonGQAPrefillBackend, TritonGQADecodeBackend), [None]),
-        ((TritonQuantGQAPrefillBackend, TritonQuantGQADecodeBackend), ["int8_group", "int4_group"]),
-        ((FlashInferGQAPrefillBackend, FlashInferGQADecodeBackend), [None, "fp8_per_tensor"]),
+        (
+            (TritonQuantGQAPrefillBackend, TritonQuantGQADecodeBackend),
+            ["int8_group", "int4_group"],
+        ),
+        (
+            (FlashInferGQAPrefillBackend, FlashInferGQADecodeBackend),
+            [None, "fp8_per_tensor"],
+        ),
         ((FA3GQAPrefillBackend, FA3GQADecodeBackend), [None, "fp8_per_head"]),
     ],
 )
 def test_backends_accept_exactly_their_kv_quant_kinds(backend_classes, supported):
     for kind in (None, "fp8_per_tensor", "fp8_per_head", "int8_group", "int4_group"):
-        att_config = config(kv_quant=kind, kv_quant_group_size=8 if kind and kind.endswith("group") else None)
+        att_config = config(
+            kv_quant=kind,
+            kv_quant_group_size=8 if kind and kind.endswith("group") else None,
+        )
         for backend_cls in backend_classes:
             if kind in supported:
-                backend_cls(role="main", att_config=att_config, build_info=build_info())
+                backend_cls(
+                    role="main",
+                    att_config=att_config,
+                    build_info=build_info(),
+                    microbatch_index=0,
+                )
             else:
                 with pytest.raises(NotImplementedError):
-                    backend_cls(role="main", att_config=att_config, build_info=build_info())
+                    backend_cls(
+                        role="main",
+                        att_config=att_config,
+                        build_info=build_info(),
+                        microbatch_index=0,
+                    )
 
 
 def test_fa3_fp8_rejects_window_and_sinks():
-    for fields in (dict(sliding_window=(15, 0)), dict(has_sinks=True), dict(softmax_scale=1.0)):
+    for fields in (
+        dict(sliding_window=(15, 0)),
+        dict(has_sinks=True),
+        dict(softmax_scale=1.0),
+    ):
         with pytest.raises(NotImplementedError, match="FP8"):
             FA3GQADecodeBackend(
-                role="main", att_config=config(kv_quant="fp8_per_head", **fields), build_info=build_info()
+                role="main",
+                att_config=config(kv_quant="fp8_per_head", **fields),
+                build_info=build_info(),
+                microbatch_index=0,
             )
 
 
 def test_fa3_fp8_needs_a_bf16_model():
     # FA3 writes FP8 attention output only as BF16, so an FP16 model would get BF16 activations.
     att_config = GQAAttConfig(
-        num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=DIM, dtype=torch.float16, kv_quant="fp8_per_head"
+        num_heads=HEADS,
+        num_kv_heads=KV_HEADS,
+        head_dim=DIM,
+        dtype=torch.float16,
+        kv_quant="fp8_per_head",
     )
     for backend_cls in (FA3GQAPrefillBackend, FA3GQADecodeBackend):
         with pytest.raises(NotImplementedError, match="BF16 model"):
-            backend_cls(role="main", att_config=att_config, build_info=build_info())
-    FA3GQADecodeBackend(role="main", att_config=config(kv_quant="fp8_per_head"), build_info=build_info())
+            backend_cls(
+                role="main",
+                att_config=att_config,
+                build_info=build_info(),
+                microbatch_index=0,
+            )
+    FA3GQADecodeBackend(
+        role="main",
+        att_config=config(kv_quant="fp8_per_head"),
+        build_info=build_info(),
+        microbatch_index=0,
+    )
 
 
 # ---- numerics on GPU ----
@@ -142,7 +210,14 @@ def group_cache(bits):
         GroupQuantizedAttentionConfig(((0,),), KV_HEADS, DIM, torch.bfloat16, bits=bits, group_size=8)
     )
     state.allocate_storage(3 * CAP)
-    kv = torch.randn(3 * CAP, 2 * KV_HEADS, DIM, device="cuda", dtype=torch.bfloat16, generator=gen(1))
+    kv = torch.randn(
+        3 * CAP,
+        2 * KV_HEADS,
+        DIM,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=gen(1),
+    )
     state.write_full_att_kv(0, torch.arange(3 * CAP, device="cuda", dtype=torch.int32), kv)
     k, v = state.get_layer_view(0)
     scales = state.get_layer_kv_scales(0)
@@ -164,18 +239,32 @@ def test_triton_group_quant_matches_dequantized_reference(bits, prefill):
     token_map = torch.randperm(3 * CAP, device="cuda", dtype=torch.int32, generator=gen(0)).view(3, CAP)
     backend_cls = TritonQuantGQAPrefillBackend if prefill else TritonQuantGQADecodeBackend
     backend = backend_cls(
-        role="main", att_config=config(kv_quant=f"int{bits}_group", kv_quant_group_size=8), build_info=build_info()
+        role="main",
+        att_config=config(kv_quant=f"int{bits}_group", kv_quant_group_size=8),
+        build_info=build_info(),
+        microbatch_index=0,
     )
     att_metadata = backend.create_att_metadata(
         configure_infer_state(
-            make_batch(token_map, prefill=prefill), attention_backend_manager=AttentionBackendManager()
+            make_batch(token_map, prefill=prefill),
+            attention_backend_manager=AttentionBackendManager(),
         )
     )
     q = queries(prefill)
     out = torch.empty_like(q)
-    assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out) is out
+    assert (
+        backend.forward(
+            att_metadata,
+            GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales),
+            out=out,
+        )
+        is out
+    )
     torch.testing.assert_close(
-        out.float(), reference(q, k_ref, v_ref, token_map, prefill=prefill), atol=0.03, rtol=0.03
+        out.float(),
+        reference(q, k_ref, v_ref, token_map, prefill=prefill),
+        atol=0.03,
+        rtol=0.03,
     )
 
 
@@ -205,6 +294,7 @@ def test_fa3_fp8_per_head_matches_dequantized_reference(static_q, prefill):
         role="main",
         att_config=config(kv_quant="fp8_per_head", has_q_scale=static_q),
         build_info=build_info(page_size=16, max_seq_len=CAP, max_decode_rows=3),
+        microbatch_index=0,
     )
     # An FP8 cache runs with single-token pages.
     manager = AttentionBackendManager()
@@ -217,7 +307,12 @@ def test_fa3_fp8_per_head_matches_dequantized_reference(static_q, prefill):
     k_ref = k.view(torch.float8_e4m3fn).float() * k_scale[None, :, None]
     v_ref = v.view(torch.float8_e4m3fn).float() * v_scale[None, :, None]
     # q is quantized to FP8 as well, so compare against the full-precision reference loosely.
-    torch.testing.assert_close(out.float(), reference(q, k_ref, v_ref, token_map, prefill=prefill), atol=0.1, rtol=0.1)
+    torch.testing.assert_close(
+        out.float(),
+        reference(q, k_ref, v_ref, token_map, prefill=prefill),
+        atol=0.1,
+        rtol=0.1,
+    )
 
 
 @cuda
@@ -228,10 +323,15 @@ def test_flashinfer_fp8_per_tensor_matches_dequantized_reference(prefill):
     token_map = torch.randperm(3 * CAP, device="cuda", dtype=torch.int32, generator=gen(0)).view(3, CAP)
     backend_cls = FlashInferGQAPrefillBackend if prefill else FlashInferGQADecodeBackend
     state = configure_infer_state(
-        make_batch(token_map, prefill=prefill), attention_backend_manager=AttentionBackendManager()
+        make_batch(token_map, prefill=prefill),
+        attention_backend_manager=AttentionBackendManager(),
     )
     backend = init_backend(
-        backend_cls, config(kv_quant="fp8_per_tensor"), page_size=16, max_seq_len=CAP, graph_max_batch_size=3
+        backend_cls,
+        config(kv_quant="fp8_per_tensor"),
+        page_size=16,
+        max_seq_len=CAP,
+        graph_max_batch_size=3,
     )
     shared_workspace(backend, state)
     att_metadata = backend.create_att_metadata(state)
@@ -241,9 +341,15 @@ def test_flashinfer_fp8_per_tensor_matches_dequantized_reference(prefill):
     out = torch.empty_like(q)
     scales = GQAKVScales(k_scale=0.03, v_scale=0.05)
     backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
-    k_ref, v_ref = k.view(torch.float8_e4m3fn).float() * 0.03, v.view(torch.float8_e4m3fn).float() * 0.05
+    k_ref, v_ref = (
+        k.view(torch.float8_e4m3fn).float() * 0.03,
+        v.view(torch.float8_e4m3fn).float() * 0.05,
+    )
     torch.testing.assert_close(
-        out.float(), reference(q, k_ref, v_ref, token_map, prefill=prefill), atol=0.03, rtol=0.03
+        out.float(),
+        reference(q, k_ref, v_ref, token_map, prefill=prefill),
+        atol=0.03,
+        rtol=0.03,
     )
 
 
@@ -260,6 +366,7 @@ def test_quant_triton_rejects_non_causal_layers(monkeypatch, prefill):
             role="draft0",
             att_config=config(kv_quant="int8_group", kv_quant_group_size=8, causal=False),
             build_info=build_info(),
+            microbatch_index=0,
         )
 
 
@@ -270,7 +377,7 @@ def test_unquantized_triton_rejects_a_quantized_cache(prefill):
     k, v, _, _, _ = group_cache(8)
     token_map = torch.randperm(3 * CAP, device="cuda", dtype=torch.int32, generator=gen(0)).view(3, CAP)
     backend_cls = TritonGQAPrefillBackend if prefill else TritonGQADecodeBackend
-    backend = backend_cls(role="main", att_config=config(), build_info=build_info())
+    backend = backend_cls(role="main", att_config=config(), build_info=build_info(), microbatch_index=0)
     att_metadata = backend.create_att_metadata(make_batch(token_map, prefill=prefill))
     q = queries(prefill)
     with pytest.raises(AssertionError, match="KV cache of q's dtype"):

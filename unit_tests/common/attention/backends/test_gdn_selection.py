@@ -62,9 +62,9 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
     )
     out = torch.full((1, 1, 2), float("nan"), dtype=cache_dtype) if use_out else None
 
-    result = TritonGDNPrefillBackend(role="main", att_config=att_config, build_info=build_info()).forward(
-        att_metadata, att_inputs, out=out
-    )
+    result = TritonGDNPrefillBackend(
+        role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
+    ).forward(att_metadata, att_inputs, out=out)
 
     assert result.data_ptr() == (out if use_out else core).data_ptr()
     assert torch.equal(result, core.squeeze(0))
@@ -95,13 +95,19 @@ def _decode_batch(b_req_idx, *, req_to_mtp_state_index=None, hold=-1):
 def test_decode_uses_request_slots_without_speculation():
     b_req_idx = torch.tensor([2, 4], dtype=torch.int32)
     att_metadata = TritonGDNDecodeBackend(
-        role="main", att_config=gdn_config(), build_info=build_info()
+        role="main",
+        att_config=gdn_config(),
+        build_info=build_info(),
+        microbatch_index=0,
     ).create_att_metadata(_decode_batch(b_req_idx))
 
     assert att_metadata.conv_idx is b_req_idx and att_metadata.ssm_idx is b_req_idx
     assert att_metadata.cu_seqlens is None and att_metadata.num_accepted_tokens is None
     replay_args = ReplayGDNDecodeBackend(
-        role="main", att_config=gdn_config(use_ssm_replay=True), build_info=build_info()
+        role="main",
+        att_config=gdn_config(use_ssm_replay=True),
+        build_info=build_info(),
+        microbatch_index=0,
     ).create_att_metadata(_decode_batch(b_req_idx))
     torch.testing.assert_close(replay_args.cu_seqlens, torch.tensor([0, 1, 2], dtype=torch.int32))
 
@@ -112,7 +118,10 @@ def test_decode_groups_fixed_speculative_rows():
     batch = _decode_batch(b_req_idx, req_to_mtp_state_index=req_to_mtp_state_index)
 
     att_metadata = TritonGDNDecodeBackend(
-        role="main", att_config=gdn_config(), build_info=build_info(max_decode_rows_per_request=3)
+        role="main",
+        att_config=gdn_config(),
+        build_info=build_info(max_decode_rows_per_request=3),
+        microbatch_index=0,
     ).create_att_metadata(batch)
 
     torch.testing.assert_close(att_metadata.cu_seqlens, torch.tensor([0, 3, 6], dtype=torch.int32))
@@ -122,7 +131,10 @@ def test_decode_groups_fixed_speculative_rows():
     assert att_metadata.max_draft_tokens == 2
     # Replay state keeps one SSM slot per request.
     replay_args = ReplayGDNDecodeBackend(
-        role="main", att_config=gdn_config(use_ssm_replay=True), build_info=build_info(max_decode_rows_per_request=3)
+        role="main",
+        att_config=gdn_config(use_ssm_replay=True),
+        build_info=build_info(max_decode_rows_per_request=3),
+        microbatch_index=0,
     ).create_att_metadata(batch)
     torch.testing.assert_close(replay_args.ssm_idx, torch.tensor([2, 4], dtype=torch.int32))
 
@@ -149,7 +161,10 @@ def test_decode_groups_dynamic_speculative_rows(monkeypatch):
     batch = _decode_batch(b_req_idx, req_to_mtp_state_index=req_to_mtp_state_index, hold=5)
 
     att_metadata = TritonGDNDecodeBackend(
-        role="main", att_config=gdn_config(), build_info=build_info(max_decode_rows_per_request=3, dynamic_verify=True)
+        role="main",
+        att_config=gdn_config(),
+        build_info=build_info(max_decode_rows_per_request=3, dynamic_verify=True),
+        microbatch_index=0,
     ).create_att_metadata(batch)
 
     assert att_metadata.cu_seqlens is expected_cu_q_seq_len
@@ -184,7 +199,7 @@ def test_auto_selection_validates_flashqla(monkeypatch):
         return True
 
     monkeypatch.setattr(selector, "runtime_is_available", available)
-    backend = selector.select(gdn_config(), "prefill", "auto", build_info=build_info())
+    backend = selector.select(gdn_config(), "prefill", "auto", build_info=build_info(), microbatch_index=0)
 
     assert type(backend).__name__ == "FlashQLAGDNPrefillBackend"
     assert validate_calls == ["FlashQLAGDNPrefillBackend"]
@@ -199,7 +214,7 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
         "runtime_is_available",
         lambda backend_cls, role, att_config, build_info, *, label: False,
     )
-    backend = selector.select(gdn_config(), "prefill", "auto", build_info=build_info())
+    backend = selector.select(gdn_config(), "prefill", "auto", build_info=build_info(), microbatch_index=0)
     assert type(backend).__name__ == "TritonGDNPrefillBackend"
 
 
@@ -218,8 +233,22 @@ def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decod
         lambda backend_cls, role, att_config, build_info, *, label: True,
     )
     config = gdn_config(use_ssm_replay=replay)
-    assert type(selector.select(config, "prefill", "flashqla", build_info=build_info())).__name__ == prefill
-    assert type(selector.select(config, "decode", "triton", build_info=build_info())).__name__ == decode
+    assert (
+        type(
+            selector.select(
+                config,
+                "prefill",
+                "flashqla",
+                build_info=build_info(),
+                microbatch_index=0,
+            )
+        ).__name__
+        == prefill
+    )
+    assert (
+        type(selector.select(config, "decode", "triton", build_info=build_info(), microbatch_index=0)).__name__
+        == decode
+    )
 
 
 def test_linear_layers_read_the_second_backend_value():

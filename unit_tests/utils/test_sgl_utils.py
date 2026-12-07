@@ -9,7 +9,11 @@ from frozendict import frozendict
 
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.triton_utils import autotuner as autotuner_module
-from lightllm.common.triton_utils.autotuner import AutotuneKernelType, AutotuneLevel, Autotuner
+from lightllm.common.triton_utils.autotuner import (
+    AutotuneKernelType,
+    AutotuneLevel,
+    Autotuner,
+)
 from lightllm.utils import sgl_utils
 from lightllm.utils.envs_utils import get_decode_attn_autotune_seq_len
 from unit_tests.common.attention.build_info import build_info
@@ -24,7 +28,10 @@ def autotune_seq_len_environment(monkeypatch):
     get_decode_attn_autotune_seq_len.cache_clear()
 
 
-@pytest.mark.parametrize("seq_len, expected_len", [(None, 32768), ("8192", 8192), ("16384", 16384), ("8193", 8704)])
+@pytest.mark.parametrize(
+    "seq_len, expected_len",
+    [(None, 32768), ("8192", 8192), ("16384", 16384), ("8193", 8704)],
+)
 @pytest.mark.parametrize("level", [AutotuneLevel.ADAPTIVE_AUTOTUNE, AutotuneLevel.FORCE_AUTOTUNE])
 def test_fa3_run_key_uses_configured_length_during_tuning(monkeypatch, seq_len, expected_len, level):
     if seq_len is not None:
@@ -56,7 +63,13 @@ def test_fa3_run_key_uses_actual_length_without_tuning(monkeypatch, phase, level
     monkeypatch.setattr(sgl_utils, "get_triton_autotune_level", lambda: level)
     monkeypatch.setattr(Autotuner, "_autotune_warmup_kernel_type", phase)
     page_table = torch.empty(2, 32768, dtype=torch.int32)
-    for actual_len, expected_len in [(1, 512), (512, 512), (513, 1024), (8192, 8192), (16384, 16384)]:
+    for actual_len, expected_len in [
+        (1, 512),
+        (512, 512),
+        (513, 1024),
+        (8192, 8192),
+        (16384, 16384),
+    ]:
         assert (
             sgl_utils._flash_attn_kvcache_run_key(page_table, 3, actual_len)
             == 2 * 10_000_000_000_000 + 3 * 10_000_000 + expected_len
@@ -65,7 +78,11 @@ def test_fa3_run_key_uses_actual_length_without_tuning(monkeypatch, phase, level
 
 def test_fa3_runtime_matches_cached_config_by_actual_length(monkeypatch):
     kernel = sgl_utils.flash_attn_with_kvcache_autotune
-    monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: AutotuneLevel.USE_AUTOTUNE_HIS_CONFIG)
+    monkeypatch.setattr(
+        autotuner_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.USE_AUTOTUNE_HIS_CONFIG,
+    )
     monkeypatch.setattr(autotuner_module.dist, "is_initialized", lambda: False)
     monkeypatch.setattr(kernel, "fn", lambda **kwargs: kwargs["run_config"])
     monkeypatch.setattr(kernel, "fast_match_configs", collections.defaultdict(dict))
@@ -87,13 +104,21 @@ def test_fa3_runtime_matches_cached_config_by_actual_length(monkeypatch):
     monkeypatch.setattr(
         kernel,
         "cached_configs",
-        {static_key: {str(base_key + 8192): {"num_splits": 16}, str(base_key + 16384): {"num_splits": 32}}},
+        {
+            static_key: {
+                str(base_key + 8192): {"num_splits": 16},
+                str(base_key + 16384): {"num_splits": 32},
+            }
+        },
     )
 
     assert kernel(**inputs, max_seqlen_k=8192) == {"num_splits": 16}
     assert kernel(**inputs, max_seqlen_k=8191) == {"num_splits": 16}
     assert kernel(**inputs, max_seqlen_k=15000) == {"num_splits": 32}
-    assert set(kernel.fast_match_configs[static_key]) == {str(base_key + 8192), str(base_key + 15360)}
+    assert set(kernel.fast_match_configs[static_key]) == {
+        str(base_key + 8192),
+        str(base_key + 15360),
+    }
 
 
 @pytest.mark.usefixtures("runtime_start_args")
@@ -126,6 +151,7 @@ def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, pa
             max_decode_rows=2,
             graph_max_kv_seq_len=graph_capacity,
         ),
+        microbatch_index=0,
     )
     copy_calls = []
     monkeypatch.setattr(fa3_utils, "page_table_copy", lambda **kwargs: copy_calls.append(kwargs))
@@ -141,11 +167,18 @@ def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, pa
     monkeypatch.setattr(sgl_utils, "flash_attn_with_kvcache_autotune", attention)
     q = torch.empty(2, 4, 8, dtype=torch.bfloat16)
     cache = torch.empty(page_size, 2, 8, dtype=torch.bfloat16)
-    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=cache, v_cache=cache), out=torch.empty_like(q))
+    backend.forward(
+        att_metadata,
+        GQAAttInputs(q=q, k_cache=cache, v_cache=cache),
+        out=torch.empty_like(q),
+    )
     assert calls[0]["max_seqlen_k"] == actual_kv_len
     assert calls[0]["page_table"].shape == (2, 32768 // page_size)
 
-    assert copy_calls[0]["page_table"].shape == (2, math.ceil(actual_kv_len / page_size))
+    assert copy_calls[0]["page_table"].shape == (
+        2,
+        math.ceil(actual_kv_len / page_size),
+    )
     assert copy_calls[0]["page_size"] == page_size
     assert calls[0]["k_cache"].shape == (1, page_size, 2, 8)
     assert calls[0]["v_cache"].shape == (1, page_size, 2, 8)
@@ -220,7 +253,11 @@ def test_fa3_autotunes_long_kv_then_captures_original_inputs(tmp_path, monkeypat
     monkeypatch.setenv("LIGHTLLM_DECODE_ATTN_AUTOTUNE_SEQ_LEN", str(kv_len))
     kernel = sgl_utils.flash_attn_with_kvcache_autotune
     monkeypatch.setattr(Autotuner, "_autotune_warmup_kernel_type", None)
-    monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE)
+    monkeypatch.setattr(
+        autotuner_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE,
+    )
     monkeypatch.setattr(sgl_utils, "get_triton_autotune_level", lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE)
     monkeypatch.setattr(autotuner_module.dist, "is_initialized", lambda: False)
     monkeypatch.setattr(kernel, "_cache_dir", str(tmp_path), raising=False)

@@ -76,7 +76,10 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         self, inputs: GDNAttInputs, infer_state, *, prefill: bool, out: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         backend = infer_state.attention_backend_manager.get_backend(
-            infer_state.att_state_role, "prefill" if prefill else "decode", self.layer_num_
+            infer_state.att_state_role,
+            "prefill" if prefill else "decode",
+            self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
         )
         if not prefill and out is None:
             z = inputs.z

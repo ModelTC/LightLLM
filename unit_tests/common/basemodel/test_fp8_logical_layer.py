@@ -7,11 +7,16 @@ import pytest
 import torch
 
 from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention.backends.gqa.fa3 import FA3DecodeMetadata, FA3GQAPrefillMetadata
+from lightllm.common.attention.backends.gqa.fa3 import (
+    FA3DecodeMetadata,
+    FA3GQAPrefillMetadata,
+)
 from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQAMetadata
 from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
-from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
+from lightllm.models.llama.layer_infer.transformer_layer_infer import (
+    LlamaTransformerLayerInfer,
+)
 from unit_tests.common.att_resources.model_helpers import rebuild_full_state
 from unit_tests.common.att_resources.model_helpers import replace_logical_layer_groups
 from unit_tests.common.att_resources.test_capacity import definition
@@ -51,7 +56,9 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
 
     # 仅替换外部计算内核，保留推理层、公开 attention 接口、backend 及 State 标定查询链路。
     import lightllm.utils.sgl_utils as sgl_utils
-    from lightllm.common.basemodel.triton_kernel.quantization import q_per_head_fp8_quant
+    from lightllm.common.basemodel.triton_kernel.quantization import (
+        q_per_head_fp8_quant,
+    )
 
     if backend_name == "fa3":
         state.q_scales[0].fill_(3)
@@ -125,7 +132,8 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
         graph_max_batch_size=1,
         graph_max_len_in_batch=8,
         mtp_manager=SimpleNamespace(
-            get_decode_draft_step=lambda is_draft: 0, get_decode_tokens_per_request=lambda is_draft: 1
+            get_decode_draft_step=lambda is_draft: 0,
+            get_decode_tokens_per_request=lambda is_draft: 1,
         ),
     )
     layer = LlamaTransformerLayerInfer.__new__(LlamaTransformerLayerInfer)
@@ -137,7 +145,7 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
     infer.attention_backend_manager = AttentionBackendManager()
     infer.attention_backend_manager.register_backends(model)
     infer.attention_backend_manager.finish_backend_registration()
-    backend = infer.attention_backend_manager.get_backend(role, operation, logical_layer_id)
+    backend = infer.attention_backend_manager.get_backend(role, operation, logical_layer_id, microbatch_index=0)
     infer.att_metadata = {backend.att_config: att_metadata}
     q = torch.ones((1, state.config.head_num, state.config.head_dim), dtype=torch.bfloat16)
     if operation == "prefill":

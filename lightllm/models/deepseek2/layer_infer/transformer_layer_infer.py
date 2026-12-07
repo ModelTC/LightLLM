@@ -114,7 +114,7 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             layer_weight=layer_weight,
         )
         backend = infer_state.attention_backend_manager.get_backend(
-            infer_state.att_state_role, "prefill", self.layer_num_
+            infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
             infer_state.att_metadata[backend.att_config],
@@ -135,7 +135,7 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         state = self._mla_state(infer_state.att_state_manager, infer_state.att_state_role)
         kv = state.get_layer_view(logical_layer_id=self.layer_num_)
         backend = infer_state.attention_backend_manager.get_backend(
-            infer_state.att_state_role, "decode", self.layer_num_
+            infer_state.att_state_role, "decode", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
             infer_state.att_metadata[backend.att_config],

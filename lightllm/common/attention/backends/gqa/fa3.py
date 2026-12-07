@@ -112,11 +112,9 @@ def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferState
     )
 
 
-def fa3_decode_readonly_bytes(backend) -> int:
-    """Room for two microbatch page tables."""
-    # Two live microbatches; each cut is 256-byte aligned.
-    one = _fa3_page_table_numel(backend) * torch.int32.itemsize
-    return 2 * ((one + 255) // 256 * 256)
+def fa3_decode_page_table_bytes(backend) -> int:
+    """Bytes of one microbatch's int32 page table. The manager sums one cut per instance."""
+    return _fa3_page_table_numel(backend) * torch.int32.itemsize
 
 
 def _fa3_page_table_numel(backend) -> int:
@@ -134,15 +132,21 @@ def _fa3_decode_page_table(backend, infer_state: InferStateInfo) -> torch.Tensor
 
 def _group_rows(backend: AttentionBackend, infer_state: InferStateInfo):
     """Return int32 query/kv offsets, kv lengths and request slots per attention request."""
-    from lightllm.common.basemodel.triton_kernel.gen_prefill_params import gen_cumsum_pad0_tensor
+    from lightllm.common.basemodel.triton_kernel.gen_prefill_params import (
+        gen_cumsum_pad0_tensor,
+    )
 
     rows, batch_size = backend.max_decode_rows_per_request, infer_state.batch_size
     if backend.dynamic_verify:
-        from lightllm.common.basemodel.triton_kernel.fa3_utils import build_dynamic_spec_fa3_decode_params
-        from lightllm.common.basemodel.triton_kernel.mtp_utils import build_mtp_shared_group_markers
+        from lightllm.common.basemodel.triton_kernel.fa3_utils import (
+            build_dynamic_spec_fa3_decode_params,
+        )
+        from lightllm.common.basemodel.triton_kernel.mtp_utils import (
+            build_mtp_shared_group_markers,
+        )
 
         markers = build_mtp_shared_group_markers(infer_state.b_req_idx, hold_req_id=infer_state.pad_req_idx)
-        q_lens, kv_lens, att_req_idx, cache_seqlens = build_dynamic_spec_fa3_decode_params(
+        (q_lens, kv_lens, att_req_idx, cache_seqlens,) = build_dynamic_spec_fa3_decode_params(
             b_req_idx=infer_state.b_req_idx,
             b_seq_len=infer_state.b_seq_len,
             b_mark_mtp_shared_group=markers,
@@ -155,7 +159,12 @@ def _group_rows(backend: AttentionBackend, infer_state: InferStateInfo):
             f"got batch_size={batch_size}, rows={rows}"
         )
         # The last row of each request sees its longest prefix.
-        q_lens = torch.full((batch_size // rows,), rows, dtype=torch.int32, device=infer_state.b_seq_len.device)
+        q_lens = torch.full(
+            (batch_size // rows,),
+            rows,
+            dtype=torch.int32,
+            device=infer_state.b_seq_len.device,
+        )
         kv_lens = infer_state.b_seq_len[rows - 1 :: rows]
         att_req_idx = infer_state.b_req_idx[rows - 1 :: rows]
         cache_seqlens = kv_lens.contiguous()
@@ -188,7 +197,10 @@ def _check_gqa_config(att_config: GQAAttConfig) -> None:
 def _check_inputs(att_config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
     q, scales = att_inputs.q, att_inputs.kv_scales
     assert q.shape[1:] == (att_config.num_heads, att_config.head_dim) and q.dtype == att_config.dtype
-    assert att_inputs.k_cache.shape[1:] == (att_config.num_kv_heads, att_config.head_dim)
+    assert att_inputs.k_cache.shape[1:] == (
+        att_config.num_kv_heads,
+        att_config.head_dim,
+    )
     assert (
         att_inputs.sink_logits is not None
     ) == att_config.has_sinks, "sinks must be given exactly when the AttConfig has sinks"
@@ -215,7 +227,11 @@ def _fp8_attention(att_config: GQAAttConfig, att_inputs: GQAAttInputs, att_metad
     if scales.q_scale is None:
         # Without a static scale, quantize each request's queries with their own per-head scale.
         cu_seqlens_q = att_metadata.cu_seqlens_q
-        q, q_scale = q_per_head_fp8_quant(q=q, seq_lens=cu_seqlens_q[1:] - cu_seqlens_q[:-1], b1_start_loc=cu_seqlens_q)
+        q, q_scale = q_per_head_fp8_quant(
+            q=q,
+            seq_lens=cu_seqlens_q[1:] - cu_seqlens_q[:-1],
+            b1_start_loc=cu_seqlens_q,
+        )
     else:
         q = q_per_head_static_fp8_quant(q=q, scales=scales.q_scale)
         q_scale = scales.q_scale.view(1, kv_heads).expand(requests, kv_heads)
@@ -248,8 +264,19 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
     """
 
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: GQAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         if att_config.bidirectional_image_spans:
             from lightllm.utils.neo_fa3_utils import HAS_NEO_FA3, NEO_FA3_INSTALL_HINT
 
@@ -275,7 +302,10 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
         from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
 
         page_table = torch.empty(
-            (infer_state.batch_size, triton.cdiv(infer_state.max_kv_seq_len, self.page_size)),
+            (
+                infer_state.batch_size,
+                triton.cdiv(infer_state.max_kv_seq_len, self.page_size),
+            ),
             dtype=torch.int32,
             device=infer_state.b_seq_len.device,
         )
@@ -346,7 +376,10 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
             from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
             flash_attn_with_kvcache(
-                **paged_cache, window_size=config.sliding_window, sinks=att_inputs.sink_logits, out=out
+                **paged_cache,
+                window_size=config.sliding_window,
+                sinks=att_inputs.sink_logits,
+                out=out,
             )
         return out
 
@@ -360,7 +393,11 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
     def check_runtime_available(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         """Run one request of this AttConfig through FA3 prefill."""
         page_size = 1 if att_config.kv_quant is not None else build_info.page_size
-        heads, kv_heads, dim = att_config.num_heads, att_config.num_kv_heads, att_config.head_dim
+        heads, kv_heads, dim = (
+            att_config.num_heads,
+            att_config.num_kv_heads,
+            att_config.head_dim,
+        )
         q = torch.randn(page_size, heads, dim, dtype=att_config.dtype, device="cuda")
         cache_shape = (page_size, kv_heads, dim)
         if att_config.kv_quant is None:
@@ -444,8 +481,19 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
 
 class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata, GQAAttInputs]):
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: GQAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         self.page_size = build_info.page_size
         self._max_seq_len = build_info.max_seq_len
         self.max_decode_rows = build_info.max_decode_rows
@@ -462,7 +510,7 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
 
     # --- 缓冲 ---
     def get_reused_buffer_bytes(self) -> int:
-        return fa3_decode_readonly_bytes(self)
+        return fa3_decode_page_table_bytes(self)
 
     # --- 每步 ---
     def get_page_table(self, infer_state: InferStateInfo) -> torch.Tensor:
@@ -525,7 +573,11 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
     def check_runtime_available(cls, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
         """Run one query row of this AttConfig through FA3 decode."""
         page_size = 1 if att_config.kv_quant is not None else build_info.page_size
-        heads, kv_heads, dim = att_config.num_heads, att_config.num_kv_heads, att_config.head_dim
+        heads, kv_heads, dim = (
+            att_config.num_heads,
+            att_config.num_kv_heads,
+            att_config.head_dim,
+        )
         q = torch.randn(1, heads, dim, dtype=att_config.dtype, device="cuda")
         cache_shape = (page_size, kv_heads, dim)
         if att_config.kv_quant is None:

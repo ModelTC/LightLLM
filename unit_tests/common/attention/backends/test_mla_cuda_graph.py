@@ -13,7 +13,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLADecodeAttInputs
+from lightllm.common.attention.backends.mla import (
+    MLADecodeAttConfig,
+    MLADecodeAttInputs,
+)
 from lightllm.common.attention.backends.mla import MLAPrefillAttConfig
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.utils.envs_utils import get_env_start_args
@@ -37,7 +40,11 @@ def start_args(monkeypatch):
         monkeypatch.setenv("LIGHTLLM_START_ARGS", json.dumps(args))
         monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", "0")
         get_env_start_args.cache_clear()
-        args.update(llm_prefill_att_backend=["triton"], llm_decode_att_backend=["triton"], running_max_req_size=BATCH)
+        args.update(
+            llm_prefill_att_backend=["triton"],
+            llm_decode_att_backend=["triton"],
+            running_max_req_size=BATCH,
+        )
         model = SimpleNamespace(
             args=SimpleNamespace(**args),
             max_seq_length=CAPACITY,
@@ -46,10 +53,16 @@ def start_args(monkeypatch):
             tp_world_size_=1,
             is_mtp_draft_model=False,
             mtp_manager=SimpleNamespace(
-                get_decode_draft_step=lambda _: 0, get_decode_tokens_per_request=lambda is_draft: 1
+                get_decode_draft_step=lambda _: 0,
+                get_decode_tokens_per_request=lambda is_draft: 1,
             ),
         )
-        common = dict(num_heads=HEADS, qk_rope_head_dim=ROPE, softmax_scale=SCALE, dtype=torch.bfloat16)
+        common = dict(
+            num_heads=HEADS,
+            qk_rope_head_dim=ROPE,
+            softmax_scale=SCALE,
+            dtype=torch.bfloat16,
+        )
         prefill = MLAPrefillAttConfig(qk_nope_head_dim=128, v_head_dim=128, **common)
         return ModelAttentionRunner(model, prefill, MLADecodeAttConfig(kv_lora_rank=LATENT, **common))
 
@@ -65,15 +78,33 @@ class _Microbatch:
         slots = BATCH * CAPACITY
         self.token_map = torch.randperm(slots, device="cuda", dtype=torch.int32, generator=generator)
         self.token_map = self.token_map.view(BATCH, CAPACITY)
-        self.kv = torch.randn((slots, 1, LATENT + ROPE), device="cuda", dtype=torch.bfloat16, generator=generator)
+        self.kv = torch.randn(
+            (slots, 1, LATENT + ROPE),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
         # Layer 0 uses the transposed BMM output the model produces; layer 1 a contiguous query.
         self.q_nope = [
-            torch.randn((HEADS, BATCH, LATENT), device="cuda", dtype=torch.bfloat16, generator=generator).transpose(
-                0, 1
+            torch.randn(
+                (HEADS, BATCH, LATENT),
+                device="cuda",
+                dtype=torch.bfloat16,
+                generator=generator,
+            ).transpose(0, 1),
+            torch.randn(
+                (BATCH, HEADS, LATENT),
+                device="cuda",
+                dtype=torch.bfloat16,
+                generator=generator,
             ),
-            torch.randn((BATCH, HEADS, LATENT), device="cuda", dtype=torch.bfloat16, generator=generator),
         ]
-        self.q_rope = torch.randn((BATCH, HEADS, ROPE), device="cuda", dtype=torch.bfloat16, generator=generator)
+        self.q_rope = torch.randn(
+            (BATCH, HEADS, ROPE),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
 
     def state(self, runner, lengths, microbatch_index, *, capture=False, replay=False) -> InferStateInfo:
         state = InferStateInfo()
@@ -90,7 +121,12 @@ class _Microbatch:
         return state
 
     def forward(self, state: InferStateInfo):
-        backend = self.runner.decode_backend
+        backend = self.runner.model.attention_backend_manager.get_backend(
+            self.runner.model.att_state_role,
+            "decode",
+            0,
+            microbatch_index=state.microbatch_index,
+        )
         outputs = []
         for q_nope in self.q_nope:
             inputs = MLADecodeAttInputs(q_nope=q_nope, q_rope=self.q_rope, kv_cache=self.kv)
@@ -131,12 +167,15 @@ def test_overlap_graph_keeps_microbatch_schedules_apart(start_args):
         return mbs[0].forward(state0), mbs[1].forward(state1)
 
     graph.capture_decode(
-        forward, mbs[0].state(runner, (7, 5), 0, capture=True), mbs[1].state(runner, (3, 9), 1, capture=True)
+        forward,
+        mbs[0].state(runner, (7, 5), 0, capture=True),
+        mbs[1].state(runner, (3, 9), 1, capture=True),
     )
     # Microbatches replay with different lengths, so a shared split schedule would mix them up.
     for lengths0, lengths1 in [((150, 83), (2, 177)), ((40, 40), (190, 1))]:
         outputs0, outputs1 = graph.replay(
-            mbs[0].state(runner, lengths0, 0, replay=True), mbs[1].state(runner, lengths1, 1, replay=True)
+            mbs[0].state(runner, lengths0, 0, replay=True),
+            mbs[1].state(runner, lengths1, 1, replay=True),
         )
         mbs[0].check(outputs0, lengths0)
         mbs[1].check(outputs1, lengths1)

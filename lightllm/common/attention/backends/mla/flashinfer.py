@@ -103,8 +103,20 @@ class FlashInferMLAPrefillBackend(
         tokens, heads = 4, att_config.num_heads
         qk_dim = att_config.qk_nope_head_dim + att_config.qk_rope_head_dim
         q = torch.randn(tokens, heads, qk_dim, dtype=att_config.dtype, device="cuda")
-        k_nope = torch.randn(tokens, heads, att_config.qk_nope_head_dim, dtype=att_config.dtype, device="cuda")
-        k_rope = torch.randn(tokens, 1, att_config.qk_rope_head_dim, dtype=att_config.dtype, device="cuda")
+        k_nope = torch.randn(
+            tokens,
+            heads,
+            att_config.qk_nope_head_dim,
+            dtype=att_config.dtype,
+            device="cuda",
+        )
+        k_rope = torch.randn(
+            tokens,
+            1,
+            att_config.qk_rope_head_dim,
+            dtype=att_config.dtype,
+            device="cuda",
+        )
         v = torch.randn(tokens, heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
         cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
         workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device="cuda")
@@ -122,7 +134,10 @@ class FlashInferMLAPrefillBackend(
         )
         out = torch.empty(tokens, heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
         wrapper.run(
-            q, expand_mla_keys(MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v), torch.empty), v, out=out
+            q,
+            expand_mla_keys(MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v), torch.empty),
+            v,
+            out=out,
         )
         torch.cuda.synchronize()
         if not torch.isfinite(out).all():
@@ -133,13 +148,24 @@ class FlashInferMLADecodeBackend(
     DecodeAttentionBackend[MLADecodeAttConfig, FlashInferMLADecodeMetadata, MLADecodeAttInputs]
 ):
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: MLADecodeAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
         """Decode page indices are a prefix of the reused buffer, sized to the decode row capacity."""
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         self.page_size = build_info.page_size
         self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.page_size)
         self.max_decode_rows = build_info.max_decode_rows
-        self._graph_wrappers: dict[tuple[int, int], tuple] = {}
+        self._graph_wrappers: dict[int, tuple] = {}
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
@@ -147,9 +173,8 @@ class FlashInferMLADecodeBackend(
         return _WORKSPACE_BYTES
 
     def get_reused_buffer_bytes(self) -> int:
-        # Two live microbatches; each cut is 256-byte aligned.
-        one = self.max_decode_rows * self.max_pages_per_request * torch.int32.itemsize
-        return 2 * ((one + 255) // 256 * 256)
+        """Bytes of this microbatch's page-index cut."""
+        return self.max_decode_rows * self.max_pages_per_request * torch.int32.itemsize
 
     def _fixed_page_indices(self, infer_state: InferStateInfo) -> torch.Tensor:
         """This step's page indices, a prefix of the decode-row buffer viewed as int32."""
@@ -166,8 +191,9 @@ class FlashInferMLADecodeBackend(
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashInferMLADecodeMetadata:
         """Plan the step's wrapper; every query row is its own request.
 
-        A CUDA graph step keeps one wrapper per (microbatch, batch size). The first build plans it
-        on the host. Replays copy this step's indptr into the buffers that wrapper captured, then
+        A CUDA graph step keeps one wrapper per batch size. The other microbatch is another instance.
+        The first build plans it on the host. Replays copy this step's indptr into the buffers that
+        wrapper captured, then
         refill its plan tables on the GPU.
         """
         workspace = _scratch_tensor(self, infer_state)
@@ -189,7 +215,7 @@ class FlashInferMLADecodeBackend(
         page_indptr, _ = gen_cumsum_pad0_tensor(b_page_len, b_page_len)
         kv_indices = self._fixed_page_indices(infer_state)
         q_indptr = torch.arange(infer_state.batch_size + 1, dtype=torch.int32, device=device)
-        key = (infer_state.microbatch_index, infer_state.batch_size)
+        key = infer_state.batch_size
         captured = self._graph_wrappers.get(key) if infer_state.uses_cuda_graph else None
         if captured is not None:
             _wrapper, captured_page_indptr, captured_q_indptr = captured
@@ -286,7 +312,11 @@ class FlashInferMLADecodeBackend(
         import flashinfer
 
         page_size = build_info.page_size
-        heads, rank, rope = att_config.num_heads, att_config.kv_lora_rank, att_config.qk_rope_head_dim
+        heads, rank, rope = (
+            att_config.num_heads,
+            att_config.kv_lora_rank,
+            att_config.qk_rope_head_dim,
+        )
         q_nope = torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda")
         q_rope = torch.randn(1, heads, rope, dtype=att_config.dtype, device="cuda")
         kv = torch.randn(page_size, 1, rank + rope, dtype=att_config.dtype, device="cuda")

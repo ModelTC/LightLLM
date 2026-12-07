@@ -8,15 +8,22 @@ import torch
 import torch.nn.functional as F
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend, FA3SparseMLADecodeMetadata
+from lightllm.common.attention.backends.sparse_mla.fa3 import (
+    FA3SparseMLADecodeBackend,
+    FA3SparseMLADecodeMetadata,
+)
 from lightllm.common.attention.backends.sparse_mla.flashmla import (
     FlashMLASparsePrefillBackend,
     FlashMLASparsePrefillMetadata,
 )
 from lightllm.common.attention import selector
 from lightllm.common.quantization import Quantcfg
-from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
-from lightllm.models.glm5_next.layer_weights.transformer_layer_weight import Glm5NextTransformerLayerWeight
+from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import (
+    Glm5NextTransformerLayerInfer,
+)
+from lightllm.models.glm5_next.layer_weights.transformer_layer_weight import (
+    Glm5NextTransformerLayerWeight,
+)
 from lightllm.models.glm5_next.model import Glm5NextTpPartModel
 from lightllm.models.glm5_next_mtp.model import Glm5NextMTPModel
 from lightllm.server.core.objs.start_args_type import StartArgs
@@ -67,7 +74,12 @@ def config():
         "index_head_dim": 128,
         "index_topk": 2048,
         "index_kpool": 4,
-        "linear_attn_config": {"num_heads": 4, "head_dim": 128, "short_conv_kernel_size": 4, "kda_layers": [0, 1, 2]},
+        "linear_attn_config": {
+            "num_heads": 4,
+            "head_dim": 128,
+            "short_conv_kernel_size": 4,
+            "kda_layers": [0, 1, 2],
+        },
         "layer_types": ["linear_attention"] * 3 + ["deepseek_sparse_attention"],
         "mhc": False,
         "n_routed_experts": 4,
@@ -92,7 +104,13 @@ def rmsnorm(x, eps):
 
 
 def test_kda_projections_need_no_sparse_attention_config(config):
-    for key in ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim"):
+    for key in (
+        "q_lora_rank",
+        "kv_lora_rank",
+        "qk_nope_head_dim",
+        "qk_rope_head_dim",
+        "v_head_dim",
+    ):
         del config[key]
     for key in list(config):
         if key.startswith("index_"):
@@ -101,7 +119,16 @@ def test_kda_projections_need_no_sparse_attention_config(config):
     weight = Glm5NextTransformerLayerWeight(0, torch.bfloat16, config, Quantcfg(config))
     projections = {
         name: random_weight(size, 128)
-        for name, size in {"q": 512, "k": 512, "v": 512, "b": 4, "f_a": 128, "g_a": 128, "f_b": 512, "g_b": 512}.items()
+        for name, size in {
+            "q": 512,
+            "k": 512,
+            "v": 512,
+            "b": 4,
+            "f_a": 128,
+            "g_a": 128,
+            "f_b": 512,
+            "g_b": 512,
+        }.items()
     }
     weight.load_hf_weights(
         {f"model.language_model.layers.0.self_attn.{name}_proj.weight": value for name, value in projections.items()}
@@ -126,7 +153,11 @@ def test_mla_loading_preserves_replicated_qkv_and_sharded_bmm(config, monkeypatc
     layer = Glm5NextTransformerLayerInfer(3, config)
     weight = Glm5NextTransformerLayerWeight(3, torch.bfloat16, config, Quantcfg(config))
     q_a, kv_a = random_weight(128, 128), random_weight(512, 128)
-    q_b, kv_b, o = random_weight(512, 128), random_weight(1024, 512), random_weight(128, 512)
+    q_b, kv_b, o = (
+        random_weight(512, 128),
+        random_weight(1024, 512),
+        random_weight(128, 512),
+    )
     tensors = {
         "q_a_proj.weight": q_a,
         "kv_a_proj_with_mqa.weight": kv_a,
@@ -190,9 +221,12 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
         args=SimpleNamespace(llm_kv_type="None"),
     )
     spec = layer.attention_config(model)
-    prefill = selector.select(spec.prefill, "prefill", "auto", build_info=build_info())
-    decode = selector.select(spec.decode, "decode", "auto", build_info=build_info())
-    assert (type(prefill), type(decode)) == (FlashMLASparsePrefillBackend, FA3SparseMLADecodeBackend)
+    prefill = selector.select(spec.prefill, "prefill", "auto", build_info=build_info(), microbatch_index=0)
+    decode = selector.select(spec.decode, "decode", "auto", build_info=build_info(), microbatch_index=0)
+    assert (type(prefill), type(decode)) == (
+        FlashMLASparsePrefillBackend,
+        FA3SparseMLADecodeBackend,
+    )
     backends = {"prefill": prefill, "decode": decode}
     state.attention_backend_manager = SimpleNamespace(get_backend=lambda role, phase, layer_id: backends[phase])
     # The attention state the group's backends would build for this batch.
@@ -307,7 +341,11 @@ def test_ep_ffn_uses_combined_output_and_replicated_shared_expert(
     x = torch.linspace(-25, 25, 3 * 128, device="cuda", dtype=torch.bfloat16).view(3, 128)
     original = x.clone()
     monkeypatch.setattr(weight.moe_gate, "mm", lambda x: torch.zeros(3, 4, device="cuda"))
-    monkeypatch.setattr(layer, "_tpsp_reduce", lambda **kwargs: pytest.fail("EP output must not be TP-reduced again"))
+    monkeypatch.setattr(
+        layer,
+        "_tpsp_reduce",
+        lambda **kwargs: pytest.fail("EP output must not be TP-reduced again"),
+    )
 
     events = []
     shared_ffn = layer._ffn_tp
@@ -322,8 +360,14 @@ def test_ep_ffn_uses_combined_output_and_replicated_shared_expert(
         assert kwargs["is_prefill"] is is_prefill
         assert kwargs["alpha"] == 1.0 and kwargs["limit"] == 10.0
         assert kwargs["clamp_up_add_one"] is False
-        torch.testing.assert_close(kwargs["topk_weights"], torch.full((3, 2), routed_scaling_factor / 2, device="cuda"))
-        assert torch.equal(kwargs["topk_ids"].sort(dim=-1).values, torch.tensor([[2, 3]] * 3, device="cuda"))
+        torch.testing.assert_close(
+            kwargs["topk_weights"],
+            torch.full((3, 2), routed_scaling_factor / 2, device="cuda"),
+        )
+        assert torch.equal(
+            kwargs["topk_ids"].sort(dim=-1).values,
+            torch.tensor([[2, 3]] * 3, device="cuda"),
+        )
         return torch.full_like(input_tensor, 17) + kwargs["shared_expert_func"]()
 
     monkeypatch.setattr(layer, "_ffn_tp", run_shared)
@@ -337,10 +381,14 @@ def test_ep_ffn_uses_combined_output_and_replicated_shared_expert(
 
 def test_fp8_shared_expert_scales_and_bf16_kv_b_load_together(config, monkeypatch):
     monkeypatch.setenv(
-        "LIGHTLLM_START_ARGS", json.dumps(dataclasses.asdict(StartArgs(enable_fused_shared_experts=True)))
+        "LIGHTLLM_START_ARGS",
+        json.dumps(dataclasses.asdict(StartArgs(enable_fused_shared_experts=True))),
     )
     get_env_start_args.cache_clear()
-    config["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    config["quantization_config"] = {
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+    }
     weight = Glm5NextTransformerLayerWeight(3, torch.bfloat16, config, Quantcfg(config))
     prefix = "model.language_model.layers.3"
     tensors = {}
@@ -366,8 +414,12 @@ def test_fp8_shared_expert_scales_and_bf16_kv_b_load_together(config, monkeypatc
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_mtp_pre_layer_applies_main_norm_before_hidden_fusion(config, monkeypatch, method, dtype):
     from lightllm.common.basemodel.layer_weights.meta_weights import RMSNormWeight
-    from lightllm.models.glm5_next_mtp.layer_infer.pre_layer_infer import Glm5NextMTPPreLayerInfer
-    from lightllm.models.qwen_vl.layer_infer.pre_layer_infer import LlamaMultimodalPreLayerInfer
+    from lightllm.models.glm5_next_mtp.layer_infer.pre_layer_infer import (
+        Glm5NextMTPPreLayerInfer,
+    )
+    from lightllm.models.qwen_vl.layer_infer.pre_layer_infer import (
+        LlamaMultimodalPreLayerInfer,
+    )
 
     hidden_size, eps = config["hidden_size"], config["rms_norm_eps"]
     norms = [RMSNormWeight(hidden_size, name, dtype) for name in ("main_norm", "enorm", "hnorm")]
@@ -383,7 +435,11 @@ def test_mtp_pre_layer_applies_main_norm_before_hidden_fusion(config, monkeypatc
         eh_proj_weight_=SimpleNamespace(mm=lambda input_tensor: input_tensor @ projection),
     )
     state = SimpleNamespace(mtp_draft_input_hiddens=hidden.clone())
-    monkeypatch.setattr(LlamaMultimodalPreLayerInfer, method, lambda self, ids, state, weight: embeddings.clone())
+    monkeypatch.setattr(
+        LlamaMultimodalPreLayerInfer,
+        method,
+        lambda self, ids, state, weight: embeddings.clone(),
+    )
     actual = getattr(Glm5NextMTPPreLayerInfer(config), method)(None, state, weight)
 
     def reference_norm(value, norm):
@@ -439,7 +495,10 @@ def test_native_drafts_share_weights_and_prepare_their_own_state(config):
     main = object.__new__(Glm5NextTpPartModel)
     main.config = dict(config, mhc=True)
     main.tp_world_size_ = 1
-    main.args, main.load_way = StartArgs(data_type="bfloat16", mtp_mode="vanilla_with_att", mtp_step=2), "HF"
+    main.args, main.load_way = (
+        StartArgs(data_type="bfloat16", mtp_mode="vanilla_with_att", mtp_step=2),
+        "HF",
+    )
     main._verify_params()
     main._init_some_value()
     main.layers_infer = [SimpleNamespace(layer_num_=i) for i in range(config["num_hidden_layers"])]
@@ -505,5 +564,6 @@ def test_native_drafts_share_weights_and_prepare_their_own_state(config):
         state.b_seq_len = torch.tensor([5], device="cuda", dtype=torch.int32)
         state.init_some_extra_state(model)
         torch.testing.assert_close(
-            state.position_ids, torch.arange(2, 5, device="cuda", dtype=state.position_ids.dtype)
+            state.position_ids,
+            torch.arange(2, 5, device="cuda", dtype=state.position_ids.dtype),
         )

@@ -15,14 +15,20 @@ from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.mtp_manager import MtpManager
 from lightllm.server.core.objs.start_args_type import StartArgs
-from unit_tests.common.basemodel.test_overlap_utils import _make_decode_input, _make_prefill_input
+from unit_tests.common.basemodel.test_overlap_utils import (
+    _make_decode_input,
+    _make_prefill_input,
+)
 from unit_tests.common.attention.build_info import build_info
 
 
 @pytest.fixture
 def make_model(monkeypatch):
     monkeypatch.setattr(InferStateInfo, "init_some_extra_state", lambda self, model: None)
-    monkeypatch.setattr("lightllm.common.basemodel.basemodel.dist_group_manager.get_group", lambda index: None)
+    monkeypatch.setattr(
+        "lightllm.common.basemodel.basemodel.dist_group_manager.get_group",
+        lambda index: None,
+    )
     built = []
     real_build_info = AttentionBuildInfo
 
@@ -40,7 +46,11 @@ def make_model(monkeypatch):
         model.mtp_previous_draft_models = [None] * (int(role[5:]) if role != "main" else 0)
         model.mtp_manager = MtpManager.__new__(MtpManager)
         model.mtp_manager.args = model.args
-        model.max_seq_length, model.graph_max_batch_size, model.graph_max_len_in_batch = 1024, 4, 512
+        (
+            model.max_seq_length,
+            model.graph_max_batch_size,
+            model.graph_max_len_in_batch,
+        ) = (1024, 4, 512)
         model.tp_world_size_ = 1
         model.layers_infer = []
         model.att_state_manager = states or SimpleNamespace(
@@ -52,7 +62,8 @@ def make_model(monkeypatch):
         model.return_all_prompt_logics = False
         model.hidden_collector_prototype = SimpleNamespace(new_instance=lambda: None)
         model.req_manager = SimpleNamespace(
-            req_to_token_indexs=torch.zeros((16, 16), dtype=torch.int32), HOLD_REQUEST_ID=15
+            req_to_token_indexs=torch.zeros((16, 16), dtype=torch.int32),
+            HOLD_REQUEST_ID=15,
         )
         model._select_mem_indexes = lambda value: torch.zeros_like(value.b_req_idx)
         model._init_attention()
@@ -65,7 +76,7 @@ def make_model(monkeypatch):
             get_reused_buffer_bytes=lambda: 0,
         )
         for phase in ("prefill", "decode"):
-            model.attention_backend_manager.group_backends[role][phase] = {("inputs",): backend}
+            model.attention_backend_manager.group_backends[role][phase] = {0: {("inputs",): backend}}
         if finish and not model.attention_backend_manager._backend_registration_finished:
             model.attention_backend_manager.finish_backend_registration()
         if finish and not model.attention_backend_manager._workspace_initialized:
@@ -138,13 +149,15 @@ def test_recurrent_decode_reads_each_roles_live_acceptance_index(make_model):
             role=role,
             att_config=GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16),
             build_info=build_info(max_decode_rows_per_request=3),
+            microbatch_index=0,
         )
-        manager.group_backends[role]["decode"] = {backend.att_config: backend}
+        manager.group_backends[role]["decode"] = {0: {backend.att_config: backend}}
         for _ in range(2):
             infer = model._create_inferstate(model_input)
             index = recurrent[role].mtp_state_index
             torch.testing.assert_close(
-                infer.att_metadata[backend.att_config].num_accepted_tokens, index[torch.tensor([2, 4])] + 1
+                infer.att_metadata[backend.att_config].num_accepted_tokens,
+                index[torch.tensor([2, 4])] + 1,
             )
             index.copy_((index + 1) % 3)
         prefill = model._create_inferstate(_make_prefill_input([10, 11], 0, False))
@@ -181,11 +194,16 @@ def test_model_supplies_graph_capacity_before_building_attention(make_model, gra
 def test_steps_without_attention_skip_preparation(make_model, build_attention):
     model = make_model()
     if build_attention:
-        model.attention_backend_manager.group_backends["main"] = {"prefill": {}, "decode": {}}
+        model.attention_backend_manager.group_backends["main"] = {
+            "prefill": {},
+            "decode": {},
+        }
     model.mtp_manager = None
     model.graph_max_len_in_batch = None
     infer = model._create_inferstate(
-        _make_decode_input(), graph_mode=GraphMode.CAPTURE, build_attention=build_attention
+        _make_decode_input(),
+        graph_mode=GraphMode.CAPTURE,
+        build_attention=build_attention,
     )
     assert infer.att_metadata == {}
 

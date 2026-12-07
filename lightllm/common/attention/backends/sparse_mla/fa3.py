@@ -12,7 +12,11 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend, PrefillAttentionBackend
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
@@ -207,7 +211,7 @@ class FA3SparseMLAPrefillBackend(
         positions = torch.full((tokens, topk), -1, dtype=torch.int32, device="cuda")
         positions[:, : min(tokens, topk)] = torch.arange(min(tokens, topk), dtype=torch.int32, device="cuda")
         out = torch.empty_like(q)
-        cls(role=role, att_config=att_config, build_info=build_info).forward(
+        cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
             FA3SparseMLAPrefillMetadata(
                 req_to_token_indexs=torch.zeros(1, tokens, dtype=torch.int32, device="cuda"),
                 b_req_idx=torch.zeros(1, dtype=torch.int32, device="cuda"),
@@ -330,7 +334,11 @@ class FA3SparseMLADecodeBackend(
         """Run one query row of this AttConfig through FA3 sparse MLA decode."""
         from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
-        heads, rank, rope = att_config.num_heads, att_config.kv_lora_rank, att_config.qk_rope_head_dim
+        heads, rank, rope = (
+            att_config.num_heads,
+            att_config.kv_lora_rank,
+            att_config.qk_rope_head_dim,
+        )
         topk = att_config.topk
         q_nope = torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda")
         kv = torch.randn(topk, 1, rank + rope, dtype=att_config.dtype, device="cuda")

@@ -26,7 +26,8 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class GDNPrefillMetadata:
     """Packed prefill: request i's tokens start at cu_seqlens[i]; its conv state is slot conv_idx[i] and
-    its SSM state slot ssm_idx[i]; has_initial_state[i] says whether it continues earlier tokens."""
+    its SSM state slot ssm_idx[i]; has_initial_state[i] says whether it continues earlier tokens.
+    """
 
     conv_idx: torch.Tensor
     ssm_idx: torch.Tensor
@@ -54,7 +55,9 @@ class RecurrentDecodeMetadata:
 
 def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
     """Group decode rows into requests for a GDN or KDA decode backend (its AttConfig has use_ssm_replay)."""
-    from lightllm.common.attention.kernels.gdn.mtp_state_params import build_dynamic_mtp_linear_att_state_params
+    from lightllm.common.attention.kernels.gdn.mtp_state_params import (
+        build_dynamic_mtp_linear_att_state_params,
+    )
 
     replay = backend.att_config.use_ssm_replay
     req, rows = infer_state.b_req_idx, backend.max_decode_rows_per_request
@@ -64,7 +67,11 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
         if replay:
             cu = torch.arange(req.numel() + 1, dtype=torch.int32, device=req.device)
         return RecurrentDecodeMetadata(
-            conv_idx=req, ssm_idx=req, cu_seqlens=cu, num_accepted_tokens=None, max_draft_tokens=0
+            conv_idx=req,
+            ssm_idx=req,
+            cu_seqlens=cu,
+            num_accepted_tokens=None,
+            max_draft_tokens=0,
         )
 
     # 接受下标由该角色的 recurrent state 持有，每步原地更新。
@@ -99,12 +106,18 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
         offsets = torch.arange(rows, device=req.device, dtype=req.dtype).view(1, rows)
         ssm_idx = (conv_idx * rows).view(-1, 1) + offsets
     return RecurrentDecodeMetadata(
-        conv_idx=conv_idx, ssm_idx=ssm_idx, cu_seqlens=cu, num_accepted_tokens=accepted, max_draft_tokens=rows - 1
+        conv_idx=conv_idx,
+        ssm_idx=ssm_idx,
+        cu_seqlens=cu,
+        num_accepted_tokens=accepted,
+        max_draft_tokens=rows - 1,
     )
 
 
 def _update_conv_and_pack_decode_inputs(att_config: GDNAttConfig, att_inputs: GDNAttInputs, conv_idx: torch.Tensor):
-    from lightllm.common.attention.kernels.gdn.gdn_decode_pack import conv_pack_gdn_decode_inputs
+    from lightllm.common.attention.kernels.gdn.gdn_decode_pack import (
+        conv_pack_gdn_decode_inputs,
+    )
 
     # Fused conv update and q/k/v/gate packing, without materializing the post-conv qkv.
     return conv_pack_gdn_decode_inputs(
@@ -124,8 +137,14 @@ def _update_conv_and_pack_decode_inputs(att_config: GDNAttConfig, att_inputs: GD
     )
 
 
-def _mtp_conv(att_config: GDNAttConfig, att_inputs: GDNAttInputs, att_metadata: RecurrentDecodeMetadata):
-    from lightllm.common.attention.kernels.gdn.causal_conv1d_mtp import causal_conv1d_update
+def _mtp_conv(
+    att_config: GDNAttConfig,
+    att_inputs: GDNAttInputs,
+    att_metadata: RecurrentDecodeMetadata,
+):
+    from lightllm.common.attention.kernels.gdn.causal_conv1d_mtp import (
+        causal_conv1d_update,
+    )
 
     return causal_conv1d_update(
         att_inputs.mixed_qkv,
@@ -163,7 +182,9 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMe
     ) -> torch.Tensor:
         """Return the chunk output, copying into out if supplied, and update the conv and SSM states in place."""
         from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_fn
-        from lightllm.common.attention.kernels.gdn.fused_gdn_gating import fused_gdn_gating
+        from lightllm.common.attention.kernels.gdn.fused_gdn_gating import (
+            fused_gdn_gating,
+        )
 
         config = self.att_config
         g, beta = fused_gdn_gating(att_inputs.A_log, att_inputs.a, att_inputs.b, att_inputs.dt_bias)
@@ -186,7 +207,9 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMe
         if type(self).__name__ == "FlashQLAGDNPrefillBackend":
             from flash_qla import chunk_gated_delta_rule
         else:
-            from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import chunk_gated_delta_rule
+            from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import (
+                chunk_gated_delta_rule,
+            )
 
         core, last_state = chunk_gated_delta_rule(
             q=query.view(1, tokens, config.num_k_heads, config.k_head_dim),
@@ -210,8 +233,19 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMe
 
 class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, RecurrentDecodeMetadata, GDNAttInputs]):
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: GDNAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: GDNAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
         self.dynamic_verify = build_info.dynamic_verify
 
@@ -250,7 +284,9 @@ class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, RecurrentDecod
                 out=out.view(value.shape),
             )
         else:
-            from lightllm.common.attention.kernels.gdn.mtp_fused_recurrent import mtp_fused_recurrent_gated_delta_rule
+            from lightllm.common.attention.kernels.gdn.mtp_fused_recurrent import (
+                mtp_fused_recurrent_gated_delta_rule,
+            )
 
             mixed_qkv = _mtp_conv(config, att_inputs, att_metadata)
             query, key, value = _split_qkv(config, mixed_qkv)

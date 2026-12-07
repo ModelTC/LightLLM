@@ -12,10 +12,16 @@ from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from lightllm.models.deepseek_v41.infer_struct import DeepseekV41InferStateInfo
 from lightllm.models.deepseek_v41.model import DeepseekV41TpPartModel
 from lightllm.server.core.objs.start_args_type import StartArgs
-from lightllm.server.router.model_infer.infer_batch import InferReq, InferenceContext, g_infer_context
+from lightllm.server.router.model_infer.infer_batch import (
+    InferReq,
+    InferenceContext,
+    g_infer_context,
+)
 
 
-def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(monkeypatch):
+def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(
+    monkeypatch,
+):
     model_config = {
         "model_type": "deepseek_v41",
         "quantization_config": {"expert_dtype": "fp4"},
@@ -82,7 +88,9 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(m
         assert layer.swa_cache_config is swa.config
         assert layer.compressed_cache_config is {0: None, 1: c1.config, 2: c2.config}[layer.compress_ratio]
         for phase in ("prefill", "decode"):
-            backend = model_instance.attention_backend_manager.get_backend("main", phase, layer.layer_num_)
+            backend = model_instance.attention_backend_manager.get_backend(
+                "main", phase, layer.layer_num_, microbatch_index=0
+            )
             assert backend.att_config.compress_ratio == layer.compress_ratio
 
 
@@ -94,7 +102,8 @@ def test_indexer_metadata_uses_c1_and_c2_page_layouts_and_masks_hold_rows(monkey
     infer.dsv4_sparse_req_idx = torch.tensor([0, 0, 1, 0], dtype=torch.int32, device="cuda")
     slots = torch.arange(512, 768, dtype=torch.int32, device="cuda")
     infer.req_manager = SimpleNamespace(
-        req_to_token_indexs=torch.stack((slots, torch.zeros_like(slots))), HOLD_REQUEST_ID=1
+        req_to_token_indexs=torch.stack((slots, torch.zeros_like(slots))),
+        HOLD_REQUEST_ID=1,
     )
 
     def compressed_state(layer_id):
@@ -111,7 +120,12 @@ def test_indexer_metadata_uses_c1_and_c2_page_layouts_and_masks_hold_rows(monkey
     c1 = infer.get_indexer_metadata(3, 256)
     assert c1.valid_lengths.tolist() == [2, 130, 0, 1]
     assert c1.context_lengths.flatten().tolist() == [2, 130, 1, 1]
-    assert c1.row_page_table.tolist() == [[8, 0, 0, 0], [8, 9, 10, 0], [0, 0, 0, 0], [8, 0, 0, 0]]
+    assert c1.row_page_table.tolist() == [
+        [8, 0, 0, 0],
+        [8, 9, 10, 0],
+        [0, 0, 0, 0],
+        [8, 0, 0, 0],
+    ]
 
 
 def test_cached_lookback_can_be_collected_after_kv_release(monkeypatch):

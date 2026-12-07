@@ -127,7 +127,12 @@ class KDAAttention:
             # auto uses FlashKDA only when this process can run it, matching selector fallback.
             # The constructor runs the config check; the machine check stays on the class.
             try:
-                flash_cls(role="main", att_config=att_config, build_info=build_info())
+                flash_cls(
+                    role="main",
+                    att_config=att_config,
+                    build_info=build_info(),
+                    microbatch_index=0,
+                )
                 flash_cls.check_runtime_available(role, att_config, build_info())
             except (NotImplementedError, ImportError, OSError, RuntimeError):
                 prefill_cls = triton_cls
@@ -139,9 +144,12 @@ class KDAAttention:
             "prefill": prefill_cls,
             "decode": ReplayKDADecodeBackend if replay else TritonKDADecodeBackend,
         }
-        info = build_info(max_decode_rows_per_request=max_decode_rows_per_request, dynamic_verify=dynamic_verify)
+        info = build_info(
+            max_decode_rows_per_request=max_decode_rows_per_request,
+            dynamic_verify=dynamic_verify,
+        )
         self.backends = {
-            phase: backend_cls(role=role, att_config=att_config, build_info=info)
+            phase: backend_cls(role=role, att_config=att_config, build_info=info, microbatch_index=0)
             for phase, backend_cls in backend_classes.items()
         }
         self.flash_kda_fwd = getattr(self.backends["prefill"], "flash_kda_fwd", None)

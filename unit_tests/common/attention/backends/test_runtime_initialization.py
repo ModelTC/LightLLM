@@ -9,11 +9,23 @@ import torch
 
 from lightllm.common.attention.backends.gqa import GQAAttConfig
 from lightllm.common.attention.backends.gqa import fa3 as gqa_fa3
-from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend, FA3GQAPrefillBackend
-from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecodeBackend, FlashInferGQAPrefillBackend
-from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
+from lightllm.common.attention.backends.gqa.fa3 import (
+    FA3GQADecodeBackend,
+    FA3GQAPrefillBackend,
+)
+from lightllm.common.attention.backends.gqa.flashinfer import (
+    FlashInferGQADecodeBackend,
+    FlashInferGQAPrefillBackend,
+)
+from lightllm.common.attention.backends.mla import (
+    MLADecodeAttConfig,
+    MLAPrefillAttConfig,
+)
 from lightllm.common.attention.backends.mla.fa3 import FA3MLADecodeBackend
-from lightllm.common.attention.backends.mla.flashinfer import FlashInferMLADecodeBackend, FlashInferMLAPrefillBackend
+from lightllm.common.attention.backends.mla.flashinfer import (
+    FlashInferMLADecodeBackend,
+    FlashInferMLAPrefillBackend,
+)
 from lightllm.common.attention import manager as attention_backend_manager
 from lightllm.common.attention.manager import AttentionBackendManager
 from unit_tests.common.attention.backends.attention_runner import init_backend
@@ -27,7 +39,11 @@ STEP_CAPACITIES = dict(page_size=16, max_seq_len=64, graph_max_batch_size=2, max
 def make_step_state(monkeypatch, **overrides):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
-    monkeypatch.setattr(gqa_flashinfer, "get_env_start_args", lambda: SimpleNamespace(flashinfer_workspace_size=512))
+    monkeypatch.setattr(
+        gqa_flashinfer,
+        "get_env_start_args",
+        lambda: SimpleNamespace(flashinfer_workspace_size=512),
+    )
     return make_infer_state(b_seq_len=torch.tensor([], dtype=torch.int32), **overrides)
 
 
@@ -59,8 +75,8 @@ def test_manager_allocates_one_workspace_of_the_largest_request(monkeypatch):
 
     manager = AttentionBackendManager()
     manager.group_backends["main"] = {
-        "prefill": {fp.att_config: fp, mla.att_config: mla},
-        "decode": {fp8.att_config: fp8},
+        "prefill": {0: {fp.att_config: fp, mla.att_config: mla}},
+        "decode": {0: {fp8.att_config: fp8}},
     }
     manager.finish_backend_registration()
     manager.init_shared_workspace()
@@ -76,11 +92,20 @@ def test_manager_allocates_one_workspace_of_the_largest_request(monkeypatch):
 def test_shared_regions_keep_the_largest_claim_and_stay_disjoint(monkeypatch):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(
-        attention_backend_manager.torch, "empty", lambda size, dtype, device: torch.zeros(size, dtype=dtype)
+        attention_backend_manager.torch,
+        "empty",
+        lambda size, dtype, device: torch.zeros(size, dtype=dtype),
     )
     manager = AttentionBackendManager()
     manager.group_backends["main"] = {
-        "prefill": {1: SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: 2048)},
+        "prefill": {
+            0: {
+                1: SimpleNamespace(
+                    get_scratch_buffer_bytes=lambda: 0,
+                    get_reused_buffer_bytes=lambda: 2048,
+                )
+            }
+        },
         "decode": {},
     }
     with pytest.raises(RuntimeError, match="not finished"):
@@ -105,7 +130,14 @@ def test_shared_regions_keep_the_largest_claim_and_stay_disjoint(monkeypatch):
     assert other.data_ptr() != large.data_ptr() and other.numel() == 1024
     other_manager = AttentionBackendManager()
     other_manager.group_backends["main"] = {
-        "prefill": {1: SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: 2048)},
+        "prefill": {
+            0: {
+                1: SimpleNamespace(
+                    get_scratch_buffer_bytes=lambda: 0,
+                    get_reused_buffer_bytes=lambda: 2048,
+                )
+            }
+        },
         "decode": {},
     }
     other_manager.finish_backend_registration()
@@ -118,11 +150,13 @@ def test_shared_regions_keep_the_largest_claim_and_stay_disjoint(monkeypatch):
 def test_scratch_takes_the_max_and_readonly_regions_are_added(monkeypatch):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(
-        attention_backend_manager.torch, "empty", lambda size, dtype, device: torch.zeros(size, dtype=dtype)
+        attention_backend_manager.torch,
+        "empty",
+        lambda size, dtype, device: torch.zeros(size, dtype=dtype),
     )
     backend = SimpleNamespace(get_scratch_buffer_bytes=lambda: 8000, get_reused_buffer_bytes=lambda: 512)
     manager = AttentionBackendManager()
-    manager.group_backends["main"] = {"prefill": {1: backend}, "decode": {}}
+    manager.group_backends["main"] = {"prefill": {0: {1: backend}}, "decode": {}}
     manager.finish_backend_registration()
     manager.init_shared_workspace()
     cu = manager.alloc_reused_bytes(nbytes=64)
@@ -140,11 +174,20 @@ def test_scratch_takes_the_max_and_readonly_regions_are_added(monkeypatch):
 def test_backend_readonly_takes_the_max_across_role_phases(monkeypatch):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(
-        attention_backend_manager.torch, "empty", lambda size, dtype, device: torch.zeros(size, dtype=dtype)
+        attention_backend_manager.torch,
+        "empty",
+        lambda size, dtype, device: torch.zeros(size, dtype=dtype),
     )
     manager = AttentionBackendManager()
     manager.group_backends["main"] = {
-        "prefill": {1: SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: 1536)},
+        "prefill": {
+            0: {
+                1: SimpleNamespace(
+                    get_scratch_buffer_bytes=lambda: 0,
+                    get_reused_buffer_bytes=lambda: 1536,
+                )
+            }
+        },
         "decode": {},
     }
     manager.finish_backend_registration()
@@ -165,17 +208,23 @@ def test_backend_readonly_takes_the_max_across_role_phases(monkeypatch):
 def test_a_prefill_node_does_not_reserve_decode_reused_bytes(monkeypatch):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(
-        attention_backend_manager.torch, "empty", lambda size, dtype, device: torch.zeros(size, dtype=dtype)
+        attention_backend_manager.torch,
+        "empty",
+        lambda size, dtype, device: torch.zeros(size, dtype=dtype),
     )
-    monkeypatch.setattr(attention_backend_manager, "get_env_start_args", lambda: SimpleNamespace(run_mode="prefill"))
+    monkeypatch.setattr(
+        attention_backend_manager,
+        "get_env_start_args",
+        lambda: SimpleNamespace(run_mode="prefill"),
+    )
 
     def backend(nbytes: int) -> SimpleNamespace:
         return SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: nbytes)
 
     manager = AttentionBackendManager()
     manager.group_backends["main"] = {
-        "prefill": {1: backend(nbytes=256)},
-        "decode": {2: backend(nbytes=4096)},
+        "prefill": {0: {1: backend(nbytes=256)}},
+        "decode": {0: {2: backend(nbytes=4096)}},
     }
     manager.finish_backend_registration()
     manager.init_shared_workspace()
@@ -183,10 +232,45 @@ def test_a_prefill_node_does_not_reserve_decode_reused_bytes(monkeypatch):
     assert manager._reused.numel() == 256
 
 
+def test_each_microbatch_instance_adds_its_own_reused_cut(monkeypatch):
+    monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
+    monkeypatch.setattr(
+        attention_backend_manager.torch,
+        "empty",
+        lambda size, dtype, device: torch.zeros(size, dtype=dtype),
+    )
+    monkeypatch.setattr(
+        attention_backend_manager,
+        "get_env_start_args",
+        lambda: SimpleNamespace(run_mode="normal"),
+    )
+
+    def backend(nbytes: int) -> SimpleNamespace:
+        return SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: nbytes)
+
+    manager = AttentionBackendManager()
+    # 100 aligns to 256. Two microbatch instances of the main role sum to 512.
+    # The draft keeps one instance, so its phase sums to 256.
+    manager.group_backends["main"] = {
+        "prefill": {},
+        "decode": {0: {1: backend(nbytes=100)}, 1: {1: backend(nbytes=100)}},
+    }
+    manager.group_backends["draft0"] = {
+        "prefill": {},
+        "decode": {0: {1: backend(nbytes=100)}},
+    }
+    manager.finish_backend_registration()
+    manager.init_shared_workspace()
+
+    assert manager._reused.numel() == 512
+
+
 def test_reused_bytes_take_the_max_of_each_role_phase(monkeypatch):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(
-        attention_backend_manager.torch, "empty", lambda size, dtype, device: torch.zeros(size, dtype=dtype)
+        attention_backend_manager.torch,
+        "empty",
+        lambda size, dtype, device: torch.zeros(size, dtype=dtype),
     )
 
     def backend(nbytes: int) -> SimpleNamespace:
@@ -195,10 +279,13 @@ def test_reused_bytes_take_the_max_of_each_role_phase(monkeypatch):
     manager = AttentionBackendManager()
     # Two prefill cuts add. Decode and the draft are separate groups and do not add.
     manager.group_backends["main"] = {
-        "prefill": {1: backend(nbytes=600), 2: backend(nbytes=600)},
-        "decode": {3: backend(nbytes=1000)},
+        "prefill": {0: {1: backend(nbytes=600), 2: backend(nbytes=600)}},
+        "decode": {0: {3: backend(nbytes=1000)}},
     }
-    manager.group_backends["draft0"] = {"prefill": {}, "decode": {4: backend(nbytes=400)}}
+    manager.group_backends["draft0"] = {
+        "prefill": {},
+        "decode": {0: {4: backend(nbytes=400)}},
+    }
     manager.finish_backend_registration()
     manager.init_shared_workspace()
 
@@ -210,15 +297,32 @@ def test_reused_bytes_take_the_max_of_each_role_phase(monkeypatch):
 def test_a_role_overlaps_its_prefill_and_decode_cuts(monkeypatch):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(
-        attention_backend_manager.torch, "empty", lambda size, dtype, device: torch.zeros(size, dtype=dtype)
+        attention_backend_manager.torch,
+        "empty",
+        lambda size, dtype, device: torch.zeros(size, dtype=dtype),
     )
     manager = AttentionBackendManager()
     manager.group_backends["main"] = {
         "prefill": {
-            1: SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: 600),
-            2: SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: 600),
+            0: {
+                1: SimpleNamespace(
+                    get_scratch_buffer_bytes=lambda: 0,
+                    get_reused_buffer_bytes=lambda: 600,
+                ),
+                2: SimpleNamespace(
+                    get_scratch_buffer_bytes=lambda: 0,
+                    get_reused_buffer_bytes=lambda: 600,
+                ),
+            }
         },
-        "decode": {3: SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: 1000)},
+        "decode": {
+            0: {
+                3: SimpleNamespace(
+                    get_scratch_buffer_bytes=lambda: 0,
+                    get_reused_buffer_bytes=lambda: 1000,
+                )
+            }
+        },
     }
     manager.finish_backend_registration()
     manager.init_shared_workspace()
@@ -235,7 +339,9 @@ def test_a_role_overlaps_its_prefill_and_decode_cuts(monkeypatch):
 def test_overlap_metadata_cuts_the_second_microbatch_after_the_first(monkeypatch):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(
-        attention_backend_manager.torch, "empty", lambda size, dtype, device: torch.zeros(size, dtype=dtype)
+        attention_backend_manager.torch,
+        "empty",
+        lambda size, dtype, device: torch.zeros(size, dtype=dtype),
     )
     manager = AttentionBackendManager()
     cuts = []
@@ -244,14 +350,13 @@ def test_overlap_metadata_cuts_the_second_microbatch_after_the_first(monkeypatch
         cuts.append(manager.alloc_reused_bytes(nbytes=128))
         return infer_state.microbatch_index
 
+    one = SimpleNamespace(
+        get_scratch_buffer_bytes=lambda: 0,
+        get_reused_buffer_bytes=lambda: 256,
+        create_att_metadata=create_att_metadata,
+    )
     manager.group_backends["main"] = {
-        "prefill": {
-            1: SimpleNamespace(
-                get_scratch_buffer_bytes=lambda: 0,
-                get_reused_buffer_bytes=lambda: 512,
-                create_att_metadata=create_att_metadata,
-            )
-        },
+        "prefill": {0: {1: one}, 1: {1: one}},
         "decode": {},
     }
     manager.finish_backend_registration()
@@ -282,7 +387,9 @@ def test_fa3_gqa_pages_like_the_cache_except_fp8_which_uses_single_token_pages(m
     warning.assert_called_once()
 
 
-def test_flashinfer_pages_like_the_cache_except_fp8_which_uses_single_token_pages(monkeypatch):
+def test_flashinfer_pages_like_the_cache_except_fp8_which_uses_single_token_pages(
+    monkeypatch,
+):
     make_step_state(monkeypatch)
     assert init_backend(FlashInferGQADecodeBackend, gqa(), **STEP_CAPACITIES).page_size == 16
     assert init_backend(FlashInferGQADecodeBackend, gqa(kv_quant="fp8_per_tensor"), **STEP_CAPACITIES).page_size == 1
@@ -309,11 +416,16 @@ def test_construction_does_not_retain_the_step(monkeypatch, backend_cls):
 def test_flashinfer_rejects_invalid_workspace_size_before_allocation(monkeypatch, workspace_mb):
     make_step_state(monkeypatch)
     monkeypatch.setattr(
-        gqa_flashinfer, "get_env_start_args", lambda: SimpleNamespace(flashinfer_workspace_size=workspace_mb)
+        gqa_flashinfer,
+        "get_env_start_args",
+        lambda: SimpleNamespace(flashinfer_workspace_size=workspace_mb),
     )
     backend = init_backend(FlashInferGQAPrefillBackend, gqa(), **STEP_CAPACITIES)
     manager = AttentionBackendManager()
-    manager.group_backends["main"] = {"prefill": {backend.att_config: backend}, "decode": {}}
+    manager.group_backends["main"] = {
+        "prefill": {0: {backend.att_config: backend}},
+        "decode": {},
+    }
     manager.finish_backend_registration()
     with patch.object(attention_backend_manager.torch, "empty") as allocate:
         with pytest.raises(ValueError, match="must be positive"):

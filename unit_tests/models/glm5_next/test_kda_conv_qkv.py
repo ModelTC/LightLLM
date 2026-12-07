@@ -4,14 +4,22 @@ import pytest
 import torch
 
 from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
-from lightllm.common.attention.backends.kda.native.triton import KDAPrefillBackend, KDAPrefillMetadata
+from lightllm.common.attention.backends.kda.native.triton import (
+    KDAPrefillBackend,
+    KDAPrefillMetadata,
+)
 from unit_tests.models.glm5_next.kda_test_utils import kda_params
 from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_fn
 from lightllm.common.attention.kernels.kda.causal_conv1d_qkv import (
     causal_conv1d_qkv,
 )
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import chunk_kda_with_fused_gate
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.l2norm import l2norm_fwd, USE_DEFAULT_FLA_NORM
+from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import (
+    chunk_kda_with_fused_gate,
+)
+from lightllm.common.attention.kernels.gdn.third_party_fla.ops.l2norm import (
+    l2norm_fwd,
+    USE_DEFAULT_FLA_NORM,
+)
 from unit_tests.common.attention.build_info import build_info
 
 
@@ -53,8 +61,26 @@ def test_conv_norm_preserves_outputs_and_history(heads, state_width, lengths, us
     starts = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
     slots = torch.tensor([1, 2, -1, 3][: len(lengths)], device="cuda", dtype=torch.int32)
     cache_seqlens = torch.tensor([0, 7, 0, 1][: len(lengths)], device="cuda", dtype=torch.int32)
-    expected = reference(x, weight, expected_states[..., :3], starts, slots, cache_seqlens > 0, heads, use_qk_l2norm)
-    actual = causal_conv1d_qkv(x, weight, states[..., :3], starts, slots, cache_seqlens, max(lengths), use_qk_l2norm)
+    expected = reference(
+        x,
+        weight,
+        expected_states[..., :3],
+        starts,
+        slots,
+        cache_seqlens > 0,
+        heads,
+        use_qk_l2norm,
+    )
+    actual = causal_conv1d_qkv(
+        x,
+        weight,
+        states[..., :3],
+        starts,
+        slots,
+        cache_seqlens,
+        max(lengths),
+        use_qk_l2norm,
+    )
     for a, b in zip(actual, expected):
         assert a.is_contiguous()
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
@@ -80,7 +106,10 @@ def test_conv_norm_cuda_graph_changing_boundaries(lengths):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual = causal_conv1d_qkv(x, weight, states[..., :3], starts, slots, cache_seqlens, max(lengths))
-    for boundaries, cached in ((initial_boundaries, [4, 0, 0]), ([0, 4, 8, 9], [0, 7, 0])):
+    for boundaries, cached in (
+        (initial_boundaries, [4, 0, 0]),
+        ([0, 4, 8, 9], [0, 7, 0]),
+    ):
         starts.copy_(torch.tensor(boundaries, device="cuda", dtype=torch.int32))
         cache_seqlens.copy_(torch.tensor(cached, device="cuda", dtype=torch.int32))
         states.copy_(initial)
@@ -148,7 +177,10 @@ def test_backend_fused_conv_output_and_state(lengths):
         torch.randn(tokens, heads, **opts),
     )
     backend = KDAPrefillBackend(
-        role="main", att_config=KDAAttConfig(heads, 128, 4, -5.0, torch.bfloat16), build_info=build_info()
+        role="main",
+        att_config=KDAAttConfig(heads, 128, 4, -5.0, torch.bfloat16),
+        build_info=build_info(),
+        microbatch_index=0,
     )
     expected_conv, expected_ssm = conv_states.clone(), ssm_states.clone()
     q, k, v = reference(
@@ -177,7 +209,11 @@ def test_backend_fused_conv_output_and_state(lengths):
     )
     expected_ssm[slots] = final_state.to(ssm_states.dtype)
     out = torch.empty(tokens, heads, 128, **opts)
-    actual = backend.forward(att_metadata, KDAAttInputs(**{k: v for k, v in params.items() if k != "state"}), out=out)
+    actual = backend.forward(
+        att_metadata,
+        KDAAttInputs(**{k: v for k, v in params.items() if k != "state"}),
+        out=out,
+    )
     assert torch.equal(actual.view(torch.uint8), expected.view(actual.shape).view(torch.uint8))
     assert torch.equal(conv_states, expected_conv)
     assert torch.equal(ssm_states, expected_ssm)

@@ -10,8 +10,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.sparse_mla.flashmla import FP8SparseMLADecodeBackend
-from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import write_fp8_e8m0_packed_kv
+from lightllm.common.attention.backends.sparse_mla.flashmla import (
+    FP8SparseMLADecodeBackend,
+)
+from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import (
+    write_fp8_e8m0_packed_kv,
+)
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.triton_kernel.gen_decode_params import gen_decode_params
 from unit_tests.models.glm5_next.test_fp8_kv import _decode
@@ -34,7 +38,7 @@ def make_backend():
     from unit_tests.models.glm5_next.test_fp8_kv import _att_config
 
     config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), SCALE)
-    return FP8SparseMLADecodeBackend(role="main", att_config=config, build_info=build_info())
+    return FP8SparseMLADecodeBackend(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
 
 
 def gen(seed):
@@ -123,7 +127,11 @@ def test_fp8_decode_graph_replays_steps_built_by_the_backend(monkeypatch, batch,
     cache = dequantize(packed)
     first = [100, 2051, 7, 4096][:batch]
     second = [5000, 2050, 33, 3][:batch]
-    indices = select(first, torch.empty((batch, TOPK_WIDTH), device="cuda", dtype=torch.int32), seed=10)
+    indices = select(
+        first,
+        torch.empty((batch, TOPK_WIDTH), device="cuda", dtype=torch.int32),
+        seed=10,
+    )
     q = torch.randn(batch, heads, 512, device="cuda", dtype=torch.bfloat16, generator=gen(1))
     control = {"topk_mem_indices": indices, "softmax_scale": SCALE, "kv_lora_rank": 512}
 

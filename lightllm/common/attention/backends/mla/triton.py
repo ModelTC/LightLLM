@@ -22,13 +22,16 @@ from . import (
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
-    from lightllm.common.attention.kernels.mla.decode.gqa_flash_decoding import MLADecodeSchedule
+    from lightllm.common.attention.kernels.mla.decode.gqa_flash_decoding import (
+        MLADecodeSchedule,
+    )
 
 
 @dataclass(frozen=True)
 class TritonMLAPrefillMetadata:
     """Packed prefill: request i's queries start at b_q_start_loc[i], its keys and values at
-    cu_kv_seq_len[i], and b_ready_cache_len[i] of its b_seq_len[i] keys were cached before the step."""
+    cu_kv_seq_len[i], and b_ready_cache_len[i] of its b_seq_len[i] keys were cached before the step.
+    """
 
     b_q_start_loc: torch.Tensor
     cu_kv_seq_len: torch.Tensor
@@ -134,16 +137,27 @@ class TritonMLAPrefillBackend(
 
 class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonMLADecodeMetadata, MLADecodeAttInputs]):
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: MLADecodeAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
-        self._graph_schedules: dict[tuple[int, int], "MLADecodeSchedule"] = {}
+        self._graph_schedules: dict[int, "MLADecodeSchedule"] = {}
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonMLADecodeMetadata:
         """Compute the split schedule from the current b_seq_len, shared by every layer of the step.
 
-        A CUDA graph step reuses one schedule per (microbatch, batch size) and rewrites it in place, so
+        A CUDA graph step reuses one schedule per batch size and rewrites it in place, so
         captured kernels read the replayed lengths' splits. Its kernel config is chosen from the graph
         capacity, so capture and replay agree; eager steps use the average length.
         """
@@ -152,7 +166,7 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
             update_mla_decode_schedule,
         )
 
-        key = (infer_state.microbatch_index, infer_state.batch_size)
+        key = infer_state.batch_size
         schedule = self._graph_schedules.get(key) if infer_state.uses_cuda_graph else None
         if schedule is not None:
             update_mla_decode_schedule(schedule, infer_state.b_seq_len)
@@ -199,7 +213,12 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
         )
 
         config = self.att_config
-        q_nope, q_rope, kv, rank = att_inputs.q_nope, att_inputs.q_rope, att_inputs.kv_cache, config.kv_lora_rank
+        q_nope, q_rope, kv, rank = (
+            att_inputs.q_nope,
+            att_inputs.q_rope,
+            att_inputs.kv_cache,
+            config.kv_lora_rank,
+        )
         assert q_nope.shape[1:] == (config.num_heads, rank) and q_nope.dtype == config.dtype
         assert q_rope.shape[-1] == config.qk_rope_head_dim
         assert kv.shape[-1] == rank + config.qk_rope_head_dim

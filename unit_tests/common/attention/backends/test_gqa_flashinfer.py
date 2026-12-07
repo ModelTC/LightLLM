@@ -8,10 +8,24 @@ import torch
 from lightllm.common.attention.manager import AttentionBackendManager
 import torch.nn.functional as F
 
-from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
-from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecodeBackend, FlashInferGQAPrefillBackend
-from unit_tests.common.attention.backends.attention_runner import ModelAttentionRunner, init_backend, shared_workspace
+from unit_tests.common.attention.backends.step_fixture import (
+    configure_infer_state,
+    make_infer_state,
+)
+from lightllm.common.attention.backends.gqa import (
+    GQAKVScales,
+    GQAAttConfig,
+    GQAAttInputs,
+)
+from lightllm.common.attention.backends.gqa.flashinfer import (
+    FlashInferGQADecodeBackend,
+    FlashInferGQAPrefillBackend,
+)
+from unit_tests.common.attention.backends.attention_runner import (
+    ModelAttentionRunner,
+    init_backend,
+    shared_workspace,
+)
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.utils.envs_utils import get_env_start_args
 from unit_tests.common.attention.build_info import build_info
@@ -35,7 +49,10 @@ def reference(q, k, v, token_map, req_ids, lengths, ready):
         mask = torch.arange(length, device=q.device)[None, :] <= torch.arange(cached, length, device=q.device)[:, None]
         outputs.append(
             F.scaled_dot_product_attention(
-                q[offset : offset + count].float().transpose(0, 1), keys, values, attn_mask=mask
+                q[offset : offset + count].float().transpose(0, 1),
+                keys,
+                values,
+                attn_mask=mask,
             ).transpose(0, 1)
         )
         offset += count
@@ -62,7 +79,12 @@ def make_batch(token_map, req_ids, lengths, query_lengths=None, *, graph_capacit
 
 def paged_token_map(requests: int, page_size: int, seed: int) -> torch.Tensor:
     generator = torch.Generator(device="cuda").manual_seed(seed)
-    pages = torch.randperm(requests * 512 // page_size, device="cuda", dtype=torch.int32, generator=generator)
+    pages = torch.randperm(
+        requests * 512 // page_size,
+        device="cuda",
+        dtype=torch.int32,
+        generator=generator,
+    )
     pages = pages.view(requests, -1)
     return (pages[:, :, None] * page_size + torch.arange(page_size, device="cuda")).reshape(requests, 512)
 
@@ -73,7 +95,11 @@ def paged_token_map(requests: int, page_size: int, seed: int) -> torch.Tensor:
 @pytest.mark.parametrize("cached", [False, True])
 def test_prefill_decode(dtype, q_heads, kv_heads, page_size, cached):
     torch.manual_seed(44)
-    lengths, ready, req_ids = [33, 9, 259], ([16, 5, 128] if cached else [0, 0, 0]), [2, 0, 1]
+    lengths, ready, req_ids = (
+        [33, 9, 259],
+        ([16, 5, 128] if cached else [0, 0, 0]),
+        [2, 0, 1],
+    )
     token_map = paged_token_map(3, page_size, seed=0)
     query_lengths = [n - r for n, r in zip(lengths, ready)]
     q = torch.randn(sum(query_lengths), q_heads, 64, device="cuda", dtype=dtype)
@@ -91,7 +117,10 @@ def test_prefill_decode(dtype, q_heads, kv_heads, page_size, cached):
     out = torch.empty_like(q)
     assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
     torch.testing.assert_close(
-        out.float(), reference(q, k, v, token_map, req_ids, lengths, ready), atol=0.02, rtol=0.02
+        out.float(),
+        reference(q, k, v, token_map, req_ids, lengths, ready),
+        atol=0.02,
+        rtol=0.02,
     )
     torch.testing.assert_close(q, q_before, atol=0, rtol=0)
 
@@ -124,7 +153,11 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
     # The cache's pages hold page_size slots; FP8 FlashInfer runs with single-token pages.
     batch_fields = dict(attention_backend_manager=AttentionBackendManager())
     att_config = GQAAttConfig(
-        num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=torch.bfloat16, kv_quant="fp8_per_tensor"
+        num_heads=q_heads,
+        num_kv_heads=kv_heads,
+        head_dim=64,
+        dtype=torch.bfloat16,
+        kv_quant="fp8_per_tensor",
     )
     scales = GQAKVScales(k_scale=k_scale, v_scale=v_scale)
 
@@ -167,7 +200,13 @@ def test_decode_keeps_one_graph_wrapper_per_microbatch_and_batch_size():
 
     captured = wrapper([0, 1], [33, 17], graph_capacity=512)
     assert wrapper([0, 1], [300, 257], graph_capacity=512) is captured
-    other = wrapper([0, 1], [33, 17], graph_capacity=512, microbatch_index=1)
+    other_backend = init_backend(FlashInferGQADecodeBackend, att_config, page_size=16, microbatch_index=1)
+    shared_workspace(other_backend, state)
+    other = other_backend.create_att_metadata(
+        configure_infer_state(
+            make_batch(token_map, [0, 1], [33, 17], graph_capacity=512, microbatch_index=1), **batch_fields
+        )
+    ).wrapper
     assert other is not captured
     eager = [wrapper([0, 1], [33, 17]) for _ in range(2)]
     assert eager[0] is not eager[1] and all(wrapper is not captured for wrapper in eager)
@@ -175,13 +214,23 @@ def test_decode_keeps_one_graph_wrapper_per_microbatch_and_batch_size():
 
 @pytest.mark.parametrize(
     "fields",
-    [dict(sliding_window=(15, 0)), dict(has_sinks=True), dict(causal=False), dict(softmax_scale=1.0)],
+    [
+        dict(sliding_window=(15, 0)),
+        dict(has_sinks=True),
+        dict(causal=False),
+        dict(softmax_scale=1.0),
+    ],
 )
 def test_backends_reject_unsupported_specs(fields):
     att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
     for backend in (FlashInferGQAPrefillBackend, FlashInferGQADecodeBackend):
         with pytest.raises(NotImplementedError, match="FlashInfer GQA"):
-            backend(role="main", att_config=att_config, build_info=build_info())
+            backend(
+                role="main",
+                att_config=att_config,
+                build_info=build_info(),
+                microbatch_index=0,
+            )
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
@@ -191,7 +240,7 @@ def test_layers_flashinfer_cannot_run_are_rejected_when_selected(phase, fields):
 
     att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
     with pytest.raises(ValueError, match="FlashInfer GQA"):
-        selector.select(att_config, phase, "flashinfer", build_info=build_info())
+        selector.select(att_config, phase, "flashinfer", build_info=build_info(), microbatch_index=0)
 
 
 # ---- a layer group through LightLLM's CudaGraph ----
@@ -216,16 +265,26 @@ class _Model:
     """The model fields used during attention initialization; its layers run FlashInfer."""
 
     def __init__(self, args, page_size: int) -> None:
-        backends = {"llm_prefill_att_backend": ["flashinfer"], "llm_decode_att_backend": ["flashinfer"]}
+        backends = {
+            "llm_prefill_att_backend": ["flashinfer"],
+            "llm_decode_att_backend": ["flashinfer"],
+        }
         self.args = SimpleNamespace(
-            **{**args, **backends, "page_size": page_size, "flashinfer_workspace_size": 64, "running_max_req_size": 2}
+            **{
+                **args,
+                **backends,
+                "page_size": page_size,
+                "flashinfer_workspace_size": 64,
+                "running_max_req_size": 2,
+            }
         )
         self.max_seq_length = self.graph_max_len_in_batch = 512
         self.graph_max_batch_size = 2
         self.tp_world_size_ = 1
         self.is_mtp_draft_model = False
         self.mtp_manager = SimpleNamespace(
-            get_decode_draft_step=lambda _: 0, get_decode_tokens_per_request=lambda is_draft: 1
+            get_decode_draft_step=lambda _: 0,
+            get_decode_tokens_per_request=lambda is_draft: 1,
         )
 
 
@@ -255,7 +314,15 @@ class _Microbatch:
         return self.runner.run_gqa(state, self.q, self.k, self.v)
 
     def check(self, actual, lengths):
-        expected = reference(self.q, self.k, self.v, self.token_map, [1, 0], lengths, [x - 1 for x in lengths])
+        expected = reference(
+            self.q,
+            self.k,
+            self.v,
+            self.token_map,
+            [1, 0],
+            lengths,
+            [x - 1 for x in lengths],
+        )
         torch.testing.assert_close(actual.float(), expected, atol=0.02, rtol=0.02)
 
 
@@ -276,7 +343,10 @@ def test_layer_group_replays_through_cuda_graph(start_args, overlap, page_size):
         )
         # Microbatches replay with different lengths, so a shared wrapper or buffer would mix them up.
         for lengths0, lengths1 in [((129, 65), (2, 300)), ((300, 257), (64, 1))]:
-            out0, out1 = graph.replay(mbs[0].state(lengths0, 0, replay=True), mbs[1].state(lengths1, 1, replay=True))
+            out0, out1 = graph.replay(
+                mbs[0].state(lengths0, 0, replay=True),
+                mbs[1].state(lengths1, 1, replay=True),
+            )
             mbs[0].check(out0, lengths0)
             mbs[1].check(out1, lengths1)
     else:

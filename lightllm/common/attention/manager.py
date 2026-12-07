@@ -47,23 +47,25 @@ class AttentionBackendManager:
         self._reused_cursor = 0
         self._backend_registration_finished = False
         self._workspace_initialized = False
-        # role → phase → AttConfig → the one backend for that config.
+        # role → phase → microbatch_index → AttConfig → the one backend for that config.
         #
         # group_backends
         # ├── "main"
         # │   ├── "prefill"
-        # │   │   └── AttConfig → AttentionBackend
+        # │   │   ├── 0 → AttConfig → AttentionBackend
+        # │   │   └── 1 → AttConfig → AttentionBackend   # only when this phase overlaps
         # │   └── "decode"
-        # │       └── AttConfig → AttentionBackend
+        # │       └── 0 → AttConfig → AttentionBackend
         # └── "draft0"
         #     ├── "prefill" → {}
         #     └── "decode"
-        #         └── AttConfig → AttentionBackend
+        #         └── 0 → AttConfig → AttentionBackend
         #
-        # Layers with the same AttConfig in one role and phase share that backend. A None AttConfig
-        # is not registered. A role with no attention states keeps both phase dicts empty.
-        self.group_backends: dict[str, dict[str, dict[Any, AttentionBackend]]] = {}
-        self._layer_backends: dict[tuple[str, str, int], AttentionBackend] = {}
+        # Layers with the same AttConfig in one role, phase and microbatch share that backend.
+        # A draft model keeps the unsplit batch at index 0. A None AttConfig is not registered.
+        # A role with no attention states keeps both phase dicts empty.
+        self.group_backends: dict[str, dict[str, dict[int, dict[Any, AttentionBackend]]]] = {}
+        self._layer_backends: dict[tuple[str, str, int, int], AttentionBackend] = {}
 
     # --- 属性 ---
     @property
@@ -115,22 +117,33 @@ class AttentionBackendManager:
         )
         for layer in model.layers_infer:
             config = layer.attention_config(model)
-            for phase, att_config in (("prefill", config.prefill), ("decode", config.decode)):
+            for phase, att_config in (
+                ("prefill", config.prefill),
+                ("decode", config.decode),
+            ):
                 if att_config is None:
                     continue
                 grouped[phase].setdefault(att_config, []).append(layer.layer_num_)
         selection = selector.BackendSelector(args, build_info=build_info, role=role)
         for phase, layers_by_config in grouped.items():
-            for att_config, layer_ids in layers_by_config.items():
-                backend = selection.select(att_config=att_config, phase=phase)
-                groups[phase][att_config] = backend
-                for layer_id in layer_ids:
-                    self._layer_backends[role, phase, layer_id] = backend
+            if not layers_by_config:
+                continue
+            for microbatch_index in _microbatch_indexes(model, phase):
+                configs = groups[phase][microbatch_index] = {}
+                for att_config, layer_ids in layers_by_config.items():
+                    backend = selection.select(
+                        att_config=att_config,
+                        phase=phase,
+                        microbatch_index=microbatch_index,
+                    )
+                    configs[att_config] = backend
+                    for layer_id in layer_ids:
+                        self._layer_backends[role, phase, microbatch_index, layer_id] = backend
 
         for phase, phase_groups in groups.items():
-            if phase_groups:
-                backend_names = ", ".join(type(backend).__name__ for backend in phase_groups.values())
-                logger.info(f"{role} {phase} attention backends: {backend_names}")
+            for microbatch_index, configs in phase_groups.items():
+                backend_names = ", ".join(type(backend).__name__ for backend in configs.values())
+                logger.info(f"{role} {phase} microbatch {microbatch_index} attention backends: {backend_names}")
 
     def finish_backend_registration(self) -> None:
         """Mark that every role has registered its backends.
@@ -172,8 +185,9 @@ class AttentionBackendManager:
         """Allocate the scratch tensor and the reused tensor.
 
         Scratch is the max of get_scratch_buffer_bytes. A backend asks for that tensor when it builds a step.
-        Reused is a separate tensor. Its size is the biggest (role, phase) sum of get_reused_buffer_bytes.
-        A prefill node never builds decode metadata, so that phase is left out of the sum.
+        Reused is a separate tensor. Its size is the biggest (role, phase) sum of get_reused_buffer_bytes
+        across the microbatch instances registered for that phase. A prefill node never builds decode
+        metadata, so that phase is left out of the sum.
         Called once after every role has registered. Warmup and CUDA graph capture keep these addresses.
         """
         self._require_backend_registration()
@@ -188,16 +202,20 @@ class AttentionBackendManager:
 
     # --- 查询 ---
     @lru_cache(maxsize=8192)
-    def get_backend(self, model_role: str, phase: str, logical_layer_id: int) -> AttentionBackend:
-        """The backend that runs the layer in this phase."""
+    def get_backend(
+        self, model_role: str, phase: str, logical_layer_id: int, microbatch_index: int
+    ) -> AttentionBackend:
+        """The backend that runs the layer in this phase and microbatch."""
         self._require_backend_registration()
-        return self._layer_backends[model_role, phase, logical_layer_id]
+        return self._layer_backends[model_role, phase, microbatch_index, logical_layer_id]
 
     @lru_cache(maxsize=64)
     def has_attention(self, model_role: str) -> bool:
         """Whether this role registered any backend. Stable after finish_backend_registration."""
         self._require_backend_registration()
-        return any(self.group_backends[model_role].values())
+        return any(
+            configs for phase_groups in self.group_backends[model_role].values() for configs in phase_groups.values()
+        )
 
     # --- 每步 ---
     def create_att_metadata_by_group(self, infer_state: InferStateInfo) -> dict[Any, Any]:
@@ -232,8 +250,9 @@ class AttentionBackendManager:
         scratch_bytes = 0
         for role_groups in self.group_backends.values():
             for phase_groups in role_groups.values():
-                for backend in phase_groups.values():
-                    scratch_bytes = max(scratch_bytes, backend.get_scratch_buffer_bytes())
+                for configs in phase_groups.values():
+                    for backend in configs.values():
+                        scratch_bytes = max(scratch_bytes, backend.get_scratch_buffer_bytes())
         return scratch_bytes
 
     def _max_role_phase_reused_bytes(self) -> int:
@@ -243,16 +262,21 @@ class AttentionBackendManager:
         for role_groups in self.group_backends.values():
             for phase in phases:
                 cursor = 0
-                for backend in role_groups.get(phase, {}).values():
-                    nbytes = backend.get_reused_buffer_bytes()
-                    if nbytes > 0:
-                        cursor = _align_bytes(cursor + nbytes)
+                for configs in role_groups.get(phase, {}).values():
+                    for backend in configs.values():
+                        nbytes = backend.get_reused_buffer_bytes()
+                        if nbytes > 0:
+                            cursor = _align_bytes(cursor + nbytes)
                 high = max(high, cursor)
         return high
 
     def _create_att_metadata(self, infer_state: InferStateInfo) -> dict[Any, Any]:
         role = infer_state.att_state_role
-        groups = self.group_backends[role]["prefill" if infer_state.is_prefill else "decode"]
+        phase = "prefill" if infer_state.is_prefill else "decode"
+        phase_groups = self.group_backends[role][phase]
+        if not phase_groups:
+            return {}
+        groups = phase_groups[infer_state.microbatch_index]
         if not groups:
             return {}
         return {key: backend.create_att_metadata(infer_state) for key, backend in groups.items()}
@@ -263,6 +287,22 @@ class AttentionBackendManager:
     def _require_backend_registration(self) -> None:
         if not self._backend_registration_finished:
             raise RuntimeError("attention backend registration is not finished")
+
+
+def _microbatch_indexes(model: TpPartBaseModel, phase: str) -> tuple[int, ...]:
+    """The microbatches this role builds for the phase.
+
+    Index 0 is the unsplit batch. Overlap adds index 1 for that phase only. A draft model does not
+    run microbatch overlap, so it keeps index 0 even when the process flag is on.
+    """
+    if model.is_mtp_draft_model:
+        return (0,)
+    enabled = (
+        getattr(model.args, "enable_prefill_microbatch_overlap", False)
+        if phase == "prefill"
+        else getattr(model.args, "enable_decode_microbatch_overlap", False)
+    )
+    return (0, 1) if enabled else (0,)
 
 
 def decode_row_capacity(

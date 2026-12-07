@@ -32,8 +32,14 @@ REQUESTS, MAX_LEN, PAD, CAPACITY = 8, 512, 7, 512
 
 # (b_req_idx, b_seq_len, b_mtp_index) of a capture step and a later replay step with the same batch size.
 LAYOUTS = {
-    "one_row": (([3, 0, 2, 1], [33, 9, 259, 100], None), ([1, 2, 0, 3], [400, 7, 64, 1], None)),
-    "fixed_rows": (([3, 3, 0, 0], [40, 41, 299, 300], None), ([2, 2, 1, 1], [10, 11, 500, 501], None)),
+    "one_row": (
+        ([3, 0, 2, 1], [33, 9, 259, 100], None),
+        ([1, 2, 0, 3], [400, 7, 64, 1], None),
+    ),
+    "fixed_rows": (
+        ([3, 3, 0, 0], [40, 41, 299, 300], None),
+        ([2, 2, 1, 1], [10, 11, 500, 501], None),
+    ),
     # Requests with one to three rows; PAD rows are padding.
     "dynamic_rows": (
         ([3, 3, 0, PAD], [40, 41, 299, 1], [0, 1, 0, 0]),
@@ -101,19 +107,29 @@ def gqa_config(**fields):
     return GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
 
 
-MLA_DECODE = dict(num_heads=16, kv_lora_rank=512, qk_rope_head_dim=64, softmax_scale=0.1, dtype=torch.bfloat16)
+MLA_DECODE = dict(
+    num_heads=16,
+    kv_lora_rank=512,
+    qk_rope_head_dim=64,
+    softmax_scale=0.1,
+    dtype=torch.bfloat16,
+)
 
 
 def flashinfer_gqa():
     pytest.importorskip("flashinfer")
-    from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecodeBackend
+    from lightllm.common.attention.backends.gqa.flashinfer import (
+        FlashInferGQADecodeBackend,
+    )
 
     return ready(FlashInferGQADecodeBackend, gqa_config(), page_size=1)
 
 
 def flashinfer_mla():
     pytest.importorskip("flashinfer")
-    from lightllm.common.attention.backends.mla.flashinfer import FlashInferMLADecodeBackend
+    from lightllm.common.attention.backends.mla.flashinfer import (
+        FlashInferMLADecodeBackend,
+    )
 
     return ready(FlashInferMLADecodeBackend, MLADecodeAttConfig(**MLA_DECODE), page_size=1)
 
@@ -134,7 +150,9 @@ def triton_gqa():
 
 
 def triton_quant_gqa_diverse():
-    from lightllm.common.attention.backends.gqa.triton_quant import TritonQuantGQADecodeBackend
+    from lightllm.common.attention.backends.gqa.triton_quant import (
+        TritonQuantGQADecodeBackend,
+    )
 
     config = gqa_config(kv_quant="int8_group", kv_quant_group_size=8)
     return ready(TritonQuantGQADecodeBackend, config, diverse_decode=True)
@@ -148,7 +166,9 @@ def triton_mla():
 
 def fa3_sparse_mla():
     from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.fa3 import (
+        FA3SparseMLADecodeBackend,
+    )
 
     return ready(FA3SparseMLADecodeBackend, SparseMLAAttConfig(**MLA_DECODE, topk=64, kpool=4))
 
@@ -156,10 +176,24 @@ def fa3_sparse_mla():
 def recurrent(replay):
     def factory():
         from lightllm.common.attention.backends.gdn import GDNAttConfig
-        from lightllm.common.attention.backends.gdn.native.triton import TritonGDNDecodeBackend
-        from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend
+        from lightllm.common.attention.backends.gdn.native.triton import (
+            TritonGDNDecodeBackend,
+        )
+        from lightllm.common.attention.backends.gdn.replay.triton import (
+            ReplayGDNDecodeBackend,
+        )
 
-        config = GDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, state_draft_capacity=2, use_ssm_replay=replay)
+        config = GDNAttConfig(
+            2,
+            2,
+            16,
+            16,
+            4,
+            "silu",
+            torch.bfloat16,
+            state_draft_capacity=2,
+            use_ssm_replay=replay,
+        )
         return ready(ReplayGDNDecodeBackend if replay else TritonGDNDecodeBackend, config)
 
     return factory
@@ -169,16 +203,46 @@ def recurrent(replay):
 # Hints select kernel configs or bound nothing a replay reads: kernels read actual lengths on the GPU.
 # FlashInfer page-index buffers are valid only up to their indptr's last entry.
 CASES = {
-    "triton_gqa": (triton_gqa, ["one_row", "fixed_rows", "dynamic_rows"], no_extra, {"max_kv_seq_len"}),
-    "triton_quant_gqa_diverse": (triton_quant_gqa_diverse, ["fixed_rows"], diverse_groups, {"max_kv_seq_len"}),
+    "triton_gqa": (
+        triton_gqa,
+        ["one_row", "fixed_rows", "dynamic_rows"],
+        no_extra,
+        {"max_kv_seq_len"},
+    ),
+    "triton_quant_gqa_diverse": (
+        triton_quant_gqa_diverse,
+        ["fixed_rows"],
+        diverse_groups,
+        {"max_kv_seq_len"},
+    ),
     "flashinfer_gqa": (flashinfer_gqa, ["one_row", "fixed_rows"], no_extra, set()),
-    "fa3_gqa_page1": (fa3_gqa(1), ["one_row", "fixed_rows", "dynamic_rows"], no_extra, {"max_seqlen_k"}),
-    "fa3_gqa_page16": (fa3_gqa(16), ["one_row", "fixed_rows", "dynamic_rows"], no_extra, {"max_seqlen_k"}),
+    "fa3_gqa_page1": (
+        fa3_gqa(1),
+        ["one_row", "fixed_rows", "dynamic_rows"],
+        no_extra,
+        {"max_seqlen_k"},
+    ),
+    "fa3_gqa_page16": (
+        fa3_gqa(16),
+        ["one_row", "fixed_rows", "dynamic_rows"],
+        no_extra,
+        {"max_seqlen_k"},
+    ),
     "triton_mla": (triton_mla, ["one_row"], no_extra, set()),
     "flashinfer_mla": (flashinfer_mla, ["one_row"], no_extra, set()),
     "fa3_sparse_mla": (fa3_sparse_mla, ["one_row"], no_extra, set()),
-    "gdn_native": (recurrent(False), ["one_row", "fixed_rows", "dynamic_rows"], no_extra, set()),
-    "gdn_replay": (recurrent(True), ["one_row", "fixed_rows", "dynamic_rows"], no_extra, set()),
+    "gdn_native": (
+        recurrent(False),
+        ["one_row", "fixed_rows", "dynamic_rows"],
+        no_extra,
+        set(),
+    ),
+    "gdn_replay": (
+        recurrent(True),
+        ["one_row", "fixed_rows", "dynamic_rows"],
+        no_extra,
+        set(),
+    ),
 }
 
 SCALARS = (int, float, bool, str, torch.dtype, type(None))
@@ -234,7 +298,10 @@ def owned_tensors(att_metadata, *batches):
     }
 
 
-VALID_PREFIX = {"_paged_kv_indices_buf": "_paged_kv_indptr_buf", "_kv_indices_buf": "_kv_indptr_buf"}
+VALID_PREFIX = {
+    "_paged_kv_indices_buf": "_paged_kv_indptr_buf",
+    "_kv_indices_buf": "_kv_indptr_buf",
+}
 
 
 def leading_block(tensor, shape):
@@ -269,7 +336,14 @@ def test_decode_backend_keeps_the_cuda_graph_contract(name, layout):
     workspaces = {}
 
     def build(step, *, capacity=CAPACITY, microbatch=0, backend=backend, reset=True):
-        batch = make_batch(token_map, step, layout, capacity=capacity, microbatch=microbatch, extra=extra)
+        batch = make_batch(
+            token_map,
+            step,
+            layout,
+            capacity=capacity,
+            microbatch=microbatch,
+            extra=extra,
+        )
         # The eager reference has its own manager so it cannot overwrite the captured page table.
         if backend not in managers:
             managers[backend] = AttentionBackendManager()
@@ -328,12 +402,22 @@ def test_decode_backend_keeps_the_cuda_graph_contract(name, layout):
             assert kept.dim() == expected.dim(), f"{name}: {path} rank differs from eager"
             assert all(k >= e for k, e in zip(kept.shape, expected.shape)), f"{name}: {path} is smaller than eager"
             torch.testing.assert_close(
-                leading_block(kept, expected.shape), expected, rtol=0, atol=0, msg=f"{name}: {path} != eager"
+                leading_block(kept, expected.shape),
+                expected,
+                rtol=0,
+                atol=0,
+                msg=f"{name}: {path} != eager",
             )
 
-    # (4) The other microbatch's graph keeps its own storage, and capturing it leaves this one's values.
+    # (4) The other microbatch's instance keeps its own storage, and capturing it leaves this one's values.
     snapshot = {path: t.clone() for path, t in owned_tensors(replayed, capture_batch, replay_batch).items()}
-    other_batch, other = build(capture_step, microbatch=1, reset=False)
+    other_backend = factory()
+    other_backend.microbatch_index = 1
+    _apply_layout(other_backend, layout)
+    managers[other_backend] = managers[backend]
+    if backend in workspaces:
+        workspaces[other_backend] = workspaces[backend]
+    other_batch, other = build(capture_step, microbatch=1, backend=other_backend, reset=False)
     other_tensors = list(owned_tensors(other, other_batch).values())
     for path, tensor in owned_tensors(replayed, capture_batch, replay_batch).items():
         # One shared allocation may hold both microbatches. Their bytes must still be disjoint.

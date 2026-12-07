@@ -18,7 +18,7 @@ from ..gqa.fa3 import (
     build_fa3_decode_metadata,
     FA3_CPU_CACHE_SYNC,
     _fa3_decode_page_table,
-    fa3_decode_readonly_bytes,
+    fa3_decode_page_table_bytes,
 )
 from . import (
     MLADecodeAttConfig,
@@ -100,8 +100,20 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
         heads = att_config.num_heads
         qk_dim = att_config.qk_nope_head_dim + att_config.qk_rope_head_dim
         q = torch.randn(tokens, heads, qk_dim, dtype=att_config.dtype, device="cuda")
-        k_nope = torch.randn(tokens, heads, att_config.qk_nope_head_dim, dtype=att_config.dtype, device="cuda")
-        k_rope = torch.randn(tokens, 1, att_config.qk_rope_head_dim, dtype=att_config.dtype, device="cuda")
+        k_nope = torch.randn(
+            tokens,
+            heads,
+            att_config.qk_nope_head_dim,
+            dtype=att_config.dtype,
+            device="cuda",
+        )
+        k_rope = torch.randn(
+            tokens,
+            1,
+            att_config.qk_rope_head_dim,
+            dtype=att_config.dtype,
+            device="cuda",
+        )
         v = torch.randn(tokens, heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
         cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
         out = torch.empty(tokens, heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
@@ -125,8 +137,19 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
 
 class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata, MLADecodeAttInputs]):
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: MLADecodeAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         # The latent cache is paged like an unquantized GQA cache.
         self.page_size = build_info.page_size
         self._max_seq_len = build_info.max_seq_len
@@ -143,7 +166,7 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMe
 
     # --- 缓冲 ---
     def get_reused_buffer_bytes(self) -> int:
-        return fa3_decode_readonly_bytes(self)
+        return fa3_decode_page_table_bytes(self)
 
     # --- 每步 ---
     def get_page_table(self, infer_state: InferStateInfo) -> torch.Tensor:
@@ -198,7 +221,11 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMe
         from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
         page_size = build_info.page_size
-        heads, rank, rope = att_config.num_heads, att_config.kv_lora_rank, att_config.qk_rope_head_dim
+        heads, rank, rope = (
+            att_config.num_heads,
+            att_config.kv_lora_rank,
+            att_config.qk_rope_head_dim,
+        )
         q_nope = torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda")
         q_rope = torch.randn(1, heads, rope, dtype=att_config.dtype, device="cuda")
         kv = torch.randn(page_size, 1, rank + rope, dtype=att_config.dtype, device="cuda")

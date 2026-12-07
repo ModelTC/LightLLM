@@ -29,7 +29,12 @@ def _init_flashinfer_gqa(backend, att_config: GQAAttConfig, build_info: Attentio
     # TODO: use the cache's page size once FP8 FlashInfer supports multi-token pages.
     backend.page_size = 1 if fp8 else build_info.page_size
     backend.max_pages_per_request = triton.cdiv(build_info.max_seq_len, backend.page_size)
-    backend._plan_args = (att_config.num_heads, att_config.num_kv_heads, att_config.head_dim, backend.page_size)
+    backend._plan_args = (
+        att_config.num_heads,
+        att_config.num_kv_heads,
+        att_config.head_dim,
+        backend.page_size,
+    )
     backend._dtypes = dict(
         q_data_type=att_config.dtype,
         kv_data_type=torch.float8_e4m3fn if fp8 else att_config.dtype,
@@ -96,8 +101,19 @@ def _page_metadata(infer_state: InferStateInfo, page_size: int, kv_indices: torc
 
 class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInferGQAMetadata, GQAAttInputs]):
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: GQAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         _init_flashinfer_gqa(self, att_config, build_info)
 
     # --- 缓冲 ---
@@ -189,7 +205,11 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
         import flashinfer
 
         page_size = 1 if att_config.kv_quant is not None else build_info.page_size
-        heads, kv_heads, dim = att_config.num_heads, att_config.num_kv_heads, att_config.head_dim
+        heads, kv_heads, dim = (
+            att_config.num_heads,
+            att_config.num_kv_heads,
+            att_config.head_dim,
+        )
         kv_dtype = torch.float8_e4m3fn if att_config.kv_quant is not None else att_config.dtype
         q = torch.randn(page_size, heads, dim, dtype=att_config.dtype, device="cuda")
         k = torch.randn(1, page_size, kv_heads, dim, device="cuda").to(kv_dtype)
@@ -236,21 +256,31 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
     forward = FlashInferGQAPrefillBackend.forward
 
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: GQAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
         """Decode page indices are a prefix of the reused buffer, sized to the decode row capacity."""
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         _init_flashinfer_gqa(self, att_config, build_info)
         self.max_decode_rows = build_info.max_decode_rows
-        self._graph_wrappers: dict[tuple[int, int], tuple] = {}
+        self._graph_wrappers: dict[int, tuple] = {}
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
         return _flashinfer_scratch_bytes()
 
     def get_reused_buffer_bytes(self) -> int:
-        # Two live microbatches; each cut is 256-byte aligned.
-        one = self.max_decode_rows * self.max_pages_per_request * torch.int32.itemsize
-        return 2 * ((one + 255) // 256 * 256)
+        """Bytes of this microbatch's page-index cut."""
+        return self.max_decode_rows * self.max_pages_per_request * torch.int32.itemsize
 
     def _fixed_page_indices(self, infer_state: InferStateInfo) -> torch.Tensor:
         """This step's page indices, a prefix of the decode-row buffer viewed as int32."""
@@ -268,8 +298,8 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         """Build the attention state, planning FlashInfer's decode wrapper for this step.
 
         Each row is planned as its own request, so speculative decode rows need no regrouping. A
-        CUDA graph step keeps one wrapper per (microbatch, batch size) whose index buffers the graph
-        captured. Its replay steps rewrite those buffers in place and re-plan it with fast_decode_plan,
+        CUDA graph step keeps one wrapper per batch size. The other microbatch is another instance.
+        Replay rewrites that wrapper's buffers in place and re-plans it with fast_decode_plan,
         which schedules every request as if it had the step's longest length.
         """
         workspace = _scratch_tensor(self, infer_state)
@@ -279,7 +309,7 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         kv_indices = self._fixed_page_indices(infer_state)
         page_indptr, kv_last_page_len = _page_metadata(infer_state, self.page_size, kv_indices)
 
-        key = (infer_state.microbatch_index, infer_state.batch_size)
+        key = infer_state.batch_size
         captured = self._graph_wrappers.get(key) if infer_state.uses_cuda_graph else None
         if captured is not None:
             wrapper, captured_starts, captured_last_page_len = captured
@@ -333,7 +363,11 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         import flashinfer
 
         page_size = 1 if att_config.kv_quant is not None else build_info.page_size
-        heads, kv_heads, dim = att_config.num_heads, att_config.num_kv_heads, att_config.head_dim
+        heads, kv_heads, dim = (
+            att_config.num_heads,
+            att_config.num_kv_heads,
+            att_config.head_dim,
+        )
         kv_dtype = torch.float8_e4m3fn if att_config.kv_quant is not None else att_config.dtype
         q = torch.randn(1, heads, dim, dtype=att_config.dtype, device="cuda")
         k = torch.randn(1, page_size, kv_heads, dim, device="cuda").to(kv_dtype)

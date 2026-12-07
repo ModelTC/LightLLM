@@ -19,7 +19,12 @@ from lightllm.common.attention.backends.gdn.native.triton import (
     build_recurrent_decode_metadata,
 )
 from .. import KDAAttConfig, KDAAttInputs
-from ..utils import KDAPrefillMetadata, _conv_update, build_kda_prefill_metadata, run_triton_prefill
+from ..utils import (
+    KDAPrefillMetadata,
+    _conv_update,
+    build_kda_prefill_metadata,
+    run_triton_prefill,
+)
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -75,8 +80,19 @@ class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata
 
 class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, RecurrentDecodeMetadata, KDAAttInputs]):
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: KDAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
         self.dynamic_verify = build_info.dynamic_verify
 

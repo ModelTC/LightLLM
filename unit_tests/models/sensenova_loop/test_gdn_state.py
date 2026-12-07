@@ -8,8 +8,13 @@ from lightllm.common.attention.backends.gdn import GDNAttConfig
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import Qwen3NextTransformerLayerInfer
-from lightllm.models.sensenova_loop.config import get_loop_layer_indices, get_loop_layer_types
+from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
+    Qwen3NextTransformerLayerInfer,
+)
+from lightllm.models.sensenova_loop.config import (
+    get_loop_layer_indices,
+    get_loop_layer_types,
+)
 from lightllm.server.core.objs.start_args_type import StartArgs
 from unit_tests.common.attention.build_info import build_info
 
@@ -45,12 +50,13 @@ def test_gdn_decode_keeps_logical_layer_state(
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     # The GDN layers' attention: Triton prefill and decode over native state.
     att_config = GDNAttConfig(1, 2, 32, 32, 4, "silu", dtype, state_draft_capacity=mtp_step)
-    prefill_backend = selector.select(att_config, "prefill", "triton", build_info=build_info())
+    prefill_backend = selector.select(att_config, "prefill", "triton", build_info=build_info(), microbatch_index=0)
     decode_backend = selector.select(
         att_config,
         "decode",
         "triton",
         build_info=build_info(max_decode_rows_per_request=mtp_step + 1),
+        microbatch_index=0,
     )
     layout = ConvSSMStateConfig(layers, 1, 2, 32, 32, 3, dtype, torch.float32)
     resource = GDNState(layout, request_capacity=3, mtp_step=mtp_step, device=device)
@@ -82,7 +88,13 @@ def test_gdn_decode_keeps_logical_layer_state(
             conv[1].add_(1)
             q, k, v = mixed.split([32, 32, 64], dim=-1)
             rows = mixed.shape[0]
-            return q.view(rows, 1, 1, 32), k.view(rows, 1, 1, 32), v.view(rows, 1, 2, 32), a, b
+            return (
+                q.view(rows, 1, 1, 32),
+                k.view(rows, 1, 1, 32),
+                v.view(rows, 1, 2, 32),
+                a,
+                b,
+            )
 
         def conv_mtp(mixed, conv, *args, **kwargs):
             conv[1].add_(1)
@@ -95,9 +107,13 @@ def test_gdn_decode_keeps_logical_layer_state(
             return out, None
 
         monkeypatch.setattr(
-            "lightllm.common.attention.kernels.gdn.gdn_decode_pack.conv_pack_gdn_decode_inputs", conv_pack
+            "lightllm.common.attention.kernels.gdn.gdn_decode_pack.conv_pack_gdn_decode_inputs",
+            conv_pack,
         )
-        monkeypatch.setattr("lightllm.common.attention.kernels.gdn.causal_conv1d_mtp.causal_conv1d_update", conv_mtp)
+        monkeypatch.setattr(
+            "lightllm.common.attention.kernels.gdn.causal_conv1d_mtp.causal_conv1d_update",
+            conv_mtp,
+        )
         monkeypatch.setattr(
             "lightllm.common.attention.kernels.gdn.third_party_fla.ops.fused_recurrent."
             "fused_recurrent_gated_delta_rule",
@@ -116,7 +132,7 @@ def test_gdn_decode_keeps_logical_layer_state(
     infer.req_manager = SimpleNamespace(req_to_token_indexs=torch.zeros(3, 8, device=device, dtype=torch.int32))
     # The model layer resolves its state views and parameters by logical layer.
     layer = Qwen3NextTransformerLayerInfer.__new__(Qwen3NextTransformerLayerInfer)
-    layer.layer_num_, layer.tp_linear_num_v_heads, layer.linear_head_v_dim, layer.tp_linear_key_dim = (
+    (layer.layer_num_, layer.tp_linear_num_v_heads, layer.linear_head_v_dim, layer.tp_linear_key_dim,) = (
         logical_layer,
         2,
         32,
@@ -143,10 +159,15 @@ def test_gdn_decode_keeps_logical_layer_state(
     infer.b_seq_len = torch.ones_like(infer.b_req_idx)
     untouched = [i for i in range(len(layers)) if i != storage_layer]
     for _ in range(2):
-        before_conv, before_ssm = resource.conv_state.clone(), resource.ssm_state.clone()
+        before_conv, before_ssm = (
+            resource.conv_state.clone(),
+            resource.ssm_state.clone(),
+        )
         build_attention_states(decode_backend)
         inputs = layer._gdn_att_inputs(
-            torch.randn(infer.batch_size, mixed_dim, device=device, dtype=dtype), infer, weight
+            torch.randn(infer.batch_size, mixed_dim, device=device, dtype=dtype),
+            infer,
+            weight,
         )
         output = layer._gdn_attention(inputs, infer, prefill=False)
         assert torch.isfinite(output).all()

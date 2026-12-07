@@ -14,9 +14,14 @@ from lightllm.common.attention.manager import (
 from unit_tests.common.attention.build_info import build_info
 
 
-def init_backend(backend_cls, att_config, **capacities):
+def init_backend(backend_cls, att_config, *, microbatch_index: int = 0, **capacities):
     """A backend built with these capacities, as register_backends builds one."""
-    return backend_cls(role="main", att_config=att_config, build_info=build_info(**capacities))
+    return backend_cls(
+        role="main",
+        att_config=att_config,
+        build_info=build_info(**capacities),
+        microbatch_index=microbatch_index,
+    )
 
 
 def shared_workspace(backend, infer_state) -> Optional[torch.Tensor]:
@@ -47,7 +52,8 @@ class ModelAttentionRunner:
         if not hasattr(model, "att_state_manager"):
             model.att_state_role = "main"
             model.att_state_manager = SimpleNamespace(
-                get_full_attention_states=lambda role: (object(),), get_bounded_attention_states=lambda role: ()
+                get_full_attention_states=lambda role: (object(),),
+                get_bounded_attention_states=lambda role: (),
             )
         config = LayerAttentionConfig(prefill_config, decode_config)
         model.layers_infer = [SimpleNamespace(layer_num_=0, attention_config=lambda model: config)]
@@ -56,7 +62,7 @@ class ModelAttentionRunner:
         manager.finish_backend_registration()
         manager.init_shared_workspace()
         self.prefill_backend, self.decode_backend = (
-            manager.get_backend(model.att_state_role, phase, 0) for phase in ("prefill", "decode")
+            manager.get_backend(model.att_state_role, phase, 0, microbatch_index=0) for phase in ("prefill", "decode")
         )
 
     def prepare_att_metadata(self, infer_state) -> None:
@@ -69,7 +75,7 @@ class ModelAttentionRunner:
         model = self.model
         self._bind_attention_step(infer_state)
         self._bind_attention_step(infer_state1)
-        metadata, metadata1 = model.attention_backend_manager.create_microbatch_overlap_att_metadata(
+        (metadata, metadata1,) = model.attention_backend_manager.create_microbatch_overlap_att_metadata(
             infer_state=infer_state, infer_state1=infer_state1
         )
         infer_state.att_metadata = metadata
@@ -90,10 +96,21 @@ class ModelAttentionRunner:
         alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Run the layer's GQA attention in infer_state's phase with infer_state's attention metadata."""
-        backend = self.prefill_backend if infer_state.is_prefill else self.decode_backend
+        phase = "prefill" if infer_state.is_prefill else "decode"
+        backend = self.model.attention_backend_manager.get_backend(
+            self.model.att_state_role,
+            phase,
+            0,
+            microbatch_index=infer_state.microbatch_index,
+        )
         inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
-        return backend.forward(infer_state.att_metadata[backend.att_config], inputs, out=out, alloc_func=alloc_func)
+        return backend.forward(
+            infer_state.att_metadata[backend.att_config],
+            inputs,
+            out=out,
+            alloc_func=alloc_func,
+        )
 
 
 class LayerAttention:
@@ -106,7 +123,13 @@ class LayerAttention:
         configs = {"prefill": prefill_config, "decode": decode_config}
         info = build_info()
         self.backends = {
-            phase: selector.select(att_config=config, phase=phase, backend_name=name, build_info=info)
+            phase: selector.select(
+                att_config=config,
+                phase=phase,
+                backend_name=name,
+                build_info=info,
+                microbatch_index=0,
+            )
             for phase, config in configs.items()
         }
 
@@ -118,5 +141,13 @@ class LayerAttention:
         phase = "prefill" if infer_state.is_prefill else "decode"
         return self.backends[phase].create_att_metadata(infer_state)
 
-    def run(self, phase: str, att_metadata, att_inputs, *, out: torch.Tensor, alloc_func=torch.empty) -> torch.Tensor:
+    def run(
+        self,
+        phase: str,
+        att_metadata,
+        att_inputs,
+        *,
+        out: torch.Tensor,
+        alloc_func=torch.empty,
+    ) -> torch.Tensor:
         return self.backends[phase].forward(att_metadata, att_inputs, out=out, alloc_func=alloc_func)

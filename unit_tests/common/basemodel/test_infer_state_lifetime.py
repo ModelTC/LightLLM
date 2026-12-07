@@ -58,7 +58,7 @@ def _create_state(is_prefill):
         get_reused_buffer_bytes=lambda: 0,
     )
     phase = "prefill" if is_prefill else "decode"
-    runtime = _runtime({phase: {"group": backend}})
+    runtime = _runtime({phase: {0: {"group": backend}}})
     owner.att_metadata = runtime.create_att_metadata_by_group(owner)
     return owner
 
@@ -91,7 +91,11 @@ def test_infer_state_without_attention_builds_no_att_metadata():
     ("backend_cls", "config", "field"),
     [
         (TritonGQAPrefillBackend, GQAAttConfig(8, 2, 64, torch.bfloat16), "b_req_idx"),
-        (TritonMLAPrefillBackend, MLAPrefillAttConfig(8, 128, 64, 128, 0.125, torch.bfloat16), "b_seq_len"),
+        (
+            TritonMLAPrefillBackend,
+            MLAPrefillAttConfig(8, 128, 64, 128, 0.125, torch.bfloat16),
+            "b_seq_len",
+        ),
         (
             FA3SparseMLAPrefillBackend,
             SparseMLAAttConfig(8, 512, 0, 0.125, torch.bfloat16, kv_cache_format="fp8_group64_e8m0"),
@@ -105,8 +109,8 @@ def test_prefill_backend_state_outlives_step(no_cycle_gc, backend_cls, config, f
     owner.req_manager = SimpleNamespace(req_to_token_indexs=None)
     tensor = torch.arange(4)
     setattr(owner, field, tensor)
-    backend = backend_cls(role="main", att_config=config, build_info=build_info())
-    runtime = _runtime({"prefill": {backend.att_config: backend}})
+    backend = backend_cls(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
+    runtime = _runtime({"prefill": {0: {backend.att_config: backend}}})
     owner.att_metadata = runtime.create_att_metadata_by_group(owner)
     att_metadata = owner.att_metadata[backend.att_config]
     owner_ref = weakref.ref(owner)

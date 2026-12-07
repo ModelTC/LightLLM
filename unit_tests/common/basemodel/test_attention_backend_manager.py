@@ -6,7 +6,10 @@ import pytest
 import torch
 
 from lightllm.common.attention import selector
-from lightllm.common.attention.backend import DecodeAttentionBackend, PrefillAttentionBackend
+from lightllm.common.attention.backend import (
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig
 from lightllm.common.attention import manager as attention_backend_manager
 from lightllm.common.attention.manager import (
@@ -47,11 +50,13 @@ def fake_model(**args):
         tp_world_size_=1,
         is_mtp_draft_model=False,
         mtp_manager=SimpleNamespace(
-            get_decode_draft_step=lambda _: 0, get_decode_tokens_per_request=lambda is_draft: 1
+            get_decode_draft_step=lambda _: 0,
+            get_decode_tokens_per_request=lambda is_draft: 1,
         ),
         att_state_role="main",
         att_state_manager=SimpleNamespace(
-            get_full_attention_states=lambda role: (object(),), get_bounded_attention_states=lambda role: ()
+            get_full_attention_states=lambda role: (object(),),
+            get_bounded_attention_states=lambda role: (),
         ),
         layers_infer=[],
     )
@@ -79,16 +84,26 @@ def register_layers(model, *configs):
 
 
 def layer_backends(manager, role, layer_ids):
-    return [tuple(manager._layer_backends.get((role, phase, i)) for phase in selector.PHASES) for i in layer_ids]
+    return [tuple(manager._layer_backends.get((role, phase, 0, i)) for phase in selector.PHASES) for i in layer_ids]
 
 
 def backend_types(model, phase):
     groups = model.attention_backend_manager.group_backends[model.att_state_role][phase]
-    return tuple(type(backend) for backend in groups.values())
+    if not groups:
+        return ()
+    return tuple(type(backend) for backend in groups[0].values())
 
 
 def gqa(**fields) -> GQAAttConfig:
-    return GQAAttConfig(**{"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "dtype": torch.bfloat16, **fields})
+    return GQAAttConfig(
+        **{
+            "num_heads": 8,
+            "num_kv_heads": 2,
+            "head_dim": 64,
+            "dtype": torch.bfloat16,
+            **fields,
+        }
+    )
 
 
 def test_different_att_configs_build_separate_metadata(monkeypatch):
@@ -96,7 +111,10 @@ def test_different_att_configs_build_separate_metadata(monkeypatch):
     sliding_config = gqa(sliding_window=(511, 0))
     full_config = LayerAttentionConfig(gqa(head_dim=128), gqa(head_dim=128))
     sliding, full, again = register_layers(
-        model, LayerAttentionConfig(sliding_config, sliding_config), full_config, full_config
+        model,
+        LayerAttentionConfig(sliding_config, sliding_config),
+        full_config,
+        full_config,
     )
     assert full == again
     prepared_by = []
@@ -125,7 +143,10 @@ def test_different_att_configs_build_separate_metadata(monkeypatch):
 
 @pytest.mark.parametrize("prefill", [True, False])
 def test_layer_attention_state_belongs_to_its_microbatch(prefill):
-    model = fake_model()
+    model = fake_model(
+        enable_prefill_microbatch_overlap=prefill,
+        enable_decode_microbatch_overlap=not prefill,
+    )
     (layer,) = register_layers(model, LayerAttentionConfig(gqa(), gqa()))
     backend = layer[0 if prefill else 1]
     model.attention_backend_manager.finish_backend_registration()
@@ -145,14 +166,19 @@ def test_layer_attention_state_belongs_to_its_microbatch(prefill):
 def test_flashinfer_layers_with_different_head_dims_form_separate_groups():
     model = fake_model(llm_prefill_att_backend=["flashinfer"], llm_decode_att_backend=["flashinfer"])
     register_layers(
-        model, LayerAttentionConfig(gqa(), gqa()), LayerAttentionConfig(gqa(head_dim=128), gqa(head_dim=128))
+        model,
+        LayerAttentionConfig(gqa(), gqa()),
+        LayerAttentionConfig(gqa(head_dim=128), gqa(head_dim=128)),
     )
     assert all(len(backend_types(model, phase)) == 2 for phase in selector.PHASES)
 
 
 @pytest.mark.parametrize("backend", ["flashinfer", "fa3", "triton"])
 def test_mla_layers_with_different_scales_form_separate_groups(backend):
-    from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
+    from lightllm.common.attention.backends.mla import (
+        MLADecodeAttConfig,
+        MLAPrefillAttConfig,
+    )
 
     def mla(scale):
         common = dict(num_heads=16, qk_rope_head_dim=64, softmax_scale=scale, dtype=torch.bfloat16)
@@ -168,26 +194,47 @@ def test_mla_layers_with_different_scales_form_separate_groups(backend):
 
 def test_sparse_mla_metadata_follow_the_layer_selection():
     from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend
-    from lightllm.common.attention.backends.sparse_mla.flashmla import FP8SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.fa3 import (
+        FA3SparseMLADecodeBackend,
+    )
+    from lightllm.common.attention.backends.sparse_mla.flashmla import (
+        FP8SparseMLADecodeBackend,
+    )
 
     def config(**fields):
-        fields = {"num_heads": 64, "kv_lora_rank": 512, "qk_rope_head_dim": 0, "softmax_scale": 0.1, **fields}
+        fields = {
+            "num_heads": 64,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 0,
+            "softmax_scale": 0.1,
+            **fields,
+        }
         return SparseMLAAttConfig(dtype=torch.bfloat16, **fields)
 
     with pytest.raises(NotImplementedError, match="topk"):
-        FA3SparseMLADecodeBackend(role="main", att_config=config(), build_info=build_info())
+        FA3SparseMLADecodeBackend(
+            role="main",
+            att_config=config(),
+            build_info=build_info(),
+            microbatch_index=0,
+        )
     # 2048 pooled entries plus at most three kpool remainder entries bound the direct decode window.
     fp8 = dict(kv_cache_format="fp8_group64_e8m0", topk=2048)
     assert (
         FP8SparseMLADecodeBackend(
-            role="main", att_config=config(kpool=4, **fp8), build_info=build_info()
+            role="main",
+            att_config=config(kpool=4, **fp8),
+            build_info=build_info(),
+            microbatch_index=0,
         ).direct_decode_topk_bound
         == 2051
     )
     assert (
         FP8SparseMLADecodeBackend(
-            role="main", att_config=config(kpool=1, **fp8), build_info=build_info()
+            role="main",
+            att_config=config(kpool=1, **fp8),
+            build_info=build_info(),
+            microbatch_index=0,
         ).direct_decode_topk_bound
         is None
     )
@@ -208,9 +255,13 @@ def test_layer_family_selects_its_command_line_argument():
 def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefill_kernel):
     from lightllm.common.attention.backends.kda import KDAAttConfig
     from lightllm.common.attention.backends.kda.native import flashkda as kda_flashkda
-    from lightllm.common.attention.backends.kda.native.flashkda import FlashKDAPrefillBackend
+    from lightllm.common.attention.backends.kda.native.flashkda import (
+        FlashKDAPrefillBackend,
+    )
     from lightllm.common.attention.backends.kda.native.triton import KDAPrefillBackend
-    from lightllm.common.attention.backends.kda.replay.triton import ReplayKDAPrefillBackend
+    from lightllm.common.attention.backends.kda.replay.triton import (
+        ReplayKDAPrefillBackend,
+    )
 
     loaded = []
     monkeypatch.setattr(kda_flashkda, "import_flash_kda_fwd", lambda: loaded.append("fwd") or "fwd")
@@ -263,8 +314,13 @@ def fake_backend(backend_name, *, sync=False):
 
     class Backend(base):
         # --- 构造函数 ---
-        def __init__(self, role: str, att_config, build_info):
-            super().__init__(role=role, att_config=att_config, build_info=build_info)
+        def __init__(self, role: str, microbatch_index: int, att_config, build_info):
+            super().__init__(
+                role=role,
+                microbatch_index=microbatch_index,
+                att_config=att_config,
+                build_info=build_info,
+            )
             created.append((backend_name, self.att_config.key))
             self.prepared_batches = []
 
@@ -297,7 +353,7 @@ def test_concrete_backend_records_its_role():
         def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
             return out
 
-    backend = Ready(role="main", att_config=object(), build_info=build_info())
+    backend = Ready(role="main", att_config=object(), build_info=build_info(), microbatch_index=0)
     assert isinstance(backend, PrefillAttentionBackend)
     assert backend.role == "main"
     assert backend.requires_cpu_cache_sync is False
@@ -306,7 +362,10 @@ def test_concrete_backend_records_its_role():
 @pytest.fixture
 def model_with_fake_backends(monkeypatch):
     created.clear()
-    backend_paths = {"prefill": {"fake": (f"{__name__}:FakePrefill",)}, "decode": {"fake": (f"{__name__}:FakeDecode",)}}
+    backend_paths = {
+        "prefill": {"fake": (f"{__name__}:FakePrefill",)},
+        "decode": {"fake": (f"{__name__}:FakeDecode",)},
+    }
     monkeypatch.setitem(selector._REGISTRY, FakeConfig, selector.Family("fake", backend_paths))
     return fake_model(llm_prefill_att_backend=["fake"], llm_decode_att_backend=["fake"])
 
@@ -314,7 +373,11 @@ def model_with_fake_backends(monkeypatch):
 def step(prefill: bool, batch_size: int = 2) -> InferStateInfo:
     state = InferStateInfo()
     state.is_prefill = prefill
-    state.batch_size, state.total_token_num, state.max_kv_seq_len = batch_size, 4 * batch_size, 4
+    state.batch_size, state.total_token_num, state.max_kv_seq_len = (
+        batch_size,
+        4 * batch_size,
+        4,
+    )
     state.b_req_idx = torch.arange(batch_size, dtype=torch.int32)
     state.b_seq_len = torch.full((batch_size,), 4, dtype=torch.int32)
     state.req_manager = SimpleNamespace(req_to_token_indexs=torch.zeros(batch_size, 8, dtype=torch.int32))
@@ -323,12 +386,16 @@ def step(prefill: bool, batch_size: int = 2) -> InferStateInfo:
 
 def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
     model = model_with_fake_backends
+    model.args.enable_decode_microbatch_overlap = True
     (first_prefill, first_decode), (second_prefill, second_decode) = register_layers(
         model,
         LayerAttentionConfig(FakeConfig(key=1), FakeConfig(key=1)),
         LayerAttentionConfig(FakeConfig(key=2), FakeConfig(key=1, other=2)),
     )
+    # Decode overlap registers a second instance of each decode config. Prefill stays one.
     assert sorted(created) == [
+        ("fake_decode", 1),
+        ("fake_decode", 1),
         ("fake_decode", 1),
         ("fake_decode", 1),
         ("fake_prefill", 1),
@@ -343,10 +410,15 @@ def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
     assert sorted(created) == [
         ("fake_decode", 1),
         ("fake_decode", 1),
+        ("fake_decode", 1),
+        ("fake_decode", 1),
         ("fake_prefill", 1),
         ("fake_prefill", 2),
     ]
-    assert set(prefill.att_metadata) == {first_prefill.att_config, second_prefill.att_config}
+    assert set(prefill.att_metadata) == {
+        first_prefill.att_config,
+        second_prefill.att_config,
+    }
     assert prefill.att_metadata[first_prefill.att_config] is not prefill.att_metadata[second_prefill.att_config]
     # Every group's backend saw the same batch, built once for the step.
     batches = {id(args.batch) for args in prefill.att_metadata.values()}
@@ -365,6 +437,8 @@ def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
     assert decode.att_metadata[first_decode.att_config] is first_metadata
     assert first_metadata.batch.batch_size == 2
     assert sorted(created) == [
+        ("fake_decode", 1),
+        ("fake_decode", 1),
         ("fake_decode", 1),
         ("fake_decode", 1),
         ("fake_prefill", 1),
@@ -405,6 +479,30 @@ def test_identical_configs_share_one_backend():
         assert [backend.__name__ for backend in backend_types(model, phase)] == [f"TritonGQA{phase.title()}Backend"]
 
 
+def test_overlap_registers_one_backend_per_microbatch():
+    config = LayerAttentionConfig(gqa(), gqa())
+    main = fake_model(enable_decode_microbatch_overlap=True)
+    register_layers(main, config)
+    manager = main.attention_backend_manager
+    draft = fake_model(enable_decode_microbatch_overlap=True)
+    draft.att_state_role, draft.is_mtp_draft_model = "draft0", True
+    draft.layers_infer = [ConfigLayer(0, config)]
+    register_model(draft, manager)
+    manager.finish_backend_registration()
+    decode0 = manager.get_backend("main", "decode", 0, microbatch_index=0)
+    decode1 = manager.get_backend("main", "decode", 0, microbatch_index=1)
+    assert decode0 is not decode1
+    assert (decode0.microbatch_index, decode1.microbatch_index) == (0, 1)
+    assert decode0.att_config == decode1.att_config
+    assert manager.get_backend("main", "prefill", 0, microbatch_index=0).microbatch_index == 0
+    with pytest.raises(KeyError):
+        manager.get_backend("main", "prefill", 0, microbatch_index=1)
+
+    assert manager.get_backend("draft0", "decode", 0, microbatch_index=0).microbatch_index == 0
+    with pytest.raises(KeyError):
+        manager.get_backend("draft0", "decode", 0, microbatch_index=1)
+
+
 def test_models_without_layers_build_no_att_state(model_with_fake_backends):
     state = step(prefill=True)
     manager = register_model(model_with_fake_backends)
@@ -427,8 +525,8 @@ def test_roles_share_the_manager_but_not_backend_instances():
     with pytest.raises(RuntimeError, match="already registered"):
         manager.register_backends(draft)
     manager.finish_backend_registration()
-    assert manager.get_backend("main", "decode", 0) is main_decode
-    assert manager.get_backend("draft0", "decode", 0) is draft_decode
+    assert manager.get_backend("main", "decode", 0, microbatch_index=0) is main_decode
+    assert manager.get_backend("draft0", "decode", 0, microbatch_index=0) is draft_decode
     with pytest.raises(RuntimeError, match="already finished"):
         manager.register_backends(draft)
     manager.init_shared_workspace()
@@ -442,7 +540,11 @@ def test_roles_share_the_manager_but_not_backend_instances():
 @pytest.mark.parametrize(
     "kv_type, scales, expected",
     [
-        ("None", None, dict(kv_quant=None, kv_quant_group_size=None, has_q_scale=False)),
+        (
+            "None",
+            None,
+            dict(kv_quant=None, kv_quant_group_size=None, has_q_scale=False),
+        ),
         (
             "int8kv",
             GQAKVScales(torch.ones(4, 2, 8), torch.ones(4, 2, 8)),
@@ -485,7 +587,9 @@ def test_kv_quant_fields_reject_mismatched_caches():
 
 def test_decode_page_table_is_a_view_of_the_reused_buffer():
     from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend
-    from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQADecodeBackend
+    from lightllm.common.attention.backends.gqa.flashinfer import (
+        FlashInferGQADecodeBackend,
+    )
 
     manager = AttentionBackendManager()
     manager.finish_backend_registration()
@@ -544,7 +648,11 @@ def test_fa3_decode_page_tables_are_cut_from_the_reused_buffer(monkeypatch):
     assert other.data_ptr() != view.data_ptr()
     with pytest.raises(RuntimeError, match="batch size"):
         backend.create_att_metadata(
-            decode_step(rows=capacities["max_decode_rows"] + 1, max_kv_len=16, microbatch_index=0)
+            decode_step(
+                rows=capacities["max_decode_rows"] + 1,
+                max_kv_len=16,
+                microbatch_index=0,
+            )
         )
     with pytest.raises(RuntimeError, match="max KV sequence length"):
         backend.create_att_metadata(decode_step(rows=1, max_kv_len=capacities["max_seq_len"] + 1, microbatch_index=0))
@@ -563,10 +671,18 @@ class FakeState:
 
 
 def llama_layer():
-    from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
+    from lightllm.models.llama.layer_infer.transformer_layer_infer import (
+        LlamaTransformerLayerInfer,
+    )
 
     return LlamaTransformerLayerInfer(
-        3, {"rms_norm_eps": 1e-6, "num_attention_heads": 8, "num_key_value_heads": 2, "hidden_size": 512}
+        3,
+        {
+            "rms_norm_eps": 1e-6,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "hidden_size": 512,
+        },
     )
 
 
@@ -593,11 +709,19 @@ def test_llama_layer_creates_its_attention_from_its_cache(runtime_start_args):
 
 
 def test_only_prefill_attends_inside_image_spans(runtime_start_args):
-    from lightllm.models.neo_chat.layer_infer.transformer_layer_infer import NeoChatTransformerLayerInfer
+    from lightllm.models.neo_chat.layer_infer.transformer_layer_infer import (
+        NeoChatTransformerLayerInfer,
+    )
 
     layer = NeoChatTransformerLayerInfer(
         3,
-        {"rms_norm_eps": 1e-6, "num_attention_heads": 8, "num_key_value_heads": 2, "hidden_size": 512, "head_dim": 64},
+        {
+            "rms_norm_eps": 1e-6,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "hidden_size": 512,
+            "head_dim": 64,
+        },
     )
     model = model_with_state(FakeState())
     assert layer.attention_config(model) == LayerAttentionConfig(gqa(bidirectional_image_spans=True), gqa())
@@ -636,7 +760,8 @@ def test_models_with_attention_states_create_their_layers_attention():
         layer.layer_num_ = i
     states = [object()]
     model.att_state_manager = SimpleNamespace(
-        get_full_attention_states=lambda role: tuple(states), get_bounded_attention_states=lambda role: ()
+        get_full_attention_states=lambda role: tuple(states),
+        get_bounded_attention_states=lambda role: (),
     )
     manager = model.attention_backend_manager = AttentionBackendManager()
 
@@ -655,11 +780,14 @@ def test_models_with_attention_states_create_their_layers_attention():
 
 
 @pytest.mark.parametrize(
-    "ssm_state_mode, decode", [("native", "TritonGDNDecodeBackend"), ("replay", "ReplayGDNDecodeBackend")]
+    "ssm_state_mode, decode",
+    [("native", "TritonGDNDecodeBackend"), ("replay", "ReplayGDNDecodeBackend")],
 )
 def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_start_args, ssm_state_mode, decode):
     from lightllm.common.attention.backends.gdn import GDNAttConfig
-    from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import Qwen3NextTransformerLayerInfer
+    from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
+        Qwen3NextTransformerLayerInfer,
+    )
 
     net = {
         "rms_norm_eps": 1e-6,
@@ -676,12 +804,23 @@ def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_st
     }
     # Linear attention follows the second value of the backend arguments.
     model = model_with_state(
-        FakeState(), llm_prefill_att_backend=["triton", "triton"], mtp_step=1, ssm_state_mode=ssm_state_mode
+        FakeState(),
+        llm_prefill_att_backend=["triton", "triton"],
+        mtp_step=1,
+        ssm_state_mode=ssm_state_mode,
     )
     model.layers_infer = [Qwen3NextTransformerLayerInfer(i, net) for i in range(2)]
     ((linear_prefill, linear_decode),) = layer_backends(register_model(model), "draft0", [0])
     expected = GDNAttConfig(
-        2, 4, 64, 64, 4, "silu", torch.bfloat16, state_draft_capacity=1, use_ssm_replay=ssm_state_mode == "replay"
+        2,
+        4,
+        64,
+        64,
+        4,
+        "silu",
+        torch.bfloat16,
+        state_draft_capacity=1,
+        use_ssm_replay=ssm_state_mode == "replay",
     )
     assert linear_prefill.att_config == linear_decode.att_config == expected
     assert {backend.__name__ for backend in backend_types(model, "decode")} == {

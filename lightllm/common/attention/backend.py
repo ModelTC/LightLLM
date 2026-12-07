@@ -15,11 +15,12 @@ Each type is named for how long it lives:
   Backends that prepare page tables, recurrent indices or wrappers keep them in their metadata.
 - AttInputs: the tensors of one attention call.
 
-In each phase, layers with the same AttConfig share one backend. A prefill backend is a
+In each phase, layers with the same AttConfig and microbatch share one backend. A prefill backend is a
 PrefillAttentionBackend and a decode backend is a DecodeAttentionBackend; the class is the phase.
-AttentionBuildInfo is the information already fixed when that instance is built, and the constructor
-also records the model role the instance serves. A backend copies the build values it uses and does
-not keep the object. The instance creates the step's metadata and keeps the storage CUDA graphs read.
+AttentionBuildInfo is the information already fixed when that instance is built. The constructor also
+records the model role and the microbatch index this instance serves. A backend copies the build
+values it uses and does not keep the object. The instance creates the step's metadata and keeps the
+storage CUDA graphs read.
 
 Attention metadata is built every step, including CUDA graph replay steps. The caller writes the KV cache
 before attention and passes the attention metadata explicitly rather than through a global forward context.
@@ -66,11 +67,19 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     """Prepare shared metadata once per step and run one attention call."""
 
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: AttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
         self.check_att_config_supported(role, att_config, build_info)
         self.att_config = att_config
         # main, or draft0 .. draft35. One instance serves one model role.
         self.role = role
+        # 0 is the unsplit batch. Overlap builds a second instance at 1.
+        self.microbatch_index = microbatch_index
 
     # --- 属性 ---
 
@@ -91,9 +100,9 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     def get_reused_buffer_bytes(self) -> int:
         """Bytes of the reused buffer written once and read by every layer of this backend, or 0.
 
-        This is the largest reused block this backend needs, including microbatches that are
-        alive together. The manager sums these within one role and phase, then keeps the largest
-        of those sums.
+        This is the one cut alloc_reused_bytes takes while this instance builds a step. Overlap
+        registers a second instance for the other microbatch; the manager sums every instance in
+        the role and phase, then keeps the largest of those sums.
         """
         return 0
 

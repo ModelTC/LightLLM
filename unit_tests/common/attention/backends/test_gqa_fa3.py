@@ -7,9 +7,19 @@ import torch
 
 from lightllm.common.attention.manager import AttentionBackendManager
 
-from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
-from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend, FA3GQAPrefillBackend
+from unit_tests.common.attention.backends.step_fixture import (
+    configure_infer_state,
+    make_infer_state,
+)
+from lightllm.common.attention.backends.gqa import (
+    GQAKVScales,
+    GQAAttConfig,
+    GQAAttInputs,
+)
+from lightllm.common.attention.backends.gqa.fa3 import (
+    FA3GQADecodeBackend,
+    FA3GQAPrefillBackend,
+)
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.sgl_utils import flash_attn_with_kvcache
@@ -20,7 +30,8 @@ from unit_tests.common.attention.build_info import build_info
 pytestmark = [
     pytest.mark.usefixtures("runtime_start_args"),
     pytest.mark.skipif(
-        not torch.cuda.is_available() or flash_attn_with_kvcache is None, reason="FA3 (sgl_kernel) is required"
+        not torch.cuda.is_available() or flash_attn_with_kvcache is None,
+        reason="FA3 (sgl_kernel) is required",
     ),
 ]
 PAD = 7  # padding request id; its token-map row is valid but its output is ignored
@@ -55,7 +66,12 @@ def reference(q, k, v, token_map, rows, *, causal=True, window=(-1, -1), sinks=N
 
 def paged_token_map(requests: int, page_size: int, seed: int) -> torch.Tensor:
     generator = torch.Generator(device="cuda").manual_seed(seed)
-    pages = torch.randperm(requests * 512 // page_size, device="cuda", dtype=torch.int32, generator=generator)
+    pages = torch.randperm(
+        requests * 512 // page_size,
+        device="cuda",
+        dtype=torch.int32,
+        generator=generator,
+    )
     pages = pages.view(requests, -1)
     return (pages[:, :, None] * page_size + torch.arange(page_size, device="cuda")).reshape(requests, 512)
 
@@ -91,7 +107,10 @@ def make_fp8_cache(kv_heads, seed):
     kv = torch.randn(8 * 512, 2, kv_heads, 64, device="cuda", generator=generator)
     # Per-head scales differ between heads and between K and V; |kv| / scale stays inside E4M3's 448.
     scales = torch.stack(
-        (torch.linspace(0.02, 0.025, kv_heads, device="cuda"), torch.linspace(0.04, 0.045, kv_heads, device="cuda"))
+        (
+            torch.linspace(0.02, 0.025, kv_heads, device="cuda"),
+            torch.linspace(0.04, 0.045, kv_heads, device="cuda"),
+        )
     )
     encoded = (kv / scales[None, :, :, None]).to(torch.float8_e4m3fn)
     decoded = encoded.float() * scales[None, :, :, None]
@@ -125,12 +144,17 @@ def fp8_round_q(q, kv_heads, groups, static_scale=None):
 
 @pytest.mark.parametrize("page_size", [1, 16])
 @pytest.mark.parametrize(
-    "causal,window,sinks", [(True, (-1, -1), False), (True, (15, 0), True), (False, (6, 6), False)]
+    "causal,window,sinks",
+    [(True, (-1, -1), False), (True, (15, 0), True), (False, (6, 6), False)],
 )
 @pytest.mark.parametrize("cached", [False, True])
 def test_prefill(page_size, causal, window, sinks, cached):
     dtype, q_heads, kv_heads = torch.bfloat16, 8, 2
-    lengths, ready, req_ids = [33, 9, 259], ([16, 5, 128] if cached else [0, 0, 0]), [2, 0, 1]
+    lengths, ready, req_ids = (
+        [33, 9, 259],
+        ([16, 5, 128] if cached else [0, 0, 0]),
+        [2, 0, 1],
+    )
     token_map = paged_token_map(8, page_size, seed=0)
     kv, k, v = make_cache(kv_heads, dtype, seed=1)
     before = kv.clone()
@@ -146,14 +170,30 @@ def test_prefill(page_size, causal, window, sinks, cached):
         causal=causal,
         has_sinks=sinks,
     )
-    batch = make_batch(token_map, req_ids, lengths, query_lengths, b_ready_cache_len=torch.tensor(ready).cuda())
-    backend = FA3GQAPrefillBackend(role="main", att_config=att_config, build_info=build_info(page_size=page_size))
+    batch = make_batch(
+        token_map,
+        req_ids,
+        lengths,
+        query_lengths,
+        b_ready_cache_len=torch.tensor(ready).cuda(),
+    )
+    backend = FA3GQAPrefillBackend(
+        role="main",
+        att_config=att_config,
+        build_info=build_info(page_size=page_size),
+        microbatch_index=0,
+    )
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
     out = torch.empty_like(q)
     assert (
-        backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, sink_logits=sink_logits), out=out) is out
+        backend.forward(
+            att_metadata,
+            GQAAttInputs(q=q, k_cache=k, v_cache=v, sink_logits=sink_logits),
+            out=out,
+        )
+        is out
     )
     rows = [(r, pos + 1, n) for r, n, c in zip(req_ids, lengths, ready) for pos in range(c, n)]
     expected = reference(q, k, v, token_map, rows, causal=causal, window=window, sinks=sink_logits)
@@ -179,15 +219,24 @@ def test_fp8_prefill(static_q):
         kv_quant="fp8_per_head",
         has_q_scale=static_q,
     )
-    batch = make_batch(token_map, req_ids, lengths, query_lengths, b_ready_cache_len=torch.tensor(ready).cuda())
-    backend = FA3GQAPrefillBackend(role="main", att_config=att_config, build_info=build_info())
+    batch = make_batch(
+        token_map,
+        req_ids,
+        lengths,
+        query_lengths,
+        b_ready_cache_len=torch.tensor(ready).cuda(),
+    )
+    backend = FA3GQAPrefillBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
     assert att_metadata.page_size == 1, "an FP8 cache runs with single-token pages"
     out = torch.empty_like(q)
     att_inputs = GQAAttInputs(
-        q=q, k_cache=k, v_cache=v, kv_scales=GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale)
+        q=q,
+        k_cache=k,
+        v_cache=v,
+        kv_scales=GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale),
     )
     assert backend.forward(att_metadata, att_inputs, out=out) is out
     # Dynamic q scales are per prefill request.
@@ -240,21 +289,35 @@ def test_decode_layouts(layout, sinks, page_size):
     kv, k, v = make_cache(kv_heads, dtype, seed=3)
     q = torch.randn(len(req_ids), q_heads, 64, device="cuda", dtype=dtype)
     sink_logits = torch.randn(q_heads, device="cuda", dtype=dtype) if sinks else None
-    att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype, has_sinks=sinks)
+    att_config = GQAAttConfig(
+        num_heads=q_heads,
+        num_kv_heads=kv_heads,
+        head_dim=64,
+        dtype=dtype,
+        has_sinks=sinks,
+    )
     batch = make_batch(token_map, req_ids, lengths)
     backend = FA3GQADecodeBackend(
         role="main",
         att_config=att_config,
         build_info=build_info(
-            page_size=page_size, max_decode_rows_per_request=rows_per_request, dynamic_verify=dynamic
+            page_size=page_size,
+            max_decode_rows_per_request=rows_per_request,
+            dynamic_verify=dynamic,
         ),
+        microbatch_index=0,
     )
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
     out = torch.empty_like(q)
     assert (
-        backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, sink_logits=sink_logits), out=out) is out
+        backend.forward(
+            att_metadata,
+            GQAAttInputs(q=q, k_cache=k, v_cache=v, sink_logits=sink_logits),
+            out=out,
+        )
+        is out
     )
     keep = [i for i, r in enumerate(req_ids) if r != PAD]
     expected = reference(q, k, v, token_map, decode_rows(req_ids, lengths, True), sinks=sink_logits)
@@ -273,15 +336,23 @@ def test_decode_non_causal(layout, window):
     generator = torch.Generator(device="cuda").manual_seed(4)
     q = torch.randn(len(req_ids), q_heads, 64, device="cuda", dtype=dtype, generator=generator)
     att_config = GQAAttConfig(
-        num_heads=q_heads, num_kv_heads=kv_heads, head_dim=64, dtype=dtype, causal=False, sliding_window=window
+        num_heads=q_heads,
+        num_kv_heads=kv_heads,
+        head_dim=64,
+        dtype=dtype,
+        causal=False,
+        sliding_window=window,
     )
     batch = make_batch(token_map, req_ids, lengths)
     backend = FA3GQADecodeBackend(
         role="main",
         att_config=att_config,
         build_info=build_info(
-            page_size=page_size, max_decode_rows_per_request=rows_per_request, dynamic_verify=dynamic
+            page_size=page_size,
+            max_decode_rows_per_request=rows_per_request,
+            dynamic_verify=dynamic,
         ),
+        microbatch_index=0,
     )
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
@@ -289,7 +360,15 @@ def test_decode_non_causal(layout, window):
     out = torch.empty_like(q)
     backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out)
     keep = [i for i, r in enumerate(req_ids) if r != PAD]
-    expected = reference(q, k, v, token_map, decode_rows(req_ids, lengths, False), causal=False, window=window)
+    expected = reference(
+        q,
+        k,
+        v,
+        token_map,
+        decode_rows(req_ids, lengths, False),
+        causal=False,
+        window=window,
+    )
     torch.testing.assert_close(out[keep].float(), expected[keep], atol=0.02, rtol=0.02)
 
 
@@ -316,6 +395,7 @@ def test_fp8_decode_layouts(layout, static_q):
         role="main",
         att_config=att_config,
         build_info=build_info(max_decode_rows_per_request=rows_per_request, dynamic_verify=dynamic),
+        microbatch_index=0,
     )
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
@@ -323,7 +403,10 @@ def test_fp8_decode_layouts(layout, static_q):
     assert att_metadata.page_size == 1, "an FP8 cache runs with single-token pages"
     out = torch.empty_like(q)
     att_inputs = GQAAttInputs(
-        q=q, k_cache=k, v_cache=v, kv_scales=GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale)
+        q=q,
+        k_cache=k,
+        v_cache=v,
+        kv_scales=GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale),
     )
     assert backend.forward(att_metadata, att_inputs, out=out) is out
     q_ref = fp8_round_q(q, kv_heads, decode_groups(req_ids, rows_per_request, dynamic), q_scale)
@@ -338,6 +421,7 @@ def test_decode_reuses_the_page_table_per_microbatch():
         role="main",
         att_config=GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16),
         build_info=build_info(page_size=16, max_decode_rows_per_request=2, graph_max_kv_seq_len=512),
+        microbatch_index=0,
     )
     manager = AttentionBackendManager()
     req_ids = [2, 2, 0, 0]
@@ -373,6 +457,7 @@ def test_backend_rejects_unsupported_specs():
             role="main",
             att_config=GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=512, dtype=torch.bfloat16),
             build_info=build_info(),
+            microbatch_index=0,
         )
 
 
@@ -385,7 +470,11 @@ def start_args(monkeypatch):
 
     def configure(overlap: bool, **overrides) -> None:
         args = {f.name: getattr(StartArgs(), f.name) for f in dataclasses.fields(StartArgs)}
-        args.update(enable_decode_microbatch_overlap=overlap, enable_torch_memory_saver=False, **overrides)
+        args.update(
+            enable_decode_microbatch_overlap=overlap,
+            enable_torch_memory_saver=False,
+            **overrides,
+        )
         monkeypatch.setenv("LIGHTLLM_START_ARGS", json.dumps(args))
         get_env_start_args.cache_clear()
         return args
@@ -402,9 +491,18 @@ class _Model:
     """The model fields used during attention initialization; its layers run FA3."""
 
     def __init__(self, args, page_size: int, rows_per_request: int) -> None:
-        backends = {"llm_prefill_att_backend": ["fa3"], "llm_decode_att_backend": ["fa3"]}
+        backends = {
+            "llm_prefill_att_backend": ["fa3"],
+            "llm_decode_att_backend": ["fa3"],
+        }
         self.args = SimpleNamespace(
-            **{**args, **backends, "page_size": page_size, "running_max_req_size": 4, "mtp_step": 1}
+            **{
+                **args,
+                **backends,
+                "page_size": page_size,
+                "running_max_req_size": 4,
+                "mtp_step": 1,
+            }
         )
         self.graph_max_batch_size = 4
         self.max_seq_length = self.graph_max_len_in_batch = 512
@@ -439,23 +537,44 @@ class _Microbatch:
         self.token_map = paged_token_map(8, page_size, seed)
         _, self.k, self.v = make_cache(2, torch.bfloat16, seed)
         generator = torch.Generator(device="cuda").manual_seed(seed)
-        self.q = torch.randn(len(req_ids), 8, 64, device="cuda", dtype=torch.bfloat16, generator=generator)
+        self.q = torch.randn(
+            len(req_ids),
+            8,
+            64,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
 
     def state(self, lengths, microbatch_index, *, capture=False, replay=False):
         return _decode_state(
-            self.runner, self.token_map, self.req_ids, lengths, microbatch_index, capture=capture, replay=replay
+            self.runner,
+            self.token_map,
+            self.req_ids,
+            lengths,
+            microbatch_index,
+            capture=capture,
+            replay=replay,
         )
 
     def forward(self, state):
         return self.runner.run_gqa(state, self.q, self.k, self.v)
 
     def check(self, actual, lengths):
-        expected = reference(self.q, self.k, self.v, self.token_map, decode_rows(self.req_ids, lengths, True))
+        expected = reference(
+            self.q,
+            self.k,
+            self.v,
+            self.token_map,
+            decode_rows(self.req_ids, lengths, True),
+        )
         torch.testing.assert_close(actual.float(), expected, atol=0.02, rtol=0.02)
 
 
 @pytest.mark.parametrize(
-    "overlap,rows_per_request", [(False, 1), (True, 1), (False, 2)], ids=["normal", "overlap", "fixed_mtp"]
+    "overlap,rows_per_request",
+    [(False, 1), (True, 1), (False, 2)],
+    ids=["normal", "overlap", "fixed_mtp"],
 )
 def test_layer_group_replays_through_cuda_graph(start_args, overlap, rows_per_request):
     from lightllm.common.basemodel.cuda_graph import CudaGraph
@@ -465,18 +584,40 @@ def test_layer_group_replays_through_cuda_graph(start_args, overlap, rows_per_re
     runner = ModelAttentionRunner(_Model(args, 16, rows_per_request), config, config)
     graph = CudaGraph(4, 4, 4, max_batch_size=4, max_len_in_batch=512)
     if rows_per_request == 2:
-        req_ids, steps = [2, 2, 0, 0], [(33, 34, 9, 10), (299, 300, 63, 64), (1, 2, 511, 512)]
+        req_ids, steps = [2, 2, 0, 0], [
+            (33, 34, 9, 10),
+            (299, 300, 63, 64),
+            (1, 2, 511, 512),
+        ]
     else:
-        req_ids, steps = [2, 0, 1, 3], [(34, 10, 260, 3), (300, 512, 2, 77), (1, 1, 1, 1)]
+        req_ids, steps = [2, 0, 1, 3], [
+            (34, 10, 260, 3),
+            (300, 512, 2, 77),
+            (1, 1, 1, 1),
+        ]
     mbs = [_Microbatch(runner, 16, req_ids, seed) for seed in (5, 6)]
     if overlap:
 
         def pair(lengths0, lengths1, *, capture=False, replay=False):
             s0 = _decode_state(
-                runner, mbs[0].token_map, mbs[0].req_ids, lengths0, 0, capture=capture, replay=replay, attach=False
+                runner,
+                mbs[0].token_map,
+                mbs[0].req_ids,
+                lengths0,
+                0,
+                capture=capture,
+                replay=replay,
+                attach=False,
             )
             s1 = _decode_state(
-                runner, mbs[1].token_map, mbs[1].req_ids, lengths1, 1, capture=capture, replay=replay, attach=False
+                runner,
+                mbs[1].token_map,
+                mbs[1].req_ids,
+                lengths1,
+                1,
+                capture=capture,
+                replay=replay,
+                attach=False,
             )
             runner.prepare_overlap_att_metadata(s0, s1)
             return s0, s1

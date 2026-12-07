@@ -7,8 +7,13 @@ import pytest
 import torch
 
 from lightllm.common.attention.backends.gdn import GDNAttConfig, GDNAttInputs
-from lightllm.common.attention.backends.gdn.native.flashqla import FlashQLAGDNPrefillBackend
-from lightllm.common.attention.backends.gdn.native.triton import TritonGDNDecodeBackend, TritonGDNPrefillBackend
+from lightllm.common.attention.backends.gdn.native.flashqla import (
+    FlashQLAGDNPrefillBackend,
+)
+from lightllm.common.attention.backends.gdn.native.triton import (
+    TritonGDNDecodeBackend,
+    TritonGDNPrefillBackend,
+)
 from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend
 from unit_tests.common.attention.build_info import build_info
 from unit_tests.common.attention.backends.linear_ref import (
@@ -37,7 +42,14 @@ class GDNFamily:
         self.shape = shape or GDNShape()
         s = self.shape
         self.config = GDNAttConfig(
-            s.hk, s.hv, s.dk, s.dv, s.width, "silu", torch.bfloat16, state_draft_capacity=mtp_step
+            s.hk,
+            s.hv,
+            s.dk,
+            s.dv,
+            s.width,
+            "silu",
+            torch.bfloat16,
+            state_draft_capacity=mtp_step,
         )
         self.params = {
             "conv_weight": torch.randn(s.conv_channels, s.width, device="cuda").mul_(0.3).bfloat16(),
@@ -47,7 +59,10 @@ class GDNFamily:
         self.token_fn = partial(gdn_token, s, self.params)
 
     def make_state(self, *, replay, mtp_step):
-        from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, create_gdn_state
+        from lightllm.common.attention_state.bounded_att import (
+            ConvSSMStateConfig,
+            create_gdn_state,
+        )
 
         s = self.shape
         config = ConvSSMStateConfig((0,), s.hk, s.hv, s.dk, s.dv, s.width - 1, torch.bfloat16, torch.float32)
@@ -65,7 +80,11 @@ class GDNFamily:
         }
 
     def token_args(self, tensors, start, end):
-        return tensors["mixed_qkv"][start:end], tensors["a"][start:end], tensors["b"][start:end]
+        return (
+            tensors["mixed_qkv"][start:end],
+            tensors["a"][start:end],
+            tensors["b"][start:end],
+        )
 
     def att_inputs(self, tensors, conv, ssm, replay_state):
         return GDNAttInputs(
@@ -96,7 +115,11 @@ PREFILL_IMPLS = [
 
 @pytest.mark.parametrize("prefill", PREFILL_IMPLS)
 @pytest.mark.parametrize("replay", [False, True], ids=["native", "replay"])
-@pytest.mark.parametrize("mtp_step,dynamic", [(0, False), (2, False), (2, True)], ids=["mtp0", "fixed", "dynamic"])
+@pytest.mark.parametrize(
+    "mtp_step,dynamic",
+    [(0, False), (2, False), (2, True)],
+    ids=["mtp0", "fixed", "dynamic"],
+)
 def test_gdn_prefill_then_speculative_decode_matches_reference(prefill, replay, mtp_step, dynamic):
     torch.manual_seed(11)
     # FlashQLA's chunk kernel supports only 128-dim key heads, as in Qwen3-Next.
@@ -109,24 +132,33 @@ def test_gdn_prefill_then_speculative_decode_matches_reference(prefill, replay, 
         replay=replay,
         mtp_step=mtp_step,
         dynamic=dynamic,
-        prefill_backend=prefill_cls(role="main", att_config=family.config, build_info=build_info()),
+        prefill_backend=prefill_cls(
+            role="main",
+            att_config=family.config,
+            build_info=build_info(),
+            microbatch_index=0,
+        ),
         decode_backend=decode_cls(
             role="main",
             att_config=family.config,
             build_info=build_info(max_decode_rows_per_request=mtp_step + 1, dynamic_verify=dynamic),
+            microbatch_index=0,
         ),
     )
 
 
 def test_replay_decode_without_speculation_keeps_its_row_offsets():
     config = GDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, use_ssm_replay=True)
-    backend = ReplayGDNDecodeBackend(role="main", att_config=config, build_info=build_info())
+    backend = ReplayGDNDecodeBackend(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
     batch = decode_batch([2, 0, 3], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True)
     again = backend.create_att_metadata(decode_batch([1, 3, 2], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True))
     assert torch.equal(again.cu_seqlens, torch.arange(4, dtype=torch.int32, device="cuda"))
     # Native state needs no derived tensors: the graph reads b_req_idx, which the caller rewrites in place.
     native = TritonGDNDecodeBackend(
-        role="main", att_config=replace(config, use_ssm_replay=False), build_info=build_info()
+        role="main",
+        att_config=replace(config, use_ssm_replay=False),
+        build_info=build_info(),
+        microbatch_index=0,
     ).create_att_metadata(batch)
     assert native.conv_idx is batch.b_req_idx and native.cu_seqlens is None
 

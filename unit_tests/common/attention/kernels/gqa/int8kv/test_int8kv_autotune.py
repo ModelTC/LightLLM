@@ -12,7 +12,9 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from lightllm.common.attention.backends.gqa import GQAKVScales
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.triton_quant import TritonQuantGQADecodeBackend
+from lightllm.common.attention.backends.gqa.triton_quant import (
+    TritonQuantGQADecodeBackend,
+)
 from lightllm.common.attention.kernels.gqa.int8kv import (
     int8kv_flash_decoding_stage1 as stage1_module,
     int8kv_flash_decoding as decode_module,
@@ -21,7 +23,11 @@ from lightllm.common.attention.kernels.gqa.int8kv.int8kv_flash_decoding_stage2 i
     flash_decode_stage2,
 )
 from lightllm.common.triton_utils import autotuner as autotuner_module
-from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType, AutotuneLevel
+from lightllm.common.triton_utils.autotuner import (
+    Autotuner,
+    AutotuneKernelType,
+    AutotuneLevel,
+)
 from lightllm.utils.envs_utils import get_decode_attn_autotune_seq_len
 from unit_tests.common.attention.build_info import build_info
 
@@ -31,15 +37,29 @@ def autotune_environment(monkeypatch):
     torch.manual_seed(42)
     monkeypatch.delenv("LIGHTLLM_DECODE_ATTN_AUTOTUNE_SEQ_LEN", raising=False)
     monkeypatch.setattr(Autotuner, "_autotune_warmup_kernel_type", None)
-    monkeypatch.setattr(stage1_module, "get_triton_autotune_level", lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE)
-    monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE)
+    monkeypatch.setattr(
+        stage1_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE,
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE,
+    )
     get_decode_attn_autotune_seq_len.cache_clear()
     yield
     get_decode_attn_autotune_seq_len.cache_clear()
 
 
 def make_inputs(
-    device="cpu", head_dim=64, group_size=8, dtype=torch.bfloat16, token_count=17, block_num=2, scale_dtype=None
+    device="cpu",
+    head_dim=64,
+    group_size=8,
+    dtype=torch.bfloat16,
+    token_count=17,
+    block_num=2,
+    scale_dtype=None,
 ):
     # 与内存管理器一致：K/V 和 scale 分别来自共享存储中的非连续视图。
     kv = torch.randint(-127, 128, (token_count, 4, head_dim), dtype=torch.int8, device=device)
@@ -88,7 +108,13 @@ def test_lookup_uses_actual_length(monkeypatch, phase, level):
     monkeypatch.setenv("LIGHTLLM_DECODE_ATTN_AUTOTUNE_SEQ_LEN", "invalid")
     monkeypatch.setattr(Autotuner, "_autotune_warmup_kernel_type", phase)
     monkeypatch.setattr(stage1_module, "get_triton_autotune_level", lambda: level)
-    for actual, expected in [(2, 512), (511, 512), (512, 512), (513, 1024), (8193, 8704)]:
+    for actual, expected in [
+        (2, 512),
+        (511, 512),
+        (512, 512),
+        (513, 1024),
+        (8193, 8704),
+    ]:
         assert stage1_module.get_run_key(torch.empty(2, 8, 64), actual) == 2_000_000_000 + expected
 
 
@@ -155,7 +181,9 @@ def test_decode_passes_saved_length_to_stage1(monkeypatch):
         kv_quant_group_size=q.shape[2] // kv_scales.k_scale.shape[-1],
     )
     att_inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
-    backend = TritonQuantGQADecodeBackend(role="main", att_config=att_config, build_info=build_info())
+    backend = TritonQuantGQADecodeBackend(
+        role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
+    )
     att_state = backend.create_att_metadata(infer_state)
     infer_state.max_kv_seq_len = 32768
     calls = []
@@ -196,7 +224,11 @@ def reference_attention(inputs):
 def reduce_output(inputs):
     output = torch.empty_like(inputs["q"])
     flash_decode_stage2(
-        inputs["mid_out"], inputs["mid_out_logsumexp"], inputs["B_seq_len"], output, inputs["block_seq"]
+        inputs["mid_out"],
+        inputs["mid_out_logsumexp"],
+        inputs["B_seq_len"],
+        output,
+        inputs["block_seq"],
     )
     return output
 
@@ -214,7 +246,16 @@ def reduce_output(inputs):
 )
 def test_long_kv_matches_dequantized_fp32_reference(monkeypatch, kv_len, head_dim, group_size, dtype, scale_dtype):
     monkeypatch.setenv("LIGHTLLM_DECODE_ATTN_AUTOTUNE_SEQ_LEN", str(kv_len))
-    inputs = rebuild(make_inputs("cuda", head_dim, group_size, dtype, token_count=2 * kv_len, scale_dtype=scale_dtype))
+    inputs = rebuild(
+        make_inputs(
+            "cuda",
+            head_dim,
+            group_size,
+            dtype,
+            token_count=2 * kv_len,
+            scale_dtype=scale_dtype,
+        )
+    )
     inputs["B_seq_len"][1] -= 1
     reference = reference_attention(inputs)
     # 两个中间分块迫使长请求循环处理多个 BLOCK_SEQ，同时验证末尾 mask。
@@ -253,7 +294,15 @@ def test_full_autotune_and_graph_reuse(tmp_path, monkeypatch, kv_len):
         assert rebuilt["B_seq_len"].tolist() == [kv_len, kv_len]
         assert rebuilt["Req_to_tokens"].shape == (2, kv_len)
         assert rebuilt["max_len_in_batch"] == kv_len
-        for name in ["q", "k", "v", "k_scale", "v_scale", "mid_out", "mid_out_logsumexp"]:
+        for name in [
+            "q",
+            "k",
+            "v",
+            "k_scale",
+            "v_scale",
+            "mid_out",
+            "mid_out_logsumexp",
+        ]:
             assert rebuilt[name] is inputs[name]
         elapsed = benchmark(*args, **kwargs)
         timings.append(elapsed)
@@ -273,7 +322,11 @@ def test_full_autotune_and_graph_reuse(tmp_path, monkeypatch, kv_len):
     # 清空内存配置后从文件重载，FORCE 下仍不能跨层重复搜索。
     monkeypatch.setattr(kernel, "cached_configs", {})
     monkeypatch.setattr(kernel, "fast_match_configs", collections.defaultdict(dict))
-    monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: AutotuneLevel.FORCE_AUTOTUNE)
+    monkeypatch.setattr(
+        autotuner_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.FORCE_AUTOTUNE,
+    )
     monkeypatch.setattr(stage1_module, "get_triton_autotune_level", lambda: AutotuneLevel.FORCE_AUTOTUNE)
     with Autotuner.autotune_warmup(AutotuneKernelType.DECODE_ATTENTION):
         kernel(**inputs)
@@ -284,7 +337,11 @@ def test_full_autotune_and_graph_reuse(tmp_path, monkeypatch, kv_len):
     def decode():
         kernel(**inputs)
         flash_decode_stage2(
-            inputs["mid_out"], inputs["mid_out_logsumexp"], inputs["B_seq_len"], output, inputs["block_seq"]
+            inputs["mid_out"],
+            inputs["mid_out_logsumexp"],
+            inputs["B_seq_len"],
+            output,
+            inputs["block_seq"],
         )
 
     decode()

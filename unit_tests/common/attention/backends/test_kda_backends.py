@@ -9,11 +9,24 @@ import pytest
 import torch
 
 from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
-from lightllm.common.attention.backends.kda.native.flashkda import FlashKDAPrefillBackend
-from lightllm.common.attention.backends.kda.native.triton import KDAPrefillBackend, TritonKDADecodeBackend
-from lightllm.common.attention.backends.kda.replay.triton import ReplayKDADecodeBackend, ReplayKDAPrefillBackend
+from lightllm.common.attention.backends.kda.native.flashkda import (
+    FlashKDAPrefillBackend,
+)
+from lightllm.common.attention.backends.kda.native.triton import (
+    KDAPrefillBackend,
+    TritonKDADecodeBackend,
+)
+from lightllm.common.attention.backends.kda.replay.triton import (
+    ReplayKDADecodeBackend,
+    ReplayKDAPrefillBackend,
+)
 from unit_tests.common.attention.build_info import build_info
-from unit_tests.common.attention.backends.linear_ref import CAPACITY, KDAShape, kda_token, run_prefill_then_decode
+from unit_tests.common.attention.backends.linear_ref import (
+    CAPACITY,
+    KDAShape,
+    kda_token,
+    run_prefill_then_decode,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -32,7 +45,14 @@ class KDAFamily:
     def __init__(self, mtp_step):
         self.shape = KDAShape()
         s = self.shape
-        self.config = KDAAttConfig(s.h, s.d, s.width, s.lower_bound, torch.bfloat16, state_draft_capacity=mtp_step)
+        self.config = KDAAttConfig(
+            s.h,
+            s.d,
+            s.width,
+            s.lower_bound,
+            torch.bfloat16,
+            state_draft_capacity=mtp_step,
+        )
         self.params = {
             "conv_weight": torch.randn(s.conv_channels, s.width, device="cuda").mul_(0.3).bfloat16(),
             "A_log": torch.randn(s.h, device="cuda").mul_(0.5),
@@ -42,7 +62,9 @@ class KDAFamily:
 
     def make_state(self, *, replay, mtp_step):
         from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig
-        from lightllm.common.attention_state.bounded_att.kda.create_kda_state import create_kda_state
+        from lightllm.common.attention_state.bounded_att.kda.create_kda_state import (
+            create_kda_state,
+        )
 
         s = self.shape
         config = ConvSSMStateConfig((0,), s.h, s.h, s.d, s.d, s.width - 1, torch.bfloat16, torch.float32)
@@ -66,7 +88,11 @@ class KDAFamily:
         }
 
     def token_args(self, tensors, start, end):
-        return tensors["mixed_qkv"][start:end], tensors["raw_gate"][start:end], tensors["raw_beta"][start:end]
+        return (
+            tensors["mixed_qkv"][start:end],
+            tensors["raw_gate"][start:end],
+            tensors["raw_beta"][start:end],
+        )
 
     def att_inputs(self, tensors, conv, ssm, replay_state):
         return KDAAttInputs(
@@ -96,7 +122,11 @@ PREFILL_KERNELS = [
 
 @pytest.mark.parametrize("prefill", PREFILL_KERNELS)
 @pytest.mark.parametrize("replay", [False, True], ids=["native", "replay"])
-@pytest.mark.parametrize("mtp_step,dynamic", [(0, False), (2, False), (2, True)], ids=["mtp0", "fixed", "dynamic"])
+@pytest.mark.parametrize(
+    "mtp_step,dynamic",
+    [(0, False), (2, False), (2, True)],
+    ids=["mtp0", "fixed", "dynamic"],
+)
 def test_kda_prefill_then_speculative_decode_matches_reference(prefill, replay, mtp_step, dynamic):
     torch.manual_seed(13)
     family = KDAFamily(mtp_step)
@@ -116,10 +146,12 @@ def test_kda_prefill_then_speculative_decode_matches_reference(prefill, replay, 
             role="main",
             att_config=family.config,
             build_info=build_info(),
+            microbatch_index=0,
         ),
         decode_backend=decode_cls(
             role="main",
             att_config=family.config,
             build_info=build_info(max_decode_rows_per_request=mtp_step + 1, dynamic_verify=dynamic),
+            microbatch_index=0,
         ),
     )

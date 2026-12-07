@@ -63,15 +63,24 @@ def bind_layers(model, *layers):
     model.layers_infer = layers
     model.attention_backend_manager = attention_backend_manager.AttentionBackendManager()
     TpPartBaseModel._init_attention(model)
+    model.attention_backend_manager.finish_backend_registration()
 
 
 def config(**fields) -> GQAAttConfig:
-    return GQAAttConfig(**{"num_heads": H, "num_kv_heads": 2, "head_dim": D, "dtype": torch.bfloat16, **fields})
+    return GQAAttConfig(
+        **{
+            "num_heads": H,
+            "num_kv_heads": 2,
+            "head_dim": D,
+            "dtype": torch.bfloat16,
+            **fields,
+        }
+    )
 
 
 def layer_backend(model, layer, phase):
     """The layer's registered backend in phase, or None if it does not attend in phase."""
-    return model.attention_backend_manager._layer_backends.get((model.att_state_role, phase, layer.layer_num_))
+    return model.attention_backend_manager._layer_backends.get((model.att_state_role, phase, 0, layer.layer_num_))
 
 
 def att_configs(model, layer):
@@ -96,6 +105,7 @@ def decode_inputs(monkeypatch, model, layer, weights):
         attention_backend_manager=model.attention_backend_manager,
         att_state_role=model.att_state_role,
         att_metadata={backend.att_config: state},
+        microbatch_index=0,
     )
     query = torch.empty(3, layer.tp_q_head_num_ * layer.head_dim_)
     result = layer._token_attention_kernel(query, infer_state, weights)
@@ -106,7 +116,9 @@ def decode_inputs(monkeypatch, model, layer, weights):
 
 
 def test_bloom_layers_run_alibi_on_triton_whatever_the_command_line_asks(runtime_start_args, monkeypatch):
-    from lightllm.models.bloom.layer_infer.transformer_layer_infer import BloomTransformerLayerInfer
+    from lightllm.models.bloom.layer_infer.transformer_layer_infer import (
+        BloomTransformerLayerInfer,
+    )
 
     layer = BloomTransformerLayerInfer(0, {"num_attention_heads": H, "n_embed": H * D, "layer_norm_epsilon": 1e-5})
     model = make_model(FakeState(H))
@@ -118,7 +130,9 @@ def test_bloom_layers_run_alibi_on_triton_whatever_the_command_line_asks(runtime
 
 
 def test_starcoder_layers_run_multi_query_attention_without_alibi(runtime_start_args, monkeypatch):
-    from lightllm.models.starcoder.layer_infer.transformer_layer_infer import StarcoderTransformerLayerInfer
+    from lightllm.models.starcoder.layer_infer.transformer_layer_infer import (
+        StarcoderTransformerLayerInfer,
+    )
 
     layer = StarcoderTransformerLayerInfer(0, {"num_attention_heads": H, "n_embed": H * D, "layer_norm_epsilon": 1e-5})
     model = make_model(FakeState(1))
@@ -129,7 +143,9 @@ def test_starcoder_layers_run_multi_query_attention_without_alibi(runtime_start_
 
 
 def test_gemma4_sliding_and_full_layers_share_one_triton_group(runtime_start_args):
-    from lightllm.models.gemma4.layer_infer.transformer_layer_infer import Gemma4TransformerLayerInfer
+    from lightllm.models.gemma4.layer_infer.transformer_layer_infer import (
+        Gemma4TransformerLayerInfer,
+    )
 
     net = dict(
         num_attention_heads=4,
@@ -148,15 +164,20 @@ def test_gemma4_sliding_and_full_layers_share_one_triton_group(runtime_start_arg
     sliding, full = (Gemma4TransformerLayerInfer(i, net) for i in range(2))
     bind_layers(model, sliding, full)
     window = dict(num_heads=4, head_dim=256, sliding_window=(47, 0))
-    assert att_configs(model, sliding) == (config(**window, bidirectional_image_spans=True), config(**window))
+    assert att_configs(model, sliding) == (
+        config(**window, bidirectional_image_spans=True),
+        config(**window),
+    )
     assert att_configs(model, full) == (config(num_heads=4, num_kv_heads=1, head_dim=512),) * 2
     assert all(
-        len(model.attention_backend_manager.group_backends["main"][phase]) == 1 for phase in ("prefill", "decode")
+        len(model.attention_backend_manager.group_backends["main"][phase][0]) == 2 for phase in ("prefill", "decode")
     )
 
 
 def test_gpt_oss_layers_have_sinks_and_sliding_layers_a_window(runtime_start_args, monkeypatch):
-    from lightllm.models.gpt_oss.layer_infer.transformer_layer_infer import GptOssTransformerLayerInfer
+    from lightllm.models.gpt_oss.layer_infer.transformer_layer_infer import (
+        GptOssTransformerLayerInfer,
+    )
 
     net = dict(
         num_attention_heads=H,
@@ -179,18 +200,31 @@ def test_gpt_oss_layers_have_sinks_and_sliding_layers_a_window(runtime_start_arg
 
 
 def test_neo_layers_attend_inside_image_spans_in_prefill_only(runtime_start_args):
-    from lightllm.models.neo_chat.layer_infer.transformer_layer_infer import NeoChatTransformerLayerInfer
+    from lightllm.models.neo_chat.layer_infer.transformer_layer_infer import (
+        NeoChatTransformerLayerInfer,
+    )
 
-    net = dict(num_attention_heads=H, num_key_value_heads=2, hidden_size=H * D, head_dim=D, rms_norm_eps=1e-6)
+    net = dict(
+        num_attention_heads=H,
+        num_key_value_heads=2,
+        hidden_size=H * D,
+        head_dim=D,
+        rms_norm_eps=1e-6,
+    )
     layer = NeoChatTransformerLayerInfer(0, net)
     model = make_model(FakeState(2), backend="triton")
     bind_layers(model, layer)
-    assert att_configs(model, layer) == (config(bidirectional_image_spans=True), config())
+    assert att_configs(model, layer) == (
+        config(bidirectional_image_spans=True),
+        config(),
+    )
 
 
 @pytest.mark.parametrize("sliding_window, expected", [(0, (-1, -1)), (40, (39, 39))])
 def test_dflash_layers_attend_only_in_decode_and_not_causally(sliding_window, expected):
-    from lightllm.models.qwen3_dflash2.layer_infer.transformer_layer_infer import Qwen3DFlash2TransformerLayerInfer
+    from lightllm.models.qwen3_dflash2.layer_infer.transformer_layer_infer import (
+        Qwen3DFlash2TransformerLayerInfer,
+    )
 
     net = dict(
         num_attention_heads=H,
@@ -205,14 +239,25 @@ def test_dflash_layers_attend_only_in_decode_and_not_causally(sliding_window, ex
     layer = Qwen3DFlash2TransformerLayerInfer(0, net)
     model = make_model(FakeState(2), draft=True)
     bind_layers(model, layer)
-    assert att_configs(model, layer) == (None, config(causal=False, sliding_window=expected))
+    assert att_configs(model, layer) == (
+        None,
+        config(causal=False, sliding_window=expected),
+    )
     assert type(layer_backend(model, layer, "decode")).__name__ == "FA3GQADecodeBackend"
 
 
 def test_dflash_decode_needs_an_implementation_of_non_causal_attention():
-    from lightllm.models.qwen3_dflash.layer_infer.transformer_layer_infer import Qwen3DFlashTransformerLayerInfer
+    from lightllm.models.qwen3_dflash.layer_infer.transformer_layer_infer import (
+        Qwen3DFlashTransformerLayerInfer,
+    )
 
-    net = dict(num_attention_heads=H, num_key_value_heads=2, hidden_size=H * D, head_dim=D, rms_norm_eps=1e-6)
+    net = dict(
+        num_attention_heads=H,
+        num_key_value_heads=2,
+        hidden_size=H * D,
+        head_dim=D,
+        rms_norm_eps=1e-6,
+    )
     layer = Qwen3DFlashTransformerLayerInfer(0, net)
     model = make_model(FakeState(2), backend="triton", draft=True)
     att_config = layer.attention_config(model)
@@ -226,8 +271,13 @@ def test_dflash_decode_needs_an_implementation_of_non_causal_attention():
 def test_deepseek2_layers_attend_over_expanded_keys_in_prefill_and_the_latent_cache_in_decode(
     runtime_start_args, rope_scaling
 ):
-    from lightllm.common.attention.backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
-    from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepseek2TransformerLayerInfer
+    from lightllm.common.attention.backends.mla import (
+        MLADecodeAttConfig,
+        MLAPrefillAttConfig,
+    )
+    from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import (
+        Deepseek2TransformerLayerInfer,
+    )
     from lightllm.models.llama.yarn_rotary_utils import get_deepseek_mscale
 
     net = dict(
@@ -266,7 +316,9 @@ def test_deepseek2_layers_attend_over_expanded_keys_in_prefill_and_the_latent_ca
 @pytest.mark.parametrize("kv_type, kv_cache_format", [("None", "bf16"), ("fp8kv_dsa", "fp8_ds_mla")])
 def test_deepseek_v32_layers_attend_to_the_indexer_selection(runtime_start_args, kv_type, kv_cache_format):
     from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-    from lightllm.models.deepseek3_2.layer_infer.transformer_layer_infer import Deepseek3_2TransformerLayerInfer
+    from lightllm.models.deepseek3_2.layer_infer.transformer_layer_infer import (
+        Deepseek3_2TransformerLayerInfer,
+    )
 
     layer = Deepseek3_2TransformerLayerInfer.__new__(Deepseek3_2TransformerLayerInfer)
     layer.layer_num_ = 0
@@ -290,7 +342,9 @@ def test_deepseek_v32_layers_attend_to_the_indexer_selection(runtime_start_args,
 
 @pytest.mark.parametrize("kv_type, expected_format", [("None", "bf16"), ("fp8kv_dsa", "fp8_group64_e8m0")])
 def test_glm5_sparse_spec_describes_the_cache_without_a_workspace(kv_type, expected_format):
-    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
+    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import (
+        Glm5NextTransformerLayerInfer,
+    )
 
     layer = Glm5NextTransformerLayerInfer.__new__(Glm5NextTransformerLayerInfer)
     layer.is_linear_attention_layer = False
@@ -302,14 +356,19 @@ def test_glm5_sparse_spec_describes_the_cache_without_a_workspace(kv_type, expec
     assert spec.prefill.kv_cache_format == expected_format
 
 
-@pytest.mark.parametrize("prefill_backends, prefill_kernel", [(["auto"], "auto"), (["fa3", "flashkda"], "flashkda")])
+@pytest.mark.parametrize(
+    "prefill_backends, prefill_kernel",
+    [(["auto"], "auto"), (["fa3", "flashkda"], "flashkda")],
+)
 @pytest.mark.parametrize("ssm_state_mode", ["native", "replay"])
 def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
     runtime_start_args, monkeypatch, prefill_backends, prefill_kernel, ssm_state_mode
 ):
     from lightllm.common.attention import selector
     from lightllm.common.attention.backends.kda import KDAAttConfig
-    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
+    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import (
+        Glm5NextTransformerLayerInfer,
+    )
 
     # Loading FlashKDA is a machine check. This test only reads the config the layer builds.
     monkeypatch.setattr(
@@ -322,10 +381,19 @@ def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
     layer.layer_num_ = 0
     layer.is_linear_attention_layer = True
     layer.tp_world_size_, layer.tp_linear_num_heads, layer.linear_head_dim = 1, 4, 128
-    layer.network_config_ = {"linear_attn_config": {"num_heads": 4, "head_dim": 128, "short_conv_kernel_size": 4}}
+    layer.network_config_ = {
+        "linear_attn_config": {
+            "num_heads": 4,
+            "head_dim": 128,
+            "short_conv_kernel_size": 4,
+        }
+    }
     model = make_model(None, backend="triton")
     model.args.llm_prefill_att_backend = prefill_backends
-    model.args.ssm_state_mode, model.args.linear_att_ssm_data_type = ssm_state_mode, "bfloat16"
+    model.args.ssm_state_mode, model.args.linear_att_ssm_data_type = (
+        ssm_state_mode,
+        "bfloat16",
+    )
     bind_layers(model, layer)
     expected = KDAAttConfig(
         4,

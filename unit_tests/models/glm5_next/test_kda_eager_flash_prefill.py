@@ -67,7 +67,9 @@ def start_args_env(monkeypatch):
 
 
 def _layer():
-    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
+    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import (
+        Glm5NextTransformerLayerInfer,
+    )
 
     config = dict(
         rms_norm_eps=1e-6,
@@ -92,7 +94,9 @@ def _layer():
 def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False):
     from lightllm.common.attention_state import AttentionStateManager
     from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig
-    from lightllm.common.attention_state.bounded_att.kda.create_kda_state import create_kda_state
+    from lightllm.common.attention_state.bounded_att.kda.create_kda_state import (
+        create_kda_state,
+    )
     from lightllm.common.basemodel.infer_struct import InferStateInfo
     from unit_tests.models.glm5_next.kda_test_utils import prepare_prefill_infer
 
@@ -118,7 +122,7 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
     from lightllm.common.attention import selector
 
     spec = layer.attention_config(model)
-    backend = selector.select(spec.prefill, "prefill", requested, build_info=build_info())
+    backend = selector.select(spec.prefill, "prefill", requested, build_info=build_info(), microbatch_index=0)
     infer.attention_backend_manager = SimpleNamespace(get_backend=lambda role, phase, layer_id: backend)
     # The attention state the layer's group prepares for this step.
     att_metadata = backend.create_att_metadata(infer)
@@ -150,7 +154,10 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
     "kernel",
     [
         "triton",
-        pytest.param("flashkda", marks=pytest.mark.skipif(not _flash_kda_usable(), reason="FlashKDA on SM90 required")),
+        pytest.param(
+            "flashkda",
+            marks=pytest.mark.skipif(not _flash_kda_usable(), reason="FlashKDA on SM90 required"),
+        ),
     ],
 )
 def test_prefill_graph_writes_captured_output_and_matches_eager(kernel):

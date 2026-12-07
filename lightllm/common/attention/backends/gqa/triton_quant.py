@@ -85,10 +85,16 @@ def _quantized_cache(att_config: GQAAttConfig, att_inputs: GQAAttInputs):
     q, k, scales = att_inputs.q, att_inputs.k_cache, att_inputs.kv_scales
     assert q.shape[1:] == (att_config.num_heads, att_config.head_dim) and q.dtype == att_config.dtype
     packed_dim = att_config.head_dim // 2 if att_config.kv_quant == "int4_group" else att_config.head_dim
-    assert k.shape[1:] == (att_config.num_kv_heads, packed_dim), "KV cache does not match the att_config"
+    assert k.shape[1:] == (
+        att_config.num_kv_heads,
+        packed_dim,
+    ), "KV cache does not match the att_config"
     assert scales is not None, "a quantized KV cache needs kv_scales"
     groups = att_config.head_dim // att_config.kv_quant_group_size
-    assert scales.k_scale.shape[1:] == (att_config.num_kv_heads, groups), "scales do not match the att_config"
+    assert scales.k_scale.shape[1:] == (
+        att_config.num_kv_heads,
+        groups,
+    ), "scales do not match the att_config"
     return k, scales.k_scale, att_inputs.v_cache, scales.v_scale
 
 
@@ -122,9 +128,13 @@ class TritonQuantGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonQ
         )
 
         if self.att_config.kv_quant == "int8_group":
-            from lightllm.common.basemodel.triton_kernel.kv_copy.ppl_int8kv_copy_kv import dequantize_int8kv as dequant
+            from lightllm.common.basemodel.triton_kernel.kv_copy.ppl_int8kv_copy_kv import (
+                dequantize_int8kv as dequant,
+            )
         else:
-            from lightllm.common.basemodel.triton_kernel.kv_copy.ppl_int4kv_copy_kv import dequantize_int4kv as dequant
+            from lightllm.common.basemodel.triton_kernel.kv_copy.ppl_int4kv_copy_kv import (
+                dequantize_int4kv as dequant,
+            )
 
         config, q = self.att_config, att_inputs.q
         k, k_scale, v, v_scale = _quantized_cache(config, att_inputs)
@@ -166,8 +176,19 @@ class TritonQuantGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonQ
 
 class TritonQuantGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonQuantGQADecodeMetadata, GQAAttInputs]):
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: GQAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         # Only the int8 decode kernel has a diverse-sampling variant.
         self.diverse = build_info.diverse_mode and att_config.kv_quant == "int8_group"
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
@@ -176,7 +197,9 @@ class TritonQuantGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonQua
         """A CUDA graph step bounds lengths by the graph capacity."""
         b_shared_seq_len = b_mark_shared_group = None
         if self.diverse:
-            from lightllm.common.basemodel.triton_kernel.diverse_utils import build_diverse_shared_group_markers
+            from lightllm.common.basemodel.triton_kernel.diverse_utils import (
+                build_diverse_shared_group_markers,
+            )
 
             assert infer_state.b_shared_seq_len is not None and infer_state.b_shared_radix_node_id is not None
             b_mark_shared_group = build_diverse_shared_group_markers(

@@ -7,10 +7,23 @@ import torch
 
 from lightllm.common.attention.backends.kda import KDAAttConfig
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import chunk_kda_with_fused_gate
-from lightllm.common.attention.kernels.kda.kda_prefill import flash_kda_prefill, triton_kda_prefill
-from lightllm.common.attention.kernels.kda.kda_state_io import gather_kda_state, scatter_kda_state
-from unit_tests.models.glm5_next.kda_test_utils import KDAAttention, kda_params, prefill_batch, prepare_prefill_infer
+from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import (
+    chunk_kda_with_fused_gate,
+)
+from lightllm.common.attention.kernels.kda.kda_prefill import (
+    flash_kda_prefill,
+    triton_kda_prefill,
+)
+from lightllm.common.attention.kernels.kda.kda_state_io import (
+    gather_kda_state,
+    scatter_kda_state,
+)
+from unit_tests.models.glm5_next.kda_test_utils import (
+    KDAAttention,
+    kda_params,
+    prefill_batch,
+    prepare_prefill_infer,
+)
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs.start_args_type import StartArgs
 
@@ -33,7 +46,9 @@ def make_model(backend="flashkda"):
 
 def att_config(model) -> KDAAttConfig:
     """The AttConfig a GLM-5 KDA layer of model creates from the server arguments."""
-    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
+    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import (
+        Glm5NextTransformerLayerInfer,
+    )
 
     linear = model.config["linear_attn_config"]
     layer = SimpleNamespace(
@@ -101,7 +116,11 @@ def test_auto_skips_unsupported_flashkda_configuration(monkeypatch, flash_module
     elif unsupported == "cpu":
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     else:
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0) if unsupported == "sm80" else (11, 0))
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_capability",
+            lambda: (8, 0) if unsupported == "sm80" else (11, 0),
+        )
     assert flash_kda_fwd(model) is None
 
 
@@ -189,7 +208,13 @@ def test_invalid_kda_backend_is_rejected():
     from unit_tests.common.attention.build_info import build_info
 
     with pytest.raises(ValueError, match="not available"):
-        selector.select(att_config(make_model()), "prefill", "flashqla", build_info=build_info())
+        selector.select(
+            att_config(make_model()),
+            "prefill",
+            "flashqla",
+            build_info=build_info(),
+            microbatch_index=0,
+        )
 
 
 def test_cli_accepts_flashkda_prefill():
@@ -294,7 +319,13 @@ def test_flashkda_adapter_preserves_raw_inputs_and_transposes_state(cuda_flashkd
 
     def fwd(**kwargs):
         calls.append(kwargs)
-        for name, source in (("q", "q"), ("k", "k"), ("v", "v"), ("g", "raw_g"), ("beta", "raw_beta")):
+        for name, source in (
+            ("q", "q"),
+            ("k", "k"),
+            ("v", "v"),
+            ("g", "raw_g"),
+            ("beta", "raw_beta"),
+        ):
             assert kwargs[name].is_contiguous()
             torch.testing.assert_close(kwargs[name], inputs[source], rtol=0, atol=0)
         torch.testing.assert_close(kwargs["initial_state"], initial.transpose(-1, -2), rtol=0, atol=0)
@@ -405,7 +436,17 @@ def test_flashkda_matches_triton(cuda_flashkda, state_dtype, lengths, input_scal
 
 def fp64_reference(inputs, lengths):
     q, k, v, g, beta, a, bias, initial = [
-        inputs[name].cpu().double() for name in ("q", "k", "v", "raw_g", "raw_beta", "A_log", "g_bias", "initial_state")
+        inputs[name].cpu().double()
+        for name in (
+            "q",
+            "k",
+            "v",
+            "raw_g",
+            "raw_beta",
+            "A_log",
+            "g_bias",
+            "initial_state",
+        )
     ]
     heads, dim = q.shape[-2:]
     q = q / (q.square().sum(-1, keepdim=True) + 1e-6).sqrt()
@@ -444,7 +485,12 @@ def test_flashkda_weak_decay_matches_fp64(cuda_flashkda, state_dtype, lengths, l
 
 @pytest.mark.parametrize("mode", ["native", "replay"])
 @pytest.mark.parametrize(
-    "state_dtype,requested", [(torch.float32, "flashkda"), (torch.bfloat16, "flashkda"), (torch.bfloat16, "auto")]
+    "state_dtype,requested",
+    [
+        (torch.float32, "flashkda"),
+        (torch.bfloat16, "flashkda"),
+        (torch.bfloat16, "auto"),
+    ],
 )
 def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dtype, requested):
     model = make_model(requested)
@@ -455,7 +501,11 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
     triton_model.args.ssm_state_mode = mode
     triton_backend = kda_attention(triton_model)
     config = backend.att_config
-    heads, dim, channels = config.num_heads, config.head_dim, config.num_heads * config.head_dim * 3
+    heads, dim, channels = (
+        config.num_heads,
+        config.head_dim,
+        config.num_heads * config.head_dim * 3,
+    )
     opts = dict(device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(channels, 4, **opts) * 0.125
     layer_weight = SimpleNamespace(
@@ -472,7 +522,8 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
         infer = InferStateInfo()
         state = SimpleNamespace(get_layer_view=lambda **kwargs: (conv_states, ssm_states))
         infer.att_state_manager = SimpleNamespace(
-            get_state=lambda **kwargs: state, get_bounded_attention_states=lambda role: [state]
+            get_state=lambda **kwargs: state,
+            get_bounded_attention_states=lambda role: [state],
         )
         infer.att_state_role = "main"
         infer.b_req_idx = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
@@ -494,7 +545,12 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
         mixed_qkv = torch.randn(sum(lengths), channels + heads + 256, **opts)[:, :channels]
         params = kda_params(conv, ssm, layer_weight, mixed_qkv, inputs["raw_g"], inputs["raw_beta"])
         reference_params = kda_params(
-            conv_ref, ssm_ref, layer_weight, mixed_qkv.clone(), inputs["raw_g"], inputs["raw_beta"]
+            conv_ref,
+            ssm_ref,
+            layer_weight,
+            mixed_qkv.clone(),
+            inputs["raw_g"],
+            inputs["raw_beta"],
         )
         expected = att_ref.run(reference_params)
         actual = att.run(params)

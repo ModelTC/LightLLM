@@ -26,7 +26,8 @@ if TYPE_CHECKING:
 class TritonGQAPrefillMetadata:
     """Packed prefill queries: request i's queries start at b_q_start_loc[i] and follow its
     b_ready_cache_len[i] cached tokens. The image-span bounds are per query token (see
-    InferStateInfo.b_image_token_end) and only read by layers with bidirectional image spans."""
+    InferStateInfo.b_image_token_end) and only read by layers with bidirectional image spans.
+    """
 
     b_req_idx: torch.Tensor
     b_q_start_loc: torch.Tensor
@@ -100,9 +101,15 @@ def _check_gqa_config(att_config: GQAAttConfig) -> None:
 
 def _check_inputs(att_config: GQAAttConfig, att_inputs: GQAAttInputs) -> None:
     q, k = att_inputs.q, att_inputs.k_cache
-    assert q.shape[1:] == (att_config.num_heads, att_config.head_dim), "q does not match the att_config"
+    assert q.shape[1:] == (
+        att_config.num_heads,
+        att_config.head_dim,
+    ), "q does not match the att_config"
     assert q.dtype == att_config.dtype, "q does not match the att_config"
-    assert k.shape[1:] == (att_config.num_kv_heads, att_config.head_dim), "KV cache does not match the att_config"
+    assert k.shape[1:] == (
+        att_config.num_kv_heads,
+        att_config.head_dim,
+    ), "KV cache does not match the att_config"
     # A quantized cache needs a kv_quant AttConfig and the quantized backends.
     assert k.dtype == q.dtype and att_inputs.v_cache.dtype == q.dtype, "Triton GQA needs a KV cache of q's dtype"
     assert (att_inputs.alibi_slopes is not None) == att_config.has_alibi, "alibi_slopes must match has_alibi"
@@ -172,7 +179,9 @@ class TritonGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonGQAPre
                 # A span may reach back past the window, so the kernel also needs each span's start.
                 assert att_metadata.b_image_token_start is not None, "windowed image spans need b_image_token_start"
                 context_attention_fwd_gemma4_mm(
-                    *args, att_metadata.b_image_token_start, sliding_window=config.sliding_window
+                    *args,
+                    att_metadata.b_image_token_start,
+                    sliding_window=config.sliding_window,
                 )
         elif config.has_alibi:
             from lightllm.common.attention.kernels.gqa.alibi.context_flashattention_nopad import (
@@ -221,8 +230,19 @@ class TritonGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonGQAPre
 
 class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecodeMetadata, GQAAttInputs]):
     # --- 构造函数 ---
-    def __init__(self, role: str, att_config: GQAAttConfig, build_info: AttentionBuildInfo) -> None:
-        super().__init__(role=role, att_config=att_config, build_info=build_info)
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: GQAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
         self.max_decode_rows_per_request = build_info.max_decode_rows_per_request
 
@@ -239,7 +259,9 @@ class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecod
 
         markers = None
         if self.max_decode_rows_per_request > 1:
-            from lightllm.common.basemodel.triton_kernel.mtp_utils import build_mtp_shared_group_markers
+            from lightllm.common.basemodel.triton_kernel.mtp_utils import (
+                build_mtp_shared_group_markers,
+            )
 
             markers = build_mtp_shared_group_markers(infer_state.b_req_idx, hold_req_id=infer_state.pad_req_idx)
 

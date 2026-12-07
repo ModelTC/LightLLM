@@ -16,7 +16,12 @@ import torch.distributed as dist
 
 from lightllm.common.attention.runtime_check import runtime_is_available
 from lightllm.utils.log_utils import init_logger
-from .backend import AttentionBackend, AttentionBuildInfo, DecodeAttentionBackend, PrefillAttentionBackend
+from .backend import (
+    AttentionBackend,
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from .backends.gqa import GQAAttConfig
 from .backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
 from .backends.sparse_mla import SparseMLAAttConfig, SWASparseMLAAttConfig
@@ -206,24 +211,43 @@ class BackendSelector:
         self.args = args
         self.build_info = build_info
         self.role = role
-        self._selection_cache: dict[tuple, AttentionBackend] = {}
+        # Class is resolved once. Each microbatch then gets its own instance.
+        self._classes: dict[tuple, type] = {}
+        self._instances: dict[tuple, AttentionBackend] = {}
         if args.enable_ep_moe:
             logger.info("Expert parallelism with MoE enabled, excluding flashinfer from auto-selection")
 
-    def select(self, att_config: Any, phase: str) -> AttentionBackend:
+    def select(self, att_config: Any, phase: str, *, microbatch_index: int) -> AttentionBackend:
+        """The instance for this AttConfig, phase and microbatch. The machine check runs once per class."""
         backend_name = requested_backend_name(self.args, phase, att_config)
-        key = (phase, att_config, backend_name)
-        if key not in self._selection_cache:
-            self._selection_cache[key] = select(
+        instance_key = (phase, att_config, backend_name, microbatch_index)
+        cached = self._instances.get(instance_key)
+        if cached is not None:
+            return cached
+        class_key = (phase, att_config, backend_name)
+        backend_cls = self._classes.get(class_key)
+        if backend_cls is None:
+            instance = select(
                 att_config,
                 phase,
                 backend_name,
                 build_info=self.build_info,
                 role=self.role,
+                microbatch_index=microbatch_index,
                 priority=auto_priority(att_config, phase, self.args.mtp_step),
                 excluded=("flashinfer",) if self.args.enable_ep_moe else (),
             )
-        return self._selection_cache[key]
+            self._classes[class_key] = type(instance)
+            self._instances[instance_key] = instance
+            return instance
+        instance = backend_cls(
+            role=self.role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=self.build_info,
+        )
+        self._instances[instance_key] = instance
+        return instance
 
 
 def requested_attention_backends(args) -> set[str]:
@@ -327,10 +351,12 @@ def _construct(
     build_info: AttentionBuildInfo,
     *,
     role: str,
+    microbatch_index: int,
     sync_across_ranks: bool = False,
 ) -> tuple[Optional[AttentionBackend], list[str]]:
     """Return the first backend in paths ("module:Class") whose constructor accepts att_config, and why
-    the others did not. A backend registered for a phase it does not run in raises TypeError."""
+    the others did not. A backend registered for a phase it does not run in raises TypeError.
+    """
     reasons = []
     for path in paths:
         reason = backend = None
@@ -348,7 +374,12 @@ def _construct(
                 else:
                     actual = backend_cls.__name__
                 raise TypeError(f"{label} is a {actual} backend, registered for {phase}")
-            backend = backend_cls(role=role, att_config=att_config, build_info=build_info)
+            backend = backend_cls(
+                role=role,
+                microbatch_index=microbatch_index,
+                att_config=att_config,
+                build_info=build_info,
+            )
         except (NotImplementedError, ImportError, OSError) as error:
             reason = f"{label}: {error}"
         failures = _gather_construction_failures(reason) if sync_across_ranks else ([reason] if reason else [])
@@ -378,6 +409,7 @@ def select(
     *,
     build_info: AttentionBuildInfo,
     role: str = "main",
+    microbatch_index: int,
     priority: Optional[Sequence[str]] = None,
     excluded: Sequence[str] = (),
 ) -> AttentionBackend:
@@ -407,6 +439,7 @@ def select(
             phase,
             build_info,
             role=role,
+            microbatch_index=microbatch_index,
         )
         if backend is None:
             raise ValueError(f"{phase} attention {backend_name!r} does not support {att_config}: {'; '.join(reasons)}")
@@ -425,6 +458,7 @@ def select(
             phase,
             build_info,
             role=role,
+            microbatch_index=microbatch_index,
             sync_across_ranks=True,
         )
         reasons.extend(failures)

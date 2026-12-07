@@ -7,7 +7,9 @@ if not torch.cuda.is_available():
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from unit_tests.common.attention.build_info import build_info
 from lightllm.common.attention.backends.gqa import GQAAttConfig
-from lightllm.common.attention.backends.gqa.triton_quant import TritonQuantGQADecodeBackend
+from lightllm.common.attention.backends.gqa.triton_quant import (
+    TritonQuantGQADecodeBackend,
+)
 from lightllm.common.basemodel.triton_kernel import diverse_utils
 
 
@@ -49,9 +51,19 @@ def _batch(shared_len, node_ids, *, graph_capacity=None, microbatch_index=0):
 
 def _diverse_backend() -> TritonQuantGQADecodeBackend:
     config = GQAAttConfig(
-        num_heads=8, num_kv_heads=2, head_dim=128, dtype=torch.bfloat16, kv_quant="int8_group", kv_quant_group_size=8
+        num_heads=8,
+        num_kv_heads=2,
+        head_dim=128,
+        dtype=torch.bfloat16,
+        kv_quant="int8_group",
+        kv_quant_group_size=8,
     )
-    return TritonQuantGQADecodeBackend(role="main", att_config=config, build_info=build_info(diverse_mode=True))
+    return TritonQuantGQADecodeBackend(
+        role="main",
+        att_config=config,
+        build_info=build_info(diverse_mode=True),
+        microbatch_index=0,
+    )
 
 
 def test_int8kv_decode_backend_rebuilds_diverse_metadata(monkeypatch):

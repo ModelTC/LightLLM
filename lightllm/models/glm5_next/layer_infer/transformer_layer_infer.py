@@ -256,7 +256,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             ),
         )
         backend = infer_state.attention_backend_manager.get_backend(
-            infer_state.att_state_role, "prefill", self.layer_num_
+            infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
             infer_state.att_metadata[backend.att_config],
@@ -344,7 +344,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             topk_cache_indices=topk_cache_indices,
         )
         backend = infer_state.attention_backend_manager.get_backend(
-            infer_state.att_state_role, "decode", self.layer_num_
+            infer_state.att_state_role, "decode", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
             infer_state.att_metadata[backend.att_config],
@@ -419,7 +419,10 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
     def _kda_attention(self, inputs: KDAAttInputs, infer_state, *, prefill: bool, out=None) -> torch.Tensor:
         x = inputs.mixed_qkv
         backend = infer_state.attention_backend_manager.get_backend(
-            infer_state.att_state_role, "prefill" if prefill else "decode", self.layer_num_
+            infer_state.att_state_role,
+            "prefill" if prefill else "decode",
+            self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
         )
         if not prefill and out is None:
             out = self.alloc_tensor(

@@ -51,7 +51,9 @@ class GQATransformerLayerInferTpl(TransformerLayerInferTpl):
         return None
 
     def _gqa_attention(self, phase, q, infer_state: InferStateInfo, layer_weight) -> torch.Tensor:
-        backend = infer_state.attention_backend_manager.get_backend(infer_state.att_state_role, phase, self.layer_num_)
+        backend = infer_state.attention_backend_manager.get_backend(
+            infer_state.att_state_role, phase, self.layer_num_, microbatch_index=infer_state.microbatch_index
+        )
         state = self._gqa_cache_state(infer_state.att_state_manager, infer_state.att_state_role)
         keys, values = self._gqa_kv_cache(state)
         config = backend.att_config

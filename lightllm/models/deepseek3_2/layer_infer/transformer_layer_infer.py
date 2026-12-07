@@ -117,7 +117,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             current_kv=kv,
         )
         backend = infer_state.attention_backend_manager.get_backend(
-            infer_state.att_state_role, "prefill", self.layer_num_
+            infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
             infer_state.att_metadata[backend.att_config],
@@ -153,7 +153,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             topk_cache_indices=topk_cache_indices,
         )
         backend = infer_state.attention_backend_manager.get_backend(
-            infer_state.att_state_role, "decode", self.layer_num_
+            infer_state.att_state_role, "decode", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
             infer_state.att_metadata[backend.att_config],

@@ -10,7 +10,9 @@ import torch
 
 flash_mla = pytest.importorskip("flash_mla")
 
-from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_state import FP8E8M0SlidingWindowConfig
+from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_state import (
+    FP8E8M0SlidingWindowConfig,
+)
 from lightllm.common.attention.backends.sparse_mla import SWASparseMLAAttConfig
 from lightllm.common.attention.backends.sparse_mla.flashmla_swa import (
     FlashMLASWADecodeBackend,
@@ -21,8 +23,13 @@ from unit_tests.common.attention.build_info import build_info
 from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.layer_weights.meta_weights import TpAttSinkWeight
 from lightllm.models.deepseek_v4 import swa_prefill_workspace
-from lightllm.models.deepseek_v4.config import create_attention_config, create_swa_config
-from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
+from lightllm.models.deepseek_v4.config import (
+    create_attention_config,
+    create_swa_config,
+)
+from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import (
+    DeepseekV4TransformerLayerInfer,
+)
 from lightllm.models.deepseek_v4.swa_prefill_workspace import (
     claim_swa_prefill_workspace,
     reserve_swa_prefill_workspace,
@@ -57,14 +64,24 @@ assert not any(name == 'vllm' or name.startswith('vllm.') for name in sys.module
 """
     root = Path(__file__).resolve().parents[3]
     env = dict(os.environ, PYTHONPATH=str(root))
-    result = subprocess.run([sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("run_mode", ["normal", "prefill", "decode"])
 def test_swa_workspace_includes_decode_padding_prefill(monkeypatch: pytest.MonkeyPatch, run_mode: str) -> None:
     swa_config = FP8E8M0SlidingWindowConfig(
-        logical_layer_ids=(0, 1, 2), window_size=128, kv_dim=512, rope_dim=64, tp_world_size=4
+        logical_layer_ids=(0, 1, 2),
+        window_size=128,
+        kv_dim=512,
+        rope_dim=64,
+        tp_world_size=4,
     )
     model = SimpleNamespace(
         args=SimpleNamespace(run_mode=run_mode, enable_prefill_microbatch_overlap=False),
@@ -85,7 +102,9 @@ def test_swa_workspace_includes_decode_padding_prefill(monkeypatch: pytest.Monke
         assert workspace.shape == (3, capacity + 128, 585)
 
 
-def test_draft_models_reuse_the_main_swa_workspace_of_the_same_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_draft_models_reuse_the_main_swa_workspace_of_the_same_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", str(torch.cuda.current_device()))
@@ -101,7 +120,11 @@ def test_draft_models_reuse_the_main_swa_workspace_of_the_same_layout(monkeypatc
             attention_backend_manager=manager,
         )
         config = FP8E8M0SlidingWindowConfig(
-            logical_layer_ids=tuple(layers), window_size=128, kv_dim=512, rope_dim=64, tp_world_size=4
+            logical_layer_ids=tuple(layers),
+            window_size=128,
+            kv_dim=512,
+            rope_dim=64,
+            tp_world_size=4,
         )
         claim_swa_prefill_workspace(model=model, swa_config=config)
         return model, config
@@ -161,8 +184,18 @@ def _case(heads, ratio):
         has_sinks=True,
     )
     backends = {
-        "prefill": FlashMLASWAPrefillBackend(role="main", att_config=att_config, build_info=build_info()),
-        "decode": FlashMLASWADecodeBackend(role="main", att_config=att_config, build_info=build_info()),
+        "prefill": FlashMLASWAPrefillBackend(
+            role="main",
+            att_config=att_config,
+            build_info=build_info(),
+            microbatch_index=0,
+        ),
+        "decode": FlashMLASWADecodeBackend(
+            role="main",
+            att_config=att_config,
+            build_info=build_info(),
+            microbatch_index=0,
+        ),
     }
     q = torch.randn((tokens, padded_heads, 512), dtype=torch.bfloat16, device="cuda") * 0.1
     q[:, heads:] = 0
@@ -175,7 +208,10 @@ def _case(heads, ratio):
     if ratio:
         extra_indices[:, 0, :4] = torch.tensor([0, 1, -1, 5], dtype=torch.int32, device="cuda")
     attn_sink = TpAttSinkWeight(
-        all_q_head_num=heads, weight_name="attn_sink", data_type=torch.float32, head_padding_multiple=64
+        all_q_head_num=heads,
+        weight_name="attn_sink",
+        data_type=torch.float32,
+        head_padding_multiple=64,
     )
     attn_sink.load_hf_weights({"attn_sink": torch.linspace(-0.5, 0.5, heads, dtype=torch.float32)})
     params = dict(
@@ -267,7 +303,10 @@ def test_prefill_matches_reference_and_preserves_out(monkeypatch, heads, ratio, 
     assert actual.stride() == output_buffer.stride()
     assert actual.shape == (q.shape[0], heads, 512)
     torch.testing.assert_close(
-        actual, _reference(q, case.decoded, case.extra_decoded, params, heads), rtol=0.02, atol=5e-4
+        actual,
+        _reference(q, case.decoded, case.extra_decoded, params, heads),
+        rtol=0.02,
+        atol=5e-4,
     )
 
 
@@ -279,7 +318,9 @@ def test_decode_cuda_graph_reads_updated_query_and_lengths(monkeypatch, heads, r
     from lightllm.common.basemodel import cuda_graph as cuda_graph_module
 
     args = SimpleNamespace(
-        enable_decode_microbatch_overlap=overlap, enable_tpsp_mix_mode=False, enable_torch_memory_saver=False
+        enable_decode_microbatch_overlap=overlap,
+        enable_tpsp_mix_mode=False,
+        enable_torch_memory_saver=False,
     )
     monkeypatch.setattr(cuda_graph_module, "get_env_start_args", lambda: args)
     runner = cuda_graph_module.CudaGraph(1, 2, 1, max_batch_size=5, max_len_in_batch=16384)
@@ -334,7 +375,10 @@ def test_decode_cuda_graph_reads_updated_query_and_lengths(monkeypatch, heads, r
             assert actual.shape == (q.shape[0], heads, 512)
             assert actual.stride(0) == state_info.case.layer.flashmla_q_head_num_ * 512
             torch.testing.assert_close(
-                actual, _reference(q, decoded, extra_decoded, params, heads), rtol=0.02, atol=5e-4
+                actual,
+                _reference(q, decoded, extra_decoded, params, heads),
+                rtol=0.02,
+                atol=5e-4,
             )
 
 
@@ -344,7 +388,10 @@ def test_prefill_out_supports_strided_scratch_buffer(heads):
     case = _case(heads, 4)
     q = case.q
     storage = torch.full(
-        (q.shape[0], case.layer.flashmla_q_head_num_, 1024), float("nan"), dtype=q.dtype, device=q.device
+        (q.shape[0], case.layer.flashmla_q_head_num_, 1024),
+        float("nan"),
+        dtype=q.dtype,
+        device=q.device,
     )
     out = storage[..., :512]
     actual = case.layer._context_attention_kernel(
@@ -354,7 +401,10 @@ def test_prefill_out_supports_strided_scratch_buffer(heads):
     assert actual.stride() == out.stride()
     assert storage[..., 512:].isnan().all()
     torch.testing.assert_close(
-        actual, _reference(q, case.decoded, case.extra_decoded, case.params, heads), rtol=0.02, atol=5e-4
+        actual,
+        _reference(q, case.decoded, case.extra_decoded, case.params, heads),
+        rtol=0.02,
+        atol=5e-4,
     )
 
 
@@ -365,7 +415,9 @@ def test_prefill_cuda_graph_reads_new_request_state(monkeypatch, heads, ratio):
     from lightllm.common.basemodel import prefill_cuda_graph as cuda_graph_module
     from lightllm.common.basemodel.hidden_collector import NoopHiddenCollector
     from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
-    from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
+    from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import (
+        DeepseekV4TransformerLayerInfer,
+    )
 
     args = SimpleNamespace(
         enable_prefill_microbatch_overlap=False,

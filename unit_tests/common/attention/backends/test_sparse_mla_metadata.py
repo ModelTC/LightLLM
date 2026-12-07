@@ -7,9 +7,14 @@ import pytest
 import torch
 
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig, SWASparseMLAAttConfig
+from lightllm.common.attention.backends.sparse_mla import (
+    SparseMLAAttConfig,
+    SWASparseMLAAttConfig,
+)
 from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend
-from lightllm.common.attention.backends.sparse_mla.flashmla_swa import FlashMLASWADecodeBackend
+from lightllm.common.attention.backends.sparse_mla.flashmla_swa import (
+    FlashMLASWADecodeBackend,
+)
 from lightllm.common.basemodel.infer_struct import GraphMode
 from unit_tests.common.attention.build_info import build_info
 
@@ -18,11 +23,19 @@ TOPK = 2048
 
 
 def test_flashmla_swa_allocates_separate_metadata_only_for_capture(monkeypatch):
-    monkeypatch.setitem(sys.modules, "flash_mla", SimpleNamespace(get_mla_metadata=lambda: (object(), None)))
-    config = SWASparseMLAAttConfig(
-        num_heads=64, v_head_dim=512, softmax_scale=0.1, dtype=torch.bfloat16, compress_ratio=4
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_mla",
+        SimpleNamespace(get_mla_metadata=lambda: (object(), None)),
     )
-    backend = FlashMLASWADecodeBackend(role="main", att_config=config, build_info=build_info())
+    config = SWASparseMLAAttConfig(
+        num_heads=64,
+        v_head_dim=512,
+        softmax_scale=0.1,
+        dtype=torch.bfloat16,
+        compress_ratio=4,
+    )
+    backend = FlashMLASWADecodeBackend(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
     for mode in (GraphMode.EAGER, GraphMode.CAPTURE, GraphMode.REPLAY):
         state = backend.create_att_metadata(SimpleNamespace(graph_mode=mode))
         if mode is GraphMode.CAPTURE:
@@ -42,7 +55,7 @@ def fa3_decode(kpool, causal=True):
         kpool=kpool,
         causal=causal,
     )
-    return FA3SparseMLADecodeBackend(role="main", att_config=config, build_info=build_info())
+    return FA3SparseMLADecodeBackend(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
 
 
 def make_batch(lengths, *, capacity=None, microbatch=0):

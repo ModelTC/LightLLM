@@ -4,18 +4,33 @@ import pytest
 import torch
 
 from lightllm.common.attention.manager import AttentionBackendManager
-from unit_tests.common.attention.backends.attention_runner import init_backend, shared_workspace
+from unit_tests.common.attention.backends.attention_runner import (
+    init_backend,
+    shared_workspace,
+)
 
-from unit_tests.common.attention.backends.step_fixture import configure_infer_state, make_infer_state
+from unit_tests.common.attention.backends.step_fixture import (
+    configure_infer_state,
+    make_infer_state,
+)
 from lightllm.common.attention.backends.mla import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
     MLAPrefillAttConfig,
     MLAPrefillAttInputs,
 )
-from lightllm.common.attention.backends.mla.fa3 import FA3MLADecodeBackend, FA3MLAPrefillBackend
-from lightllm.common.attention.backends.mla.flashinfer import FlashInferMLADecodeBackend, FlashInferMLAPrefillBackend
-from lightllm.common.attention.backends.mla.triton import TritonMLADecodeBackend, TritonMLAPrefillBackend
+from lightllm.common.attention.backends.mla.fa3 import (
+    FA3MLADecodeBackend,
+    FA3MLAPrefillBackend,
+)
+from lightllm.common.attention.backends.mla.flashinfer import (
+    FlashInferMLADecodeBackend,
+    FlashInferMLAPrefillBackend,
+)
+from lightllm.common.attention.backends.mla.triton import (
+    TritonMLADecodeBackend,
+    TritonMLAPrefillBackend,
+)
 from unit_tests.common.attention.build_info import build_info
 
 RANK, ROPE, NOPE, V_DIM, SCALE = 512, 64, 128, 128, 0.1
@@ -32,12 +47,32 @@ def decode_config(heads=16, causal=True):
 def test_non_causal_mla_is_rejected_except_by_fa3():
     for backend in (TritonMLAPrefillBackend, FlashInferMLAPrefillBackend):
         with pytest.raises(NotImplementedError, match="causal"):
-            backend(role="main", att_config=prefill_config(causal=False), build_info=build_info())
+            backend(
+                role="main",
+                att_config=prefill_config(causal=False),
+                build_info=build_info(),
+                microbatch_index=0,
+            )
     for backend in (TritonMLADecodeBackend, FlashInferMLADecodeBackend):
         with pytest.raises(NotImplementedError, match="causal"):
-            backend(role="main", att_config=decode_config(causal=False), build_info=build_info())
-    FA3MLAPrefillBackend(role="main", att_config=prefill_config(causal=False), build_info=build_info())
-    FA3MLADecodeBackend(role="main", att_config=decode_config(causal=False), build_info=build_info())
+            backend(
+                role="main",
+                att_config=decode_config(causal=False),
+                build_info=build_info(),
+                microbatch_index=0,
+            )
+    FA3MLAPrefillBackend(
+        role="main",
+        att_config=prefill_config(causal=False),
+        build_info=build_info(),
+        microbatch_index=0,
+    )
+    FA3MLADecodeBackend(
+        role="main",
+        att_config=decode_config(causal=False),
+        build_info=build_info(),
+        microbatch_index=0,
+    )
 
 
 # ---- GPU ----
@@ -50,7 +85,12 @@ def gen(seed):
 
 
 def paged_token_map(requests, page_size, max_len, seed=0):
-    pages = torch.randperm(requests * max_len // page_size, device="cuda", dtype=torch.int32, generator=gen(seed))
+    pages = torch.randperm(
+        requests * max_len // page_size,
+        device="cuda",
+        dtype=torch.int32,
+        generator=gen(seed),
+    )
     pages = pages.view(requests, -1)
     return (pages[:, :, None] * page_size + torch.arange(page_size, device="cuda")).reshape(requests, max_len)
 
@@ -81,7 +121,11 @@ def prefill_reference(q, k_nope, k_rope, v, lengths, ready, causal=True):
     for length, cached in zip(lengths, ready):
         count = length - cached
         keys = torch.cat(
-            (k_nope[kv_off : kv_off + length], k_rope[kv_off : kv_off + length].expand(-1, q.shape[1], -1)), -1
+            (
+                k_nope[kv_off : kv_off + length],
+                k_rope[kv_off : kv_off + length].expand(-1, q.shape[1], -1),
+            ),
+            -1,
         )
         scores = torch.einsum("qhd,khd->hqk", q[q_off : q_off + count].float(), keys.float()) * SCALE
         if causal:
@@ -105,10 +149,31 @@ def prefill_inputs(lengths, ready, heads=16):
     rows = sum(n - r for n, r in zip(lengths, ready))
     kv_tokens = sum(lengths)
     return MLAPrefillAttInputs(
-        q=torch.randn(rows, heads, NOPE + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(2)),
-        k_nope=torch.randn(kv_tokens, heads, NOPE, device="cuda", dtype=torch.bfloat16, generator=gen(3)),
+        q=torch.randn(
+            rows,
+            heads,
+            NOPE + ROPE,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=gen(2),
+        ),
+        k_nope=torch.randn(
+            kv_tokens,
+            heads,
+            NOPE,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=gen(3),
+        ),
         k_rope=torch.randn(kv_tokens, 1, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(4)),
-        v=torch.randn(kv_tokens, heads, V_DIM, device="cuda", dtype=torch.bfloat16, generator=gen(5)),
+        v=torch.randn(
+            kv_tokens,
+            heads,
+            V_DIM,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=gen(5),
+        ),
     )
 
 
@@ -143,7 +208,10 @@ def test_prefill_with_cached_prefix_matches_reference(backend):
 
 @pytestmark_cuda
 @pytest.mark.usefixtures("runtime_start_args")
-@pytest.mark.parametrize("backend,page_size", [("flashinfer", 1), ("flashinfer", 16), ("fa3", 1), ("fa3", 16)])
+@pytest.mark.parametrize(
+    "backend,page_size",
+    [("flashinfer", 1), ("flashinfer", 16), ("fa3", 1), ("fa3", 16)],
+)
 def test_decode_matches_reference(backend, page_size):
     token_map = paged_token_map(8, page_size, 512)
     cache = torch.randn(8 * 512, 1, RANK + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(1))
@@ -180,9 +248,30 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
     padded = -(-max_len // page_size) * page_size
     batch_size = len(lengths)
     token_map = paged_token_map(batch_size, page_size, padded)
-    cache = torch.randn(batch_size * padded, 1, RANK + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(1))
-    q_nope = torch.randn(batch_size, num_heads, RANK, device="cuda", dtype=torch.bfloat16, generator=gen(2))
-    q_rope = torch.randn(batch_size, num_heads, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(3))
+    cache = torch.randn(
+        batch_size * padded,
+        1,
+        RANK + ROPE,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=gen(1),
+    )
+    q_nope = torch.randn(
+        batch_size,
+        num_heads,
+        RANK,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=gen(2),
+    )
+    q_rope = torch.randn(
+        batch_size,
+        num_heads,
+        ROPE,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=gen(3),
+    )
     inputs = MLADecodeAttInputs(q_nope, q_rope, cache)
     batch_fields = model_fields()
     capacities = model_capacities(page_size=page_size, max_seq_len=padded)
@@ -244,7 +333,12 @@ def test_flashinfer_decode_keeps_one_graph_wrapper_per_microbatch_and_batch_size
 
     captured = wrapper([0, 1], [33, 17], capacity=512)
     assert wrapper([0, 1], [300, 257], capacity=512) is captured
-    assert wrapper([0, 1], [33, 17], capacity=512, microbatch=1) is not captured
+    other_backend = init_backend(FlashInferMLADecodeBackend, decode_config(), microbatch_index=1, **model_capacities())
+    shared_workspace(other_backend, state)
+    other = other_backend.create_att_metadata(
+        configure_infer_state(make_batch(token_map, [0, 1], [33, 17], capacity=512, microbatch=1), **batch_fields)
+    ).wrapper
+    assert other is not captured
     eager = [wrapper([0, 1], [33, 17]) for _ in range(2)]
     assert eager[0] is not eager[1] and all(wrapper is not captured for wrapper in eager)
 

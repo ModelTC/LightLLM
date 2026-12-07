@@ -13,11 +13,19 @@ import torch
 from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 
-from unit_tests.common.dsv4_test_utils import DeepseekV4MemoryManager, DeepseekV4CacheConfig, DeepseekV4ReqManager
+from unit_tests.common.dsv4_test_utils import (
+    DeepseekV4MemoryManager,
+    DeepseekV4CacheConfig,
+    DeepseekV4ReqManager,
+)
 from unit_tests.common.req_token_index_test_utils import attach_req_token_index
-from lightllm.models.deepseek_v4.triton_kernel.build_compressed_kv_indices import build_compressed_kv_indices
+from lightllm.models.deepseek_v4.triton_kernel.build_compressed_kv_indices import (
+    build_compressed_kv_indices,
+)
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.models.deepseek_v4.triton_kernel.swa_cache import get_swa_token_indices as _get_swa_token_indices
+from lightllm.models.deepseek_v4.triton_kernel.swa_cache import (
+    get_swa_token_indices as _get_swa_token_indices,
+)
 from unit_tests.common.attention.build_info import build_info
 
 
@@ -150,7 +158,9 @@ def test_cache_io_copies_individual_token_slots(cache):
         buffer[source] = torch.arange(1, 5, device="cuda", dtype=torch.uint8)[:, None, None]
     layouts = manager.manager.get_cpu_cache_operator().get_page_layouts()
     pages = torch.empty(
-        (1, manager.manager.get_cpu_cache_operator().get_page_bytes()), dtype=torch.uint8, pin_memory=True
+        (1, manager.manager.get_cpu_cache_operator().get_page_bytes()),
+        dtype=torch.uint8,
+        pin_memory=True,
     )
     for state in manager.full_states.values():
         state.write_to_cpu(source, pages, [0], layout=layouts[state.state_name])
@@ -226,7 +236,12 @@ def _swa_blocks(requests, req_idx, blocks):
 
 def _packed_geometry(buffer):
     # Independent reference for FlashMLA's four fixed packed formats.
-    return {74880: (128, 576, 8), 37440: (64, 576, 8), 8448: (64, 128, 4), 1728: (2, 576, 8)}[buffer.shape[-1]]
+    return {
+        74880: (128, 576, 8),
+        37440: (64, 576, 8),
+        8448: (64, 128, 4),
+        1728: (2, 576, 8),
+    }[buffer.shape[-1]]
 
 
 def _read_packed_rows(buffer, layer_index, slots):
@@ -314,7 +329,13 @@ def _prepare_prefill(requests, req_ids, starts, ends, microbatch_index=0):
 
 
 def _prepare_swa(requests, req_idx, start, end, microbatch_index=0):
-    _prepare_prefill(requests, torch.tensor([req_idx]), torch.tensor([start]), torch.tensor([end]), microbatch_index)
+    _prepare_prefill(
+        requests,
+        torch.tensor([req_idx]),
+        torch.tensor([start]),
+        torch.tensor([end]),
+        microbatch_index,
+    )
 
 
 def _checkpoint_req(req_idx, length):
@@ -334,7 +355,10 @@ def _prefill_state(requests, req_idx, prefill=True):
 
 def _swa_slots(requests, req_idx, positions, *, prefill=True):
     return _get_swa_token_indices(
-        requests, req_idx, positions, prefill_state=_prefill_state(requests, req_idx, prefill)
+        requests,
+        req_idx,
+        positions,
+        prefill_state=_prefill_state(requests, req_idx, prefill),
     )
 
 
@@ -375,7 +399,12 @@ def _request_pages(requests, req):
 def _reserve(manager, requests, length):
     req_idx = requests.alloc()
     held = (length + manager.page_size - 1) // manager.page_size * manager.page_size
-    req = SimpleNamespace(req_idx=req_idx, hold_kv_len=held, cur_kv_len=0, shm_req=SimpleNamespace(input_len=held))
+    req = SimpleNamespace(
+        req_idx=req_idx,
+        hold_kv_len=held,
+        cur_kv_len=0,
+        shm_req=SimpleNamespace(input_len=held),
+    )
     attach_req_token_index(req, requests, requests.memory.allocator.alloc(held), mode="pin_mem_page_cache")
     # Publish the request table before kernels consume it; keep an owned snapshot
     # because callers may hold slots after the request row has been reused.
@@ -392,12 +421,30 @@ def test_noncontiguous_pages_obey_logical_compression_boundaries(cache, ratio):
     slots = allocated.view(3, page_size)[torch.tensor([2, 0, 1], device="cuda")].reshape(-1)
     requests.req_to_token_indexs[req_idx, : slots.numel()] = slots
     positions = torch.tensor(
-        [0, 2, 3, 126, 127, 254, 255, page_size - 1, page_size, 2 * page_size - 1, 2 * page_size], device="cuda"
+        [
+            0,
+            2,
+            3,
+            126,
+            127,
+            254,
+            255,
+            page_size - 1,
+            page_size,
+            2 * page_size - 1,
+            2 * page_size,
+        ],
+        device="cuda",
     )
     indexes = torch.empty((len(positions), slots.numel() // ratio), dtype=torch.int32, device="cuda")
     lengths = torch.empty_like(positions, dtype=torch.int32)
     build_compressed_kv_indices(
-        torch.full_like(positions, req_idx), positions, requests.req_to_token_indexs, ratio, indexes, lengths
+        torch.full_like(positions, req_idx),
+        positions,
+        requests.req_to_token_indexs,
+        ratio,
+        indexes,
+        lengths,
     )
     group_slots = slots[ratio - 1 :: ratio] // ratio
     for row, position in enumerate(positions.tolist()):
@@ -416,9 +463,17 @@ def test_indexer_writer_only_writes_closed_groups(cache):
     keys = torch.randn((259, 128), dtype=torch.bfloat16, device="cuda")
     positions = torch.arange(259, dtype=torch.int32, device="cuda")
     _compressed_kv_pools(manager)[1].zero_()
-    from lightllm.models.deepseek_v4.triton_kernel.destindex_copy_indexer_k import destindex_copy_indexer_k
+    from lightllm.models.deepseek_v4.triton_kernel.destindex_copy_indexer_k import (
+        destindex_copy_indexer_k,
+    )
 
-    destindex_copy_indexer_k(keys, slots[:259], positions, manager.full_states[0].get_layer_view(0).indexer_k, 64)
+    destindex_copy_indexer_k(
+        keys,
+        slots[:259],
+        positions,
+        manager.full_states[0].get_layer_view(0).indexer_k,
+        64,
+    )
     closed = torch.arange(3, 259, 4, device="cuda")
     actual = _read_packed_rows(_compressed_kv_pools(manager)[1], 0, slots[closed] // 4)
     # Reference quantization is independent of the cache writer and stays in the test.
@@ -456,9 +511,11 @@ def test_model_selects_held_slots_without_allocating_swa(cache, model_kind):
     manager, requests = cache
     req_idx, slots = _reserve(manager, requests, 512)
     _prepare_swa(requests, req_idx, 0, 256)
-    model_cls = {"target": DeepseekV4TpPartModel, "mtp": DeepseekV4MTPModel, "dspark": DeepseekV4DSparkModel}[
-        model_kind
-    ]
+    model_cls = {
+        "target": DeepseekV4TpPartModel,
+        "mtp": DeepseekV4MTPModel,
+        "dspark": DeepseekV4DSparkModel,
+    }[model_kind]
     model = model_cls.__new__(model_cls)
     model.req_manager = requests
     model.att_state_manager = requests.memory.manager
@@ -522,7 +579,12 @@ def test_prefill_checkpoint_reads_precede_window_retention(cache):
     torch.testing.assert_close(window[0].cuda(), packed[-requests.sliding_window :], rtol=0, atol=0)
     for boundary in range(256, 2049, 256):
         torch.testing.assert_close(
-            _read_swa(requests, 0, req, positions[boundary - requests.sliding_window : boundary]),
+            _read_swa(
+                requests,
+                0,
+                req,
+                positions[boundary - requests.sliding_window : boundary],
+            ),
             packed[boundary - requests.sliding_window : boundary],
             rtol=0,
             atol=0,
@@ -585,7 +647,12 @@ def test_compressed_kv_copy_preserves_packed_data_and_scale_regions(cache):
         pool.random_(0, 256)
     manager.operator.copy_mem_to_mem(src_mem_index=src, dst_mem_index=dst)
     for pool in _compressed_kv_pools(manager):
-        torch.testing.assert_close(pool[:, src[::256].long() // 256], pool[:, dst[::256].long() // 256], rtol=0, atol=0)
+        torch.testing.assert_close(
+            pool[:, src[::256].long() // 256],
+            pool[:, dst[::256].long() // 256],
+            rtol=0,
+            atol=0,
+        )
     torch.testing.assert_close(requests.req_to_swa, swa_state)
     requests.free([source, destination], torch.cat([src, dst]))
 
@@ -596,7 +663,12 @@ def test_hold_page_is_separate_from_request_rings(cache):
     hold = requests.req_to_token_indexs[requests.HOLD_REQUEST_ID]
     torch.testing.assert_close(
         hold[: manager.page_size],
-        torch.arange(manager.size, manager.size + manager.page_size, dtype=torch.int32, device="cuda"),
+        torch.arange(
+            manager.size,
+            manager.size + manager.page_size,
+            dtype=torch.int32,
+            device="cuda",
+        ),
     )
     assert (
         _swa_blocks(requests, requests.HOLD_REQUEST_ID, torch.arange(32, device="cuda"))
@@ -609,7 +681,11 @@ def test_hold_page_is_separate_from_request_rings(cache):
     reqs = [requests.alloc(), requests.alloc()]
     assert set(_request_pages(requests, reqs[0])).isdisjoint(_request_pages(requests, reqs[1]))
     assert (
-        _swa_blocks(requests, torch.tensor(reqs, device="cuda")[:, None], torch.arange(32, device="cuda")[None, :])
+        _swa_blocks(
+            requests,
+            torch.tensor(reqs, device="cuda")[:, None],
+            torch.arange(32, device="cuda")[None, :],
+        )
         .lt(requests.HOLD_SWA_SLOT // 128)
         .all()
     )
@@ -655,7 +731,11 @@ def test_shared_compressed_kv_restores_private_continuation(cache, length):
     assert states.get_free_cache_num() == 1
 
 
-@pytest.mark.parametrize("cache", [(page, step) for page in (256, 512, 768, 1024) for step in (0, 3)], indirect=True)
+@pytest.mark.parametrize(
+    "cache",
+    [(page, step) for page in (256, 512, 768, 1024) for step in (0, 3)],
+    indirect=True,
+)
 @pytest.mark.parametrize("length", [3, 127, 128, 255, 256, 257, 511, 512, 513, 2051])
 def test_pd_kv_and_att_state_roundtrip(cache, length):
     import copy
@@ -667,7 +747,11 @@ def test_pd_kv_and_att_state_roundtrip(cache, length):
     destination, dst = _reserve(manager, requests, length)
     _randomize_compressed_kv(manager)
     prefill.req_to_swa.flatten(1, 2).random_(0, 256)
-    for buffer in (_state_buffer(prefill, "c4"), _state_buffer(prefill, "c4_indexer"), _state_buffer(prefill, "c128")):
+    for buffer in (
+        _state_buffer(prefill, "c4"),
+        _state_buffer(prefill, "c4_indexer"),
+        _state_buffer(prefill, "c128"),
+    ):
         buffer.uniform_()
     source_memory = copy.copy(manager)
     for memory, runtime in ((source_memory, prefill), (manager, requests)):
@@ -797,7 +881,12 @@ def test_pd_transport_completion_covers_peer_gpu_state(cache, length):
             (requests.req_to_c128_state, 128),
         ):
             positions = torch.arange(max(0, length - width), length, device="cuda:1") % buffer.shape[2]
-            torch.testing.assert_close(buffer[:, destination, positions], buffer[:, source, positions], rtol=0, atol=0)
+            torch.testing.assert_close(
+                buffer[:, destination, positions],
+                buffer[:, source, positions],
+                rtol=0,
+                atol=0,
+            )
         for buffer in peer.kv_buffer:
             torch.testing.assert_close(buffer[src.long()], buffer[dst.long()], rtol=0, atol=0)
         requests.free([source, destination], torch.cat([src, dst]))
@@ -817,7 +906,11 @@ def test_compressor_checkpoint_continuation_matches_full_prefill(cache, ratio, l
     destination, dst = _reserve(manager, requests, length)
     _prepare_swa(requests, source, 0, length)
     head_dim = requests.cache_config.indexer_head_dim if is_indexer else requests.cache_config.head_dim
-    scores = torch.randn((length, head_dim * (4 if ratio == 4 else 2)), dtype=torch.float32, device="cuda")
+    scores = torch.randn(
+        (length, head_dim * (4 if ratio == 4 else 2)),
+        dtype=torch.float32,
+        device="cuda",
+    )
     cos = torch.ones((length, 32), dtype=torch.float32, device="cuda")
     sin = torch.zeros_like(cos)
     weight = torch.ones(head_dim, dtype=torch.float32, device="cuda")
@@ -869,7 +962,12 @@ def test_compressor_checkpoint_continuation_matches_full_prefill(cache, ratio, l
         )
         if is_indexer and req_idx == destination:
             closed_groups = (positions + 1) % ratio == 0
-            torch.testing.assert_close(output[closed_groups], reference[start:end][closed_groups], rtol=0, atol=0)
+            torch.testing.assert_close(
+                output[closed_groups],
+                reference[start:end][closed_groups],
+                rtol=0,
+                atol=0,
+            )
         return output
 
     reference = compress(source, src, 0, length)
@@ -894,8 +992,16 @@ def test_compressor_checkpoint_continuation_matches_full_prefill(cache, ratio, l
     if not is_indexer:
         pool = _compressed_kv_pools(manager)[0] if ratio == 4 else _compressed_kv_pools(manager)[2]
         torch.testing.assert_close(
-            _read_packed_rows(pool, 0, src[checkpoint_len + ratio - 1 : length : ratio].long() // ratio),
-            _read_packed_rows(pool, 0, dst[checkpoint_len + ratio - 1 : length : ratio].long() // ratio),
+            _read_packed_rows(
+                pool,
+                0,
+                src[checkpoint_len + ratio - 1 : length : ratio].long() // ratio,
+            ),
+            _read_packed_rows(
+                pool,
+                0,
+                dst[checkpoint_len + ratio - 1 : length : ratio].long() // ratio,
+            ),
             rtol=0,
             atol=0,
         )
@@ -904,12 +1010,19 @@ def test_compressor_checkpoint_continuation_matches_full_prefill(cache, ratio, l
 
 
 def test_swa_index_cuda_graph_reads_updated_private_pages(cache):
-    from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import build_swa_indices
+    from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import (
+        build_swa_indices,
+    )
 
     manager, requests = cache
     source, src = _reserve(manager, requests, 512)
     destination, dst = _reserve(manager, requests, 512)
-    _prepare_prefill(requests, torch.tensor([source, destination]), torch.zeros(2), torch.full((2,), 512))
+    _prepare_prefill(
+        requests,
+        torch.tensor([source, destination]),
+        torch.zeros(2),
+        torch.full((2,), 512),
+    )
     req_ids = torch.tensor([source, requests.HOLD_REQUEST_ID], dtype=torch.int32, device="cuda")
     positions = torch.tensor([255, 1], dtype=torch.int32, device="cuda")
     indexes = torch.empty((2, 128), dtype=torch.int32, device="cuda")
@@ -938,7 +1051,11 @@ def test_swa_index_cuda_graph_reads_updated_private_pages(cache):
     req_ids[0] = destination
     positions[0] = 256
     graph.replay()
-    expected = _swa_slots(requests, destination, torch.arange(256, 128, -1, dtype=torch.int32, device="cuda"))
+    expected = _swa_slots(
+        requests,
+        destination,
+        torch.arange(256, 128, -1, dtype=torch.int32, device="cuda"),
+    )
     torch.testing.assert_close(indexes[0], expected)
     assert write_slots[0].item() == expected[0].item()
     assert write_slots[1].item() == requests._test_prefill_states[source].HOLD_SWA_SLOT + 1
@@ -947,15 +1064,30 @@ def test_swa_index_cuda_graph_reads_updated_private_pages(cache):
 
 @pytest.mark.parametrize(
     "dspark,cache",
-    [(False, (256, 0)), (False, (256, 1)), (False, (256, 5)), (True, (256, 1)), (True, (256, 5))],
+    [
+        (False, (256, 0)),
+        (False, (256, 1)),
+        (False, (256, 5)),
+        (True, (256, 1)),
+        (True, (256, 5)),
+    ],
     indirect=["cache"],
 )
 def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, dspark):
-    from lightllm.common.attention.backends.sparse_mla import SWASparseMLAAttConfig, SWASparseMLAAttInputs
-    from lightllm.common.attention.backends.sparse_mla.flashmla_swa import FlashMLASWADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla import (
+        SWASparseMLAAttConfig,
+        SWASparseMLAAttInputs,
+    )
+    from lightllm.common.attention.backends.sparse_mla.flashmla_swa import (
+        FlashMLASWADecodeBackend,
+    )
     from lightllm.common.basemodel.infer_struct import GraphMode
-    from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import build_swa_indices
-    from lightllm.models.deepseek_v4.triton_kernel.build_dspark_swa_indices import build_dspark_swa_indices
+    from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import (
+        build_swa_indices,
+    )
+    from lightllm.models.deepseek_v4.triton_kernel.build_dspark_swa_indices import (
+        build_dspark_swa_indices,
+    )
 
     torch.manual_seed(1593)
     manager, requests = cache
@@ -999,9 +1131,13 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
 
     swa_view = requests.swa_state.config
     att_config = SWASparseMLAAttConfig(
-        num_heads=64, v_head_dim=512, softmax_scale=512 ** -0.5, dtype=torch.bfloat16, has_sinks=True
+        num_heads=64,
+        v_head_dim=512,
+        softmax_scale=512 ** -0.5,
+        dtype=torch.bfloat16,
+        has_sinks=True,
     )
-    impl = FlashMLASWADecodeBackend(role="main", att_config=att_config, build_info=build_info())
+    impl = FlashMLASWADecodeBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
     # An eager step's scheduler metadata, filled on its first kernel call.
     eager_step = SimpleNamespace(graph_mode=GraphMode.EAGER)
     attn_sink = torch.zeros(64, device="cuda")
@@ -1050,7 +1186,23 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
     )
     committed_end = 512
     # Both sides of page boundaries, repeated retries, and several complete ring wraps.
-    for start in (512, 513, 638, 639, 640, 640, 641, 767, 768, 1023, 1279, 1280, 1919, 1920, 2047):
+    for start in (
+        512,
+        513,
+        638,
+        639,
+        640,
+        640,
+        641,
+        767,
+        768,
+        1023,
+        1279,
+        1280,
+        1919,
+        1920,
+        2047,
+    ):
         # Advance intervening committed KV in small steps. A large parallel
         # prefill would instead borrow pages before writing the whole chunk.
         for gap_start in range(committed_end, start, 128):
@@ -1079,22 +1231,38 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
             reference_indices, (0, width - reference_indices.shape[1]), value=-1
         )
         reference_indices = reference_indices.to(torch.int32)
-        expected = decode(reference_att_state, reference_kv, reference_indices.unsqueeze(1), reference_lengths)
+        expected = decode(
+            reference_att_state,
+            reference_kv,
+            reference_indices.unsqueeze(1),
+            reference_lengths,
+        )
         torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"SWA mismatch at position {start}")
-        torch.testing.assert_close(write_slots, _swa_slots(requests, destination, logical_positions).to(torch.int32))
+        torch.testing.assert_close(
+            write_slots,
+            _swa_slots(requests, destination, logical_positions).to(torch.int32),
+        )
         # Accept one position; speculative future rows stay dirty until the next write.
         committed_end = start + 1
     requests.free([source, destination], torch.cat([src, dst]))
 
 
 @pytest.mark.parametrize(
-    "cache,hash_page_size", [(256, 256), (256, 512), (512, 512), (768, 768), (1024, 1024)], indirect=["cache"]
+    "cache,hash_page_size",
+    [(256, 256), (256, 512), (512, 512), (768, 768), (1024, 1024)],
+    indirect=["cache"],
 )
 @pytest.mark.parametrize("hit_extra_page", [False, True])
 def test_hybrid_radix_hit_fork_pause_abort_and_eviction(cache, monkeypatch, hash_page_size, hit_extra_page):
     from sortedcontainers import SortedDict
-    from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context, CacheTier
-    from lightllm.server.router.dynamic_prompt.hybrid_att_radix_cache import HybridAttPagedRadixCache
+    from lightllm.server.router.model_infer.infer_batch import (
+        InferReq,
+        g_infer_context,
+        CacheTier,
+    )
+    from lightllm.server.router.dynamic_prompt.hybrid_att_radix_cache import (
+        HybridAttPagedRadixCache,
+    )
     from lightllm.utils.kv_cache_utils import compute_token_list_hash
 
     manager, requests = cache
@@ -1142,7 +1310,9 @@ def test_hybrid_radix_hit_fork_pause_abort_and_eviction(cache, monkeypatch, hash
         req.args = args
         if not hasattr(args, "req_token_index_mode"):
             args.req_token_index_mode = "pin_mem_page_cache"
-        from lightllm.server.router.model_infer.req_token_index import create_req_token_index
+        from lightllm.server.router.model_infer.req_token_index import (
+            create_req_token_index,
+        )
 
         req.token_index = create_req_token_index(req, torch.cuda.current_stream())
         return req
@@ -1204,7 +1374,9 @@ def test_hybrid_radix_hit_fork_pause_abort_and_eviction(cache, monkeypatch, hash
 
 @pytest.mark.parametrize("page_cap", [3, 130])
 def test_c4_indexer_page_table_uses_each_query_request_and_causal_length(cache, page_cap):
-    from lightllm.models.deepseek_v4.triton_kernel.build_c4_indexer_page_table import build_c4_indexer_page_table
+    from lightllm.models.deepseek_v4.triton_kernel.build_c4_indexer_page_table import (
+        build_c4_indexer_page_table,
+    )
 
     manager, requests = cache
     first, first_slots = _reserve(manager, requests, 512)
@@ -1315,7 +1487,12 @@ def test_c4_indexer_metadata_scoring_and_graph_replay(cache, monkeypatch, mode):
     torch.testing.assert_close(actual.sort(dim=-1).values, eager.sort(dim=-1).values, rtol=0, atol=0)
     torch.testing.assert_close(actual_lengths, eager_lengths, rtol=0, atol=0)
     torch.testing.assert_close(actual_lengths, torch.full_like(actual_lengths, 512))
-    inverse_slots = torch.full((_compressed_kv_pools(manager)[1].shape[1] * 64,), -1, device="cuda", dtype=torch.long)
+    inverse_slots = torch.full(
+        (_compressed_kv_pools(manager)[1].shape[1] * 64,),
+        -1,
+        device="cuda",
+        dtype=torch.long,
+    )
     inverse_slots[c4_slots] = torch.arange(1024, device="cuda")
     logical_indices = inverse_slots[actual[:, 0].long()]
     scores = ((q.float() @ keys.float().T).relu() * weights[:, :, None]).sum(1)
@@ -1410,7 +1587,9 @@ def test_dspark_swa_metadata_is_built_once(cache, monkeypatch, microbatch_index,
     import lightllm.models.deepseek_v4.triton_kernel.build_swa_indices as swa_kernel
     import lightllm.models.deepseek_v4_dspark.infer_struct as dspark_state
     from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
-    from lightllm.models.deepseek_v4_dspark.infer_struct import DeepseekV4DSparkInferStateInfo
+    from lightllm.models.deepseek_v4_dspark.infer_struct import (
+        DeepseekV4DSparkInferStateInfo,
+    )
 
     manager, requests = cache
     req_idx, slots = _reserve(manager, requests, 512)
@@ -1483,7 +1662,8 @@ def test_dspark_swa_metadata_is_built_once(cache, monkeypatch, microbatch_index,
     assert draft_builder.call_count == int(proposal)
     assert state.dsv4_swa_indices.shape == (3, 256 if proposal else 128)
     torch.testing.assert_close(
-        state.dsv4_swa_lengths, torch.full_like(state.dsv4_swa_lengths, 131 if proposal else 128)
+        state.dsv4_swa_lengths,
+        torch.full_like(state.dsv4_swa_lengths, 131 if proposal else 128),
     )
     expected_slots = _get_swa_token_indices(
         requests, req_idx, state.position_ids, prefill_state=state.swa_prefill_workspace
@@ -1492,7 +1672,9 @@ def test_dspark_swa_metadata_is_built_once(cache, monkeypatch, microbatch_index,
     requests.free([req_idx], slots)
 
 
-def test_empty_dspark_commit_is_local_but_proposal_keeps_common_padding_path(monkeypatch):
+def test_empty_dspark_commit_is_local_but_proposal_keeps_common_padding_path(
+    monkeypatch,
+):
     from lightllm.models.deepseek_v4_dspark.model import DeepseekV4DSparkModel
 
     model = DeepseekV4DSparkModel.__new__(DeepseekV4DSparkModel)
@@ -1504,14 +1686,27 @@ def test_empty_dspark_commit_is_local_but_proposal_keeps_common_padding_path(mon
     assert output.logits.device == model_input.mtp_draft_input_hiddens.device
 
     proposal_calls = []
-    monkeypatch.setattr(DeepseekV4TpPartModel, "_decode", lambda self, inputs: proposal_calls.append(inputs))
+    monkeypatch.setattr(
+        DeepseekV4TpPartModel,
+        "_decode",
+        lambda self, inputs: proposal_calls.append(inputs),
+    )
     model_input.mtp_draft_input_hiddens = None
     model._decode(model_input)
     assert proposal_calls == [model_input]
 
 
 @pytest.mark.parametrize(
-    "length,prefix", [(768, 0), (768, 256), (2816, 0), (2816, 2304), (4096, 0), (4096, 256), (4096, 2304)]
+    "length,prefix",
+    [
+        (768, 0),
+        (768, 256),
+        (2816, 0),
+        (2816, 2304),
+        (4096, 0),
+        (4096, 256),
+        (4096, 2304),
+    ],
 )
 @pytest.mark.parametrize("exhaust_small_pool", [False, True])
 @pytest.mark.parametrize("token_index_mode", ["pin_mem_cache", "pin_mem_page_cache", "pure_gpu"])
@@ -1522,7 +1717,9 @@ def test_standard_cpu_cache_offload_and_load_use_saved_checkpoints(
     from collections import deque
     from lightllm.server.multi_level_kv_cache import CacheTier
     from lightllm.server.router.model_infer.infer_batch import InferReq
-    from lightllm.server.router.model_infer.mode_backend import multi_level_kv_cache as common
+    from lightllm.server.router.model_infer.mode_backend import (
+        multi_level_kv_cache as common,
+    )
     from unit_tests.common.dsv4_test_utils import DeepseekV4StateCacheManager
 
     manager, requests = cache
@@ -1567,7 +1764,10 @@ def test_standard_cpu_cache_offload_and_load_use_saved_checkpoints(
     client = SimpleNamespace(
         cpu_kv_cache_tensor=pages,
         lock=SimpleNamespace(acquire_sleep1ms=lambda: None, release=lambda: None),
-        allocate_pages=lambda hashes, **kwargs: (list(range(1, len(hashes) + 1)), [False] * len(hashes)),
+        allocate_pages=lambda hashes, **kwargs: (
+            list(range(1, len(hashes) + 1)),
+            [False] * len(hashes),
+        ),
         update_pages_status_to_ready=lambda **kwargs: published.append(kwargs),
         deref_pages=lambda page_list: released.extend(page_list),
     )
@@ -1648,7 +1848,10 @@ def test_standard_cpu_cache_offload_and_load_use_saved_checkpoints(
     flat = pages.view(pages.shape[0], -1)
     for i, expected in enumerate(expected_checkpoints, 1):
         torch.testing.assert_close(
-            flat[i, manager.cache_config.get_cpu_cache_full_att_bytes() :], expected, rtol=0, atol=0
+            flat[i, manager.cache_config.get_cpu_cache_full_att_bytes() :],
+            expected,
+            rtol=0,
+            atol=0,
         )
     if tail is not None:
         torch.testing.assert_close(
@@ -1709,7 +1912,10 @@ def test_standard_cpu_cache_offload_and_load_use_saved_checkpoints(
     dst = requests.req_to_token_indexs[destination, :length]
     for pool in _compressed_kv_pools(manager):
         torch.testing.assert_close(
-            pool[:, (src[::256] // 256).long()], pool[:, (dst[::256] // 256).long()], rtol=0, atol=0
+            pool[:, (src[::256] // 256).long()],
+            pool[:, (dst[::256] // 256).long()],
+            rtol=0,
+            atol=0,
         )
     check = DeepseekV4StateCacheManager(1, manager.cache_config)
     _prepare_swa(requests, destination, length, length)
@@ -1731,9 +1937,15 @@ def test_standard_cpu_cache_offload_and_load_use_saved_checkpoints(
 
 
 def test_prefill_fused_writer_preserves_old_prefix_and_runtime_tail(cache):
-    from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
-    from lightllm.models.deepseek_v4.triton_kernel.norm_rope import fused_kv_norm_rope_to_swa
-    from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import build_swa_indices
+    from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import (
+        DeepseekV4TransformerLayerInfer,
+    )
+    from lightllm.models.deepseek_v4.triton_kernel.norm_rope import (
+        fused_kv_norm_rope_to_swa,
+    )
+    from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import (
+        build_swa_indices,
+    )
 
     manager, requests = cache
     req, held = _reserve(manager, requests, 2048)
@@ -1809,7 +2021,12 @@ def test_cpu_cache_preserves_already_published_pages(cache):
     req, slots = _reserve(manager, requests, 2048)
     _randomize_compressed_kv(manager)
     layout = manager.cache_config
-    pages = torch.full((3, layout.get_cpu_cache_big_page_bytes()), 221, dtype=torch.uint8, pin_memory=True)
+    pages = torch.full(
+        (3, layout.get_cpu_cache_big_page_bytes()),
+        221,
+        dtype=torch.uint8,
+        pin_memory=True,
+    )
     page_ids = [1]
     readies = [True]
     state_id = manager.big_page_buffers.alloc_one_state_cache()
@@ -1856,12 +2073,18 @@ def test_image_metadata_and_embeddings_preserve_canonical_cache(cache, prefix_le
     from lightllm.utils.multimodal_chunk_utils import get_mm_input_spans
 
     tokenizer = DeepSeekV4Tokenizer(
-        SimpleNamespace(convert_tokens_to_ids=lambda token: 99), "/unused", {"vision_n_layers": 1}
+        SimpleNamespace(convert_tokens_to_ids=lambda token: 99),
+        "/unused",
+        {"vision_n_layers": 1},
     )
     params = MultimodalParams(images=[{"type": "url", "data": "unused"} for _ in range(3)])
     token_base, canonical_length = 2 ** 62, 13
     for image in params.images:
-        image.token_id, image.token_num, image.start_index_in_embed_cache = token_base, canonical_length, 0
+        image.token_id, image.token_num, image.start_index_in_embed_cache = (
+            token_base,
+            canonical_length,
+            0,
+        )
     input_ids = tokenizer.encode([7] * prefix_len + [99, 99, 8, 99, 8], params)
     spans = get_mm_input_spans(input_ids, params.to_dict())
     expected_left, expected_right = [0] * len(input_ids), [0] * len(input_ids)
@@ -2023,7 +2246,10 @@ def test_full_batch_unaligned_prefill_workspace_is_bounded_and_private(cache, mt
             prefill=False,
         )
     _prepare_prefill(
-        requests, torch.tensor(reqs), torch.full((request_count,), ready), torch.full((request_count,), end)
+        requests,
+        torch.tensor(reqs),
+        torch.full((request_count,), ready),
+        torch.full((request_count,), end),
     )
     for req in reqs:
         _write_swa(
