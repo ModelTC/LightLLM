@@ -16,7 +16,6 @@ from lightllm.server.pd_io_struct import (
     NodeRole,
     ObjType,
     PD_COMPACT_TOKEN_INFO_LEN,
-    PDBindDecodeCmd,
     build_pd_compact_token_info,
 )
 from lightllm.server.httpserver.async_queue import AsyncQueue
@@ -202,10 +201,10 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                             assert group_req_id == req.request_id == decode_node_info.request_id
                             assert req.sample_params.pd_master_node_id.get() == pd_master_obj.node_id
                             assert decode_node_info.pd_master_node_id == pd_master_obj.node_id
-                            req.sample_params.pd_kv_trans_params.set(pickle.dumps(decode_node_info))
-                            await manager.send_to_router.send_pyobj(
-                                PDBindDecodeCmd(group_req_id, pd_master_obj.node_id), protocol=pickle.HIGHEST_PROTOCOL
-                            )
+                            payload = pickle.dumps(decode_node_info)
+                            with manager.shm_req_manager.get_req_lock_by_index(req.index_in_shm_mem):
+                                # set() copies the payload before publishing its length.
+                                req.sample_params.pd_kv_trans_params.set(payload)
                         except Exception as exc:
                             await websocket.send(
                                 pickle.dumps(

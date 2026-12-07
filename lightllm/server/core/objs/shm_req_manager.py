@@ -54,6 +54,19 @@ class ShmReqManager:
             self.reqs[i].index_in_shm_mem = i
         return
 
+    def get_pd_bind_lengths_view(self) -> np.ndarray:
+        # Strided view of just the lengths, without copying each request's 8 KiB payload.
+        params = self.reqs[0].sample_params
+        transport = params.pd_kv_trans_params
+        offset = self.req_class.sample_params.offset + type(params).pd_kv_trans_params.offset
+        return np.ndarray(
+            (self.max_req_num,),
+            dtype=np.intc,
+            buffer=self.reqs_shm.buf,
+            offset=offset + type(transport).data_len.offset,
+            strides=(ctypes.sizeof(self.req_class),),
+        )
+
     def init_to_req_locks(self):
         array_lock_name = "array_reqs_lock"
         self.reqs_lock = AtomicShmArrayLock(array_lock_name, self.max_req_num)

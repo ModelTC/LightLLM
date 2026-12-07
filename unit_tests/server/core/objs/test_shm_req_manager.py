@@ -212,3 +212,15 @@ def test_http_batch_requests_make_progress_with_two_available_slots(batch_req_ma
 
 if __name__ == "__main__":
     pytest.main()
+
+
+def test_bind_lengths_view_tracks_independent_slots_and_reset(batch_req_manager):
+    view = batch_req_manager.get_pd_bind_lengths_view()
+    first, second = batch_req_manager.alloc_req_indexes(2)
+    a = batch_req_manager.reqs[first].sample_params.pd_kv_trans_params
+    b = batch_req_manager.reqs[second].sample_params.pd_kv_trans_params
+    a.set(b"first")
+    b.set(b"second")
+    assert (view[first], view[second]) == (5, 6)
+    a.set(None)
+    assert (view[first], view[second]) == (0, 6)

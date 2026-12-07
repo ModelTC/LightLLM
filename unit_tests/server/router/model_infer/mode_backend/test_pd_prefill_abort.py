@@ -1,4 +1,3 @@
-import pickle
 import queue
 import threading
 from dataclasses import replace
@@ -10,7 +9,6 @@ import pytest
 from lightllm.server.pd_io_struct import (
     PDAbortReq,
     PDAllocationReady,
-    PDBindDecodeCmd,
     PDChunckedTransTask,
     PDDecodeAllocationPolicy,
 )
@@ -278,27 +276,6 @@ def test_disconnected_ready_channel_does_not_stall_transfer_abort():
         manager.task_dispatcher_loop()
     assert manager.ready_queue.qsize() == 1
     assert target_queue.get_nowait() is abort
-
-
-def test_bind_reaches_only_live_owner_in_infer_control_loop(monkeypatch):
-    info = SimpleNamespace(request_id=8, pd_master_node_id=7)
-    payload = MagicMock()
-    payload.get.return_value = pickle.dumps(info)
-    params = SimpleNamespace(pd_master_node_id=7, shm_param=SimpleNamespace(pd_kv_trans_params=payload))
-    req = SimpleNamespace(dp_rank_in_node=1, infer_aborted=False, sampling_param=params)
-    aborted = SimpleNamespace(dp_rank_in_node=1, infer_aborted=True, sampling_param=params)
-    other = SimpleNamespace(dp_rank_in_node=0, infer_aborted=False, sampling_param=params)
-    monkeypatch.setattr(base_backend.g_infer_context, "requests_mapping", {8: req, 16: aborted, 24: other})
-    cmds = [PDBindDecodeCmd(i, 7) for i in (8, 16, 24, 32)]
-    cmds.append(PDBindDecodeCmd(8, 6))
-    backend = base_backend.ModeBackend.__new__(base_backend.ModeBackend)
-    backend.dp_rank_in_node = 1
-    backend.shm_reqs_io_buffer = MagicMock()
-    backend.shm_reqs_io_buffer.read_obj.return_value = cmds
-    backend._bind_pd_decode_node = MagicMock()
-    backend._read_reqs_buffer_and_init_reqs()
-    backend._bind_pd_decode_node.assert_called_once_with(req, info)
-    payload.get.assert_called_once_with()
 
 
 def test_prefill_trans_process_handles_abort_without_allocating_page(monkeypatch):

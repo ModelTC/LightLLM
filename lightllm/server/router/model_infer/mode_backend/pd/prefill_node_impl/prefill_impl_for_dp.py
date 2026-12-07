@@ -23,6 +23,8 @@ class PDDPChunkedForPrefillNode(DPChunkedPrefillBackend):
 
     _before_pd_prefill = PDChunkedPrefillForPrefillNode._before_pd_prefill
     _notify_pd_allocation_ready = PDChunkedPrefillForPrefillNode._notify_pd_allocation_ready
+    _pd_bind_ready = PDChunkedPrefillForPrefillNode._pd_bind_ready
+    _consume_pd_bind = PDChunkedPrefillForPrefillNode._consume_pd_bind
     _bind_pd_decode_node = PDChunkedPrefillForPrefillNode._bind_pd_decode_node
     _submit_ready_pages = PDChunkedPrefillForPrefillNode._submit_ready_pages
 

@@ -1,3 +1,5 @@
+import pickle
+from unittest.mock import MagicMock
 from types import SimpleNamespace
 
 import numpy as np
@@ -136,11 +138,15 @@ def test_deferred_prefill_retains_and_delivers_final_state(monkeypatch, mode, ou
         PDDPChunkedForPrefillNode,
     )
 
+    from lightllm.server.core.objs.pd_kv_trans_params import PDKVTransParamObj
+
     length = 9
     shm = SimpleNamespace(
         input_len=length,
         sample_params=SimpleNamespace(
-            pd_decode_allocation_policy=PDDecodeAllocationPolicy[mode], pd_ready_timeout_seconds=600
+            pd_decode_allocation_policy=PDDecodeAllocationPolicy[mode],
+            pd_ready_timeout_seconds=600,
+            pd_kv_trans_params=PDKVTransParamObj(),
         ),
         shm_prompt_ids=SimpleNamespace(arr=np.array([0] * length + [17])),
         shm_logprobs=SimpleNamespace(arr={"logprob": np.array([0.0] * length + [-0.125])}),
@@ -148,6 +154,7 @@ def test_deferred_prefill_retains_and_delivers_final_state(monkeypatch, mode, ou
     )
     req = SimpleNamespace(
         req_id=32,
+        shm_index=0,
         req_idx=0,
         shm_req=shm,
         cur_kv_len=0,
@@ -170,6 +177,8 @@ def test_deferred_prefill_retains_and_delivers_final_state(monkeypatch, mode, ou
     backend = PDDPChunkedForPrefillNode.__new__(PDDPChunkedForPrefillNode)
     backend.args = SimpleNamespace(pd_kv_page_size=4, page_size=2)
     backend.model = SimpleNamespace(req_manager=SimpleNamespace(req_to_token_indexs=torch.arange(length)[None]))
+    backend.shm_req_manager = MagicMock()
+    backend.pd_bind_snapshot = None
     backend.processed_prefill_tokens = 16
     backend.info_queue = SimpleNamespace(put=events.append)
     backend.is_master_in_dp = backend.is_deepseek_v4 = True
@@ -196,15 +205,20 @@ def test_deferred_prefill_retains_and_delivers_final_state(monkeypatch, mode, ou
     assert req.pd_task_num == shm.candetoken_out_len == 0
 
     binding = SimpleNamespace(
-        ready_kv_len=length - 1, agent_name="D", agent_metadata=b"", num_pages=2, page_reg_desc=b""
+        request_id=32,
+        pd_master_node_id=88,
+        ready_kv_len=length - 1,
+        agent_name="D",
+        agent_metadata=b"",
+        num_pages=2,
+        page_reg_desc=b"",
     )
+    shm.sample_params.pd_kv_trans_params.set(pickle.dumps(binding))
     if outcome == "abort_unbound":
         req.infer_aborted = True
-        backend._bind_pd_decode_node(req, binding)
         assert req.pd_task_num == 0
     else:
-        backend._bind_pd_decode_node(req, binding)
-        backend._bind_pd_decode_node(req, binding)
+        assert backend._filter_not_ready_reqs([32]) == []
         assert req.pd_task_num == 2
         assert [task.page_kind for task in events[1:]] == ["kv", "att_state"]
         kv, state = events[1:]
@@ -242,3 +256,85 @@ def test_decode_page_reader_uses_owned_index_buffer_for_numpy_indices(monkeypatc
     indices = calls[0]["mem_indexes"]
     assert indices.data_ptr() == owner._buffer_mem_indexes_tensors[0].data_ptr()
     assert indices.tolist() == [3, 1]
+
+
+def test_ready_bind_dispatches_complete_suffix_once(monkeypatch):
+    from lightllm.server.core.objs import FinishStatus
+    from lightllm.server.core.objs.pd_kv_trans_params import PDKVTransParamObj
+    from lightllm.server.pd_io_struct import PDChunckedTransTask, PDDecodeAllocationPolicy, PDDecodeNodeInfo
+    from lightllm.server.router.model_infer.infer_batch import g_infer_context
+    from lightllm.server.router.model_infer.mode_backend.pd.prefill_node_impl.prefill_impl import (
+        PDChunkedPrefillForPrefillNode,
+    )
+
+    def finished_request(rid, slot, length, cached):
+        transport = PDKVTransParamObj()
+        info = PDDecodeNodeInfo(7, 11, "D", b"", 8, b"", rid, cached)
+        transport.set(pickle.dumps(info))
+        shm = SimpleNamespace(
+            input_len=length,
+            sample_params=SimpleNamespace(
+                pd_decode_allocation_policy=PDDecodeAllocationPolicy.LAST_CHUNK, pd_kv_trans_params=transport
+            ),
+            shm_prompt_ids=SimpleNamespace(arr={length: 42}),
+            shm_logprobs=SimpleNamespace(arr={"logprob": {length: -0.5}}),
+            candetoken_out_len=0,
+        )
+        return SimpleNamespace(
+            req_id=rid,
+            req_idx=slot,
+            shm_index=slot,
+            shm_req=shm,
+            cur_kv_len=length,
+            cur_output_len=1,
+            infer_aborted=False,
+            pd_defer_token_publication=True,
+            pd_trans_kv_start_index=0,
+            sampling_param=SimpleNamespace(pd_master_node_id=11, pd_decode_node=None),
+            pd_trans_device_id=-1,
+            pd_task_num=0,
+            pd_task_failed_num=0,
+            pd_task_success_num=0,
+            finish_status=FinishStatus(),
+        )
+
+    long = finished_request(8, 0, 262144, 1)
+    short = finished_request(16, 1, 256, 0)
+    requests = {r.req_id: r for r in (long, short)}
+    monkeypatch.setattr(g_infer_context, "requests_mapping", requests)
+    monkeypatch.setattr(g_infer_context, "is_hybrid_att_model", False)
+    backend = PDChunkedPrefillForPrefillNode.__new__(PDChunkedPrefillForPrefillNode)
+    backend.args = SimpleNamespace(pd_kv_page_size=2048)
+    backend.pd_bind_snapshot = np.array([0, 0], dtype=np.uint8)
+    backend.shm_req_manager = MagicMock()
+    backend.is_master_in_dp = True
+    backend.dp_rank_in_node, backend.node_world_size = 0, 1
+    reads, events = [], []
+    backend.info_queue = SimpleNamespace(put=events.append)
+
+    class IndexTable:
+        def __getitem__(self, key):
+            slot, span = key
+            reads.append((slot, span.start, span.stop))
+            return torch.arange(span.start, span.stop, dtype=torch.int32)
+
+    backend.model = SimpleNamespace(req_manager=SimpleNamespace(req_to_token_indexs=IndexTable()))
+    # Even when bytes are present, TP peers must honor the tick's shared snapshot.
+    assert backend._filter_not_ready_reqs(list(requests)) == []
+    assert not events and not reads
+    backend.pd_bind_snapshot[:] = 1
+    assert backend._filter_not_ready_reqs(list(requests)) == []
+    assert reads == [(0, 1, 262144), (1, 0, 256)]
+    assert long.pd_task_num == 128 and short.pd_task_num == 1
+    assert short.shm_req.candetoken_out_len == long.shm_req.candetoken_out_len == 0
+    short.pd_task_success_num = 1
+    assert backend._filter_not_ready_reqs(list(requests)) == [short]
+    long_pages = [e for e in events if isinstance(e, PDChunckedTransTask) and e.request_id == long.req_id]
+    assert len(long_pages) == 128
+    assert [e.start_kv_index for e in long_pages] == list(range(1, 262144, 2048))
+    assert [e.end_kv_index for e in long_pages] == [e.start_kv_index for e in long_pages[1:]] + [262144]
+    assert [e.first_gen_token_id for e in long_pages] == [None] * 127 + [42]
+    assert backend._filter_not_ready_reqs([8]) == []
+    long.pd_task_success_num = len(long_pages)
+    assert backend._filter_not_ready_reqs([8]) == [long]
+    assert long.shm_req.candetoken_out_len == 1

@@ -22,7 +22,7 @@ from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.utils.custom_kernel_utis import custom_cat
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.multimodal_chunk_utils import adjust_mm_chunk_end, clamp_mm_cache_len, get_mm_input_spans
-from lightllm.server.pd_io_struct import PDDecodeNodeInfo
+from lightllm.server.pd_io_struct import PDDecodeAllocationPolicy, PDDecodeNodeInfo
 from lightllm.server.embed_cache.embed_cache_client import CpuEmbedCacheClient
 from lightllm.server.multi_level_kv_cache import CachePlacementController, CacheTier
 from lightllm.server.router.model_infer.infer_req_ext import FinalTokenMetadataExt, PromptSelectedLogprobsExt
@@ -537,10 +537,12 @@ class InferSamplingParams:
                 self.invalid_token_ids = [e for e in self.invalid_token_ids if e < vocab_size]
 
         # pd decode node information
-        if self.shm_param.pd_kv_trans_params.data_len > 0:
-            self.pd_decode_node: PDDecodeNodeInfo = pickle.loads(self.shm_param.pd_kv_trans_params.get())
-        else:
-            self.pd_decode_node: PDDecodeNodeInfo = None
+        self.pd_decode_node: Optional[PDDecodeNodeInfo] = None
+        if (
+            self.shm_param.pd_decode_allocation_policy == PDDecodeAllocationPolicy.EARLY
+            and self.shm_param.pd_kv_trans_params.data_len > 0
+        ):
+            self.pd_decode_node = pickle.loads(self.shm_param.pd_kv_trans_params.get())
 
         # only pd mode used.
         self.pd_master_node_id: int = self.shm_param.pd_master_node_id.get()

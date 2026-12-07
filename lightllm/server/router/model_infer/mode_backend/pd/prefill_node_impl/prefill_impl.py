@@ -1,5 +1,6 @@
 import torch.multiprocessing as mp
 import time
+import pickle
 from typing import List, Tuple, Union
 from numpy import ndarray
 from lightllm.server.core.objs import FinishStatus
@@ -54,13 +55,20 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                 req_obj.pd_abort_req_send_count = pd_abort_req_send_count + 1
 
             prefill_finished = req_obj.shm_req.input_len <= req_obj.cur_kv_len
+            if (
+                prefill_finished
+                and req_obj.pd_defer_token_publication
+                and not req_obj.infer_aborted
+                and req_obj.sampling_param.pd_decode_node is None
+            ):
+                if self._pd_bind_ready(req_obj):
+                    self._consume_pd_bind(req_obj)
+                continue
             if prefill_finished or req_obj.infer_aborted or req_obj.wait_pause:
                 # Source pages must stay resident until each submitted task has retired.
                 if req_obj.pd_task_num != req_obj.pd_task_failed_num + req_obj.pd_task_success_num:
                     continue
                 if prefill_finished and req_obj.pd_defer_token_publication:
-                    if not req_obj.infer_aborted and req_obj.sampling_param.pd_decode_node is None:
-                        continue
                     if req_obj.infer_aborted:
                         req_obj.finish_status.set_status(FinishStatus.FINISHED_ABORTED)
                     elif req_obj.pd_task_failed_num:
@@ -90,17 +98,29 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                 if req.get_chuncked_input_token_len() == req.shm_req.input_len:
                     self._notify_pd_allocation_ready(req)
 
+    def _pd_bind_ready(self, req_obj: InferReq) -> bool:
+        if self.pd_bind_snapshot is not None:
+            return bool(self.pd_bind_snapshot[req_obj.shm_index])
+        return req_obj.shm_req.sample_params.pd_kv_trans_params.data_len > 0
+
+    def _consume_pd_bind(self, req):
+        with self.shm_req_manager.get_req_lock_by_index(req.shm_index):
+            payload = req.shm_req.sample_params.pd_kv_trans_params.get()
+        info = pickle.loads(payload)
+        if info.request_id == req.req_id and info.pd_master_node_id == req.sampling_param.pd_master_node_id:
+            self._bind_pd_decode_node(req, info)
+
     def _bind_pd_decode_node(self, req_obj: InferReq, info: PDDecodeNodeInfo):
         if req_obj.sampling_param.pd_decode_node is not None or req_obj.infer_aborted:
             return
+        assert req_obj.pd_defer_token_publication and req_obj.cur_kv_len == req_obj.shm_req.input_len
+        assert 0 <= info.ready_kv_len < req_obj.cur_kv_len
         req_obj.sampling_param.pd_decode_node = info
         req_obj.pd_trans_kv_start_index = info.ready_kv_len
-        # Both PD backends serialize the final forward/post-handle and the next
-        # control read. Even LAST_CHUNK retains the completed source by this point.
-        assert req_obj.pd_defer_token_publication and req_obj.cur_kv_len == req_obj.shm_req.input_len
-        index = req_obj.shm_req.input_len
-        token = int(req_obj.shm_req.shm_prompt_ids.arr[index])
-        logprob = float(req_obj.shm_req.shm_logprobs.arr["logprob"][index])
+
+        end = req_obj.shm_req.input_len
+        token = int(req_obj.shm_req.shm_prompt_ids.arr[end])
+        logprob = float(req_obj.shm_req.shm_logprobs.arr["logprob"][end])
         self._submit_ready_pages(req_obj, token, logprob, 1)
 
     def _prefill_chuncked_handle_func(

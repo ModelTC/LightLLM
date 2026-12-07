@@ -455,6 +455,9 @@ class HttpServerManager(HttpRlManagerHelper, object):
                         # 如果 decode 节点的 ready_kv_len 和 prefill encode 的 len(prompt ids) -1 相等，说明不需要进行 prefill
                         # 直接 raise PDPrefillNodeStopGenToken
                         raise PDPrefillNodeStopGenToken(group_request_id=group_request_id)
+                else:
+                    # Only a BIND for this live attempt may publish late allocation metadata.
+                    sampling_params.pd_kv_trans_params.set(None)
 
             if self.pd_mode.is_P():
                 # 从 P 本地准入开始计入推理健康检查。early 等待 D 的时间由 master 监控。

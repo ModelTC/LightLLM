@@ -1,5 +1,4 @@
 import os
-import pickle
 
 import numpy as np
 import torch
@@ -26,7 +25,7 @@ from lightllm.common.basemodel.batch_objs import ModelOutput, ModelInput
 from lightllm.utils.dist_utils import init_distributed_env
 from lightllm.server.core.objs import ShmReqManager, StartArgs
 from lightllm.server.core.objs.io_objs import AbortedReqCmd
-from lightllm.server.pd_io_struct import PDDecodeAllocationPolicy, PDBindDecodeCmd
+from lightllm.server.pd_io_struct import PDDecodeAllocationPolicy
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 from lightllm.utils.dist_utils import get_global_rank, get_global_world_size, get_dp_size
@@ -220,6 +219,15 @@ class ModeBackend:
 
         # 用于协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
         self.node_broadcast_tensor = torch.zeros(1, dtype=torch.int32, device="cpu", requires_grad=False)
+        self.pd_control_tensor = self.node_broadcast_tensor
+        self.pd_bind_snapshot = None
+        if self.run_mode == "prefill" and self.dp_world_size > 1:
+            # TP peers must advance the same requests on the same scheduler tick.
+            size = self.shm_req_manager.max_req_num
+            self.pd_control_tensor = torch.zeros(1 + size, dtype=torch.uint8, device="cpu")
+            self.pd_bind_snapshot = self.pd_control_tensor.numpy()[1:]
+            if self.is_master_in_node:
+                self.pd_bind_lengths = self.shm_req_manager.get_pd_bind_lengths_view()
         self.node_gloo_group = create_new_group_for_current_node("gloo")
         self.node_nccl_group = create_new_group_for_current_node("nccl")
 
@@ -524,15 +532,12 @@ class ModeBackend:
         # pd mode 从 shm_pd_trans_io_buffer 读取分块传输的完成进度。
         if self.is_pd_mode:
             if self.is_master_in_node:
-                if self.shm_pd_trans_io_buffer.is_ready():
-                    self.node_broadcast_tensor.fill_(1)
-                else:
-                    self.node_broadcast_tensor.fill_(0)
+                self.pd_control_tensor[0] = int(self.shm_pd_trans_io_buffer.is_ready())
+                if self.pd_bind_snapshot is not None:
+                    np.greater(self.pd_bind_lengths, 0, out=self.pd_bind_snapshot)
 
-            src_rank_id = self.args.node_rank * self.node_world_size
-            broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_gloo_group, async_op=False)
-            new_buffer_is_ready = self.node_broadcast_tensor.item()
-            if new_buffer_is_ready:
+            broadcast(self.pd_control_tensor, src=src_rank_id, group=self.node_gloo_group, async_op=False)
+            if self.pd_control_tensor[0].item():
                 self._read_pd_trans_io_buffer_and_update_req_status()
         return
 
@@ -571,16 +576,6 @@ class ModeBackend:
                     if obj.req_id in g_infer_context.requests_mapping:
                         req: InferReq = g_infer_context.requests_mapping[obj.req_id]
                         req.infer_aborted = True
-                elif isinstance(obj, PDBindDecodeCmd):
-                    req = g_infer_context.requests_mapping.get(obj.request_id)
-                    if (
-                        req is not None
-                        and req.dp_rank_in_node == self.dp_rank_in_node
-                        and req.sampling_param.pd_master_node_id == obj.pd_master_node_id
-                        and not req.infer_aborted
-                    ):
-                        info = pickle.loads(req.sampling_param.shm_param.pd_kv_trans_params.get())
-                        self._bind_pd_decode_node(req, info)
                 elif isinstance(obj, ProfilerCmd):
                     if self.profiler is not None:
                         self.profiler.cmd(obj)

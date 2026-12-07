@@ -11,7 +11,7 @@ from lightllm.server.core.objs import FinishStatus, SamplingParams, StartArgs
 from lightllm.server.httpserver import pd_loop
 from lightllm.server.httpserver.manager import HttpServerManager
 from lightllm.server.httpserver_for_pd_master.manager import PDManager
-from lightllm.server.pd_io_struct import ObjType, PD_Master_Obj, PDBindDecodeCmd, PDDecodeNodeInfo
+from lightllm.server.pd_io_struct import ObjType, PD_Master_Obj, PDDecodeNodeInfo
 
 pytestmark = pytest.mark.usefixtures("single_http_worker_start_args")
 
@@ -231,14 +231,14 @@ def test_connection_registers_rank_binds_requests_and_reports_rank_load(monkeypa
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("cancel_first", [False, True])
-def test_deferred_connection_publishes_one_bind_for_a_live_attempt(monkeypatch, cancel_first):
+@pytest.mark.parametrize("attempt", ["live", "cancelled", "wrong_request", "wrong_master"])
+def test_deferred_connection_publishes_one_bind_for_a_live_attempt(monkeypatch, attempt):
     async def run():
         req_id, master_id = 128, 42
         params = SamplingParams()
         params.group_request_id = req_id
         params.pd_master_node_id.initialize(master_id)
-        req = SimpleNamespace(request_id=req_id, sample_params=params)
+        req = SimpleNamespace(request_id=req_id, sample_params=params, index_in_shm_mem=0)
         manager = SimpleNamespace(
             args=StartArgs(run_mode="prefill"),
             host_ip="p",
@@ -249,11 +249,21 @@ def test_deferred_connection_publishes_one_bind_for_a_live_attempt(monkeypatch, 
             abort=AsyncMock(),
             req_id_to_out_inf={req_id: SimpleNamespace(group_req_objs=SimpleNamespace(shm_req_objs=[req]))},
             send_to_router=AsyncMock(),
+            shm_req_manager=MagicMock(),
         )
-        d_info = PDDecodeNodeInfo(123, master_id, "d", b"metadata", 8, b"pages", req_id, 16)
+        d_info = PDDecodeNodeInfo(
+            123,
+            master_id + (attempt == "wrong_master"),
+            "d",
+            b"metadata",
+            8,
+            b"pages",
+            req_id + (attempt == "wrong_request"),
+            16,
+        )
         bind = (ObjType.PD_BIND_DECODE_NODE_INFO, req_id, d_info)
         messages = [(ObjType.REQ, ("text", params, None))]
-        if cancel_first:
+        if attempt == "cancelled":
             messages.append((ObjType.ABORT, req_id))
         messages.extend([bind, bind])
         websocket = SimpleNamespace(send=AsyncMock(), transport=SimpleNamespace(get_extra_info=lambda _: MagicMock()))
@@ -274,13 +284,12 @@ def test_deferred_connection_publishes_one_bind_for_a_live_attempt(monkeypatch, 
 
         monkeypatch.setattr(pd_loop, "_pd_process_generate", generate)
         await asyncio.wait_for(pd_loop._pd_handle_task(manager, PD_Master_Obj(master_id, "master:8000")), 2)
-        if cancel_first:
-            manager.send_to_router.send_pyobj.assert_not_awaited()
+        manager.send_to_router.send_pyobj.assert_not_awaited()
+        if attempt != "live":
+            manager.shm_req_manager.get_req_lock_by_index.assert_not_called()
             assert not params.pd_kv_trans_params.get()
         else:
-            manager.send_to_router.send_pyobj.assert_awaited_once_with(
-                PDBindDecodeCmd(req_id, master_id), protocol=pickle.HIGHEST_PROTOCOL
-            )
+            manager.shm_req_manager.get_req_lock_by_index.assert_called_once_with(0)
             assert pickle.loads(params.pd_kv_trans_params.get()) == d_info
 
     asyncio.run(run())

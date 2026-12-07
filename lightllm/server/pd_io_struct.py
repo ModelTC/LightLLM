@@ -321,12 +321,6 @@ class PDAllocationReady:
 
 
 @dataclass
-class PDBindDecodeCmd:
-    request_id: int
-    pd_master_node_id: int
-
-
-@dataclass
 class PDAgentMetadata:
     agent_name: str
     agent_metadata: bytes
