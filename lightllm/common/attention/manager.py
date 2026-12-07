@@ -44,8 +44,11 @@ class AttentionBackendManager:
         # Scratch is one tensor, the max of get_scratch_buffer_bytes. Reused is a separate tensor.
         self._scratch: Optional[torch.Tensor] = None
         self._reused: Optional[torch.Tensor] = None
+        # Next alloc_reused_bytes offset. A step's metadata build resets it to 0.
         self._reused_cursor = 0
+        # Set by finish_backend_registration. Lookup and allocation require it.
         self._backend_registration_finished = False
+        # Set once init_shared_workspace has allocated the two tensors.
         self._workspace_initialized = False
         # role → phase → microbatch_index → AttConfig → the one backend for that config.
         #

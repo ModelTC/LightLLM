@@ -31,8 +31,8 @@ class InferStateInfo:
     """
 
     def __init__(self):
-        # 用 AttConfig 保存当前 microbatch 跨层共享的参数。
-        # attention metadata 不持有 InferStateInfo，因此不会形成引用环。
+        # AttConfig → 这一步该配置的 metadata。create_att_metadata_by_group 填入，
+        # 层用 att_metadata[backend.att_config] 读取。metadata 不持有 InferStateInfo。
         self.att_metadata: dict = {}
 
         self.input_ids: torch.Tensor = None
@@ -58,6 +58,7 @@ class InferStateInfo:
         self.is_draft_model: bool = False
 
         self.att_state_manager: AttentionStateManager = None
+        # main 和 draft 共用的那一个 AttentionBackendManager。
         self.attention_backend_manager: "AttentionBackendManager" = None
         self.att_state_role: str = "main"  # main 或 draft0 .. draft35，区分共享管理器中的 State 与 backend。
         self.req_manager: ReqManager = None

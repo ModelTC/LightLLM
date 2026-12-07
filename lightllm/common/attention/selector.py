@@ -208,11 +208,15 @@ class BackendSelector:
     """Select and reuse backend instances while registering one model role."""
 
     def __init__(self, args, build_info: AttentionBuildInfo, *, role: str = "main"):
+        # Startup args, including --att_backend and the flags that change auto-selection.
         self.args = args
+        # Capacities already fixed for this model role.
         self.build_info = build_info
+        # "main", or "draft0" .. "draft35".
         self.role = role
-        # Class is resolved once. Each microbatch then gets its own instance.
+        # (phase, att_config, backend_name) → the class chosen after one machine check.
         self._classes: dict[tuple, type] = {}
+        # (phase, att_config, backend_name, microbatch_index) → that microbatch's instance.
         self._instances: dict[tuple, AttentionBackend] = {}
         if args.enable_ep_moe:
             logger.info("Expert parallelism with MoE enabled, excluding flashinfer from auto-selection")
