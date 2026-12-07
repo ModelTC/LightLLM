@@ -66,6 +66,9 @@ class AttentionBackendManager:
         # Main and draft roles both get index 1 when that phase's overlap flag is on.
         # A None AttConfig is not registered. A role with no attention states keeps both phase dicts empty.
         self.group_backends: dict[str, dict[str, dict[int, dict[Any, AttentionBackend]]]] = {}
+        # (role, phase, microbatch_index, logical_layer_id) → the backend that layer runs.
+        # get_backend reads this map. Layers that share an AttConfig in one role, phase and
+        # microbatch store the same instance that group_backends holds for that config.
         self._layer_backends: dict[tuple[str, str, int, int], AttentionBackend] = {}
 
     # --- 属性 ---
@@ -101,7 +104,7 @@ class AttentionBackendManager:
             max_seq_len=model.max_seq_length,
             graph_max_batch_size=model.graph_max_batch_size,
             diverse_mode=args.diverse_mode,
-            max_decode_rows=decode_row_capacity(
+            max_decode_rows=self._decode_row_capacity(
                 running_max_req_size=args.running_max_req_size,
                 mtp_step=args.mtp_step,
                 tp_world_size=model.tp_world_size_,
@@ -129,7 +132,7 @@ class AttentionBackendManager:
         for phase, layers_by_config in grouped.items():
             if not layers_by_config:
                 continue
-            for microbatch_index in _microbatch_indexes(model, phase):
+            for microbatch_index in self._microbatch_indexes(model, phase):
                 configs = groups[phase][microbatch_index] = {}
                 for att_config, layer_ids in layers_by_config.items():
                     backend = selection.select(
@@ -304,35 +307,36 @@ class AttentionBackendManager:
         if not self._backend_registration_finished:
             raise RuntimeError("attention backend registration is not finished")
 
+    # --- 辅助函数 ---
+    # 从 register_backends 抽出的计算，只在登记时使用。
+    def _microbatch_indexes(self, model: TpPartBaseModel, phase: str) -> tuple[int, ...]:
+        """The microbatches this role builds for the phase.
 
-def _microbatch_indexes(model: TpPartBaseModel, phase: str) -> tuple[int, ...]:
-    """The microbatches this role builds for the phase.
+        Index 0 is the unsplit batch. Overlap adds index 1 for that phase only. A draft model uses the
+        same phase flags as the main model.
+        """
+        enabled = (
+            getattr(model.args, "enable_prefill_microbatch_overlap", False)
+            if phase == "prefill"
+            else getattr(model.args, "enable_decode_microbatch_overlap", False)
+        )
+        return (0, 1) if enabled else (0,)
 
-    Index 0 is the unsplit batch. Overlap adds index 1 for that phase only. A draft model uses the
-    same phase flags as the main model.
-    """
-    enabled = (
-        getattr(model.args, "enable_prefill_microbatch_overlap", False)
-        if phase == "prefill"
-        else getattr(model.args, "enable_decode_microbatch_overlap", False)
-    )
-    return (0, 1) if enabled else (0,)
+    def _decode_row_capacity(
+        self,
+        *,
+        running_max_req_size: int,
+        mtp_step: int,
+        tp_world_size: int,
+        enable_tpsp_mix_mode: bool,
+        graph_max_batch_size: int,
+    ) -> int:
+        """The most decode rows one step can hold.
 
-
-def decode_row_capacity(
-    *,
-    running_max_req_size: int,
-    mtp_step: int,
-    tp_world_size: int,
-    enable_tpsp_mix_mode: bool,
-    graph_max_batch_size: int,
-) -> int:
-    """The most decode rows one step can hold.
-
-    Registration stores this on AttentionBuildInfo. Each step writes the same number onto infer_state,
-    so eager and CUDA graph steps share one buffer. A graph batch is a prefix of it.
-    """
-    rows = running_max_req_size * (mtp_step + 1)
-    if enable_tpsp_mix_mode:
-        rows = (rows + tp_world_size - 1) // tp_world_size * tp_world_size
-    return max(rows, graph_max_batch_size)
+        Registration stores this on AttentionBuildInfo. Each step writes the same number onto infer_state,
+        so eager and CUDA graph steps share one buffer. A graph batch is a prefix of it.
+        """
+        rows = running_max_req_size * (mtp_step + 1)
+        if enable_tpsp_mix_mode:
+            rows = (rows + tp_world_size - 1) // tp_world_size * tp_world_size
+        return max(rows, graph_max_batch_size)
