@@ -67,6 +67,11 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     """Prepare shared metadata once per step and run one attention call."""
 
     # --- 构造函数 ---
+    # 模型登记时由 BackendSelector 调用一次，之后不再调用。身份是
+    # (role, microbatch_index, AttConfig)：同一角色、同一阶段、同一 microbatch、同一份配置的层共用这一份实例。
+    # 阶段写在子类上，PrefillAttentionBackend 或 DecodeAttentionBackend，没有单独的 phase 字段。
+    # 从 AttentionBuildInfo 抄走本实现用到的容量（page size、decode 行数、graph 上限），不保留那份对象，
+    # 也不保存 InferStateInfo。构造里只做配置检查；库和 GPU 能不能跑由选择器在构造成功后另做机器检查。
     def __init__(
         self,
         role: str,
@@ -74,6 +79,14 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         att_config: AttConfig,
         build_info: AttentionBuildInfo,
     ) -> None:
+        """Bind this instance to one role, one microbatch and one AttConfig.
+
+        role is "main" or "draft0" .. "draft35". microbatch_index 0 is the unsplit batch; overlap
+        builds a second instance at 1. att_config is the static configuration shared by the layers
+        this instance serves. build_info carries capacities already fixed for this model; copy the
+        fields this backend needs and drop the object. Raises NotImplementedError, through
+        check_att_config_supported, when this class cannot run att_config.
+        """
         self.check_att_config_supported(role, att_config, build_info)
         self.att_config = att_config
         # main, or draft0 .. draft35. One instance serves one model role.
@@ -82,39 +95,66 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         self.microbatch_index = microbatch_index
 
     # --- 属性 ---
-
+    # 登记结束后 manager.requires_cpu_cache_sync 对所有实例取或。为真时，这一步的 CPU cache
+    # 搬运不能和该 backend 的 kernel 在 GPU 上重叠。默认不需要同步；FA3 由环境变量打开。
     @property
     def requires_cpu_cache_sync(self) -> bool:
-        """Whether its kernels must not overlap CPU cache copies on the GPU."""
+        """Whether its kernels must not overlap CPU cache copies on the GPU.
+
+        The manager ORs this across every registered instance after registration finishes. A true
+        result makes the step wait for CPU cache copies before these kernels run. The default is
+        false. An implementation that cannot overlap those copies overrides this with a fixed value.
+        """
         return False
 
     # --- 缓冲 ---
+    # init_shared_workspace 在全部角色登记后调用一次，用来决定两块共享 tensor 的大小，不是每步调用。
+    # scratch 每层都会重写，manager 在所有实例里取最大值，prefill 和 decode、各个 microbatch 共用一块。
+    # reused 一步写一次、同组各层再读。每个实例只报自己这一次 alloc_reused_bytes 的字节数；
+    # manager 把同一角色、同一阶段里登记出来的实例（含 overlap 的 index 0 和 1）相加，每刀按 256 字节对齐，
+    # 再在这些和里取最大的一块。返回 0 表示这个实例不用这块缓冲。
     def get_scratch_buffer_bytes(self) -> int:
-        """Bytes of the scratch buffer rewritten on every layer, or 0 when this backend needs none.
+        """Bytes of the scratch prefix this backend rewrites on every layer, or 0 when it needs none.
 
-        The manager keeps the maximum. A backend asks for that tensor when it builds a step,
-        uses its own prefix, and overwrites it before the next use. Prefill and decode share it.
+        The manager keeps the maximum across all roles, phases and microbatches, and allocates that
+        many bytes once. create_att_metadata reads the tensor with scratch_tensor and uses its own
+        prefix; the next layer overwrites it. Prefill and decode share the one tensor. FlashInfer's
+        workspace is reported here. The size is fixed at registration and is not a per-step value.
         """
         return 0
 
     def get_reused_buffer_bytes(self) -> int:
-        """Bytes of the reused buffer written once and read by every layer of this backend, or 0.
+        """Bytes of the one alloc_reused_bytes cut this instance takes while building a step, or 0.
 
-        This is the one cut alloc_reused_bytes takes while this instance builds a step. Overlap
-        registers a second instance for the other microbatch; the manager sums every instance in
-        the role and phase, then keeps the largest of those sums.
+        Report the nbytes passed to that single call, not a second microbatch and not the 256-byte
+        padding. The manager adds the reports of every instance registered for one role and phase,
+        rounding each cut up to 256, then keeps the largest of those sums. Overlap contributes a
+        second instance, so two cuts are reserved only when index 1 was registered. A prefill node
+        leaves the decode phase out of the sum. The cut is taken from the shared cursor the first
+        time create_att_metadata runs for this step.
         """
         return 0
 
     # --- 每步 ---
+    # 每步在第一层之前调用 create_att_metadata 一次，CUDA graph 的捕获和 replay 也走这里，并且发生在
+    # 捕获区域之外。返回值放进 infer_state.att_metadata[att_config]，同组各层共用。forward 是每一层的
+    # 一次调用，只读这份 metadata 和本层的 AttInputs，把结果写入调用方的 out。backend 不写 KV cache。
     @abstractmethod
     def create_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
-        """Prepare this AttConfig's metadata for one microbatch, before capture or replay.
+        """Build this AttConfig's metadata for infer_state's microbatch.
 
-        Replay reads captured addresses and launch parameters: keep graph storage for each
-        (microbatch, batch size), update its contents in place and size launches for graph capacity.
-        Scratch comes from manager.scratch_tensor. Reused bytes are cut from the manager on
-        first use, with alloc_reused_bytes.
+        Runs once per step before the first layer, including CUDA graph capture and replay, and
+        outside the captured region. Do not keep infer_state. Page tables, plans and wrappers that
+        later layers read belong in the returned metadata.
+
+        Graph storage stays on this instance, keyed by batch size; the microbatch is already this
+        instance. Replay updates those tensors in place and sizes launches for the graph capacity,
+        not the capture step's actual length. Host values baked into the graph stay as captured.
+        A field that only picks a kernel config, which the kernel then rereads on the GPU, is a hint
+        and may take the step's actual value; name it in the backend's docstring.
+
+        Scratch comes from manager.scratch_tensor. A reused cut comes from alloc_reused_bytes, once
+        per build, for exactly get_reused_buffer_bytes bytes.
         """
 
     @abstractmethod
@@ -126,29 +166,53 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Fill and return out itself; concrete backends define tensor layouts.
+        """Run one layer and return out itself.
 
-        Kernels write into out directly. Compute elsewhere and copy only where a kernel cannot: it has
-        no out parameter, it needs padded heads, or partial results merge at higher precision first.
+        att_metadata is the object create_att_metadata returned for this step. att_inputs holds this
+        layer's tensors: query, cache views, scales, sparse indices, or the linear state views.
+        out is the caller's buffer and must not alias those inputs or the metadata. Fill it and
+        return that same tensor.
+
+        Kernels write out directly. Copy into it only when a kernel has no out argument, needs
+        padded heads, or merges partial results at higher precision first. Temporaries go through
+        alloc_func(shape, dtype=, device=); this backend does not keep them. The caller's allocator
+        owns reuse and the CUDA graph lifetime.
+
+        On replay, kernels read the addresses captured earlier. create_att_metadata has already
+        updated those addresses. Linear attention updates the caller's conv and SSM views in place,
+        once per layer per step. This method does not write the KV cache.
         """
 
     # --- 配置检查 ---
+    # 构造函数在服务进程里调用。子类读 AttConfig、role 和 AttentionBuildInfo，判断形状、dtype、滑窗、
+    # 因果、sinks、KV 量化和已经固定的容量。不支持就抛 NotImplementedError。auto 会跳过这个实现再试
+    # 下一个名字；命令行显式指定的名字则在加载时变成 ValueError。基类接受任何配置。这里不启动子进程，
+    # 也不跑 kernel。
     @classmethod
     def check_att_config_supported(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
-        """Raise NotImplementedError if this backend cannot run the AttConfig for this role.
+        """Raise NotImplementedError when this class cannot run att_config for role.
 
-        Called in the server process while the backend is constructed. It reads the static
-        configuration together with the role and the build info: shapes, dtypes, windows, the causal
-        mask, and the capacities already fixed for this model.
+        Called from __init__ in the server process, before the instance is stored. Inspect the
+        static configuration, the role and the build info: head counts, dtypes, windows, the causal
+        mask, sinks, KV quantization and the capacities already fixed for this model. Do not read
+        the machine, import an optional library, or launch a kernel; that belongs to
+        check_runtime_available. The base implementation accepts every configuration.
         """
 
     # --- 机器检查 ---
+    # 选择器在构造成功之后调用，确认当前机器上的库和 GPU 能跑这个实现。rank 0 在子进程里执行，结果广播
+    # 到其余 rank。子类用 AttConfig 组一个短输入，跑自己的 kernel，失败就抛异常。auto 跳过并试下一个；
+    # 显式指定的名字在加载时报错。Triton 保持基类的空实现，不启动子进程。同一个类只检查一次，overlap
+    # 的第二份实例直接再构造，不再进子进程。
     @classmethod
     def check_runtime_available(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
-        """Raise if this backend cannot run the AttConfig for this role on the current machine.
+        """Raise when this class cannot run att_config for role on the current machine.
 
-        Auto selection calls this in a child process. The backend builds a short input from the
-        AttConfig and runs its own kernel. Triton keeps this empty.
+        The selector calls this after a successful construction. Rank 0 runs it in a child process
+        and broadcasts the result. Build a short input from att_config and run this backend's own
+        kernel; raise on a missing library, an unsupported GPU, or a non-finite result. The base
+        implementation does nothing, so Triton does not start a child process. A class is checked
+        once; the overlap instance is constructed again without a second child process.
         """
 
 
