@@ -47,13 +47,16 @@ class FlashInferMLAPrefillBackend(
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
+        """One workspace. Overlap's other microbatch reuses it after reset, so it is not added again."""
         configure_flashinfer_jit_arch()
         return _WORKSPACE_BYTES
 
     # --- 每步 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> "BatchPrefillWithRaggedKVCacheWrapper":
         """Plan a fresh wrapper for the step's query and kv offsets."""
-        workspace = _scratch_tensor(self, infer_state)
+        # The other microbatch runs later on the same stream, so it reuses this workspace.
+        infer_state.attention_backend_manager.reset_scratch()
+        workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())
         import flashinfer
 
         config = self.att_config
@@ -169,6 +172,7 @@ class FlashInferMLADecodeBackend(
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
+        """One workspace. Overlap's other microbatch reuses it after reset, so it is not added again."""
         configure_flashinfer_jit_arch()
         return _WORKSPACE_BYTES
 
@@ -196,7 +200,9 @@ class FlashInferMLADecodeBackend(
         wrapper captured, then
         refill its plan tables on the GPU.
         """
-        workspace = _scratch_tensor(self, infer_state)
+        # The other microbatch runs later on the same stream, so it reuses this workspace.
+        infer_state.attention_backend_manager.reset_scratch()
+        workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())
         import flashinfer
         from lightllm.common.basemodel.triton_kernel.flashinfer_mla_plan import (
             fill_mla_decode_plan_for_cuda_graph,
@@ -360,12 +366,3 @@ class FlashInferMLADecodeBackend(
         torch.cuda.synchronize()
         if not torch.isfinite(out).all():
             raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
-
-
-def _scratch_tensor(backend, infer_state: "InferStateInfo") -> torch.Tensor:
-    """This backend's prefix of the scratch tensor it asks from the manager."""
-    workspace = infer_state.attention_backend_manager.scratch_tensor()
-    own = backend.get_scratch_buffer_bytes()
-    if workspace.numel() > own:
-        return workspace[:own]
-    return workspace

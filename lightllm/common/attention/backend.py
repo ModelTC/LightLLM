@@ -109,17 +109,25 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
 
     # --- 缓冲 ---
     # init_shared_workspace 在全部角色登记后调用一次，用来决定两块共享 tensor 的大小，不是每步调用。
-    # scratch 每层都会重写，manager 在所有实例里取最大值，prefill 和 decode、各个 microbatch 共用一块。
+    # scratch 用 alloc_scratch_bytes 从游标往下切。调用方确认切出去的片段不再被任何 stream 读之后，
+    # 调用 reset_scratch 把游标拨回开头。get_scratch_buffer_bytes 报的是这个 backend 自己的总量估计，
+    # overlap 已经算在里面：第二个 microbatch 要单独留一段，就加进这个数；reset 之后能复用，就不要再加一份。
+    # manager 在所有实例里取最大，再加 256KB，只分配一次，不会因为 index 1 再乘一份。
+    # alloc_scratch_bytes 每一刀按 256 字节对齐，补齐的空隙算在这 256KB 里，上报的总量不用包含它。
     # reused 一步写一次、同组各层再读。每个实例只报自己这一次 alloc_reused_bytes 的字节数；
     # manager 把同一角色、同一阶段里登记出来的实例（含 overlap 的 index 0 和 1）相加，每刀按 256 字节对齐，
     # 再在这些和里取最大的一块。返回 0 表示这个实例不用这块缓冲。
     def get_scratch_buffer_bytes(self) -> int:
-        """Bytes of the scratch prefix this backend rewrites on every layer, or 0 when it needs none.
+        """This backend's total scratch estimate, overlap included, or 0 when it allocates none.
 
-        The manager keeps the maximum across all roles, phases and microbatches, and allocates that
-        many bytes once. create_att_metadata reads the tensor with scratch_tensor and uses its own
-        prefix; the next layer overwrites it. Prefill and decode share the one tensor. FlashInfer's
-        workspace is reported here. The size is fixed at registration and is not a per-step value.
+        The number already contains overlap. A second microbatch that keeps its own cut is part of
+        the total. A second microbatch that reuses the cut after reset_scratch is not added again.
+        The manager takes the maximum across roles, phases and microbatches, adds 256KB, and allocates
+        that once. It does not add another copy for index 1. alloc_scratch_bytes cuts forward from the
+        cursor and rounds each cut up to 256. That padding fits in the 256KB and is not part of this
+        report.
+        reset_scratch returns the cursor to the start after every outstanding cut is unused. The
+        size is fixed at registration and is not a per-step value.
         """
         return 0
 
@@ -153,8 +161,9 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         A field that only picks a kernel config, which the kernel then rereads on the GPU, is a hint
         and may take the step's actual value; name it in the backend's docstring.
 
-        Scratch comes from manager.scratch_tensor. A reused cut comes from alloc_reused_bytes, once
-        per build, for exactly get_reused_buffer_bytes bytes.
+        A scratch cut comes from alloc_scratch_bytes. Reset the cursor with reset_scratch once those
+        cuts are unused. A reused cut comes from alloc_reused_bytes, once per build, for exactly
+        get_reused_buffer_bytes bytes.
         """
 
     @abstractmethod

@@ -41,14 +41,6 @@ def _init_flashinfer_gqa(backend, att_config: GQAAttConfig, build_info: Attentio
     )
 
 
-def _flashinfer_scratch_bytes() -> int:
-    workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
-    if workspace_bytes <= 0:
-        raise ValueError("the FlashInfer workspace size (--flashinfer_workspace_size) must be positive")
-    configure_flashinfer_jit_arch()
-    return workspace_bytes
-
-
 @dataclass(frozen=True)
 class FlashInferGQAMetadata:
     """A wrapper planned for the step over the paged cache: NHD, packed and causal in prefill, tensor-core
@@ -118,12 +110,19 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
-        return _flashinfer_scratch_bytes()
+        """One workspace. Overlap's other microbatch reuses it after reset, so it is not added again."""
+        workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
+        if workspace_bytes <= 0:
+            raise ValueError("the FlashInfer workspace size (--flashinfer_workspace_size) must be positive")
+        configure_flashinfer_jit_arch()
+        return workspace_bytes
 
     # --- 每步 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashInferGQAMetadata:
         """Build and plan a prefill wrapper for the step's packed queries and paged cache."""
-        workspace = _scratch_tensor(self, infer_state)
+        # The other microbatch runs later on the same stream, so it reuses this workspace.
+        infer_state.attention_backend_manager.reset_scratch()
+        workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())
         import flashinfer
 
         q_starts = infer_state.b1_cu_q_seq_len.int()
@@ -276,7 +275,12 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
-        return _flashinfer_scratch_bytes()
+        """One workspace. Overlap's other microbatch reuses it after reset, so it is not added again."""
+        workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
+        if workspace_bytes <= 0:
+            raise ValueError("the FlashInfer workspace size (--flashinfer_workspace_size) must be positive")
+        configure_flashinfer_jit_arch()
+        return workspace_bytes
 
     def get_reused_buffer_bytes(self) -> int:
         """Bytes of this microbatch's page-index cut."""
@@ -302,7 +306,9 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         Replay rewrites that wrapper's buffers in place and re-plans it with fast_decode_plan,
         which schedules every request as if it had the step's longest length.
         """
-        workspace = _scratch_tensor(self, infer_state)
+        # The other microbatch runs later on the same stream, so it reuses this workspace.
+        infer_state.attention_backend_manager.reset_scratch()
+        workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())
         import flashinfer
         from flashinfer.decode import fast_decode_plan
 
@@ -405,12 +411,3 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         torch.cuda.synchronize()
         if not torch.isfinite(out).all():
             raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
-
-
-def _scratch_tensor(backend, infer_state: "InferStateInfo") -> torch.Tensor:
-    """This backend's prefix of the scratch tensor it asks from the manager."""
-    workspace = infer_state.attention_backend_manager.scratch_tensor()
-    own = backend.get_scratch_buffer_bytes()
-    if workspace.numel() > own:
-        return workspace[:own]
-    return workspace

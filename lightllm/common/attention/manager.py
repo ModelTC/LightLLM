@@ -43,6 +43,8 @@ class AttentionBackendManager:
     def __init__(self):
         # Scratch is one tensor, the max of get_scratch_buffer_bytes. Reused is a separate tensor.
         self._scratch: Optional[torch.Tensor] = None
+        # Next alloc_scratch_bytes offset. The caller returns it to 0 with reset_scratch.
+        self._scratch_cursor = 0
         self._reused: Optional[torch.Tensor] = None
         # Next alloc_reused_bytes offset. A step's metadata build resets it to 0.
         self._reused_cursor = 0
@@ -163,11 +165,41 @@ class AttentionBackendManager:
 
     # --- 层间复用 ---
     def scratch_tensor(self) -> torch.Tensor:
-        """The scratch tensor. A backend asks for it when building a step and uses its own prefix."""
+        """The whole scratch tensor. Cuts come from alloc_scratch_bytes."""
         self._require_backend_registration()
         if self._scratch is None:
             raise RuntimeError("scratch workspace is not initialized")
         return self._scratch
+
+    def alloc_scratch_bytes(self, nbytes: int) -> torch.Tensor:
+        """Cut nbytes from the scratch cursor. Call after init_shared_workspace.
+
+        The returned slice has the requested length. The cursor then rounds up to 256 bytes so the
+        next cut stays aligned. The tensor is the max report plus 256KB, which holds that padding.
+        Leave the cursor where it is while several cuts are still in use. reset_scratch returns it
+        to the start once every outstanding cut is unused, including by another stream.
+        """
+        self._require_backend_registration()
+        if not self._workspace_initialized or self._scratch is None:
+            raise RuntimeError("scratch workspace is not initialized")
+        if nbytes <= 0:
+            raise ValueError(f"scratch bytes must be positive, got {nbytes}")
+        offset = self._scratch_cursor
+        # Round up to 256 so an int32 or bf16 view of the next slice stays aligned.
+        end = (offset + nbytes + 255) // 256 * 256
+        if end > self._scratch.numel():
+            raise RuntimeError(f"scratch allocation needs {end} bytes but the workspace has {self._scratch.numel()}")
+        self._scratch_cursor = end
+        return self._scratch[offset : offset + nbytes]
+
+    def reset_scratch(self) -> None:
+        """Return the scratch cursor to the start so the next alloc reuses the tensor.
+
+        Call only after every cut from this cursor is unused. A cut still read by another stream
+        is overwritten by the next alloc.
+        """
+        self._require_backend_registration()
+        self._scratch_cursor = 0
 
     def alloc_reused_bytes(self, nbytes: int) -> torch.Tensor:
         """Cut nbytes from the reused cursor. Call after init_shared_workspace, when the backend uses it.
@@ -192,7 +224,9 @@ class AttentionBackendManager:
     def init_shared_workspace(self) -> None:
         """Allocate the scratch tensor and the reused tensor.
 
-        Scratch is the max of get_scratch_buffer_bytes. A backend asks for that tensor when it builds a step.
+        Scratch is the max of get_scratch_buffer_bytes plus 256KB. Each report is that backend's total
+        and already includes overlap; index 1 is not added again here. alloc_scratch_bytes rounds each
+        cut up to 256, and the extra 256KB holds that padding.
         Reused is a separate tensor. Its size is the biggest (role, phase) sum of get_reused_buffer_bytes
         across the microbatch instances registered for that phase. A prefill node disables the decode
         CUDA graph and does not build decode metadata, so that phase is left out of the sum.
@@ -201,7 +235,8 @@ class AttentionBackendManager:
         self._require_backend_registration()
         if self._workspace_initialized:
             raise RuntimeError("shared workspace is already initialized")
-        scratch_size = self._max_backend_scratch_bytes()
+        scratch_report = self._max_backend_scratch_bytes()
+        scratch_size = scratch_report + 256 * 1024 if scratch_report else 0
         reused_size = self._max_role_phase_reused_bytes()
         device = get_current_device_id()
         self._scratch = torch.empty(scratch_size, dtype=torch.int8, device=device) if scratch_size else None

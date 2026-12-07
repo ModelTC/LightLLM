@@ -81,10 +81,10 @@ def test_manager_allocates_one_workspace_of_the_largest_request(monkeypatch):
     manager.finish_backend_registration()
     manager.init_shared_workspace()
     scratch = manager.scratch_tensor()
-    assert scratch.numel() == 512 * 1024 * 1024
+    assert scratch.numel() == 512 * 1024 * 1024 + 256 * 1024
     assert scratch is manager.scratch_tensor()
     assert manager._reused is None
-    assert [allocation[0] for allocation in allocations] == [512 * 1024 * 1024]
+    assert [allocation[0] for allocation in allocations] == [512 * 1024 * 1024 + 256 * 1024]
     with pytest.raises(RuntimeError, match="already initialized"):
         manager.init_shared_workspace()
 
@@ -154,7 +154,10 @@ def test_scratch_takes_the_max_and_readonly_regions_are_added(monkeypatch):
         "empty",
         lambda size, dtype, device: torch.zeros(size, dtype=dtype),
     )
-    backend = SimpleNamespace(get_scratch_buffer_bytes=lambda: 8000, get_reused_buffer_bytes=lambda: 512)
+    backend = SimpleNamespace(
+        get_scratch_buffer_bytes=lambda: 8000,
+        get_reused_buffer_bytes=lambda: 512,
+    )
     manager = AttentionBackendManager()
     manager.group_backends["main"] = {"prefill": {0: {1: backend}}, "decode": {}}
     manager.finish_backend_registration()
@@ -163,12 +166,53 @@ def test_scratch_takes_the_max_and_readonly_regions_are_added(monkeypatch):
     page = manager.alloc_reused_bytes(nbytes=128)
 
     scratch = manager.scratch_tensor()
-    assert scratch.numel() == 8000
+    assert scratch.numel() == 8000 + 256 * 1024
     assert cu.numel() == 64 and page.numel() == 128
     assert cu.data_ptr() != scratch.data_ptr()
     assert page.data_ptr() - cu.data_ptr() == 256
     assert manager._reused.numel() == 512
     assert manager._scratch is scratch
+
+
+def test_scratch_alloc_reuses_the_prefix_after_reset(monkeypatch):
+    monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
+    monkeypatch.setattr(
+        attention_backend_manager.torch,
+        "empty",
+        lambda size, dtype, device: torch.zeros(size, dtype=dtype),
+    )
+    manager = AttentionBackendManager()
+    # 100 + 200 stays live until reset, so the reported high water is 300.
+    manager.group_backends["main"] = {
+        "prefill": {
+            0: {
+                1: SimpleNamespace(
+                    get_scratch_buffer_bytes=lambda: 300,
+                    get_reused_buffer_bytes=lambda: 0,
+                )
+            }
+        },
+        "decode": {},
+    }
+    manager.finish_backend_registration()
+    with pytest.raises(RuntimeError, match="scratch workspace is not initialized"):
+        manager.alloc_scratch_bytes(nbytes=16)
+    manager.init_shared_workspace()
+
+    assert manager.scratch_tensor().numel() == 300 + 256 * 1024
+    first = manager.alloc_scratch_bytes(nbytes=100)
+    second = manager.alloc_scratch_bytes(nbytes=200)
+    assert first.numel() == 100 and second.numel() == 200
+    # 100 rounds up to 256, then 200 rounds up to another 256.
+    assert second.data_ptr() - first.data_ptr() == 256
+    assert manager._scratch_cursor == 512
+    with pytest.raises(RuntimeError, match="scratch allocation"):
+        manager.alloc_scratch_bytes(nbytes=manager.scratch_tensor().numel())
+
+    manager.reset_scratch()
+    again = manager.alloc_scratch_bytes(nbytes=100)
+    assert again.data_ptr() == first.data_ptr()
+    assert manager._scratch_cursor == 256
 
 
 def test_backend_readonly_takes_the_max_across_role_phases(monkeypatch):
@@ -219,7 +263,10 @@ def test_a_prefill_node_does_not_reserve_decode_reused_bytes(monkeypatch):
     )
 
     def backend(nbytes: int) -> SimpleNamespace:
-        return SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: nbytes)
+        return SimpleNamespace(
+            get_scratch_buffer_bytes=lambda: 0,
+            get_reused_buffer_bytes=lambda: nbytes,
+        )
 
     manager = AttentionBackendManager()
     manager.group_backends["main"] = {
@@ -246,7 +293,10 @@ def test_each_microbatch_instance_adds_its_own_reused_cut(monkeypatch):
     )
 
     def backend(nbytes: int) -> SimpleNamespace:
-        return SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: nbytes)
+        return SimpleNamespace(
+            get_scratch_buffer_bytes=lambda: 0,
+            get_reused_buffer_bytes=lambda: nbytes,
+        )
 
     manager = AttentionBackendManager()
     # 100 aligns to 256. Two microbatch instances of the main role sum to 512.
@@ -274,7 +324,10 @@ def test_reused_bytes_take_the_max_of_each_role_phase(monkeypatch):
     )
 
     def backend(nbytes: int) -> SimpleNamespace:
-        return SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: nbytes)
+        return SimpleNamespace(
+            get_scratch_buffer_bytes=lambda: 0,
+            get_reused_buffer_bytes=lambda: nbytes,
+        )
 
     manager = AttentionBackendManager()
     # Two prefill cuts add. Decode and the draft are separate groups and do not add.
