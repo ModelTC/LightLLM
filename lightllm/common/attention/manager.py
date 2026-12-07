@@ -176,7 +176,8 @@ class AttentionBackendManager:
         if nbytes <= 0:
             raise ValueError(f"reused bytes must be positive, got {nbytes}")
         offset = self._reused_cursor
-        end = _align_bytes(offset + nbytes)
+        # Round up to 256 so an int32 or bf16 view of the next slice stays aligned.
+        end = (offset + nbytes + 255) // 256 * 256
         if end > self._reused.numel():
             raise RuntimeError(f"reused allocation needs {end} bytes but the workspace has {self._reused.numel()}")
         self._reused_cursor = end
@@ -267,7 +268,8 @@ class AttentionBackendManager:
                     for backend in configs.values():
                         nbytes = backend.get_reused_buffer_bytes()
                         if nbytes > 0:
-                            cursor = _align_bytes(cursor + nbytes)
+                            # Round up to 256 so an int32 or bf16 view of the next slice stays aligned.
+                            cursor = (cursor + nbytes + 255) // 256 * 256
                 high = max(high, cursor)
         return high
 
@@ -334,8 +336,3 @@ def decode_row_capacity(
     if enable_tpsp_mix_mode:
         rows = (rows + tp_world_size - 1) // tp_world_size * tp_world_size
     return max(rows, graph_max_batch_size)
-
-
-def _align_bytes(nbytes: int) -> int:
-    """Round up to 256 so an int32 or bf16 view of a slice stays aligned."""
-    return (nbytes + 255) // 256 * 256
