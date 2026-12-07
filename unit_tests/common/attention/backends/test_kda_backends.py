@@ -1,14 +1,18 @@
 """KDA backends against a sequential fp32 reference: native and replay
 prefill (Triton or FlashKDA), then native and replay decode with and without speculative rows."""
 
-import dataclasses
-
+from dataclasses import fields
 from functools import partial
 
 import pytest
 import torch
 
-from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
+from lightllm.common.attention.backends.kda import (
+    KDAAttConfig,
+    KDAAttInputs,
+    NativeKDAAttConfig,
+    ReplayKDAAttConfig,
+)
 from lightllm.common.attention.backends.kda.native.flashkda import (
     FlashKDAPrefillBackend,
 )
@@ -130,7 +134,8 @@ PREFILL_KERNELS = [
 def test_kda_prefill_then_speculative_decode_matches_reference(prefill, replay, mtp_step, dynamic):
     torch.manual_seed(13)
     family = KDAFamily(mtp_step)
-    family.config = dataclasses.replace(family.config, use_ssm_replay=replay)
+    layout = ReplayKDAAttConfig if replay else NativeKDAAttConfig
+    family.config = layout(**{field.name: getattr(family.config, field.name) for field in fields(KDAAttConfig)})
     if prefill == "flashkda":
         prefill_cls = FlashKDAPrefillBackend
     else:

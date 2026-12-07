@@ -2,19 +2,31 @@
 
 The indexer selection and FA3 call stay in execute.py. These backends only give that call the
 same metadata and forward shape as the other families. QSA metadata is the batch already built
-on the infer state, so build_att_metadata has nothing extra to prepare.
+on the infer state, so create_att_metadata has nothing extra to prepare.
 """
+
+from typing import TYPE_CHECKING
 
 import torch
 
-from lightllm.common.attention.backend import AttentionBackend
+from lightllm.common.attention.backend import (
+    AttentionBuildInfo,
+    DecodeAttentionBackend,
+    PrefillAttentionBackend,
+)
 from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
 from lightllm.common.attention_state.full_att.qsa import FP8QSAFullAttentionState, QSAFullAttentionState
 from lightllm.utils.device_utils import is_hopper
+from lightllm.utils.envs_utils import enable_env_vars
 from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
 from .config import QSAAttConfig
 from .execute import QSAAttInputs, QSAExecutionState
+
+if TYPE_CHECKING:
+    from lightllm.common.basemodel.infer_struct import InferStateInfo
+
+FA3_CPU_CACHE_SYNC = enable_env_vars("LIGHTLLM_FA3_CPU_CACHE_SYNC")
 
 
 def qsa_execution_state(model, layer_num: int) -> QSAExecutionState:
@@ -38,16 +50,16 @@ def qsa_execution_state(model, layer_num: int) -> QSAExecutionState:
     raise RuntimeError(f"Qwen4 layer {layer_num} has no QSA cache")
 
 
-class _QSABackend(AttentionBackend[QSAAttConfig, None, QSAAttInputs]):
+class _QSABackend:
+    """Shared QSA call. Subclasses say whether the call is prefill or decode."""
+
     decode = False
-    requires_cpu_cache_sync = True
 
-    @classmethod
-    def _check_supported(cls, att_config: QSAAttConfig) -> None:
-        if flash_attn_with_kvcache is None or not is_hopper():
-            raise NotImplementedError("Qwen4 QSA requires FlashAttention-3 on a Hopper GPU")
+    @property
+    def requires_cpu_cache_sync(self) -> bool:
+        return FA3_CPU_CACHE_SYNC
 
-    def build_att_metadata(self, infer_state) -> None:
+    def create_att_metadata(self, infer_state: "InferStateInfo") -> None:
         return None
 
     def forward(self, att_metadata, att_inputs: QSAAttInputs, *, out, alloc_func=torch.empty):
@@ -67,14 +79,15 @@ class _QSABackend(AttentionBackend[QSAAttConfig, None, QSAAttInputs]):
             out.copy_(result)
         return out
 
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: QSAAttConfig, build_info: AttentionBuildInfo) -> None:
+        if flash_attn_with_kvcache is None or not is_hopper():
+            raise NotImplementedError("Qwen4 QSA requires FlashAttention-3 on a Hopper GPU")
 
-class QSAPrefillBackend(_QSABackend):
-    name = "qsa_fa3_prefill"
-    phase = "prefill"
+
+class QSAPrefillBackend(_QSABackend, PrefillAttentionBackend[QSAAttConfig, None, QSAAttInputs]):
     decode = False
 
 
-class QSADecodeBackend(_QSABackend):
-    name = "qsa_fa3_decode"
-    phase = "decode"
+class QSADecodeBackend(_QSABackend, DecodeAttentionBackend[QSAAttConfig, None, QSAAttInputs]):
     decode = True

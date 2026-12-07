@@ -77,16 +77,16 @@ def kda_att_config(
     dtype=torch.bfloat16,
 ):
     """The config for the linear attention branch of a GLM-5 layer."""
-    from lightllm.common.attention.backends.kda import KDAAttConfig
+    from lightllm.common.attention.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
 
-    return KDAAttConfig(
+    config_cls = ReplayKDAAttConfig if replay else NativeKDAAttConfig
+    return config_cls(
         num_heads=heads,
         head_dim=dim,
         conv_kernel_size=conv_kernel_size,
         gate_lower_bound=lower_bound,
         dtype=dtype,
         state_draft_capacity=mtp_step,
-        use_ssm_replay=replay,
         ssm_dtype=ssm_dtype,
     )
 
@@ -116,7 +116,9 @@ class KDAAttention:
         )
 
         self.att_config = att_config
-        replay = att_config.use_ssm_replay
+        from lightllm.common.attention.backends.kda import ReplayKDAAttConfig
+
+        replay = isinstance(att_config, ReplayKDAAttConfig)
         triton_cls = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
         flash_cls = FlashKDAPrefillBackend
         if prefill == "triton":
@@ -173,7 +175,7 @@ class KDAStep:
 
     def run(self, params, alloc_func=torch.empty):
         """params is kda_params(...); returns [rows, num_heads, head_dim]."""
-        from lightllm.common.attention.backends.kda import KDAAttInputs
+        from lightllm.common.attention.backends.kda import KDAAttInputs, ReplayKDAAttConfig
 
         config = self.attention.att_config
         inputs = KDAAttInputs(
@@ -185,7 +187,7 @@ class KDAStep:
             dt_bias=params["dt_bias"],
             conv_states=params["conv_states"],
             ssm_states=params["ssm_states"],
-            replay_state=params["state"] if config.use_ssm_replay else None,
+            replay_state=params["state"] if isinstance(config, ReplayKDAAttConfig) else None,
             logical_layer_id=params["logical_layer_id"],
         )
         x = inputs.mixed_qkv

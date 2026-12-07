@@ -17,7 +17,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from .. import GDNAttConfig, GDNAttInputs, _split_qkv
+from .. import GDNAttConfig, GDNAttInputs, ReplayGDNAttConfig, _split_qkv
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -54,12 +54,13 @@ class RecurrentDecodeMetadata:
 
 
 def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
-    """Group decode rows into requests for a GDN or KDA decode backend (its AttConfig has use_ssm_replay)."""
+    """Group decode rows into requests for a GDN or KDA decode backend."""
+    from lightllm.common.attention.backends.kda import ReplayKDAAttConfig
     from lightllm.common.attention.kernels.gdn.mtp_state_params import (
         build_dynamic_mtp_linear_att_state_params,
     )
 
-    replay = backend.att_config.use_ssm_replay
+    replay = isinstance(backend.att_config, (ReplayGDNAttConfig, ReplayKDAAttConfig))
     req, rows = infer_state.b_req_idx, backend.max_decode_rows_per_request
     if rows == 1:
         # Each row is its own request; replay decode still reads per-request row offsets.
@@ -164,7 +165,7 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMe
     def create_att_metadata(self, infer_state: InferStateInfo) -> GDNPrefillMetadata:
         req, config = infer_state.b_req_idx, self.att_config
         # Native state keeps a slot per speculative row; replay state keeps one per request.
-        slots_per_request = 1 if config.use_ssm_replay else config.state_draft_capacity + 1
+        slots_per_request = 1 if isinstance(config, ReplayGDNAttConfig) else config.state_draft_capacity + 1
         return GDNPrefillMetadata(
             conv_idx=req,
             ssm_idx=req if slots_per_request == 1 else req * slots_per_request,

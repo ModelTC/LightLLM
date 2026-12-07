@@ -365,7 +365,7 @@ def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
     runtime_start_args, monkeypatch, prefill_backends, prefill_kernel, ssm_state_mode
 ):
     from lightllm.common.attention import selector
-    from lightllm.common.attention.backends.kda import KDAAttConfig
+    from lightllm.common.attention.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
     from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import (
         Glm5NextTransformerLayerInfer,
     )
@@ -395,13 +395,13 @@ def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
         "bfloat16",
     )
     bind_layers(model, layer)
-    expected = KDAAttConfig(
-        4,
-        128,
-        4,
-        -5.0,
-        torch.bfloat16,
-        use_ssm_replay=ssm_state_mode == "replay",
+    config_cls = ReplayKDAAttConfig if ssm_state_mode == "replay" else NativeKDAAttConfig
+    expected = config_cls(
+        num_heads=4,
+        head_dim=128,
+        conv_kernel_size=4,
+        gate_lower_bound=-5.0,
+        dtype=torch.bfloat16,
         ssm_dtype=torch.bfloat16,
     )
     assert att_configs(model, layer) == (expected, expected)

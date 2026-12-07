@@ -8,7 +8,7 @@ import torch
 
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.attention.manager import LayerAttentionConfig
-from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
+from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs, NativeKDAAttConfig, ReplayKDAAttConfig
 from lightllm.common.attention.backends.sparse_mla import (
     SparseMLADecodeAttInputs,
     SparseMLAAttConfig,
@@ -386,14 +386,14 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         linear = self.network_config_["linear_attn_config"]
         assert linear["num_heads"] % self.tp_world_size_ == 0
         args = model.args
-        return KDAAttConfig(
+        config_cls = ReplayKDAAttConfig if args.ssm_state_mode == "replay" else NativeKDAAttConfig
+        return config_cls(
             num_heads=self.tp_linear_num_heads,
             head_dim=self.linear_head_dim,
             conv_kernel_size=linear["short_conv_kernel_size"],
             gate_lower_bound=linear.get("gate_lower_bound", -5.0),
             dtype=model.data_type,
             state_draft_capacity=args.mtp_step,
-            use_ssm_replay=args.ssm_state_mode == "replay",
             ssm_dtype=getattr(torch, args.linear_att_ssm_data_type),
         )
 

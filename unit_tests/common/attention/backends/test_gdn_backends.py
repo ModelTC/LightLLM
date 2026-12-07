@@ -1,12 +1,17 @@
 """GDN backends against a sequential fp32 reference."""
 
-from dataclasses import replace
+from dataclasses import fields
 from functools import partial
 
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gdn import GDNAttConfig, GDNAttInputs
+from lightllm.common.attention.backends.gdn import (
+    GDNAttConfig,
+    GDNAttInputs,
+    NativeGDNAttConfig,
+    ReplayGDNAttConfig,
+)
 from lightllm.common.attention.backends.gdn.native.flashqla import (
     FlashQLAGDNPrefillBackend,
 )
@@ -124,7 +129,8 @@ def test_gdn_prefill_then_speculative_decode_matches_reference(prefill, replay, 
     torch.manual_seed(11)
     # FlashQLA's chunk kernel supports only 128-dim key heads, as in Qwen3-Next.
     family = GDNFamily(mtp_step, GDNShape(dk=128, dv=128) if prefill == "flashqla" else None)
-    family.config = replace(family.config, use_ssm_replay=replay)
+    layout = ReplayGDNAttConfig if replay else NativeGDNAttConfig
+    family.config = layout(**{field.name: getattr(family.config, field.name) for field in fields(GDNAttConfig)})
     prefill_cls = FlashQLAGDNPrefillBackend if prefill == "flashqla" else TritonGDNPrefillBackend
     decode_cls = ReplayGDNDecodeBackend if replay else TritonGDNDecodeBackend
     run_prefill_then_decode(
@@ -148,7 +154,7 @@ def test_gdn_prefill_then_speculative_decode_matches_reference(prefill, replay, 
 
 
 def test_replay_decode_without_speculation_keeps_its_row_offsets():
-    config = GDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16, use_ssm_replay=True)
+    config = ReplayGDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16)
     backend = ReplayGDNDecodeBackend(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
     batch = decode_batch([2, 0, 3], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True)
     again = backend.create_att_metadata(decode_batch([1, 3, 2], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True))
@@ -156,7 +162,7 @@ def test_replay_decode_without_speculation_keeps_its_row_offsets():
     # Native state needs no derived tensors: the graph reads b_req_idx, which the caller rewrites in place.
     native = TritonGDNDecodeBackend(
         role="main",
-        att_config=replace(config, use_ssm_replay=False),
+        att_config=NativeGDNAttConfig(2, 2, 16, 16, 4, "silu", torch.bfloat16),
         build_info=build_info(),
         microbatch_index=0,
     ).create_att_metadata(batch)

@@ -15,13 +15,12 @@ from .. import require_positive
 
 @dataclass(frozen=True)
 class KDAAttConfig:
-    """Static configuration of a KDA attention, per rank.
+    """Shared fields of a KDA attention, per rank.
 
     q, k and v each have num_heads heads of head_dim; conv_kernel_size is the conv width. Decay gates
-    are clamped below at gate_lower_bound. state_draft_capacity is the speculative depth of the state layout
-    (native SSM states keep state_draft_capacity + 1 slots per request). use_ssm_replay=True selects SSM replay state:
-    one SSM slot per request, and decode appends history to KDAAttInputs.replay_state. ssm_dtype is
-    the dtype of the SSM state.
+    are clamped below at gate_lower_bound. state_draft_capacity is the speculative depth of the state layout.
+    ssm_dtype is the dtype of the SSM state. NativeKDAAttConfig and ReplayKDAAttConfig are the two SSM
+    layouts the registry selects.
     """
 
     num_heads: int
@@ -30,13 +29,22 @@ class KDAAttConfig:
     gate_lower_bound: float
     dtype: torch.dtype
     state_draft_capacity: int = 0
-    use_ssm_replay: bool = False
     ssm_dtype: torch.dtype = torch.float32
 
     def __post_init__(self) -> None:
         require_positive(self, "num_heads", "head_dim", "conv_kernel_size")
         if self.state_draft_capacity < 0:
             raise ValueError("state_draft_capacity must be >= 0")
+
+
+@dataclass(frozen=True)
+class NativeKDAAttConfig(KDAAttConfig):
+    """KDA over native SSM state: state_draft_capacity + 1 slots per request."""
+
+
+@dataclass(frozen=True)
+class ReplayKDAAttConfig(KDAAttConfig):
+    """KDA over SSM replay state: one SSM slot per request. Decode appends history to replay_state."""
 
 
 @dataclass(frozen=True)

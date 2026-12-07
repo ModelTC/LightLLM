@@ -88,7 +88,10 @@ def test_flashkda_selected_for_native_and_replay(flash_module, mode):
     model.args.ssm_state_mode = mode
     attention = kda_attention(model)
     assert attention.flash_kda_fwd is flash_module.fwd
-    assert attention.att_config.num_heads == 2 and attention.att_config.use_ssm_replay == (mode == "replay")
+    from lightllm.common.attention.backends.kda import ReplayKDAAttConfig
+
+    assert attention.att_config.num_heads == 2
+    assert isinstance(attention.att_config, ReplayKDAAttConfig) == (mode == "replay")
 
 
 @pytest.mark.parametrize("backends", [["auto"], ["auto", "auto"], ["auto", "triton"]])

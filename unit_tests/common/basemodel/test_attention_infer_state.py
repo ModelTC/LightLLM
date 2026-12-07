@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gdn import GDNAttConfig
+from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
 from lightllm.common.attention.backends.gdn.native.triton import TritonGDNDecodeBackend
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
@@ -147,7 +147,7 @@ def test_recurrent_decode_reads_each_roles_live_acceptance_index(make_model):
         role = model.att_state_role
         backend = TritonGDNDecodeBackend(
             role=role,
-            att_config=GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16),
+            att_config=NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16),
             build_info=build_info(max_decode_rows_per_request=3),
             microbatch_index=0,
         )

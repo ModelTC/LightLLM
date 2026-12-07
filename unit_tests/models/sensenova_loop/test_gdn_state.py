@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from lightllm.common.attention import selector
-from lightllm.common.attention.backends.gdn import GDNAttConfig
+from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
 from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -49,7 +49,7 @@ def test_gdn_decode_keeps_logical_layer_state(
     layers = tuple(i for i, kind in enumerate(kinds) if kind == "linear_attention")
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     # The GDN layers' attention: Triton prefill and decode over native state.
-    att_config = GDNAttConfig(1, 2, 32, 32, 4, "silu", dtype, state_draft_capacity=mtp_step)
+    att_config = NativeGDNAttConfig(1, 2, 32, 32, 4, "silu", dtype, state_draft_capacity=mtp_step)
     prefill_backend = selector.select(att_config, "prefill", "triton", build_info=build_info(), microbatch_index=0)
     decode_backend = selector.select(
         att_config,

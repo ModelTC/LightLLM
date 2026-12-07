@@ -8,7 +8,7 @@ from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTrans
 from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
-from lightllm.common.attention.backends.gdn import GDNAttConfig, GDNAttInputs
+from lightllm.common.attention.backends.gdn import GDNAttInputs, NativeGDNAttConfig, ReplayGDNAttConfig
 from lightllm.common.attention.manager import LayerAttentionConfig
 from typing import Optional, Tuple
 from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
@@ -276,7 +276,8 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         if not self.is_linear_attention_layer:
             return super().attention_config(model)
         config, tp_world_size = self.network_config_, self.tp_world_size_
-        att_config = GDNAttConfig(
+        config_cls = ReplayGDNAttConfig if model.args.ssm_state_mode == "replay" else NativeGDNAttConfig
+        att_config = config_cls(
             num_k_heads=config["linear_num_key_heads"] // tp_world_size,
             num_v_heads=config["linear_num_value_heads"] // tp_world_size,
             k_head_dim=config["linear_key_head_dim"],
@@ -285,7 +286,6 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             activation=config["hidden_act"],
             dtype=model.data_type,
             state_draft_capacity=model.args.mtp_step,
-            use_ssm_replay=model.args.ssm_state_mode == "replay",
         )
         return LayerAttentionConfig(att_config, att_config)
 

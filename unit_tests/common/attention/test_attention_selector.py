@@ -341,7 +341,7 @@ def test_auto_reports_all_rejected_backends():
 
 
 def _select_with_missing_flashqla(rank, store):
-    from lightllm.common.attention.backends.gdn import GDNAttConfig
+    from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
     from lightllm.common.attention.backends.gdn.native.flashqla import (
         FlashQLAGDNPrefillBackend,
     )
@@ -363,7 +363,7 @@ def _select_with_missing_flashqla(rank, store):
             torch.distributed.barrier()
             return True
 
-        config = GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
+        config = NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
         with patch.object(FlashQLAGDNPrefillBackend, "check_att_config_supported", reject_flashqla), patch.object(
             selector, "runtime_is_available", available
         ):
@@ -513,9 +513,9 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
 
 
 def test_att_backend_names_each_family_and_phase_and_wins_over_the_deprecated_flags():
-    from lightllm.common.attention.backends.gdn import GDNAttConfig
+    from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
 
-    gdn = GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
+    gdn = NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
     args = SimpleNamespace(
         att_backend={"gqa.prefill": "flashinfer", "gdn.prefill": "flashqla"},
         llm_prefill_att_backend=["fa3", "triton"],
@@ -595,9 +595,18 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
     [(False, "TritonGDNDecodeBackend"), (True, "ReplayGDNDecodeBackend")],
 )
 def test_linear_attention_takes_triton_without_validation_and_follows_the_state_kind(monkeypatch, replay, decode):
-    from lightllm.common.attention.backends.gdn import GDNAttConfig
+    from lightllm.common.attention.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
 
-    config = GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16, use_ssm_replay=replay)
+    config_cls = ReplayGDNAttConfig if replay else NativeGDNAttConfig
+    config = config_cls(
+        num_k_heads=2,
+        num_v_heads=4,
+        k_head_dim=64,
+        v_head_dim=64,
+        conv_kernel_size=4,
+        activation="silu",
+        dtype=torch.bfloat16,
+    )
     # Linear families read the second value of the deprecated --llm_{prefill,decode}_att_backend flags.
     args = SimpleNamespace(llm_prefill_att_backend=["fa3", "triton"], llm_decode_att_backend=["fa3"])
     assert selector.requested_backend_name(args, "prefill", config) == "triton"
@@ -614,9 +623,16 @@ def test_linear_attention_takes_triton_without_validation_and_follows_the_state_
 @pytest.mark.parametrize("name", ["triton", "flashkda"])
 @pytest.mark.parametrize("replay", [False, True])
 def test_flashkda_names_the_kda_backends_of_the_state_kind(name, replay):
-    from lightllm.common.attention.backends.kda import KDAAttConfig
+    from lightllm.common.attention.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
 
-    config = KDAAttConfig(4, 128, 4, -5.0, torch.bfloat16, use_ssm_replay=replay)
+    config_cls = ReplayKDAAttConfig if replay else NativeKDAAttConfig
+    config = config_cls(
+        num_heads=4,
+        head_dim=128,
+        conv_kernel_size=4,
+        gate_lower_bound=-5.0,
+        dtype=torch.bfloat16,
+    )
     if name == "flashkda":
         expected = "FlashKDAPrefillBackend"
     else:

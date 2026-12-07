@@ -191,7 +191,10 @@ def make_model(config, args, main=None):
     model.quant_cfg = Quantcfg(config)
     model.prefill_graph = None
     model.torch_memory_saver = SimpleNamespace(region=lambda **kwargs: nullcontext())
-    model.mtp_manager = SimpleNamespace(get_decode_draft_step=lambda is_draft: 0)
+    model.mtp_manager = SimpleNamespace(
+        get_decode_draft_step=lambda is_draft: 0,
+        get_decode_tokens_per_request=lambda is_draft: getattr(args, "mtp_step", 0) + 1,
+    )
     if main is not None:
         model.main_model, model.mtp_previous_draft_models = main, []
     model._init_weights()
@@ -265,13 +268,15 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     req.bind_hold_page(manager.full_att_allocator.hold_token_indices)
     # Use disjoint sixteen-token ranges so scratch prefills cannot overwrite cached requests.
     req.req_to_token_indexs[:4, :16] = torch.arange(64, device="cuda", dtype=torch.int32).view(4, 16)
-    from lightllm.common.basemodel.attention_backend_manager import AttentionBackendManager
+    from lightllm.common.attention.manager import AttentionBackendManager
 
     attention_backends = AttentionBackendManager()
     for item in models:
         item.attention_backend_manager = attention_backends
         item._init_engram()
         item._init_attention()
+    attention_backends.finish_backend_registration()
+    attention_backends.init_shared_workspace()
     yield models
     manager.get_state.cache_clear()
 

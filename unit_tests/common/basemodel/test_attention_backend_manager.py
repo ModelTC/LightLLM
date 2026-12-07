@@ -241,11 +241,11 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
 
 
 def test_layer_family_selects_its_command_line_argument():
-    from lightllm.common.attention.backends.gdn import GDNAttConfig
+    from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
 
     model = fake_model(llm_prefill_att_backend=["fa3", "flashqla"])
     assert selector.requested_backend_name(model.args, "prefill", gqa()) == "fa3"
-    linear = GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
+    linear = NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
     assert selector.requested_backend_name(model.args, "prefill", linear) == "flashqla"
     assert selector.requested_backend_name(model.args, "decode", linear) == "auto"
 
@@ -253,7 +253,7 @@ def test_layer_family_selects_its_command_line_argument():
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("prefill_kernel", ["triton", "flashkda", "auto"])
 def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefill_kernel):
-    from lightllm.common.attention.backends.kda import KDAAttConfig
+    from lightllm.common.attention.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
     from lightllm.common.attention.backends.kda.native import flashkda as kda_flashkda
     from lightllm.common.attention.backends.kda.native.flashkda import (
         FlashKDAPrefillBackend,
@@ -265,14 +265,14 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
 
     loaded = []
     monkeypatch.setattr(kda_flashkda, "import_flash_kda_fwd", lambda: loaded.append("fwd") or "fwd")
-    config = KDAAttConfig(
-        4,
-        128,
-        4,
-        -5.0,
-        torch.bfloat16,
+    config_cls = ReplayKDAAttConfig if replay else NativeKDAAttConfig
+    config = config_cls(
+        num_heads=4,
+        head_dim=128,
+        conv_kernel_size=4,
+        gate_lower_bound=-5.0,
+        dtype=torch.bfloat16,
         state_draft_capacity=2,
-        use_ssm_replay=replay,
         ssm_dtype=torch.bfloat16,
     )
     if prefill_kernel == "triton":
@@ -366,7 +366,15 @@ def model_with_fake_backends(monkeypatch):
         "prefill": {"fake": (f"{__name__}:FakePrefill",)},
         "decode": {"fake": (f"{__name__}:FakeDecode",)},
     }
-    monkeypatch.setitem(selector._REGISTRY, FakeConfig, selector.Family("fake", backend_paths))
+    monkeypatch.setitem(
+        selector._REGISTRY,
+        FakeConfig,
+        selector.Family(
+            name="fake",
+            backend_paths=backend_paths,
+            auto_priority={"prefill": ("fake",), "decode": ("fake",)},
+        ),
+    )
     return fake_model(llm_prefill_att_backend=["fake"], llm_decode_att_backend=["fake"])
 
 
@@ -785,7 +793,7 @@ def test_models_with_attention_states_create_their_layers_attention():
     [("native", "TritonGDNDecodeBackend"), ("replay", "ReplayGDNDecodeBackend")],
 )
 def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_start_args, ssm_state_mode, decode):
-    from lightllm.common.attention.backends.gdn import GDNAttConfig
+    from lightllm.common.attention.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
     from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
         Qwen3NextTransformerLayerInfer,
     )
@@ -812,16 +820,16 @@ def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_st
     )
     model.layers_infer = [Qwen3NextTransformerLayerInfer(i, net) for i in range(2)]
     ((linear_prefill, linear_decode),) = layer_backends(register_model(model), "draft0", [0])
-    expected = GDNAttConfig(
-        2,
-        4,
-        64,
-        64,
-        4,
-        "silu",
-        torch.bfloat16,
+    config_cls = ReplayGDNAttConfig if ssm_state_mode == "replay" else NativeGDNAttConfig
+    expected = config_cls(
+        num_k_heads=2,
+        num_v_heads=4,
+        k_head_dim=64,
+        v_head_dim=64,
+        conv_kernel_size=4,
+        activation="silu",
+        dtype=torch.bfloat16,
         state_draft_capacity=1,
-        use_ssm_replay=ssm_state_mode == "replay",
     )
     assert linear_prefill.att_config == linear_decode.att_config == expected
     assert {backend.__name__ for backend in backend_types(model, "decode")} == {

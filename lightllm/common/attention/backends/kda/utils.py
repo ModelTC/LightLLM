@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
-from . import KDAAttConfig, KDAAttInputs
+from . import KDAAttConfig, KDAAttInputs, ReplayKDAAttConfig
 
 if TYPE_CHECKING:
     from lightllm.common.attention.backends.gdn.native.triton import (
@@ -37,7 +37,7 @@ def build_kda_prefill_metadata(
 ) -> KDAPrefillMetadata:
     """Pack one prefill step. Native state keeps a slot per speculative row; replay keeps one per request."""
     req = infer_state.b_req_idx
-    slots_per_request = 1 if att_config.use_ssm_replay else att_config.state_draft_capacity + 1
+    slots_per_request = 1 if isinstance(att_config, ReplayKDAAttConfig) else att_config.state_draft_capacity + 1
     return KDAPrefillMetadata(
         conv_idx=req,
         ssm_idx=req * slots_per_request,

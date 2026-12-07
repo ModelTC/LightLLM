@@ -16,14 +16,12 @@ from .. import require_positive
 
 @dataclass(frozen=True)
 class GDNAttConfig:
-    """Static configuration of a GDN attention, per rank.
+    """Shared fields of a GDN attention, per rank.
 
     Queries and keys have num_k_heads heads of k_head_dim; values have num_v_heads (a multiple of
     num_k_heads) heads of v_head_dim. conv_kernel_size is the conv width and activation its activation.
     state_draft_capacity is the speculative depth the state layout reserves: conv states keep that many extra
-    trailing columns, and native SSM states keep state_draft_capacity + 1 slots per request. use_ssm_replay=True
-    selects SSM replay state: one SSM slot per request, and decode appends history to
-    GDNAttInputs.replay_state instead of updating SSM states.
+    trailing columns. NativeGDNAttConfig and ReplayGDNAttConfig are the two SSM layouts the registry selects.
     """
 
     num_k_heads: int
@@ -34,7 +32,6 @@ class GDNAttConfig:
     activation: str
     dtype: torch.dtype
     state_draft_capacity: int = 0
-    use_ssm_replay: bool = False
 
     def __post_init__(self) -> None:
         require_positive(self, "num_k_heads", "num_v_heads", "k_head_dim", "v_head_dim", "conv_kernel_size")
@@ -42,6 +39,16 @@ class GDNAttConfig:
             raise ValueError("num_v_heads must be a multiple of num_k_heads")
         if self.state_draft_capacity < 0:
             raise ValueError("state_draft_capacity must be >= 0")
+
+
+@dataclass(frozen=True)
+class NativeGDNAttConfig(GDNAttConfig):
+    """GDN over native SSM state: state_draft_capacity + 1 slots per request."""
+
+
+@dataclass(frozen=True)
+class ReplayGDNAttConfig(GDNAttConfig):
+    """GDN over SSM replay state: one SSM slot per request. Decode appends history to replay_state."""
 
 
 @dataclass(frozen=True)

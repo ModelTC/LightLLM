@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from lightllm.common.attention import selector
-from lightllm.common.attention.backends.gdn import GDNAttConfig
+from lightllm.common.attention.backends.gdn import GDNAttConfig, NativeGDNAttConfig, ReplayGDNAttConfig
 from lightllm.common.attention.backends.gdn.native.triton import (
     TritonGDNDecodeBackend,
     TritonGDNPrefillBackend,
@@ -21,7 +21,7 @@ from unit_tests.common.attention.build_info import build_info
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("use_out", [False, True])
 def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, use_out):
-    from lightllm.common.attention.backends.gdn import GDNAttConfig, GDNAttInputs
+    from lightllm.common.attention.backends.gdn import GDNAttInputs
     from lightllm.common.attention.backends.gdn.native.triton import GDNPrefillMetadata
     from lightllm.common.attention.kernels.gdn import causal_conv1d, fused_gdn_gating
 
@@ -105,7 +105,7 @@ def test_decode_uses_request_slots_without_speculation():
     assert att_metadata.cu_seqlens is None and att_metadata.num_accepted_tokens is None
     replay_args = ReplayGDNDecodeBackend(
         role="main",
-        att_config=gdn_config(use_ssm_replay=True),
+        att_config=ReplayGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16),
         build_info=build_info(),
         microbatch_index=0,
     ).create_att_metadata(_decode_batch(b_req_idx))
@@ -132,7 +132,7 @@ def test_decode_groups_fixed_speculative_rows():
     # Replay state keeps one SSM slot per request.
     replay_args = ReplayGDNDecodeBackend(
         role="main",
-        att_config=gdn_config(use_ssm_replay=True),
+        att_config=ReplayGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16),
         build_info=build_info(max_decode_rows_per_request=3),
         microbatch_index=0,
     ).create_att_metadata(batch)
@@ -184,8 +184,8 @@ def test_decode_groups_dynamic_speculative_rows(monkeypatch):
     assert build_calls[0]["hold_req_id"] == 5
 
 
-def gdn_config(**fields) -> GDNAttConfig:
-    return GDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16, **fields)
+def gdn_config(**fields) -> NativeGDNAttConfig:
+    return NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16, **fields)
 
 
 def test_auto_selection_validates_flashqla(monkeypatch):
@@ -226,13 +226,15 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
     ],
 )
 def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decode):
+    from lightllm.common.attention.backends.gdn import ReplayGDNAttConfig
+
     monkeypatch.setitem(sys.modules, "flash_qla", SimpleNamespace(chunk_gated_delta_rule=None))
     monkeypatch.setattr(
         selector,
         "runtime_is_available",
         lambda backend_cls, role, att_config, build_info: True,
     )
-    config = gdn_config(use_ssm_replay=replay)
+    config = ReplayGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16) if replay else gdn_config()
     assert (
         type(
             selector.select(
