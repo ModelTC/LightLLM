@@ -7,6 +7,7 @@ from lightllm.models.qwen3_vl.layer_infer.transformer_layer_infer import Qwen3VL
 from lightllm.models.qwen3_vl.layer_weights.pre_and_post_layer_weight import Qwen3VLPreAndPostLayerWeight
 from lightllm.models.qwen2_vl.model import QWen2VLTokenizer
 from lightllm.models.qwen3.model import Qwen3TpPartModel
+from lightllm.common.rope import MRope
 
 
 class QWen3VLTokenizer(QWen2VLTokenizer):
@@ -31,9 +32,16 @@ class Qwen3VLTpPartModel(Qwen3TpPartModel):
 
     infer_state_class = Qwen3VLInferStateInfo
 
+    rope_class = MRope
+
     def __init__(self, kvargs):
         super().__init__(kvargs)
         return
+
+    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
+        # Qwen3-VL interleaves the temporal / height / width frequencies.
+        fields.setdefault("mrope_interleaved", True)
+        return super()._rope_spec(layer_type, head_dim=head_dim, config=config, **fields)
 
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:

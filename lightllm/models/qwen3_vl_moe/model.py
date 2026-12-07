@@ -7,6 +7,7 @@ from lightllm.models.qwen3_vl_moe.layer_infer.transformer_layer_infer import Qwe
 from lightllm.models.qwen3_vl.layer_weights.pre_and_post_layer_weight import Qwen3VLPreAndPostLayerWeight
 from lightllm.models.qwen3_vl_moe.layer_weights.transformers_layer_weight import Qwen3VLMOETransformerLayerWeight
 from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
+from lightllm.common.rope import MRope
 
 
 class Qwen3VLMOETpPartModel(Qwen3MOEModel):
@@ -19,9 +20,16 @@ class Qwen3VLMOETpPartModel(Qwen3MOEModel):
 
     infer_state_class = Qwen3VLInferStateInfo
 
+    rope_class = MRope
+
     def __init__(self, kvargs):
         super().__init__(kvargs)
         return
+
+    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
+        # Qwen3-VL interleaves the temporal / height / width frequencies.
+        fields.setdefault("mrope_interleaved", True)
+        return super()._rope_spec(layer_type, head_dim=head_dim, config=config, **fields)
 
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:

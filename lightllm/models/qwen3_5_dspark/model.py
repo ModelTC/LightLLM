@@ -1,9 +1,11 @@
-from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.qwen3_dspark.model import Qwen3DSparkModel
 
 
 class Qwen3_5DSparkModel(Qwen3DSparkModel):
     """Adapter for the current Qwen3 DSpark checkpoint with a Qwen3.5 target."""
+
+    # Draft and target use different rotary shapes, so the draft builds its own RoPE from its config.
+    share_main_model_rope = False
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:
@@ -25,7 +27,5 @@ class Qwen3_5DSparkModel(Qwen3DSparkModel):
         return config
 
     def _init_custom(self):
-        # Draft and target use different rotary shapes, so the draft owns its rotary cache.
-        LlamaTpPartModel._init_custom(self)
         self.block_size = self.config["block_size"]
         self.mask_token_id = self.config["mask_token_id"]

@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 
 class Glm5NextMTPModel(TpPartBaseModel):
+    # NoPE attention.
+    rope_class = None
     is_mtp_draft_model = True
     pre_and_post_weight_class = Glm5NextMTPPreAndPostLayerWeight
     transformer_weight_class = Glm5NextTransformerLayerWeight

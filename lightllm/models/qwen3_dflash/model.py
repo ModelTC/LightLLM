@@ -1,5 +1,3 @@
-import torch
-
 from lightllm.common.basemodel.attention.fa3.fp import Fa3AttBackend
 from lightllm.common.basemodel.attention.fa3.fp8 import Fp8Fa3AttBackend
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
@@ -41,8 +39,6 @@ class Qwen3DFlashModel(LlamaTpPartModel):
         self.config["block_size"] = self.args.mtp_step
 
     def _init_custom(self):
-        self._cos_cached = self.main_model._cos_cached
-        self._sin_cached = self.main_model._sin_cached
         self.block_size = int(self.config["block_size"])
         self.mask_token_id = int(self.config["mask_token_id"])
 
@@ -86,11 +82,9 @@ class Qwen3DFlashModel(LlamaTpPartModel):
         # committed to the draft cache. Project those rows and write their KV
         # directly: no token embedding, attention state, or draft logits are
         # needed for this half of the parallel-block proposal.
-        position_ids = model_input.b_seq_len - 1
         infer_state = self.infer_state_class()
         infer_state.mtp_draft_input_hiddens = model_input.mtp_draft_input_hiddens
-        infer_state.position_cos = torch.index_select(self._cos_cached, 0, position_ids)
-        infer_state.position_sin = torch.index_select(self._sin_cached, 0, position_ids)
+        infer_state.position_ids = model_input.b_seq_len - 1
         infer_state.att_state_manager = self.att_state_manager
         infer_state.att_state_role = self.att_state_role
         infer_state.is_draft_model = True

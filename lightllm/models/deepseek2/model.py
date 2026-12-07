@@ -50,8 +50,12 @@ class Deepseek2TpPartModel(LlamaTpPartModel):
         self.v_head_dim = self.config.get("v_head_dim", self.qk_nope_head_dim)
         self.head_dim_ = self.kv_lora_rank + self.qk_rope_head_dim
 
+    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
+        # MLA rotates only the qk_rope_head_dim channels, as adjacent (GPT-J) pairs.
+        fields.setdefault("is_neox_style", False)
+        return super()._rope_spec(layer_type, head_dim=head_dim or self.qk_rope_head_dim, config=config, **fields)
+
     def _init_custom(self):
-        self._init_to_get_yarn_rotary()
         dist_group_manager.new_deepep_group(
             n_routed_experts=self.config["n_routed_experts"],
             hidden_size=self.config["hidden_size"],
@@ -93,45 +97,3 @@ class Deepseek2TpPartModel(LlamaTpPartModel):
             device="meta",
         )
         return [state]
-
-    def _init_to_get_yarn_rotary(self):
-        from lightllm.models.llama.yarn_rotary_utils import find_correction_range, linear_ramp_mask, get_deepseek_mscale
-
-        dim = self.qk_rope_head_dim
-        max_position_embeddings = self.config.get("max_position_embeddings", 2048)
-        base = self.config.get("rope_theta", 10000.0)
-        if self.config.get("rope_scaling", {}) is None:
-            scale = 1.0
-        else:
-            rope_scaling = self.config.get("rope_scaling", {})
-            scale = rope_scaling.get("factor", 1.0)
-            mscale = rope_scaling.get("mscale", 1)
-            mscale_all_dim = rope_scaling.get("mscale_all_dim", 0)
-        original_max_position_embeddings = rope_scaling.get("original_max_position_embeddings", 2048)
-        extrapolation_factor = 1.0
-        beta_fast = rope_scaling.get("beta_fast", 32.0)
-        beta_slow = rope_scaling.get("beta_slow", 1.0)
-
-        pos_freqs = base ** (torch.arange(0, dim, 2).float().cuda() / dim)
-        inv_freq_extrapolation = 1.0 / pos_freqs
-        inv_freq_interpolation = 1.0 / (scale * pos_freqs)
-
-        low, high = find_correction_range(beta_fast, beta_slow, dim, base, original_max_position_embeddings)
-        inv_freq_mask = (
-            1 - linear_ramp_mask(low, high, dim // 2).float().cuda()
-        ) * extrapolation_factor  # Get n-d rotational scaling corrected for extrapolation
-        inv_freq = inv_freq_interpolation * (1 - inv_freq_mask) + inv_freq_extrapolation * inv_freq_mask
-
-        _mscale = float(
-            get_deepseek_mscale(scale, mscale) / get_deepseek_mscale(scale, mscale_all_dim)
-        )  # Get n-d magnitude scaling corrected for interpolation
-
-        # Build here to make `torch.jit.trace` work.
-        max_seq_len_cached = max_position_embeddings
-        t = torch.arange(max_seq_len_cached, device="cuda", dtype=torch.float32)
-        freqs = torch.einsum("i,j->ij", t, inv_freq)
-        # Different from paper, but it uses a different permutation in order to obtain the same calculation
-        self._cos_cached = (freqs.cos() * _mscale).to(self.data_type).cuda()
-        self._sin_cached = (freqs.sin() * _mscale).to(self.data_type).cuda()
-
-        return

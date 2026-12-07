@@ -1,4 +1,3 @@
-import torch
 from lightllm.models.deepseek2.model import Deepseek2TpPartModel
 from lightllm.models.glm4_moe_lite.layer_infer.transformer_layer_infer import Glm4MoeLiteTransformerLayerInfer
 from lightllm.models.glm4_moe_lite.layer_weights.transformer_layer_weight import Glm4MoeLiteTransformerLayerWeight
@@ -21,8 +20,14 @@ class Glm4MoeLiteTpPartModel(Deepseek2TpPartModel):
         if "scoring_func" not in self.config:
             self.config["scoring_func"] = "sigmoid"
 
+    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
+        config = self.config if config is None else config
+        if not config.get("rope_scaling") and "rope_theta" not in config:
+            # Unscaled GLM-4.7-Flash checkpoints may omit rope_theta; their default is 1e6, not DeepSeek's 1e4.
+            config = dict(config, rope_theta=1000000.0)
+        return super()._rope_spec(layer_type, head_dim=head_dim, config=config, **fields)
+
     def _init_custom(self):
-        self._init_to_get_yarn_rotary()
         dist_group_manager.new_deepep_group(
             n_routed_experts=self.config["n_routed_experts"],
             hidden_size=self.config["hidden_size"],
@@ -30,27 +35,3 @@ class Glm4MoeLiteTpPartModel(Deepseek2TpPartModel):
             num_experts_per_tok=self.config.get("num_experts_per_tok", 1),
             moe_intermediate_size=self.config.get("moe_intermediate_size", self.config.get("intermediate_size")),
         )
-
-    def _init_to_get_yarn_rotary(self):
-        rope_scaling = self.config.get("rope_scaling")
-
-        if rope_scaling is None:
-            self._init_glm4_standard_rotary()
-        else:
-            super()._init_to_get_yarn_rotary()
-
-    def _init_glm4_standard_rotary(self):
-        rope_theta = self.config.get("rope_theta", 1000000.0)
-        qk_rope_head_dim = self.config.get("qk_rope_head_dim", 64)
-        max_position_embeddings = self.config.get("max_position_embeddings", 202752)
-
-        dim = qk_rope_head_dim
-
-        inv_freq = 1.0 / (rope_theta ** (torch.arange(0, dim, 2, device="cpu", dtype=torch.float32) / dim))
-
-        max_seq_len = max(max_position_embeddings, self.max_seq_length)
-        t = torch.arange(max_seq_len, device="cpu", dtype=torch.float32)
-        freqs = torch.outer(t, inv_freq)
-
-        self._cos_cached = torch.cos(freqs).to(self.data_type).cuda()
-        self._sin_cached = torch.sin(freqs).to(self.data_type).cuda()

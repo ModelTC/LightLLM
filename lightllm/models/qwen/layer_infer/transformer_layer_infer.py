@@ -1,6 +1,5 @@
 import torch
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
 from lightllm.models.qwen.layer_weights.transformer_layer_weight import QwenTransformerLayerWeight
 from lightllm.models.qwen.infer_struct import QwenInferStateInfo
 
@@ -19,11 +18,11 @@ class QwenTransformerLayerInfer(LlamaTransformerLayerInfer):
             -1, (self.tp_k_head_num_ + self.tp_v_head_num_), self.head_dim_
         )
 
-        rotary_emb_fwd(
+        positions = infer_state.position_ids if infer_state.rope_position_ids is None else infer_state.rope_position_ids
+        self.rope(
+            positions,
             q.view(-1, self.tp_q_head_num_, self.head_dim_),
             cache_kv[:, 0 : self.tp_k_head_num_, :],
-            infer_state.position_cos,
-            infer_state.position_sin,
         )
         if infer_state.logn_values is not None:
             q.mul_(infer_state.logn_values.view(-1, 1))

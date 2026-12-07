@@ -10,6 +10,7 @@ from lightllm.models.qwen2_vl.layer_infer.transformer_layer_infer import Qwen2VL
 
 from .vision_process import smart_resize
 from lightllm.models.qwen2.model import Qwen2TpPartModel
+from lightllm.common.rope import MRope
 import os
 from typing import Union, List
 from lightllm.utils.error_utils import InvalidRequestError
@@ -107,9 +108,16 @@ class Qwen2VLTpPartModel(Qwen2TpPartModel):
 
     infer_state_class = Qwen2VLInferStateInfo
 
+    rope_class = MRope
+
     def __init__(self, kvargs):
         super().__init__(kvargs)
         return
+
+    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
+        # Qwen2-VL takes the temporal / height / width frequencies from consecutive sections.
+        fields.setdefault("mrope_interleaved", False)
+        return super()._rope_spec(layer_type, head_dim=head_dim, config=config, **fields)
 
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:

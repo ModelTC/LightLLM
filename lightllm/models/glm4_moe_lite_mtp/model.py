@@ -34,8 +34,9 @@ class Glm4MoeLiteMTPModel(Glm4MoeLiteTpPartModel):
         return config
 
     def _init_custom(self):
-        self._cos_cached = self.main_model._cos_cached
-        self._sin_cached = self.main_model._sin_cached
+        # Skip the target's model-wide setup (e.g. the DeepEP group); RoPE is shared with the target
+        # by TpPartBaseModel._init_rope.
+        return
 
     def _init_weights(self, start_layer_index=None):
         assert start_layer_index is None

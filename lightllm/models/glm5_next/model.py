@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
 
 class Glm5NextTpPartModel(TpPartBaseModel):
+    # NoPE attention.
+    rope_class = None
     is_hybrid_att_model = True
     pre_and_post_weight_class = Glm5NextPreAndPostLayerWeight
     transformer_weight_class = Glm5NextTransformerLayerWeight

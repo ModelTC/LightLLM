@@ -25,8 +25,8 @@ class Qwen3_5MTPModel(Qwen3_5TpPartModel):
         return
 
     def _init_custom(self):
-        self._cos_cached = self.main_model._cos_cached
-        self._sin_cached = self.main_model._sin_cached
+        # Skip the target's model-wide setup (e.g. the DeepEP group); RoPE is shared with the target
+        # by TpPartBaseModel._init_rope.
         return
 
     @classmethod

@@ -1,4 +1,3 @@
-from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.qwen3_dflash.model import Qwen3DFlashModel
 from lightllm.models.qwen3_5_dflash.layer_weights.pre_and_post_layer_weight import (
     Qwen35DFlashPreAndPostLayerWeight,
@@ -7,6 +6,9 @@ from lightllm.models.qwen3_5_dflash.layer_weights.pre_and_post_layer_weight impo
 
 class Qwen3_5DFlashModel(Qwen3DFlashModel):
     """Adapter for a Qwen3 DFlash checkpoint paired with a Qwen3.5 target."""
+
+    # Draft and target use different rotary shapes, so the draft builds its own RoPE from its config.
+    share_main_model_rope = False
 
     pre_and_post_weight_class = Qwen35DFlashPreAndPostLayerWeight
 
@@ -28,8 +30,6 @@ class Qwen3_5DFlashModel(Qwen3DFlashModel):
         return config
 
     def _init_custom(self):
-        # Draft and target use different rotary shapes, so the draft owns its rotary cache.
-        LlamaTpPartModel._init_custom(self)
         self.block_size = self.config["block_size"]
         self.mask_token_id = self.config["mask_token_id"]
 

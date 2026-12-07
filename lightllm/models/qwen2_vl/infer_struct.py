@@ -8,14 +8,7 @@ from lightllm.utils.envs_utils import get_env_start_args
 
 
 class Qwen2VLInferStateInfo(LlamaInferStateInfo):
-    def __init__(self):
-        super().__init__()
-        self.position_cos = None
-        self.position_sin = None
-
     def init_some_extra_state(self, model):
-        rope_scaling = model.config.get("rope_scaling", {})
-        self.rope_type = rope_scaling.get("rope_type", rope_scaling.get("type", None))
         InferStateInfo.init_some_extra_state(self, model)
 
         # Prefill builds complete 3-axis MRoPE positions from the prompt's
@@ -31,9 +24,8 @@ class Qwen2VLInferStateInfo(LlamaInferStateInfo):
             assert self.b_position_delta is not None, "decode requires b_position_delta"
             self._apply_mrope_position_delta()
 
+        # [3, T]: the temporal / height / width table row of each token, gathered by the MRoPE kernel.
         self.position_ids = self.position_ids.contiguous()
-        self.position_cos = model._cos_cached[self.position_ids]
-        self.position_sin = model._sin_cached[self.position_ids]
         return
 
     def _apply_mrope_position_delta(self):

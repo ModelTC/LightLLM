@@ -83,6 +83,16 @@ def get_llm_data_type():
 
 
 @lru_cache(maxsize=None)
+def get_rope_ntk_alpha() -> float:
+    """NTK-aware base scaling applied to default / linear RoPE (``LIGHTLLM_NTK_ALPHA``)."""
+    ntk_alpha = float(os.getenv("LIGHTLLM_NTK_ALPHA", "1"))
+    assert ntk_alpha >= 1, f"LIGHTLLM_NTK_ALPHA must be >= 1, got {ntk_alpha}"
+    if ntk_alpha > 1:
+        logger.info(f"Note: NTK enabled, alpha set to {ntk_alpha}")
+    return ntk_alpha
+
+
+@lru_cache(maxsize=None)
 def enable_env_vars(args):
     return os.getenv(args, "False").upper() in ["ON", "TRUE", "1"]
 

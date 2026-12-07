@@ -10,12 +10,6 @@ from lightllm.models.llama.model import LlamaTpPartModel
 class NeoChatInferStateInfo(LlamaInferStateInfo):
     def __init__(self):
         super().__init__()
-        self.position_cos = None
-        self.position_sin = None
-        self.position_cos_h = None
-        self.position_sin_h = None
-        self.position_cos_w = None
-        self.position_sin_w = None
         self.b_image_token_end = None
         self.position_ids = None
 
@@ -37,13 +31,8 @@ class NeoChatInferStateInfo(LlamaInferStateInfo):
             self.position_ids = position_ids.unsqueeze(0).expand(3, -1).clone()
             self.position_ids[1:].zero_()
 
+        # [3, T]: temporal, height and width position of each token (see NeoModelBase._build_rope).
         self.position_ids = self.position_ids.contiguous()
-        self.position_cos = model._cos_cached[self.position_ids[0]]
-        self.position_sin = model._sin_cached[self.position_ids[0]]
-        self.position_cos_h = model._hw_cos_cached[self.position_ids[1]]
-        self.position_sin_h = model._hw_sin_cached[self.position_ids[1]]
-        self.position_cos_w = model._hw_cos_cached[self.position_ids[2]]
-        self.position_sin_w = model._hw_sin_cached[self.position_ids[2]]
         return
 
     def get_neo_position(self, multimodal_params: List[dict]) -> torch.Tensor:

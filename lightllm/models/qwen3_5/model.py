@@ -1,5 +1,6 @@
 import os
 import json
+import dataclasses
 from lightllm.models.qwen3next.model import Qwen3NextTpPartModel
 from lightllm.models.qwen3_5.layer_weights.transformer_layer_weight import (
     Qwen35TransformerLayerWeight,
@@ -16,6 +17,7 @@ from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import (
 )
 from lightllm.models.qwen3_5.infer_struct import Qwen35InferStateInfo
 from lightllm.utils.log_utils import init_logger
+from lightllm.common.rope import MRope
 
 logger = init_logger(__name__)
 
@@ -56,6 +58,8 @@ class Qwen3_5TpPartModel(Qwen3NextTpPartModel):
 
     infer_state_class = Qwen35InferStateInfo
 
+    rope_class = MRope
+
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:
         """展开文本配置并补齐 Qwen3.5 的 rotary 与 MoE 默认值。"""
@@ -77,6 +81,13 @@ class Qwen3_5TpPartModel(Qwen3NextTpPartModel):
             config["norm_topk_prob"] = True
 
         return config
+
+    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
+        spec = super()._rope_spec(layer_type, head_dim=head_dim, config=config, **fields)
+        if spec is None:
+            return None
+        # Interleaved MRoPE; checkpoints without an explicit section use Qwen3.5's (11, 11, 10).
+        return dataclasses.replace(spec, mrope_section=spec.mrope_section or (11, 11, 10), mrope_interleaved=True)
 
     def _init_config(self):
         config_path = os.path.join(self.weight_dir_, "config.json")

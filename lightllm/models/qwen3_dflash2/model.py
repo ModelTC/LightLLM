@@ -13,6 +13,9 @@ from lightllm.models.qwen3_dflash2.layer_weights.transformer_layer_weight import
 class Qwen3DFlash2Model(Qwen3DFlashModel):
     """Qwen3 DFlash2 draft model."""
 
+    # The released Qwen3.8 drafter uses its own Qwen3 rotary layout.
+    share_main_model_rope = False
+
     pre_and_post_weight_class = Qwen3DFlash2PreAndPostLayerWeight
     transformer_weight_class = Qwen3DFlash2TransformerLayerWeight
     post_layer_infer_class = Qwen3DFlash2PostLayerInfer
@@ -60,8 +63,6 @@ class Qwen3DFlash2Model(Qwen3DFlashModel):
         self.config["block_size"] = physical_block_size
 
     def _init_custom(self):
-        # The released Qwen3.8 drafter uses its own Qwen3 rotary layout.
-        LlamaTpPartModel._init_custom(self)
         self.block_size = int(self.config["block_size"])
         self.mask_token_id = int(self.config["mask_token_id"])
 

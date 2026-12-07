@@ -1,6 +1,6 @@
 import pytest
 
-from lightllm.common.basemodel.layer_infer.ops.rope import RopeScaling, RopeSpec
+from lightllm.common.rope import RopeScaling, RopeSpec
 
 
 def _spec(config, head_dim=128, max_position=4096, **kwargs):

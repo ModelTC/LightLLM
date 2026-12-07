@@ -35,9 +35,7 @@ class Gemma4TpPartModel(LlamaTpPartModel):
     infer_state_class = Gemma4InferStateInfo
 
     def __init__(self, kvargs):
-        # head_dim_ is used by the default _init_to_get_rotary which we
-        # override; still set it to the sliding-layer head_dim for consistency
-        # with the full-attention storage and any generic helpers.
+        # The sliding-layer head_dim; full-attention layers use global_head_dim (see _rope_spec).
         self.head_dim_ = 256
         super().__init__(kvargs)
         return
@@ -157,8 +155,20 @@ class Gemma4TpPartModel(LlamaTpPartModel):
         self.prefill_att_backend1 = TritonAttBackend(model=self)
         self.decode_att_backend1 = TritonAttBackend(model=self)
 
+    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
+        # Full-attention layers use the larger global head; their proportional RoPE leaves the NoPE
+        # channels as zero-frequency (identity) rotations.
+        if head_dim is None:
+            head_dim = self.config["global_head_dim"] if layer_type == "full_attention" else self.config["head_dim"]
+        return super()._rope_spec(layer_type, head_dim=head_dim, config=config, **fields)
+
+    def _rope_max_position(self):
+        # The advertised 256K context would make the tables large; positions never exceed max_seq_length.
+        return max(self.max_seq_length + 1024, 16384)
+
     def _init_custom(self):
-        self._init_to_get_rotary_gemma4()
+        # gemma4 当前不支持 dp prefill balance
+        assert self.args.enable_dp_prefill_balance is False, "Gemma-4 does not support dp prefill balance"
         if self.config.get("enable_moe_block", False):
             dist_group_manager.new_deepep_group(
                 n_routed_experts=self.config["num_experts"],
@@ -189,88 +199,3 @@ class Gemma4TpPartModel(LlamaTpPartModel):
             f"Allocated PLE static buffer: tokens={max_tokens}, layers={num_layers}, "
             f"ple_dim={ple_dim}, dtype={self.data_type}"
         )
-
-    def _init_to_get_rotary_gemma4(self):
-        # gemma4 当前不支持 dp prefill balance
-        assert self.args.enable_dp_prefill_balance is False, "Gemma-4 does not support dp prefill balance"
-
-        rope_params = self.config["rope_parameters"]
-
-        # Cap the rotary table at something we can fit in memory — Gemma-4's
-        # advertised max_position_embeddings is 262144 which would require
-        # ~200MB per table in fp32. Rely on the server's max_seq_length instead.
-        max_seq_len = max(self.max_seq_length + 1024, 16384)
-
-        t = torch.arange(max_seq_len, dtype=torch.float32, device="cpu")
-
-        # Sliding layers: default RoPE, theta=10000, full rotation over head_dim=256.
-        sliding_params = rope_params["sliding_attention"]
-        sliding_head_dim = self.config["head_dim"]
-        sliding_theta = sliding_params["rope_theta"]
-        sliding_partial = sliding_params.get("partial_rotary_factor", 1.0)
-        sliding_rot_dim = int(sliding_head_dim * sliding_partial)
-        inv_freq_sliding = 1.0 / (
-            sliding_theta
-            ** (
-                torch.arange(
-                    start=0,
-                    end=sliding_rot_dim,
-                    step=2,
-                    dtype=torch.float32,
-                )
-                / sliding_rot_dim
-            )
-        )
-        freqs_s = torch.outer(t, inv_freq_sliding)
-        self._cos_cached_sliding = torch.cos(freqs_s).to(self.data_type).cuda()
-        self._sin_cached_sliding = torch.sin(freqs_s).to(self.data_type).cuda()
-
-        # Full-attention layers: proportional RoPE, theta=1_000_000,
-        # partial_rotary_factor=0.25 over global_head_dim=512.
-        # Proportional semantics (HF transformers):
-        #   rope_angles = int(partial * head_dim // 2)   -> 64
-        #   inv_freq[0:rope_angles] = 1 / base ** (arange(0, 2*rope_angles, 2) / head_dim)
-        #   inv_freq[rope_angles:head_dim//2] = 0   (identity rotation for "no-pe" dims)
-        full_params = rope_params["full_attention"]
-        full_head_dim = self.config["global_head_dim"]
-        full_theta = full_params["rope_theta"]
-        full_partial = full_params.get("partial_rotary_factor", 1.0)
-        rope_type = full_params.get("rope_type", "default")
-        if rope_type == "proportional":
-            rope_angles = int(full_partial * full_head_dim // 2)
-            inv_freq_rot = 1.0 / (
-                full_theta
-                ** (
-                    torch.arange(
-                        start=0,
-                        end=2 * rope_angles,
-                        step=2,
-                        dtype=torch.float32,
-                    )
-                    / full_head_dim
-                )
-            )
-            nope_angles = full_head_dim // 2 - rope_angles
-            if nope_angles > 0:
-                inv_freq_full = torch.cat([inv_freq_rot, torch.zeros(nope_angles, dtype=torch.float32)])
-            else:
-                inv_freq_full = inv_freq_rot
-        else:
-            full_rot_dim = int(full_head_dim * full_partial)
-            inv_freq_full = 1.0 / (
-                full_theta
-                ** (
-                    torch.arange(
-                        start=0,
-                        end=full_rot_dim,
-                        step=2,
-                        dtype=torch.float32,
-                    )
-                    / full_rot_dim
-                )
-            )
-
-        freqs_f = torch.outer(t, inv_freq_full)
-        self._cos_cached_full = torch.cos(freqs_f).to(self.data_type).cuda()
-        self._sin_cached_full = torch.sin(freqs_f).to(self.data_type).cuda()
-        return

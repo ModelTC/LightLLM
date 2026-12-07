@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 
 class StarcoderTpPartModel(TpPartBaseModel):
+    # Learned absolute position embeddings, no rotary embedding.
+    rope_class = None
     # weight class
     pre_and_post_weight_class = StarcoderPreAndPostLayerWeight
     transformer_weight_class = StarcoderTransformerLayerWeight

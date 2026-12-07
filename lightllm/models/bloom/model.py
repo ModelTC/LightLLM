@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 
 
 class BloomTpPartModel(TpPartBaseModel):
+    # ALiBi, no rotary embedding.
+    rope_class = None
     # weight class
     pre_and_post_weight_class = BloomPreAndPostLayerWeight
     transformer_weight_class = BloomTransformerLayerWeight

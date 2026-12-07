@@ -66,6 +66,8 @@ class DeepseekV4LayerHiddenCollector(LayerHiddenCollector):
 
 
 class DeepseekV4TpPartModel(LlamaTpPartModel):
+    # DeepSeek-V4 builds its own complex freqs_cis tables (_init_to_get_rotary) for its fused kernels.
+    rope_class = None
     is_hybrid_att_model = True
     has_vision = False
 

@@ -16,11 +16,7 @@ def _patch_base_position_ids(monkeypatch):
 
 
 def _make_model():
-    return SimpleNamespace(
-        config={"rope_scaling": {}},
-        _cos_cached=torch.arange(32, dtype=torch.float32).view(32, 1),
-        _sin_cached=torch.arange(32, dtype=torch.float32).view(32, 1),
-    )
+    return SimpleNamespace(config={})
 
 
 def test_normal_prompt_prefill_builds_multimodal_positions(monkeypatch):
