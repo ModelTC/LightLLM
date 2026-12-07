@@ -498,9 +498,10 @@ def test_overlap_registers_one_backend_per_microbatch():
     with pytest.raises(KeyError):
         manager.get_backend("main", "prefill", 0, microbatch_index=1)
 
-    assert manager.get_backend("draft0", "decode", 0, microbatch_index=0).microbatch_index == 0
-    with pytest.raises(KeyError):
-        manager.get_backend("draft0", "decode", 0, microbatch_index=1)
+    draft0 = manager.get_backend("draft0", "decode", 0, microbatch_index=0)
+    draft1 = manager.get_backend("draft0", "decode", 0, microbatch_index=1)
+    assert draft0 is not draft1 and draft0 is not decode0 and draft1 is not decode1
+    assert (draft0.microbatch_index, draft1.microbatch_index) == (0, 1)
 
 
 def test_models_without_layers_build_no_att_state(model_with_fake_backends):

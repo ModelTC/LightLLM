@@ -59,11 +59,12 @@ class AttentionBackendManager:
         # └── "draft0"
         #     ├── "prefill" → {}
         #     └── "decode"
-        #         └── 0 → AttConfig → AttentionBackend
+        #         ├── 0 → AttConfig → AttentionBackend
+        #         └── 1 → AttConfig → AttentionBackend   # when this phase overlaps
         #
         # Layers with the same AttConfig in one role, phase and microbatch share that backend.
-        # A draft model keeps the unsplit batch at index 0. A None AttConfig is not registered.
-        # A role with no attention states keeps both phase dicts empty.
+        # Main and draft roles both get index 1 when that phase's overlap flag is on.
+        # A None AttConfig is not registered. A role with no attention states keeps both phase dicts empty.
         self.group_backends: dict[str, dict[str, dict[int, dict[Any, AttentionBackend]]]] = {}
         self._layer_backends: dict[tuple[str, str, int, int], AttentionBackend] = {}
 
@@ -271,6 +272,19 @@ class AttentionBackendManager:
         return high
 
     def _create_att_metadata(self, infer_state: InferStateInfo) -> dict[Any, Any]:
+        """Metadata for this microbatch, one entry per AttConfig registered for its role and phase.
+
+        The key is the AttConfig. The value is that config's backend.create_att_metadata for this
+        infer_state. A layer reads it with infer_state.att_metadata[backend.att_config]. A phase that
+        registered no backends returns {}.
+
+        A main-model decode step whose microbatch 0 has GQA and GDN:
+
+        {
+            GQAAttConfig(...): FA3DecodeMetadata(...),
+            GDNAttConfig(...): RecurrentDecodeMetadata(...),
+        }
+        """
         role = infer_state.att_state_role
         phase = "prefill" if infer_state.is_prefill else "decode"
         phase_groups = self.group_backends[role][phase]
@@ -292,11 +306,9 @@ class AttentionBackendManager:
 def _microbatch_indexes(model: TpPartBaseModel, phase: str) -> tuple[int, ...]:
     """The microbatches this role builds for the phase.
 
-    Index 0 is the unsplit batch. Overlap adds index 1 for that phase only. A draft model does not
-    run microbatch overlap, so it keeps index 0 even when the process flag is on.
+    Index 0 is the unsplit batch. Overlap adds index 1 for that phase only. A draft model uses the
+    same phase flags as the main model.
     """
-    if model.is_mtp_draft_model:
-        return (0,)
     enabled = (
         getattr(model.args, "enable_prefill_microbatch_overlap", False)
         if phase == "prefill"

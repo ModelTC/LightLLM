@@ -250,7 +250,7 @@ def test_each_microbatch_instance_adds_its_own_reused_cut(monkeypatch):
 
     manager = AttentionBackendManager()
     # 100 aligns to 256. Two microbatch instances of the main role sum to 512.
-    # The draft keeps one instance, so its phase sums to 256.
+    # A role that only registered index 0 sums to 256, so the shared buffer stays 512.
     manager.group_backends["main"] = {
         "prefill": {},
         "decode": {0: {1: backend(nbytes=100)}, 1: {1: backend(nbytes=100)}},
