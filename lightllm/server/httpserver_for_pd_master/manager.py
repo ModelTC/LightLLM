@@ -1,7 +1,6 @@
 import sys
 import os
 import asyncio
-import threading
 import uvloop
 import time
 import datetime
@@ -39,32 +38,12 @@ from lightllm.utils.shm_port_args import get_shm_port_args
 from lightllm.utils.websocket_utils import websocket_message_exceeds_limit
 from .pd_normal_master import HttpPdNormalManagerHelper
 from .pd_pf_master import HttpPdPrefillFirstManagerHelper
-from .prompt_processing import get_pd_prompt_pool
 from .pd_selector import PDSelectionExtraInfo, create_selector
 
 logger = init_logger(__name__)
 
 
-class _PDTokenizer:
-    """Resolve a model-specific tokenizer on the thread actually using it."""
-
-    def __get__(self, manager, owner=None):
-        if manager is None:
-            return self
-        local = manager._thread_local
-        if not hasattr(local, "tokenizer"):
-            args = manager.args
-            local.tokenizer = get_tokenizer(
-                args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code
-            )
-        return local.tokenizer
-
-
 class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirstManagerHelper, object):
-    # Fast tokenizers change padding/truncation state during encode. The event
-    # loop and each prompt worker own separate backends, including multimodal wrappers.
-    tokenizer = _PDTokenizer()
-
     def __init__(
         self,
         args: StartArgs,
@@ -97,7 +76,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         self.pd_cache_high_priority_min_prompt_tokens = get_pd_cache_high_priority_min_prompt_tokens()
         self.disable_pd_cache_high_priority = args.disable_pd_cache_high_priority
 
-        self._thread_local = threading.local()
+        self.tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
         self.output_grammar_compiler = create_output_grammar_compiler(args, self.tokenizer)
 
         self.first_time_costs = MovingAverage()
@@ -222,7 +201,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
         # sampling_params 的参数进行修正。
-        input_token_num = await get_pd_prompt_pool().run(self.tokens, prompt, multimodal_params, sampling_params)
+        input_token_num = await asyncio.to_thread(self.tokens, prompt, multimodal_params, sampling_params)
         # Length validation only checks emptiness and len(); no token list is needed.
         fake_prompt_ids = range(input_token_num)
         from lightllm.server.httpserver.manager import HttpServerManager
@@ -421,7 +400,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     )
                 sampling_params.constraint_out_params.pd_previous_output_len = 0
                 if history_gen_token_strs and sampling_params.constraint_out_params.has_constraint():
-                    block_token_num = await get_pd_prompt_pool().run(
+                    block_token_num = await asyncio.to_thread(
                         self.tokens, block_prompt, multimodal_params, sampling_params
                     )
                     # 原始输入长度已在准入时计算；长度差作为重新编码后的历史输出长度。
@@ -905,7 +884,6 @@ class PDManager:
         self.args: StartArgs = args
         self.prefill_nodes: List[PD_Client_Obj] = []
         self.decode_nodes: List[PD_Client_Obj] = []
-        self.registration_version = 0
         self.url_to_pd_nodes: Dict[str, PD_Client_Obj] = {}
         self.selector = create_selector(args.select_p_d_node_strategy, self)
         return
@@ -942,8 +920,7 @@ class PDManager:
             return False
 
     async def check_pd_nodes_health(self):
-        # Prefill DP slots on the same HTTP endpoint share one health response.
-        pd_nodes = list({node.client_ip_port: node for node in (*self.prefill_nodes, *self.decode_nodes)}.values())
+        pd_nodes = [*self.prefill_nodes, *self.decode_nodes]
         if not pd_nodes:
             return True
 
@@ -1003,7 +980,6 @@ class PDManager:
             self.selector.update_nodes(self.prefill_nodes, self.decode_nodes)
 
         node.sub_connections[connection_id] = websocket
-        self.registration_version += 1
         logger.info(
             f"mode: {node.mode} url: {node.client_ip_port} dp_index: {node.dp_index} "
             f"connection_id: {connection_id} registed"
@@ -1017,8 +993,6 @@ class PDManager:
             for connection_id, current in list(pd_client.sub_connections.items()):
                 if current is websocket:
                     pd_client.sub_connections.pop(connection_id, None)
-                    if pd_client.sub_connections:
-                        self.registration_version += 1
                     removed_connection_id = connection_id
                     break
             if pd_client.sub_connections:
@@ -1033,7 +1007,6 @@ class PDManager:
         if self.url_to_pd_nodes.get(pd_client.connection_key) is not pd_client:
             return
 
-        self.registration_version += 1
         self.url_to_pd_nodes.pop(pd_client.connection_key, None)
         self.prefill_nodes = [e for e in self.prefill_nodes if e.connection_key != pd_client.connection_key]
         self.decode_nodes = [e for e in self.decode_nodes if e.connection_key != pd_client.connection_key]
