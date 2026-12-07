@@ -287,12 +287,6 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             if isinstance(self.hidden_collector_prototype, LayerHiddenCollector):
                 self.hidden_collector_prototype = DeepseekV4LayerHiddenCollector(self)
 
-    def _init_cudagraph(self):
-        if self.args.run_mode == "prefill":
-            self.graph = None
-        else:
-            super()._init_cudagraph()
-
     def _init_prefill_cuda_graph(self):
         if self.args.run_mode == "decode":
             self.prefill_graph = None

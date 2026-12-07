@@ -194,8 +194,8 @@ class AttentionBackendManager:
 
         Scratch is the max of get_scratch_buffer_bytes. A backend asks for that tensor when it builds a step.
         Reused is a separate tensor. Its size is the biggest (role, phase) sum of get_reused_buffer_bytes
-        across the microbatch instances registered for that phase. A prefill node never builds decode
-        metadata, so that phase is left out of the sum.
+        across the microbatch instances registered for that phase. A prefill node disables the decode
+        CUDA graph and does not build decode metadata, so that phase is left out of the sum.
         Called once after every role has registered. Warmup and CUDA graph capture keep these addresses.
         """
         self._require_backend_registration()

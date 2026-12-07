@@ -61,6 +61,11 @@ def _launch_subprocesses(args: StartArgs):
             not args.disable_cudagraph or args.run_mode == "prefill"
         ), "--disable_cudagraph is only supported on Prefill nodes when --mtp_mode is enabled"
 
+    # Prefill 节点不跑 decode。关掉 decode CUDA graph，后面的模型初始化不会构造和 warmup 它。
+    if args.run_mode == "prefill" and not args.disable_cudagraph:
+        args.disable_cudagraph = True
+        logger.info("run_mode=prefill, decode CUDA graph is disabled")
+
     auto_set_max_req_total_len(args)
     auto_set_fused_shared_experts(args)
     set_unique_server_name(args)

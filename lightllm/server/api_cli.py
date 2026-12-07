@@ -715,7 +715,11 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         "--enable_monitor_auth", action="store_true", help="Whether to open authentication for push_gateway"
     )
-    parser.add_argument("--disable_cudagraph", action="store_true", help="Disable the cudagraph of the decoding stage")
+    parser.add_argument(
+        "--disable_cudagraph",
+        action="store_true",
+        help="Disable the cudagraph of the decoding stage. Prefill nodes force this on.",
+    )
     parser.add_argument(
         "--enable_prefill_cudagraph",
         action="store_true",
