@@ -224,7 +224,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         config = dict(self.config, n_layer=len(self.config["compress_ratios"]))
         self.quant_cfg = Quantcfg(config, self.quant_type, self.quant_cfg_path, self.expert_dtype)
 
-    def _init_attention(self):
+    def _init_att_backend(self):
         args = get_env_start_args()
         if args.llm_kv_type == "None":
             args.llm_kv_type = "fp8kv_dsa"
@@ -262,7 +262,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             layer_infer.flashmla_q_head_num_ = padded_q_head_num
             layer_infer.swa_cache_config = self.swa_cache_config
             layer_infer.compressed_cache_config = self.compressed_cache_configs.get(layer_infer.compress_ratio)
-        super()._init_attention()
+        super()._init_att_backend()
 
     def _init_custom(self):
         self._init_to_get_rotary()

@@ -799,7 +799,7 @@ def test_models_with_attention_states_create_their_layers_attention():
     )
     manager = model.attention_backend_manager = AttentionBackendManager()
 
-    model._init_attention()
+    model._init_att_backend()
     assert all(layer.models == [model] for layer in model.layers_infer)
     (first_prefill, first_decode), (second_prefill, second_decode) = layer_backends(manager, "main", [0, 1])
     assert first_prefill is second_prefill is None
@@ -808,7 +808,7 @@ def test_models_with_attention_states_create_their_layers_attention():
     # A draft without attention states (FFN-only) registers no backends and builds no attention state.
     states.clear()
     model.is_mtp_draft_model, model.mtp_previous_draft_models = True, []
-    model._init_attention()
+    model._init_att_backend()
     manager.finish_backend_registration()
     assert manager.has_attention("main") and not manager.has_attention("draft0")
 

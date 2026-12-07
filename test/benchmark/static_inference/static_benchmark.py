@@ -1291,7 +1291,7 @@ def run_worker(args_dict: Dict, case_dicts: List[Dict], rank_id: int, ans_queue)
                 model.args, token_capacity=model.max_total_token_num, mem_fraction=model.mem_fraction
             )
         for item in models:
-            item._init_attention()
+            item._init_att_backend()
         model.attention_backend_manager.finish_backend_registration()
         model.attention_backend_manager.init_shared_workspace()
         for item in models:

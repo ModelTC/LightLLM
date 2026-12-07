@@ -209,7 +209,7 @@ def test_backend_allocates_all_roles_before_warmup(
         if index:
             model.main_model, model.mtp_previous_draft_models = models[0], models[1:].copy()
         # The layers are stand-ins, so creating their Attention is stubbed.
-        model._init_attention = lambda model=model: mark_backends(model)
+        model._init_att_backend = lambda model=model: mark_backends(model)
         model._init_hidden_collector = lambda: None
         model._autotune_warmup = lambda model=model: warmup(model)
         model._init_padded_req = lambda model=model: padded.add(id(model))
@@ -284,7 +284,7 @@ def test_backend_allocates_all_roles_before_warmup(
             )
             assert all(item.max_total_token_num is None for item in models)
             for item in models:
-                item._init_attention()
+                item._init_att_backend()
             models[0].attention_backend_manager.finish_backend_registration()
             models[0].attention_backend_manager.init_shared_workspace()
             for item in models:

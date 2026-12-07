@@ -73,7 +73,7 @@ def make_model(state, backend="fa3", draft=False):
 def bind_layers(model, *layers):
     model.layers_infer = layers
     model.attention_backend_manager = attention_backend_manager.AttentionBackendManager()
-    TpPartBaseModel._init_attention(model)
+    TpPartBaseModel._init_att_backend(model)
     model.attention_backend_manager.finish_backend_registration()
 
 

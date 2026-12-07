@@ -66,7 +66,7 @@ def make_model(monkeypatch):
             HOLD_REQUEST_ID=15,
         )
         model._select_mem_indexes = lambda value: torch.zeros_like(value.b_req_idx)
-        model._init_attention()
+        model._init_att_backend()
         model._built = built
         model.captured_build_info = built[-1]
 
@@ -219,7 +219,7 @@ def test_registration_copies_model_capacities(make_model, role, graph_batch):
     model.tp_world_size_ = 4
     model.graph_max_batch_size = graph_batch
     model.attention_backend_manager = AttentionBackendManager()
-    model._init_attention()
+    model._init_att_backend()
 
     info = model._built[-1]
     assert info.page_size == 16

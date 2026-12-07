@@ -296,13 +296,13 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
     assert len(manager.get_bounded_attention_states()) == len(drafts) + 4
 
     monkeypatch.setattr(model_module, "get_env_start_args", lambda: args)
-    monkeypatch.setattr(TpPartBaseModel, "_init_attention", lambda model: None)
+    monkeypatch.setattr(TpPartBaseModel, "_init_att_backend", lambda model: None)
     main.dsv4_workspace = DeepseekV4Workspace(main)
     for model in (main, *drafts):
         model.data_type = torch.bfloat16
         for layer in model.layers_infer:
             layer.compress_ratio = config["compress_ratios"][layer.layer_num_] if model is main else 0
-        model._init_attention()
+        model._init_att_backend()
         states = manager.get_bounded_attention_states(model.att_state_role)
         state = next(item for item in states if isinstance(item, FP8E8M0SlidingWindowState))
         assert state.config == reserved_layouts[model.att_state_role]

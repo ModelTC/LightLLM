@@ -81,7 +81,7 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(
         layer.v_head_dim = config["head_dim"]
         layer.softmax_scale = layer.v_head_dim ** -0.5
         model_instance.layers_infer.append(layer)
-    model_instance._init_attention()
+    model_instance._init_att_backend()
     model_instance.attention_backend_manager.finish_backend_registration()
 
     for layer in model_instance.layers_infer:

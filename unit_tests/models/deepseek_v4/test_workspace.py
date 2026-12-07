@@ -26,7 +26,7 @@ def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, dra
         manager.register_state(role, state)
     manager.finish_state_registration()
     # Only the model's own attention setup is under test; its layers create no Attention here.
-    monkeypatch.setattr(TpPartBaseModel, "_init_attention", lambda model: None)
+    monkeypatch.setattr(TpPartBaseModel, "_init_att_backend", lambda model: None)
     main = DeepseekV4TpPartModel.__new__(DeepseekV4TpPartModel)
     main.batch_max_tokens, main.tp_world_size_, main.tp_rank_, main.data_type = 8, 1, 0, torch.bfloat16
     main.config = {"head_dim": 512, "block_size": 3, "dspark_noise_token_id": 1, "num_attention_heads": 2}
@@ -42,7 +42,7 @@ def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, dra
         "_sin_cached_compress",
     ):
         setattr(main, name, torch.ones((1, 32), device="cuda"))
-    main._init_attention()
+    main._init_att_backend()
     buffer = main.dsv4_workspace.flashmla_prefill_q
     buffer[:, :2].fill_(2)
     graph = torch.cuda.CUDAGraph()
@@ -57,7 +57,7 @@ def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, dra
     draft.att_state_manager = manager
     draft.context_wkv_weight = object()
     draft._init_custom()
-    draft._init_attention()
+    draft._init_att_backend()
 
     assert draft.dsv4_workspace is main.dsv4_workspace
     assert main.dsv4_workspace.flashmla_prefill_q is buffer

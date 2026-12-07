@@ -46,7 +46,7 @@ GQA 层继承 `GQATransformerLayerInferTpl`（Llama、Bloom 及其派生模型�
 
 `AttentionBackendManager` 与 `AttentionStateManager` 的组织方式一致：主模型在 `prepare_attention_states` 中创建两个 manager，MTP 草稿模型引用同一实例；manager 内按模型角色（`att_state_role`，即 `main`、`draft0` … `draft35`）区分各模型，层按 `(角色, 阶段, 逻辑层号)` 查找 backend，与按 `(角色, 状态类型, 逻辑层号)` 查找 State 对应。
 
-- `register_backends(model)` 在 `ModeBackend.init_model` 里、各模型 `init_runtime` 之前，由 `_init_attention` 为本角色调用一次，同一角色重复登记时报错。它对每层调用 `attention_config(model)`，显式遍历 prefill 和 decode 配置，先按 `AttConfig` 分组，再为每组构建一个 backend。构造时传入 `AttentionBuildInfo`：`page_size` 和 `diverse_mode` 来自启动参数，`max_seq_len` 与 `graph_max_batch_size` 来自这个模型实例（草稿可以和主模型不同）。选择交给本次注册独有的 `BackendSelector(args, build_info)`。selector 集中处理 CLI、auto 优先级和 EP 排除规则，manager 保存层绑定。同一角色内阶段和 `AttConfig` 都相同的层共用实例；不同角色不共用实例，因为实例持有本角色的跨步存储和 CUDA graph 张量。某阶段的 `AttConfig` 为 `None` 时该层在此阶段不登记，例如 DFlash 草稿层只在 decode 计算。没有 attention State 的角色（纯 FFN 草稿模型）不登记 backend，`has_attention(role)` 为假。KV 规划前，`hold_shared_claims()` 先占住已经声明的字节。全部角色登记后调用 `finish_backend_registration()`，再由 `init_shared_workspace()` 分配 scratch 和 reused，只分配一次。未完成登记就分配、查询或建步状态会直接报错。每层都会重写的 scratch 用 `get_scratch_buffer_bytes()` 上报，manager 取最大值单独放一块 tensor，backend 用的时候再调用 `scratch_tensor`。一步写一次、各层复用的缓冲在推理第一次用到时由 backend 调用 `alloc_reused_bytes` 切。每个 (role, phase) 从缓冲开头往下切，role 之间以及 prefill 和 decode 之间因此重叠。每个 role 阶段先调用 `reset_reused_bytes`，大家共用一个游标。缓冲长度取这些合值的最大值，超出这块长度的分配直接报错。`alloc_reused_bytes` 返回这块里的 tensor。模型自己保存要跨 role 复用的切片。每段按 256 字节对齐，排在草稿后面。FA3 decode 页表和 FlashInfer 的页索引属于只读区；GLM-5 反复 gather 的 KV、topk、seqlens 属于草稿区，`cu_seqlens_q` 和 DeepSeek V4 的 SWA 属于只读区。CUDA graph 捕获的 FlashInfer 页索引不进这块缓冲，由 decode backend 在构造时私下分配。
+- `register_backends(model)` 在 `ModeBackend.init_model` 里、各模型 `init_runtime` 之前，由 `_init_att_backend` 为本角色调用一次，同一角色重复登记时报错。它对每层调用 `attention_config(model)`，显式遍历 prefill 和 decode 配置，先按 `AttConfig` 分组，再为每组构建一个 backend。构造时传入 `AttentionBuildInfo`：`page_size` 和 `diverse_mode` 来自启动参数，`max_seq_len` 与 `graph_max_batch_size` 来自这个模型实例（草稿可以和主模型不同）。选择交给本次注册独有的 `BackendSelector(args, build_info)`。selector 集中处理 CLI、auto 优先级和 EP 排除规则，manager 保存层绑定。同一角色内阶段和 `AttConfig` 都相同的层共用实例；不同角色不共用实例，因为实例持有本角色的跨步存储和 CUDA graph 张量。某阶段的 `AttConfig` 为 `None` 时该层在此阶段不登记，例如 DFlash 草稿层只在 decode 计算。没有 attention State 的角色（纯 FFN 草稿模型）不登记 backend，`has_attention(role)` 为假。KV 规划前，`hold_shared_claims()` 先占住已经声明的字节。全部角色登记后调用 `finish_backend_registration()`，再由 `init_shared_workspace()` 分配 scratch 和 reused，只分配一次。未完成登记就分配、查询或建步状态会直接报错。每层都会重写的 scratch 用 `get_scratch_buffer_bytes()` 上报，manager 取最大值单独放一块 tensor，backend 用的时候再调用 `scratch_tensor`。一步写一次、各层复用的缓冲在推理第一次用到时由 backend 调用 `alloc_reused_bytes` 切。每个 (role, phase) 从缓冲开头往下切，role 之间以及 prefill 和 decode 之间因此重叠。每个 role 阶段先调用 `reset_reused_bytes`，大家共用一个游标。缓冲长度取这些合值的最大值，超出这块长度的分配直接报错。`alloc_reused_bytes` 返回这块里的 tensor。模型自己保存要跨 role 复用的切片。每段按 256 字节对齐，排在草稿后面。FA3 decode 页表和 FlashInfer 的页索引属于只读区；GLM-5 反复 gather 的 KV、topk、seqlens 属于草稿区，`cu_seqlens_q` 和 DeepSeek V4 的 SWA 属于只读区。CUDA graph 捕获的 FlashInfer 页索引不进这块缓冲，由 decode backend 在构造时私下分配。
 - `get_backend(model_role, phase, logical_layer_id)` 返回该层在该阶段的 backend，层在每次调用 attention 时查找。
 - `create_att_metadata_by_group(infer_state)` 在每个 microbatch 对 `infer_state.att_state_role` 本阶段的每份 `AttConfig` 调用一次 `backend.create_att_metadata`，返回 `{att_config: att_metadata}`。没有状态组的阶段返回空字典。
 - `requires_cpu_cache_sync`：是否有任一角色登记的实现不能与 CPU cache 搬运在 GPU 上并行。
@@ -64,7 +64,7 @@ GQA 层继承 `GQATransformerLayerInferTpl`（Llama、Bloom 及其派生模型�
 ### 2.3 模型层直接调用 backend
 
 ```python
-# 加载时（_init_attention）
+# 加载时（_init_att_backend）
 model.attention_backend_manager.register_backends(model)  # 调用每层的 attention_config(model)
 # 每次调用
 backend = infer_state.attention_backend_manager.get_backend(infer_state.att_state_role, "decode", self.layer_num_)
@@ -129,7 +129,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 - backend 直接读取模型为当前 microbatch 准备的 `InferStateInfo`。
 - `req_to_token_indexs[b_req_idx[i], pos]` 是请求 i 第 pos 个 token 的物理 cache 槽位。
 - decode 默认每个请求一行。投机解码时，固定布局下每个请求有 `max_decode_rows_per_request` 个连续行；dynamic verify 布局下行数可变，相同 `b_req_idx` 的连续行属于同一请求，`pad_req_idx` 的行是 padding，各自独立。
-- 线性注意力的投机解码行从请求最后一个被接受的行恢复状态；模型在 `_init_attention` 检查每个角色最多只有一个带投机状态索引的 recurrent State。每步 decode 行数大于 1 时，`_create_inferstate` 将本角色 State 的 `mtp_state_index` 引用直接写入 `req_to_mtp_state_index`；prefill 和单行 decode 保持为 `None`。
+- 线性注意力的投机解码行从请求最后一个被接受的行恢复状态；模型在 `_init_att_backend` 检查每个角色最多只有一个带投机状态索引的 recurrent State。每步 decode 行数大于 1 时，`_create_inferstate` 将本角色 State 的 `mtp_state_index` 引用直接写入 `req_to_mtp_state_index`；prefill 和单行 decode 保持为 `None`。
 - `cuda_graph_max_kv_seq_len` 在捕获和 replay 步给出 graph 的长度容量，eager 步为 `None`；`uses_cuda_graph` 是唯一的 graph 开关。
 - `model_max_seq_len` 是包含 MTP 余量的模型序列容量，区别于本步的 `max_kv_seq_len` 和模型子类使用的 `max_seq_len`。`max_decode_rows` 包含 MTP 行数、TPSP 对齐和最大 graph batch；这些容量在同一角色内保持不变，不随请求长度更新。
 
@@ -191,7 +191,7 @@ main 与 MTP draft 模型不共用组的 attention state。
 
 1. 构造各层。
 2. `prepare_attention_states` 与 KV 容量 profiling。GLM-5 及其 MTP 草稿模型在这一步按 prefill microbatch 预留 FP8 KV 反量化 workspace。稀疏注意力层将当前 microbatch 的 workspace 作为 `SparseMLAPrefillAttInputs.fp8_workspace` 传给 FA3。
-3. 各模型的 `_init_attention` 调用共享 manager 的 `register_backends(model)`：调用每层的 `attention_config()`，按本角色登记两个阶段的 backend。全部角色登记后调用 `finish_backend_registration()`，再调用一次 `init_shared_workspace()`。随后各模型 `init_runtime` 执行 warmup 和 CUDA graph 捕获。
+3. 各模型的 `_init_att_backend` 调用共享 manager 的 `register_backends(model)`：调用每层的 `attention_config()`，按本角色登记两个阶段的 backend。全部角色登记后调用 `finish_backend_registration()`，再调用一次 `init_shared_workspace()`。随后各模型 `init_runtime` 执行 warmup 和 CUDA graph 捕获。
 
 `AttConfig` 在 KV 分配之后确定，因为 KV head 数、量化 KV 的 group size 和是否有静态 q scale 都来自该层的 attention state。
 
@@ -242,7 +242,7 @@ lightllm/common/attention/
 │       └── <backend>.py            # AttentionMetadata、Backend
 └── kernels/<family>/               # Triton kernel 与封装
 lightllm/common/basemodel/
-├── basemodel.py                    # _init_attention、_create_inferstate
+├── basemodel.py                    # _init_att_backend、_create_inferstate
 └── infer_struct.py                 # GraphMode、当前 microbatch 的 att_metadata
 ```
 

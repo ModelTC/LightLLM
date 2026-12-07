@@ -336,7 +336,7 @@ class TpPartBaseModel:
         self.vocab_size = self.config["vocab_size"]
         return
 
-    def _init_attention(self):
+    def _init_att_backend(self):
         """Register this role's layer backends in the shared AttentionBackendManager."""
         role = self.att_state_role
         recurrent_count = sum(
