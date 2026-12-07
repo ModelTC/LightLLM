@@ -997,6 +997,35 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="""Directory used to persist disk cache data. Defaults to a temp directory when not set.""",
     )
     parser.add_argument(
+        "--disk_cache_backend",
+        type=str,
+        choices=["direct_io", "lightmem"],
+        default="direct_io",
+        help="""Disk cache storage backend:
+        direct_io: zero-idle-CPU O_DIRECT multi-SSD striped NVMe backend (default);
+        lightmem: legacy LightMem PyLocalCacheService backend.""",
+    )
+    parser.add_argument(
+        "--disk_cache_num_workers",
+        type=int,
+        default=None,
+        help="""Number of worker threads for the disk cache backend. Auto-selected when not set.""",
+    )
+    parser.add_argument(
+        "--disk_cache_dirs",
+        type=str,
+        default=None,
+        help="""Comma-separated list of directories/mount points for multi-SSD striping
+        (takes precedence over --disk_cache_dir).""",
+    )
+    parser.add_argument(
+        "--disk_cache_num_shards",
+        type=int,
+        default=None,
+        help="""Optional number of stripe shard files across configured disk cache directories.
+        Auto-selected when not set.""",
+    )
+    parser.add_argument(
         "--enable_dp_prompt_cache_fetch",
         action="store_true",
         default=False,
