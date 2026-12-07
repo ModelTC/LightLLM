@@ -374,7 +374,7 @@ def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
     monkeypatch.setattr(
         selector,
         "runtime_is_available",
-        lambda backend_cls, role, att_config, build_info, *, label: True,
+        lambda backend_cls, role, att_config, build_info: True,
     )
 
     layer = Glm5NextTransformerLayerInfer.__new__(Glm5NextTransformerLayerInfer)

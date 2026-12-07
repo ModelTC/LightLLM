@@ -194,8 +194,8 @@ def test_auto_selection_validates_flashqla(monkeypatch):
     flashqla.chunk_gated_delta_rule = lambda **kwargs: ("flashqla", kwargs)
     monkeypatch.setitem(sys.modules, "flash_qla", flashqla)
 
-    def available(backend_cls, role, att_config, build_info, *, label):
-        validate_calls.append(label)
+    def available(backend_cls, role, att_config, build_info):
+        validate_calls.append(backend_cls.__name__)
         return True
 
     monkeypatch.setattr(selector, "runtime_is_available", available)
@@ -212,7 +212,7 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
     monkeypatch.setattr(
         selector,
         "runtime_is_available",
-        lambda backend_cls, role, att_config, build_info, *, label: False,
+        lambda backend_cls, role, att_config, build_info: False,
     )
     backend = selector.select(gdn_config(), "prefill", "auto", build_info=build_info(), microbatch_index=0)
     assert type(backend).__name__ == "TritonGDNPrefillBackend"
@@ -230,7 +230,7 @@ def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decod
     monkeypatch.setattr(
         selector,
         "runtime_is_available",
-        lambda backend_cls, role, att_config, build_info, *, label: True,
+        lambda backend_cls, role, att_config, build_info: True,
     )
     config = gdn_config(use_ssm_replay=replay)
     assert (

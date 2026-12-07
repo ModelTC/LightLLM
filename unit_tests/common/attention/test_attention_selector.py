@@ -33,7 +33,7 @@ def gqa(**fields) -> GQAAttConfig:
 def runtime_checks_pass(monkeypatch):
     """Naming tests do not spawn a machine-check process. A test passes its own hook to record one."""
 
-    def available(backend_cls, role, att_config, build_info, *, label):
+    def available(backend_cls, role, att_config, build_info):
         return True
 
     monkeypatch.setattr(selector, "runtime_is_available", available)
@@ -46,9 +46,9 @@ def record_runtime(monkeypatch, passing=None):
     """
     validated = []
 
-    def available(backend_cls, role, att_config, build_info, *, label):
-        validated.append(label)
-        return passing is None or label in passing
+    def available(backend_cls, role, att_config, build_info):
+        validated.append(backend_cls.__name__)
+        return passing is None or backend_cls.__name__ in passing
 
     monkeypatch.setattr(selector, "runtime_is_available", available)
     return validated
@@ -359,7 +359,7 @@ def _select_with_missing_flashqla(rank, store):
             if rank == 1:
                 raise ImportError("missing FlashQLA")
 
-        def available(backend_cls, role, att_config, build_info, *, label):
+        def available(backend_cls, role, att_config, build_info):
             torch.distributed.barrier()
             return True
 

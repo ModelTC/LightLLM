@@ -402,7 +402,6 @@ def _runtime_available(backend: AttentionBackend, att_config: Any, build_info: A
         role=backend.role,
         att_config=att_config,
         build_info=build_info,
-        label=type(backend).__name__,
     )
 
 
