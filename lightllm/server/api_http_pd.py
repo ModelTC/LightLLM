@@ -23,6 +23,9 @@ logger = init_logger(__name__)
 
 router = APIRouter()
 
+PD_HEARTBEAT_TIMEOUT_SECONDS = 30
+PD_HEARTBEAT_CHECK_INTERVAL_SECONDS = 1
+
 
 @router.websocket("/pd_register")
 async def register_and_keep_alive(websocket: WebSocket):
@@ -37,17 +40,29 @@ async def register_and_keep_alive(websocket: WebSocket):
     logger.info(f"received regist_json {regist_json}")
     pd_client = await g_objs.httpserver_manager.register_pd(regist_json, websocket)
 
+    loop = asyncio.get_running_loop()
+    recv_task = asyncio.ensure_future(websocket.receive_bytes())
     try:
-        heartbeat_timeout_seconds = 30
+        silent_seconds = 0.0
         while True:
-            data = await asyncio.wait_for(websocket.receive_bytes(), timeout=heartbeat_timeout_seconds)
+            wait_start = loop.time()
+            done, _ = await asyncio.wait({recv_task}, timeout=PD_HEARTBEAT_CHECK_INTERVAL_SECONDS)
+            if not done:
+                # 本地 event loop 被阻塞的时间不计入对端静默时间，否则卡顿结束时超时会先于已到达的心跳被处理。
+                silent_seconds += min(loop.time() - wait_start, 2 * PD_HEARTBEAT_CHECK_INTERVAL_SECONDS)
+                if silent_seconds >= PD_HEARTBEAT_TIMEOUT_SECONDS:
+                    raise asyncio.TimeoutError()
+                continue
+            data = recv_task.result()
+            recv_task = asyncio.ensure_future(websocket.receive_bytes())
+            silent_seconds = 0.0
             obj = pickle.loads(data)
             if isinstance(obj, tuple) and obj and obj[0] == ObjType.HEARTBEAT:
                 continue
             await g_objs.httpserver_manager.put_to_handle_queue(obj)
 
     except asyncio.TimeoutError:
-        logger.warning(f"client {regist_json} heartbeat timed out after {heartbeat_timeout_seconds} seconds")
+        logger.warning(f"client {regist_json} heartbeat timed out after {PD_HEARTBEAT_TIMEOUT_SECONDS} seconds")
         try:
             await websocket.close(code=1011, reason="PD heartbeat timed out")
         except BaseException:
@@ -58,6 +73,7 @@ async def register_and_keep_alive(websocket: WebSocket):
         logger.error(f"client {regist_json} has error {str(e)}")
         logger.exception(str(e))
     finally:
+        recv_task.cancel()
         logger.error(f"client {regist_json} removed")
         await g_objs.httpserver_manager.remove_pd(pd_client=pd_client, websocket=websocket)
     return

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import pickle
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -50,22 +51,48 @@ def test_rejected_registration_does_not_remove_an_existing_connection(monkeypatc
 
 def test_heartbeat_wait_is_bounded(monkeypatch):
     async def run():
-        original_wait_for = asyncio.wait_for
-        timeouts = []
-
         async def wait_forever():
             await asyncio.Event().wait()
 
-        async def short_heartbeat_wait(awaitable, timeout):
-            timeouts.append(timeout)
-            return await original_wait_for(awaitable, timeout=0.01)
+        manager = _manager(monkeypatch)
+        monkeypatch.setattr(api_http_pd, "PD_HEARTBEAT_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(api_http_pd, "PD_HEARTBEAT_CHECK_INTERVAL_SECONDS", 0.01)
+        websocket = _websocket(receive_bytes=wait_forever)
+        await asyncio.wait_for(api_http_pd.register_and_keep_alive(websocket), timeout=1)
+        assert websocket.close.await_args.kwargs["code"] == 1011
+        manager.remove_pd.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_local_loop_stall_does_not_drop_a_live_peer(monkeypatch):
+    from fastapi import WebSocketDisconnect
+    from lightllm.server.pd_io_struct import ObjType
+
+    async def run():
+        frames = asyncio.Queue()
+
+        async def receive_bytes():
+            frame = await frames.get()
+            if frame is None:
+                raise WebSocketDisconnect()
+            return frame
+
+        async def live_peer():
+            for _ in range(10):
+                frames.put_nowait(pickle.dumps((ObjType.HEARTBEAT,)))
+                await asyncio.sleep(0.02)
+            frames.put_nowait(None)
 
         manager = _manager(monkeypatch)
-        monkeypatch.setattr(api_http_pd.asyncio, "wait_for", short_heartbeat_wait)
-        websocket = _websocket(receive_bytes=wait_forever)
-        await original_wait_for(api_http_pd.register_and_keep_alive(websocket), timeout=1)
-        assert timeouts == [30]
-        assert websocket.close.await_args.kwargs["code"] == 1011
+        monkeypatch.setattr(api_http_pd, "PD_HEARTBEAT_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(api_http_pd, "PD_HEARTBEAT_CHECK_INTERVAL_SECONDS", 0.01)
+        websocket = _websocket(receive_bytes=receive_bytes)
+        peer = asyncio.create_task(live_peer())
+        asyncio.get_running_loop().call_later(0.03, time.sleep, 0.2)
+        await asyncio.wait_for(api_http_pd.register_and_keep_alive(websocket), timeout=2)
+        await peer
+        websocket.close.assert_not_awaited()
         manager.remove_pd.assert_awaited_once()
 
     asyncio.run(run())
