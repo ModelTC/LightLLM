@@ -160,7 +160,7 @@ backend.forward(att_metadata, att_inputs, *, out, alloc_func=torch.empty) -> out
 
 ## 5. 选择实现
 
-- 实现名称与命令行一致：`--att_backend FAMILY.PHASE=BACKEND` 按算法族和阶段指定实现，例如 `gqa.prefill=fa3`、`gdn.prefill=flashqla`；算法族名来自注册表中的 `Family.name`（`gqa`、`mla`、`sparse_mla`、`gdn`、`kda`），未指定的项为 `auto`。命令行解析时按注册表校验键和实现名。已弃用的 `--llm_prefill_att_backend` / `--llm_decode_att_backend` 仍可使用：第一个值用于全注意力族，第二个值用于线性注意力族，`--att_backend` 中的项优先。
+- 实现名称与命令行一致：`--att_backend FAMILY.PHASE=BACKEND` 按算法族和阶段指定实现，例如 `gqa.prefill=fa3`、`gdn.prefill=flashqla`；算法族名来自注册表中的 `Family.name`（`gqa`、`mla`、`sparse_mla`、`gdn`、`kda`），未指定的项为 `auto`。命令行解析时按注册表校验键和实现名。
 - 一个名称可以对应同一族的多个 backend，取第一个能用该 `AttConfig` 构造的 backend。例如 `triton` 包括普通与量化 KV 的 Triton GQA；稀疏 MLA 可显式选择 `flashmla` 或 `fa3`，不支持该 cache 格式时直接报错；兼容名称 `flashmla_sparse` 和 `auto` 保留原有的按格式选择 FlashMLA/FA3 的行为；KDA 的 `flashkda` 与 `triton` 是各自的 prefill backend，选中 FlashKDA 之后每步都走 FlashKDA。
 - `--llm_kv_type` 决定 `AttConfig` 的 `kv_quant`，选择器只在接受该量化方式的实现中挑选。
 - `auto` 按优先级依次尝试：backend 能以该 `AttConfig` 构造（不抛出 `NotImplementedError`），且 `check_runtime_available` 通过。先构造再检查，因为检查要启动子进程。都不满足时退回 Triton（Triton 没有机器检查）。例如 Neo 的图像 span 不被 FlashInfer 支持，会被自动跳过。

@@ -532,24 +532,6 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                 FlashKDA on Hopper with a BF16 state for the step lengths it was validated on).""",
     )
     parser.add_argument(
-        "--llm_prefill_att_backend",
-        type=str,
-        nargs="+",
-        choices=["auto", "triton", "fa3", "flashinfer", "flashqla", "flashkda"],
-        default=["auto"],
-        help="""deprecated, use --att_backend. The first value names the full-attention prefill
-                implementation, the second the linear-attention one; --att_backend entries take precedence.""",
-    )
-    parser.add_argument(
-        "--llm_decode_att_backend",
-        type=str,
-        nargs="+",
-        choices=["auto", "triton", "fa3", "flashinfer"],
-        default=["auto"],
-        help="""deprecated, use --att_backend. The first value names the full-attention decode
-                implementation, the second the linear-attention one; --att_backend entries take precedence.""",
-    )
-    parser.add_argument(
         "--flashinfer_workspace_size",
         type=int,
         default=512,

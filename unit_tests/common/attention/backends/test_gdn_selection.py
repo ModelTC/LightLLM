@@ -253,28 +253,28 @@ def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decod
     )
 
 
-def test_linear_layers_read_the_second_backend_value():
-    args = SimpleNamespace(
-        llm_prefill_att_backend=["fa3", "triton"],
-        llm_decode_att_backend=["flashinfer", "triton"],
-    )
+def test_linear_layers_read_their_family_backend():
+    args = SimpleNamespace(att_backend={"gdn.prefill": "triton", "gdn.decode": "triton"})
     for phase in ("prefill", "decode"):
         assert selector.requested_backend_name(args, phase, gdn_config()) == "triton"
-    args.llm_prefill_att_backend = ["fa3"]
+    args.att_backend = {}
     assert selector.requested_backend_name(args, "prefill", gdn_config()) == "auto"
 
 
-def test_cli_accepts_linear_backend_at_index_one():
+def test_cli_accepts_family_phase_backends():
     args = make_argument_parser().parse_args(
         [
-            "--llm_prefill_att_backend",
-            "fa3",
-            "flashqla",
-            "--llm_decode_att_backend",
-            "flashinfer",
-            "triton",
+            "--att_backend",
+            "gqa.prefill=fa3",
+            "gdn.prefill=flashqla",
+            "gqa.decode=flashinfer",
+            "gdn.decode=triton",
         ]
     )
 
-    assert args.llm_prefill_att_backend == ["fa3", "flashqla"]
-    assert args.llm_decode_att_backend == ["flashinfer", "triton"]
+    assert args.att_backend == {
+        "gqa.prefill": "fa3",
+        "gdn.prefill": "flashqla",
+        "gqa.decode": "flashinfer",
+        "gdn.decode": "triton",
+    }

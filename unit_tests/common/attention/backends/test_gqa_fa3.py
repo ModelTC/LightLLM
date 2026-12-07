@@ -491,10 +491,7 @@ class _Model:
     """The model fields used during attention initialization; its layers run FA3."""
 
     def __init__(self, args, page_size: int, rows_per_request: int) -> None:
-        backends = {
-            "llm_prefill_att_backend": ["fa3"],
-            "llm_decode_att_backend": ["fa3"],
-        }
+        backends = {"att_backend": {"gqa.prefill": "fa3", "gqa.decode": "fa3"}}
         self.args = SimpleNamespace(
             **{
                 **args,

@@ -322,8 +322,12 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     # GLM-5 runs its sparse implementations whatever the command line names for full attention.
     model.args = SimpleNamespace(
         llm_kv_type=kv_type,
-        llm_prefill_att_backend=["fa3"],
-        llm_decode_att_backend=["triton"],
+        att_backend={
+            "gqa.prefill": "fa3",
+            "gqa.decode": "triton",
+            "sparse_mla.prefill": "fa3",
+            "sparse_mla.decode": "triton",
+        },
         enable_prefill_microbatch_overlap=False,
         enable_decode_microbatch_overlap=False,
         enable_tpsp_mix_mode=False,

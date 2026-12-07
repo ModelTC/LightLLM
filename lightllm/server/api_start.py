@@ -188,12 +188,6 @@ def _launch_subprocesses(args: StartArgs):
     if args.enable_dp_prefill_balance:
         assert args.enable_tpsp_mix_mode and args.dp > 1, "need set --enable_tpsp_mix_mode firstly and --dp > 1"
 
-    if args.llm_prefill_att_backend != ["auto"] or args.llm_decode_att_backend != ["auto"]:
-        logger.warning(
-            "--llm_prefill_att_backend and --llm_decode_att_backend are deprecated; use --att_backend "
-            "FAMILY.PHASE=BACKEND (for example gqa.prefill=fa3 gdn.prefill=flashqla)"
-        )
-
     if args.enable_ep_moe:
         from lightllm.common.attention.selector import requested_attention_backends
 

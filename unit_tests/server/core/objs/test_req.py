@@ -16,8 +16,6 @@ def setup_module_env():
             easydict.EasyDict(
                 {
                     "mtp_step": 0,
-                    "llm_prefill_att_backend": ["None"],
-                    "llm_decode_att_backend": ["None"],
                     "cpu_cache_token_page_size": 256,
                     "enable_cpu_cache": False,
                     "model_dir": "",

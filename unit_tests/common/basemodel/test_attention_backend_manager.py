@@ -22,10 +22,23 @@ from unit_tests.common.attention.backends.attention_runner import init_backend
 from unit_tests.common.attention.build_info import build_info
 
 
+def attention_backends(prefill: str, decode: str | None = None, *, linear: str | None = None) -> dict[str, str]:
+    decode_name = prefill if decode is None else decode
+    names = {
+        f"{family}.{phase}": name
+        for family in ("gqa", "mla", "sparse_mla")
+        for phase, name in (("prefill", prefill), ("decode", decode_name))
+    }
+    if linear is not None:
+        for family in ("gdn", "kda"):
+            names[f"{family}.prefill"] = linear
+            names[f"{family}.decode"] = linear
+    return names
+
+
 def start_args(**overrides):
     args = dict(
-        llm_prefill_att_backend=["triton"],
-        llm_decode_att_backend=["triton"],
+        att_backend=attention_backends(prefill="triton"),
         mtp_step=0,
         enable_ep_moe=False,
         page_size=16,
@@ -164,7 +177,7 @@ def test_layer_attention_state_belongs_to_its_microbatch(prefill):
 
 @pytest.mark.usefixtures("runtime_start_args")
 def test_flashinfer_layers_with_different_head_dims_form_separate_groups():
-    model = fake_model(llm_prefill_att_backend=["flashinfer"], llm_decode_att_backend=["flashinfer"])
+    model = fake_model(att_backend=attention_backends(prefill="flashinfer"))
     register_layers(
         model,
         LayerAttentionConfig(gqa(), gqa()),
@@ -187,7 +200,7 @@ def test_mla_layers_with_different_scales_form_separate_groups(backend):
             MLADecodeAttConfig(kv_lora_rank=512, **common),
         )
 
-    model = fake_model(llm_prefill_att_backend=[backend], llm_decode_att_backend=[backend])
+    model = fake_model(att_backend=attention_backends(prefill=backend))
     register_layers(model, *(LayerAttentionConfig(*mla(scale)) for scale in (0.1, 0.1, 0.2)))
     assert all(len(backend_types(model, phase)) == 2 for phase in selector.PHASES)
 
@@ -243,7 +256,7 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
 def test_layer_family_selects_its_command_line_argument():
     from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
 
-    model = fake_model(llm_prefill_att_backend=["fa3", "flashqla"])
+    model = fake_model(att_backend={"gqa.prefill": "fa3", "gdn.prefill": "flashqla"})
     assert selector.requested_backend_name(model.args, "prefill", gqa()) == "fa3"
     linear = NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
     assert selector.requested_backend_name(model.args, "prefill", linear) == "flashqla"
@@ -375,7 +388,7 @@ def model_with_fake_backends(monkeypatch):
             auto_priority={"prefill": ("fake",), "decode": ("fake",)},
         ),
     )
-    return fake_model(llm_prefill_att_backend=["fake"], llm_decode_att_backend=["fake"])
+    return fake_model(att_backend={"fake.prefill": "fake", "fake.decode": "fake"})
 
 
 def step(prefill: bool, batch_size: int = 2) -> InferStateInfo:
@@ -742,8 +755,7 @@ def test_unsupported_att_configs_fail_when_the_model_loads(runtime_start_args):
     model = model_with_state(
         FakeState(scales=scales),
         llm_kv_type="fp8kv_sph",
-        llm_prefill_att_backend=["flashinfer"],
-        llm_decode_att_backend=["flashinfer"],
+        att_backend=attention_backends(prefill="flashinfer"),
     )
     model.layers_infer = [llama_layer()]
     with pytest.raises(ValueError, match="does not support"):
@@ -814,7 +826,7 @@ def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_st
     # Linear attention follows the second value of the backend arguments.
     model = model_with_state(
         FakeState(),
-        llm_prefill_att_backend=["triton", "triton"],
+        att_backend={**attention_backends(prefill="triton"), "gdn.prefill": "triton", "kda.prefill": "triton"},
         mtp_step=1,
         ssm_state_mode=ssm_state_mode,
     )

@@ -56,9 +56,7 @@ def record_runtime(monkeypatch, passing=None):
 
 def test_selector_reuses_instances_by_resolved_name_phase_and_config():
     args = SimpleNamespace(
-        att_backend={"gqa.decode": "triton"},
-        llm_prefill_att_backend=["triton"],
-        llm_decode_att_backend=["fa3"],
+        att_backend={"gqa.prefill": "triton", "gqa.decode": "triton"},
         mtp_step=0,
         enable_ep_moe=False,
     )
@@ -83,8 +81,7 @@ def test_selector_reuses_instances_by_resolved_name_phase_and_config():
 )
 def test_selector_applies_model_policy_to_auto(monkeypatch, mtp_step, ep, expected):
     args = SimpleNamespace(
-        llm_prefill_att_backend=["auto"],
-        llm_decode_att_backend=["auto"],
+        att_backend={},
         mtp_step=mtp_step,
         enable_ep_moe=ep,
     )
@@ -123,25 +120,10 @@ def test_named_implementation_that_fails_its_runtime_check_raises(monkeypatch):
         selector.select(gqa(), "prefill", "fa3", build_info=build_info(), microbatch_index=0)
 
 
-def test_requested_attention_backends_let_att_backend_replace_a_deprecated_phase():
-    overridden = SimpleNamespace(
-        att_backend={"gqa.prefill": "fa3", "gqa.decode": "fa3"},
-        llm_prefill_att_backend=["flashinfer"],
-        llm_decode_att_backend=["flashinfer"],
-    )
+def test_requested_attention_backends_are_the_att_backend_values():
+    overridden = SimpleNamespace(att_backend={"gqa.prefill": "fa3", "gqa.decode": "fa3"})
     assert selector.requested_attention_backends(overridden) == {"fa3"}
-    decode_still_deprecated = SimpleNamespace(
-        att_backend={"gqa.prefill": "fa3"},
-        llm_prefill_att_backend=["auto"],
-        llm_decode_att_backend=["flashinfer"],
-    )
-    assert "flashinfer" in selector.requested_attention_backends(decode_still_deprecated)
-    deprecated_only = SimpleNamespace(
-        att_backend={},
-        llm_prefill_att_backend=["flashinfer"],
-        llm_decode_att_backend=["auto"],
-    )
-    assert "flashinfer" in selector.requested_attention_backends(deprecated_only)
+    assert selector.requested_attention_backends(SimpleNamespace(att_backend={})) == set()
 
 
 def test_named_implementation_that_rejects_the_config_raises():
@@ -512,18 +494,20 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
     assert validated == list(expected)
 
 
-def test_att_backend_names_each_family_and_phase_and_wins_over_the_deprecated_flags():
+def test_att_backend_names_each_family_and_phase():
     from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
 
     gdn = NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
     args = SimpleNamespace(
-        att_backend={"gqa.prefill": "flashinfer", "gdn.prefill": "flashqla"},
-        llm_prefill_att_backend=["fa3", "triton"],
-        llm_decode_att_backend=["fa3"],
+        att_backend={
+            "gqa.prefill": "flashinfer",
+            "gqa.decode": "fa3",
+            "gdn.prefill": "flashqla",
+            "mla.prefill": "fa3",
+        },
     )
     assert selector.requested_backend_name(args, "prefill", gqa()) == "flashinfer"
     assert selector.requested_backend_name(args, "prefill", gdn) == "flashqla"
-    # Keys --att_backend leaves out fall back to the deprecated positional flags, then to auto.
     assert selector.requested_backend_name(args, "decode", "gqa") == "fa3"
     assert selector.requested_backend_name(args, "decode", "gdn") == "auto"
     assert selector.requested_backend_name(args, "prefill", "mla") == "fa3"
@@ -608,7 +592,7 @@ def test_linear_attention_takes_triton_without_validation_and_follows_the_state_
         dtype=torch.bfloat16,
     )
     # Linear families read the second value of the deprecated --llm_{prefill,decode}_att_backend flags.
-    args = SimpleNamespace(llm_prefill_att_backend=["fa3", "triton"], llm_decode_att_backend=["fa3"])
+    args = SimpleNamespace(att_backend={"gdn.prefill": "triton"})
     assert selector.requested_backend_name(args, "prefill", config) == "triton"
     assert selector.requested_backend_name(args, "decode", config) == "auto"
     validated = record_runtime(monkeypatch, passing=())

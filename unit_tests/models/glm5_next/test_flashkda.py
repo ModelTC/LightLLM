@@ -30,7 +30,7 @@ from lightllm.server.core.objs.start_args_type import StartArgs
 
 def make_model(backend="flashkda"):
     model = type("Model", (), {})()
-    model.args = StartArgs(llm_prefill_att_backend=["auto", backend], mtp_step=2)
+    model.args = StartArgs(att_backend={"kda.prefill": backend}, mtp_step=2)
     model.config = {
         "linear_attn_config": {
             "num_heads": 4,
@@ -98,7 +98,7 @@ def test_flashkda_selected_for_native_and_replay(flash_module, mode):
 def test_fp32_auto_and_explicit_triton_do_not_import_flashkda(monkeypatch, flash_module, backends):
     monkeypatch.setitem(sys.modules, "flash_kda", None)
     model = make_model()
-    model.args.llm_prefill_att_backend = backends
+    model.args.att_backend = {"kda.prefill": backends[1]} if len(backends) > 1 else {}
     assert flash_kda_fwd(model) is None
 
 
@@ -221,9 +221,11 @@ def test_invalid_kda_backend_is_rejected():
 
 
 def test_cli_accepts_flashkda_prefill():
-    args = make_argument_parser().parse_args(["--llm_prefill_att_backend", "auto", "flashkda"])
-    assert args.llm_prefill_att_backend == ["auto", "flashkda"]
-    assert "flashkda" in StartArgs.__dataclass_fields__["llm_prefill_att_backend"].metadata["choices"]
+    from lightllm.common.attention.selector import backend_choices
+
+    args = make_argument_parser().parse_args(["--att_backend", "kda.prefill=flashkda"])
+    assert args.att_backend == {"kda.prefill": "flashkda"}
+    assert "flashkda" in backend_choices()["kda.prefill"]
 
 
 def test_ep_startup_accepts_flashkda(monkeypatch):
@@ -231,7 +233,7 @@ def test_ep_startup_accepts_flashkda(monkeypatch):
 
     args = StartArgs(
         enable_ep_moe=True,
-        llm_prefill_att_backend=["auto", "flashkda"],
+        att_backend={"kda.prefill": "flashkda"},
         disable_vision=True,
         disable_audio=True,
         disable_shm_warning=True,

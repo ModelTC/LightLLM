@@ -41,8 +41,7 @@ def start_args(monkeypatch):
         monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", "0")
         get_env_start_args.cache_clear()
         args.update(
-            llm_prefill_att_backend=["triton"],
-            llm_decode_att_backend=["triton"],
+            att_backend={"mla.prefill": "triton", "mla.decode": "triton"},
             running_max_req_size=BATCH,
         )
         model = SimpleNamespace(

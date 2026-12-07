@@ -25,8 +25,9 @@ class FakeState:
 
 def make_model(state, backend="fa3", draft=False):
     args = SimpleNamespace(
-        llm_prefill_att_backend=[backend],
-        llm_decode_att_backend=[backend],
+        att_backend={
+            f"{family}.{phase}": backend for family in ("gqa", "mla", "sparse_mla") for phase in ("prefill", "decode")
+        },
         mtp_step=1 if draft else 0,
         enable_ep_moe=False,
         page_size=1,
@@ -389,7 +390,7 @@ def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
         }
     }
     model = make_model(None, backend="triton")
-    model.args.llm_prefill_att_backend = prefill_backends
+    model.args.att_backend = {} if prefill_backends == ["auto"] else {"kda.prefill": prefill_backends[1]}
     model.args.ssm_state_mode, model.args.linear_att_ssm_data_type = (
         ssm_state_mode,
         "bfloat16",

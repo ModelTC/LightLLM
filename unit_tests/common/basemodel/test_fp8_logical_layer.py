@@ -110,8 +110,7 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
     # from the State, and the layer's group then reads the step's attention state.
     monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", "0")
     args = SimpleNamespace(
-        llm_prefill_att_backend=[backend_name],
-        llm_decode_att_backend=[backend_name],
+        att_backend={"gqa.prefill": backend_name, "gqa.decode": backend_name},
         llm_kv_type=kv_type,
         mtp_step=0,
         enable_ep_moe=False,

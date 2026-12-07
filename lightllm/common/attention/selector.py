@@ -45,9 +45,6 @@ class Family:
     backend_paths: dict[str, dict[str, tuple[str, ...]]]
     # phase -> auto-selection order, best first. Each family writes its own.
     auto_priority: dict[str, tuple[str, ...]]
-    # The value of the deprecated --llm_{prefill,decode}_att_backend flags that names its
-    # implementation: 0 for full-attention families, 1 for linear-attention families.
-    legacy_arg_index: int = 0
 
 
 _GQA = "lightllm.common.attention.backends.gqa"
@@ -154,7 +151,6 @@ _REGISTRY: dict[type, Family] = {
             },
         },
         auto_priority={"prefill": ("flashqla", "triton"), "decode": ("triton",)},
-        legacy_arg_index=1,
     ),
     ReplayGDNAttConfig: Family(
         "gdn",
@@ -168,7 +164,6 @@ _REGISTRY: dict[type, Family] = {
             },
         },
         auto_priority={"prefill": ("flashqla", "triton"), "decode": ("triton",)},
-        legacy_arg_index=1,
     ),
     # flashkda owns its prefill. Once selected, every step runs FlashKDA. triton prefill never loads it.
     NativeKDAAttConfig: Family(
@@ -183,7 +178,6 @@ _REGISTRY: dict[type, Family] = {
             },
         },
         auto_priority={"prefill": ("flashkda", "triton"), "decode": ("triton",)},
-        legacy_arg_index=1,
     ),
     ReplayKDAAttConfig: Family(
         "kda",
@@ -197,7 +191,6 @@ _REGISTRY: dict[type, Family] = {
             },
         },
         auto_priority={"prefill": ("flashkda", "triton"), "decode": ("triton",)},
-        legacy_arg_index=1,
     ),
     QSAAttConfig: Family(
         "qsa",
@@ -261,18 +254,8 @@ class BackendSelector:
 
 
 def requested_attention_backends(args) -> set[str]:
-    """Backend names the command line can select.
-
-    An --att_backend entry for a phase replaces that phase's deprecated flag.
-    """
-    att_backend = getattr(args, "att_backend", None) or {}
-    overridden_phases = {key.split(".", 1)[1] for key in att_backend if "." in key}
-    names = set(att_backend.values())
-    if "prefill" not in overridden_phases:
-        names.update(getattr(args, "llm_prefill_att_backend", None) or ())
-    if "decode" not in overridden_phases:
-        names.update(getattr(args, "llm_decode_att_backend", None) or ())
-    return names
+    """Backend names --att_backend selects. Omitted families stay on auto."""
+    return set((getattr(args, "att_backend", None) or {}).values())
 
 
 def _named_family(name: str) -> Family:
@@ -293,15 +276,10 @@ def requested_backend_name(args, phase: str, family: Any) -> str:
     """The implementation the command line requests for a family in phase.
 
     family is a family name ("gqa", "kda", ...) or an AttConfig of the family. --att_backend
-    FAMILY.PHASE=NAME takes precedence; otherwise the deprecated --llm_{prefill,decode}_att_backend
-    flags give full-attention families their first value and linear-attention families their second.
+    FAMILY.PHASE=NAME names the implementation. A missing entry is auto.
     """
     family = _named_family(family) if isinstance(family, str) else _family(family)
-    override = (getattr(args, "att_backend", None) or {}).get(f"{family.name}.{phase}")
-    if override is not None:
-        return override
-    values = (args.llm_prefill_att_backend if phase == "prefill" else args.llm_decode_att_backend) or ()
-    return values[family.legacy_arg_index] if family.legacy_arg_index < len(values) else "auto"
+    return (getattr(args, "att_backend", None) or {}).get(f"{family.name}.{phase}", "auto")
 
 
 def backend_choices() -> dict[str, tuple[str, ...]]:

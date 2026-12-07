@@ -265,10 +265,7 @@ class _Model:
     """The model fields used during attention initialization; its layers run FlashInfer."""
 
     def __init__(self, args, page_size: int) -> None:
-        backends = {
-            "llm_prefill_att_backend": ["flashinfer"],
-            "llm_decode_att_backend": ["flashinfer"],
-        }
+        backends = {"att_backend": {"gqa.prefill": "flashinfer", "gqa.decode": "flashinfer"}}
         self.args = SimpleNamespace(
             **{
                 **args,

@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 def _model(requested):
     model = type("Model", (), {})()
-    model.args = StartArgs(llm_prefill_att_backend=["auto", requested], linear_att_ssm_data_type="bfloat16")
+    model.args = StartArgs(att_backend={"kda.prefill": requested}, linear_att_ssm_data_type="bfloat16")
     model.data_type = torch.bfloat16
 
     return model
