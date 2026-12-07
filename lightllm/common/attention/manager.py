@@ -11,6 +11,7 @@ import torch
 from lightllm.common.attention import selector
 from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
 from lightllm.utils.dist_utils import get_current_device_id
+from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
 if TYPE_CHECKING:
@@ -172,6 +173,7 @@ class AttentionBackendManager:
 
         Scratch is the max of get_scratch_buffer_bytes. A backend asks for that tensor when it builds a step.
         Reused is a separate tensor. Its size is the biggest (role, phase) sum of get_reused_buffer_bytes.
+        A prefill node never builds decode metadata, so that phase is left out of the sum.
         Called once after every role has registered. Warmup and CUDA graph capture keep these addresses.
         """
         self._require_backend_registration()
@@ -236,9 +238,10 @@ class AttentionBackendManager:
 
     def _max_role_phase_reused_bytes(self) -> int:
         """Sum get_reused_buffer_bytes inside one role and phase, then keep the largest group."""
+        phases = ("prefill",) if get_env_start_args().run_mode == "prefill" else ("prefill", "decode")
         high = 0
         for role_groups in self.group_backends.values():
-            for phase in ("prefill", "decode"):
+            for phase in phases:
                 cursor = 0
                 for backend in role_groups.get(phase, {}).values():
                     nbytes = backend.get_reused_buffer_bytes()

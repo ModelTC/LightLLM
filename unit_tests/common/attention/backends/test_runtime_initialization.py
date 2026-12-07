@@ -162,6 +162,27 @@ def test_backend_readonly_takes_the_max_across_role_phases(monkeypatch):
     assert manager._scratch is None
 
 
+def test_a_prefill_node_does_not_reserve_decode_reused_bytes(monkeypatch):
+    monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
+    monkeypatch.setattr(
+        attention_backend_manager.torch, "empty", lambda size, dtype, device: torch.zeros(size, dtype=dtype)
+    )
+    monkeypatch.setattr(attention_backend_manager, "get_env_start_args", lambda: SimpleNamespace(run_mode="prefill"))
+
+    def backend(nbytes: int) -> SimpleNamespace:
+        return SimpleNamespace(get_scratch_buffer_bytes=lambda: 0, get_reused_buffer_bytes=lambda: nbytes)
+
+    manager = AttentionBackendManager()
+    manager.group_backends["main"] = {
+        "prefill": {1: backend(nbytes=256)},
+        "decode": {2: backend(nbytes=4096)},
+    }
+    manager.finish_backend_registration()
+    manager.init_shared_workspace()
+
+    assert manager._reused.numel() == 256
+
+
 def test_reused_bytes_take_the_max_of_each_role_phase(monkeypatch):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(

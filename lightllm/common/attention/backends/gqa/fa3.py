@@ -113,12 +113,7 @@ def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferState
 
 
 def fa3_decode_readonly_bytes(backend) -> int:
-    """Room for two microbatch page tables, or 0 on a prefill-only node."""
-    from lightllm.utils.envs_utils import get_env_start_args
-
-    args = get_env_start_args()
-    if args.run_mode == "prefill":
-        return 0
+    """Room for two microbatch page tables."""
     # Two live microbatches; each cut is 256-byte aligned.
     one = _fa3_page_table_numel(backend) * torch.int32.itemsize
     return 2 * ((one + 255) // 256 * 256)

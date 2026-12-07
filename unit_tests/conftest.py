@@ -10,6 +10,22 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def default_runtime_start_args(monkeypatch: pytest.MonkeyPatch):
+    """Workspace sizing reads run_mode. A test that does not publish startup args is a normal node."""
+    import json
+    from dataclasses import asdict
+
+    from lightllm.server.core.objs.start_args_type import StartArgs
+    from lightllm.utils.envs_utils import get_env_start_args
+
+    if "LIGHTLLM_START_ARGS" not in os.environ:
+        monkeypatch.setenv("LIGHTLLM_START_ARGS", json.dumps(asdict(StartArgs())))
+    get_env_start_args.cache_clear()
+    yield
+    get_env_start_args.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def single_rank_environment(monkeypatch: pytest.MonkeyPatch):
     """Default standalone tests to one rank without overriding explicit settings."""
     for key, value in {
