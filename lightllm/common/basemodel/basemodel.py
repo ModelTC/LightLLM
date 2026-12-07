@@ -144,7 +144,7 @@ class TpPartBaseModel:
         self.req_manager = req_manager
 
     def prepare_attention_states(self) -> None:
-        """main 创建共享管理器，draft 引用同一实例，再准备当前模型自己的 State。"""
+        """main 创建两个共享管理器，draft 引用同一对，再准备当前模型自己的 State。"""
         assert getattr(self, "att_state_manager", None) is None, "resources already initialized"
         if self.is_mtp_draft_model:
             self.att_state_manager = self.main_model.att_state_manager
@@ -154,10 +154,9 @@ class TpPartBaseModel:
                 self.max_req_num + 1 == self.att_state_manager._request_capacity
             ), "models must share the request domain"
         else:
+            self.att_state_manager = AttentionStateManager(request_capacity=self.max_req_num + 1)
             self.attention_backend_manager = AttentionBackendManager()
         with self.torch_memory_saver.region(tag=MemoryTag.KV_CACHE):
-            if not self.is_mtp_draft_model:
-                self.att_state_manager = AttentionStateManager(request_capacity=self.max_req_num + 1)
             # 无 attention 的 draft 只共享管理器，不创建自身 State。
             if self.is_mtp_draft_model and self.args.mtp_mode in ("vanilla_no_att", "eagle_no_att"):
                 return
