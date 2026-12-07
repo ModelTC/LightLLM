@@ -24,15 +24,22 @@ from unit_tests.common.attention.build_info import build_info
 
 def attention_backends(prefill: str, decode: str | None = None, *, linear: str | None = None) -> dict[str, str]:
     decode_name = prefill if decode is None else decode
-    names = {
-        f"{family}.{phase}": name
-        for family in ("gqa", "mla", "sparse_mla")
-        for phase, name in (("prefill", prefill), ("decode", decode_name))
-    }
+    offered: dict[str, set[str]] = {}
+    for family in selector._REGISTRY.values():
+        for phase, implementations in family.backend_paths.items():
+            offered.setdefault(f"{family.name}.{phase}", set()).update(implementations)
+    names = {}
+    for family_name in ("gqa", "mla", "sparse_mla"):
+        for phase, name in (("prefill", prefill), ("decode", decode_name)):
+            key = f"{family_name}.{phase}"
+            if name in offered.get(key, ()):
+                names[key] = name
     if linear is not None:
-        for family in ("gdn", "kda"):
-            names[f"{family}.prefill"] = linear
-            names[f"{family}.decode"] = linear
+        for family_name in ("gdn", "kda"):
+            for phase in ("prefill", "decode"):
+                key = f"{family_name}.{phase}"
+                if linear in offered.get(key, ()):
+                    names[key] = linear
     return names
 
 
@@ -390,7 +397,8 @@ def model_with_fake_backends(monkeypatch):
         selector.Family(
             name="fake",
             backend_paths=backend_paths,
-            auto_priority={"prefill": ("fake",), "decode": ("fake",)},
+            prefill_auto_priority=("fake",),
+            decode_auto_priority=("fake",),
         ),
     )
     return fake_model(att_backend={"fake.prefill": "fake", "fake.decode": "fake"})

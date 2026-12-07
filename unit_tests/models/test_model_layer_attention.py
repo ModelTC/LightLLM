@@ -24,10 +24,20 @@ class FakeState:
 
 
 def make_model(state, backend="fa3", draft=False):
+    from lightllm.common.attention import selector
+
+    offered: dict[str, set[str]] = {}
+    for family in selector._REGISTRY.values():
+        for phase, implementations in family.backend_paths.items():
+            offered.setdefault(f"{family.name}.{phase}", set()).update(implementations)
+    att_backend = {}
+    for family in ("gqa", "mla", "sparse_mla"):
+        for phase in ("prefill", "decode"):
+            key = f"{family}.{phase}"
+            if backend in offered.get(key, ()):
+                att_backend[key] = backend
     args = SimpleNamespace(
-        att_backend={
-            f"{family}.{phase}": backend for family in ("gqa", "mla", "sparse_mla") for phase in ("prefill", "decode")
-        },
+        att_backend=att_backend,
         mtp_step=1 if draft else 0,
         enable_ep_moe=False,
         page_size=1,

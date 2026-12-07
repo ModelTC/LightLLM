@@ -6,7 +6,7 @@ Native 与 Replay 的 GDN、KDA 是不同的 AttConfig，各自有一份登记�
 """
 
 from dataclasses import dataclass
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence, Union
 
 import torch.distributed as dist
 
@@ -47,6 +47,10 @@ logger = init_logger(__name__)
 PHASES = ("prefill", "decode")
 
 
+# 一项 auto 顺序：固定元组，或按这份 config 算出元组的函数。
+AutoPriority = Union[tuple[str, ...], Callable[[Any], tuple[str, ...]]]
+
+
 @dataclass(frozen=True)
 class Family:
     """一种 AttConfig 登记的实现。"""
@@ -56,8 +60,11 @@ class Family:
     name: str
     # 阶段 → 实现名 → 实现类。一个名字下的类按顺序试。算子在这些类的函数里导入。
     backend_paths: dict[str, dict[str, tuple[type, ...]]]
-    # 阶段 → auto 的尝试顺序，靠前的优先。每个家族自己写。
-    auto_priority: dict[str, tuple[str, ...]]
+    # 靠前的优先。没实现的阶段是空元组。只有顺序要看 config 时才写成函数。
+    prefill_auto_priority: AutoPriority
+    decode_auto_priority: AutoPriority
+    # mtp_step > 0 时替换 decode 顺序。None 表示仍用 decode_auto_priority。
+    mtp_decode_auto_priority: Optional[AutoPriority] = None
 
 
 _REGISTRY: dict[type, Family] = {
@@ -75,10 +82,9 @@ _REGISTRY: dict[type, Family] = {
                 "flashinfer": (FlashInferGQADecodeBackend,),
             },
         },
-        auto_priority={
-            "prefill": ("fa3", "flashinfer", "triton"),
-            "decode": ("flashinfer", "fa3", "triton"),
-        },
+        prefill_auto_priority=GQAAttConfig.prefill_auto_priority,
+        decode_auto_priority=("flashinfer", "fa3", "triton"),
+        mtp_decode_auto_priority=("fa3", "flashinfer", "triton"),
     ),
     MLAPrefillAttConfig: Family(
         "mla",
@@ -89,7 +95,8 @@ _REGISTRY: dict[type, Family] = {
                 "flashinfer": (FlashInferMLAPrefillBackend,),
             }
         },
-        auto_priority={"prefill": ("fa3", "flashinfer", "triton")},
+        prefill_auto_priority=("fa3", "flashinfer", "triton"),
+        decode_auto_priority=(),
     ),
     MLADecodeAttConfig: Family(
         "mla",
@@ -100,7 +107,9 @@ _REGISTRY: dict[type, Family] = {
                 "flashinfer": (FlashInferMLADecodeBackend,),
             }
         },
-        auto_priority={"decode": ("flashinfer", "fa3", "triton")},
+        prefill_auto_priority=(),
+        decode_auto_priority=("flashinfer", "fa3", "triton"),
+        mtp_decode_auto_priority=("fa3", "flashinfer", "triton"),
     ),
     SparseMLAAttConfig: Family(
         "sparse_mla",
@@ -116,17 +125,26 @@ _REGISTRY: dict[type, Family] = {
                 "flashmla_sparse": (FA3SparseMLADecodeBackend, FP8SparseMLADecodeBackend),
             },
         },
-        # auto 只走 flashmla_sparse，按上面的顺序在 FlashMLA 和 FA3 之间试。
-        # 显式的 flashmla / fa3 不会在两者之间切换。
-        auto_priority={"prefill": ("flashmla_sparse",), "decode": ("flashmla_sparse",)},
+        # origin/main 只选 flashmla_sparse，所以这个名字排在最前。后面补上其余登记名。
+        # flashmla 和 fa3 各挂一个类；显式点名时只构造自己的那一个类。
+        prefill_auto_priority=("flashmla_sparse", "flashmla", "fa3"),
+        decode_auto_priority=("flashmla_sparse", "fa3", "flashmla"),
     ),
     SWASparseMLAAttConfig: Family(
         "sparse_mla",
         {
-            "prefill": {name: (FlashMLASWAPrefillBackend,) for name in ("flashmla", "flashmla_sparse")},
-            "decode": {name: (FlashMLASWADecodeBackend,) for name in ("flashmla", "flashmla_sparse")},
+            "prefill": {
+                "flashmla": (FlashMLASWAPrefillBackend,),
+                "flashmla_sparse": (FlashMLASWAPrefillBackend,),
+            },
+            "decode": {
+                "flashmla": (FlashMLASWADecodeBackend,),
+                "flashmla_sparse": (FlashMLASWADecodeBackend,),
+            },
         },
-        auto_priority={"prefill": ("flashmla_sparse",), "decode": ("flashmla_sparse",)},
+        # 两个名字都是同一个类。origin/main 的 flashmla_sparse 排在前面。
+        prefill_auto_priority=("flashmla_sparse", "flashmla"),
+        decode_auto_priority=("flashmla_sparse", "flashmla"),
     ),
     NativeGDNAttConfig: Family(
         "gdn",
@@ -139,7 +157,8 @@ _REGISTRY: dict[type, Family] = {
                 "triton": (TritonGDNDecodeBackend,),
             },
         },
-        auto_priority={"prefill": ("flashqla", "triton"), "decode": ("triton",)},
+        prefill_auto_priority=("flashqla", "triton"),
+        decode_auto_priority=("triton",),
     ),
     ReplayGDNAttConfig: Family(
         "gdn",
@@ -152,7 +171,8 @@ _REGISTRY: dict[type, Family] = {
                 "triton": (ReplayGDNDecodeBackend,),
             },
         },
-        auto_priority={"prefill": ("flashqla", "triton"), "decode": ("triton",)},
+        prefill_auto_priority=("flashqla", "triton"),
+        decode_auto_priority=("triton",),
     ),
     # flashkda 独占自己的 prefill。选中之后每步都走 FlashKDA，triton prefill 不会再加载它。
     NativeKDAAttConfig: Family(
@@ -166,7 +186,8 @@ _REGISTRY: dict[type, Family] = {
                 "triton": (TritonKDADecodeBackend,),
             },
         },
-        auto_priority={"prefill": ("flashkda", "triton"), "decode": ("triton",)},
+        prefill_auto_priority=("flashkda", "triton"),
+        decode_auto_priority=("triton",),
     ),
     ReplayKDAAttConfig: Family(
         "kda",
@@ -179,7 +200,8 @@ _REGISTRY: dict[type, Family] = {
                 "triton": (ReplayKDADecodeBackend,),
             },
         },
-        auto_priority={"prefill": ("flashkda", "triton"), "decode": ("triton",)},
+        prefill_auto_priority=("flashkda", "triton"),
+        decode_auto_priority=("triton",),
     ),
     QSAAttConfig: Family(
         "qsa",
@@ -215,10 +237,18 @@ class BackendSelector:
         # Native 和 Replay 家族名相同，所以命令行键一样，例如都是 gdn.prefill。
         registered = _REGISTRY.get(type(att_config))
         assert registered is not None
-        backend_name = (getattr(self.args, "att_backend", None) or {}).get(f"{registered.name}.{phase}", "auto")
-        # 显式名字不看 auto 的顺序。auto 在 decode 且 mtp_step > 0 时把 fa3 提前，EP MoE 不试 flashinfer。
+        backend_name = self.args.att_backend.get(f"{registered.name}.{phase}", "auto")
+        # 显式名字不看 auto 的顺序。mtp_step > 0 且写了 MTP 顺序时用它。元组直接用，函数再看 config。
+        # EP MoE 不试 flashinfer。
         if backend_name == "auto":
-            priority = auto_priority(att_config, phase, self.args.mtp_step)
+            assert phase in PHASES
+            if phase == "prefill":
+                chosen = registered.prefill_auto_priority
+            else:
+                chosen = registered.decode_auto_priority
+                if self.args.mtp_step > 0 and registered.mtp_decode_auto_priority is not None:
+                    chosen = registered.mtp_decode_auto_priority
+            priority = chosen(att_config=att_config) if callable(chosen) else chosen
             excluded = ("flashinfer",) if self.args.enable_ep_moe else ()
         else:
             priority = ()
@@ -417,36 +447,19 @@ class BackendSelector:
         return triton_fallback
 
 
-def backend_choices() -> dict[str, tuple[str, ...]]:
-    """每个 FAMILY.PHASE 接受的实现名，auto 排在最前。"""
+def validate_backend_overrides(overrides: dict[str, str]) -> None:
+    """拒绝登记表里没有的 --att_backend 键，以及该 FAMILY.PHASE 不能选的实现名。
+
+    命令行解析时调用。每个键都接受 auto，其余名字按登记顺序。
+    """
     choices: dict[str, dict[str, None]] = {}
     for family in _REGISTRY.values():
         for phase, implementations in family.backend_paths.items():
             names = choices.setdefault(f"{family.name}.{phase}", {"auto": None})
             names.update(dict.fromkeys(implementations))
-    return {key: tuple(names) for key, names in sorted(choices.items())}
-
-
-def validate_backend_overrides(overrides: dict[str, str]) -> None:
-    """拒绝登记表里没有的 --att_backend 键或实现名。"""
-    choices = backend_choices()
+    offered = {key: tuple(names) for key, names in sorted(choices.items())}
     for key, name in overrides.items():
-        if key not in choices:
-            raise ValueError(f"unknown attention backend key {key!r}; choose from {', '.join(choices)}")
-        if name not in choices[key]:
-            raise ValueError(f"invalid attention backend {name!r} for {key}; choose from {', '.join(choices[key])}")
-
-
-def auto_priority(att_config: Any, phase: str, mtp_step: int = 0) -> tuple[str, ...]:
-    """auto 尝试这个家族、这个阶段的顺序，靠前的先试。
-
-    顺序来自这份 AttConfig 类型自己的 Family.auto_priority，不是全局默认表。
-    decode 且 mtp_step > 0 时，若顺序里有 fa3，把它提到最前：MTP 的 decode 用 FA3
-    更能吃满 Tensor Core。稀疏家族的顺序里没有 fa3 这个名字，这条提前不会作用到它。
-    """
-    registered = _REGISTRY.get(type(att_config))
-    assert registered is not None
-    priority = registered.auto_priority[phase]
-    if phase == "decode" and mtp_step > 0 and "fa3" in priority:
-        priority = ("fa3",) + tuple(name for name in priority if name != "fa3")
-    return priority
+        if key not in offered:
+            raise ValueError(f"unknown attention backend key {key!r}; choose from {', '.join(offered)}")
+        if name not in offered[key]:
+            raise ValueError(f"invalid attention backend {name!r} for {key}; choose from {', '.join(offered[key])}")

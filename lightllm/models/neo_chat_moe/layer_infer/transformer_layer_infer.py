@@ -1,6 +1,5 @@
 import os
 import torch
-from dataclasses import replace
 from functools import partial
 from typing import Tuple
 from lightllm.common.attention.manager import LayerAttentionConfig
@@ -19,7 +18,8 @@ logger = init_logger(__name__)
 class NeoChatMOETransformerLayerInfer(Qwen3MOETransformerLayerInfer):
     def attention_config(self, model) -> LayerAttentionConfig:
         decode = self._gqa_config(model)
-        return LayerAttentionConfig(prefill=replace(decode, bidirectional_image_spans=True), decode=decode)
+        prefill = self._gqa_config(model, bidirectional_image_spans=True)
+        return LayerAttentionConfig(prefill=prefill, decode=decode)
 
     def __init__(self, data_type, network_config):
         super().__init__(data_type, network_config)

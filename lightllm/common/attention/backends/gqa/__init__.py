@@ -102,6 +102,13 @@ class GQAAttConfig:
     def has_default_scale(self) -> bool:
         return math.isclose(self.softmax_scale, 1.0 / math.sqrt(self.head_dim), rel_tol=1e-6)
 
+    @classmethod
+    def prefill_auto_priority(cls, att_config: "GQAAttConfig") -> tuple[str, ...]:
+        """Prefill auto order. Unwindowed image spans try fa3, triton, then flashinfer."""
+        if att_config.bidirectional_image_spans and att_config.sliding_window == (-1, -1):
+            return ("fa3", "triton", "flashinfer")
+        return ("fa3", "flashinfer", "triton")
+
 
 @dataclass(frozen=True)
 class GQAAttInputs:

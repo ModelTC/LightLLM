@@ -296,13 +296,12 @@ def test_auto_falls_back_to_triton_without_validation(monkeypatch):
 
 
 def test_decode_priority_puts_fa3_first_with_mtp():
-    assert selector.auto_priority(gqa(), "decode", 0) == ("flashinfer", "fa3", "triton")
-    assert selector.auto_priority(gqa(), "decode", 2) == ("fa3", "flashinfer", "triton")
-    assert selector.auto_priority(gqa(), "prefill", 2) == (
-        "fa3",
-        "flashinfer",
-        "triton",
-    )
+    config = gqa()
+    family = selector._REGISTRY[type(config)]
+    assert family.decode_auto_priority == ("flashinfer", "fa3", "triton")
+    assert family.mtp_decode_auto_priority == ("fa3", "flashinfer", "triton")
+    assert family.prefill_auto_priority(config) == ("fa3", "flashinfer", "triton")
+    assert family.prefill_auto_priority(gqa(bidirectional_image_spans=True)) == ("fa3", "triton", "flashinfer")
 
 
 def test_auto_reports_all_rejected_backends():
@@ -412,11 +411,10 @@ def test_mla_phases_have_their_own_att_config_types():
     triton = select_backend(decode, "decode", "triton", build_info=build_info(), microbatch_index=0)
     assert type(triton).__name__ == "TritonMLADecodeBackend"
     assert triton.att_config is decode
-    assert selector.auto_priority(decode, "decode", 1) == (
-        "fa3",
-        "flashinfer",
-        "triton",
-    )
+    decode_family = selector._REGISTRY[type(decode)]
+    assert decode_family.mtp_decode_auto_priority == ("fa3", "flashinfer", "triton")
+    assert selector._REGISTRY[type(prefill)].decode_auto_priority == ()
+    assert selector._REGISTRY[type(prefill)].mtp_decode_auto_priority is None
     with pytest.raises(AssertionError):
         select_backend(prefill, "decode", "triton", build_info=build_info(), microbatch_index=0)
 
@@ -465,7 +463,10 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
         for phase in selector.PHASES
     )
     assert names == expected
-    assert selector.auto_priority(config, "decode", 2) == ("flashmla_sparse",)
+    sparse = selector._REGISTRY[type(config)]
+    assert sparse.prefill_auto_priority == ("flashmla_sparse", "flashmla", "fa3")
+    assert sparse.decode_auto_priority == ("flashmla_sparse", "fa3", "flashmla")
+    assert sparse.mtp_decode_auto_priority is None
     # Explicit providers preserve the same choice when supported and never switch libraries.
     for phase, expected_name in zip(selector.PHASES, expected):
         provider = "fa3" if expected_name.startswith("FA3") else "flashmla"
@@ -522,25 +523,31 @@ def test_swa_sparse_mla_accepts_explicit_flashmla_and_the_legacy_alias(phase):
         select_backend(config, phase, "fa3", build_info=build_info(), microbatch_index=0)
 
 
-def test_att_backend_choices_come_from_the_registry():
-    choices = selector.backend_choices()
-    assert choices["gqa.decode"] == ("auto", "triton", "fa3", "flashinfer")
-    assert choices["gdn.prefill"] == ("auto", "flashqla", "triton")
-    assert choices["kda.prefill"] == ("auto", "triton", "flashkda")
-    assert choices["sparse_mla.decode"] == (
-        "auto",
-        "flashmla",
-        "fa3",
-        "flashmla_sparse",
+def test_att_backend_overrides_come_from_the_registry():
+    selector.validate_backend_overrides({"mla.decode": "flashinfer", "kda.prefill": "flashkda"})
+
+    def rejected(overrides: dict[str, str]) -> str:
+        with pytest.raises(ValueError) as error:
+            selector.validate_backend_overrides(overrides)
+        return str(error.value)
+
+    assert rejected({"gqa.decode": "flashqla"}) == (
+        "invalid attention backend 'flashqla' for gqa.decode; choose from auto, triton, fa3, flashinfer"
     )
-    assert set(choices) == {
+    assert rejected({"gdn.prefill": "fa3"}) == (
+        "invalid attention backend 'fa3' for gdn.prefill; choose from auto, flashqla, triton"
+    )
+    assert rejected({"kda.prefill": "fa3"}) == (
+        "invalid attention backend 'fa3' for kda.prefill; choose from auto, triton, flashkda"
+    )
+    assert rejected({"sparse_mla.decode": "triton"}) == (
+        "invalid attention backend 'triton' for sparse_mla.decode; choose from auto, flashmla, fa3, flashmla_sparse"
+    )
+    message = rejected({"gqa": "fa3"})
+    assert message.startswith("unknown attention backend key 'gqa'; choose from ")
+    assert set(message.split("choose from ", 1)[1].split(", ")) == {
         f"{family}.{phase}" for family in ("gqa", "mla", "sparse_mla", "gdn", "kda") for phase in selector.PHASES
     }
-    selector.validate_backend_overrides({"mla.decode": "flashinfer", "kda.prefill": "flashkda"})
-    with pytest.raises(ValueError, match="invalid attention backend 'flashqla' for gqa.prefill"):
-        selector.validate_backend_overrides({"gqa.prefill": "flashqla"})
-    with pytest.raises(ValueError, match="unknown attention backend key 'gqa'"):
-        selector.validate_backend_overrides({"gqa": "fa3"})
 
 
 def test_att_backend_cli_collects_entries_and_rejects_bad_ones():

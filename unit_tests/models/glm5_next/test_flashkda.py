@@ -222,11 +222,8 @@ def test_invalid_kda_backend_is_rejected():
 
 
 def test_cli_accepts_flashkda_prefill():
-    from lightllm.common.attention.selector import backend_choices
-
     args = make_argument_parser().parse_args(["--att_backend", "kda.prefill=flashkda"])
     assert args.att_backend == {"kda.prefill": "flashkda"}
-    assert "flashkda" in backend_choices()["kda.prefill"]
 
 
 def test_ep_startup_accepts_flashkda(monkeypatch):

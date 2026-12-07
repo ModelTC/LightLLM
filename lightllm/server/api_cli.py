@@ -1104,21 +1104,36 @@ def make_argument_parser() -> argparse.ArgumentParser:
 
 
 class _AttentionBackendOverrides(argparse.Action):
-    """Collect --att_backend FAMILY.PHASE=BACKEND entries into a dict, checked against the attention registry."""
+    """把重复出现的 --att_backend FAMILY.PHASE=NAME 收成字典，并对照登记表检查。
+
+    --att_backend gqa.prefill=fa3 gdn.prefill=flashqla
+        得到 {"gqa.prefill": "fa3", "gdn.prefill": "flashqla"}。
+        没写的项，例如 gqa.decode，之后按 auto 选。
+    --att_backend gqa.prefill=fa3 --att_backend kda.prefill=flashkda
+        两次参数接进同一个字典。
+    --att_backend gqa.prefill
+        没有等号，解析失败。
+    --att_backend gqa.prefill=fa3 --att_backend gqa.prefill=triton
+        同一个键写了两次，解析失败。
+    --att_backend gqa.prefill=flashqla
+        flashqla 不属于 gqa.prefill，解析失败。gqa.prefill 可以写 fa3、flashinfer、triton、auto。
+    """
 
     def __call__(self, parser, namespace, values, option_string=None):
         from lightllm.common.attention.selector import validate_backend_overrides
 
-        overrides = dict(getattr(namespace, self.dest) or {})
-        for value in values:
-            key, separator, backend = value.partition("=")
-            if not (separator and key and backend):
-                raise argparse.ArgumentError(self, f"expected FAMILY.PHASE=BACKEND, got {value!r}")
-            if key in overrides:
-                raise argparse.ArgumentError(self, f"duplicate attention backend key {key!r}")
-            overrides[key] = backend
+        # 命令行上可以写多次 --att_backend，后一次接在已经收下的字典后面。
+        collected = dict(getattr(namespace, self.dest) or {})
+        for entry in values:
+            family_phase, separator, name = entry.partition("=")
+            # partition 在没有等号时分隔符是空串。等号两边也都要有内容。
+            if separator == "" or family_phase == "" or name == "":
+                raise argparse.ArgumentError(self, f"expected FAMILY.PHASE=BACKEND, got {entry!r}")
+            if family_phase in collected:
+                raise argparse.ArgumentError(self, f"duplicate attention backend key {family_phase!r}")
+            collected[family_phase] = name
         try:
-            validate_backend_overrides(overrides)
+            validate_backend_overrides(collected)
         except ValueError as error:
             raise argparse.ArgumentError(self, str(error)) from error
-        setattr(namespace, self.dest, overrides)
+        setattr(namespace, self.dest, collected)
