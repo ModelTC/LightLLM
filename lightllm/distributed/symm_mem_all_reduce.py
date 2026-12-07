@@ -15,6 +15,7 @@ except ImportError:
     _SYMM_MEM_OK = False
 
 _MiB = 1024 * 1024
+_MAX_SMALL_GATHER_BYTES = 512 * 1024
 
 # Adopted from vLLM's benchmark-tuned SymmMem max-size table:
 # vllm/distributed/device_communicators/all_reduce_utils.py
@@ -53,6 +54,9 @@ class SymmMemAllreduce:
             return
         self.max_size = SYMM_MEM_ALL_REDUCE_MAX_SIZES[cap_str][self.world_size]
         self.use_multimem = self.world_size in _WORLD_SIZES_MULTIMEM.get(cap_str, [])
+        self.use_small_all_gather = (
+            cap == (9, 0) and self.world_size in (2, 4) and hasattr(torch.ops.symm_mem, "multimem_all_gather_out")
+        )
 
         try:
             self.buffer = torch_symm_mem.empty(self.max_size // dtype.itemsize, device=device, dtype=dtype)
@@ -81,6 +85,24 @@ class SymmMemAllreduce:
         # Lower bound is implicitly handled by the dispatch order in
         # CustomProcessGroup.all_reduce: FlashInfer claims small messages first.
         return nbytes < self.max_size
+
+    def try_all_gather(self, inp: torch.Tensor, out: torch.Tensor) -> bool:
+        if self.disabled or not self.use_small_all_gather or inp.device != self.device or inp.dtype != self.dtype:
+            return False
+        nbytes = inp.numel() * inp.element_size()
+        if not 0 < nbytes <= _MAX_SMALL_GATHER_BYTES or nbytes % 16:
+            return False
+
+        # The multicast kernel uses 16-byte loads. Pack local views without
+        # changing the collective chosen by the other ranks.
+        source = inp.contiguous().view(-1)
+        if source.data_ptr() % 16:
+            source = source.clone()
+        gathered = self.buffer[: source.numel() * self.world_size]
+        torch.ops.symm_mem.multimem_all_gather_out(source, self.group.group_name, gathered)
+        # The next collective can reuse this group's workspace.
+        out.view(-1).copy_(gathered)
+        return True
 
     def all_reduce(self, inp: torch.Tensor) -> None:
         n = inp.numel()

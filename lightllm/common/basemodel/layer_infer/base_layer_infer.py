@@ -56,7 +56,10 @@ class BaseLayerInfer:
             gather_input = self.alloc_tensor(
                 (sp_token_num * self.tp_world_size_, hidden_dim), dtype=input.dtype, device=input.device
             )
-            all_gather_into_tensor(gather_input, input, group=infer_state.dist_group, async_op=False)
+            group = infer_state.dist_group
+            symmetric = getattr(group, "symm_mem_reduce", None)
+            if symmetric is None or not symmetric.try_all_gather(input, gather_input):
+                all_gather_into_tensor(gather_input, input, group=group, async_op=False)
             return gather_input
         return input
 
