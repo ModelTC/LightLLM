@@ -1,6 +1,5 @@
 import os
 import json
-from lightllm.server.httpserver_for_pd_master.prompt_processing import run_prompt_work
 from lightllm.utils.log_utils import init_logger
 from functools import lru_cache
 from lightllm.utils.config_utils import get_model_type_v1
@@ -144,10 +143,6 @@ def _normalize_multimodal_content_types(messages: list) -> None:
 
 
 async def build_prompt(request, tools) -> str:
-    return await run_prompt_work(_render_prompt, request, tools)
-
-
-def _render_prompt(request, tools) -> str:
     # pydantic格式转成dict， 否则，当根据tokenizer_config.json拼template时，Jinja判断无法识别
     messages = [m.model_dump(by_alias=True, exclude_none=True) for m in request.messages]
     _normalize_tool_call_arguments(messages)

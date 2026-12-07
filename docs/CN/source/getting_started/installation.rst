@@ -82,13 +82,6 @@ Lightllm 是一个纯python开发的推理框架，其中的算子使用triton�
     $ # 安装lightllm的依赖 (摩尔线程 GPU)
     $ ./generate_requirements_musa.sh
     $ pip install -r requirements-musa.txt
-
-CUDA 与摩尔线程环境均需执行下面的安装或升级步骤。补丁版 Hypercorn 与原版的版本号相同。
-
-.. code-block:: console
-
-    $ python -m pip install --force-reinstall --no-deps -r docker/requirements.hypercorn.txt
-    $ python lightllm/utils/verify_hypercorn.py
     $
     $ # 安装lightllm
     $ python setup.py install
@@ -106,10 +99,6 @@ CUDA 与摩尔线程环境均需执行下面的安装或升级步骤。补丁版
     $
     $ # 安装 Lightllm 依赖 (CUDA 13.0)
     $ uv pip install -r requirements.txt --torch-backend=cu130
-    $
-    $ # 补丁版和原版 Hypercorn 都使用 0.18.0 版本号，源码安装或升级时需替换并校验 HTTP/2 处理模块。
-    $ uv pip install --reinstall --no-deps -r docker/requirements.hypercorn.txt
-    $ python lightllm/utils/verify_hypercorn.py
     $
     $ # 安装 Lightllm
     $ uv pip install -e .

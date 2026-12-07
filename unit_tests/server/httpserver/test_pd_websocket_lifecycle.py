@@ -5,7 +5,7 @@ import json
 import pickle
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -36,8 +36,7 @@ def _manager(monkeypatch, **overrides):
     )
     values.update(overrides)
     manager = SimpleNamespace(**values)
-    monitor = api_http_pd.PDHeartbeatMonitor()
-    monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(httpserver_manager=manager, pd_heartbeat_monitor=monitor))
+    monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(httpserver_manager=manager))
     return manager
 
 
@@ -51,20 +50,20 @@ def test_rejected_registration_does_not_remove_an_existing_connection(monkeypatc
 
 def test_heartbeat_wait_is_bounded(monkeypatch):
     async def run():
-        original_fail_after = api_http_pd.fail_after
+        original_wait_for = asyncio.wait_for
         timeouts = []
 
         async def wait_forever():
             await asyncio.Event().wait()
 
-        def short_heartbeat_wait(timeout):
+        async def short_heartbeat_wait(awaitable, timeout):
             timeouts.append(timeout)
-            return original_fail_after(0.01)
+            return await original_wait_for(awaitable, timeout=0.01)
 
         manager = _manager(monkeypatch)
-        monkeypatch.setattr(api_http_pd, "fail_after", short_heartbeat_wait)
+        monkeypatch.setattr(api_http_pd.asyncio, "wait_for", short_heartbeat_wait)
         websocket = _websocket(receive_bytes=wait_forever)
-        await asyncio.wait_for(api_http_pd.register_and_keep_alive(websocket), timeout=1)
+        await original_wait_for(api_http_pd.register_and_keep_alive(websocket), timeout=1)
         assert timeouts == [30]
         assert websocket.close.await_args.kwargs["code"] == 1011
         manager.remove_pd.assert_awaited_once()
@@ -139,60 +138,3 @@ def test_config_registration_uses_pd_write_buffer_limits(monkeypatch):
         asyncio.run(register_loop.register_loop(manager))
     assert pickle.loads(websocket.send.await_args_list[0].args[0]) == PD_Master_Obj(100, "master:8000")
     assert websocket.send.await_args_list[1].args[0] == "heartbeat"
-
-
-def test_local_lag_only_extends_the_pending_read_once(monkeypatch):
-    manager = _manager(monkeypatch)
-    monitor = api_http.g_objs.pd_heartbeat_monitor
-    monkeypatch.setattr(monitor, "stalled_since", Mock(return_value=True))
-    websocket = _websocket(receive_bytes=AsyncMock(side_effect=[TimeoutError(), TimeoutError()]))
-
-    asyncio.run(api_http_pd.register_and_keep_alive(websocket))
-    assert websocket.receive_bytes.await_count == 2
-    websocket.close.assert_awaited_once_with(code=1011, reason="PD heartbeat timed out")
-    manager.remove_pd.assert_awaited_once()
-
-
-def test_frame_after_local_lag_is_delivered_once(monkeypatch):
-    from fastapi import WebSocketDisconnect
-
-    manager = _manager(monkeypatch)
-    monitor = api_http.g_objs.pd_heartbeat_monitor
-    monkeypatch.setattr(monitor, "stalled_since", Mock(return_value=True))
-    frame = ("test frame", 1)
-    websocket = _websocket(
-        receive_bytes=AsyncMock(side_effect=[TimeoutError(), pickle.dumps(frame), WebSocketDisconnect()])
-    )
-
-    asyncio.run(api_http_pd.register_and_keep_alive(websocket))
-    manager.put_to_handle_queue.assert_awaited_once_with(frame)
-    websocket.close.assert_not_awaited()
-    manager.remove_pd.assert_awaited_once()
-
-
-def test_stall_detection_handles_sampler_and_timeout_in_either_order(monkeypatch):
-    clock = Mock(return_value=10.0)
-    monkeypatch.setattr(api_http_pd, "time", SimpleNamespace(monotonic=clock))
-    monitor = api_http_pd.PDHeartbeatMonitor()
-    clock.return_value = 35.0
-    assert monitor.stalled_since(10.0)
-    assert not monitor.stalled_since(34.0)
-
-    async def sample(_):
-        if monitor.last_sample == 35.0:
-            raise asyncio.CancelledError
-
-    monkeypatch.setattr(api_http_pd.asyncio, "sleep", sample)
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(monitor.run())
-    assert monitor.stalled_since(10.0)
-    assert not monitor.stalled_since(35.0)
-
-
-def test_cancelled_registration_is_removed_without_closing_as_stale(monkeypatch):
-    manager = _manager(monkeypatch)
-    websocket = _websocket(receive_bytes=AsyncMock(side_effect=asyncio.CancelledError))
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(api_http_pd.register_and_keep_alive(websocket))
-    websocket.close.assert_not_awaited()
-    manager.remove_pd.assert_awaited_once()
