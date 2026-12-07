@@ -237,7 +237,7 @@ class StartArgs:
     enable_disk_cache: bool = field(default=False)
     disk_cache_storage_size: float = field(default=10)
     disk_cache_dir: Optional[str] = field(default=None)
-    disk_cache_backend: str = field(default="direct_io", metadata={"choices": ["direct_io", "lightmem"]})
+    disk_cache_backend: str = field(default="direct_io", metadata={"choices": ["direct_io", "lightmem", "mflashkv"]})
     disk_cache_num_workers: Optional[int] = field(default=None)
     disk_cache_dirs: Optional[str] = field(default=None)
     disk_cache_num_shards: Optional[int] = field(default=None)

@@ -999,11 +999,12 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         "--disk_cache_backend",
         type=str,
-        choices=["direct_io", "lightmem"],
+        choices=["direct_io", "lightmem", "mflashkv"],
         default="direct_io",
         help="""Disk cache storage backend:
         direct_io: zero-idle-CPU O_DIRECT multi-SSD striped NVMe backend (default);
-        lightmem: legacy LightMem PyLocalCacheService backend.""",
+        lightmem: legacy LightMem PyLocalCacheService backend;
+        mflashkv: MFlashKV IoLink GPU-direct RDMA-NVMe backend.""",
     )
     parser.add_argument(
         "--disk_cache_num_workers",

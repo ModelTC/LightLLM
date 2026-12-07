@@ -6,7 +6,7 @@ from .base import BaseDiskCacheBackend, BaseDiskCacheTask, DiskTaskState
 from .direct_io import DirectIoDiskCacheBackend
 from .lightmem_backend import LightMemDiskCacheBackend
 
-SUPPORTED_DISK_CACHE_BACKENDS = ("direct_io", "lightmem")
+SUPPORTED_DISK_CACHE_BACKENDS = ("direct_io", "lightmem", "mflashkv")
 
 
 def parse_disk_cache_dirs(
@@ -25,6 +25,8 @@ def resolve_default_num_workers(backend: str, num_dirs: int) -> int:
     if backend == "direct_io":
         return min(32, max(8, num_dirs * 4))
     if backend == "lightmem":
+        return 8
+    if backend == "mflashkv":
         return 8
     return 8
 
@@ -57,6 +59,22 @@ def create_disk_cache_backend(
 
     if backend_name == "lightmem":
         return LightMemDiskCacheBackend(
+            kvcache_tensor=kvcache_tensor,
+            storage_size=storage_size,
+            cache_dirs=dirs,
+            num_workers=workers,
+            **kwargs,
+        )
+
+    if backend_name == "mflashkv":
+        try:
+            from .mflashkv_backend import MFlashKVDiskBackend
+        except ImportError as e:
+            raise ImportError(
+                "MFlashKV disk cache backend ('mflashkv') is not available; "
+                "ensure lightllm.server.multi_level_kv_cache.disk_backends.mflashkv_backend is installed."
+            ) from e
+        return MFlashKVDiskBackend(
             kvcache_tensor=kvcache_tensor,
             storage_size=storage_size,
             cache_dirs=dirs,
