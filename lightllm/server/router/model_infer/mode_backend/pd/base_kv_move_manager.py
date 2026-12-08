@@ -86,14 +86,10 @@ class BaseKVMoveManager:
             ret_objs.extend(self._collect_return_objects())
 
             while True:
-                if self.shm_pd_trans_io_buffer.is_empty():
-                    # to do, 这里写入的数量，可能会超过共享管道的大小。
-                    self.shm_pd_trans_io_buffer.write_obj(ret_objs)
-                    self.shm_pd_trans_io_buffer.set_ready()
+                if self.shm_pd_trans_io_buffer.try_append_list(ret_objs):
                     break
-                else:
-                    time.sleep(0.01)
-                    ret_objs.extend(self._collect_return_objects())
+                time.sleep(0.002)
+                ret_objs.extend(self._collect_return_objects())
 
     def _collect_return_objects(self):
         """从队列中收集所有返回对象"""

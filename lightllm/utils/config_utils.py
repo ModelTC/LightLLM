@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from typing import Any, Dict, Optional, List
 from functools import lru_cache
@@ -47,13 +48,47 @@ def auto_set_ep_moe_backend(args) -> None:
         logger.info("select deepep_v2_humming for native DeepSeek-V4.1 MXFP4 experts on SM90")
 
 
+DEFAULT_LINEAR_ATT_PAGE_BLOCK_NUM_SENTINEL = 10000000
+DEFAULT_HYBRID_CPU_CACHE_TOKEN_PAGE_SIZE = 8192
+
+
 def auto_set_cpu_cache_token_page_size(args, is_hybrid_model: bool) -> None:
     """Select CPU cache page sizes for Decode KV or model checkpoints."""
     if not args.enable_cpu_cache:
         return
 
     if is_hybrid_model and cpu_cache_need_store_bounded_state(args):
-        args.cpu_cache_token_page_size = args.linear_att_hash_page_size * args.linear_att_page_block_num
+        hash_page_size = args.linear_att_hash_page_size
+        if hash_page_size <= 0:
+            raise ValueError(f"--linear_att_hash_page_size must be > 0, got {hash_page_size}")
+        if args.linear_att_page_block_num <= 0:
+            raise ValueError(f"--linear_att_page_block_num must be > 0, got {args.linear_att_page_block_num}")
+
+        if args.linear_att_page_block_num >= DEFAULT_LINEAR_ATT_PAGE_BLOCK_NUM_SENTINEL:
+            # The default sentinel (10_000_000) disables GPU big-page checkpoints when CPU cache
+            # is disabled, but multiplying it by linear_att_hash_page_size produces multi-TiB CPU
+            # pages and crashes MultiLevelKVCacheManager. Resolve it to a safe, block-aligned page
+            # size while preserving `cpu_cache_token_page_size == linear_att_hash_page_size *
+            # linear_att_page_block_num`.
+            page_size = max(1, getattr(args, "page_size", 1) or 1)
+            aligned_unit = math.lcm(hash_page_size, page_size)
+            unit_blocks = aligned_unit // hash_page_size
+            explicit_page_size = args.cpu_cache_token_page_size
+            target_tokens = (
+                explicit_page_size
+                if explicit_page_size is not None and explicit_page_size > 0
+                else DEFAULT_HYBRID_CPU_CACHE_TOKEN_PAGE_SIZE
+            )
+            num_units = max(1, (target_tokens + aligned_unit - 1) // aligned_unit)
+            args.linear_att_page_block_num = num_units * unit_blocks
+            logger.info(
+                "normalized sentinel linear_att_page_block_num to %d (cpu_cache_token_page_size=%d) "
+                "for hybrid att model with CPU cache enabled",
+                args.linear_att_page_block_num,
+                hash_page_size * args.linear_att_page_block_num,
+            )
+
+        args.cpu_cache_token_page_size = hash_page_size * args.linear_att_page_block_num
         logger.info(f"set cpu_cache_token_page_size to {args.cpu_cache_token_page_size} for hybrid att model")
     elif args.cpu_cache_token_page_size is None:
         if args.run_mode == "decode":

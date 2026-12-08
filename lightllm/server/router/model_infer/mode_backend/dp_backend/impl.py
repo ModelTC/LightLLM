@@ -184,6 +184,12 @@ class DPChunkedPrefillBackend(ModeBackend):
         transfer_tasks = self.dp_kv_shared_module.build_shared_kv_trans_tasks(
             reqs=infer_reqs, req_dp_ranks=req_dp_ranks
         )
+        if transfer_tasks and self.support_overlap and torch.cuda.is_available():
+            # Fence peer GPUs' overlap_stream before cross-GPU P2P reads.
+            g_infer_context.get_overlap_stream().synchronize()
+            import torch.distributed as dist
+
+            dist.barrier(group=self.node_nccl_group)
         self.dp_kv_shared_module.kv_trans(trans_tasks=transfer_tasks)
 
         # other_dp_reqs 只是为本 DP 做完 prefix cache / KV 拉取后的临时本地对象，

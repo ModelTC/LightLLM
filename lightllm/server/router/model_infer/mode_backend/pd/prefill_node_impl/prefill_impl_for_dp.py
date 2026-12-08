@@ -1,3 +1,4 @@
+import os
 import torch.multiprocessing as mp
 from typing import List, Tuple
 from lightllm.server.router.model_infer.infer_batch import InferReq
@@ -8,11 +9,27 @@ from lightllm.server.router.model_infer.mode_backend.dp_backend.impl import DPCh
 
 logger = init_logger(__name__)
 
+PREFILL_ENABLE_OVERLAP_ENV = "LIGHTLLM_PREFILL_ENABLE_OVERLAP"
+
+
+def _is_prefill_overlap_enabled() -> bool:
+    raw = os.getenv(PREFILL_ENABLE_OVERLAP_ENV)
+    if raw is None or raw.strip() == "":
+        return False
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{PREFILL_ENABLE_OVERLAP_ENV} must be boolean (0/1/true/false), got {raw!r}")
+
 
 class PDDPChunkedForPrefillNode(DPChunkedPrefillBackend):
     def __init__(self, info_queue: mp.Queue) -> None:
         super().__init__()
-        self.support_overlap = get_env_start_args().enable_prefill_overlap
+        self.support_overlap = bool(get_env_start_args().enable_prefill_overlap or _is_prefill_overlap_enabled())
+        if self.support_overlap:
+            logger.info("Enabled PD Prefill CPU-GPU overlap")
         self.info_queue: mp.Queue = info_queue
         self.classed_req_no_decode = True
         self.pd_prefill_chunked_handle_func = self._prefill_chuncked_handle_func
