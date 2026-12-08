@@ -106,7 +106,6 @@ async def fetch_resource(
     max_retries: Optional[int] = None,
     retry_backoff: Optional[float] = None,
 ):
-    logger.info(f"Begin to download resource from url: {url}")
     cached = URL_RESOURCE_POOL.get(url, proxy)
     if cached is not None:
         return cached

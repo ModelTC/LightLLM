@@ -454,7 +454,6 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 sampling_params = SamplingParams.from_buffer_copy(origin_sampling_params)
                 block_group_request_id = self.id_gen.generate_id()
                 sampling_params.group_request_id = block_group_request_id
-                logger.debug(f"pd log gen sub req id {block_group_request_id} for main req id {origin_request_id}")
                 sampling_params.max_new_tokens = remaining_max_new_tokens
                 # high_priority_request 只影响 HTTP 资源申请和 Router 等待队列：首段仅在
                 # 输入达到长度门槛、预计 cache 命中率高于 0.8 且命中记录仍有效时提升；
@@ -507,6 +506,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     origin_request_id,
                     select_ms=select_ms,
                     cache_rpc_ms=cache_rpc_ms,
+                    inflight_reserved=int(pending_prefill_load_chars or 0),
                 )
                 raw_finish_status = FinishStatus()
                 async for sub_req_id, request_output, metadata, raw_finish_status in results_generator:
@@ -671,14 +671,6 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 continue
 
     async def _log_req_header(self, request: Request, group_request_id: int):
-        x_request_id = request.headers.get("X-Request-Id", "")
-        x_session_id = request.headers.get("X-Session-Id", "")
-        format_in_time = datetime.datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S")
-        logger.info(
-            f"received req X-Request-Id:{x_request_id} "
-            f"X-Session-Id:{x_session_id} start_time:{format_in_time} "
-            f"lightllm_req_id:{group_request_id} "
-        )
         return
 
     def _reject_oversized_control_message(self, payload: bytes, group_request_id: int) -> None:
@@ -687,6 +679,82 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 f"group_request_id {group_request_id} PD control message is {len(payload)} bytes, "
                 f"above the websocket limit of {get_lightllm_websocket_max_message_size()} bytes"
             )
+
+    @staticmethod
+    def _extract_node_label(node: Optional[PD_Client_Obj]) -> str:
+        if node is None:
+            return "none"
+        return (
+            getattr(node, "connection_key", None)
+            or getattr(node, "client_ip_port", None)
+            or str(getattr(node, "node_id", "none"))
+        )
+
+    @staticmethod
+    def _extract_node_load(node: Optional[PD_Client_Obj]) -> Optional[float]:
+        if node is None:
+            return None
+        for attr in ("estimated_peak_token_count", "current_load", "token_load"):
+            val = getattr(node, attr, None)
+            if isinstance(val, (int, float)):
+                return round(float(val), 2)
+        return None
+
+    def _maybe_emit_req_slow_trace(
+        self,
+        *,
+        req_id: int,
+        x_request_id: str,
+        in_toks: int,
+        cached_toks: int,
+        out_toks: int,
+        p_node: Optional[PD_Client_Obj],
+        d_node: Optional[PD_Client_Obj],
+        select_ms: float,
+        cache_rpc_ms: float,
+        inflight_reserved: int,
+        ttft_ms: float,
+        t1_to_t2_ms: Optional[float],
+        tpot_ms: float,
+        finish_reason: str,
+    ) -> Optional[dict]:
+        slow_ttft_ms = float(os.getenv("LIGHTLLM_PD_MASTER_SLOW_TTFT_MS", "3000.0"))
+        slow_t1_to_t2_ms = float(os.getenv("LIGHTLLM_PD_MASTER_SLOW_T1_TO_T2_MS", "150.0"))
+        slow_tpot_ms = float(os.getenv("LIGHTLLM_PD_MASTER_SLOW_TPOT_MS", "30.0"))
+        default_sample_every = 1 if getattr(getattr(self, "args", None), "detail_log", False) else 200
+        sample_every = int(os.getenv("LIGHTLLM_PD_MASTER_TRACE_SAMPLE_EVERY", str(default_sample_every)))
+
+        self._trace_req_counter = getattr(self, "_trace_req_counter", 0) + 1
+        is_slow = (
+            ttft_ms > slow_ttft_ms
+            or (t1_to_t2_ms is not None and t1_to_t2_ms > slow_t1_to_t2_ms)
+            or tpot_ms > slow_tpot_ms
+        )
+        is_sampled = sample_every > 0 and (self._trace_req_counter % sample_every == 0)
+        if not (is_slow or is_sampled):
+            return None
+
+        payload = {
+            "req_id": req_id,
+            "x_request_id": x_request_id,
+            "in_toks": int(in_toks),
+            "cached_toks": int(cached_toks),
+            "out_toks": int(out_toks),
+            "p_node": self._extract_node_label(p_node),
+            "d_node": self._extract_node_label(d_node),
+            "select_ms": round(float(select_ms), 2),
+            "cache_rpc_ms": round(float(cache_rpc_ms), 2),
+            "inflight_reserved": int(inflight_reserved),
+            "ttft_ms": round(float(ttft_ms), 2),
+            "t1_to_t2_ms": round(float(t1_to_t2_ms), 2) if t1_to_t2_ms is not None else None,
+            "tpot_ms": round(float(tpot_ms), 2),
+            "finish_reason": finish_reason,
+            "p_load": self._extract_node_load(p_node),
+            "d_load": self._extract_node_load(d_node),
+            "slow": is_slow,
+        }
+        logger.debug("req_slow_trace %s", json.dumps(payload))
+        return payload
 
     async def _wait_to_token_package(
         self,
@@ -700,6 +768,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         origin_request_id: int,
         select_ms: float = 0.0,
         cache_rpc_ms: float = 0.0,
+        inflight_reserved: int = 0,
     ):
         if sampling_params.disable_prompt_cache:
             assert False, "pd mode dont support set disable_prompt_cache to True"
@@ -709,6 +778,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         first_token_perf_t: Optional[float] = None
         t1_to_t2_ms: Optional[float] = None
         prompt_cache_len = 0
+        last_finish_reason = "unknown"
         group_request_id = sampling_params.group_request_id
         unfinished_count = sampling_params.best_of
         is_first_token = True
@@ -757,6 +827,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 self.latest_success_infer_time = time.time()
                 yield sub_req_id, out_str, metadata, finish_status
                 if finish_status.is_finished():
+                    get_reason = getattr(finish_status, "get_finish_reason", None)
+                    last_finish_reason = str(get_reason() if callable(get_reason) else finish_status)
                     unfinished_count -= 1
                 if unfinished_count == 0:
                     break
@@ -769,48 +841,25 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 self.per_token_costs.add(mean_per_token_cost_time_ms)
                 headers = request.headers if request is not None else {}
                 x_request_id = headers.get("X-Request-Id", "")
-                x_session_id = headers.get("X-Session-Id", "")
-                prompt_cache_ratio = prompt_cache_len / max(prompt_tokens, 1)
                 mtp_total_verify_steps = sum(sub_req_id_to_mtp_verify_step_num.values())
                 if mtp_total_verify_steps <= 0:
                     mtp_total_verify_steps = out_token_counter - sum(sub_req_id_to_mtp_accepted_token_num.values())
                 mtp_avg_token_per_step = out_token_counter / max(mtp_total_verify_steps, 1)
-                format_start_time = datetime.datetime.fromtimestamp(start_time).strftime("%Y-%m-%d %H:%M:%S")
-                p_node_label = (
-                    getattr(p_node, "connection_key", None)
-                    or getattr(p_node, "client_ip_port", None)
-                    or getattr(p_node, "node_id", "none")
-                    if p_node is not None
-                    else "none"
-                )
-                d_node_label = (
-                    getattr(d_node, "connection_key", None)
-                    or getattr(d_node, "client_ip_port", None)
-                    or getattr(d_node, "node_id", "none")
-                    if d_node is not None
-                    else "none"
-                )
-                t1_to_t2_str = f"{t1_to_t2_ms:.2f}ms" if t1_to_t2_ms is not None else "na"
-                logger.info(
-                    f"X-Request-Id:{x_request_id} "
-                    f"X-Session-Id:{x_session_id} start_time:{format_start_time} "
-                    f"lightllm_req_id:{group_request_id} first_token_cost:{first_token_cost_ms}ms "
-                    f"total_cost_time:{total_cost_time_ms}ms,out_token_counter:{out_token_counter} "
-                    f"mean_per_token_cost_time: {mean_per_token_cost_time_ms}ms "
-                    f"prompt_token_num:{prompt_tokens} "
-                    f"prompt_cache_len:{prompt_cache_len} "
-                    f"prompt_cache_ratio:{prompt_cache_ratio} "
-                    f"mtp_avg_token_per_step:{mtp_avg_token_per_step} "
-                    f"select_ms:{select_ms:.2f}ms "
-                    f"cache_rpc_ms:{cache_rpc_ms:.2f}ms "
-                    f"ttft_ms:{first_token_cost_ms:.2f}ms "
-                    f"t1_to_t2_ms:{t1_to_t2_str} "
-                    f"tpot_ms:{mean_per_token_cost_time_ms:.2f}ms "
-                    f"p_node:{p_node_label} "
-                    f"d_node:{d_node_label} "
-                    f"cached_toks:{prompt_cache_len} "
-                    f"in_toks:{prompt_tokens} "
-                    f"out_toks:{out_token_counter} "
+                self._maybe_emit_req_slow_trace(
+                    req_id=group_request_id,
+                    x_request_id=x_request_id,
+                    in_toks=prompt_tokens,
+                    cached_toks=prompt_cache_len,
+                    out_toks=out_token_counter,
+                    p_node=p_node,
+                    d_node=d_node,
+                    select_ms=select_ms,
+                    cache_rpc_ms=cache_rpc_ms,
+                    inflight_reserved=inflight_reserved,
+                    ttft_ms=first_token_cost_ms,
+                    t1_to_t2_ms=t1_to_t2_ms,
+                    tpot_ms=mean_per_token_cost_time_ms,
+                    finish_reason=last_finish_reason,
                 )
                 self.metric_client.histogram_observe("lightllm_request_inference_duration", total_cost_time_ms / 1000.0)
                 self.metric_client.histogram_observe(
@@ -835,7 +884,6 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def abort(
         self, group_request_id, p_node: Optional[PD_Client_Obj] = None, d_node: Optional[PD_Client_Obj] = None
     ):
-        logger.warning(f"aborted group_request_id {group_request_id}")
         payload = pickle.dumps((ObjType.ABORT, group_request_id))
         try:
             req_status = self.req_id_to_out_inf.pop(group_request_id)

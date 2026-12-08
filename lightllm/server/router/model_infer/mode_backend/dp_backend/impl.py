@@ -484,6 +484,32 @@ class DPChunkedPrefillBackend(ModeBackend):
             self.logger.exception(str(e))
             raise e
 
+    @staticmethod
+    def _read_prefill_radix_stats() -> dict:
+        """Pure-CPU O(1) radix/allocator snapshot for PrefillTimeLog (zero GPU syncs)."""
+        radix_free_toks = None
+        radix_cached_toks = None
+        radix_evicted_total = None
+        att_mgr = getattr(g_infer_context, "att_state_manager", None)
+        allocator = getattr(att_mgr, "full_att_allocator", None) if att_mgr is not None else None
+        if allocator is not None:
+            free_sz = getattr(allocator, "can_use_mem_size", None)
+            if free_sz is not None:
+                radix_free_toks = int(free_sz)
+        radix_cache = getattr(g_infer_context, "radix_cache", None)
+        if radix_cache is not None:
+            get_total = getattr(radix_cache, "get_tree_total_tokens_num", None)
+            if callable(get_total):
+                radix_cached_toks = int(get_total())
+            evicted = getattr(radix_cache, "evicted_tokens_total", None)
+            if evicted is not None:
+                radix_evicted_total = int(evicted)
+        return {
+            "radix_free_toks": radix_free_toks,
+            "radix_cached_toks": radix_cached_toks,
+            "radix_evicted_total": radix_evicted_total,
+        }
+
     def prefill_normal(
         self,
         event_pack: OverlapEventPack,
@@ -555,6 +581,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                     requests=run_reqs_num,
                     skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
                     ctx=timelog_ctx,
+                    **self._read_prefill_radix_stats(),
                 )
             t_post = time.perf_counter() if tl is not None else 0.0
             self._post_handle(
@@ -578,6 +605,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                     requests=0,
                     skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
                     ctx=timelog_ctx,
+                    **self._read_prefill_radix_stats(),
                 )
             event_pack.notify_pre_post_handle()
         return
@@ -847,6 +875,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                     requests=req_num,
                     skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
                     ctx=timelog_ctx,
+                    **self._read_prefill_radix_stats(),
                 )
 
             t_post = time.perf_counter() if tl is not None else 0.0

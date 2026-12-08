@@ -151,11 +151,15 @@ class _AccessLogMiddleware:
         finally:
             if scope["type"] == "http":
                 status = status_holder["status"]
-                msg = f"{scope['method']} {scope['path']} {status}"
-                color = _ACCESS_LOG_STATUS_COLORS.get(status // 100, "")
-                if color:
-                    msg = color + msg + _ACCESS_LOG_RESET
-                logger.info(msg)
+                if status >= 400:
+                    msg = f"{scope['method']} {scope['path']} {status}"
+                    color = _ACCESS_LOG_STATUS_COLORS.get(status // 100, "")
+                    if color:
+                        msg = color + msg + _ACCESS_LOG_RESET
+                    if status >= 500:
+                        logger.error(msg)
+                    else:
+                        logger.warning(msg)
 
 
 app.add_middleware(_AccessLogMiddleware)

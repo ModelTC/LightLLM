@@ -111,6 +111,7 @@ class TestPrefillTimeLogAndAdaptiveChunk(unittest.TestCase):
 
     def test_pd_master_completion_log_phase_fields(self):
         import asyncio
+        import json
         import time
         from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
 
@@ -148,20 +149,23 @@ class TestPrefillTimeLogAndAdaptiveChunk(unittest.TestCase):
             yield 101, "tok2", {"prompt_tokens": 1000, "prompt_cache_len": 512}, _FakeFinishStatus(True)
 
         mgr.fetch_pd_stream = _two_token_stream
-        p_node = SimpleNamespace(connection_key="10.120.0.20:8129", node_id=1)
-        d_node = SimpleNamespace(connection_key="10.120.0.33:8129", node_id=2)
+        p_node = SimpleNamespace(connection_key="10.120.0.20:8129", node_id=1, estimated_peak_token_count=12345.0)
+        d_node = SimpleNamespace(connection_key="10.120.0.33:8129", node_id=2, estimated_peak_token_count=6789.0)
         sp = SimpleNamespace(disable_prompt_cache=False, group_request_id=101, best_of=1)
 
         async def _drain(gen):
             return [item async for item in gen]
 
-        with patch("lightllm.server.httpserver_for_pd_master.manager.logger.info") as mock_log:
+        # Slow request (ttft_ms > 3000ms) emits structured DEBUG req_slow_trace JSON (and ZERO INFO spam)
+        with patch("lightllm.server.httpserver_for_pd_master.manager.logger.info") as mock_info, patch(
+            "lightllm.server.httpserver_for_pd_master.manager.logger.debug"
+        ) as mock_debug:
             items = asyncio.run(
                 _drain(
                     mgr._wait_to_token_package(
                         p_node=p_node,
                         d_node=d_node,
-                        start_time=time.time() - 0.02,
+                        start_time=time.time() - 3.5,
                         prompt="hello",
                         sampling_params=sp,
                         multimodal_params=SimpleNamespace(),
@@ -169,34 +173,37 @@ class TestPrefillTimeLogAndAdaptiveChunk(unittest.TestCase):
                         origin_request_id=101,
                         select_ms=1.25,
                         cache_rpc_ms=0.45,
+                        inflight_reserved=2048,
                     )
                 )
             )
         self.assertEqual(len(items), 2)
-        mock_log.assert_called_once()
-        msg = mock_log.call_args[0][0]
-        for token in (
-            "select_ms:1.25ms",
-            "cache_rpc_ms:0.45ms",
-            "ttft_ms:",
-            "t1_to_t2_ms:",
-            "tpot_ms:",
-            "p_node:10.120.0.20:8129",
-            "d_node:10.120.0.33:8129",
-            "cached_toks:512",
-            "in_toks:1000",
-            "out_toks:2",
-        ):
-            self.assertIn(token, msg)
-        self.assertNotIn("t1_to_t2_ms:na", msg)
+        mock_info.assert_not_called()
+        mock_debug.assert_called_once()
+        self.assertEqual(mock_debug.call_args[0][0], "req_slow_trace %s")
+        payload = json.loads(mock_debug.call_args[0][1])
+        self.assertEqual(payload["req_id"], 101)
+        self.assertEqual(payload["in_toks"], 1000)
+        self.assertEqual(payload["cached_toks"], 512)
+        self.assertEqual(payload["out_toks"], 2)
+        self.assertEqual(payload["p_node"], "10.120.0.20:8129")
+        self.assertEqual(payload["d_node"], "10.120.0.33:8129")
+        self.assertAlmostEqual(payload["select_ms"], 1.25, places=2)
+        self.assertAlmostEqual(payload["cache_rpc_ms"], 0.45, places=2)
+        self.assertEqual(payload["inflight_reserved"], 2048)
+        self.assertGreater(payload["ttft_ms"], 3000.0)
+        self.assertIsNotNone(payload["t1_to_t2_ms"])
+        self.assertAlmostEqual(payload["p_load"], 12345.0, places=1)
+        self.assertAlmostEqual(payload["d_load"], 6789.0, places=1)
+        self.assertTrue(payload["slow"])
 
-        # Single-token completion emits t1_to_t2_ms:na
+        # Fast non-sampled request is completely silent
         async def _one_token_stream(**kwargs):
             yield 102, "tok1", {"prompt_tokens": 500, "prompt_cache_len": 0}, _FakeFinishStatus(True)
 
         mgr.fetch_pd_stream = _one_token_stream
         sp1 = SimpleNamespace(disable_prompt_cache=False, group_request_id=102, best_of=1)
-        with patch("lightllm.server.httpserver_for_pd_master.manager.logger.info") as mock_log1:
+        with patch("lightllm.server.httpserver_for_pd_master.manager.logger.debug") as mock_debug_fast:
             asyncio.run(
                 _drain(
                     mgr._wait_to_token_package(
@@ -213,7 +220,30 @@ class TestPrefillTimeLogAndAdaptiveChunk(unittest.TestCase):
                     )
                 )
             )
-        self.assertIn("t1_to_t2_ms:na", mock_log1.call_args[0][0])
+        mock_debug_fast.assert_not_called()
+
+        # Single-token slow completion emits t1_to_t2_ms: null
+        with patch("lightllm.server.httpserver_for_pd_master.manager.logger.debug") as mock_debug_slow1:
+            asyncio.run(
+                _drain(
+                    mgr._wait_to_token_package(
+                        p_node=p_node,
+                        d_node=d_node,
+                        start_time=time.time() - 3.5,
+                        prompt="hi",
+                        sampling_params=sp1,
+                        multimodal_params=SimpleNamespace(),
+                        request=_FakeRequest(),
+                        origin_request_id=102,
+                        select_ms=0.5,
+                        cache_rpc_ms=0.1,
+                    )
+                )
+            )
+        mock_debug_slow1.assert_called_once()
+        payload1 = json.loads(mock_debug_slow1.call_args[0][1])
+        self.assertIsNone(payload1["t1_to_t2_ms"])
+        self.assertTrue(payload1["slow"])
 
     def test_cache_aware_policy_populates_cache_rpc_ms(self):
         import asyncio

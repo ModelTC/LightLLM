@@ -36,7 +36,6 @@ class BaseQueue:
         return req.is_aborted and not self.router.is_multinode_tp
 
     def release_aborted_req(self, req: Req):
-        logger.debug(f"router abort req id {req.request_id} shm_index: {req.index_in_shm_mem}")
         self.free_aborted_req_cpu_cache_pages(req)
         # 未进 Infer：模拟 EOS + ABORTED；自行置 released，以免 HTTP 空等 metadata。
         req.mark_simulated_finished(FinishStatus.FINISHED_ABORTED, output_len=0)

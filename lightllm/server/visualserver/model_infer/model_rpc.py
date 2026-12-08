@@ -203,8 +203,8 @@ class VisualModelRpcServer(rpyc.Service):
 
     def _log_latency(self, image: ImageItem, stage: str):
         latency = time.time() - image.start_time
-        if latency > 0.02:
-            logger.info(f"{stage} latency {latency:.4f} seconds for image with md5 {image.md5}")
+        if getattr(self.args, "detail_log", False) and latency > 0.02:
+            logger.debug(f"{stage} latency {latency:.4f} seconds for image with md5 {image.md5}")
         image.start_time = time.time()
 
     def _init_taskes(self):

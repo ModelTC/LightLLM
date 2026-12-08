@@ -660,4 +660,5 @@ class HybridAttPagedRadixCache:
 
             self._add_node(parent_node)
 
+        self.evicted_tokens_total = getattr(self, "evicted_tokens_total", 0) + num_evicted
         return

@@ -629,15 +629,6 @@ class HttpServerManager(HttpRlManagerHelper, object):
         return alloced_req_indexes
 
     async def _log_req_header(self, request_headers, group_request_id: int):
-        x_request_id = request_headers.get("X-Request-Id", "")
-        x_session_id = request_headers.get("X-Session-Id", "")
-
-        format_in_time = datetime.datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S")
-        logger.info(
-            f"received req X-Request-Id:{x_request_id} "
-            f"X-Session-Id:{x_session_id} start_time:{format_in_time} "
-            f"lightllm_req_id:{group_request_id} "
-        )
         return
 
     async def _encode(
@@ -1002,13 +993,11 @@ class HttpServerManager(HttpRlManagerHelper, object):
     async def abort(self, group_req_id: int) -> bool:
         req_status: ReqStatus = self.req_id_to_out_inf.get(group_req_id, None)
         if req_status is None:
-            logger.warning(f"aborted group_request_id {group_req_id} not exist")
             return False
 
         group_req_objs: GroupReqObjs = req_status.group_req_objs
         for req in group_req_objs.shm_req_objs:
             req.is_aborted = True
-        logger.warning(f"aborted group_request_id {group_req_objs.group_req_id}")
         return True
 
     def _get_router_profiler_client(self):
@@ -1048,24 +1037,24 @@ class HttpServerManager(HttpRlManagerHelper, object):
             for req_status in release_req_status:
                 self.req_id_to_out_inf.pop(req_status.group_req_objs.group_req_id, None)
                 for req in req_status.group_req_objs.shm_req_objs:
-                    logger.debug(f"httpserver release req_id {req.request_id}, index {req.index_in_shm_mem}")
                     await self.shm_req_manager.async_put_back_req_obj(req)
                     await self.shm_req_manager.async_release_req_index(req.index_in_shm_mem)
                 await self._release_multimodal_resources(req_status.group_req_objs.multimodal_params)
 
-            # 先保留这个关键得日志，用于方便定位重构中的问题。
+            # 汇总仍在途的请求数，避免逐条刷屏。
             if time.time() - pre_time_mark > 120:
                 pre_time_mark = time.time()
+                left_count = 0
+                releasable_count = 0
                 for group_req_id_ in list(self.req_id_to_out_inf.keys()):
                     req_status: ReqStatus = self.req_id_to_out_inf.get(group_req_id_, None)
                     if req_status is None:
                         continue
-
-                    logger.info(
-                        f"left req id {req_status.group_req_objs.group_req_id}"
-                        f"can release {req_status.group_req_objs.shm_req_objs[0].can_released_mark} "
-                        f"refcount {req_status.group_req_objs.shm_req_objs[0].ref_count}"
-                    )
+                    left_count += 1
+                    if req_status.group_req_objs.shm_req_objs[0].can_released_mark:
+                        releasable_count += 1
+                if left_count > 0:
+                    logger.debug(f"httpserver_left_reqs count={left_count} releasable={releasable_count}")
         return
 
     async def handle_loop(self):

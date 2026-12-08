@@ -210,7 +210,6 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                         generation_task.add_done_callback(remove_generation_task)
                     elif obj[0] == ObjType.ABORT:
                         group_req_id = obj[1]
-                        logger.warning(f"recv cmd aborted req id {group_req_id}")
                         generation_task = generation_tasks.get(group_req_id)
                         if generation_task is not None and not generation_task.done():
                             generation_task.cancel()

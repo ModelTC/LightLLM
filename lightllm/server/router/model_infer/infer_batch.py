@@ -421,15 +421,6 @@ class InferenceContext:
         finished_req_ids_set = set(finished_request_ids)
         self.infer_req_ids = [_id for _id in self.infer_req_ids if _id not in finished_req_ids_set]
 
-        if self.radix_cache is not None and len(self.infer_req_ids) == 0:
-            logger.debug(
-                f"free a batch state:\n"
-                f"radix refed token num {self.radix_cache.get_refed_tokens_num()}\n"
-                f"radix hold token num {self.radix_cache.get_tree_total_tokens_num()}\n"
-                f"KV allocator available tokens {self.att_state_manager.full_att_allocator.can_use_mem_size}\n"
-                f"KV allocator total tokens {self.att_state_manager.full_att_allocator.size}\n"
-            )
-
     def filter_reqs(self, finished_reqs: List["InferReq"]):
         if finished_reqs:
             self._filter([req.req_id for req in finished_reqs])
@@ -449,7 +440,6 @@ class InferenceContext:
                 req.paused = True
                 if is_master_in_dp:
                     req.shm_req.is_paused = True
-                    logger.debug(f"infer paused req id {req.req_id}")
 
             if free_token_index:
                 self.att_state_manager.full_att_allocator.free(torch.cat(free_token_index))
@@ -476,7 +466,6 @@ class InferenceContext:
                 req.paused = False
                 if is_master_in_dp:
                     req.shm_req.is_paused = False
-                    logger.debug(f"infer recover paused req id {req.req_id}")
                 can_alloc_token_num -= alloc_token_num
         return
 

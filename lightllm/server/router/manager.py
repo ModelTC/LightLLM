@@ -232,22 +232,6 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
             if self.running_batch is not None:
                 # 有运行请求时，5 秒打一次 batch 状态，并写 pause 指标。
                 if log_time_ready("router_running_batch_status", 5):
-                    for dp_index in range(self.dp_size_in_node):
-                        token_ratio1 = self.get_used_tokens(dp_index) / self.max_total_token_num
-                        token_ratio2 = (
-                            self.max_total_token_num - self.kv_capacity_reader.get_available_tokens(dp_index)
-                        ) / self.max_total_token_num
-                        d_i = dp_index
-                        estimated_peak_token_count = self.shared_token_load.get_estimated_peak_token_count(d_i)
-                        paused_req_num = self._get_paused_req_num_in_dp_index(dp_index=d_i)
-                        logger.debug(
-                            f"dp_i {d_i} current batch size: {len(self.running_batch.reqs)} \n"
-                            f"dp_i {d_i} paused req num: {paused_req_num} \n"
-                            f"dp_i {d_i} estimated_peak_token_count: {estimated_peak_token_count} \n"
-                            f"dp_i {d_i} token used ratio: {token_ratio1} not contain prompt cache tree unrefed token\n"
-                            f"dp_i {d_i} token used ratio: {token_ratio2} contain prompt cache tree unrefed token"
-                        )
-                        logger.debug(self.router_statics.log_str())
                     self.metric_client.gauge_set("lightllm_batch_pause_size", self._get_paused_req_num())
                 # pd decode mode need to update token_load more frequently
                 self.req_queue.update_token_load(self.running_batch, force_update=self.is_pd_decode_mode)
@@ -272,11 +256,6 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
                     self.metric_client.gauge_set("lightllm_batch_pause_size", 0.0)
                     self.metric_client.gauge_set("lightllm_queue_size", 0.0)
                     self.metric_client.gauge_set("lightllm_batch_current_max_tokens", 0.0)
-                    # 60s print once
-                    if log_time_ready("token_load_info", 60):
-                        for dp_i in range(self.dp_size_in_node):
-                            estimated_peak_token_count = self.shared_token_load.get_estimated_peak_token_count(dp_i)
-                            logger.debug(f"dp_i {dp_i} estimated_peak_token_count: {estimated_peak_token_count} \n")
 
             await asyncio.sleep(self._get_schedule_time_interval())
 
@@ -320,7 +299,6 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
             await asyncio.sleep(0.001)
         self.shm_reqs_io_buffer.write_obj(reqs)
         self.shm_reqs_io_buffer.set_ready()
-        logger.debug(f"Prefill Batch: {batch.simple_log()} \n")
         return
 
     async def _write_profiler_cmds(self):
@@ -435,8 +413,6 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
             req._router_pf_decode_kv_notified = False
             # 作用同 _router_aborted 类似
             req_group.append(req)
-
-            logger.debug(f"router recive req id {req.request_id} cost time {time.time() - req.start_time} s")
         self.req_queue.extend(req_group)
         self.send_to_detokenization.send_pyobj(group_req_indexes, protocol=pickle.HIGHEST_PROTOCOL)
         return
@@ -446,9 +422,6 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
         new_batch = self.req_queue.generate_new_batch(
             Batch.merge_two_batch(self.running_batch, self.schedule_new_batch)
         )
-
-        if new_batch is not None and len(new_batch.reqs) > 0:
-            logger.debug(f"generate new batch, {new_batch.simple_log()}")
 
         self.schedule_new_batch = Batch.merge_two_batch(self.schedule_new_batch, new_batch)
         return

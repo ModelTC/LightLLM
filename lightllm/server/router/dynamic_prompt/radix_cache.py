@@ -390,6 +390,7 @@ class RadixCache:
             if parent_node.is_leaf():
                 self.evict_tree_set.add(parent_node)
 
+        self.evicted_tokens_total = getattr(self, "evicted_tokens_total", 0) + num_evicted
         return
 
     def _try_merge(self, child_node: TreeNode) -> Optional[TreeNode]:

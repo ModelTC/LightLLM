@@ -68,7 +68,6 @@ class HttpPdNormalManagerHelper:
             req_status.raise_if_error()
 
             prompt_ids = prefill_prompt_ids_event.prompt_ids
-            logger.debug(f"group_request_id: {group_request_id} get prefill prompt ids len {len(prompt_ids)}")
 
             sampling_params.max_new_tokens = old_max_new_tokens
             decode_payload = pickle.dumps((ObjType.REQ, (prompt_ids, sampling_params, MultimodalParams())))

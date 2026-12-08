@@ -20,6 +20,46 @@ _PD_NODE_ROLE_MARKERS = {
     "decode": "D",
 }
 
+_NOISY_THIRD_PARTY_LOGGERS = (
+    "hypercorn",
+    "hypercorn.access",
+    "hypercorn.error",
+    "uvicorn",
+    "uvicorn.access",
+    "uvicorn.error",
+    "httpx",
+    "httpcore",
+    "urllib3",
+    "aiohttp",
+    "asyncio",
+    "rpyc",
+    "PIL",
+    "filelock",
+    "multipart",
+    "fsspec",
+    "triton",
+    "torch._dynamo",
+    "torch._inductor",
+    "zmq",
+    "websockets",
+    "huggingface_hub",
+    "transformers",
+    "openai",
+    "anthropic",
+)
+
+
+def clamp_third_party_loggers(level: int = logging.WARNING) -> None:
+    """Keep third-party libraries quiet even when LIGHTLLM_LOG_LEVEL=DEBUG."""
+    for name in _NOISY_THIRD_PARTY_LOGGERS:
+        third_party_logger = logging.getLogger(name)
+        third_party_logger.setLevel(level)
+        if name in ("hypercorn.access", "uvicorn.access"):
+            third_party_logger.disabled = True
+    py_root = logging.getLogger()
+    if py_root.level < level:
+        py_root.setLevel(level)
+
 
 def set_log_node_role(run_mode: str):
     """Add a P/D marker to logs and propagate it to child processes."""
@@ -79,6 +119,7 @@ def _setup_logger():
     # Setting this will avoid the message
     # being propagated to the parent logger.
     _root_logger.propagate = False
+    clamp_third_party_loggers()
 
 
 # The logger is initialized when the module is imported.

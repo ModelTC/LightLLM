@@ -984,6 +984,7 @@ class ModeBackend:
         t_prep0 = time.perf_counter() if tl is not None else 0.0
         rematch_ms = self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
         coalesce_deferred = 0
+        coalesce_wait_ms_max = 0.0
         ready_reqs = self.prefill_queue_strategy.reorder(
             ready_reqs,
             no_decode=no_decode,
@@ -1094,6 +1095,11 @@ class ModeBackend:
 
                 if self._should_defer_coalesced_follower(req_obj, inflight_leader_index, coalesce_now):
                     coalesce_deferred += 1
+                    start_t = getattr(req_obj, "_coalesce_start_time", None)
+                    if start_t is not None:
+                        wait_ms = max(0.0, (coalesce_now - start_t) * 1000.0)
+                        if wait_ms > coalesce_wait_ms_max:
+                            coalesce_wait_ms_max = wait_ms
                     continue
 
                 if adaptive_planner is not None:
@@ -1233,7 +1239,10 @@ class ModeBackend:
             prep_ms = max(0.0, (time.perf_counter() - t_prep0) * 1000.0 - rematch_ms)
             tl.record_phase("prepare_ms", prep_ms)
             if coalesce_deferred > 0:
-                tl.record_s1(coalesce_deferred=coalesce_deferred)
+                tl.record_s1(
+                    coalesce_deferred=coalesce_deferred,
+                    coalesce_wait_ms_max=coalesce_wait_ms_max,
+                )
         return prefill_reqs, decode_reqs, prefill_tokens
 
     def _report_prefill_first_last_chunk(self, req_obj: InferReq) -> None:
@@ -1264,10 +1273,6 @@ class ModeBackend:
             input_len=int(req_obj.shm_req.input_len),
         )
         self.pd_prefill_prompt_ids_push.send(message=reported)
-        self.logger.debug(
-            f"prefill-first stage=report-prefill-prompt-ids, group_request_id={reported.group_request_id}, "
-            f"shm_index={reported.shm_index}, input_len={reported.input_len}"
-        )
         return
 
     def _copy_req_token_indexes_to_gpu(self, run_reqs: List[InferReq]):

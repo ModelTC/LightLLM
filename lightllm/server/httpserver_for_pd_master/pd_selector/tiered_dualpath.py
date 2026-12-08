@@ -324,11 +324,6 @@ class TieredDualPathSelector(LoadBalancedCacheAwareSelector):
             raise ServerBusyError("Selected PD connection changed during cache lookup")
 
         d_node = self.decode_balancer.select_decode_node(self.decode_nodes, req_kv_tokens=prompt_tokens)
-        logger.debug(
-            f"TieredDualPathSelector: selected p_node={p_node.client_ip_port}, "
-            f"d_node={d_node.client_ip_port}, prompt_tokens={prompt_tokens}, "
-            f"hit_rate={selection_extra_info.estimated_cache_hit_rate:.3f}"
-        )
         return p_node, d_node, selection_extra_info
 
     async def select_decode_node(

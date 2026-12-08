@@ -143,7 +143,6 @@ class PdReportManager:
 
                 asyncio.create_task(drop_if_absent(master_id=master_id, queue=queue))
             queue.put_nowait(item)
-            logger.info(f"pd report queued {item[0].name} for master {master_id}: {status}")
 
     async def _watch_masters(self) -> None:
         """每 30 秒按当前 PD Master 列表对齐连接。

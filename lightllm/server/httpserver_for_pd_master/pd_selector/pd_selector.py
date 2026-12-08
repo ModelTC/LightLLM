@@ -243,12 +243,6 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
         else:
             d_node = self._importance_sampling(self.decode_nodes)
 
-        logger.debug(
-            f"LoadBalancedCacheAwareSelector: selected p_node={p_node.client_ip_port}, "
-            f"d_node={d_node.client_ip_port}, "
-            f"cache_last_insert_time={selection_extra_info.cache_last_insert_time}"
-        )
-
         return p_node, d_node, selection_extra_info
 
     async def select_decode_node(

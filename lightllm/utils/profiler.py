@@ -345,8 +345,12 @@ class PrefillTimeLog:
         self._pending_kv_trans_hits = 0
         self._pending_phases: dict[str, float] = {k: 0.0 for k in self.PHASE_KEYS}
         self._pending_coalesce_deferred = 0
+        self._pending_coalesce_wait_ms_max = 0.0
         self._pending_rematch_hits = 0
         self._pending_rematch_saved_toks = 0
+        self._last_radix_evicted_total: Optional[int] = None
+        self.slow_gap_ms = float(os.getenv("LIGHTLLM_PREFILL_SLOW_GAP_MS", "50.0"))
+        self.slow_gpu_ms = float(os.getenv("LIGHTLLM_PREFILL_SLOW_GPU_MS", "500.0"))
         self._cur_wall_start: Optional[float] = None
         self._cur_gap_ms = 0.0
         self._cur_step_period_ms = 0.0
@@ -377,9 +381,13 @@ class PrefillTimeLog:
         coalesce_deferred: int = 0,
         rematch_hits: int = 0,
         rematch_saved_toks: int = 0,
+        coalesce_wait_ms_max: float = 0.0,
     ) -> None:
+        wait_ms = max(0.0, float(coalesce_wait_ms_max))
         with self._lock:
             self._pending_coalesce_deferred += int(coalesce_deferred)
+            if wait_ms > self._pending_coalesce_wait_ms_max:
+                self._pending_coalesce_wait_ms_max = wait_ms
             self._pending_rematch_hits += int(rematch_hits)
             self._pending_rematch_saved_toks += int(rematch_saved_toks)
 
@@ -418,9 +426,11 @@ class PrefillTimeLog:
             for k in self.PHASE_KEYS:
                 self._pending_phases[k] = 0.0
             coalesce_deferred = self._pending_coalesce_deferred
+            coalesce_wait_ms_max = self._pending_coalesce_wait_ms_max
             rematch_hits = self._pending_rematch_hits
             rematch_saved_toks = self._pending_rematch_saved_toks
             self._pending_coalesce_deferred = 0
+            self._pending_coalesce_wait_ms_max = 0.0
             self._pending_rematch_hits = 0
             self._pending_rematch_saved_toks = 0
             ctx: dict[str, Any] = {
@@ -431,6 +441,7 @@ class PrefillTimeLog:
                 "kv_trans_hits": kv_trans_hits,
                 "phases": phases,
                 "coalesce_deferred": coalesce_deferred,
+                "coalesce_wait_ms_max": coalesce_wait_ms_max,
                 "rematch_hits": rematch_hits,
                 "rematch_saved_toks": rematch_saved_toks,
                 "dp_toks": dp_toks,
@@ -458,6 +469,9 @@ class PrefillTimeLog:
         requests: int,
         skip_decoder: bool = False,
         ctx: Optional[dict[str, Any]] = None,
+        radix_free_toks: Optional[int] = None,
+        radix_cached_toks: Optional[int] = None,
+        radix_evicted_total: Optional[int] = None,
     ) -> Optional[dict[str, Any]]:
         now = time.perf_counter()
         with self._lock:
@@ -471,6 +485,7 @@ class PrefillTimeLog:
                 kv_trans_hits = active_ctx["kv_trans_hits"]
                 phases = dict(active_ctx.get("phases", {k: 0.0 for k in self.PHASE_KEYS}))
                 coalesce_deferred = int(active_ctx.get("coalesce_deferred", 0))
+                coalesce_wait_ms_max = float(active_ctx.get("coalesce_wait_ms_max", 0.0))
                 rematch_hits = int(active_ctx.get("rematch_hits", 0))
                 rematch_saved_toks = int(active_ctx.get("rematch_saved_toks", 0))
                 events = active_ctx["events"]
@@ -489,14 +504,25 @@ class PrefillTimeLog:
                 for k in self.PHASE_KEYS:
                     self._pending_phases[k] = 0.0
                 coalesce_deferred = self._pending_coalesce_deferred
+                coalesce_wait_ms_max = self._pending_coalesce_wait_ms_max
                 rematch_hits = self._pending_rematch_hits
                 rematch_saved_toks = self._pending_rematch_saved_toks
                 self._pending_coalesce_deferred = 0
+                self._pending_coalesce_wait_ms_max = 0.0
                 self._pending_rematch_hits = 0
                 self._pending_rematch_saved_toks = 0
                 events = self._cur_events
                 dp_toks = list(self._cur_dp_toks)
             self._last_end = now
+
+            radix_evicted_delta: Optional[int] = None
+            if radix_evicted_total is not None:
+                cur_evicted = int(radix_evicted_total)
+                if self._last_radix_evicted_total is None:
+                    radix_evicted_delta = 0
+                else:
+                    radix_evicted_delta = max(0, cur_evicted - self._last_radix_evicted_total)
+                self._last_radix_evicted_total = cur_evicted
 
             if self.rank != 0:
                 return None
@@ -529,6 +555,7 @@ class PrefillTimeLog:
                 "kv_trans_ms": kv_trans_ms,
                 "kv_trans_hits": kv_trans_hits,
                 "coalesce_deferred": coalesce_deferred,
+                "coalesce_wait_ms_max": coalesce_wait_ms_max,
                 "rematch_hits": rematch_hits,
                 "rematch_saved_toks": rematch_saved_toks,
                 "dp_toks_mean": dp_mean,
@@ -540,6 +567,50 @@ class PrefillTimeLog:
             }
             for k in self.PHASE_KEYS:
                 sample[k] = phases.get(k, 0.0)
+
+            is_slow_gap = gap_ms > self.slow_gap_ms
+            is_slow_gpu = gpu_total_ms is not None and gpu_total_ms > self.slow_gpu_ms
+            if is_slow_gap or is_slow_gpu:
+                phase_candidates = {k: round(phases.get(k, 0.0), 2) for k in self.PHASE_KEYS}
+                if kv_trans_ms > 0.0:
+                    phase_candidates["kv_trans_ms"] = round(kv_trans_ms, 2)
+                attributed_sum = sum(phases.get(k, 0.0) for k in self.PHASE_KEYS)
+                unattributed_ms = round(max(0.0, gap_ms - attributed_sum), 2)
+                if is_slow_gpu and (not is_slow_gap or (gpu_total_ms or 0.0) >= gap_ms):
+                    dominant_phase = "gpu_ms"
+                    dominant_phase_ms = round(gpu_total_ms, 2)
+                else:
+                    best_phase, best_val = max(phase_candidates.items(), key=lambda kv: kv[1])
+                    if unattributed_ms > best_val:
+                        dominant_phase = "unattributed_gap_ms"
+                        dominant_phase_ms = unattributed_ms
+                    else:
+                        dominant_phase = best_phase
+                        dominant_phase_ms = best_val
+                reason = "gap+gpu" if (is_slow_gap and is_slow_gpu) else ("gap" if is_slow_gap else "gpu")
+                slow_payload = {
+                    "rank": self.rank,
+                    "step": self.steps,
+                    "reason": reason,
+                    "dominant_phase": dominant_phase,
+                    "dominant_phase_ms": dominant_phase_ms,
+                    "gap_ms": round(gap_ms, 2),
+                    "gpu_ms": round(gpu_total_ms, 2) if gpu_total_ms is not None else None,
+                    "forward_ms": round(forward_ms, 2) if forward_ms is not None else None,
+                    "dspark_ms": round(dspark_ms, 2) if dspark_ms is not None else None,
+                    "dp_toks_per_rank": dp_toks,
+                    "reqs": int(requests),
+                    "kv_trans_hits": int(kv_trans_hits),
+                    "kv_trans_ms": round(kv_trans_ms, 2),
+                    "skip_decoder": bool(skip_decoder),
+                    "radix_free_toks": radix_free_toks,
+                    "radix_cached_toks": radix_cached_toks,
+                    "radix_evicted_delta": radix_evicted_delta,
+                    "coalesce_wait_ms_max": round(coalesce_wait_ms_max, 2),
+                    "phases": phase_candidates,
+                }
+                logger.debug("prefill_slow_step %s", json.dumps(slow_payload, separators=(",", ":")))
+
             self.samples.append(sample)
             if len(self.samples) < self.every:
                 return None
@@ -570,6 +641,7 @@ class PrefillTimeLog:
                 "reqs_mean": round(sum(r["reqs"] for r in self.samples) / n, 2),
                 "skip_decoder_pct": round(100.0 * sum(r["skip_decoder"] for r in self.samples) / n, 1),
                 "coalesce_deferred": int(sum(r["coalesce_deferred"] for r in self.samples)),
+                "coalesce_wait_ms_max": round(max(r["coalesce_wait_ms_max"] for r in self.samples), 2),
                 "rematch_hits": int(sum(r["rematch_hits"] for r in self.samples)),
                 "rematch_saved_toks": int(sum(r["rematch_saved_toks"] for r in self.samples)),
             }
