@@ -400,17 +400,13 @@ class TpPartBaseModel:
 
     def _init_rope(self, **kwargs):
         """Build per-layer-type RoPE ops into ``self.ropes`` and bind ``layer.rope``."""
-        kwargs.setdefault("config", self.config)
+        config = kwargs.setdefault("config", self.config)
         kwargs.setdefault("head_dim", self.head_dim_)
+        kwargs.setdefault("max_position", max(self.max_seq_length, config.get("max_position_embeddings", 0)))
         if self.is_mtp_draft_model:
+            kwargs.setdefault("layer_types", ["full_attention"] * len(self.layers_infer))
             kwargs.setdefault("shared_ropes", self.main_model.ropes)
-        self.ropes = init_model_ropes(
-            self.layers_infer,
-            max_seq_length=self.max_seq_length,
-            dtype=self.data_type,
-            is_draft=self.is_mtp_draft_model,
-            **kwargs,
-        )
+        self.ropes = init_model_ropes(self.layers_infer, dtype=self.data_type, **kwargs)
 
     def _init_custom(self):
         pass

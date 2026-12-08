@@ -24,8 +24,9 @@ from lightllm.common.basemodel.attention import (
     get_decode_att_backend_class,
     BaseAttBackend,
 )
+from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.utils.log_utils import init_logger
-from lightllm.common.rope import MultiAxisRope, build_rope
+from lightllm.common.rope import MultiAxisRope, Rope, RopeSpec
 
 
 logger = init_logger(__name__)
@@ -35,18 +36,20 @@ class NeoModelBase:
     # Neo rotates the first half of each head with the temporal position and the two quarters of the
     # second half with the height and width positions; height and width share one table.
     def _init_rope(self, device: str = "cuda"):
-        temporal = build_rope(
-            self.config,
-            head_dim=self.head_dim_ // 2,
-            max_seq_length=self.max_seq_length,
+        max_pos = max(self.max_seq_length, self.config.get("max_position_embeddings", 0))
+        ntk_alpha = get_rope_ntk_alpha()
+        temporal = Rope.build(
+            RopeSpec.from_hf_config(
+                self.config, head_dim=self.head_dim_ // 2, max_position=max_pos, ntk_alpha=ntk_alpha
+            ),
             dtype=self.data_type,
             device=device,
         )
         hw_config = dict(self.config, rope_theta=self.config.get("rope_theta_hw", 10000.0))
-        spatial = build_rope(
-            hw_config,
-            head_dim=self.head_dim_ // 4,
-            max_seq_length=self.max_seq_length,
+        spatial = Rope.build(
+            RopeSpec.from_hf_config(
+                hw_config, head_dim=self.head_dim_ // 4, max_position=max_pos, ntk_alpha=ntk_alpha
+            ),
             dtype=self.data_type,
             device=device,
         )

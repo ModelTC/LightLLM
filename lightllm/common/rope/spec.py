@@ -101,6 +101,9 @@ class RopeSpec:
         max_position: int,
         layer_type: Optional[str] = None,
         ntk_alpha: float = 1.0,
+        is_neox_style: bool = True,
+        mrope_interleaved: Optional[bool] = None,
+        default_mrope_section: Optional[Tuple[int, ...]] = None,
     ) -> "RopeSpec":
         """Builds the spec of one layer type from an HF-style config dict.
 
@@ -157,6 +160,10 @@ class RopeSpec:
             extra["partial_rotary_factor"] = partial
 
         mrope_section = params.get("mrope_section")
+        resolved_section = _freeze(mrope_section) if mrope_section is not None else default_mrope_section
+        resolved_interleaved = (
+            bool(params.get("mrope_interleaved", False)) if mrope_interleaved is None else mrope_interleaved
+        )
         return cls(
             head_dim=head_dim,
             rotary_dim=rotary_dim,
@@ -167,8 +174,9 @@ class RopeSpec:
                 factor=factor,
                 params=tuple(sorted((k, _freeze(v)) for k, v in extra.items())),
             ),
-            mrope_section=_freeze(mrope_section) if mrope_section is not None else None,
-            mrope_interleaved=bool(params.get("mrope_interleaved", False)),
+            is_neox_style=is_neox_style,
+            mrope_section=resolved_section,
+            mrope_interleaved=resolved_interleaved,
         )
 
 
