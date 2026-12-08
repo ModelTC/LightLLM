@@ -192,23 +192,29 @@ def test_cancelled_update_waits_for_the_client_lock_and_still_executes(monkeypat
     assert _query(state, node.connection_key)[node.connection_key] == (10, 1)
 
 
-def test_rpc_failure_terminates_the_worker(monkeypatch):
-    monkeypatch.setattr(pd_node_stats_client, "unix_connect", Mock())
-    terminate = Mock()
-    monkeypatch.setattr(pd_node_stats_client.os, "kill", terminate)
+def test_rpc_failure_falls_back_gracefully_without_terminating_worker(monkeypatch):
+    conn = Mock()
+    monkeypatch.setattr(pd_node_stats_client, "unix_connect", Mock(return_value=conn))
     client = _remote_client()
     client._add_dispatched_info = Mock(side_effect=ConnectionError("connection lost"))
 
-    with pytest.raises(ConnectionError, match="connection lost"):
-        asyncio.run(client.add_dispatched_info(p_node=_node(), chars=10, req_num=1))
+    asyncio.run(client.add_dispatched_info(p_node=_node(), chars=10, req_num=1))
 
-    terminate.assert_called_once_with(os.getpid(), signal.SIGTERM)
+    assert client.connection is None
+    conn.close.assert_called_once()
+    assert client._next_reconnect_time > 0.0
+
+    # update_dispatched_info preserves existing local counts when RPC fails.
+    node = _node()
+    node.dispatched_prompt_chars = 77
+    node.dispatched_req_num = 3
+    asyncio.run(client.update_dispatched_info([node]))
+    assert _counts(node) == (77, 3)
 
 
-def test_rpc_failure_after_cancellation_still_terminates_the_worker(monkeypatch):
-    monkeypatch.setattr(pd_node_stats_client, "unix_connect", Mock())
-    terminate = Mock()
-    monkeypatch.setattr(pd_node_stats_client.os, "kill", terminate)
+def test_rpc_failure_after_cancellation_resets_connection_without_terminating(monkeypatch):
+    conn = Mock()
+    monkeypatch.setattr(pd_node_stats_client, "unix_connect", Mock(return_value=conn))
     client = _remote_client()
     client._add_dispatched_info = Mock(side_effect=ConnectionError("connection lost"))
 
@@ -219,11 +225,11 @@ def test_rpc_failure_after_cancellation_still_terminates_the_worker(monkeypatch)
         task.cancel()
         await asyncio.sleep(0)
         client.async_lock.release()
-        with pytest.raises(ConnectionError, match="connection lost"):
-            await task
+        await task
 
     asyncio.run(run())
-    terminate.assert_called_once_with(os.getpid(), signal.SIGTERM)
+    assert client.connection is None
+    conn.close.assert_called_once()
 
 
 @pytest.fixture

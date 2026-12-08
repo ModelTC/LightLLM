@@ -77,6 +77,7 @@ class ModeBackend:
         self.spec_engine = None
         self.decode_timelog = None
         self.prefill_timelog = None
+        self.yoco_phase_batcher = None
 
         # 控制 _get_classed_reqs 分类的参数变量，不同的 backend 具有可能需要不同的分类运行条件。
         self.classed_req_no_decode = False
@@ -268,6 +269,9 @@ class ModeBackend:
                 rank=get_global_rank(),
                 dp_size=self.dp_size,
             )
+        from lightllm.server.router.model_infer.mode_backend.yoco_phase_batcher import create_yoco_phase_batcher
+
+        self.yoco_phase_batcher = create_yoco_phase_batcher(self)
 
         # 用于在多节点tp模式下协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
         if self.is_multinode_tp:
@@ -874,6 +878,7 @@ class ModeBackend:
         strict_prefill: bool = False,
         recover_paused: bool = False,
         leased_req_indices: frozenset[int] = frozenset(),
+        encoder_only_prefill: bool = False,
     ) -> Tuple[List[InferReq], List[InferReq], int]:
         """按队列策略选择本轮可执行的请求，并为其分配 KV cache。
 
@@ -1017,6 +1022,9 @@ class ModeBackend:
 
                 # 折叠时 KV 长度先更新，首 token 的后处理可能尚未完成。
                 if self.args.run_mode == "prefill" and req_obj.cur_kv_len == req_obj.shm_req.input_len:
+                    continue
+
+                if encoder_only_prefill and req_obj.get_chuncked_input_token_len() >= req_obj.get_cur_total_len():
                     continue
 
                 if self._should_defer_coalesced_follower(req_obj, inflight_leader_index, coalesce_now):

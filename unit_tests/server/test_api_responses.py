@@ -316,3 +316,53 @@ def test_invalid_reasoning_effort_is_rejected():
 def test_automatic_truncation_is_rejected():
     with pytest.raises(ValueError, match="truncation"):
         _responses_to_chat_request({"input": "hi", "truncation": "auto"})
+
+
+def test_streamed_reasoning_emits_content_part_added_and_done():
+    events = _collect_events(
+        {"choices": [{"delta": {"reasoning_content": "step 1"}}]},
+        {"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}]},
+    )
+    types = [e["type"] for e in events]
+    assert types == [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.reasoning_text.delta",
+        "response.reasoning_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.completed",
+    ]
+    assert events[2]["item"]["content"] == []
+    assert events[3]["part"] == {"type": "reasoning_text", "text": ""}
+    assert events[6]["part"] == {"type": "reasoning_text", "text": "step 1"}
+
+
+def test_streamed_reasoning_summary_emits_summary_part_events():
+    async def collect():
+        return [
+            event
+            async for event in _openai_sse_to_responses_events(
+                _chunks(
+                    {"choices": [{"delta": {"reasoning_content": "brief"}}]},
+                    {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
+                ),
+                {"input": "hi", "reasoning": {"summary": "auto"}},
+            )
+        ]
+
+    events = [json.loads(e.decode().split("data: ", 1)[1]) for e in asyncio.run(collect())]
+    types = [e["type"] for e in events]
+    assert "response.reasoning_summary_part.added" in types
+    assert "response.reasoning_summary_text.delta" in types
+    assert "response.reasoning_summary_text.done" in types
+    assert "response.reasoning_summary_part.done" in types
+

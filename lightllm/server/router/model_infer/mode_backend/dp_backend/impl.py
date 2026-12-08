@@ -184,8 +184,10 @@ class DPChunkedPrefillBackend(ModeBackend):
         transfer_tasks = self.dp_kv_shared_module.build_shared_kv_trans_tasks(
             reqs=infer_reqs, req_dp_ranks=req_dp_ranks
         )
-        if transfer_tasks and self.support_overlap and torch.cuda.is_available():
-            # Fence peer GPUs' overlap_stream before cross-GPU P2P reads.
+        if self.support_overlap and torch.cuda.is_available():
+            # Fence every peer GPU's overlap_stream unconditionally across all ranks
+            # before any rank starts cross-GPU P2P reads in kv_trans (transfer_tasks
+            # is per-rank, so gating dist.barrier on transfer_tasks deadlocks).
             g_infer_context.get_overlap_stream().synchronize()
             import torch.distributed as dist
 
@@ -253,11 +255,29 @@ class DPChunkedPrefillBackend(ModeBackend):
 
                 self._try_read_new_reqs()
 
+                encoder_only_prefill = False
+                if self.yoco_phase_batcher is not None:
+                    from lightllm.distributed import dist_group_manager
+
+                    local_inter, local_final = self.yoco_phase_batcher.classify_local_ready_reqs(
+                        g_infer_context.requests_mapping,
+                        g_infer_context.infer_req_ids,
+                        no_decode=self.classed_req_no_decode,
+                        strict_prefill=self.classed_req_strict_prefill,
+                    )
+                    encoder_only_prefill = self.yoco_phase_batcher.select_encoder_only(
+                        local_has_intermediate=local_inter,
+                        local_has_final=local_final,
+                        dp_control_group=dist_group_manager.dp_control_group,
+                        is_master_in_dp=self.is_master_in_dp,
+                    )
+
                 prefill_reqs, decode_reqs, prefill_tokens = self._get_classed_reqs(
                     no_decode=self.classed_req_no_decode,
                     strict_prefill=self.classed_req_strict_prefill,
                     recover_paused=self.control_state_machine.try_recover_paused_reqs(),
                     leased_req_indices=leased_req_indices,
+                    encoder_only_prefill=encoder_only_prefill,
                 )
 
                 is_dynamic_queue = self.queue_dspark_target and getattr(

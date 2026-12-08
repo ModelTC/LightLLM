@@ -374,6 +374,7 @@ async def _openai_sse_to_responses_events(
 
     ids = _new_ids()
     response = _response_envelope(body, ids["response"], int(time.time()))
+    wants_summary = bool((body.get("reasoning") or {}).get("summary"))
 
     yield event("response.created", {"response": response})
     yield event("response.in_progress", {"response": response})
@@ -406,15 +407,45 @@ async def _openai_sse_to_responses_events(
                 },
             )
         elif kind == "reasoning":
-            yield event(
-                "response.reasoning_text.done",
-                {
-                    "item_id": item["id"],
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "text": item["content"][0]["text"],
-                },
-            )
+            text = item["summary"][0]["text"] if wants_summary else item["content"][0]["text"]
+            if wants_summary:
+                yield event(
+                    "response.reasoning_summary_text.done",
+                    {
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "summary_index": 0,
+                        "text": text,
+                    },
+                )
+                yield event(
+                    "response.reasoning_summary_part.done",
+                    {
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "summary_index": 0,
+                        "part": {"type": "summary_text", "text": text},
+                    },
+                )
+            else:
+                yield event(
+                    "response.reasoning_text.done",
+                    {
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "text": text,
+                    },
+                )
+                yield event(
+                    "response.content_part.done",
+                    {
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "part": {"type": "reasoning_text", "text": text},
+                    },
+                )
         elif kind == "function_call":
             yield event(
                 "response.function_call_arguments.done",
@@ -434,7 +465,12 @@ async def _openai_sse_to_responses_events(
         yield from close_current()
         output_index += 1
         current = (kind, item)
-        added_item = {**item, "content": []} if kind == "message" else item
+        if kind == "message":
+            added_item = {**item, "content": []}
+        elif kind == "reasoning":
+            added_item = {**item, "summary": [], "content": []}
+        else:
+            added_item = item
         yield event("response.output_item.added", {"output_index": output_index, "item": added_item})
         if kind == "message":
             yield event(
@@ -446,6 +482,27 @@ async def _openai_sse_to_responses_events(
                     "part": {"type": "output_text", "text": "", "annotations": []},
                 },
             )
+        elif kind == "reasoning":
+            if wants_summary:
+                yield event(
+                    "response.reasoning_summary_part.added",
+                    {
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "summary_index": 0,
+                        "part": {"type": "summary_text", "text": ""},
+                    },
+                )
+            else:
+                yield event(
+                    "response.content_part.added",
+                    {
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "part": {"type": "reasoning_text", "text": ""},
+                    },
+                )
 
     async for raw_chunk in openai_body_iterator:
         if not raw_chunk:
@@ -485,23 +542,35 @@ async def _openai_sse_to_responses_events(
                     item = {
                         "type": "reasoning",
                         "id": f"rs_{uuid.uuid4().hex}",
-                        "summary": [],
-                        "content": [{"type": "reasoning_text", "text": ""}],
+                        "summary": [{"type": "summary_text", "text": ""}] if wants_summary else [],
+                        "content": [] if wants_summary else [{"type": "reasoning_text", "text": ""}],
                         "status": "in_progress",
                     }
                     for e in open_item("reasoning", item):
                         yield e
                 item = current[1]
-                item["content"][0]["text"] += reasoning_piece
-                yield event(
-                    "response.reasoning_text.delta",
-                    {
-                        "item_id": item["id"],
-                        "output_index": output_index,
-                        "content_index": 0,
-                        "delta": reasoning_piece,
-                    },
-                )
+                if wants_summary:
+                    item["summary"][0]["text"] += reasoning_piece
+                    yield event(
+                        "response.reasoning_summary_text.delta",
+                        {
+                            "item_id": item["id"],
+                            "output_index": output_index,
+                            "summary_index": 0,
+                            "delta": reasoning_piece,
+                        },
+                    )
+                else:
+                    item["content"][0]["text"] += reasoning_piece
+                    yield event(
+                        "response.reasoning_text.delta",
+                        {
+                            "item_id": item["id"],
+                            "output_index": output_index,
+                            "content_index": 0,
+                            "delta": reasoning_piece,
+                        },
+                    )
 
             content_piece = delta.get("content")
             if content_piece:

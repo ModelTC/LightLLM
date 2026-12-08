@@ -246,7 +246,7 @@ class ChatCompletionRequest(BaseModel):
     parallel_tool_calls: Optional[bool] = True
 
     # OpenAI parameters for reasoning and others
-    thinking: Optional[Union[ThinkingConfig, bool, Dict[str, Any]]] = None
+    thinking: Optional[Union[ThinkingConfig, Annotated[bool, Field(strict=True)], Dict[str, Any]]] = None
     enable_thinking: Optional[bool] = None
     reasoning_effort: Optional[
         Union[
@@ -304,30 +304,35 @@ class ChatCompletionRequest(BaseModel):
     def sync_thinking_chat_template_kwargs(self):
         """Use one explicit switch for both prompt rendering and reasoning parsing."""
         kwargs = self.chat_template_kwargs or {}
-        enabled: Optional[bool] = None
+        top_enabled: Optional[bool] = None
         if isinstance(self.thinking, ThinkingConfig):
-            enabled = self.thinking.type == "enabled"
+            top_enabled = self.thinking.type == "enabled"
         elif isinstance(self.thinking, bool):
-            enabled = self.thinking
+            top_enabled = self.thinking
         elif isinstance(self.thinking, dict):
             ttype = self.thinking.get("type")
             if ttype in ("enabled", "disabled", "adaptive"):
-                enabled = ttype != "disabled"
+                top_enabled = ttype != "disabled"
             else:
                 raise ValueError(f"Unsupported thinking.type: {ttype!r}")
         if self.enable_thinking is not None:
-            if enabled is not None and self.enable_thinking != enabled:
+            if top_enabled is not None and self.enable_thinking != top_enabled:
                 raise ValueError("Explicit thinking settings must agree")
-            enabled = self.enable_thinking
+            top_enabled = self.enable_thinking
+
+        kwargs_enabled: Optional[bool] = None
         for key in ("thinking", "enable_thinking"):
             if key in kwargs:
                 value = kwargs[key]
                 if not isinstance(value, bool):
                     raise ValueError(f"chat_template_kwargs.{key} must be a boolean")
-                if enabled is not None and value != enabled:
+                if kwargs_enabled is not None and value != kwargs_enabled:
                     raise ValueError("Explicit thinking settings must agree")
-                enabled = value
+                kwargs_enabled = value
 
+        # Top-level explicit thinking/enable_thinking overrides chat_template_kwargs defaults
+        # (matching production OpenAI/TokenHub client adapters that inject default template kwargs).
+        enabled = top_enabled if top_enabled is not None else kwargs_enabled
         if enabled is None and self.reasoning_effort is not None:
             enabled = self.reasoning_effort != "none"
         if enabled is not None:

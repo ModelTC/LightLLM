@@ -55,7 +55,7 @@ def chat_service(monkeypatch):
         ({"thinking": {}}, "thinking"),
         ({"chat_template_kwargs": {"enable_thinking": "false"}}, "boolean"),
         ({"chat_template_kwargs": {"thinking": True, "enable_thinking": False}}, "agree"),
-        ({"thinking": {"type": "disabled"}, "chat_template_kwargs": {"thinking": True}}, "agree"),
+        ({"thinking": {"type": "disabled"}, "enable_thinking": True}, "agree"),
         ({"n": 9}, "8"),
     ],
 )
@@ -93,6 +93,33 @@ def test_disabled_thinking_returns_content(chat_service, stream, effort):
         messages = [response.json()["choices"][0]["message"]]
     assert "".join(message.get("content") or "" for message in messages) == "OK"
     assert all(not message.get("reasoning") and not message.get("reasoning_content") for message in messages)
+
+
+def test_top_level_thinking_overrides_chat_template_kwargs_default(chat_service):
+    client, encoder, _ = chat_service
+    # Matches production TokenHub payload: top-level thinking overrides legacy template default.
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "enabled"},
+            "reasoning_effort": "medium",
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert encoder.call_args.kwargs["thinking_mode"] == "thinking"
+
+    response_off = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "disabled"},
+            "chat_template_kwargs": {"thinking": True},
+        },
+    )
+    assert response_off.status_code == 200, response_off.text
+    assert encoder.call_args.kwargs["thinking_mode"] == "chat"
 
 
 def test_explicit_thinking_preserves_other_template_options(chat_service):
