@@ -32,9 +32,13 @@ from lightllm.models.llama.yarn_rotary_utils import (
     find_correction_range,
     linear_ramp_mask,
 )
-from lightllm.utils.envs_utils import get_env_start_args, get_redundancy_expert_num
+from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 from lightllm.distributed.communication_op import dist_group_manager
+from lightllm.common.eplb_utils import (
+    EPLB_MAX_STAGING_DEPTH,
+    extract_eplb_expert_tensors,
+)
 
 if TYPE_CHECKING:
     from easydict import EasyDict
@@ -90,9 +94,50 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         if self.args.enable_ep_moe:
             if self.args.enable_tpsp_mix_mode and self.tp_world_size_ > 1:
                 raise ValueError("DeepSeek-V4 EP with TP-SP is not supported: FFN and mHC token layouts differ")
-            if get_redundancy_expert_num():
-                raise ValueError("DeepSeek-V4 preselected MoE routing does not yet support redundant experts")
         return
+
+    def _get_post_profile_memory_reservations(self):
+        """Only buffers which are not yet visible to cuda.mem_get_info()."""
+        weights = self._get_eplb_weights()
+        staging = _get_eplb_staging_nbytes(weights)
+        sampling = _get_eplb_sampling_peak_nbytes(weights)
+        return {name: value for name, value in (("eplb_staging", staging), ("eplb_sampling", sampling)) if value}
+
+    def _get_eplb_weights(self, include_static_decode: bool = False):
+        if self.is_mtp_draft_model:
+            return []
+        if not self.args.enable_prefill_eplb and not include_static_decode:
+            return []
+        weights = []
+        seen = set()
+        for layer_weight in self.trans_layers_weight:
+            experts = getattr(layer_weight, "experts", None)
+            if experts is None:
+                experts = getattr(layer_weight, "experts_", None)
+            state = getattr(experts, "expert_parallel_state", None)
+            eplb = getattr(state, "eplb", None)
+            if eplb is None or id(experts) in seen:
+                continue
+            if not include_static_decode and getattr(eplb, "enable_decode", False):
+                continue
+            seen.add(id(experts))
+            weights.append(experts)
+        return weights
+
+    def get_mtp_profile_weight_exclusion(self):
+        """Rows present only in target EPLB; the DSpark draft disables EPLB."""
+        total = 0
+        seen = set()
+        for experts in self._get_eplb_weights(include_static_decode=True):
+            eplb = experts.expert_parallel_state.eplb
+            redundant = eplb.num_redundant_experts_per_rank
+            for _, tensor in extract_eplb_expert_tensors(experts):
+                key = (tensor.data_ptr(), tensor.numel(), tensor.element_size())
+                if key in seen:
+                    continue
+                seen.add(key)
+                total += redundant * tensor[0].numel() * tensor.element_size()
+        return total
 
     @classmethod
     def create_full_att_states(
@@ -344,3 +389,43 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
 
 class DeepseekV4VisionTpPartModel(DeepseekV4TpPartModel):
     has_vision = True
+
+
+def _get_eplb_staging_nbytes(weights) -> int:
+    """Owned bytes for NIXL's reusable staging rows, excluding live expert weights."""
+    if not weights:
+        return 0
+    depth = min(EPLB_MAX_STAGING_DEPTH, len(weights))
+    redundant = weights[0].expert_parallel_state.eplb.num_redundant_experts_per_rank
+    one_row_nbytes = sum(
+        tensor[0].numel() * tensor.element_size() for _, tensor in extract_eplb_expert_tensors(weights[0])
+    )
+    return depth * redundant * one_row_nbytes
+
+
+def _get_eplb_sampling_peak_nbytes(weights) -> int:
+    """Peak temporary bytes of EPLB sample collection, excluding route counters.
+
+    _collect_local_samples keeps stack(counters), index_select output and index
+    temporaries live together. Counters are persistent state and intentionally
+    excluded. CUDA allocator rounding is represented by 512-byte alignment.
+    """
+    counters = []
+    seen = set()
+    for weight in weights:
+        state = getattr(weight, "expert_parallel_state", None)
+        eplb = getattr(state, "eplb", None)
+        counter = getattr(eplb, "route_counter", None)
+        if counter is None or id(counter) in seen:
+            continue
+        seen.add(id(counter))
+        counters.append(counter)
+    if not counters:
+        return 0
+    first = counters[0]
+    if any(tuple(counter.shape) != tuple(first.shape) or counter.dtype != first.dtype for counter in counters):
+        raise ValueError("EPLB route counters must have identical shape and dtype")
+    align = lambda value: (value + 511) // 512 * 512
+    stack_bytes = align(len(counters) * first.numel() * first.element_size())
+    index_temp_bytes = align(first.shape[0] * 8)
+    return 2 * stack_bytes + index_temp_bytes

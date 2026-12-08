@@ -3,7 +3,10 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 import triton
-import flash_mla as flashmla
+try:
+    import flash_mla as flashmla
+except ImportError:
+    flashmla = None
 
 from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowState
 from lightllm.common.attention_state.full_att.compressed_att.compressed_att_state import CompressedAttentionState

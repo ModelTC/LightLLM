@@ -28,7 +28,6 @@ from lightllm.utils.device_utils import has_nvlink
 from lightllm.utils.envs_utils import (
     get_env_start_args,
     get_deepep_num_max_dispatch_tokens_per_rank,
-    get_redundancy_expert_num,
 )
 from lightllm.utils.dist_utils import (
     get_global_world_size,
@@ -155,6 +154,7 @@ def _resolve_deepep_prefill_num_sms(
 class DistributeGroupManager:
     def __init__(self):
         self.groups = []
+        self.ep_balance_monitor_group = None
         self.ep_buffer = None
         self.ep_mega_moe_buffer = None
         self.ep_num_sms = None
@@ -172,6 +172,14 @@ class DistributeGroupManager:
             if not args.disable_flashinfer_allreduce:
                 group.init_flashinfer_reduce()
             self.groups.append(group)
+        if (
+            getattr(args, "enable_ep_moe", False)
+            and not getattr(args, "disable_ep_balance_monitor", False)
+            and getattr(args, "run_mode", "normal") != "decode"
+            and not getattr(args, "enable_prefill_cudagraph", False)
+            and not is_sm100_gpu()
+        ):
+            self.ep_balance_monitor_group = dist.new_group(ranks=list(range(get_global_world_size())), backend="gloo")
         return
 
     def get_default_group(self) -> CustomProcessGroup:
@@ -247,8 +255,25 @@ class DistributeGroupManager:
         )
         self.ll_num_tokens = num_max_dispatch_tokens_per_rank
         self.ll_hidden = hidden_size
-        self.ll_num_experts = n_routed_experts + get_redundancy_expert_num() * global_world_size
         args = get_env_start_args()
+        from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.static_decode_eplb import (
+            get_decode_static_eplb_num_redundant_experts_per_rank,
+        )
+
+        total_redundant_experts = (
+            args.eplb_num_redundant_experts_per_rank * global_world_size if args.enable_prefill_eplb else 0
+        )
+        total_decode_redundant_experts = (
+            get_decode_static_eplb_num_redundant_experts_per_rank(
+                args,
+                num_logical_experts=n_routed_experts,
+                world_size=global_world_size,
+            )
+            * global_world_size
+        )
+        self.ll_prefill_num_experts = n_routed_experts + total_redundant_experts
+        self.ll_decode_num_experts = n_routed_experts + total_decode_redundant_experts
+        self.ll_num_experts = max(self.ll_prefill_num_experts, self.ll_decode_num_experts)
         prefer_overlap_with_compute = _should_prefer_deepep_overlap(args, ep_decode_use_v2=True)
         elastic_kwargs = dict(
             num_max_tokens_per_rank=self.ll_num_tokens,

@@ -13,6 +13,9 @@ from lightllm.server.router.model_infer.infer_batch import InferReq, InferReqUpd
 from lightllm.server.router.model_infer.req_token_index import ReqTokenIndex
 from lightllm.server.router.token_load import TokenLoad
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
+from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.expert_parallel_state import (
+    disable_eplb_model_init,
+)
 from lightllm.common.cuda_wrapper import cuda_memcpy_pinned_h2d_batch_async
 from lightllm.common.basemodel.logprobs_manager import PromptLogprobsCaptureManager
 from lightllm.common.basemodel.moe_route_info_manager import MoeRouteInfoManager
@@ -176,8 +179,14 @@ class ModeBackend:
         with self.model.torch_memory_saver.region(tag=MemoryTag.KV_CACHE):
             manager.finish_state_registration()
             manager.load_full_att_calibration(args=self.model.args)
+            extra_reserved_bytes = sum(
+                sum(item._get_post_profile_memory_reservations().values()) for item in models
+            )
             manager.initialize_storage(
-                self.model.args, token_capacity=self.model.max_total_token_num, mem_fraction=self.model.mem_fraction
+                self.model.args,
+                token_capacity=self.model.max_total_token_num,
+                mem_fraction=self.model.mem_fraction,
+                extra_reserved_bytes=extra_reserved_bytes,
             )
         for item in models:
             item.init_runtime()
@@ -302,6 +311,12 @@ class ModeBackend:
         prof_mode = self.args.enable_profiling
         self.profiler = ProcessProfiler(mode=prof_mode, name=prof_name, use_multi_thread=True) if prof_mode else None
 
+        if self.args.enable_prefill_eplb:
+            from lightllm.server.router.model_infer.mode_backend.eplb_manager import EPLBManager
+
+            self.model.eplb_manager = EPLBManager(self.model)
+            dist.barrier()
+
         # 策略可能读取模型、缓存管理器和 rank 等全局调度状态，因此在 backend 完成初始化后再创建。
         self.prefill_queue_strategy = create_prefill_queue_strategy(self)
 
@@ -399,7 +414,9 @@ class ModeBackend:
                 model_cfg=draft_model_cfg,
                 spec_mode=spec_mode,
             )
-            self.draft_models.append(draft_model_class(draft_model_kvargs))
+            with disable_eplb_model_init():
+                draft_model = draft_model_class(draft_model_kvargs)
+            self.draft_models.append(draft_model)
 
             self.logger.info(f"loaded speculative draft model class {self.draft_models[i].__class__}")
         return

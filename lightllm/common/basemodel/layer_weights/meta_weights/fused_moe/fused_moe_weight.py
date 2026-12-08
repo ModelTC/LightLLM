@@ -9,10 +9,26 @@ from lightllm.common.basemodel.layer_weights.meta_weights.mm_weight.mm_slicer im
     SliceMixinTpl,
 )
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl import create_fuse_moe_impl
+from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.expert_parallel_state import (
+    EPLBState,
+    ExpertParallelState,
+    is_eplb_model_init_disabled,
+)
+from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.eplb_placement import (
+    build_initial_redundant_expert_ids,
+    build_logical_to_physical_map,
+)
+from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.static_decode_eplb import (
+    PLACEMENT_MODE_FULL_PERMUTATION,
+    build_full_permutation_logical_to_physical_map,
+    get_decode_static_eplb_path,
+    is_decode_static_eplb_enabled,
+    load_static_decode_eplb_layer_spec,
+)
 from lightllm.common.basemodel.moe_route_info_manager import get_moe_capture_callback
 from lightllm.common.quantization.quantize_method import QuantizationMethod
-from lightllm.utils.envs_utils import get_redundancy_expert_ids, get_redundancy_expert_num, get_env_start_args
-from lightllm.utils.dist_utils import get_global_world_size, get_global_rank
+from lightllm.utils.envs_utils import get_env_start_args, get_prefill_eplb_step_interval
+from lightllm.utils.dist_utils import get_global_world_size, get_global_rank, get_node_world_size
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -52,26 +68,24 @@ class FusedMoeWeight(BaseWeightTpl):
         self.moe_intermediate_size = moe_intermediate_size
         self.quant_method = quant_method
         assert num_fused_shared_experts in [0, 1], "num_fused_shared_experts can only support 0 or 1 now."
-        self.enable_ep_moe = get_env_start_args().enable_ep_moe
+        args = get_env_start_args()
+        self.enable_ep_moe = args.enable_ep_moe
         self.n_routed_experts = n_routed_experts
         self.num_fused_shared_experts = num_fused_shared_experts
         self._init_config(network_config)
-        self._init_redundancy_expert_params()
+        self._init_expert_parallel_state()
+        self._init_weight_partition()
         self.fuse_moe_impl = create_fuse_moe_impl(
             n_routed_experts=self.n_routed_experts,
             num_fused_shared_experts=self.num_fused_shared_experts,
             routed_scaling_factor=self.routed_scaling_factor,
             quant_method=self.quant_method,
-            enable_ep_moe=self.enable_ep_moe,
+            expert_parallel_state=self.expert_parallel_state,
             layer_index=self.layer_num_,
-            ep_moe_backend=getattr(get_env_start_args(), "ep_moe_backend", "auto"),
+            ep_moe_backend=getattr(args, "ep_moe_backend", "auto"),
         )
-        # 冗余专家的 CUDA 状态由 DeepGEMM 实现持有。自动更新仍通过权重对象读写同一份 tensor。
-        if self.enable_ep_moe:
-            self.redundancy_expert_ids_tensor = self.fuse_moe_impl.redundancy_expert_ids_tensor
-            self.routed_expert_counter_tensor = self.fuse_moe_impl.routed_expert_counter_tensor
-        self._init_weight_partition()
         self.lock = threading.Lock()
+        self._moe_weight_finalized = False
         self._create_weight()
 
     def _init_config(self, network_config: Dict[str, Any]):
@@ -83,12 +97,88 @@ class FusedMoeWeight(BaseWeightTpl):
         self.routed_scaling_factor = network_config.get("routed_scaling_factor", 1.0)
         self.scoring_func = network_config.get("scoring_func", "softmax")
 
-    def _init_redundancy_expert_params(self):
-        self.redundancy_expert_num = get_redundancy_expert_num()
-        self.redundancy_expert_ids = get_redundancy_expert_ids(self.layer_num_)
-        self.auto_update_redundancy_expert: bool = get_env_start_args().auto_update_redundancy_expert
-        # TODO: find out the reason of failure of deepep when redundancy_expert_num is 1.
-        assert self.redundancy_expert_num != 1, "redundancy_expert_num can not be 1 for some unknown hang of deepep."
+    def _init_expert_parallel_state(self):
+        args = get_env_start_args()
+        self.expert_parallel_state: Optional[ExpertParallelState] = None
+        # Initial placement metadata is used only while loading checkpoint rows.
+        self._initial_redundant_expert_ids = []
+        self._initial_redundant_expert_idx_to_local_idx = {}
+        self._static_full_permutation_expert_ids: Optional[List[int]] = None
+        eplb = None
+        eplb_allowed = not is_eplb_model_init_disabled()
+        decode_static_eplb = eplb_allowed and is_decode_static_eplb_enabled(args)
+        if getattr(args, "enable_prefill_eplb", False) and eplb_allowed:
+            num_redundant_experts_per_rank = args.eplb_num_redundant_experts_per_rank
+            all_initial_ids = build_initial_redundant_expert_ids(
+                self.n_routed_experts,
+                self.global_world_size,
+                num_redundant_experts_per_rank,
+            )
+            self._initial_redundant_expert_ids = all_initial_ids[self.global_rank_].tolist()
+            logical_to_physical, logical_replica_count = build_logical_to_physical_map(
+                all_initial_ids,
+                self.n_routed_experts,
+                source_rank=self.global_rank_,
+                node_world_size=get_node_world_size(),
+            )
+            eplb = EPLBState(
+                num_redundant_experts_per_rank=num_redundant_experts_per_rank,
+                initial_redundant_expert_ids_by_rank=all_initial_ids,
+                logical_to_physical_map=logical_to_physical.cuda(),
+                logical_replica_count=logical_replica_count.cuda(),
+                route_counter=torch.zeros(
+                    (2 * get_prefill_eplb_step_interval(), self.n_routed_experts),
+                    dtype=torch.int64,
+                    device="cuda",
+                ),
+            )
+        elif decode_static_eplb:
+            placement_mode, layer_placement = load_static_decode_eplb_layer_spec(
+                get_decode_static_eplb_path(),
+                layer_num=self.layer_num_,
+                num_logical_experts=self.n_routed_experts,
+                world_size=self.global_world_size,
+            )
+            if placement_mode == PLACEMENT_MODE_FULL_PERMUTATION:
+                num_primary_experts_per_rank = self.n_routed_experts // self.global_world_size
+                num_redundant_experts_per_rank = int(layer_placement.shape[1]) - num_primary_experts_per_rank
+                self._static_full_permutation_expert_ids = layer_placement[self.global_rank_].tolist()
+                self._initial_redundant_expert_ids = []
+                logical_to_physical, logical_replica_count = build_full_permutation_logical_to_physical_map(
+                    layer_placement,
+                    self.n_routed_experts,
+                    source_rank=self.global_rank_,
+                    node_world_size=get_node_world_size(),
+                )
+            else:
+                num_redundant_experts_per_rank = int(layer_placement.shape[1])
+                self._initial_redundant_expert_ids = layer_placement[self.global_rank_].tolist()
+                logical_to_physical, logical_replica_count = build_logical_to_physical_map(
+                    layer_placement,
+                    self.n_routed_experts,
+                    source_rank=self.global_rank_,
+                    node_world_size=get_node_world_size(),
+                )
+            device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+            eplb = EPLBState(
+                num_redundant_experts_per_rank=num_redundant_experts_per_rank,
+                initial_redundant_expert_ids_by_rank=layer_placement,
+                logical_to_physical_map=logical_to_physical.to(device=device),
+                logical_replica_count=logical_replica_count.to(device=device),
+                route_counter=torch.zeros(
+                    (1, self.n_routed_experts),
+                    dtype=torch.int64,
+                    device=device,
+                ),
+                recording=False,
+                enable_decode=True,
+            )
+        if self.enable_ep_moe:
+            self.expert_parallel_state = ExpertParallelState(
+                num_logical_experts=self.n_routed_experts,
+                world_size=self.global_world_size,
+                eplb=eplb,
+            )
 
     def _init_weight_partition(self):
         if self.enable_ep_moe:
@@ -104,14 +194,34 @@ class FusedMoeWeight(BaseWeightTpl):
         self.split_inter_size = self.moe_intermediate_size // self.tp_world_size_
         if self.enable_ep_moe:
             assert self.num_fused_shared_experts == 0, "num_fused_shared_experts must be 0 when enable_ep_moe"
-            self.local_logic_expert_ids_list = self.fuse_moe_impl.local_logics_expert_ids_list
-            logger.debug(
-                f"global_rank {self.global_rank_} layerindex {self.layer_num_} "
-                f"local_logic_expert_ids_list: {self.local_logic_expert_ids_list}"
-            )
-            self.local_n_routed_experts = len(self.local_logic_expert_ids_list)
+            eplb = self.expert_parallel_state.eplb
+            num_redundant_experts_per_rank = 0 if eplb is None else eplb.num_redundant_experts_per_rank
+            if self._static_full_permutation_expert_ids is not None:
+                self.local_n_routed_experts = len(self._static_full_permutation_expert_ids)
+                self.expert_idx_to_local_idx = {
+                    expert_idx: local_idx
+                    for local_idx, expert_idx in enumerate(self._static_full_permutation_expert_ids)
+                }
+                self._initial_redundant_expert_idx_to_local_idx = {}
+            else:
+                logger.debug(
+                    f"global_rank {self.global_rank_} layerindex {self.layer_num_} "
+                    f"initial_redundant_expert_ids: {self._initial_redundant_expert_ids}"
+                )
+                num_primary_experts_per_rank = self.expert_parallel_state.num_primary_experts_per_rank
+                self.local_n_routed_experts = num_primary_experts_per_rank + num_redundant_experts_per_rank
+                start_expert_id = self.global_rank_ * num_primary_experts_per_rank
+                self.expert_idx_to_local_idx = {
+                    expert_idx: expert_idx - start_expert_id
+                    for expert_idx in range(start_expert_id, start_expert_id + num_primary_experts_per_rank)
+                }
+                self._initial_redundant_expert_idx_to_local_idx = {
+                    redundant_expert_idx: num_primary_experts_per_rank + i
+                    for (i, redundant_expert_idx) in enumerate(self._initial_redundant_expert_ids)
+                }
         else:
-            self.local_logic_expert_ids_list = list(range(self.n_routed_experts + self.num_fused_shared_experts))
+            self.local_expert_ids = list(range(self.n_routed_experts + self.num_fused_shared_experts))
+            self.expert_idx_to_local_idx = {expert_idx: i for (i, expert_idx) in enumerate(self.local_expert_ids)}
 
     # ==================== Prefill / Decode 公共接口 ====================
 
@@ -166,18 +276,13 @@ class FusedMoeWeight(BaseWeightTpl):
         limit: Optional[float] = None,
         clamp_up_add_one: bool = True,
         shared_expert_func=None,
+        logical_topk_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """执行外部已经选好的 top-k。
-
-        ``experts()`` 从 ``router_logits`` 做通用 grouped top-k。DeepSeek-V4 的路由在层内完成，
-        使用 softplus-sqrt，并带 hash 的 ``tid2eid`` 和视觉 token bias，不能放进通用选择。
-        两路 microbatch 重叠也要先拿到 top-k，才能在一路 dispatch 时让另一路继续选专家。
-        传入的是逻辑专家 id：capture 先看到它们，再做冗余修复或追加 fused shared expert。
-        """
+        """执行外部已经选好的 top-k。"""
         assert is_prefill is not None, "is_prefill must be explicitly specified for fused MoE execution"
         moe_capture_callback = get_moe_capture_callback(infer_state, self.layer_num_)
         if moe_capture_callback is not None:
-            moe_capture_callback(topk_ids)
+            moe_capture_callback(logical_topk_ids if logical_topk_ids is not None else topk_ids)
         topk_weights, topk_ids = self.fuse_moe_impl._prepare_expert_execution(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
@@ -354,7 +459,13 @@ class FusedMoeWeight(BaseWeightTpl):
         # Load bias
         self._load_e_score_correction_bias(weights)
         self._load_per_expert_scale(weights)
-        self._load_weight(self.local_logic_expert_ids_list, weights)
+        self._load_weight(self.expert_idx_to_local_idx, weights)
+        if self._initial_redundant_expert_idx_to_local_idx:
+            self._load_weight(self._initial_redundant_expert_idx_to_local_idx, weights)
+
+    def get_hf_expert_ids(self):
+        """Checkpoint experts needed by both primary and initial redundant slots."""
+        return self.expert_idx_to_local_idx.keys() | self._initial_redundant_expert_idx_to_local_idx.keys()
 
     def verify_load(self):
         weight_load_ok = all(all(_weight_pack.load_ok) for _weight_pack in self.w1_list + self.w2_list + self.w3_list)
@@ -429,8 +540,8 @@ class FusedMoeWeight(BaseWeightTpl):
             weight_list.append(expert_weight)
         return weight_list
 
-    def _load_weight(self, local_logic_expert_ids_list: List[int], weights: Dict[str, torch.Tensor]):
-        for local_expert_idx, expert_idx in enumerate(local_logic_expert_ids_list):
+    def _load_weight(self, expert_idx_to_local_idx: Dict[int, int], weights: Dict[str, torch.Tensor]):
+        for expert_idx, local_expert_idx in expert_idx_to_local_idx.items():
             with self.lock:
                 self._load_expert(expert_idx, local_expert_idx, weights)
                 self._load_expert_scale(

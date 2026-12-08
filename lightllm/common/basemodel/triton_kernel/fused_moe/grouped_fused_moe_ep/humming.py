@@ -51,7 +51,8 @@ def make_humming_prefill_experts(fused_experts_impl_fn):
         ],
         static_key_func=_humming_prefill_key,
         run_key_func=lambda topk_idx: topk_idx.shape[0],
-        rebuild_input_func=lambda **kwargs: ((), dict(kwargs)),
+        # Each trial owns a fresh DeepEP handle. Only the final forward advances balance telemetry.
+        rebuild_input_func=lambda **kwargs: ((), {**kwargs, "ep_balance_counters": None}),
         collective_benchmark=True,
         benchmark_retries=6,
         benchmark_repeats=5,

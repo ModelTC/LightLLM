@@ -60,18 +60,16 @@ def test_rotary_cache_keeps_unscaled_swa_and_yarn_compression():
 
 
 @pytest.mark.parametrize(
-    "balance,ep,tpsp,tp,redundancy,error",
+    "balance,ep,tpsp,tp,error",
     [
-        (True, False, False, 2, 0, "enable_dp_prefill_balance"),
-        (False, True, True, 2, 0, "FFN and mHC token layouts"),
-        (False, True, False, 2, 2, "redundant experts"),
-        (False, True, True, 1, 0, None),
-        (False, True, False, 2, 0, None),
-        (False, False, True, 2, 0, None),
+        (True, False, False, 2, "enable_dp_prefill_balance"),
+        (False, True, True, 2, "FFN and mHC token layouts"),
+        (False, True, True, 1, None),
+        (False, True, False, 2, None),
+        (False, False, True, 2, None),
     ],
 )
-def test_unsupported_parallel_layouts_fail_before_inference(monkeypatch, balance, ep, tpsp, tp, redundancy, error):
-    monkeypatch.setattr("lightllm.models.deepseek_v4.model.get_redundancy_expert_num", lambda: redundancy)
+def test_unsupported_parallel_layouts_fail_before_inference(balance, ep, tpsp, tp, error):
     model = DeepseekV4TpPartModel.__new__(DeepseekV4TpPartModel)
     model.load_way, model.tp_world_size_ = "HF", tp
     model.config = {"num_attention_heads": 64, "o_groups": 8, "index_n_heads": 64}

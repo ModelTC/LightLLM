@@ -2,6 +2,7 @@ import torch
 import triton
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.common.basemodel.moe_route_info_manager import get_moe_capture_callback
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, hc_pre_norm
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import use_sm100_mega_moe
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
@@ -169,7 +170,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         x0 = self.context_attention_forward(x0, infer_state, layer_weight)
         x0, residual0, residual_mix0, post_mix0 = self._hc_ffn_in(x0, residual0, residual_mix0, post_mix0, layer_weight)
         x0 = self._tpsp_allgather(x0.view(-1, self.embed_dim_), infer_state)
-        weights0, indices0 = self._select_experts(x0, infer_state, layer_weight)
+        weights0, indices0, _ = self._select_experts(x0, infer_state, layer_weight)
 
         indices0 = indices0.to(torch.long)
         qinput0 = experts.quantize_dispatch_input(x0)
@@ -182,7 +183,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         x1 = self.context_attention_forward(x1, infer_state1, layer_weight)
         x1, residual1, residual_mix1, post_mix1 = self._hc_ffn_in(x1, residual1, residual_mix1, post_mix1, layer_weight)
         x1 = self._tpsp_allgather(x1.view(-1, self.embed_dim_), infer_state1)
-        weights1, indices1 = self._select_experts(x1, infer_state1, layer_weight)
+        weights1, indices1, _ = self._select_experts(x1, infer_state1, layer_weight)
 
         recv_x0, recv_indices0, recv_weights0, recv_count0, handle0, dispatch_hook0 = experts.prefill_dispatch(
             qinput0,
@@ -280,7 +281,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         x0 = self.token_attention_forward(x0, infer_state, layer_weight)
         x0, residual0, residual_mix0, post_mix0 = self._hc_ffn_in(x0, residual0, residual_mix0, post_mix0, layer_weight)
         x0 = self._tpsp_allgather(x0.view(-1, self.embed_dim_), infer_state)
-        weights0, indices0 = self._select_experts(x0, infer_state, layer_weight)
+        weights0, indices0, _ = self._select_experts(x0, infer_state, layer_weight)
         infer_state1.call_overlap_hook()
 
         shared0 = self._ffn_shared_expert(x0, infer_state, layer_weight)
@@ -290,15 +291,22 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         x1 = self.token_attention_forward(x1, infer_state1, layer_weight)
         x1, residual1, residual_mix1, post_mix1 = self._hc_ffn_in(x1, residual1, residual_mix1, post_mix1, layer_weight)
         x1 = self._tpsp_allgather(x1.view(-1, self.embed_dim_), infer_state1)
-        weights1, indices1 = self._select_experts(x1, infer_state1, layer_weight)
+        weights1, indices1, _ = self._select_experts(x1, infer_state1, layer_weight)
         dispatch_hook0()
 
         shared1 = self._ffn_shared_expert(x1, infer_state1, layer_weight)
         recv_x1, handle1, recv_weights1, dispatch_hook1 = experts.decode_dispatch_with_topk(x1, indices1, weights1)
 
+        ep_state = getattr(experts, "expert_parallel_state", None)
+        eplb = getattr(ep_state, "eplb", None)
+        num_decode_experts = (
+            ep_state.num_total_physical_experts
+            if (eplb is not None and getattr(eplb, "enable_decode", False))
+            else layer_weight.n_routed_experts
+        )
         expected_m = triton.cdiv(
             x0.shape[0] * get_global_world_size() * self.num_experts_per_tok,
-            layer_weight.n_routed_experts,
+            num_decode_experts,
         )
         moe_out0 = experts.decode_masked_group_gemm(
             recv_x0,
@@ -654,9 +662,10 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         layer_weight: DeepseekV4TransformerLayerWeight,
         topk_weights,
         topk_indices,
+        logical_topk_ids=None,
     ):
         experts = layer_weight.experts
-        if use_sm100_mega_moe(experts.quant_method):
+        if use_sm100_mega_moe(getattr(experts, "quant_method", None)):
             return self._ffn_mega_moe(x, infer_state, layer_weight, topk_weights, topk_indices)
         return experts.experts_with_topk(
             input_tensor=x,
@@ -668,17 +677,38 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             limit=self.swiglu_limit,
             clamp_up_add_one=False,
             shared_expert_func=lambda: self._ffn_shared_expert(x, infer_state, layer_weight),
+            logical_topk_ids=logical_topk_ids,
         )
 
     def _ffn(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
         x = x.view(-1, self.embed_dim_)
         x = self._tpsp_allgather(input=x, infer_state=infer_state)
-        topk_weights, topk_indices = self._select_experts(x, infer_state, layer_weight)
+        experts = getattr(layer_weight, "experts", None)
+        ep_state = getattr(experts, "expert_parallel_state", None)
+        eplb = getattr(ep_state, "eplb", None)
+        has_eplb = eplb is not None and (infer_state.is_prefill is True or getattr(eplb, "enable_decode", False))
+        need_logical_ids = has_eplb and get_moe_capture_callback(infer_state, self.layer_num_) is not None
+        topk_weights, topk_indices, logical_topk_ids = self._select_experts(
+            x, infer_state, layer_weight, return_logical_ids=need_logical_ids
+        )
         if self.enable_ep_moe:
-            return self._ffn_ep(x, infer_state, layer_weight, topk_weights, topk_indices)
+            return self._ffn_ep(
+                x,
+                infer_state,
+                layer_weight,
+                topk_weights,
+                topk_indices,
+                logical_topk_ids=logical_topk_ids,
+            )
         return self._ffn_tp(x, infer_state, layer_weight, topk_weights, topk_indices)
 
-    def _select_experts(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
+    def _select_experts(
+        self,
+        x,
+        infer_state: DeepseekV4InferStateInfo,
+        layer_weight: DeepseekV4TransformerLayerWeight,
+        return_logical_ids: bool = False,
+    ):
         num_tokens = x.shape[0]
         logits = self.alloc_tensor((num_tokens, layer_weight.n_routed_experts), dtype=torch.float32, device=x.device)
         layer_weight.gate_weight_.mm(x, out=logits)
@@ -700,6 +730,40 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             if input_ids is None:
                 input_ids = infer_state.input_ids
 
+        valid_rows = getattr(infer_state, "dsv4_moe_valid_rows", None)
+        experts = getattr(layer_weight, "experts", None)
+        ep_state = getattr(experts, "expert_parallel_state", None)
+        eplb = getattr(ep_state, "eplb", None)
+        decode_counter = (
+            getattr(experts, "_decode_route_counter", None) if infer_state.is_prefill is False else None
+        )
+        if eplb is not None and (infer_state.is_prefill is True or getattr(eplb, "enable_decode", False)):
+            from lightllm.models.deepseek_v4.triton_kernel.moe_topk import deepseek_v4_eplb_topk
+
+            record_load = bool(eplb.recording and infer_state.is_prefill is True)
+            need_logical_ids = bool(return_logical_ids or decode_counter is not None)
+            weights, physical_ids, logical_ids = deepseek_v4_eplb_topk(
+                logits=logits,
+                bias=correction_bias,
+                input_tokens=input_ids,
+                hash_indices_table=tid2eid,
+                topk=self.num_experts_per_tok,
+                routed_scaling_factor=self.routed_scaling_factor,
+                logical_to_physical_map=eplb.logical_to_physical_map,
+                logical_replica_count=eplb.logical_replica_count,
+                expert_counter=eplb.route_counter,
+                sample_index=eplb.next_sample_index() if record_load else 0,
+                record_load=record_load,
+                alloc_tensor_func=self.alloc_tensor,
+                return_logical_ids=need_logical_ids,
+                bias_vl=bias_vl,
+                image_token_start=image_token_start,
+                valid_rows=valid_rows,
+            )
+            if decode_counter is not None and logical_ids is not None:
+                _accumulate_decode_route_counts(decode_counter, logical_ids)
+            return weights, physical_ids, (logical_ids if return_logical_ids else None)
+
         topk_weights = self.alloc_tensor(
             (num_tokens, self.num_experts_per_tok), dtype=torch.float32, device=logits.device
         )
@@ -716,5 +780,20 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             tid2eid=tid2eid,
             bias_vl=bias_vl,
             image_token_start=image_token_start,
+            valid_rows=valid_rows,
         )
-        return topk_weights, topk_indices
+        if decode_counter is not None:
+            _accumulate_decode_route_counts(decode_counter, topk_indices)
+        return topk_weights, topk_indices, topk_indices if return_logical_ids else None
+
+
+def _accumulate_decode_route_counts(decode_counter: torch.Tensor, expert_ids: torch.Tensor) -> None:
+    """CUDA-Graph-safe logical expert count accumulation that ignores -1 HOLD/padding IDs."""
+    flat_ids = expert_ids.reshape(-1).to(dtype=torch.long)
+    num_experts = decode_counter.shape[0]
+    valid_mask = (flat_ids >= 0) & (flat_ids < num_experts)
+    decode_counter.scatter_add_(
+        0,
+        flat_ids.clamp(min=0, max=num_experts - 1),
+        valid_mask.to(dtype=torch.int64),
+    )

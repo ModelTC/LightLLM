@@ -36,6 +36,7 @@ from lightllm.utils.config_utils import (
     get_default_disable_chunked_mm_input,
 )
 from lightllm.utils.dist_check_utils import auto_configure_allreduce_flags_from_args
+from lightllm.utils.device_utils import is_sm90_gpu, is_sm100_gpu
 
 logger = init_logger(__name__)
 
@@ -186,10 +187,23 @@ def _launch_subprocesses(args: StartArgs):
         assert args.enable_tpsp_mix_mode and args.dp > 1, "need set --enable_tpsp_mix_mode firstly and --dp > 1"
 
     if args.ep_moe_backend == "deepep_v2_humming":
-        from lightllm.utils.device_utils import is_sm90_gpu
-
         assert args.enable_ep_moe, "--ep_moe_backend deepep_v2_humming requires --enable_ep_moe"
         assert is_sm90_gpu(), "--ep_moe_backend deepep_v2_humming requires SM90"
+        use_pow2_b128 = os.getenv("LIGHTLLM_PREFILL_MOE_B128") == "1" and args.run_mode in ("prefill", "normal")
+        assert not args.enable_rl, "Humming expert repacking requires immutable weights"
+        assert not (args.enable_prefill_eplb and not use_pow2_b128), (
+            "Humming expert repacking requires immutable weights; "
+            "set LIGHTLLM_PREFILL_MOE_B128=1 to use --enable_prefill_eplb with --ep_moe_backend deepep_v2_humming"
+        )
+
+    if args.enable_prefill_eplb:
+        assert args.enable_ep_moe, "--enable_prefill_eplb requires --enable_ep_moe"
+        assert not args.enable_prefill_cudagraph, "--enable_prefill_eplb does not support --enable_prefill_cudagraph"
+        # EPLB updates expert weights in place, but SM100 Mega-MoE caches transformed weights by tensor data_ptr.
+        assert not is_sm100_gpu(), "--enable_prefill_eplb does not support SM100"
+        assert (
+            args.eplb_num_redundant_experts_per_rank > 0
+        ), "--eplb_num_redundant_experts_per_rank must be greater than 0"
 
     if args.enable_ep_moe:
         allowed_ep_prefill_att_backends = {"auto", "fa3", "triton", "flashqla", "flashkda"}

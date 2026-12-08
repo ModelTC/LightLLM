@@ -27,6 +27,7 @@ from .deepgemm import (
 )
 from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
 from .humming import get_ep_expert_alignment, make_humming_prefill_experts
+from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.ep_balance import PrefillEPBalanceCounters
 from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
 from lightllm.common.quantization.w8a8 import STEP927_POW2_B128_MOE_QUANT_METHOD
 
@@ -45,6 +46,7 @@ def fused_experts(
     limit: Optional[float] = None,
     clamp_up_add_one: bool = True,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
+    ep_balance_counters: Optional[PrefillEPBalanceCounters] = None,
 ):
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
     check_ep_expert_dtype(quant_method)
@@ -87,6 +89,7 @@ def fused_experts(
         humming_gemms=humming_gemms,
         use_ue8m0_scales=use_ue8m0_scales,
         expert_alignment=get_ep_expert_alignment(quant_method),
+        ep_balance_counters=ep_balance_counters,
     )
 
 
@@ -114,6 +117,7 @@ def fused_experts_impl(
     use_ue8m0_scales: Optional[bool] = None,
     expert_alignment: Optional[int] = None,
     run_config: Optional[dict] = None,
+    ep_balance_counters: Optional[PrefillEPBalanceCounters] = None,
 ):
     # Check constraints.
     assert hidden_states.shape[1] == w1.shape[2] or humming_gemms is not None, "Hidden size mismatch"
@@ -169,6 +173,12 @@ def fused_experts_impl(
             do_expand=True,
             use_tma_aligned_col_major_sf=True,
         )
+        if ep_balance_counters is not None:
+            # Count the expanded rows produced by this dispatch, including alignment padding.
+            ep_balance_counters.accumulate(
+                route_load=topk_idx.numel(),
+                compute_load=recv_x[0].shape[0],
+            )
         del qinput_tensor, input_scale
 
         all_tokens = sum(handle.num_recv_tokens_per_expert_list)

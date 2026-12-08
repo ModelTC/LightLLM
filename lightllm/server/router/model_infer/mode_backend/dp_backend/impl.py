@@ -119,6 +119,14 @@ class DPChunkedPrefillBackend(ModeBackend):
 
         return req_ids
 
+    def _poll_eplb_manager(self) -> None:
+        eplb_manager = getattr(self.model, "eplb_manager", None)
+        if eplb_manager is None:
+            return
+        if self.support_overlap and (eplb_manager.in_flight or eplb_manager.evaluation_in_flight):
+            g_infer_context.get_overlap_stream().synchronize()
+        eplb_manager.poll()
+
     def infer_loop(self):
         torch.cuda.set_device(get_current_device_id())
         try:
@@ -128,6 +136,10 @@ class DPChunkedPrefillBackend(ModeBackend):
                     event_pack._close_overlap()
 
                 event_pack.wait_to_forward()
+
+                # EPLB polling performs collectives and may commit weights, so keep all ranks ordered before normal
+                # collectives/forward.
+                self._poll_eplb_manager()
 
                 self._try_read_new_reqs()
 
