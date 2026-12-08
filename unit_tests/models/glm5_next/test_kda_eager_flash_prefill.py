@@ -125,7 +125,10 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
     # The attention state the layer's group prepares for this step.
     att_metadata = backend.create_att_metadata(infer)
     infer.att_metadata = {backend.att_config: att_metadata}
-    assert (getattr(backend, "flash_kda_fwd", None) is not None) == (requested == "flashkda")
+    from lightllm.common.attention.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+    from lightllm.common.attention.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
+
+    assert isinstance(backend, (FlashKDAPrefillBackend, ReplayFlashKDAPrefillBackend)) == (requested == "flashkda")
     if graph:
         capture = InferStateInfo()
         capture.mem_pool = torch.cuda.graph_pool_handle()

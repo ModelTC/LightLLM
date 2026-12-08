@@ -70,15 +70,56 @@ def kda_attention(model) -> KDAAttention:
     return KDAAttention(config, prefill=prefill)
 
 
-def flash_kda_fwd(model):
-    """The FlashKDA kernel the KDA prefill backend of model's layers loads, or None for Triton."""
-    return kda_attention(model).flash_kda_fwd
+def uses_flash_kda(model) -> bool:
+    """Whether model's KDA prefill backend is FlashKDA rather than Triton."""
+    return kda_attention(model).uses_flash_kda
+
+
+def flash_kda_fwd_matching_triton(
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    out: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float,
+    initial_state: torch.Tensor,
+    final_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    scale: float | None = None,
+) -> None:
+    """Write the Triton chunk result into FlashKDA's buffers.
+
+    Auto keeps FlashKDA only when the machine check agrees with Triton, so the stub has to
+    reproduce that result. FlashKDA stores the state transposed and receives raw beta.
+    """
+    _, state = chunk_kda_with_fused_gate(
+        q=q,
+        k=k,
+        v=v,
+        raw_g=g,
+        beta=beta.float().sigmoid(),
+        A_log=A_log.to(dtype=q.dtype),
+        g_bias=dt_bias.reshape(-1).to(dtype=q.dtype),
+        initial_state=initial_state.transpose(dim0=-1, dim1=-2).contiguous(),
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_seqlens.to(dtype=torch.int32),
+        safe_gate=True,
+        lower_bound=lower_bound,
+        scale=scale,
+        out=out,
+    )
+    final_state.copy_(state.transpose(dim0=-1, dim1=-2))
 
 
 @pytest.fixture
 def flash_module(monkeypatch):
     module = ModuleType("flash_kda")
-    module.fwd = lambda **kwargs: None
+    module.fwd = flash_kda_fwd_matching_triton
     monkeypatch.setitem(sys.modules, "flash_kda", module)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
@@ -90,7 +131,7 @@ def test_flashkda_selected_for_native_and_replay(flash_module, mode):
     model = make_model()
     model.args.ssm_state_mode = mode
     attention = kda_attention(model)
-    assert attention.flash_kda_fwd is flash_module.fwd
+    assert attention.uses_flash_kda
     from lightllm.common.attention.backends.kda import ReplayKDAAttConfig
 
     assert attention.att_config.num_heads == 2
@@ -102,13 +143,22 @@ def test_fp32_auto_and_explicit_triton_do_not_import_flashkda(monkeypatch, flash
     monkeypatch.setitem(sys.modules, "flash_kda", None)
     model = make_model()
     model.args.att_backend = {"kda.prefill": backends[1]} if len(backends) > 1 else {}
-    assert flash_kda_fwd(model) is None
+    assert not uses_flash_kda(model)
 
 
-def test_missing_explicit_flashkda_reports_install_command(monkeypatch, flash_module):
+def test_missing_explicit_flashkda_raises_on_runtime_check(monkeypatch, flash_module):
+    from unit_tests.common.attention.build_info import build_info
+    from lightllm.common.attention.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+
     monkeypatch.setitem(sys.modules, "flash_kda", None)
+    model = make_model()
+    model.args.linear_att_ssm_data_type = "bfloat16"
     with pytest.raises(ImportError, match="pip install --no-build-isolation"):
-        flash_kda_fwd(make_model())
+        FlashKDAPrefillBackend.check_runtime_available(
+            role="main",
+            att_config=att_config(model),
+            build_info=build_info(),
+        )
 
 
 @pytest.mark.parametrize("unsupported", ["dtype", "state_dtype", "cpu", "sm80", "sm110"])
@@ -127,14 +177,14 @@ def test_auto_skips_unsupported_flashkda_configuration(monkeypatch, flash_module
             "get_device_capability",
             lambda: (8, 0) if unsupported == "sm80" else (11, 0),
         )
-    assert flash_kda_fwd(model) is None
+    assert not uses_flash_kda(model)
 
 
 def test_missing_optional_flashkda_falls_back(monkeypatch, flash_module):
     model = make_model("auto")
     model.args.linear_att_ssm_data_type = "bfloat16"
     monkeypatch.setitem(sys.modules, "flash_kda", None)
-    assert flash_kda_fwd(model) is None
+    assert not uses_flash_kda(model)
 
 
 @pytest.mark.parametrize("requested", ["auto", "flashkda"])
@@ -150,10 +200,17 @@ def test_extension_load_failure_is_reported_or_falls_back(monkeypatch, flash_mod
     model = make_model(requested)
     model.args.linear_att_ssm_data_type = "bfloat16"
     if requested == "auto":
-        assert flash_kda_fwd(model) is None
+        assert not uses_flash_kda(model)
     else:
-        with pytest.raises(ImportError, match="PyTorch/CUDA") as exc:
-            flash_kda_fwd(model)
+        from unit_tests.common.attention.build_info import build_info
+        from lightllm.common.attention.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+
+        with pytest.raises(ImportError, match="pip install --no-build-isolation") as exc:
+            FlashKDAPrefillBackend.check_runtime_available(
+                role="main",
+                att_config=att_config(model),
+                build_info=build_info(),
+            )
         assert isinstance(exc.value.__cause__, OSError)
 
 
@@ -171,13 +228,13 @@ def test_prefill_metadata_is_rebuilt_for_each_forward(flash_module, mode):
     att = backend.create_att_prefill_state(infer)
     att.init_state()
     first_cu = att.att_metadata.b1_cu_q_seq_len_i64
-    assert backend.backends["prefill"].flash_kda_fwd is flash_module.fwd
+    assert backend.uses_flash_kda
     assert first_cu.dtype == torch.int64
     torch.testing.assert_close(first_cu, infer.b1_cu_q_seq_len.long())
     infer.b1_cu_q_seq_len = torch.tensor([0, 2049, 2050], dtype=torch.int32)
     infer.max_q_seq_len = 2049
     att.init_state()
-    assert backend.backends["prefill"].flash_kda_fwd is flash_module.fwd
+    assert backend.uses_flash_kda
     assert att.att_metadata.b1_cu_q_seq_len_i64.dtype == torch.int64
     torch.testing.assert_close(att.att_metadata.b1_cu_q_seq_len_i64, infer.b1_cu_q_seq_len.long())
 
@@ -192,21 +249,21 @@ def test_selected_flashkda_runs_for_every_query_length(flash_module, heads, leng
     model.tp_world_size_ = 64 // heads
     attention = kda_attention(model)
     att_metadata = attention.backends["prefill"].create_att_metadata(prefill_batch(length))
-    assert attention.backends["prefill"].flash_kda_fwd is flash_module.fwd
+    assert attention.uses_flash_kda
     assert att_metadata.b1_cu_q_seq_len_i64.dtype == torch.int64
 
 
 def test_explicit_flashkda_overrides_performance_policy(flash_module):
     attention = kda_attention(make_model())
     attention.backends["prefill"].create_att_metadata(prefill_batch(32768))
-    assert attention.backends["prefill"].flash_kda_fwd is flash_module.fwd
+    assert attention.uses_flash_kda
 
 
 def test_fp8_sparse_kv_does_not_change_kda_selection(flash_module):
     model = make_model("auto")
     model.args.linear_att_ssm_data_type = "bfloat16"
     model.args.llm_kv_type = "fp8kv_dsa"
-    assert flash_kda_fwd(model) is flash_module.fwd
+    assert uses_flash_kda(model)
 
 
 def test_invalid_kda_backend_is_rejected():
@@ -538,7 +595,7 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
 
     infer, att = create_att(backend, conv, ssm)
     infer_ref, att_ref = create_att(triton_backend, conv_ref, ssm_ref)
-    assert backend.flash_kda_fwd is cuda_flashkda
+    assert backend.uses_flash_kda
     for lengths in [(1, 0), (65, 3), (2049, 1), (1, 129)]:
         inputs = make_inputs(lengths, state_dtype, "cuda")
         for current in (infer, infer_ref):

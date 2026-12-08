@@ -149,7 +149,7 @@ class KDAAttention:
             phase: backend_cls(role=role, att_config=att_config, build_info=info, microbatch_index=0)
             for phase, backend_cls in backend_classes.items()
         }
-        self.flash_kda_fwd = getattr(self.backends["prefill"], "flash_kda_fwd", None)
+        self.uses_flash_kda = prefill_cls in (FlashKDAPrefillBackend, ReplayFlashKDAPrefillBackend)
 
     def create_att_prefill_state(self, infer):
         return KDAStep(self, infer, "prefill")

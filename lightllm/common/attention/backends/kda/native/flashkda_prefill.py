@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from lightllm.common.attention.backend import AttentionBuildInfo, PrefillAttentionBackend
+from lightllm.utils.log_utils import init_logger
 from .. import KDAAttConfig, KDAAttInputs
-from ..flashkda import import_flash_kda_fwd
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -35,16 +37,6 @@ class FlashKDAPrefillMetadata:
 
 class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefillMetadata, KDAAttInputs]):
     """Native prefill。FlashKDA 读原始 q/k，每个请求占连续的投机 SSM 槽。"""
-
-    # --- 属性 ---
-
-    @property
-    def flash_kda_fwd(self) -> Callable:
-        """FlashKDA's prefill kernel, loaded on first use so a rejected config probe does not import it."""
-        loaded = getattr(self, "_flash_kda_fwd", None)
-        if loaded is None:
-            loaded = self._flash_kda_fwd = import_flash_kda_fwd()
-        return loaded
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashKDAPrefillMetadata:
@@ -85,6 +77,7 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
             att_metadata.max_q_seq_len,
             use_qk_l2norm=False,
         )
+        from flash_kda import fwd
         from lightllm.common.attention.kernels.kda.kda_prefill import flash_kda_prefill
 
         result = flash_kda_prefill(
@@ -99,7 +92,7 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
             state_indices=att_metadata.b_ssm_buffer_idx,
             cu_seqlens=att_metadata.b1_cu_q_seq_len_i64,
             lower_bound=config.gate_lower_bound,
-            flash_kda_fwd=self.flash_kda_fwd,
+            flash_kda_fwd=fwd,
             qk_normalized=False,
             out=None if out is None else out.view(v.shape),
         )
@@ -125,7 +118,17 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
             raise RuntimeError("FlashKDA requires CUDA")
         if torch.cuda.get_device_capability() != (9, 0):
             raise RuntimeError("FlashKDA requires an SM90 GPU")
-        flash_kda_fwd = import_flash_kda_fwd()
+        try:
+            from flash_kda import fwd as flash_kda_fwd
+        except (ImportError, OSError) as exc:
+            message = (
+                "The flashkda prefill backend requires FlashKDA. Install it with "
+                "`pip install --no-build-isolation git+https://github.com/MoonshotAI/FlashKDA.git` "
+                "and build it for the current GPU and PyTorch/CUDA versions."
+            )
+            logger.error(message)
+            raise ImportError(message) from exc
+
         tokens, heads, dim = 4, att_config.num_heads, att_config.head_dim
         q = torch.randn(1, tokens, heads, dim, dtype=att_config.dtype, device="cuda") * 0.1
         k = torch.randn_like(q)
@@ -152,6 +155,8 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
             cu_seqlens=b1_cu_q_seq_len,
             lower_bound=att_config.gate_lower_bound,
             qk_normalized=False,
+            # The chunk kernel reuses v when out is omitted. FlashKDA still needs the original v.
+            out=torch.empty_like(v),
         )
         flash_out = flash_kda_prefill(
             q=q,

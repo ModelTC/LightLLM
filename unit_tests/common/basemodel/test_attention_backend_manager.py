@@ -277,22 +277,13 @@ def test_layer_family_selects_its_command_line_argument():
 
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("prefill_kernel", ["triton", "flashkda", "auto"])
-def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefill_kernel):
-    import importlib
-
+def test_kda_prefill_metadata_follows_the_att_config(replay, prefill_kernel):
     from lightllm.common.attention.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
     from lightllm.common.attention.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
     from lightllm.common.attention.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
     from lightllm.common.attention.backends.kda.native.triton_prefill import KDAPrefillBackend
     from lightllm.common.attention.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
 
-    loaded = []
-    flash_cls = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
-    monkeypatch.setattr(
-        importlib.import_module(flash_cls.__module__),
-        "import_flash_kda_fwd",
-        lambda: loaded.append("fwd") or "fwd",
-    )
     config_cls = ReplayKDAAttConfig if replay else NativeKDAAttConfig
     config = config_cls(
         num_heads=4,
@@ -318,11 +309,6 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
         )
     )
     assert att_metadata.b_ssm_buffer_idx.tolist() == (req * (1 if replay else 3)).tolist()
-    if prefill_kernel == "triton":
-        assert loaded == []
-    else:
-        assert backend.flash_kda_fwd == "fwd"
-        assert loaded == ["fwd"]
 
 
 class FakeAttMetadata(SimpleNamespace):
