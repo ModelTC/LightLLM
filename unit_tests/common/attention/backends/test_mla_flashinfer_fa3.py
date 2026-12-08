@@ -371,7 +371,7 @@ def test_flashinfer_decode_page_indices_are_a_prefix_of_one_reused_cut():
             batch = make_batch(token_map, req_ids, [33] * batch_size, capacity=capacity)
             batch.attention_backend_manager = manager
             assert backend._fixed_page_indices(batch).data_ptr() == first.data_ptr()
-    with pytest.raises(RuntimeError, match="exceeds the page-index capacity"):
+    with pytest.raises(AssertionError, match="exceeds the page-index capacity"):
         backend.create_att_metadata(
             configure_infer_state(
                 make_batch(paged_token_map(9, 16, 512), list(range(9)), [33] * 9, capacity=512), **batch_fields

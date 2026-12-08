@@ -74,8 +74,7 @@ class TritonQuantGQADecodeBackend(
 
         if infer_state.graph_mode is not GraphMode.EAGER:
             bound = self.graph_max_kv_seq_len
-            if bound is None:
-                raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
+            assert bound is not None, f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity"
         else:
             bound = infer_state.max_kv_seq_len
         return TritonQuantGQADecodeMetadata(

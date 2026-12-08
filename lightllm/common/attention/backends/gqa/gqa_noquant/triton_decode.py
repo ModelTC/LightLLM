@@ -65,8 +65,7 @@ class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecod
         """kernel 直接读请求张量。CUDA graph 步用图的容量给长度封顶。"""
         if infer_state.graph_mode is not GraphMode.EAGER:
             bound = self.graph_max_kv_seq_len
-            if bound is None:
-                raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
+            assert bound is not None, f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity"
             total_bound = bound * infer_state.batch_size
         else:
             bound, total_bound = infer_state.max_kv_seq_len, infer_state.total_token_num

@@ -79,8 +79,7 @@ class FA3SparseMLAPrefillBackend(
         )
         assert current_kv is not None and topk_token_positions is not None and att_inputs.q_kv_start_loc is not None
         buffers = att_inputs.fp8_workspace
-        if buffers is None:
-            raise ValueError("FA3 sparse MLA prefill requires the reserved FP8 workspace")
+        assert buffers is not None, "FA3 sparse MLA prefill requires the reserved FP8 workspace"
         q_token_num, q_head_num, _ = q.shape
         topk_size = topk_token_positions.shape[1]
         assert q_token_num <= buffers["chunk_cache_seqlens"].numel()

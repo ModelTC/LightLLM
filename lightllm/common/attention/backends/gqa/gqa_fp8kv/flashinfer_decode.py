@@ -72,10 +72,9 @@ class FP8FlashInferGQADecodeBackend(
         """这一步的页下标。decode 行缓冲按 int32 看，取前面这一段。"""
         stride = self.max_decode_rows * self.max_pages_per_request
         capacity = infer_state.batch_size * self.max_pages_per_request
-        if capacity > stride:
-            raise RuntimeError(
-                f"decode batch {infer_state.batch_size} exceeds the page-index capacity {self.max_decode_rows}"
-            )
+        assert (
+            capacity <= stride
+        ), f"decode batch {infer_state.batch_size} exceeds the page-index capacity {self.max_decode_rows}"
         flat = infer_state.attention_backend_manager.alloc_reused_bytes(nbytes=stride * torch.int32.itemsize)
         return flat.view(dtype=torch.int32)[:capacity]
 

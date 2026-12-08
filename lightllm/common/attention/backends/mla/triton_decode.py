@@ -80,8 +80,9 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
             config = self.att_config
             if infer_state.graph_mode is not GraphMode.EAGER:
                 tuning_seq_len = self.graph_max_kv_seq_len
-                if tuning_seq_len is None:
-                    raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
+                assert (
+                    tuning_seq_len is not None
+                ), f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity"
             else:
                 tuning_seq_len = infer_state.total_token_num // infer_state.batch_size
             schedule = plan_mla_decode_schedule(

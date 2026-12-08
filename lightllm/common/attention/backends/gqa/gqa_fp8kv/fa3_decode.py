@@ -100,14 +100,15 @@ class FP8FA3GQADecodeBackend(DecodeAttentionBackend[FP8KVAttConfig, FP8FA3GQADec
         rows = att_req_idx.shape[0]
         if infer_state.graph_mode is not GraphMode.EAGER:
             width = self.graph_max_kv_seq_len
-            if width is None:
-                raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
+            assert width is not None, f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity"
         else:
             width = infer_state.max_kv_seq_len
-        if rows > self.max_decode_rows:
-            raise RuntimeError(f"FA3 attention batch size {rows} exceeds page-table capacity {self.max_decode_rows}")
-        if width > self._max_seq_len:
-            raise RuntimeError(f"FA3 max KV sequence length {width} exceeds page-table capacity {self._max_seq_len}")
+        assert (
+            rows <= self.max_decode_rows
+        ), f"FA3 attention batch size {rows} exceeds page-table capacity {self.max_decode_rows}"
+        assert (
+            width <= self._max_seq_len
+        ), f"FA3 max KV sequence length {width} exceeds page-table capacity {self._max_seq_len}"
 
         buffer = self.get_page_table(infer_state)
         max_pages = triton.cdiv(width, page_size)

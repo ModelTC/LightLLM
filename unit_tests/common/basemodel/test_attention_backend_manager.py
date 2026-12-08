@@ -684,7 +684,7 @@ def test_fa3_decode_page_tables_are_cut_from_the_reused_buffer(monkeypatch):
     assert again.data_ptr() == view.data_ptr()
     other = backend.create_att_metadata(decode_step(rows=2, max_kv_len=32, microbatch_index=0, reset=False)).page_table
     assert other.data_ptr() != view.data_ptr()
-    with pytest.raises(RuntimeError, match="batch size"):
+    with pytest.raises(AssertionError, match="batch size"):
         backend.create_att_metadata(
             decode_step(
                 rows=capacities["max_decode_rows"] + 1,
@@ -692,7 +692,7 @@ def test_fa3_decode_page_tables_are_cut_from_the_reused_buffer(monkeypatch):
                 microbatch_index=0,
             )
         )
-    with pytest.raises(RuntimeError, match="max KV sequence length"):
+    with pytest.raises(AssertionError, match="max KV sequence length"):
         backend.create_att_metadata(decode_step(rows=1, max_kv_len=capacities["max_seq_len"] + 1, microbatch_index=0))
 
 
