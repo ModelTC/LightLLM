@@ -91,7 +91,6 @@ def test_models_without_rope_bind_none(model_class):
 
     model._init_rope()
 
-    assert model.ropes == {}
     assert all(layer.rope is None for layer in model.layers_infer)
 
 

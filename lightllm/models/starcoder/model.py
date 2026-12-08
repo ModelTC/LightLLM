@@ -29,10 +29,6 @@ class StarcoderTpPartModel(TpPartBaseModel):
     def __init__(self, kvargs):
         super().__init__(kvargs)
 
-    def _init_rope(self):
-        # Learned absolute position embeddings, no rotary embedding.
-        self.ropes = {}
-
     @classmethod
     def create_full_att_states(
         cls,

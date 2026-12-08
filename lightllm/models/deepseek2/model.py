@@ -6,7 +6,8 @@ from lightllm.models.deepseek2.layer_weights.transformer_layer_weight import Dee
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.envs_utils import enable_env_vars, get_env_start_args
+from lightllm.common.rope import build_ropes
+from lightllm.utils.envs_utils import enable_env_vars, get_env_start_args, get_rope_ntk_alpha
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.common.basemodel.attention import get_mla_decode_att_backend_class, get_mla_prefill_att_backend_class
 
@@ -51,7 +52,21 @@ class Deepseek2TpPartModel(LlamaTpPartModel):
         self.head_dim_ = self.kv_lora_rank + self.qk_rope_head_dim
 
     def _init_rope(self, config=None, device: str = "cuda"):
-        super()._init_rope(config=config, head_dim=self.qk_rope_head_dim, is_neox_style=False, device=device)
+        cfg = self.config if config is None else config
+        layer_types = ["full_attention"] * len(self.layers_infer)
+        self.ropes = build_ropes(
+            layer_types,
+            cfg,
+            head_dim=self.qk_rope_head_dim,
+            max_position=max(self.max_seq_length, cfg.get("max_position_embeddings", 0)),
+            dtype=self.data_type,
+            ntk_alpha=get_rope_ntk_alpha(),
+            device=device,
+            shared_ropes=self.main_model.ropes if self.is_mtp_draft_model else None,
+            is_neox_style=False,
+        )
+        for layer, layer_type in zip(self.layers_infer, layer_types):
+            layer.rope = self.ropes[layer_type]
 
     def _init_custom(self):
         dist_group_manager.new_deepep_group(

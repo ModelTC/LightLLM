@@ -31,10 +31,6 @@ class BloomTpPartModel(TpPartBaseModel):
         super().__init__(kvargs)
         return
 
-    def _init_rope(self):
-        # ALiBi, no rotary embedding.
-        self.ropes = {}
-
     @classmethod
     def create_full_att_states(
         cls,

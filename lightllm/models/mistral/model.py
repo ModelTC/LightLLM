@@ -1,12 +1,13 @@
 from typing import TYPE_CHECKING
 from lightllm.common.basemodel import TpPartBaseModel
+from lightllm.common.rope import Rope, RopeConfig
 from lightllm.models.llama.layer_weights.transformer_layer_weight import LlamaTransformerLayerWeight
 from lightllm.models.llama.layer_weights.pre_and_post_layer_weight import LlamaPreAndPostLayerWeight
 from lightllm.models.llama.layer_infer.pre_layer_infer import LlamaPreLayerInfer
 from lightllm.models.llama.layer_infer.post_layer_infer import LlamaPostLayerInfer
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.mistral.layer_infer.transformer_layer_infer import MistralTransformerLayerInfer
-from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.envs_utils import get_env_start_args, get_rope_ntk_alpha
 
 
 if TYPE_CHECKING:
@@ -31,6 +32,21 @@ class MistralTpPartModel(TpPartBaseModel):
     def __init__(self, kvargs):
         super().__init__(kvargs)
         return
+
+    def _init_rope(self, device: str = "cuda"):
+        rope = Rope.build(
+            RopeConfig.from_hf_config(
+                self.config,
+                head_dim=self.head_dim_,
+                max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
+                ntk_alpha=get_rope_ntk_alpha(),
+            ),
+            dtype=self.data_type,
+            device=device,
+        )
+        self.ropes = {"full_attention": rope}
+        for layer in self.layers_infer:
+            layer.rope = rope
 
     @classmethod
     def create_full_att_states(

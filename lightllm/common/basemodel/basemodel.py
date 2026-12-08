@@ -29,7 +29,6 @@ from lightllm.utils.dist_utils import get_dp_world_size, get_current_rank_in_dp
 from lightllm.utils.envs_utils import (
     get_env_start_args,
     get_llm_data_type,
-    get_rope_ntk_alpha,
 )
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelOutput, PostLayerOutput
@@ -46,7 +45,6 @@ from lightllm.utils.torch_memory_saver_utils import (
 )
 from .attention import get_prefill_att_backend_class, get_decode_att_backend_class
 from .attention import BaseAttBackend
-from lightllm.common.rope import Rope, build_ropes
 
 if TYPE_CHECKING:
     from easydict import EasyDict
@@ -399,50 +397,8 @@ class TpPartBaseModel:
             else:
                 self.prefill_graph.warmup(self)
 
-    def _init_rope(
-        self,
-        *,
-        config=None,
-        head_dim=None,
-        max_position=None,
-        layer_types=None,
-        rope_cls=Rope,
-        share_main_model_rope: bool = True,
-        is_neox_style: bool = True,
-        mrope_interleaved=None,
-        default_mrope_section=None,
-        device: str = "cuda",
-    ):
-        cfg = self.config if config is None else config
-        if head_dim is None:
-            head_dim = self.head_dim_
-        if max_position is None:
-            max_position = max(self.max_seq_length, cfg.get("max_position_embeddings", 0))
-        if layer_types is None:
-            cfg_types = cfg.get("layer_types")
-            layer_types = (
-                ["full_attention"] * len(self.layers_infer)
-                if self.is_mtp_draft_model or not cfg_types
-                else [cfg_types[layer.layer_num_] for layer in self.layers_infer]
-            )
-
-        shared_ropes = self.main_model.ropes if (self.is_mtp_draft_model and share_main_model_rope) else None
-        self.ropes = build_ropes(
-            layer_types,
-            cfg,
-            head_dim=head_dim,
-            max_position=max_position,
-            dtype=self.data_type,
-            ntk_alpha=get_rope_ntk_alpha(),
-            device=device,
-            rope_cls=rope_cls,
-            shared_ropes=shared_ropes,
-            is_neox_style=is_neox_style,
-            mrope_interleaved=mrope_interleaved,
-            default_mrope_section=default_mrope_section,
-        )
-        for layer, layer_type in zip(self.layers_infer, layer_types):
-            layer.rope = self.ropes[layer_type]
+    def _init_rope(self):
+        pass
 
     def _init_custom(self):
         pass

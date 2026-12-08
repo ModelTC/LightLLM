@@ -1,4 +1,6 @@
+from lightllm.common.rope import Rope, RopeConfig
 from lightllm.models.llama.model import LlamaTpPartModel
+from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.models.qwen3_dflash.model import Qwen3DFlashModel
 from lightllm.models.qwen3_dflash2.layer_infer.post_layer_infer import Qwen3DFlash2PostLayerInfer
 from lightllm.models.qwen3_dflash2.layer_infer.transformer_layer_infer import Qwen3DFlash2TransformerLayerInfer
@@ -19,7 +21,19 @@ class Qwen3DFlash2Model(Qwen3DFlashModel):
     transformer_layer_infer_class = Qwen3DFlash2TransformerLayerInfer
 
     def _init_rope(self, device: str = "cuda"):
-        super()._init_rope(share_main_model_rope=False, device=device)
+        rope = Rope.build(
+            RopeConfig.from_hf_config(
+                self.config,
+                head_dim=self.head_dim_,
+                max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
+                ntk_alpha=get_rope_ntk_alpha(),
+            ),
+            dtype=self.data_type,
+            device=device,
+        )
+        self.ropes = {"full_attention": rope}
+        for layer in self.layers_infer:
+            layer.rope = rope
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

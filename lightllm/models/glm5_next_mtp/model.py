@@ -27,10 +27,6 @@ class Glm5NextMTPModel(TpPartBaseModel):
     post_layer_infer_class = Glm5NextMTPPostLayerInfer
     transformer_layer_infer_class = Glm5NextMTPTransformerLayerInfer
 
-    def _init_rope(self):
-        # NoPE attention.
-        self.ropes = {}
-
     def __init__(self, kvargs):
         self.main_model = kvargs.pop("main_model")
         self.mtp_previous_draft_models = kvargs.pop("mtp_previous_draft_models")

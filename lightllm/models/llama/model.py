@@ -6,8 +6,9 @@ from lightllm.models.llama.layer_weights.pre_and_post_layer_weight import LlamaP
 from lightllm.models.llama.layer_weights.transformer_layer_weight import LlamaTransformerLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.common.basemodel import TpPartBaseModel
+from lightllm.common.rope import build_ropes
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.envs_utils import get_env_start_args, get_rope_ntk_alpha
 
 logger = init_logger(__name__)
 
@@ -34,6 +35,26 @@ class LlamaTpPartModel(TpPartBaseModel):
     def __init__(self, kvargs):
         super().__init__(kvargs)
         return
+
+    def _init_rope(self, device: str = "cuda"):
+        cfg_types = self.config.get("layer_types")
+        layer_types = (
+            ["full_attention"] * len(self.layers_infer)
+            if self.is_mtp_draft_model or not cfg_types
+            else [cfg_types[layer.layer_num_] for layer in self.layers_infer]
+        )
+        self.ropes = build_ropes(
+            layer_types,
+            self.config,
+            head_dim=self.head_dim_,
+            max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
+            dtype=self.data_type,
+            ntk_alpha=get_rope_ntk_alpha(),
+            device=device,
+            shared_ropes=self.main_model.ropes if self.is_mtp_draft_model else None,
+        )
+        for layer, layer_type in zip(self.layers_infer, layer_types):
+            layer.rope = self.ropes[layer_type]
 
     @classmethod
     def create_full_att_states(

@@ -31,10 +31,6 @@ class Glm5NextTpPartModel(TpPartBaseModel):
     post_layer_infer_class = LlamaPostLayerInfer
     transformer_layer_infer_class = Glm5NextTransformerLayerInfer
 
-    def _init_rope(self):
-        # NoPE attention.
-        self.ropes = {}
-
     @classmethod
     def create_bounded_att_states(
         cls,

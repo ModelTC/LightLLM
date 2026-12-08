@@ -11,7 +11,8 @@ from lightllm.models.gemma4.layer_infer.post_layer_infer import Gemma4PostLayerI
 from lightllm.models.gemma4.layer_infer.transformer_layer_infer import Gemma4TransformerLayerInfer
 from lightllm.models.gemma4.layer_weights.pre_and_post_layer_weight import Gemma4PreAndPostLayerWeight
 from lightllm.models.gemma4.layer_weights.transformer_layer_weight import Gemma4TransformerLayerWeight
-from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.common.rope import build_ropes
+from lightllm.utils.envs_utils import get_env_start_args, get_rope_ntk_alpha
 from lightllm.utils.log_utils import init_logger
 from lightllm.distributed.communication_op import dist_group_manager
 
@@ -156,11 +157,23 @@ class Gemma4TpPartModel(LlamaTpPartModel):
         self.decode_att_backend1 = TritonAttBackend(model=self)
 
     def _init_rope(self, device: str = "cuda"):
-        super()._init_rope(
+        cfg_types = self.config.get("layer_types")
+        layer_types = (
+            [cfg_types[layer.layer_num_] for layer in self.layers_infer]
+            if cfg_types
+            else ["full_attention"] * len(self.layers_infer)
+        )
+        self.ropes = build_ropes(
+            layer_types,
+            self.config,
             head_dim={"full_attention": self.config["global_head_dim"], "sliding_attention": self.config["head_dim"]},
             max_position=max(self.max_seq_length + 1024, 16384),
+            dtype=self.data_type,
+            ntk_alpha=get_rope_ntk_alpha(),
             device=device,
         )
+        for layer, layer_type in zip(self.layers_infer, layer_types):
+            layer.rope = self.ropes[layer_type]
 
     def _init_custom(self):
         # gemma4 当前不支持 dp prefill balance

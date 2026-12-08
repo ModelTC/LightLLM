@@ -14,6 +14,8 @@ from lightllm.server.multimodal_params import AudioItem, MultimodalParams, Image
 from lightllm.server.core.objs import SamplingParams
 from lightllm.common.build_utils import repair_config
 from transformers import AutoConfig
+from lightllm.common.rope import build_ropes
+from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.utils.log_utils import init_logger
 
 if TYPE_CHECKING:
@@ -103,7 +105,17 @@ class Gemma3TpPartModel(LlamaTpPartModel):
             "sliding_attention" if (layer.layer_num_ + 1) % layer.sliding_window_pattern else "full_attention"
             for layer in self.layers_infer
         ]
-        super()._init_rope(head_dim=256, layer_types=layer_types, device=device)
+        self.ropes = build_ropes(
+            layer_types,
+            self.config,
+            head_dim=256,
+            max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
+            dtype=self.data_type,
+            ntk_alpha=get_rope_ntk_alpha(),
+            device=device,
+        )
+        for layer, layer_type in zip(self.layers_infer, layer_types):
+            layer.rope = self.ropes[layer_type]
 
     def _init_custom(self):
         self.head_dim_ = 256

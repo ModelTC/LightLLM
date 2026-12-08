@@ -80,7 +80,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
 
     def _init_rope(self):
         # DeepSeek-V4 builds its own complex freqs_cis tables (_init_to_get_rotary) for its fused kernels.
-        self.ropes = {}
+        pass
 
     def _verify_params(self):
         assert self.load_way == "HF", "only support HF format weights"
