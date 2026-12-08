@@ -178,6 +178,10 @@ class DPChunkedPrefillBackend(ModeBackend):
         current_dp_reqs = [req for req in reqs if req[3] == dp_rank_in_node]
         other_dp_reqs = [req for req in reqs if req[3] != dp_rank_in_node]
 
+        if self.support_overlap and torch.cuda.is_available():
+            # Ensure local prefix-cache restore_state on default_stream waits for prior
+            # save_hybrid_state_to_cache on overlap_stream.
+            torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
         infer_reqs = g_infer_context.add_reqs(reqs, init_prefix_cache=True)
         req_dp_ranks = [req[3] for req in reqs]
         self.dp_kv_shared_module.fill_reqs_info(reqs=infer_reqs)

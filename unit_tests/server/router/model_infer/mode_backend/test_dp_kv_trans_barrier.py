@@ -13,8 +13,16 @@ from lightllm.server.router.model_infer.mode_backend.dp_backend import impl as d
 def test_init_reqs_fences_overlap_stream_and_barrier_unconditionally(monkeypatch, transfer_tasks):
     events = []
     fake_stream = SimpleNamespace(synchronize=lambda: events.append("overlap_sync"))
+    fake_current_stream = SimpleNamespace(
+        wait_stream=lambda stream: events.append(("wait_stream", stream is fake_stream))
+    )
+
+    def fake_add_reqs(reqs, init_prefix_cache=True):
+        events.append(("add_reqs", init_prefix_cache))
+        return [SimpleNamespace(req_id=r[0]) for r in reqs]
+
     fake_ctx = SimpleNamespace(
-        add_reqs=lambda reqs, init_prefix_cache=True: [SimpleNamespace(req_id=r[0]) for r in reqs],
+        add_reqs=fake_add_reqs,
         get_overlap_stream=lambda: fake_stream,
         _filter=lambda finished_request_ids, modify_shm_finish_state=False: events.append(
             ("filter", finished_request_ids, modify_shm_finish_state)
@@ -22,6 +30,7 @@ def test_init_reqs_fences_overlap_stream_and_barrier_unconditionally(monkeypatch
     )
     monkeypatch.setattr(dp_impl, "g_infer_context", fake_ctx)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: fake_current_stream)
     monkeypatch.setattr(
         torch.distributed,
         "barrier",
@@ -43,6 +52,8 @@ def test_init_reqs_fences_overlap_stream_and_barrier_unconditionally(monkeypatch
     req_ids = backend._init_reqs([(101, None, None, 0), (102, None, None, 1)])
     assert req_ids == [101]
     assert events == [
+        ("wait_stream", True),
+        ("add_reqs", True),
         "fill_reqs_info",
         "overlap_sync",
         ("barrier", "node_nccl_group"),

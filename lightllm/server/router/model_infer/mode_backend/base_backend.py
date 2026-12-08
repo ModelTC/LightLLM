@@ -693,6 +693,10 @@ class ModeBackend:
         if self.dp_size_in_node != 1:
             dp_rank_in_node = self.dp_rank_in_node
             reqs = [req for req in reqs if req[3] == dp_rank_in_node]
+        if self.support_overlap and torch.cuda.is_available():
+            # Ensure local prefix-cache restore_state on default_stream waits for prior
+            # save_hybrid_state_to_cache on overlap_stream.
+            torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
         g_infer_context.add_reqs(reqs)
         req_ids = [e[0] for e in reqs]
 
