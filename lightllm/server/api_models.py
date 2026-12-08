@@ -246,10 +246,11 @@ class ChatCompletionRequest(BaseModel):
     parallel_tool_calls: Optional[bool] = True
 
     # OpenAI parameters for reasoning and others
-    thinking: Optional[ThinkingConfig] = None
+    thinking: Optional[Union[ThinkingConfig, bool, Dict[str, Any]]] = None
+    enable_thinking: Optional[bool] = None
     reasoning_effort: Optional[
         Union[
-            Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
             Annotated[int, Field(strict=True, ge=1, le=100)],
         ]
     ] = None
@@ -303,7 +304,21 @@ class ChatCompletionRequest(BaseModel):
     def sync_thinking_chat_template_kwargs(self):
         """Use one explicit switch for both prompt rendering and reasoning parsing."""
         kwargs = self.chat_template_kwargs or {}
-        enabled = self.thinking.type == "enabled" if self.thinking is not None else None
+        enabled: Optional[bool] = None
+        if isinstance(self.thinking, ThinkingConfig):
+            enabled = self.thinking.type == "enabled"
+        elif isinstance(self.thinking, bool):
+            enabled = self.thinking
+        elif isinstance(self.thinking, dict):
+            ttype = self.thinking.get("type")
+            if ttype in ("enabled", "disabled", "adaptive"):
+                enabled = ttype != "disabled"
+            else:
+                raise ValueError(f"Unsupported thinking.type: {ttype!r}")
+        if self.enable_thinking is not None:
+            if enabled is not None and self.enable_thinking != enabled:
+                raise ValueError("Explicit thinking settings must agree")
+            enabled = self.enable_thinking
         for key in ("thinking", "enable_thinking"):
             if key in kwargs:
                 value = kwargs[key]

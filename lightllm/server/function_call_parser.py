@@ -1998,52 +1998,178 @@ class DeepSeekV4Detector(DeepSeekV32Detector):
 
 
 class DeepSeekV41Detector(DeepSeekV32Detector):
-    """V4.1 uses space-prefixed DSML tags inside a calls wrapper."""
+    """V4.1 uses space-prefixed DSML tags inside a calls wrapper.
+
+    Supports token-ID-aware ``｜DSML｜`` detection (matching deepseek-recipe): when
+    ``token_id`` is provided and the tokenizer exposes distinct special token IDs for
+    ``｜DSML｜`` and ``</think>``, plain tokens that merely spell DSML tags inside
+    prose or string tool arguments are preserved as literal content.
+    """
 
     dsml_token = "｜DSML｜ "
+    _RAW_DSML_TOKEN = "｜DSML｜"
 
-    def __init__(self):
+    def __init__(self, *, starts_in_tool_calls: bool = False):
         super().__init__()
         self.bot_token = f"<{self.dsml_token}calls>"
         self.eot_token = f"</{self.dsml_token}calls>"
         self.current_tool_id = 0
+        self._in_function_calls = bool(starts_in_tool_calls)
+        self._dsml_token_id: Optional[int] = None
+        self._token_id_capable: Optional[bool] = None
+        self._special_dsml_offsets: set[int] = set()
+        self._track_dsml_offsets: bool = False
 
-    def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
+    def _ensure_token_ids(self) -> bool:
+        if self._token_id_capable is None:
+            try:
+                from lightllm.utils.config_utils import get_token_id
+
+                dsml_id = get_token_id(self._RAW_DSML_TOKEN)
+                think_end_id = get_token_id("</think>")
+            except Exception:
+                dsml_id = None
+                think_end_id = None
+            self._dsml_token_id = dsml_id
+            self._token_id_capable = dsml_id is not None and think_end_id is not None and dsml_id != think_end_id
+        return self._token_id_capable
+
+    def _advance_buffer(self, advance: int) -> None:
+        if advance <= 0:
+            return
+        self._buffer = self._buffer[advance:]
+        if self._special_dsml_offsets:
+            self._special_dsml_offsets = {
+                off - advance for off in self._special_dsml_offsets if off >= advance
+            }
+
+    def _find_valid_tag(
+        self, text: str, tag: str, dsml_rel_offset: int, start_pos: int = 0, end_pos: Optional[int] = None
+    ) -> int:
+        pos = text.find(tag, start_pos, end_pos)
+        if not self._track_dsml_offsets:
+            return pos
+        while pos != -1:
+            if (pos + dsml_rel_offset) in self._special_dsml_offsets:
+                return pos
+            pos = text.find(tag, pos + 1, end_pos)
+        return -1
+
+    def _search_valid_regex(self, pattern: re.Pattern, text: str, end_pos: Optional[int] = None):
+        limit = len(text) if end_pos is None else end_pos
+        match = pattern.search(text, 0, limit)
+        if not self._track_dsml_offsets:
+            return match
+        while match is not None:
+            start = match.start()
+            dsml_rel = 2 if text.startswith("</", start) else 1
+            if (start + dsml_rel) in self._special_dsml_offsets:
+                return match
+            match = pattern.search(text, start + 1, limit)
+        return None
+
+    def _extract_valid_params(self, buf: str, body_start: int, body_end: int) -> List[tuple]:
+        """Extract DSML parameters from ``buf[body_start:body_end]`` respecting token-ID offsets."""
+        if not self._track_dsml_offsets:
+            return self.param_regex.findall(buf[body_start:body_end])
+        if not hasattr(self, "_param_open_regex"):
+            self._param_open_regex = re.compile(
+                rf'<{re.escape(self.dsml_token)}parameter\s+name="([^"]+)"\s+string="(true|false)">'
+            )
+        params: List[tuple] = []
+        pos = body_start
+        while pos < body_end:
+            m = self._param_open_regex.search(buf, pos, body_end)
+            if m is None:
+                break
+            if (m.start() + 1) not in self._special_dsml_offsets:
+                pos = m.start() + 1
+                continue
+            val_start = m.end()
+            end = self._find_valid_tag(buf, self.param_end_token, 2, val_start, body_end)
+            if end == -1:
+                break
+            params.append((m.group(1), m.group(2), buf[val_start:end]))
+            pos = end + len(self.param_end_token)
+        return params
+
+    def _dsml_params_to_json(self, params: List[tuple]) -> str:
+        """Convert V4.1 DSML parameter tuples to JSON using last-key-wins on duplicate keys."""
+        args = {}
+        for name, is_str, value in params:
+            if name in args:
+                logger.warning(f"Duplicate DSML tool parameter: {name}; keeping last value")
+            if is_str == "true":
+                args[name] = value
+            else:
+                try:
+                    args[name] = json.loads(value)
+                except (json.JSONDecodeError, ValueError):
+                    args[name] = value
+        return json.dumps(args, ensure_ascii=False)
+
+    def parse_streaming_increment(
+        self, new_text: str, tools: List[Tool], token_id: Optional[int] = None
+    ) -> StreamingParseResult:
         # Buffer each invoke until its arguments can be emitted as complete JSON.
+        buf_offset = len(self._buffer)
+        if token_id is not None and self._ensure_token_ids():
+            if not self._track_dsml_offsets:
+                pos = self._buffer.find(self._RAW_DSML_TOKEN)
+                while pos != -1:
+                    self._special_dsml_offsets.add(pos)
+                    pos = self._buffer.find(self._RAW_DSML_TOKEN, pos + 1)
+                self._track_dsml_offsets = True
+            if token_id == self._dsml_token_id and new_text == self._RAW_DSML_TOKEN:
+                self._special_dsml_offsets.add(buf_offset)
+        elif self._track_dsml_offsets and new_text:
+            pos = new_text.find(self._RAW_DSML_TOKEN)
+            while pos != -1:
+                self._special_dsml_offsets.add(buf_offset + pos)
+                pos = new_text.find(self._RAW_DSML_TOKEN, pos + 1)
+
         self._buffer += new_text
         normal_parts, calls = [], []
         while self._buffer:
             if not self._in_function_calls:
-                start = self._buffer.find(self.bot_token)
+                if "<" not in self._buffer:
+                    normal_parts.append(self._buffer)
+                    self._buffer = ""
+                    self._special_dsml_offsets.clear()
+                    break
+                start = self._find_valid_tag(self._buffer, self.bot_token, 1)
                 if start == -1:
                     partial = self._ends_with_partial_token(self._buffer, self.bot_token)
-                    normal_parts.append(self._buffer[:-partial] if partial else self._buffer)
-                    self._buffer = self._buffer[-partial:] if partial else ""
+                    emit_len = len(self._buffer) - partial
+                    if emit_len:
+                        normal_parts.append(self._buffer[:emit_len])
+                    self._advance_buffer(emit_len)
                     break
                 normal_parts.append(self._buffer[:start])
-                self._buffer = self._buffer[start + len(self.bot_token) :]
+                self._advance_buffer(start + len(self.bot_token))
                 self._in_function_calls = True
 
-            block_end = self._buffer.find(self.eot_token)
+            block_end = self._find_valid_tag(self._buffer, self.eot_token, 2)
             body_end = len(self._buffer) if block_end == -1 else block_end
             invoke = None
-            if self._buffer.find(self.invoke_end_token, 0, body_end) != -1:
-                invoke = self.invoke_regex.search(self._buffer, 0, body_end)
+            if self._find_valid_tag(self._buffer, self.invoke_end_token, 2, 0, body_end) != -1:
+                invoke = self._search_valid_regex(self.invoke_regex, self._buffer, body_end)
             if invoke is not None:
-                name, body = invoke.groups()
+                name, _ = invoke.groups()
                 if name in self._get_tool_indices(tools):
+                    params = self._extract_valid_params(self._buffer, invoke.start(2), invoke.end(2))
                     calls.append(
                         ToolCallItem(
                             tool_index=self.current_tool_id,
                             name=None if self.current_tool_name_sent else name,
-                            parameters=self._dsml_params_to_json(self.param_regex.findall(body)),
+                            parameters=self._dsml_params_to_json(params),
                         )
                     )
                     self.current_tool_id += 1
                 else:
                     logger.warning(f"Model attempted to call undefined function: {name}")
                 self.current_tool_name_sent = False
-                self._buffer = self._buffer[invoke.end() :]
+                self._advance_buffer(invoke.end())
                 continue
 
             if block_end != -1:
@@ -2051,11 +2177,11 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                     self.current_tool_id += 1
                 self.current_tool_name_sent = False
                 self._in_function_calls = False
-                self._buffer = self._buffer[block_end + len(self.eot_token) :]
+                self._advance_buffer(block_end + len(self.eot_token))
                 continue
 
             if not self.current_tool_name_sent:
-                match = self.partial_invoke_regex.search(self._buffer)
+                match = self._search_valid_regex(self.partial_invoke_regex, self._buffer)
                 if match and match.group(1) in self._get_tool_indices(tools):
                     calls.append(ToolCallItem(tool_index=self.current_tool_id, name=match.group(1), parameters=""))
                     self.current_tool_name_sent = True
@@ -2088,12 +2214,15 @@ class FunctionCallParser:
         "qwen3_coder": Qwen3CoderDetector,
     }
 
-    def __init__(self, tools: List[Tool], tool_call_parser: str):
+    def __init__(self, tools: List[Tool], tool_call_parser: str, *, starts_in_tool_calls: bool = False):
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
         if detector_class is None:
             raise ValueError(f"Unsupported tool_call_parser: {tool_call_parser}")
 
-        self.detector = detector_class()
+        if detector_class is DeepSeekV41Detector:
+            self.detector = detector_class(starts_in_tool_calls=starts_in_tool_calls)
+        else:
+            self.detector = detector_class()
         self.tools = tools
 
     def has_tool_call(self, text: str) -> bool:
@@ -2132,12 +2261,24 @@ class FunctionCallParser:
         else:
             return full_text, []
 
-    def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
+    def parse_stream_result(
+        self, chunk_text: str, token_id: Optional[int] = None
+    ) -> StreamingParseResult:
+        if not self.tools:
+            return StreamingParseResult(normal_text=chunk_text)
+        if isinstance(self.detector, DeepSeekV41Detector):
+            return self.detector.parse_streaming_increment(chunk_text, self.tools, token_id=token_id)
+        return self.detector.parse_streaming_increment(chunk_text, self.tools)
+
+    def parse_stream_chunk(
+        self, chunk_text: str, token_id: Optional[int] = None
+    ) -> Tuple[str, list[ToolCallItem]]:
         """
         Streaming incremental parsing of chunks of text as they arrive.
 
         Args:
             chunk_text: The new chunk of text to parse
+            token_id: Optional generated token ID for special-token-aware parsers
 
         Returns:
             A tuple containing:
@@ -2149,7 +2290,7 @@ class FunctionCallParser:
         final_normal_text = ""
         final_calls = []
 
-        sp_result = self.detector.parse_streaming_increment(chunk_text, self.tools)
+        sp_result = self.parse_stream_result(chunk_text, token_id=token_id)
         if sp_result.normal_text:
             final_normal_text = sp_result.normal_text
         if sp_result.calls:

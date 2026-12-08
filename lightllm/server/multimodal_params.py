@@ -47,7 +47,7 @@ class AudioItem:
 
         try:
             if self._type == "url":
-                timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
+                timeout = float(os.getenv("REQUEST_TIMEOUT", "15"))
                 proxy = os.getenv("REQUEST_PROXY", None)
                 audio_data = await fetch_resource(self._data, request, timeout=timeout, proxy=proxy)
             elif self._type == "base64":
@@ -76,7 +76,8 @@ class AudioItem:
             # without the noisy 'Failed to read audio' error logs.
             raise e
         except Exception as e:
-            raise ValueError(f"Failed to read audio type={self._type}, data[:100]={self._data[:100]}: {e}!")
+            err_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            raise ValueError(f"Failed to read audio type={self._type}, data[:100]={self._data[:100]}: {err_detail}!")
 
     def read(self):
         assert self._preload_data is not None
@@ -147,7 +148,7 @@ class ImageItem:
 
         try:
             if self._type == "url":
-                timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
+                timeout = float(os.getenv("REQUEST_TIMEOUT", "15"))
                 proxy = os.getenv("REQUEST_PROXY", None)
                 img_data = await fetch_resource(self._data, request, timeout=timeout, proxy=proxy)
             elif self._type == "base64":
@@ -203,7 +204,8 @@ class ImageItem:
             # without the noisy 'Failed to read image' error logs.
             raise e
         except Exception as e:
-            raise ValueError(f"Failed to read image type={self._type}, data[:100]={self._data[:100]}: {e}!")
+            err_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            raise ValueError(f"Failed to read image type={self._type}, data[:100]={self._data[:100]}: {err_detail}!")
 
     def read(self):
         assert self._preload_data is not None

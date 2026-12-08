@@ -67,6 +67,10 @@ def get_anthropic_messages_adapter() -> Any:
     if _cached_adapter is not None:
         return _cached_adapter
 
+    # Avoid blocking the event loop on an outbound GitHub cost-map fetch
+    # in air-gapped or restricted container environments.
+    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
     try:
         from litellm.llms.anthropic.experimental_pass_through.adapters.transformation import (
             LiteLLMAnthropicMessagesAdapter,
@@ -105,6 +109,38 @@ def _preserve_replayed_thinking(openai_dict: Dict[str, Any]) -> None:
             message["reasoning_content"] = reasoning_text
 
 
+def _normalize_anthropic_mid_system_content(content: Any) -> Any:
+    """Convert Anthropic system message content (str or content blocks) to OpenAI format."""
+    if isinstance(content, str) or content is None:
+        return content or ""
+    if not isinstance(content, list):
+        return str(content)
+    parts = []
+    has_non_text = False
+    for block in content:
+        if isinstance(block, str):
+            parts.append({"type": "text", "text": block})
+        elif isinstance(block, dict):
+            btype = block.get("type")
+            if btype == "text":
+                parts.append({"type": "text", "text": block.get("text") or ""})
+            elif btype == "image":
+                src = block.get("source") or {}
+                if src.get("type") == "base64" and src.get("data"):
+                    media_type = src.get("media_type") or "image/png"
+                    url = f"data:{media_type};base64,{src['data']}"
+                    parts.append({"type": "image_url", "image_url": {"url": url}})
+                    has_non_text = True
+                elif src.get("type") == "url" and src.get("url"):
+                    parts.append({"type": "image_url", "image_url": {"url": src["url"]}})
+                    has_non_text = True
+            elif "text" in block:
+                parts.append({"type": "text", "text": block.get("text") or ""})
+    if not has_non_text:
+        return "\n\n".join(p["text"] for p in parts)
+    return parts
+
+
 def _anthropic_to_chat_request(anthropic_body: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """Translate an Anthropic Messages request body into a dict suitable
     for constructing a LightLLM ``ChatCompletionRequest``.
@@ -122,15 +158,64 @@ def _anthropic_to_chat_request(anthropic_body: Dict[str, Any]) -> Tuple[Dict[str
     # existing ``extra_body.chat_template_kwargs`` escape hatch.
     anthropic_body = dict(anthropic_body)
     thinking = anthropic_body.pop("thinking", None)
-    if isinstance(thinking, dict) and thinking.get("type") in {"enabled", "disabled"}:
+    if isinstance(thinking, dict) and thinking.get("type") in {"enabled", "disabled", "adaptive"}:
         extra_body = dict(anthropic_body.get("extra_body") or {})
         chat_template_kwargs = dict(extra_body.get("chat_template_kwargs") or {})
-        chat_template_kwargs["enable_thinking"] = thinking["type"] == "enabled"
+        chat_template_kwargs["enable_thinking"] = thinking["type"] != "disabled"
         extra_body["chat_template_kwargs"] = chat_template_kwargs
         # Anthropic has a separate thinking content block, so make sure the
         # downstream response keeps reasoning separate from normal text.
         extra_body["separate_reasoning"] = True
         anthropic_body["extra_body"] = extra_body
+
+    raw_tool_choice = anthropic_body.get("tool_choice")
+    if isinstance(raw_tool_choice, str) and raw_tool_choice in {"auto", "any", "none"}:
+        anthropic_body["tool_choice"] = {"type": raw_tool_choice}
+
+    preserved_web_search_tools: list[tuple[int, Dict[str, Any]]] = []
+    raw_tools = anthropic_body.get("tools")
+    if isinstance(raw_tools, list):
+        filtered_tools = []
+        for tool in raw_tools:
+            if isinstance(tool, dict) and tool.get("defer_loading") is True:
+                continue
+            if (
+                isinstance(tool, dict)
+                and tool.get("name") == "web_search"
+                and "input_schema" in tool
+                and not str(tool.get("type") or "").startswith("web_search_")
+            ):
+                preserved_web_search_tools.append(
+                    (
+                        len(filtered_tools),
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": tool["name"],
+                                "description": tool.get("description") or "",
+                                "parameters": tool.get("input_schema") or {"type": "object", "properties": {}},
+                            },
+                        },
+                    )
+                )
+            filtered_tools.append(tool)
+        anthropic_body["tools"] = filtered_tools
+
+    mid_system_sentinels: Dict[str, Any] = {}
+    raw_messages = anthropic_body.get("messages")
+    if isinstance(raw_messages, list) and any(
+        isinstance(m, dict) and m.get("role") == "system" for m in raw_messages
+    ):
+        sentinel_prefix = f"__LIGHTLLM_MID_SYSTEM_{uuid.uuid4().hex}_"
+        rewritten_messages = []
+        for idx, msg in enumerate(raw_messages):
+            if isinstance(msg, dict) and msg.get("role") == "system":
+                token = f"{sentinel_prefix}{idx}__"
+                mid_system_sentinels[token] = _normalize_anthropic_mid_system_content(msg.get("content"))
+                rewritten_messages.append({"role": "user", "content": token})
+            else:
+                rewritten_messages.append(msg)
+        anthropic_body["messages"] = rewritten_messages
 
     _replace_anthropic_pdf_documents(anthropic_body)
     tool_result_image_urls = _tool_result_image_urls(anthropic_body)
@@ -140,6 +225,26 @@ def _anthropic_to_chat_request(anthropic_body: Dict[str, Any]) -> Tuple[Dict[str
         openai_dict = openai_request.model_dump(exclude_none=True)
     else:
         openai_dict = dict(openai_request)
+
+    if mid_system_sentinels:
+        for msg in openai_dict.get("messages") or []:
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and content in mid_system_sentinels:
+                msg["role"] = "system"
+                msg["content"] = mid_system_sentinels[content]
+
+    if preserved_web_search_tools:
+        existing_tools = list(openai_dict.get("tools") or [])
+        existing_names = {
+            (t.get("function") or {}).get("name") for t in existing_tools if isinstance(t, dict)
+        }
+        for insert_idx, tool_def in preserved_web_search_tools:
+            if tool_def["function"]["name"] not in existing_names:
+                existing_tools.insert(min(insert_idx, len(existing_tools)), tool_def)
+                existing_names.add(tool_def["function"]["name"])
+        openai_dict["tools"] = existing_tools
 
     _preserve_replayed_thinking(openai_dict)
 
@@ -159,6 +264,12 @@ def _anthropic_to_chat_request(anthropic_body: Dict[str, Any]) -> Tuple[Dict[str
     if isinstance(extra_body, dict):
         for k, v in extra_body.items():
             openai_dict.setdefault(k, v)
+
+    output_config = anthropic_body.get("output_config")
+    if isinstance(output_config, dict):
+        effort = output_config.get("effort")
+        if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+            openai_dict.setdefault("reasoning_effort", effort)
 
     _UNKNOWN_FIELDS = {"extra_body", "metadata", "anthropic_version", "cache_control"}
     dropped = [k for k in anthropic_body if k in _UNKNOWN_FIELDS]

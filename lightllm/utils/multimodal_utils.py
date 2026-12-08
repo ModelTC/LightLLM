@@ -1,4 +1,6 @@
+import asyncio
 import inspect
+import os
 import time
 import base64
 import httpx
@@ -79,27 +81,79 @@ def _get_xhttp_client(proxy=None):
     return httpx.AsyncClient(**kvargs)
 
 
-async def fetch_resource(url, request: Request, timeout, proxy=None):
+_RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_RETRYABLE_HTTPX_ERRORS = (
+    httpx.TimeoutException,
+    httpx.ConnectError,
+    httpx.ReadError,
+    httpx.RemoteProtocolError,
+)
+
+
+def _is_retryable_fetch_error(exc: Exception) -> bool:
+    if isinstance(exc, _RETRYABLE_HTTPX_ERRORS):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return exc.response.status_code in _RETRYABLE_HTTP_STATUS_CODES
+    return False
+
+
+async def fetch_resource(
+    url,
+    request: Request,
+    timeout,
+    proxy=None,
+    max_retries: Optional[int] = None,
+    retry_backoff: Optional[float] = None,
+):
     logger.info(f"Begin to download resource from url: {url}")
     cached = URL_RESOURCE_POOL.get(url, proxy)
     if cached is not None:
         return cached
 
+    if max_retries is None:
+        max_retries = max(0, int(os.getenv("REQUEST_RETRIES", "2")))
+    if retry_backoff is None:
+        retry_backoff = max(0.0, float(os.getenv("REQUEST_RETRY_BACKOFF", "0.2")))
+
     start_time = time.time()
     client = _get_xhttp_client(proxy)
-    async with client.stream("GET", url, timeout=timeout) as response:
-        response.raise_for_status()
-        ans_bytes = []
-        async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
+    content = None
+    for attempt in range(max_retries + 1):
+        try:
+            async with client.stream("GET", url, timeout=timeout) as response:
+                response.raise_for_status()
+                ans_bytes = []
+                async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
+                    if request is not None and await request.is_disconnected():
+                        await response.aclose()
+                        raise ClientDisconnected(reason=f"client disconnected during download of {url}")
+                    ans_bytes.append(chunk)
+                    # 接收的数据不能大于128M
+                    if len(ans_bytes) > 128:
+                        raise Exception(f"url {url} recv data is too big")
+            content = b"".join(ans_bytes)
+            break
+        except ClientDisconnected:
+            raise
+        except Exception as exc:
+            if attempt >= max_retries or not _is_retryable_fetch_error(exc):
+                raise
             if request is not None and await request.is_disconnected():
-                await response.aclose()
-                raise ClientDisconnected(reason=f"client disconnected during download of {url}")
-            ans_bytes.append(chunk)
-            # 接收的数据不能大于128M
-            if len(ans_bytes) > 128:
-                raise Exception(f"url {url} recv data is too big")
+                raise ClientDisconnected(reason=f"client disconnected before retrying download of {url}")
+            delay = retry_backoff * (2 ** attempt)
+            logger.warning(
+                "Transient error fetching %s (attempt %d/%d, %s: %s); retrying in %.2fs",
+                url,
+                attempt + 1,
+                max_retries + 1,
+                type(exc).__name__,
+                exc,
+                delay,
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
 
-    content = b"".join(ans_bytes)
     end_time = time.time()
     cost_time = end_time - start_time
     logger.info(f"Download url {url} resource cost time: {cost_time} seconds")

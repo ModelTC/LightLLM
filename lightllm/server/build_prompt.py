@@ -169,6 +169,21 @@ async def build_prompt(request, tools) -> str:
 
     thinking = _is_force_thinking_mode(request)
 
+    if getattr(tokenizer, "supports_response_format_in_template", False) and request.response_format is not None:
+        rf = request.response_format
+        if rf.type == "json_object":
+            kwargs.setdefault("response_format", {"type": "json_object"})
+        elif rf.type == "json_schema" and rf.json_schema is not None and rf.json_schema.json_schema is not None:
+            kwargs.setdefault("response_format", rf.json_schema.json_schema)
+
+    if (
+        getattr(tokenizer, "supports_mid_system", False)
+        and not thinking
+        and tools
+        and request.tool_choice == "required"
+    ):
+        kwargs.setdefault("starts_in_tool_calls", True)
+
     kwargs["thinking"] = thinking
     kwargs["enable_thinking"] = thinking
 

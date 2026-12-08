@@ -139,6 +139,19 @@ def test_native_thinking_parameter_is_forwarded():
     assert "thinking" not in chat_dict
 
 
+@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
+def test_native_output_config_effort_is_forwarded(effort):
+    body = _base_body()
+    body["output_config"] = {"effort": effort}
+
+    chat_dict, _ = _anthropic_to_chat_request(body)
+
+    req = ChatCompletionRequest(**chat_dict)
+    assert req.reasoning_effort == effort
+    if effort == "none":
+        assert req.chat_template_kwargs["enable_thinking"] is False
+
+
 def test_replayed_thinking_is_preserved_through_request_validation():
     body = _tool_result_body("file contents")
     body["messages"][1]["content"].insert(

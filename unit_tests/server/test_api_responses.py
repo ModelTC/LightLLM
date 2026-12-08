@@ -302,10 +302,15 @@ def test_stream_failure_does_not_complete_partial_item(partial_payload):
     assert event_types[-1] == "response.failed"
 
 
-@pytest.mark.parametrize("effort", ["low", "medium", "high", "none", "minimal", "xhigh"])
-def test_reasoning_effort_is_rejected(effort):
-    with pytest.raises(ValueError, match="reasoning.effort is not supported"):
-        _responses_to_chat_request({"input": "hi", "reasoning": {"effort": effort}})
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "none", "minimal", "xhigh", "max", "ultra"])
+def test_reasoning_effort_is_forwarded(effort):
+    req = _responses_to_chat_request({"input": "hi", "reasoning": {"effort": effort}})
+    assert req["reasoning_effort"] == effort
+
+
+def test_invalid_reasoning_effort_is_rejected():
+    with pytest.raises(ValueError, match="Unsupported reasoning.effort"):
+        _responses_to_chat_request({"input": "hi", "reasoning": {"effort": "bogus"}})
 
 
 def test_automatic_truncation_is_rejected():

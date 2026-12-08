@@ -147,6 +147,8 @@ class DeepSeekV4Tokenizer:
         # build_prompt normalizes tool arguments to dicts. The DSML encoder needs
         # JSON strings to encode each named argument separately.
         for msg in msgs:
+            if msg.get("role") == "developer":
+                msg["role"] = "system"
             for tc in msg.get("tool_calls") or []:
                 fn = tc.get("function")
                 if isinstance(fn, dict) and isinstance(fn.get("arguments"), dict):

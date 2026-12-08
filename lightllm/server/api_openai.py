@@ -239,11 +239,18 @@ def _process_reasoning_stream(
     parser = reasoning_parser_dict[index]
     token_id = metadata.get("id")
     if token_id is not None:
-        parser.update_reasoning_token_count(int(token_id))
-    return parser.parse_stream_chunk(delta)
+        parser.update_reasoning_token_count(int(token_id), delta)
+    return parser.parse_stream_chunk(delta, token_id=int(token_id) if token_id is not None else None)
 
 
-def _process_tools_stream(index: int, delta: str, parser_dict: Dict, request: ChatCompletionRequest):
+def _process_tools_stream(
+    index: int,
+    delta: str,
+    parser_dict: Dict,
+    request: ChatCompletionRequest,
+    token_id: Optional[int] = None,
+    starts_in_tool_calls: bool = False,
+):
     from .api_http import g_objs
 
     if index not in parser_dict:
@@ -252,11 +259,12 @@ def _process_tools_stream(index: int, delta: str, parser_dict: Dict, request: Ch
         parser_dict[index] = FunctionCallParser(
             tools=request.tools,
             tool_call_parser=tool_parser,
+            starts_in_tool_calls=starts_in_tool_calls,
         )
     parser = parser_dict[index]
 
     # parse_increment => returns (normal_text, calls)
-    normal_text, calls = parser.parse_stream_chunk(delta)
+    normal_text, calls = parser.parse_stream_chunk(delta, token_id=token_id)
     return normal_text, calls
 
 
@@ -536,12 +544,18 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
             tool_calls = None
             tool_choice = request.tool_choice
             tools = request.tools
-            if tool_choice != "none" and any([i in text for i in TOOLS_TAG_LIST]):
+            starts_in_tool_calls = isinstance(prompt, str) and prompt.endswith("<｜DSML｜ calls>\n")
+            if tool_choice != "none" and (starts_in_tool_calls or any([i in text for i in TOOLS_TAG_LIST])):
                 try:
                     # 为 tool_call_parser 提供默认值
                     tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
-                    parser = FunctionCallParser(tools, tool_parser)
-                    text, call_info_list = parser.parse_non_stream(text)
+                    parser = FunctionCallParser(tools, tool_parser, starts_in_tool_calls=starts_in_tool_calls)
+                    parse_text = (
+                        "<｜DSML｜ calls>\n" + text
+                        if starts_in_tool_calls and "<｜DSML｜ calls>" not in text
+                        else text
+                    )
+                    text, call_info_list = parser.parse_non_stream(parse_text)
                     tool_calls = []
                     history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
                     for call_info in call_info_list:
@@ -571,6 +585,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                 content=text if text else "",
                 tool_calls=tool_calls,
                 reasoning=reasoning_text if reasoning_text else "",
+                reasoning_content=reasoning_text if reasoning_text else None,
             )
             choice = ChatCompletionResponseChoice(
                 index=i,
@@ -660,7 +675,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                         choice_logprobs = logprob_buffer.reasoning_logprobs() if logprob_buffer is not None else None
                         choice_data = ChatCompletionStreamResponseChoice(
                             index=choice_index,
-                            delta=DeltaMessage(reasoning=reasoning_text),
+                            delta=DeltaMessage(reasoning=reasoning_text, reasoning_content=reasoning_text),
                             finish_reason=None,
                         )
                         chunk = ChatCompletionStreamResponse(
@@ -674,9 +689,17 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                         delta = reasoning_text + (delta or "")
 
             if request.tool_choice != "none" and request.tools:
+                raw_tid = metadata.get("id")
+                tool_token_id = int(raw_tid) if (raw_tid is not None and delta == request_output) else None
+                starts_in_tool_calls = isinstance(prompt, str) and prompt.endswith("<｜DSML｜ calls>\n")
                 # parse_increment => returns (normal_text, calls)
                 normal_text, calls = _process_tools_stream(
-                    index=choice_index, delta=delta, parser_dict=parser_dict, request=request
+                    index=choice_index,
+                    delta=delta,
+                    parser_dict=parser_dict,
+                    request=request,
+                    token_id=tool_token_id,
+                    starts_in_tool_calls=starts_in_tool_calls,
                 )
 
                 # 1) if there's normal_text, output it as normal content

@@ -164,8 +164,18 @@ def _responses_to_chat_request(body: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("Only truncation='disabled' is supported")
 
     effort = (body.get("reasoning") or {}).get("effort")
-    if effort is not None:
-        raise ValueError("reasoning.effort is not supported")
+    if effort is not None and effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+        raise ValueError("Unsupported reasoning.effort")
+    include = body.get("include")
+    if include:
+        if not isinstance(include, list):
+            raise ValueError("Responses include must be a list")
+        unsupported_includes = [item for item in include if item != "reasoning.encrypted_content"]
+        if unsupported_includes:
+            raise ValueError(f"Responses include is not supported: {unsupported_includes}")
+    summary = (body.get("reasoning") or {}).get("summary")
+    if summary not in (None, "auto", "concise", "detailed"):
+        raise ValueError("Unsupported reasoning.summary")
 
     messages: List[Dict[str, Any]] = []
     if body.get("instructions"):
@@ -179,17 +189,26 @@ def _responses_to_chat_request(body: Dict[str, Any]) -> Dict[str, Any]:
     else:
         raise ValueError("'input' must be a string or an array of input items")
 
-    system_texts = []
-    for m in messages:
-        if m["role"] == "system":
-            content = m["content"]
-            if isinstance(content, list):
-                content = "\n".join(p.get("text", "") for p in content)
-            if content:
-                system_texts.append(content)
-    messages = [m for m in messages if m["role"] != "system"]
-    if system_texts:
-        messages.insert(0, {"role": "system", "content": "\n\n".join(system_texts)})
+    from . import build_prompt as _build_prompt_mod
+
+    supports_mid_system = getattr(getattr(_build_prompt_mod, "tokenizer", None), "supports_mid_system", False)
+    if supports_mid_system:
+        for m in messages:
+            if m["role"] == "system" and isinstance(m["content"], list):
+                if all(isinstance(p, dict) and p.get("type") == "text" for p in m["content"]):
+                    m["content"] = "\n\n".join(p.get("text", "") for p in m["content"])
+    else:
+        system_texts = []
+        for m in messages:
+            if m["role"] == "system":
+                content = m["content"]
+                if isinstance(content, list):
+                    content = "\n".join(p.get("text", "") for p in content)
+                if content:
+                    system_texts.append(content)
+        messages = [m for m in messages if m["role"] != "system"]
+        if system_texts:
+            messages.insert(0, {"role": "system", "content": "\n\n".join(system_texts)})
 
     chat: Dict[str, Any] = {
         "model": body.get("model", "default"),
@@ -197,6 +216,8 @@ def _responses_to_chat_request(body: Dict[str, Any]) -> Dict[str, Any]:
         "stream": bool(body.get("stream")),
         "n": 1,
     }
+    if effort is not None:
+        chat["reasoning_effort"] = effort
     for src, dst in (
         ("temperature", "temperature"),
         ("top_p", "top_p"),
