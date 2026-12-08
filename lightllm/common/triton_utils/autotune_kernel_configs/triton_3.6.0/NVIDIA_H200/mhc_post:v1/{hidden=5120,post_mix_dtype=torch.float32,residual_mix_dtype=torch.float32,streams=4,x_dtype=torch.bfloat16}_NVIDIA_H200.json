@@ -1,0 +1,38 @@
+{
+  "1": {
+    "BLOCK_H": 2048,
+    "num_warps": 2
+  },
+  "128": {
+    "BLOCK_H": 1024,
+    "num_warps": 4
+  },
+  "16": {
+    "BLOCK_H": 512,
+    "num_warps": 4
+  },
+  "2048": {
+    "BLOCK_H": 1024,
+    "num_warps": 4
+  },
+  "32": {
+    "BLOCK_H": 2048,
+    "num_warps": 4
+  },
+  "4096": {
+    "BLOCK_H": 1024,
+    "num_warps": 4
+  },
+  "512": {
+    "BLOCK_H": 1024,
+    "num_warps": 4
+  },
+  "8": {
+    "BLOCK_H": 1024,
+    "num_warps": 2
+  },
+  "8192": {
+    "BLOCK_H": 1024,
+    "num_warps": 4
+  }
+}
