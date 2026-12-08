@@ -9,7 +9,6 @@ import torch
 
 from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend
 from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVAttConfig, IntXKVAttInputs
-from lightllm.common.basemodel.infer_struct import GraphMode
 from .utils import check_intxkv_gqa_config, quantized_gqa_cache
 
 if TYPE_CHECKING:
@@ -59,6 +58,8 @@ class TritonQuantGQADecodeBackend(
 
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQADecodeMetadata:
         """CUDA graph 步用图的容量给长度封顶。"""
+        from lightllm.common.basemodel.infer_struct import GraphMode
+
         b_shared_seq_len = b_mark_shared_group = None
         if self.diverse:
             from lightllm.common.basemodel.triton_kernel.diverse_utils import (

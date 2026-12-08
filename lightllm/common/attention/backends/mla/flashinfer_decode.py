@@ -13,7 +13,6 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from lightllm.common.basemodel.infer_struct import GraphMode
 from .. import configure_flashinfer_jit_arch
 from . import (
     MLADecodeAttConfig,
@@ -94,6 +93,8 @@ class FlashInferMLADecodeBackend(
         wrapper captured, then
         refill its plan tables on the GPU.
         """
+        from lightllm.common.basemodel.infer_struct import GraphMode
+
         # The other microbatch runs later on the same stream, so it reuses this workspace.
         infer_state.attention_backend_manager.reset_scratch()
         workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())

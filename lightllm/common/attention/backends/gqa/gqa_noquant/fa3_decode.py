@@ -9,7 +9,6 @@ import torch
 import triton
 
 from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend
-from lightllm.common.basemodel.infer_struct import GraphMode
 from ..utils import dynamic_fa3_decode_rows, fixed_fa3_decode_rows, single_fa3_decode_rows
 from . import GQAAttConfig, GQAAttInputs
 from .utils import check_fa3_gqa_config, check_fa3_gqa_inputs
@@ -83,6 +82,7 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
 
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3DecodeMetadata:
         """按请求把 decode 行分组，并填好这一步的页表。"""
+        from lightllm.common.basemodel.infer_struct import GraphMode
         from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
 
         page_size = self.page_size

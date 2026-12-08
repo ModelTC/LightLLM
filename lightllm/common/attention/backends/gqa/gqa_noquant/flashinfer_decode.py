@@ -13,7 +13,6 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.utils.envs_utils import get_env_start_args
 from ... import configure_flashinfer_jit_arch
 from ..utils import flashinfer_page_metadata
@@ -90,6 +89,8 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         replay 原地改写这个 wrapper 的缓冲，再用 fast_decode_plan 重新 plan，
         调度时把每个请求都当成这一步的最长长度。
         """
+        from lightllm.common.basemodel.infer_struct import GraphMode
+
         # 另一个 microbatch 稍后在同一条 stream 上跑，所以复用这份 workspace。
         infer_state.attention_backend_manager.reset_scratch()
         workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())
