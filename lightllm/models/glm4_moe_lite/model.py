@@ -20,12 +20,11 @@ class Glm4MoeLiteTpPartModel(Deepseek2TpPartModel):
         if "scoring_func" not in self.config:
             self.config["scoring_func"] = "sigmoid"
 
-    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
-        config = self.config if config is None else config
-        if not config.get("rope_scaling") and "rope_theta" not in config:
+    def _init_rope(self, **kwargs):
+        if not self.config.get("rope_scaling") and "rope_theta" not in self.config:
             # Unscaled GLM-4.7-Flash checkpoints may omit rope_theta; their default is 1e6, not DeepSeek's 1e4.
-            config = dict(config, rope_theta=1000000.0)
-        return super()._rope_spec(layer_type, head_dim=head_dim, config=config, **fields)
+            kwargs.setdefault("config", dict(self.config, rope_theta=1000000.0))
+        super()._init_rope(**kwargs)
 
     def _init_custom(self):
         dist_group_manager.new_deepep_group(

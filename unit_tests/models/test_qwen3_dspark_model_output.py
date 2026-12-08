@@ -377,9 +377,11 @@ def test_qwen3_parallel_block_draft_rotates_with_layer_rope(monkeypatch):
 
 @pytest.mark.parametrize("model_class", [Qwen3_5DFlashModel, Qwen3_5DSparkModel])
 def test_qwen35_parallel_block_draft_builds_its_own_partial_rope(model_class):
-    # The draft rotates all channels while the Qwen3.5 target rotates a quarter of them (MRoPE),
+    # The draft rotates its own rotary layout while the Qwen3.5 target uses MRoPE,
     # so the draft must not reuse the target's tables.
-    assert not model_class.share_main_model_rope
+    from lightllm.common.rope import Rope
+
+    sentinel_main_rope = object()
     model = model_class.__new__(model_class)
     model.config = model_class.normalize_model_config(
         {
@@ -390,10 +392,17 @@ def test_qwen35_parallel_block_draft_builds_its_own_partial_rope(model_class):
     )
     model.head_dim_ = 128
     model.max_seq_length = 64
+    model.data_type = torch.float32
+    model.is_mtp_draft_model = True
+    model.main_model = SimpleNamespace(ropes={"full_attention": sentinel_main_rope})
+    model.layers_infer = [SimpleNamespace(layer_num_=64, rope=None)]
 
-    spec = model._rope_spec("full_attention")
+    model._init_rope(device="cpu")
+    rope = model.ropes["full_attention"]
 
-    assert spec.rotary_dim == 64 and spec.mrope_section is None
+    assert rope is not sentinel_main_rope
+    assert type(rope) is Rope
+    assert rope.spec.rotary_dim == 64 and rope.spec.mrope_section is None
 
 
 def _cuda_empty(*size, **kwargs):

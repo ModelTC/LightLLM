@@ -1,50 +1,56 @@
-"""How TpPartBaseModel builds ``model.ropes`` and binds ``layer.rope`` (no GPU needed)."""
+"""How TpPartBaseModel and lightllm.common.rope.init_model_ropes wire ``model.ropes`` and ``layer.rope`` (CPU-only)."""
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from lightllm.common.rope import Rope
+from lightllm.common.rope import MRope, MultiAxisRope, Rope
+from lightllm.models.bloom.model import BloomTpPartModel
 from lightllm.models.deepseek2.model import Deepseek2TpPartModel
+from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.gemma3.model import Gemma3TpPartModel
+from lightllm.models.gemma4.model import Gemma4TpPartModel
+from lightllm.models.glm4_moe_lite.model import Glm4MoeLiteTpPartModel
+from lightllm.models.glm5_next.model import Glm5NextTpPartModel
 from lightllm.models.llama.model import LlamaTpPartModel
+from lightllm.models.neo_chat.model import NeoTpPartModel
+from lightllm.models.qwen3_5.model import Qwen3_5TpPartModel
+from lightllm.models.qwen3_5_dflash.model import Qwen3_5DFlashModel
+from lightllm.models.qwen3_5_dspark.model import Qwen3_5DSparkModel
+from lightllm.models.qwen3_5_mtp.model import Qwen3_5MTPModel
+from lightllm.models.qwen3_dflash2.model import Qwen3DFlash2Model
+from lightllm.models.qwen3_eagle.model import Qwen3EagleModel
+from lightllm.models.qwen3_vl.model import Qwen3VLTpPartModel
 from lightllm.models.qwen3next.model import Qwen3NextTpPartModel
 
 
-class RecordingRope(Rope):
-    """Rope whose tables are built on the CPU so the wiring can be checked without a GPU."""
-
-    @classmethod
-    def build(cls, spec, dtype, device="cpu"):
-        return super().build(spec, dtype, device="cpu")
-
-
-class OtherRope(RecordingRope):
-    pass
-
-
 def _model(model_class, config, num_layers=3, layer_fields=None, **attrs):
-    class Model(model_class):
-        rope_class = RecordingRope
-
-    model = Model.__new__(Model)
+    model = model_class.__new__(model_class)
     model.config = config
     model.head_dim_ = 64
     model.max_seq_length = 128
     model.data_type = torch.float32
     model.is_mtp_draft_model = False
     model.layers_infer = [
-        SimpleNamespace(layer_num_=i, rope=None, **(layer_fields(i) if layer_fields else {})) for i in range(num_layers)
+        SimpleNamespace(**{"layer_num_": i, "rope": None, **(layer_fields(i) if layer_fields else {})})
+        for i in range(num_layers)
     ]
     for name, value in attrs.items():
         setattr(model, name, value)
     return model
 
 
+def _draft(main_model, model_class=LlamaTpPartModel, config=None, num_layers=1, **attrs):
+    draft = _model(model_class, config or {"rope_theta": 500000.0}, num_layers=num_layers, **attrs)
+    draft.is_mtp_draft_model = True
+    draft.main_model = main_model
+    return draft
+
+
 def test_layers_of_one_type_share_one_rope():
     model = _model(LlamaTpPartModel, {"rope_theta": 10000.0, "max_position_embeddings": 64})
 
-    model._init_rope()
+    model._init_rope(device="cpu")
 
     rope = model.ropes["full_attention"]
     assert list(model.ropes) == ["full_attention"]
@@ -63,7 +69,7 @@ def test_layer_types_select_the_rope_of_each_type():
     }
     model = _model(LlamaTpPartModel, config)
 
-    model._init_rope()
+    model._init_rope(device="cpu")
 
     sliding, full = model.ropes["sliding_attention"], model.ropes["full_attention"]
     assert sliding.spec.base == 10000.0 and full.spec.base == 1000000.0 and full.spec.scaling.type == "linear"
@@ -74,61 +80,71 @@ def test_layer_types_with_equal_specs_share_tables():
     config = {"layer_types": ["sliding_attention", "full_attention"], "rope_theta": 10000.0}
     model = _model(LlamaTpPartModel, config, num_layers=2)
 
-    model._init_rope()
+    model._init_rope(device="cpu")
 
     assert model.ropes["sliding_attention"] is model.ropes["full_attention"]
 
 
-def test_models_without_rope_bind_none():
-    model = _model(LlamaTpPartModel, {"rope_theta": 10000.0})
-    model.rope_class = None
+@pytest.mark.parametrize("model_class", [BloomTpPartModel, DeepseekV4TpPartModel, Glm5NextTpPartModel])
+def test_models_without_rope_bind_none(model_class):
+    model = _model(model_class, {"rope_theta": 10000.0})
 
     model._init_rope()
 
-    assert model.ropes == {"full_attention": None}
+    assert model.ropes == {}
     assert all(layer.rope is None for layer in model.layers_infer)
-
-
-def _draft(main_model, model_class=LlamaTpPartModel, **attrs):
-    draft = _model(model_class, {"rope_theta": 500000.0}, num_layers=1, **attrs)
-    draft.is_mtp_draft_model = True
-    draft.main_model = main_model
-    return draft
 
 
 def test_draft_model_shares_the_target_rope():
     main = _model(LlamaTpPartModel, {"rope_theta": 10000.0})
-    main._init_rope()
+    main._init_rope(device="cpu")
     draft = _draft(main)
 
-    draft._init_rope()
+    draft._init_rope(device="cpu")
 
     assert draft.layers_infer[0].rope is main.ropes["full_attention"]
 
 
-def test_draft_model_with_another_rope_class_reuses_the_target_tables():
-    main = _model(LlamaTpPartModel, {"rope_theta": 10000.0})
-    main._init_rope()
-    draft = _draft(main)
-    draft.rope_class = OtherRope
+@pytest.mark.parametrize("draft_class", [LlamaTpPartModel, Qwen3EagleModel])
+def test_1d_draft_model_reuses_mrope_target_tables(draft_class):
+    vl_config = {
+        "rope_theta": 1000000.0,
+        "rope_scaling": {"rope_type": "mrope", "mrope_section": [16, 8, 8]},
+    }
+    main = _model(Qwen3VLTpPartModel, vl_config)
+    main._init_rope(device="cpu")
+    draft = _draft(main, model_class=draft_class)
 
-    draft._init_rope()
+    draft._init_rope(device="cpu")
 
     rope, main_rope = draft.layers_infer[0].rope, main.ropes["full_attention"]
-    assert type(rope) is OtherRope and rope.spec == main_rope.spec
+    assert type(main_rope) is MRope and type(rope) is Rope
+    assert rope.spec == main_rope.spec
     assert rope.cos_cached is main_rope.cos_cached and rope.sin_cached is main_rope.sin_cached
 
 
-def test_draft_model_can_build_its_own_rope():
+@pytest.mark.parametrize("draft_class", [Qwen3_5DFlashModel, Qwen3_5DSparkModel, Qwen3DFlash2Model])
+def test_non_sharing_draft_model_builds_its_own_rope_ignoring_layer_types(draft_class):
     main = _model(LlamaTpPartModel, {"rope_theta": 10000.0})
-    main._init_rope()
-    draft = _draft(main)
-    draft.share_main_model_rope = False
+    main._init_rope(device="cpu")
+    draft_config = {
+        "rope_theta": 500000.0,
+        "partial_rotary_factor": 0.5,
+        # Intentionally shorter than draft layer_num_ to verify drafts resolve to full_attention.
+        "layer_types": ["linear_attention", "full_attention"],
+    }
+    draft = _draft(
+        main,
+        model_class=draft_class,
+        config=draft_config,
+        layer_fields=lambda i: {"layer_num_": 64 + i},
+    )
 
-    draft._init_rope()
+    draft._init_rope(device="cpu")
 
-    assert draft.layers_infer[0].rope is not main.ropes["full_attention"]
-    assert draft.layers_infer[0].rope.spec.base == 500000.0
+    rope = draft.layers_infer[0].rope
+    assert rope is not main.ropes["full_attention"]
+    assert type(rope) is Rope and rope.spec.base == 500000.0 and rope.spec.rotary_dim == 32
 
 
 def test_qwen3next_linear_attention_layers_have_no_rope():
@@ -141,11 +157,37 @@ def test_qwen3next_linear_attention_layers_have_no_rope():
         head_dim_=256,
     )
 
-    model._init_rope()
+    model._init_rope(device="cpu")
 
     assert model.ropes["linear_attention"] is None
     assert [layer.rope is None for layer in model.layers_infer] == [True, True, True, False]
     assert model.layers_infer[3].rope.spec.rotary_dim == 64
+
+
+def test_qwen35_uses_interleaved_mrope_and_mtp_shares_it():
+    config = {
+        "rope_theta": 10000000.0,
+        "partial_rotary_factor": 0.25,
+        "layer_types": ["linear_attention", "full_attention"],
+    }
+    main = _model(
+        Qwen3_5TpPartModel,
+        config,
+        num_layers=2,
+        layer_fields=lambda i: {"is_linear_attention_layer": i == 0},
+        head_dim_=256,
+    )
+
+    main._init_rope(device="cpu")
+
+    assert main.ropes["linear_attention"] is None
+    full = main.ropes["full_attention"]
+    assert type(full) is MRope
+    assert full.spec.rotary_dim == 64 and full.spec.mrope_section == (11, 11, 10) and full.spec.mrope_interleaved
+
+    mtp = _draft(main, model_class=Qwen3_5MTPModel, config={"layer_types": ["full_attention"]}, head_dim_=256)
+    mtp._init_rope(device="cpu")
+    assert mtp.layers_infer[0].rope is full
 
 
 def test_gemma3_global_layers_use_full_attention_rope():
@@ -156,12 +198,34 @@ def test_gemma3_global_layers_use_full_attention_rope():
     }
     model = _model(Gemma3TpPartModel, config, num_layers=6, layer_fields=lambda i: {"sliding_window_pattern": 6})
 
-    model._init_rope()
+    model._init_rope(device="cpu")
 
     sliding, full = model.ropes["sliding_attention"], model.ropes["full_attention"]
     assert sliding.spec.base == 10000.0 and sliding.spec.scaling.type == "default" and sliding.spec.head_dim == 256
     assert full.spec.base == 1000000.0 and full.spec.scaling.type == "linear"
     assert [layer.rope for layer in model.layers_infer] == [sliding] * 5 + [full]
+
+
+def test_gemma4_uses_per_layer_head_dims_and_capped_max_position():
+    config = {
+        "head_dim": 256,
+        "global_head_dim": 512,
+        "max_position_embeddings": 262144,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "rope_parameters": {
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+            "full_attention": {"rope_type": "proportional", "rope_theta": 1000000.0, "partial_rotary_factor": 0.25},
+        },
+    }
+    model = _model(Gemma4TpPartModel, config, num_layers=2, max_seq_length=4096)
+
+    model._init_rope(device="cpu")
+
+    sliding, full = model.ropes["sliding_attention"], model.ropes["full_attention"]
+    assert sliding.spec.head_dim == 256 and sliding.spec.rotary_dim == 256
+    assert full.spec.head_dim == 512 and full.spec.rotary_dim == 512
+    assert full.spec.scaling.type == "proportional"
+    assert sliding.spec.max_position == 16384 and full.spec.max_position == 16384
 
 
 @pytest.mark.parametrize(
@@ -171,8 +235,9 @@ def test_deepseek2_rotates_its_rope_part_in_gptj_layout(rope_scaling):
     config = {"rope_theta": 10000.0, "max_position_embeddings": 163840, "rope_scaling": rope_scaling}
     model = _model(Deepseek2TpPartModel, config, num_layers=1, qk_rope_head_dim=64, head_dim_=192)
 
-    spec = model._rope_spec("full_attention")
+    model._init_rope(device="cpu")
 
+    spec = model.ropes["full_attention"].spec
     assert spec.head_dim == 64 and spec.rotary_dim == 64 and not spec.is_neox_style
     assert spec.scaling.type == ("yarn" if rope_scaling else "default")
 
@@ -186,11 +251,26 @@ def test_deepseek2_rotates_its_rope_part_in_gptj_layout(rope_scaling):
     ],
 )
 def test_glm4_moe_lite_unscaled_rope_defaults_to_theta_1e6(config, expected_base):
-    from lightllm.models.glm4_moe_lite.model import Glm4MoeLiteTpPartModel
-
     model = _model(Glm4MoeLiteTpPartModel, dict(config), num_layers=1, qk_rope_head_dim=64, head_dim_=256)
 
-    spec = model._rope_spec("full_attention")
+    model._init_rope(device="cpu")
 
+    spec = model.ropes["full_attention"].spec
     assert spec.base == expected_base and spec.rotary_dim == 64 and not spec.is_neox_style
     assert "rope_theta" not in model.config or config.get("rope_theta") == model.config["rope_theta"]
+
+
+def test_neo_chat_builds_multi_axis_rope_with_shared_spatial_table():
+    config = {"rope_theta": 1000000.0, "rope_theta_hw": 10000.0}
+    model = _model(NeoTpPartModel, config, num_layers=2, head_dim_=128)
+
+    model._init_rope(device="cpu")
+
+    rope = model.ropes["full_attention"]
+    assert type(rope) is MultiAxisRope and rope.head_dim == 128
+    assert len(rope.axes) == 3
+    temporal, h_rope, w_rope = rope.axes
+    assert temporal.spec.head_dim == 64 and temporal.spec.base == 1000000.0
+    assert h_rope is w_rope
+    assert h_rope.spec.head_dim == 32 and h_rope.spec.base == 10000.0
+    assert all(layer.rope is rope for layer in model.layers_infer)

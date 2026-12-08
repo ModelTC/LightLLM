@@ -4,8 +4,10 @@ from lightllm.models.qwen3_dspark.model import Qwen3DSparkModel
 class Qwen3_5DSparkModel(Qwen3DSparkModel):
     """Adapter for the current Qwen3 DSpark checkpoint with a Qwen3.5 target."""
 
-    # Draft and target use different rotary shapes, so the draft builds its own RoPE from its config.
-    share_main_model_rope = False
+    def _init_rope(self, **kwargs):
+        # Draft and target use different rotary shapes, so build own RoPE from the draft config.
+        kwargs.setdefault("shared_ropes", None)
+        super()._init_rope(**kwargs)
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

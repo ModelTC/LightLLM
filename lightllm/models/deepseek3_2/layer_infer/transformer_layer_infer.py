@@ -83,6 +83,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             infer_state=infer_state,
             att_state=att_state,
             layer_weight=layer_weight,
+            rope=self.rope,
         )
         del infer_state.get_topk_indices_params
 
@@ -131,6 +132,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             infer_state=infer_state,
             att_state=att_state,
             layer_weight=layer_weight,
+            rope=self.rope,
         )
         del infer_state.get_topk_indices_params
 
@@ -186,9 +188,10 @@ class NsaInfer:
         infer_state: Deepseek2InferStateInfo,
         att_state: Any,
         layer_weight: Deepseek3_2TransformerLayerWeight,
+        rope: Any,
     ):
 
-        q, k = self._get_q_k_bf16(hidden_states, q_lora, infer_state, layer_weight)
+        q, k = self._get_q_k_bf16(hidden_states, q_lora, infer_state, layer_weight, rope=rope)
 
         if self.tp_world_size_ > 1:
             q_merge = torch.empty(
@@ -287,6 +290,7 @@ class NsaInfer:
         q_lora: torch.Tensor,
         infer_state: Deepseek2InferStateInfo,
         layer_weight: Deepseek3_2TransformerLayerWeight,
+        rope: Any,
     ):
         q = layer_weight.wq_b_proj_.mm(q_lora).view(-1, self.tp_index_n_heads, self.index_head_dim)
         k = layer_weight.wk_proj_.mm(hidden_states)
@@ -294,7 +298,7 @@ class NsaInfer:
         k = layer_weight.k_norm_(k, eps=self.eps)
 
         # The indexer applies the same rotation as the main attention but in the NeoX layout.
-        self.rope(
+        rope(
             infer_state.position_ids,
             q[:, :, : self.qk_rope_head_dim],
             k[:, None, : self.qk_rope_head_dim],

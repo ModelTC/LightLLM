@@ -27,6 +27,11 @@ class Rope:
         cos, sin = build_cos_sin(spec)
         return cls(spec, cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype))
 
+    @classmethod
+    def from_rope(cls, other: "Rope") -> "Rope":
+        """Reuses ``other``'s tables as an instance of ``cls`` (returns ``other`` if already ``cls``)."""
+        return other if type(other) is cls else cls(other.spec, other.cos_cached, other.sin_cached)
+
     def __call__(
         self,
         positions: torch.Tensor,

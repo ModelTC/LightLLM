@@ -86,18 +86,16 @@ class Qwen3NextTpPartModel(Qwen3MOEModel):
         )
         return [state]
 
-    def _get_layer_types(self):
-        if self.is_mtp_draft_model:
-            return super()._get_layer_types()
-        return [
-            "linear_attention" if layer.is_linear_attention_layer else "full_attention" for layer in self.layers_infer
-        ]
-
-    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
-        if layer_type == "linear_attention":
-            # Gated DeltaNet layers have no positional encoding.
-            return None
-        return super()._rope_spec(layer_type, head_dim=head_dim, config=config, **fields)
+    def _init_rope(self, **kwargs):
+        if not self.is_mtp_draft_model:
+            kwargs.setdefault(
+                "layer_types",
+                [
+                    "linear_attention" if layer.is_linear_attention_layer else "full_attention"
+                    for layer in self.layers_infer
+                ],
+            )
+        super()._init_rope(**kwargs)
 
     def autotune_layers(self):
         return self.config["full_attention_interval"]

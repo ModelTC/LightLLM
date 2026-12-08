@@ -25,7 +25,7 @@ from lightllm.common.basemodel.attention import (
     BaseAttBackend,
 )
 from lightllm.utils.log_utils import init_logger
-from lightllm.common.rope import MultiAxisRope, Rope
+from lightllm.common.rope import MultiAxisRope, build_rope
 
 
 logger = init_logger(__name__)
@@ -34,15 +34,26 @@ logger = init_logger(__name__)
 class NeoModelBase:
     # Neo rotates the first half of each head with the temporal position and the two quarters of the
     # second half with the height and width positions; height and width share one table.
-    rope_class = MultiAxisRope
-
-    def _build_rope(self, layer_type):
-        temporal = Rope.build(self._rope_spec(layer_type, head_dim=self.head_dim_ // 2), dtype=self.data_type)
-        hw_config = dict(self.config, rope_theta=self.config.get("rope_theta_hw", 10000.0))
-        spatial = Rope.build(
-            self._rope_spec(layer_type, head_dim=self.head_dim_ // 4, config=hw_config), dtype=self.data_type
+    def _init_rope(self, device: str = "cuda"):
+        temporal = build_rope(
+            self.config,
+            head_dim=self.head_dim_ // 2,
+            max_seq_length=self.max_seq_length,
+            dtype=self.data_type,
+            device=device,
         )
-        return MultiAxisRope([temporal, spatial, spatial])
+        hw_config = dict(self.config, rope_theta=self.config.get("rope_theta_hw", 10000.0))
+        spatial = build_rope(
+            hw_config,
+            head_dim=self.head_dim_ // 4,
+            max_seq_length=self.max_seq_length,
+            dtype=self.data_type,
+            device=device,
+        )
+        rope = MultiAxisRope([temporal, spatial, spatial])
+        self.ropes = {"full_attention": rope}
+        for layer in self.layers_infer:
+            layer.rope = rope
 
 
 class NeoTpPartModel(NeoModelBase, Qwen3TpPartModel):

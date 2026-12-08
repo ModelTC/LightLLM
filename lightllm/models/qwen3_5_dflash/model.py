@@ -7,10 +7,12 @@ from lightllm.models.qwen3_5_dflash.layer_weights.pre_and_post_layer_weight impo
 class Qwen3_5DFlashModel(Qwen3DFlashModel):
     """Adapter for a Qwen3 DFlash checkpoint paired with a Qwen3.5 target."""
 
-    # Draft and target use different rotary shapes, so the draft builds its own RoPE from its config.
-    share_main_model_rope = False
-
     pre_and_post_weight_class = Qwen35DFlashPreAndPostLayerWeight
+
+    def _init_rope(self, **kwargs):
+        # Draft and target use different rotary shapes, so build own RoPE from the draft config.
+        kwargs.setdefault("shared_ropes", None)
+        super()._init_rope(**kwargs)
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

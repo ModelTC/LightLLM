@@ -66,8 +66,6 @@ class DeepseekV4LayerHiddenCollector(LayerHiddenCollector):
 
 
 class DeepseekV4TpPartModel(LlamaTpPartModel):
-    # DeepSeek-V4 builds its own complex freqs_cis tables (_init_to_get_rotary) for its fused kernels.
-    rope_class = None
     is_hybrid_att_model = True
     has_vision = False
 
@@ -79,6 +77,10 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
     transformer_layer_infer_class = DeepseekV4TransformerLayerInfer
 
     infer_state_class = DeepseekV4InferStateInfo
+
+    def _init_rope(self):
+        # DeepSeek-V4 builds its own complex freqs_cis tables (_init_to_get_rotary) for its fused kernels.
+        self.ropes = {}
 
     def _verify_params(self):
         assert self.load_way == "HF", "only support HF format weights"

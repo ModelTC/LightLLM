@@ -24,14 +24,16 @@ if TYPE_CHECKING:
 
 
 class Glm5NextTpPartModel(TpPartBaseModel):
-    # NoPE attention.
-    rope_class = None
     is_hybrid_att_model = True
     pre_and_post_weight_class = Glm5NextPreAndPostLayerWeight
     transformer_weight_class = Glm5NextTransformerLayerWeight
     pre_layer_infer_class = Glm5NextPreLayerInfer
     post_layer_infer_class = LlamaPostLayerInfer
     transformer_layer_infer_class = Glm5NextTransformerLayerInfer
+
+    def _init_rope(self):
+        # NoPE attention.
+        self.ropes = {}
 
     @classmethod
     def create_bounded_att_states(

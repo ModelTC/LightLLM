@@ -32,16 +32,15 @@ class Qwen3VLTpPartModel(Qwen3TpPartModel):
 
     infer_state_class = Qwen3VLInferStateInfo
 
-    rope_class = MRope
-
     def __init__(self, kvargs):
         super().__init__(kvargs)
         return
 
-    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
+    def _init_rope(self, **kwargs):
         # Qwen3-VL interleaves the temporal / height / width frequencies.
-        fields.setdefault("mrope_interleaved", True)
-        return super()._rope_spec(layer_type, head_dim=head_dim, config=config, **fields)
+        kwargs.setdefault("rope_cls", MRope)
+        kwargs.setdefault("mrope_interleaved", True)
+        super()._init_rope(**kwargs)
 
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:

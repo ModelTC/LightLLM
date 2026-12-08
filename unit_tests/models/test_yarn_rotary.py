@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import json
 
 import pytest
@@ -39,7 +40,10 @@ def qwen35_model(tmp_path):
     model.max_seq_length = 262148
     model.data_type = torch.float32
     model.is_mtp_draft_model = False
-    model.ropes = {}
+    model.layers_infer = [
+        SimpleNamespace(layer_num_=0, rope=None, is_linear_attention_layer=False),
+        SimpleNamespace(layer_num_=1, rope=None, is_linear_attention_layer=True),
+    ]
     return model
 
 
@@ -50,7 +54,8 @@ def test_mrope_respects_explicit_scaling_type(qwen35_model, type_key, rope_type,
     rope_scaling.pop("rope_type")
     rope_scaling[type_key] = rope_type
 
-    spec = qwen35_model._rope_spec("full_attention")
+    qwen35_model._init_rope(device="cpu")
+    spec = qwen35_model.ropes["full_attention"].spec
 
     assert spec.scaling.type == expected
     assert spec.mrope_section == (11, 11, 10) and spec.mrope_interleaved
@@ -58,7 +63,9 @@ def test_mrope_respects_explicit_scaling_type(qwen35_model, type_key, rope_type,
 
 
 def test_linear_attention_layers_have_no_rope(qwen35_model):
-    assert qwen35_model._rope_spec("linear_attention") is None
+    qwen35_model._init_rope(device="cpu")
+    assert qwen35_model.ropes["linear_attention"] is None
+    assert qwen35_model.layers_infer[1].rope is None
 
 
 def _reference_yarn_cache(model, position_ids):
@@ -88,7 +95,8 @@ def test_yarn_cache_matches_transformers(qwen35_model, data_type, partial_rotary
     model.config["rope_scaling"]["partial_rotary_factor"] = partial_rotary_factor
     model.config["rope_scaling"]["factor"] = factor
 
-    rope = model._build_rope("full_attention")
+    model._init_rope()
+    rope = model.ropes["full_attention"]
 
     assert isinstance(rope, MRope)
     half_rotary_dim = int(model.head_dim_ * partial_rotary_factor) // 2
@@ -106,7 +114,8 @@ def test_yarn_cache_matches_transformers(qwen35_model, data_type, partial_rotary
 def test_qwen35_yarn_interleaved_mrope_matches_reference(qwen35_model, data_type):
     model = qwen35_model
     model.data_type = data_type
-    rope = model._build_rope("full_attention")
+    model._init_rope()
+    rope = model.ropes["full_attention"]
     position_ids = torch.tensor(
         [[0, 1, 127, 8191, 262143, 262147], [0, 7, 83, 8189, 262144, 262145], [0, 5, 61, 8190, 262145, 262146]],
         device="cuda",

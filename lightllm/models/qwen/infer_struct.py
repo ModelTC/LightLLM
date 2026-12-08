@@ -19,7 +19,11 @@ class QwenInferStateInfo(LlamaInferStateInfo):
                 0,
                 model.max_ntk_alpha,
             ).long()
-            token_ntk_ids = torch.repeat_interleave(ntk_ids, self.b_q_seq_len, output_size=self.position_ids.shape[0])
+            token_ntk_ids = (
+                torch.repeat_interleave(ntk_ids, self.b_q_seq_len, output_size=self.position_ids.shape[0])
+                if self.is_prefill
+                else ntk_ids
+            )
             self.rope_position_ids = token_ntk_ids * rope.spec.max_position + self.position_ids
         if model.logn_tensor is not None:
             self.logn_values = torch.index_select(model.logn_tensor, 0, self.position_ids).view(-1)

@@ -35,7 +35,7 @@ class Gemma4TpPartModel(LlamaTpPartModel):
     infer_state_class = Gemma4InferStateInfo
 
     def __init__(self, kvargs):
-        # The sliding-layer head_dim; full-attention layers use global_head_dim (see _rope_spec).
+        # The sliding-layer head_dim; full-attention layers use global_head_dim (see _init_rope).
         self.head_dim_ = 256
         super().__init__(kvargs)
         return
@@ -155,16 +155,14 @@ class Gemma4TpPartModel(LlamaTpPartModel):
         self.prefill_att_backend1 = TritonAttBackend(model=self)
         self.decode_att_backend1 = TritonAttBackend(model=self)
 
-    def _rope_spec(self, layer_type, head_dim=None, config=None, **fields):
-        # Full-attention layers use the larger global head; their proportional RoPE leaves the NoPE
-        # channels as zero-frequency (identity) rotations.
-        if head_dim is None:
-            head_dim = self.config["global_head_dim"] if layer_type == "full_attention" else self.config["head_dim"]
-        return super()._rope_spec(layer_type, head_dim=head_dim, config=config, **fields)
-
-    def _rope_max_position(self):
-        # The advertised 256K context would make the tables large; positions never exceed max_seq_length.
-        return max(self.max_seq_length + 1024, 16384)
+    def _init_rope(self, **kwargs):
+        # Full-attention layers use the larger global head; cap table rows to avoid huge 256K x 512 tables.
+        kwargs.setdefault(
+            "head_dim",
+            {"full_attention": self.config["global_head_dim"], "sliding_attention": self.config["head_dim"]},
+        )
+        kwargs.setdefault("max_position", max(self.max_seq_length + 1024, 16384))
+        super()._init_rope(**kwargs)
 
     def _init_custom(self):
         # gemma4 当前不支持 dp prefill balance

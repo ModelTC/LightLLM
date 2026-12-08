@@ -16,8 +16,6 @@ if TYPE_CHECKING:
 
 
 class StarcoderTpPartModel(TpPartBaseModel):
-    # Learned absolute position embeddings, no rotary embedding.
-    rope_class = None
     # weight class
     pre_and_post_weight_class = StarcoderPreAndPostLayerWeight
     transformer_weight_class = StarcoderTransformerLayerWeight
@@ -30,6 +28,10 @@ class StarcoderTpPartModel(TpPartBaseModel):
 
     def __init__(self, kvargs):
         super().__init__(kvargs)
+
+    def _init_rope(self):
+        # Learned absolute position embeddings, no rotary embedding.
+        self.ropes = {}
 
     @classmethod
     def create_full_att_states(

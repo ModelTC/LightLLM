@@ -15,8 +15,6 @@ if TYPE_CHECKING:
 
 
 class BloomTpPartModel(TpPartBaseModel):
-    # ALiBi, no rotary embedding.
-    rope_class = None
     # weight class
     pre_and_post_weight_class = BloomPreAndPostLayerWeight
     transformer_weight_class = BloomTransformerLayerWeight
@@ -32,6 +30,10 @@ class BloomTpPartModel(TpPartBaseModel):
     def __init__(self, kvargs):
         super().__init__(kvargs)
         return
+
+    def _init_rope(self):
+        # ALiBi, no rotary embedding.
+        self.ropes = {}
 
     @classmethod
     def create_full_att_states(

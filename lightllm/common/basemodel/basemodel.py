@@ -1,5 +1,4 @@
 import os
-import dataclasses
 
 # os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
 import gc
@@ -9,7 +8,7 @@ import json
 import torch
 import torch.nn.functional as F
 import triton
-from typing import final, List, Optional, TYPE_CHECKING
+from typing import final, List, TYPE_CHECKING
 from tqdm import tqdm
 
 from lightllm.common.basemodel.layer_weights.hf_load_utils import load_hf_weights
@@ -30,7 +29,6 @@ from lightllm.utils.dist_utils import get_dp_world_size, get_current_rank_in_dp
 from lightllm.utils.envs_utils import (
     get_env_start_args,
     get_llm_data_type,
-    get_rope_ntk_alpha,
 )
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelOutput, PostLayerOutput
@@ -47,7 +45,7 @@ from lightllm.utils.torch_memory_saver_utils import (
 )
 from .attention import get_prefill_att_backend_class, get_decode_att_backend_class
 from .attention import BaseAttBackend
-from lightllm.common.rope import Rope, RopeSpec
+from lightllm.common.rope import init_model_ropes
 
 if TYPE_CHECKING:
     from easydict import EasyDict
@@ -75,12 +73,6 @@ class TpPartBaseModel:
     # infer state class
     infer_state_class = InferStateInfo
     is_hybrid_att_model = False
-
-    # RoPE op of the attention layers (see lightllm.common.rope). None for models without rotary
-    # embedding (ALiBi, learned or no positions) or with their own fused implementation.
-    rope_class: Optional[type] = Rope
-    # Drafts reuse the target's RoPE tables, built from the target config, unless they set this False.
-    share_main_model_rope = True
 
     def __init__(self, kvargs):
         self.args = get_env_start_args()
@@ -406,62 +398,19 @@ class TpPartBaseModel:
             else:
                 self.prefill_graph.warmup(self)
 
-    def _get_layer_types(self) -> List[str]:
-        """HF layer type of each layer in ``self.layers_infer`` (``config["layer_types"]`` when present)."""
-        layer_types = self.config.get("layer_types")
-        if not layer_types or self.is_mtp_draft_model:
-            return ["full_attention"] * len(self.layers_infer)
-        return [layer_types[layer.layer_num_] for layer in self.layers_infer]
-
-    def _init_rope(self):
-        """Builds one RoPE op per layer type into ``self.ropes`` and binds it to the layers as ``layer.rope``."""
-        layer_types = self._get_layer_types()
-        assert len(layer_types) == len(self.layers_infer), (len(layer_types), len(self.layers_infer))
-        self.ropes = {}
-        for layer_type in dict.fromkeys(layer_types):
-            self.ropes[layer_type] = self._build_rope(layer_type)
-        for layer, layer_type in zip(self.layers_infer, layer_types):
-            layer.rope = self.ropes[layer_type]
-        return
-
-    def _build_rope(self, layer_type: str):
-        """Returns the RoPE op of ``layer_type``, or None if its layers have no rotary embedding."""
-        if self.rope_class is None:
-            return None
-        if self.is_mtp_draft_model and self.share_main_model_rope:
-            main_rope = self.main_model.ropes.get(layer_type)
-            if main_rope is not None:
-                if type(main_rope) is self.rope_class:
-                    return main_rope
-                return self.rope_class(main_rope.spec, main_rope.cos_cached, main_rope.sin_cached)
-        spec = self._rope_spec(layer_type)
-        if spec is None:
-            return None
-        # Layer types whose specs are equal share one op (and one table).
-        for rope in self.ropes.values():
-            if type(rope) is self.rope_class and rope.spec == spec:
-                return rope
-        return self.rope_class.build(spec, dtype=self.data_type)
-
-    def _rope_spec(self, layer_type: str, head_dim: Optional[int] = None, config=None, **fields) -> Optional[RopeSpec]:
-        """RoPE spec of ``layer_type`` parsed from ``config`` (default the model config).
-
-        Models override this to change the rotated head size (``head_dim``) or other spec ``fields``,
-        or return None for layer types without rotary embedding.
-        """
-        spec = RopeSpec.from_hf_config(
-            self.config if config is None else config,
-            head_dim=self.head_dim_ if head_dim is None else head_dim,
-            max_position=self._rope_max_position(),
-            layer_type=layer_type,
-            ntk_alpha=get_rope_ntk_alpha(),
+    def _init_rope(self, **kwargs):
+        """Build per-layer-type RoPE ops into ``self.ropes`` and bind ``layer.rope``."""
+        kwargs.setdefault("config", self.config)
+        kwargs.setdefault("head_dim", self.head_dim_)
+        if self.is_mtp_draft_model:
+            kwargs.setdefault("shared_ropes", self.main_model.ropes)
+        self.ropes = init_model_ropes(
+            self.layers_infer,
+            max_seq_length=self.max_seq_length,
+            dtype=self.data_type,
+            is_draft=self.is_mtp_draft_model,
+            **kwargs,
         )
-        return dataclasses.replace(spec, **fields) if fields else spec
-
-    def _rope_max_position(self) -> int:
-        """Number of table rows: every position a request can reach (``max_seq_length`` includes the
-        speculative lookahead) and at least the trained context."""
-        return max(self.max_seq_length, self.config.get("max_position_embeddings", 0))
 
     def _init_custom(self):
         pass
