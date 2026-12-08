@@ -155,6 +155,7 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FlashInferGQAMetadata,
         att_inputs: GQAAttInputs,
         *,

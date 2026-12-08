@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.swa_prefill_workspace import (
     prepare_swa_prefill_workspace,
@@ -1151,7 +1152,7 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
             sink_logits=attn_sink,
         )
         out = torch.empty((q.shape[0], 64, 512), dtype=q.dtype, device=q.device)
-        return impl.forward(att_state, inputs, out=out)
+        return impl.forward(InferStateInfo(), att_state, inputs, out=out)
 
     att_state = impl.create_att_metadata(eager_step)
     q = torch.randn((token_num, 64, 512), dtype=torch.bfloat16, device="cuda") * 0.1

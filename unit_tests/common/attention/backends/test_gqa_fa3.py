@@ -189,6 +189,7 @@ def test_prefill(page_size, causal, window, sinks, cached):
     out = torch.empty_like(q)
     assert (
         backend.forward(
+            InferStateInfo(),
             att_metadata,
             GQAAttInputs(q=q, k_cache=k, v_cache=v, sink_logits=sink_logits),
             out=out,
@@ -238,7 +239,7 @@ def test_fp8_prefill(static_q):
         v_cache=v,
         kv_scales=GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale),
     )
-    assert backend.forward(att_metadata, att_inputs, out=out) is out
+    assert backend.forward(InferStateInfo(), att_metadata, att_inputs, out=out) is out
     # Dynamic q scales are per prefill request.
     starts = [0, *torch.tensor(query_lengths).cumsum(0).tolist()]
     q_ref = fp8_round_q(q, kv_heads, [list(range(s, e)) for s, e in zip(starts, starts[1:])], q_scale)
@@ -313,6 +314,7 @@ def test_decode_layouts(layout, sinks, page_size):
     out = torch.empty_like(q)
     assert (
         backend.forward(
+            InferStateInfo(),
             att_metadata,
             GQAAttInputs(q=q, k_cache=k, v_cache=v, sink_logits=sink_logits),
             out=out,
@@ -358,7 +360,7 @@ def test_decode_non_causal(layout, window):
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
     out = torch.empty_like(q)
-    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out)
+    backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out)
     keep = [i for i, r in enumerate(req_ids) if r != PAD]
     expected = reference(
         q,
@@ -408,7 +410,7 @@ def test_fp8_decode_layouts(layout, static_q):
         v_cache=v,
         kv_scales=GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale),
     )
-    assert backend.forward(att_metadata, att_inputs, out=out) is out
+    assert backend.forward(InferStateInfo(), att_metadata, att_inputs, out=out) is out
     q_ref = fp8_round_q(q, kv_heads, decode_groups(req_ids, rows_per_request, dynamic), q_scale)
     keep = [i for i, r in enumerate(req_ids) if r != PAD]
     expected = reference(q_ref, k_ref, v_ref, token_map, decode_rows(req_ids, lengths, True))

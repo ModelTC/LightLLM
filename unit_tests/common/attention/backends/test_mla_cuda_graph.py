@@ -130,7 +130,7 @@ class _Microbatch:
         for q_nope in self.q_nope:
             inputs = MLADecodeAttInputs(q_nope=q_nope, q_rope=self.q_rope, kv_cache=self.kv)
             out = torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device)
-            outputs.append(backend.forward(state.att_metadata[backend.att_config], inputs, out=out))
+            outputs.append(backend.forward(state, state.att_metadata[backend.att_config], inputs, out=out))
         return outputs
 
     def check(self, outputs, lengths) -> None:

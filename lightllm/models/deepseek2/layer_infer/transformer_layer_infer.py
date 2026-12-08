@@ -109,6 +109,7 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
+            infer_state,
             infer_state.att_metadata[backend.att_config],
             MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
             out=self.alloc_tensor((q.shape[0], q.shape[1], v.shape[-1]), dtype=q.dtype, device=q.device),
@@ -135,6 +136,7 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             infer_state.att_state_role, "decode", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
+            infer_state,
             infer_state.att_metadata[backend.att_config],
             MLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv),
             out=self.alloc_tensor(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device),

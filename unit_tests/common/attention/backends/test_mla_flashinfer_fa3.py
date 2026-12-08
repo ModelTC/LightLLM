@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from lightllm.common.attention.manager import AttentionBackendManager
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 from unit_tests.common.attention.backends.attention_runner import (
     init_backend,
     shared_workspace,
@@ -201,7 +202,7 @@ def test_prefill_with_cached_prefix_matches_reference(backend):
     inputs = prefill_inputs(lengths, ready)
     out = torch.empty(inputs.q.shape[0], 16, V_DIM, device="cuda", dtype=torch.bfloat16)
     shared_workspace(backend, state)
-    assert backend.forward(backend.create_att_metadata(state), inputs, out=out) is out
+    assert backend.forward(InferStateInfo(), backend.create_att_metadata(state), inputs, out=out) is out
     expected = prefill_reference(inputs.q, inputs.k_nope, inputs.k_rope, inputs.v, lengths, ready)
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 
@@ -229,7 +230,7 @@ def test_decode_matches_reference(backend, page_size):
     out = torch.empty_like(q_nope)
     shared_workspace(backend, state)
     att_metadata = backend.create_att_metadata(state)
-    backend.forward(att_metadata, MLADecodeAttInputs(q_nope, q_rope, cache), out=out)
+    backend.forward(InferStateInfo(), att_metadata, MLADecodeAttInputs(q_nope, q_rope, cache), out=out)
     expected = decode_reference(q_nope, q_rope, cache, token_map, req_ids, lengths)
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 
@@ -287,11 +288,11 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
     shared_workspace(backend, captured_state)
     att_metadata = backend.create_att_metadata(captured_state)
     graph_out = torch.empty_like(q_nope)
-    backend.forward(att_metadata, inputs, out=graph_out)
+    backend.forward(InferStateInfo(), att_metadata, inputs, out=graph_out)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        backend.forward(att_metadata, inputs, out=graph_out)
+        backend.forward(InferStateInfo(), att_metadata, inputs, out=graph_out)
 
     # The eager reference plans with its own workspace and buffers, which the graph does not read.
     eager_state = configure_infer_state(make_batch(token_map, req_ids, [2] * batch_size), **batch_fields)
@@ -307,6 +308,7 @@ def test_flashinfer_decode_graph_replays_refill_the_captured_plan(lengths, num_h
         graph.replay()
         expected = torch.empty_like(q_nope)
         backend.forward(
+            InferStateInfo(),
             eager_backend.create_att_metadata(
                 configure_infer_state(make_batch(token_map, req_ids, replay_lengths), **batch_fields),
             ),
@@ -395,6 +397,7 @@ def test_fa3_decode_groups_speculative_rows_of_a_request():
     q_rope = torch.randn(4, 16, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(3))
     out = torch.empty_like(q_nope)
     backend.forward(
+        InferStateInfo(),
         backend.create_att_metadata(configure_infer_state(make_batch(token_map, req_ids, lengths), **model_fields())),
         MLADecodeAttInputs(q_nope, q_rope, cache),
         out=out,

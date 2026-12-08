@@ -68,7 +68,7 @@ GQA 的声明和调用写在各模型的 layer infer 上。`LlamaTransformerLaye
 model.attention_backend_manager.register_backends(model)  # 调用每层的 attention_config(model)
 # 每次调用
 backend = infer_state.attention_backend_manager.get_backend(infer_state.att_state_role, "decode", self.layer_num_)
-o = backend.forward(infer_state.att_metadata[backend.att_config], GQAAttInputs(...), out=..., alloc_func=...)
+o = backend.forward(infer_state, infer_state.att_metadata[backend.att_config], GQAAttInputs(...), out=..., alloc_func=...)
 ```
 
 MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常相同。输出 `out` 由调用方分配，`alloc_func` 语义见第 4.4 节。
@@ -82,7 +82,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 - 实例属性 `name` 是实现名，`phase` 是运行阶段（`"prefill"` 或 `"decode"`）。选择器只把 backend 绑定到它声明的阶段，注册表登记到错误阶段时抛出 `TypeError`。
 - 构造函数接收 `AttentionBuildInfo`。用到的 backend 把 page size、diverse 或 FlashInfer 的 plan 参数抄到自己的成员上，不保留整份对象。`check_att_config_supported` 与 `check_runtime_available` 仍然只看 `AttConfig`。
 - `create_att_metadata(infer_state, workspace=...)` 为本步生成一份 `AttentionMetadata`。持有同一份 `AttConfig` 的层直接使用它。page size 这类构造时就确定的值放在 `AttentionMetadata` 中。backend 保存需要的标量和缓冲区，不保存整份 `InferStateInfo`。
-- `forward(att_metadata, att_inputs, ...)` 使用实例持有的 `att_config`，结合当前层的张量计算输出。
+- `forward(infer_state, att_metadata, att_inputs, ...)` 使用实例持有的 `att_config`，结合当前层的张量计算输出。需要区分 CUDA graph 捕获时读取 `infer_state.graph_mode`。
 - 实例属性 `requires_cpu_cache_sync` 声明 CPU cache 搬运是否需要与该 backend 的计算同步。
 
 例如，两层 MLA decode 只有 `softmax_scale` 不同，就是两份 `AttConfig`，各建一个 backend，也各准备一份 metadata。scale 从这份静态配置读取。
@@ -130,7 +130,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 - `req_to_token_indexs[b_req_idx[i], pos]` 是请求 i 第 pos 个 token 的物理 cache 槽位。
 - decode 默认每个请求一行。投机解码时，固定布局下每个请求有 `max_decode_rows_per_request` 个连续行；dynamic verify 布局下行数可变，相同 `b_req_idx` 的连续行属于同一请求，`pad_req_idx` 的行是 padding，各自独立。
 - 线性注意力的投机解码行从请求最后一个被接受的行恢复状态；模型在 `_init_att_backend` 检查每个角色最多只有一个带投机状态索引的 recurrent State。每步 decode 行数大于 1 时，`_create_inferstate` 将本角色 State 的 `mtp_state_index` 引用直接写入 `req_to_mtp_state_index`；prefill 和单行 decode 保持为 `None`。
-- `cuda_graph_max_kv_seq_len` 在捕获和 replay 步给出 graph 的长度容量，eager 步为 `None`；`uses_cuda_graph` 是唯一的 graph 开关。
+- `cuda_graph_max_kv_seq_len` 在捕获和 replay 步给出 graph 的长度容量，eager 步为 `None`。`graph_mode` 区分 eager、捕获和 replay。
 - `model_max_seq_len` 是包含 MTP 余量的模型序列容量，区别于本步的 `max_kv_seq_len` 和模型子类使用的 `max_seq_len`。`max_decode_rows` 包含 MTP 行数、TPSP 对齐和最大 graph batch；这些容量在同一角色内保持不变，不随请求长度更新。
 
 稀疏索引按坐标分别命名：`topk_cache_indices` 是物理 KV 槽位；`topk_token_positions` 是请求内 token 位置；`topk_ragged_indices` 是拼接后的 key 位置。GLM FP8 prefill 使用请求内位置并加上 `q_kv_start_loc`，DeepSeek V3.2 FP8 prefill 使用拼接后的位置。SWA 的压缩缓存使用 `compressed_indices` / `compressed_lengths`。
@@ -149,7 +149,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 ### 4.4 AttentionBackend.forward
 
 ```python
-backend.forward(att_metadata, att_inputs, *, out, alloc_func=torch.empty) -> out
+backend.forward(infer_state, att_metadata, att_inputs, *, out, alloc_func=torch.empty) -> out
 ```
 
 - 填充并返回调用方提供的 `out`；`out` 不得与输入或 attention state 别名。
@@ -224,7 +224,7 @@ sequenceDiagram
 | --- | --- | --- | --- |
 | `gqa` | `GQAAttConfig` | `triton`、`triton_quant`（int8/int4 分组量化 KV）、`flashinfer`、`fa3` | 覆盖 MHA/MQA/GQA、自定义 scale、因果/非因果、单侧/双侧滑窗、sinks、ALiBi、FP8 KV（FlashInfer 按 tensor、FA3 按 head）、图像 span 内双向注意力；decode 支持三种投机解码布局。 |
 | `mla` | `MLAPrefillAttConfig`、`MLADecodeAttConfig` | `triton`、`flashinfer`、`fa3` | softmax scale（含 YaRN mscale）由模型层计算并写入 `AttConfig`。Triton decode 的 split 调度由 `create_att_metadata` 在第一层之前生成；GLM 256 维 prefill 使用专用 kernel。 |
-| `sparse_mla` | `SparseMLAAttConfig`、`SWASparseMLAAttConfig` | `fa3`、`flashmla`、`flashmla_swa` | DeepSeek V3.2、GLM-5、DeepSeek V4。top-k、kpool 等 `create_att_metadata` 依赖的参数在 `AttConfig` 中。top-k 索引由模型层的 indexer 计算并通过 `AttInputs` 传入；indexer 元数据（如 `Glm5NextInferStateInfo.nsa_metadata`）属于模型，保存在各模型的 `InferStateInfo` 子类上。 |
+| `sparse_mla` | `SparseMLAAttConfig`、`SWASparseMLAAttConfig` | `fa3`、`flashmla`、`flashmla_swa` | DeepSeek V3.2、GLM-5、DeepSeek V4。top-k、kpool 等 `create_att_metadata` 依赖的参数在 `AttConfig` 中。top-k 索引由模型层的 indexer 计算并通过 `AttInputs` 传入。每一步 sparse metadata 都带 ks、ke、lengths 和 ragged slot map，由 `create_att_metadata` 写入。decode 的 slot map 从 reused buffer 切，一块按最大 decode 行数乘序列容量，两个 microbatch 各切一刀。建 metadata 前游标归零，eager 和 CUDA graph 都写这一段。eager 只露出当步的 `total_token_num` 个槽；capture/replay 按 `batch_size * graph_max_kv_seq_len` 露出，因为图捕获的是这块 view 的长度，而捕获函数会在 metadata 建完后把 `total_token_num` 改成 graph 容量。DeepSeek V3.2 的 indexer 读这四项。GLM-5 自己的 indexer 元数据（`Glm5NextInferStateInfo.nsa_metadata`）仍在模型的 `InferStateInfo` 上。 |
 | `gdn` | `GDNAttConfig` | `triton`、`flashqla`（prefill） | Gated DeltaNet（Qwen3-Next 等）。`native/` 更新 conv 与 SSM；`replay/` 的 prefill 继承 native，decode 追加 history。 |
 | `kda` | `KDAAttConfig` | `triton`、`flashkda` | Kimi Delta Attention（GLM-5-Next 线性层）。Triton prefill 只走 Triton。FlashKDA prefill 自己加载 kernel，选中后每步都走 FlashKDA。`replay/` 继承同一种实现，conv 不同时才替换 `forward`。 |
 

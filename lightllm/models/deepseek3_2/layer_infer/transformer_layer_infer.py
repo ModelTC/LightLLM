@@ -1,7 +1,7 @@
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.attention.manager import LayerAttentionConfig
 import torch
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
 from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepseek2TransformerLayerInfer
 from lightllm.models.deepseek3_2.layer_weights.transformer_layer_weight import Deepseek3_2TransformerLayerWeight
@@ -17,10 +17,6 @@ from lightllm.models.deepseek3_2.triton_kernel.destindex_copy_indexer_ks import 
 from lightllm.models.deepseek3_2.triton_kernel.extract_indexer_ks import extract_indexer_ks
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.distributed import all_gather_into_tensor
-
-
-if TYPE_CHECKING:
-    from lightllm.models.deepseek3_2.infer_struct import Deepseek3_2InferStateInfo
 
 
 class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
@@ -125,6 +121,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
+            infer_state,
             infer_state.att_metadata[backend.att_config],
             inputs,
             out=out,
@@ -166,6 +163,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             infer_state.att_state_role, "decode", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
+            infer_state,
             infer_state.att_metadata[backend.att_config],
             inputs,
             out=torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device),
@@ -194,7 +192,7 @@ class NsaInfer:
         self,
         hidden_states: torch.Tensor,
         q_lora: torch.Tensor,
-        infer_state: "Deepseek3_2InferStateInfo",
+        infer_state: Deepseek2InferStateInfo,
         layer_weight: Deepseek3_2TransformerLayerWeight,
     ):
         q, k = self._get_q_k_bf16(hidden_states, q_lora, infer_state, layer_weight)
@@ -232,9 +230,17 @@ class NsaInfer:
         weights = layer_weight.weights_proj_.mm(hidden_states) * self.index_n_heads_scale
         weights = weights.unsqueeze(-1) * q_scale
 
-        ks = infer_state.nsa_key_starts
-        ke = infer_state.nsa_key_ends
-        lengths = infer_state.nsa_lengths
+        phase = "prefill" if infer_state.is_prefill else "decode"
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase=phase,
+            logical_layer_id=self.layer_idx_,
+            microbatch_index=infer_state.microbatch_index,
+        )
+        step = infer_state.att_metadata[backend.att_config]
+        ks = step.ks
+        ke = step.ke
+        lengths = step.lengths
 
         if infer_state.is_prefill:
             mtp_step = 0
@@ -276,7 +282,7 @@ class NsaInfer:
 
         b_topk_mem_index = trans_topk_index_to_mem_index(
             topk_index=b_topk_index,
-            ragged_mem_index=infer_state.nsa_ragged_mem_index,
+            ragged_mem_index=step.ragged_mem_index,
         )
 
         return b_topk_mem_index, b_topk_index

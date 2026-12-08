@@ -214,7 +214,7 @@ def test_decode_passes_saved_length_and_selected_block_n(monkeypatch):
         lambda **kwargs: calls.append(kwargs),
     )
     att_inputs = GQAAttInputs(q=q, k_cache=k, v_cache=inputs["v"])
-    backend.forward(att_state, att_inputs, out=torch.empty_like(q))
+    backend.forward(InferStateInfo(), att_state, att_inputs, out=torch.empty_like(q))
     assert calls[0]["max_kv_len"] == 8193
     assert calls[0]["b_mark_shared_group"] is inputs["b_mark_shared_group"]
     assert calls[1]["block_n"] == 32

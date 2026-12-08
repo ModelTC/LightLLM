@@ -1,3 +1,4 @@
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 from types import SimpleNamespace
 
 import pytest
@@ -210,6 +211,7 @@ def test_backend_fused_conv_output_and_state(lengths):
     expected_ssm[slots] = final_state.to(ssm_states.dtype)
     out = torch.empty(tokens, heads, 128, **opts)
     actual = backend.forward(
+        InferStateInfo(),
         att_metadata,
         KDAAttInputs(**{k: v for k, v in params.items() if k != "state"}),
         out=out,

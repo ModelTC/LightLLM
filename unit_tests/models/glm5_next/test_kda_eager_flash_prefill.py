@@ -121,7 +121,7 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
     model = _model(requested)
     spec = layer.attention_config(model)
     backend = select_backend(spec.prefill, "prefill", requested, build_info=build_info(), microbatch_index=0)
-    infer.attention_backend_manager = SimpleNamespace(get_backend=lambda role, phase, layer_id: backend)
+    infer.attention_backend_manager = SimpleNamespace(get_backend=lambda *args, **kwargs: backend)
     # The attention state the layer's group prepares for this step.
     att_metadata = backend.create_att_metadata(infer)
     infer.att_metadata = {backend.att_config: att_metadata}
@@ -137,9 +137,9 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
         capture.prefill_cuda_graph_get_current_capture_graph().__exit__(None, None, None)
         forward = backend.forward
 
-        def check_destination(att_metadata, inputs, *, out, alloc_func):
+        def check_destination(infer_state, att_metadata, inputs, *, out, alloc_func):
             assert out.data_ptr() == fixed.data_ptr()
-            return forward(att_metadata, inputs, out=out, alloc_func=alloc_func)
+            return forward(infer_state, att_metadata, inputs, out=out, alloc_func=alloc_func)
 
         backend.forward = check_destination
         capture.prefill_replay(infer)

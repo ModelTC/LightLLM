@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from lightllm.common.attention import selector
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.backends.gdn import GDNAttConfig, NativeGDNAttConfig, ReplayGDNAttConfig
 from lightllm.common.attention.backends.gdn.native.triton import (
     TritonGDNDecodeBackend,
@@ -64,7 +65,7 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
 
     result = TritonGDNPrefillBackend(
         role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
-    ).forward(att_metadata, att_inputs, out=out)
+    ).forward(InferStateInfo(), att_metadata, att_inputs, out=out)
 
     assert result.data_ptr() == (out if use_out else core).data_ptr()
     assert torch.equal(result, core.squeeze(0))

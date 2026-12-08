@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lightllm.common.basemodel.infer_struct import InferStateInfo
+
 from typing import Optional
 
 import torch
@@ -22,6 +27,7 @@ class ReplayKDAPrefillBackend(KDAPrefillBackend):
     # --- 功能函数 ---
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: KDAPrefillMetadata,
         att_inputs: KDAAttInputs,
         *,
@@ -64,6 +70,7 @@ class ReplayKDADecodeBackend(TritonKDADecodeBackend):
     # --- 功能函数 ---
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: RecurrentDecodeMetadata,
         att_inputs: KDAAttInputs,
         *,

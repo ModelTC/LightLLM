@@ -196,6 +196,7 @@ def test_decode_passes_saved_length_to_stage1(monkeypatch):
     stage2 = inspect.getmodule(flash_decode_stage2)
     monkeypatch.setattr(stage2, "flash_decode_stage2", lambda *args: None)
     backend.forward(
+        InferStateInfo(),
         att_state,
         att_inputs,
         out=torch.empty_like(q),

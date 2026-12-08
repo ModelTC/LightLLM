@@ -168,6 +168,7 @@ def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, pa
     q = torch.empty(2, 4, 8, dtype=torch.bfloat16)
     cache = torch.empty(page_size, 2, 8, dtype=torch.bfloat16)
     backend.forward(
+        InferStateInfo(),
         att_metadata,
         GQAAttInputs(q=q, k_cache=cache, v_cache=cache),
         out=torch.empty_like(q),

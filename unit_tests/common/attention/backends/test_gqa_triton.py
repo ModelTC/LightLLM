@@ -117,7 +117,7 @@ def test_prefill_decode(dtype, q_heads, kv_heads, window, cached):
     )
     out = torch.empty(q.shape[0], q_heads + 1, 64, device=q.device, dtype=q.dtype)[:, :q_heads]
     backend = TritonGQAPrefillBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
-    assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
+    assert backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
     torch.testing.assert_close(
         out.float(),
         reference(q, k, v, token_map, req_ids, lengths, ready, window),
@@ -144,6 +144,7 @@ def test_prefill_decode(dtype, q_heads, kv_heads, window, cached):
         )
         assert (
             backend.forward(
+                InferStateInfo(),
                 att_metadata,
                 GQAAttInputs(q=q, k_cache=k, v_cache=v),
                 out=out,
@@ -190,6 +191,7 @@ def test_decode_graph_built_from_the_step(q_heads, kv_heads, allocator):
     def forward() -> torch.Tensor:
         out = allocator(q.shape, dtype=q.dtype, device=q.device)
         return backend.forward(
+            InferStateInfo(),
             att_metadata,
             GQAAttInputs(q=q, k_cache=k, v_cache=v),
             out=out,
@@ -242,6 +244,7 @@ def test_list_sliding_window_matches_tuple():
     att_metadata = _decode_backend().create_att_metadata(make_batch(token_map, req_ids, lengths))
     backend = TritonGQADecodeBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
     out = backend.forward(
+        InferStateInfo(),
         att_metadata,
         GQAAttInputs(q=q, k_cache=kv[:, :4], v_cache=kv[:, 4:]),
         out=torch.empty_like(q),
@@ -399,7 +402,7 @@ def test_speculative_decode_rows_share_request_kv(q_heads, kv_heads, window, hea
     )
     out = torch.empty_like(q)
     TritonGQADecodeBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0).forward(
-        att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out
+        InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out
     )
     expected = reference(q, k, v, token_map, req_ids, lengths, (lengths - 1).tolist(), window)
     torch.testing.assert_close(out[:4].float(), expected[:4], atol=0.02, rtol=0.02)
@@ -449,6 +452,7 @@ def test_alibi_prefill_and_decode_match_reference():
     )
     out = torch.empty_like(q)
     TritonGQAPrefillBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0).forward(
+        InferStateInfo(),
         TritonGQAPrefillBackend(
             role="main",
             att_config=att_config,
@@ -468,6 +472,7 @@ def test_alibi_prefill_and_decode_match_reference():
     )
     out = torch.empty_like(q)
     TritonGQADecodeBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0).forward(
+        InferStateInfo(),
         att_metadata,
         GQAAttInputs(q=q, k_cache=k, v_cache=v, alibi_slopes=slopes),
         out=out,
@@ -561,6 +566,7 @@ def test_bidirectional_image_spans_prefill_matches_reference(window, head_dim, s
     )
     out = torch.empty_like(q)
     TritonGQAPrefillBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0).forward(
+        InferStateInfo(),
         TritonGQAPrefillBackend(
             role="main",
             att_config=att_config,

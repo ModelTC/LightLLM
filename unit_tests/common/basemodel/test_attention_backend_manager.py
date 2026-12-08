@@ -359,7 +359,7 @@ def fake_backend(backend_name, *, sync=False):
             self.prepared_batches.append(infer_state)
             return FakeAttMetadata(backend=backend_name, batch=infer_state)
 
-        def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
+        def forward(self, infer_state, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
             return out
 
     return Backend
@@ -375,7 +375,7 @@ def test_concrete_backend_records_its_role():
         def create_att_metadata(self, infer_state):
             return None
 
-        def forward(self, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
+        def forward(self, infer_state, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
             return out
 
     backend = Ready(role="main", att_config=object(), build_info=build_info(), microbatch_index=0)

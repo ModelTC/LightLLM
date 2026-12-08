@@ -47,6 +47,7 @@ class FlashMLASWAPrefillBackend(
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FlashMLASWAMetadata,
         att_inputs: SWASparseMLAAttInputs,
         *,
@@ -115,7 +116,10 @@ class FlashMLASWAPrefillBackend(
             compressed_indices = indices.clone()
             compressed_lengths = lengths.clone()
         out = torch.empty(1, heads, rank, dtype=att_config.dtype, device="cuda")
+        from types import SimpleNamespace
+
         cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
+            SimpleNamespace(),
             FlashMLASWAMetadata(sched_meta=flash_mla.get_mla_metadata()[0]),
             SWASparseMLAAttInputs(
                 q=torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda"),

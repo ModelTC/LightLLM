@@ -6,9 +6,8 @@ which it dequantizes chunk by chunk.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -18,6 +17,7 @@ from lightllm.common.attention.backend import (
     PrefillAttentionBackend,
 )
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
+from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_bytes
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -39,12 +39,19 @@ class FA3SparseMLAPrefillMetadata:
 @dataclass(frozen=True)
 class FA3SparseMLADecodeMetadata:
     """cache_seqlens is the number of selected slots each request reads; cu_seqlens_k is its int32
-    prefix sum and cu_seqlens_q the int32 query offsets."""
+    prefix sum and cu_seqlens_q the int32 query offsets.
+
+    ks, ke, lengths and ragged_mem_index are this step's indexer coordinates.
+    """
 
     cache_seqlens: torch.Tensor
     cu_seqlens_q: torch.Tensor
     cu_seqlens_k: torch.Tensor
     max_seqlen_q: int
+    ks: torch.Tensor
+    ke: torch.Tensor
+    lengths: torch.Tensor
+    ragged_mem_index: torch.Tensor
 
 
 class FA3SparseMLAPrefillBackend(
@@ -63,6 +70,7 @@ class FA3SparseMLAPrefillBackend(
     @torch.no_grad()
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FA3SparseMLAPrefillMetadata,
         att_inputs: SparseMLAPrefillAttInputs,
         *,
@@ -211,7 +219,10 @@ class FA3SparseMLAPrefillBackend(
         positions = torch.full((tokens, topk), -1, dtype=torch.int32, device="cuda")
         positions[:, : min(tokens, topk)] = torch.arange(min(tokens, topk), dtype=torch.int32, device="cuda")
         out = torch.empty_like(q)
+        from types import SimpleNamespace
+
         cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
+            SimpleNamespace(),
             FA3SparseMLAPrefillMetadata(
                 req_to_token_indexs=torch.zeros(1, tokens, dtype=torch.int32, device="cuda"),
                 b_req_idx=torch.zeros(1, dtype=torch.int32, device="cuda"),
@@ -245,6 +256,28 @@ class FA3SparseMLADecodeBackend(
 ):
     """The AttConfig's causal is the kernel's mask mode, which does not change one-row decode."""
 
+    # --- 构造函数 ---
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: SparseMLAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
+        self.max_decode_rows = build_info.max_decode_rows
+        self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
+        self.max_seq_len = build_info.max_seq_len
+
+    # --- 缓冲 ---
+    def get_reused_buffer_bytes(self) -> int:
+        return dsv32_ragged_reused_bytes(self)
+
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:
         """An indexer that scores pools of kpool keys selects whole pools within the top-k width plus the
@@ -263,15 +296,21 @@ class FA3SparseMLADecodeBackend(
         padded = torch.zeros(infer_state.batch_size + 1, dtype=torch.int32, device=lengths.device)
         padded[1:].copy_(cache_seqlens, non_blocking=True)
         cu_seqlens_k = padded.cumsum(dim=0, dtype=torch.int32)
+        ks, ke, lengths, ragged_mem_index = build_dsv32_indexer_tensors(backend=self, infer_state=infer_state)
         return FA3SparseMLADecodeMetadata(
             cache_seqlens=cache_seqlens,
             cu_seqlens_q=infer_state.b1_cu_q_seq_len,
             cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=infer_state.max_q_seq_len,
+            ks=ks,
+            ke=ke,
+            lengths=lengths,
+            ragged_mem_index=ragged_mem_index,
         )
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FA3SparseMLADecodeMetadata,
         att_inputs: SparseMLADecodeAttInputs,
         *,

@@ -68,7 +68,7 @@ def _att_config(q, softmax_scale):
     )
 
 
-def _decode(att_metadata, q, kv, params, direct_decode_topk_bound=2051):
+def _decode(infer_state, att_metadata, q, kv, params, direct_decode_topk_bound=2051):
     """Run a GLM-5 layer's FP8 decode; params holds the indexer's topk_mem_indices and the softmax_scale.
 
     direct_decode_topk_bound overrides the bound the backend takes from the AttConfig (2051 for topk 2048, kpool 4).
@@ -88,6 +88,7 @@ def _decode(att_metadata, q, kv, params, direct_decode_topk_bound=2051):
         topk_cache_indices=params["topk_mem_indices"],
     )
     return backend.forward(
+        infer_state,
         att_metadata,
         inputs,
         out=torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device),
@@ -119,14 +120,13 @@ class _Fp8PrefillState:
             fp8_workspace=self.workspace,
         )
         out = torch.empty((q.shape[0], q.shape[1], 512), dtype=q.dtype, device=q.device)
-        return backend.forward(self.att_metadata, inputs, out=out)
+        return backend.forward(InferStateInfo(), self.att_metadata, inputs, out=out)
 
 
 class _Fp8DecodeState:
-    """GLM-5 FP8 decode with attention state built from the owner's capture flag.
+    """GLM-5 FP8 decode. forward reads the owner's graph_mode, so a test can toggle it around a capture.
 
-    The backend's build records whether each step runs in a CUDA graph; building per call lets a test
-    toggle the owner's flag around a capture. bound is the backend's direct decode bound.
+    bound is the backend's direct decode bound.
     """
 
     def __init__(self, owner, sched_meta=None, bound=None):
@@ -141,11 +141,15 @@ class _Fp8DecodeState:
         return self.owner
 
     def decode_att(self, q, kv, params):
+        indexer = torch.empty(0, dtype=torch.int32, device="cuda")
         att_metadata = FP8SparseMLADecodeMetadata(
             sched_meta=self.sched_meta,
-            uses_cuda_graph=self.owner.graph_mode is GraphMode.CAPTURE,
+            ks=indexer,
+            ke=indexer,
+            lengths=indexer,
+            ragged_mem_index=indexer,
         )
-        return _decode(att_metadata, q, kv, params, direct_decode_topk_bound=self.bound)
+        return _decode(self.owner, att_metadata, q, kv, params, direct_decode_topk_bound=self.bound)
 
 
 class _Fp8SparseAttention:
@@ -169,7 +173,7 @@ class _Fp8SparseAttention:
 
     def create_att_decode_state(self, infer):
         att_metadata = self.decode_backend.create_att_metadata(infer)
-        return SimpleNamespace(decode_att=lambda q, kv, params: _decode(att_metadata, q, kv, params))
+        return SimpleNamespace(decode_att=lambda q, kv, params: _decode(infer, att_metadata, q, kv, params))
 
 
 def _make_workspace_backend(batch_max_tokens, overlap=False):

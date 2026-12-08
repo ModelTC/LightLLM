@@ -529,7 +529,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
-        out = backend.forward(infer_state.att_metadata[backend.att_config], inputs, out=out)
+        out = backend.forward(infer_state, infer_state.att_metadata[backend.att_config], inputs, out=out)
         return out[:, : self.tp_q_head_num_]
 
     # ------------------------------------------------------------------ attention (decode)
@@ -549,7 +549,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role, "decode", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
-        out = backend.forward(infer_state.att_metadata[backend.att_config], inputs, out=out)
+        out = backend.forward(infer_state, infer_state.att_metadata[backend.att_config], inputs, out=out)
         return out[:, : self.tp_q_head_num_]
 
     def _sparse_att_inputs(self, q, meta, infer_state: DeepseekV4InferStateInfo, layer_weight):

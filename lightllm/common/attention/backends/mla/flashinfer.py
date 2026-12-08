@@ -77,6 +77,7 @@ class FlashInferMLAPrefillBackend(
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: "BatchPrefillWithRaggedKVCacheWrapper",
         att_inputs: MLAPrefillAttInputs,
         *,
@@ -279,6 +280,7 @@ class FlashInferMLADecodeBackend(
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FlashInferMLADecodeMetadata,
         att_inputs: MLADecodeAttInputs,
         *,

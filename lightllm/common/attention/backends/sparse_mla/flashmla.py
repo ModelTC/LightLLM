@@ -14,28 +14,41 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from lightllm.common.basemodel.infer_struct import GraphMode
-from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
+from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
+from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_bytes
 
 
 @dataclass(frozen=True)
 class FlashMLASparsePrefillMetadata:
     """mem_index holds the cache slots of the step's new tokens; has_cached_prefix says whether any
-    request reads keys from earlier steps."""
+    request reads keys from earlier steps.
+
+    ks, ke, lengths and ragged_mem_index are this step's indexer coordinates.
+    """
 
     mem_index: Optional[torch.Tensor]
     has_cached_prefix: bool
+    ks: torch.Tensor
+    ke: torch.Tensor
+    lengths: torch.Tensor
+    ragged_mem_index: torch.Tensor
 
 
 @dataclass(frozen=True)
 class FP8SparseMLADecodeMetadata:
-    """FlashMLA's tile scheduler metadata, filled on the step's first kernel call."""
+    """FlashMLA's tile scheduler metadata, filled on the step's first kernel call.
+
+    ks, ke, lengths and ragged_mem_index are this step's indexer coordinates.
+    """
 
     sched_meta: object
-    uses_cuda_graph: bool = False
+    ks: torch.Tensor
+    ke: torch.Tensor
+    lengths: torch.Tensor
+    ragged_mem_index: torch.Tensor
 
 
 @lru_cache(maxsize=2)
@@ -102,13 +115,19 @@ class FlashMLASparsePrefillBackend(
 ):
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
+        ks, ke, lengths, ragged_mem_index = build_dsv32_indexer_tensors(backend=self, infer_state=infer_state)
         return FlashMLASparsePrefillMetadata(
             mem_index=infer_state.mem_index,
             has_cached_prefix=(infer_state.max_cache_len or 0) > 0,
+            ks=ks,
+            ke=ke,
+            lengths=lengths,
+            ragged_mem_index=ragged_mem_index,
         )
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FlashMLASparsePrefillMetadata,
         att_inputs: SparseMLAPrefillAttInputs,
         *,
@@ -200,8 +219,19 @@ class FlashMLASparsePrefillBackend(
                 topk_ragged_indices=indices,
                 current_kv=keys,
             )
+        indexer = torch.empty(0, dtype=torch.int32, device="cuda")
+        from types import SimpleNamespace
+
         result = cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
-            FlashMLASparsePrefillMetadata(mem_index=None, has_cached_prefix=False),
+            SimpleNamespace(),
+            FlashMLASparsePrefillMetadata(
+                mem_index=None,
+                has_cached_prefix=False,
+                ks=indexer,
+                ke=indexer,
+                lengths=indexer,
+                ragged_mem_index=indexer,
+            ),
             att_inputs,
             out=out,
         )
@@ -234,11 +264,19 @@ class FP8SparseMLADecodeBackend(
         topk, kpool = att_config.topk, att_config.kpool
         self.direct_decode_topk_bound = topk + kpool - 1 if (topk, kpool) == (2048, 4) else None
         self._graph_sched_meta: dict[int, object] = {}
+        self.max_decode_rows = build_info.max_decode_rows
+        self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
+        self.max_seq_len = build_info.max_seq_len
+
+    # --- 缓冲 ---
+    def get_reused_buffer_bytes(self) -> int:
+        return dsv32_ragged_reused_bytes(self)
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:
         """A CUDA graph step keeps the captured scheduler metadata per batch size."""
         import flash_mla
+        from lightllm.common.basemodel.infer_struct import GraphMode
 
         if infer_state.graph_mode is not GraphMode.EAGER:
             key = infer_state.batch_size
@@ -247,13 +285,18 @@ class FP8SparseMLADecodeBackend(
             sched_meta = self._graph_sched_meta[key]
         else:
             sched_meta = flash_mla.get_mla_metadata()[0]
+        ks, ke, lengths, ragged_mem_index = build_dsv32_indexer_tensors(backend=self, infer_state=infer_state)
         return FP8SparseMLADecodeMetadata(
             sched_meta=sched_meta,
-            uses_cuda_graph=infer_state.graph_mode is not GraphMode.EAGER,
+            ks=ks,
+            ke=ke,
+            lengths=lengths,
+            ragged_mem_index=ragged_mem_index,
         )
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FP8SparseMLADecodeMetadata,
         att_inputs: SparseMLADecodeAttInputs,
         *,
@@ -274,18 +317,20 @@ class FP8SparseMLADecodeBackend(
             from lightllm.common.attention.kernels.sparse_mla.pad_query_heads import (
                 pad_query_heads,
             )
+            from lightllm.common.basemodel.infer_struct import GraphMode
 
+            is_cuda_graph_capture = infer_state.graph_mode is GraphMode.CAPTURE
             if fp8_group64_decode.can_use_fp8_sparse_direct_decode(
                 q_nope,
                 packed,
                 indices,
                 config.kv_lora_rank,
                 self.direct_decode_topk_bound,
-                is_cuda_graph_capture=att_metadata.uses_cuda_graph,
+                is_cuda_graph_capture=is_cuda_graph_capture,
             ):
                 fp8_group64_decode.fp8_sparse_direct_decode(q_nope, packed, indices, config.softmax_scale, out=out)
                 return out
-            q = pad_query_heads(q_nope, is_cuda_graph_capture=att_metadata.uses_cuda_graph)
+            q = pad_query_heads(q_nope, is_cuda_graph_capture=is_cuda_graph_capture)
         else:
             q = torch.cat([q_nope, att_inputs.q_rope], dim=-1).unsqueeze(1).contiguous()
 
@@ -360,10 +405,19 @@ class FP8SparseMLADecodeBackend(
         indices = torch.full((1, index_width), -1, dtype=torch.int32, device="cuda")
         indices[:, 0] = 0
         out = torch.empty_like(q_nope)
+        indexer = torch.empty(0, dtype=torch.int32, device="cuda")
+        from types import SimpleNamespace
+        from lightllm.common.basemodel.infer_struct import GraphMode
+
+        infer_state = SimpleNamespace(graph_mode=GraphMode.CAPTURE if direct else GraphMode.EAGER)
         result = backend.forward(
+            infer_state,
             FP8SparseMLADecodeMetadata(
                 sched_meta=flash_mla.get_mla_metadata()[0],
-                uses_cuda_graph=direct,
+                ks=indexer,
+                ke=indexer,
+                lengths=indexer,
+                ragged_mem_index=indexer,
             ),
             SparseMLADecodeAttInputs(
                 q_nope=q_nope,

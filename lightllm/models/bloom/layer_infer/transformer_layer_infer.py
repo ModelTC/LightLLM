@@ -75,6 +75,7 @@ class BloomTransformerLayerInfer(TransformerLayerInferTpl):
             alibi_slopes=layer_weight.tp_alibi,
         )
         output = backend.forward(
+            infer_state=infer_state,
             att_metadata=infer_state.att_metadata[backend.att_config],
             att_inputs=inputs,
             out=self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device),

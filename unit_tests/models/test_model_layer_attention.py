@@ -104,8 +104,8 @@ def decode_inputs(monkeypatch, model, layer, weights):
     state = object()
     captured = []
 
-    def forward(att_state, inputs, *, out, alloc_func):
-        assert att_state is state
+    def forward(infer_state, att_metadata, inputs, *, out, alloc_func):
+        assert att_metadata is state
         captured.append(inputs)
         return out
 

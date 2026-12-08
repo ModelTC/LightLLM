@@ -26,6 +26,8 @@ Attention metadata is built every step, including CUDA graph replay steps. The c
 before attention and passes the attention metadata explicitly rather than through a global forward context.
 """
 
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, Optional, TypeVar
@@ -169,6 +171,7 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     @abstractmethod
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: AttentionMetadata,
         att_inputs: AttInputs,
         *,
@@ -177,8 +180,9 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     ) -> torch.Tensor:
         """Run one layer and return out itself.
 
-        att_metadata is the object create_att_metadata returned for this step. att_inputs holds this
-        layer's tensors: query, cache views, scales, sparse indices, or the linear state views.
+        infer_state is this step. att_metadata is the object create_att_metadata returned for it.
+        att_inputs holds this layer's tensors: query, cache views, scales, sparse indices, or the
+        linear state views.
         out is the caller's buffer and must not alias those inputs or the metadata. Fill it and
         return that same tensor.
 

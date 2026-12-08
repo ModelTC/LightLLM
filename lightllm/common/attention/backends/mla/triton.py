@@ -69,6 +69,7 @@ class TritonMLAPrefillBackend(
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: TritonMLAPrefillMetadata,
         att_inputs: MLAPrefillAttInputs,
         *,
@@ -199,6 +200,7 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: TritonMLADecodeMetadata,
         att_inputs: MLADecodeAttInputs,
         *,

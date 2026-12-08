@@ -1,8 +1,8 @@
 """GLM-5 FP8 sparse decode through the serving path: InferStateInfo -> decode backend build.
 
-Unlike test_fp8_kv.py, the attention state here come from the layer group's backend, so these tests cover how
-its build marks CUDA graph steps (which picks the direct Triton decode for small graph workloads) and keeps
-FlashMLA's scheduler metadata per (microbatch, batch size) for replays.
+Unlike test_fp8_kv.py, the attention state here comes from the layer group's backend. These tests cover how
+forward reads graph_mode during capture (which picks the direct Triton decode for small graph workloads) and
+how FlashMLA's scheduler metadata is kept per (microbatch, batch size) for replays.
 """
 
 from types import SimpleNamespace
@@ -32,13 +32,35 @@ pytestmark = [
 SLOTS, TOPK_WIDTH, SCALE = 8192, 2176, 0.0625
 
 
+class _ReusedWorkspace:
+    """One reused cut large enough for this file's decode slot map."""
+
+    def __init__(self):
+        self.storage = torch.empty(8 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        self.cursor = 0
+
+    def alloc_reused_bytes(self, *, nbytes: int) -> torch.Tensor:
+        offset = self.cursor
+        end = (offset + nbytes + 255) // 256 * 256
+        self.cursor = end
+        return self.storage[offset : offset + nbytes]
+
+    def reset(self) -> None:
+        self.cursor = 0
+
+
 def make_backend():
-    """A GLM-5 FP8 layer group's decode backend."""
+    """A GLM-5 FP8 layer group's decode backend, with room for the graph slot map."""
     pytest.importorskip("flash_mla")
     from unit_tests.models.glm5_next.test_fp8_kv import _att_config
 
     config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), SCALE)
-    return FP8SparseMLADecodeBackend(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
+    return FP8SparseMLADecodeBackend(
+        role="main",
+        att_config=config,
+        build_info=build_info(max_seq_len=SLOTS, graph_max_kv_seq_len=SLOTS, max_decode_rows=8),
+        microbatch_index=0,
+    )
 
 
 def gen(seed):
@@ -53,7 +75,11 @@ def make_infer(lengths, *, capture=False, replay=False, microbatch=0):
     infer.b_seq_len = torch.tensor(lengths, device="cuda", dtype=torch.int32)
     infer.max_kv_seq_len, infer.total_token_num = max(lengths), sum(lengths)
     infer.max_q_seq_len = 1
-    infer.req_manager = SimpleNamespace(req_to_token_indexs=None, HOLD_REQUEST_ID=len(lengths) + 1)
+    infer.req_manager = SimpleNamespace(
+        req_to_token_indexs=torch.zeros((len(lengths) + 2, SLOTS), dtype=torch.int32, device="cuda"),
+        HOLD_REQUEST_ID=len(lengths) + 1,
+    )
+    infer.attention_backend_manager = _ReusedWorkspace()
     infer.graph_mode = GraphMode.CAPTURE if capture else GraphMode.REPLAY if replay else GraphMode.EAGER
     infer.cuda_graph_max_kv_seq_len = SLOTS if infer.graph_mode is not GraphMode.EAGER else None
     infer.microbatch_index = microbatch
@@ -135,13 +161,14 @@ def test_fp8_decode_graph_replays_steps_built_by_the_backend(monkeypatch, batch,
     q = torch.randn(batch, heads, 512, device="cuda", dtype=torch.bfloat16, generator=gen(1))
     control = {"topk_mem_indices": indices, "softmax_scale": SCALE, "kv_lora_rank": 512}
 
-    def run(state):
-        return _decode(state, (q, q[..., :0]), packed[..., :584], control)
+    def run(infer_state, state):
+        return _decode(infer_state, state, (q, q[..., :0]), packed[..., :584], control)
 
     def eager(lengths):
-        state = backend.create_att_metadata(make_infer(lengths))
-        assert not state.uses_cuda_graph and backend.direct_decode_topk_bound == 2051
-        return run(state).clone()
+        infer = make_infer(lengths)
+        state = backend.create_att_metadata(infer)
+        assert infer.graph_mode is GraphMode.EAGER and backend.direct_decode_topk_bound == 2051
+        return run(infer, state).clone()
 
     eager_first = eager(first)
     torch.testing.assert_close(eager_first.float(), reference(q, cache, indices), atol=0.012, rtol=0.015)
@@ -150,8 +177,8 @@ def test_fp8_decode_graph_replays_steps_built_by_the_backend(monkeypatch, batch,
 
     graph_infer = make_infer(first, capture=True)
     graph_state = backend.create_att_metadata(graph_infer)
-    assert graph_state.uses_cuda_graph
-    graph, graph_out = capture(lambda: run(graph_state))
+    assert graph_infer.graph_mode is GraphMode.CAPTURE
+    graph, graph_out = capture(lambda: run(graph_infer, graph_state))
     assert (True in direct_calls) == direct
     graph.replay()
     torch.testing.assert_close(graph_out.float(), reference(q, cache, indices), atol=0.012, rtol=0.015)
@@ -172,17 +199,18 @@ def test_fp8_decode_graph_replays_steps_built_by_the_backend(monkeypatch, batch,
 
 def test_fp8_decode_scheduler_metadata_is_kept_per_microbatch_and_batch_size():
     backend = make_backend()
+    other_backend = make_backend()
 
-    def sched_meta(lengths, **kwargs):
+    def sched_meta(backend, lengths, **kwargs):
         return backend.create_att_metadata(make_infer(lengths, **kwargs)).sched_meta
 
-    captured = sched_meta([9, 10], capture=True)
-    assert sched_meta([3000, 1], replay=True) is captured
-    # Microbatch overlap captures one graph per microbatch, and every batch size has its own graph.
-    other_microbatch = sched_meta([9, 10], capture=True, microbatch=1)
-    other_batch_size = sched_meta([9, 10, 11], capture=True)
+    captured = sched_meta(backend, [9, 10], capture=True)
+    assert sched_meta(backend, [3000, 1], replay=True) is captured
+    # Each microbatch has its own backend, and every batch size has its own graph.
+    other_microbatch = sched_meta(other_backend, [9, 10], capture=True, microbatch=1)
+    other_batch_size = sched_meta(backend, [9, 10, 11], capture=True)
     assert len({id(captured), id(other_microbatch), id(other_batch_size)}) == 3
-    assert sched_meta([3000, 1], replay=True, microbatch=1) is other_microbatch
+    assert sched_meta(other_backend, [3000, 1], replay=True, microbatch=1) is other_microbatch
     # Eager steps plan their own metadata on every step.
-    eager = sched_meta([9, 10])
-    assert eager is not captured and sched_meta([9, 10]) is not eager
+    eager = sched_meta(backend, [9, 10])
+    assert eager is not captured and sched_meta(backend, [9, 10]) is not eager

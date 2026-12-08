@@ -60,6 +60,7 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FA3MLAPrefillMetadata,
         att_inputs: MLAPrefillAttInputs,
         *,
@@ -178,6 +179,7 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMe
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FA3DecodeMetadata,
         att_inputs: MLADecodeAttInputs,
         *,

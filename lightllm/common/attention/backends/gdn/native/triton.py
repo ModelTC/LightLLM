@@ -175,6 +175,7 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMe
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: GDNPrefillMetadata,
         att_inputs: GDNAttInputs,
         *,
@@ -256,6 +257,7 @@ class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, RecurrentDecod
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: RecurrentDecodeMetadata,
         att_inputs: GDNAttInputs,
         *,

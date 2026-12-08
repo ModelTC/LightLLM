@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.backends.gqa.fa3 import (
     FA3GQADecodeBackend,
     FA3DecodeMetadata,
@@ -38,7 +39,7 @@ class FP8Attention:
         backend = self.backend(att_config)
         inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
-        return backend.forward(self.att_metadata, inputs, out=out, alloc_func=alloc_func)
+        return backend.forward(InferStateInfo(), self.att_metadata, inputs, out=out, alloc_func=alloc_func)
 
 
 def fp8_attention(

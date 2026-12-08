@@ -160,7 +160,7 @@ def test_sparse_layer_passes_each_microbatch_its_reserved_workspace():
     class CapturePrefill:
         att_config = object()
 
-        def forward(self, att_state, inputs, *, out):
+        def forward(self, infer_state, att_metadata, inputs, *, out):
             return inputs.fp8_workspace
 
     backend = CapturePrefill()

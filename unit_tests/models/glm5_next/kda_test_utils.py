@@ -37,7 +37,7 @@ def kda_params(
 def prepare_prefill_infer(infer, device="cuda"):
     """Give a test stub the InferStateInfo defaults of the fields it does not set, as a prefill step.
 
-    Properties such as uses_cuda_graph exist only on InferStateInfo itself, so build stubs from InferStateInfo().
+    graph_mode lives on InferStateInfo, so build stubs from InferStateInfo().
     """
     for name, value in vars(InferStateInfo()).items():
         if not hasattr(infer, name):
@@ -196,4 +196,6 @@ class KDAStep:
             dtype=x.dtype,
             device=x.device,
         )
-        return self.attention.backends[self.phase].forward(self.att_metadata, inputs, out=out, alloc_func=alloc_func)
+        return self.attention.backends[self.phase].forward(
+            self.infer, self.att_metadata, inputs, out=out, alloc_func=alloc_func
+        )

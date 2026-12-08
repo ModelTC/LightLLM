@@ -104,6 +104,7 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
                 (z.shape[0], self.tp_linear_num_v_heads, self.linear_head_v_dim), dtype=z.dtype, device=z.device
             )
         return backend.forward(
+            infer_state,
             infer_state.att_metadata[backend.att_config],
             inputs,
             out=out,

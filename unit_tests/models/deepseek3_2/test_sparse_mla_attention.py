@@ -206,12 +206,20 @@ def test_bf16_flashmla_prefill_output_and_peak(heads, strided, legacy, monkeypat
     out = storage[:, :heads]
     config = SparseMLAAttConfig(heads, RANK, ROPE, SCALE, query.dtype, topk=TOPK)
     backend = flashmla.FlashMLASparsePrefillBackend(config)
-    state = flashmla.FlashMLASparsePrefillMetadata(None, False)
+    indexer = torch.empty(0, dtype=torch.int32, device=query.device)
+    state = flashmla.FlashMLASparsePrefillMetadata(
+        mem_index=None,
+        has_cached_prefix=False,
+        ks=indexer,
+        ke=indexer,
+        lengths=indexer,
+        ragged_mem_index=indexer,
+    )
     inputs = SparseMLAPrefillAttInputs(q=query, kv_cache=cache, topk_cache_indices=indices)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
-    assert backend.forward(state, inputs, out=out) is out
+    assert backend.forward(InferStateInfo(), state, inputs, out=out) is out
     torch.cuda.synchronize()
     scratch = torch.cuda.max_memory_allocated() - before
     record_property("peak_bytes_including_output", scratch + out.numel() * out.element_size())

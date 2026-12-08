@@ -115,7 +115,7 @@ def test_prefill_decode(dtype, q_heads, kv_heads, page_size, cached):
     att_metadata = backend.create_att_metadata(prefill_state)
     assert att_metadata.page_size == page_size
     out = torch.empty_like(q)
-    assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
+    assert backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
     torch.testing.assert_close(
         out.float(),
         reference(q, k, v, token_map, req_ids, lengths, ready),
@@ -130,7 +130,7 @@ def test_prefill_decode(dtype, q_heads, kv_heads, page_size, cached):
     att_metadata = backend.create_att_metadata(decode_state)
     q = torch.randn(3, q_heads, 64, device="cuda", dtype=dtype)
     out = torch.empty_like(q)
-    assert backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
+    assert backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
     expected = reference(q, k, v, token_map, req_ids, lengths, [x - 1 for x in lengths])
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
     torch.testing.assert_close(kv, before, atol=0, rtol=0)
@@ -169,7 +169,7 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
     att_metadata = backend.create_att_metadata(prefill_state)
     assert att_metadata.page_size == 1
     out = torch.empty_like(q)
-    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
     expected = reference(q, k_ref, v_ref, token_map, req_ids, lengths, ready)
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 
@@ -179,7 +179,7 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
     att_metadata = backend.create_att_metadata(decode_state)
     q = torch.randn(3, q_heads, 64, device="cuda", generator=generator).bfloat16()
     out = torch.empty_like(q)
-    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
     expected = reference(q, k_ref, v_ref, token_map, req_ids, lengths, [x - 1 for x in lengths])
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 

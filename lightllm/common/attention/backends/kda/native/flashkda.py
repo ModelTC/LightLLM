@@ -43,6 +43,7 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: KDAPrefillMetadata,
         att_inputs: KDAAttInputs,
         *,

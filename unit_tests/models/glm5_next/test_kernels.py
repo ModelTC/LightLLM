@@ -610,7 +610,15 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
     prefill_backend = FlashMLASparsePrefillBackend(
         role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
     )
-    prefill_args = FlashMLASparsePrefillMetadata(mem_index=None, has_cached_prefix=False)
+    indexer = torch.empty(0, dtype=torch.int32, device=q.device)
+    prefill_args = FlashMLASparsePrefillMetadata(
+        mem_index=None,
+        has_cached_prefix=False,
+        ks=indexer,
+        ke=indexer,
+        lengths=indexer,
+        ragged_mem_index=indexer,
+    )
     prefill_inputs = SparseMLAPrefillAttInputs(q=q, kv_cache=kv, topk_cache_indices=indexes)
     decode_backend = FA3SparseMLADecodeBackend(
         role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
@@ -621,14 +629,18 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         cu_seqlens_q=torch.arange(10, dtype=torch.int32, device="cuda"),
         cu_seqlens_k=cu_seqlens_k,
         max_seqlen_q=1,
+        ks=indexer,
+        ke=indexer,
+        lengths=indexer,
+        ragged_mem_index=indexer,
     )
     decode_inputs = SparseMLADecodeAttInputs(q_nope=q, q_rope=q[..., :0], kv_cache=kv, topk_cache_indices=indexes)
 
     def prefill():
-        return prefill_backend.forward(prefill_args, prefill_inputs, out=torch.empty_like(q))
+        return prefill_backend.forward(InferStateInfo(), prefill_args, prefill_inputs, out=torch.empty_like(q))
 
     def decode():
-        return decode_backend.forward(decode_args, decode_inputs, out=torch.empty_like(q))
+        return decode_backend.forward(InferStateInfo(), decode_args, decode_inputs, out=torch.empty_like(q))
 
     torch.testing.assert_close(prefill().float(), expected, atol=0.012, rtol=0.015)
     torch.testing.assert_close(decode().float(), expected, atol=0.012, rtol=0.015)

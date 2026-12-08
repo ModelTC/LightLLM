@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lightllm.common.basemodel.infer_struct import InferStateInfo
+
 import torch
 
 from .. import GDNAttInputs, _split_qkv
@@ -17,6 +22,7 @@ class ReplayGDNDecodeBackend(TritonGDNDecodeBackend):
     # --- 功能函数 ---
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: RecurrentDecodeMetadata,
         att_inputs: GDNAttInputs,
         *,

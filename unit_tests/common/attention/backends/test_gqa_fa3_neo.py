@@ -138,7 +138,9 @@ def test_prefill_initializes_paged_kv_metadata_and_forwards_image_ends(monkeypat
         bidirectional_image_spans=True,
     )
     backend = FA3GQAPrefillBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
-    actual = backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=torch.empty_like(q))
+    actual = backend.forward(
+        InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=torch.empty_like(q)
+    )
     torch.testing.assert_close(actual, output, rtol=0, atol=0)
 
 

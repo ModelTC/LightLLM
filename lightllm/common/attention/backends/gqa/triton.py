@@ -132,6 +132,7 @@ class TritonGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonGQAPre
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: TritonGQAPrefillMetadata,
         att_inputs: GQAAttInputs,
         *,
@@ -282,6 +283,7 @@ class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecod
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: TritonGQADecodeMetadata,
         att_inputs: GQAAttInputs,
         *,

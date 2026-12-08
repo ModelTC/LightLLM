@@ -1,3 +1,4 @@
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 import torch
 import time
 import pytest
@@ -74,6 +75,7 @@ def test_gqa_flash_decoding(batch, seqlen, heads, nope_head, rope_head):
     )
     assert (
         backend.forward(
+            InferStateInfo(),
             att_state,
             MLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv),
             out=o,

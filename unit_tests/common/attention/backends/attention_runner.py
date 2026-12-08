@@ -7,6 +7,7 @@ from typing import Any, Optional
 import torch
 
 from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttInputs
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
@@ -106,6 +107,7 @@ class ModelAttentionRunner:
         inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
         return backend.forward(
+            infer_state,
             infer_state.att_metadata[backend.att_config],
             inputs,
             out=out,
@@ -148,4 +150,4 @@ class LayerAttention:
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        return self.backends[phase].forward(att_metadata, att_inputs, out=out, alloc_func=alloc_func)
+        return self.backends[phase].forward(InferStateInfo(), att_metadata, att_inputs, out=out, alloc_func=alloc_func)

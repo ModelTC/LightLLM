@@ -177,7 +177,7 @@ def test_state_retains_actual_length_before_graph_capture(monkeypatch, q_heads):
         )
     q = torch.empty(2, q_heads, 64)
     inputs = GQAAttInputs(q=q, k_cache=torch.empty(16, 2, 64), v_cache=torch.empty(16, 2, 64))
-    backend.forward(att_state, inputs, out=torch.empty_like(q))
+    backend.forward(InferStateInfo(), att_state, inputs, out=torch.empty_like(q))
     if q_heads == 2:
         assert calls[0]["max_kv_seq_len"] == 32768
     else:

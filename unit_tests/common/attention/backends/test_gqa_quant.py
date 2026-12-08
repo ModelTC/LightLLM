@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from lightllm.common.attention.manager import AttentionBackendManager
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 from unit_tests.common.attention.backends.step_fixture import (
     configure_infer_state,
@@ -254,6 +255,7 @@ def test_triton_group_quant_matches_dequantized_reference(bits, prefill):
     out = torch.empty_like(q)
     assert (
         backend.forward(
+            InferStateInfo(),
             att_metadata,
             GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales),
             out=out,
@@ -303,7 +305,7 @@ def test_fa3_fp8_per_head_matches_dequantized_reference(static_q, prefill):
     q = queries(prefill)
     out = torch.empty_like(q)
     scales = GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale)
-    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
     k_ref = k.view(torch.float8_e4m3fn).float() * k_scale[None, :, None]
     v_ref = v.view(torch.float8_e4m3fn).float() * v_scale[None, :, None]
     # q is quantized to FP8 as well, so compare against the full-precision reference loosely.
@@ -340,7 +342,7 @@ def test_flashinfer_fp8_per_tensor_matches_dequantized_reference(prefill):
     q = queries(prefill)
     out = torch.empty_like(q)
     scales = GQAKVScales(k_scale=0.03, v_scale=0.05)
-    backend.forward(att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
     k_ref, v_ref = (
         k.view(torch.float8_e4m3fn).float() * 0.03,
         v.view(torch.float8_e4m3fn).float() * 0.05,
@@ -381,4 +383,4 @@ def test_unquantized_triton_rejects_a_quantized_cache(prefill):
     att_metadata = backend.create_att_metadata(make_batch(token_map, prefill=prefill))
     q = queries(prefill)
     with pytest.raises(AssertionError, match="KV cache of q's dtype"):
-        backend.forward(att_metadata, GQAAttInputs(q, k, v), out=torch.empty_like(q))
+        backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q, k, v), out=torch.empty_like(q))

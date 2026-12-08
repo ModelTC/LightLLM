@@ -1,6 +1,8 @@
 """Sparse MLA: absorbed MLA attention over the latent cache, restricted to each query's top-k cache slots.
 
 The indexer that selects the slots belongs to the model; this family takes its resolved indices.
+The indexer coordinates ks, ke, lengths and the ragged slot map are written on each sparse step's
+metadata. DeepSeek V3.2's indexer reads them. GLM-5's own nsa_metadata stays on its InferStateInfo.
 """
 
 from dataclasses import dataclass

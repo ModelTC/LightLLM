@@ -54,6 +54,7 @@ def decode(att_metadata, q_nope, q_rope, kv):
     )
     out = torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device)
     return backend.forward(
+        InferStateInfo(),
         att_metadata,
         MLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv),
         out=out,
@@ -102,6 +103,7 @@ def test_cached_prefill(nope_dim, v_dim):
     backend = TritonMLAPrefillBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
     att_metadata = backend.create_att_metadata(state)
     actual = backend.forward(
+        InferStateInfo(),
         att_metadata,
         MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
         out=out,

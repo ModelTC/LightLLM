@@ -326,6 +326,7 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FA3GQAPrefillMetadata,
         att_inputs: GQAAttInputs,
         *,
@@ -521,6 +522,7 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: FA3DecodeMetadata,
         att_inputs: GQAAttInputs,
         *,

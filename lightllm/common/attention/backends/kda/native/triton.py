@@ -43,6 +43,7 @@ class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: KDAPrefillMetadata,
         att_inputs: KDAAttInputs,
         *,
@@ -102,6 +103,7 @@ class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, RecurrentDecod
 
     def forward(
         self,
+        infer_state: InferStateInfo,
         att_metadata: RecurrentDecodeMetadata,
         att_inputs: KDAAttInputs,
         *,

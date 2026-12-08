@@ -229,12 +229,24 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
     backends = {"prefill": prefill, "decode": decode}
     state.attention_backend_manager = SimpleNamespace(get_backend=lambda role, phase, layer_id: backends[phase])
     # The attention state the group's backends would build for this batch.
-    prefill_att_state = FlashMLASparsePrefillMetadata(mem_index=None, has_cached_prefix=False)
+    indexer = torch.empty(0, dtype=torch.int32, device=lengths.device)
+    prefill_att_state = FlashMLASparsePrefillMetadata(
+        mem_index=None,
+        has_cached_prefix=False,
+        ks=indexer,
+        ke=indexer,
+        lengths=indexer,
+        ragged_mem_index=indexer,
+    )
     decode_att_state = FA3SparseMLADecodeMetadata(
         cache_seqlens=lengths,
         cu_seqlens_q=state.b1_cu_q_seq_len,
         cu_seqlens_k=F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)),
         max_seqlen_q=1,
+        ks=indexer,
+        ke=indexer,
+        lengths=indexer,
+        ragged_mem_index=indexer,
     )
     assert decode.att_config.causal is False
     projected = torch.bmm(q.transpose(0, 1), kv_b.view(4, 256, 512)[:, :128]).transpose(0, 1)
