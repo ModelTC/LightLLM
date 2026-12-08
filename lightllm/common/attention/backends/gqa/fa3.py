@@ -115,19 +115,15 @@ def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferState
 
 def fa3_decode_page_table_bytes(backend) -> int:
     """Bytes of one microbatch's int32 page table. The manager sums one cut per instance."""
-    return _fa3_page_table_numel(backend) * torch.int32.itemsize
-
-
-def _fa3_page_table_numel(backend) -> int:
-    """One page table: every decode row, out to the model's maximum sequence length."""
-    return backend.max_decode_rows * triton.cdiv(backend._max_seq_len, backend.page_size)
+    # One page table: every decode row, out to the model's maximum sequence length.
+    numel = backend.max_decode_rows * triton.cdiv(backend._max_seq_len, backend.page_size)
+    return numel * torch.int32.itemsize
 
 
 def _fa3_decode_page_table(backend, infer_state: InferStateInfo) -> torch.Tensor:
     """This microbatch's int32 page table, cut from the manager's reused buffer."""
-    flat = infer_state.attention_backend_manager.alloc_reused_bytes(
-        nbytes=_fa3_page_table_numel(backend) * torch.int32.itemsize
-    )
+    numel = backend.max_decode_rows * triton.cdiv(backend._max_seq_len, backend.page_size)
+    flat = infer_state.attention_backend_manager.alloc_reused_bytes(nbytes=numel * torch.int32.itemsize)
     return flat.view(dtype=torch.int32)
 
 
