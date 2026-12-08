@@ -43,7 +43,7 @@ class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
         streams = hidden[0] if isinstance(hidden, tuple) else hidden
         LayerHiddenCollector.add(self, layer_index, hc_contract(streams, self.model.config["hc_mult"]))
 
-    def finalize(self, infer_state):
+    def finish_output(self, infer_state):
         if infer_state.is_prefill and (
             getattr(infer_state, "skip_decoder", False) or getattr(infer_state, "decoder_is_dummy", False)
         ):
@@ -54,7 +54,7 @@ class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
                 empty = infer_state.b_req_idx.new_empty((0, total_dim), dtype=self.model.data_type)
             self.layer_hiddens.clear()
             return ModelMtpOutputCollector(spec_hidden=empty)
-        return super().finalize(infer_state)
+        return super().finish_output(infer_state)
 
 
 class DeepseekV41TpPartModel(DeepseekV4TpPartModel):

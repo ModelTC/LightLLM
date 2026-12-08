@@ -209,8 +209,24 @@ def test_post_layer_and_hidden_collector_skip_work_on_skipped_decoder():
     collector.layer_ids = frozenset({10, 20})
     collector.model = SimpleNamespace(config={"hidden_size": 16}, data_type=torch.bfloat16)
     collector.layer_hiddens = [torch.ones((6, 16), dtype=torch.bfloat16)]
-    mtp_out = collector.finalize(state)
+    mtp_out = collector.finish_output(state)
     assert mtp_out.spec_hidden.shape == (0, 32)
+    assert collector.layer_hiddens == []
+
+    # Same empty spec_hidden contract when this rank ran a 1-row dummy decoder.
+    dummy_rank_state = SimpleNamespace(
+        is_prefill=True,
+        skip_decoder=False,
+        decoder_is_dummy=True,
+        batch_size=2,
+        b_req_idx=torch.zeros((2,), dtype=torch.int32),
+    )
+    collector.layer_hiddens = [
+        torch.ones((6, 16), dtype=torch.bfloat16),
+        torch.ones((1, 16), dtype=torch.bfloat16),
+    ]
+    mtp_out_dummy = collector.finish_output(dummy_rank_state)
+    assert mtp_out_dummy.spec_hidden.shape == (0, 32)
     assert collector.layer_hiddens == []
 
 
@@ -363,4 +379,64 @@ def test_init_dummy_decoder_state_handles_none_and_dict_sparse_selection(selecti
         assert dummy.v41_sparse_selection["empty"] is None
     else:
         assert dummy.v41_sparse_selection == expected
+
+
+def test_dspark_fill_draft_kv_skips_zero_row_yoco_chunk_and_forwards_final_chunk():
+    from lightllm.common.basemodel.batch_objs import ModelMtpOutputCollector
+    from lightllm.server.router.model_infer.mtp_speculative.proposers.dspark import DSparkProposer
+
+    forwarded = []
+    draft_model = SimpleNamespace(forward=lambda inp: forwarded.append(inp))
+    proposer = DSparkProposer.__new__(DSparkProposer)
+    proposer.backend = SimpleNamespace(draft_models=[draft_model])
+
+    # Intermediate YoCo-skipped chunk: 8192 input tokens, 0-row spec_hidden -> returns early without calling draft_model.
+    skipped_input = SimpleNamespace(
+        is_prefill=True,
+        b_position_delta=None,
+        b_req_idx=torch.tensor([1], dtype=torch.int32),
+        input_ids=torch.arange(8192, dtype=torch.int64),
+        mtp_draft_input_hiddens=None,
+    )
+    skipped_output = SimpleNamespace(
+        mtp_collector=ModelMtpOutputCollector(spec_hidden=torch.empty((0, 32), dtype=torch.bfloat16))
+    )
+    proposer.fill_draft_model_kv_state(
+        target_model_input=skipped_input,
+        target_model_output=skipped_output,
+        target_next_token_ids=torch.tensor([42], dtype=torch.int64),
+    )
+    assert forwarded == []
+
+    # Final chunk (>4096 tokens): full spec_hidden rows match input_ids -> forwarded via shallow copy.
+    final_hidden = torch.ones((4097, 32), dtype=torch.bfloat16)
+    final_input = SimpleNamespace(
+        is_prefill=True,
+        b_position_delta=None,
+        b_req_idx=torch.tensor([1], dtype=torch.int32),
+        input_ids=torch.arange(4097, dtype=torch.int64),
+        mtp_draft_input_hiddens=None,
+    )
+    final_output = SimpleNamespace(mtp_collector=ModelMtpOutputCollector(spec_hidden=final_hidden))
+    proposer.fill_draft_model_kv_state(
+        target_model_input=final_input,
+        target_model_output=final_output,
+        target_next_token_ids=torch.tensor([42], dtype=torch.int64),
+    )
+    assert len(forwarded) == 1
+    assert forwarded[0] is not final_input
+    assert forwarded[0].mtp_draft_input_hiddens is final_hidden
+    assert final_input.mtp_draft_input_hiddens is None
+
+    # Non-empty row mismatch still fails fast.
+    bad_output = SimpleNamespace(
+        mtp_collector=ModelMtpOutputCollector(spec_hidden=torch.ones((1, 32), dtype=torch.bfloat16))
+    )
+    with pytest.raises(AssertionError):
+        proposer.fill_draft_model_kv_state(
+            target_model_input=final_input,
+            target_model_output=bad_output,
+            target_next_token_ids=torch.tensor([42], dtype=torch.int64),
+        )
+
 

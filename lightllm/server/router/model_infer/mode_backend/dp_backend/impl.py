@@ -657,6 +657,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         return
 
     def prefill_mtp(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq], timelog_ctx=None):
+        tl = self.prefill_timelog
         # main model prefill
         model_input, run_reqs = prepare_prefill_inputs(
             prefill_reqs,
@@ -664,7 +665,12 @@ class DPChunkedPrefillBackend(ModeBackend):
         )
         req_num = len(run_reqs)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
+            if tl is not None:
+                tl.mark("round_start", ctx=timelog_ctx)
+                tl.mark("forward_start", ctx=timelog_ctx)
             model_output: ModelOutput = self.model.forward(model_input)
+            if tl is not None:
+                tl.mark("forward_end", ctx=timelog_ctx)
             b_has_out_cpu = model_input.b_prefill_has_output_cpu
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
             b_req_idx = model_input.b_req_idx
@@ -694,14 +700,20 @@ class DPChunkedPrefillBackend(ModeBackend):
 
             # BaseModel 已负责空 batch 的内部 padding，这里直接把真实 target
             # 输出交给与非 DP 路径相同的 SpecEngine。
+            if tl is not None:
+                tl.mark("dspark_start", ctx=timelog_ctx)
             self.spec_engine.fill_draft_model_kv_state(
                 target_model_input=model_input,
                 target_model_output=model_output,
                 target_next_token_ids=next_token_ids,
             )
+            if tl is not None:
+                tl.mark("dspark_end", ctx=timelog_ctx)
             if req_num > 0:
                 g_infer_context.save_hybrid_state_to_cache(b_req_idx=b_req_idx, reqs=run_reqs)
 
+            if tl is not None:
+                tl.mark("round_end", ctx=timelog_ctx)
             sync_event = torch.cuda.Event()
             sync_event.record()
 
@@ -711,6 +723,12 @@ class DPChunkedPrefillBackend(ModeBackend):
             # 第三阶段
             event_pack.notify_forward_and_wait_post_handle()
             sync_event.synchronize()
+            if tl is not None:
+                tl.finish(
+                    requests=req_num,
+                    skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
+                    ctx=timelog_ctx,
+                )
 
             self._post_handle(
                 run_reqs=run_reqs,
@@ -727,6 +745,13 @@ class DPChunkedPrefillBackend(ModeBackend):
             event_pack.notify_pre_post_handle()
         else:
             event_pack.notify_forward_and_wait_post_handle()
+            if tl is not None:
+                sync_event.synchronize()
+                tl.finish(
+                    requests=0,
+                    skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
+                    ctx=timelog_ctx,
+                )
             event_pack.notify_pre_post_handle()
         return
 

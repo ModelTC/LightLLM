@@ -35,9 +35,9 @@ class DSparkProposer(BaseSpecProposer):
 
         target_hidden = target_model_output.mtp_collector.spec_hidden
         assert target_hidden is not None
-        assert target_hidden.shape[0] == target_model_input.input_ids.shape[0]
         if target_hidden.numel() == 0:
             return
+        assert target_hidden.shape[0] == target_model_input.input_ids.shape[0]
 
         # DSpark prefill 直接使用 target prompt 的 token 布局和 hidden，将 prompt
         # KV 写入唯一的 parallel-block draft model。使用浅副本，避免把 draft
