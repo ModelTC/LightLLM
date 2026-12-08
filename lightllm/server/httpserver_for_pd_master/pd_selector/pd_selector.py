@@ -35,6 +35,7 @@ class PDSelector:
         # 只有依赖共享在途统计的策略需要覆盖“读取、选点、预占”全过程。
         # 其他策略使用异步空上下文，避免无意义地串行化请求。
         self.selection_lock = nullcontext()
+        self.decode_selection_lock = nullcontext()
 
     def update_nodes(self, prefill_nodes, decode_nodes):
         self.prefill_nodes = prefill_nodes
@@ -43,6 +44,10 @@ class PDSelector:
     def _check_available_nodes(self):
         if not self.prefill_nodes or not self.decode_nodes:
             raise ServerBusyError("No available prefill or decode nodes")
+
+    def _check_available_decode_nodes(self):
+        if not self.decode_nodes:
+            raise ServerBusyError("No available decode nodes")
 
     def tracks_decode_load(self) -> bool:
         return False
@@ -55,6 +60,21 @@ class PDSelector:
         input_token_num: Optional[int] = None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         raise NotImplementedError("Subclass must implement this method")
+
+    async def select_decode_node(
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
+    ) -> PD_Client_Obj:
+        if self.tracks_decode_load():
+            _, d_node, _ = await self.select_p_d_node(
+                prompt, sampling_params, multimodal_params, input_token_num=input_token_num
+            )
+        else:
+            _, d_node, _ = await self.select_p_d_node(prompt, sampling_params, multimodal_params)
+        return d_node
 
     def record_prompt_cache_hit_rate(self, cache_hit_rate: float) -> None:
         """记录推理侧返回的 prompt cache 命中率；非 cache-aware 策略无需处理。"""
@@ -86,6 +106,16 @@ class RandomSelector(PDSelector):
         d_node = random.choice(self.decode_nodes)
         return p_node, d_node, PDSelectionExtraInfo()
 
+    async def select_decode_node(
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
+    ) -> PD_Client_Obj:
+        self._check_available_decode_nodes()
+        return random.choice(self.decode_nodes)
+
 
 class RoundRobinSelector(PDSelector):
     """轮询选择器"""
@@ -106,6 +136,19 @@ class RoundRobinSelector(PDSelector):
         self.decode_node_index += 1
         return p_node, d_node, PDSelectionExtraInfo()
 
+    async def select_decode_node(
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
+    ) -> PD_Client_Obj:
+        self._check_available_decode_nodes()
+        self.decode_node_index = self.decode_node_index % len(self.decode_nodes)
+        d_node = self.decode_nodes[self.decode_node_index]
+        self.decode_node_index += 1
+        return d_node
+
 
 class AdaptiveLoadSelector(PDSelector):
     """基于负载使用情况的选择器"""
@@ -117,6 +160,16 @@ class AdaptiveLoadSelector(PDSelector):
         d_node = self._importance_sampling(self.decode_nodes)
 
         return p_node, d_node, PDSelectionExtraInfo()
+
+    async def select_decode_node(
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
+    ) -> PD_Client_Obj:
+        self._check_available_decode_nodes()
+        return self._importance_sampling(self.decode_nodes)
 
     def _importance_sampling(self, nodes: List[PD_Client_Obj]):
         return random.choices(nodes, weights=[max(1.0 - e.run_status.total_token_usage_rate, 0.02) for e in nodes])[0]
@@ -138,6 +191,8 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
             config=config,
         )
         self.decode_balancer = build_decode_balancer_from_env()
+        if self.decode_balancer is not None:
+            self.decode_selection_lock = asyncio.Lock()
 
     def tracks_decode_load(self) -> bool:
         return self.decode_balancer is not None
@@ -194,6 +249,23 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
         )
 
         return p_node, d_node, selection_extra_info
+
+    async def select_decode_node(
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
+    ) -> PD_Client_Obj:
+        self._check_available_decode_nodes()
+        if self.decode_balancer is None:
+            return self._importance_sampling(self.decode_nodes)
+        await self.pd_node_stats.update_dispatched_info(p_nodes=self.decode_nodes)
+        self._check_available_decode_nodes()
+        return self.decode_balancer.select_decode_node(
+            self.decode_nodes,
+            req_kv_tokens=self._estimate_req_kv_tokens(prompt, input_token_num),
+        )
 
     def record_prompt_cache_hit_rate(self, cache_hit_rate: float) -> None:
         self.policy.record_prompt_cache_hit_rate(cache_hit_rate)

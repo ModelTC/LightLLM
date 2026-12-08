@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import asyncio
 import pickle
 from typing import TYPE_CHECKING, Any, Optional
@@ -62,6 +63,9 @@ class HttpPdPrefillFirstManagerHelper:
         saved_max_new_tokens = sampling_params.max_new_tokens
         sampling_params.max_new_tokens = 1
         wait_decode_node_kv_ready_task: Optional[asyncio.Task] = None
+        active_decode_load_tokens: Optional[int] = None
+        selector = getattr(self.pd_manager, "selector", None)
+        track_decode_load = getattr(selector, "tracks_decode_load", lambda: False)()
 
         async def _noop_close_wait_decode_node_kv_ready_task() -> None:
             return
@@ -109,24 +113,40 @@ class HttpPdPrefillFirstManagerHelper:
 
             # 2. 还要继续生成时让 decode 占页，并开始等 upkv。upkv 到达就下发端点，与首 token 并行。
             if not only_gen_one_token:
-                # TODO: 这里再次调用 select_p_d_node。round_robin 每次都会把 prefill 和 decode 的下标都加 1。
-                # 请求开始时已经选过一次，这次只用返回的 decode，prefill 下标仍被空走一步。
-                # 两台节点时，真正用到的 prefill 会固定在同一台，decode 固定在另一台。
-                async with self.pd_manager.selector.selection_lock:
-                    _, d_node, _ = await self.select_p_d_node(
+                reported: PdPfPrefillPromptIds = req_status.pf_prefill_prompt_ids_event.reported
+                reported_prompt_len = (
+                    len(reported.prompt_ids)
+                    if reported is not None and reported.prompt_ids is not None
+                    else None
+                )
+                # 只选择 decode 节点：跳过全量 prompt 前缀树查询、P 节点选点与 selection_lock 串行化。
+                decode_lock = getattr(selector, "decode_selection_lock", nullcontext()) if track_decode_load else nullcontext()
+                async with decode_lock:
+                    d_node = await self.select_decode_node(
                         prompt=prompt,
                         sampling_params=sampling_params,
                         multimodal_params=multimodal_params,
+                        input_token_num=reported_prompt_len,
                     )
-                if d_node is None:
-                    raise ServerBusyError("pd prefill-first found no decode node")
-                d_websocket = d_node.pick_websocket()
-                if d_websocket is None:
-                    raise ServerBusyError("pd decode node has no live httpserver connection")
-                req_status.d_node = d_node
-                req_status.d_websocket = d_websocket
+                    if d_node is None:
+                        raise ServerBusyError("pd prefill-first found no decode node")
+                    d_websocket = d_node.pick_websocket()
+                    if d_websocket is None:
+                        raise ServerBusyError("pd decode node has no live httpserver connection")
+                    req_status.d_node = d_node
+                    req_status.d_websocket = d_websocket
+                    if track_decode_load:
+                        decode_load_tokens = max(
+                            1,
+                            int(reported_prompt_len)
+                            if reported_prompt_len and reported_prompt_len > 0
+                            else (len(prompt) if isinstance(prompt, list) else max(1, len(prompt) // 3)),
+                        )
+                        await self.pd_node_stats.add_dispatched_info(
+                            p_node=d_node, chars=decode_load_tokens, req_num=1
+                        )
+                        active_decode_load_tokens = decode_load_tokens
 
-                reported: PdPfPrefillPromptIds = req_status.pf_prefill_prompt_ids_event.reported
                 decode_payload = pickle.dumps((ObjType.REQ, (reported.prompt_ids, sampling_params, MultimodalParams())))
                 self._reject_oversized_control_message(payload=decode_payload, group_request_id=group_request_id)
                 await d_websocket.send_bytes(decode_payload)
@@ -231,6 +251,12 @@ class HttpPdPrefillFirstManagerHelper:
                         and not finish_status.is_finished_pd_decode_capacity()
                     ):
                         continue
+                    if finish_status.is_finished() and req_status.d_node is not None and active_decode_load_tokens is not None:
+                        dispatched_decode_tokens = active_decode_load_tokens
+                        active_decode_load_tokens = None
+                        await self.pd_node_stats.sub_dispatched_info(
+                            p_node=req_status.d_node, chars=dispatched_decode_tokens, req_num=1
+                        )
                     yield item
         except RequestStopped:
             await close_wait_decode_node_kv_ready_task()
@@ -239,6 +265,12 @@ class HttpPdPrefillFirstManagerHelper:
         finally:
             # 先停掉端点下发，再 abort，避免两条发送叠在同一条 prefill 连接上。
             await close_wait_decode_node_kv_ready_task()
+            if req_status.d_node is not None and active_decode_load_tokens is not None:
+                dispatched_decode_tokens = active_decode_load_tokens
+                active_decode_load_tokens = None
+                await self.pd_node_stats.sub_dispatched_info(
+                    p_node=req_status.d_node, chars=dispatched_decode_tokens, req_num=1
+                )
             # 生成器退出时请求还在就 abort。正常结束后多通知一次没有实质影响。
             if group_request_id in self.req_id_to_out_inf:
                 await self.abort(group_request_id=group_request_id, p_node=p_node, d_node=req_status.d_node)

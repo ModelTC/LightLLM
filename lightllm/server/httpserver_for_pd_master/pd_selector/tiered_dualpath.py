@@ -14,6 +14,7 @@ Opt-in via ``--select_p_d_node_strategy tiered_dualpath`` (default remains ``cac
 
 from __future__ import annotations
 
+import asyncio
 import random
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple, Union
@@ -291,6 +292,7 @@ class TieredDualPathSelector(LoadBalancedCacheAwareSelector):
         # Always enable cluster-wide DualPath 2D decode balancing backed by shared pd_node_stats.
         if self.decode_balancer is None:
             self.decode_balancer = DualPathDecodeBalancer(DualPathDecodeConfig(mode="dualpath"))
+        self.decode_selection_lock = asyncio.Lock()
 
     def tracks_decode_load(self) -> bool:
         return True
@@ -323,3 +325,16 @@ class TieredDualPathSelector(LoadBalancedCacheAwareSelector):
             f"hit_rate={selection_extra_info.estimated_cache_hit_rate:.3f}"
         )
         return p_node, d_node, selection_extra_info
+
+    async def select_decode_node(
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
+    ) -> PD_Client_Obj:
+        self._check_available_decode_nodes()
+        prompt_tokens = self.policy.estimate_prompt_tokens(prompt, input_token_num=input_token_num)
+        await self.pd_node_stats.update_dispatched_info(p_nodes=self.decode_nodes)
+        self._check_available_decode_nodes()
+        return self.decode_balancer.select_decode_node(self.decode_nodes, req_kv_tokens=prompt_tokens)

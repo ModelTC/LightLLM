@@ -169,6 +169,24 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             prompt, sampling_params, multimodal_params, input_token_num=input_token_num
         )
 
+    async def select_decode_node(
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
+    ) -> PD_Client_Obj:
+        if not hasattr(self.pd_manager, "select_decode_node"):
+            _, d_node, _ = await self.select_p_d_node(
+                prompt=prompt,
+                sampling_params=sampling_params,
+                multimodal_params=multimodal_params,
+            )
+            return d_node
+        return await self.pd_manager.select_decode_node(
+            prompt, sampling_params, multimodal_params, input_token_num=input_token_num
+        )
+
     async def _wait_for_pd_master_request_slot(self) -> None:
         """PD Master 请求准入的预留接口，当前不执行限流。"""
         return
@@ -387,7 +405,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 if selection_extra_info.is_long_prefill:
                     p_node.dispatched_long_req_num += 1
                     pending_prefill_is_long = True
-                if track_decode_load:
+                if track_decode_load and not getattr(getattr(self, "args", None), "pd_prefill_first", False):
                     active_decode_load_tokens = max(
                         1,
                         int(input_token_num)
@@ -1125,3 +1143,14 @@ class PDManager:
                 prompt, sampling_params, multimodal_params, input_token_num=input_token_num
             )
         return await self.selector.select_p_d_node(prompt, sampling_params, multimodal_params)
+
+    async def select_decode_node(
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
+    ) -> PD_Client_Obj:
+        return await self.selector.select_decode_node(
+            prompt, sampling_params, multimodal_params, input_token_num=input_token_num
+        )
