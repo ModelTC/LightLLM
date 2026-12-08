@@ -59,24 +59,35 @@ class DeTokenizationManager:
         try:
             recv_max_count = 128
             while True:
+                admit_start = time.perf_counter()
+                admitted_count = 0
                 try:
                     # 一次最多从 zmq 中取 recv_max_count 个请求，防止 zmq 队列中请求数量过多导致阻塞了主循环。
                     for _ in range(recv_max_count):
                         recv_obj: GroupReqIndexes = self.zmq_recv_socket.recv_pyobj(zmq.NOBLOCK)
                         assert isinstance(recv_obj, GroupReqIndexes)
                         self._add_new_group_req_index(recv_obj=recv_obj)
+                        admitted_count += len(recv_obj.shm_req_indexes)
 
                     # 当队列中存在较多的请求时，将一次接受的数量上调
                     recv_max_count = min(int(recv_max_count * 1.3), 256)
                 except zmq.ZMQError:
                     # 当队列已经开始清空的时候，将一次接受的数量下调
                     recv_max_count = 128
+                admit_ms = (time.perf_counter() - admit_start) * 1000.0
 
-                start_time = time.time()
+                start_time = time.perf_counter()
                 exist_need_detoken = self.gen_token_out()
-                cost_time = (time.time() - start_time) * 1000
-                if cost_time > 50:
-                    logger.info(f"detokenize batch cost time {cost_time} ms")
+                cost_time = (time.perf_counter() - start_time) * 1000.0
+                if cost_time > 50 or admit_ms > 50:
+                    logger.info(
+                        f"detokenize batch cost time {cost_time:.2f} ms "
+                        f"(admit_ms={admit_ms:.2f}, admitted={admitted_count}, "
+                        f"decode_ms={getattr(self, '_last_decode_ms', 0.0):.2f}, "
+                        f"release_ms={getattr(self, '_last_release_ms', 0.0):.2f}, "
+                        f"active_reqs={len(self.req_id_to_out)}, "
+                        f"decoded_tokens={getattr(self, '_last_decoded_tokens', 0)})"
+                    )
 
                 if not exist_need_detoken:
                     time.sleep(0.002)
@@ -90,6 +101,8 @@ class DeTokenizationManager:
         exist_decode = False
         max_stop_seq_wakeups = 1
         max_tokens_per_req = 16
+        decode_start = time.perf_counter()
+        total_decoded_tokens = 0
         for decode_req in self.req_id_to_out.values():
             decoded_count = 0
             while decode_req.need_detoken() and not decode_req.out_queue_is_full():
@@ -108,6 +121,7 @@ class DeTokenizationManager:
 
                 decode_req.req.out_tokens_queue.push(new_text, src_index, special, count_output_tokens)
                 decoded_count += 1
+                total_decoded_tokens += 1
                 if decoded_count >= max_tokens_per_req:
                     break
 
@@ -124,8 +138,12 @@ class DeTokenizationManager:
         if exist_decode:
             for _ in range(max_stop_seq_wakeups):
                 self.pub_to_httpserver.send_pyobj(None, protocol=pickle.HIGHEST_PROTOCOL)
+        self._last_decode_ms = (time.perf_counter() - decode_start) * 1000.0
+        self._last_decoded_tokens = total_decoded_tokens
 
+        release_start = time.perf_counter()
         self.remove_finished_reqs()
+        self._last_release_ms = (time.perf_counter() - release_start) * 1000.0
 
         return exist_need_detoken
 

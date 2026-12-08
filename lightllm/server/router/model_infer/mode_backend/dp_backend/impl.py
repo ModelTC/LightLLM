@@ -1,4 +1,5 @@
 import copy
+import gc
 import os
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -156,7 +157,47 @@ class DPChunkedPrefillBackend(ModeBackend):
             and os.getenv("LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET") == "1"
         ):
             self._enable_dspark_target_queue()
+        if getattr(self, "run_mode", None) == "decode":
+            self._configure_decode_gc()
         return
+
+    def _configure_decode_gc(self) -> None:
+        if os.getenv("LIGHTLLM_DECODE_GC_FREEZE") == "1":
+            t0 = time.perf_counter()
+            gc.collect(2)
+            gc.freeze()
+            self.logger.info(
+                "LIGHTLLM_DECODE_GC_FREEZE=1: froze %d objects in %.2f ms (rank=%s)",
+                gc.get_freeze_count(),
+                (time.perf_counter() - t0) * 1000.0,
+                getattr(self, "global_rank", -1),
+            )
+        if int(os.getenv("LIGHTLLM_D_DECODE_TIMELOG_EVERY", "0")) > 0 and not getattr(
+            self, "_decode_gc_cb_installed", False
+        ):
+            rank = getattr(self, "global_rank", -1)
+            logger = self.logger
+            gc_start = [0.0]
+
+            def _gc_pause_callback(phase: str, info: dict) -> None:
+                if info.get("generation", 0) < 2:
+                    return
+                if phase == "start":
+                    gc_start[0] = time.perf_counter()
+                elif phase == "stop" and gc_start[0] > 0.0:
+                    elapsed_ms = (time.perf_counter() - gc_start[0]) * 1000.0
+                    gc_start[0] = 0.0
+                    if elapsed_ms >= 20.0:
+                        logger.warning(
+                            "decode_gc_gen2_pause rank=%s elapsed_ms=%.2f collected=%s uncollectable=%s",
+                            rank,
+                            elapsed_ms,
+                            info.get("collected", 0),
+                            info.get("uncollectable", 0),
+                        )
+
+            gc.callbacks.append(_gc_pause_callback)
+            self._decode_gc_cb_installed = True
 
     def _enable_dspark_target_queue(self):
         from lightllm.models.deepseek_v41.model import DeepseekV41TpPartModel

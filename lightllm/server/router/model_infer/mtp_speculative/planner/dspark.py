@@ -558,13 +558,6 @@ class DSparkPlanner(BaseMtpPlanner):
         self._pending_survival_scores.append(entry)
         self._latest_survival_scores = entry
 
-        if len(self.target_infer_costs.infer_cost_ms_table) > 0:
-            dynamic_batch_size = self._select_dynamic_batch_size_from_survival_scores(
-                req_num=int(req_num),
-                survival_scores=survival_scores,
-            )
-            self._pending_verify_batch_sizes.append(dynamic_batch_size)
-
     def _pop_delayed_survival_scores(self) -> Optional[Tuple[int, np.ndarray]]:
         if len(self._pending_survival_scores) < 2:
             return None
