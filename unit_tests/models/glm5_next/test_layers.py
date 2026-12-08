@@ -536,6 +536,16 @@ def test_native_drafts_share_weights_and_prepare_their_own_state(config):
 
     for model in (main, *drafts):
         model.torch_memory_saver = SimpleNamespace(region=lambda **_: nullcontext())
+    from lightllm.common.attention.manager import AttentionBackendManager
+    from lightllm.common.attention_state import AttentionStateManager
+
+    att_state_manager = AttentionStateManager(request_capacity=main.max_req_num + 1)
+    attention_backend_manager = AttentionBackendManager()
+    for model in (main, *drafts):
+        model.bind_att_manager(
+            att_state_manager=att_state_manager,
+            attention_backend_manager=attention_backend_manager,
+        )
     main.prepare_attention_states()
     assert main.att_state_manager.main_kda_conv_bf16_ssm_fp32_state.conv_state.is_cuda
     assert main.att_state_manager.main_compressor_indexer_w4_s4_bf16_state.buffer.is_cuda

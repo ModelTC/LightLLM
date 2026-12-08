@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention.manager import AttentionBackendManager
-from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.server.core.objs.start_args_type import StartArgs
 from unit_tests.common.att_resources.test_capacity import definition
@@ -39,6 +39,10 @@ def draft_model(mode: str):
     main.attention_backend_manager = AttentionBackendManager()
     draft.torch_memory_saver = SimpleNamespace(region=lambda **_: nullcontext())
     draft.main_model, draft.mtp_previous_draft_models = main, []
+    draft.bind_att_manager(
+        att_state_manager=resources,
+        attention_backend_manager=main.attention_backend_manager,
+    )
     return draft, resources
 
 

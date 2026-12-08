@@ -64,6 +64,20 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.num_kv_heads = network_config["num_key_value_heads"]
         return
 
+    def attention_config(self, model) -> LayerAttentionConfig:
+        # Prefill attends over keys and values expanded from the latent cache; decode over the
+        # latent cache with absorbed queries.
+        common = dict(
+            num_heads=self.tp_q_head_num_,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            softmax_scale=self.softmax_scale,
+            dtype=model.data_type,
+        )
+        return LayerAttentionConfig(
+            MLAPrefillAttConfig(qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, **common),
+            MLADecodeAttConfig(kv_lora_rank=self.kv_lora_rank, **common),
+        )
+
     def _bind_func(self):
         super()._bind_func()
         self._bind_ffn()
@@ -78,20 +92,6 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
                 self._ffn = self._ffn_tp_impl
         else:
             self._ffn = partial(LlamaTransformerLayerInfer._ffn, self)
-
-    def attention_config(self, model) -> LayerAttentionConfig:
-        # Prefill attends over keys and values expanded from the latent cache; decode over the
-        # latent cache with absorbed queries.
-        common = dict(
-            num_heads=self.tp_q_head_num_,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            softmax_scale=self.softmax_scale,
-            dtype=model.data_type,
-        )
-        return LayerAttentionConfig(
-            MLAPrefillAttConfig(qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, **common),
-            MLADecodeAttConfig(kv_lora_rank=self.kv_lora_rank, **common),
-        )
 
     def _context_attention_kernel(
         self,

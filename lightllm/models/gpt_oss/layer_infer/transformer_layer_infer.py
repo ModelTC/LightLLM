@@ -21,6 +21,34 @@ class GptOssTransformerLayerInfer(LlamaTransformerLayerInfer):
         self.sliding_window = network_config["sliding_window"]
         self.head_dim_ = network_config["head_dim"]
 
+    def attention_config(self, model) -> LayerAttentionConfig:
+        is_sliding = self.network_config_["layer_types"][self.layer_num_] == "sliding_attention"
+        window = (self.sliding_window - 1, 0) if is_sliding else (-1, -1)
+        state = model.att_state_manager.get_state(
+            model_role=model.att_state_role,
+            state_type_filter="gqa",
+            logical_layer_id=self.layer_num_,
+            state_class=FullAttentionState,
+        )
+        scales = state.get_layer_kv_scales(logical_layer_id=self.layer_num_)
+        quant_fields = gqa_kv_quant_fields(
+            llm_kv_type=model.args.llm_kv_type,
+            kv_scales=scales,
+            head_dim=self.head_dim_,
+        )
+        config = GQAAttConfig(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            sliding_window=window,
+            has_sinks=True,
+            kv_quant=quant_fields["kv_quant"],
+            kv_quant_group_size=quant_fields["kv_quant_group_size"],
+            has_q_scale=quant_fields["has_q_scale"],
+        )
+        return LayerAttentionConfig(prefill=config, decode=config)
+
     def _bind_norm(self):
         self._att_norm = self._att_norm
         self._ffn_norm = self._ffn_norm
@@ -61,34 +89,6 @@ class GptOssTransformerLayerInfer(LlamaTransformerLayerInfer):
         )
         hidden_states = hidden_states.view(num_tokens, hidden_dim)
         return self._tpsp_reduce(input=hidden_states, infer_state=infer_state)
-
-    def attention_config(self, model) -> LayerAttentionConfig:
-        is_sliding = self.network_config_["layer_types"][self.layer_num_] == "sliding_attention"
-        window = (self.sliding_window - 1, 0) if is_sliding else (-1, -1)
-        state = model.att_state_manager.get_state(
-            model_role=model.att_state_role,
-            state_type_filter="gqa",
-            logical_layer_id=self.layer_num_,
-            state_class=FullAttentionState,
-        )
-        scales = state.get_layer_kv_scales(logical_layer_id=self.layer_num_)
-        quant_fields = gqa_kv_quant_fields(
-            llm_kv_type=model.args.llm_kv_type,
-            kv_scales=scales,
-            head_dim=self.head_dim_,
-        )
-        config = GQAAttConfig(
-            num_heads=self.tp_q_head_num_,
-            num_kv_heads=self.tp_k_head_num_,
-            head_dim=self.head_dim_,
-            dtype=model.data_type,
-            sliding_window=window,
-            has_sinks=True,
-            kv_quant=quant_fields["kv_quant"],
-            kv_quant_group_size=quant_fields["kv_quant_group_size"],
-            has_q_scale=quant_fields["has_q_scale"],
-        )
-        return LayerAttentionConfig(prefill=config, decode=config)
 
     def _gqa_attention(
         self,

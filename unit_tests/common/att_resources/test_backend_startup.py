@@ -272,10 +272,19 @@ def test_backend_allocates_all_roles_before_warmup(
             )
             for item in models:
                 item.bind_req_manager(req_manager=req_manager)
-            for index, item in enumerate(models):
+            from lightllm.common.attention.manager import AttentionBackendManager
+            from lightllm.common.attention_state import AttentionStateManager
+
+            att_state_manager = AttentionStateManager(request_capacity=models[0].max_req_num + 1)
+            attention_backend_manager = AttentionBackendManager()
+            for item in models:
+                item.bind_att_manager(
+                    att_state_manager=att_state_manager,
+                    attention_backend_manager=attention_backend_manager,
+                )
+            assert all(item.att_state_manager is att_state_manager for item in models)
+            for item in models:
                 item.prepare_attention_states()
-                assert all(other.att_state_manager is models[0].att_state_manager for other in models[: index + 1])
-                assert all(not hasattr(other, "att_state_manager") for other in models[index + 1 :])
             main = models[0]
             main.att_state_manager.finish_state_registration()
             main.att_state_manager.load_full_att_calibration(args=args)

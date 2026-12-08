@@ -91,6 +91,44 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
 
         self.ple_static_buffer = None
 
+    def attention_config(self, model) -> LayerAttentionConfig:
+        window = (self.sliding_window_ - 1, 0) if self.is_sliding and self.sliding_window_ > 0 else (-1, -1)
+        state = model.att_state_manager.get_state(
+            model_role=model.att_state_role,
+            state_type_filter="gqa",
+            logical_layer_id=self.layer_num_,
+            state_class=FullAttentionState,
+        )
+        scales = state.get_layer_kv_scales(logical_layer_id=self.layer_num_)
+        quant_fields = gqa_kv_quant_fields(
+            llm_kv_type=model.args.llm_kv_type,
+            kv_scales=scales,
+            head_dim=self.head_dim_,
+        )
+        decode = GQAAttConfig(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            sliding_window=window,
+            kv_quant=quant_fields["kv_quant"],
+            kv_quant_group_size=quant_fields["kv_quant_group_size"],
+            has_q_scale=quant_fields["has_q_scale"],
+            bidirectional_image_spans=False,
+        )
+        prefill = GQAAttConfig(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            sliding_window=window,
+            kv_quant=quant_fields["kv_quant"],
+            kv_quant_group_size=quant_fields["kv_quant_group_size"],
+            has_q_scale=quant_fields["has_q_scale"],
+            bidirectional_image_spans=self.is_sliding,
+        )
+        return LayerAttentionConfig(prefill=prefill, decode=decode)
+
     def _get_qkv(self, input, infer_state: InferStateInfo, layer_weight: Gemma4TransformerLayerWeight) -> torch.Tensor:
         input = self._tpsp_allgather(input=input, infer_state=infer_state)
 
@@ -170,44 +208,6 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
         return super()._post_cache_kv(cache_kv, infer_state, layer_weight)
 
     # ----- Attention kernels (sliding window + per-layer KV reshape) ---
-
-    def attention_config(self, model) -> LayerAttentionConfig:
-        window = (self.sliding_window_ - 1, 0) if self.is_sliding and self.sliding_window_ > 0 else (-1, -1)
-        state = model.att_state_manager.get_state(
-            model_role=model.att_state_role,
-            state_type_filter="gqa",
-            logical_layer_id=self.layer_num_,
-            state_class=FullAttentionState,
-        )
-        scales = state.get_layer_kv_scales(logical_layer_id=self.layer_num_)
-        quant_fields = gqa_kv_quant_fields(
-            llm_kv_type=model.args.llm_kv_type,
-            kv_scales=scales,
-            head_dim=self.head_dim_,
-        )
-        decode = GQAAttConfig(
-            num_heads=self.tp_q_head_num_,
-            num_kv_heads=self.tp_k_head_num_,
-            head_dim=self.head_dim_,
-            dtype=model.data_type,
-            sliding_window=window,
-            kv_quant=quant_fields["kv_quant"],
-            kv_quant_group_size=quant_fields["kv_quant_group_size"],
-            has_q_scale=quant_fields["has_q_scale"],
-            bidirectional_image_spans=False,
-        )
-        prefill = GQAAttConfig(
-            num_heads=self.tp_q_head_num_,
-            num_kv_heads=self.tp_k_head_num_,
-            head_dim=self.head_dim_,
-            dtype=model.data_type,
-            sliding_window=window,
-            kv_quant=quant_fields["kv_quant"],
-            kv_quant_group_size=quant_fields["kv_quant_group_size"],
-            has_q_scale=quant_fields["has_q_scale"],
-            bidirectional_image_spans=self.is_sliding,
-        )
-        return LayerAttentionConfig(prefill=prefill, decode=decode)
 
     def _gqa_attention(self, phase: str, q: torch.Tensor, infer_state: InferStateInfo, layer_weight) -> torch.Tensor:
         backend = infer_state.attention_backend_manager.get_backend(

@@ -1268,6 +1268,7 @@ def run_worker(args_dict: Dict, case_dicts: List[Dict], rank_id: int, ans_queue)
         draft_models = init_mtp_draft_models(args, model_kvargs, model)
         from lightllm.utils.envs_utils import set_model_init_status
         from lightllm.utils.torch_memory_saver_utils import MemoryTag
+        from lightllm.common.attention.manager import AttentionBackendManager
         from lightllm.common.attention_state import AttentionStateManager
         from lightllm.common.req_manager import ReqManager
 
@@ -1280,6 +1281,13 @@ def run_worker(args_dict: Dict, case_dicts: List[Dict], rank_id: int, ans_queue)
             req_manager = ReqManager(max_request_num=model.max_req_num, max_sequence_length=max_seq_len)
         for item in models:
             item.bind_req_manager(req_manager=req_manager)
+        att_state_manager = AttentionStateManager(request_capacity=model.max_req_num + 1)
+        attention_backend_manager = AttentionBackendManager()
+        for item in models:
+            item.bind_att_manager(
+                att_state_manager=att_state_manager,
+                attention_backend_manager=attention_backend_manager,
+            )
         for item in models:
             item.prepare_attention_states()
         manager: AttentionStateManager = model.att_state_manager

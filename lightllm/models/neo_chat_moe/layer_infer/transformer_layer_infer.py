@@ -18,6 +18,10 @@ logger = init_logger(__name__)
 
 
 class NeoChatMOETransformerLayerInfer(Qwen3MOETransformerLayerInfer):
+    def __init__(self, data_type, network_config):
+        super().__init__(data_type, network_config)
+        return
+
     def attention_config(self, model) -> LayerAttentionConfig:
         state = model.att_state_manager.get_state(
             model_role=model.att_state_role,
@@ -52,10 +56,6 @@ class NeoChatMOETransformerLayerInfer(Qwen3MOETransformerLayerInfer):
             bidirectional_image_spans=True,
         )
         return LayerAttentionConfig(prefill=prefill, decode=decode)
-
-    def __init__(self, data_type, network_config):
-        super().__init__(data_type, network_config)
-        return
 
     def _get_qkv(self, input, infer_state: NeoChatInferStateInfo, layer_weight: NeoChatMOETransformerLayerWeight):
         input = input.view(-1, self.embed_dim_)

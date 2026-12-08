@@ -270,6 +270,12 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
     main.batch_max_tokens = 2048
     main.layers_infer = [SimpleNamespace(layer_num_=i) for i in range(3)]
     main.torch_memory_saver = SimpleNamespace(region=lambda **kwargs: nullcontext())
+    att_state_manager = AttentionStateManager(request_capacity=main.max_req_num + 1)
+    attention_backend_manager = AttentionBackendManager()
+    main.bind_att_manager(
+        att_state_manager=att_state_manager,
+        attention_backend_manager=attention_backend_manager,
+    )
     main.prepare_attention_states()
     cls = DeepseekV4MTPModel if draft_kind == "mtp" else DeepseekV4DSparkModel
     drafts = []
@@ -285,6 +291,10 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
         draft.layers_infer = [
             SimpleNamespace(layer_num_=first_layer + i) for i in range(draft.config["num_hidden_layers"])
         ]
+        draft.bind_att_manager(
+            att_state_manager=att_state_manager,
+            attention_backend_manager=attention_backend_manager,
+        )
         draft.prepare_attention_states()
         drafts.append(draft)
     manager = main.att_state_manager

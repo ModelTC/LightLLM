@@ -143,19 +143,22 @@ class TpPartBaseModel:
         """绑定启动流程创建的共享请求管理器；main/draft 共用请求槽位和 token 索引映射。"""
         self.req_manager = req_manager
 
-    def prepare_attention_states(self) -> None:
-        """main 创建两个共享管理器，draft 引用同一对，再准备当前模型自己的 State。"""
+    def bind_att_manager(
+        self,
+        *,
+        att_state_manager: AttentionStateManager,
+        attention_backend_manager: AttentionBackendManager,
+    ) -> None:
+        """绑定外部建好的共享 State 和 backend 管理器；main/draft 共用这一对。"""
         assert getattr(self, "att_state_manager", None) is None, "resources already initialized"
-        if self.is_mtp_draft_model:
-            self.att_state_manager = self.main_model.att_state_manager
-            self.attention_backend_manager = self.main_model.attention_backend_manager
-            assert not self.att_state_manager._state_registration_finished, "State registration is already finished"
-            assert (
-                self.max_req_num + 1 == self.att_state_manager._request_capacity
-            ), "models must share the request domain"
-        else:
-            self.att_state_manager = AttentionStateManager(request_capacity=self.max_req_num + 1)
-            self.attention_backend_manager = AttentionBackendManager()
+        assert not att_state_manager._state_registration_finished, "State registration is already finished"
+        assert self.max_req_num + 1 == att_state_manager._request_capacity, "models must share the request domain"
+        self.att_state_manager = att_state_manager
+        self.attention_backend_manager = attention_backend_manager
+
+    def prepare_attention_states(self) -> None:
+        """在已绑定的管理器上登记当前模型自己的 State。"""
+        assert getattr(self, "att_state_manager", None) is not None, "attention managers are not bound"
         with self.torch_memory_saver.region(tag=MemoryTag.KV_CACHE):
             # 无 attention 的 draft 只共享管理器，不创建自身 State。
             if self.is_mtp_draft_model and self.args.mtp_mode in ("vanilla_no_att", "eagle_no_att"):

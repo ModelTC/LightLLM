@@ -13,8 +13,8 @@ from unit_tests.common.att_resources.test_bounded_state import make_state
 from unit_tests.common.att_resources.test_window_compressor_state import make_window
 from unit_tests.common.att_resources.test_capacity import definition
 from unit_tests.common.att_resources.model_helpers import replace_logical_layer_groups
-from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
+from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.common.basemodel.layer_infer.transformer_layer_infer import TransformerLayerInfer
 
@@ -41,6 +41,10 @@ def test_creation_does_not_bind_layers(monkeypatch: pytest.MonkeyPatch) -> None:
         classmethod(lambda cls, **kwargs: [state]),
     )
 
+    model.bind_att_manager(
+        att_state_manager=AttentionStateManager(request_capacity=model.max_req_num + 1),
+        attention_backend_manager=AttentionBackendManager(),
+    )
     model.prepare_attention_states()
 
     assert model.att_state_manager.main_gqa_bf16_h1_d128_state is state
@@ -49,7 +53,7 @@ def test_creation_does_not_bind_layers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("role", ["main", "draft0"])
-def test_query_selects_role_and_scheme_and_preserves_shared_layers(role: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_query_selects_role_and_scheme_and_preserves_shared_layers(role: str) -> None:
     manager = AttentionStateManager(request_capacity=1)
     for model_role in ("main", "draft0"):
         for dtype, groups in ((torch.bfloat16, ((0, 2),)), (torch.float16, ((3,),))):
@@ -70,8 +74,6 @@ def test_query_selects_role_and_scheme_and_preserves_shared_layers(role: str, mo
     model.mtp_previous_draft_models = []
     model.max_req_num = 0
     model.torch_memory_saver = SimpleNamespace(region=lambda **_: nullcontext())
-    model.main_model = SimpleNamespace(att_state_manager=manager, attention_backend_manager=AttentionBackendManager())
-    monkeypatch.setattr("lightllm.common.basemodel.basemodel.AttentionStateManager", lambda request_capacity: manager)
     model.config, model.args = {}, SimpleNamespace(mtp_mode=None)
     model.tp_rank_, model.tp_world_size_ = 0, 1
     model.layers_infer = []
@@ -80,6 +82,10 @@ def test_query_selects_role_and_scheme_and_preserves_shared_layers(role: str, mo
         layer.layer_num_ = logical_layer_id
         model.layers_infer.append(layer)
 
+    model.bind_att_manager(
+        att_state_manager=manager,
+        attention_backend_manager=AttentionBackendManager(),
+    )
     model.prepare_attention_states()
 
     assert all(not hasattr(layer, "full_att_state_name") for layer in model.layers_infer)

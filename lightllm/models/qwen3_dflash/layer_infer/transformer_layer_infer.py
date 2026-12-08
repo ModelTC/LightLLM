@@ -20,6 +20,11 @@ class Qwen3DFlashTransformerLayerInfer(LlamaTransformerLayerInfer):
     Only decode attends; its attention is non-causal, which only FA3 supports so far.
     """
 
+    def __init__(self, layer_num, network_config):
+        super().__init__(layer_num, network_config)
+        self.head_dim_ = network_config["head_dim"]
+        self.partial_rotary_factor = network_config.get("partial_rotary_factor", 1.0)
+
     def attention_config(self, model) -> LayerAttentionConfig:
         state = model.att_state_manager.get_state(
             model_role=model.att_state_role,
@@ -44,11 +49,6 @@ class Qwen3DFlashTransformerLayerInfer(LlamaTransformerLayerInfer):
             has_q_scale=quant_fields["has_q_scale"],
         )
         return LayerAttentionConfig(prefill=None, decode=decode)
-
-    def __init__(self, layer_num, network_config):
-        super().__init__(layer_num, network_config)
-        self.head_dim_ = network_config["head_dim"]
-        self.partial_rotary_factor = network_config.get("partial_rotary_factor", 1.0)
 
     def context_forward(
         self,

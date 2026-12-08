@@ -138,12 +138,26 @@ def main_linear_state(resources: AttentionStateManager):
 
 
 def prepare_model_states(model: TpPartBaseModel, logical_layer_ids: Sequence[int] | None = None):
+    from lightllm.common.attention.manager import AttentionBackendManager
+    from lightllm.common.attention_state import AttentionStateManager
+
     config = model.config.get("text_config", model.config)
     if logical_layer_ids is None:
         logical_layer_ids = range(config.get("num_hidden_layers", config.get("n_layer")))
     model.layers_infer = [SimpleNamespace(layer_num_=i) for i in logical_layer_ids]
     if not hasattr(model, "torch_memory_saver"):
         model.torch_memory_saver = SimpleNamespace(region=lambda **_: nullcontext())
+    if getattr(model, "att_state_manager", None) is None:
+        if getattr(model, "is_mtp_draft_model", False):
+            att_state_manager = model.main_model.att_state_manager
+            attention_backend_manager = model.main_model.attention_backend_manager
+        else:
+            att_state_manager = AttentionStateManager(request_capacity=model.max_req_num + 1)
+            attention_backend_manager = AttentionBackendManager()
+        model.bind_att_manager(
+            att_state_manager=att_state_manager,
+            attention_backend_manager=attention_backend_manager,
+        )
     model.prepare_attention_states()
 
 

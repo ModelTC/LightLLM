@@ -48,6 +48,23 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             )
         return
 
+    def attention_config(self, model) -> LayerAttentionConfig:
+        if not self.is_linear_attention_layer:
+            return super().attention_config(model)
+        config, tp_world_size = self.network_config_, self.tp_world_size_
+        config_cls = ReplayGDNAttConfig if model.args.ssm_state_mode == "replay" else NativeGDNAttConfig
+        att_config = config_cls(
+            num_k_heads=config["linear_num_key_heads"] // tp_world_size,
+            num_v_heads=config["linear_num_value_heads"] // tp_world_size,
+            k_head_dim=config["linear_key_head_dim"],
+            v_head_dim=config["linear_value_head_dim"],
+            conv_kernel_size=config["linear_conv_kernel_dim"],
+            activation=config["hidden_act"],
+            dtype=model.data_type,
+            state_draft_capacity=model.args.mtp_step,
+        )
+        return LayerAttentionConfig(att_config, att_config)
+
     def _gdn_att_inputs(self, mixed_qkvzba, infer_state, layer_weight) -> GDNAttInputs:
         """Split the fused projection and gather the layer's parameters and GDN state views."""
         qkv_dim = self.tp_linear_key_dim * 2 + self.tp_linear_num_v_heads * self.linear_head_v_dim
@@ -271,23 +288,6 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         z = mixed_qkvzba[:, 2 * self.tp_linear_key_dim + self.tp_linear_num_v_heads * self.linear_head_v_dim :]
         z = z[:, : self.tp_linear_num_v_heads * self.linear_head_v_dim]
         return o, z.view(-1, self.tp_linear_num_v_heads, self.linear_head_v_dim)
-
-    def attention_config(self, model) -> LayerAttentionConfig:
-        if not self.is_linear_attention_layer:
-            return super().attention_config(model)
-        config, tp_world_size = self.network_config_, self.tp_world_size_
-        config_cls = ReplayGDNAttConfig if model.args.ssm_state_mode == "replay" else NativeGDNAttConfig
-        att_config = config_cls(
-            num_k_heads=config["linear_num_key_heads"] // tp_world_size,
-            num_v_heads=config["linear_num_value_heads"] // tp_world_size,
-            k_head_dim=config["linear_key_head_dim"],
-            v_head_dim=config["linear_value_head_dim"],
-            conv_kernel_size=config["linear_conv_kernel_dim"],
-            activation=config["hidden_act"],
-            dtype=model.data_type,
-            state_draft_capacity=model.args.mtp_step,
-        )
-        return LayerAttentionConfig(att_config, att_config)
 
     def context_attention_forward(
         self,
