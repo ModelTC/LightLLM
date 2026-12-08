@@ -7,6 +7,7 @@ from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_sta
     FP8E8M0SlidingWindowConfig,
     FP8E8M0SlidingWindowState,
 )
+from lightllm.models.deepseek_v41.infer_struct import DeepseekV41InferStateInfo
 from lightllm.models.deepseek_v41.layer_infer.post_layer_infer import DeepseekV41PostLayerInfer
 from lightllm.models.deepseek_v41.layer_infer.transformer_layer_infer import (
     DeepseekV41TransformerLayerInfer,
@@ -258,3 +259,108 @@ def test_encoder_only_swa_checkpoint_shrinks_page_pools_but_preserves_runtime_an
     swa_lp = next(s for s in states_lp if isinstance(s, FP8E8M0SlidingWindowState))
     assert swa_lp.config.checkpoint_layer_count is None
     assert swa_lp.config.effective_checkpoint_layer_count == 40
+
+
+def _make_real_prefill_infer_state(v41_sparse_selection):
+    class FakePrefillAttState:
+        HOLD_SWA_SLOT = 999
+
+        def __init__(self):
+            self.init_calls = 0
+
+        def init_state(self):
+            self.init_calls += 1
+
+    state = DeepseekV41InferStateInfo()
+    state.is_prefill = True
+    state.batch_size = 2
+    state.total_token_num = 6
+    state.max_q_seq_len = 4
+    state.max_kv_seq_len = 128
+    state.max_cache_len = 124
+    state.req_manager = SimpleNamespace(HOLD_REQUEST_ID=7)
+    state.prefill_att_state = FakePrefillAttState()
+    state.b_req_idx = torch.tensor([1, 2], dtype=torch.int32)
+    state.b_seq_len = torch.tensor([4, 2], dtype=torch.int32)
+    state.b_q_seq_len = torch.tensor([4, 2], dtype=torch.int32)
+    state.b_ready_cache_len = torch.tensor([0, 0], dtype=torch.int32)
+    state.b_q_start_loc = torch.tensor([0, 4], dtype=torch.int32)
+    state.b1_cu_q_seq_len = torch.tensor([0, 4, 6], dtype=torch.int32)
+    state.input_ids = torch.arange(10, 16, dtype=torch.int64)
+    state.position_ids = torch.arange(6, dtype=torch.int32)
+    state.mem_index = torch.arange(100, 106, dtype=torch.int32)
+    state.dsv4_sparse_req_idx = torch.tensor([1, 1, 1, 1, 2, 2], dtype=torch.int32)
+    state._dsv4_token_to_batch_idx = torch.tensor([0, 0, 0, 0, 1, 1], dtype=torch.int32)
+    state.position_cos_sliding = torch.ones((6, 8), dtype=torch.float32)
+    state.position_sin_sliding = torch.zeros((6, 8), dtype=torch.float32)
+    state.position_cos_compress = torch.ones((6, 8), dtype=torch.float32)
+    state.position_sin_compress = torch.zeros((6, 8), dtype=torch.float32)
+    state.dsv4_swa_write_slots = torch.arange(6, dtype=torch.int32)
+    state.dsv4_swa_runtime_write_slots = torch.arange(6, dtype=torch.int32)
+    state.dsv4_swa_indices = torch.full((6, 16), -1, dtype=torch.int32)
+    state.dsv4_swa_lengths = torch.full((6,), 4, dtype=torch.int32)
+    state.indexer_metadata = object()
+    state.c4_indexer_metadata = object()
+    state.v41_sparse_selection = v41_sparse_selection
+    state.candidate_block_indices = torch.arange(48, dtype=torch.int32).view(6, 8)
+    state.engram_embedding_row_ids = torch.arange(12, dtype=torch.int64).view(6, 2)
+    state.engram_prefetch = (torch.zeros((6, 4)), object())
+    return state
+
+
+def test_init_dummy_decoder_state_slices_tuple_sparse_selection_and_resets_metadata():
+    indices = torch.arange(6 * 16, dtype=torch.int32).view(6, 1, 16)
+    lengths = torch.tensor([3, 4, 5, 6, 7, 8], dtype=torch.int32)
+    state = _make_real_prefill_infer_state((indices, lengths))
+
+    dummy = state.init_dummy_decoder_state()
+    assert state.decoder_state is dummy
+    assert dummy.batch_size == 1
+    assert dummy.total_token_num == 1
+    assert dummy.max_q_seq_len == 1
+    assert dummy.max_kv_seq_len == 1
+    assert dummy.b_req_idx.tolist() == [7]
+    assert dummy.dsv4_sparse_req_idx.tolist() == [7]
+    assert dummy.dsv4_moe_valid_rows.tolist() == [False]
+    assert dummy.dsv4_swa_write_slots.tolist() == [999]
+    assert dummy.dsv4_swa_runtime_write_slots is None
+    assert dummy.dsv4_swa_indices.shape == (1, 16)
+    assert dummy.dsv4_swa_indices[0, 0].item() == 999
+    assert dummy.dsv4_swa_lengths.tolist() == [1]
+    assert dummy.indexer_metadata is None
+    assert dummy.c4_indexer_metadata is None
+    assert dummy.engram_prefetch is None
+    assert dummy.prefill_att_state is not state.prefill_att_state
+    assert dummy.prefill_att_state.init_calls == 1
+    assert state.prefill_att_state.init_calls == 0
+
+    assert isinstance(dummy.v41_sparse_selection, tuple)
+    assert len(dummy.v41_sparse_selection) == 2
+    sel_indices, sel_lengths = dummy.v41_sparse_selection
+    assert sel_indices.shape == (1, 1, 16)
+    assert torch.equal(sel_indices, indices[:1])
+    assert sel_lengths.tolist() == [3]
+    assert dummy.candidate_block_indices.shape == (1, 8)
+    assert torch.equal(dummy.candidate_block_indices, state.candidate_block_indices[:1])
+    assert dummy.engram_embedding_row_ids.shape == (1, 2)
+    assert torch.equal(dummy.engram_embedding_row_ids, state.engram_embedding_row_ids[:1])
+
+
+@pytest.mark.parametrize(
+    "selection,expected",
+    [
+        (None, None),
+        ((None, None), (None, None)),
+        ({"extra_indices": torch.arange(6, dtype=torch.int32), "empty": None}, "dict"),
+    ],
+)
+def test_init_dummy_decoder_state_handles_none_and_dict_sparse_selection(selection, expected):
+    state = _make_real_prefill_infer_state(selection)
+    dummy = state.init_dummy_decoder_state()
+    if expected == "dict":
+        assert isinstance(dummy.v41_sparse_selection, dict)
+        assert dummy.v41_sparse_selection["extra_indices"].tolist() == [0]
+        assert dummy.v41_sparse_selection["empty"] is None
+    else:
+        assert dummy.v41_sparse_selection == expected
+

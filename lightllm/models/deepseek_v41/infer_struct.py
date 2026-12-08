@@ -88,8 +88,17 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         state.prefill_att_state = copy(self.prefill_att_state)
         state.prefill_att_state.init_state()
         state.indexer_metadata = None
+        state.c4_indexer_metadata = None
         if self.v41_sparse_selection is not None:
-            state.v41_sparse_selection = {name: value[rows] for name, value in self.v41_sparse_selection.items()}
+            if isinstance(self.v41_sparse_selection, dict):
+                state.v41_sparse_selection = {
+                    name: None if value is None else value[rows]
+                    for name, value in self.v41_sparse_selection.items()
+                }
+            else:
+                state.v41_sparse_selection = tuple(
+                    None if value is None else value[rows] for value in self.v41_sparse_selection
+                )
         if self.candidate_block_indices is not None:
             state.candidate_block_indices = self.candidate_block_indices[rows]
         if getattr(self, "engram_embedding_row_ids", None) is not None:
