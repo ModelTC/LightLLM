@@ -104,9 +104,7 @@ class Gemma3TpPartModel(LlamaTpPartModel):
             "sliding_attention" if (layer.layer_num_ + 1) % layer.sliding_window_pattern else "full_attention"
             for layer in self.layers_infer
         ]
-        kwargs.setdefault("head_dim", 256)
-        kwargs.setdefault("layer_types", layer_types)
-        super()._init_rope(**kwargs)
+        super()._init_rope(head_dim=256, layer_types=layer_types, **kwargs)
 
     def _init_custom(self):
         self.head_dim_ = 256

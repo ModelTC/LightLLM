@@ -1,12 +1,11 @@
 """Rotary position embedding (RoPE) as a standard layer.
 
-Layout, mirroring ``lightllm.common.attention``:
+Four-part layout:
 
-* ``spec.py``: ``RopeSpec``, the normalized description of one layer type's RoPE, parsed from an
-  HF config by ``RopeSpec.from_hf_config``.
-* ``tables.py``: the central registry of cos/sin table builders, keyed by scaling type.
-* ``impl/``: the ops that transformer layers call (``Rope``, ``MRope``, ``MultiAxisRope``).
-* ``kernels/``: the Triton kernels behind the ops.
+* ``spec.py``: ``RopeSpec``, normalized RoPE configuration parsed from HF config.
+* ``tables.py``: CPU float32 cos/sin table builders, registered by scaling type.
+* ``layers.py``: hardware-agnostic ops (``Rope``, ``MRope``, ``MultiAxisRope``).
+* ``backends/``: pluggable hardware backends (``triton``, ``torch``, and future accelerators).
 
 A model builds one op per layer type via ``init_model_ropes`` (called from
 ``TpPartBaseModel._init_rope``) and binds it to its layers as ``layer.rope``; a layer applies
@@ -19,7 +18,8 @@ import torch
 
 from lightllm.utils.envs_utils import get_rope_ntk_alpha
 
-from .impl import MRope, MultiAxisRope, Rope
+from .backends import RopeBackend, get_backend, register_backend, registered_backends
+from .layers import MRope, MultiAxisRope, Rope
 from .spec import RopeScaling, RopeSpec
 from .tables import build_cos_sin, qwen_ntk_alphas, register, registered_types
 
@@ -27,12 +27,16 @@ __all__ = [
     "MRope",
     "MultiAxisRope",
     "Rope",
+    "RopeBackend",
     "RopeScaling",
     "RopeSpec",
     "build_cos_sin",
+    "get_backend",
     "init_model_ropes",
     "qwen_ntk_alphas",
     "register",
+    "register_backend",
+    "registered_backends",
     "registered_types",
 ]
 
@@ -44,7 +48,8 @@ def init_model_ropes(
     head_dim: Union[int, Mapping[str, int]],
     max_position: int,
     dtype: torch.dtype,
-    device: str = "cuda",
+    device: Optional[Union[str, torch.device]] = None,
+    backend: Optional[Union[str, RopeBackend]] = None,
     layer_types: Optional[Sequence[str]] = None,
     rope_cls: Type[Rope] = Rope,
     shared_ropes: Optional[Mapping[str, Optional[Rope]]] = None,
@@ -86,7 +91,7 @@ def init_model_ropes(
             default_mrope_section=default_mrope_section,
         )
         if spec not in built_by_spec:
-            built_by_spec[spec] = rope_cls.build(spec, dtype=dtype, device=device)
+            built_by_spec[spec] = rope_cls.build(spec, dtype=dtype, device=device, backend=backend)
         ropes[layer_type] = built_by_spec[spec]
 
     for layer, layer_type in zip(layers_infer, layer_types):

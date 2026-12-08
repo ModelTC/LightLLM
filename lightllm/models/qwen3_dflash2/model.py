@@ -20,8 +20,7 @@ class Qwen3DFlash2Model(Qwen3DFlashModel):
 
     def _init_rope(self, **kwargs):
         # The released Qwen3.8 drafter uses its own Qwen3 rotary layout.
-        kwargs.setdefault("shared_ropes", None)
-        super()._init_rope(**kwargs)
+        super()._init_rope(shared_ropes=None, **kwargs)
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

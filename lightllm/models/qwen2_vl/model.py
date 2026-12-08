@@ -114,8 +114,7 @@ class Qwen2VLTpPartModel(Qwen2TpPartModel):
 
     def _init_rope(self, **kwargs):
         # Qwen2-VL takes the temporal / height / width frequencies from consecutive sections.
-        kwargs.setdefault("rope_cls", MRope)
-        super()._init_rope(**kwargs)
+        super()._init_rope(rope_cls=MRope, **kwargs)
 
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:

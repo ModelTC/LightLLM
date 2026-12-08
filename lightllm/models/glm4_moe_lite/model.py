@@ -23,7 +23,7 @@ class Glm4MoeLiteTpPartModel(Deepseek2TpPartModel):
     def _init_rope(self, **kwargs):
         if not self.config.get("rope_scaling") and "rope_theta" not in self.config:
             # Unscaled GLM-4.7-Flash checkpoints may omit rope_theta; their default is 1e6, not DeepSeek's 1e4.
-            kwargs.setdefault("config", dict(self.config, rope_theta=1000000.0))
+            kwargs["config"] = dict(self.config, rope_theta=1000000.0)
         super()._init_rope(**kwargs)
 
     def _init_custom(self):

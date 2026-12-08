@@ -81,10 +81,7 @@ class Qwen3_5TpPartModel(Qwen3NextTpPartModel):
 
     def _init_rope(self, **kwargs):
         # Interleaved MRoPE; checkpoints without an explicit section use Qwen3.5's (11, 11, 10).
-        kwargs.setdefault("rope_cls", MRope)
-        kwargs.setdefault("mrope_interleaved", True)
-        kwargs.setdefault("default_mrope_section", (11, 11, 10))
-        super()._init_rope(**kwargs)
+        super()._init_rope(rope_cls=MRope, mrope_interleaved=True, default_mrope_section=(11, 11, 10), **kwargs)
 
     def _init_config(self):
         config_path = os.path.join(self.weight_dir_, "config.json")

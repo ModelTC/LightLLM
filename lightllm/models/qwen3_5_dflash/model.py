@@ -11,8 +11,7 @@ class Qwen3_5DFlashModel(Qwen3DFlashModel):
 
     def _init_rope(self, **kwargs):
         # Draft and target use different rotary shapes, so build own RoPE from the draft config.
-        kwargs.setdefault("shared_ropes", None)
-        super()._init_rope(**kwargs)
+        super()._init_rope(shared_ropes=None, **kwargs)
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

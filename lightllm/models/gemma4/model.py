@@ -157,12 +157,11 @@ class Gemma4TpPartModel(LlamaTpPartModel):
 
     def _init_rope(self, **kwargs):
         # Full-attention layers use the larger global head; cap table rows to avoid huge 256K x 512 tables.
-        kwargs.setdefault(
-            "head_dim",
-            {"full_attention": self.config["global_head_dim"], "sliding_attention": self.config["head_dim"]},
+        super()._init_rope(
+            head_dim={"full_attention": self.config["global_head_dim"], "sliding_attention": self.config["head_dim"]},
+            max_position=max(self.max_seq_length + 1024, 16384),
+            **kwargs,
         )
-        kwargs.setdefault("max_position", max(self.max_seq_length + 1024, 16384))
-        super()._init_rope(**kwargs)
 
     def _init_custom(self):
         # gemma4 当前不支持 dp prefill balance

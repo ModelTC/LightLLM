@@ -1,9 +1,19 @@
 import pytest
 import torch
 
-from lightllm.common.rope import MRope, MultiAxisRope, Rope, RopeSpec
+from lightllm.common.rope import (
+    MRope,
+    MultiAxisRope,
+    Rope,
+    RopeBackend,
+    RopeSpec,
+    get_backend,
+    register_backend,
+    registered_backends,
+)
+from lightllm.common.rope import backends as rope_backends
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="RoPE kernels need CUDA")
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="RoPE kernels need CUDA")
 
 TOLERANCE = {torch.float32: 1e-5, torch.bfloat16: 2e-2, torch.float16: 2e-3}
 
@@ -34,6 +44,7 @@ def _assert_rotated(actual, expected, rotary_dim, dtype):
     assert torch.equal(actual[..., rotary_dim:], expected[..., rotary_dim:])
 
 
+@requires_cuda
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     "head_dim,rotary_dim,q_heads,k_heads,is_neox_style",
@@ -70,6 +81,7 @@ def test_rope_matches_reference(dtype, head_dim, rotary_dim, q_heads, k_heads, i
     assert torch.equal(qkv[:, q_heads * head_dim :].view(num_tokens, 2 * k_heads, head_dim)[:, k_heads:, :], v_before)
 
 
+@requires_cuda
 @pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
 def test_rope_without_k_and_layout_override(position_dtype):
     torch.manual_seed(0)
@@ -85,6 +97,7 @@ def test_rope_without_k_and_layout_override(position_dtype):
     _assert_rotated(q, expected, 64, torch.bfloat16)
 
 
+@requires_cuda
 def test_rope_with_no_tokens_is_a_no_op():
     rope = _rope(128, 128, torch.bfloat16)
     q = torch.empty(0, 4, 128, dtype=torch.bfloat16, device="cuda")
@@ -109,6 +122,7 @@ def _mrope_angles(rope, positions):
     return rope.cos_cached[rows, channels], rope.sin_cached[rows, channels]
 
 
+@requires_cuda
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     "head_dim,rotary_dim,section,interleaved,q_heads,k_heads",
@@ -136,6 +150,7 @@ def test_mrope_matches_reference(dtype, head_dim, rotary_dim, section, interleav
     _assert_rotated(k, expected_k, rotary_dim, dtype)
 
 
+@requires_cuda
 def test_mrope_with_equal_axes_is_plain_rope():
     torch.manual_seed(0)
     mrope = _rope(128, 128, torch.float32, mrope_section=(24, 20, 20), mrope_interleaved=True)
@@ -154,6 +169,7 @@ def test_mrope_with_equal_axes_is_plain_rope():
     torch.testing.assert_close(k, k_ref, rtol=1e-6, atol=1e-6)
 
 
+@requires_cuda
 def test_multi_axis_rope_rotates_each_section_with_its_axis():
     # Neo: temporal RoPE over the first half of each head, two spatial axes over a quarter each.
     torch.manual_seed(0)
@@ -176,3 +192,133 @@ def test_multi_axis_rope_rotates_each_section_with_its_axis():
 
     torch.testing.assert_close(q, expected_q, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(k, expected_k, rtol=2e-2, atol=2e-2)
+
+
+# --------------------------------------------------------------------------------------------
+# Pluggable backends: pure PyTorch reference, Triton parity, auto-selection, custom registration
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
+@pytest.mark.parametrize("is_neox_style", [True, False])
+def test_torch_backend_matches_reference(device, is_neox_style):
+    torch.manual_seed(0)
+    spec = RopeSpec(head_dim=80, rotary_dim=40, base=10000.0, max_position=256, is_neox_style=is_neox_style)
+    rope = Rope.build(spec, dtype=torch.bfloat16, device=device, backend="torch")
+    assert rope.backend.name == "torch"
+    q = torch.randn(11, 6, 80, dtype=torch.bfloat16, device=device)
+    k = torch.randn(11, 2, 80, dtype=torch.bfloat16, device=device)
+    positions = torch.randint(0, 256, (11,), device=device, dtype=torch.int32)
+    cos, sin = rope.cos_cached[positions.long()], rope.sin_cached[positions.long()]
+    expected_q = _rotate_reference(q, cos, sin, 40, is_neox_style)
+    expected_k = _rotate_reference(k, cos, sin, 40, is_neox_style)
+
+    rope(positions, q, k)
+
+    _assert_rotated(q, expected_q, 40, torch.bfloat16)
+    _assert_rotated(k, expected_k, 40, torch.bfloat16)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_torch_backend_mrope_matches_reference(device, interleaved):
+    torch.manual_seed(0)
+    spec = RopeSpec(
+        head_dim=128,
+        rotary_dim=64,
+        base=10000.0,
+        max_position=256,
+        mrope_section=(11, 11, 10),
+        mrope_interleaved=interleaved,
+    )
+    rope = MRope.build(spec, dtype=torch.float32, device=device, backend="torch")
+    q = torch.randn(7, 4, 128, dtype=torch.float32, device=device)
+    k = torch.randn(7, 2, 128, dtype=torch.float32, device=device)
+    positions = torch.randint(0, 256, (3, 7), device=device)
+
+    axis = torch.zeros(32, dtype=torch.long, device=device)
+    for i in range(32):
+        if interleaved:
+            if i % 3 == 1 and i < 33:
+                axis[i] = 1
+            elif i % 3 == 2 and i < 30:
+                axis[i] = 2
+        else:
+            axis[i] = 0 if i < 11 else (1 if i < 22 else 2)
+    rows = positions[axis].T
+    channels = torch.arange(32, device=device)
+    cos, sin = rope.cos_cached[rows, channels], rope.sin_cached[rows, channels]
+    expected_q = _rotate_reference(q, cos, sin, 64, True)
+    expected_k = _rotate_reference(k, cos, sin, 64, True)
+
+    rope(positions, q, k)
+
+    _assert_rotated(q, expected_q, 64, torch.float32)
+    _assert_rotated(k, expected_k, 64, torch.float32)
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("is_neox_style", [True, False])
+def test_triton_and_torch_backends_agree_on_cuda(dtype, is_neox_style):
+    torch.manual_seed(7)
+    spec = RopeSpec(head_dim=128, rotary_dim=64, base=100000.0, max_position=512, is_neox_style=is_neox_style)
+    triton_rope = Rope.build(spec, dtype=dtype, device="cuda", backend="triton")
+    torch_rope = Rope.build(spec, dtype=dtype, device="cuda", backend="torch")
+    assert triton_rope.backend.name == "triton" and torch_rope.backend.name == "torch"
+
+    q_triton = torch.randn(65, 8, 128, dtype=dtype, device="cuda")
+    k_triton = torch.randn(65, 2, 128, dtype=dtype, device="cuda")
+    q_torch, k_torch = q_triton.clone(), k_triton.clone()
+    positions = torch.randint(0, 512, (65,), device="cuda")
+
+    triton_rope(positions, q_triton, k_triton)
+    torch_rope(positions, q_torch, k_torch)
+
+    tol = TOLERANCE[dtype]
+    torch.testing.assert_close(q_triton, q_torch, rtol=tol, atol=tol)
+    torch.testing.assert_close(k_triton, k_torch, rtol=tol, atol=tol)
+
+
+def test_backend_auto_selection_and_custom_registration(monkeypatch):
+    monkeypatch.delenv("LIGHTLLM_ROPE_BACKEND", raising=False)
+    monkeypatch.setattr(rope_backends, "_BACKENDS", dict(rope_backends._BACKENDS))
+    monkeypatch.setattr(rope_backends, "_INSTANCES", dict(rope_backends._INSTANCES))
+
+    assert "torch" in registered_backends() and "triton" in registered_backends()
+    assert get_backend(device="cpu").name == "torch"
+    if torch.cuda.is_available():
+        assert get_backend(device="cuda").name == "triton"
+
+    calls = []
+
+    class DummyChipBackend(RopeBackend):
+        name = "dummy_chip"
+        default_device = "cpu"
+
+        def prepare_tables(self, cos, sin, spec, dtype, device=None):
+            # Example custom table packing (e.g., duplicating half-dim tables for NPU kernels).
+            return torch.cat([cos, cos], dim=-1).to(dtype=dtype), torch.cat([sin, sin], dim=-1).to(dtype=dtype)
+
+        def apply_rope(self, q, k, cos, sin, positions, rotary_dim, is_neox_style=True):
+            calls.append(("rope", q.shape, cos.shape, rotary_dim, is_neox_style))
+
+        def apply_mrope(self, q, k, cos, sin, positions, rotary_dim, mrope_section, is_interleaved):
+            calls.append(("mrope", mrope_section, is_interleaved))
+
+    register_backend("dummy_chip", DummyChipBackend)
+    assert "dummy_chip" in registered_backends()
+    with pytest.raises(ValueError, match="already registered"):
+        register_backend("dummy_chip", DummyChipBackend)
+
+    monkeypatch.setenv("LIGHTLLM_ROPE_BACKEND", "dummy_chip")
+    assert get_backend().name == "dummy_chip"
+
+    spec = RopeSpec(head_dim=64, rotary_dim=64, base=10000.0, max_position=16)
+    rope = Rope.build(spec, dtype=torch.float32)
+    assert rope.backend.name == "dummy_chip"
+    assert rope.cos_cached.shape == (16, 64) and rope.sin_cached.shape == (16, 64)
+
+    q = torch.empty(4, 2, 64)
+    rope(torch.arange(4), q)
+    assert calls == [("rope", (4, 2, 64), (16, 64), 64, True)]

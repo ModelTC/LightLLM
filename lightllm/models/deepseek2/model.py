@@ -52,9 +52,7 @@ class Deepseek2TpPartModel(LlamaTpPartModel):
 
     def _init_rope(self, **kwargs):
         # MLA rotates only the qk_rope_head_dim channels, as adjacent (GPT-J) pairs.
-        kwargs.setdefault("head_dim", self.qk_rope_head_dim)
-        kwargs.setdefault("is_neox_style", False)
-        super()._init_rope(**kwargs)
+        super()._init_rope(head_dim=self.qk_rope_head_dim, is_neox_style=False, **kwargs)
 
     def _init_custom(self):
         dist_group_manager.new_deepep_group(

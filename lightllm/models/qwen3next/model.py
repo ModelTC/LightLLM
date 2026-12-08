@@ -88,13 +88,10 @@ class Qwen3NextTpPartModel(Qwen3MOEModel):
 
     def _init_rope(self, **kwargs):
         if not self.is_mtp_draft_model:
-            kwargs.setdefault(
-                "layer_types",
-                [
-                    "linear_attention" if layer.is_linear_attention_layer else "full_attention"
-                    for layer in self.layers_infer
-                ],
-            )
+            kwargs["layer_types"] = [
+                "linear_attention" if layer.is_linear_attention_layer else "full_attention"
+                for layer in self.layers_infer
+            ]
         super()._init_rope(**kwargs)
 
     def autotune_layers(self):
