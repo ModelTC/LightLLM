@@ -19,7 +19,7 @@ def mtp_state_index(infer_state: "InferStateInfo", role: str) -> torch.Tensor:
     """这个 role 的接受下标。循环状态每步原地更新它。GDN 和 KDA 的投机 decode 共用。"""
     indexes = [
         state.mtp_state_index
-        for state in infer_state.att_state_manager.get_bounded_attention_states(role)
+        for state in infer_state.att_state_manager.get_bounded_attention_states(role=role)
         if getattr(state, "mtp_state_index", None) is not None
         and state.get_state_type().startswith(("gdn", "kda"))
     ]
@@ -42,7 +42,13 @@ def fixed_linear_decode_rows(
         "fixed-layout decode requires batch_size to be divisible by the rows per request, "
         f"got batch_size={batch_size}, rows={rows}"
     )
-    b1_cu_q_seq_len = torch.arange(0, batch_size + 1, rows, dtype=torch.int32, device=req.device)
+    b1_cu_q_seq_len = torch.arange(
+        start=0,
+        end=batch_size + 1,
+        step=rows,
+        dtype=torch.int32,
+        device=req.device,
+    )
     b_conv_buffer_idx = req.view(-1, rows)[:, 0].contiguous()
     b_num_accepted_tokens = accepted_index[b_conv_buffer_idx] + 1
     return b1_cu_q_seq_len, b_conv_buffer_idx, b_num_accepted_tokens

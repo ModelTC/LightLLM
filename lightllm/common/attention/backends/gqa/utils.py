@@ -67,7 +67,10 @@ def dynamic_fa3_decode_rows(
         build_mtp_shared_group_markers,
     )
 
-    markers = build_mtp_shared_group_markers(infer_state.b_req_idx, hold_req_id=infer_state.req_manager.HOLD_REQUEST_ID)
+    markers = build_mtp_shared_group_markers(
+        b_req_idx=infer_state.b_req_idx,
+        hold_req_id=infer_state.req_manager.HOLD_REQUEST_ID,
+    )
     q_lens, kv_lens, b_att_req_idx, b_att_seq_len = build_dynamic_spec_fa3_decode_params(
         b_req_idx=infer_state.b_req_idx,
         b_seq_len=infer_state.b_seq_len,
@@ -75,7 +78,7 @@ def dynamic_fa3_decode_rows(
         att_batch_size=infer_state.batch_size,
         hold_req_id=infer_state.req_manager.HOLD_REQUEST_ID,
     )
-    b1_cu_q_seq_len, b1_cu_kv_seq_len = gen_cumsum_pad0_tensor(q_lens, kv_lens)
+    b1_cu_q_seq_len, b1_cu_kv_seq_len = gen_cumsum_pad0_tensor(b_q_seq_len=q_lens, b_kv_seq_len=kv_lens)
     return b1_cu_q_seq_len.int(), b1_cu_kv_seq_len.int(), b_att_seq_len, b_att_req_idx
 
 
@@ -94,15 +97,15 @@ def fixed_fa3_decode_rows(
         f"got batch_size={batch_size}, rows={rows}"
     )
     q_lens = torch.full(
-        (batch_size // rows,),
-        rows,
+        size=(batch_size // rows,),
+        fill_value=rows,
         dtype=torch.int32,
         device=infer_state.b_seq_len.device,
     )
     kv_lens = infer_state.b_seq_len[rows - 1 :: rows]
     b_att_req_idx = infer_state.b_req_idx[rows - 1 :: rows]
     b_att_seq_len = kv_lens.contiguous()
-    b1_cu_q_seq_len, b1_cu_kv_seq_len = gen_cumsum_pad0_tensor(q_lens, kv_lens)
+    b1_cu_q_seq_len, b1_cu_kv_seq_len = gen_cumsum_pad0_tensor(b_q_seq_len=q_lens, b_kv_seq_len=kv_lens)
     return b1_cu_q_seq_len.int(), b1_cu_kv_seq_len.int(), b_att_seq_len, b_att_req_idx
 
 
