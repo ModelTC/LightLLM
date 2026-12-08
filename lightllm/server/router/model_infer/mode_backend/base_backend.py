@@ -355,6 +355,14 @@ class ModeBackend:
         # 策略可能读取模型、缓存管理器和 rank 等全局调度状态，因此在 backend 完成初始化后再创建。
         self.prefill_queue_strategy = create_prefill_queue_strategy(self)
 
+        # vLLM-style post-init GC freeze + Gen-2 pause observer (eliminates DP8 GC stalls).
+        from lightllm.utils.gc_utils import configure_process_gc
+
+        configure_process_gc(
+            process_label=f"model_infer_{getattr(self, 'run_mode', 'unknown')}",
+            rank=getattr(self, "global_rank", None),
+        )
+
         # 启动infer_loop_thread, 启动两个线程进行推理，对于具备双batch推理折叠得场景
         # 可以降低 cpu overhead，大幅提升gpu得使用率。
         self.infer_loop_thread = threading.Thread(target=self.infer_loop, daemon=True)

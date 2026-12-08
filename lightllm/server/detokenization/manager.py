@@ -173,6 +173,9 @@ def start_detokenization_process(args, pipe_writer):
     except Exception as e:
         pipe_writer.send(str(e))
         raise
+    from lightllm.utils.gc_utils import configure_process_gc
+
+    configure_process_gc(process_label="detokenization")
     pipe_writer.send("init ok")
     manager.handle_loop()
     return

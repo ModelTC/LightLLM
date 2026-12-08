@@ -522,6 +522,9 @@ def start_router_process(args, pipe_writer):
         router.clean_up()
         raise
 
+    from lightllm.utils.gc_utils import configure_process_gc
+
+    configure_process_gc(process_label="router")
     pipe_writer.send("init ok")
     loop.run_until_complete(router.loop_for_fwd())
     return

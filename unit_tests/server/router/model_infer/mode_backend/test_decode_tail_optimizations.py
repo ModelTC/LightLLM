@@ -96,28 +96,32 @@ class TestDecodeTailOptimizations(unittest.TestCase):
 
     def test_configure_decode_gc_freeze_and_gen2_callback(self):
         from lightllm.server.router.model_infer.mode_backend.dp_backend.impl import DPChunkedPrefillBackend
+        from lightllm.utils import gc_utils
 
         backend = DPChunkedPrefillBackend.__new__(DPChunkedPrefillBackend)
         backend.logger = logging.getLogger("test_decode_gc")
         backend.global_rank = 0
         orig_callbacks = list(gc.callbacks)
+        orig_installed = gc_utils._GC_PAUSE_LOGGER_INSTALLED
+        gc_utils._GC_PAUSE_LOGGER_INSTALLED = False
         try:
             with (
                 mock.patch.dict(
                     "os.environ",
-                    {"LIGHTLLM_DECODE_GC_FREEZE": "1", "LIGHTLLM_D_DECODE_TIMELOG_EVERY": "128"},
+                    {"LIGHTLLM_DISABLE_GC_FREEZE": "0", "LIGHTLLM_D_DECODE_TIMELOG_EVERY": "128"},
                     clear=False,
                 ),
                 mock.patch.object(gc, "collect") as mock_collect,
                 mock.patch.object(gc, "freeze") as mock_freeze,
             ):
                 backend._configure_decode_gc()
-                mock_collect.assert_called_once_with(2)
+                self.assertEqual(mock_collect.call_args_list, [mock.call(0), mock.call(1), mock.call(2)])
                 mock_freeze.assert_called_once_with()
                 self.assertTrue(getattr(backend, "_decode_gc_cb_installed", False))
                 self.assertEqual(len(gc.callbacks), len(orig_callbacks) + 1)
         finally:
             gc.callbacks[:] = orig_callbacks
+            gc_utils._GC_PAUSE_LOGGER_INSTALLED = orig_installed
 
     def test_pd_decode_defers_first_gen_token_until_all_kv_tasks_complete(self):
         import torch

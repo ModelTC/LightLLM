@@ -254,51 +254,53 @@ class CudaGraph:
         logger.info("Begin capture cudagraph, use the --disable_cudagraph to disable it.")
         # for typing easy
         from .basemodel import TpPartBaseModel
+        from lightllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 
         model: TpPartBaseModel = model
         # decode cuda graph init
-        for batch_size in self.cuda_graph_batch_sizes[::-1]:
-            seq_len = 2
-            total_token_num = batch_size * seq_len
-            max_len_in_batch = self.graph_max_len_in_batch
-            input_ids = torch.tensor([1 for _ in range(batch_size)], dtype=torch.int64, device="cuda")
-            b_req_idx = torch.tensor(
-                [model.req_manager.HOLD_REQUEST_ID for _ in range(batch_size)], dtype=torch.int32, device="cuda"
-            )
-            b_seq_len = torch.full((batch_size,), seq_len, dtype=torch.int32, device="cuda")
-            b_mtp_index = torch.zeros(batch_size, dtype=torch.int32, device="cuda")
-            b_shared_seq_len = torch.zeros(batch_size, dtype=torch.int32, device="cuda")
-            b_shared_radix_node_id = torch.full((batch_size,), -1, dtype=torch.int64, device="cuda")
+        with freeze_gc_for_cudagraph_capture():
+            for batch_size in self.cuda_graph_batch_sizes[::-1]:
+                seq_len = 2
+                total_token_num = batch_size * seq_len
+                max_len_in_batch = self.graph_max_len_in_batch
+                input_ids = torch.tensor([1 for _ in range(batch_size)], dtype=torch.int64, device="cuda")
+                b_req_idx = torch.tensor(
+                    [model.req_manager.HOLD_REQUEST_ID for _ in range(batch_size)], dtype=torch.int32, device="cuda"
+                )
+                b_seq_len = torch.full((batch_size,), seq_len, dtype=torch.int32, device="cuda")
+                b_mtp_index = torch.zeros(batch_size, dtype=torch.int32, device="cuda")
+                b_shared_seq_len = torch.zeros(batch_size, dtype=torch.int32, device="cuda")
+                b_shared_radix_node_id = torch.full((batch_size,), -1, dtype=torch.int64, device="cuda")
 
-            model_input = ModelInput(
-                batch_size=batch_size,
-                total_token_num=total_token_num,
-                max_q_seq_len=1,
-                max_kv_seq_len=max_len_in_batch,
-                input_ids=input_ids,
-                b_req_idx=b_req_idx,
-                b_seq_len=b_seq_len,
-                b_mtp_index=b_mtp_index,
-                b_shared_seq_len=b_shared_seq_len,
-                b_shared_radix_node_id=b_shared_radix_node_id,
-                b_position_delta=torch.zeros(batch_size, dtype=torch.int32, device="cuda"),
-                is_prefill=False,
-                multimodal_params=[{"images": [], "audios": []} for _ in range(batch_size)],
-                **model._gen_special_model_input(batch_size),
-            )
-            model_output: ModelOutput = model.forward(model_input)
-            del model_output
-            del input_ids
-            del b_req_idx
-            del b_seq_len
+                model_input = ModelInput(
+                    batch_size=batch_size,
+                    total_token_num=total_token_num,
+                    max_q_seq_len=1,
+                    max_kv_seq_len=max_len_in_batch,
+                    input_ids=input_ids,
+                    b_req_idx=b_req_idx,
+                    b_seq_len=b_seq_len,
+                    b_mtp_index=b_mtp_index,
+                    b_shared_seq_len=b_shared_seq_len,
+                    b_shared_radix_node_id=b_shared_radix_node_id,
+                    b_position_delta=torch.zeros(batch_size, dtype=torch.int32, device="cuda"),
+                    is_prefill=False,
+                    multimodal_params=[{"images": [], "audios": []} for _ in range(batch_size)],
+                    **model._gen_special_model_input(batch_size),
+                )
+                model_output: ModelOutput = model.forward(model_input)
+                del model_output
+                del input_ids
+                del b_req_idx
+                del b_seq_len
 
-            model.att_state_manager.full_att_allocator.free_all()
-            model.req_manager.free_all()
-            # release local tensors
-            for var_name, var_value in list(locals().items()):
-                if isinstance(var_value, torch.Tensor):
-                    del locals()[var_name]
-            torch.cuda.empty_cache()
+                model.att_state_manager.full_att_allocator.free_all()
+                model.req_manager.free_all()
+                # release local tensors
+                for var_name, var_value in list(locals().items()):
+                    if isinstance(var_value, torch.Tensor):
+                        del locals()[var_name]
+                torch.cuda.empty_cache()
 
         logger.info(
             f"Capture cudagraph success, batch_size <={self.max_batch_size} "

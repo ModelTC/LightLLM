@@ -91,6 +91,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
         self.first_time_costs = MovingAverage()
         self.per_token_costs = MovingAverage()
+        from lightllm.utils.gc_utils import configure_process_gc
+
+        configure_process_gc(process_label="pd_master")
         return
 
     def get_real_supported_max_req_total_len(self):

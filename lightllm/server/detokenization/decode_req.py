@@ -1,5 +1,6 @@
 import os
 from lightllm.server.core.objs import Req
+from lightllm.utils.gc_utils import untracked_list
 
 
 LIGHTLLM_DECODE_PREFIX_LENGTH = int(os.getenv("LIGHTLLM_DECODE_PREFIX_LENGTH", 5))
@@ -14,7 +15,7 @@ class DecodeReq:
         self.group_req_id = req.group_req_id
         self.req = req
         self.input_len = self.req.input_len
-        self.output_ids = []
+        self.output_ids = untracked_list()
         self.prefix_offset = max(self.input_len - LIGHTLLM_DECODE_PREFIX_LENGTH, 0)
         self.read_offset = self.input_len
         self._cached_prefix_key = None
