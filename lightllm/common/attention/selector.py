@@ -41,13 +41,14 @@ from .backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
 from .backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
 from .backends.mla.triton_decode import TritonMLADecodeBackend
 from .backends.mla.triton_prefill import TritonMLAPrefillBackend
-from .backends.sparse_mla import SparseMLAAttConfig, SWASparseMLAAttConfig
+from .backends.sparse_mla import SparseMLAAttConfig
 from .backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
 from .backends.sparse_mla.fa3_prefill import FA3SparseMLAPrefillBackend
 from .backends.sparse_mla.flashmla_prefill import FlashMLASparsePrefillBackend
 from .backends.sparse_mla.flashmla_decode import FP8SparseMLADecodeBackend
-from .backends.sparse_mla.flashmla_swa_decode import FlashMLASWADecodeBackend
-from .backends.sparse_mla.flashmla_swa_prefill import FlashMLASWAPrefillBackend
+from .backends.cx_swa import CxSWAAttConfig
+from .backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
+from .backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
 from .backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
 from .backends.gdn.native.flashqla_prefill import FlashQLAGDNPrefillBackend
 from .backends.gdn.native.triton_decode import TritonGDNDecodeBackend
@@ -178,21 +179,19 @@ _REGISTRY: dict[type, Family] = {
         prefill_auto_priority=("flashmla_sparse", "flashmla", "fa3"),
         decode_auto_priority=("flashmla_sparse", "fa3", "flashmla"),
     ),
-    SWASparseMLAAttConfig: Family(
-        "sparse_mla",
+    # CxSWA：x 是 compress_ratio。命令行用 cx_swa.prefill / cx_swa.decode。
+    CxSWAAttConfig: Family(
+        "cx_swa",
         {
             "prefill": {
-                "flashmla": (FlashMLASWAPrefillBackend,),
-                "flashmla_sparse": (FlashMLASWAPrefillBackend,),
+                "flashmla": (FlashMLACxSWAPrefillBackend,),
             },
             "decode": {
-                "flashmla": (FlashMLASWADecodeBackend,),
-                "flashmla_sparse": (FlashMLASWADecodeBackend,),
+                "flashmla": (FlashMLACxSWADecodeBackend,),
             },
         },
-        # 两个名字都是同一个类。origin/main 的 flashmla_sparse 排在前面。
-        prefill_auto_priority=("flashmla_sparse", "flashmla"),
-        decode_auto_priority=("flashmla_sparse", "flashmla"),
+        prefill_auto_priority=("flashmla",),
+        decode_auto_priority=("flashmla",),
     ),
     NativeGDNAttConfig: Family(
         "gdn",

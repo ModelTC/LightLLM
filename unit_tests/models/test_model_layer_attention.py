@@ -31,7 +31,7 @@ def make_model(state, backend="fa3", draft=False):
         for phase, implementations in family.backend_paths.items():
             offered.setdefault(f"{family.name}.{phase}", set()).update(implementations)
     att_backend = {}
-    for family in ("gqa", "mla", "sparse_mla"):
+    for family in ("gqa", "mla", "sparse_mla", "cx_swa"):
         for phase in ("prefill", "decode"):
             key = f"{family}.{phase}"
             if backend in offered.get(key, ()):

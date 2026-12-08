@@ -1,4 +1,4 @@
-"""FlashMLA sparse MLA: prefill over bf16 or packed FP8 caches and decode over packed FP8 caches."""
+"""FlashMLA 稀疏 MLA decode。覆盖打包 FP8 cache。"""
 
 from __future__ import annotations
 
@@ -22,23 +22,27 @@ from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_byte
 
 @dataclass(frozen=True)
 class FP8SparseMLADecodeMetadata:
-    """FlashMLA's tile scheduler metadata, filled on the step's first kernel call.
+    """这一步的 FlashMLA scheduler 和 indexer 坐标。"""
 
-    ks, ke, lengths and ragged_mem_index are this step's indexer coordinates.
-    """
-
+    # FlashMLA 的 tile scheduler metadata，这一步第一次 kernel 调用时填好。
     sched_meta: object
+    # 每行 query 在 ragged 布局里可见 key 的起点。
     ks: torch.Tensor
+    # 每行 query 在 ragged 布局里可见 key 的终点。
     ke: torch.Tensor
+    # ke 减 ks。
     lengths: torch.Tensor
+    # 把这些位置映射到 cache 槽。
     ragged_mem_index: torch.Tensor
 
 
 class FP8SparseMLADecodeBackend(
     DecodeAttentionBackend[SparseMLAAttConfig, FP8SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
 ):
-    """direct_decode_topk_bound, when set, bounds the valid entries of every top-k row, which lets small
-    CUDA graph steps over the "fp8_group64_e8m0" cache use a direct Triton kernel."""
+    """direct_decode_topk_bound 有值时，限制每一行 top-k 的有效项数。
+
+    这样小的 CUDA graph 步可以在 "fp8_group64_e8m0" cache 上走直接的 Triton kernel。
+    """
 
     # --- 构造函数 ---
     def __init__(
@@ -54,7 +58,7 @@ class FP8SparseMLADecodeBackend(
             att_config=att_config,
             build_info=build_info,
         )
-        # 2048 pooled entries plus at most three kpool remainder entries fit the direct window.
+        # 2048 个池化项再加上最多三个余数，落在 direct 窗口里。
         topk, kpool = att_config.topk, att_config.kpool
         self.direct_decode_topk_bound = topk + kpool - 1 if (topk, kpool) == (2048, 4) else None
         self._graph_sched_meta: dict[int, object] = {}
@@ -68,7 +72,7 @@ class FP8SparseMLADecodeBackend(
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:
-        """A CUDA graph step keeps the captured scheduler metadata per batch size."""
+        """CUDA graph 步按 batch 大小保留捕获的 scheduler metadata。"""
         import flash_mla
         from lightllm.common.basemodel.infer_struct import GraphMode
 
@@ -97,13 +101,13 @@ class FP8SparseMLADecodeBackend(
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Fill and return out with q_nope's shape; each request has one query row."""
+        """把结果写入 out 并返回。out 与 q_nope 同形状。每个请求一行 query。"""
         import flash_mla
 
         config, q_nope, packed = self.att_config, att_inputs.q_nope, att_inputs.kv_cache
         assert q_nope.shape[1] == config.num_heads and q_nope.dtype == config.dtype, "q does not match the att_config"
         indices = att_inputs.topk_cache_indices
-        # FlashMLA reads indices shaped [rows, 1, topk].
+        # FlashMLA 读的下标形状是 [rows, 1, topk]。
         if indices.ndim == 2:
             indices = indices.unsqueeze(1)
         assert indices.shape[1] == 1, "FlashMLA sparse decode expects one query row per request"
@@ -131,7 +135,7 @@ class FP8SparseMLADecodeBackend(
         else:
             q = torch.cat([q_nope, att_inputs.q_rope], dim=-1).unsqueeze(1).contiguous()
 
-        # One cache slot per page, so the top-k indices address slots directly.
+        # 一页一个 cache 槽，所以 top-k 下标直接指向槽。
         kv = torch.as_strided(
             packed,
             size=(packed.shape[0], 1, 1, packed.shape[-1]),
@@ -143,7 +147,7 @@ class FP8SparseMLADecodeBackend(
             ),
         )
         kernel = flash_mla.flash_mla_with_kvcache
-        # Padded heads or an older FlashMLA leave the result in the kernel's own output.
+        # 头数被补齐，或 FlashMLA 版本较旧时，结果留在 kernel 自己的输出里。
         writes_out = q.shape[2] == heads and supports_flashmla_out(kernel=kernel)
         result, _ = kernel(
             q=q,
@@ -173,7 +177,7 @@ class FP8SparseMLADecodeBackend(
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Run one query row of this AttConfig through FlashMLA sparse decode."""
+        """用这份 AttConfig 跑一行 query 的 FlashMLA 稀疏 decode。"""
         import triton
 
         import flash_mla

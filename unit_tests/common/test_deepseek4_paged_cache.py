@@ -1075,11 +1075,11 @@ def test_swa_index_cuda_graph_reads_updated_private_pages(cache):
     indirect=["cache"],
 )
 def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, dspark):
-    from lightllm.common.attention.backends.sparse_mla import (
-        SWASparseMLAAttConfig,
-        SWASparseMLAAttInputs,
+    from lightllm.common.attention.backends.cx_swa import (
+        CxSWAAttConfig,
+        CxSWAAttInputs,
     )
-    from lightllm.common.attention.backends.sparse_mla.flashmla_swa_decode import FlashMLASWADecodeBackend
+    from lightllm.common.attention.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
     from lightllm.common.basemodel.infer_struct import GraphMode
     from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import (
         build_swa_indices,
@@ -1129,20 +1129,20 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
             build_swa_indices(req_idx, query_positions, requests, indices, lengths, write_slots)
 
     swa_view = requests.swa_state.config
-    att_config = SWASparseMLAAttConfig(
+    att_config = CxSWAAttConfig(
         num_heads=64,
         v_head_dim=512,
         softmax_scale=512 ** -0.5,
         dtype=torch.bfloat16,
         has_sinks=True,
     )
-    impl = FlashMLASWADecodeBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
+    impl = FlashMLACxSWADecodeBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
     # An eager step's scheduler metadata, filled on its first kernel call.
     eager_step = SimpleNamespace(graph_mode=GraphMode.EAGER)
     attn_sink = torch.zeros(64, device="cuda")
 
     def decode(att_state, packed_kv, swa_indices, swa_lengths):
-        inputs = SWASparseMLAAttInputs(
+        inputs = CxSWAAttInputs(
             q=q,
             swa_cache=swa_view.get_attention_view(packed_kv=packed_kv[0]),
             swa_indices=swa_indices,

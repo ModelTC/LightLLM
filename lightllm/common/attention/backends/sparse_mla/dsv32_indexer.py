@@ -1,9 +1,9 @@
-"""DeepSeek V3.2 indexer coordinates shared by every layer of one step.
+"""DeepSeek V3.2 的 indexer 坐标。一步里的各层共用。
 
-ks..ke cover each query row's visible keys in a ragged per-request layout, lengths is ke - ks, and
-the ragged tensor maps those positions to cache slots. Every sparse step that uses this metadata
-has them. Decode writes the slot map into this instance's reused cut, sized for the maximum
-decode rows and sequence length. The manager resets that cursor before each step's metadata.
+ks 到 ke 覆盖每行 query 在按请求 ragged 布局里的可见 key，lengths 是 ke 减 ks。
+ragged 张量把这些位置映射到 cache 槽。用这份 metadata 的稀疏步都带这些坐标。
+decode 把 slot map 写进这个实例的复用切段，大小按最大 decode 行数和序列长度计算。
+manager 在每步建 metadata 之前把游标归零。
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ def build_dsv32_indexer_tensors(
     backend: AttentionBackend,
     infer_state: InferStateInfo,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return (ks, ke, lengths, ragged_mem_index) for this step."""
+    """返回这一步的 (ks, ke, lengths, ragged_mem_index)。"""
     from lightllm.common.basemodel.triton_kernel.gen_nsa_ks_ke import gen_nsa_ks_ke
 
     if infer_state.is_prefill:

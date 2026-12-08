@@ -1,4 +1,4 @@
-"""FlashMLA sparse attention over a sliding-window cache plus an optional compressed cache (DeepSeek V4)."""
+"""FlashMLA CxSWA decode。x 是 compress_ratio，见 cx_swa 包说明。"""
 
 from __future__ import annotations
 
@@ -10,37 +10,32 @@ import torch
 from lightllm.common.attention.backend import (
     AttentionBuildInfo,
     DecodeAttentionBackend,
-    PrefillAttentionBackend,
 )
-from . import SWASparseMLAAttConfig, SWASparseMLAAttInputs
+from . import CxSWAAttConfig, CxSWAAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
 @dataclass(frozen=True)
-class FlashMLASWAPrefillMetadata:
-    """FlashMLA scheduler metadata of the group's compress ratio, filled on the step's first kernel call.
+class FlashMLACxSWADecodeMetadata:
+    """这一组 compress ratio 的 FlashMLA scheduler metadata。"""
 
-    A step being captured also carries a second one, so warm-up runs do not fill it and its planning
-    kernels are recorded in the graph to run again on every replay.
-    """
-
+    # 第一次 kernel 调用时填好。
     sched_meta: object
+    # 正在捕获的步再带一份。预热不填它，plan kernel 记进图里，每次回放再跑。
     capture_sched_meta: Optional[object] = None
 
 
-class FlashMLASWAPrefillBackend(
-    PrefillAttentionBackend[SWASparseMLAAttConfig, FlashMLASWAPrefillMetadata, SWASparseMLAAttInputs]
-):
+class FlashMLACxSWADecodeBackend(DecodeAttentionBackend[CxSWAAttConfig, FlashMLACxSWADecodeMetadata, CxSWAAttInputs]):
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASWAPrefillMetadata:
-        """Prepare scheduler objects whose GPU planning runs at the first kernel call."""
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLACxSWADecodeMetadata:
+        """准备 scheduler 对象。GPU 上的 plan 在第一次 kernel 调用时跑。"""
         import flash_mla
         from lightllm.common.basemodel.infer_struct import GraphMode
 
         will_capture = infer_state.graph_mode is GraphMode.CAPTURE
-        return FlashMLASWAPrefillMetadata(
+        return FlashMLACxSWADecodeMetadata(
             sched_meta=flash_mla.get_mla_metadata()[0],
             capture_sched_meta=flash_mla.get_mla_metadata()[0] if will_capture else None,
         )
@@ -48,13 +43,13 @@ class FlashMLASWAPrefillBackend(
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: FlashMLASWAPrefillMetadata,
-        att_inputs: SWASparseMLAAttInputs,
+        att_metadata: FlashMLACxSWADecodeMetadata,
+        att_inputs: CxSWAAttInputs,
         *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Fill and return out [rows, num_heads, v_head_dim], written by FlashMLA in place."""
+        """把结果写入 out 并返回。形状 [rows, num_heads, v_head_dim]，由 FlashMLA 原地写入。"""
         import flash_mla
 
         att_config = self.att_config
@@ -90,14 +85,14 @@ class FlashMLASWAPrefillBackend(
     def check_runtime_available(
         cls,
         role: str,
-        att_config: SWASparseMLAAttConfig,
+        att_config: CxSWAAttConfig,
         build_info: AttentionBuildInfo,
     ) -> None:
-        """Run one query row of this AttConfig through FlashMLA sliding-window sparse attention."""
+        """用这份 AttConfig 跑一行 query 的 FlashMLA 滑窗稀疏 attention。"""
         import flash_mla
 
         heads, rank = att_config.num_heads, att_config.v_head_dim
-        # One FP8/E8M0 page: token data, then one E8M0 scale byte-group per token.
+        # 一页 FP8/E8M0：先是 token 数据，每个 token 再跟一组 E8M0 scale 字节。
         page_tokens, data_bytes, kv_bytes = 128, 576, 584
         packed_bytes = ((page_tokens * kv_bytes + data_bytes - 1) // data_bytes) * data_bytes
         packed = torch.zeros(1, packed_bytes, dtype=torch.uint8, device="cuda")
@@ -120,8 +115,8 @@ class FlashMLASWAPrefillBackend(
 
         cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
             SimpleNamespace(),
-            FlashMLASWAPrefillMetadata(sched_meta=flash_mla.get_mla_metadata()[0]),
-            SWASparseMLAAttInputs(
+            FlashMLACxSWADecodeMetadata(sched_meta=flash_mla.get_mla_metadata()[0]),
+            CxSWAAttInputs(
                 q=torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda"),
                 swa_cache=swa_cache,
                 swa_indices=indices,

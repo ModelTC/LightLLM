@@ -13,9 +13,9 @@ flash_mla = pytest.importorskip("flash_mla")
 from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_state import (
     FP8E8M0SlidingWindowConfig,
 )
-from lightllm.common.attention.backends.sparse_mla import SWASparseMLAAttConfig
-from lightllm.common.attention.backends.sparse_mla.flashmla_swa_decode import FlashMLASWADecodeBackend
-from lightllm.common.attention.backends.sparse_mla.flashmla_swa_prefill import FlashMLASWAPrefillBackend
+from lightllm.common.attention.backends.cx_swa import CxSWAAttConfig
+from lightllm.common.attention.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
+from lightllm.common.attention.backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
 from unit_tests.common.attention.build_info import build_info
 from lightllm.common.attention.manager import AttentionBackendManager
@@ -56,7 +56,7 @@ class BlockVllm(importlib.abc.MetaPathFinder):
             raise ModuleNotFoundError('vllm deliberately unavailable')
 
 sys.meta_path.insert(0, BlockVllm())
-from lightllm.common.attention.backends.sparse_mla import flashmla_swa_prefill
+from lightllm.common.attention.backends.cx_swa import flashmla_prefill
 import flash_mla
 assert not any(name == 'vllm' or name.startswith('vllm.') for name in sys.modules)
 """
@@ -173,7 +173,7 @@ def _case(heads, ratio):
     layer.alloc_tensor = lambda shape, dtype=None, device=None, **_: torch.empty(shape, dtype=dtype, device=device)
     layer.swa_cache_config = create_swa_config(model_config, (0, 1, 2))
     layer.compressed_cache_config = config.create_compressed_config(compress_ratio=ratio) if ratio else None
-    att_config = SWASparseMLAAttConfig(
+    att_config = CxSWAAttConfig(
         num_heads=padded_heads,
         v_head_dim=512,
         softmax_scale=layer.softmax_scale,
@@ -182,13 +182,13 @@ def _case(heads, ratio):
         has_sinks=True,
     )
     backends = {
-        "prefill": FlashMLASWAPrefillBackend(
+        "prefill": FlashMLACxSWAPrefillBackend(
             role="main",
             att_config=att_config,
             build_info=build_info(),
             microbatch_index=0,
         ),
-        "decode": FlashMLASWADecodeBackend(
+        "decode": FlashMLACxSWADecodeBackend(
             role="main",
             att_config=att_config,
             build_info=build_info(),

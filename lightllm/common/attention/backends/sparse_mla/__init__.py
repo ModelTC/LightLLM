@@ -1,8 +1,8 @@
-"""Sparse MLA: absorbed MLA attention over the latent cache, restricted to each query's top-k cache slots.
+"""稀疏 MLA。在 latent cache 上做吸收后的 MLA，每条 query 只读 indexer 选出的 top-k 个槽。
 
-The indexer that selects the slots belongs to the model; this family takes its resolved indices.
-The indexer coordinates ks, ke, lengths and the ragged slot map are written on each sparse step's
-metadata. DeepSeek V3.2's indexer reads them. GLM-5's own nsa_metadata stays on its InferStateInfo.
+选出槽的 indexer 属于模型，这一族只接收已经解析好的下标。
+ks、ke、lengths 和 ragged slot map 写在每步稀疏 metadata 上，DeepSeek V3.2 的 indexer 读它们。
+GLM-5 自己的 nsa_metadata 仍放在 InferStateInfo 上。
 """
 
 from dataclasses import dataclass
@@ -12,34 +12,34 @@ import torch
 
 from .. import require_positive
 
+# 支持的 KV cache 格式。
 KV_CACHE_FORMATS = ("bf16", "fp8_ds_mla", "fp8_group64_e8m0")
 
 
 @dataclass(frozen=True)
 class SparseMLAAttConfig:
-    """Static configuration of sparse MLA attention over the compressed latent cache.
+    """稀疏 MLA 的静态配置。attention 读压缩后的 latent cache。头数按本 rank 计。"""
 
-    Head counts are per rank. Queries carry kv_lora_rank latent plus qk_rope_head_dim rotary
-    channels, like each cache row; the latent part supplies values. qk_rope_head_dim is 0 for NoPE
-    models (GLM-5). kv_cache_format is "bf16" (one [kv_lora_rank + qk_rope_head_dim] row per slot),
-    "fp8_ds_mla" (DeepSeek V3.2's packed FP8 rows with fp32 scales per 128 channels and a bf16
-    rotary part) or "fp8_group64_e8m0" (GLM-5's packed NoPE rows with E8M0 scales per 64 channels
-    followed by indexer fields).
-
-    topk is the indexer's selection width, the number of cache slots a query reads at most; None
-    when its implementations do not need it. An indexer that scores pools of kpool keys
-    selects whole pools within the top-k width plus the newest, partial pool. causal=False lets each
-    query see all of its selected keys, as GLM-5's indexer already restricts them to visible keys.
-    """
-
+    # 本 rank 的 query 头数。
     num_heads: int
+    # cache 行和吸收后 query 里的 latent 通道数。latent 同时作为 value。
     kv_lora_rank: int
+    # 旋转通道数。NoPE 模型（GLM-5）为 0。
     qk_rope_head_dim: int
+    # softmax 的缩放系数。
     softmax_scale: float
+    # 这一路 attention 的计算 dtype。
     dtype: torch.dtype
+    # cache 格式。"bf16" 每个槽一行 [kv_lora_rank + qk_rope_head_dim]。
+    # "fp8_ds_mla" 是 DeepSeek V3.2 的打包 FP8，每 128 通道一个 fp32 scale，旋转部分是 bf16。
+    # "fp8_group64_e8m0" 是 GLM-5 的打包 NoPE，每 64 通道一个 E8M0 scale，后面跟着 indexer 字段。
     kv_cache_format: str = "bf16"
+    # indexer 最多选出的 cache 槽数。实现不需要时为空。
     topk: Optional[int] = None
+    # indexer 打分时每池的 key 数。选出 top-k 宽度内的整池，再加上最新的不满一池。
     kpool: int = 1
+    # 为真时，每条 query 只看自己选中且位置上可见的 key。
+    # 为假时，能看到自己全部被选中的 key。GLM-5 的 indexer 已经把它们限制在可见 key 里。
     causal: bool = True
 
     def __post_init__(self) -> None:
@@ -54,74 +54,35 @@ class SparseMLAAttConfig:
 
 @dataclass(frozen=True)
 class SparseMLAPrefillAttInputs:
-    """Prefill operands of one sparse MLA attention.
+    """一次稀疏 MLA prefill 的张量。"""
 
-    q is [query_tokens, num_heads, kv_lora_rank + qk_rope_head_dim]. topk_cache_indices is
-    [query_tokens, topk] physical cache slots, -1 for unused entries. FP8 prefill also takes
-    current_kv [new_tokens, 1, kv_lora_rank + qk_rope_head_dim] in full precision.
-
-    For "fp8_ds_mla", topk_ragged_indices addresses the concatenated request keys, including cached
-    prefixes. For "fp8_group64_e8m0", topk_token_positions is relative to each request; q_kv_start_loc
-    gives each query's request start in the concatenated keys. These coordinates are not interchangeable.
-    """
-
+    # query，形状 [query_tokens, num_heads, kv_lora_rank + qk_rope_head_dim]。
     q: torch.Tensor
+    # 借来的 latent cache。
     kv_cache: torch.Tensor
+    # 物理 cache 槽，形状 [query_tokens, topk]。不用的位置是 -1。
     topk_cache_indices: torch.Tensor
+    # "fp8_ds_mla" 用。指向拼接后的请求 key，包含已缓存前缀。不能和 topk_token_positions 互换。
     topk_ragged_indices: Optional[torch.Tensor] = None
+    # "fp8_group64_e8m0" 用。相对每个请求的位置。
     topk_token_positions: Optional[torch.Tensor] = None
+    # FP8 prefill 这一步新写入的全精度 KV，形状 [new_tokens, 1, kv_lora_rank + qk_rope_head_dim]。
     current_kv: Optional[torch.Tensor] = None
+    # 每条 query 所属请求在拼接 key 里的起点。
     q_kv_start_loc: Optional[torch.Tensor] = None
+    # FA3 FP8 prefill 预留的工作区。
     fp8_workspace: Optional[dict[str, torch.Tensor]] = None
 
 
 @dataclass(frozen=True)
 class SparseMLADecodeAttInputs:
-    """Decode operands of one sparse MLA attention: q_nope [rows, num_heads, kv_lora_rank], q_rope [rows, num_heads,
-    qk_rope_head_dim], the cache and topk_cache_indices [rows, topk] cache slots (-1 unused)."""
+    """一次稀疏 MLA decode 的张量。"""
 
+    # latent query，形状 [rows, num_heads, kv_lora_rank]。
     q_nope: torch.Tensor
+    # 旋转 query，形状 [rows, num_heads, qk_rope_head_dim]。
     q_rope: torch.Tensor
+    # 借来的 latent cache。
     kv_cache: torch.Tensor
+    # 选中的 cache 槽，形状 [rows, topk]。不用的位置是 -1。
     topk_cache_indices: torch.Tensor
-
-
-@dataclass(frozen=True)
-class SWASparseMLAAttConfig:
-    """Static configuration of sparse MLA over a sliding-window cache plus an optional compressed cache
-    (DeepSeek V4).
-
-    num_heads is the per-rank head count padded to FlashMLA's 64-head tiles. Each query attends to
-    its selected sliding-window rows and, when compress_ratio is not 0, to selected rows of the cache
-    that compresses every compress_ratio tokens into one. has_sinks adds a learned sink logit per
-    head.
-    """
-
-    num_heads: int
-    v_head_dim: int
-    softmax_scale: float
-    dtype: torch.dtype
-    compress_ratio: int = 0
-    has_sinks: bool = False
-
-    def __post_init__(self) -> None:
-        require_positive(self, "num_heads", "v_head_dim")
-        if self.compress_ratio < 0:
-            raise ValueError(f"compress_ratio must be >= 0, got {self.compress_ratio}")
-
-
-@dataclass(frozen=True)
-class SWASparseMLAAttInputs:
-    """Operands of one sliding-window sparse MLA attention: q [rows, num_heads, head_dim], FlashMLA
-    attention views of the packed FP8 sliding-window cache and of the compressed cache (None without
-    compression), per-row selected indices with their valid lengths for each cache, and sink_logits
-    [num_heads] when this attention has sinks."""
-
-    q: torch.Tensor
-    swa_cache: torch.Tensor
-    swa_indices: torch.Tensor
-    swa_lengths: torch.Tensor
-    compressed_cache: Optional[torch.Tensor] = None
-    compressed_indices: Optional[torch.Tensor] = None
-    compressed_lengths: Optional[torch.Tensor] = None
-    sink_logits: Optional[torch.Tensor] = None

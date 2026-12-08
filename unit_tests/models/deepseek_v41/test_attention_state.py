@@ -46,7 +46,7 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(
     args = StartArgs(
         llm_kv_type="fp8kv_dsa",
         page_size=256,
-        att_backend={"sparse_mla.prefill": "flashmla", "sparse_mla.decode": "flashmla"},
+        att_backend={"cx_swa.prefill": "flashmla", "cx_swa.decode": "flashmla"},
     )
     monkeypatch.setattr("lightllm.models.deepseek_v4.model.get_env_start_args", lambda: args)
     layers = tuple(range(config["num_hidden_layers"]))

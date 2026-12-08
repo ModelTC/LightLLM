@@ -2,7 +2,7 @@ import torch
 import triton
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.attention.manager import LayerAttentionConfig
-from lightllm.common.attention.backends.sparse_mla import SWASparseMLAAttConfig, SWASparseMLAAttInputs
+from lightllm.common.attention.backends.cx_swa import CxSWAAttConfig, CxSWAAttInputs
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, hc_pre_norm
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import use_sm100_mega_moe
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
@@ -69,7 +69,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self._init_compress_and_index()
 
     def attention_config(self, model) -> LayerAttentionConfig:
-        config = SWASparseMLAAttConfig(
+        config = CxSWAAttConfig(
             num_heads=self.flashmla_q_head_num_,
             v_head_dim=self.v_head_dim,
             softmax_scale=self.softmax_scale,
@@ -558,7 +558,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         compressed_cache = None
         if compressed_packed is not None:
             compressed_cache = self.compressed_cache_config.get_attention_view(packed_kv=compressed_packed)
-        return SWASparseMLAAttInputs(
+        return CxSWAAttInputs(
             q=q,
             swa_cache=self.swa_cache_config.get_attention_view(packed_kv=swa_packed),
             swa_indices=meta["swa_indices"],

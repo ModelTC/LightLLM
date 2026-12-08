@@ -1,4 +1,4 @@
-"""FlashMLA sparse MLA: prefill over bf16 or packed FP8 caches and decode over packed FP8 caches."""
+"""FlashMLA 稀疏 MLA prefill。覆盖 bf16 或打包 FP8 cache。"""
 
 from __future__ import annotations
 
@@ -23,17 +23,19 @@ from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_byte
 
 @dataclass(frozen=True)
 class FlashMLASparsePrefillMetadata:
-    """mem_index holds the cache slots of the step's new tokens; has_cached_prefix says whether any
-    request reads keys from earlier steps.
+    """这一步新 token 的槽，以及 indexer 坐标。"""
 
-    ks, ke, lengths and ragged_mem_index are this step's indexer coordinates.
-    """
-
+    # 这一步新 token 的 cache 槽。
     mem_index: Optional[torch.Tensor]
+    # 是否有请求要读更早步骤的 key。
     has_cached_prefix: bool
+    # 每行 query 在 ragged 布局里可见 key 的起点。
     ks: torch.Tensor
+    # 每行 query 在 ragged 布局里可见 key 的终点。
     ke: torch.Tensor
+    # ke 减 ks。
     lengths: torch.Tensor
+    # 把这些位置映射到 cache 槽。
     ragged_mem_index: torch.Tensor
 
 
@@ -70,10 +72,10 @@ class FlashMLASparsePrefillBackend(
         out: Optional[torch.Tensor] = None,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Return [query_tokens, num_heads, kv_lora_rank], filling out if supplied.
+        """返回 [query_tokens, num_heads, kv_lora_rank]。调用方给了 out 就写入它。
 
-        A packed FP8 cache is not read directly: the step's own keys come from current_kv and, when
-        some request has a cached prefix, the selected history is dequantized next to them.
+        打包 FP8 cache 不直接读：这一步自己的 key 来自 current_kv。
+        有请求带缓存前缀时，选出的历史反量化后接在旁边。
         """
         config, q = self.att_config, att_inputs.q
         assert q.shape[1] == config.num_heads and q.dtype == config.dtype, "q does not match the att_config"
@@ -83,10 +85,10 @@ class FlashMLASparsePrefillBackend(
             if out is None:
                 out = alloc_func(output_shape, dtype=q.dtype, device=q.device)
             indices = att_inputs.topk_cache_indices
-            # FlashMLA reads indices shaped [rows, 1, topk].
+            # FlashMLA 读的下标形状是 [rows, 1, topk]。
             if indices.ndim == 2:
                 indices = indices.unsqueeze(1)
-            # Write the caller's out directly, or bound the legacy kernel's temporary storage to 128 query rows.
+            # 直接写入调用方的 out。旧 kernel 自己分配输出时，临时存储按 128 行 query 封顶。
             if q.shape[0] == 0:
                 return out
             heads = q.shape[1]
@@ -171,7 +173,7 @@ class FlashMLASparsePrefillBackend(
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Run two query tokens with no cached prefix through this AttConfig's FlashMLA sparse prefill."""
+        """用这份 AttConfig 跑两个没有缓存前缀的 query token，走 FlashMLA 稀疏 prefill。"""
         tokens, heads, rank, rope = (
             2,
             att_config.num_heads,

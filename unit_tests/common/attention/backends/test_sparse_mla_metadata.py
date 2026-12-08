@@ -7,12 +7,10 @@ import pytest
 import torch
 
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention.backends.sparse_mla import (
-    SparseMLAAttConfig,
-    SWASparseMLAAttConfig,
-)
+from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
 from lightllm.common.attention.backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
-from lightllm.common.attention.backends.sparse_mla.flashmla_swa_decode import FlashMLASWADecodeBackend
+from lightllm.common.attention.backends.cx_swa import CxSWAAttConfig
+from lightllm.common.attention.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
 from unit_tests.common.attention.build_info import build_info
 
@@ -20,20 +18,20 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 TOPK = 2048
 
 
-def test_flashmla_swa_allocates_separate_metadata_only_for_capture(monkeypatch):
+def test_cx_swa_allocates_separate_metadata_only_for_capture(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "flash_mla",
         SimpleNamespace(get_mla_metadata=lambda: (object(), None)),
     )
-    config = SWASparseMLAAttConfig(
+    config = CxSWAAttConfig(
         num_heads=64,
         v_head_dim=512,
         softmax_scale=0.1,
         dtype=torch.bfloat16,
         compress_ratio=4,
     )
-    backend = FlashMLASWADecodeBackend(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
+    backend = FlashMLACxSWADecodeBackend(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
     for mode in (GraphMode.EAGER, GraphMode.CAPTURE, GraphMode.REPLAY):
         state = backend.create_att_metadata(SimpleNamespace(graph_mode=mode))
         if mode is GraphMode.CAPTURE:

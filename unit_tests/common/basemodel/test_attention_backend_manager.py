@@ -31,7 +31,7 @@ def attention_backends(prefill: str, decode: str | None = None, *, linear: str |
         for phase, implementations in family.backend_paths.items():
             offered.setdefault(f"{family.name}.{phase}", set()).update(implementations)
     names = {}
-    for family_name in ("gqa", "mla", "sparse_mla"):
+    for family_name in ("gqa", "mla", "sparse_mla", "cx_swa"):
         for phase, name in (("prefill", prefill), ("decode", decode_name)):
             key = f"{family_name}.{phase}"
             if name in offered.get(key, ()):

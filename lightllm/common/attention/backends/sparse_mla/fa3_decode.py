@@ -1,8 +1,4 @@
-"""FA3 sparse MLA: the top-k cache slots serve as a one-token-per-page page table.
-
-Decode covers bf16 caches, with or without rotary channels; prefill covers GLM-5's packed FP8 cache,
-which it dequantizes chunk by chunk.
-"""
+"""FA3 稀疏 MLA decode。top-k 槽当作每页一个 token 的页表。覆盖带或不带旋转通道的 bf16 cache。"""
 
 from __future__ import annotations
 
@@ -25,26 +21,30 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class FA3SparseMLADecodeMetadata:
-    """nsa_cache_seqlens is the number of selected slots each request reads, shape [batch].
-    b1_cu_nsa_seq_len is its int32 prefix sum, shape [batch + 1], and b1_cu_q_seq_len the query offsets.
+    """这一步每个请求读到的选中槽，以及 indexer 坐标。"""
 
-    ks, ke, lengths and ragged_mem_index are this step's indexer coordinates.
-    """
-
+    # 每个请求读到的选中槽数，形状 [batch]。
     nsa_cache_seqlens: torch.Tensor
+    # query 的 int32 累积起点，形状 [batch + 1]。
     b1_cu_q_seq_len: torch.Tensor
+    # nsa_cache_seqlens 的 int32 前缀和，形状 [batch + 1]。
     b1_cu_nsa_seq_len: torch.Tensor
+    # 这一步最长的 query。
     max_q_seq_len: int
+    # 每行 query 在 ragged 布局里可见 key 的起点。
     ks: torch.Tensor
+    # 每行 query 在 ragged 布局里可见 key 的终点。
     ke: torch.Tensor
+    # ke 减 ks。
     lengths: torch.Tensor
+    # 把这些位置映射到 cache 槽。
     ragged_mem_index: torch.Tensor
 
 
 class FA3SparseMLADecodeBackend(
     DecodeAttentionBackend[SparseMLAAttConfig, FA3SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
 ):
-    """The AttConfig's causal is the kernel's mask mode, which does not change one-row decode."""
+    """AttConfig.causal 是 kernel 的 mask 模式。一行 decode 不受它影响。"""
 
     # --- 构造函数 ---
     def __init__(
@@ -70,9 +70,7 @@ class FA3SparseMLADecodeBackend(
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:
-        """An indexer that scores pools of kpool keys selects whole pools within the top-k width plus the
-        newest partial pool.
-        """
+        """按 kpool 打分的 indexer 会在 top-k 宽度内选整池，再加上最新的不满一池。"""
         lengths, topk, kpool = (
             infer_state.b_seq_len,
             self.att_config.topk,
@@ -107,7 +105,7 @@ class FA3SparseMLADecodeBackend(
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Fill and return out with q_nope's shape."""
+        """把结果写入 out 并返回。out 与 q_nope 同形状。"""
         from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
         config, q_nope = self.att_config, att_inputs.q_nope
@@ -128,7 +126,7 @@ class FA3SparseMLADecodeBackend(
             out=out,
         )
         if rope == 0:
-            # NoPE: only_qv attends with the latent query and cache alone.
+            # NoPE：only_qv 只用 latent query 和 cache。
             flash_attn_with_kvcache(
                 q=None,
                 qv=q_nope,
@@ -160,7 +158,7 @@ class FA3SparseMLADecodeBackend(
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Run one query row of this AttConfig through FA3 sparse MLA decode."""
+        """用这份 AttConfig 跑一行 query 的 FA3 稀疏 MLA decode。"""
         from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
         heads, rank, rope = (

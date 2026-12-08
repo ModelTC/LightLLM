@@ -51,7 +51,7 @@ def _check_replay_inputs(q, k, v, reqs, cu_seqlens) -> None:
     assert cu_seqlens.numel() == reqs.numel() + 1, "cu_seqlens must cover every request"
 
 
-def rebuild_inputs(state, linear_layer_idx, q, k, v, a, b, a_log, bias, reqs, cu_seqlens, run_config=None, out=None):
+def rebuild_inputs(state, linear_layer_idx, q, k, v, a, b, a_log, bias, reqs, cu_seqlens, out=None, run_config=None):
     """为一层 scratch 和同形状激活分配调优输入。不复制服务状态池，也不写调用方的 out。"""
     del linear_layer_idx, reqs, run_config, out
     tokens, run_count = get_run_key(q, cu_seqlens)
@@ -129,8 +129,8 @@ def replay(
     bias: torch.Tensor,
     reqs: torch.Tensor,
     cu_seqlens: torch.Tensor,
-    run_config: dict[str, int] | None = None,
     out: torch.Tensor | None = None,
+    run_config: dict[str, int] | None = None,
 ) -> torch.Tensor:
     """执行一层 GDN replay decode。Kernel 接收这一层的 SSM 和 history；state 提供共用的 cursor 与配置。
 

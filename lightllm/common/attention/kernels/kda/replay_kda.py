@@ -86,8 +86,8 @@ def rebuild_inputs(
     state_verify_width: int,
     state_compute_mode: str,
     state_gate_lower_bound: float,
-    run_config: dict[str, int] | None = None,
     out: torch.Tensor | None = None,
+    run_config: dict[str, int] | None = None,
 ) -> tuple[tuple, dict[str, object]]:
     """为一层 scratch 和同形状激活分配调优输入。不复制服务状态池，也不写调用方的 out。"""
     del state_cursors, reqs, run_config, out
@@ -172,8 +172,8 @@ def replay(
     state_verify_width: int,
     state_compute_mode: str,
     state_gate_lower_bound: float,
-    run_config: dict[str, int] | None = None,
     out: torch.Tensor | None = None,
+    run_config: dict[str, int] | None = None,
 ) -> torch.Tensor:
     """执行一层 KDA replay decode。
 

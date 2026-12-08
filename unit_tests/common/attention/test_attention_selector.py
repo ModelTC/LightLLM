@@ -511,15 +511,15 @@ def test_att_backend_names_each_family_and_phase():
 
 
 @pytest.mark.parametrize("phase", selector.PHASES)
-def test_swa_sparse_mla_accepts_explicit_flashmla_and_the_legacy_alias(phase):
-    from lightllm.common.attention.backends.sparse_mla import SWASparseMLAAttConfig
+def test_cx_swa_accepts_only_flashmla(phase):
+    from lightllm.common.attention.backends.cx_swa import CxSWAAttConfig
 
-    config = SWASparseMLAAttConfig(64, 512, 0.1, torch.bfloat16)
-    explicit = select_backend(config, phase, "flashmla", build_info=build_info(), microbatch_index=0)
-    legacy = select_backend(config, phase, "flashmla_sparse", build_info=build_info(), microbatch_index=0)
-    assert type(explicit) is type(legacy)
-    with pytest.raises(ValueError, match="not available"):
-        select_backend(config, phase, "fa3", build_info=build_info(), microbatch_index=0)
+    config = CxSWAAttConfig(64, 512, 0.1, torch.bfloat16)
+    selected = select_backend(config, phase, "flashmla", build_info=build_info(), microbatch_index=0)
+    assert type(selected).__name__.startswith("FlashMLACxSWA")
+    for name in ("flashmla_sparse", "fa3"):
+        with pytest.raises(ValueError, match="not available"):
+            select_backend(config, phase, name, build_info=build_info(), microbatch_index=0)
 
 
 def test_att_backend_overrides_come_from_the_registry():
@@ -546,7 +546,7 @@ def test_att_backend_overrides_come_from_the_registry():
     assert message.startswith("unknown attention backend key 'gqa'; choose from ")
     assert set(message.split("choose from ", 1)[1].split(", ")) == {
         f"{family}.{phase}"
-        for family in ("gqa_noquant", "gqa_intxkv", "gqa_fp8kv", "mla", "sparse_mla", "gdn", "kda")
+        for family in ("gqa_noquant", "gqa_intxkv", "gqa_fp8kv", "mla", "sparse_mla", "cx_swa", "gdn", "kda")
         for phase in selector.PHASES
     }
 

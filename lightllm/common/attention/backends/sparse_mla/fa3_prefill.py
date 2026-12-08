@@ -1,8 +1,4 @@
-"""FA3 sparse MLA: the top-k cache slots serve as a one-token-per-page page table.
-
-Decode covers bf16 caches, with or without rotary channels; prefill covers GLM-5's packed FP8 cache,
-which it dequantizes chunk by chunk.
-"""
+"""FA3 稀疏 MLA prefill。top-k 槽当作每页一个 token 的页表。覆盖 GLM-5 的打包 FP8 cache，按块反量化。"""
 
 from __future__ import annotations
 
@@ -25,14 +21,17 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class FA3SparseMLAPrefillMetadata:
-    """The step's requests: request i's keys start at b1_cu_kv_seq_len[i] of the step's ragged key layout and
-    its queries at b1_cu_q_seq_len[i]; total_token_num is the number of keys over all requests.
-    """
+    """这一步的请求。请求 i 的 key 从 b1_cu_kv_seq_len[i] 开始，query 从 b1_cu_q_seq_len[i] 开始。"""
 
+    # 请求编号到物理 token 槽的表。
     req_to_token_indexs: torch.Tensor
+    # 这一步每个请求的编号，形状 [batch]。
     b_req_idx: torch.Tensor
+    # 所有请求的 key 总数。
     total_token_num: int
+    # 请求 i 的 key 在这一步 ragged 布局里的起点，形状 [batch + 1]。
     b1_cu_kv_seq_len: torch.Tensor
+    # query 的 int32 累积起点，形状 [batch + 1]。
     b1_cu_q_seq_len: torch.Tensor
 
 
@@ -59,10 +58,10 @@ class FA3SparseMLAPrefillBackend(
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Fill and return out [query_tokens, num_heads, kv_lora_rank].
+        """把结果写入 out 并返回。形状 [query_tokens, num_heads, kv_lora_rank]。
 
-        The step's keys (cached history dequantized next to current_kv) are gathered in chunks into
-        the workspace; each chunk's partial attention merges into the output in FP32.
+        这一步的 key（已缓存历史反量化后接在 current_kv 旁边）按块收进 workspace。
+        每块的部分 attention 在 FP32 里合并进输出。
         """
         import triton
         from sgl_kernel.flash_attn import flash_attn_with_kvcache
@@ -85,7 +84,7 @@ class FA3SparseMLAPrefillBackend(
         assert q_token_num <= buffers["chunk_cache_seqlens"].numel()
         assert topk_size <= buffers["chunk_topk_indices"].shape[1]
 
-        # The workspace, viewed at this step's sizes.
+        # 按这一步的尺寸查看 workspace。
         gathered_kv = buffers["gathered_kv"]
         chunk_topk_indices = buffers["chunk_topk_indices"].view(-1)[: q_token_num * topk_size]
         chunk_topk_indices = chunk_topk_indices.view(q_token_num, topk_size)
@@ -101,7 +100,7 @@ class FA3SparseMLAPrefillBackend(
         if not has_history and current_kv.stride(-1) != 1:
             current_kv = current_kv.contiguous()
         gather_chunk_size = min(gathered_kv.shape[0], total_token_num)
-        # One chunk writes out directly; several merge their outputs in FP32 first.
+        # 只有一块时直接写入 out；多块先在 FP32 里合并。
         single_chunk = gather_chunk_size >= total_token_num
 
         output = softmax_lse = None
@@ -129,7 +128,7 @@ class FA3SparseMLAPrefillBackend(
                 )
                 chunk_kv = gathered_kv[:chunk_token_num].view(-1, 1, 1, 512)
             else:
-                # The step's own keys already form the complete request layout.
+                # 这一步自己的 key 已经构成完整的请求布局。
                 chunk_kv = current_kv[chunk_start : chunk_start + chunk_token_num].view(-1, 1, 1, 512)
             _compact_topk_indices_kernel[(q_token_num,)](
                 topk_token_positions,
@@ -144,7 +143,7 @@ class FA3SparseMLAPrefillBackend(
                 BLOCK=triton.next_power_of_2(topk_size),
             )
             chunk_output, chunk_softmax_lse, *_ = flash_attn_with_kvcache(
-                # only_qv ignores Q/K; these views avoid allocating placeholder tensors.
+                # only_qv 忽略 Q/K。这些 view 避免再分配占位张量。
                 q=q[..., :64],
                 k_cache=chunk_kv[..., :64],
                 qv=q,
@@ -163,7 +162,7 @@ class FA3SparseMLAPrefillBackend(
             if chunk_start == 0:
                 output, softmax_lse = chunk_output, chunk_softmax_lse
             else:
-                # Keep the online reduction in FP32 across all remaining chunks.
+                # 后面各块的在线归约保持在 FP32。
                 output = output.float()
                 _merge_att_output_kernel[(q_token_num, triton.cdiv(q_head_num, 4))](
                     output,
@@ -192,7 +191,7 @@ class FA3SparseMLAPrefillBackend(
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Run one request with no cached prefix through FA3 sparse MLA prefill."""
+        """用这份 AttConfig 跑一个没有缓存前缀的请求，走 FA3 稀疏 MLA prefill。"""
         tokens, heads, rank = 2, att_config.num_heads, att_config.kv_lora_rank
         topk = att_config.topk or 4
         q = torch.randn(tokens, heads, rank, dtype=att_config.dtype, device="cuda")
