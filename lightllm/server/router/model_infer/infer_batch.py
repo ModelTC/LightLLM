@@ -690,10 +690,13 @@ class InferReq:
         self.shm_req.link_logprobs_shm_array()
         self.sampling_param: InferSamplingParams = InferSamplingParams(self.shm_req, self.vocab_size)
         self.output_constraint: Optional[ConstraintState] = None
+        self._output_constraint_future = None
         state_factory = g_infer_context.output_constraint_state_factory
         # 只为归属当前 DP 组的生成请求创建约束状态；跨 DP 缓存共享的临时请求保持 None。
         if state_factory is not None and self.dp_rank_in_node == g_infer_context.backend.dp_rank_in_node:
-            self.output_constraint = state_factory.create_state(self.shm_req, self.sampling_param)
+            self.output_constraint, self._output_constraint_future = state_factory.submit_create_state(
+                self.shm_req, self.sampling_param
+            )
 
         # 更新 pd 分离模式下， prefill 节点需要开始传输的起始位置
         if self.sampling_param.pd_decode_node is not None:
@@ -726,6 +729,21 @@ class InferReq:
             self.hybrid_len_to_big_page_id = SortedDict()
 
         return
+
+    def is_output_constraint_ready(self) -> bool:
+        """Non-blocking poll for async XGrammar deserialization; attaches ConstraintState once done."""
+        fut = getattr(self, "_output_constraint_future", None)
+        if fut is None:
+            return True
+        if not fut.done():
+            return False
+        self._output_constraint_future = None
+        try:
+            self.output_constraint = fut.result()
+        except Exception as exc:
+            logger.exception("Failed to initialize output grammar asynchronously")
+            self.output_constraint = ConstraintState(matcher=None, in_reasoning=False, error=str(exc))
+        return True
 
     def _match_radix_cache(self):
         assert (

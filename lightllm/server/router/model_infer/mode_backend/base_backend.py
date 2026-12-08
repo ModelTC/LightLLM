@@ -697,32 +697,36 @@ class ModeBackend:
                                 pd_task_num_chk = getattr(req, "pd_task_num", 0)
                                 if pd_task_num_chk > 0 and req.pd_task_success_num < pd_task_num_chk:
                                     req._pd_out_of_order_att_state = True
-                            pending_first = getattr(req, "_pending_first_gen_token", None)
-                            if pending_first is not None:
-                                pd_task_num = getattr(req, "pd_task_num", 0)
-                                pd_task_failed_num = getattr(req, "pd_task_failed_num", 0)
-                                if pd_task_num <= 0 or (
-                                    req.pd_task_success_num == pd_task_num and pd_task_failed_num == 0
-                                ):
-                                    first_gen_token_id, first_gen_token_logprob = pending_first
-                                    req._pending_first_gen_token = None
-                                    assert req.cur_output_len == 0
-                                    req.cur_output_len += 1
-                                    req_to_next_token_ids = (
-                                        self.model.req_manager.req_sampling_params_manager.req_to_next_token_ids
-                                    )
-                                    req_to_next_token_ids[req.req_idx, 0:1].fill_(first_gen_token_id)
-                                    # TODO: 低优先级，补齐 P 首 token 的 repetition/frequency/presence 输出计数。
-                                    # 历史路径漏计该 token，可能与 D 本地产生首 token 的完整命中路径采样不一致；
-                                    # 本次仅记录，保持现有采样行为，后续单独处理。
-                                    InferReqUpdatePack(req_obj=req, output_len=req.cur_output_len).handle(
-                                        next_token_id=first_gen_token_id,
-                                        next_token_logprob=first_gen_token_logprob,
-                                        next_token_rank=-1,
-                                        eos_ids=self.eos_id,
-                                        is_master_in_dp=self.is_master_in_dp,
-                                    )
+                            ModeBackend._maybe_publish_pending_first_gen_token(self, req)
         return
+
+    def _maybe_publish_pending_first_gen_token(self, req: InferReq) -> None:
+        """Publish buffered PD first_gen_token_id once all KV tasks succeeded AND async grammar is ready."""
+        pending_first = getattr(req, "_pending_first_gen_token", None)
+        if pending_first is None:
+            return
+        pd_task_num = getattr(req, "pd_task_num", 0)
+        pd_task_failed_num = getattr(req, "pd_task_failed_num", 0)
+        if pd_task_num > 0 and not (req.pd_task_success_num == pd_task_num and pd_task_failed_num == 0):
+            return
+        if hasattr(req, "is_output_constraint_ready") and not req.is_output_constraint_ready():
+            return
+        first_gen_token_id, first_gen_token_logprob = pending_first
+        req._pending_first_gen_token = None
+        assert req.cur_output_len == 0
+        req.cur_output_len += 1
+        req_to_next_token_ids = self.model.req_manager.req_sampling_params_manager.req_to_next_token_ids
+        req_to_next_token_ids[req.req_idx, 0:1].fill_(first_gen_token_id)
+        # TODO: 低优先级，补齐 P 首 token 的 repetition/frequency/presence 输出计数。
+        # 历史路径漏计该 token，可能与 D 本地产生首 token 的完整命中路径采样不一致；
+        # 本次仅记录，保持现有采样行为，后续单独处理。
+        InferReqUpdatePack(req_obj=req, output_len=req.cur_output_len).handle(
+            next_token_id=first_gen_token_id,
+            next_token_logprob=first_gen_token_logprob,
+            next_token_rank=-1,
+            eos_ids=self.eos_id,
+            is_master_in_dp=self.is_master_in_dp,
+        )
 
     # 一些可以复用的通用功能函数
     def _init_reqs(self, reqs: List[Tuple]):
@@ -760,13 +764,19 @@ class ModeBackend:
         传输没有完成的请求。开启 cpu cache 时，load 或 offload 仍在进行的请求也尚未就绪。
         """
         reqs = [g_infer_context.requests_mapping[request_id] for request_id in req_ids]
-        if not self.args.enable_cpu_cache:
-            return reqs
-        return [
-            req
-            for req in reqs
-            if not req.cpu_cache_load_task_status.is_running() and not req.cpu_cache_offload_task_status.is_running()
-        ]
+        is_pd_decode = getattr(self, "is_pd_decode_mode", False)
+        ready_reqs = []
+        for req in reqs:
+            if not req.is_output_constraint_ready():
+                continue
+            if is_pd_decode and getattr(req, "_pending_first_gen_token", None) is not None:
+                ModeBackend._maybe_publish_pending_first_gen_token(self, req)
+            if self.args.enable_cpu_cache and (
+                req.cpu_cache_load_task_status.is_running() or req.cpu_cache_offload_task_status.is_running()
+            ):
+                continue
+            ready_reqs.append(req)
+        return ready_reqs
 
     def _timer_merge_radix_tree(self):
         self._radix_tree_merge_counter += 1
