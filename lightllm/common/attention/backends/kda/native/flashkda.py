@@ -1,7 +1,6 @@
-"""KDA FlashKDA prefill.
+"""KDA FlashKDA prefill。
 
-Native and replay state share this class; the AttConfig selects the layout. Once this backend is
-selected it always runs FlashKDA. Machine and conv-width checks happen at selection.
+Native 与 replay 各有一个类，选中之后每步都走 FlashKDA。机器和 conv 宽度检查发生在选择时。
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ if TYPE_CHECKING:
 
 
 class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
-    """Prefill. FlashKDA reads raw q/k; the AttConfig selects native or replay state."""
+    """Native prefill。FlashKDA 读原始 q/k，每个请求占连续的投机 SSM 槽。"""
 
     # --- 属性 ---
 
@@ -147,3 +146,20 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
             if not torch.allclose(actual.float(), expected.float(), atol=atol, rtol=3e-2):
                 diff = (actual.float() - expected.float()).abs().max().item()
                 raise RuntimeError(f"{cls.__name__} runtime check {name} mismatch: max diff {diff:.6f}")
+
+
+class ReplayFlashKDAPrefillBackend(FlashKDAPrefillBackend):
+    """Replay prefill。计算走 FlashKDA，metadata 每个请求一个 SSM 槽。"""
+
+    # --- 功能函数 ---
+    def create_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
+        """replay 状态每个请求一个 SSM 槽。attn 偏移用 int64，给 FlashKDA。"""
+        req = infer_state.b_req_idx
+        return KDAPrefillMetadata(
+            conv_idx=req,
+            ssm_idx=req,
+            conv_cu_seqlens=infer_state.b1_cu_q_seq_len,
+            attn_cu_seqlens=infer_state.b1_cu_q_seq_len.to(torch.int64).contiguous(),
+            b_ready_cache_len=infer_state.b_ready_cache_len,
+            max_q_seq_len=infer_state.max_q_seq_len,
+        )

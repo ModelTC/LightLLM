@@ -15,6 +15,7 @@ from lightllm.common.attention.backends.kda import (
 )
 from lightllm.common.attention.backends.kda.native.flashkda import (
     FlashKDAPrefillBackend,
+    ReplayFlashKDAPrefillBackend,
 )
 from lightllm.common.attention.backends.kda.native.triton import (
     KDAPrefillBackend,
@@ -137,7 +138,7 @@ def test_kda_prefill_then_speculative_decode_matches_reference(prefill, replay, 
     layout = ReplayKDAAttConfig if replay else NativeKDAAttConfig
     family.config = layout(**{field.name: getattr(family.config, field.name) for field in fields(KDAAttConfig)})
     if prefill == "flashkda":
-        prefill_cls = FlashKDAPrefillBackend
+        prefill_cls = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
     else:
         prefill_cls = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
     decode_cls = ReplayKDADecodeBackend if replay else TritonKDADecodeBackend

@@ -7,12 +7,11 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
-from . import KDAAttConfig, KDAAttInputs, ReplayKDAAttConfig
+from . import KDAAttConfig, KDAAttInputs
 
 if TYPE_CHECKING:
-    from lightllm.common.attention.backends.gdn.native.triton import (
-        RecurrentDecodeMetadata,
-    )
+    from lightllm.common.attention.backends.gdn.native.triton_decode import NativeDecodeMetadata
+    from lightllm.common.attention.backends.gdn.replay.triton_decode import ReplayDecodeMetadata
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
@@ -35,9 +34,9 @@ def build_kda_prefill_metadata(
     infer_state: InferStateInfo,
     attn_cu_seqlens: torch.Tensor,
 ) -> KDAPrefillMetadata:
-    """Pack one prefill step. Native state keeps a slot per speculative row; replay keeps one per request."""
+    """打包 native prefill。每个请求占 state_draft_capacity + 1 个连续 SSM 槽。"""
     req = infer_state.b_req_idx
-    slots_per_request = 1 if isinstance(att_config, ReplayKDAAttConfig) else att_config.state_draft_capacity + 1
+    slots_per_request = att_config.state_draft_capacity + 1
     return KDAPrefillMetadata(
         conv_idx=req,
         ssm_idx=req * slots_per_request,
@@ -111,7 +110,10 @@ def run_flash_prefill(
     return result.squeeze(0) if out is None else out
 
 
-def _conv_update(att_inputs: KDAAttInputs, att_metadata: RecurrentDecodeMetadata):
+def _conv_update(
+    att_inputs: KDAAttInputs,
+    att_metadata: NativeDecodeMetadata | ReplayDecodeMetadata,
+):
     from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_update
     from lightllm.common.attention.kernels.gdn.causal_conv1d_mtp import (
         causal_conv1d_update as causal_conv1d_update_mtp,

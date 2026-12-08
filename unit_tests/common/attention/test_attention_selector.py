@@ -323,7 +323,7 @@ def test_auto_reports_all_rejected_backends():
 
 def _select_with_missing_flashqla(rank, store):
     from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
-    from lightllm.common.attention.backends.gdn.native.flashqla import (
+    from lightllm.common.attention.backends.gdn.native.flashqla_prefill import (
         FlashQLAGDNPrefillBackend,
     )
 
@@ -579,10 +579,15 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
 
 
 @pytest.mark.parametrize(
-    "replay, decode",
-    [(False, "TritonGDNDecodeBackend"), (True, "ReplayGDNDecodeBackend")],
+    "replay, prefill, tried, decode",
+    [
+        (False, "TritonGDNPrefillBackend", "FlashQLAGDNPrefillBackend", "TritonGDNDecodeBackend"),
+        (True, "ReplayGDNPrefillBackend", "ReplayFlashQLAGDNPrefillBackend", "ReplayGDNDecodeBackend"),
+    ],
 )
-def test_linear_attention_takes_triton_without_validation_and_follows_the_state_kind(monkeypatch, replay, decode):
+def test_linear_attention_takes_triton_without_validation_and_follows_the_state_kind(
+    monkeypatch, replay, prefill, tried, decode
+):
     from lightllm.common.attention.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
 
     config_cls = ReplayGDNAttConfig if replay else NativeGDNAttConfig
@@ -602,8 +607,8 @@ def test_linear_attention_takes_triton_without_validation_and_follows_the_state_
     validated = record_runtime(monkeypatch, passing=())
     # FlashQLA is constructed, then this runtime check rejects it. Triton is taken without one.
     backend = select_backend(config, "prefill", "auto", build_info=build_info(), microbatch_index=0)
-    assert type(backend).__name__ == "TritonGDNPrefillBackend"
-    assert validated == ["FlashQLAGDNPrefillBackend"]
+    assert type(backend).__name__ == prefill
+    assert validated == [tried]
     backend = select_backend(config, "decode", "auto", build_info=build_info(), microbatch_index=0)
     assert type(backend).__name__ == decode
 
@@ -622,7 +627,7 @@ def test_flashkda_names_the_kda_backends_of_the_state_kind(name, replay):
         dtype=torch.bfloat16,
     )
     if name == "flashkda":
-        expected = "FlashKDAPrefillBackend"
+        expected = "ReplayFlashKDAPrefillBackend" if replay else "FlashKDAPrefillBackend"
     else:
         expected = "ReplayKDAPrefillBackend" if replay else "KDAPrefillBackend"
     assert (

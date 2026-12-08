@@ -9,11 +9,9 @@ import torch
 from lightllm.common.attention import selector
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.backends.gdn import GDNAttConfig, NativeGDNAttConfig, ReplayGDNAttConfig
-from lightllm.common.attention.backends.gdn.native.triton import (
-    TritonGDNDecodeBackend,
-    TritonGDNPrefillBackend,
-)
-from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend
+from lightllm.common.attention.backends.gdn.native.triton_decode import TritonGDNDecodeBackend
+from lightllm.common.attention.backends.gdn.native.triton_prefill import TritonGDNPrefillBackend
+from lightllm.common.attention.backends.gdn.replay.triton_decode import ReplayGDNDecodeBackend
 import lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk as fla_chunk
 from lightllm.server.api_cli import make_argument_parser
 from unit_tests.common.attention.build_info import build_info, select_backend
@@ -23,7 +21,7 @@ from unit_tests.common.attention.build_info import build_info, select_backend
 @pytest.mark.parametrize("use_out", [False, True])
 def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, use_out):
     from lightllm.common.attention.backends.gdn import GDNAttInputs
-    from lightllm.common.attention.backends.gdn.native.triton import GDNPrefillMetadata
+    from lightllm.common.attention.backends.gdn import GDNPrefillMetadata
     from lightllm.common.attention.kernels.gdn import causal_conv1d, fused_gdn_gating
 
     ssm_states = torch.zeros((1, 1, 2, 2), dtype=cache_dtype)
@@ -223,7 +221,7 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
     "replay, prefill, decode",
     [
         (False, "FlashQLAGDNPrefillBackend", "TritonGDNDecodeBackend"),
-        (True, "FlashQLAGDNPrefillBackend", "ReplayGDNDecodeBackend"),
+        (True, "ReplayFlashQLAGDNPrefillBackend", "ReplayGDNDecodeBackend"),
     ],
 )
 def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decode):

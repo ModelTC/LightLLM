@@ -32,11 +32,14 @@ from .backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend, FA3SparseMLAPref
 from .backends.sparse_mla.flashmla import FlashMLASparsePrefillBackend, FP8SparseMLADecodeBackend
 from .backends.sparse_mla.flashmla_swa import FlashMLASWADecodeBackend, FlashMLASWAPrefillBackend
 from .backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
-from .backends.gdn.native.flashqla import FlashQLAGDNPrefillBackend
-from .backends.gdn.native.triton import TritonGDNDecodeBackend, TritonGDNPrefillBackend
-from .backends.gdn.replay.triton import ReplayGDNDecodeBackend
+from .backends.gdn.native.flashqla_prefill import FlashQLAGDNPrefillBackend
+from .backends.gdn.native.triton_decode import TritonGDNDecodeBackend
+from .backends.gdn.native.triton_prefill import TritonGDNPrefillBackend
+from .backends.gdn.replay.flashqla_prefill import ReplayFlashQLAGDNPrefillBackend
+from .backends.gdn.replay.triton_decode import ReplayGDNDecodeBackend
+from .backends.gdn.replay.triton_prefill import ReplayGDNPrefillBackend
 from .backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
-from .backends.kda.native.flashkda import FlashKDAPrefillBackend
+from .backends.kda.native.flashkda import FlashKDAPrefillBackend, ReplayFlashKDAPrefillBackend
 from .backends.kda.native.triton import KDAPrefillBackend, TritonKDADecodeBackend
 from .backends.kda.replay.triton import ReplayKDADecodeBackend, ReplayKDAPrefillBackend
 from .backends.qsa.config import QSAAttConfig
@@ -164,8 +167,8 @@ _REGISTRY: dict[type, Family] = {
         "gdn",
         {
             "prefill": {
-                "flashqla": (FlashQLAGDNPrefillBackend,),
-                "triton": (TritonGDNPrefillBackend,),
+                "flashqla": (ReplayFlashQLAGDNPrefillBackend,),
+                "triton": (ReplayGDNPrefillBackend,),
             },
             "decode": {
                 "triton": (ReplayGDNDecodeBackend,),
@@ -194,7 +197,7 @@ _REGISTRY: dict[type, Family] = {
         {
             "prefill": {
                 "triton": (ReplayKDAPrefillBackend,),
-                "flashkda": (FlashKDAPrefillBackend,),
+                "flashkda": (ReplayFlashKDAPrefillBackend,),
             },
             "decode": {
                 "triton": (ReplayKDADecodeBackend,),

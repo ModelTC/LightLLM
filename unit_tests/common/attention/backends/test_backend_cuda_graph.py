@@ -176,10 +176,10 @@ def fa3_sparse_mla():
 def recurrent(replay):
     def factory():
         from lightllm.common.attention.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
-        from lightllm.common.attention.backends.gdn.native.triton import (
+        from lightllm.common.attention.backends.gdn.native.triton_decode import (
             TritonGDNDecodeBackend,
         )
-        from lightllm.common.attention.backends.gdn.replay.triton import (
+        from lightllm.common.attention.backends.gdn.replay.triton_decode import (
             ReplayGDNDecodeBackend,
         )
 

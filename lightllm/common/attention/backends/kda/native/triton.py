@@ -14,10 +14,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from lightllm.common.attention.backends.gdn.native.triton import (
-    RecurrentDecodeMetadata,
-    build_recurrent_decode_metadata,
-)
+from lightllm.common.attention.backends.gdn.native.triton_decode import NativeDecodeMetadata
 from .. import KDAAttConfig, KDAAttInputs
 from ..utils import (
     KDAPrefillMetadata,
@@ -79,7 +76,7 @@ class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata
         )
 
 
-class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, RecurrentDecodeMetadata, KDAAttInputs]):
+class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, NativeDecodeMetadata, KDAAttInputs]):
     # --- 构造函数 ---
     def __init__(
         self,
@@ -98,13 +95,60 @@ class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, RecurrentDecod
         self.dynamic_verify = build_info.dynamic_verify
 
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> RecurrentDecodeMetadata:
-        return build_recurrent_decode_metadata(self, infer_state)
+    def create_att_metadata(self, infer_state: InferStateInfo) -> NativeDecodeMetadata:
+        """native decode：每个请求占 max_draft_tokens + 1 个连续 SSM 槽。"""
+        from lightllm.common.attention.kernels.gdn.mtp_state_params import (
+            build_dynamic_mtp_linear_att_state_params,
+        )
+
+        req, rows = infer_state.b_req_idx, self.max_decode_rows_per_request
+        if rows == 1:
+            return NativeDecodeMetadata(
+                conv_idx=req,
+                ssm_idx=req,
+                cu_seqlens=None,
+                num_accepted_tokens=None,
+                max_draft_tokens=0,
+            )
+
+        # 接受下标由该角色的 recurrent state 持有，每步原地更新。
+        indexes = [
+            state.mtp_state_index
+            for state in infer_state.att_state_manager.get_bounded_attention_states(self.role)
+            if getattr(state, "mtp_state_index", None) is not None
+            and state.get_state_type().startswith(("gdn", "kda"))
+        ]
+        assert len(indexes) == 1, "speculative recurrent decode needs this role's mtp_state_index"
+        accepted_index = indexes[0]
+        if self.dynamic_verify:
+            cu, conv_idx, accepted = build_dynamic_mtp_linear_att_state_params(
+                b_req_idx=req,
+                b_mtp_index=infer_state.b_mtp_index,
+                req_to_mtp_state_index=accepted_index,
+                hold_req_id=infer_state.req_manager.HOLD_REQUEST_ID,
+            )
+        else:
+            assert infer_state.batch_size % rows == 0, (
+                "KDA fixed-layout decode requires batch_size to be divisible by max_draft_tokens + 1, "
+                f"got batch_size={infer_state.batch_size}, max_draft_tokens={rows - 1}."
+            )
+            cu = torch.arange(0, infer_state.batch_size + 1, rows, dtype=torch.int32, device=req.device)
+            conv_idx = req.view(-1, rows)[:, 0].contiguous()
+            accepted = accepted_index[conv_idx] + 1
+        offsets = torch.arange(rows, device=req.device, dtype=req.dtype).view(1, rows)
+        ssm_idx = (conv_idx * rows).view(-1, 1) + offsets
+        return NativeDecodeMetadata(
+            conv_idx=conv_idx,
+            ssm_idx=ssm_idx,
+            cu_seqlens=cu,
+            num_accepted_tokens=accepted,
+            max_draft_tokens=rows - 1,
+        )
 
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: RecurrentDecodeMetadata,
+        att_metadata: NativeDecodeMetadata,
         att_inputs: KDAAttInputs,
         *,
         out: torch.Tensor,

@@ -105,6 +105,7 @@ class KDAAttention:
     ):
         from lightllm.common.attention.backends.kda.native.flashkda import (
             FlashKDAPrefillBackend,
+            ReplayFlashKDAPrefillBackend,
         )
         from lightllm.common.attention.backends.kda.native.triton import (
             KDAPrefillBackend,
@@ -120,7 +121,7 @@ class KDAAttention:
 
         replay = isinstance(att_config, ReplayKDAAttConfig)
         triton_cls = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
-        flash_cls = FlashKDAPrefillBackend
+        flash_cls = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
         if prefill == "triton":
             prefill_cls = triton_cls
         elif prefill == "flashkda":

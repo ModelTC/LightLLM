@@ -1,1 +1,1 @@
-"""GDN backends over native state: conv and SSM updated in place."""
+"""GDN native。conv 和 SSM 原地更新。"""

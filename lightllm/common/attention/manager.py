@@ -325,7 +325,7 @@ class AttentionBackendManager:
 
         {
             GQAAttConfig(...): FA3DecodeMetadata(...),
-            GDNAttConfig(...): RecurrentDecodeMetadata(...),
+            GDNAttConfig(...): NativeDecodeMetadata(...),
         }
         """
         role = infer_state.att_state_role

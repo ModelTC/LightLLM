@@ -1,0 +1,85 @@
+"""GDN replay Triton prefill。"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Optional
+
+import torch
+
+from lightllm.common.attention.backend import PrefillAttentionBackend
+from .. import GDNAttConfig, GDNAttInputs, GDNPrefillMetadata
+from ..utils import split_qkv
+
+if TYPE_CHECKING:
+    from lightllm.common.basemodel.infer_struct import InferStateInfo
+
+
+class ReplayGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMetadata, GDNAttInputs]):
+    """Replay prefill：每个请求一个 SSM 槽，计算走 Triton chunk kernel。"""
+
+    # --- 功能函数 ---
+    def create_att_metadata(self, infer_state: InferStateInfo) -> GDNPrefillMetadata:
+        """replay 状态每个请求一个 SSM 槽。"""
+        req = infer_state.b_req_idx
+        return GDNPrefillMetadata(
+            conv_idx=req,
+            ssm_idx=req,
+            cu_seqlens=infer_state.b1_cu_q_seq_len,
+            has_initial_state=infer_state.b_ready_cache_len > 0,
+        )
+
+    def forward(
+        self,
+        infer_state: InferStateInfo,
+        att_metadata: GDNPrefillMetadata,
+        att_inputs: GDNAttInputs,
+        *,
+        out: Optional[torch.Tensor],
+        alloc_func=torch.empty,
+    ) -> torch.Tensor:
+        """返回 chunk kernel 的输出。传入 out 时拷进去。conv 和 SSM 状态原地更新。"""
+        from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_fn
+        from lightllm.common.attention.kernels.gdn.fused_gdn_gating import (
+            fused_gdn_gating,
+        )
+
+        config = self.att_config
+        g, beta = fused_gdn_gating(att_inputs.A_log, att_inputs.a, att_inputs.b, att_inputs.dt_bias)
+        conv_states = att_inputs.conv_states
+        if config.state_draft_capacity > 0:
+            conv_states = conv_states[:, :, : -config.state_draft_capacity]
+        mixed_qkv = causal_conv1d_fn(
+            att_inputs.mixed_qkv.transpose(0, 1),
+            att_inputs.conv_weight,
+            bias=att_inputs.conv_bias,
+            query_start_loc=att_metadata.cu_seqlens,
+            cache_indices=att_metadata.conv_idx,
+            has_initial_state=att_metadata.has_initial_state,
+            conv_states=conv_states,
+            activation=config.activation,
+        ).transpose(0, 1)
+        query, key, value = split_qkv(att_config=config, mixed_qkv=mixed_qkv)
+        tokens = query.shape[0]
+        ssm_states = att_inputs.ssm_states
+        from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import (
+            chunk_gated_delta_rule,
+        )
+
+        core, last_state = chunk_gated_delta_rule(
+            q=query.view(1, tokens, config.num_k_heads, config.k_head_dim),
+            k=key.view(1, tokens, config.num_k_heads, config.k_head_dim),
+            v=value.view(1, tokens, config.num_v_heads, config.v_head_dim),
+            g=g.unsqueeze(0),
+            beta=beta.unsqueeze(0),
+            initial_state=ssm_states[att_metadata.ssm_idx],
+            output_final_state=True,
+            cu_seqlens=att_metadata.cu_seqlens,
+            use_qk_l2norm_in_kernel=True,
+        )
+        # chunk kernel 在 float32 上累加，写回时要转成 SSM 状态自己的 dtype。
+        ssm_states[att_metadata.ssm_idx] = last_state.to(ssm_states.dtype, copy=False)
+        output = core.view(tokens, config.num_v_heads, config.v_head_dim)
+        if out is None:
+            return output
+        out.copy_(output)
+        return out

@@ -12,14 +12,12 @@ from lightllm.common.attention.backends.gdn import (
     NativeGDNAttConfig,
     ReplayGDNAttConfig,
 )
-from lightllm.common.attention.backends.gdn.native.flashqla import (
-    FlashQLAGDNPrefillBackend,
-)
-from lightllm.common.attention.backends.gdn.native.triton import (
-    TritonGDNDecodeBackend,
-    TritonGDNPrefillBackend,
-)
-from lightllm.common.attention.backends.gdn.replay.triton import ReplayGDNDecodeBackend
+from lightllm.common.attention.backends.gdn.native.flashqla_prefill import FlashQLAGDNPrefillBackend
+from lightllm.common.attention.backends.gdn.native.triton_decode import TritonGDNDecodeBackend
+from lightllm.common.attention.backends.gdn.native.triton_prefill import TritonGDNPrefillBackend
+from lightllm.common.attention.backends.gdn.replay.flashqla_prefill import ReplayFlashQLAGDNPrefillBackend
+from lightllm.common.attention.backends.gdn.replay.triton_decode import ReplayGDNDecodeBackend
+from lightllm.common.attention.backends.gdn.replay.triton_prefill import ReplayGDNPrefillBackend
 from unit_tests.common.attention.build_info import build_info
 from unit_tests.common.attention.backends.linear_ref import (
     CAPACITY,
@@ -131,7 +129,10 @@ def test_gdn_prefill_then_speculative_decode_matches_reference(prefill, replay, 
     family = GDNFamily(mtp_step, GDNShape(dk=128, dv=128) if prefill == "flashqla" else None)
     layout = ReplayGDNAttConfig if replay else NativeGDNAttConfig
     family.config = layout(**{field.name: getattr(family.config, field.name) for field in fields(GDNAttConfig)})
-    prefill_cls = FlashQLAGDNPrefillBackend if prefill == "flashqla" else TritonGDNPrefillBackend
+    if prefill == "flashqla":
+        prefill_cls = ReplayFlashQLAGDNPrefillBackend if replay else FlashQLAGDNPrefillBackend
+    else:
+        prefill_cls = ReplayGDNPrefillBackend if replay else TritonGDNPrefillBackend
     decode_cls = ReplayGDNDecodeBackend if replay else TritonGDNDecodeBackend
     run_prefill_then_decode(
         family,
