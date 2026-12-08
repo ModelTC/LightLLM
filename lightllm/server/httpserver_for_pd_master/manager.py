@@ -368,6 +368,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             # cache-aware 会在读取共享统计和写入预占之间发生多次 await。同一 worker
             # 内若不串行化，突发请求可能全部依据同一份旧快照选中同一 P 节点。
             # 该锁只约束本 worker 的首次选点和预占，不覆盖后续网络转发与推理。
+            select_t0 = time.perf_counter()
             async with self.pd_manager.selector.selection_lock:
                 if track_decode_load:
                     p_node, d_node, selection_extra_info = await self.select_p_d_node(
@@ -416,6 +417,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         p_node=d_node, chars=active_decode_load_tokens, req_num=1
                     )
 
+            select_ms = (time.perf_counter() - select_t0) * 1000.0
+            cache_rpc_ms = float(getattr(selection_extra_info, "cache_rpc_ms", 0.0) or 0.0)
             cache_age_seconds = None
             if selection_extra_info.cache_last_insert_time is not None:
                 cache_age_seconds = max(0.0, time.monotonic() - selection_extra_info.cache_last_insert_time)
@@ -499,6 +502,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     multimodal_params,
                     request,
                     origin_request_id,
+                    select_ms=select_ms,
+                    cache_rpc_ms=cache_rpc_ms,
                 )
                 raw_finish_status = FinishStatus()
                 async for sub_req_id, request_output, metadata, raw_finish_status in results_generator:
@@ -690,12 +695,16 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         multimodal_params: MultimodalParams,
         request: Request,
         origin_request_id: int,
+        select_ms: float = 0.0,
+        cache_rpc_ms: float = 0.0,
     ):
         if sampling_params.disable_prompt_cache:
             assert False, "pd mode dont support set disable_prompt_cache to True"
 
         out_token_counter = 0
         first_token_cost_ms = float("inf")
+        first_token_perf_t: Optional[float] = None
+        t1_to_t2_ms: Optional[float] = None
         prompt_cache_len = 0
         group_request_id = sampling_params.group_request_id
         unfinished_count = sampling_params.best_of
@@ -736,8 +745,11 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 sub_req_id_to_mtp_verify_step_num[sub_req_id] = metadata.get("mtp_verify_step_num", 0)
                 if is_first_token:
                     first_token_cost_ms = (time.time() - start_time) * 1000
+                    first_token_perf_t = time.perf_counter()
                     is_first_token = False
                     self.first_time_costs.add(first_token_cost_ms)
+                elif t1_to_t2_ms is None and first_token_perf_t is not None:
+                    t1_to_t2_ms = (time.perf_counter() - first_token_perf_t) * 1000.0
 
                 self.latest_success_infer_time = time.time()
                 yield sub_req_id, out_str, metadata, finish_status
@@ -761,6 +773,21 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     mtp_total_verify_steps = out_token_counter - sum(sub_req_id_to_mtp_accepted_token_num.values())
                 mtp_avg_token_per_step = out_token_counter / max(mtp_total_verify_steps, 1)
                 format_start_time = datetime.datetime.fromtimestamp(start_time).strftime("%Y-%m-%d %H:%M:%S")
+                p_node_label = (
+                    getattr(p_node, "connection_key", None)
+                    or getattr(p_node, "client_ip_port", None)
+                    or getattr(p_node, "node_id", "none")
+                    if p_node is not None
+                    else "none"
+                )
+                d_node_label = (
+                    getattr(d_node, "connection_key", None)
+                    or getattr(d_node, "client_ip_port", None)
+                    or getattr(d_node, "node_id", "none")
+                    if d_node is not None
+                    else "none"
+                )
+                t1_to_t2_str = f"{t1_to_t2_ms:.2f}ms" if t1_to_t2_ms is not None else "na"
                 logger.info(
                     f"X-Request-Id:{x_request_id} "
                     f"X-Session-Id:{x_session_id} start_time:{format_start_time} "
@@ -771,6 +798,16 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     f"prompt_cache_len:{prompt_cache_len} "
                     f"prompt_cache_ratio:{prompt_cache_ratio} "
                     f"mtp_avg_token_per_step:{mtp_avg_token_per_step} "
+                    f"select_ms:{select_ms:.2f}ms "
+                    f"cache_rpc_ms:{cache_rpc_ms:.2f}ms "
+                    f"ttft_ms:{first_token_cost_ms:.2f}ms "
+                    f"t1_to_t2_ms:{t1_to_t2_str} "
+                    f"tpot_ms:{mean_per_token_cost_time_ms:.2f}ms "
+                    f"p_node:{p_node_label} "
+                    f"d_node:{d_node_label} "
+                    f"cached_toks:{prompt_cache_len} "
+                    f"in_toks:{prompt_tokens} "
+                    f"out_toks:{out_token_counter} "
                 )
                 self.metric_client.histogram_observe("lightllm_request_inference_duration", total_cost_time_ms / 1000.0)
                 self.metric_client.histogram_observe(

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import random
+import time
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -187,7 +188,9 @@ class CacheAwarePolicy:
             loads = {
                 worker.connection_key: (worker.dispatched_req_num, worker.dispatched_prompt_chars) for worker in workers
             }
+        t_rpc0 = time.perf_counter()
         cache_worker, cache_match = await self._get_cache_worker(workers, request_text)
+        cache_rpc_ms = (time.perf_counter() - t_rpc0) * 1000.0
 
         if self.config.uncached_cost_routing:
             match_rate = (
@@ -210,11 +213,12 @@ class CacheAwarePolicy:
                 # ---- 2. 所有节点都忙时，在 cache 亲和与负载均衡之间权衡 ----
                 selected_worker = self._select_worker_by_cache_and_load(workers, cache_worker, len(request_text), loads)
 
-        selection_extra_info = PDSelectionExtraInfo()
+        selection_extra_info = PDSelectionExtraInfo(cache_rpc_ms=cache_rpc_ms)
         if self._matches_worker(cache_match, selected_worker) and cache_match.input_char_count != 0:
             selection_extra_info = PDSelectionExtraInfo(
                 estimated_cache_hit_rate=cache_match.matched_char_count / cache_match.input_char_count,
                 cache_last_insert_time=cache_match.last_insert_time,
+                cache_rpc_ms=cache_rpc_ms,
             )
         return selected_worker, selection_extra_info
 

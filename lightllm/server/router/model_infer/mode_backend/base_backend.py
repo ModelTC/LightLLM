@@ -571,6 +571,11 @@ class ModeBackend:
         return
 
     def _try_read_new_reqs_normal(self):
+        tl = getattr(self, "prefill_timelog", None)
+        t_start = time.perf_counter() if tl is not None else 0.0
+        init_reqs_ms = 0.0
+        pd_kv_wait_ms = 0.0
+
         if self.is_master_in_node:
             if self.shm_reqs_io_buffer.is_ready():
                 self.node_broadcast_tensor.fill_(1)
@@ -581,7 +586,10 @@ class ModeBackend:
         broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_gloo_group, async_op=False)
         new_buffer_is_ready = self.node_broadcast_tensor.item()
         if new_buffer_is_ready:
+            t_init = time.perf_counter() if tl is not None else 0.0
             self._read_reqs_buffer_and_init_reqs()
+            if tl is not None:
+                init_reqs_ms = (time.perf_counter() - t_init) * 1000.0
 
         # pd mode 从 shm_pd_trans_io_buffer 读取分块传输的完成进度。
         if self.is_pd_mode:
@@ -595,7 +603,19 @@ class ModeBackend:
             broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_gloo_group, async_op=False)
             new_buffer_is_ready = self.node_broadcast_tensor.item()
             if new_buffer_is_ready:
+                t_pd = time.perf_counter() if tl is not None else 0.0
                 self._read_pd_trans_io_buffer_and_update_req_status()
+                if tl is not None:
+                    pd_kv_wait_ms = (time.perf_counter() - t_pd) * 1000.0
+
+        if tl is not None:
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            if init_reqs_ms > 0.0:
+                tl.record_phase("init_reqs_ms", init_reqs_ms)
+            if pd_kv_wait_ms > 0.0:
+                tl.record_phase("pd_kv_wait_ms", pd_kv_wait_ms)
+            router_wait_ms = max(0.0, total_ms - init_reqs_ms - pd_kv_wait_ms)
+            tl.record_phase("router_wait_ms", router_wait_ms)
         return
 
     def _try_read_new_reqs_multinode_tp(self):
@@ -758,12 +778,16 @@ class ModeBackend:
 
     _COALESCE_BLOCK_LADDER = (63, 127, 255, 511, 1023)
 
-    def _rematch_unstarted_prefill_reqs(self, ready_reqs: List[InferReq], leased_req_indices) -> None:
+    def _rematch_unstarted_prefill_reqs(self, ready_reqs: List[InferReq], leased_req_indices) -> float:
         """Layer 2A: re-match unstarted requests after new radix insertions, BEFORE HRRN & KV budget snapshot."""
         if not getattr(self, "enable_prefill_inflight_coalesce", False):
-            return
+            return 0.0
         if g_infer_context.radix_cache is None:
-            return
+            return 0.0
+        tl = getattr(self, "prefill_timelog", None)
+        t0 = time.perf_counter() if tl is not None else 0.0
+        rematch_hits = 0
+        rematch_saved_toks = 0
         cur_epoch = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
         fenced_overlap = False
         for req_obj in ready_reqs:
@@ -785,7 +809,18 @@ class ModeBackend:
             if not fenced_overlap and getattr(self, "support_overlap", False) and torch.cuda.is_available():
                 torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
                 fenced_overlap = True
-            g_infer_context.try_rematch_unstarted_req(req_obj)
+            prev_kv_len = req_obj.cur_kv_len if tl is not None else 0
+            upgraded = g_infer_context.try_rematch_unstarted_req(req_obj)
+            if tl is not None and upgraded:
+                rematch_hits += 1
+                rematch_saved_toks += max(0, req_obj.cur_kv_len - prev_kv_len)
+        if tl is not None:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            tl.record_phase("rematch_ms", elapsed_ms)
+            if rematch_hits > 0:
+                tl.record_s1(rematch_hits=rematch_hits, rematch_saved_toks=rematch_saved_toks)
+            return elapsed_ms
+        return 0.0
 
     def _build_inflight_leader_index(self, ready_reqs: List[InferReq]):
         """Layer 2B: index active in-flight prefill leaders on this DP rank using existing hybrid block hashes."""
@@ -922,7 +957,10 @@ class ModeBackend:
 
         ready_reqs = self._filter_not_ready_reqs(req_ids)
         support_overlap = self.support_overlap
-        self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
+        tl = getattr(self, "prefill_timelog", None)
+        t_prep0 = time.perf_counter() if tl is not None else 0.0
+        rematch_ms = self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
+        coalesce_deferred = 0
         ready_reqs = self.prefill_queue_strategy.reorder(
             ready_reqs,
             no_decode=no_decode,
@@ -1032,6 +1070,7 @@ class ModeBackend:
                     continue
 
                 if self._should_defer_coalesced_follower(req_obj, inflight_leader_index, coalesce_now):
+                    coalesce_deferred += 1
                     continue
 
                 if adaptive_planner is not None:
@@ -1167,6 +1206,11 @@ class ModeBackend:
                 decode_reqs = []
 
         self._copy_req_token_indexes_to_gpu(prefill_reqs + decode_reqs)
+        if tl is not None:
+            prep_ms = max(0.0, (time.perf_counter() - t_prep0) * 1000.0 - rematch_ms)
+            tl.record_phase("prepare_ms", prep_ms)
+            if coalesce_deferred > 0:
+                tl.record_s1(coalesce_deferred=coalesce_deferred)
         return prefill_reqs, decode_reqs, prefill_tokens
 
     def _report_prefill_first_last_chunk(self, req_obj: InferReq) -> None:

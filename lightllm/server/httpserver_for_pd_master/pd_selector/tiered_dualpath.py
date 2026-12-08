@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple, Union
 
@@ -186,8 +187,11 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
             last_insert_time=None,
         )
         match_rate = 0.0
+        cache_rpc_ms = 0.0
         if is_str_prompt and len(request_text) > 1:
+            t_rpc0 = time.perf_counter()
             cache_worker, cache_match = await self._get_cache_worker(workers, request_text)
+            cache_rpc_ms = (time.perf_counter() - t_rpc0) * 1000.0
             if cache_match.input_char_count > 0:
                 match_rate = cache_match.matched_char_count / cache_match.input_char_count
 
@@ -275,6 +279,7 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
             ),
             effective_prefill_load_chars=effective_load_chars,
             is_long_prefill=is_long_prefill,
+            cache_rpc_ms=cache_rpc_ms,
         )
         return selected_worker, extra
 

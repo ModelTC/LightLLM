@@ -237,9 +237,13 @@ class DPChunkedPrefillBackend(ModeBackend):
                 if timelog is not None:
                     timelog.reset_cpu_phases()
                     t_phase = time.perf_counter()
+                prefill_tl = getattr(self, "prefill_timelog", None)
+                t_ovlp = time.perf_counter() if prefill_tl is not None else 0.0
                 event_pack.wait_to_forward()
                 if timelog is not None:
                     timelog.add_cpu_phase("router_wait_ms", (time.perf_counter() - t_phase) * 1000.0)
+                if prefill_tl is not None:
+                    prefill_tl.record_phase("overlap_wait_ms", (time.perf_counter() - t_ovlp) * 1000.0)
 
                 if self.inference_stopped.is_set():
                     # Release the preceding thread's final handoff without issuing
@@ -283,12 +287,15 @@ class DPChunkedPrefillBackend(ModeBackend):
                         no_decode=self.classed_req_no_decode,
                         strict_prefill=self.classed_req_strict_prefill,
                     )
+                    t_yoco = time.perf_counter() if prefill_tl is not None else 0.0
                     encoder_only_prefill = yoco_phase_batcher.select_encoder_only(
                         local_has_intermediate=local_inter,
                         local_has_final=local_final,
                         dp_control_group=dist_group_manager.dp_control_group,
                         is_master_in_dp=self.is_master_in_dp,
                     )
+                    if prefill_tl is not None:
+                        prefill_tl.record_phase("dp_barrier_ms", (time.perf_counter() - t_yoco) * 1000.0)
 
                 if timelog is not None:
                     t_phase = time.perf_counter()
@@ -318,9 +325,12 @@ class DPChunkedPrefillBackend(ModeBackend):
                     reservations, local_queue_veto = (
                         self._plan_next_dspark_kv(decode_reqs) if self.queue_dspark_target else (None, None)
                     )
+                t_bar = time.perf_counter() if prefill_tl is not None else 0.0
                 has_prefill, has_decode, allow_early_target = self._dp_all_reduce_req_presence(
                     prefill_reqs=prefill_reqs, decode_reqs=decode_reqs, allow_early_target=reservations is not None
                 )
+                if prefill_tl is not None:
+                    prefill_tl.record_phase("dp_barrier_ms", (time.perf_counter() - t_bar) * 1000.0)
 
                 stop = bool(self.dp_control_tensor[2])
                 queue_next = allow_early_target and has_decode and not (stop or has_prefill)
@@ -421,13 +431,23 @@ class DPChunkedPrefillBackend(ModeBackend):
                         )
                     continue
                 elif run_way.is_pass():
+                    t_pass_ovlp = time.perf_counter() if prefill_tl is not None else 0.0
                     if not self.queue_dspark_target:
                         event_pack.notify_post_handle_and_wait_pre_post_handle()
                     event_pack.notify_forward_and_wait_post_handle()
                     event_pack.notify_pre_post_handle()
+                    if prefill_tl is not None:
+                        prefill_tl.record_phase("overlap_wait_ms", (time.perf_counter() - t_pass_ovlp) * 1000.0)
                     # 没有请求时少占 CPU；还有请求时短睡，避免挡住下一轮调度。
-                    sleep_seconds = 0.02 if len(g_infer_context.infer_req_ids) == 0 else 0.001
+                    has_queued_reqs = len(g_infer_context.infer_req_ids) > 0
+                    sleep_seconds = 0.001 if has_queued_reqs else 0.02
+                    t_sleep = time.perf_counter() if prefill_tl is not None else 0.0
                     time.sleep(sleep_seconds)
+                    if prefill_tl is not None:
+                        prefill_tl.record_phase(
+                            "pd_kv_wait_ms" if has_queued_reqs else "router_wait_ms",
+                            (time.perf_counter() - t_sleep) * 1000.0,
+                        )
                     continue
 
         except BaseException as e:
@@ -441,7 +461,10 @@ class DPChunkedPrefillBackend(ModeBackend):
         timelog_ctx=None,
     ):
         tl = self.prefill_timelog
+        t_prep = time.perf_counter() if tl is not None else 0.0
         model_input, run_reqs = prepare_prefill_inputs(prefill_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
+        if tl is not None:
+            tl.record_phase("prepare_ms", (time.perf_counter() - t_prep) * 1000.0, ctx=timelog_ctx)
         run_reqs_num = len(run_reqs)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
             if tl is not None:
@@ -453,7 +476,10 @@ class DPChunkedPrefillBackend(ModeBackend):
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
 
         # 第二阶段
+        t_ovlp = time.perf_counter() if tl is not None else 0.0
         event_pack.notify_post_handle_and_wait_pre_post_handle()
+        if tl is not None:
+            tl.record_phase("overlap_wait_ms", (time.perf_counter() - t_ovlp) * 1000.0, ctx=timelog_ctx)
 
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
             if run_reqs_num > 0:
@@ -483,10 +509,16 @@ class DPChunkedPrefillBackend(ModeBackend):
                 tl.mark("round_end", ctx=timelog_ctx)
 
         if run_reqs_num > 0:
+            t_pre_post = time.perf_counter() if tl is not None else 0.0
             update_packs = self._pre_post_handle(run_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
+            if tl is not None:
+                tl.record_phase("post_handle_ms", (time.perf_counter() - t_pre_post) * 1000.0, ctx=timelog_ctx)
 
             # 第三阶段
+            t_ovlp2 = time.perf_counter() if tl is not None else 0.0
             event_pack.notify_forward_and_wait_post_handle()
+            if tl is not None:
+                tl.record_phase("overlap_wait_ms", (time.perf_counter() - t_ovlp2) * 1000.0, ctx=timelog_ctx)
             sync_event.synchronize()
             if tl is not None:
                 tl.finish(
@@ -494,6 +526,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                     skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
                     ctx=timelog_ctx,
                 )
+            t_post = time.perf_counter() if tl is not None else 0.0
             self._post_handle(
                 run_reqs=run_reqs,
                 next_token_ids=next_token_ids_cpu,
@@ -504,6 +537,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                 extra_post_req_handle_func=self.extra_post_req_handle_func,
                 pd_prefill_chunked_handle_func=self.pd_prefill_chunked_handle_func,
             )
+            if tl is not None:
+                tl.record_phase("post_handle_ms", (time.perf_counter() - t_post) * 1000.0)
             # 第四阶段
             event_pack.notify_pre_post_handle()
         else:
@@ -701,10 +736,13 @@ class DPChunkedPrefillBackend(ModeBackend):
     def prefill_mtp(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq], timelog_ctx=None):
         tl = self.prefill_timelog
         # main model prefill
+        t_prep = time.perf_counter() if tl is not None else 0.0
         model_input, run_reqs = prepare_prefill_inputs(
             prefill_reqs,
             is_chuncked_mode=not self.disable_chunked_prefill,
         )
+        if tl is not None:
+            tl.record_phase("prepare_ms", (time.perf_counter() - t_prep) * 1000.0, ctx=timelog_ctx)
         req_num = len(run_reqs)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
             if tl is not None:
@@ -719,7 +757,10 @@ class DPChunkedPrefillBackend(ModeBackend):
             b_mtp_index = model_input.b_mtp_index
 
         # 第二阶段
+        t_ovlp = time.perf_counter() if tl is not None else 0.0
         event_pack.notify_post_handle_and_wait_pre_post_handle()
+        if tl is not None:
+            tl.record_phase("overlap_wait_ms", (time.perf_counter() - t_ovlp) * 1000.0, ctx=timelog_ctx)
 
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
             if req_num > 0:
@@ -760,10 +801,16 @@ class DPChunkedPrefillBackend(ModeBackend):
             sync_event.record()
 
         if req_num > 0:
+            t_pre_post = time.perf_counter() if tl is not None else 0.0
             update_packs = self._pre_post_handle(run_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
+            if tl is not None:
+                tl.record_phase("post_handle_ms", (time.perf_counter() - t_pre_post) * 1000.0, ctx=timelog_ctx)
 
             # 第三阶段
+            t_ovlp2 = time.perf_counter() if tl is not None else 0.0
             event_pack.notify_forward_and_wait_post_handle()
+            if tl is not None:
+                tl.record_phase("overlap_wait_ms", (time.perf_counter() - t_ovlp2) * 1000.0, ctx=timelog_ctx)
             sync_event.synchronize()
             if tl is not None:
                 tl.finish(
@@ -772,6 +819,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                     ctx=timelog_ctx,
                 )
 
+            t_post = time.perf_counter() if tl is not None else 0.0
             self._post_handle(
                 run_reqs=run_reqs,
                 next_token_ids=next_token_ids_cpu,
@@ -782,6 +830,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                 extra_post_req_handle_func=self.extra_post_req_handle_func,
                 pd_prefill_chunked_handle_func=self.pd_prefill_chunked_handle_func,
             )
+            if tl is not None:
+                tl.record_phase("post_handle_ms", (time.perf_counter() - t_post) * 1000.0)
 
             # 第四阶段
             event_pack.notify_pre_post_handle()

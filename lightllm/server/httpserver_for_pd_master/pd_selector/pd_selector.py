@@ -22,6 +22,7 @@ class PDSelectionExtraInfo:
     cache_last_insert_time: Optional[float] = None
     effective_prefill_load_chars: Optional[int] = None
     is_long_prefill: bool = False
+    cache_rpc_ms: float = 0.0
 
 
 class PDSelector:

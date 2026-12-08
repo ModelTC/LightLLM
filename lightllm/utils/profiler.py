@@ -216,9 +216,21 @@ class PrefillTimeLog:
     """Lightweight opt-in Prefill step timelog (LIGHTLLM_P_PREFILL_TIMELOG_EVERY).
 
     Measures per-round GPU phases (after the existing completion sync, zero extra
-    GPU syncs), inter-round wall gap, cross-DP KV transfer time, YoCo skip-decoder
-    hit rate, and DP token distribution across all DP ranks via CPU Gloo.
+    GPU syncs), inter-round wall gap and its CPU sub-phase breakdown, cross-DP KV
+    transfer time, S1 coalescing/rematch counters, YoCo skip-decoder hit rate, and
+    DP token distribution across all DP ranks via CPU Gloo.
     """
+
+    PHASE_KEYS = (
+        "router_wait_ms",
+        "init_reqs_ms",
+        "rematch_ms",
+        "dp_barrier_ms",
+        "prepare_ms",
+        "post_handle_ms",
+        "overlap_wait_ms",
+        "pd_kv_wait_ms",
+    )
 
     def __init__(self, every: int, rank: int, dp_size: int = 1):
         if every <= 0:
@@ -232,6 +244,10 @@ class PrefillTimeLog:
         self._last_start: Optional[float] = None
         self._pending_kv_trans_ms = 0.0
         self._pending_kv_trans_hits = 0
+        self._pending_phases: dict[str, float] = {k: 0.0 for k in self.PHASE_KEYS}
+        self._pending_coalesce_deferred = 0
+        self._pending_rematch_hits = 0
+        self._pending_rematch_saved_toks = 0
         self._cur_wall_start: Optional[float] = None
         self._cur_gap_ms = 0.0
         self._cur_step_period_ms = 0.0
@@ -245,17 +261,43 @@ class PrefillTimeLog:
             self._pending_kv_trans_ms += float(elapsed_ms)
             self._pending_kv_trans_hits += 1
 
+    def record_phase(self, phase: str, elapsed_ms: float, ctx: Optional[dict[str, Any]] = None) -> None:
+        val = float(elapsed_ms)
+        if val < 0.0:
+            val = 0.0
+        with self._lock:
+            if ctx is not None:
+                phases = ctx.get("phases")
+                if phases is not None and phase in phases:
+                    phases[phase] += val
+            elif phase in self._pending_phases:
+                self._pending_phases[phase] += val
+
+    def record_s1(
+        self,
+        coalesce_deferred: int = 0,
+        rematch_hits: int = 0,
+        rematch_saved_toks: int = 0,
+    ) -> None:
+        with self._lock:
+            self._pending_coalesce_deferred += int(coalesce_deferred)
+            self._pending_rematch_hits += int(rematch_hits)
+            self._pending_rematch_saved_toks += int(rematch_saved_toks)
+
     def begin(self, local_tokens: int, dp_control_group: Any = None) -> dict[str, Any]:
         dp_toks = [int(local_tokens)]
+        begin_barrier_ms = 0.0
         if self.dp_size > 1 and dp_control_group is not None:
             import torch.distributed as dist
 
             if dist.is_available() and dist.is_initialized():
+                t_b0 = time.perf_counter()
                 group_world = dist.get_world_size(group=dp_control_group)
                 local_t = torch.tensor([int(local_tokens)], dtype=torch.int64, device="cpu")
                 gathered = [torch.zeros(1, dtype=torch.int64, device="cpu") for _ in range(group_world)]
                 dist.all_gather(gathered, local_t, group=dp_control_group)
                 dp_toks = [int(t.item()) for t in gathered]
+                begin_barrier_ms = max(0.0, (time.perf_counter() - t_b0) * 1000.0)
         now = time.perf_counter()
         with self._lock:
             gap_ms = 0.0 if self._last_end is None else max(0.0, (now - self._last_end) * 1000.0)
@@ -265,12 +307,27 @@ class PrefillTimeLog:
             kv_trans_hits = self._pending_kv_trans_hits
             self._pending_kv_trans_ms = 0.0
             self._pending_kv_trans_hits = 0
+            phases = dict(self._pending_phases)
+            if begin_barrier_ms > 0.0:
+                phases["dp_barrier_ms"] += begin_barrier_ms
+            for k in self.PHASE_KEYS:
+                self._pending_phases[k] = 0.0
+            coalesce_deferred = self._pending_coalesce_deferred
+            rematch_hits = self._pending_rematch_hits
+            rematch_saved_toks = self._pending_rematch_saved_toks
+            self._pending_coalesce_deferred = 0
+            self._pending_rematch_hits = 0
+            self._pending_rematch_saved_toks = 0
             ctx: dict[str, Any] = {
                 "wall_start": now,
                 "gap_ms": gap_ms,
                 "step_period_ms": step_period_ms,
                 "kv_trans_ms": kv_trans_ms,
                 "kv_trans_hits": kv_trans_hits,
+                "phases": phases,
+                "coalesce_deferred": coalesce_deferred,
+                "rematch_hits": rematch_hits,
+                "rematch_saved_toks": rematch_saved_toks,
                 "dp_toks": dp_toks,
                 "events": {},
             }
@@ -307,6 +364,10 @@ class PrefillTimeLog:
                 step_period_ms = active_ctx["step_period_ms"]
                 kv_trans_ms = active_ctx["kv_trans_ms"]
                 kv_trans_hits = active_ctx["kv_trans_hits"]
+                phases = dict(active_ctx.get("phases", {k: 0.0 for k in self.PHASE_KEYS}))
+                coalesce_deferred = int(active_ctx.get("coalesce_deferred", 0))
+                rematch_hits = int(active_ctx.get("rematch_hits", 0))
+                rematch_saved_toks = int(active_ctx.get("rematch_saved_toks", 0))
                 events = active_ctx["events"]
                 dp_toks = list(active_ctx["dp_toks"]) if ctx is not None else list(self._cur_dp_toks)
                 if ctx is None and self._cur_events is not events:
@@ -319,6 +380,15 @@ class PrefillTimeLog:
                 kv_trans_hits = self._pending_kv_trans_hits
                 self._pending_kv_trans_ms = 0.0
                 self._pending_kv_trans_hits = 0
+                phases = dict(self._pending_phases)
+                for k in self.PHASE_KEYS:
+                    self._pending_phases[k] = 0.0
+                coalesce_deferred = self._pending_coalesce_deferred
+                rematch_hits = self._pending_rematch_hits
+                rematch_saved_toks = self._pending_rematch_saved_toks
+                self._pending_coalesce_deferred = 0
+                self._pending_rematch_hits = 0
+                self._pending_rematch_saved_toks = 0
                 events = self._cur_events
                 dp_toks = list(self._cur_dp_toks)
             self._last_end = now
@@ -344,24 +414,28 @@ class PrefillTimeLog:
             dp_mean = sum(dp_toks) / len(dp_toks)
             dp_max = max(dp_toks)
             dp_imb = (dp_max / dp_mean) if dp_mean > 0.0 else 1.0
-            self.samples.append(
-                {
-                    "wall_round_ms": wall_round_ms,
-                    "gap_ms": gap_ms,
-                    "step_period_ms": step_period_ms,
-                    "gpu_ms": gpu_total_ms,
-                    "forward_ms": forward_ms,
-                    "dspark_ms": dspark_ms,
-                    "kv_trans_ms": kv_trans_ms,
-                    "kv_trans_hits": kv_trans_hits,
-                    "dp_toks_mean": dp_mean,
-                    "dp_toks_max": float(dp_max),
-                    "dp_imbalance": dp_imb,
-                    "dp_toks": dp_toks,
-                    "reqs": int(requests),
-                    "skip_decoder": 1.0 if skip_decoder else 0.0,
-                }
-            )
+            sample = {
+                "wall_round_ms": wall_round_ms,
+                "gap_ms": gap_ms,
+                "step_period_ms": step_period_ms,
+                "gpu_ms": gpu_total_ms,
+                "forward_ms": forward_ms,
+                "dspark_ms": dspark_ms,
+                "kv_trans_ms": kv_trans_ms,
+                "kv_trans_hits": kv_trans_hits,
+                "coalesce_deferred": coalesce_deferred,
+                "rematch_hits": rematch_hits,
+                "rematch_saved_toks": rematch_saved_toks,
+                "dp_toks_mean": dp_mean,
+                "dp_toks_max": float(dp_max),
+                "dp_imbalance": dp_imb,
+                "dp_toks": dp_toks,
+                "reqs": int(requests),
+                "skip_decoder": 1.0 if skip_decoder else 0.0,
+            }
+            for k in self.PHASE_KEYS:
+                sample[k] = phases.get(k, 0.0)
+            self.samples.append(sample)
             if len(self.samples) < self.every:
                 return None
 
@@ -378,6 +452,7 @@ class PrefillTimeLog:
                 "wall_round_ms": round(sum(r["wall_round_ms"] for r in self.samples) / n, 2),
                 "step_period_ms": round(sum(r["step_period_ms"] for r in self.samples) / n, 2),
                 "gap_ms": round(sum(r["gap_ms"] for r in self.samples) / n, 2),
+                "gap_ms_max": round(max(r["gap_ms"] for r in self.samples), 2),
                 "gpu_ms": _mean_opt("gpu_ms"),
                 "forward_ms": _mean_opt("forward_ms"),
                 "dspark_ms": _mean_opt("dspark_ms"),
@@ -389,7 +464,13 @@ class PrefillTimeLog:
                 "dp_toks_last": self.samples[-1]["dp_toks"],
                 "reqs_mean": round(sum(r["reqs"] for r in self.samples) / n, 2),
                 "skip_decoder_pct": round(100.0 * sum(r["skip_decoder"] for r in self.samples) / n, 1),
+                "coalesce_deferred": int(sum(r["coalesce_deferred"] for r in self.samples)),
+                "rematch_hits": int(sum(r["rematch_hits"] for r in self.samples)),
+                "rematch_saved_toks": int(sum(r["rematch_saved_toks"] for r in self.samples)),
             }
+            for k in self.PHASE_KEYS:
+                report[k] = round(sum(r[k] for r in self.samples) / n, 2)
+                report[f"{k}_max"] = round(max(r[k] for r in self.samples), 2)
             logger.info("prefill_timelog %s", json.dumps(report, separators=(",", ":")))
             self.samples.clear()
             return report

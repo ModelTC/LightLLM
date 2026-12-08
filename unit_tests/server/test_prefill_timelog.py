@@ -48,6 +48,202 @@ class TestPrefillTimeLogAndAdaptiveChunk(unittest.TestCase):
         self.assertEqual(report["kv_trans_hits"], 1)
         mock_log.assert_called_once()
 
+    def test_prefill_timelog_phase_breakdown_s1_and_zero_cuda_sync(self):
+        import json
+        import torch
+
+        tl = PrefillTimeLog(every=2, rank=0, dp_size=4)
+        with patch.object(torch.cuda, "synchronize", side_effect=AssertionError("no extra cuda.synchronize")):
+            # Round 1 pre-begin phases + S1 counters
+            tl.record_phase("router_wait_ms", 10.0)
+            tl.record_phase("init_reqs_ms", 5.0)
+            tl.record_phase("rematch_ms", 1.5)
+            tl.record_phase("dp_barrier_ms", 2.0)
+            tl.record_phase("prepare_ms", 3.0)
+            tl.record_phase("pd_kv_wait_ms", 4.0)
+            tl.record_s1(coalesce_deferred=2, rematch_hits=1, rematch_saved_toks=4096)
+            ctx1 = tl.begin(local_tokens=8192)
+            tl.record_phase("prepare_ms", 1.0, ctx=ctx1)
+            tl.record_phase("overlap_wait_ms", 6.0, ctx=ctx1)
+            tl.record_phase("post_handle_ms", 2.5, ctx=ctx1)
+
+            # Round 2 overlaps before round 1 finishes
+            tl.record_phase("router_wait_ms", 30.0)
+            tl.record_phase("init_reqs_ms", 15.0)
+            tl.record_phase("rematch_ms", 0.5)
+            tl.record_phase("dp_barrier_ms", 8.0)
+            tl.record_phase("prepare_ms", 5.0)
+            tl.record_phase("pd_kv_wait_ms", 12.0)
+            tl.record_s1(coalesce_deferred=3, rematch_hits=2, rematch_saved_toks=8192)
+            ctx2 = tl.begin(local_tokens=4096)
+            tl.record_phase("overlap_wait_ms", 14.0, ctx=ctx2)
+            tl.record_phase("post_handle_ms", 7.5, ctx=ctx2)
+
+            self.assertIsNone(tl.finish(requests=2, skip_decoder=True, ctx=ctx1))
+            with patch("lightllm.utils.profiler.logger.info") as mock_log:
+                report = tl.finish(requests=1, skip_decoder=False, ctx=ctx2)
+
+        self.assertIsNotNone(report)
+        # Verify valid JSON emitted
+        mock_log.assert_called_once()
+        payload = json.loads(mock_log.call_args[0][1])
+        self.assertEqual(payload, report)
+
+        # Verify all 8 phases (mean + max) and gap_ms_max
+        expected_means_maxes = {
+            "router_wait_ms": (20.0, 30.0),
+            "init_reqs_ms": (10.0, 15.0),
+            "rematch_ms": (1.0, 1.5),
+            "dp_barrier_ms": (5.0, 8.0),
+            "prepare_ms": (4.5, 5.0),
+            "post_handle_ms": (5.0, 7.5),
+            "overlap_wait_ms": (10.0, 14.0),
+            "pd_kv_wait_ms": (8.0, 12.0),
+        }
+        self.assertIn("gap_ms_max", report)
+        for key, (exp_mean, exp_max) in expected_means_maxes.items():
+            self.assertAlmostEqual(report[key], exp_mean, places=2)
+            self.assertAlmostEqual(report[f"{key}_max"], exp_max, places=2)
+
+        self.assertEqual(report["coalesce_deferred"], 5)
+        self.assertEqual(report["rematch_hits"], 3)
+        self.assertEqual(report["rematch_saved_toks"], 12288)
+
+    def test_pd_master_completion_log_phase_fields(self):
+        import asyncio
+        import time
+        from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
+
+        class _FakeFinishStatus:
+            def __init__(self, finished: bool):
+                self._finished = finished
+
+            def is_finished(self):
+                return self._finished
+
+        class _FakeRequest:
+            headers = {"X-Request-Id": "req-1", "X-Session-Id": "sess-1"}
+
+            async def is_disconnected(self):
+                return False
+
+        class _FakeMetric:
+            def histogram_observe(self, *args, **kwargs):
+                pass
+
+        class _FakeStats:
+            def add(self, *args, **kwargs):
+                pass
+
+        mgr = object.__new__(HttpServerManagerForPDMaster)
+        mgr.args = SimpleNamespace(pd_prefill_first=False)
+        mgr.first_time_costs = _FakeStats()
+        mgr.per_token_costs = _FakeStats()
+        mgr.metric_client = _FakeMetric()
+        mgr.latest_success_infer_time = 0.0
+
+        async def _two_token_stream(**kwargs):
+            yield 101, "tok1", {"prompt_tokens": 1000, "prompt_cache_len": 512}, _FakeFinishStatus(False)
+            await asyncio.sleep(0.005)
+            yield 101, "tok2", {"prompt_tokens": 1000, "prompt_cache_len": 512}, _FakeFinishStatus(True)
+
+        mgr.fetch_pd_stream = _two_token_stream
+        p_node = SimpleNamespace(connection_key="10.120.0.20:8129", node_id=1)
+        d_node = SimpleNamespace(connection_key="10.120.0.33:8129", node_id=2)
+        sp = SimpleNamespace(disable_prompt_cache=False, group_request_id=101, best_of=1)
+
+        async def _drain(gen):
+            return [item async for item in gen]
+
+        with patch("lightllm.server.httpserver_for_pd_master.manager.logger.info") as mock_log:
+            items = asyncio.run(
+                _drain(
+                    mgr._wait_to_token_package(
+                        p_node=p_node,
+                        d_node=d_node,
+                        start_time=time.time() - 0.02,
+                        prompt="hello",
+                        sampling_params=sp,
+                        multimodal_params=SimpleNamespace(),
+                        request=_FakeRequest(),
+                        origin_request_id=101,
+                        select_ms=1.25,
+                        cache_rpc_ms=0.45,
+                    )
+                )
+            )
+        self.assertEqual(len(items), 2)
+        mock_log.assert_called_once()
+        msg = mock_log.call_args[0][0]
+        for token in (
+            "select_ms:1.25ms",
+            "cache_rpc_ms:0.45ms",
+            "ttft_ms:",
+            "t1_to_t2_ms:",
+            "tpot_ms:",
+            "p_node:10.120.0.20:8129",
+            "d_node:10.120.0.33:8129",
+            "cached_toks:512",
+            "in_toks:1000",
+            "out_toks:2",
+        ):
+            self.assertIn(token, msg)
+        self.assertNotIn("t1_to_t2_ms:na", msg)
+
+        # Single-token completion emits t1_to_t2_ms:na
+        async def _one_token_stream(**kwargs):
+            yield 102, "tok1", {"prompt_tokens": 500, "prompt_cache_len": 0}, _FakeFinishStatus(True)
+
+        mgr.fetch_pd_stream = _one_token_stream
+        sp1 = SimpleNamespace(disable_prompt_cache=False, group_request_id=102, best_of=1)
+        with patch("lightllm.server.httpserver_for_pd_master.manager.logger.info") as mock_log1:
+            asyncio.run(
+                _drain(
+                    mgr._wait_to_token_package(
+                        p_node=p_node,
+                        d_node=d_node,
+                        start_time=time.time() - 0.01,
+                        prompt="hi",
+                        sampling_params=sp1,
+                        multimodal_params=SimpleNamespace(),
+                        request=_FakeRequest(),
+                        origin_request_id=102,
+                        select_ms=0.5,
+                        cache_rpc_ms=0.1,
+                    )
+                )
+            )
+        self.assertIn("t1_to_t2_ms:na", mock_log1.call_args[0][0])
+
+    def test_cache_aware_policy_populates_cache_rpc_ms(self):
+        import asyncio
+        from lightllm.server.httpserver_for_pd_master.pd_selector.cache_aware import (
+            CacheAwareConfig,
+            CacheAwarePolicy,
+        )
+        from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import PromptCacheMatchResult
+
+        class _FakeTree:
+            async def prefix_match_sampled(self, sampled_text, total_len, stride):
+                return PromptCacheMatchResult(
+                    prefill_node="10.120.0.20:8129",
+                    matched_char_count=total_len,
+                    input_char_count=total_len,
+                    last_insert_time=123.0,
+                )
+
+        policy = CacheAwarePolicy(prompt_cache_tree=_FakeTree(), config=CacheAwareConfig())
+        w0 = SimpleNamespace(
+            connection_key="10.120.0.20:8129",
+            node_id=1,
+            dispatched_req_num=0,
+            dispatched_prompt_chars=0,
+        )
+        worker, extra = asyncio.run(policy.select_worker([w0], "hello world " * 20))
+        self.assertIs(worker, w0)
+        self.assertGreaterEqual(extra.cache_rpc_ms, 0.0)
+        self.assertAlmostEqual(extra.estimated_cache_hit_rate, 1.0)
+
     def test_adaptive_chunk_planner_quadratic_shrink_and_sm90_cap(self):
         planner = AdaptiveChunkBudgetPlanner(chunked_prefill_size=8192, batch_max_tokens=16384, page_size=256)
         self.assertEqual(planner.max_batch_tokens, SM90_FLASHMLA_MAX_SAFE_Q_ROWS)
