@@ -402,7 +402,7 @@ def test_qwen35_parallel_block_draft_builds_its_own_partial_rope(model_class):
 
     assert rope is not sentinel_main_rope
     assert type(rope) is Rope
-    assert rope.spec.rotary_dim == 64 and rope.spec.mrope_section is None
+    assert rope.config.rotary_dim == 64 and rope.config.mrope_section is None
 
 
 def _cuda_empty(*size, **kwargs):

@@ -56,7 +56,7 @@ def test_layers_of_one_type_share_one_rope():
     assert list(model.ropes) == ["full_attention"]
     assert all(layer.rope is rope for layer in model.layers_infer)
     # Tables cover the longer of the served length and the trained context.
-    assert rope.spec.max_position == 128 and rope.cos_cached.shape == (128, 32)
+    assert rope.config.max_position == 128 and rope.cos_cached.shape == (128, 32)
 
 
 def test_layer_types_select_the_rope_of_each_type():
@@ -72,7 +72,7 @@ def test_layer_types_select_the_rope_of_each_type():
     model._init_rope(device="cpu")
 
     sliding, full = model.ropes["sliding_attention"], model.ropes["full_attention"]
-    assert sliding.spec.base == 10000.0 and full.spec.base == 1000000.0 and full.spec.scaling.type == "linear"
+    assert sliding.config.base == 10000.0 and full.config.base == 1000000.0 and full.config.scaling_type == "linear"
     assert [layer.rope for layer in model.layers_infer] == [sliding, full, sliding]
 
 
@@ -119,7 +119,7 @@ def test_1d_draft_model_reuses_mrope_target_tables(draft_class):
 
     rope, main_rope = draft.layers_infer[0].rope, main.ropes["full_attention"]
     assert type(main_rope) is MRope and type(rope) is Rope
-    assert rope.spec == main_rope.spec
+    assert rope.config == main_rope.config
     assert rope.cos_cached is main_rope.cos_cached and rope.sin_cached is main_rope.sin_cached
 
 
@@ -144,7 +144,7 @@ def test_non_sharing_draft_model_builds_its_own_rope_ignoring_layer_types(draft_
 
     rope = draft.layers_infer[0].rope
     assert rope is not main.ropes["full_attention"]
-    assert type(rope) is Rope and rope.spec.base == 500000.0 and rope.spec.rotary_dim == 32
+    assert type(rope) is Rope and rope.config.base == 500000.0 and rope.config.rotary_dim == 32
 
 
 def test_qwen3next_linear_attention_layers_have_no_rope():
@@ -161,7 +161,7 @@ def test_qwen3next_linear_attention_layers_have_no_rope():
 
     assert model.ropes["linear_attention"] is None
     assert [layer.rope is None for layer in model.layers_infer] == [True, True, True, False]
-    assert model.layers_infer[3].rope.spec.rotary_dim == 64
+    assert model.layers_infer[3].rope.config.rotary_dim == 64
 
 
 def test_qwen35_uses_interleaved_mrope_and_mtp_shares_it():
@@ -183,7 +183,7 @@ def test_qwen35_uses_interleaved_mrope_and_mtp_shares_it():
     assert main.ropes["linear_attention"] is None
     full = main.ropes["full_attention"]
     assert type(full) is MRope
-    assert full.spec.rotary_dim == 64 and full.spec.mrope_section == (11, 11, 10) and full.spec.mrope_interleaved
+    assert full.config.rotary_dim == 64 and full.config.mrope_section == (11, 11, 10) and full.config.mrope_interleaved
 
     mtp = _draft(main, model_class=Qwen3_5MTPModel, config={"layer_types": ["full_attention"]}, head_dim_=256)
     mtp._init_rope(device="cpu")
@@ -201,8 +201,8 @@ def test_gemma3_global_layers_use_full_attention_rope():
     model._init_rope(device="cpu")
 
     sliding, full = model.ropes["sliding_attention"], model.ropes["full_attention"]
-    assert sliding.spec.base == 10000.0 and sliding.spec.scaling.type == "default" and sliding.spec.head_dim == 256
-    assert full.spec.base == 1000000.0 and full.spec.scaling.type == "linear"
+    assert sliding.config.base == 10000.0 and sliding.config.scaling_type == "default" and sliding.config.head_dim == 256
+    assert full.config.base == 1000000.0 and full.config.scaling_type == "linear"
     assert [layer.rope for layer in model.layers_infer] == [sliding] * 5 + [full]
 
 
@@ -222,10 +222,10 @@ def test_gemma4_uses_per_layer_head_dims_and_capped_max_position():
     model._init_rope(device="cpu")
 
     sliding, full = model.ropes["sliding_attention"], model.ropes["full_attention"]
-    assert sliding.spec.head_dim == 256 and sliding.spec.rotary_dim == 256
-    assert full.spec.head_dim == 512 and full.spec.rotary_dim == 512
-    assert full.spec.scaling.type == "proportional"
-    assert sliding.spec.max_position == 16384 and full.spec.max_position == 16384
+    assert sliding.config.head_dim == 256 and sliding.config.rotary_dim == 256
+    assert full.config.head_dim == 512 and full.config.rotary_dim == 512
+    assert full.config.scaling_type == "proportional"
+    assert sliding.config.max_position == 16384 and full.config.max_position == 16384
 
 
 @pytest.mark.parametrize(
@@ -237,9 +237,9 @@ def test_deepseek2_rotates_its_rope_part_in_gptj_layout(rope_scaling):
 
     model._init_rope(device="cpu")
 
-    spec = model.ropes["full_attention"].spec
-    assert spec.head_dim == 64 and spec.rotary_dim == 64 and not spec.is_neox_style
-    assert spec.scaling.type == ("yarn" if rope_scaling else "default")
+    cfg = model.ropes["full_attention"].config
+    assert cfg.head_dim == 64 and cfg.rotary_dim == 64 and not cfg.is_neox_style
+    assert cfg.scaling_type == ("yarn" if rope_scaling else "default")
 
 
 @pytest.mark.parametrize(
@@ -255,8 +255,8 @@ def test_glm4_moe_lite_unscaled_rope_defaults_to_theta_1e6(config, expected_base
 
     model._init_rope(device="cpu")
 
-    spec = model.ropes["full_attention"].spec
-    assert spec.base == expected_base and spec.rotary_dim == 64 and not spec.is_neox_style
+    cfg = model.ropes["full_attention"].config
+    assert cfg.base == expected_base and cfg.rotary_dim == 64 and not cfg.is_neox_style
     assert "rope_theta" not in model.config or config.get("rope_theta") == model.config["rope_theta"]
 
 
@@ -270,7 +270,7 @@ def test_neo_chat_builds_multi_axis_rope_with_shared_spatial_table():
     assert type(rope) is MultiAxisRope and rope.head_dim == 128
     assert len(rope.axes) == 3
     temporal, h_rope, w_rope = rope.axes
-    assert temporal.spec.head_dim == 64 and temporal.spec.base == 1000000.0
+    assert temporal.config.head_dim == 64 and temporal.config.base == 1000000.0
     assert h_rope is w_rope
-    assert h_rope.spec.head_dim == 32 and h_rope.spec.base == 10000.0
+    assert h_rope.config.head_dim == 32 and h_rope.config.base == 10000.0
     assert all(layer.rope is rope for layer in model.layers_infer)

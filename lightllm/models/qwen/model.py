@@ -36,9 +36,9 @@ class QWenTpPartModel(LlamaTpPartModel):
         init qwen dynamic_ntk and logn_attn
         """
         rope = self.ropes["full_attention"]
-        if rope.spec.scaling.type == "ntk_alpha_set":
-            # The table holds one block of ``spec.max_position`` rows per NTK alpha; requests select a block.
-            self.max_ntk_alpha = rope.cos_cached.shape[0] // rope.spec.max_position - 1
+        if rope.config.scaling_type == "ntk_alpha_set":
+            # The table holds one block of ``config.max_position`` rows per NTK alpha; requests select a block.
+            self.max_ntk_alpha = rope.cos_cached.shape[0] // rope.config.max_position - 1
             self._init_qwen_logn_attn()
         else:
             self.logn_tensor = None

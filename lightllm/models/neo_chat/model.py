@@ -26,7 +26,7 @@ from lightllm.common.basemodel.attention import (
 )
 from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.utils.log_utils import init_logger
-from lightllm.common.rope import MultiAxisRope, Rope, RopeSpec
+from lightllm.common.rope import MultiAxisRope, Rope, RopeConfig
 
 
 logger = init_logger(__name__)
@@ -39,7 +39,7 @@ class NeoModelBase:
         max_pos = max(self.max_seq_length, self.config.get("max_position_embeddings", 0))
         ntk_alpha = get_rope_ntk_alpha()
         temporal = Rope.build(
-            RopeSpec.from_hf_config(
+            RopeConfig.from_hf_config(
                 self.config, head_dim=self.head_dim_ // 2, max_position=max_pos, ntk_alpha=ntk_alpha
             ),
             dtype=self.data_type,
@@ -47,7 +47,7 @@ class NeoModelBase:
         )
         hw_config = dict(self.config, rope_theta=self.config.get("rope_theta_hw", 10000.0))
         spatial = Rope.build(
-            RopeSpec.from_hf_config(
+            RopeConfig.from_hf_config(
                 hw_config, head_dim=self.head_dim_ // 4, max_position=max_pos, ntk_alpha=ntk_alpha
             ),
             dtype=self.data_type,

@@ -4,7 +4,7 @@ import sys
 import pytest
 import torch
 
-from lightllm.common.rope import MRope, MultiAxisRope, Rope, RopeSpec
+from lightllm.common.rope import MRope, MultiAxisRope, Rope, RopeConfig
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="RoPE kernels need CUDA")
 
@@ -12,8 +12,8 @@ TOLERANCE = {torch.float32: 1e-5, torch.bfloat16: 2e-2, torch.float16: 2e-3}
 
 
 def _rope(head_dim, rotary_dim, dtype, max_position=4096, base=10000.0, **fields):
-    spec = RopeSpec(head_dim=head_dim, rotary_dim=rotary_dim, base=base, max_position=max_position, **fields)
-    return (MRope if spec.mrope_section else Rope).build(spec, dtype=dtype)
+    cfg = RopeConfig(head_dim=head_dim, rotary_dim=rotary_dim, base=base, max_position=max_position, **fields)
+    return (MRope if cfg.mrope_section else Rope).build(cfg, dtype=dtype)
 
 
 def _rotate_reference(x, cos, sin, rotary_dim, is_neox_style):
@@ -62,7 +62,7 @@ def test_rope_matches_reference(dtype, head_dim, rotary_dim, q_heads, k_heads, i
     q = qkv[:, : q_heads * head_dim].view(num_tokens, q_heads, head_dim)
     k = qkv[:, q_heads * head_dim :].view(num_tokens, 2 * k_heads, head_dim)[:, :k_heads, :]
     v_before = qkv[:, q_heads * head_dim :].view(num_tokens, 2 * k_heads, head_dim)[:, k_heads:, :].clone()
-    positions = torch.randint(0, rope.spec.max_position, (num_tokens,), device="cuda")
+    positions = torch.randint(0, rope.config.max_position, (num_tokens,), device="cuda")
     cos, sin = rope.cos_cached[positions], rope.sin_cached[positions]
     expected_q = _rotate_reference(q, cos, sin, rotary_dim, is_neox_style)
     expected_k = _rotate_reference(k, cos, sin, rotary_dim, is_neox_style)
@@ -99,11 +99,11 @@ def test_rope_with_no_tokens_is_a_no_op():
 
 def _mrope_angles(rope, positions):
     """Per-token angles of MRoPE: frequency ``i`` takes the row of its temporal / height / width position."""
-    section = rope.spec.mrope_section
-    half = rope.spec.rotary_dim // 2
+    section = rope.config.mrope_section
+    half = rope.config.rotary_dim // 2
     axis = torch.zeros(half, dtype=torch.long)
     for i in range(half):
-        if rope.spec.mrope_interleaved:
+        if rope.config.mrope_interleaved:
             if i % 3 == 1 and i < 3 * section[1]:
                 axis[i] = 1
             elif i % 3 == 2 and i < 3 * section[2]:
@@ -132,7 +132,7 @@ def test_mrope_matches_reference(dtype, head_dim, rotary_dim, section, interleav
     q = torch.randn(num_tokens, q_heads * head_dim, dtype=dtype, device="cuda").view(num_tokens, q_heads, head_dim)
     cache_kv = torch.randn(num_tokens, 2 * k_heads, head_dim, dtype=dtype, device="cuda")
     k = cache_kv[:, :k_heads, :]
-    positions = torch.randint(0, rope.spec.max_position, (3, num_tokens), device="cuda")
+    positions = torch.randint(0, rope.config.max_position, (3, num_tokens), device="cuda")
     cos, sin = _mrope_angles(rope, positions)
     expected_q = _rotate_reference(q, cos, sin, rotary_dim, True)
     expected_k = _rotate_reference(k, cos, sin, rotary_dim, True)
@@ -148,7 +148,7 @@ def test_mrope_with_equal_axes_is_plain_rope():
     torch.manual_seed(0)
     mrope = _rope(128, 128, torch.float32, mrope_section=(24, 20, 20), mrope_interleaved=True)
     rope = Rope(
-        RopeSpec(head_dim=128, rotary_dim=128, base=10000.0, max_position=4096), mrope.cos_cached, mrope.sin_cached
+        RopeConfig(head_dim=128, rotary_dim=128, base=10000.0, max_position=4096), mrope.cos_cached, mrope.sin_cached
     )
     q = torch.randn(33, 8, 128, dtype=torch.float32, device="cuda")
     k = torch.randn(33, 2, 128, dtype=torch.float32, device="cuda")

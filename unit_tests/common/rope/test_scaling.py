@@ -4,22 +4,14 @@ from typing import Optional
 import pytest
 import torch
 
-from lightllm.common.rope import (
-    RopeScaling,
-    RopeSpec,
-    build_cos_sin,
-    qwen_ntk_alphas,
-    register,
-    registered_types,
-)
+from lightllm.common.rope import RopeConfig, build_cos_sin, qwen_ntk_alphas
 
 
-def _spec(config, head_dim=128, max_position=4096, **kwargs):
-    return RopeSpec.from_hf_config(config, head_dim=head_dim, max_position=max_position, **kwargs)
+def _cfg(config, head_dim=128, max_position=4096, **kwargs):
+    return RopeConfig.from_hf_config(config, head_dim=head_dim, max_position=max_position, **kwargs)
 
 
 def _inv_freq_and_attention_factor(cos, sin):
-    """Recovers the per-channel frequency (angle of row 1) and magnitude (row 0) of a table."""
     return torch.atan2(sin[1].double(), cos[1].double()), cos[0].double()
 
 
@@ -27,25 +19,10 @@ PHI3_SHORT = [1.0 + 0.05 * i for i in range(48)]
 PHI3_LONG = [1.5 + 0.5 * i for i in range(48)]
 
 
-# --------------------------------------------------------------------------------------------
-# Registry and table layout
-# --------------------------------------------------------------------------------------------
-
-
-def test_registry_lists_all_scaling_types():
-    expected = {"default", "linear", "dynamic", "yarn", "llama3", "longrope", "proportional", "ntk_alpha_set"}
-    assert set(registered_types()) == expected
-
-
-def test_registering_an_existing_type_is_rejected():
-    with pytest.raises(ValueError, match="already registered"):
-        register("yarn")(lambda spec: None)
-
-
 def test_unknown_type_lists_supported_types():
-    spec = RopeSpec(head_dim=8, rotary_dim=8, base=10000.0, max_position=4, scaling=RopeScaling(type="bogus"))
+    cfg = RopeConfig(head_dim=8, rotary_dim=8, base=10000.0, max_position=4, scaling_type="bogus")
     with pytest.raises(ValueError, match="supported"):
-        build_cos_sin(spec)
+        build_cos_sin(cfg)
 
 
 @pytest.mark.parametrize(
@@ -62,21 +39,21 @@ def test_unknown_type_lists_supported_types():
     ],
 )
 def test_tables_are_float32_with_one_row_per_position(config, head_dim, rotary_dim):
-    cos, sin = build_cos_sin(_spec(config, head_dim=head_dim, max_position=100))
+    cos, sin = build_cos_sin(_cfg(config, head_dim=head_dim, max_position=100))
     assert cos.shape == sin.shape == (100, rotary_dim // 2)
     assert cos.dtype == sin.dtype == torch.float32
     assert cos.device.type == "cpu"
 
 
 def test_position_zero_is_identity_rotation():
-    cos, sin = build_cos_sin(_spec({"rope_theta": 10000.0}))
+    cos, sin = build_cos_sin(_cfg({"rope_theta": 10000.0}))
     assert torch.equal(cos[0], torch.ones_like(cos[0]))
     assert torch.equal(sin[0], torch.zeros_like(sin[0]))
 
 
 def test_default_rope_matches_closed_form():
-    spec = _spec({"rope_theta": 10000.0}, head_dim=64, max_position=512)
-    cos, sin = build_cos_sin(spec)
+    cfg = _cfg({"rope_theta": 10000.0}, head_dim=64, max_position=512)
+    cos, sin = build_cos_sin(cfg)
     inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float64) / 64))
     angles = torch.arange(512, dtype=torch.float64)[:, None] * inv_freq
     torch.testing.assert_close(cos.double(), torch.cos(angles), atol=1e-4, rtol=0)
@@ -85,7 +62,7 @@ def test_default_rope_matches_closed_form():
 
 def test_proportional_rope_leaves_nope_channels_unrotated():
     config = {"rope_parameters": {"rope_type": "proportional", "rope_theta": 1e6, "partial_rotary_factor": 0.25}}
-    cos, sin = build_cos_sin(_spec(config, head_dim=512, max_position=64))
+    cos, sin = build_cos_sin(_cfg(config, head_dim=512, max_position=64))
     rope_angles = int(0.25 * 512 // 2)
     assert torch.equal(cos[:, rope_angles:], torch.ones_like(cos[:, rope_angles:]))
     assert torch.equal(sin[:, rope_angles:], torch.zeros_like(sin[:, rope_angles:]))
@@ -94,25 +71,24 @@ def test_proportional_rope_leaves_nope_channels_unrotated():
 
 def test_ntk_alpha_set_stacks_one_block_per_alpha():
     config = {"use_dynamic_ntk": True, "use_logn_attn": True, "seq_length": 2048, "max_position_embeddings": 8192}
-    spec = _spec(config, head_dim=128, max_position=300)
+    cfg = _cfg(config, head_dim=128, max_position=300)
     alphas = qwen_ntk_alphas(8192, 2048)
     assert alphas == (1, 2, 4, 8)
-    cos, sin = build_cos_sin(spec)
+    cos, sin = build_cos_sin(cfg)
     assert cos.shape == (len(alphas) * 300, 64)
-    # Each block is plain RoPE with the NTK-scaled base of its alpha.
     for i, alpha in enumerate(alphas):
         base = 10000.0 * alpha ** (128 / 126)
-        block = build_cos_sin(RopeSpec(head_dim=128, rotary_dim=128, base=base, max_position=300))
+        block = build_cos_sin(RopeConfig(head_dim=128, rotary_dim=128, base=base, max_position=300))
         assert torch.equal(cos[i * 300 : (i + 1) * 300], block[0])
         assert torch.equal(sin[i * 300 : (i + 1) * 300], block[1])
 
 
 def test_dynamic_ntk_rows_inside_trained_range_are_plain_rope():
     config = {"rope_scaling": {"type": "dynamic", "factor": 4.0}, "max_position_embeddings": 256}
-    dyn = build_cos_sin(_spec(config, head_dim=64, max_position=512))
-    plain = build_cos_sin(_spec({}, head_dim=64, max_position=256))
+    dyn = build_cos_sin(_cfg(config, head_dim=64, max_position=512))
+    plain = build_cos_sin(_cfg({}, head_dim=64, max_position=256))
     assert torch.equal(dyn[0][:256], plain[0])
-    assert not torch.allclose(dyn[0][300], build_cos_sin(_spec({}, head_dim=64, max_position=512))[0][300])
+    assert not torch.allclose(dyn[0][300], build_cos_sin(_cfg({}, head_dim=64, max_position=512))[0][300])
 
 
 def test_longrope_switches_factor_at_original_max_position():
@@ -121,18 +97,13 @@ def test_longrope_switches_factor_at_original_max_position():
         "original_max_position_embeddings": 128,
         "rope_scaling": {"type": "longrope", "short_factor": PHI3_SHORT, "long_factor": PHI3_LONG},
     }
-    cos, sin = build_cos_sin(_spec(config, head_dim=96, max_position=256))
+    cos, sin = build_cos_sin(_cfg(config, head_dim=96, max_position=256))
     scale = 4096 / 128
     attention_factor = math.sqrt(1 + math.log(scale) / math.log(128))
     exponents = torch.arange(0, 96, 2, dtype=torch.float64) / 96
     for p, factors in [(127, PHI3_SHORT), (128, PHI3_LONG)]:
         inv_freq = 1.0 / (torch.tensor(factors, dtype=torch.float64) * 10000.0 ** exponents)
         torch.testing.assert_close(cos[p].double(), torch.cos(p * inv_freq) * attention_factor, atol=1e-4, rtol=0)
-
-
-# --------------------------------------------------------------------------------------------
-# Parity with the HF reference implementations (transformers.modeling_rope_utils)
-# --------------------------------------------------------------------------------------------
 
 
 def _hf_inv_freq(config: dict, head_dim: int, seq_len: Optional[int] = None):
@@ -237,11 +208,10 @@ HF_CASES = {
 def test_inv_freq_and_attention_factor_match_hf(name):
     config, head_dim = HF_CASES[name]
     hf_inv_freq, hf_attention_factor = _hf_inv_freq(config, head_dim)
-    cos, sin = build_cos_sin(_spec(config, head_dim=head_dim, max_position=8))
+    cos, sin = build_cos_sin(_cfg(config, head_dim=head_dim, max_position=8))
     inv_freq, attention_factor = _inv_freq_and_attention_factor(cos, sin)
     if name == "linear":
-        # LightLLM divides positions by the factor; HF divides the frequencies. Same angles.
-        assert _spec(config).scaling.factor == 4.0
+        assert _cfg(config).scaling_factor == 4.0
     torch.testing.assert_close(inv_freq, hf_inv_freq, atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(
         attention_factor, torch.full_like(attention_factor, hf_attention_factor), atol=1e-6, rtol=0
@@ -256,7 +226,7 @@ def test_dynamic_ntk_row_matches_hf_for_sequence_ending_there(position):
         "rope_scaling": {"rope_type": "dynamic", "factor": 4.0},
     }
     hf_inv_freq, _ = _hf_inv_freq(config, 64, seq_len=position + 1)
-    cos, sin = build_cos_sin(_spec(config, head_dim=64, max_position=512))
+    cos, sin = build_cos_sin(_cfg(config, head_dim=64, max_position=512))
     torch.testing.assert_close(cos[position].double(), torch.cos(position * hf_inv_freq), atol=2e-4, rtol=0)
     torch.testing.assert_close(sin[position].double(), torch.sin(position * hf_inv_freq), atol=2e-4, rtol=0)
 
@@ -265,6 +235,6 @@ def test_dynamic_ntk_row_matches_hf_for_sequence_ending_there(position):
 def test_longrope_row_matches_hf_for_sequence_ending_there(position):
     config, head_dim = HF_CASES["longrope_short"]
     hf_inv_freq, hf_attention_factor = _hf_inv_freq(config, head_dim, seq_len=position + 1)
-    cos, _ = build_cos_sin(_spec(config, head_dim=head_dim, max_position=5001))
+    cos, _ = build_cos_sin(_cfg(config, head_dim=head_dim, max_position=5001))
     expected = torch.cos(position * hf_inv_freq) * hf_attention_factor
     torch.testing.assert_close(cos[position].double(), expected, atol=2e-3, rtol=0)

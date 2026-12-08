@@ -55,11 +55,11 @@ def test_mrope_respects_explicit_scaling_type(qwen35_model, type_key, rope_type,
     rope_scaling[type_key] = rope_type
 
     qwen35_model._init_rope(device="cpu")
-    spec = qwen35_model.ropes["full_attention"].spec
+    cfg = qwen35_model.ropes["full_attention"].config
 
-    assert spec.scaling.type == expected
-    assert spec.mrope_section == (11, 11, 10) and spec.mrope_interleaved
-    assert spec.rotary_dim == 64 and spec.max_position == qwen35_model.max_seq_length
+    assert cfg.scaling_type == expected
+    assert cfg.mrope_section == (11, 11, 10) and cfg.mrope_interleaved
+    assert cfg.rotary_dim == 64 and cfg.max_position == qwen35_model.max_seq_length
 
 
 def test_linear_attention_layers_have_no_rope(qwen35_model):
