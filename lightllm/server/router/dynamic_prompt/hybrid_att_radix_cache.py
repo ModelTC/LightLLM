@@ -344,9 +344,9 @@ class HybridAttPagedRadixCache:
         key: torch.Tensor,
         block_hashs: Optional[List[int]] = None,
         update_refs: bool = False,
+        return_mem_indexes: bool = True,
         mm_input_spans: Sequence[Tuple[int, int]] = (),
     ):
-        assert update_refs is True, "update_refs must be True"
         assert key is not None, "key must not be None"
         if block_hashs is None:
             block_hashs = []
@@ -370,11 +370,17 @@ class HybridAttPagedRadixCache:
             return None, 0, None
 
         # 判定真正可以用的匹配节点。
-        ans_node_list = self._trim_unusable_match_tail(ans_node_list, mm_input_spans=mm_input_spans)
+        ans_node_list = self._trim_unusable_match_tail(
+            ans_node_list,
+            mm_input_spans=mm_input_spans,
+            update_refs=update_refs,
+        )
         if len(ans_node_list) == 0:
             return None, 0, None
 
         ans_node = ans_node_list[-1]
+        if not return_mem_indexes:
+            return ans_node, ans_node.node_prefix_total_len, None
         mem_value = torch.concat([e.token_mem_index_value for e in ans_node_list])
         assert len(mem_value) == ans_node.node_prefix_total_len
 
@@ -436,7 +442,10 @@ class HybridAttPagedRadixCache:
             self._add_node(node)
 
     def _trim_unusable_match_tail(
-        self, nodes: List[HybridAttPagedTreeNode], mm_input_spans: Sequence[Tuple[int, int]] = ()
+        self,
+        nodes: List[HybridAttPagedTreeNode],
+        mm_input_spans: Sequence[Tuple[int, int]] = (),
+        update_refs: bool = True,
     ) -> List[HybridAttPagedTreeNode]:
         """沿已命中的路径回退到有 state 且位于图片外的节点，不再搜索旁支小页。
 
@@ -450,14 +459,15 @@ class HybridAttPagedRadixCache:
                 break
             removed_list.append(node)
 
-        for node in removed_list:
-            self._discard_node(node)
-            # dec ref
-            node.ref_counter -= 1
-            if node.ref_counter == 0:
-                self.refed_tokens_num.arr[0] -= len(node.token_mem_index_value)
+        if update_refs:
+            for node in removed_list:
+                self._discard_node(node)
+                # dec ref
+                node.ref_counter -= 1
+                if node.ref_counter == 0:
+                    self.refed_tokens_num.arr[0] -= len(node.token_mem_index_value)
 
-            self._add_node(node)
+                self._add_node(node)
 
         if len(removed_list) == 0:
             return nodes

@@ -73,6 +73,7 @@ class InferenceContext:
 
         self.requests_mapping = {}
         self.infer_req_ids = []
+        self.radix_cache_insert_epoch = 0
 
         self.vocab_size = vocab_size
 
@@ -153,6 +154,82 @@ class InferenceContext:
 
         return req_objs
 
+    def probe_hybrid_prefix_len(self, shm_req, total_len: int, image_block_spans) -> int:
+        """Read-only probe of the longest resumable hybrid radix prefix length (no refcount mutation)."""
+        cache = self.radix_cache
+        if cache is None or shm_req.sample_params.disable_prompt_cache:
+            return 0
+        hash_page_size = self.args.linear_att_hash_page_size
+        block_hashs = shm_req.hybrid_token_hash_list.get_all()
+        match_tokens = min(len(block_hashs) * hash_page_size, total_len - 1)
+        match_tokens = max(0, match_tokens) // hash_page_size * hash_page_size
+        block_hashs = block_hashs[: match_tokens // hash_page_size]
+        if match_tokens <= 1:
+            return 0
+        key = torch.as_tensor(shm_req.shm_prompt_ids.arr[:match_tokens], dtype=torch.int64, device="cpu")
+        while block_hashs:
+            node, matched_len, _ = cache.match_prefix(
+                key,
+                block_hashs=block_hashs,
+                update_refs=False,
+                return_mem_indexes=False,
+                mm_input_spans=image_block_spans,
+            )
+            if node is None:
+                return 0
+            for image_start, image_end in image_block_spans:
+                if image_start < matched_len < image_end:
+                    limit = image_start // hash_page_size * hash_page_size
+                    key, block_hashs = key[:limit], block_hashs[: limit // hash_page_size]
+                    break
+            else:
+                return int(matched_len)
+        return 0
+
+    def release_unstarted_prefix_cache(self, req: "InferReq") -> None:
+        """Release initial radix-cache state of an unstarted request before upgrading to a longer prefix."""
+        free_token_index: List = []
+        self._free_req_mem_without_radix_insert(free_token_index=free_token_index, req=req)
+        non_empty = [t for t in free_token_index if t.numel() > 0]
+        if non_empty:
+            self.att_state_manager.full_att_allocator.free(torch.cat(non_empty))
+        req.token_lookback_taken = False
+        req.cur_kv_len = 0
+        req.hold_kv_len = 0
+        req.token_index.reset()
+        req.shm_req.shm_cur_kv_len = 0
+        req.shm_req.prompt_cache_len = 0
+
+    def try_rematch_unstarted_req(self, req: "InferReq") -> bool:
+        """Upgrade an unstarted request's radix match if a newly completed leader published a longer prefix."""
+        epoch = getattr(self, "radix_cache_insert_epoch", 0)
+        if self.radix_cache is None or req.sampling_param.disable_prompt_cache:
+            req._radix_match_epoch = epoch
+            return False
+        upgraded = False
+        if self.is_hybrid_att_model:
+            new_len = self.probe_hybrid_prefix_len(req.shm_req, req.get_cur_total_len(), req.mm_input_spans)
+            if new_len > req.cur_kv_len:
+                if (
+                    req.cur_kv_len > 0
+                    or req.hold_kv_len > 0
+                    or req.shared_kv_node is not None
+                    or req.tail_small_page_buffer_id is not None
+                    or req.hybrid_len_to_big_page_id
+                ):
+                    self.release_unstarted_prefix_cache(req)
+                req._hybrid_match_radix_cache()
+                if hasattr(req, "uncached_prefill_tokens"):
+                    delattr(req, "uncached_prefill_tokens")
+                upgraded = True
+        elif req.cur_kv_len == 0 and req.shared_kv_node is None:
+            req._match_radix_cache()
+            if req.cur_kv_len > 0:
+                if hasattr(req, "uncached_prefill_tokens"):
+                    delattr(req, "uncached_prefill_tokens")
+                upgraded = True
+        req._radix_match_epoch = epoch
+        return upgraded
     def free_a_req_mem(self, free_token_index: List, req: "InferReq"):
         if self.radix_cache is None:
             free_token_index.append(req.token_index.get_free_token_indexes(0, req.hold_kv_len))
@@ -205,6 +282,7 @@ class InferenceContext:
         value = req.token_index.get_cpu_token_indexes(0, cache_kv_len)
 
         prefix_len, _ = self.radix_cache.insert(key, value)
+        self.radix_cache_insert_epoch = getattr(self, "radix_cache_insert_epoch", 0) + 1
         old_prefix_len = 0 if req.shared_kv_node is None else req.shared_kv_node.node_prefix_total_len
         free_token_index.append(req.token_index.get_free_token_indexes(old_prefix_len, prefix_len))
         if req.shared_kv_node is not None:
@@ -249,6 +327,7 @@ class InferenceContext:
                 block_state_idxs=state_idxs,
                 len_to_big_page_id=req.hybrid_len_to_big_page_id,
             )
+            self.radix_cache_insert_epoch = getattr(self, "radix_cache_insert_epoch", 0) + 1
             old_prefix_len = 0 if req.shared_kv_node is None else req.shared_kv_node.node_prefix_total_len
             free_token_index.append(req.token_index.get_free_token_indexes(old_prefix_len, prefix_len))
             if req.shared_kv_node is not None:
@@ -276,6 +355,7 @@ class InferenceContext:
                 block_state_idxs=state_idxs,
                 len_to_big_page_id=req.hybrid_len_to_big_page_id,
             )
+            self.radix_cache_insert_epoch = getattr(self, "radix_cache_insert_epoch", 0) + 1
             old_prefix_len = 0 if req.shared_kv_node is None else req.shared_kv_node.node_prefix_total_len
             free_token_index.append(req.token_index.get_free_token_indexes(old_prefix_len, prefix_len))
             if req.shared_kv_node is not None:
@@ -610,6 +690,9 @@ class InferReq:
                 self._hybrid_match_radix_cache()
             else:
                 self._match_radix_cache()
+        self._prefill_started: bool = False
+        self._coalesce_start_time: Optional[float] = None
+        self._radix_match_epoch: int = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
         return
 
     def _init_all_state(self):

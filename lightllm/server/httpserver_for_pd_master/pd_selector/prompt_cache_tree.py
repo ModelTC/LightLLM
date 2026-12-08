@@ -157,6 +157,96 @@ class PromptCacheTree:
             child = None
             self._evict_if_needed(added_nodes=added_nodes)
 
+    def reserve_sampled(
+        self,
+        key: str,
+        prefill_node: str,
+        sample_stride: int,
+        ttl_s: float,
+    ) -> float:
+        """Speculatively reserve a sampled prompt prefix for an in-flight prefill request.
+
+        Uses a negative monotonic expiry sentinel ``reserve_ts = -(now + ttl_s)`` in
+        ``last_insert_time`` (zero extra memory per trie node). Only populates nodes that
+        are unassigned or hold an expired speculative reservation; never overwrites
+        committed (``last_insert_time >= 0``), relay (``last_insert_time is None`` with
+        ``last_prefill_node is not None``), or active speculative reservations.
+        """
+        assert (
+            sample_stride == self.sample_stride
+        ), f"sample_stride mismatch: tree={self.sample_stride}, input={sample_stride}"
+        if prefill_node is None:
+            raise ValueError("prefill_node must not be None")
+        if ttl_s <= 0.0:
+            raise ValueError(f"ttl_s must be > 0, got {ttl_s!r}")
+        now = time.monotonic()
+        reserve_ts = -(now + float(ttl_s))
+        with self._lock:
+            node = self.root
+            path = [self.root]
+            added_nodes = 0
+            for ch in key:
+                child = node.children.get(ch)
+                if child is None:
+                    child = _PromptCacheNode(
+                        parent=node,
+                        edge_char=ch,
+                        last_prefill_node=prefill_node,
+                        last_insert_time=reserve_ts,
+                    )
+                    child.last_time_mark = self._gen_time_mark()
+                    node.children[ch] = child
+                    self._node_count += 1
+                    added_nodes += 1
+                node = child
+                path.append(node)
+
+            for node in reversed(path):
+                if node is not self.root:
+                    ts = node.last_insert_time
+                    is_unassigned = node.last_prefill_node is None
+                    is_expired_speculative = ts is not None and ts < 0.0 and -ts < now
+                    if is_unassigned or is_expired_speculative:
+                        node.last_prefill_node = prefill_node
+                        node.last_insert_time = reserve_ts
+                if node.last_time_mark in self._leaf_lru:
+                    self._leaf_lru.pop(node.last_time_mark, None)
+                node.last_time_mark = self._gen_time_mark()
+                if self._is_leaf(node):
+                    self._leaf_lru[node.last_time_mark] = node
+
+            path.clear()
+            child = None
+            self._evict_if_needed(added_nodes=added_nodes)
+        return reserve_ts
+
+    def cancel_inflight_sampled(
+        self,
+        key: str,
+        prefill_node: str,
+        sample_stride: int,
+        reserve_ts: float,
+    ) -> int:
+        """Clear speculative nodes matching the exact ``(prefill_node, reserve_ts)`` token."""
+        assert (
+            sample_stride == self.sample_stride
+        ), f"sample_stride mismatch: tree={self.sample_stride}, input={sample_stride}"
+        if reserve_ts is None or reserve_ts >= 0.0:
+            return 0
+        cleared = 0
+        with self._lock:
+            node = self.root
+            for ch in key:
+                child = node.children.get(ch)
+                if child is None:
+                    break
+                node = child
+                if node.last_prefill_node == prefill_node and node.last_insert_time == reserve_ts:
+                    node.last_prefill_node = None
+                    node.last_insert_time = None
+                    cleared += 1
+        return cleared
+
     def prefix_match_sampled(self, key: str, input_char_count: int, sample_stride: int) -> PromptCacheMatchResult:
         """匹配已经按 sample_stride 抽稀的 prompt key。
 
@@ -175,32 +265,46 @@ class PromptCacheTree:
         assert (
             sample_stride == self.sample_stride
         ), f"sample_stride mismatch: tree={self.sample_stride}, input={sample_stride}"
+        now = time.monotonic()
         with self._lock:
-            # 逐字符沿树向下查找。循环中的 matched 表示已经连续匹配的采样
-            # 字符数；遇到第一个不存在的子节点后立即停止，当前 node 就是
-            # 最长匹配前缀的终点。整个过程不消耗 Python 递归调用栈。
+            # 逐字符沿树向下查找，始终记录最深的有效节点（committed / relay / 未过期 speculative）。
             node = self.root
             matched = 0
+            best_node = None
+            best_matched = 0
+            best_insert_time = None
             for ch in key:
                 child = node.children.get(ch)
                 if child is None:
                     break
                 node = child
                 matched += 1
+                if node.last_prefill_node is not None:
+                    ts = node.last_insert_time
+                    if ts is None or ts >= 0.0:
+                        best_node = node
+                        best_matched = matched
+                        best_insert_time = ts
+                    elif -ts >= now:
+                        # 活跃在途预占：暴露 prefill_node 用于同节点汇聚，但 last_insert_time=None
+                        # 保持 has_fresh_high_cache_hit=False。
+                        best_node = node
+                        best_matched = matched
+                        best_insert_time = None
 
-            if node is self.root:
-                prefill_node = None
-            else:
-                prefill_node = node.last_prefill_node
-            if matched <= 0:
-                matched_char_count = 0
-            else:
-                matched_char_count = min((matched - 1) * sample_stride + 1, input_char_count)
+            if best_node is None:
+                return PromptCacheMatchResult(
+                    prefill_node=None,
+                    matched_char_count=0,
+                    input_char_count=input_char_count,
+                    last_insert_time=None,
+                )
+            matched_char_count = min((best_matched - 1) * sample_stride + 1, input_char_count)
             return PromptCacheMatchResult(
-                prefill_node=prefill_node,
+                prefill_node=best_node.last_prefill_node,
                 matched_char_count=matched_char_count,
                 input_char_count=input_char_count,
-                last_insert_time=node.last_insert_time if node is not self.root else None,
+                last_insert_time=best_insert_time,
             )
 
     def evict_lru_nodes(self) -> int:

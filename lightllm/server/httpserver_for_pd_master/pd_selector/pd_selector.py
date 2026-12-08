@@ -64,6 +64,17 @@ class PDSelector:
         """记录成功进入推理的 prompt；非 cache-aware 策略无需处理。"""
         return
 
+    async def reserve_prompt_cache(
+        self, prompt: str, p_node: PD_Client_Obj, ttl_s: float = 45.0
+    ) -> Optional[float]:
+        """派发时预占在途 prompt 前缀；非 cache-aware 策略无需处理。"""
+        return None
+
+    async def cancel_inflight_prompt_cache(
+        self, prompt: str, p_node: PD_Client_Obj, reserve_token: float
+    ) -> None:
+        """取消未提交的在途前缀预占；非 cache-aware 策略无需处理。"""
+        return
 
 class RandomSelector(PDSelector):
     """随机选择器"""
@@ -191,4 +202,27 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
         sample_stride = self.policy.config.sample_stride
         await self.policy.prompt_cache_tree.insert_sampled(
             prompt[::sample_stride], p_node.connection_key, sample_stride
+        )
+    async def reserve_prompt_cache(
+        self, prompt: str, p_node: PD_Client_Obj, ttl_s: float = 45.0
+    ) -> Optional[float]:
+        tree = self.policy.prompt_cache_tree
+        if not hasattr(tree, "reserve_sampled"):
+            return None
+        sample_stride = self.policy.config.sample_stride
+        return await tree.reserve_sampled(
+            prompt[::sample_stride], p_node.connection_key, sample_stride, ttl_s
+        )
+
+    async def cancel_inflight_prompt_cache(
+        self, prompt: str, p_node: PD_Client_Obj, reserve_token: float
+    ) -> None:
+        if reserve_token is None:
+            return
+        tree = self.policy.prompt_cache_tree
+        if not hasattr(tree, "cancel_inflight_sampled"):
+            return
+        sample_stride = self.policy.config.sample_stride
+        await tree.cancel_inflight_sampled(
+            prompt[::sample_stride], p_node.connection_key, sample_stride, reserve_token
         )

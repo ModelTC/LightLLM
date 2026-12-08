@@ -75,6 +75,16 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         self.pd_cache_high_priority_max_age_seconds = get_pd_cache_high_priority_max_age_seconds()
         self.pd_cache_high_priority_min_prompt_tokens = get_pd_cache_high_priority_min_prompt_tokens()
         self.disable_pd_cache_high_priority = args.disable_pd_cache_high_priority
+        self.enable_pd_cache_inflight_reserve = os.getenv("LIGHTLLM_PD_CACHE_INFLIGHT_RESERVE", "0").strip() == "1"
+        self.pd_cache_inflight_min_chars = max(
+            1, int(os.getenv("LIGHTLLM_PD_CACHE_INFLIGHT_MIN_CHARS", "65536") or "65536")
+        )
+        self.pd_cache_inflight_ttl_s = max(
+            1.0, float(os.getenv("LIGHTLLM_PD_CACHE_INFLIGHT_TTL_S", "45.0") or "45.0")
+        )
+        self.pd_cache_inflight_max_hit_rate = min(
+            1.0, max(0.0, float(os.getenv("LIGHTLLM_PD_CACHE_INFLIGHT_MAX_HIT_RATE", "0.85") or "0.85"))
+        )
 
         self.tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
         self.output_grammar_compiler = create_output_grammar_compiler(args, self.tokenizer)
@@ -331,6 +341,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         pending_prefill_load_chars = None
         pending_prefill_is_long = False
         active_decode_load_tokens = None
+        inflight_reserve_token = None
         track_decode_load = getattr(self.pd_manager.selector, "tracks_decode_load", lambda: False)()
         self.active_req_ids.add(origin_request_id)
 
@@ -363,6 +374,16 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         clamped_hit = min(max(selection_extra_info.estimated_cache_hit_rate, 0.0), 1.0)
                         pending_prefill_load_chars = max(1, int(len(prompt) * (1.0 - clamped_hit)))
                 await self.pd_node_stats.add_dispatched_info(p_node=p_node, chars=pending_prefill_load_chars, req_num=1)
+                if (
+                    getattr(self, "enable_pd_cache_inflight_reserve", False)
+                    and not isinstance(prompt, list)
+                    and len(prompt) >= getattr(self, "pd_cache_inflight_min_chars", 65536)
+                    and selection_extra_info.estimated_cache_hit_rate
+                    < getattr(self, "pd_cache_inflight_max_hit_rate", 0.85)
+                ):
+                    inflight_reserve_token = await self.pd_manager.selector.reserve_prompt_cache(
+                        prompt, p_node, ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0)
+                    )
                 if selection_extra_info.is_long_prefill:
                     p_node.dispatched_long_req_num += 1
                     pending_prefill_is_long = True
@@ -507,6 +528,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             # 被后续请求误判为可复用的 P 缓存。首个返回 token 可能来自
                             # Decode，不能仅根据 node_mode 判断 P 是否完成推理。
                             await self.pd_manager.selector.insert_prompt_cache(prompt, p_node)
+                            inflight_reserve_token = None
                     metadata["prompt_cache_len"] = origin_prompt_cache_len or 0
                     yield origin_request_id, request_output, metadata, raw_finish_status
 
@@ -538,6 +560,12 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 if was_long_prefill:
                     p_node.dispatched_long_req_num = max(0, p_node.dispatched_long_req_num - 1)
                 await self.pd_node_stats.sub_dispatched_info(p_node=p_node, chars=dispatched_prompt_chars, req_num=1)
+            if p_node is not None and inflight_reserve_token is not None and not isinstance(prompt, list):
+                token_to_cancel = inflight_reserve_token
+                inflight_reserve_token = None
+                await self.pd_manager.selector.cancel_inflight_prompt_cache(
+                    prompt, p_node, reserve_token=token_to_cancel
+                )
             if d_node is not None and active_decode_load_tokens is not None:
                 dispatched_decode_tokens = active_decode_load_tokens
                 active_decode_load_tokens = None

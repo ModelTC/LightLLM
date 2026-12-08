@@ -59,6 +59,18 @@ class PromptCacheTreeState(rpyc.Service):
         with self.lock:
             self.prompt_cache_tree.insert_sampled(key, prefill_node, sample_stride)
 
+    @rpyc.exposed
+    def reserve_sampled(self, key, prefill_node, sample_stride, ttl_s) -> float:
+        key, prefill_node, sample_stride, ttl_s = obtain((key, prefill_node, sample_stride, ttl_s))
+        with self.lock:
+            return float(self.prompt_cache_tree.reserve_sampled(key, prefill_node, sample_stride, ttl_s))
+
+    @rpyc.exposed
+    def cancel_inflight_sampled(self, key, prefill_node, sample_stride, reserve_ts) -> int:
+        key, prefill_node, sample_stride, reserve_ts = obtain((key, prefill_node, sample_stride, reserve_ts))
+        with self.lock:
+            return int(self.prompt_cache_tree.cancel_inflight_sampled(key, prefill_node, sample_stride, reserve_ts))
+
 
 def start_prompt_cache_tree_server(args, pipe_writer):
     from lightllm.utils.graceful_utils import graceful_registry

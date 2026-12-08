@@ -35,6 +35,14 @@ class LocalPromptCacheTreeClient:
     async def insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
         self.prompt_cache_tree.insert_sampled(key, prefill_node, sample_stride)
 
+    async def reserve_sampled(self, key: str, prefill_node: str, sample_stride: int, ttl_s: float) -> float:
+        return self.prompt_cache_tree.reserve_sampled(key, prefill_node, sample_stride, ttl_s)
+
+    async def cancel_inflight_sampled(
+        self, key: str, prefill_node: str, sample_stride: int, reserve_ts: float
+    ) -> int:
+        return self.prompt_cache_tree.cancel_inflight_sampled(key, prefill_node, sample_stride, reserve_ts)
+
 
 class RemotePromptCacheTreeClient:
     """Share the prompt cache tree between PD master workers through RPyC."""
@@ -46,6 +54,8 @@ class RemotePromptCacheTreeClient:
         self.connection = None
         self._prefix_match_rpc = None
         self._insert_rpc = None
+        self._reserve_rpc = None
+        self._cancel_rpc = None
         self._next_reconnect_time = 0.0
         self._last_error_log_time = 0.0
         self._suppressed_error_count = 0
@@ -63,6 +73,8 @@ class RemotePromptCacheTreeClient:
             )
             prefix_match_rpc = conn.root.prefix_match_sampled
             insert_rpc = conn.root.insert_sampled
+            reserve_rpc = getattr(conn.root, "reserve_sampled", None)
+            cancel_rpc = getattr(conn.root, "cancel_inflight_sampled", None)
         except Exception:
             if conn is not None:
                 try:
@@ -74,6 +86,8 @@ class RemotePromptCacheTreeClient:
         self.connection = conn
         self._prefix_match_rpc = prefix_match_rpc
         self._insert_rpc = insert_rpc
+        self._reserve_rpc = reserve_rpc
+        self._cancel_rpc = cancel_rpc
         self._next_reconnect_time = 0.0
 
     def _ensure_connected_locked(self) -> None:
@@ -89,6 +103,8 @@ class RemotePromptCacheTreeClient:
         self.connection = None
         self._prefix_match_rpc = None
         self._insert_rpc = None
+        self._reserve_rpc = None
+        self._cancel_rpc = None
         if conn is not None:
             try:
                 conn.close()
@@ -140,6 +156,32 @@ class RemotePromptCacheTreeClient:
             sample_stride,
         )
 
+    async def reserve_sampled(
+        self, key: str, prefill_node: str, sample_stride: int, ttl_s: float
+    ):
+        return await self._run_rpc(
+            "reserve_sampled",
+            self._reserve_sampled,
+            None,
+            key,
+            prefill_node,
+            sample_stride,
+            ttl_s,
+        )
+
+    async def cancel_inflight_sampled(
+        self, key: str, prefill_node: str, sample_stride: int, reserve_ts: float
+    ) -> int:
+        return await self._run_rpc(
+            "cancel_inflight_sampled",
+            self._cancel_inflight_sampled,
+            0,
+            key,
+            prefill_node,
+            sample_stride,
+            reserve_ts,
+        )
+
     async def _run_rpc(self, op_name, operation, fallback, *args):
         async def run_serialized():
             async with self.async_lock:
@@ -182,6 +224,28 @@ class RemotePromptCacheTreeClient:
             try:
                 self._ensure_connected_locked()
                 self._insert_rpc(key, prefill_node, sample_stride)
+            except Exception:
+                self._reset_connection_locked()
+                raise
+
+    def _reserve_sampled(self, key: str, prefill_node: str, sample_stride: int, ttl_s: float):
+        with self.lock:
+            try:
+                self._ensure_connected_locked()
+                if self._reserve_rpc is None:
+                    return None
+                return obtain(self._reserve_rpc(key, prefill_node, sample_stride, ttl_s))
+            except Exception:
+                self._reset_connection_locked()
+                raise
+
+    def _cancel_inflight_sampled(self, key: str, prefill_node: str, sample_stride: int, reserve_ts: float) -> int:
+        with self.lock:
+            try:
+                self._ensure_connected_locked()
+                if self._cancel_rpc is None:
+                    return 0
+                return int(obtain(self._cancel_rpc(key, prefill_node, sample_stride, reserve_ts)))
             except Exception:
                 self._reset_connection_locked()
                 raise

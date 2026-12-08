@@ -93,6 +93,15 @@ class ModeBackend:
         self._radix_tree_merge_update_delta: int = get_radix_tree_merge_update_delta()
         # 已提交执行的 prefill token 总数，作为 HRRN 与墙上时间无关的 aging 轴。
         self.processed_prefill_tokens: int = 0
+        self.enable_prefill_inflight_coalesce: bool = (
+            os.getenv("LIGHTLLM_PREFILL_INFLIGHT_COALESCE", "0").strip() == "1"
+        )
+        self.prefill_coalesce_min_tokens: int = max(
+            512, int(os.getenv("LIGHTLLM_PREFILL_COALESCE_MIN_TOKENS", "32768") or "32768")
+        )
+        self.prefill_coalesce_max_wait_s: float = max(
+            0.0, float(os.getenv("LIGHTLLM_PREFILL_COALESCE_MAX_WAIT_S", "15.0") or "15.0")
+        )
         pass
 
     def init_model(self, kvargs):
@@ -739,6 +748,125 @@ class ModeBackend:
 
         return True
 
+    _COALESCE_BLOCK_LADDER = (63, 127, 255, 511, 1023)
+
+    def _rematch_unstarted_prefill_reqs(self, ready_reqs: List[InferReq], leased_req_indices) -> None:
+        """Layer 2A: re-match unstarted requests after new radix insertions, BEFORE HRRN & KV budget snapshot."""
+        if not getattr(self, "enable_prefill_inflight_coalesce", False):
+            return
+        if g_infer_context.radix_cache is None:
+            return
+        cur_epoch = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
+        fenced_overlap = False
+        for req_obj in ready_reqs:
+            if (
+                getattr(req_obj, "_prefill_started", False)
+                or req_obj.filter_mark
+                or req_obj.infer_aborted
+                or req_obj.finish_status.is_finished()
+                or req_obj.wait_pause
+                or req_obj.paused
+                or req_obj.is_slave_req()
+                or req_obj.req_idx in leased_req_indices
+                or not req_obj.cpu_cache_load_task_status.is_not_started()
+                or not req_obj.cpu_cache_offload_task_status.is_not_started()
+            ):
+                continue
+            if getattr(req_obj, "_radix_match_epoch", cur_epoch) == cur_epoch:
+                continue
+            if not fenced_overlap and getattr(self, "support_overlap", False) and torch.cuda.is_available():
+                torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
+                fenced_overlap = True
+            g_infer_context.try_rematch_unstarted_req(req_obj)
+
+    def _build_inflight_leader_index(self, ready_reqs: List[InferReq]):
+        """Layer 2B: index active in-flight prefill leaders on this DP rank using existing hybrid block hashes."""
+        if (
+            not getattr(self, "enable_prefill_inflight_coalesce", False)
+            or not getattr(g_infer_context, "is_hybrid_att_model", False)
+            or getattr(self, "disable_chunked_prefill", False)
+        ):
+            return None
+        min_tokens = getattr(self, "prefill_coalesce_min_tokens", 32768)
+        hash_page_size = self.args.linear_att_hash_page_size
+        leader_index = {}
+        for req_obj in ready_reqs:
+            if (
+                req_obj.filter_mark
+                or req_obj.infer_aborted
+                or req_obj.finish_status.is_finished()
+                or req_obj.wait_pause
+                or req_obj.paused
+                or req_obj.is_slave_req()
+            ):
+                continue
+            input_len = req_obj.shm_req.input_len
+            if input_len < min_tokens or req_obj.cur_kv_len >= input_len:
+                continue
+            block_hashs = req_obj.shm_req.hybrid_token_hash_list.get_all()
+            if not block_hashs:
+                continue
+            rem_tokens = input_len - req_obj.cur_kv_len
+            started = getattr(req_obj, "_prefill_started", False)
+            cand_rank = (0 if started else 1, rem_tokens, req_obj.req_id)
+            n_blks = len(block_hashs)
+            for blk_idx in self._COALESCE_BLOCK_LADDER:
+                if blk_idx >= n_blks:
+                    break
+                if (blk_idx + 1) * hash_page_size < min_tokens:
+                    continue
+                key = (blk_idx, block_hashs[blk_idx])
+                prev = leader_index.get(key)
+                if prev is None or cand_rank < prev[0]:
+                    leader_index[key] = (cand_rank, req_obj, rem_tokens, started)
+        return leader_index if leader_index else None
+
+    def _should_defer_coalesced_follower(self, req_obj: InferReq, leader_index, now: float) -> bool:
+        """Return True iff deferring an unstarted follower behind an active leader strictly improves TTFT safely."""
+        if leader_index is None or getattr(req_obj, "_prefill_started", False):
+            return False
+        min_tokens = getattr(self, "prefill_coalesce_min_tokens", 32768)
+        input_len = req_obj.shm_req.input_len
+        if input_len < min_tokens or req_obj.cur_kv_len >= input_len:
+            return False
+        block_hashs = req_obj.shm_req.hybrid_token_hash_list.get_all()
+        if not block_hashs:
+            return False
+        hash_page_size = self.args.linear_att_hash_page_size
+        follower_unc = input_len - req_obj.cur_kv_len
+        n_blks = len(block_hashs)
+        matched_leader = False
+        for blk_idx in reversed(self._COALESCE_BLOCK_LADDER):
+            if blk_idx >= n_blks:
+                continue
+            matched_toks = (blk_idx + 1) * hash_page_size
+            if matched_toks < min_tokens or matched_toks <= req_obj.cur_kv_len:
+                continue
+            entry = leader_index.get((blk_idx, block_hashs[blk_idx]))
+            if entry is None:
+                continue
+            _, leader_req, leader_rem, leader_started = entry
+            if leader_req.req_id == req_obj.req_id:
+                continue
+            if leader_started:
+                if leader_rem < follower_unc:
+                    matched_leader = True
+                    break
+            else:
+                if leader_req.req_id < req_obj.req_id and leader_rem <= follower_unc:
+                    matched_leader = True
+                    break
+        if not matched_leader:
+            return False
+        max_wait_s = getattr(self, "prefill_coalesce_max_wait_s", 15.0)
+        if max_wait_s <= 0.0:
+            return False
+        start_t = getattr(req_obj, "_coalesce_start_time", None)
+        if start_t is None:
+            req_obj._coalesce_start_time = now
+            return True
+        return (now - start_t) < max_wait_s
+
     def _get_classed_reqs(
         self,
         req_ids: List[int] = None,
@@ -785,11 +913,14 @@ class ModeBackend:
 
         ready_reqs = self._filter_not_ready_reqs(req_ids)
         support_overlap = self.support_overlap
+        self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
         ready_reqs = self.prefill_queue_strategy.reorder(
             ready_reqs,
             no_decode=no_decode,
             strict_prefill=strict_prefill,
         )
+        inflight_leader_index = self._build_inflight_leader_index(ready_reqs)
+        coalesce_now = time.monotonic() if inflight_leader_index is not None else 0.0
 
         wait_pause_reqs = []
         paused_reqs = []
@@ -888,6 +1019,9 @@ class ModeBackend:
                 if self.args.run_mode == "prefill" and req_obj.cur_kv_len == req_obj.shm_req.input_len:
                     continue
 
+                if self._should_defer_coalesced_follower(req_obj, inflight_leader_index, coalesce_now):
+                    continue
+
                 if adaptive_planner is not None:
                     if getattr(req_obj, "prefill_chunk_end", None) is not None:
                         req_obj.prefill_chunk_end = None
@@ -908,6 +1042,7 @@ class ModeBackend:
                             req_obj.prefill_chunk_end = chunk_end
                         prefill_tokens += token_num
                         remaining_compute_budget = max(0.0, remaining_compute_budget - step_cost)
+                        req_obj._prefill_started = True
                         prefill_reqs.append(req_obj)
                         can_alloc_token_num -= alloc_token_num
                         self._report_prefill_first_last_chunk(req_obj=req_obj)
@@ -958,6 +1093,7 @@ class ModeBackend:
                         else:
                             partial_cont_chunk_scheduled = True
                     prefill_tokens += token_num
+                    req_obj._prefill_started = True
                     prefill_reqs.append(req_obj)
                     can_alloc_token_num -= alloc_token_num
                     # 已经选进本轮 prefill，后面一定会执行。最后一段在这里上报。
