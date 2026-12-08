@@ -10,13 +10,10 @@ import triton
 
 from lightllm.common.attention.backend import AttentionBuildInfo, PrefillAttentionBackend
 from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig, FP8KVAttInputs, FP8KVScales
-from lightllm.utils.log_utils import init_logger
 from .utils import check_fp8_fa3_config, check_fp8_fa3_inputs, run_fp8_fa3_attention
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
-
-logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -33,14 +30,14 @@ class FP8FA3GQAPrefillMetadata:
     b1_cu_kv_seq_len: torch.Tensor
     # 这一步最长的 query。
     max_q_seq_len: int
-    # 页大小。
-    page_size: int
+    # kernel 读 cache 用的页大小。外部分配页是 backend.page_size。
+    infer_page_size: int
 
 
 class FP8FA3GQAPrefillBackend(PrefillAttentionBackend[FP8KVAttConfig, FP8FA3GQAPrefillMetadata, FP8KVAttInputs]):
     """按头的 FP8 cache。q 按 KV 头量化，用静态 q scale，或者按请求动态量化。
 
-    页大小暂时固定为 1。页表布局与未量化 FA3 prefill 相同。
+    推理页固定为 1。外部分配页可以更大，只要能被推理页整除。页表布局与未量化 FA3 prefill 相同。
     """
 
     # --- 构造函数 ---
@@ -57,9 +54,12 @@ class FP8FA3GQAPrefillBackend(PrefillAttentionBackend[FP8KVAttConfig, FP8FA3GQAP
             att_config=att_config,
             build_info=build_info,
         )
-        # TODO: FP8 FA3 支持多 token 页之后，改用 cache 自己的页大小。
-        logger.warning(f"FP8 FA3 temporarily uses page size 1 with model page_size={build_info.page_size}")
-        self.page_size = 1
+        self.page_size = build_info.page_size
+        self.infer_page_size = 1
+        assert self.page_size % self.infer_page_size == 0, (
+            "infer_page_size must divide page_size, "
+            f"got page_size={self.page_size}, infer_page_size={self.infer_page_size}"
+        )
 
     # --- 属性 ---
     @property
@@ -77,7 +77,7 @@ class FP8FA3GQAPrefillBackend(PrefillAttentionBackend[FP8KVAttConfig, FP8FA3GQAP
         page_table = torch.empty(
             (
                 infer_state.batch_size,
-                triton.cdiv(infer_state.max_kv_seq_len, self.page_size),
+                triton.cdiv(infer_state.max_kv_seq_len, self.infer_page_size),
             ),
             dtype=torch.int32,
             device=infer_state.b_seq_len.device,
@@ -86,7 +86,7 @@ class FP8FA3GQAPrefillBackend(PrefillAttentionBackend[FP8KVAttConfig, FP8FA3GQAP
             page_table=page_table,
             req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
-            page_size=self.page_size,
+            page_size=self.infer_page_size,
         )
         return FP8FA3GQAPrefillMetadata(
             page_table=page_table,
@@ -94,7 +94,7 @@ class FP8FA3GQAPrefillBackend(PrefillAttentionBackend[FP8KVAttConfig, FP8FA3GQAP
             b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len.int(),
             b1_cu_kv_seq_len=infer_state.b1_cu_kv_seq_len.int(),
             max_q_seq_len=infer_state.max_q_seq_len,
-            page_size=self.page_size,
+            infer_page_size=self.infer_page_size,
         )
 
     def forward(
@@ -150,7 +150,7 @@ class FP8FA3GQAPrefillBackend(PrefillAttentionBackend[FP8KVAttConfig, FP8FA3GQAP
                 b1_cu_q_seq_len=cu,
                 b1_cu_kv_seq_len=cu,
                 max_q_seq_len=1,
-                page_size=1,
+                infer_page_size=1,
             ),
             out=out,
         )

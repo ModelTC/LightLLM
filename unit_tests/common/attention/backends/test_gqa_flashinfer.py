@@ -112,7 +112,7 @@ def test_prefill_decode(dtype, q_heads, kv_heads, page_size, cached):
     backend = init_backend(FlashInferGQAPrefillBackend, att_config, page_size=page_size)
     shared_workspace(backend, prefill_state)
     att_metadata = backend.create_att_metadata(prefill_state)
-    assert att_metadata.page_size == page_size
+    assert att_metadata.infer_page_size == page_size
     out = torch.empty_like(q)
     assert backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v), out=out) is out
     torch.testing.assert_close(
@@ -166,7 +166,8 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
     backend = init_backend(FP8FlashInferGQAPrefillBackend, att_config, page_size=page_size)
     shared_workspace(backend, prefill_state)
     att_metadata = backend.create_att_metadata(prefill_state)
-    assert att_metadata.page_size == 1
+    assert att_metadata.infer_page_size == 1
+    assert backend.page_size == page_size
     out = torch.empty_like(q)
     backend.forward(
         InferStateInfo(), att_metadata, gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out

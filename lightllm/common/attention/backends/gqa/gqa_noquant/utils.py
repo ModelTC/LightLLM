@@ -1,4 +1,4 @@
-"""未量化 GQA 各实现自己的检查和 FlashInfer 启动参数。prefill 和 decode 共用。"""
+"""未量化 GQA 各实现自己的检查。prefill 和 decode 共用。"""
 
 from __future__ import annotations
 
@@ -31,21 +31,6 @@ def check_fa3_gqa_inputs(att_config: GQAAttConfig, att_inputs: GQAAttInputs) -> 
     assert (
         att_inputs.sink_logits is not None
     ) == att_config.has_sinks, "sinks must be given exactly when the AttConfig has sinks"
-
-
-def init_flashinfer_gqa(backend, att_config: GQAAttConfig, build_info) -> None:
-    """写入这一组 prefill 和 decode 共用的页大小和 plan 参数。"""
-    import triton
-
-    backend.page_size = build_info.page_size
-    backend.max_pages_per_request = triton.cdiv(build_info.max_seq_len, backend.page_size)
-    backend._plan_args = (
-        att_config.num_heads,
-        att_config.num_kv_heads,
-        att_config.head_dim,
-        backend.page_size,
-    )
-    backend._dtypes = dict(q_data_type=att_config.dtype, kv_data_type=att_config.dtype)
 
 
 def check_flashinfer_gqa_config(att_config: GQAAttConfig) -> None:

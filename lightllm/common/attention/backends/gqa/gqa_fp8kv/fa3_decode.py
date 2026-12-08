@@ -10,19 +10,16 @@ import triton
 
 from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend
 from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig, FP8KVAttInputs, FP8KVScales
-from lightllm.utils.log_utils import init_logger
 from ..utils import dynamic_fa3_decode_rows, fixed_fa3_decode_rows, single_fa3_decode_rows
 from .utils import check_fp8_fa3_config, check_fp8_fa3_inputs, run_fp8_fa3_attention
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
-logger = init_logger(__name__)
-
 
 @dataclass(frozen=True)
 class FP8FA3GQADecodeMetadata:
-    """Decode 的页表。一个 attention 请求占一行。页大小为 1。"""
+    """Decode 的页表。一个 attention 请求占一行。推理页大小为 1。"""
 
     # 每个 attention 请求的物理页号。
     page_table: torch.Tensor
@@ -36,12 +33,12 @@ class FP8FA3GQADecodeMetadata:
     max_q_seq_len: int
     # 这一步实际的最大 kv 长度，只给 kernel 选配置。
     max_kv_seq_len: int
-    # 页大小。
-    page_size: int
+    # kernel 读 cache 用的页大小。外部分配页是 backend.page_size。
+    infer_page_size: int
 
 
 class FP8FA3GQADecodeBackend(DecodeAttentionBackend[FP8KVAttConfig, FP8FA3GQADecodeMetadata, FP8KVAttInputs]):
-    """按头的 FP8 cache。页大小暂时固定为 1。页表布局与未量化 FA3 decode 相同。"""
+    """按头的 FP8 cache。推理页固定为 1。页表布局与未量化 FA3 decode 相同。"""
 
     # --- 构造函数 ---
     def __init__(
@@ -57,9 +54,12 @@ class FP8FA3GQADecodeBackend(DecodeAttentionBackend[FP8KVAttConfig, FP8FA3GQADec
             att_config=att_config,
             build_info=build_info,
         )
-        # TODO: FP8 FA3 支持多 token 页之后，改用 cache 自己的页大小。
-        logger.warning(f"FP8 FA3 temporarily uses page size 1 with model page_size={build_info.page_size}")
-        self.page_size = 1
+        self.page_size = build_info.page_size
+        self.infer_page_size = 1
+        assert self.page_size % self.infer_page_size == 0, (
+            "infer_page_size must divide page_size, "
+            f"got page_size={self.page_size}, infer_page_size={self.infer_page_size}"
+        )
         self._max_seq_len = build_info.max_seq_len
         self.max_decode_rows = build_info.max_decode_rows
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
@@ -77,13 +77,13 @@ class FP8FA3GQADecodeBackend(DecodeAttentionBackend[FP8KVAttConfig, FP8FA3GQADec
     # --- 缓冲 ---
     def get_reused_buffer_bytes(self) -> int:
         """这一步页表占用的 int32 字节数。manager 按实例把这段从复用缓冲里切出来。"""
-        numel = self.max_decode_rows * triton.cdiv(self._max_seq_len, self.page_size)
+        numel = self.max_decode_rows * triton.cdiv(self._max_seq_len, self.infer_page_size)
         return numel * torch.int32.itemsize
 
     # --- 每步 ---
     def get_page_table(self, infer_state: InferStateInfo) -> torch.Tensor:
         """从复用缓冲里切出这一 microbatch 的 int32 页表。"""
-        numel = self.max_decode_rows * triton.cdiv(self._max_seq_len, self.page_size)
+        numel = self.max_decode_rows * triton.cdiv(self._max_seq_len, self.infer_page_size)
         flat = infer_state.attention_backend_manager.alloc_reused_bytes(nbytes=numel * torch.int32.itemsize)
         return flat.view(dtype=torch.int32)
 
@@ -92,7 +92,7 @@ class FP8FA3GQADecodeBackend(DecodeAttentionBackend[FP8KVAttConfig, FP8FA3GQADec
         from lightllm.common.basemodel.infer_struct import GraphMode
         from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
 
-        page_size = self.page_size
+        infer_page_size = self.infer_page_size
         if self.dynamic_verify:
             b1_cu_q_seq_len, b1_cu_kv_seq_len, b_att_seq_len, b_att_req_idx = dynamic_fa3_decode_rows(
                 infer_state=infer_state,
@@ -122,13 +122,13 @@ class FP8FA3GQADecodeBackend(DecodeAttentionBackend[FP8KVAttConfig, FP8FA3GQADec
         ), f"FA3 max KV sequence length {kv_seq_len_bound} exceeds page-table capacity {self._max_seq_len}"
 
         buffer = self.get_page_table(infer_state)
-        max_pages = triton.cdiv(x=kv_seq_len_bound, y=page_size)
+        max_pages = triton.cdiv(x=kv_seq_len_bound, y=infer_page_size)
         page_table = buffer[: rows * max_pages].view(rows, max_pages)
         page_table_copy(
-            page_table=page_table[:, : triton.cdiv(infer_state.max_kv_seq_len, page_size)],
+            page_table=page_table[:, : triton.cdiv(infer_state.max_kv_seq_len, infer_page_size)],
             req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=b_att_req_idx,
-            page_size=page_size,
+            page_size=infer_page_size,
         )
         return FP8FA3GQADecodeMetadata(
             page_table=page_table,
@@ -137,7 +137,7 @@ class FP8FA3GQADecodeBackend(DecodeAttentionBackend[FP8KVAttConfig, FP8FA3GQADec
             b1_cu_kv_seq_len=b1_cu_kv_seq_len,
             max_q_seq_len=self.max_decode_rows_per_request,
             max_kv_seq_len=infer_state.max_kv_seq_len,
-            page_size=page_size,
+            infer_page_size=infer_page_size,
         )
 
     def forward(
@@ -195,7 +195,7 @@ class FP8FA3GQADecodeBackend(DecodeAttentionBackend[FP8KVAttConfig, FP8FA3GQADec
                 b1_cu_kv_seq_len=cu_k,
                 max_q_seq_len=1,
                 max_kv_seq_len=1,
-                page_size=1,
+                infer_page_size=1,
             ),
             out=out,
         )

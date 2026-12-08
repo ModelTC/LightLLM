@@ -85,7 +85,7 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
             b1_cu_q_seq_len=torch.tensor([0, 1], dtype=torch.int32),
             b1_cu_kv_seq_len=None,
             max_q_seq_len=1,
-            page_size=1,
+            infer_page_size=1,
             **extra,
         )
         kv_type = "fp8kv_sph"
@@ -103,7 +103,7 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
             out.copy_(q)
 
         metadata_cls = FP8FlashInferGQAPrefillMetadata if operation == "prefill" else FP8FlashInferGQADecodeMetadata
-        att_metadata = metadata_cls(wrapper=SimpleNamespace(run=run), page_size=1)
+        att_metadata = metadata_cls(wrapper=SimpleNamespace(run=run), infer_page_size=1)
         kv_type = "fp8kv_spt"
 
     # The layer creates its attention as the model loads it: kv_quant and the static q scale come

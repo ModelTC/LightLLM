@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -30,8 +31,8 @@ class FA3GQAPrefillMetadata:
     b1_cu_kv_seq_len: torch.Tensor
     # 这一步最长的 query。
     max_q_seq_len: int
-    # 页大小。
-    page_size: int
+    # kernel 读 cache 用的页大小。外部分配页是 backend.page_size。
+    infer_page_size: int
     # 每个 query token 的 image span 右端，不含该位置。文本 token 为 0。
     b_image_token_end: Optional[torch.Tensor] = None
 
@@ -61,6 +62,12 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
                     "FA3 bidirectional image spans need FA3 with image_token_end support.\n" + NEO_FA3_INSTALL_HINT
                 )
         self.page_size = build_info.page_size
+        raw = os.getenv("LIGHTLLM_INFER_PAGE_SIZE")
+        self.infer_page_size = int(raw) if raw else self.page_size
+        assert self.page_size % self.infer_page_size == 0, (
+            "infer_page_size must divide page_size, "
+            f"got page_size={self.page_size}, infer_page_size={self.infer_page_size}"
+        )
 
     # --- 属性 ---
 
@@ -79,7 +86,7 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
         page_table = torch.empty(
             (
                 infer_state.batch_size,
-                triton.cdiv(infer_state.max_kv_seq_len, self.page_size),
+                triton.cdiv(infer_state.max_kv_seq_len, self.infer_page_size),
             ),
             dtype=torch.int32,
             device=infer_state.b_seq_len.device,
@@ -88,7 +95,7 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
             page_table=page_table,
             req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
-            page_size=self.page_size,
+            page_size=self.infer_page_size,
         )
         return FA3GQAPrefillMetadata(
             page_table=page_table,
@@ -96,7 +103,7 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
             b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len.int(),
             b1_cu_kv_seq_len=infer_state.b1_cu_kv_seq_len.int(),
             max_q_seq_len=infer_state.max_q_seq_len,
-            page_size=self.page_size,
+            infer_page_size=self.infer_page_size,
             b_image_token_end=getattr(infer_state, "b_image_token_end", None),
         )
 
@@ -118,10 +125,10 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
         paged_cache = dict(
             q=att_inputs.q,
             k_cache=att_inputs.k_cache.view(
-                -1, att_metadata.page_size, att_inputs.k_cache.shape[1], att_inputs.k_cache.shape[2]
+                -1, att_metadata.infer_page_size, att_inputs.k_cache.shape[1], att_inputs.k_cache.shape[2]
             ),
             v_cache=att_inputs.v_cache.view(
-                -1, att_metadata.page_size, att_inputs.v_cache.shape[1], att_inputs.v_cache.shape[2]
+                -1, att_metadata.infer_page_size, att_inputs.v_cache.shape[1], att_inputs.v_cache.shape[2]
             ),
             page_table=att_metadata.page_table,
             cache_seqlens=att_metadata.b_att_seq_len,

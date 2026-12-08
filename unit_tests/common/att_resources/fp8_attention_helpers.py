@@ -78,7 +78,7 @@ def fp8_attention(
             b1_cu_q_seq_len=torch.arange(requests + 1, dtype=torch.int32),
             b1_cu_kv_seq_len=None,
             max_q_seq_len=1,
-            page_size=1,
+            infer_page_size=1,
             **extra,
         )
         return FP8Attention(FP8FA3GQAPrefillBackend if prefill else FP8FA3GQADecodeBackend, "fp8kv_sph", att_metadata)
@@ -89,6 +89,6 @@ def fp8_attention(
             out.copy_(q)
 
         metadata_cls = FP8FlashInferGQAPrefillMetadata if prefill else FP8FlashInferGQADecodeMetadata
-        att_metadata = metadata_cls(wrapper=SimpleNamespace(run=run), page_size=1)
+        att_metadata = metadata_cls(wrapper=SimpleNamespace(run=run), infer_page_size=1)
         backend = FP8FlashInferGQAPrefillBackend if prefill else FP8FlashInferGQADecodeBackend
         return FP8Attention(backend, "fp8kv_spt", att_metadata)

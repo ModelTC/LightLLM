@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import os
+
 import torch
 import triton
 
@@ -38,7 +40,8 @@ class FlashInferMLADecodeMetadata:
     [p * page_size, (p + 1) * page_size)."""
 
     wrapper: "BatchMLAPagedAttentionWrapper"
-    page_size: int
+    # Page size the kernel reads. The allocated cache page is backend.page_size.
+    infer_page_size: int
 
 
 class FlashInferMLADecodeBackend(
@@ -60,7 +63,13 @@ class FlashInferMLADecodeBackend(
             build_info=build_info,
         )
         self.page_size = build_info.page_size
-        self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.page_size)
+        raw = os.getenv("LIGHTLLM_INFER_PAGE_SIZE")
+        self.infer_page_size = int(raw) if raw else self.page_size
+        assert self.page_size % self.infer_page_size == 0, (
+            "infer_page_size must divide page_size, "
+            f"got page_size={self.page_size}, infer_page_size={self.infer_page_size}"
+        )
+        self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.infer_page_size)
         self.max_decode_rows = build_info.max_decode_rows
         self._graph_wrappers: dict[int, tuple] = {}
 
@@ -109,10 +118,10 @@ class FlashInferMLADecodeBackend(
             repack_kv_index,
         )
 
-        config, page_size = self.att_config, self.page_size
+        config, infer_page_size = self.att_config, self.infer_page_size
         device = infer_state.b_seq_len.device
         # A partial final page still counts as one page.
-        b_page_len = (infer_state.b_seq_len + (page_size - 1)) // page_size
+        b_page_len = (infer_state.b_seq_len + (infer_page_size - 1)) // infer_page_size
         page_indptr, _ = gen_cumsum_pad0_tensor(b_page_len, b_page_len)
         kv_indices = self._fixed_page_indices(infer_state)
         q_indptr = torch.arange(infer_state.batch_size + 1, dtype=torch.int32, device=device)
@@ -130,7 +139,7 @@ class FlashInferMLADecodeBackend(
             b_page_start_loc=page_indptr[:-1],
             max_token_len=infer_state.max_kv_seq_len,
             out_page_indices=kv_indices,
-            page_size=page_size,
+            page_size=infer_page_size,
         )
         wrapper = captured[0] if captured is not None else None
         if wrapper is not None:
@@ -143,7 +152,7 @@ class FlashInferMLADecodeBackend(
                 num_heads=config.num_heads,
                 max_kv_len=infer_state.max_kv_seq_len,
             )
-            return FlashInferMLADecodeMetadata(wrapper=wrapper, page_size=page_size)
+            return FlashInferMLADecodeMetadata(wrapper=wrapper, infer_page_size=infer_page_size)
         wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(
             workspace,
             use_cuda_graph=True,
@@ -160,7 +169,7 @@ class FlashInferMLADecodeBackend(
             config.num_heads,
             config.kv_lora_rank,
             config.qk_rope_head_dim,
-            page_size,
+            infer_page_size,
             # Each row is its own request, so causality across a request's rows comes from the lengths.
             False,
             config.softmax_scale,
@@ -169,7 +178,7 @@ class FlashInferMLADecodeBackend(
         )
         if infer_state.graph_mode is not GraphMode.EAGER:
             self._graph_wrappers[key] = (wrapper, page_indptr, q_indptr)
-        return FlashInferMLADecodeMetadata(wrapper=wrapper, page_size=page_size)
+        return FlashInferMLADecodeMetadata(wrapper=wrapper, infer_page_size=infer_page_size)
 
     def forward(
         self,
@@ -182,16 +191,16 @@ class FlashInferMLADecodeBackend(
     ) -> torch.Tensor:
         """Fill and return out with q_nope's shape; the planned workspace holds the scratch."""
         config = self.att_config
-        kv, rank, page_size = (
+        kv, rank, infer_page_size = (
             att_inputs.kv_cache,
             config.kv_lora_rank,
-            att_metadata.page_size,
+            att_metadata.infer_page_size,
         )
         att_metadata.wrapper.run(
             att_inputs.q_nope,
             att_inputs.q_rope,
-            kv[:, :, :rank].view(-1, page_size, 1, rank),
-            kv[:, :, rank:].view(-1, page_size, 1, config.qk_rope_head_dim),
+            kv[:, :, :rank].view(-1, infer_page_size, 1, rank),
+            kv[:, :, rank:].view(-1, infer_page_size, 1, config.qk_rope_head_dim),
             out=out,
             return_lse=False,
         )

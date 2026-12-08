@@ -68,10 +68,10 @@ def run_fp8_fa3_attention(
     flash_attn_with_kvcache(
         q=q.reshape(-1, att_config.num_heads, att_config.head_dim),
         k_cache=att_inputs.k_cache.view(
-            -1, att_metadata.page_size, att_inputs.k_cache.shape[1], att_inputs.k_cache.shape[2]
+            -1, att_metadata.infer_page_size, att_inputs.k_cache.shape[1], att_inputs.k_cache.shape[2]
         ).view(torch.float8_e4m3fn),
         v_cache=att_inputs.v_cache.view(
-            -1, att_metadata.page_size, att_inputs.v_cache.shape[1], att_inputs.v_cache.shape[2]
+            -1, att_metadata.infer_page_size, att_inputs.v_cache.shape[1], att_inputs.v_cache.shape[2]
         ).view(torch.float8_e4m3fn),
         q_descale=q_scale.view(requests, kv_heads),
         k_descale=scales.k_scale.view(1, kv_heads).expand(requests, kv_heads),
@@ -105,22 +105,3 @@ def check_fp8_flashinfer_config(att_config: FP8KVAttConfig) -> None:
             "FlashInfer FP8 GQA supports only causal attention without sliding window or sinks, "
             "with softmax_scale 1/sqrt(head_dim) and kv_quant 'fp8_per_tensor'"
         )
-
-
-def init_fp8_flashinfer_gqa(backend, att_config: FP8KVAttConfig, build_info) -> None:
-    """页大小固定为 1。FP8 FlashInfer 还不能按 cache 自己的页来读。"""
-    import triton
-
-    # TODO: FP8 FlashInfer 支持多 token 页之后，改用 cache 自己的页大小。
-    backend.page_size = 1
-    backend.max_pages_per_request = triton.cdiv(build_info.max_seq_len, backend.page_size)
-    backend._plan_args = (
-        att_config.num_heads,
-        att_config.num_kv_heads,
-        att_config.head_dim,
-        backend.page_size,
-    )
-    backend._dtypes = dict(
-        q_data_type=att_config.dtype,
-        kv_data_type=torch.float8_e4m3fn,
-    )

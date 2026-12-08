@@ -13,8 +13,6 @@ from lightllm.common.attention.backends.gqa.gqa_noquant import flashinfer_decode
 from lightllm.common.attention.backends.gqa.gqa_noquant import flashinfer_prefill as gqa_flashinfer_prefill
 from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
 from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
-from lightllm.common.attention.backends.gqa.gqa_fp8kv import fa3_decode as fp8_fa3_decode
-from lightllm.common.attention.backends.gqa.gqa_fp8kv import fa3_prefill as fp8_fa3_prefill
 from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
 from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
 from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
@@ -436,29 +434,49 @@ def test_overlap_metadata_cuts_the_second_microbatch_after_the_first(monkeypatch
 @pytest.mark.parametrize("backend", [FA3GQAPrefillBackend, FA3GQADecodeBackend])
 def test_fa3_gqa_pages_like_the_cache(monkeypatch, backend):
     make_step_state(monkeypatch)
-    assert init_backend(backend, gqa(), **STEP_CAPACITIES).page_size == 16
+    built = init_backend(backend, gqa(), **STEP_CAPACITIES)
+    assert built.page_size == 16
+    assert built.infer_page_size == 16
 
 
 @pytest.mark.parametrize("backend", [FP8FA3GQAPrefillBackend, FP8FA3GQADecodeBackend])
 def test_fp8_fa3_uses_single_token_pages(monkeypatch, backend):
     make_step_state(monkeypatch)
-    fa3_module = fp8_fa3_prefill if backend is FP8FA3GQAPrefillBackend else fp8_fa3_decode
-    with patch.object(fa3_module.logger, "warning") as warning:
-        assert init_backend(backend, gqa(kv_quant="fp8_per_head"), **STEP_CAPACITIES).page_size == 1
-    warning.assert_called_once()
+    built = init_backend(backend, gqa(kv_quant="fp8_per_head"), **STEP_CAPACITIES)
+    assert built.page_size == 16
+    assert built.infer_page_size == 1
 
 
 def test_flashinfer_pages_like_the_cache_and_fp8_uses_single_token_pages(monkeypatch):
     make_step_state(monkeypatch)
-    assert init_backend(FlashInferGQADecodeBackend, gqa(), **STEP_CAPACITIES).page_size == 16
-    assert init_backend(FP8FlashInferGQADecodeBackend, gqa(kv_quant="fp8_per_tensor"), **STEP_CAPACITIES).page_size == 1
+    plain = init_backend(FlashInferGQADecodeBackend, gqa(), **STEP_CAPACITIES)
+    assert plain.page_size == 16
+    assert plain.infer_page_size == 16
+    fp8 = init_backend(FP8FlashInferGQADecodeBackend, gqa(kv_quant="fp8_per_tensor"), **STEP_CAPACITIES)
+    assert fp8.page_size == 16
+    assert fp8.infer_page_size == 1
 
 
 def test_mla_decode_pages_like_the_cache(monkeypatch):
     make_step_state(monkeypatch)
     config = MLADecodeAttConfig(kv_lora_rank=512, **MLA_COMMON)
-    assert init_backend(FA3MLADecodeBackend, config, **STEP_CAPACITIES).page_size == 16
-    assert init_backend(FlashInferMLADecodeBackend, config, **STEP_CAPACITIES).page_size == 16
+    for backend in (FA3MLADecodeBackend, FlashInferMLADecodeBackend):
+        built = init_backend(backend, config, **STEP_CAPACITIES)
+        assert built.page_size == 16
+        assert built.infer_page_size == 16
+
+
+def test_infer_page_size_follows_the_env_and_must_divide_page_size(monkeypatch):
+    make_step_state(monkeypatch)
+    monkeypatch.setenv("LIGHTLLM_INFER_PAGE_SIZE", "4")
+    built = init_backend(FA3GQADecodeBackend, gqa(), **STEP_CAPACITIES)
+    assert built.page_size == 16
+    assert built.infer_page_size == 4
+    fp8 = init_backend(FP8FA3GQADecodeBackend, gqa(kv_quant="fp8_per_head"), **STEP_CAPACITIES)
+    assert fp8.infer_page_size == 1
+    monkeypatch.setenv("LIGHTLLM_INFER_PAGE_SIZE", "3")
+    with pytest.raises(AssertionError, match="infer_page_size"):
+        init_backend(FA3GQADecodeBackend, gqa(), **STEP_CAPACITIES)
 
 
 @pytest.mark.parametrize("backend_cls", [FA3GQADecodeBackend, FlashInferGQADecodeBackend])

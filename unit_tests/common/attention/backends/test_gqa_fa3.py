@@ -230,7 +230,7 @@ def test_fp8_prefill(static_q):
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
-    assert att_metadata.page_size == 1, "an FP8 cache runs with single-token pages"
+    assert att_metadata.infer_page_size == 1, "an FP8 cache runs with single-token pages"
     out = torch.empty_like(q)
     att_inputs = gqa_att_inputs(
         q=q,
@@ -401,7 +401,7 @@ def test_fp8_decode_layouts(layout, static_q):
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
-    assert att_metadata.page_size == 1, "an FP8 cache runs with single-token pages"
+    assert att_metadata.infer_page_size == 1, "an FP8 cache runs with single-token pages"
     out = torch.empty_like(q)
     att_inputs = gqa_att_inputs(
         q=q,

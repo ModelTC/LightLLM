@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -17,7 +18,7 @@ from lightllm.utils.envs_utils import get_env_start_args
 from ... import configure_flashinfer_jit_arch
 from ..utils import flashinfer_page_metadata
 from . import GQAAttConfig, GQAAttInputs
-from .utils import check_flashinfer_gqa_config, init_flashinfer_gqa
+from .utils import check_flashinfer_gqa_config
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -33,8 +34,8 @@ class FlashInferGQAPrefillMetadata:
 
     # FlashInfer 的 prefill wrapper。
     wrapper: "BatchPrefillWithPagedKVCacheWrapper"
-    # 页大小。
-    page_size: int
+    # kernel 读 cache 用的页大小。外部分配页是 backend.page_size。
+    infer_page_size: int
 
 
 class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInferGQAPrefillMetadata, GQAAttInputs]):
@@ -52,7 +53,21 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
             att_config=att_config,
             build_info=build_info,
         )
-        init_flashinfer_gqa(backend=self, att_config=att_config, build_info=build_info)
+        self.page_size = build_info.page_size
+        raw = os.getenv("LIGHTLLM_INFER_PAGE_SIZE")
+        self.infer_page_size = int(raw) if raw else self.page_size
+        assert self.page_size % self.infer_page_size == 0, (
+            "infer_page_size must divide page_size, "
+            f"got page_size={self.page_size}, infer_page_size={self.infer_page_size}"
+        )
+        self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.infer_page_size)
+        self._plan_args = (
+            att_config.num_heads,
+            att_config.num_kv_heads,
+            att_config.head_dim,
+            self.infer_page_size,
+        )
+        self._dtypes = dict(q_data_type=att_config.dtype, kv_data_type=att_config.dtype)
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
@@ -78,7 +93,7 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
             device=infer_state.b_seq_len.device,
         )
         page_indptr, kv_last_page_len = flashinfer_page_metadata(
-            infer_state=infer_state, page_size=self.page_size, kv_indices=kv_indices
+            infer_state=infer_state, page_size=self.infer_page_size, kv_indices=kv_indices
         )
         wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
             workspace,
@@ -98,7 +113,7 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
             logits_soft_cap=0.0,
             **self._dtypes,
         )
-        return FlashInferGQAPrefillMetadata(wrapper=wrapper, page_size=self.page_size)
+        return FlashInferGQAPrefillMetadata(wrapper=wrapper, infer_page_size=self.infer_page_size)
 
     def forward(
         self,
@@ -118,8 +133,8 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
         """
         assert att_inputs.q.dtype == self.att_config.dtype, "q does not match the att_config"
         k, v = att_inputs.k_cache, att_inputs.v_cache
-        k = k.view(-1, att_metadata.page_size, k.shape[1], k.shape[2])
-        v = v.view(-1, att_metadata.page_size, v.shape[1], v.shape[2])
+        k = k.view(-1, att_metadata.infer_page_size, k.shape[1], k.shape[2])
+        v = v.view(-1, att_metadata.infer_page_size, v.shape[1], v.shape[2])
         att_metadata.wrapper.run(q=att_inputs.q, paged_kv_cache=(k, v), out=out)
         return out
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -33,8 +34,8 @@ class FA3DecodeMetadata:
     max_q_seq_len: int
     # 这一步实际的最大 kv 长度，只给 kernel 选配置。
     max_kv_seq_len: int
-    # 页大小。
-    page_size: int
+    # kernel 读 cache 用的页大小。外部分配页是 backend.page_size。
+    infer_page_size: int
 
 
 class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata, GQAAttInputs]):
@@ -53,6 +54,12 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
             build_info=build_info,
         )
         self.page_size = build_info.page_size
+        raw = os.getenv("LIGHTLLM_INFER_PAGE_SIZE")
+        self.infer_page_size = int(raw) if raw else self.page_size
+        assert self.page_size % self.infer_page_size == 0, (
+            "infer_page_size must divide page_size, "
+            f"got page_size={self.page_size}, infer_page_size={self.infer_page_size}"
+        )
         self._max_seq_len = build_info.max_seq_len
         self.max_decode_rows = build_info.max_decode_rows
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
@@ -70,13 +77,13 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
     # --- 缓冲 ---
     def get_reused_buffer_bytes(self) -> int:
         """这一步页表占用的 int32 字节数。manager 按实例把这段从复用缓冲里切出来。"""
-        numel = self.max_decode_rows * triton.cdiv(self._max_seq_len, self.page_size)
+        numel = self.max_decode_rows * triton.cdiv(self._max_seq_len, self.infer_page_size)
         return numel * torch.int32.itemsize
 
     # --- 每步 ---
     def get_page_table(self, infer_state: InferStateInfo) -> torch.Tensor:
         """从复用缓冲里切出这一 microbatch 的 int32 页表。"""
-        numel = self.max_decode_rows * triton.cdiv(self._max_seq_len, self.page_size)
+        numel = self.max_decode_rows * triton.cdiv(self._max_seq_len, self.infer_page_size)
         flat = infer_state.attention_backend_manager.alloc_reused_bytes(nbytes=numel * torch.int32.itemsize)
         return flat.view(dtype=torch.int32)
 
@@ -85,7 +92,7 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
         from lightllm.common.basemodel.infer_struct import GraphMode
         from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
 
-        page_size = self.page_size
+        infer_page_size = self.infer_page_size
         if self.dynamic_verify:
             b1_cu_q_seq_len, b1_cu_kv_seq_len, b_att_seq_len, b_att_req_idx = dynamic_fa3_decode_rows(
                 infer_state=infer_state,
@@ -115,13 +122,13 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
         ), f"FA3 max KV sequence length {kv_seq_len_bound} exceeds page-table capacity {self._max_seq_len}"
 
         buffer = self.get_page_table(infer_state)
-        max_pages = triton.cdiv(x=kv_seq_len_bound, y=page_size)
+        max_pages = triton.cdiv(x=kv_seq_len_bound, y=infer_page_size)
         page_table = buffer[: rows * max_pages].view(rows, max_pages)
         page_table_copy(
-            page_table=page_table[:, : triton.cdiv(infer_state.max_kv_seq_len, page_size)],
+            page_table=page_table[:, : triton.cdiv(infer_state.max_kv_seq_len, infer_page_size)],
             req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=b_att_req_idx,
-            page_size=page_size,
+            page_size=infer_page_size,
         )
         return FA3DecodeMetadata(
             page_table=page_table,
@@ -130,7 +137,7 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
             b1_cu_kv_seq_len=b1_cu_kv_seq_len,
             max_q_seq_len=self.max_decode_rows_per_request,
             max_kv_seq_len=infer_state.max_kv_seq_len,
-            page_size=page_size,
+            infer_page_size=infer_page_size,
         )
 
     def forward(
@@ -153,10 +160,10 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
         flash_attn_with_kvcache_autotune(
             q=att_inputs.q,
             k_cache=att_inputs.k_cache.view(
-                -1, att_metadata.page_size, att_inputs.k_cache.shape[1], att_inputs.k_cache.shape[2]
+                -1, att_metadata.infer_page_size, att_inputs.k_cache.shape[1], att_inputs.k_cache.shape[2]
             ),
             v_cache=att_inputs.v_cache.view(
-                -1, att_metadata.page_size, att_inputs.v_cache.shape[1], att_inputs.v_cache.shape[2]
+                -1, att_metadata.infer_page_size, att_inputs.v_cache.shape[1], att_inputs.v_cache.shape[2]
             ),
             page_table=att_metadata.page_table,
             cache_seqlens=att_metadata.b_att_seq_len,

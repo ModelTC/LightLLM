@@ -289,7 +289,8 @@ def test_fa3_fp8_per_head_matches_dequantized_reference(static_q, prefill):
     # An FP8 cache runs with single-token pages.
     manager = AttentionBackendManager()
     att_metadata = backend.create_att_metadata(configure_infer_state(batch, attention_backend_manager=manager))
-    assert att_metadata.page_size == 1
+    assert backend.page_size == 16
+    assert att_metadata.infer_page_size == 1
     q = queries(prefill)
     out = torch.empty_like(q)
     scales = FP8KVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale)
@@ -328,7 +329,8 @@ def test_flashinfer_fp8_per_tensor_matches_dequantized_reference(prefill):
     shared_workspace(backend, state)
     att_metadata = backend.create_att_metadata(state)
     # An FP8 cache runs with single-token pages.
-    assert att_metadata.page_size == 1
+    assert backend.page_size == 16
+    assert att_metadata.infer_page_size == 1
     q = queries(prefill)
     out = torch.empty_like(q)
     scales = FP8KVScales(k_scale=0.03, v_scale=0.05)

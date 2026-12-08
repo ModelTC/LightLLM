@@ -13,7 +13,7 @@ from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig, FP8
 from lightllm.utils.envs_utils import get_env_start_args
 from ... import configure_flashinfer_jit_arch
 from ..utils import flashinfer_page_metadata
-from .utils import check_fp8_flashinfer_config, init_fp8_flashinfer_gqa
+from .utils import check_fp8_flashinfer_config
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -29,8 +29,8 @@ class FP8FlashInferGQADecodeMetadata:
 
     # FlashInfer 的 decode wrapper。
     wrapper: "BatchDecodeWithPagedKVCacheWrapper"
-    # 页大小。
-    page_size: int
+    # kernel 读 cache 用的页大小。外部分配页是 backend.page_size。
+    infer_page_size: int
 
 
 class FP8FlashInferGQADecodeBackend(
@@ -51,7 +51,20 @@ class FP8FlashInferGQADecodeBackend(
             att_config=att_config,
             build_info=build_info,
         )
-        init_fp8_flashinfer_gqa(backend=self, att_config=att_config, build_info=build_info)
+        self.page_size = build_info.page_size
+        self.infer_page_size = 1
+        assert self.page_size % self.infer_page_size == 0, (
+            "infer_page_size must divide page_size, "
+            f"got page_size={self.page_size}, infer_page_size={self.infer_page_size}"
+        )
+        self.max_pages_per_request = triton.cdiv(build_info.max_seq_len, self.infer_page_size)
+        self._plan_args = (
+            att_config.num_heads,
+            att_config.num_kv_heads,
+            att_config.head_dim,
+            self.infer_page_size,
+        )
+        self._dtypes = dict(q_data_type=att_config.dtype, kv_data_type=torch.float8_e4m3fn)
         self.max_decode_rows = build_info.max_decode_rows
         self._graph_wrappers: dict[int, tuple] = {}
 
@@ -96,7 +109,7 @@ class FP8FlashInferGQADecodeBackend(
 
         kv_indices = self._fixed_page_indices(infer_state)
         page_indptr, kv_last_page_len = flashinfer_page_metadata(
-            infer_state=infer_state, page_size=self.page_size, kv_indices=kv_indices
+            infer_state=infer_state, page_size=self.infer_page_size, kv_indices=kv_indices
         )
 
         key = infer_state.batch_size
@@ -105,7 +118,7 @@ class FP8FlashInferGQADecodeBackend(
             wrapper, captured_starts, captured_last_page_len = captured
             captured_starts.copy_(page_indptr)
             captured_last_page_len.copy_(kv_last_page_len)
-            pages_per_request = triton.cdiv(infer_state.max_kv_seq_len, self.page_size)
+            pages_per_request = triton.cdiv(infer_state.max_kv_seq_len, self.infer_page_size)
             uniform_kv_indptr_cpu = (
                 torch.arange(infer_state.batch_size + 1, dtype=torch.int32, device="cpu") * pages_per_request
             )
@@ -119,7 +132,7 @@ class FP8FlashInferGQADecodeBackend(
                 non_blocking=True,
                 global_override_indptr_cpu=uniform_kv_indptr_cpu,
             )
-            return FP8FlashInferGQADecodeMetadata(wrapper=wrapper, page_size=self.page_size)
+            return FP8FlashInferGQADecodeMetadata(wrapper=wrapper, infer_page_size=self.infer_page_size)
 
         wrapper = flashinfer.decode.BatchDecodeWithPagedKVCacheWrapper(
             workspace,
@@ -140,7 +153,7 @@ class FP8FlashInferGQADecodeBackend(
         )
         if infer_state.graph_mode is not GraphMode.EAGER:
             self._graph_wrappers[key] = (wrapper, page_indptr, kv_last_page_len)
-        return FP8FlashInferGQADecodeMetadata(wrapper=wrapper, page_size=self.page_size)
+        return FP8FlashInferGQADecodeMetadata(wrapper=wrapper, infer_page_size=self.infer_page_size)
 
     def forward(
         self,
@@ -163,8 +176,8 @@ class FP8FlashInferGQADecodeBackend(
         assert att_inputs.q.dtype == self.att_config.dtype, "q does not match the att_config"
         assert scales is not None, "kv_scales must be given exactly when the att_config has kv_quant"
         k, v = att_inputs.k_cache, att_inputs.v_cache
-        k = k.view(-1, att_metadata.page_size, k.shape[1], k.shape[2])
-        v = v.view(-1, att_metadata.page_size, v.shape[1], v.shape[2])
+        k = k.view(-1, att_metadata.infer_page_size, k.shape[1], k.shape[2])
+        v = v.view(-1, att_metadata.infer_page_size, v.shape[1], v.shape[2])
         att_metadata.wrapper.run(
             q=att_inputs.q,
             paged_kv_cache=(
