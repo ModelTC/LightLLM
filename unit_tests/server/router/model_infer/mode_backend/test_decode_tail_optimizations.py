@@ -119,6 +119,93 @@ class TestDecodeTailOptimizations(unittest.TestCase):
         finally:
             gc.callbacks[:] = orig_callbacks
 
+    def test_pd_decode_defers_first_gen_token_until_all_kv_tasks_complete(self):
+        import torch
+        from lightllm.server.router.model_infer.infer_batch import g_infer_context
+        from lightllm.server.router.model_infer.mode_backend import base_backend as bb
+
+        handled = []
+
+        class _FakeUpdatePack:
+            def __init__(self, req_obj, output_len):
+                self.req_obj = req_obj
+                self.output_len = output_len
+
+            def handle(self, **kwargs):
+                handled.append((self.req_obj.req_idx, self.output_len, kwargs["next_token_id"]))
+
+        req_ok = SimpleNamespace(
+            req_idx=0,
+            cur_output_len=0,
+            pd_task_num=3,
+            pd_task_success_num=0,
+            pd_task_failed_num=0,
+        )
+        req_fail = SimpleNamespace(
+            req_idx=1,
+            cur_output_len=0,
+            pd_task_num=2,
+            pd_task_success_num=0,
+            pd_task_failed_num=0,
+        )
+        req_legacy_mock = SimpleNamespace(
+            req_idx=2,
+            cur_output_len=0,
+            pd_task_success_num=0,
+        )
+        next_toks = torch.zeros((3, 6), dtype=torch.int64)
+        pending_cmds = []
+        backend = SimpleNamespace(
+            shm_pd_trans_io_buffer=SimpleNamespace(read_obj=lambda: list(pending_cmds), sub_state=lambda: None),
+            is_pd_decode_mode=True,
+            model=SimpleNamespace(
+                req_manager=SimpleNamespace(
+                    req_sampling_params_manager=SimpleNamespace(req_to_next_token_ids=next_toks)
+                )
+            ),
+            eos_id=[1],
+            is_master_in_dp=True,
+        )
+
+        with (
+            mock.patch.object(g_infer_context, "requests_mapping", {10: req_ok, 11: req_fail, 12: req_legacy_mock}),
+            mock.patch.object(bb, "InferReqUpdatePack", _FakeUpdatePack),
+        ):
+            # 1) att_state (with first_gen_token_id) arrives BEFORE the 2 KV pages -> must NOT publish yet.
+            pending_cmds[:] = [
+                SimpleNamespace(request_id=10, has_error=False, first_gen_token_id=42, first_gen_token_logprob=-0.5),
+                SimpleNamespace(request_id=10, has_error=False, first_gen_token_id=None, first_gen_token_logprob=None),
+            ]
+            bb.ModeBackend._read_pd_trans_io_buffer_and_update_req_status(backend)
+            self.assertEqual(req_ok.cur_output_len, 0)
+            self.assertEqual(handled, [])
+
+            # 2) Final KV page arrives -> now publishes Token #1 cleanly.
+            pending_cmds[:] = [
+                SimpleNamespace(request_id=10, has_error=False, first_gen_token_id=None, first_gen_token_logprob=None),
+            ]
+            bb.ModeBackend._read_pd_trans_io_buffer_and_update_req_status(backend)
+            self.assertEqual(req_ok.cur_output_len, 1)
+            self.assertEqual(int(next_toks[0, 0].item()), 42)
+            self.assertEqual(handled, [(0, 1, 42)])
+
+            # 3) att_state arrives first, then KV page fails -> Token #1 must NEVER be published.
+            pending_cmds[:] = [
+                SimpleNamespace(request_id=11, has_error=False, first_gen_token_id=99, first_gen_token_logprob=-0.2),
+                SimpleNamespace(request_id=11, has_error=True, first_gen_token_id=None, first_gen_token_logprob=None),
+            ]
+            bb.ModeBackend._read_pd_trans_io_buffer_and_update_req_status(backend)
+            self.assertEqual(req_fail.cur_output_len, 0)
+            self.assertEqual(handled, [(0, 1, 42)])
+
+            # 4) Legacy mock without pd_task_num still publishes immediately.
+            pending_cmds[:] = [
+                SimpleNamespace(request_id=12, has_error=False, first_gen_token_id=77, first_gen_token_logprob=-0.1),
+            ]
+            bb.ModeBackend._read_pd_trans_io_buffer_and_update_req_status(backend)
+            self.assertEqual(req_legacy_mock.cur_output_len, 1)
+            self.assertEqual(handled[-1], (2, 1, 77))
+
 
 if __name__ == "__main__":
     unittest.main()

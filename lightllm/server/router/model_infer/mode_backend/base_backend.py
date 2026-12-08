@@ -680,25 +680,37 @@ class ModeBackend:
                     else:
                         req.pd_task_success_num += 1
                         # pd decode 节点需要预填充 prefill 节点发送过来的产生的首token信息，以使
-                        # 推理过程可以继续。
+                        # 推理过程可以继续。若携带首 token 的任务（如小包 att_state）早于 KV 页到达，
+                        # 先暂存，待该请求全部 PD 任务成功后再统一发布首 token，避免提前拉长 t1_to_t2_ms
+                        # 或在后续 KV 页失败时误发首 token。
                         if self.is_pd_decode_mode:
                             if obj.first_gen_token_id is not None:
-                                assert req.cur_output_len == 0
-                                req.cur_output_len += 1
-                                req_to_next_token_ids = (
-                                    self.model.req_manager.req_sampling_params_manager.req_to_next_token_ids
-                                )
-                                req_to_next_token_ids[req.req_idx, 0:1].fill_(obj.first_gen_token_id)
-                                # TODO: 低优先级，补齐 P 首 token 的 repetition/frequency/presence 输出计数。
-                                # 历史路径漏计该 token，可能与 D 本地产生首 token 的完整命中路径采样不一致；
-                                # 本次仅记录，保持现有采样行为，后续单独处理。
-                                InferReqUpdatePack(req_obj=req, output_len=req.cur_output_len).handle(
-                                    next_token_id=obj.first_gen_token_id,
-                                    next_token_logprob=obj.first_gen_token_logprob,
-                                    next_token_rank=-1,
-                                    eos_ids=self.eos_id,
-                                    is_master_in_dp=self.is_master_in_dp,
-                                )
+                                req._pending_first_gen_token = (obj.first_gen_token_id, obj.first_gen_token_logprob)
+                            pending_first = getattr(req, "_pending_first_gen_token", None)
+                            if pending_first is not None:
+                                pd_task_num = getattr(req, "pd_task_num", 0)
+                                pd_task_failed_num = getattr(req, "pd_task_failed_num", 0)
+                                if pd_task_num <= 0 or (
+                                    req.pd_task_success_num == pd_task_num and pd_task_failed_num == 0
+                                ):
+                                    first_gen_token_id, first_gen_token_logprob = pending_first
+                                    req._pending_first_gen_token = None
+                                    assert req.cur_output_len == 0
+                                    req.cur_output_len += 1
+                                    req_to_next_token_ids = (
+                                        self.model.req_manager.req_sampling_params_manager.req_to_next_token_ids
+                                    )
+                                    req_to_next_token_ids[req.req_idx, 0:1].fill_(first_gen_token_id)
+                                    # TODO: 低优先级，补齐 P 首 token 的 repetition/frequency/presence 输出计数。
+                                    # 历史路径漏计该 token，可能与 D 本地产生首 token 的完整命中路径采样不一致；
+                                    # 本次仅记录，保持现有采样行为，后续单独处理。
+                                    InferReqUpdatePack(req_obj=req, output_len=req.cur_output_len).handle(
+                                        next_token_id=first_gen_token_id,
+                                        next_token_logprob=first_gen_token_logprob,
+                                        next_token_rank=-1,
+                                        eos_ids=self.eos_id,
+                                        is_master_in_dp=self.is_master_in_dp,
+                                    )
         return
 
     # 一些可以复用的通用功能函数
