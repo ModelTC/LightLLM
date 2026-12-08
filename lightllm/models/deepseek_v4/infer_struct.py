@@ -3,6 +3,7 @@ from typing import Literal
 
 import torch
 from lightllm.common.basemodel import InferStateInfo
+from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowState, WindowCompressorState
 from lightllm.common.attention_state.full_att.compressed_att.compressed_att_state import (
     CompressedAttentionState,
@@ -143,7 +144,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
                 # Replay stages the real mask through copy_for_cuda_graph.
                 self.dsv4_moe_valid_rows = (
                     torch.ones_like(self.b_req_idx, dtype=torch.bool)
-                    if self.is_cuda_graph_capture
+                    if self.graph_mode is GraphMode.CAPTURE
                     else self.b_req_idx != self.req_manager.HOLD_REQUEST_ID
                 )
         self.dsv4_workspace = model.dsv4_workspace
