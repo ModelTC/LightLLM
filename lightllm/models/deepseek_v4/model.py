@@ -260,7 +260,15 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
 
         # 权重量化按 checkpoint 层号查询；draft 的资源层数仍只描述自身。
         config = dict(self.config, n_layer=len(self.config["compress_ratios"]))
-        self.quant_cfg = Quantcfg(config, self.quant_type, self.quant_cfg_path, self.expert_dtype)
+        self.quant_cfg = Quantcfg(
+            config,
+            self.quant_type,
+            self.quant_cfg_path,
+            self.expert_dtype,
+            enable_ep_moe=getattr(self.args, "enable_ep_moe", False),
+            ep_moe_backend=getattr(self.args, "ep_moe_backend", "auto"),
+            prefill_b128=False,
+        )
 
     def _init_att_backend(self):
         args = get_env_start_args()

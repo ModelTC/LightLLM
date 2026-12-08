@@ -147,6 +147,51 @@ class TestDsparkDenseB128Requant(unittest.TestCase):
         self.assertEqual(q_on.get_quant_type(40, "fused_moe"), "mxfp4w4a8-moe-1x32-humming")
         self.assertEqual(q_on.get_quant_type(42, "fused_moe"), "mxfp4w4a8-moe-1x32-humming")
 
+    def test_dspark_super_init_quant_forwards_humming_ep_args_on_sm90(self):
+        cfg = {
+            "model_type": "deepseek_v41",
+            "n_layer": 3,
+            "draft_layer_start_id": 40,
+            "compress_ratios": [0] * 43,
+            "expert_dtype": "fp4",
+            "quantization_config": {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [32, 32],
+                "scale_fmt": "ue8m0",
+                "expert_dtype": "fp4",
+            },
+        }
+
+        def _make_model(enable_ep_moe: bool, ep_moe_backend: str):
+            model = DeepseekV4DSparkModel.__new__(DeepseekV4DSparkModel)
+            model.config = cfg
+            model.quant_type = "none"
+            model.quant_cfg_path = None
+            model.expert_dtype = None
+            model.args = SimpleNamespace(enable_ep_moe=enable_ep_moe, ep_moe_backend=ep_moe_backend)
+            return model
+
+        # Real DeepseekV4TpPartModel._init_quant path (unmocked) on SM90 with Humming EP MoE:
+        model_ok = _make_model(enable_ep_moe=True, ep_moe_backend="deepep_v2_humming")
+        with (
+            patch.dict(os.environ, {"LIGHTLLM_DSPARK_DENSE_B128": "1"}),
+            patch("lightllm.common.quantization.is_sm100_gpu", return_value=False),
+            patch("lightllm.common.quantization.deepgemm.HAS_DEEPGEMM", True),
+        ):
+            DeepseekV4DSparkModel._init_quant(model_ok)
+        self.assertEqual(model_ok.quant_cfg.get_quant_type(40, "fused_moe"), "mxfp4w4a8-moe-1x32-humming")
+        self.assertEqual(model_ok.quant_cfg.get_quant_type(42, "fused_moe"), "mxfp4w4a8-moe-1x32-humming")
+        self.assertEqual(model_ok.quant_cfg.get_quant_type(40, "wq_a"), "fp8w8a8-b128-deepgemm")
+
+        # Without Humming EP MoE on non-SM100, fp4 experts still raise loudly:
+        model_fail = _make_model(enable_ep_moe=False, ep_moe_backend="auto")
+        with (
+            patch("lightllm.common.quantization.is_sm100_gpu", return_value=False),
+            self.assertRaisesRegex(RuntimeError, "SM100"),
+        ):
+            DeepseekV4DSparkModel._init_quant(model_fail)
+
 
 if __name__ == "__main__":
     unittest.main()
