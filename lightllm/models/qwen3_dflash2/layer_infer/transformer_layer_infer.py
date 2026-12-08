@@ -96,47 +96,45 @@ class Qwen3DFlash2TransformerLayerInfer(Qwen3DFlashTransformerLayerInfer):
         storage_kv = cache_kv.view(cache_kv.shape[0], 2 * storage_head_num, storage_head_dim)
         return super()._post_cache_kv(storage_kv, infer_state, layer_weight)
 
-    def _run_dynamic_conv(self, hidden, dynamic_weights, base_weight, conv_side):
-        return grouped_dynamic_conv(
-            hidden=hidden.contiguous(),
-            dynamic_weights=dynamic_weights.contiguous(),
-            base_kernel=base_weight.weight.contiguous(),
-            block_size=self.block_size_,
-            group_size=self.conv_group_size_,
-            conv_side=conv_side,
-        )
-
     def token_forward(self, input_embdings, infer_state, layer_weight):
         attention_input = self._att_norm(input_embdings, infer_state, layer_weight)
         attention_dynamic_weights = layer_weight.attention_conv_projection_weight_.mm(attention_input)
-        attention_input = self._run_dynamic_conv(
-            attention_input,
-            attention_dynamic_weights,
-            layer_weight.attention_conv_base_weight_,
+        attention_input = grouped_dynamic_conv(
+            hidden=attention_input.contiguous(),
+            dynamic_weights=attention_dynamic_weights.contiguous(),
+            base_kernel=layer_weight.attention_conv_base_weight_.weight.contiguous(),
+            block_size=self.block_size_,
+            group_size=self.conv_group_size_,
             conv_side=0,
         )
         attention_output = self.token_attention_forward(attention_input, infer_state, layer_weight)
-        attention_output = self._run_dynamic_conv(
-            attention_output,
-            attention_dynamic_weights,
-            layer_weight.attention_conv_base_weight_,
+        attention_output = grouped_dynamic_conv(
+            hidden=attention_output.contiguous(),
+            dynamic_weights=attention_dynamic_weights.contiguous(),
+            base_kernel=layer_weight.attention_conv_base_weight_.weight.contiguous(),
+            block_size=self.block_size_,
+            group_size=self.conv_group_size_,
             conv_side=1,
         )
         input_embdings.add_(attention_output.view(-1, self.embed_dim_))
 
         mlp_input = self._ffn_norm(input_embdings, infer_state, layer_weight)
         mlp_dynamic_weights = layer_weight.mlp_conv_projection_weight_.mm(mlp_input)
-        mlp_input = self._run_dynamic_conv(
-            mlp_input,
-            mlp_dynamic_weights,
-            layer_weight.mlp_conv_base_weight_,
+        mlp_input = grouped_dynamic_conv(
+            hidden=mlp_input.contiguous(),
+            dynamic_weights=mlp_dynamic_weights.contiguous(),
+            base_kernel=layer_weight.mlp_conv_base_weight_.weight.contiguous(),
+            block_size=self.block_size_,
+            group_size=self.conv_group_size_,
             conv_side=0,
         )
         mlp_output = self._ffn(mlp_input, infer_state, layer_weight)
-        mlp_output = self._run_dynamic_conv(
-            mlp_output,
-            mlp_dynamic_weights,
-            layer_weight.mlp_conv_base_weight_,
+        mlp_output = grouped_dynamic_conv(
+            hidden=mlp_output.contiguous(),
+            dynamic_weights=mlp_dynamic_weights.contiguous(),
+            base_kernel=layer_weight.mlp_conv_base_weight_.weight.contiguous(),
+            block_size=self.block_size_,
+            group_size=self.conv_group_size_,
             conv_side=1,
         )
         input_embdings.add_(mlp_output.view(-1, self.embed_dim_))

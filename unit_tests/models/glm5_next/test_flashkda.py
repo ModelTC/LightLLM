@@ -56,8 +56,9 @@ def att_config(model) -> KDAAttConfig:
         tp_world_size_=model.tp_world_size_,
         tp_linear_num_heads=linear["num_heads"] // model.tp_world_size_,
         linear_head_dim=linear["head_dim"],
+        is_linear_attention_layer=True,
     )
-    return Glm5NextTransformerLayerInfer._kda_config(layer, model)
+    return Glm5NextTransformerLayerInfer.attention_config(layer, model).decode
 
 
 def kda_attention(model) -> KDAAttention:

@@ -91,13 +91,6 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
 
         self.ple_static_buffer = None
 
-    def _rope_cos_sin(self, infer_state):
-        # Tables are built in the model dtype (Gemma4TpPartModel._init_to_get_rotary_gemma4),
-        # so they already match q/k dtype — no cast needed.
-        if self.is_sliding:
-            return infer_state.position_cos_sliding, infer_state.position_sin_sliding
-        return infer_state.position_cos_full, infer_state.position_sin_full
-
     def _get_qkv(self, input, infer_state: InferStateInfo, layer_weight: Gemma4TransformerLayerWeight) -> torch.Tensor:
         input = self._tpsp_allgather(input=input, infer_state=infer_state)
 
@@ -108,7 +101,11 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
         q = layer_weight.q_proj.mm(input).view(-1, q_heads, head_dim)
         q = layer_weight.q_norm_weight_(input=q, eps=self.eps_, alloc_func=self.alloc_tensor)
 
-        cos, sin = self._rope_cos_sin(infer_state)
+        # Tables are built in the model dtype, so they already match q/k dtype.
+        if self.is_sliding:
+            cos, sin = infer_state.position_cos_sliding, infer_state.position_sin_sliding
+        else:
+            cos, sin = infer_state.position_cos_full, infer_state.position_sin_full
 
         if self.is_kv_shared_:
             # K/V come from target layer's already-rotated, already-normed cache.

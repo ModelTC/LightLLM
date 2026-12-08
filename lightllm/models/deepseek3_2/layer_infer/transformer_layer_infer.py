@@ -108,7 +108,12 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
         )
         del infer_state.get_topk_indices_params
 
-        state = self._mla_state(infer_state.att_state_manager, infer_state.att_state_role)
+        state = infer_state.att_state_manager.get_state(
+            model_role=infer_state.att_state_role,
+            state_type_filter="mla",
+            logical_layer_id=self.layer_num_,
+            state_class=FullAttentionState,
+        )
         inputs = SparseMLAPrefillAttInputs(
             q=q_all,
             kv_cache=state.get_layer_view(logical_layer_id=self.layer_num_).kv,
@@ -145,7 +150,12 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
         )
         del infer_state.get_topk_indices_params
 
-        state = self._mla_state(infer_state.att_state_manager, infer_state.att_state_role)
+        state = infer_state.att_state_manager.get_state(
+            model_role=infer_state.att_state_role,
+            state_type_filter="mla",
+            logical_layer_id=self.layer_num_,
+            state_class=FullAttentionState,
+        )
         inputs = SparseMLADecodeAttInputs(
             q_nope=q_nope,
             q_rope=q_rope,

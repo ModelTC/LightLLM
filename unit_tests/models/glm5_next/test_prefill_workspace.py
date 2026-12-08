@@ -175,13 +175,14 @@ def test_sparse_layer_passes_each_microbatch_its_reserved_workspace():
     query = torch.zeros(1, 1, 1)
     layer.alloc_tensor = torch.empty
     layer.indexer = SimpleNamespace(_get_indices=lambda **kwargs: (None, None))
-    layer._sparse_kv_cache = lambda state: query
     weights = SimpleNamespace(k_b_proj_=SimpleNamespace(bmm=lambda query, out: out))
+    kv_state = SimpleNamespace(get_layer_view=lambda logical_layer_id: SimpleNamespace(kv=query))
     for slot in (0, 1, 0):
         state = SimpleNamespace(
             microbatch_index=slot,
             att_state_role="main",
-            attention_backend_manager=SimpleNamespace(get_backend=lambda role, phase, layer_id: backend),
+            att_state_manager=SimpleNamespace(get_state=lambda **kwargs: kv_state),
+            attention_backend_manager=SimpleNamespace(get_backend=lambda *args, **kwargs: backend),
             att_metadata={backend.att_config: None},
             nsa_metadata=SimpleNamespace(q_kv_start_loc=None),
             get_topk_indices_params={"hidden_states": query, "q_lora": query},

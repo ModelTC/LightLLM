@@ -348,11 +348,6 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         return output0, output1
 
     # ------------------------------------------------------------------ shared projections / cache
-    def _select_rope(self, infer_state: DeepseekV4InferStateInfo):
-        if self.compress_ratio:
-            return infer_state.position_cos_compress, infer_state.position_sin_compress
-        return infer_state.position_cos_sliding, infer_state.position_sin_sliding
-
     def _norm_rope_and_cache_kv(self, kv, infer_state, layer_weight):
         from lightllm.models.deepseek_v4.triton_kernel.norm_rope import fused_kv_norm_rope_to_swa
 
@@ -410,7 +405,10 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
 
     def _get_o(self, o, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
         # o: [T, tp_q_head_num_, head_dim_] after inverse rope -> grouped low-rank O -> [T, embed_dim_]
-        position_cos, position_sin = self._select_rope(infer_state)
+        if self.compress_ratio:
+            position_cos, position_sin = infer_state.position_cos_compress, infer_state.position_sin_compress
+        else:
+            position_cos, position_sin = infer_state.position_cos_sliding, infer_state.position_sin_sliding
         inverse_rotary_emb(o[..., -self.qk_rope_head_dim :], position_cos, position_sin)
         T = o.shape[0]
         if layer_weight.o_proj_use_mm:

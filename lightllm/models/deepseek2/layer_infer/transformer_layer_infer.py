@@ -79,14 +79,6 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         else:
             self._ffn = partial(LlamaTransformerLayerInfer._ffn, self)
 
-    def _mla_state(self, att_state_manager, att_state_role: str) -> FullAttentionState:
-        return att_state_manager.get_state(
-            model_role=att_state_role,
-            state_type_filter="mla",
-            logical_layer_id=self.layer_num_,
-            state_class=FullAttentionState,
-        )
-
     def attention_config(self, model) -> LayerAttentionConfig:
         # Prefill attends over keys and values expanded from the latent cache; decode over the
         # latent cache with absorbed queries.
@@ -132,7 +124,12 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
     ):
         q_nope, q_rope = q[:, :, : -self.qk_rope_head_dim], q[:, :, -self.qk_rope_head_dim :]
         q_nope = layer_weight.k_b_proj_.bmm(q_nope.transpose(0, 1)).transpose(0, 1)
-        state = self._mla_state(infer_state.att_state_manager, infer_state.att_state_role)
+        state = infer_state.att_state_manager.get_state(
+            model_role=infer_state.att_state_role,
+            state_type_filter="mla",
+            logical_layer_id=self.layer_num_,
+            state_class=FullAttentionState,
+        )
         kv = state.get_layer_view(logical_layer_id=self.layer_num_)
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role, "decode", self.layer_num_, microbatch_index=infer_state.microbatch_index
@@ -149,7 +146,12 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         infer_state: Deepseek2InferStateInfo,
         layer_weight: Deepseek2TransformerLayerWeight,
     ):
-        state = self._mla_state(infer_state.att_state_manager, infer_state.att_state_role)
+        state = infer_state.att_state_manager.get_state(
+            model_role=infer_state.att_state_role,
+            state_type_filter="mla",
+            logical_layer_id=self.layer_num_,
+            state_class=FullAttentionState,
+        )
         compressed_kv = state.get_layer_view(logical_layer_id=self.layer_num_)
 
         total_token_num = infer_state.total_token_num
