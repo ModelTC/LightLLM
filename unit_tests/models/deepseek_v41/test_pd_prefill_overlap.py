@@ -56,8 +56,12 @@ class TestPDPrefillOverlap(unittest.TestCase):
     def test_init_reqs_cross_dp_kv_trans_fences_peer_overlap_streams(self):
         order = []
         fake_overlap_stream = SimpleNamespace(synchronize=lambda: order.append("overlap_sync"))
+        fake_current_stream = SimpleNamespace(
+            wait_stream=lambda stream: order.append(("wait_overlap", stream is fake_overlap_stream))
+        )
 
-        # 1) Empty transfer_tasks: no overlap_sync / dist.barrier before kv_trans.
+        # 1) Empty transfer_tasks under overlap=True: still waits overlap before add_reqs AND
+        # enters overlap_sync -> barrier unconditionally (P0-1: avoids cross-DP 1-rank deadlock).
         node = _make_pd_prefill_node(support_overlap=True)
         node.dp_kv_shared_module = SimpleNamespace(
             fill_reqs_info=lambda reqs: None,
@@ -66,18 +70,19 @@ class TestPDPrefillOverlap(unittest.TestCase):
         )
         fake_ctx = SimpleNamespace(
             get_overlap_stream=lambda: fake_overlap_stream,
-            add_reqs=lambda reqs, init_prefix_cache=True: [],
+            add_reqs=lambda reqs, init_prefix_cache=True: (order.append("add_reqs"), [])[1],
             _filter=lambda finished_request_ids, modify_shm_finish_state=False: None,
         )
         with (
             patch.object(dp_impl_module, "g_infer_context", fake_ctx),
             patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "current_stream", return_value=fake_current_stream),
             patch("torch.distributed.barrier", side_effect=lambda **kw: order.append("barrier")),
         ):
             node._init_reqs([(1, None, None, 0)])
-        self.assertEqual(order, ["kv_trans"])
+        self.assertEqual(order, [("wait_overlap", True), "add_reqs", "overlap_sync", "barrier", "kv_trans"])
 
-        # 2) Non-empty transfer_tasks: overlap_sync -> barrier -> kv_trans!
+        # 2) Non-empty transfer_tasks under overlap=True: wait_overlap -> add_reqs -> overlap_sync -> barrier -> kv_trans!
         order.clear()
         node.dp_kv_shared_module = SimpleNamespace(
             fill_reqs_info=lambda reqs: None,
@@ -87,10 +92,23 @@ class TestPDPrefillOverlap(unittest.TestCase):
         with (
             patch.object(dp_impl_module, "g_infer_context", fake_ctx),
             patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "current_stream", return_value=fake_current_stream),
             patch("torch.distributed.barrier", side_effect=lambda **kw: order.append("barrier")),
         ):
             node._init_reqs([(1, None, None, 0)])
-        self.assertEqual(order, ["overlap_sync", "barrier", "kv_trans"])
+        self.assertEqual(order, [("wait_overlap", True), "add_reqs", "overlap_sync", "barrier", "kv_trans"])
+
+        # 3) Overlap=False: no wait_overlap / overlap_sync / barrier.
+        order.clear()
+        node.support_overlap = False
+        with (
+            patch.object(dp_impl_module, "g_infer_context", fake_ctx),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "current_stream", return_value=fake_current_stream),
+            patch("torch.distributed.barrier", side_effect=lambda **kw: order.append("barrier")),
+        ):
+            node._init_reqs([(1, None, None, 0)])
+        self.assertEqual(order, ["add_reqs", "kv_trans"])
 
     def test_eplb_poll_fence(self):
         order = []
