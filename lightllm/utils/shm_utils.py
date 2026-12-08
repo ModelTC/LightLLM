@@ -51,7 +51,7 @@ def get_service_shm_name(name):
     return name if name.startswith(prefix) else f"{prefix}{name}"
 
 
-def create_or_link_shm(name, expected_size, force_mode=None):
+def create_or_link_shm(name, expected_size, force_mode=None, init_fn=None):
     """
     Args:
         name: logical name of the shared memory; the current service prefix is added here
@@ -60,6 +60,8 @@ def create_or_link_shm(name, expected_size, force_mode=None):
             - 'create': force create new shared memory, if exists, delete and create
             - 'link': force link to existing shared memory, if not exists, raise exception
             - None (default): smart mode, link to existing, if not exists, create
+        init_fn: optional callable(shm) invoked inside the per-name FileLock only when a
+            new shared memory block is created (never when linking to an existing block).
 
     Returns:
         shared_memory.SharedMemory: shared memory object
@@ -73,12 +75,31 @@ def create_or_link_shm(name, expected_size, force_mode=None):
 
     if force_mode == "create":
         with FileLock(lock_name):
-            return _force_create_shm(name, expected_size)
+            shm = _force_create_shm(name, expected_size)
+            _run_init_fn(shm, init_fn)
+            return shm
     elif force_mode == "link":
-        return _force_link_shm(name, expected_size)
+        with FileLock(lock_name):
+            return _force_link_shm(name, expected_size)
     else:
         with FileLock(lock_name):
-            return _smart_create_or_link_shm(name, expected_size)
+            return _smart_create_or_link_shm(name, expected_size, init_fn=init_fn)
+
+
+def _run_init_fn(shm, init_fn):
+    if init_fn is None:
+        return
+    try:
+        init_fn(shm)
+    except BaseException:
+        try:
+            shm.close()
+        finally:
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+        raise
 
 
 def _force_create_shm(name, expected_size):
@@ -110,12 +131,14 @@ def _force_link_shm(name, expected_size):
         raise e
 
 
-def _smart_create_or_link_shm(name, expected_size):
+def _smart_create_or_link_shm(name, expected_size, init_fn=None):
     """优先连接，不存在则创建"""
     try:
         shm = _force_link_shm(name=name, expected_size=expected_size)
         return shm
-    except:
+    except FileNotFoundError:
         pass
 
-    return _force_create_shm(name=name, expected_size=expected_size)
+    shm = _force_create_shm(name=name, expected_size=expected_size)
+    _run_init_fn(shm, init_fn)
+    return shm

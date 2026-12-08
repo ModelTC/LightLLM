@@ -90,8 +90,10 @@ class ShmObjsIOBuffer:
         return obj
 
     def _create_or_link_shm(self):
-        self.shm = create_or_link_shm(self.name, self.byte_size)
+        def _init_buffer(shm):
+            # 前4个字节是特殊的计数用途，router写入后，被各个推理进程在拿去所有数据后，减1后归0
+            shm.buf.cast("i")[0] = 0
+
+        self.shm = create_or_link_shm(self.name, self.byte_size, init_fn=_init_buffer)
         self.int_view = self.shm.buf.cast("i")
-        # 前4个字节是特殊的计数用途，router写入后，被各个推理进程在拿去所有数据后，减1后归0
-        self.int_view[0] = 0
         return
