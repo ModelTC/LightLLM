@@ -13,6 +13,19 @@ from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
+
+def _safe_json_default(obj: Any):
+    if hasattr(obj, "item"):
+        try:
+            return obj.item()
+        except Exception:
+            pass
+    return str(obj)
+
+
+def _safe_json_dumps(obj: Any) -> str:
+    return json.dumps(obj, separators=(",", ":"), default=_safe_json_default)
+
 DECODE_CPU_PHASE_KEYS = (
     "router_wait_ms",
     "init_reqs_ms",
@@ -109,37 +122,44 @@ class DecodeTimeLog(threading.local):
     ):
         now_perf = time.perf_counter()
         step_period_ms, global_steps = self._step_clock.record_step(now_perf)
+        requests = int(requests)
+        verify_rows = int(verify_rows)
+        accepted_tokens = int(accepted_tokens)
+        free_kv_tokens = None if free_kv_tokens is None else int(free_kv_tokens)
         from lightllm.utils.gc_utils import consume_gc_pause_ms
 
-        gc_pause_ms = consume_gc_pause_ms()
+        gc_pause_ms = float(consume_gc_pause_ms())
         if not self.active:
             if (step_period_ms > 60.0 or gc_pause_ms > 15.0) and logger.isEnabledFor(10):
-                dom_phase, dom_ms = self._dominant_cpu_phase()
-                logger.debug(
-                    "decode_slow_step %s",
-                    json.dumps(
-                        {
-                            "rank": self.rank,
-                            "global_steps": global_steps,
-                            "step_period_ms": round(step_period_ms, 2),
-                            "dominant_phase": dom_phase,
-                            "dominant_ms": round(dom_ms, 2),
-                            "reqs": requests,
-                            "verify_rows": verify_rows,
-                            "free_kv_tokens": free_kv_tokens,
-                            "gc_pause_ms": round(gc_pause_ms, 2),
-                        },
-                        separators=(",", ":"),
-                    ),
-                )
+                try:
+                    dom_phase, dom_ms = self._dominant_cpu_phase()
+                    logger.debug(
+                        "decode_slow_step %s",
+                        _safe_json_dumps(
+                            {
+                                "rank": int(self.rank),
+                                "global_steps": int(global_steps),
+                                "step_period_ms": round(float(step_period_ms), 2),
+                                "dominant_phase": dom_phase,
+                                "dominant_ms": round(float(dom_ms), 2),
+                                "reqs": requests,
+                                "verify_rows": verify_rows,
+                                "free_kv_tokens": free_kv_tokens,
+                                "gc_pause_ms": round(gc_pause_ms, 2),
+                            }
+                        ),
+                    )
+                except Exception:
+                    pass
             self.cpu_phases.clear()
             return
         phases = ("target", "kv_commit", "draft")
         try:
             sample = {
-                name + "_ms": self.events[name + "_start"].elapsed_time(self.events[name + "_end"]) for name in phases
+                name + "_ms": float(self.events[name + "_start"].elapsed_time(self.events[name + "_end"]))
+                for name in phases
             }
-            sample["gpu_round_ms"] = self.events["round_start"].elapsed_time(self.events["round_end"])
+            sample["gpu_round_ms"] = float(self.events["round_start"].elapsed_time(self.events["round_end"]))
         except RuntimeError as exc:
             # Timing events can still be unready after the decode completion wait.
             # Drop this sample without adding a GPU wait or failing the request.
@@ -154,29 +174,31 @@ class DecodeTimeLog(threading.local):
         sample["wall_round_ms"] = (now_perf - self.wall_start) * 1000.0
         sample["step_period_ms"] = step_period_ms
         for key in DECODE_CPU_PHASE_KEYS:
-            sample[key] = self.cpu_phases.get(key, 0.0)
+            sample[key] = float(self.cpu_phases.get(key, 0.0))
         if (step_period_ms > 60.0 or sample["gpu_bubble_ms"] > 10.0 or gc_pause_ms > 15.0) and logger.isEnabledFor(10):
-            dom_phase, dom_ms = self._dominant_cpu_phase()
-            logger.debug(
-                "decode_slow_step %s",
-                json.dumps(
-                    {
-                        "rank": self.rank,
-                        "global_steps": global_steps,
-                        "step_period_ms": round(step_period_ms, 2),
-                        "gpu_round_ms": round(sample["gpu_round_ms"], 2),
-                        "gpu_bubble_ms": round(sample["gpu_bubble_ms"], 2),
-                        "dominant_phase": dom_phase,
-                        "dominant_ms": round(dom_ms, 2),
-                        "reqs": requests,
-                        "verify_rows": verify_rows,
-                        "accepted_tokens": accepted_tokens,
-                        "free_kv_tokens": free_kv_tokens,
-                        "gc_pause_ms": round(gc_pause_ms, 2),
-                    },
-                    separators=(",", ":"),
-                ),
-            )
+            try:
+                dom_phase, dom_ms = self._dominant_cpu_phase()
+                logger.debug(
+                    "decode_slow_step %s",
+                    _safe_json_dumps(
+                        {
+                            "rank": int(self.rank),
+                            "global_steps": int(global_steps),
+                            "step_period_ms": round(float(step_period_ms), 2),
+                            "gpu_round_ms": round(float(sample["gpu_round_ms"]), 2),
+                            "gpu_bubble_ms": round(float(sample["gpu_bubble_ms"]), 2),
+                            "dominant_phase": dom_phase,
+                            "dominant_ms": round(float(dom_ms), 2),
+                            "reqs": requests,
+                            "verify_rows": verify_rows,
+                            "accepted_tokens": accepted_tokens,
+                            "free_kv_tokens": free_kv_tokens,
+                            "gc_pause_ms": round(gc_pause_ms, 2),
+                        }
+                    ),
+                )
+            except Exception:
+                pass
         self.cpu_phases.clear()
         sample.update(requests=requests, verify_rows=verify_rows, accepted_tokens=accepted_tokens)
         self.samples.append(sample)
@@ -184,18 +206,18 @@ class DecodeTimeLog(threading.local):
         if now - self.last_report < 60:
             return
         report = dict(
-            rank=self.rank,
-            steps=self.steps,
-            global_steps=global_steps,
+            rank=int(self.rank),
+            steps=int(self.steps),
+            global_steps=int(global_steps),
             sampled_steps=len(self.samples),
-            sample_every=self.every,
+            sample_every=int(self.every),
         )
         if self.dspark_queue_decisions:
             report["dspark_queue_decisions"] = self.dspark_queue_decisions
         report["tid"] = _get_thread_id()
         report["mean"] = {key: sum(row[key] for row in self.samples) / len(self.samples) for key in sample}
         report["max"] = {key: max(row[key] for row in self.samples) for key in sample}
-        logger.info("decode_timelog %s", json.dumps(report, separators=(",", ":")))
+        logger.info("decode_timelog %s", _safe_json_dumps(report))
         self.samples.clear()
         self.dspark_queue_decisions.clear()
         self.last_report = now
@@ -253,22 +275,24 @@ class PDDecodeHandoffTimeLog:
             or nixl_trans_ms > 5000.0
         ):
             return False
-        logger.debug(
-            "pd_decode_slow_handoff %s",
-            json.dumps(
-                {
-                    "rank": self.rank,
-                    "req_id": int(req_id),
-                    "input_len": int(input_len),
-                    "kv_pages": int(kv_pages),
-                    "kv_alloc_wait_ms": round(float(kv_alloc_wait_ms), 2),
-                    "nixl_trans_ms": round(float(nixl_trans_ms), 2),
-                    "decode_queue_wait_ms": round(float(decode_queue_wait_ms), 2),
-                    "out_of_order_att_state": bool(out_of_order_att_state),
-                },
-                separators=(",", ":"),
-            ),
-        )
+        try:
+            logger.debug(
+                "pd_decode_slow_handoff %s",
+                _safe_json_dumps(
+                    {
+                        "rank": int(self.rank),
+                        "req_id": int(req_id),
+                        "input_len": int(input_len),
+                        "kv_pages": int(kv_pages),
+                        "kv_alloc_wait_ms": round(float(kv_alloc_wait_ms), 2),
+                        "nixl_trans_ms": round(float(nixl_trans_ms), 2),
+                        "decode_queue_wait_ms": round(float(decode_queue_wait_ms), 2),
+                        "out_of_order_att_state": bool(out_of_order_att_state),
+                    }
+                ),
+            )
+        except Exception:
+            return False
         return True
 
     def _record(self, key: str, elapsed_ms: float) -> None:
@@ -281,7 +305,7 @@ class PDDecodeHandoffTimeLog:
                 report = self._build_report_locked()
                 self._last_report = now
         if report is not None:
-            logger.info("pd_decode_handoff_timelog %s", json.dumps(report, separators=(",", ":")))
+            logger.info("pd_decode_handoff_timelog %s", _safe_json_dumps(report))
 
     def _build_report_locked(self) -> Optional[dict[str, Any]]:
         counts = {k: len(self._buckets[k]) for k in self._METRICS}

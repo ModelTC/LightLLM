@@ -175,6 +175,89 @@ class TestGcUtils(unittest.TestCase):
                 self.assertEqual(hf_payload["req_id"], 2)
                 self.assertTrue(hf_payload["out_of_order_att_state"])
 
+    def test_profiler_slow_traces_accept_numpy_scalars(self):
+        import json
+        import numpy as np
+        from unittest.mock import MagicMock, patch
+        from lightllm.utils import profiler
+
+        class _CustomObj:
+            def __str__(self):
+                return "custom_val"
+
+        # _safe_json_dumps handles numpy scalars and unknown objects without raising.
+        encoded = profiler._safe_json_dumps({"i": np.int64(7), "f": np.float32(1.5), "o": _CustomObj()})
+        decoded = json.loads(encoded)
+        self.assertEqual(decoded["i"], 7)
+        self.assertAlmostEqual(decoded["f"], 1.5, places=5)
+        self.assertEqual(decoded["o"], "custom_val")
+
+        tl = profiler.DecodeTimeLog(every=2, rank=np.int64(1))
+        fake_events = {}
+        for phase in ("round", "target", "kv_commit", "draft"):
+            ev_s = MagicMock()
+            ev_e = MagicMock()
+            ev_s.elapsed_time.return_value = np.float32(55.0 if phase == "round" else 10.0)
+            fake_events[f"{phase}_start"] = ev_s
+            fake_events[f"{phase}_end"] = ev_e
+
+        with patch.object(profiler.logger, "isEnabledFor", return_value=True), \
+             patch.object(profiler.logger, "debug") as debug_log, \
+             patch.object(profiler.logger, "info") as info_log:
+            # 1) Active sampled slow step (gpu_bubble_ms = 25ms > 10ms) + 60s report with np.int64 args.
+            tl.active = True
+            tl.steps = 1
+            tl.events = fake_events
+            tl.wall_start = 0.0
+            tl.last_report -= 61.0
+            tl.finish(
+                requests=np.int64(16),
+                verify_rows=np.int64(96),
+                accepted_tokens=np.int64(48),
+                free_kv_tokens=np.int64(123456),
+            )
+            self.assertEqual(debug_log.call_args.args[0], "decode_slow_step %s")
+            payload = json.loads(debug_log.call_args.args[1])
+            self.assertEqual(payload["reqs"], 16)
+            self.assertEqual(payload["accepted_tokens"], 48)
+            self.assertEqual(payload["free_kv_tokens"], 123456)
+            self.assertEqual(info_log.call_args.args[0], "decode_timelog %s")
+            report = json.loads(info_log.call_args.args[1])
+            self.assertEqual(report["max"]["accepted_tokens"], 48)
+
+            # 2) Non-sampled slow step (gc_pause_ms > 15ms) with np.int64 args.
+            debug_log.reset_mock()
+            tl.active = False
+            gc_utils._GC_RECENT_PAUSE_MS = 25.0
+            tl.finish(
+                requests=np.int64(8),
+                verify_rows=np.int64(48),
+                accepted_tokens=np.int64(24),
+                free_kv_tokens=np.int64(65432),
+            )
+            self.assertEqual(debug_log.call_args.args[0], "decode_slow_step %s")
+            payload2 = json.loads(debug_log.call_args.args[1])
+            self.assertEqual(payload2["reqs"], 8)
+            self.assertEqual(payload2["free_kv_tokens"], 65432)
+
+            # 3) PDDecodeHandoffTimeLog with np.int64 / np.float32 args.
+            debug_log.reset_mock()
+            handoff = profiler.PDDecodeHandoffTimeLog(rank=np.int64(2))
+            self.assertTrue(
+                handoff.maybe_log_slow_handoff(
+                    req_id=np.int64(99),
+                    input_len=np.int64(4096),
+                    kv_pages=np.int64(4),
+                    kv_alloc_wait_ms=np.float32(25.5),
+                    nixl_trans_ms=np.float32(120.0),
+                    decode_queue_wait_ms=np.float32(80.0),
+                    out_of_order_att_state=False,
+                )
+            )
+            hf = json.loads(debug_log.call_args.args[1])
+            self.assertEqual(hf["req_id"], 99)
+            self.assertEqual(hf["kv_pages"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()
