@@ -185,7 +185,9 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_cache_aware_config_from_env()
 
-    def test_cache_tree_capacity_env_overrides_apply_to_config(self):
+    def test_cache_tree_capacity_env_overrides_apply_to_config_and_rpyc_state(self):
+        from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree_server import PromptCacheTreeState
+
         with patch.dict(
             os.environ,
             {
@@ -196,9 +198,12 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         ):
             os.environ.pop("LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST", None)
             cfg = build_cache_aware_config_from_env()
+            state = PromptCacheTreeState()
         self.assertFalse(cfg.uncached_cost_routing)
         self.assertEqual(cfg.max_node_count, 8_000_000)
         self.assertEqual(cfg.evict_node_batch, 50_000)
+        self.assertEqual(state.prompt_cache_tree.max_node_count, 8_000_000)
+        self.assertEqual(state.prompt_cache_tree.evict_node_batch, 50_000)
 
         with patch.dict(os.environ, {"LIGHTLLM_PD_CACHE_TREE_MAX_NODES": "-1"}):
             with self.assertRaises(ValueError):

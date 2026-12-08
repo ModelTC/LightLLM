@@ -1,13 +1,29 @@
 """Process-owned prompt cache tree and its RPyC service."""
 
+import gc
+import os
 import threading
 
 import rpyc
 from rpyc.utils.classic import obtain
 
+from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_pd_master_unix_socket_address
-from .cache_aware import CacheAwareConfig
+from .cache_aware import build_cache_aware_config_from_env
 from .prompt_cache_tree import PromptCacheTree
+
+DEFAULT_MAX_EVICT_PER_INSERT = 2048
+logger = init_logger(__name__)
+
+
+def _resolve_max_evict_per_insert() -> int:
+    raw = os.getenv("LIGHTLLM_PD_CACHE_TREE_MAX_EVICT_PER_INSERT", "").strip()
+    if not raw:
+        return DEFAULT_MAX_EVICT_PER_INSERT
+    value = int(raw)
+    if value < 1:
+        raise ValueError(f"LIGHTLLM_PD_CACHE_TREE_MAX_EVICT_PER_INSERT must be >= 1, got {raw!r}")
+    return value
 
 
 @rpyc.service
@@ -16,11 +32,12 @@ class PromptCacheTreeState(rpyc.Service):
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.config = CacheAwareConfig()
+        self.config = build_cache_aware_config_from_env()
         self.prompt_cache_tree = PromptCacheTree(
             sample_stride=self.config.sample_stride,
             max_node_count=self.config.max_node_count,
             evict_node_batch=self.config.evict_node_batch,
+            max_evict_per_insert=_resolve_max_evict_per_insert(),
         )
 
     @rpyc.exposed
@@ -53,8 +70,16 @@ def start_prompt_cache_tree_server(args, pipe_writer):
     start_parent_check_thread()
     graceful_registry("start_prompt_cache_tree_server")
     setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::prompt_cache_tree_server")
+    state = PromptCacheTreeState()
+    if os.getenv("LIGHTLLM_PD_CACHE_TREE_ENABLE_GC") != "1":
+        # PromptCacheTree 节点含 parent/children 引用，在 24M 节点规模下一次 Gen-2 循环 GC
+        # 会停顿 10-20s 触发全员 RPyC 超时。驱逐与 clear() 已显式断开双向引用，关闭自动循环 GC
+        # 仅依赖引用计数即时回收，消除停顿且不泄漏内存。
+        gc.collect()
+        gc.disable()
+        logger.info("Disabled cyclic GC in prompt_cache_tree_server to avoid Gen-2 stop-the-world stalls")
     server = ThreadedServer(
-        PromptCacheTreeState(),
+        state,
         socket_path=get_pd_master_unix_socket_address("prompt_cache_tree"),
         protocol_config={"allow_pickle": True},
     )
