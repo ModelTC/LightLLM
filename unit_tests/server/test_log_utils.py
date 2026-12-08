@@ -91,6 +91,50 @@ class TestLogUtilsAndSlowTraces(unittest.TestCase):
             self.assertEqual(payload["radix_evicted_delta"], 512)
             self.assertAlmostEqual(payload["coalesce_wait_ms_max"], 415.2, places=1)
 
+    def test_configure_process_gc_default_threshold_and_env_override(self):
+        import gc
+        from lightllm.utils.gc_utils import configure_process_gc
+
+        orig = gc.get_threshold()
+        try:
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LIGHTLLM_GC_THRESHOLD", None)
+                configure_process_gc("pd_master", freeze=False, default_threshold=(50000, 20, 20))
+                self.assertEqual(gc.get_threshold(), (50000, 20, 20))
+
+            with patch.dict(os.environ, {"LIGHTLLM_GC_THRESHOLD": "12345,15,15"}, clear=False):
+                configure_process_gc("pd_master", freeze=False, default_threshold=(50000, 20, 20))
+                self.assertEqual(gc.get_threshold(), (12345, 15, 15))
+        finally:
+            gc.set_threshold(*orig)
+
+    def test_prefill_timelog_samples_dp_all_gather_every_n_steps(self):
+        tl = PrefillTimeLog(every=20, rank=0, dp_size=8)
+        tl.dp_gather_every = 10
+        gather_calls = []
+
+        def _fake_all_gather(out_list, local_t, group=None):
+            gather_calls.append(int(local_t.item()))
+            for i, buf in enumerate(out_list):
+                buf[0] = 8192 if i < 4 else 4096
+
+        with patch("torch.distributed.is_available", return_value=True), patch(
+            "torch.distributed.is_initialized", return_value=True
+        ), patch("torch.distributed.get_world_size", return_value=8), patch(
+            "torch.distributed.all_gather", side_effect=_fake_all_gather
+        ), patch(
+            "lightllm.utils.profiler.logger.info"
+        ):
+            report = None
+            for _ in range(20):
+                ctx = tl.begin(local_tokens=8192, dp_control_group=object())
+                report = tl.finish(requests=2, skip_decoder=False, ctx=ctx)
+
+        self.assertEqual(len(gather_calls), 2, "expected 2 Gloo all_gather calls across 20 steps with stride 10")
+        self.assertIsNotNone(report)
+        self.assertAlmostEqual(report["dp_toks_mean"], 6144.0, places=1)
+        self.assertEqual(report["dp_toks_last"], [8192, 8192, 8192, 8192, 4096, 4096, 4096, 4096])
+
 
 if __name__ == "__main__":
     unittest.main()

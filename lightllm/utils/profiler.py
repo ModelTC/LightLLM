@@ -361,8 +361,10 @@ class PrefillTimeLog:
         self.every = int(every)
         self.rank = int(rank)
         self.dp_size = max(1, int(dp_size))
+        self.dp_gather_every = max(1, int(os.getenv("LIGHTLLM_PREFILL_TIMELOG_DP_GATHER_EVERY", "10")))
         self._lock = threading.Lock()
         self.steps = 0
+        self._begin_calls = 0
         self._last_end: Optional[float] = None
         self._last_start: Optional[float] = None
         self._pending_kv_trans_ms = 0.0
@@ -417,8 +419,14 @@ class PrefillTimeLog:
 
     def begin(self, local_tokens: int, dp_control_group: Any = None) -> dict[str, Any]:
         dp_toks = [int(local_tokens)]
+        dp_gathered = self.dp_size <= 1
         begin_barrier_ms = 0.0
-        if self.dp_size > 1 and dp_control_group is not None:
+        with self._lock:
+            call_idx = self._begin_calls
+            self._begin_calls += 1
+        gather_stride = min(self.every, self.dp_gather_every)
+        should_gather = (call_idx % gather_stride) == 0
+        if self.dp_size > 1 and dp_control_group is not None and should_gather:
             import torch.distributed as dist
 
             if dist.is_available() and dist.is_initialized():
@@ -434,6 +442,7 @@ class PrefillTimeLog:
                 local_t[0] = int(local_tokens)
                 dist.all_gather(gathered, local_t, group=dp_control_group)
                 dp_toks = [int(t.item()) for t in gathered]
+                dp_gathered = True
                 begin_barrier_ms = max(0.0, (time.perf_counter() - t_b0) * 1000.0)
         now = time.perf_counter()
         with self._lock:
@@ -469,6 +478,7 @@ class PrefillTimeLog:
                 "rematch_hits": rematch_hits,
                 "rematch_saved_toks": rematch_saved_toks,
                 "dp_toks": dp_toks,
+                "dp_gathered": dp_gathered,
                 "events": {},
             }
             self._cur_gap_ms = gap_ms
@@ -514,6 +524,7 @@ class PrefillTimeLog:
                 rematch_saved_toks = int(active_ctx.get("rematch_saved_toks", 0))
                 events = active_ctx["events"]
                 dp_toks = list(active_ctx["dp_toks"]) if ctx is not None else list(self._cur_dp_toks)
+                dp_gathered = bool(active_ctx.get("dp_gathered", True))
                 if ctx is None and self._cur_events is not events:
                     events = self._cur_events
             else:
@@ -537,6 +548,7 @@ class PrefillTimeLog:
                 self._pending_rematch_saved_toks = 0
                 events = self._cur_events
                 dp_toks = list(self._cur_dp_toks)
+                dp_gathered = True
             self._last_end = now
 
             radix_evicted_delta: Optional[int] = None
@@ -586,6 +598,7 @@ class PrefillTimeLog:
                 "dp_toks_max": float(dp_max),
                 "dp_imbalance": dp_imb,
                 "dp_toks": dp_toks,
+                "dp_gathered": dp_gathered,
                 "reqs": int(requests),
                 "skip_decoder": 1.0 if skip_decoder else 0.0,
             }
@@ -633,13 +646,18 @@ class PrefillTimeLog:
                     "coalesce_wait_ms_max": round(coalesce_wait_ms_max, 2),
                     "phases": phase_candidates,
                 }
-                logger.debug("prefill_slow_step %s", json.dumps(slow_payload, separators=(",", ":")))
+                try:
+                    logger.debug("prefill_slow_step %s", _safe_json_dumps(slow_payload))
+                except Exception:
+                    pass
 
             self.samples.append(sample)
             if len(self.samples) < self.every:
                 return None
 
             n = len(self.samples)
+            dp_samples = [r for r in self.samples if r.get("dp_gathered", True)] or self.samples
+            n_dp = len(dp_samples)
 
             def _mean_opt(key: str) -> Optional[float]:
                 vals = [row[key] for row in self.samples if row[key] is not None]
@@ -658,10 +676,10 @@ class PrefillTimeLog:
                 "dspark_ms": _mean_opt("dspark_ms"),
                 "kv_trans_ms": round(sum(r["kv_trans_ms"] for r in self.samples) / n, 2),
                 "kv_trans_hits": int(sum(r["kv_trans_hits"] for r in self.samples)),
-                "dp_toks_mean": round(sum(r["dp_toks_mean"] for r in self.samples) / n, 1),
-                "dp_toks_max": round(sum(r["dp_toks_max"] for r in self.samples) / n, 1),
-                "dp_imbalance": round(sum(r["dp_imbalance"] for r in self.samples) / n, 3),
-                "dp_toks_last": self.samples[-1]["dp_toks"],
+                "dp_toks_mean": round(sum(r["dp_toks_mean"] for r in dp_samples) / n_dp, 1),
+                "dp_toks_max": round(sum(r["dp_toks_max"] for r in dp_samples) / n_dp, 1),
+                "dp_imbalance": round(sum(r["dp_imbalance"] for r in dp_samples) / n_dp, 3),
+                "dp_toks_last": dp_samples[-1]["dp_toks"],
                 "reqs_mean": round(sum(r["reqs"] for r in self.samples) / n, 2),
                 "skip_decoder_pct": round(100.0 * sum(r["skip_decoder"] for r in self.samples) / n, 1),
                 "coalesce_deferred": int(sum(r["coalesce_deferred"] for r in self.samples)),
@@ -672,7 +690,7 @@ class PrefillTimeLog:
             for k in self.PHASE_KEYS:
                 report[k] = round(sum(r[k] for r in self.samples) / n, 2)
                 report[f"{k}_max"] = round(max(r[k] for r in self.samples), 2)
-            logger.info("prefill_timelog %s", json.dumps(report, separators=(",", ":")))
+            logger.info("prefill_timelog %s", _safe_json_dumps(report))
             self.samples.clear()
             return report
 

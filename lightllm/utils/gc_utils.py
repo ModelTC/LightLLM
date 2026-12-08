@@ -200,10 +200,13 @@ def configure_process_gc(
     process_label: str,
     rank: Optional[int] = None,
     freeze: bool = True,
+    default_threshold: Optional[tuple[int, int, int]] = None,
 ) -> int:
     """Apply vLLM-style post-init GC freeze, optional threshold tuning, and pause logging."""
     frozen = freeze_gc_heap(process_label=process_label, rank=rank) if freeze else 0
     threshold = _parse_gc_threshold_env()
+    if threshold is None:
+        threshold = default_threshold
     if threshold is not None:
         gc.set_threshold(*threshold)
         logger.info(
