@@ -255,8 +255,6 @@ def _start_pd_master_worker() -> None:
             format_host_port(args.host, worker_port),
             "--log-level",
             "info",
-            "--access-logfile",
-            "-",
             "--error-logfile",
             "-",
             "lightllm.server.api_http:app",

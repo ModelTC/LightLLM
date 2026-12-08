@@ -31,6 +31,17 @@ class TestLogUtilsAndSlowTraces(unittest.TestCase):
         ll_logger.setLevel(logging.DEBUG)
         self.assertTrue(ll_logger.isEnabledFor(logging.DEBUG))
 
+    def test_hypercorn_accesslog_disabled(self):
+        from lightllm.server import hypercorn_config
+
+        self.assertIsNone(hypercorn_config.accesslog)
+        for path in (
+            "lightllm/server/api_start.py",
+            "lightllm/server/httpserver_for_pd_master/multiprocess.py",
+        ):
+            with open(path) as f:
+                self.assertNotIn("--access-logfile", f.read(), f"{path} must not override accesslog=None")
+
     def test_prefill_slow_step_debug_trace_and_zero_cuda_sync(self):
         tl = PrefillTimeLog(every=5, rank=0, dp_size=1)
         tl.slow_gap_ms = 50.0
