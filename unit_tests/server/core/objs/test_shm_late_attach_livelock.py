@@ -256,10 +256,17 @@ class TestShmLateAttachLivelock(unittest.TestCase):
         finally:
             shm2.close()
 
-        # Size mismatch on smart mode must raise ValueError instead of silently unlinking live SHM.
-        with self.assertRaises(ValueError):
-            shm_utils.create_or_link_shm(name, 32, init_fn=init_fn)
-        self.assertEqual(shm1.buf.cast("i")[0], 99)
+        # Size growth on smart mode (e.g. dynamic shm_logprobs_<idx> 8424 -> 9000) recreates
+        # the segment with the new size and runs init_fn on the newly created segment.
+        grow_name = f"shm_logprobs_{uuid.uuid4().hex[:8]}"
+        shm_small = shm_utils.create_or_link_shm(grow_name, 8424)
+        self._shms_to_cleanup.append(shm_small)
+        self.assertEqual(shm_small.size, 8424)
+        shm_big = shm_utils.create_or_link_shm(grow_name, 9000, init_fn=init_fn)
+        self._shms_to_cleanup.append(shm_big)
+        self.assertEqual(shm_big.size, 9000)
+        self.assertEqual(calls, ["init", "init"])
+        self.assertEqual(shm_big.buf.cast("i")[0], 42)
 
         # Failing init_fn must unlink the newly created SHM so no half-initialized segment remains.
         bad_name = f"bad_init_{uuid.uuid4().hex[:8]}"

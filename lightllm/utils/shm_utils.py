@@ -132,11 +132,11 @@ def _force_link_shm(name, expected_size):
 
 
 def _smart_create_or_link_shm(name, expected_size, init_fn=None):
-    """优先连接，不存在则创建"""
+    """优先连接，不存在或大小不匹配则重建（如动态扩容的 shm_logprobs_<idx>）。"""
     try:
         shm = _force_link_shm(name=name, expected_size=expected_size)
         return shm
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         pass
 
     shm = _force_create_shm(name=name, expected_size=expected_size)
