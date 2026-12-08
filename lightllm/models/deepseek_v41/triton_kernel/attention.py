@@ -643,3 +643,252 @@ def gather_indexer_k(packed, ratio, reqs, lengths, starts, table, token_capacity
         num_warps=4,
     )
     return values, scales
+
+
+@triton.jit
+def _bound_swa_replay(
+    INDICES,
+    LENGTHS,
+    OUT_INDICES,
+    OUT_LENGTHS,
+    SOURCE_ROWS,
+    POS,
+    TOKEN_TO_BATCH,
+    STARTS,
+    IMAGE_LEFT,
+    IMAGE_RIGHT,
+    STRIDE: tl.constexpr,
+    OUT_STRIDE: tl.constexpr,
+    WIDTH: tl.constexpr,
+    WINDOW: tl.constexpr,
+    HAS_IMAGE: tl.constexpr,
+    IN_PLACE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    source_row = tl.load(SOURCE_ROWS + row) if SOURCE_ROWS is not None else row
+    col = tl.arange(0, BLOCK)
+    batch = tl.load(TOKEN_TO_BATCH + row)
+    pos, start = tl.load(POS + row), tl.load(STARTS + batch)
+    length = tl.load(LENGTHS + source_row)
+    shift = 0
+    if HAS_IMAGE:
+        left, right = tl.load(IMAGE_LEFT + row), tl.load(IMAGE_RIGHT + row)
+        is_image = (left > 0) | (right > 0)
+        first = tl.maximum(pos - (WINDOW - 1) - tl.maximum(left - (WINDOW - 1), 0), 0)
+        shift = tl.where(is_image, tl.maximum(start - first, 0), 0)
+        length = tl.where(is_image, tl.maximum(length - shift, 0), tl.minimum(length, pos - start + 1))
+    else:
+        length = tl.minimum(length, pos - start + 1)
+    value = tl.load(INDICES + source_row * STRIDE + col + shift, (col < length) & (col + shift < WIDTH), -1)
+    if HAS_IMAGE and IN_PLACE:
+        if shift > 0:
+            # Warps must finish reading overlapping source columns before shifting the row.
+            tl.debug_barrier()
+    tl.store(OUT_INDICES + row * OUT_STRIDE + col, value, col < WIDTH)
+    tl.store(OUT_LENGTHS + row, length)
+
+
+def bound_swa_replay(state, *, rows=None, window: int | None = None):
+    """Bound decoder SWA attention to rows written at/after each request's tail start."""
+    indices, lengths = state.dsv4_swa_indices, state.dsv4_swa_lengths
+    if window is None:
+        window = state.swa_state.config.window_size
+    row_count = state.position_ids.numel()
+    if not indices.is_cuda:
+        if rows is not None:
+            indices, lengths = indices[rows], lengths[rows]
+        out_indices = torch.full((row_count, indices.shape[1]), -1, dtype=indices.dtype, device=indices.device)
+        out_lengths = torch.empty((row_count,), dtype=lengths.dtype, device=lengths.device)
+        starts = state.b_ready_cache_len[state._dsv4_token_to_batch_idx.long()]
+        has_image = state.dsv4_image_left is not None
+        for r in range(row_count):
+            pos = int(state.position_ids[r].item())
+            start = int(starts[r].item())
+            cur_len = int(lengths[r].item())
+            shift = 0
+            if has_image:
+                left = int(state.dsv4_image_left[r].item())
+                right = int(state.dsv4_image_right[r].item())
+                if left > 0 or right > 0:
+                    first = max(pos - (window - 1) - max(left - (window - 1), 0), 0)
+                    shift = max(start - first, 0)
+                    new_len = max(cur_len - shift, 0)
+                else:
+                    new_len = min(cur_len, max(pos - start + 1, 0))
+            else:
+                new_len = min(cur_len, max(pos - start + 1, 0))
+            out_lengths[r] = new_len
+            copy_len = min(new_len, max(indices.shape[1] - shift, 0))
+            if copy_len > 0:
+                out_indices[r, :copy_len] = indices[r, shift : shift + copy_len]
+        state.dsv4_swa_indices = out_indices
+        state.dsv4_swa_lengths = out_lengths
+        return
+
+    source_rows = None
+    if rows is not None:
+        if isinstance(rows, slice):
+            indices, lengths = indices[rows], lengths[rows]
+        else:
+            source_rows = rows
+        state.dsv4_swa_indices = indices.new_empty((row_count, indices.shape[1]))
+        state.dsv4_swa_lengths = lengths.new_empty((row_count,))
+    if row_count == 0:
+        return
+    width = indices.shape[1]
+    _bound_swa_replay[(row_count,)](
+        indices,
+        lengths,
+        state.dsv4_swa_indices,
+        state.dsv4_swa_lengths,
+        source_rows,
+        state.position_ids,
+        state._dsv4_token_to_batch_idx,
+        state.b_ready_cache_len,
+        state.dsv4_image_left,
+        state.dsv4_image_right,
+        indices.stride(0),
+        state.dsv4_swa_indices.stride(0),
+        width,
+        window,
+        state.dsv4_image_left is not None,
+        rows is None,
+        triton.next_power_of_2(width),
+    )
+
+
+@triton.jit(do_not_specialize=["n_reqs"])
+def _build_decoder_lengths(
+    QUERY_LENGTHS,
+    SEQ_LENGTHS,
+    HAS_OUTPUT,
+    LENGTHS,
+    READY_LENGTHS,
+    OFFSETS,
+    n_reqs,
+    WINDOW: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.arange(0, BLOCK)
+    valid = req < n_reqs
+    length = tl.minimum(tl.load(QUERY_LENGTHS + req, valid, 0), WINDOW)
+    if HAS_MASK:
+        keep = tl.load(HAS_OUTPUT + req, valid, 0) != 0
+        length = tl.where(keep, length, 0)
+    seq_len = tl.load(SEQ_LENGTHS + req, valid, 0)
+    tl.store(LENGTHS + req, length, valid)
+    tl.store(READY_LENGTHS + req, seq_len - length, valid)
+    tl.store(OFFSETS, 0)
+    tl.store(OFFSETS + req + 1, tl.cumsum(length), valid)
+
+
+def build_decoder_lengths(query_lengths, seq_lengths, window, has_output=None):
+    n_reqs = query_lengths.numel()
+    if not query_lengths.is_cuda:
+        lengths = torch.clamp(query_lengths, max=window)
+        if has_output is not None:
+            lengths = torch.where(has_output.bool(), lengths, torch.zeros_like(lengths))
+        ready_lengths = seq_lengths - lengths
+        offsets = torch.zeros((n_reqs + 1,), dtype=query_lengths.dtype, device=query_lengths.device)
+        if n_reqs > 0:
+            offsets[1:] = torch.cumsum(lengths, dim=0, dtype=query_lengths.dtype)
+        return lengths, ready_lengths, offsets
+    lengths = torch.empty_like(query_lengths)
+    ready_lengths = torch.empty_like(seq_lengths)
+    offsets = query_lengths.new_empty(n_reqs + 1)
+    _build_decoder_lengths[(1,)](
+        query_lengths,
+        seq_lengths,
+        has_output,
+        lengths,
+        ready_lengths,
+        offsets,
+        n_reqs,
+        window,
+        has_output is not None,
+        triton.next_power_of_2(max(1, n_reqs)),
+    )
+    return lengths, ready_lengths, offsets
+
+
+@triton.jit
+def _build_decoder_tail_rows(Q_OFFSETS, DECODER_OFFSETS, ROWS, BLOCK: tl.constexpr):
+    req = tl.program_id(0)
+    decoder_start = tl.load(DECODER_OFFSETS + req)
+    decoder_end = tl.load(DECODER_OFFSETS + req + 1)
+    length = decoder_end - decoder_start
+    source_end = tl.load(Q_OFFSETS + req + 1)
+    offsets = tl.arange(0, BLOCK)
+    tl.store(ROWS + decoder_start + offsets, source_end - length + offsets, offsets < length)
+
+
+def build_decoder_tail_rows(q_offsets, decoder_offsets, token_num, window):
+    if not q_offsets.is_cuda:
+        rows = torch.empty((token_num,), dtype=torch.int64, device=q_offsets.device)
+        for req in range(q_offsets.numel() - 1):
+            d_start = int(decoder_offsets[req].item())
+            d_end = int(decoder_offsets[req + 1].item())
+            length = d_end - d_start
+            if length > 0:
+                src_end = int(q_offsets[req + 1].item())
+                rows[d_start:d_end] = torch.arange(src_end - length, src_end, dtype=torch.int64, device=rows.device)
+        return rows
+    rows = torch.empty((token_num,), dtype=torch.int64, device=q_offsets.device)
+    if token_num > 0:
+        _build_decoder_tail_rows[(q_offsets.numel() - 1,)](
+            q_offsets, decoder_offsets, rows, triton.next_power_of_2(window)
+        )
+    return rows
+
+
+@triton.jit
+def _gather_decoder_hidden(X, ROWS, Y, WIDTH: tl.constexpr, STRIDE: tl.constexpr, BLOCK: tl.constexpr):
+    dst = tl.program_id(0)
+    src = tl.load(ROWS + dst)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(X + src * STRIDE + cols, cols < WIDTH, 0)
+    tl.store(Y + dst * WIDTH + cols, values, cols < WIDTH)
+
+
+@triton.jit
+def _gather_decoder_mhc(
+    MIX, POST, PRE, ROWS, OUT_MIX, OUT_POST, OUT_PRE, size, STREAMS: tl.constexpr, BLOCK: tl.constexpr
+):
+    dst = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = dst < size
+    src = tl.load(ROWS + dst, valid, 0)
+    matrix_width: tl.constexpr = STREAMS * STREAMS
+    matrix_cols = tl.arange(0, triton.next_power_of_2(matrix_width))
+    matrix_mask = valid[:, None] & (matrix_cols[None, :] < matrix_width)
+    matrix = tl.load(MIX + src[:, None] * matrix_width + matrix_cols[None, :], matrix_mask, 0)
+    tl.store(OUT_MIX + dst[:, None] * matrix_width + matrix_cols[None, :], matrix, matrix_mask)
+    cols = tl.arange(0, triton.next_power_of_2(STREAMS))
+    mask = valid[:, None] & (cols[None, :] < STREAMS)
+    post = tl.load(POST + src[:, None] * STREAMS + cols[None, :], mask, 0)
+    pre = tl.load(PRE + src[:, None] * STREAMS + cols[None, :], mask, 0)
+    tl.store(OUT_POST + dst[:, None] * STREAMS + cols[None, :], post, mask)
+    tl.store(OUT_PRE + dst[:, None] * STREAMS + cols[None, :], pre, mask)
+
+
+def gather_decoder_activations(rows, hidden, residual, res_mix, post_mix, attn_pre):
+    if isinstance(rows, slice) or not hidden.is_cuda:
+        return tuple(value[rows] for value in (hidden, residual, res_mix, post_mix, attn_pre))
+
+    size = rows.numel()
+    out_hidden = hidden.new_empty((size, hidden.shape[1]))
+    out_residual = residual.new_empty((size, residual.shape[1]))
+    block = 2048
+    for src, dst in ((hidden, out_hidden), (residual, out_residual)):
+        width = src.shape[1]
+        _gather_decoder_hidden[(size, triton.cdiv(width, block))](src, rows, dst, width, src.stride(0), block)
+
+    streams = post_mix.shape[1]
+    out_mix = res_mix.new_empty((size, streams, streams))
+    out_post = post_mix.new_empty((size, streams))
+    out_pre = attn_pre.new_empty((size, streams))
+    _gather_decoder_mhc[(triton.cdiv(size, 16),)](
+        res_mix, post_mix, attn_pre, rows, out_mix, out_post, out_pre, size, streams, 16
+    )
+    return out_hidden, out_residual, out_mix, out_post, out_pre

@@ -1,7 +1,7 @@
 import torch
 import numpy as np
 from typing import List, Tuple
-from lightllm.server.router.model_infer.infer_batch import InferReq
+from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.common.basemodel.batch_objs import ModelInput
 
 INT64_MAX = torch.iinfo(torch.int64).max
@@ -58,6 +58,20 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     max_kv_seq_len = max(b_seq_len, default=0)
     max_cache_len = max(b_ready_cache_len, default=0)
     max_q_seq_len = max(b_q_seq_len, default=0)
+    prefill_tail_token_num = None
+    backend = getattr(g_infer_context, "backend", None)
+    model = getattr(backend, "model", None) if backend is not None else None
+    decoder_window = int(getattr(model, "prefill_decoder_window", 0) or 0)
+    if decoder_window > 0:
+        from lightllm.utils.envs_utils import is_yoco_skip_intermediate_decoder_enabled
+
+        if is_yoco_skip_intermediate_decoder_enabled():
+            tail_token_num = sum(
+                min(length, decoder_window) if has_output else 0
+                for length, has_output in zip(b_q_seq_len, b_prefill_has_output)
+            )
+            if not b_q_seq_len or tail_token_num < total_input_token_num:
+                prefill_tail_token_num = tail_token_num
 
     token_ids = torch.empty(total_input_token_num, dtype=torch.int64, device="cpu", pin_memory=True)
     if input_ids:
@@ -87,6 +101,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         is_prefill=True,
         b_prefill_has_output_cpu=b_prefill_has_output,
         multimodal_params=batch_multimodal_params,
+        prefill_tail_token_num=prefill_tail_token_num,
     )
 
     return model_input, run_reqs

@@ -33,18 +33,32 @@ class DSparkProposer(BaseSpecProposer):
         assert target_next_token_ids.shape == target_model_input.b_req_idx.shape
         assert len(self.backend.draft_models) == 1
 
-        target_hidden = target_model_output.mtp_collector.spec_hidden
+        collector = target_model_output.mtp_collector
+        target_hidden = collector.spec_hidden
         assert target_hidden is not None
         if target_hidden.numel() == 0:
             return
-        assert target_hidden.shape[0] == target_model_input.input_ids.shape[0]
 
         # DSpark prefill 直接使用 target prompt 的 token 布局和 hidden，将 prompt
         # KV 写入唯一的 parallel-block draft model。使用浅副本，避免把 draft
         # 专用 hidden 挂到后续流程仍可能读取的 target ModelInput 上。
+        draft_model = self.backend.draft_models[0]
         draft_input = copy.copy(target_model_input)
         draft_input.mtp_draft_input_hiddens = target_hidden
-        self.backend.draft_models[0].forward(draft_input)
+        ready = getattr(collector, "spec_hidden_prefill_ready_cache_len", None)
+        if ready is not None:
+            draft_input.input_ids = collector.spec_hidden_prefill_input_ids
+            draft_input.b_ready_cache_len = ready
+            draft_input.b_prefill_start_loc = collector.spec_hidden_prefill_start_loc
+            window = draft_model.config["sliding_window"]
+            draft_input.max_q_seq_len = min(draft_input.max_q_seq_len, window)
+            has_output = getattr(target_model_input, "b_prefill_has_output_cpu", None)
+            if has_output is not None and not all(has_output):
+                draft_input.max_cache_len = max(draft_input.max_cache_len, draft_input.max_kv_seq_len)
+            else:
+                draft_input.max_cache_len = max(draft_input.max_cache_len, draft_input.max_kv_seq_len - window)
+        assert target_hidden.shape[0] == draft_input.input_ids.shape[0]
+        draft_model.forward(draft_input)
 
     @torch.no_grad()
     def propose_next(

@@ -440,3 +440,241 @@ def test_dspark_fill_draft_kv_skips_zero_row_yoco_chunk_and_forwards_final_chunk
         )
 
 
+def _make_tail_slice_state(b_q_lens, b_ready_lens, has_output_cpu, window=128, tail_token_num=None):
+    class FakePrefillAttState:
+        HOLD_SWA_SLOT = 999
+
+        def __init__(self):
+            self.init_calls = 0
+
+        def init_state(self):
+            self.init_calls += 1
+
+    b_q = torch.tensor(b_q_lens, dtype=torch.int32)
+    b_ready = torch.tensor(b_ready_lens, dtype=torch.int32)
+    b_seq = b_ready + b_q
+    cu_q = torch.zeros((len(b_q_lens) + 1,), dtype=torch.int32)
+    cu_q[1:] = torch.cumsum(b_q, dim=0)
+    total_q = int(cu_q[-1].item())
+
+    pos_list = []
+    batch_list = []
+    req_list = []
+    for idx, (r, q) in enumerate(zip(b_ready_lens, b_q_lens)):
+        pos_list.append(torch.arange(r, r + q, dtype=torch.int32))
+        batch_list.append(torch.full((q,), idx, dtype=torch.int32))
+        req_list.append(torch.full((q,), idx + 1, dtype=torch.int32))
+    positions = torch.cat(pos_list)
+    tok_to_batch = torch.cat(batch_list)
+    sparse_req = torch.cat(req_list)
+
+    swa_indices = torch.full((total_q, window), -1, dtype=torch.int32)
+    swa_lengths = torch.empty((total_q,), dtype=torch.int32)
+    for row in range(total_q):
+        p = int(positions[row].item())
+        length = min(p + 1, window)
+        swa_lengths[row] = length
+        # Newest-to-oldest layout matching build_swa_indices.py
+        swa_indices[row, :length] = torch.arange(p, p - length, -1, dtype=torch.int32)
+
+    state = DeepseekV41InferStateInfo()
+    state.is_prefill = True
+    state.return_all_prompt_logics = False
+    state.batch_size = len(b_q_lens)
+    state.total_token_num = int(b_seq.sum().item())
+    state.max_q_seq_len = max(b_q_lens)
+    state.max_kv_seq_len = int(b_seq.max().item())
+    state.max_cache_len = max(b_ready_lens)
+    state.req_manager = SimpleNamespace(HOLD_REQUEST_ID=99)
+    state.att_state_manager = SimpleNamespace(
+        get_state=lambda **_kw: SimpleNamespace(config=SimpleNamespace(window_size=window))
+    )
+    state.att_state_role = "main"
+    state.first_logical_layer_id = 0
+    state.prefill_att_state = FakePrefillAttState()
+    state.b_req_idx = torch.arange(1, len(b_q_lens) + 1, dtype=torch.int32)
+    state.b_seq_len = b_seq
+    state.b_q_seq_len = b_q
+    state.b_ready_cache_len = b_ready
+    state.b_q_start_loc = cu_q[:-1]
+    state.b1_cu_q_seq_len = cu_q
+    state.input_ids = torch.arange(1000, 1000 + total_q, dtype=torch.int64)
+    state.position_ids = positions
+    state.mem_index = torch.arange(total_q, dtype=torch.int32)
+    state.dsv4_sparse_req_idx = sparse_req
+    state._dsv4_token_to_batch_idx = tok_to_batch
+    state.position_cos_sliding = torch.ones((total_q, 4))
+    state.position_sin_sliding = torch.zeros((total_q, 4))
+    state.position_cos_compress = torch.ones((total_q, 4))
+    state.position_sin_compress = torch.zeros((total_q, 4))
+    state.dsv4_swa_write_slots = torch.arange(total_q, dtype=torch.int32)
+    state.dsv4_swa_runtime_write_slots = torch.arange(2000, 2000 + total_q, dtype=torch.int32)
+    state.dsv4_swa_indices = swa_indices
+    state.dsv4_swa_lengths = swa_lengths
+    state.dsv4_image_left = None
+    state.dsv4_image_right = None
+    state.v41_sparse_selection = (
+        torch.arange(total_q * 4, dtype=torch.int32).view(total_q, 1, 4),
+        torch.full((total_q,), 4, dtype=torch.int32),
+    )
+    state.candidate_block_indices = torch.arange(total_q * 2, dtype=torch.int32).view(total_q, 2)
+    state.engram_embedding_row_ids = torch.arange(total_q * 2, dtype=torch.int64).view(total_q, 2)
+    state.engram_prefetch = (torch.zeros((total_q, 4)), object())
+    state.b_prefill_has_output_cpu = list(has_output_cpu)
+    state.prefill_tail_token_num = tail_token_num
+    state.yoco_decoder_tail_slice = True
+    return state
+
+
+def test_init_decoder_state_tail_slices_single_long_finishing_req():
+    state = _make_tail_slice_state([512], [0], [True], window=128, tail_token_num=128)
+    rows = state.init_decoder_state()
+    assert rows == slice(-128, None)
+    dec = state.decoder_state
+    assert dec.input_ids.shape == (128,)
+    assert dec.input_ids[0].item() == 1384
+    assert dec.b_q_seq_len.tolist() == [128]
+    assert dec.b_ready_cache_len.tolist() == [384]
+    assert dec.max_q_seq_len == 128
+    assert dec.dsv4_swa_lengths.tolist() == list(range(1, 129))
+    assert dec.dsv4_swa_indices[0, 0].item() == 384
+    assert dec.dsv4_swa_indices[0, 1].item() == -1
+    assert dec.v41_sparse_selection[0].shape == (128, 1, 4)
+    assert dec.v41_sparse_selection[1].shape == (128,)
+    assert dec.engram_embedding_row_ids.shape == (128, 2)
+    assert dec.engram_prefetch is None
+    assert dec.prefill_att_state.init_calls == 1
+
+
+def test_tail_slice_mixed_batch_end_to_end_post_collector_and_dspark(monkeypatch):
+    from lightllm.server.router.model_infer.mtp_speculative.proposers.dspark import DSparkProposer
+
+    # Req 0: intermediate chunk (400 tok, has_output=False) -> 0 decoder rows.
+    # Req 1: finishing chunk (200 tok, has_output=True) -> last 128 decoder rows.
+    state = _make_tail_slice_state([400, 200], [0, 0], [False, True], window=128, tail_token_num=128)
+    rows = state.init_decoder_state()
+    dec = state.decoder_state
+    assert torch.equal(rows, torch.arange(472, 600, dtype=torch.int64))
+    assert dec.b_q_seq_len.tolist() == [0, 128]
+    assert dec.b_ready_cache_len.tolist() == [400, 72]
+    assert dec.b_q_start_loc.tolist() == [0, 0]
+    assert dec.decoder_active_req_indices.tolist() == [1]
+    assert dec.decoder_active_cu_q_lens.tolist() == [0, 128]
+    assert dec.dsv4_swa_lengths.tolist() == list(range(1, 129))
+    assert dec.dsv4_swa_runtime_write_slots[0].item() == 2472
+
+    # PostLayerInfer computes logits only for active Req 1 and scatters to index 1.
+    from lightllm.common.basemodel.batch_objs import PostLayerOutput
+
+    post = DeepseekV41PostLayerInfer.__new__(DeepseekV41PostLayerInfer)
+    seen_cu_lens = []
+
+    def fake_super_token_forward(self_post, emb, st, lw):
+        seen_cu_lens.append(st.decoder_active_cu_q_lens.tolist())
+        return PostLayerOutput(logits=torch.full((1, 16), 7.0))
+
+    monkeypatch.setattr(
+        "lightllm.models.llama.layer_infer.post_layer_infer.LlamaPostLayerInfer.token_forward",
+        fake_super_token_forward,
+    )
+    post_out = post.token_forward((torch.zeros((128, 8)), torch.ones((128, 2))), state, SimpleNamespace())
+    assert seen_cu_lens == [[0, 128]]
+    assert post_out.logits.shape == (2, 16)
+    assert torch.all(post_out.logits[0] == 0)
+    assert torch.all(post_out.logits[1] == 7.0)
+
+    # HiddenCollector slices encoder layer (layer 10, 600 rows) to 128 rows and keeps decoder layer (layer 25, 128 rows).
+    collector = DeepseekV41LayerHiddenCollector.__new__(DeepseekV41LayerHiddenCollector)
+    collector.layer_ids = frozenset({10, 25})
+    collector.model = SimpleNamespace(
+        config={"hidden_size": 16, "kv_source_layer_ids": [19, 20]},
+        data_type=torch.bfloat16,
+        pre_infer=SimpleNamespace(_tpsp_allgather=lambda input, infer_state: input),
+    )
+    dec.need_dp_prefill_balance = False
+    collector.layer_hiddens = [
+        torch.arange(600 * 16, dtype=torch.bfloat16).view(600, 16),
+        torch.ones((128, 16), dtype=torch.bfloat16),
+    ]
+    mtp_out = collector.finish_output(state)
+    assert mtp_out.spec_hidden.shape == (128, 32)
+    assert torch.equal(mtp_out.spec_hidden[:, :16], torch.arange(472 * 16, 600 * 16, dtype=torch.bfloat16).view(128, 16))
+    assert mtp_out.spec_hidden_prefill_ready_cache_len.tolist() == [400, 72]
+    assert mtp_out.spec_hidden_prefill_input_ids.shape == (128,)
+    assert mtp_out.spec_hidden_prefill_start_loc.tolist() == [0, 0]
+
+    # unpad_prefill preserves tail fields cleanly.
+    unpadded = mtp_out.unpad_prefill(origin_handle_token_num=600, origin_batch_size=2)
+    assert unpadded.spec_hidden.shape == (128, 32)
+    assert unpadded.spec_hidden_prefill_ready_cache_len.tolist() == [400, 72]
+
+    # DSparkProposer remaps draft_input to the 128-row tail layout and forwards cleanly.
+    forwarded = []
+    draft_model = SimpleNamespace(config={"sliding_window": 128}, forward=lambda inp: forwarded.append(inp))
+    proposer = DSparkProposer.__new__(DSparkProposer)
+    proposer.backend = SimpleNamespace(draft_models=[draft_model])
+    target_input = SimpleNamespace(
+        is_prefill=True,
+        b_position_delta=None,
+        b_req_idx=state.b_req_idx,
+        input_ids=state.input_ids,
+        b_ready_cache_len=state.b_ready_cache_len,
+        b_prefill_start_loc=state.b_q_start_loc,
+        max_q_seq_len=400,
+        max_kv_seq_len=400,
+        max_cache_len=0,
+        b_prefill_has_output_cpu=[False, True],
+        mtp_draft_input_hiddens=None,
+    )
+    proposer.fill_draft_model_kv_state(
+        target_model_input=target_input,
+        target_model_output=SimpleNamespace(mtp_collector=unpadded),
+        target_next_token_ids=torch.tensor([1, 2], dtype=torch.int64),
+    )
+    assert len(forwarded) == 1
+    assert forwarded[0].input_ids.shape == (128,)
+    assert forwarded[0].b_ready_cache_len.tolist() == [400, 72]
+    assert forwarded[0].b_prefill_start_loc.tolist() == [0, 0]
+    assert forwarded[0].max_q_seq_len == 128
+    assert forwarded[0].max_cache_len == 400
+    assert forwarded[0].mtp_draft_input_hiddens.shape == (128, 32)
+
+
+def test_prepare_prefill_inputs_computes_prefill_tail_token_num_when_enabled(monkeypatch):
+    import numpy as np
+    from lightllm.server.router.model_infer.mode_backend import generic_pre_process
+
+    def fake_req(req_idx, total_len, chunk_len, cur_kv_len=0):
+        tokens = np.arange(chunk_len, dtype=np.int64)
+        return SimpleNamespace(
+            req_idx=req_idx,
+            cur_kv_len=cur_kv_len,
+            multimodal_params={"images": [], "audios": []},
+            take_token_lookback=lambda: [],
+            get_chuncked_input_token_ids=lambda: tokens,
+            get_input_token_ids=lambda: tokens,
+            get_cur_total_len=lambda: total_len,
+        )
+
+    fake_ctx = SimpleNamespace(backend=SimpleNamespace(model=SimpleNamespace(prefill_decoder_window=128)))
+    monkeypatch.setattr(generic_pre_process, "g_infer_context", fake_ctx)
+    orig_empty = torch.empty
+    monkeypatch.setattr(
+        generic_pre_process.torch,
+        "empty",
+        lambda *args, pin_memory=False, **kwargs: orig_empty(*args, **kwargs),
+    )
+    reqs = [fake_req(1, total_len=1000, chunk_len=400), fake_req(2, total_len=200, chunk_len=200)]
+
+    monkeypatch.setenv("LIGHTLLM_YOCO_SKIP_INTERMEDIATE_DECODER", "1")
+    mi_on, _ = generic_pre_process.prepare_prefill_inputs(reqs, is_chuncked_mode=True)
+    assert mi_on.b_prefill_has_output_cpu == [False, True]
+    assert mi_on.prefill_tail_token_num == 128
+
+    monkeypatch.setenv("LIGHTLLM_YOCO_SKIP_INTERMEDIATE_DECODER", "0")
+    mi_off, _ = generic_pre_process.prepare_prefill_inputs(reqs, is_chuncked_mode=True)
+    assert mi_off.prefill_tail_token_num is None
+
+
+
+

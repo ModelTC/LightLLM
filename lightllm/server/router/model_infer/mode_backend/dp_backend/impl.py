@@ -256,16 +256,17 @@ class DPChunkedPrefillBackend(ModeBackend):
                 self._try_read_new_reqs()
 
                 encoder_only_prefill = False
-                if self.yoco_phase_batcher is not None:
+                yoco_phase_batcher = getattr(self, "yoco_phase_batcher", None)
+                if yoco_phase_batcher is not None:
                     from lightllm.distributed import dist_group_manager
 
-                    local_inter, local_final = self.yoco_phase_batcher.classify_local_ready_reqs(
+                    local_inter, local_final = yoco_phase_batcher.classify_local_ready_reqs(
                         g_infer_context.requests_mapping,
                         g_infer_context.infer_req_ids,
                         no_decode=self.classed_req_no_decode,
                         strict_prefill=self.classed_req_strict_prefill,
                     )
-                    encoder_only_prefill = self.yoco_phase_batcher.select_encoder_only(
+                    encoder_only_prefill = yoco_phase_batcher.select_encoder_only(
                         local_has_intermediate=local_inter,
                         local_has_final=local_final,
                         dp_control_group=dist_group_manager.dp_control_group,

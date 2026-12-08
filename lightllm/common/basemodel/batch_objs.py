@@ -54,6 +54,8 @@ class ModelInput:
 
     # (request slot, position, token ID) rows for cached predecessors of the first new token.
     token_lookback: list[tuple[int, int, int]] = field(default_factory=list)
+    # Packed row count when YoCo decoder tail-slicing keeps at most the SWA window per finishing request.
+    prefill_tail_token_num: Optional[int] = None
 
     def to_cuda(self):
         self.check_input()
@@ -132,6 +134,10 @@ class ModelMtpOutputCollector:
     # - DFlash、DSpark 的 block draft 模型不需要返回 hidden，因此该字段为 None。
     # - 未启用 MTP 时不收集投机特征，该字段同样为 None。
     spec_hidden: Optional[torch.Tensor] = None
+    # Optional YoCo prefill tail layout when spec_hidden covers only the decoder tail rows.
+    spec_hidden_prefill_ready_cache_len: Optional[torch.Tensor] = None
+    spec_hidden_prefill_input_ids: Optional[torch.Tensor] = None
+    spec_hidden_prefill_start_loc: Optional[torch.Tensor] = None
 
     # DSpark block draft 模型直接生成的 token id，形状通常为
     # [request_count * block_size]。
@@ -150,6 +156,10 @@ class ModelMtpOutputCollector:
     def to_no_ref_tensor(self) -> None:
         if self.spec_hidden is not None:
             self.spec_hidden = tensor_to_no_ref_tensor(self.spec_hidden)
+        if self.spec_hidden_prefill_ready_cache_len is not None:
+            self.spec_hidden_prefill_ready_cache_len = tensor_to_no_ref_tensor(self.spec_hidden_prefill_ready_cache_len)
+            self.spec_hidden_prefill_input_ids = tensor_to_no_ref_tensor(self.spec_hidden_prefill_input_ids)
+            self.spec_hidden_prefill_start_loc = tensor_to_no_ref_tensor(self.spec_hidden_prefill_start_loc)
         if self.draft_token_ids is not None:
             self.draft_token_ids = tensor_to_no_ref_tensor(self.draft_token_ids)
         if self.confidence_logits is not None:
@@ -169,10 +179,19 @@ class ModelMtpOutputCollector:
             collector.confidence_logits = collector.confidence_logits[: origin_batch_size // rows_per_confidence]
         return collector
 
-    def unpad_prefill(self, origin_handle_token_num: int) -> "ModelMtpOutputCollector":
+    def unpad_prefill(
+        self, origin_handle_token_num: int, origin_batch_size: Optional[int] = None
+    ) -> "ModelMtpOutputCollector":
         collector = copy.copy(self)
         if collector.spec_hidden is not None:
             collector.spec_hidden = collector.spec_hidden[:origin_handle_token_num]
+        if collector.spec_hidden_prefill_ready_cache_len is not None:
+            if origin_batch_size is not None:
+                collector.spec_hidden_prefill_ready_cache_len = collector.spec_hidden_prefill_ready_cache_len[
+                    :origin_batch_size
+                ]
+                collector.spec_hidden_prefill_start_loc = collector.spec_hidden_prefill_start_loc[:origin_batch_size]
+            collector.spec_hidden_prefill_input_ids = collector.spec_hidden_prefill_input_ids[:origin_handle_token_num]
         return collector
 
 

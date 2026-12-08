@@ -8,7 +8,11 @@ from .indexer import DeepseekV41IndexInfer
 from ..engram import apply_engram_to_streams, get_engram_prefill_prefetch_max_rows
 from ..infer_struct import DeepseekV41InferStateInfo
 from ..layer_weights.transformer_layer_weight import DeepseekV41TransformerLayerWeight
-from ..triton_kernel.attention import compress_and_normalize_kv_pairs, rotate_and_cache_compressed_kv
+from ..triton_kernel.attention import (
+    compress_and_normalize_kv_pairs,
+    gather_decoder_activations,
+    rotate_and_cache_compressed_kv,
+)
 from ..triton_kernel.q_rope import apply_attention_query_rope
 
 
@@ -152,13 +156,20 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
                     x.new_empty((0, self.hc_mult * self.embed_dim_)),
                     x.new_empty((0, self.hc_mult), dtype=torch.float32),
                 )
-            if infer_state.decoder_is_dummy:
-                infer_state = infer_state.init_dummy_decoder_state()
-                x = x[:1]
-                residual = residual[:1]
-                res_mix = res_mix[:1]
-                post_mix = post_mix[:1]
-                attn_pre = attn_pre[:1]
+            if infer_state.decoder_is_dummy or getattr(infer_state, "yoco_decoder_tail_slice", False):
+                if getattr(infer_state, "init_decoder_state", None) is not None:
+                    rows = infer_state.init_decoder_state()
+                    x, residual, res_mix, post_mix, attn_pre = gather_decoder_activations(
+                        rows, x, residual, res_mix, post_mix, attn_pre
+                    )
+                    infer_state = infer_state.decoder_state
+                else:
+                    infer_state = infer_state.init_dummy_decoder_state()
+                    x = x[:1]
+                    residual = residual[:1]
+                    res_mix = res_mix[:1]
+                    post_mix = post_mix[:1]
+                    attn_pre = attn_pre[:1]
         if (
             self.next_engram is not None
             and infer_state.engram_stream is not None

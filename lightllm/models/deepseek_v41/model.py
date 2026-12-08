@@ -54,7 +54,20 @@ class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
                 empty = infer_state.b_req_idx.new_empty((0, total_dim), dtype=self.model.data_type)
             self.layer_hiddens.clear()
             return ModelMtpOutputCollector(spec_hidden=empty)
-        return super().finish_output(infer_state)
+        decoder = getattr(infer_state, "decoder_state", None)
+        if decoder is not None:
+            decoder_start = max(self.model.config["kv_source_layer_ids"])
+            # Configurations may select an encoder layer as well as decoder layers.
+            self.layer_hiddens = [
+                hidden[infer_state.decoder_token_indices] if layer < decoder_start else hidden
+                for layer, hidden in zip(sorted(self.layer_ids), self.layer_hiddens)
+            ]
+        output = super().finish_output(decoder if decoder is not None else infer_state)
+        if decoder is not None:
+            output.spec_hidden_prefill_ready_cache_len = decoder.b_ready_cache_len
+            output.spec_hidden_prefill_input_ids = decoder.input_ids
+            output.spec_hidden_prefill_start_loc = decoder.b_q_start_loc
+        return output
 
 
 class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
@@ -173,6 +186,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
     def _init_custom(self):
         self._init_to_get_rotary()
         self._decoder_sync_tensor = torch.zeros(1, dtype=torch.int32, device="cpu")
+        self.prefill_decoder_window = 0 if self.is_mtp_draft_model else int(self.config["sliding_window"])
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
         dist_group_manager.new_deepep_group(
@@ -228,7 +242,9 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
 
         infer_state = super()._create_inferstate(model_input, microbatch_index)
         if infer_state.is_prefill and not self.is_mtp_draft_model and is_yoco_skip_intermediate_decoder_enabled():
+            infer_state.prefill_tail_token_num = getattr(model_input, "prefill_tail_token_num", None)
             infer_state.b_prefill_has_output_cpu = model_input.b_prefill_has_output_cpu
+            infer_state.yoco_decoder_tail_slice = not self.return_all_prompt_logics
             has_output = model_input.b_prefill_has_output_cpu
             local_has_decoder = self.return_all_prompt_logics or has_output is None or any(has_output)
             global_has_decoder = self._sync_prefill_has_decoder(local_has_decoder)
@@ -236,6 +252,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             infer_state.decoder_is_dummy = (not local_has_decoder) and global_has_decoder
             self._last_prefill_skip_decoder = bool(infer_state.skip_decoder)
         elif infer_state.is_prefill and not self.is_mtp_draft_model:
+            infer_state.yoco_decoder_tail_slice = False
             self._last_prefill_skip_decoder = False
         return infer_state
 
