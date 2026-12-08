@@ -293,8 +293,14 @@ class PrefillTimeLog:
             if dist.is_available() and dist.is_initialized():
                 t_b0 = time.perf_counter()
                 group_world = dist.get_world_size(group=dp_control_group)
-                local_t = torch.tensor([int(local_tokens)], dtype=torch.int64, device="cpu")
-                gathered = [torch.zeros(1, dtype=torch.int64, device="cpu") for _ in range(group_world)]
+                local_t = getattr(self, "_gather_local", None)
+                gathered = getattr(self, "_gather_bufs", None)
+                if local_t is None or gathered is None or len(gathered) != group_world:
+                    local_t = torch.zeros(1, dtype=torch.int64, device="cpu")
+                    gathered = [torch.zeros(1, dtype=torch.int64, device="cpu") for _ in range(group_world)]
+                    self._gather_local = local_t
+                    self._gather_bufs = gathered
+                local_t[0] = int(local_tokens)
                 dist.all_gather(gathered, local_t, group=dp_control_group)
                 dp_toks = [int(t.item()) for t in gathered]
                 begin_barrier_ms = max(0.0, (time.perf_counter() - t_b0) * 1000.0)

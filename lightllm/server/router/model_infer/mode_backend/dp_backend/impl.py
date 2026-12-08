@@ -229,18 +229,35 @@ class DPChunkedPrefillBackend(ModeBackend):
         transfer_tasks = self.dp_kv_shared_module.build_shared_kv_trans_tasks(
             reqs=infer_reqs, req_dp_ranks=req_dp_ranks
         )
-        if self.support_overlap and torch.cuda.is_available():
-            # Fence every peer GPU's overlap_stream unconditionally across all ranks
-            # before any rank starts cross-GPU P2P reads in kv_trans (transfer_tasks
-            # is per-rank, so gating dist.barrier on transfer_tasks deadlocks).
-            g_infer_context.get_overlap_stream().synchronize()
-            import torch.distributed as dist
+        import torch.distributed as dist
 
+        gloo_group = getattr(self, "node_gloo_group", None)
+        if gloo_group is not None:
+            vote = getattr(self, "_dp_kv_trans_vote_tensor", None)
+            if vote is None:
+                vote = torch.zeros(1, dtype=torch.int32, device="cpu")
+                self._dp_kv_trans_vote_tensor = vote
+            vote[0] = 1 if transfer_tasks else 0
+            dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=gloo_group)
+            has_any_transfer = bool(vote.item())
+        else:
+            has_any_transfer = True
+
+        if has_any_transfer:
+            # Publish GPU req-to-token indices on default stream and fence every peer GPU's
+            # overlap_stream before any rank starts cross-GPU P2P reads in kv_trans.
+            self._copy_req_token_indexes_to_gpu(infer_reqs)
+            if self.support_overlap and torch.cuda.is_available():
+                g_infer_context.get_overlap_stream().synchronize()
             dist.barrier(group=self.node_nccl_group)
-        kv_trans_t0 = time.perf_counter() if (transfer_tasks and getattr(self, "prefill_timelog", None) is not None) else 0.0
-        self.dp_kv_shared_module.kv_trans(trans_tasks=transfer_tasks)
-        if transfer_tasks and getattr(self, "prefill_timelog", None) is not None:
-            self.prefill_timelog.record_kv_trans((time.perf_counter() - kv_trans_t0) * 1000.0)
+            kv_trans_t0 = (
+                time.perf_counter()
+                if (transfer_tasks and getattr(self, "prefill_timelog", None) is not None)
+                else 0.0
+            )
+            self.dp_kv_shared_module.kv_trans(trans_tasks=transfer_tasks)
+            if transfer_tasks and getattr(self, "prefill_timelog", None) is not None:
+                self.prefill_timelog.record_kv_trans((time.perf_counter() - kv_trans_t0) * 1000.0)
 
         # other_dp_reqs 只是为本 DP 做完 prefix cache / KV 拉取后的临时本地对象，
         # 真正推理仍在其归属 DP 上进行。这里仅清理本 DP 的 InferReq 与 KV 引用，

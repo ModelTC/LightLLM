@@ -48,13 +48,11 @@ class DPKVSharedMoudle:
         assert get_env_start_args().diverse_mode is False
 
     def fill_reqs_info(self, reqs: List[InferReq]) -> None:
-        """发布每个请求的 KV 长度、请求槽位及完整有序大页列表。"""
-        # 请求索引统一在默认流维护，原生 batch 的默认流适配由拷贝封装处理。
-        # DP 发布复用统一入口，不另建索引流或逐请求事件。
-        self.backend._copy_req_token_indexes_to_gpu(reqs)
-        # 同步 NCCL barrier 会等待默认流上排入的上传依赖完成；所有 TP rank
-        # 到达此屏障后，其他 DP rank 才能读取已发布的 GPU 索引和共享请求元数据。
-        dist.barrier(group=self.backend.node_nccl_group)
+        """发布每个请求的 KV 长度、请求槽位及完整有序大页列表到节点共享 CPU 内存。
+
+        GPU 索引上传与 NCCL 屏障延迟到节点级 Gloo 投票确认存在跨 DP 传输任务后再执行，
+        避免无传输的请求到达批次在默认流上强行同步 overlap_stream。
+        """
         if self.backend.is_master_in_dp:
             for req_index, req in enumerate(reqs):
                 row = self.shared_req_infos.arr[req_index, self.dp_rank_in_node]
@@ -81,7 +79,8 @@ class DPKVSharedMoudle:
         """
         构建共享kv交换信息
         """
-        dist.barrier(group=self.backend.node_nccl_group)
+        gloo_group = getattr(self.backend, "node_gloo_group", None)
+        dist.barrier(group=gloo_group if gloo_group is not None else self.backend.node_nccl_group)
 
         trans_tasks: List[TransTask] = []
         available_lens = self.shared_req_infos.arr[0 : len(reqs), :, self._KV_LEN_INDEX]
