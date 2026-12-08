@@ -9,9 +9,9 @@ import torch
 import triton
 
 from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend
-from lightllm.common.attention.backends.gqa.gqa_noquant.utils import group_fa3_decode_rows
 from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig, FP8KVAttInputs, FP8KVScales
 from lightllm.utils.log_utils import init_logger
+from ..utils import group_fa3_decode_rows
 from .utils import check_fp8_fa3_config, check_fp8_fa3_inputs, run_fp8_fa3_attention
 
 if TYPE_CHECKING:

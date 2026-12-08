@@ -16,7 +16,7 @@ from lightllm.common.attention.backend import (
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
-from .utils import as_flashmla_indices, supports_flashmla_out
+from .utils import supports_flashmla_out
 from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_bytes
 
 
@@ -102,7 +102,10 @@ class FP8SparseMLADecodeBackend(
 
         config, q_nope, packed = self.att_config, att_inputs.q_nope, att_inputs.kv_cache
         assert q_nope.shape[1] == config.num_heads and q_nope.dtype == config.dtype, "q does not match the att_config"
-        indices = as_flashmla_indices(indices=att_inputs.topk_cache_indices)
+        indices = att_inputs.topk_cache_indices
+        # FlashMLA reads indices shaped [rows, 1, topk].
+        if indices.ndim == 2:
+            indices = indices.unsqueeze(1)
         assert indices.shape[1] == 1, "FlashMLA sparse decode expects one query row per request"
         heads = q_nope.shape[1]
 

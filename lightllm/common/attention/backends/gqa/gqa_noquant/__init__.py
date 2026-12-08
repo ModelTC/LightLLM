@@ -6,7 +6,7 @@ from typing import Optional
 
 import torch
 
-from .. import apply_gqa_layout
+from ..utils import apply_gqa_layout
 
 
 @dataclass(unsafe_hash=True)

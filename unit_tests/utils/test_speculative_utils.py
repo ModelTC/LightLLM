@@ -8,7 +8,7 @@ import torch
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 import lightllm.common.basemodel.hidden_collector as hidden_collector_module
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention.backends.gqa.gqa_noquant.utils import group_fa3_decode_rows
+from lightllm.common.attention.backends.gqa.utils import group_fa3_decode_rows
 from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
 from lightllm.common.attention.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
 from lightllm.models import get_draft_model_class

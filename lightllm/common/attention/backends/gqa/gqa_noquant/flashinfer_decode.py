@@ -16,8 +16,9 @@ from lightllm.common.attention.backend import (
 from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.utils.envs_utils import get_env_start_args
 from ... import configure_flashinfer_jit_arch
+from ..utils import flashinfer_page_metadata
 from . import GQAAttConfig, GQAAttInputs
-from .utils import check_flashinfer_gqa_config, flashinfer_page_metadata, init_flashinfer_gqa
+from .utils import check_flashinfer_gqa_config, init_flashinfer_gqa
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo

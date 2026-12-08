@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import torch
 
-from lightllm.common.attention.backends.gqa.gqa_noquant.utils import paged_kv_cache
 from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig, FP8KVAttInputs
 
 
@@ -68,8 +67,12 @@ def run_fp8_fa3_attention(
 
     flash_attn_with_kvcache(
         q=q.reshape(-1, att_config.num_heads, att_config.head_dim),
-        k_cache=paged_kv_cache(cache=att_inputs.k_cache, page_size=att_metadata.page_size).view(torch.float8_e4m3fn),
-        v_cache=paged_kv_cache(cache=att_inputs.v_cache, page_size=att_metadata.page_size).view(torch.float8_e4m3fn),
+        k_cache=att_inputs.k_cache.view(
+            -1, att_metadata.page_size, att_inputs.k_cache.shape[1], att_inputs.k_cache.shape[2]
+        ).view(torch.float8_e4m3fn),
+        v_cache=att_inputs.v_cache.view(
+            -1, att_metadata.page_size, att_inputs.v_cache.shape[1], att_inputs.v_cache.shape[2]
+        ).view(torch.float8_e4m3fn),
         q_descale=q_scale.view(requests, kv_heads),
         k_descale=scales.k_scale.view(1, kv_heads).expand(requests, kv_heads),
         v_descale=scales.v_scale.view(1, kv_heads).expand(requests, kv_heads),

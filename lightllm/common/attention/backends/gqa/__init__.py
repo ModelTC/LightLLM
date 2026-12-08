@@ -1,28 +1,8 @@
 """GQA。未量化、分组整数和 FP8 各放在自己的子目录里。"""
 
-import math
 from typing import Any, Optional
 
 import torch
-
-from .. import require_positive
-
-
-def apply_gqa_layout(config: Any) -> None:
-    """检查头数和滑窗，并把 sliding_window、softmax_scale 收成最终值。"""
-    require_positive(config, "num_heads", "num_kv_heads", "head_dim")
-    if config.num_heads % config.num_kv_heads != 0:
-        raise ValueError(
-            f"num_heads ({config.num_heads}) must be a positive multiple of num_kv_heads ({config.num_kv_heads})"
-        )
-    left, right = (int(item) for item in config.sliding_window)
-    if (left, right) != (-1, -1) and (left < 0 or right < 0):
-        raise ValueError(f"sliding_window must be (-1, -1) or have both sides >= 0, got {(left, right)}")
-    if config.causal and right > 0:
-        raise ValueError(f"a causal sliding_window cannot look right, got {(left, right)}")
-    config.sliding_window = (left, right)
-    if config.softmax_scale is None:
-        config.softmax_scale = 1.0 / math.sqrt(config.head_dim)
 
 
 _GQA_KV_QUANT = {

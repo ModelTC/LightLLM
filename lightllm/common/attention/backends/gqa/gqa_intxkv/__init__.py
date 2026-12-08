@@ -6,7 +6,7 @@ from typing import Optional
 
 import torch
 
-from lightllm.common.attention.backends.gqa import apply_gqa_layout
+from ..utils import apply_gqa_layout
 
 
 @dataclass(frozen=True)

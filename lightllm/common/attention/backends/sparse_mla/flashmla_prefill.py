@@ -17,7 +17,7 @@ from lightllm.common.attention.backend import (
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
-from .utils import as_flashmla_indices, supports_flashmla_out
+from .utils import supports_flashmla_out
 from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_bytes
 
 
@@ -82,7 +82,10 @@ class FlashMLASparsePrefillBackend(
         if config.kv_cache_format == "bf16":
             if out is None:
                 out = alloc_func(output_shape, dtype=q.dtype, device=q.device)
-            indices = as_flashmla_indices(indices=att_inputs.topk_cache_indices)
+            indices = att_inputs.topk_cache_indices
+            # FlashMLA reads indices shaped [rows, 1, topk].
+            if indices.ndim == 2:
+                indices = indices.unsqueeze(1)
             # Write the caller's out directly, or bound the legacy kernel's temporary storage to 128 query rows.
             if q.shape[0] == 0:
                 return out
@@ -146,7 +149,7 @@ class FlashMLASparsePrefillBackend(
         result, _, _ = flash_mla_sparse_fwd(
             q=q,
             kv=kv,
-            indices=as_flashmla_indices(indices=indices),
+            indices=indices.unsqueeze(1) if indices.ndim == 2 else indices,
             sm_scale=config.softmax_scale,
             d_v=config.kv_lora_rank,
             **({"out": out} if supports_out else {}),

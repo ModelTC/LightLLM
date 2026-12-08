@@ -11,7 +11,7 @@ import torch
 import triton
 
 from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend
-from ..gqa.gqa_noquant.utils import group_fa3_decode_rows
+from ..gqa.utils import group_fa3_decode_rows
 from . import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,

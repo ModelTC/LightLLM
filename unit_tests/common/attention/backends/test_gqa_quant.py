@@ -10,7 +10,8 @@ from unit_tests.common.attention.backends.step_fixture import (
     configure_infer_state,
     make_infer_state,
 )
-from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttInputs, gqa_att_inputs
+from lightllm.common.attention.backends.gqa import gqa_att_inputs
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttInputs
 from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
 from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
 from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend

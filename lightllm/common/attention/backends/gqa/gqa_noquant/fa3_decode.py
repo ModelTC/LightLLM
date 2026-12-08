@@ -10,8 +10,9 @@ import triton
 
 from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
+from ..utils import group_fa3_decode_rows
 from . import GQAAttConfig, GQAAttInputs
-from .utils import check_fa3_gqa_config, check_fa3_gqa_inputs, group_fa3_decode_rows, paged_kv_cache
+from .utils import check_fa3_gqa_config, check_fa3_gqa_inputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -139,8 +140,12 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
         check_fa3_gqa_inputs(att_config=config, att_inputs=att_inputs)
         flash_attn_with_kvcache_autotune(
             q=att_inputs.q,
-            k_cache=paged_kv_cache(cache=att_inputs.k_cache, page_size=att_metadata.page_size),
-            v_cache=paged_kv_cache(cache=att_inputs.v_cache, page_size=att_metadata.page_size),
+            k_cache=att_inputs.k_cache.view(
+                -1, att_metadata.page_size, att_inputs.k_cache.shape[1], att_inputs.k_cache.shape[2]
+            ),
+            v_cache=att_inputs.v_cache.view(
+                -1, att_metadata.page_size, att_inputs.v_cache.shape[1], att_inputs.v_cache.shape[2]
+            ),
             page_table=att_metadata.page_table,
             cache_seqlens=att_metadata.cache_seqlens,
             cu_seqlens_q=att_metadata.cu_seqlens_q,
@@ -188,8 +193,8 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
 
         flash_attn_with_kvcache_autotune(
             q=q,
-            k_cache=paged_kv_cache(cache=k_cache, page_size=page_size),
-            v_cache=paged_kv_cache(cache=v_cache, page_size=page_size),
+            k_cache=k_cache.view(-1, page_size, k_cache.shape[1], k_cache.shape[2]),
+            v_cache=v_cache.view(-1, page_size, v_cache.shape[1], v_cache.shape[2]),
             page_table=page_table,
             cache_seqlens=cache_seqlens,
             cu_seqlens_q=cu_q,

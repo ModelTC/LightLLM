@@ -8,11 +8,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from lightllm.common.attention.backend import AttentionBuildInfo, PrefillAttentionBackend
-from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttInputs
-from lightllm.common.attention.backends.gqa.gqa_noquant.utils import flashinfer_page_metadata
-from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig, FP8KVAttInputs
 from lightllm.utils.envs_utils import get_env_start_args
 from ... import configure_flashinfer_jit_arch
+from ..utils import flashinfer_page_metadata
 from .utils import check_fp8_flashinfer_config, init_fp8_flashinfer_gqa
 
 if TYPE_CHECKING:
