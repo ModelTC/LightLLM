@@ -6,7 +6,7 @@ from lightllm.common.basemodel.triton_kernel.post_process.apply_penalty_gpu_cach
 from lightllm.common.basemodel.triton_kernel.post_process.apply_invalid_token import apply_invalid_token_ids
 from lightllm.common.basemodel.triton_kernel.logprobs_capture import capture_output_logprobs
 from lightllm.common.basemodel.triton_kernel.post_process.apply_constraint_mask import apply_constraint_mask
-from lightllm.common.basemodel.triton_kernel.local_vocab_topk import local_vocab_greedy_logprob
+from lightllm.common.basemodel.triton_kernel.local_vocab_topk import local_vocab_greedy_logprob, local_vocab_ranked_topk
 from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 from lightllm.utils.envs_utils import get_env_start_args
@@ -202,9 +202,61 @@ def _top_p_top_k(probs: torch.Tensor, top_ps: torch.Tensor, top_ks: torch.Tensor
     probs_sum = torch.cumsum(probs_sort, dim=-1)
     probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
 
-    probs_sort[torch.arange(0, probs.shape[-1], device="cuda").view(1, -1) >= top_ks.view(-1, 1)] = 0.0
+    probs_sort[torch.arange(0, probs.shape[-1], device=probs.device).view(1, -1) >= top_ks.view(-1, 1)] = 0.0
 
     return probs_sort, probs_idx
+
+
+def _flashinfer_top_p_top_k_sample(
+    probs: torch.Tensor,
+    b_top_ps: torch.Tensor,
+    b_top_ks: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    from flashinfer.sampling import top_k_top_p_sampling_from_probs
+
+    batch_next_token_ids = top_k_top_p_sampling_from_probs(
+        probs,
+        b_top_ks,
+        b_top_ps,
+        filter_apply_order="joint",
+        check_nan=False,
+    )
+    int64_batch_next_token_ids = torch.empty_like(batch_next_token_ids, dtype=torch.int64)
+    int64_batch_next_token_ids[:] = batch_next_token_ids
+    batch_next_token_probs = torch.gather(probs, dim=1, index=int64_batch_next_token_ids.view(-1, 1))
+    return int64_batch_next_token_ids.view(-1), torch.log(batch_next_token_probs).view(-1)
+
+
+def _seeded_top_p_top_k_sample(
+    reqs: List[InferReq],
+    probs: torch.Tensor,
+    b_top_ps: torch.Tensor,
+    b_top_ks: torch.Tensor,
+    use_flashinfer_ranked_topk: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if use_flashinfer_ranked_topk and probs.is_cuda and torch.version.cuda:
+        max_k = max(req.sampling_param.shm_param.top_k for req in reqs)
+        if 1 < max_k <= 32 and probs.size(1) >= 32768 and probs.dtype == torch.float32 and probs.is_contiguous():
+            values, ids = local_vocab_ranked_topk(probs, max_k)
+            # CUDA's batched row scan uses the same reduction tree for its first 32 elements.
+            # A single row selects a separate CUB scan and needs its original width.
+            scan_input = values
+            if probs.size(0) == 1:
+                scan_input = torch.zeros_like(probs)
+                scan_input[:, :max_k].copy_(values)
+            mass = scan_input.cumsum(dim=-1)[:, :max_k] - values
+            ranks = torch.arange(max_k, device=probs.device)
+            values.masked_fill_((mass > b_top_ps[:, None]) | (ranks >= b_top_ks[:, None]), 0)
+            # Preserve both global and per-request generator advancement, including
+            # repeated DSpark verification rows for the same request.
+            index = _random_sample(values, reqs, True, noise_like=probs).view(-1, 1)
+            return ids.gather(1, index).view(-1), values.gather(1, index).log().view(-1)
+
+    probs_sort, probs_idx = _top_p_top_k(probs, b_top_ps, b_top_ks)
+    sampled_index = _random_sample(probs_sort, reqs, True).view(-1, 1)
+    next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index)
+    next_token_logprobs = torch.log(torch.gather(probs_sort, dim=1, index=sampled_index))
+    return next_token_ids.view(-1), next_token_logprobs.view(-1)
 
 
 def _top_p_top_k_sample(
@@ -215,6 +267,52 @@ def _top_p_top_k_sample(
     exist_req_use_random_seed: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     sampling_backend = get_env_start_args().sampling_backend
+
+    if sampling_backend == "flashinfer" and exist_req_use_random_seed:
+        # Split seeded vs unseeded rows so a single seeded request with large/default top_k
+        # does not force the entire batch out of FlashInfer into full-vocab probs.sort().
+        seeded_indices = [i for i, req in enumerate(reqs) if req.generator is not None]
+        unseeded_indices = [i for i, req in enumerate(reqs) if req.generator is None]
+        if seeded_indices and unseeded_indices:
+            if probs.is_cuda:
+                seeded_idx_t = g_pin_mem_manager.gen_from_list(
+                    key="sample_seeded_idx", data=seeded_indices, dtype=torch.int64
+                ).cuda(non_blocking=True)
+                unseeded_idx_t = g_pin_mem_manager.gen_from_list(
+                    key="sample_unseeded_idx", data=unseeded_indices, dtype=torch.int64
+                ).cuda(non_blocking=True)
+            else:
+                seeded_idx_t = torch.tensor(seeded_indices, dtype=torch.int64, device=probs.device)
+                unseeded_idx_t = torch.tensor(unseeded_indices, dtype=torch.int64, device=probs.device)
+
+            unseeded_ids, unseeded_logprobs = _flashinfer_top_p_top_k_sample(
+                probs.index_select(0, unseeded_idx_t),
+                b_top_ps.index_select(0, unseeded_idx_t),
+                b_top_ks.index_select(0, unseeded_idx_t),
+            )
+            seeded_reqs = [reqs[i] for i in seeded_indices]
+            seeded_ids, seeded_logprobs = _seeded_top_p_top_k_sample(
+                seeded_reqs,
+                probs.index_select(0, seeded_idx_t),
+                b_top_ps.index_select(0, seeded_idx_t),
+                b_top_ks.index_select(0, seeded_idx_t),
+                use_flashinfer_ranked_topk=True,
+            )
+            out_ids = torch.empty((probs.size(0),), dtype=torch.int64, device=probs.device)
+            out_logprobs = torch.empty((probs.size(0),), dtype=unseeded_logprobs.dtype, device=probs.device)
+            out_ids.index_copy_(0, unseeded_idx_t, unseeded_ids)
+            out_ids.index_copy_(0, seeded_idx_t, seeded_ids)
+            out_logprobs.index_copy_(0, unseeded_idx_t, unseeded_logprobs)
+            out_logprobs.index_copy_(0, seeded_idx_t, seeded_logprobs.to(dtype=out_logprobs.dtype))
+            return out_ids, out_logprobs
+
+        return _seeded_top_p_top_k_sample(
+            reqs,
+            probs,
+            b_top_ps,
+            b_top_ks,
+            use_flashinfer_ranked_topk=True,
+        )
 
     if sampling_backend == "triton":
         probs_sort, probs_idx = _top_p_top_k(probs, b_top_ps, b_top_ks)
@@ -227,31 +325,22 @@ def _top_p_top_k_sample(
         return next_token_ids.view(-1), next_token_logprobs.view(-1)
 
     elif sampling_backend == "flashinfer":
-        from flashinfer.sampling import top_k_top_p_sampling_from_probs
-
-        batch_next_token_ids = top_k_top_p_sampling_from_probs(
-            probs,
-            b_top_ks,
-            b_top_ps,
-            filter_apply_order="joint",
-            check_nan=False,
-        )
-        int64_batch_next_token_ids = torch.empty_like(batch_next_token_ids, dtype=torch.int64)
-        int64_batch_next_token_ids[:] = batch_next_token_ids
-        batch_next_token_probs = torch.gather(probs, dim=1, index=int64_batch_next_token_ids.view(-1, 1))
-        return batch_next_token_ids.view(-1), torch.log(batch_next_token_probs).view(-1)
+        return _flashinfer_top_p_top_k_sample(probs, b_top_ps, b_top_ks)
     else:
         assert False, "Unsupported sampling backend for top_p_top_k_sample"
 
 
-def _random_sample(probs: torch.Tensor, reqs: List[InferReq], exist_req_use_random_seed: bool):
-    q = torch.empty_like(probs)
-    q.exponential_()
+def _random_sample(probs: torch.Tensor, reqs: List[InferReq], exist_req_use_random_seed: bool, *, noise_like=None):
+    q = torch.empty_like(probs if noise_like is None else noise_like)
     if exist_req_use_random_seed:
+        if any(req.generator is None for req in reqs):
+            q.exponential_()
         for i, req in enumerate(reqs):
             if req.generator is not None:
                 q[i].exponential_(generator=req.generator)
-    return probs.div(q).argmax(dim=-1).view(-1)
+    else:
+        q.exponential_()
+    return probs.div(q[:, : probs.size(1)] if noise_like is not None else q).argmax(dim=-1).view(-1)
 
 
 def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_output=None):

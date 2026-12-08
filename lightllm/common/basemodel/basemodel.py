@@ -402,13 +402,23 @@ class TpPartBaseModel:
 
         decode_tokens_per_request = self.mtp_manager.get_decode_tokens_per_request(self.is_mtp_draft_model)
         cuda_graph_grow_step_size = self.mtp_manager.get_decode_batch_alignment(self.is_mtp_draft_model)
+        graph_grow_step_size = self.args.graph_grow_step_size
+        if self.is_mtp_draft_model and self.args.mtp_mode == "dspark":
+            raw_draft_step = os.getenv("LIGHTLLM_DSPARK_DRAFT_GRAPH_GROW_STEP_SIZE", "").strip()
+            if raw_draft_step:
+                draft_step = int(raw_draft_step)
+                if draft_step <= 0:
+                    raise ValueError(
+                        f"LIGHTLLM_DSPARK_DRAFT_GRAPH_GROW_STEP_SIZE must be > 0, got {raw_draft_step!r}"
+                    )
+                graph_grow_step_size = draft_step
         self.graph = (
             None
             if self.disable_cudagraph
             else CudaGraph(
                 batch_step_size_before_split=cuda_graph_grow_step_size,
                 split_batch_size=self.args.graph_split_batch_size * decode_tokens_per_request,
-                batch_step_size_after_split=self.args.graph_grow_step_size * cuda_graph_grow_step_size,
+                batch_step_size_after_split=graph_grow_step_size * cuda_graph_grow_step_size,
                 max_batch_size=self.graph_max_batch_size,
                 max_len_in_batch=self.graph_max_len_in_batch,
                 tp_world_size=self.tp_world_size_,

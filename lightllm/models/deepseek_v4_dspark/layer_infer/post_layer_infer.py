@@ -64,8 +64,22 @@ class DeepseekV4DSparkPostLayerInfer(Qwen3DSparkPostLayerInfer):
         anchor_token_ids = infer_state.input_ids.reshape(num_reqs, self.block_size_)[:, 0]
 
         normed_input = self._norm(last_input, infer_state, layer_weight)
-        lm_head_input = normed_input.permute(1, 0).reshape(-1, token_num)
-        local_logits = layer_weight.lm_head_weight_(input=lm_head_input, alloc_func=self.alloc_tensor)
+        lm_head_weight = getattr(layer_weight.lm_head_weight_, "weight", None)
+        if lm_head_weight is not None and normed_input.is_contiguous():
+            # Compute [T, H] @ [H, V] -> [T, V] so cuBLAS always sees 16B-aligned leading
+            # dimensions (H, V) even when T % 8 != 0 (e.g. DSpark T=100,180,260,340,420,500),
+            # avoiding Ampere cutlass_80 align2 fallback, eliminating the input transpose copy,
+            # and giving _sample_markov stride-1 coalesced vocab reads.
+            local_logits_tv = self.alloc_tensor(
+                (token_num, lm_head_weight.shape[0]),
+                dtype=normed_input.dtype,
+                device=normed_input.device,
+            )
+            torch.mm(normed_input, lm_head_weight.t(), out=local_logits_tv)
+            local_logits = local_logits_tv.t()
+        else:
+            lm_head_input = normed_input.permute(1, 0).reshape(-1, token_num)
+            local_logits = layer_weight.lm_head_weight_(input=lm_head_input, alloc_func=self.alloc_tensor)
         sampled_tokens = self._sample_markov(
             local_logits,
             block_hidden=block_hidden,

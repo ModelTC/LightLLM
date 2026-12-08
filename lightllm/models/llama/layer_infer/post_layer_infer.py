@@ -8,6 +8,7 @@ from lightllm.common.basemodel.layer_weights.base_layer_weight import BaseLayerW
 from lightllm.models.llama.layer_weights.pre_and_post_layer_weight import LlamaPreAndPostLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.common.basemodel import PostLayerInferTpl
+from lightllm.common.basemodel.layer_weights.meta_weights.embedding_weight import EmbeddingWeight
 from lightllm.distributed.communication_op import all_gather, all_gather_into_tensor
 from lightllm.common.basemodel.triton_kernel.local_vocab_topk import local_vocab_topk
 from lightllm.common.basemodel.triton_kernel.pack_vocab_parallel_topk import (
@@ -89,6 +90,31 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
         infer_state: LlamaInferStateInfo,
     ) -> torch.Tensor:
         normed = self._norm(hidden, infer_state, layer_weight)
+        lm_head_meta = layer_weight.lm_head_weight_
+        lm_head_weight = getattr(lm_head_meta, "weight", None) if isinstance(lm_head_meta, EmbeddingWeight) else None
+        if (
+            self.tp_world_size_ == 1
+            and lm_head_weight is not None
+            and normed.is_contiguous()
+            and lm_head_weight.is_contiguous()
+            and normed.ndim == 2
+            and lm_head_weight.ndim == 2
+            and normed.shape[0] == token_num
+            and lm_head_weight.shape[1] == normed.shape[1]
+            and lm_head_weight.dtype == normed.dtype
+            and lm_head_weight.device == normed.device
+        ):
+            # Compute [T, H] @ [H, V] -> [T, V] so cuBLAS always sees 16B-aligned leading
+            # dimensions (H, V) even when T % 8 != 0 (e.g. Prefill T=1..7 and Decode verify
+            # T=100,180,...), avoiding Ampere cutlass_80 align2 fallback and giving downstream
+            # _lm_head_and_gather (permute(1, 0)) and local_vocab_topk (.T) contiguous [T, V].
+            local_logits_tv = self.alloc_tensor(
+                (token_num, lm_head_weight.shape[0]),
+                dtype=normed.dtype,
+                device=normed.device,
+            )
+            torch.mm(normed, lm_head_weight.t(), out=local_logits_tv)
+            return local_logits_tv.t()
         normed = normed.permute(1, 0).view(-1, token_num)
         local_logits = layer_weight.lm_head_weight_(input=normed, alloc_func=self.alloc_tensor)
         return local_logits
