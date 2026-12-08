@@ -98,13 +98,12 @@ class Gemma3TpPartModel(LlamaTpPartModel):
         super().__init__(kvargs)
         return
 
-    def _init_rope(self, **kwargs):
-        # Every sliding_window_pattern-th layer is a global (full attention) layer.
+    def _init_rope(self, device: str = "cuda"):
         layer_types = [
             "sliding_attention" if (layer.layer_num_ + 1) % layer.sliding_window_pattern else "full_attention"
             for layer in self.layers_infer
         ]
-        super()._init_rope(head_dim=256, layer_types=layer_types, **kwargs)
+        super()._init_rope(head_dim=256, layer_types=layer_types, device=device)
 
     def _init_custom(self):
         self.head_dim_ = 256

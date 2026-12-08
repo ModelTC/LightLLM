@@ -112,9 +112,8 @@ class Qwen2VLTpPartModel(Qwen2TpPartModel):
         super().__init__(kvargs)
         return
 
-    def _init_rope(self, **kwargs):
-        # Qwen2-VL takes the temporal / height / width frequencies from consecutive sections.
-        super()._init_rope(rope_cls=MRope, **kwargs)
+    def _init_rope(self, device: str = "cuda"):
+        super()._init_rope(rope_cls=MRope, device=device)
 
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:

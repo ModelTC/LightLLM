@@ -36,9 +36,8 @@ class Qwen3VLTpPartModel(Qwen3TpPartModel):
         super().__init__(kvargs)
         return
 
-    def _init_rope(self, **kwargs):
-        # Qwen3-VL interleaves the temporal / height / width frequencies.
-        super()._init_rope(rope_cls=MRope, mrope_interleaved=True, **kwargs)
+    def _init_rope(self, device: str = "cuda"):
+        super()._init_rope(rope_cls=MRope, mrope_interleaved=True, device=device)
 
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:

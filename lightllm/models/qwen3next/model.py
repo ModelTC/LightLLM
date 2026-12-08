@@ -11,6 +11,7 @@ from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
 )
 from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
 from lightllm.utils.log_utils import init_logger
+from lightllm.common.rope import Rope
 from lightllm.models.qwen3next.config import Qwen3NextResourceConfig
 
 if TYPE_CHECKING:
@@ -86,13 +87,20 @@ class Qwen3NextTpPartModel(Qwen3MOEModel):
         )
         return [state]
 
-    def _init_rope(self, **kwargs):
+    def _init_rope(self, rope_cls=Rope, mrope_interleaved=None, default_mrope_section=None, device: str = "cuda"):
+        layer_types = None
         if not self.is_mtp_draft_model:
-            kwargs["layer_types"] = [
+            layer_types = [
                 "linear_attention" if layer.is_linear_attention_layer else "full_attention"
                 for layer in self.layers_infer
             ]
-        super()._init_rope(**kwargs)
+        super()._init_rope(
+            layer_types=layer_types,
+            rope_cls=rope_cls,
+            mrope_interleaved=mrope_interleaved,
+            default_mrope_section=default_mrope_section,
+            device=device,
+        )
 
     def autotune_layers(self):
         return self.config["full_attention_interval"]

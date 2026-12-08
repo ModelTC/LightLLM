@@ -9,9 +9,8 @@ class Qwen3_5DFlashModel(Qwen3DFlashModel):
 
     pre_and_post_weight_class = Qwen35DFlashPreAndPostLayerWeight
 
-    def _init_rope(self, **kwargs):
-        # Draft and target use different rotary shapes, so build own RoPE from the draft config.
-        super()._init_rope(shared_ropes=None, **kwargs)
+    def _init_rope(self, device: str = "cuda"):
+        super()._init_rope(share_main_model_rope=False, device=device)
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

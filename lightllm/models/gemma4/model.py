@@ -155,12 +155,11 @@ class Gemma4TpPartModel(LlamaTpPartModel):
         self.prefill_att_backend1 = TritonAttBackend(model=self)
         self.decode_att_backend1 = TritonAttBackend(model=self)
 
-    def _init_rope(self, **kwargs):
-        # Full-attention layers use the larger global head; cap table rows to avoid huge 256K x 512 tables.
+    def _init_rope(self, device: str = "cuda"):
         super()._init_rope(
             head_dim={"full_attention": self.config["global_head_dim"], "sliding_attention": self.config["head_dim"]},
             max_position=max(self.max_seq_length + 1024, 16384),
-            **kwargs,
+            device=device,
         )
 
     def _init_custom(self):

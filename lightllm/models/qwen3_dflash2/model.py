@@ -18,9 +18,8 @@ class Qwen3DFlash2Model(Qwen3DFlashModel):
     post_layer_infer_class = Qwen3DFlash2PostLayerInfer
     transformer_layer_infer_class = Qwen3DFlash2TransformerLayerInfer
 
-    def _init_rope(self, **kwargs):
-        # The released Qwen3.8 drafter uses its own Qwen3 rotary layout.
-        super()._init_rope(shared_ropes=None, **kwargs)
+    def _init_rope(self, device: str = "cuda"):
+        super()._init_rope(share_main_model_rope=False, device=device)
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

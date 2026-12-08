@@ -50,9 +50,8 @@ class Deepseek2TpPartModel(LlamaTpPartModel):
         self.v_head_dim = self.config.get("v_head_dim", self.qk_nope_head_dim)
         self.head_dim_ = self.kv_lora_rank + self.qk_rope_head_dim
 
-    def _init_rope(self, **kwargs):
-        # MLA rotates only the qk_rope_head_dim channels, as adjacent (GPT-J) pairs.
-        super()._init_rope(head_dim=self.qk_rope_head_dim, is_neox_style=False, **kwargs)
+    def _init_rope(self, config=None, device: str = "cuda"):
+        super()._init_rope(config=config, head_dim=self.qk_rope_head_dim, is_neox_style=False, device=device)
 
     def _init_custom(self):
         dist_group_manager.new_deepep_group(
