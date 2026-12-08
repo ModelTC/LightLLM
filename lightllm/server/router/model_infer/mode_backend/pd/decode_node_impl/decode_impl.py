@@ -1,3 +1,5 @@
+import os
+import time
 import numpy as np
 import torch.multiprocessing as mp
 from lightllm.server.pd_io_struct import PDChunckedTransTask, PDChunckedTransTaskGroup, PDAbortReq
@@ -6,8 +8,10 @@ from lightllm.server.router.model_infer.mode_backend.chunked_prefill.impl import
 from typing import List, Tuple
 from lightllm.server.router.model_infer.infer_batch import g_infer_context, InferReq
 from lightllm.server.core.objs import FinishStatus
+from lightllm.utils.dist_utils import get_global_rank
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.device_utils import kv_trans_use_p2p
+from lightllm.utils.profiler import PDDecodeHandoffTimeLog
 
 logger = init_logger(__name__)
 
@@ -21,6 +25,8 @@ class PDDecodeNode(ChunkedPrefillBackend):
     def init_custom(self):
         assert kv_trans_use_p2p()
 
+        if int(os.getenv("LIGHTLLM_D_DECODE_TIMELOG_EVERY", "0")) > 0:
+            self.pd_decode_handoff_timelog = PDDecodeHandoffTimeLog(rank=get_global_rank())
         # TODO 如何支持不支持 P2P的场景
         return
 
@@ -65,10 +71,16 @@ class PDDecodeNode(ChunkedPrefillBackend):
             logger.info(f"force early finish for PD decode req_id={req_obj.req_id} before KV receive: capacity")
             return
 
+        handoff_tl = getattr(self, "pd_decode_handoff_timelog", None)
+        t_alloc = time.perf_counter() if handoff_tl is not None else 0.0
         if prefill_first:
             self._pf_decode_node_gen_trans_tasks(req_obj=req_obj)
         else:
             self._normal_decode_node_gen_trans_tasks(req_obj=req_obj)
+        if handoff_tl is not None:
+            now = time.perf_counter()
+            handoff_tl.record_kv_alloc((now - t_alloc) * 1000.0)
+            req_obj._pd_kv_enqueue_ts = now
 
     def _filter_not_ready_reqs(self, req_ids: List[int]) -> List[InferReq]:
         """
@@ -95,6 +107,16 @@ class PDDecodeNode(ChunkedPrefillBackend):
 
             if req_obj.pd_task_num != (req_obj.pd_task_failed_num + req_obj.pd_task_success_num):
                 continue
+
+            handoff_tl = getattr(self, "pd_decode_handoff_timelog", None)
+            if handoff_tl is not None:
+                enqueue_ts = getattr(req_obj, "_pd_kv_enqueue_ts", None)
+                if enqueue_ts is not None:
+                    now = time.perf_counter()
+                    handoff_tl.record_nixl_trans((now - enqueue_ts) * 1000.0)
+                    req_obj._pd_kv_enqueue_ts = None
+                    if req_obj.pd_task_failed_num == 0:
+                        req_obj._pd_kv_ready_ts = now
 
             if req_obj.pd_task_failed_num > 0:
                 # KV 传输失败：强制补 finish token 并结束。

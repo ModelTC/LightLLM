@@ -165,3 +165,188 @@ def test_timelog_can_measure_graph_replay_after_normal_round_sync(monkeypatch):
     assert len(timer.samples) == 1
     assert timer.samples[0]["gpu_round_ms"] >= 0
     torch.testing.assert_close(y, x + 1)
+
+
+def test_decode_timelog_cpu_subphases_schema_and_zero_cuda_sync(monkeypatch):
+    import json
+
+    clock = [0.0]
+    monkeypatch.setattr(profiler.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(profiler.time, "perf_counter", lambda: clock[0])
+
+    def _forbid_sync(*args, **kwargs):
+        raise AssertionError("DecodeTimeLog must never call torch.cuda.synchronize()")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", _forbid_sync)
+
+    class Event:
+        def __init__(self, **kwargs):
+            pass
+
+        def record(self):
+            pass
+
+        def elapsed_time(self, other):
+            return 10.0
+
+        def synchronize(self):
+            raise AssertionError("DecodeTimeLog must never call Event.synchronize()")
+
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    log = Mock()
+    monkeypatch.setattr(profiler.logger, "info", log)
+
+    timer = profiler.DecodeTimeLog(every=2, rank=3)
+
+    # Step 0 (sampled): round_start..round_end = 40ms, target=10, kv_commit=10, draft=10 -> gpu_bubble=10ms
+    clock[0] = 0.0
+    timer.reset_cpu_phases()
+    timer.add_cpu_phase("router_wait_ms", 1.5)
+    timer.add_cpu_phase("init_reqs_ms", 2.0)
+    timer.add_cpu_phase("dp_sync_ms", 3.0)
+    timer.begin()
+    for name in ("round_start", "target_start", "target_end", "kv_commit_start", "kv_commit_end", "draft_start", "draft_end", "round_end"):
+        timer.mark(name)
+    timer.events["round_start"].elapsed_time = lambda other: 40.0
+    timer.add_cpu_phase("prepare_ms", 4.0)
+    timer.add_cpu_phase("post_handle_ms", 5.0)
+    timer.add_cpu_phase("ipc_send_ms", 0.5)
+    timer.add_cpu_phase("kv_wait_ms", 12.0)
+    timer.add_cpu_phase("queued_wait_ms", 27.5)
+    clock[0] = 0.065
+    timer.finish(requests=32, verify_rows=120, accepted_tokens=90)
+
+    # Step 1 (non-sampled): should advance global_steps and clock, clear cpu_phases, zero events
+    timer.reset_cpu_phases()
+    timer.add_cpu_phase("router_wait_ms", 99.0)
+    timer.begin()
+    clock[0] = 0.105
+    timer.finish(requests=32, verify_rows=120, accepted_tokens=90)
+    assert timer.cpu_phases == {}
+
+    # Step 2 (sampled, triggers 60s report): step_period_ms should be (60.145 - 0.105) * 1000
+    clock[0] = 60.105
+    timer.reset_cpu_phases()
+    timer.add_cpu_phase("router_wait_ms", 2.5)
+    timer.add_cpu_phase("init_reqs_ms", 1.0)
+    timer.add_cpu_phase("dp_sync_ms", 1.0)
+    timer.begin()
+    for name in ("round_start", "target_start", "target_end", "kv_commit_start", "kv_commit_end", "draft_start", "draft_end", "round_end"):
+        timer.mark(name)
+    timer.events["round_start"].elapsed_time = lambda other: 35.0
+    timer.add_cpu_phase("prepare_ms", 2.0)
+    timer.add_cpu_phase("post_handle_ms", 3.0)
+    timer.add_cpu_phase("ipc_send_ms", 0.5)
+    timer.add_cpu_phase("kv_wait_ms", 8.0)
+    timer.add_cpu_phase("queued_wait_ms", 22.5)
+    clock[0] = 60.145
+    timer.finish(requests=36, verify_rows=128, accepted_tokens=100)
+
+    assert log.call_count == 1
+    assert log.call_args.args[0] == "decode_timelog %s"
+    report = json.loads(log.call_args.args[1])
+    assert report["rank"] == 3
+    assert report["steps"] == 3
+    assert report["global_steps"] == 3
+    assert report["sampled_steps"] == 2
+
+    expected_keys = {
+        "target_ms",
+        "kv_commit_ms",
+        "draft_ms",
+        "gpu_round_ms",
+        "gpu_bubble_ms",
+        "wall_round_ms",
+        "step_period_ms",
+        "router_wait_ms",
+        "init_reqs_ms",
+        "dp_sync_ms",
+        "prepare_ms",
+        "post_handle_ms",
+        "ipc_send_ms",
+        "kv_wait_ms",
+        "queued_wait_ms",
+        "requests",
+        "verify_rows",
+        "accepted_tokens",
+    }
+    assert expected_keys.issubset(set(report["mean"].keys()))
+    assert expected_keys.issubset(set(report["max"].keys()))
+    assert report["mean"]["router_wait_ms"] == pytest.approx(2.0)
+    assert report["max"]["router_wait_ms"] == pytest.approx(2.5)
+    assert report["mean"]["init_reqs_ms"] == pytest.approx(1.5)
+    assert report["mean"]["dp_sync_ms"] == pytest.approx(2.0)
+    assert report["mean"]["prepare_ms"] == pytest.approx(3.0)
+    assert report["mean"]["post_handle_ms"] == pytest.approx(4.0)
+    assert report["mean"]["ipc_send_ms"] == pytest.approx(0.5)
+    assert report["mean"]["kv_wait_ms"] == pytest.approx(10.0)
+    assert report["mean"]["queued_wait_ms"] == pytest.approx(25.0)
+    assert report["mean"]["gpu_bubble_ms"] == pytest.approx(7.5)
+    assert report["max"]["gpu_bubble_ms"] == pytest.approx(10.0)
+
+
+def test_decode_timelog_shared_step_clock_across_threads(monkeypatch):
+    import json
+
+    log = Mock()
+    monkeypatch.setattr(profiler.logger, "info", log)
+    timer = profiler.DecodeTimeLog(every=1, rank=0)
+    barrier = Barrier(2)
+
+    def run_one():
+        timer.begin()
+        timer.last_report -= 61
+        timer.events = {
+            f"{phase}_{boundary}": Mock(elapsed_time=Mock(return_value=5.0))
+            for phase in ("round", "target", "kv_commit", "draft")
+            for boundary in ("start", "end")
+        }
+        barrier.wait(timeout=10)
+        timer.finish(requests=1, verify_rows=4, accepted_tokens=2)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(run_one) for _ in range(2)]
+        for f in futs:
+            f.result()
+
+    reports = [json.loads(call.args[1]) for call in log.call_args_list]
+    assert len(reports) == 2
+    assert sorted(r["global_steps"] for r in reports) == [1, 2]
+    assert all(r["mean"]["step_period_ms"] >= 0.0 for r in reports)
+
+
+def test_pd_decode_handoff_timelog_windowed_summary(monkeypatch):
+    import json
+
+    clock = [100.0]
+    monkeypatch.setattr(profiler.time, "monotonic", lambda: clock[0])
+
+    def _forbid_sync(*args, **kwargs):
+        raise AssertionError("PDDecodeHandoffTimeLog must never call torch.cuda.synchronize()")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", _forbid_sync)
+    log = Mock()
+    monkeypatch.setattr(profiler.logger, "info", log)
+
+    handoff = profiler.PDDecodeHandoffTimeLog(rank=4, report_interval_s=60.0)
+    handoff.record_kv_alloc(0.4)
+    handoff.record_kv_alloc(1.6)
+    handoff.record_nixl_trans(12.0)
+    handoff.record_nixl_trans(28.0)
+    handoff.record_decode_queue_wait(3.0)
+    assert log.call_count == 0
+
+    clock[0] = 161.0
+    handoff.record_decode_queue_wait(9.0)
+    assert log.call_count == 1
+    assert log.call_args.args[0] == "pd_decode_handoff_timelog %s"
+    report = json.loads(log.call_args.args[1])
+    assert report["rank"] == 4
+    assert report["counts"] == {"kv_alloc_wait_ms": 2, "nixl_trans_ms": 2, "decode_queue_wait_ms": 2}
+    assert report["mean"]["kv_alloc_wait_ms"] == pytest.approx(1.0)
+    assert report["max"]["kv_alloc_wait_ms"] == pytest.approx(1.6)
+    assert report["mean"]["nixl_trans_ms"] == pytest.approx(20.0)
+    assert report["max"]["nixl_trans_ms"] == pytest.approx(28.0)
+    assert report["mean"]["decode_queue_wait_ms"] == pytest.approx(6.0)
+    assert report["max"]["decode_queue_wait_ms"] == pytest.approx(9.0)
+    assert set(report["p90"].keys()) == {"kv_alloc_wait_ms", "nixl_trans_ms", "decode_queue_wait_ms"}

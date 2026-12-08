@@ -6,11 +6,52 @@ import threading
 import time
 import traceback
 from typing import Any, Literal, Optional
+import weakref
 import torch
 
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
+
+DECODE_CPU_PHASE_KEYS = (
+    "router_wait_ms",
+    "init_reqs_ms",
+    "dp_sync_ms",
+    "prepare_ms",
+    "post_handle_ms",
+    "ipc_send_ms",
+    "kv_wait_ms",
+    "queued_wait_ms",
+)
+
+
+class _DecodeStepClock:
+    """Shared across threads of a DecodeTimeLog instance to measure true step period."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last_ts: Optional[float] = None
+        self.global_steps = 0
+
+    def record_step(self, now: float) -> tuple[float, int]:
+        with self._lock:
+            period_ms = 0.0 if self._last_ts is None else max(0.0, (now - self._last_ts) * 1000.0)
+            self._last_ts = now
+            self.global_steps += 1
+            return period_ms, self.global_steps
+
+
+_DECODE_STEP_CLOCKS: "weakref.WeakKeyDictionary[Any, _DecodeStepClock]" = weakref.WeakKeyDictionary()
+_DECODE_STEP_CLOCKS_LOCK = threading.Lock()
+
+
+def _get_decode_step_clock(owner: Any) -> _DecodeStepClock:
+    with _DECODE_STEP_CLOCKS_LOCK:
+        clock = _DECODE_STEP_CLOCKS.get(owner)
+        if clock is None:
+            clock = _DecodeStepClock()
+            _DECODE_STEP_CLOCKS[owner] = clock
+        return clock
 
 
 @dataclass
@@ -37,7 +78,15 @@ class DecodeTimeLog(threading.local):
         self.active = False
         self.events = {}
         self.samples = []
+        self.cpu_phases: dict[str, float] = {}
+        self._step_clock = _get_decode_step_clock(self)
         self.last_report = time.monotonic()
+
+    def reset_cpu_phases(self) -> None:
+        self.cpu_phases.clear()
+
+    def add_cpu_phase(self, name: str, elapsed_ms: float) -> None:
+        self.cpu_phases[name] = self.cpu_phases.get(name, 0.0) + max(0.0, float(elapsed_ms))
 
     def begin(self):
         self.active = self.steps % self.every == 0
@@ -52,7 +101,10 @@ class DecodeTimeLog(threading.local):
             self.events[name].record()
 
     def finish(self, requests: int, verify_rows: int, accepted_tokens: int):
+        now_perf = time.perf_counter()
+        step_period_ms, global_steps = self._step_clock.record_step(now_perf)
         if not self.active:
+            self.cpu_phases.clear()
             return
         phases = ("target", "kv_commit", "draft")
         try:
@@ -63,16 +115,31 @@ class DecodeTimeLog(threading.local):
         except RuntimeError as exc:
             # Timing events can still be unready after the decode completion wait.
             # Drop this sample without adding a GPU wait or failing the request.
+            self.cpu_phases.clear()
             if "Both events must be completed before calculating elapsed time" not in str(exc):
                 raise
             return
-        sample["wall_round_ms"] = (time.perf_counter() - self.wall_start) * 1000
+        sample["gpu_bubble_ms"] = max(
+            0.0,
+            sample["gpu_round_ms"] - sample["target_ms"] - sample["kv_commit_ms"] - sample["draft_ms"],
+        )
+        sample["wall_round_ms"] = (now_perf - self.wall_start) * 1000.0
+        sample["step_period_ms"] = step_period_ms
+        for key in DECODE_CPU_PHASE_KEYS:
+            sample[key] = self.cpu_phases.get(key, 0.0)
+        self.cpu_phases.clear()
         sample.update(requests=requests, verify_rows=verify_rows, accepted_tokens=accepted_tokens)
         self.samples.append(sample)
         now = time.monotonic()
         if now - self.last_report < 60:
             return
-        report = dict(rank=self.rank, steps=self.steps, sampled_steps=len(self.samples), sample_every=self.every)
+        report = dict(
+            rank=self.rank,
+            steps=self.steps,
+            global_steps=global_steps,
+            sampled_steps=len(self.samples),
+            sample_every=self.every,
+        )
         if self.dspark_queue_decisions:
             report["dspark_queue_decisions"] = self.dspark_queue_decisions
         report["tid"] = _get_thread_id()
@@ -82,6 +149,67 @@ class DecodeTimeLog(threading.local):
         self.samples.clear()
         self.dspark_queue_decisions.clear()
         self.last_report = now
+
+
+class PDDecodeHandoffTimeLog:
+    """Windowed pure-CPU logger for PD Decode KV-handoff phases (zero CUDA syncs)."""
+
+    _METRICS = ("kv_alloc_wait_ms", "nixl_trans_ms", "decode_queue_wait_ms")
+
+    def __init__(self, rank: int, report_interval_s: float = 60.0):
+        self.rank = int(rank)
+        self.report_interval_s = float(report_interval_s)
+        self._lock = threading.Lock()
+        self._buckets: dict[str, list[float]] = {k: [] for k in self._METRICS}
+        self._last_report = time.monotonic()
+
+    def record_kv_alloc(self, elapsed_ms: float) -> None:
+        self._record("kv_alloc_wait_ms", elapsed_ms)
+
+    def record_nixl_trans(self, elapsed_ms: float) -> None:
+        self._record("nixl_trans_ms", elapsed_ms)
+
+    def record_decode_queue_wait(self, elapsed_ms: float) -> None:
+        self._record("decode_queue_wait_ms", elapsed_ms)
+
+    def _record(self, key: str, elapsed_ms: float) -> None:
+        val = max(0.0, float(elapsed_ms))
+        report = None
+        with self._lock:
+            self._buckets[key].append(val)
+            now = time.monotonic()
+            if now - self._last_report >= self.report_interval_s:
+                report = self._build_report_locked()
+                self._last_report = now
+        if report is not None:
+            logger.info("pd_decode_handoff_timelog %s", json.dumps(report, separators=(",", ":")))
+
+    def _build_report_locked(self) -> Optional[dict[str, Any]]:
+        counts = {k: len(self._buckets[k]) for k in self._METRICS}
+        if not any(counts.values()):
+            return None
+        mean: dict[str, float] = {}
+        p90: dict[str, float] = {}
+        mx: dict[str, float] = {}
+        for k in self._METRICS:
+            vals = self._buckets[k]
+            if vals:
+                s = sorted(vals)
+                mean[k] = sum(s) / len(s)
+                p90[k] = s[min(len(s) - 1, int(0.9 * (len(s) - 1)))]
+                mx[k] = s[-1]
+            else:
+                mean[k] = 0.0
+                p90[k] = 0.0
+                mx[k] = 0.0
+            vals.clear()
+        return {
+            "rank": self.rank,
+            "counts": counts,
+            "mean": mean,
+            "p90": p90,
+            "max": mx,
+        }
 
 
 class PrefillTimeLog:

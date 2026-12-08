@@ -234,7 +234,12 @@ class DPChunkedPrefillBackend(ModeBackend):
                 if not self.support_overlap:
                     event_pack._close_overlap()
 
+                if timelog is not None:
+                    timelog.reset_cpu_phases()
+                    t_phase = time.perf_counter()
                 event_pack.wait_to_forward()
+                if timelog is not None:
+                    timelog.add_cpu_phase("router_wait_ms", (time.perf_counter() - t_phase) * 1000.0)
 
                 if self.inference_stopped.is_set():
                     # Release the preceding thread's final handoff without issuing
@@ -249,15 +254,23 @@ class DPChunkedPrefillBackend(ModeBackend):
                 if self.queue_dspark_target:
                     # Wait for the previous publication before reading or
                     # classifying requests so the next step sees finalized lengths.
+                    if timelog is not None:
+                        t_phase = time.perf_counter()
                     event_pack.notify_post_handle_and_wait_pre_post_handle()
+                    if timelog is not None:
+                        timelog.add_cpu_phase("router_wait_ms", (time.perf_counter() - t_phase) * 1000.0)
                 if queued_target is not None:
                     leased_req_indices = frozenset(req.req_idx for req in queued_target.requests)
 
                 # EPLB polling performs collectives and may commit weights, so keep all ranks ordered before normal
                 # collectives/forward.
+                if timelog is not None:
+                    t_phase = time.perf_counter()
                 self._poll_eplb_manager()
 
                 self._try_read_new_reqs()
+                if timelog is not None:
+                    timelog.add_cpu_phase("init_reqs_ms", (time.perf_counter() - t_phase) * 1000.0)
 
                 encoder_only_prefill = False
                 yoco_phase_batcher = getattr(self, "yoco_phase_batcher", None)
@@ -277,6 +290,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                         is_master_in_dp=self.is_master_in_dp,
                     )
 
+                if timelog is not None:
+                    t_phase = time.perf_counter()
                 prefill_reqs, decode_reqs, prefill_tokens = self._get_classed_reqs(
                     no_decode=self.classed_req_no_decode,
                     strict_prefill=self.classed_req_strict_prefill,
@@ -324,6 +339,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                     for req, tokens in zip(decode_reqs, reservations):
                         if tokens:
                             req.alloc_kv_mem(tokens)
+                if timelog is not None:
+                    timelog.add_cpu_phase("dp_sync_ms", (time.perf_counter() - t_phase) * 1000.0)
                 if queued_target is not None:
                     # Consume the same pending graph on every rank. A prefill
                     # decision or shutdown prevents issuing its successor.
@@ -924,9 +941,16 @@ class DPChunkedPrefillBackend(ModeBackend):
 
     def _compact_queued_dspark_target(self, queued: QueuedDSparkTarget) -> List[InferReq]:
         """Discard parked or aborted requests before sampling the queued output."""
+        timelog = getattr(self, "decode_timelog", None)
+        t_start = time.perf_counter() if timelog is not None else 0.0
+        wait_ms = 0.0
         width = self.args.mtp_step + 1
         if queued.selected_row_mask_cpu is not None:
+            t_wait = time.perf_counter() if timelog is not None else 0.0
             queued.selected_row_mask_cpu.wait()
+            if timelog is not None:
+                wait_ms = (time.perf_counter() - t_wait) * 1000.0
+                timelog.add_cpu_phase("kv_wait_ms", wait_ms)
             mask_list = queued.selected_row_mask_cpu.tensor.tolist()
             req_row_counts = [sum(mask_list[i * width : (i + 1) * width]) for i in range(len(queued.requests))]
             req_offsets = []
@@ -950,6 +974,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                 for req in queued.run_reqs
             ]
         if len(live_requests) == len(queued.requests):
+            if timelog is not None:
+                timelog.add_cpu_phase("prepare_ms", max(0.0, (time.perf_counter() - t_start) * 1000.0 - wait_ms))
             return queued.requests
         rows = [req_offsets[i] + pos for i, _ in live_requests for pos in range(req_row_counts[i])]
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
@@ -975,6 +1001,8 @@ class DPChunkedPrefillBackend(ModeBackend):
             output.mtp_collector = copy.copy(output.mtp_collector)
             output.mtp_collector.spec_hidden = output.mtp_collector.spec_hidden.index_select(0, selected)
             queued.model_output = output
+        if timelog is not None:
+            timelog.add_cpu_phase("prepare_ms", max(0.0, (time.perf_counter() - t_start) * 1000.0 - wait_ms))
         return [req for _, req in live_requests]
 
     def decode_mtp(
@@ -988,11 +1016,23 @@ class DPChunkedPrefillBackend(ModeBackend):
         """复用普通 SpecEngine 执行 DP speculative draft-and-verify。"""
 
         timelog = getattr(self, "decode_timelog", None)
+        handoff_tl = getattr(self, "pd_decode_handoff_timelog", None)
+        if handoff_tl is not None and decode_reqs:
+            now_q = time.perf_counter()
+            for req in decode_reqs:
+                ready_ts = getattr(req, "_pd_kv_ready_ts", None)
+                if ready_ts is not None:
+                    handoff_tl.record_decode_queue_wait((now_q - ready_ts) * 1000.0)
+                    req._pd_kv_ready_ts = None
         if timelog is not None:
             timelog.begin()
             if queued_target is not None:
                 timelog.active = queued_target.timing_events is not None
                 timelog.wall_start = queued_target.timing_start
+                if queued_target.timing_start is not None:
+                    timelog.add_cpu_phase("queued_wait_ms", (time.perf_counter() - queued_target.timing_start) * 1000.0)
+        if timelog is not None:
+            t_prep = time.perf_counter()
         if queued_target is None:
             model_input, run_reqs = prepare_decode_inputs(req_objs=decode_reqs)
         else:
@@ -1008,6 +1048,8 @@ class DPChunkedPrefillBackend(ModeBackend):
             next_input, _ = prepare_decode_inputs(req_objs=next_reqs)
             source_by_slot = {req.req_idx: i for i, req in enumerate(decode_reqs)}
             source_groups = [source_by_slot.get(req.req_idx, -1) for req in next_reqs]
+        if timelog is not None:
+            timelog.add_cpu_phase("prepare_ms", (time.perf_counter() - t_prep) * 1000.0)
 
         previous_timing_events = None
         planner_target_events: Optional[
@@ -1080,13 +1122,21 @@ class DPChunkedPrefillBackend(ModeBackend):
                     )
 
             if async_selected_row_mask_cpu is not None:
+                if timelog is not None:
+                    t_wait = time.perf_counter()
                 async_selected_row_mask_cpu.wait()
+                if timelog is not None:
+                    timelog.add_cpu_phase("kv_wait_ms", (time.perf_counter() - t_wait) * 1000.0)
                 selected_rows = async_selected_row_mask_cpu.tensor.tolist()
                 run_reqs = [req for req, selected in zip(run_reqs, selected_rows) if selected]
 
         # 第二阶段: The queued path already waited for publication at the start of this round.
         if not getattr(self, "queue_dspark_target", False):
+            if timelog is not None:
+                t_wait = time.perf_counter()
             event_pack.notify_post_handle_and_wait_pre_post_handle()
+            if timelog is not None:
+                timelog.add_cpu_phase("router_wait_ms", (time.perf_counter() - t_wait) * 1000.0)
 
         with torch.cuda.stream(g_infer_context.get_overlap_stream()), forbid_cuda_sync():
             mtp_accept_len_cpu = None
@@ -1179,6 +1229,8 @@ class DPChunkedPrefillBackend(ModeBackend):
             sync_event = torch.cuda.Event()
             sync_event.record()
             if next_reqs is not None:
+                if timelog is not None:
+                    t_prep = time.perf_counter()
                 self.queued_dspark_target = self._queue_next_dspark_target(
                     next_input,
                     next_reqs,
@@ -1188,19 +1240,36 @@ class DPChunkedPrefillBackend(ModeBackend):
                     source_start_loc=b_req_mtp_start_loc,
                     next_spec_plan=next_spec_plan,
                 )
+                if timelog is not None:
+                    timelog.add_cpu_phase("prepare_ms", (time.perf_counter() - t_prep) * 1000.0)
 
         if req_num > 0:
             if spec_plan.skip_verify_sync:
                 verify_ok_reqs = run_reqs
             else:
+                if timelog is not None:
+                    t_wait = time.perf_counter()
                 verify_event.synchronize()
+                if timelog is not None:
+                    timelog.add_cpu_phase("kv_wait_ms", (time.perf_counter() - t_wait) * 1000.0)
                 verify_ok_reqs = [req for req, accepted in zip(run_reqs, accepted_index_cpu.tolist()) if accepted]
 
+            if timelog is not None:
+                t_post = time.perf_counter()
             update_packs = self._pre_post_handle(verify_ok_reqs, is_chuncked_mode=False)
+            if timelog is not None:
+                timelog.add_cpu_phase("post_handle_ms", (time.perf_counter() - t_post) * 1000.0)
 
         # 第三阶段
+        if timelog is not None:
+            t_ipc = time.perf_counter()
         event_pack.notify_forward_and_wait_post_handle()
+        if timelog is not None:
+            t_sync = time.perf_counter()
+            timelog.add_cpu_phase("ipc_send_ms", (t_sync - t_ipc) * 1000.0)
         sync_event.synchronize()
+        if timelog is not None:
+            timelog.add_cpu_phase("kv_wait_ms", (time.perf_counter() - t_sync) * 1000.0)
 
         if is_dspark_planner and req_num > 0:
             try:
@@ -1237,6 +1306,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                     raise
 
         if req_num > 0:
+            if timelog is not None:
+                t_post = time.perf_counter()
             spec_engine.update_planner_statics(
                 plan=spec_plan,
                 proposal=proposal,
@@ -1265,14 +1336,19 @@ class DPChunkedPrefillBackend(ModeBackend):
                 extra_post_req_handle_func=self.extra_post_req_handle_func,
                 **post_kwargs,
             )
+            if timelog is not None:
+                timelog.add_cpu_phase("post_handle_ms", (time.perf_counter() - t_post) * 1000.0)
 
         # 第四阶段
+        if timelog is not None:
+            t_ipc = time.perf_counter()
         event_pack.notify_pre_post_handle()
-        if timelog is not None and timelog.active:
+        if timelog is not None:
+            timelog.add_cpu_phase("ipc_send_ms", (time.perf_counter() - t_ipc) * 1000.0)
             timelog.finish(
                 requests=req_num,
                 verify_rows=model_input.batch_size,
-                accepted_tokens=sum(mtp_accept_len_cpu.tolist()) if req_num else 0,
+                accepted_tokens=sum(mtp_accept_len_cpu.tolist()) if (req_num and timelog.active) else 0,
             )
         if previous_timing_events is not None:
             timelog.events.update(previous_timing_events)
