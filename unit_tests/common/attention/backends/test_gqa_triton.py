@@ -504,7 +504,12 @@ def test_alibi_is_supported_only_for_triton_mha_without_window():
             )
     for backend in (FA3GQAPrefillBackend, FlashInferGQAPrefillBackend):
         with pytest.raises(NotImplementedError):
-            backend(att_config())
+            backend(
+                role="main",
+                microbatch_index=0,
+                att_config=att_config(),
+                build_info=build_info(),
+            )
 
 
 @pytest.mark.parametrize(
