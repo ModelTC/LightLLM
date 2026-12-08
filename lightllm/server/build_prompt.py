@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 from lightllm.utils.log_utils import init_logger
@@ -13,6 +14,13 @@ def init_tokenizer(args, loaded_tokenizer):
     global tokenizer
 
     tokenizer = loaded_tokenizer
+    # Pre-warm lazy encoding modules on the main thread before build_prompt offloads to worker threads.
+    get_enc = getattr(tokenizer, "_get_encoding_module", None)
+    if callable(get_enc):
+        try:
+            get_enc()
+        except Exception as e:
+            logger.warning(f"Failed to pre-warm tokenizer encoding module: {e}")
     chat_path = args.chat_template
     if chat_path is not None:
         with open(chat_path, "r", encoding="utf-8") as f:
@@ -142,12 +150,13 @@ def _normalize_multimodal_content_types(messages: list) -> None:
                 part["type"] = "audio"
 
 
-async def build_prompt(request, tools) -> str:
+def _build_prompt_sync(request, tools, model_type, thinking) -> str:
     # pydantic格式转成dict， 否则，当根据tokenizer_config.json拼template时，Jinja判断无法识别
     messages = [m.model_dump(by_alias=True, exclude_none=True) for m in request.messages]
-    _normalize_tool_call_arguments(messages)
+    if not getattr(tokenizer, "expects_json_tool_arguments", False):
+        _normalize_tool_call_arguments(messages)
     _alias_reasoning_to_reasoning_content(messages)
-    if get_model_type_v1() == "gemma4":
+    if model_type == "gemma4":
         # gemma4 的 tokenizer 不支持 multimodal 内容类型，所以需要手动转换
         _normalize_multimodal_content_types(messages)
 
@@ -163,11 +172,8 @@ async def build_prompt(request, tools) -> str:
     if request.chat_template_kwargs:
         kwargs.update(request.chat_template_kwargs)
 
-    # 修复一些parser类型是默认打开thinking，但是 tokenizer有时候不知道打开了thinking。导致
-    # 构建的reasoning parser 和 tokenizer 的行为不对齐导致的问题。
-    from .api_openai import _is_force_thinking_mode
-
-    thinking = _is_force_thinking_mode(request)
+    if request.reasoning_effort is not None and "reasoning_effort" not in kwargs:
+        kwargs["reasoning_effort"] = request.reasoning_effort
 
     if getattr(tokenizer, "supports_response_format_in_template", False) and request.response_format is not None:
         rf = request.response_format
@@ -196,3 +202,13 @@ async def build_prompt(request, tools) -> str:
     except Exception as e:
         raise ValueError(f"Failed to build prompt: {e}") from None
     return input_str
+
+
+async def build_prompt(request, tools) -> str:
+    # 修复一些parser类型是默认打开thinking，但是 tokenizer有时候不知道打开了thinking。导致
+    # 构建的reasoning parser 和 tokenizer 的行为不对齐导致的问题。
+    from .api_openai import _is_force_thinking_mode
+
+    thinking = _is_force_thinking_mode(request)
+    model_type = get_model_type_v1()
+    return await asyncio.to_thread(_build_prompt_sync, request, tools, model_type, thinking)

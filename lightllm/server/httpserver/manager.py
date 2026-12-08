@@ -1102,9 +1102,12 @@ class HttpServerManager(HttpRlManagerHelper, object):
                     token_list = []
                     for req in req_status.group_req_objs.shm_req_objs:
                         req_id = req.request_id
-                        read_token_count = 1
-                        if req.out_tokens_queue.is_full():
+                        stop_seqs = getattr(req.sample_params, "stop_sequences", None)
+                        has_stop_seqs = getattr(stop_seqs, "size", 0) > 0
+                        if req.out_tokens_queue.is_full() or not has_stop_seqs:
                             read_token_count = LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
+                        else:
+                            read_token_count = 1
 
                         for _ in range(read_token_count):
                             if not req.out_tokens_queue.is_empty():
@@ -1167,9 +1170,10 @@ class HttpServerManager(HttpRlManagerHelper, object):
                             else:
                                 break
 
-                    async with req_status.lock:
-                        req_status.out_token_info_list.extend(token_list)
-                        req_status.event.set()
+                    if token_list:
+                        async with req_status.lock:
+                            req_status.out_token_info_list.extend(token_list)
+                            req_status.event.set()
             except BaseException as e:
                 logger.exception(str(e))
                 raise e

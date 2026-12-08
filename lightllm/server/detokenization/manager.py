@@ -88,8 +88,11 @@ class DeTokenizationManager:
     def gen_token_out(self):
         exist_need_detoken = False
         exist_decode = False
+        max_stop_seq_wakeups = 1
+        max_tokens_per_req = 16
         for decode_req in self.req_id_to_out.values():
-            if decode_req.need_detoken() and not decode_req.out_queue_is_full():
+            decoded_count = 0
+            while decode_req.need_detoken() and not decode_req.out_queue_is_full():
                 new_token_id, src_index = decode_req.get_next_token_id_and_index()
                 decode_req.output_ids.append(new_token_id)
                 special = new_token_id in self.all_special_ids
@@ -104,13 +107,23 @@ class DeTokenizationManager:
                 )
 
                 decode_req.req.out_tokens_queue.push(new_text, src_index, special, count_output_tokens)
+                decoded_count += 1
+                if decoded_count >= max_tokens_per_req:
+                    break
+
+            if decoded_count > 1:
+                stop_seqs = getattr(decode_req.req.sample_params, "stop_sequences", None)
+                if getattr(stop_seqs, "size", 0) > 0:
+                    max_stop_seq_wakeups = max(max_stop_seq_wakeups, decoded_count)
 
             if decode_req.need_detoken():
-                exist_need_detoken = True
+                if not decode_req.out_queue_is_full():
+                    exist_need_detoken = True
 
         # 通知 httpserver 进程
         if exist_decode:
-            self.pub_to_httpserver.send_pyobj(None, protocol=pickle.HIGHEST_PROTOCOL)
+            for _ in range(max_stop_seq_wakeups):
+                self.pub_to_httpserver.send_pyobj(None, protocol=pickle.HIGHEST_PROTOCOL)
 
         self.remove_finished_reqs()
 

@@ -1,8 +1,103 @@
-from typing import Union, List
+import inspect
+from typing import Optional, Tuple, Union, List
 
-from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 from lightllm.server.embed_cache.utils import MULTIMODAL_TOKEN_ID_START
 from .decode_req import DecodeReq
+
+try:
+    from lightllm.models.deepseek_v4.tokenizer import DeepSeekV4Tokenizer
+
+    _DEEPSEEK_V4_DECODE = DeepSeekV4Tokenizer.decode
+except Exception:
+    _DEEPSEEK_V4_DECODE = None
+
+_FAST_DECODE_HAS_SPACES_BETWEEN_SPECIAL_TOKENS = (
+    "spaces_between_special_tokens" in inspect.signature(PreTrainedTokenizerFast._decode).parameters
+)
+_FAST_DECODER_CACHE_ATTR = "_lightllm_fast_rust_decoder_info"
+
+
+def _resolve_fast_rust_decoder(tokenizer) -> Optional[Tuple[object, Optional[int], Optional[int]]]:
+    """Return (rust_backend, vision_vocab_size, vision_image_token_id) when direct Rust decode is bit-exact."""
+    cached = getattr(tokenizer, _FAST_DECODER_CACHE_ATTR, False)
+    if cached is not False:
+        return cached
+
+    info: Optional[Tuple[object, Optional[int], Optional[int]]] = None
+    vision_vocab_size: Optional[int] = None
+    vision_image_token_id: Optional[int] = None
+
+    hf_tok = tokenizer
+    if not isinstance(hf_tok, PreTrainedTokenizerFast):
+        inner = getattr(hf_tok, "tokenizer", None)
+        if (
+            _DEEPSEEK_V4_DECODE is not None
+            and isinstance(inner, PreTrainedTokenizerFast)
+            and type(hf_tok).decode is _DEEPSEEK_V4_DECODE
+        ):
+            if getattr(hf_tok, "has_vision", False):
+                model_config = getattr(hf_tok, "model_config", None) or {}
+                if "vocab_size" not in model_config:
+                    hf_tok = None
+                else:
+                    vision_vocab_size = model_config["vocab_size"]
+                    vision_image_token_id = getattr(hf_tok, "image_token_id", None)
+                    hf_tok = inner
+            else:
+                hf_tok = inner
+        else:
+            hf_tok = None
+
+    if (
+        hf_tok is not None
+        and type(hf_tok).decode is PreTrainedTokenizerBase.decode
+        and type(hf_tok)._decode is PreTrainedTokenizerFast._decode
+    ):
+        backend = getattr(hf_tok, "_tokenizer", None)
+        if backend is not None and hasattr(backend, "decode"):
+            clean_up = getattr(hf_tok, "clean_up_tokenization_spaces", True)
+            skips_cleanup = not clean_up
+            if not skips_cleanup and hasattr(
+                hf_tok, "clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output"
+            ):
+                # transformers >= 5.x skips clean_up_tokenization for BPE unless force-enabled.
+                backend_model = getattr(backend, "model", None)
+                skips_cleanup = (
+                    type(backend_model).__name__ == "BPE"
+                    and not hf_tok.clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output
+                )
+            if skips_cleanup:
+                info = (backend, vision_vocab_size, vision_image_token_id)
+
+    try:
+        setattr(tokenizer, _FAST_DECODER_CACHE_ATTR, info)
+    except (AttributeError, TypeError):
+        pass
+    return info
+
+
+def _decode_ids(
+    tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
+    token_ids: List[int],
+    skip_special_tokens: bool,
+    spaces_between_special_tokens: bool,
+) -> str:
+    if not _FAST_DECODE_HAS_SPACES_BETWEEN_SPECIAL_TOKENS or spaces_between_special_tokens:
+        fast_info = _resolve_fast_rust_decoder(tokenizer)
+        if fast_info is not None:
+            backend, vision_vocab_size, vision_image_token_id = fast_info
+            if vision_vocab_size is not None:
+                token_ids = [
+                    vision_image_token_id if int(tid) >= vision_vocab_size else int(tid) for tid in token_ids
+                ]
+            return backend.decode(token_ids, skip_special_tokens=skip_special_tokens)
+
+    return tokenizer.decode(
+        token_ids,
+        skip_special_tokens=skip_special_tokens,
+        spaces_between_special_tokens=spaces_between_special_tokens,
+    )
 
 
 def decode_token(
@@ -33,20 +128,24 @@ def decode_token(
     # 3. 这里的边界必须与图片/音频虚拟 ID 分配器一致，统一使用共享常量。
     prefix_tokens = [token_id for token_id in prefix_tokens if token_id < MULTIMODAL_TOKEN_ID_START]
     read_tokens = [token_id for token_id in read_tokens if token_id < MULTIMODAL_TOKEN_ID_START]
-    prefix_text = tokenizer.decode(
-        prefix_tokens,
-        skip_special_tokens=decode_req.req.sample_params.skip_special_tokens,
-        spaces_between_special_tokens=decode_req.req.sample_params.add_spaces_between_special_tokens,
-    )
-    new_text = tokenizer.decode(
-        read_tokens,
-        skip_special_tokens=decode_req.req.sample_params.skip_special_tokens,
-        spaces_between_special_tokens=decode_req.req.sample_params.add_spaces_between_special_tokens,
-    )
+    skip_special_tokens = decode_req.req.sample_params.skip_special_tokens
+    spaces_between_special_tokens = decode_req.req.sample_params.add_spaces_between_special_tokens
+
+    prefix_key = (tuple(prefix_tokens), skip_special_tokens, spaces_between_special_tokens)
+    if getattr(decode_req, "_cached_prefix_key", None) == prefix_key:
+        prefix_text = decode_req._cached_prefix_text
+    else:
+        prefix_text = _decode_ids(tokenizer, prefix_tokens, skip_special_tokens, spaces_between_special_tokens)
+        decode_req._cached_prefix_key = prefix_key
+        decode_req._cached_prefix_text = prefix_text
+
+    new_text = _decode_ids(tokenizer, read_tokens, skip_special_tokens, spaces_between_special_tokens)
     if len(new_text) > len(prefix_text) and not new_text.endswith("\ufffd"):
         new_text = new_text[len(prefix_text) :]
         decode_req.prefix_offset = decode_req.read_offset
         decode_req.read_offset = len(decode_req.output_ids) + decode_req.input_len
+        decode_req._cached_prefix_key = None
+        decode_req._cached_prefix_text = None
         return new_text
     else:
         return ""

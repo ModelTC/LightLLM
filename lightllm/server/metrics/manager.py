@@ -79,6 +79,8 @@ class MetricServer(rpyc.Service):
 
 
 class MetricClient(threading.Thread):
+    QUEUE_FULL_WARN_INTERVAL_S = 60.0
+
     def __init__(self, port):
         super().__init__()
         self.port = port
@@ -97,6 +99,9 @@ class MetricClient(threading.Thread):
         self._generate_latest = async_wrap(self.conn.root.generate_latest)
 
         self.task_queue = queue.Queue(maxsize=4096)
+        self._queue_full_lock = threading.Lock()
+        self._queue_full_dropped = 0
+        self._queue_full_last_warn_ts = -float("inf")
         self.daemon = True
         self.start()
 
@@ -135,8 +140,17 @@ class MetricClient(threading.Thread):
     def _append_task(self, task_func):
         try:
             self.task_queue.put_nowait(task_func)
-        except queue.Full as e:
-            logger.warning(f"monitor task queue is full, error {str(e)}")
+        except queue.Full:
+            now = time.monotonic()
+            dropped = 0
+            with self._queue_full_lock:
+                self._queue_full_dropped += 1
+                if now - self._queue_full_last_warn_ts >= self.QUEUE_FULL_WARN_INTERVAL_S:
+                    dropped = self._queue_full_dropped
+                    self._queue_full_dropped = 0
+                    self._queue_full_last_warn_ts = now
+            if dropped:
+                logger.warning(f"monitor task queue is full, dropped {dropped} metric updates")
         return
 
     def run(self):

@@ -34,18 +34,29 @@ class BaseKVMoveManager:
         self.ret_obj_queue = queue.Queue()
 
         self.kv_trans_processes: List[KVTransProcess] = [None] * self.node_world_size
-        for device_id in range(self.node_world_size):
-            trans_process = KVTransProcess()
-            self.kv_trans_processes[device_id] = trans_process
-            assert trans_process.init_all(
-                device_id=device_id,
-                manager=self,
-                start_func=start_trans_process_func,
-            )
+        try:
+            for device_id in range(self.node_world_size):
+                trans_process = KVTransProcess()
+                self.kv_trans_processes[device_id] = trans_process
+                if not trans_process.start_process(
+                    device_id=device_id,
+                    manager=self,
+                    start_func=start_trans_process_func,
+                ):
+                    raise RuntimeError(f"KV trans process for device {device_id} failed to start")
 
-        for trans_process in self.kv_trans_processes:
-            if not trans_process.wait_until_ready():
-                raise RuntimeError(f"KV trans module for device {trans_process.device_id} failed to initialize")
+            for trans_process in self.kv_trans_processes:
+                if not trans_process.wait_init():
+                    raise RuntimeError(f"KV trans process for device {trans_process.device_id} failed to initialize")
+
+            for trans_process in self.kv_trans_processes:
+                if not trans_process.wait_until_ready():
+                    raise RuntimeError(f"KV trans module for device {trans_process.device_id} failed to initialize")
+        except BaseException:
+            for trans_process in self.kv_trans_processes:
+                if trans_process is not None:
+                    trans_process.killself()
+            raise
 
         for trans_process in self.kv_trans_processes:
             threading.Thread(target=self.task_ret_handle_loop, args=(trans_process,), daemon=True).start()

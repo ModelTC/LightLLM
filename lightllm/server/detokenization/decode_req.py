@@ -20,6 +20,8 @@ class DecodeReq:
 
         self.req = req
         self.input_len = self.req.input_len
+        self._cached_prefix_key = None
+        self._cached_prefix_text = None
 
     def need_detoken(self):
         return len(self.output_ids) < self.req.candetoken_out_len

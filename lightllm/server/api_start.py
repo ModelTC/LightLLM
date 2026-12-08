@@ -456,61 +456,36 @@ def _launch_subprocesses(args: StartArgs):
             start_args=[(args,)],
         )
 
+    parallel_start_funcs = []
+    parallel_start_args = []
+
     if not args.disable_vision:
         if not args.visual_use_proxy_mode:
             from .visualserver.manager import start_visual_process
-
-            process_manager.start_submodule_processes(
-                start_funcs=[
-                    start_visual_process,
-                ],
-                start_args=[
-                    (args,),
-                ],
-            )
         else:
             from .visualserver.proxy_manager import start_visual_process
 
-            process_manager.start_submodule_processes(
-                start_funcs=[
-                    start_visual_process,
-                ],
-                start_args=[
-                    (args,),
-                ],
-            )
+        parallel_start_funcs.append(start_visual_process)
+        parallel_start_args.append((args,))
 
     if not args.disable_audio:
         from .audioserver.manager import start_audio_process
 
-        process_manager.start_submodule_processes(
-            start_funcs=[
-                start_audio_process,
-            ],
-            start_args=[
-                (args,),
-            ],
-        )
+        parallel_start_funcs.append(start_audio_process)
+        parallel_start_args.append((args,))
 
     if args.enable_cpu_cache:
         from .multi_level_kv_cache.manager import start_multi_level_kv_cache_manager
 
-        process_manager.start_submodule_processes(
-            start_funcs=[
-                start_multi_level_kv_cache_manager,
-            ],
-            start_args=[(args,)],
-        )
+        parallel_start_funcs.append(start_multi_level_kv_cache_manager)
+        parallel_start_args.append((args,))
+
+    parallel_start_funcs.extend([start_metric_manager, start_req_id_generator_server])
+    parallel_start_args.extend([(args,), (args,)])
 
     process_manager.start_submodule_processes(
-        start_funcs=[
-            start_metric_manager,
-        ],
-        start_args=[(args,)],
-    )
-    process_manager.start_submodule_processes(
-        start_funcs=[start_req_id_generator_server],
-        start_args=[(args,)],
+        start_funcs=parallel_start_funcs,
+        start_args=parallel_start_args,
     )
 
     if args.run_mode in ("prefill", "decode"):

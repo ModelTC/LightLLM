@@ -439,4 +439,4 @@ def test_build_prompt_forwards_response_format_and_starts_in_tool_calls_preservi
     assert "## Response Format:" in prompt
     assert '{"type": "json_object"}' in prompt
     assert prompt.endswith("<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n")
-    assert observed_tid
+    assert observed_tid and observed_tid[0] != main_tid

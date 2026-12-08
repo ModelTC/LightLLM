@@ -2,6 +2,143 @@ import copy
 import importlib.util
 import json
 import os
+import re
+from typing import Iterable, List, Optional, Tuple
+
+
+class SegmentedPrompt(str):
+    """A prompt string paired with explicit character spans of template-emitted special tokens.
+
+    Inherits from ``str`` so every downstream consumer (prefix tree routing, length
+    checks, logging, stop-sequence matching, unit tests) sees a regular string, while
+    ``DeepSeekV4Tokenizer.encode`` can encode plain regions in parallel without the
+    added vocabulary.
+    """
+
+    special_ranges: Tuple[Tuple[int, int], ...]
+
+    def __new__(cls, text: str, special_ranges: Iterable[Tuple[int, int]] = ()):
+        obj = super().__new__(cls, text)
+        obj.special_ranges = tuple(special_ranges)
+        return obj
+
+    def __reduce__(self):
+        return (_reconstruct_segmented_prompt, (str(self), self.special_ranges))
+
+
+def _reconstruct_segmented_prompt(text: str, special_ranges: Tuple[Tuple[int, int], ...]) -> SegmentedPrompt:
+    return SegmentedPrompt(text, special_ranges)
+
+
+_PLAIN_SUBCHUNK_CHARS = 32768
+
+
+def _is_newline_safe_pretokenizer(tok_json: dict) -> bool:
+    """Verify the HF tokenizer.json pre_tokenizer has DeepSeek-V4/V4.1's newline-bounded splits.
+
+    In DeepSeek-V4/V4.1's Split + ByteLevel(add_prefix_space=False) pipeline, no regex
+    branch can cross a ``\\n`` that is followed by a non-blank line (optional spaces/tabs
+    then a non-whitespace char), so sub-chunking large plain regions at those boundaries
+    is provably bit-exact with single-buffer encoding.
+    """
+    if tok_json.get("normalizer") not in (None, {"type": "Sequence", "normalizers": []}):
+        return False
+    pre = tok_json.get("pre_tokenizer") or {}
+    if pre.get("type") != "Sequence":
+        return False
+    steps = pre.get("pretokenizers") or []
+    if not steps:
+        return False
+    last = steps[-1]
+    if last.get("type") != "ByteLevel" or last.get("add_prefix_space", False) or last.get("use_regex", False):
+        return False
+    for step in steps[:-1]:
+        if step.get("type") != "Split" or step.get("behavior") != "Isolated" or step.get("invert", False):
+            return False
+    if len(steps) != 4:
+        return False
+    regex3 = (steps[2].get("pattern") or {}).get("Regex", "")
+    # tokenizer.json may store \r/\n either as literal CR/LF or as regex escapes \\r/\\n.
+    has_word_branch = (
+        r"[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+" in regex3
+        or "[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+" in regex3
+    )
+    has_newline_branch = r"\s*[\r\n]+" in regex3 or "\\s*[\r\n]+" in regex3
+    return has_word_branch and has_newline_branch
+
+
+def _build_added_tokens_regex(added_tokens: List[dict]) -> Optional[re.Pattern]:
+    """Build a compact prefix-trie regex for exact leftmost-longest added-token splitting."""
+    if not added_tokens:
+        return None
+    words = []
+    for item in added_tokens:
+        if item.get("single_word") or item.get("lstrip") or item.get("rstrip"):
+            return None
+        content = item.get("content")
+        if content:
+            words.append(content)
+    if not words:
+        return None
+
+    trie: dict = {}
+    for w in words:
+        node = trie
+        for ch in w:
+            node = node.setdefault(ch, {})
+        node[""] = True
+
+    def _emit(node: dict) -> str:
+        is_end = "" in node
+        children = {k: v for k, v in node.items() if k != ""}
+        if not children:
+            return ""
+        parts = []
+        for ch, sub in sorted(children.items(), key=lambda kv: kv[0]):
+            prefix = re.escape(ch)
+            cur = sub
+            while "" not in cur and len(cur) == 1:
+                next_ch, next_sub = next(iter(cur.items()))
+                prefix += re.escape(next_ch)
+                cur = next_sub
+            parts.append(prefix + _emit(cur))
+        body = parts[0] if len(parts) == 1 else "(?:" + "|".join(parts) + ")"
+        # Greedy (?:...)? guarantees longest-match when one added token is a prefix of another.
+        return f"(?:{body})?" if is_end else body
+
+    return re.compile(_emit(trie))
+
+
+def _split_plain_segment_safe(text: str, chunk_chars: int = _PLAIN_SUBCHUNK_CHARS) -> List[str]:
+    """Sub-split a large plain text segment at verified non-blank-next-line ``\\n`` boundaries."""
+    n = len(text)
+    if n <= chunk_chars:
+        return [text]
+    chunks: List[str] = []
+    start = 0
+    while start < n:
+        target = start + chunk_chars
+        if target >= n:
+            chunks.append(text[start:])
+            break
+        pos = text.find("\n", target)
+        found = -1
+        while pos != -1 and pos + 1 < n:
+            # Skip horizontal whitespace on the next line; if the line has non-whitespace
+            # content (not \r/\n), \s*[\r\n]+ must terminate at pos and cannot span pos+1.
+            j = pos + 1
+            while j < n and text[j] in (" ", "\t"):
+                j += 1
+            if j < n and not text[j].isspace():
+                found = pos + 1
+                break
+            pos = text.find("\n", j)
+        if found == -1:
+            chunks.append(text[start:])
+            break
+        chunks.append(text[start:found])
+        start = found
+    return chunks
 
 
 class DeepSeekV4Tokenizer:
@@ -12,6 +149,7 @@ class DeepSeekV4Tokenizer:
     # so advertise thinking support explicitly for tokenizer_supports_force_thinking().
     supports_thinking = True
     image_token_alignment = 4
+    expects_json_tool_arguments = True
 
     def __init__(self, tokenizer, model_dir, model_config=None):
         self.tokenizer = tokenizer
@@ -21,6 +159,123 @@ class DeepSeekV4Tokenizer:
         self.image_token_id = tokenizer.convert_tokens_to_ids("<｜deepseek_image｜>") if self.has_vision else None
         self._encoding_module = None
         self._added_vocab = None
+        self._plain_tokenizer = None
+        self._plain_tokenizer_checked = False
+        self._safe_newline_split = False
+        self._added_tokens_regex: Optional[re.Pattern] = None
+        self._post_processor_adds_tokens = True
+        # Pre-build the stripped plain tokenizer at startup so the first request
+        # does not pay the one-time tokenizer.json rebuild latency.
+        self._ensure_plain_tokenizer()
+
+    def _ensure_plain_tokenizer(self):
+        if self._plain_tokenizer_checked:
+            return self._plain_tokenizer
+        self._plain_tokenizer_checked = True
+        backend = getattr(self.tokenizer, "backend_tokenizer", None)
+        if backend is None or not hasattr(backend, "to_str"):
+            return None
+        try:
+            import tokenizers as hf_tokenizers
+
+            tok_json = json.loads(backend.to_str())
+            self._safe_newline_split = _is_newline_safe_pretokenizer(tok_json)
+            added_tokens = tok_json.get("added_tokens", [])
+            if self._added_vocab is None:
+                self._added_vocab = {item["content"]: int(item["id"]) for item in added_tokens}
+            if self._safe_newline_split:
+                self._added_tokens_regex = _build_added_tokens_regex(added_tokens)
+            post_proc = tok_json.get("post_processor")
+            self._post_processor_adds_tokens = not (
+                post_proc is None or post_proc.get("type") == "ByteLevel"
+            )
+            tok_json["added_tokens"] = []
+            self._plain_tokenizer = hf_tokenizers.Tokenizer.from_str(json.dumps(tok_json))
+        except Exception:
+            self._plain_tokenizer = None
+            self._safe_newline_split = False
+            self._added_tokens_regex = None
+            self._post_processor_adds_tokens = True
+        return self._plain_tokenizer
+
+    def _can_use_parallel_str_encode(self, kwargs: dict) -> bool:
+        if not kwargs:
+            return not self._post_processor_adds_tokens
+        if len(kwargs) == 1 and "add_special_tokens" in kwargs:
+            return (not kwargs["add_special_tokens"]) or (not self._post_processor_adds_tokens)
+        return False
+
+    def _encode_ranges_parallel(
+        self, prompt: str, special_ranges: Iterable[Tuple[int, int]]
+    ) -> Optional[List[int]]:
+        plain_tok = self._ensure_plain_tokenizer()
+        if plain_tok is None:
+            return None
+        added_vocab = self.get_added_vocab()
+        plain_chunks: List[str] = []
+        chunk_counts: List[int] = []
+        special_ids: List[int] = []
+        subchunk = self._safe_newline_split
+
+        pos = 0
+        for start, end in special_ranges:
+            seg = prompt[pos:start]
+            if seg:
+                if subchunk and len(seg) > _PLAIN_SUBCHUNK_CHARS:
+                    parts = _split_plain_segment_safe(seg)
+                    plain_chunks.extend(parts)
+                    chunk_counts.append(len(parts))
+                else:
+                    plain_chunks.append(seg)
+                    chunk_counts.append(1)
+            else:
+                chunk_counts.append(0)
+            tok_id = added_vocab.get(prompt[start:end])
+            if tok_id is None:
+                return None
+            special_ids.append(tok_id)
+            pos = end
+
+        tail = prompt[pos:]
+        if tail:
+            if subchunk and len(tail) > _PLAIN_SUBCHUNK_CHARS:
+                parts = _split_plain_segment_safe(tail)
+                plain_chunks.extend(parts)
+                tail_count = len(parts)
+            else:
+                plain_chunks.append(tail)
+                tail_count = 1
+        else:
+            tail_count = 0
+
+        encodings = plain_tok.encode_batch_fast(plain_chunks, add_special_tokens=False) if plain_chunks else []
+
+        ids: List[int] = []
+        enc_idx = 0
+        for count, sp_id in zip(chunk_counts, special_ids):
+            for _ in range(count):
+                ids.extend(encodings[enc_idx].ids)
+                enc_idx += 1
+            ids.append(sp_id)
+        for _ in range(tail_count):
+            ids.extend(encodings[enc_idx].ids)
+            enc_idx += 1
+        return ids
+
+    def _encode_segmented_prompt(self, prompt: SegmentedPrompt) -> Optional[List[int]]:
+        return self._encode_ranges_parallel(prompt, prompt.special_ranges)
+
+    def _encode_plain_str_parallel(self, prompt: str) -> Optional[List[int]]:
+        if not self._safe_newline_split or len(prompt) <= _PLAIN_SUBCHUNK_CHARS:
+            return None
+        pat = self._added_tokens_regex
+        if pat is None:
+            if self.get_added_vocab():
+                return None
+            ranges: Iterable[Tuple[int, int]] = ()
+        else:
+            ranges = ((m.start(), m.end()) for m in pat.finditer(prompt))
+        return self._encode_ranges_parallel(prompt, ranges)
 
     def __getattr__(self, name):
         return getattr(self.tokenizer, name)
@@ -49,8 +304,16 @@ class DeepSeekV4Tokenizer:
         return token_num
 
     def encode(self, prompt, multimodal_params=None, **kwargs):
-        if isinstance(prompt, str):
-            origin_ids = self.tokenizer.encode(prompt, **kwargs)
+        if isinstance(prompt, SegmentedPrompt):
+            origin_ids = self._encode_segmented_prompt(prompt) if self._can_use_parallel_str_encode(kwargs) else None
+            if origin_ids is None:
+                origin_ids = self.tokenizer.encode(str(prompt), **kwargs)
+        elif isinstance(prompt, str):
+            origin_ids = (
+                self._encode_plain_str_parallel(prompt) if self._can_use_parallel_str_encode(kwargs) else None
+            )
+            if origin_ids is None:
+                origin_ids = self.tokenizer.encode(prompt, **kwargs)
         elif isinstance(prompt, list):
             origin_ids = prompt
         else:
@@ -131,7 +394,15 @@ class DeepSeekV4Tokenizer:
         msgs = conversation if conversation is not None else messages
         if msgs is None:
             raise ValueError("Either 'conversation' or 'messages' must be provided")
-        return copy.deepcopy(msgs)
+        # Shallow-copy message containers (plus mutable content_blocks / dict tool_call args)
+        # instead of copy.deepcopy over multi-MB immutable prompt strings.
+        copied_msgs = []
+        for orig_msg in msgs:
+            msg = dict(orig_msg)
+            if isinstance(msg.get("content_blocks"), list):
+                msg["content_blocks"] = list(msg["content_blocks"])
+            copied_msgs.append(msg)
+        return copied_msgs
 
     def _render_chat_template(
         self,
@@ -144,15 +415,28 @@ class DeepSeekV4Tokenizer:
         enable_thinking=None,
         **kwargs,
     ):
-        # build_prompt normalizes tool arguments to dicts. The DSML encoder needs
-        # JSON strings to encode each named argument separately.
+        # build_prompt normalizes tool arguments to dicts for Jinja templates;
+        # avoid round-tripping JSON strings and copy only mutated tool_calls dicts.
         for msg in msgs:
             if msg.get("role") == "developer":
                 msg["role"] = "system"
-            for tc in msg.get("tool_calls") or []:
-                fn = tc.get("function")
-                if isinstance(fn, dict) and isinstance(fn.get("arguments"), dict):
-                    fn["arguments"] = json.dumps(fn["arguments"], ensure_ascii=False)
+            tool_calls = msg.get("tool_calls")
+            if tool_calls:
+                needs_copy = any(
+                    isinstance(tc.get("function"), dict) and isinstance(tc["function"].get("arguments"), dict)
+                    for tc in tool_calls
+                )
+                if needs_copy:
+                    new_tcs = []
+                    for tc in tool_calls:
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), dict):
+                            tc = dict(tc)
+                            fn = dict(fn)
+                            fn["arguments"] = json.dumps(fn["arguments"], ensure_ascii=False)
+                            tc["function"] = fn
+                        new_tcs.append(tc)
+                    msg["tool_calls"] = new_tcs
 
         if tools:
             wrapped_tools = [tool if "function" in tool else {"type": "function", "function": tool} for tool in tools]
@@ -180,5 +464,5 @@ class DeepSeekV4Tokenizer:
         )
 
         if tokenize:
-            return self.tokenizer.encode(prompt, add_special_tokens=False)
+            return self.encode(prompt, add_special_tokens=False)
         return prompt

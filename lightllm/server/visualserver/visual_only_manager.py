@@ -97,11 +97,10 @@ class VisualOnlyManager(rpyc.Service):
 
         self.model_rpcs: List[List[VisualModelRpcClient]] = [[] for _ in range(self.vit_dp)]
         self.vit_attn_backend = init_vit_att_backend(index=0)
+        rpc_models = await asyncio.gather(*(start_model_process() for _ in range(self.vit_dp * self.vit_tp)))
         for dp_rank_id in range(self.vit_dp):
-            for tp_rank_id in range(self.vit_tp):
-
-                rpc_model = await start_model_process()
-                self.model_rpcs[dp_rank_id].append(rpc_model)
+            start_idx = dp_rank_id * self.vit_tp
+            self.model_rpcs[dp_rank_id].extend(rpc_models[start_idx : start_idx + self.vit_tp])
 
         init_model_ret = []
         visual_nccl_ports = get_shm_port_args().visual_nccl_ports
