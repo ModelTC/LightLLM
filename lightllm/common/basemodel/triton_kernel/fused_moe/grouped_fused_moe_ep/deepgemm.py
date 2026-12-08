@@ -310,8 +310,27 @@ def chunked_expanded_moe_forward(
     assert all_tokens > 0, "chunked_expanded_moe_forward requires non-empty input"
     assert 32768 % alignment == 0
 
+    max_chunk_rows = min(all_tokens, 32768)
+    is_autotune_warmup = Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL)
+    use_b128_psum = (
+        not is_autotune_warmup
+        and humming_gemms is None
+        and not group32
+        and not mxfp8_deepgemm
+        and expert_ends is not None
+        and all_tokens <= 65536
+        and is_sm90_gpu()
+        and HAS_DEEPGEMM
+        and (
+            hasattr(deep_gemm, "m_grouped_gemm_fp8_fp8_bf16_nt_contiguous")
+            or hasattr(deep_gemm, "m_grouped_fp8_gemm_nt_contiguous")
+        )
+    )
+    if use_b128_psum:
+        max_chunk_rows = all_tokens
+
     m_indices = None
-    if humming_gemms is None and not group32:
+    if humming_gemms is None and not group32 and not use_b128_psum:
         m_indices = torch.empty(all_tokens, device=recv_x[0].device, dtype=torch.int32)
         if expert_ends is not None:
             ep_build_m_indices(num_unaligned_recv_tokens_per_expert, m_indices, None, alignment)
@@ -338,8 +357,6 @@ def chunked_expanded_moe_forward(
             expert_alignment=alignment,
         )
 
-    max_chunk_rows = min(all_tokens, 32768)
-    is_autotune_warmup = Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL)
     gather_out = torch.empty(
         (recv_src_metadata.shape[0], hidden_size),
         dtype=hidden_dtype,
@@ -365,9 +382,11 @@ def chunked_expanded_moe_forward(
         and effective_ue8m0
         and hidden_dtype == torch.bfloat16
         and recv_x[0].dtype == torch.float8_e4m3fn
-        and alpha is None
+        and intermediate_size % block_size_k == 0
+        and (alpha is None or (limit is not None and not clamp_up_add_one))
         and is_sm90_gpu()
     )
+    expected_m_psum = max(1, all_tokens // w1.shape[0]) if use_b128_psum else None
     try:
         for chunk_index, chunk_start in enumerate(range(0, all_tokens, max_chunk_rows)):
             if is_autotune_warmup and chunk_index == 1:
@@ -402,6 +421,15 @@ def chunked_expanded_moe_forward(
                 assert expert_ends is not None, "1x32 Triton prefill requires expert_ends"
                 chunk_ends = (expert_ends - chunk_start).clamp(0, chunk_rows).to(torch.int32)
                 expanded_grouped_fp8_gemm(chunk_x, (w1, w1_scale), gemm_out_a, chunk_ends, alignment)
+            elif use_b128_psum:
+                deepgemm_grouped_fp8_nt_contiguous(
+                    chunk_x,
+                    (w1, w1_scale),
+                    gemm_out_a,
+                    expert_ends,
+                    use_psum_layout=True,
+                    expected_m_for_psum_layout=expected_m_psum,
+                )
             else:
                 deepgemm_grouped_fp8_nt_contiguous(
                     chunk_x,
@@ -465,6 +493,15 @@ def chunked_expanded_moe_forward(
             elif group32:
                 expanded_grouped_fp8_gemm(
                     (qsilu_out, qsilu_out_scale), (w2, w2_scale), gemm_out_b, chunk_ends, alignment
+                )
+            elif use_b128_psum:
+                deepgemm_grouped_fp8_nt_contiguous(
+                    (qsilu_out, qsilu_out_scale),
+                    (w2, w2_scale),
+                    gemm_out_b,
+                    expert_ends,
+                    use_psum_layout=True,
+                    expected_m_for_psum_layout=expected_m_psum,
                 )
             else:
                 deepgemm_grouped_fp8_nt_contiguous(

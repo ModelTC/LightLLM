@@ -137,13 +137,20 @@ class DpTieredCacheAwareConfig(DpCacheAwareConfig):
     long_req_penalty_sla_short: float = 1.8
     short_lane_protect_mult: float = 5.0
     short_lane_protect_bias_tokens: float = 262_144.0
+    next_step_chunk_budget: int = 8_192
+    allow_idle_short_lane_borrow: bool = False
 
     @classmethod
     def from_env(cls) -> "DpTieredCacheAwareConfig":
+        from .cache_aware import _read_bool_env
+
         defaults = cls()
         return cls(
             cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, defaults.cache_threshold),
             balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, defaults.balance_rel_threshold),
+            allow_idle_short_lane_borrow=_read_bool_env(
+                "LIGHTLLM_DP_TIERED_IDLE_SHORT_BORROW", defaults.allow_idle_short_lane_borrow
+            ),
         )
 
 
@@ -175,8 +182,19 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
         cfg = self.tiered_config
         all_dp_indexes = list(range(self.dp_size_in_node))
 
+        chunk_budget = max(1, int(cfg.next_step_chunk_budget))
         total_load_per_dp = [
             sum(getattr(req, "_dp_cache_aware_est_uncached", req.input_len) for req in queue.waiting_req_list)
+            for queue in self.inner_queues
+        ]
+        next_step_runnable_per_dp = [
+            min(
+                chunk_budget,
+                sum(
+                    min(chunk_budget, max(0, getattr(req, "_dp_cache_aware_est_uncached", req.input_len)))
+                    for req in queue.waiting_req_list
+                ),
+            )
             for queue in self.inner_queues
         ]
         long_reqs_per_dp = [
@@ -198,16 +216,23 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                 if cur_kv == 0:
                     rem = min(rem, getattr(req, "_dp_cache_aware_est_uncached", rem))
                 total_load_per_dp[dp_index] += rem
+                next_step_runnable_per_dp[dp_index] = min(chunk_budget, next_step_runnable_per_dp[dp_index] + rem)
                 req_count_per_dp[dp_index] += 1
                 free_req_slots[dp_index] -= 1
                 if rem > cfg.long_req_token_threshold:
                     long_reqs_per_dp[dp_index] += 1
+
+        pending_short_groups = sum(
+            1 for grp in reqs_waiting_for_dp_index if max(1, grp[0].input_len) <= cfg.sla_short_max_tokens
+        )
 
         for req_group in reqs_waiting_for_dp_index:
             first_req = req_group[0]
             group_size = len(req_group)
             group_load = sum(max(1, req.input_len) for req in req_group)
             prompt_tokens = max(1, first_req.input_len)
+            if prompt_tokens <= cfg.sla_short_max_tokens:
+                pending_short_groups = max(0, pending_short_groups - 1)
 
             dp_indexes = [dp for dp in all_dp_indexes if free_req_slots[dp] >= group_size] or all_dp_indexes
 
@@ -233,12 +258,30 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
 
             eff_cache_load = max(1, int(round(group_load * max(cfg.cache_min_load_floor, 1.0 - match_rate))))
 
-            best_score: Optional[Tuple[float, int]] = None
+            non_reserved_saturated = all(
+                next_step_runnable_per_dp[dp] >= chunk_budget
+                for dp in dp_indexes
+                if dp not in self.short_reserved_ranks
+            )
+            can_borrow_idle_short_lane = (
+                cfg.allow_idle_short_lane_borrow
+                and cache_dp_index is None
+                and pending_short_groups == 0
+                and non_reserved_saturated
+            )
+
+            best_score: Optional[Tuple[int, float, int]] = None
             tied_dps: List[int] = []
             for dp in dp_indexes:
                 is_cache_hit = cache_dp_index is not None and dp == cache_dp_index
                 work = float(eff_cache_load if is_cache_hit else group_load)
                 projected = float(total_load_per_dp[dp]) + work
+                is_idle_short_borrow = (
+                    can_borrow_idle_short_lane
+                    and dp in self.short_reserved_ranks
+                    and total_load_per_dp[dp] == 0
+                    and req_count_per_dp[dp] == 0
+                )
 
                 if prompt_tokens < cfg.short_tier_max_tokens:
                     if long_reqs_per_dp[dp] > 0:
@@ -249,13 +292,32 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                     if long_reqs_per_dp[dp] > 0:
                         projected *= cfg.long_req_penalty_sla_short
                 else:
-                    if dp in self.short_reserved_ranks and work > cfg.sla_short_max_tokens:
+                    if (
+                        dp in self.short_reserved_ranks
+                        and work > cfg.sla_short_max_tokens
+                        and not is_idle_short_borrow
+                    ):
                         projected = projected * cfg.short_lane_protect_mult + cfg.short_lane_protect_bias_tokens
 
                 if is_cache_hit:
                     projected /= max(1.0, cfg.balance_rel_threshold)
 
-                score = (projected, req_count_per_dp[dp])
+                # For cold arrivals only, prefer filling under-filled/idle ranks on the next
+                # 8192-token DP step (respecting short-lane protection unless idle-borrow applies).
+                if cache_dp_index is None:
+                    if (
+                        prompt_tokens > cfg.sla_short_max_tokens
+                        and dp in self.short_reserved_ranks
+                        and work > cfg.sla_short_max_tokens
+                        and not is_idle_short_borrow
+                    ):
+                        step_fill = chunk_budget + 1
+                    else:
+                        step_fill = next_step_runnable_per_dp[dp]
+                else:
+                    step_fill = 0
+
+                score = (step_fill, projected, req_count_per_dp[dp])
                 if best_score is None or score < best_score:
                     best_score = score
                     tied_dps = [dp]
@@ -274,6 +336,9 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
 
             assigned_load = eff_cache_load if selected_is_cache else group_load
             total_load_per_dp[selected_dp_index] += assigned_load
+            next_step_runnable_per_dp[selected_dp_index] = min(
+                chunk_budget, next_step_runnable_per_dp[selected_dp_index] + assigned_load
+            )
             req_count_per_dp[selected_dp_index] += group_size
             free_req_slots[selected_dp_index] -= group_size
             if assigned_load > cfg.long_req_token_threshold:

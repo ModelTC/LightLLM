@@ -292,6 +292,114 @@ class TestTieredDPAndAdaptiveChunk(unittest.TestCase):
         self.assertIsNone(plan)
         self.assertTrue(kv_exh)
 
+    def test_tiered_dp_cold_fills_next_step_and_opt_in_idle_short_borrow(self):
+        # 1. Cold arrival prefers under-filled non-reserved rank (rank 3 has 2000 < 8192)
+        #    over saturated ranks (ranks 1,2 have 10_000 >= 8192).
+        queues = _make_queues(4)
+        bal = DpTieredCacheAwareBalancer(4, queues, run_mode="prefill")
+        queues[0].waiting_req_list.append(_make_req("s0", 2_000, dp=0))
+        queues[1].waiting_req_list.append(_make_req("l1", 10_000, dp=1))
+        queues[2].waiting_req_list.append(_make_req("l2", 10_000, dp=2))
+        queues[3].waiting_req_list.append(_make_req("p3", 2_000, dp=3))
+        cold_med = _make_req("cold_med", 40_000)
+        bal.assign_reqs_to_dp(None, [[cold_med]])
+        self.assertEqual(cold_med.sample_params.suggested_dp_index, 3)
+
+        # 2. Opt-in LIGHTLLM_DP_TIERED_IDLE_SHORT_BORROW=1 lets idle rank 0 borrow cold long
+        #    work when non-reserved ranks are saturated AND no short request is waiting.
+        os.environ["LIGHTLLM_DP_TIERED_IDLE_SHORT_BORROW"] = "1"
+        try:
+            q_borrow = _make_queues(4)
+            bal_b = DpTieredCacheAwareBalancer(4, q_borrow, run_mode="prefill")
+            self.assertTrue(bal_b.tiered_config.allow_idle_short_lane_borrow)
+            for dp in (1, 2, 3):
+                q_borrow[dp].waiting_req_list.append(_make_req(f"sat_{dp}", 16_000, dp=dp))
+
+            # If a short request is also waiting in the same arrival batch, rank 0 stays protected!
+            long_a = _make_req("long_a", 128_000)
+            short_b = _make_req("short_b", 2_000)
+            bal_b.assign_reqs_to_dp(None, [[long_a], [short_b]])
+            self.assertNotEqual(long_a.sample_params.suggested_dp_index, 0)
+            self.assertEqual(short_b.sample_params.suggested_dp_index, 0)
+
+            # With rank 0 idle and NO short request waiting, rank 0 borrows the cold long request!
+            q_borrow[0].waiting_req_list.clear()
+            long_c = _make_req("long_c", 128_000)
+            bal_b.assign_reqs_to_dp(None, [[long_c]])
+            self.assertEqual(long_c.sample_params.suggested_dp_index, 0)
+        finally:
+            os.environ.pop("LIGHTLLM_DP_TIERED_IDLE_SHORT_BORROW", None)
+
+    def test_step927_b128_moe_psum_and_fused_activation_gating(self):
+        import torch
+        from unittest.mock import patch
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import deepgemm as dg_mod
+
+        all_tokens = 256
+        local_e, hidden, inter, blk = 2, 256, 256, 128
+        recv_x = (
+            torch.zeros((all_tokens, hidden), dtype=torch.float8_e4m3fn),
+            torch.ones((all_tokens, hidden // blk), dtype=torch.float32),
+        )
+        recv_w = torch.ones((all_tokens,), dtype=torch.float32)
+        recv_meta = torch.zeros((4, 8), dtype=torch.int32)
+        w1 = torch.zeros((local_e, 2 * inter, hidden), dtype=torch.float8_e4m3fn)
+        w1_s = torch.ones((local_e, (2 * inter) // blk, hidden // blk), dtype=torch.float32)
+        w2 = torch.zeros((local_e, hidden, inter), dtype=torch.float8_e4m3fn)
+        w2_s = torch.ones((local_e, hidden // blk, inter // blk), dtype=torch.float32)
+        unaligned = torch.tensor([100, 100], dtype=torch.int32)
+        expert_ends = torch.tensor([100, 228], dtype=torch.int32)
+
+        gemm_calls = []
+        fused_calls = []
+
+        def _fake_gemm(inp, w, out, m_idx, use_psum_layout=False, expected_m_for_psum_layout=None):
+            gemm_calls.append((use_psum_layout, expected_m_for_psum_layout, out.shape[0]))
+            out.zero_()
+
+        def _fake_fused(input, group_size, dtype, limit=None, alpha=None, use_ue8m0_scales=True, **kw):
+            fused_calls.append((alpha, limit, group_size))
+            return (
+                torch.zeros((input.shape[0], inter), dtype=dtype),
+                torch.ones((input.shape[0], inter // group_size), dtype=torch.float32),
+            )
+
+        with (
+            patch.object(dg_mod, "is_sm90_gpu", return_value=True),
+            patch.object(dg_mod, "is_hopper", return_value=True),
+            patch.object(dg_mod, "get_mk_alignment_for_contiguous_layout", return_value=128),
+            patch.object(dg_mod, "ep_build_m_indices", side_effect=AssertionError("should skip m_indices in psum")),
+            patch.object(dg_mod, "ep_zero_padding"),
+            patch.object(dg_mod, "ep_gather_chunk"),
+            patch.object(dg_mod, "ep_compact_metadata"),
+            patch.object(dg_mod, "deepgemm_grouped_fp8_nt_contiguous", side_effect=_fake_gemm),
+            patch.object(dg_mod, "silu_and_mul_quant_fp8", side_effect=_fake_fused),
+            patch.object(dg_mod, "silu_and_mul_fwd", side_effect=AssertionError("should use fused silu+quant")),
+            patch.object(dg_mod.deep_gemm, "m_grouped_gemm_fp8_fp8_bf16_nt_contiguous", object(), create=True),
+        ):
+            dg_mod.chunked_expanded_moe_forward(
+                num_recv_tokens_per_expert_list=[128, 128],
+                num_unaligned_recv_tokens_per_expert=unaligned,
+                recv_x=recv_x,
+                recv_topk_weights=recv_w,
+                recv_src_metadata=recv_meta,
+                w1=w1,
+                w1_scale=w1_s,
+                w2=w2,
+                w2_scale=w2_s,
+                block_size_k=blk,
+                hidden_dtype=torch.bfloat16,
+                alpha=1.0,
+                limit=10.0,
+                clamp_up_add_one=False,
+                expert_ends=expert_ends,
+                use_ue8m0_scales=True,
+            )
+
+        self.assertEqual(len(gemm_calls), 2)
+        self.assertTrue(all(c[0] is True and c[1] == 128 and c[2] == 256 for c in gemm_calls))
+        self.assertEqual(fused_calls, [(1.0, 10.0, 128)])
+
 
 if __name__ == "__main__":
     unittest.main()
