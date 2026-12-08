@@ -1,4 +1,4 @@
-"""FlashInfer MLA: ragged prefill over expanded keys and values, paged decode over the latent cache."""
+"""FlashInfer MLA decode。读分页的 latent cache，每个请求一行 query。"""
 
 from __future__ import annotations
 
@@ -16,31 +16,25 @@ from lightllm.common.attention.backend import (
     PrefillAttentionBackend,
 )
 from .. import configure_flashinfer_jit_arch
-from . import (
-    MLADecodeAttConfig,
-    MLADecodeAttInputs,
-    MLAPrefillAttConfig,
-    MLAPrefillAttInputs,
-    expand_mla_keys,
-)
+from . import MLADecodeAttConfig, MLADecodeAttInputs, MLAPrefillAttConfig, MLAPrefillAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
     from flashinfer.mla import BatchMLAPagedAttentionWrapper
     from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
 
-# FlashInfer MLA's workspace has a fixed size, separate from the GQA one (--flashinfer_workspace_size).
+# FlashInfer MLA 的 workspace 大小固定，和 GQA 的 --flashinfer_workspace_size 分开。
 
 _WORKSPACE_BYTES = 256 * 1024 * 1024
 
 
 @dataclass(frozen=True)
 class FlashInferMLADecodeMetadata:
-    """A planned paged MLA wrapper with one query row per request; page index p addresses cache slots
-    [p * page_size, (p + 1) * page_size)."""
+    """已经 plan 好的分页 MLA wrapper。每个请求一行 query。"""
 
+    # 这一步的分页 MLA wrapper。页号 p 对应 cache 槽 [p * infer_page_size, (p + 1) * infer_page_size)。
     wrapper: "BatchMLAPagedAttentionWrapper"
-    # Page size the kernel reads. The allocated cache page is backend.page_size.
+    # kernel 读 cache 用的页大小。外部分配页是 backend.page_size。
     infer_page_size: int
 
 
@@ -55,7 +49,7 @@ class FlashInferMLADecodeBackend(
         att_config: MLADecodeAttConfig,
         build_info: AttentionBuildInfo,
     ) -> None:
-        """Decode page indices are a prefix of the reused buffer, sized to the decode row capacity."""
+        """decode 的页号是复用缓冲的前缀，长度按 decode 行容量计算。"""
         super().__init__(
             role=role,
             microbatch_index=microbatch_index,
@@ -75,16 +69,16 @@ class FlashInferMLADecodeBackend(
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
-        """One workspace. Overlap's other microbatch reuses it after reset, so it is not added again."""
+        """一份 workspace。overlap 的另一个 microbatch 在 reset 之后复用它，所以不再另算一份。"""
         configure_flashinfer_jit_arch()
         return _WORKSPACE_BYTES
 
     def get_reused_buffer_bytes(self) -> int:
-        """Bytes of this microbatch's page-index cut."""
+        """这个 microbatch 的页号切段占用的字节数。"""
         return self.max_decode_rows * self.max_pages_per_request * torch.int32.itemsize
 
     def _fixed_page_indices(self, infer_state: InferStateInfo) -> torch.Tensor:
-        """This step's page indices, a prefix of the decode-row buffer viewed as int32."""
+        """这一步的页号。decode 行缓冲按 int32 查看后的前缀。"""
         stride = self.max_decode_rows * self.max_pages_per_request
         capacity = infer_state.batch_size * self.max_pages_per_request
         assert (
@@ -95,16 +89,14 @@ class FlashInferMLADecodeBackend(
 
     # --- 每步 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashInferMLADecodeMetadata:
-        """Plan the step's wrapper; every query row is its own request.
+        """给这一步的 wrapper 做 plan。每一行 query 是自己的请求。
 
-        A CUDA graph step keeps one wrapper per batch size. The other microbatch is another instance.
-        The first build plans it on the host. Replays copy this step's indptr into the buffers that
-        wrapper captured, then
-        refill its plan tables on the GPU.
+        CUDA graph 步按 batch 大小保留一个 wrapper。另一个 microbatch 是另一个实例。
+        第一次在 host 上 plan。回放时把这一步的 indptr 拷进 wrapper 捕获的缓冲，再在 GPU 上重填 plan 表。
         """
         from lightllm.common.basemodel.infer_struct import GraphMode
 
-        # The other microbatch runs later on the same stream, so it reuses this workspace.
+        # 另一个 microbatch 稍后在同一条 stream 上跑，所以复用这份 workspace。
         infer_state.attention_backend_manager.reset_scratch()
         workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())
         import flashinfer
@@ -120,7 +112,7 @@ class FlashInferMLADecodeBackend(
 
         config, infer_page_size = self.att_config, self.infer_page_size
         device = infer_state.b_seq_len.device
-        # A partial final page still counts as one page.
+        # 最后不满一页也算一页。
         b_page_len = (infer_state.b_seq_len + (infer_page_size - 1)) // infer_page_size
         page_indptr, _ = gen_cumsum_pad0_tensor(b_page_len, b_page_len)
         kv_indices = self._fixed_page_indices(infer_state)
@@ -143,7 +135,7 @@ class FlashInferMLADecodeBackend(
         )
         wrapper = captured[0] if captured is not None else None
         if wrapper is not None:
-            # Prefer the GPU-generated split plan for long decode; exact non-split for short decode.
+            # 长 decode 优先用 GPU 生成的分段 plan；短 decode 用精确的非分段 plan。
             fill_mla_decode_plan_for_cuda_graph(
                 decode_wrapper=wrapper,
                 kv_page_indptr=page_indptr,
@@ -170,7 +162,7 @@ class FlashInferMLADecodeBackend(
             config.kv_lora_rank,
             config.qk_rope_head_dim,
             infer_page_size,
-            # Each row is its own request, so causality across a request's rows comes from the lengths.
+            # 每一行是自己的请求，行与行之间的因果由长度给出。
             False,
             config.softmax_scale,
             config.dtype,
@@ -189,7 +181,7 @@ class FlashInferMLADecodeBackend(
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Fill and return out with q_nope's shape; the planned workspace holds the scratch."""
+        """把结果写入 out 并返回。out 与 q_nope 同形状。临时存储放在已经 plan 好的 workspace 里。"""
         config = self.att_config
         kv, rank, infer_page_size = (
             att_inputs.kv_cache,
@@ -211,14 +203,14 @@ class FlashInferMLADecodeBackend(
     def check_att_config_supported(
         cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        # Each query row reads its own request prefix, which is causal across a request's rows.
+        # 每一行 query 只读自己请求的前缀，一个请求的多行之间是因果的。
         if not att_config.causal:
             raise NotImplementedError("FlashInfer MLA decode supports only causal attention")
 
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Run one query row of this AttConfig through FlashInfer paged MLA decode."""
+        """用这份 AttConfig 跑一行 query 的 FlashInfer 分页 MLA decode。"""
         configure_flashinfer_jit_arch()
         import flashinfer
 
@@ -253,7 +245,7 @@ class FlashInferMLADecodeBackend(
             rank,
             rope,
             page_size,
-            # Each row is its own request, so causality across a request's rows comes from the lengths.
+            # 每一行是自己的请求，行与行之间的因果由长度给出。
             False,
             att_config.softmax_scale,
             att_config.dtype,

@@ -1,4 +1,4 @@
-"""Triton MLA: prefill over expanded keys and values, decode over the latent cache with a split schedule."""
+"""Triton MLA decode。读 latent cache，按分段 schedule 计算。"""
 
 from __future__ import annotations
 
@@ -12,13 +12,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from . import (
-    MLADecodeAttConfig,
-    MLADecodeAttInputs,
-    MLAPrefillAttConfig,
-    MLAPrefillAttInputs,
-    expand_mla_keys,
-)
+from . import MLADecodeAttConfig, MLADecodeAttInputs, MLAPrefillAttConfig, MLAPrefillAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -29,14 +23,15 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class TritonMLADecodeMetadata:
-    """At decode, request i reads physical slots req_to_token_indexs[b_req_idx[i], :b_seq_len[i]].
+    """decode 这一步要读的物理槽和分段 schedule。"""
 
-    The split schedule was built for the AttConfig's head count, latent/rotary dims and dtype.
-    """
-
+    # 请求编号到物理 token 槽的表。请求 i 读 req_to_token_indexs[b_req_idx[i], :b_seq_len[i]]。
     req_to_token_indexs: torch.Tensor
+    # 这一步每个 decode 行对应的请求编号，形状 [batch]。
     b_req_idx: torch.Tensor
+    # 每个请求已经写入的 kv 长度，形状 [batch]。
     b_seq_len: torch.Tensor
+    # 按本配置的头数、latent、旋转维度和 dtype 做好的分段计划。
     schedule: "MLADecodeSchedule"
 
 
@@ -60,11 +55,10 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonMLADecodeMetadata:
-        """Compute the split schedule from the current b_seq_len, shared by every layer of the step.
+        """按当前 b_seq_len 算分段 schedule，这一步的各层共用。
 
-        A CUDA graph step reuses one schedule per batch size and rewrites it in place, so
-        captured kernels read the replayed lengths' splits. Its kernel config is chosen from the graph
-        capacity, so capture and replay agree; eager steps use the average length.
+        CUDA graph 步按 batch 大小复用一份 schedule，并原地改写，让捕获的 kernel 读到回放长度的分段。
+        kernel 配置按 graph 容量选取，捕获和回放一致；eager 步用平均长度。
         """
         from lightllm.common.attention.kernels.mla.decode.gqa_flash_decoding import (
             plan_mla_decode_schedule,
@@ -113,9 +107,9 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Fill and return out with q_nope's [requests, num_heads, kv_lora_rank] shape, dtype and device.
+        """把结果写入 out 并返回。out 与 q_nope 的形状 [requests, num_heads, kv_lora_rank]、dtype、device 相同。
 
-        Inputs and cache are read-only. out has unit last stride and must not overlap them.
+        输入和 cache 只读。out 的最后一维步长为 1，并且不能和它们重叠。
         """
         from lightllm.common.attention.kernels.mla.decode.gqa_flash_decoding import (
             gqa_token_decode_attention_flash_decoding,
@@ -151,6 +145,6 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
     def check_att_config_supported(
         cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        # Each query row reads its own request prefix, which is causal across a request's rows.
+        # 每一行 query 只读自己请求的前缀，一个请求的多行之间是因果的。
         if not att_config.causal:
             raise NotImplementedError("Triton MLA decode supports only causal attention")

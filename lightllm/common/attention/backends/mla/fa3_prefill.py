@@ -1,4 +1,4 @@
-"""FA3 MLA. Decode reuses the FA3 GQA decode state: its row grouping and page table are the same."""
+"""FA3 MLA prefill。key 按头展开后走 varlen attention。decode 复用 FA3 GQA decode 的行分组和页表。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from dataclasses import dataclass
 import torch
 
 from lightllm.common.attention.backend import AttentionBuildInfo, PrefillAttentionBackend
-from . import MLAPrefillAttConfig, MLAPrefillAttInputs, expand_mla_keys
+from . import MLAPrefillAttConfig, MLAPrefillAttInputs
+from .utils import expand_mla_keys
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -17,11 +18,15 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class FA3MLAPrefillMetadata:
-    """int32 cumulative query and kv offsets of the step's packed, expanded keys and values."""
+    """这一步打包、展开后的 query 和 kv 的 int32 累积偏移。"""
 
+    # query 的 int32 累积起点，形状 [batch + 1]。
     b1_cu_q_seq_len: torch.Tensor
+    # kv 的 int32 累积起点，形状 [batch + 1]。
     b1_cu_kv_seq_len: torch.Tensor
+    # 这一步最长的 query。
     max_q_seq_len: int
+    # 这一步最长的 kv。
     max_kv_seq_len: int
 
 
@@ -53,9 +58,9 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Fill and return out [query_tokens, num_heads, v_head_dim]; keys are expanded into alloc_func scratch.
+        """把结果写入 out 并返回。out 形状 [query_tokens, num_heads, v_head_dim]，key 展开到 alloc_func 的临时存储。
 
-        FA3 aligns the causal mask to each request's last key, so cached prefixes stay visible.
+        FA3 把因果 mask 对齐到每个请求的最后一个 key，所以已缓存的前缀仍然可见。
         """
         from lightllm.utils.sgl_utils import flash_attn_varlen_func
 
@@ -80,7 +85,7 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
     def check_runtime_available(
         cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        """Run one request of this AttConfig through FA3 MLA prefill."""
+        """用这份 AttConfig 跑一个请求的 FA3 MLA prefill。"""
         from lightllm.utils.sgl_utils import flash_attn_varlen_func
 
         tokens = 4

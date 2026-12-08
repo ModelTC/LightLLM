@@ -7,20 +7,25 @@ from .. import require_positive
 
 @dataclass(frozen=True)
 class MLAPrefillAttConfig:
-    """Static configuration of MLA prefill over expanded (non-absorbed) keys and values.
+    """MLA prefill 的静态配置。query 和 key 先展开，不走吸收后的低秩形式。
 
-    Head counts are per rank. Queries and keys have qk_nope_head_dim + qk_rope_head_dim
-    channels; values and outputs have v_head_dim. Prefill and decode have separate AttConfigs
-    because they see different projections of the same model layer. causal=False lets the queries of
-    one request see all of its keys, as block-drafting models need.
+    头数按本 rank 计。prefill 和 decode 看到同一层的不同投影，所以各有一份 AttConfig。
     """
 
+    # 本 rank 的 query 头数。key、value 与 query 头数相同。
     num_heads: int
+    # query、key 里不做旋转的通道数。
     qk_nope_head_dim: int
+    # query、key 里做旋转的通道数。
     qk_rope_head_dim: int
+    # value 和输出的通道数。
     v_head_dim: int
+    # softmax 的缩放系数。
     softmax_scale: float
+    # 这一路 attention 的计算 dtype。
     dtype: torch.dtype
+    # 为真时，每条 query 只能看到自己位置及之前的 key。
+    # 为假时，一个请求的 query 能看到自己的全部 key，block draft 模型在块内就是这样。
     causal: bool = True
 
     def __post_init__(self) -> None:
@@ -29,45 +34,37 @@ class MLAPrefillAttConfig:
 
 @dataclass(frozen=True)
 class MLAPrefillAttInputs:
-    """Projected keys and values for one MLA prefill, in request order, including cached prefixes.
+    """一次 MLA prefill 的投影。按请求顺序排列，包含已经缓存的前缀。"""
 
-    q is [query_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]. k_nope is
-    [kv_tokens, num_heads, qk_nope_head_dim], k_rope is [kv_tokens, 1, qk_rope_head_dim]
-    and v is [kv_tokens, num_heads, v_head_dim].
-    """
-
+    # query，形状 [query_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]。
     q: torch.Tensor
+    # 不做旋转的 key，形状 [kv_tokens, num_heads, qk_nope_head_dim]。
     k_nope: torch.Tensor
+    # 各头共用的旋转 key，形状 [kv_tokens, 1, qk_rope_head_dim]。
     k_rope: torch.Tensor
+    # value，形状 [kv_tokens, num_heads, v_head_dim]。
     v: torch.Tensor
-
-
-def expand_mla_keys(att_inputs: MLAPrefillAttInputs, alloc_func) -> torch.Tensor:
-    """Return the keys of a prefill as [kv_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]: each
-    head's k_nope followed by the rotary part all heads share, in alloc_func scratch."""
-    q, k_nope = att_inputs.q, att_inputs.k_nope
-    tokens, heads, nope_dim = k_nope.shape
-    k = alloc_func((tokens, heads, q.shape[-1]), dtype=q.dtype, device=q.device)
-    k[:, :, :nope_dim].copy_(k_nope)
-    k[:, :, nope_dim:].copy_(att_inputs.k_rope.expand(-1, heads, -1))
-    return k
 
 
 @dataclass(frozen=True)
 class MLADecodeAttConfig:
-    """Static configuration of MLA decode over the compressed latent cache.
+    """MLA decode 的静态配置。attention 读压缩后的 latent cache。
 
-    Head counts are per rank. The absorbed query has kv_lora_rank latent channels plus
-    qk_rope_head_dim rotary channels, matching each cache row. causal applies when speculative
-    decoding gives a request several query rows (see AttentionBuildInfo.max_decode_rows_per_request).
-    causal=False lets those rows see all of the request's keys, as block-drafting models need.
+    头数按本 rank 计。吸收后的 query 与每一行 cache 对齐：前面是 latent 通道，后面是旋转通道。
     """
 
+    # 本 rank 的 query 头数。
     num_heads: int
+    # 吸收后 query 和 cache 行里的 latent 通道数。
     kv_lora_rank: int
+    # 吸收后 query 和 cache 行里的旋转通道数。
     qk_rope_head_dim: int
+    # softmax 的缩放系数。
     softmax_scale: float
+    # 这一路 attention 的计算 dtype。
     dtype: torch.dtype
+    # 投机解码一个请求有多行 query 时是否因果，行数见 AttentionBuildInfo.max_decode_rows_per_request。
+    # 为假时，这些行能看到该请求的全部 key，block draft 模型就是这样。
     causal: bool = True
 
     def __post_init__(self) -> None:
@@ -76,14 +73,11 @@ class MLADecodeAttConfig:
 
 @dataclass(frozen=True)
 class MLADecodeAttInputs:
-    """Absorbed query rows, split into latent and rotary components.
+    """吸收后的 query 行，拆成 latent 和旋转两部分。cache 归调用方所有，包含每个请求的当前 token。"""
 
-    q_nope is [rows, num_heads, kv_lora_rank] and q_rope is [rows, num_heads,
-    qk_rope_head_dim]. kv_cache is a borrowed [physical_slots, 1, kv_lora_rank +
-    qk_rope_head_dim] cache whose latent prefix supplies both K and V. The cache includes
-    the current token for each request.
-    """
-
+    # latent query，形状 [rows, num_heads, kv_lora_rank]。
     q_nope: torch.Tensor
+    # 旋转 query，形状 [rows, num_heads, qk_rope_head_dim]。
     q_rope: torch.Tensor
+    # 借来的 cache，形状 [physical_slots, 1, kv_lora_rank + qk_rope_head_dim]。每行前面的 latent 同时作为 K 和 V。
     kv_cache: torch.Tensor

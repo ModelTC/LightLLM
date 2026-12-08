@@ -1,4 +1,4 @@
-"""Triton MLA: prefill over expanded keys and values, decode over the latent cache with a split schedule."""
+"""Triton MLA prefill。query 和 key 先展开。"""
 
 from __future__ import annotations
 
@@ -12,13 +12,8 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from . import (
-    MLADecodeAttConfig,
-    MLADecodeAttInputs,
-    MLAPrefillAttConfig,
-    MLAPrefillAttInputs,
-    expand_mla_keys,
-)
+from . import MLADecodeAttConfig, MLADecodeAttInputs, MLAPrefillAttConfig, MLAPrefillAttInputs
+from .utils import expand_mla_keys
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -29,14 +24,17 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class TritonMLAPrefillMetadata:
-    """Packed prefill: request i's queries start at b_q_start_loc[i], its keys and values at
-    b1_cu_kv_seq_len[i], and b_ready_cache_len[i] of its b_seq_len[i] keys were cached before the step.
-    """
+    """打包后的 prefill。请求 i 的 query 从 b_q_start_loc[i] 开始，key 和 value 从 b1_cu_kv_seq_len[i] 开始。"""
 
+    # 请求 i 的 query 起点，形状 [batch]。
     b_q_start_loc: torch.Tensor
+    # kv 的 int32 累积起点，形状 [batch + 1]。
     b1_cu_kv_seq_len: torch.Tensor
+    # 请求 i 这一步的 kv 长度，形状 [batch]。其中已缓存的部分见 b_ready_cache_len。
     b_seq_len: torch.Tensor
+    # 请求 i 在这一步之前已经缓存的 key 数，形状 [batch]。
     b_ready_cache_len: torch.Tensor
+    # 这一步最长的 query。
     max_q_seq_len: int
 
 
@@ -62,9 +60,9 @@ class TritonMLAPrefillBackend(
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Write causal attention to out [query_tokens, num_heads, v_head_dim] and return it.
+        """把因果 attention 写入 out 并返回。out 形状 [query_tokens, num_heads, v_head_dim]。
 
-        Operands share dtype/device and have unit last stride. out must be disjoint from att_inputs.
+        各输入的 dtype、device 相同，最后一维步长为 1。out 不能和 att_inputs 重叠。
         """
         config, q = self.att_config, att_inputs.q
         nope_dim = config.qk_nope_head_dim
@@ -75,8 +73,8 @@ class TritonMLAPrefillBackend(
         assert q.dtype == config.dtype, "q does not match the att_config"
 
         if nope_dim + config.qk_rope_head_dim == 256:
-            # 256-dim queries (GLM-4 MoE Lite: 192 nope + 64 rope) run the contiguous-KV GQA prefill
-            # kernel over keys expanded per head.
+            # query 最后一维是 256（GLM-4 MoE Lite：192 个 nope + 64 个 rope）时，
+            # 先按头展开 key，再走连续 KV 的 GQA prefill kernel。
             from lightllm.common.attention.kernels.gqa.bf16.prefill.context_flashattention_nopad import (
                 context_attention_fwd_contiguous_kv,
             )

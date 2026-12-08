@@ -1,4 +1,4 @@
-"""FlashInfer MLA: ragged prefill over expanded keys and values, paged decode over the latent cache."""
+"""FlashInfer MLA prefill。key 按头展开，走 ragged KV。"""
 
 from __future__ import annotations
 
@@ -14,20 +14,15 @@ from lightllm.common.attention.backend import (
     PrefillAttentionBackend,
 )
 from .. import configure_flashinfer_jit_arch
-from . import (
-    MLADecodeAttConfig,
-    MLADecodeAttInputs,
-    MLAPrefillAttConfig,
-    MLAPrefillAttInputs,
-    expand_mla_keys,
-)
+from . import MLADecodeAttConfig, MLADecodeAttInputs, MLAPrefillAttConfig, MLAPrefillAttInputs
+from .utils import expand_mla_keys
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
     from flashinfer.mla import BatchMLAPagedAttentionWrapper
     from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
 
-# FlashInfer MLA's workspace has a fixed size, separate from the GQA one (--flashinfer_workspace_size).
+# FlashInfer MLA 的 workspace 大小固定，和 GQA 的 --flashinfer_workspace_size 分开。
 
 _WORKSPACE_BYTES = 256 * 1024 * 1024
 
@@ -35,18 +30,18 @@ _WORKSPACE_BYTES = 256 * 1024 * 1024
 class FlashInferMLAPrefillBackend(
     PrefillAttentionBackend[MLAPrefillAttConfig, "BatchPrefillWithRaggedKVCacheWrapper", MLAPrefillAttInputs]
 ):
-    """The attention state is a causal ragged-KV wrapper planned over the step's expanded keys and values."""
+    """attention 状态是一个因果 ragged KV wrapper，按这一步展开后的 key 和 value 做 plan。"""
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
-        """One workspace. Overlap's other microbatch reuses it after reset, so it is not added again."""
+        """一份 workspace。overlap 的另一个 microbatch 在 reset 之后复用它，所以不再另算一份。"""
         configure_flashinfer_jit_arch()
         return _WORKSPACE_BYTES
 
     # --- 每步 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> "BatchPrefillWithRaggedKVCacheWrapper":
-        """Plan a fresh wrapper for the step's query and kv offsets."""
-        # The other microbatch runs later on the same stream, so it reuses this workspace.
+        """按这一步的 query 和 kv 偏移重新 plan 一个 wrapper。"""
+        # 另一个 microbatch 稍后在同一条 stream 上跑，所以复用这份 workspace。
         infer_state.attention_backend_manager.reset_scratch()
         workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())
         import flashinfer
@@ -75,7 +70,7 @@ class FlashInferMLAPrefillBackend(
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Fill and return out [query_tokens, num_heads, v_head_dim]; keys are expanded into alloc_func scratch."""
+        """把结果写入 out 并返回。out 形状 [query_tokens, num_heads, v_head_dim]，key 展开到 alloc_func 的临时存储。"""
         att_metadata.run(att_inputs.q, expand_mla_keys(att_inputs, alloc_func), att_inputs.v, out=out)
         return out
 
@@ -92,7 +87,7 @@ class FlashInferMLAPrefillBackend(
     def check_runtime_available(
         cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        """Run one request of this AttConfig through FlashInfer ragged MLA prefill."""
+        """用这份 AttConfig 跑一个请求的 FlashInfer ragged MLA prefill。"""
         configure_flashinfer_jit_arch()
         import flashinfer
 

@@ -14,13 +14,7 @@ import triton
 
 from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend
 from ..gqa.utils import dynamic_fa3_decode_rows, fixed_fa3_decode_rows, single_fa3_decode_rows
-from . import (
-    MLADecodeAttConfig,
-    MLADecodeAttInputs,
-    MLAPrefillAttConfig,
-    MLAPrefillAttInputs,
-    expand_mla_keys,
-)
+from . import MLADecodeAttConfig, MLADecodeAttInputs, MLAPrefillAttConfig, MLAPrefillAttInputs
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -61,7 +55,7 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3MLADecod
             att_config=att_config,
             build_info=build_info,
         )
-        # The latent cache is paged like an unquantized GQA cache.
+        # latent cache 的分页方式和未量化 GQA cache 一样。
         self.page_size = build_info.page_size
         raw = os.getenv("LIGHTLLM_INFER_PAGE_SIZE")
         self.infer_page_size = int(raw) if raw else self.page_size
@@ -159,7 +153,7 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3MLADecod
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Fill and return out with q_nope's shape. The rotary part is FA3's q/k and the latent part its qv/v."""
+        """把结果写入 out 并返回。out 与 q_nope 同形状。旋转部分是 FA3 的 q/k，latent 部分是它的 qv/v。"""
         from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
         config = self.att_config
@@ -192,7 +186,7 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3MLADecod
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: MLADecodeAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Run one query row of this AttConfig through FA3 MLA decode."""
+        """用这份 AttConfig 跑一行 query 的 FA3 MLA decode。"""
         from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
         page_size = build_info.page_size
