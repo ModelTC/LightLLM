@@ -279,7 +279,7 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     for item in models:
         item.attention_backend_manager = attention_backends
         item._init_engram()
-        item._init_attention()
+        item._init_att_backend()
     attention_backends.finish_backend_registration()
     attention_backends.init_shared_workspace()
     yield models

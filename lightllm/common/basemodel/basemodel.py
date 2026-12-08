@@ -424,13 +424,11 @@ class TpPartBaseModel:
         model_input: ModelInput,
         microbatch_index: int = 0,
         graph_mode: GraphMode = GraphMode.EAGER,
-        build_attention: bool = True,
-        attach_metadata: bool = True,
     ) -> InferStateInfo:
         """Create the step's InferStateInfo with its index tensors and attention states.
 
         graph_mode says how the step runs, since backends prepare graph capture, replay and eager
-        steps differently. build_attention=False is for steps whose layers only write the KV cache.
+        steps differently. The caller attaches attention metadata when this step runs attention.
         """
         infer_state = self.infer_state_class()
         infer_state.graph_mode = graph_mode
@@ -473,21 +471,11 @@ class TpPartBaseModel:
         infer_state.mtp_draft_input_hiddens = model_input.mtp_draft_input_hiddens
 
         infer_state.init_some_extra_state(self)
-        if build_attention and self.attention_backend_manager.has_attention(infer_state.att_state_role):
-            self._prepare_attention_step(infer_state)
-            if attach_metadata:
-                infer_state.att_metadata = self.attention_backend_manager.create_att_metadata_by_group(infer_state)
         return infer_state
-
-    def _prepare_attention_step(self, infer_state: InferStateInfo) -> None:
-        if infer_state.uses_cuda_graph and self.graph_max_len_in_batch is None:
-            raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
 
     def _attach_microbatch_overlap_att_metadata(
         self, infer_state: InferStateInfo, infer_state1: InferStateInfo
     ) -> None:
-        if not self.attention_backend_manager.has_attention(infer_state.att_state_role):
-            return
         metadata, metadata1 = self.attention_backend_manager.create_microbatch_overlap_att_metadata(
             infer_state=infer_state,
             infer_state1=infer_state1,
@@ -655,6 +643,7 @@ class TpPartBaseModel:
         )
 
         infer_state = self._create_inferstate(model_input)
+        infer_state.att_metadata = self.attention_backend_manager.create_att_metadata_by_group(infer_state)
         prefill_mem_indexes_ready_event = torch.cuda.Event()
         prefill_mem_indexes_ready_event.record()
 
@@ -706,6 +695,7 @@ class TpPartBaseModel:
 
         model_input = self._create_padded_decode_model_input(model_input=model_input, new_batch_size=infer_batch_size)
         infer_state = self._create_inferstate(model_input, graph_mode=graph_mode)
+        infer_state.att_metadata = self.attention_backend_manager.create_att_metadata_by_group(infer_state)
 
         if graph_mode is GraphMode.CAPTURE:
             model_output: ModelOutput = self.graph.capture_decode(self._token_forward, infer_state)
@@ -849,8 +839,8 @@ class TpPartBaseModel:
             model_input=model_input1, new_handle_token_num=infer_handle_token_num1
         )
 
-        infer_state0 = self._create_inferstate(model_input0, 0, attach_metadata=False)
-        infer_state1 = self._create_inferstate(model_input1, 1, attach_metadata=False)
+        infer_state0 = self._create_inferstate(model_input0, 0)
+        infer_state1 = self._create_inferstate(model_input1, 1)
         self._attach_microbatch_overlap_att_metadata(infer_state=infer_state0, infer_state1=infer_state1)
 
         prefill_mem_indexes_ready_event = torch.cuda.Event()
@@ -910,8 +900,8 @@ class TpPartBaseModel:
             padded_model_input0 = self._create_padded_decode_model_input(model_input0, infer_batch_size)
             padded_model_input1 = self._create_padded_decode_model_input(model_input1, infer_batch_size)
             graph_mode = GraphMode.CAPTURE if need_capture else GraphMode.REPLAY
-            infer_state0 = self._create_inferstate(padded_model_input0, 0, graph_mode=graph_mode, attach_metadata=False)
-            infer_state1 = self._create_inferstate(padded_model_input1, 1, graph_mode=graph_mode, attach_metadata=False)
+            infer_state0 = self._create_inferstate(padded_model_input0, 0, graph_mode=graph_mode)
+            infer_state1 = self._create_inferstate(padded_model_input1, 1, graph_mode=graph_mode)
             self._attach_microbatch_overlap_att_metadata(infer_state=infer_state0, infer_state1=infer_state1)
 
             if need_capture:
@@ -931,8 +921,8 @@ class TpPartBaseModel:
         else:
             model_input0 = self._create_padded_decode_model_input(model_input0, infer_batch_size)
             model_input1 = self._create_padded_decode_model_input(model_input1, infer_batch_size)
-            infer_state0 = self._create_inferstate(model_input0, 0, attach_metadata=False)
-            infer_state1 = self._create_inferstate(model_input1, 1, attach_metadata=False)
+            infer_state0 = self._create_inferstate(model_input0, 0)
+            infer_state1 = self._create_inferstate(model_input1, 1)
             self._attach_microbatch_overlap_att_metadata(infer_state=infer_state0, infer_state1=infer_state1)
 
             model_output0, model_output1 = self._overlap_tpsp_token_forward(infer_state0, infer_state1=infer_state1)

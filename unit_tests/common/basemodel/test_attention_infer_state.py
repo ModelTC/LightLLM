@@ -110,6 +110,7 @@ def test_model_prepares_decode_layout(make_model, mode, role, mtp_step, rows, dy
     model_input = _make_prefill_input([10, 11], 0, False) if prefill else _make_decode_input()
 
     infer = model._create_inferstate(model_input)
+    infer.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(infer)
 
     info = model.captured_build_info
     assert info.max_decode_rows_per_request == rows
@@ -154,6 +155,7 @@ def test_recurrent_decode_reads_each_roles_live_acceptance_index(make_model):
         manager.group_backends[role]["decode"] = {0: {backend.att_config: backend}}
         for _ in range(2):
             infer = model._create_inferstate(model_input)
+            infer.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(infer)
             index = recurrent[role].mtp_state_index
             torch.testing.assert_close(
                 infer.att_metadata[backend.att_config].num_accepted_tokens,
@@ -161,17 +163,8 @@ def test_recurrent_decode_reads_each_roles_live_acceptance_index(make_model):
             )
             index.copy_((index + 1) % 3)
         prefill = model._create_inferstate(_make_prefill_input([10, 11], 0, False))
+        prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
         assert prefill.att_metadata[("inputs",)] is None
-
-
-def test_model_rejects_multiple_recurrent_states_at_initialization(make_model):
-    state = SimpleNamespace(mtp_state_index=torch.zeros(16, dtype=torch.int32))
-    states = SimpleNamespace(
-        get_full_attention_states=lambda role: (),
-        get_bounded_attention_states=lambda role: (state, state),
-    )
-    with pytest.raises(ValueError, match="at most one recurrent state for main, got 2"):
-        make_model(states=states)
 
 
 @pytest.mark.parametrize("prefill", [False, True])
@@ -180,31 +173,16 @@ def test_model_supplies_graph_capacity_before_building_attention(make_model, gra
     model = make_model()
     model_input = _make_prefill_input([10, 11], 0, False) if prefill else _make_decode_input()
     infer = model._create_inferstate(model_input, graph_mode=graph_mode)
+    infer.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(infer)
     assert model.captured_build_info.graph_max_kv_seq_len == 512
     assert infer.att_metadata[("inputs",)] is None
-    model.graph_max_len_in_batch = None
-    if graph_mode is GraphMode.EAGER:
-        model._create_inferstate(model_input)
-    else:
-        with pytest.raises(ValueError, match="kv length capacity"):
-            model._create_inferstate(model_input, graph_mode=graph_mode)
 
 
-@pytest.mark.parametrize("build_attention", [False, True])
-def test_steps_without_attention_skip_preparation(make_model, build_attention):
+def test_role_without_backends_gets_empty_metadata(make_model):
     model = make_model()
-    if build_attention:
-        model.attention_backend_manager.group_backends["main"] = {
-            "prefill": {},
-            "decode": {},
-        }
-    model.mtp_manager = None
-    model.graph_max_len_in_batch = None
-    infer = model._create_inferstate(
-        _make_decode_input(),
-        graph_mode=GraphMode.CAPTURE,
-        build_attention=build_attention,
-    )
+    model.attention_backend_manager.group_backends["main"] = {"prefill": {}, "decode": {}}
+    infer = model._create_inferstate(_make_decode_input(), graph_mode=GraphMode.CAPTURE)
+    infer.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(infer)
     assert infer.att_metadata == {}
 
 

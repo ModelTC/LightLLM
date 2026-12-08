@@ -91,7 +91,9 @@ def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
     model.return_all_prompt_logics = False
     # The step's layers only write the cache, so the runtime builds no attention state.
     model.attention_backend_manager = SimpleNamespace(
-        has_attention=lambda role: False, create_att_metadata=lambda infer_state: {}
+        group_backends={},
+        has_attention=lambda role: False,
+        create_att_metadata_by_group=lambda infer_state: {},
     )
     model._select_mem_indexes = lambda model_input: torch.zeros_like(model_input.input_ids)
     batch = int(tokens > 0)
