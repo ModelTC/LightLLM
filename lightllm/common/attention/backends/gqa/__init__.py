@@ -1,140 +1,28 @@
+"""GQA。未量化、分组整数和 FP8 各放在自己的子目录里。"""
+
 import math
-from dataclasses import dataclass
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 import torch
 
 from .. import require_positive
 
 
-KV_QUANT_KINDS = (None, "fp8_per_tensor", "fp8_per_head", "int8_group", "int4_group")
-
-
-@dataclass(frozen=True)
-class GQAKVScales:
-    """One model layer's dequantization scales for a quantized KV cache (see GQAAttConfig.kv_quant).
-
-    - fp8_per_tensor: k_scale/v_scale are host floats.
-    - fp8_per_head: k_scale/v_scale are float32 [num_kv_heads] tensors; q_scale is the
-      [num_kv_heads] static query scale when the AttConfig has has_q_scale, else None.
-    - int8_group/int4_group: k_scale/v_scale are [cache_slots, num_kv_heads,
-      head_dim // kv_quant_group_size] tensors addressed like the cache.
-    """
-
-    k_scale: Union[float, torch.Tensor]
-    v_scale: Union[float, torch.Tensor]
-    q_scale: Optional[torch.Tensor] = None
-
-
-@dataclass(frozen=True)
-class GQAAttConfig:
-    """Static configuration of grouped-query attention (including MHA and MQA).
-
-    Head counts are per rank; num_heads must be a positive multiple of num_kv_heads.
-    softmax_scale defaults to 1/sqrt(head_dim).
-
-    causal=True limits each query to keys up to its own position. causal=False lets the queries of one
-    request see all of its keys: block-draft models (dspark, dflash, dflash2) attend that way inside a
-    block. sliding_window=(-1, -1) attends to every visible key. (left, right), with both sides >= 0,
-    limits keys to positions [query_pos - left, query_pos + right]. Causal attention uses (left, 0);
-    only non-causal attention may look right. Any two-element sequence is accepted and stored as a
-    tuple, so a list loaded from a JSON model config compares equal to the tuple forms above.
-
-    has_sinks=True adds one learned sink logit per query head to every softmax, supplied per
-    model layer as GQAAttInputs.sink_logits.
-
-    kv_quant names how the cache stores K/V; None stores them in dtype. The quantized kinds are
-    "fp8_per_tensor" and "fp8_per_head" (FP8 E4M3 with one static scale per model layer or per KV
-    head) and "int8_group"/"int4_group" (integers with one dynamic scale per token, KV head and
-    kv_quant_group_size channels). Scales come per model layer in GQAAttInputs.kv_scales.
-    has_q_scale applies to "fp8_per_head": True quantizes q with static per-KV-head scales,
-    False quantizes it dynamically per request.
-
-    has_alibi=True adds ALiBi position biases, one slope per query head, supplied per model layer as
-    GQAAttInputs.alibi_slopes.
-
-    bidirectional_image_spans=True (prefill) lets each query inside an image span also see the rest
-    of its span. Gemma4 and Neo supply b_image_token_end per query token, and b_image_token_start
-    when a sliding window must keep span keys visible outside the window. Text queries stay causal.
-
-    Supported dtypes, head dimensions, scales and sliding-window modes are documented on each backend.
-    """
-
-    num_heads: int
-    num_kv_heads: int
-    head_dim: int
-    dtype: torch.dtype
-    sliding_window: tuple[int, int] = (-1, -1)
-    softmax_scale: Optional[float] = None
-    causal: bool = True
-    has_sinks: bool = False
-    kv_quant: Optional[str] = None
-    kv_quant_group_size: Optional[int] = None
-    has_q_scale: bool = False
-    has_alibi: bool = False
-    bidirectional_image_spans: bool = False
-
-    def __post_init__(self) -> None:
-        require_positive(self, "num_heads", "num_kv_heads", "head_dim")
-        if self.num_heads % self.num_kv_heads != 0:
-            raise ValueError(
-                f"num_heads ({self.num_heads}) must be a positive multiple of num_kv_heads ({self.num_kv_heads})"
-            )
-        left, right = (int(x) for x in self.sliding_window)
-        if (left, right) != (-1, -1) and (left < 0 or right < 0):
-            raise ValueError(f"sliding_window must be (-1, -1) or have both sides >= 0, got {(left, right)}")
-        if self.causal and right > 0:
-            raise ValueError(f"a causal sliding_window cannot look right, got {(left, right)}")
-        object.__setattr__(self, "sliding_window", (left, right))
-        if self.softmax_scale is None:
-            object.__setattr__(self, "softmax_scale", 1.0 / math.sqrt(self.head_dim))
-        if self.kv_quant not in KV_QUANT_KINDS:
-            raise ValueError(f"kv_quant must be one of {KV_QUANT_KINDS}, got {self.kv_quant!r}")
-        grouped = self.kv_quant in ("int8_group", "int4_group")
-        if grouped != (self.kv_quant_group_size is not None):
-            raise ValueError("kv_quant_group_size must be given exactly for the int8/int4 group kinds")
-        if grouped and (self.kv_quant_group_size <= 0 or self.head_dim % self.kv_quant_group_size):
-            raise ValueError(f"kv_quant_group_size must divide head_dim, got {self.kv_quant_group_size}")
-        if self.has_q_scale and self.kv_quant != "fp8_per_head":
-            raise ValueError("has_q_scale applies only to kv_quant='fp8_per_head'")
-
-    @property
-    def has_default_scale(self) -> bool:
-        return math.isclose(self.softmax_scale, 1.0 / math.sqrt(self.head_dim), rel_tol=1e-6)
-
-    @classmethod
-    def prefill_auto_priority(cls, att_config: "GQAAttConfig") -> tuple[str, ...]:
-        """Prefill auto order. Unwindowed image spans try fa3, triton, then flashinfer."""
-        if att_config.bidirectional_image_spans and att_config.sliding_window == (-1, -1):
-            return ("fa3", "triton", "flashinfer")
-        return ("fa3", "flashinfer", "triton")
-
-
-@dataclass(frozen=True)
-class GQAAttInputs:
-    """Borrowed operands for one grouped-query attention call.
-
-    q is [total_query_tokens, num_heads, head_dim] in prefill, packed in batch order, or
-    [decode_rows, num_heads, head_dim] in decode, one row per batch row (see
-    AttentionBuildInfo.max_decode_rows_per_request).
-
-    k_cache/v_cache are already populated physical cache views of shape
-    [cache_slots, num_kv_heads, head_dim], stored as the AttConfig's kv_quant: dtype, FP8 E4M3
-    (or its uint8 bytes), int8, or int8 bytes packing two int4 values ([..., head_dim // 2]).
-    Each implementation's attention state address their first dimension. The caller owns and populates
-    the cache, including the current queries' KV; backends do not write q or K/V.
-
-    sink_logits is this attention's [num_heads] sink logits in q's dtype when the att_config has has_sinks, else None.
-    kv_scales holds the cache's scales when the att_config has kv_quant, else None.
-    alibi_slopes is this attention's float32 [num_heads] ALiBi slopes when the att_config has has_alibi, else None.
-    """
-
-    q: torch.Tensor
-    k_cache: torch.Tensor
-    v_cache: torch.Tensor
-    sink_logits: Optional[torch.Tensor] = None
-    kv_scales: Optional[GQAKVScales] = None
-    alibi_slopes: Optional[torch.Tensor] = None
+def apply_gqa_layout(config: Any) -> None:
+    """检查头数和滑窗，并把 sliding_window、softmax_scale 收成最终值。"""
+    require_positive(config, "num_heads", "num_kv_heads", "head_dim")
+    if config.num_heads % config.num_kv_heads != 0:
+        raise ValueError(
+            f"num_heads ({config.num_heads}) must be a positive multiple of num_kv_heads ({config.num_kv_heads})"
+        )
+    left, right = (int(item) for item in config.sliding_window)
+    if (left, right) != (-1, -1) and (left < 0 or right < 0):
+        raise ValueError(f"sliding_window must be (-1, -1) or have both sides >= 0, got {(left, right)}")
+    if config.causal and right > 0:
+        raise ValueError(f"a causal sliding_window cannot look right, got {(left, right)}")
+    config.sliding_window = (left, right)
+    if config.softmax_scale is None:
+        config.softmax_scale = 1.0 / math.sqrt(config.head_dim)
 
 
 _GQA_KV_QUANT = {
@@ -146,8 +34,8 @@ _GQA_KV_QUANT = {
 }
 
 
-def gqa_kv_quant_fields(llm_kv_type: str, kv_scales: Optional[GQAKVScales], head_dim: int) -> dict[str, Any]:
-    """Translate the configured cache format and layer scales into GQAAttConfig fields."""
+def gqa_kv_quant_fields(llm_kv_type: str, kv_scales: Any, head_dim: int) -> dict[str, Any]:
+    """把启动配置里的 cache 格式和这一层的 scale 译成量化字段。"""
     if llm_kv_type not in _GQA_KV_QUANT:
         raise ValueError(f"--llm_kv_type {llm_kv_type!r} has no GQA KV cache layout; choose from {list(_GQA_KV_QUANT)}")
     kv_quant = _GQA_KV_QUANT[llm_kv_type]
@@ -159,3 +47,98 @@ def gqa_kv_quant_fields(llm_kv_type: str, kv_scales: Optional[GQAKVScales], head
         kv_quant_group_size=head_dim // kv_scales.k_scale.shape[-1] if grouped else None,
         has_q_scale=kv_quant == "fp8_per_head" and kv_scales.q_scale is not None,
     )
+
+
+def gqa_att_config(
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+    llm_kv_type: str,
+    kv_scales: Any = None,
+    sliding_window: tuple[int, int] = (-1, -1),
+    softmax_scale: Optional[float] = None,
+    causal: bool = True,
+    has_sinks: bool = False,
+    has_alibi: bool = False,
+    bidirectional_image_spans: bool = False,
+):
+    """按 cache 格式构造未量化、分组整数或 FP8 的配置。"""
+    from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig
+    from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVAttConfig
+    from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
+
+    quant = gqa_kv_quant_fields(llm_kv_type=llm_kv_type, kv_scales=kv_scales, head_dim=head_dim)
+    kv_quant = quant["kv_quant"]
+    if kv_quant is None:
+        return GQAAttConfig(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            sliding_window=sliding_window,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            has_sinks=has_sinks,
+            has_alibi=has_alibi,
+            bidirectional_image_spans=bidirectional_image_spans,
+        )
+    if kv_quant in ("int8_group", "int4_group"):
+        return IntXKVAttConfig(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            kv_quant=kv_quant,
+            kv_quant_group_size=quant["kv_quant_group_size"],
+            sliding_window=sliding_window,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            has_sinks=has_sinks,
+            has_alibi=has_alibi,
+            bidirectional_image_spans=bidirectional_image_spans,
+        )
+    return FP8KVAttConfig(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        dtype=dtype,
+        kv_quant=kv_quant,
+        has_q_scale=quant["has_q_scale"],
+        sliding_window=sliding_window,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        has_sinks=has_sinks,
+        has_alibi=has_alibi,
+        bidirectional_image_spans=bidirectional_image_spans,
+    )
+
+
+def gqa_att_inputs(
+    *,
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    kv_scales: Any = None,
+    sink_logits: Optional[torch.Tensor] = None,
+    alibi_slopes: Optional[torch.Tensor] = None,
+):
+    """按 scale 的类型组装未量化、分组整数或 FP8 的一次调用输入。"""
+    from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttInputs, FP8KVScales
+    from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVAttInputs, IntXKVScales
+    from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttInputs
+
+    if kv_scales is None:
+        return GQAAttInputs(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            sink_logits=sink_logits,
+            alibi_slopes=alibi_slopes,
+        )
+    if isinstance(kv_scales, IntXKVScales):
+        return IntXKVAttInputs(q=q, k_cache=k_cache, v_cache=v_cache, kv_scales=kv_scales)
+    if isinstance(kv_scales, FP8KVScales):
+        return FP8KVAttInputs(q=q, k_cache=k_cache, v_cache=v_cache, kv_scales=kv_scales)
+    raise TypeError(f"kv_scales must be an int or FP8 scale bundle, got {type(kv_scales).__name__}")

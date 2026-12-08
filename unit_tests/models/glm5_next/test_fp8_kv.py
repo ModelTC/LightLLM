@@ -8,7 +8,7 @@ import triton
 
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.attention.manager import AttentionBackendManager
-from lightllm.common.attention.backends.sparse_mla.flashmla import (
+from lightllm.common.attention.backends.sparse_mla.flashmla_decode import (
     FP8SparseMLADecodeBackend,
     FP8SparseMLADecodeMetadata,
 )
@@ -17,7 +17,7 @@ from lightllm.common.attention.backends.sparse_mla import (
     SparseMLAAttConfig,
     SparseMLAPrefillAttInputs,
 )
-from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLAPrefillBackend
+from lightllm.common.attention.backends.sparse_mla.fa3_prefill import FA3SparseMLAPrefillBackend
 from lightllm.models.glm5_next.infer_struct import build_glm5_nsa_metadata
 from lightllm.common.attention.kernels.sparse_mla.fp8_group64_decode import (
     can_use_fp8_sparse_direct_decode,
@@ -327,8 +327,8 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     model.args = SimpleNamespace(
         llm_kv_type=kv_type,
         att_backend={
-            "gqa.prefill": "fa3",
-            "gqa.decode": "triton",
+            "gqa_noquant.prefill": "fa3",
+            "gqa_noquant.decode": "triton",
             "sparse_mla.prefill": "fa3",
             "sparse_mla.decode": "triton",
         },

@@ -1,8 +1,9 @@
 """按 AttConfig 和阶段选出 attention 实现。
 
-命令行写成 --att_backend FAMILY.PHASE=NAME，例如 gqa.prefill=fa3、gdn.prefill=flashqla。
+命令行写成 --att_backend FAMILY.PHASE=NAME，例如 gqa_noquant.prefill=fa3、gqa_fp8kv.prefill=fa3。
 一个名字可以挂同一族的多个类，按登记顺序试，第一个构造函数接受这份配置的留下。
-Native 与 Replay 的 GDN、KDA 是不同的 AttConfig，各自有一份登记。
+未量化 GQA、分组 int8/int4、FP8 是不同的 AttConfig，家族名分别是 gqa_noquant、gqa_intxkv、gqa_fp8kv。
+Native 与 Replay 的 GDN、KDA 也是不同的 AttConfig，各自有一份登记。
 """
 
 from dataclasses import dataclass
@@ -18,19 +19,35 @@ from .backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from .backends.gqa import GQAAttConfig
-from .backends.gqa.fa3 import FA3GQADecodeBackend, FA3GQAPrefillBackend
-from .backends.gqa.flashinfer import FlashInferGQADecodeBackend, FlashInferGQAPrefillBackend
-from .backends.gqa.triton import TritonGQADecodeBackend, TritonGQAPrefillBackend
-from .backends.gqa.triton_quant import TritonQuantGQADecodeBackend, TritonQuantGQAPrefillBackend
+from .backends.gqa.gqa_noquant import GQAAttConfig
+from .backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+from .backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
+from .backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+from .backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
+from .backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
+from .backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
+from .backends.gqa.gqa_fp8kv import FP8KVAttConfig
+from .backends.gqa.gqa_intxkv import IntXKVAttConfig
+from .backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
+from .backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
+from .backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
+from .backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
+from .backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
+from .backends.gqa.gqa_intxkv.triton_prefill import TritonQuantGQAPrefillBackend
 from .backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
-from .backends.mla.fa3 import FA3MLADecodeBackend, FA3MLAPrefillBackend
-from .backends.mla.flashinfer import FlashInferMLADecodeBackend, FlashInferMLAPrefillBackend
-from .backends.mla.triton import TritonMLADecodeBackend, TritonMLAPrefillBackend
+from .backends.mla.fa3_decode import FA3MLADecodeBackend
+from .backends.mla.fa3_prefill import FA3MLAPrefillBackend
+from .backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
+from .backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
+from .backends.mla.triton_decode import TritonMLADecodeBackend
+from .backends.mla.triton_prefill import TritonMLAPrefillBackend
 from .backends.sparse_mla import SparseMLAAttConfig, SWASparseMLAAttConfig
-from .backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend, FA3SparseMLAPrefillBackend
-from .backends.sparse_mla.flashmla import FlashMLASparsePrefillBackend, FP8SparseMLADecodeBackend
-from .backends.sparse_mla.flashmla_swa import FlashMLASWADecodeBackend, FlashMLASWAPrefillBackend
+from .backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
+from .backends.sparse_mla.fa3_prefill import FA3SparseMLAPrefillBackend
+from .backends.sparse_mla.flashmla_prefill import FlashMLASparsePrefillBackend
+from .backends.sparse_mla.flashmla_decode import FP8SparseMLADecodeBackend
+from .backends.sparse_mla.flashmla_swa_decode import FlashMLASWADecodeBackend
+from .backends.sparse_mla.flashmla_swa_prefill import FlashMLASWAPrefillBackend
 from .backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
 from .backends.gdn.native.flashqla_prefill import FlashQLAGDNPrefillBackend
 from .backends.gdn.native.triton_decode import TritonGDNDecodeBackend
@@ -39,9 +56,12 @@ from .backends.gdn.replay.flashqla_prefill import ReplayFlashQLAGDNPrefillBacken
 from .backends.gdn.replay.triton_decode import ReplayGDNDecodeBackend
 from .backends.gdn.replay.triton_prefill import ReplayGDNPrefillBackend
 from .backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
-from .backends.kda.native.flashkda import FlashKDAPrefillBackend, ReplayFlashKDAPrefillBackend
-from .backends.kda.native.triton import KDAPrefillBackend, TritonKDADecodeBackend
-from .backends.kda.replay.triton import ReplayKDADecodeBackend, ReplayKDAPrefillBackend
+from .backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+from .backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
+from .backends.kda.native.triton_prefill import KDAPrefillBackend
+from .backends.kda.native.triton_decode import TritonKDADecodeBackend
+from .backends.kda.replay.triton_decode import ReplayKDADecodeBackend
+from .backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
 from .backends.qsa.config import QSAAttConfig
 from .backends.qsa.fa3 import QSADecodeBackend, QSAPrefillBackend
 
@@ -58,7 +78,7 @@ AutoPriority = Union[tuple[str, ...], Callable[[Any], tuple[str, ...]]]
 class Family:
     """一种 AttConfig 登记的实现。"""
 
-    # --att_backend 里的家族名，例如 gqa.prefill=fa3 中的 gqa。
+    # --att_backend 里的家族名，例如 gqa_noquant.prefill=fa3 中的 gqa_noquant。
     # 同一算法的多份配置可以共用这个名字，MLA 的 prefill 和 decode 都叫 mla。
     name: str
     # 阶段 → 实现名 → 实现类。一个名字下的类按顺序试。算子在这些类的函数里导入。
@@ -72,15 +92,15 @@ class Family:
 
 _REGISTRY: dict[type, Family] = {
     GQAAttConfig: Family(
-        "gqa",
+        "gqa_noquant",
         {
             "prefill": {
-                "triton": (TritonGQAPrefillBackend, TritonQuantGQAPrefillBackend),
+                "triton": (TritonGQAPrefillBackend,),
                 "fa3": (FA3GQAPrefillBackend,),
                 "flashinfer": (FlashInferGQAPrefillBackend,),
             },
             "decode": {
-                "triton": (TritonGQADecodeBackend, TritonQuantGQADecodeBackend),
+                "triton": (TritonGQADecodeBackend,),
                 "fa3": (FA3GQADecodeBackend,),
                 "flashinfer": (FlashInferGQADecodeBackend,),
             },
@@ -88,6 +108,31 @@ _REGISTRY: dict[type, Family] = {
         prefill_auto_priority=GQAAttConfig.prefill_auto_priority,
         decode_auto_priority=("flashinfer", "fa3", "triton"),
         mtp_decode_auto_priority=("fa3", "flashinfer", "triton"),
+    ),
+    IntXKVAttConfig: Family(
+        "gqa_intxkv",
+        {
+            "prefill": {"triton": (TritonQuantGQAPrefillBackend,)},
+            "decode": {"triton": (TritonQuantGQADecodeBackend,)},
+        },
+        prefill_auto_priority=("triton",),
+        decode_auto_priority=("triton",),
+    ),
+    FP8KVAttConfig: Family(
+        "gqa_fp8kv",
+        {
+            "prefill": {
+                "fa3": (FP8FA3GQAPrefillBackend,),
+                "flashinfer": (FP8FlashInferGQAPrefillBackend,),
+            },
+            "decode": {
+                "fa3": (FP8FA3GQADecodeBackend,),
+                "flashinfer": (FP8FlashInferGQADecodeBackend,),
+            },
+        },
+        prefill_auto_priority=("fa3", "flashinfer"),
+        decode_auto_priority=("flashinfer", "fa3"),
+        mtp_decode_auto_priority=("fa3", "flashinfer"),
     ),
     MLAPrefillAttConfig: Family(
         "mla",
@@ -212,7 +257,8 @@ _REGISTRY: dict[type, Family] = {
             "prefill": {"fa3": (QSAPrefillBackend,)},
             "decode": {"fa3": (QSADecodeBackend,)},
         },
-        auto_priority={"prefill": ("fa3",), "decode": ("fa3",)},
+        prefill_auto_priority=("fa3",),
+        decode_auto_priority=("fa3",),
     ),
 }
 
@@ -343,7 +389,7 @@ class BackendSelector:
     ) -> tuple[Optional[AttentionBackend], list[str]]:
         """按登记顺序试这些类，返回第一个留下来的实例，以及它前面失败的原因。
 
-        一个名字可以挂多个类，例如 gqa 的 triton 先普通实现，再量化 KV。类在登记表里，
+        一个名字可以挂多个类，按顺序试。类在登记表里，
         算子仍在函数里导入。阶段对不上抛 TypeError，不当成可跳过的失败。
         可跳过的只有三种：配置不支持时的 NotImplementedError，以及缺库时的 ImportError、OSError。
         """

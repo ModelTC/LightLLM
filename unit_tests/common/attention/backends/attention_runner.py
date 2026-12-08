@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 import torch
 
-from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttInputs
+from lightllm.common.attention.backends.gqa import gqa_att_inputs
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.manager import (
     AttentionBackendManager,
@@ -93,7 +93,7 @@ class ModelAttentionRunner:
         k: torch.Tensor,
         v: torch.Tensor,
         *,
-        kv_scales: Optional[GQAKVScales] = None,
+        kv_scales: Any = None,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
         """Run the layer's GQA attention in infer_state's phase with infer_state's attention metadata."""
@@ -104,7 +104,7 @@ class ModelAttentionRunner:
             0,
             microbatch_index=infer_state.microbatch_index,
         )
-        inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
+        inputs = gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
         return backend.forward(
             infer_state,

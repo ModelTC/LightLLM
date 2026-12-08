@@ -14,10 +14,8 @@ from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_sta
     FP8E8M0SlidingWindowConfig,
 )
 from lightllm.common.attention.backends.sparse_mla import SWASparseMLAAttConfig
-from lightllm.common.attention.backends.sparse_mla.flashmla_swa import (
-    FlashMLASWADecodeBackend,
-    FlashMLASWAPrefillBackend,
-)
+from lightllm.common.attention.backends.sparse_mla.flashmla_swa_decode import FlashMLASWADecodeBackend
+from lightllm.common.attention.backends.sparse_mla.flashmla_swa_prefill import FlashMLASWAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
 from unit_tests.common.attention.build_info import build_info
 from lightllm.common.attention.manager import AttentionBackendManager
@@ -58,7 +56,7 @@ class BlockVllm(importlib.abc.MetaPathFinder):
             raise ModuleNotFoundError('vllm deliberately unavailable')
 
 sys.meta_path.insert(0, BlockVllm())
-from lightllm.common.attention.backends.sparse_mla import flashmla_swa
+from lightllm.common.attention.backends.sparse_mla import flashmla_swa_prefill
 import flash_mla
 assert not any(name == 'vllm' or name.startswith('vllm.') for name in sys.modules)
 """

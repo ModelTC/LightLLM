@@ -3,6 +3,9 @@
 from types import SimpleNamespace
 
 from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig
+from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVAttConfig
 
 
 def build_info(
@@ -25,6 +28,26 @@ def build_info(
         graph_max_kv_seq_len=graph_max_kv_seq_len,
         max_decode_rows_per_request=max_decode_rows_per_request,
         dynamic_verify=dynamic_verify,
+    )
+
+
+def gqa_att(**fields):
+    """普通 GQA、分组 int8/int4 或 FP8 的配置。kv_quant 决定类型。"""
+    kv_quant = fields.pop("kv_quant", None)
+    group_size = fields.pop("kv_quant_group_size", None)
+    has_q_scale = fields.pop("has_q_scale", False)
+    if kv_quant is None:
+        if group_size is not None:
+            raise ValueError("kv_quant_group_size must be given exactly for the int8/int4 group kinds")
+        return GQAAttConfig(**fields)
+    if kv_quant in ("int8_group", "int4_group"):
+        return IntXKVAttConfig(kv_quant=kv_quant, kv_quant_group_size=group_size, **fields)
+    if kv_quant in ("fp8_per_head", "fp8_per_tensor"):
+        if group_size is not None:
+            raise ValueError("kv_quant_group_size must be given exactly for the int8/int4 group kinds")
+        return FP8KVAttConfig(kv_quant=kv_quant, has_q_scale=has_q_scale, **fields)
+    raise ValueError(
+        "kv_quant must be one of ('int8_group', 'int4_group', 'fp8_per_head', 'fp8_per_tensor'), " f"got {kv_quant!r}"
     )
 
 

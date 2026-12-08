@@ -13,18 +13,12 @@ from lightllm.common.attention.backends.kda import (
     NativeKDAAttConfig,
     ReplayKDAAttConfig,
 )
-from lightllm.common.attention.backends.kda.native.flashkda import (
-    FlashKDAPrefillBackend,
-    ReplayFlashKDAPrefillBackend,
-)
-from lightllm.common.attention.backends.kda.native.triton import (
-    KDAPrefillBackend,
-    TritonKDADecodeBackend,
-)
-from lightllm.common.attention.backends.kda.replay.triton import (
-    ReplayKDADecodeBackend,
-    ReplayKDAPrefillBackend,
-)
+from lightllm.common.attention.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+from lightllm.common.attention.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
+from lightllm.common.attention.backends.kda.native.triton_prefill import KDAPrefillBackend
+from lightllm.common.attention.backends.kda.native.triton_decode import TritonKDADecodeBackend
+from lightllm.common.attention.backends.kda.replay.triton_decode import ReplayKDADecodeBackend
+from lightllm.common.attention.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
 from unit_tests.common.attention.build_info import build_info
 from unit_tests.common.attention.backends.linear_ref import (
     CAPACITY,

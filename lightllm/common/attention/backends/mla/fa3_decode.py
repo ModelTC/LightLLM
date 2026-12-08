@@ -1,4 +1,4 @@
-"""FA3 MLA. Decode reuses the FA3 GQA decode state: its row grouping and page table are the same."""
+"""FA3 MLA decode。"""
 
 from __future__ import annotations
 
@@ -8,18 +8,10 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.common.attention.backend import (
-    AttentionBuildInfo,
-    DecodeAttentionBackend,
-    PrefillAttentionBackend,
-)
-from ..gqa.fa3 import (
-    FA3DecodeMetadata,
-    build_fa3_decode_metadata,
-    FA3_CPU_CACHE_SYNC,
-    _fa3_decode_page_table,
-    fa3_decode_page_table_bytes,
-)
+import triton
+
+from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend
+from ..gqa.gqa_noquant.utils import group_fa3_decode_rows
 from . import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
@@ -33,110 +25,26 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class FA3MLAPrefillMetadata:
-    """int32 cumulative query and kv offsets of the step's packed, expanded keys and values."""
+class FA3MLADecodeMetadata:
+    """Decode 的页表。一个 attention 请求占一行。"""
 
+    # 每个 attention 请求的物理页号。
+    page_table: torch.Tensor
+    # 每个请求已经写入的 kv 长度。
+    cache_seqlens: torch.Tensor
+    # query 的 int32 累积起点。投机时一个逻辑请求的多行合成一段。
     cu_seqlens_q: torch.Tensor
+    # 新写入 kv 的 int32 累积起点。
     cu_seqlens_k: torch.Tensor
+    # 这一步一个请求最多的 query 行数。
     max_seqlen_q: int
+    # 这一步实际的最大 kv 长度，只给 kernel 选配置。
     max_seqlen_k: int
+    # 页大小。
+    page_size: int
 
 
-class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMetadata, MLAPrefillAttInputs]):
-    # --- 属性 ---
-
-    @property
-    def requires_cpu_cache_sync(self) -> bool:
-        return FA3_CPU_CACHE_SYNC
-
-    # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FA3MLAPrefillMetadata:
-        return FA3MLAPrefillMetadata(
-            cu_seqlens_q=infer_state.b1_cu_q_seq_len.int(),
-            cu_seqlens_k=infer_state.b1_cu_kv_seq_len.int(),
-            max_seqlen_q=infer_state.max_q_seq_len,
-            max_seqlen_k=infer_state.max_kv_seq_len,
-        )
-
-    def forward(
-        self,
-        infer_state: InferStateInfo,
-        att_metadata: FA3MLAPrefillMetadata,
-        att_inputs: MLAPrefillAttInputs,
-        *,
-        out: torch.Tensor,
-        alloc_func=torch.empty,
-    ) -> torch.Tensor:
-        """Fill and return out [query_tokens, num_heads, v_head_dim]; keys are expanded into alloc_func scratch.
-
-        FA3 aligns the causal mask to each request's last key, so cached prefixes stay visible.
-        """
-        from lightllm.utils.sgl_utils import flash_attn_varlen_func
-
-        config = self.att_config
-        flash_attn_varlen_func(
-            q=att_inputs.q,
-            k=expand_mla_keys(att_inputs, alloc_func),
-            v=att_inputs.v,
-            cu_seqlens_q=att_metadata.cu_seqlens_q,
-            cu_seqlens_k=att_metadata.cu_seqlens_k,
-            max_seqlen_q=att_metadata.max_seqlen_q,
-            max_seqlen_k=att_metadata.max_seqlen_k,
-            softmax_scale=config.softmax_scale,
-            causal=config.causal,
-            return_softmax_lse=False,
-            out=out,
-        )
-        return out
-
-    # --- 机器检查 ---
-    @classmethod
-    def check_runtime_available(
-        cls, role: str, att_config: MLAPrefillAttConfig, build_info: AttentionBuildInfo
-    ) -> None:
-        """Run one request of this AttConfig through FA3 MLA prefill."""
-        from lightllm.utils.sgl_utils import flash_attn_varlen_func
-
-        tokens = 4
-        heads = att_config.num_heads
-        qk_dim = att_config.qk_nope_head_dim + att_config.qk_rope_head_dim
-        q = torch.randn(tokens, heads, qk_dim, dtype=att_config.dtype, device="cuda")
-        k_nope = torch.randn(
-            tokens,
-            heads,
-            att_config.qk_nope_head_dim,
-            dtype=att_config.dtype,
-            device="cuda",
-        )
-        k_rope = torch.randn(
-            tokens,
-            1,
-            att_config.qk_rope_head_dim,
-            dtype=att_config.dtype,
-            device="cuda",
-        )
-        v = torch.randn(tokens, heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
-        cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
-        out = torch.empty(tokens, heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
-        flash_attn_varlen_func(
-            q=q,
-            k=expand_mla_keys(MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v), torch.empty),
-            v=v,
-            cu_seqlens_q=cu,
-            cu_seqlens_k=cu,
-            max_seqlen_q=tokens,
-            max_seqlen_k=tokens,
-            softmax_scale=att_config.softmax_scale,
-            causal=att_config.causal,
-            return_softmax_lse=False,
-            out=out,
-        )
-        torch.cuda.synchronize()
-        if not torch.isfinite(out).all():
-            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
-
-
-class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMetadata, MLADecodeAttInputs]):
+class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3MLADecodeMetadata, MLADecodeAttInputs]):
     # --- 构造函数 ---
     def __init__(
         self,
@@ -163,24 +71,69 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3DecodeMe
 
     @property
     def requires_cpu_cache_sync(self) -> bool:
-        return FA3_CPU_CACHE_SYNC
+        # 设为 1 / TRUE / ON 时，FA3 与 CPU cache 搬运在 GPU 上互相等待。
+        from lightllm.utils.envs_utils import enable_env_vars
+
+        return enable_env_vars("LIGHTLLM_FA3_CPU_CACHE_SYNC")
 
     # --- 缓冲 ---
     def get_reused_buffer_bytes(self) -> int:
-        return fa3_decode_page_table_bytes(self)
+        """这一步页表占用的 int32 字节数。manager 按实例把这段从复用缓冲里切出来。"""
+        numel = self.max_decode_rows * triton.cdiv(self._max_seq_len, self.page_size)
+        return numel * torch.int32.itemsize
 
     # --- 每步 ---
     def get_page_table(self, infer_state: InferStateInfo) -> torch.Tensor:
-        """This microbatch's page table, cut from the reused buffer."""
-        return _fa3_decode_page_table(self, infer_state)
+        """从复用缓冲里切出这一 microbatch 的 int32 页表。"""
+        numel = self.max_decode_rows * triton.cdiv(self._max_seq_len, self.page_size)
+        flat = infer_state.attention_backend_manager.alloc_reused_bytes(nbytes=numel * torch.int32.itemsize)
+        return flat.view(dtype=torch.int32)
 
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FA3DecodeMetadata:
-        return build_fa3_decode_metadata(self, infer_state)
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FA3MLADecodeMetadata:
+        """按请求把 decode 行分组，并填好这一步的页表。"""
+        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
+
+        page_size = self.page_size
+        cu_seqlens_q, cu_seqlens_k, cache_seqlens, att_req_idx = group_fa3_decode_rows(
+            backend=self,
+            infer_state=infer_state,
+        )
+        rows = att_req_idx.shape[0]
+        if infer_state.graph_mode is not GraphMode.EAGER:
+            width = self.graph_max_kv_seq_len
+            if width is None:
+                raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
+        else:
+            width = infer_state.max_kv_seq_len
+        if rows > self.max_decode_rows:
+            raise RuntimeError(f"FA3 attention batch size {rows} exceeds page-table capacity {self.max_decode_rows}")
+        if width > self._max_seq_len:
+            raise RuntimeError(f"FA3 max KV sequence length {width} exceeds page-table capacity {self._max_seq_len}")
+
+        buffer = self.get_page_table(infer_state)
+        max_pages = triton.cdiv(width, page_size)
+        page_table = buffer[: rows * max_pages].view(rows, max_pages)
+        page_table_copy(
+            page_table=page_table[:, : triton.cdiv(infer_state.max_kv_seq_len, page_size)],
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
+            b_req_idx=att_req_idx,
+            page_size=page_size,
+        )
+        return FA3MLADecodeMetadata(
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=self.max_decode_rows_per_request,
+            max_seqlen_k=infer_state.max_kv_seq_len,
+            page_size=page_size,
+        )
 
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: FA3DecodeMetadata,
+        att_metadata: FA3MLADecodeMetadata,
         att_inputs: MLADecodeAttInputs,
         *,
         out: torch.Tensor,

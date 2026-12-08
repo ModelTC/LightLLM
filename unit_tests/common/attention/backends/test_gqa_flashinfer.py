@@ -12,15 +12,13 @@ from unit_tests.common.attention.backends.step_fixture import (
     configure_infer_state,
     make_infer_state,
 )
-from lightllm.common.attention.backends.gqa import (
-    GQAKVScales,
-    GQAAttConfig,
-    GQAAttInputs,
-)
-from lightllm.common.attention.backends.gqa.flashinfer import (
-    FlashInferGQADecodeBackend,
-    FlashInferGQAPrefillBackend,
-)
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs, gqa_att_inputs
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
+from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
 from unit_tests.common.attention.backends.attention_runner import (
     ModelAttentionRunner,
     init_backend,
@@ -152,34 +150,38 @@ def test_fp8_prefill_decode(q_heads, kv_heads, page_size):
     k_ref, v_ref = encoded[:, 0].float() * k_scale, encoded[:, 1].float() * v_scale
     # The cache's pages hold page_size slots; FP8 FlashInfer runs with single-token pages.
     batch_fields = dict(attention_backend_manager=AttentionBackendManager())
-    att_config = GQAAttConfig(
+    att_config = FP8KVAttConfig(
         num_heads=q_heads,
         num_kv_heads=kv_heads,
         head_dim=64,
         dtype=torch.bfloat16,
         kv_quant="fp8_per_tensor",
     )
-    scales = GQAKVScales(k_scale=k_scale, v_scale=v_scale)
+    scales = FP8KVScales(k_scale=k_scale, v_scale=v_scale)
 
     query_lengths = [n - r for n, r in zip(lengths, ready)]
     q = torch.randn(sum(query_lengths), q_heads, 64, device="cuda", generator=generator).bfloat16()
     prefill_state = configure_infer_state(make_batch(token_map, req_ids, lengths, query_lengths), **batch_fields)
-    backend = init_backend(FlashInferGQAPrefillBackend, att_config, page_size=page_size)
+    backend = init_backend(FP8FlashInferGQAPrefillBackend, att_config, page_size=page_size)
     shared_workspace(backend, prefill_state)
     att_metadata = backend.create_att_metadata(prefill_state)
     assert att_metadata.page_size == 1
     out = torch.empty_like(q)
-    backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    backend.forward(
+        InferStateInfo(), att_metadata, gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out
+    )
     expected = reference(q, k_ref, v_ref, token_map, req_ids, lengths, ready)
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 
     decode_state = configure_infer_state(make_batch(token_map, req_ids, lengths), **batch_fields)
-    backend = init_backend(FlashInferGQADecodeBackend, att_config, page_size=page_size)
+    backend = init_backend(FP8FlashInferGQADecodeBackend, att_config, page_size=page_size)
     shared_workspace(backend, decode_state)
     att_metadata = backend.create_att_metadata(decode_state)
     q = torch.randn(3, q_heads, 64, device="cuda", generator=generator).bfloat16()
     out = torch.empty_like(q)
-    backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    backend.forward(
+        InferStateInfo(), att_metadata, gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out
+    )
     expected = reference(q, k_ref, v_ref, token_map, req_ids, lengths, [x - 1 for x in lengths])
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.02)
 
@@ -263,7 +265,7 @@ class _Model:
     """The model fields used during attention initialization; its layers run FlashInfer."""
 
     def __init__(self, args, page_size: int) -> None:
-        backends = {"att_backend": {"gqa.prefill": "flashinfer", "gqa.decode": "flashinfer"}}
+        backends = {"att_backend": {"gqa_noquant.prefill": "flashinfer", "gqa_noquant.decode": "flashinfer"}}
         self.args = SimpleNamespace(
             **{
                 **args,

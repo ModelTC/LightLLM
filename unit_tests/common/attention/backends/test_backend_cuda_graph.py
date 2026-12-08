@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gqa import GQAAttConfig
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
 from lightllm.common.attention.backends.mla import MLADecodeAttConfig
 from unit_tests.common.attention.backends.attention_runner import init_backend
 from lightllm.common.attention.manager import AttentionBackendManager
@@ -104,7 +104,9 @@ def ready(backend_cls, att_config, **capacities):
 
 
 def gqa_config(**fields):
-    return GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
+    from unit_tests.common.attention.build_info import gqa_att
+
+    return gqa_att(**{"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "dtype": torch.bfloat16, **fields})
 
 
 MLA_DECODE = dict(
@@ -118,25 +120,21 @@ MLA_DECODE = dict(
 
 def flashinfer_gqa():
     pytest.importorskip("flashinfer")
-    from lightllm.common.attention.backends.gqa.flashinfer import (
-        FlashInferGQADecodeBackend,
-    )
+    from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
 
     return ready(FlashInferGQADecodeBackend, gqa_config(), page_size=1)
 
 
 def flashinfer_mla():
     pytest.importorskip("flashinfer")
-    from lightllm.common.attention.backends.mla.flashinfer import (
-        FlashInferMLADecodeBackend,
-    )
+    from lightllm.common.attention.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
 
     return ready(FlashInferMLADecodeBackend, MLADecodeAttConfig(**MLA_DECODE), page_size=1)
 
 
 def fa3_gqa(page_size):
     def factory():
-        from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend
+        from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
 
         return ready(FA3GQADecodeBackend, gqa_config(), page_size=page_size)
 
@@ -144,31 +142,27 @@ def fa3_gqa(page_size):
 
 
 def triton_gqa():
-    from lightllm.common.attention.backends.gqa.triton import TritonGQADecodeBackend
+    from lightllm.common.attention.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
 
     return ready(TritonGQADecodeBackend, gqa_config())
 
 
 def triton_quant_gqa_diverse():
-    from lightllm.common.attention.backends.gqa.triton_quant import (
-        TritonQuantGQADecodeBackend,
-    )
+    from lightllm.common.attention.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
 
     config = gqa_config(kv_quant="int8_group", kv_quant_group_size=8)
     return ready(TritonQuantGQADecodeBackend, config, diverse_decode=True)
 
 
 def triton_mla():
-    from lightllm.common.attention.backends.mla.triton import TritonMLADecodeBackend
+    from lightllm.common.attention.backends.mla.triton_decode import TritonMLADecodeBackend
 
     return ready(TritonMLADecodeBackend, MLADecodeAttConfig(**MLA_DECODE))
 
 
 def fa3_sparse_mla():
     from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.fa3 import (
-        FA3SparseMLADecodeBackend,
-    )
+    from lightllm.common.attention.backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
 
     return ready(FA3SparseMLADecodeBackend, SparseMLAAttConfig(**MLA_DECODE, topk=64, kpool=4))
 

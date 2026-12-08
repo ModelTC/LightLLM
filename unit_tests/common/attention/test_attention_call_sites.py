@@ -93,7 +93,7 @@ def test_caller_globs_find_the_attention_callers():
     "module,is_kernel",
     [
         ("lightllm.common.attention.kernels.gqa.bf16.decode.flash_decoding", True),
-        ("lightllm.common.attention.backends.gqa.triton", False),
+        ("lightllm.common.attention.backends.gqa.gqa_noquant.triton_prefill", False),
         ("lightllm.models.llama.triton_kernel.token_attention_nopad_att1", True),
         ("lightllm.models.llama.triton_kernel.rotary_emb", False),
         ("lightllm.common.basemodel.triton_kernel.destindex_copy_kv", False),
@@ -140,11 +140,19 @@ def test_model_side_module_pattern(module, is_model_side):
 # GraphMode lives on InferStateInfo. FlashMLA sliding-window prefill reads it at runtime.
 ALLOWED_MODEL_SIDE_IMPORTS = {
     (
-        "lightllm/common/attention/backends/sparse_mla/flashmla_swa.py",
+        "lightllm/common/attention/backends/sparse_mla/flashmla_swa_prefill.py",
         "lightllm.common.basemodel.infer_struct",
     ),
     (
-        "lightllm/common/attention/backends/sparse_mla/flashmla_swa.py",
+        "lightllm/common/attention/backends/sparse_mla/flashmla_swa_prefill.py",
+        "lightllm.common.basemodel.infer_struct.GraphMode",
+    ),
+    (
+        "lightllm/common/attention/backends/sparse_mla/flashmla_swa_decode.py",
+        "lightllm.common.basemodel.infer_struct",
+    ),
+    (
+        "lightllm/common/attention/backends/sparse_mla/flashmla_swa_decode.py",
         "lightllm.common.basemodel.infer_struct.GraphMode",
     ),
 }

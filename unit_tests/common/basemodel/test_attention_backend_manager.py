@@ -10,7 +10,9 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from lightllm.common.attention.backends.gqa import GQAKVScales, GQAAttConfig
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
+from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVScales
 from lightllm.common.attention import manager as attention_backend_manager
 from lightllm.common.attention.manager import (
     AttentionBackendManager,
@@ -114,8 +116,10 @@ def backend_types(model, phase):
     return tuple(type(backend) for backend in groups[0].values())
 
 
-def gqa(**fields) -> GQAAttConfig:
-    return GQAAttConfig(
+def gqa(**fields):
+    from unit_tests.common.attention.build_info import gqa_att
+
+    return gqa_att(
         **{
             "num_heads": 8,
             "num_kv_heads": 2,
@@ -214,12 +218,8 @@ def test_mla_layers_with_different_scales_form_separate_groups(backend):
 
 def test_sparse_mla_metadata_follow_the_layer_selection():
     from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.fa3 import (
-        FA3SparseMLADecodeBackend,
-    )
-    from lightllm.common.attention.backends.sparse_mla.flashmla import (
-        FP8SparseMLADecodeBackend,
-    )
+    from lightllm.common.attention.backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.flashmla_decode import FP8SparseMLADecodeBackend
 
     def config(**fields):
         fields = {
@@ -263,7 +263,7 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
 def test_layer_family_selects_its_command_line_argument():
     from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
 
-    model = fake_model(att_backend={"gqa.prefill": "fa3", "gdn.prefill": "flashqla"})
+    model = fake_model(att_backend={"gqa_noquant.prefill": "fa3", "gdn.prefill": "flashqla"})
 
     def chosen(phase, att_config):
         family = selector._REGISTRY[type(att_config)]
@@ -278,19 +278,21 @@ def test_layer_family_selects_its_command_line_argument():
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("prefill_kernel", ["triton", "flashkda", "auto"])
 def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefill_kernel):
+    import importlib
+
     from lightllm.common.attention.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
-    from lightllm.common.attention.backends.kda.native import flashkda as kda_flashkda
-    from lightllm.common.attention.backends.kda.native.flashkda import (
-        FlashKDAPrefillBackend,
-        ReplayFlashKDAPrefillBackend,
-    )
-    from lightllm.common.attention.backends.kda.native.triton import KDAPrefillBackend
-    from lightllm.common.attention.backends.kda.replay.triton import (
-        ReplayKDAPrefillBackend,
-    )
+    from lightllm.common.attention.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+    from lightllm.common.attention.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
+    from lightllm.common.attention.backends.kda.native.triton_prefill import KDAPrefillBackend
+    from lightllm.common.attention.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
 
     loaded = []
-    monkeypatch.setattr(kda_flashkda, "import_flash_kda_fwd", lambda: loaded.append("fwd") or "fwd")
+    flash_cls = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
+    monkeypatch.setattr(
+        importlib.import_module(flash_cls.__module__),
+        "import_flash_kda_fwd",
+        lambda: loaded.append("fwd") or "fwd",
+    )
     config_cls = ReplayKDAAttConfig if replay else NativeKDAAttConfig
     config = config_cls(
         num_heads=4,
@@ -583,27 +585,27 @@ def test_roles_share_the_manager_but_not_backend_instances():
         ),
         (
             "int8kv",
-            GQAKVScales(torch.ones(4, 2, 8), torch.ones(4, 2, 8)),
+            IntXKVScales(torch.ones(4, 2, 8), torch.ones(4, 2, 8)),
             dict(kv_quant="int8_group", kv_quant_group_size=8, has_q_scale=False),
         ),
         (
             "int4kv",
-            GQAKVScales(torch.ones(4, 2, 2), torch.ones(4, 2, 2)),
+            IntXKVScales(torch.ones(4, 2, 2), torch.ones(4, 2, 2)),
             dict(kv_quant="int4_group", kv_quant_group_size=32, has_q_scale=False),
         ),
         (
             "fp8kv_spt",
-            GQAKVScales(0.5, 0.5),
+            FP8KVScales(0.5, 0.5),
             dict(kv_quant="fp8_per_tensor", kv_quant_group_size=None, has_q_scale=False),
         ),
         (
             "fp8kv_sph",
-            GQAKVScales(torch.ones(2), torch.ones(2)),
+            FP8KVScales(torch.ones(2), torch.ones(2)),
             dict(kv_quant="fp8_per_head", kv_quant_group_size=None, has_q_scale=False),
         ),
         (
             "fp8kv_sph",
-            GQAKVScales(torch.ones(2), torch.ones(2), torch.ones(2)),
+            FP8KVScales(torch.ones(2), torch.ones(2), torch.ones(2)),
             dict(kv_quant="fp8_per_head", kv_quant_group_size=None, has_q_scale=True),
         ),
     ],
@@ -611,7 +613,9 @@ def test_roles_share_the_manager_but_not_backend_instances():
 def test_kv_quant_fields_follow_the_kv_type_and_the_cache_scales(kv_type, scales, expected):
     fields = gqa_kv_quant_fields(kv_type, scales, head_dim=64)
     assert fields == expected
-    GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
+    from unit_tests.common.attention.build_info import gqa_att
+
+    gqa_att(**{"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "dtype": torch.bfloat16, **fields})
 
 
 def test_kv_quant_fields_reject_mismatched_caches():
@@ -622,10 +626,8 @@ def test_kv_quant_fields_reject_mismatched_caches():
 
 
 def test_decode_page_table_is_a_view_of_the_reused_buffer():
-    from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend
-    from lightllm.common.attention.backends.gqa.flashinfer import (
-        FlashInferGQADecodeBackend,
-    )
+    from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+    from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
 
     manager = AttentionBackendManager()
     manager.finish_backend_registration()
@@ -651,7 +653,7 @@ def test_decode_page_table_is_a_view_of_the_reused_buffer():
 
 
 def test_fa3_decode_page_tables_are_cut_from_the_reused_buffer(monkeypatch):
-    from lightllm.common.attention.backends.gqa.fa3 import FA3GQADecodeBackend
+    from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
     from lightllm.common.basemodel.triton_kernel import fa3_utils
 
     monkeypatch.setattr(fa3_utils, "page_table_copy", lambda **kwargs: None)
@@ -735,7 +737,7 @@ def model_with_state(state, **args):
 
 
 def test_llama_layer_creates_its_attention_from_its_cache(runtime_start_args):
-    scales = GQAKVScales(torch.ones(16, 2, 8), torch.ones(16, 2, 8))
+    scales = IntXKVScales(k_scale=torch.ones(16, 2, 8), v_scale=torch.ones(16, 2, 8))
     model = model_with_state(FakeState(scales=scales), llm_kv_type="int8kv")
     model.layers_infer = [llama_layer()]
     ((prefill, decode),) = layer_backends(register_model(model), "draft0", [3])
@@ -765,7 +767,7 @@ def test_only_prefill_attends_inside_image_spans(runtime_start_args):
 
 def test_unsupported_att_configs_fail_when_the_model_loads(runtime_start_args):
     # FlashInfer cannot run the static FP8 per-head cache that only FA3 supports.
-    scales = GQAKVScales(torch.ones(2), torch.ones(2))
+    scales = FP8KVScales(k_scale=torch.ones(2), v_scale=torch.ones(2))
     model = model_with_state(
         FakeState(scales=scales),
         llm_kv_type="fp8kv_sph",

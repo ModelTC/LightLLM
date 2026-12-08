@@ -8,11 +8,11 @@ import torch
 import torch.nn.functional as F
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.sparse_mla.fa3 import (
+from lightllm.common.attention.backends.sparse_mla.fa3_decode import (
     FA3SparseMLADecodeBackend,
     FA3SparseMLADecodeMetadata,
 )
-from lightllm.common.attention.backends.sparse_mla.flashmla import (
+from lightllm.common.attention.backends.sparse_mla.flashmla_prefill import (
     FlashMLASparsePrefillBackend,
     FlashMLASparsePrefillMetadata,
 )

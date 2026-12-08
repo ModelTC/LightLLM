@@ -11,7 +11,7 @@ from lightllm.common.attention.backends.mla import (
     MLADecodeAttInputs,
     MLADecodeAttConfig,
 )
-from lightllm.common.attention.backends.mla.triton import TritonMLADecodeBackend
+from lightllm.common.attention.backends.mla.triton_decode import TritonMLADecodeBackend
 from unit_tests.common.attention.build_info import build_info
 
 logger = init_logger(__name__)

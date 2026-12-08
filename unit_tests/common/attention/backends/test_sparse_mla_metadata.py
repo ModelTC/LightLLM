@@ -11,10 +11,8 @@ from lightllm.common.attention.backends.sparse_mla import (
     SparseMLAAttConfig,
     SWASparseMLAAttConfig,
 )
-from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLADecodeBackend
-from lightllm.common.attention.backends.sparse_mla.flashmla_swa import (
-    FlashMLASWADecodeBackend,
-)
+from lightllm.common.attention.backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
+from lightllm.common.attention.backends.sparse_mla.flashmla_swa_decode import FlashMLASWADecodeBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
 from unit_tests.common.attention.build_info import build_info
 

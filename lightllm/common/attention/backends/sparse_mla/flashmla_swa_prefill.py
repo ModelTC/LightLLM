@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class FlashMLASWAMetadata:
+class FlashMLASWAPrefillMetadata:
     """FlashMLA scheduler metadata of the group's compress ratio, filled on the step's first kernel call.
 
     A step being captured also carries a second one, so warm-up runs do not fill it and its planning
@@ -31,16 +31,16 @@ class FlashMLASWAMetadata:
 
 
 class FlashMLASWAPrefillBackend(
-    PrefillAttentionBackend[SWASparseMLAAttConfig, FlashMLASWAMetadata, SWASparseMLAAttInputs]
+    PrefillAttentionBackend[SWASparseMLAAttConfig, FlashMLASWAPrefillMetadata, SWASparseMLAAttInputs]
 ):
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASWAMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASWAPrefillMetadata:
         """Prepare scheduler objects whose GPU planning runs at the first kernel call."""
         import flash_mla
         from lightllm.common.basemodel.infer_struct import GraphMode
 
         will_capture = infer_state.graph_mode is GraphMode.CAPTURE
-        return FlashMLASWAMetadata(
+        return FlashMLASWAPrefillMetadata(
             sched_meta=flash_mla.get_mla_metadata()[0],
             capture_sched_meta=flash_mla.get_mla_metadata()[0] if will_capture else None,
         )
@@ -48,7 +48,7 @@ class FlashMLASWAPrefillBackend(
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: FlashMLASWAMetadata,
+        att_metadata: FlashMLASWAPrefillMetadata,
         att_inputs: SWASparseMLAAttInputs,
         *,
         out: torch.Tensor,
@@ -120,7 +120,7 @@ class FlashMLASWAPrefillBackend(
 
         cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
             SimpleNamespace(),
-            FlashMLASWAMetadata(sched_meta=flash_mla.get_mla_metadata()[0]),
+            FlashMLASWAPrefillMetadata(sched_meta=flash_mla.get_mla_metadata()[0]),
             SWASparseMLAAttInputs(
                 q=torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda"),
                 swa_cache=swa_cache,
@@ -136,15 +136,3 @@ class FlashMLASWAPrefillBackend(
         torch.cuda.synchronize()
         if not torch.isfinite(out).all():
             raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
-
-
-class FlashMLASWADecodeBackend(
-    DecodeAttentionBackend[SWASparseMLAAttConfig, FlashMLASWAMetadata, SWASparseMLAAttInputs]
-):
-    """Decode runs the same FlashMLA kernel as prefill; only the registered phase differs."""
-
-    create_att_metadata = FlashMLASWAPrefillBackend.create_att_metadata
-    forward = FlashMLASWAPrefillBackend.forward
-
-    # --- 机器检查 ---
-    check_runtime_available = FlashMLASWAPrefillBackend.check_runtime_available

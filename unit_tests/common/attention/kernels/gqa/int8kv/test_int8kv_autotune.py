@@ -9,12 +9,11 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from lightllm.common.attention.backends.gqa import GQAKVScales
+from lightllm.common.attention.backends.gqa import gqa_att_inputs
+from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVScales
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.triton_quant import (
-    TritonQuantGQADecodeBackend,
-)
+from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVAttConfig
+from lightllm.common.attention.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
 from lightllm.common.attention.kernels.gqa.int8kv import (
     int8kv_flash_decoding_stage1 as stage1_module,
     int8kv_flash_decoding as decode_module,
@@ -171,8 +170,8 @@ def test_decode_passes_saved_length_to_stage1(monkeypatch):
     infer_state.req_manager = SimpleNamespace(req_to_token_indexs=inputs["Req_to_tokens"])
     infer_state.is_prefill = False
     q, k, v = inputs["q"], inputs["k"], inputs["v"]
-    kv_scales = GQAKVScales(k_scale=inputs["k_scale"], v_scale=inputs["v_scale"])
-    att_config = GQAAttConfig(
+    kv_scales = IntXKVScales(k_scale=inputs["k_scale"], v_scale=inputs["v_scale"])
+    att_config = IntXKVAttConfig(
         num_heads=q.shape[1],
         num_kv_heads=k.shape[1],
         head_dim=q.shape[2],
@@ -180,7 +179,7 @@ def test_decode_passes_saved_length_to_stage1(monkeypatch):
         kv_quant="int8_group",
         kv_quant_group_size=q.shape[2] // kv_scales.k_scale.shape[-1],
     )
-    att_inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
+    att_inputs = gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
     backend = TritonQuantGQADecodeBackend(
         role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
     )

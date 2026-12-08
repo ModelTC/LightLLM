@@ -569,11 +569,11 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         SparseMLAAttConfig,
         SparseMLAPrefillAttInputs,
     )
-    from lightllm.common.attention.backends.sparse_mla.fa3 import (
+    from lightllm.common.attention.backends.sparse_mla.fa3_decode import (
         FA3SparseMLADecodeBackend,
         FA3SparseMLADecodeMetadata,
     )
-    from lightllm.common.attention.backends.sparse_mla.flashmla import (
+    from lightllm.common.attention.backends.sparse_mla.flashmla_prefill import (
         FlashMLASparsePrefillBackend,
         FlashMLASparsePrefillMetadata,
     )

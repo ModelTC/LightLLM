@@ -1,7 +1,5 @@
 """GQA over quantized KV caches: FP8 (FlashInfer per tensor, FA3 per head) and int8/int4 groups (Triton)."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -12,27 +10,20 @@ from unit_tests.common.attention.backends.step_fixture import (
     configure_infer_state,
     make_infer_state,
 )
-from lightllm.common.attention.backends.gqa import (
-    GQAKVScales,
-    GQAAttConfig,
-    GQAAttInputs,
-)
-from lightllm.common.attention.backends.gqa.fa3 import (
-    FA3GQADecodeBackend,
-    FA3GQAPrefillBackend,
-)
-from lightllm.common.attention.backends.gqa.flashinfer import (
-    FlashInferGQADecodeBackend,
-    FlashInferGQAPrefillBackend,
-)
-from lightllm.common.attention.backends.gqa.triton import (
-    TritonGQADecodeBackend,
-    TritonGQAPrefillBackend,
-)
-from lightllm.common.attention.backends.gqa.triton_quant import (
-    TritonQuantGQADecodeBackend,
-    TritonQuantGQAPrefillBackend,
-)
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttInputs, gqa_att_inputs
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
+from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_intxkv.triton_prefill import TritonQuantGQAPrefillBackend
 from unit_tests.common.attention.backends.attention_runner import (
     init_backend,
     shared_workspace,
@@ -44,12 +35,16 @@ LENGTHS, READY, REQ_IDS = [33, 9, 259], [16, 5, 128], [2, 0, 1]
 
 
 def config(**fields):
-    return GQAAttConfig(
-        num_heads=HEADS,
-        num_kv_heads=KV_HEADS,
-        head_dim=DIM,
-        dtype=torch.bfloat16,
-        **fields,
+    from unit_tests.common.attention.build_info import gqa_att
+
+    return gqa_att(
+        **{
+            "num_heads": HEADS,
+            "num_kv_heads": KV_HEADS,
+            "head_dim": DIM,
+            "dtype": torch.bfloat16,
+            **fields,
+        }
     )
 
 
@@ -71,43 +66,41 @@ def test_att_config_rejects_malformed_kv_quant(fields, match):
         config(**fields)
 
 
-@pytest.mark.parametrize(
-    "backend_classes,supported",
-    [
-        ((TritonGQAPrefillBackend, TritonGQADecodeBackend), [None]),
-        (
-            (TritonQuantGQAPrefillBackend, TritonQuantGQADecodeBackend),
-            ["int8_group", "int4_group"],
-        ),
-        (
-            (FlashInferGQAPrefillBackend, FlashInferGQADecodeBackend),
-            [None, "fp8_per_tensor"],
-        ),
-        ((FA3GQAPrefillBackend, FA3GQADecodeBackend), [None, "fp8_per_head"]),
-    ],
-)
-def test_backends_accept_exactly_their_kv_quant_kinds(backend_classes, supported):
-    for kind in (None, "fp8_per_tensor", "fp8_per_head", "int8_group", "int4_group"):
-        att_config = config(
-            kv_quant=kind,
-            kv_quant_group_size=8 if kind and kind.endswith("group") else None,
-        )
-        for backend_cls in backend_classes:
-            if kind in supported:
-                backend_cls(
-                    role="main",
-                    att_config=att_config,
-                    build_info=build_info(),
-                    microbatch_index=0,
-                )
-            else:
-                with pytest.raises(NotImplementedError):
-                    backend_cls(
-                        role="main",
-                        att_config=att_config,
-                        build_info=build_info(),
-                        microbatch_index=0,
-                    )
+def _accepts(backend_cls, att_config) -> None:
+    backend_cls(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
+
+
+def test_plain_backends_accept_an_unquantized_config():
+    att_config = config()
+    for backend_cls in (
+        TritonGQAPrefillBackend,
+        TritonGQADecodeBackend,
+        FlashInferGQAPrefillBackend,
+        FlashInferGQADecodeBackend,
+        FA3GQAPrefillBackend,
+        FA3GQADecodeBackend,
+    ):
+        _accepts(backend_cls, att_config)
+
+
+def test_int8_backends_accept_both_group_kinds():
+    for kind in ("int8_group", "int4_group"):
+        att_config = config(kv_quant=kind, kv_quant_group_size=8)
+        for backend_cls in (TritonQuantGQAPrefillBackend, TritonQuantGQADecodeBackend):
+            _accepts(backend_cls, att_config)
+
+
+def test_fp8_backends_accept_only_their_kind():
+    per_head = config(kv_quant="fp8_per_head")
+    per_tensor = config(kv_quant="fp8_per_tensor")
+    for backend_cls in (FP8FA3GQAPrefillBackend, FP8FA3GQADecodeBackend):
+        _accepts(backend_cls, per_head)
+        with pytest.raises(NotImplementedError):
+            _accepts(backend_cls, per_tensor)
+    for backend_cls in (FP8FlashInferGQAPrefillBackend, FP8FlashInferGQADecodeBackend):
+        _accepts(backend_cls, per_tensor)
+        with pytest.raises(NotImplementedError):
+            _accepts(backend_cls, per_head)
 
 
 def test_fa3_fp8_rejects_window_and_sinks():
@@ -117,7 +110,7 @@ def test_fa3_fp8_rejects_window_and_sinks():
         dict(softmax_scale=1.0),
     ):
         with pytest.raises(NotImplementedError, match="FP8"):
-            FA3GQADecodeBackend(
+            FP8FA3GQADecodeBackend(
                 role="main",
                 att_config=config(kv_quant="fp8_per_head", **fields),
                 build_info=build_info(),
@@ -127,14 +120,8 @@ def test_fa3_fp8_rejects_window_and_sinks():
 
 def test_fa3_fp8_needs_a_bf16_model():
     # FA3 writes FP8 attention output only as BF16, so an FP16 model would get BF16 activations.
-    att_config = GQAAttConfig(
-        num_heads=HEADS,
-        num_kv_heads=KV_HEADS,
-        head_dim=DIM,
-        dtype=torch.float16,
-        kv_quant="fp8_per_head",
-    )
-    for backend_cls in (FA3GQAPrefillBackend, FA3GQADecodeBackend):
+    att_config = config(dtype=torch.float16, kv_quant="fp8_per_head")
+    for backend_cls in (FP8FA3GQAPrefillBackend, FP8FA3GQADecodeBackend):
         with pytest.raises(NotImplementedError, match="BF16 model"):
             backend_cls(
                 role="main",
@@ -142,7 +129,7 @@ def test_fa3_fp8_needs_a_bf16_model():
                 build_info=build_info(),
                 microbatch_index=0,
             )
-    FA3GQADecodeBackend(
+    FP8FA3GQADecodeBackend(
         role="main",
         att_config=config(kv_quant="fp8_per_head"),
         build_info=build_info(),
@@ -257,7 +244,7 @@ def test_triton_group_quant_matches_dequantized_reference(bits, prefill):
         backend.forward(
             InferStateInfo(),
             att_metadata,
-            GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales),
+            gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=scales),
             out=out,
         )
         is out
@@ -291,7 +278,7 @@ def test_fa3_fp8_per_head_matches_dequantized_reference(static_q, prefill):
     q_scale = torch.tensor([0.02, 0.03], device="cuda") if static_q else None
     token_map = torch.randperm(3 * CAP, device="cuda", dtype=torch.int32, generator=gen(0)).view(3, CAP)
     batch = make_batch(token_map, prefill=prefill)
-    backend_cls = FA3GQAPrefillBackend if prefill else FA3GQADecodeBackend
+    backend_cls = FP8FA3GQAPrefillBackend if prefill else FP8FA3GQADecodeBackend
     backend = backend_cls(
         role="main",
         att_config=config(kv_quant="fp8_per_head", has_q_scale=static_q),
@@ -304,8 +291,10 @@ def test_fa3_fp8_per_head_matches_dequantized_reference(static_q, prefill):
     assert att_metadata.page_size == 1
     q = queries(prefill)
     out = torch.empty_like(q)
-    scales = GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale)
-    backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    scales = FP8KVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale)
+    backend.forward(
+        InferStateInfo(), att_metadata, gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out
+    )
     k_ref = k.view(torch.float8_e4m3fn).float() * k_scale[None, :, None]
     v_ref = v.view(torch.float8_e4m3fn).float() * v_scale[None, :, None]
     # q is quantized to FP8 as well, so compare against the full-precision reference loosely.
@@ -323,7 +312,7 @@ def test_flashinfer_fp8_per_tensor_matches_dequantized_reference(prefill):
     pytest.importorskip("flashinfer")
     k, v = fp8_cache()
     token_map = torch.randperm(3 * CAP, device="cuda", dtype=torch.int32, generator=gen(0)).view(3, CAP)
-    backend_cls = FlashInferGQAPrefillBackend if prefill else FlashInferGQADecodeBackend
+    backend_cls = FP8FlashInferGQAPrefillBackend if prefill else FP8FlashInferGQADecodeBackend
     state = configure_infer_state(
         make_batch(token_map, prefill=prefill),
         attention_backend_manager=AttentionBackendManager(),
@@ -341,8 +330,10 @@ def test_flashinfer_fp8_per_tensor_matches_dequantized_reference(prefill):
     assert att_metadata.page_size == 1
     q = queries(prefill)
     out = torch.empty_like(q)
-    scales = GQAKVScales(k_scale=0.03, v_scale=0.05)
-    backend.forward(InferStateInfo(), att_metadata, GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out)
+    scales = FP8KVScales(k_scale=0.03, v_scale=0.05)
+    backend.forward(
+        InferStateInfo(), att_metadata, gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=scales), out=out
+    )
     k_ref, v_ref = (
         k.view(torch.float8_e4m3fn).float() * 0.03,
         v.view(torch.float8_e4m3fn).float() * 0.05,
@@ -356,12 +347,8 @@ def test_flashinfer_fp8_per_tensor_matches_dequantized_reference(prefill):
 
 
 @pytest.mark.parametrize("prefill", [True, False])
-def test_quant_triton_rejects_non_causal_layers(monkeypatch, prefill):
-    # A non-causal (block-draft) layer must be rejected, not run causally over the int8 cache.
-    monkeypatch.setattr(
-        "lightllm.common.attention.backend.get_env_start_args",
-        lambda: SimpleNamespace(mtp_mode="dflash"),
-    )
+def test_quant_triton_rejects_non_causal_layers(prefill):
+    # 非因果的 block draft 不能在分组整数 cache 上被当成因果来跑。
     backend_cls = TritonQuantGQAPrefillBackend if prefill else TritonQuantGQADecodeBackend
     with pytest.raises(NotImplementedError, match="causal"):
         backend_cls(

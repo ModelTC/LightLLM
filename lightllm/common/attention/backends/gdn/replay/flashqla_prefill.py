@@ -2,26 +2,43 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from lightllm.common.attention.backend import AttentionBuildInfo, PrefillAttentionBackend
-from .. import GDNAttConfig, GDNAttInputs, GDNPrefillMetadata
+from .. import GDNAttConfig, GDNAttInputs
 from ..utils import split_qkv
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
-class ReplayFlashQLAGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNPrefillMetadata, GDNAttInputs]):
+@dataclass(frozen=True)
+class ReplayFlashQLAGDNPrefillMetadata:
+    """打包后的 prefill。请求 i 的 token 从 cu_seqlens[i] 开始。每个请求一个 SSM 槽。"""
+
+    # 请求 i 的 conv 状态槽，取请求编号。
+    conv_idx: torch.Tensor
+    # 请求 i 的 SSM 状态槽。
+    ssm_idx: torch.Tensor
+    # 各请求 query token 的 int32 累积起点。
+    cu_seqlens: torch.Tensor
+    # 请求 i 是否带着更早的 token。为真时 conv 从已有状态接着算。
+    has_initial_state: torch.Tensor
+
+
+class ReplayFlashQLAGDNPrefillBackend(
+    PrefillAttentionBackend[GDNAttConfig, ReplayFlashQLAGDNPrefillMetadata, GDNAttInputs]
+):
     """Replay prefill。每个请求一个 SSM 槽，计算走 FlashQLA。"""
 
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> GDNPrefillMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> ReplayFlashQLAGDNPrefillMetadata:
         """replay 状态每个请求一个 SSM 槽。"""
         req = infer_state.b_req_idx
-        return GDNPrefillMetadata(
+        return ReplayFlashQLAGDNPrefillMetadata(
             conv_idx=req,
             ssm_idx=req,
             cu_seqlens=infer_state.b1_cu_q_seq_len,
@@ -31,7 +48,7 @@ class ReplayFlashQLAGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, GDNP
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: GDNPrefillMetadata,
+        att_metadata: ReplayFlashQLAGDNPrefillMetadata,
         att_inputs: GDNAttInputs,
         *,
         out: Optional[torch.Tensor],

@@ -10,8 +10,8 @@ import torch
 from lightllm.common.attention.manager import AttentionBackendManager
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.fa3 import FA3GQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
+from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
 from unit_tests.common.attention.backends.step_fixture import (
     configure_infer_state,
     make_infer_state,
@@ -69,7 +69,7 @@ def test_unavailable_neo_interface_provides_source_install_instructions(monkeypa
     assert "cd flash-attention/hopper" in message
     assert "FLASH_ATTENTION_FORCE_BUILD=TRUE" in message
     assert "--no-deps --force-reinstall" in message
-    assert "--att_backend gqa.prefill=triton" in message
+    assert "--att_backend gqa_noquant.prefill=triton" in message
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")

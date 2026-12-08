@@ -1079,9 +1079,7 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
         SWASparseMLAAttConfig,
         SWASparseMLAAttInputs,
     )
-    from lightllm.common.attention.backends.sparse_mla.flashmla_swa import (
-        FlashMLASWADecodeBackend,
-    )
+    from lightllm.common.attention.backends.sparse_mla.flashmla_swa_decode import FlashMLASWADecodeBackend
     from lightllm.common.basemodel.infer_struct import GraphMode
     from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import (
         build_swa_indices,

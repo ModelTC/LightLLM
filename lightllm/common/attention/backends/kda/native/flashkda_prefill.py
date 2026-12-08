@@ -1,10 +1,8 @@
-"""KDA FlashKDA prefill。
-
-Native 与 replay 各有一个类，选中之后每步都走 FlashKDA。机器和 conv 宽度检查发生在选择时。
-"""
+"""KDA native FlashKDA prefill。"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
@@ -12,13 +10,30 @@ import torch
 from lightllm.common.attention.backend import AttentionBuildInfo, PrefillAttentionBackend
 from .. import KDAAttConfig, KDAAttInputs
 from ..flashkda import import_flash_kda_fwd
-from ..utils import KDAPrefillMetadata, build_kda_prefill_metadata, run_flash_prefill
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
-class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata, KDAAttInputs]):
+@dataclass(frozen=True)
+class FlashKDAPrefillMetadata:
+    """打包后的 prefill。请求 i 的 token 从 attn_cu_seqlens[i] 开始。attn 偏移是 int64。"""
+
+    # 请求 i 的 conv 状态槽，取请求编号。
+    conv_idx: torch.Tensor
+    # 请求 i 的 SSM 状态槽。按投机行数展开后取第一槽。
+    ssm_idx: torch.Tensor
+    # conv 用的 int32 累积起点。
+    conv_cu_seqlens: torch.Tensor
+    # attention 用的 int64 累积起点。
+    attn_cu_seqlens: torch.Tensor
+    # 请求 i 在这一步之前已经有的 token 数。
+    b_ready_cache_len: torch.Tensor
+    # 这一步最长的 query。
+    max_q_seq_len: int
+
+
+class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefillMetadata, KDAAttInputs]):
     """Native prefill。FlashKDA 读原始 q/k，每个请求占连续的投机 SSM 槽。"""
 
     # --- 属性 ---
@@ -32,18 +47,24 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
         return loaded
 
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashKDAPrefillMetadata:
+        """native prefill。每个请求占连续 SSM 槽。attn 偏移用 int64，给 FlashKDA。"""
+        req = infer_state.b_req_idx
+        slots_per_request = self.att_config.state_draft_capacity + 1
         cu = infer_state.b1_cu_q_seq_len
-        return build_kda_prefill_metadata(
-            att_config=self.att_config,
-            infer_state=infer_state,
+        return FlashKDAPrefillMetadata(
+            conv_idx=req,
+            ssm_idx=req * slots_per_request,
+            conv_cu_seqlens=cu,
             attn_cu_seqlens=cu.to(torch.int64).contiguous(),
+            b_ready_cache_len=infer_state.b_ready_cache_len,
+            max_q_seq_len=infer_state.max_q_seq_len,
         )
 
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: KDAPrefillMetadata,
+        att_metadata: FlashKDAPrefillMetadata,
         att_inputs: KDAAttInputs,
         *,
         out: Optional[torch.Tensor],
@@ -64,16 +85,25 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
             att_metadata.max_q_seq_len,
             use_qk_l2norm=False,
         )
-        return run_flash_prefill(
-            att_config=config,
-            att_metadata=att_metadata,
-            att_inputs=att_inputs,
+        from lightllm.common.attention.kernels.kda.kda_prefill import flash_kda_prefill
+
+        result = flash_kda_prefill(
             q=q,
             k=k,
             v=v,
+            raw_g=att_inputs.raw_gate.view(1, -1, config.num_heads, config.head_dim),
+            raw_beta=att_inputs.raw_beta.view(1, -1, config.num_heads),
+            A_log=att_inputs.A_log,
+            g_bias=att_inputs.dt_bias,
+            ssm_states=att_inputs.ssm_states,
+            state_indices=att_metadata.ssm_idx,
+            cu_seqlens=att_metadata.attn_cu_seqlens,
+            lower_bound=config.gate_lower_bound,
             flash_kda_fwd=self.flash_kda_fwd,
-            out=out,
+            qk_normalized=False,
+            out=None if out is None else out.view(v.shape),
         )
+        return result.squeeze(0) if out is None else out
 
     # --- 配置检查 ---
     @classmethod
@@ -146,20 +176,3 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMet
             if not torch.allclose(actual.float(), expected.float(), atol=atol, rtol=3e-2):
                 diff = (actual.float() - expected.float()).abs().max().item()
                 raise RuntimeError(f"{cls.__name__} runtime check {name} mismatch: max diff {diff:.6f}")
-
-
-class ReplayFlashKDAPrefillBackend(FlashKDAPrefillBackend):
-    """Replay prefill。计算走 FlashKDA，metadata 每个请求一个 SSM 槽。"""
-
-    # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> KDAPrefillMetadata:
-        """replay 状态每个请求一个 SSM 槽。attn 偏移用 int64，给 FlashKDA。"""
-        req = infer_state.b_req_idx
-        return KDAPrefillMetadata(
-            conv_idx=req,
-            ssm_idx=req,
-            conv_cu_seqlens=infer_state.b1_cu_q_seq_len,
-            attn_cu_seqlens=infer_state.b1_cu_q_seq_len.to(torch.int64).contiguous(),
-            b_ready_cache_len=infer_state.b_ready_cache_len,
-            max_q_seq_len=infer_state.max_q_seq_len,
-        )

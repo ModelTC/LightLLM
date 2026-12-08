@@ -7,30 +7,29 @@ import weakref
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gqa import GQAAttConfig
-from lightllm.common.attention.backends.gqa import fa3 as gqa_fa3
-from lightllm.common.attention.backends.gqa.fa3 import (
-    FA3GQADecodeBackend,
-    FA3GQAPrefillBackend,
-)
-from lightllm.common.attention.backends.gqa.flashinfer import (
-    FlashInferGQADecodeBackend,
-    FlashInferGQAPrefillBackend,
-)
+from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant import flashinfer_decode as gqa_flashinfer_decode
+from lightllm.common.attention.backends.gqa.gqa_noquant import flashinfer_prefill as gqa_flashinfer_prefill
+from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import fa3_decode as fp8_fa3_decode
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import fa3_prefill as fp8_fa3_prefill
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
 from lightllm.common.attention.backends.mla import (
     MLADecodeAttConfig,
     MLAPrefillAttConfig,
 )
-from lightllm.common.attention.backends.mla.fa3 import FA3MLADecodeBackend
-from lightllm.common.attention.backends.mla.flashinfer import (
-    FlashInferMLADecodeBackend,
-    FlashInferMLAPrefillBackend,
-)
+from lightllm.common.attention.backends.mla.fa3_decode import FA3MLADecodeBackend
+from lightllm.common.attention.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
+from lightllm.common.attention.backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
 from lightllm.common.attention import manager as attention_backend_manager
 from lightllm.common.attention.manager import AttentionBackendManager
 from unit_tests.common.attention.backends.attention_runner import init_backend
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention.backends.gqa import flashinfer as gqa_flashinfer
 
 
 STEP_CAPACITIES = dict(page_size=16, max_seq_len=64, graph_max_batch_size=2, max_decode_rows=2)
@@ -39,16 +38,19 @@ STEP_CAPACITIES = dict(page_size=16, max_seq_len=64, graph_max_batch_size=2, max
 def make_step_state(monkeypatch, **overrides):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
-    monkeypatch.setattr(
-        gqa_flashinfer,
-        "get_env_start_args",
-        lambda: SimpleNamespace(flashinfer_workspace_size=512),
-    )
+    for module in (gqa_flashinfer_prefill, gqa_flashinfer_decode):
+        monkeypatch.setattr(
+            module,
+            "get_env_start_args",
+            lambda: SimpleNamespace(flashinfer_workspace_size=512),
+        )
     return make_infer_state(b_seq_len=torch.tensor([], dtype=torch.int32), **overrides)
 
 
-def gqa(**fields) -> GQAAttConfig:
-    return GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
+def gqa(**fields):
+    from unit_tests.common.attention.build_info import gqa_att
+
+    return gqa_att(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
 
 
 MLA_COMMON = dict(num_heads=16, qk_rope_head_dim=64, softmax_scale=0.1, dtype=torch.bfloat16)
@@ -67,7 +69,7 @@ def test_manager_allocates_one_workspace_of_the_largest_request(monkeypatch):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: current_device_id)
 
     fp = init_backend(FlashInferGQAPrefillBackend, gqa(), **STEP_CAPACITIES)
-    fp8 = init_backend(FlashInferGQAPrefillBackend, gqa(kv_quant="fp8_per_tensor"), **STEP_CAPACITIES)
+    fp8 = init_backend(FP8FlashInferGQAPrefillBackend, gqa(kv_quant="fp8_per_tensor"), **STEP_CAPACITIES)
     mla_config = MLAPrefillAttConfig(qk_nope_head_dim=128, v_head_dim=128, **MLA_COMMON)
     mla = init_backend(FlashInferMLAPrefillBackend, mla_config, **STEP_CAPACITIES)
     assert fp.get_scratch_buffer_bytes() == fp8.get_scratch_buffer_bytes() == 512 * 1024 * 1024
@@ -432,20 +434,24 @@ def test_overlap_metadata_cuts_the_second_microbatch_after_the_first(monkeypatch
 
 
 @pytest.mark.parametrize("backend", [FA3GQAPrefillBackend, FA3GQADecodeBackend])
-def test_fa3_gqa_pages_like_the_cache_except_fp8_which_uses_single_token_pages(monkeypatch, backend):
+def test_fa3_gqa_pages_like_the_cache(monkeypatch, backend):
     make_step_state(monkeypatch)
     assert init_backend(backend, gqa(), **STEP_CAPACITIES).page_size == 16
-    with patch.object(gqa_fa3.logger, "warning") as warning:
+
+
+@pytest.mark.parametrize("backend", [FP8FA3GQAPrefillBackend, FP8FA3GQADecodeBackend])
+def test_fp8_fa3_uses_single_token_pages(monkeypatch, backend):
+    make_step_state(monkeypatch)
+    fa3_module = fp8_fa3_prefill if backend is FP8FA3GQAPrefillBackend else fp8_fa3_decode
+    with patch.object(fa3_module.logger, "warning") as warning:
         assert init_backend(backend, gqa(kv_quant="fp8_per_head"), **STEP_CAPACITIES).page_size == 1
     warning.assert_called_once()
 
 
-def test_flashinfer_pages_like_the_cache_except_fp8_which_uses_single_token_pages(
-    monkeypatch,
-):
+def test_flashinfer_pages_like_the_cache_and_fp8_uses_single_token_pages(monkeypatch):
     make_step_state(monkeypatch)
     assert init_backend(FlashInferGQADecodeBackend, gqa(), **STEP_CAPACITIES).page_size == 16
-    assert init_backend(FlashInferGQADecodeBackend, gqa(kv_quant="fp8_per_tensor"), **STEP_CAPACITIES).page_size == 1
+    assert init_backend(FP8FlashInferGQADecodeBackend, gqa(kv_quant="fp8_per_tensor"), **STEP_CAPACITIES).page_size == 1
 
 
 def test_mla_decode_pages_like_the_cache(monkeypatch):
@@ -469,7 +475,7 @@ def test_construction_does_not_retain_the_step(monkeypatch, backend_cls):
 def test_flashinfer_rejects_invalid_workspace_size_before_allocation(monkeypatch, workspace_mb):
     make_step_state(monkeypatch)
     monkeypatch.setattr(
-        gqa_flashinfer,
+        gqa_flashinfer_prefill,
         "get_env_start_args",
         lambda: SimpleNamespace(flashinfer_workspace_size=workspace_mb),
     )

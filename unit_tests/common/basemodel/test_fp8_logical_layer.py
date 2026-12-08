@@ -7,11 +7,10 @@ import pytest
 import torch
 
 from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention.backends.gqa.fa3 import (
-    FA3DecodeMetadata,
-    FA3GQAPrefillMetadata,
-)
-from lightllm.common.attention.backends.gqa.flashinfer import FlashInferGQAMetadata
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeMetadata
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillMetadata
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeMetadata
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillMetadata
 from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.llama.layer_infer.transformer_layer_infer import (
@@ -78,7 +77,7 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
 
         monkeypatch.setattr(q_per_head_fp8_quant, "q_per_head_static_fp8_quant", quantize)
         monkeypatch.setattr(sgl_utils, "flash_attn_with_kvcache", attend)
-        metadata_cls = FA3GQAPrefillMetadata if operation == "prefill" else FA3DecodeMetadata
+        metadata_cls = FP8FA3GQAPrefillMetadata if operation == "prefill" else FP8FA3GQADecodeMetadata
         extra = {} if operation == "prefill" else {"max_seqlen_k": 1}
         att_metadata = metadata_cls(
             page_table=None,
@@ -103,14 +102,18 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
             calls.append(operation)
             out.copy_(q)
 
-        att_metadata = FlashInferGQAMetadata(wrapper=SimpleNamespace(run=run), page_size=1)
+        metadata_cls = FP8FlashInferGQAPrefillMetadata if operation == "prefill" else FP8FlashInferGQADecodeMetadata
+        att_metadata = metadata_cls(wrapper=SimpleNamespace(run=run), page_size=1)
         kv_type = "fp8kv_spt"
 
     # The layer creates its attention as the model loads it: kv_quant and the static q scale come
     # from the State, and the layer's group then reads the step's attention state.
     monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", "0")
     args = SimpleNamespace(
-        att_backend={"gqa.prefill": backend_name, "gqa.decode": backend_name},
+        att_backend={
+            "gqa_fp8kv.prefill": backend_name,
+            "gqa_fp8kv.decode": backend_name,
+        },
         llm_kv_type=kv_type,
         mtp_step=0,
         enable_ep_moe=False,

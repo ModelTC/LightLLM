@@ -103,18 +103,12 @@ class KDAAttention:
         max_decode_rows_per_request: int = 1,
         dynamic_verify: bool = False,
     ):
-        from lightllm.common.attention.backends.kda.native.flashkda import (
-            FlashKDAPrefillBackend,
-            ReplayFlashKDAPrefillBackend,
-        )
-        from lightllm.common.attention.backends.kda.native.triton import (
-            KDAPrefillBackend,
-            TritonKDADecodeBackend,
-        )
-        from lightllm.common.attention.backends.kda.replay.triton import (
-            ReplayKDADecodeBackend,
-            ReplayKDAPrefillBackend,
-        )
+        from lightllm.common.attention.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+        from lightllm.common.attention.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
+        from lightllm.common.attention.backends.kda.native.triton_prefill import KDAPrefillBackend
+        from lightllm.common.attention.backends.kda.native.triton_decode import TritonKDADecodeBackend
+        from lightllm.common.attention.backends.kda.replay.triton_decode import ReplayKDADecodeBackend
+        from lightllm.common.attention.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
 
         self.att_config = att_config
         from lightllm.common.attention.backends.kda import ReplayKDAAttConfig

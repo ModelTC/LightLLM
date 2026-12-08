@@ -11,10 +11,8 @@ from lightllm.common.attention.backends.mla import (
     MLAPrefillAttConfig,
     MLAPrefillAttInputs,
 )
-from lightllm.common.attention.backends.mla.triton import (
-    TritonMLADecodeBackend,
-    TritonMLAPrefillBackend,
-)
+from lightllm.common.attention.backends.mla.triton_decode import TritonMLADecodeBackend
+from lightllm.common.attention.backends.mla.triton_prefill import TritonMLAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from unit_tests.common.attention.build_info import build_info
 

@@ -14,12 +14,12 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from lightllm.common.attention.backends.gqa import GQAAttConfig
-from unit_tests.common.attention.build_info import build_info, select_backend
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
+from unit_tests.common.attention.build_info import build_info, gqa_att, select_backend
 
 
-def gqa(**fields) -> GQAAttConfig:
-    return GQAAttConfig(
+def gqa(**fields):
+    return gqa_att(
         **{
             "num_heads": 8,
             "num_kv_heads": 2,
@@ -60,7 +60,7 @@ def record_runtime(monkeypatch, passing=None):
 
 def test_selector_builds_a_new_instance_on_every_call():
     args = SimpleNamespace(
-        att_backend={"gqa.prefill": "triton", "gqa.decode": "triton"},
+        att_backend={"gqa_noquant.prefill": "triton", "gqa_noquant.decode": "triton"},
         mtp_step=0,
         enable_ep_moe=False,
     )
@@ -315,8 +315,7 @@ def test_auto_reports_all_rejected_backends():
         )
     for reason in (
         "needs a BF16 model",
-        "FlashInferGQAPrefillBackend",
-        "TritonGQAPrefillBackend",
+        "FP8FlashInferGQAPrefillBackend",
     ):
         assert reason in str(error.value)
 
@@ -494,8 +493,8 @@ def test_att_backend_names_each_family_and_phase():
     gdn = NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
     args = SimpleNamespace(
         att_backend={
-            "gqa.prefill": "flashinfer",
-            "gqa.decode": "fa3",
+            "gqa_noquant.prefill": "flashinfer",
+            "gqa_noquant.decode": "fa3",
             "gdn.prefill": "flashqla",
             "mla.prefill": "fa3",
         },
@@ -531,8 +530,8 @@ def test_att_backend_overrides_come_from_the_registry():
             selector.validate_backend_overrides(overrides)
         return str(error.value)
 
-    assert rejected({"gqa.decode": "flashqla"}) == (
-        "invalid attention backend 'flashqla' for gqa.decode; choose from auto, triton, fa3, flashinfer"
+    assert rejected({"gqa_noquant.decode": "flashqla"}) == (
+        "invalid attention backend 'flashqla' for gqa_noquant.decode; choose from auto, triton, fa3, flashinfer"
     )
     assert rejected({"gdn.prefill": "fa3"}) == (
         "invalid attention backend 'fa3' for gdn.prefill; choose from auto, flashqla, triton"
@@ -546,7 +545,9 @@ def test_att_backend_overrides_come_from_the_registry():
     message = rejected({"gqa": "fa3"})
     assert message.startswith("unknown attention backend key 'gqa'; choose from ")
     assert set(message.split("choose from ", 1)[1].split(", ")) == {
-        f"{family}.{phase}" for family in ("gqa", "mla", "sparse_mla", "gdn", "kda") for phase in selector.PHASES
+        f"{family}.{phase}"
+        for family in ("gqa_noquant", "gqa_intxkv", "gqa_fp8kv", "mla", "sparse_mla", "gdn", "kda")
+        for phase in selector.PHASES
     }
 
 
@@ -557,22 +558,22 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
     args = parser.parse_args(
         [
             "--att_backend",
-            "gqa.prefill=fa3",
+            "gqa_noquant.prefill=fa3",
             "gdn.prefill=flashqla",
             "--att_backend",
             "kda.prefill=flashkda",
         ]
     )
     assert args.att_backend == {
-        "gqa.prefill": "fa3",
+        "gqa_noquant.prefill": "fa3",
         "gdn.prefill": "flashqla",
         "kda.prefill": "flashkda",
     }
     assert parser.parse_args([]).att_backend == {}
     for bad in (
-        ["gqa.prefill"],
-        ["gqa.prefill=flashqla"],
-        ["gqa.prefill=fa3", "gqa.prefill=triton"],
+        ["gqa_noquant.prefill"],
+        ["gqa_noquant.prefill=flashqla"],
+        ["gqa_noquant.prefill=fa3", "gqa_noquant.prefill=triton"],
     ):
         with pytest.raises(SystemExit):
             parser.parse_args(["--att_backend", *bad])
@@ -652,7 +653,7 @@ optional = [
     if name in sys.modules or any(loaded.startswith(name + ".") for loaded in sys.modules)
 ]
 assert not optional, optional
-assert "lightllm.common.attention.backends.gqa.fa3" in sys.modules
+assert "lightllm.common.attention.backends.gqa.gqa_noquant.fa3_prefill" in sys.modules
 """
     result = subprocess.run([sys.executable, "-c", script], cwd=root, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -85,17 +85,3 @@ class GDNAttInputs:
     replay_state: Optional[object] = None
     # 上述状态存储中的模型层编号。
     logical_layer_id: Optional[int] = None
-
-
-@dataclass(frozen=True)
-class GDNPrefillMetadata:
-    """打包后的 prefill。请求 i 的 token 从 cu_seqlens[i] 开始。native 和 replay 共用这一份字段。"""
-
-    # 请求 i 的 conv 状态槽，取请求编号。
-    conv_idx: torch.Tensor
-    # 请求 i 的 SSM 状态槽。native 按投机行数展开后取第一槽；replay 每个请求一个槽。
-    ssm_idx: torch.Tensor
-    # 各请求 query token 的 int32 累积起点。
-    cu_seqlens: torch.Tensor
-    # 请求 i 是否带着更早的 token。为真时 conv 从已有状态接着算。
-    has_initial_state: torch.Tensor

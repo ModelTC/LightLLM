@@ -90,7 +90,7 @@ def _child_check(module_name: str, class_name: str, role: str, att_config, build
     """在新进程里导入类并跑检查，把结果从 pipe 送回父进程。
 
     spawn 不继承父进程已经导入的类，所以用 module_name 和 class_name 重新导入。上面的例子里这两个值是
-    "lightllm.common.attention.backends.gqa.fa3" 和 "FA3GQAPrefillBackend"。role、att_config、build_info
+    "lightllm.common.attention.backends.gqa.gqa_noquant.fa3_prefill" 和 "FA3GQAPrefillBackend"。role、att_config、build_info
     原样传给 check_runtime_available。成功时 pipe 送出 (True, None)；失败时送出 (False, "异常类型: 信息")。
     """
     devnull = open(os.devnull, "w")

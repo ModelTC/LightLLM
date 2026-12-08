@@ -1,6 +1,6 @@
 import torch
 
-from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs, gqa_kv_quant_fields
+from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -31,21 +31,15 @@ class GptOssTransformerLayerInfer(LlamaTransformerLayerInfer):
             state_class=FullAttentionState,
         )
         scales = state.get_layer_kv_scales(logical_layer_id=self.layer_num_)
-        quant_fields = gqa_kv_quant_fields(
-            llm_kv_type=model.args.llm_kv_type,
-            kv_scales=scales,
-            head_dim=self.head_dim_,
-        )
-        config = GQAAttConfig(
+        config = gqa_att_config(
             num_heads=self.tp_q_head_num_,
             num_kv_heads=self.tp_k_head_num_,
             head_dim=self.head_dim_,
             dtype=model.data_type,
+            llm_kv_type=model.args.llm_kv_type,
+            kv_scales=scales,
             sliding_window=window,
             has_sinks=True,
-            kv_quant=quant_fields["kv_quant"],
-            kv_quant_group_size=quant_fields["kv_quant_group_size"],
-            has_q_scale=quant_fields["has_q_scale"],
         )
         return LayerAttentionConfig(prefill=config, decode=config)
 
@@ -112,7 +106,7 @@ class GptOssTransformerLayerInfer(LlamaTransformerLayerInfer):
         keys, values = state.get_layer_view(logical_layer_id=self.layer_num_)
         config = backend.att_config
         query = q.view(-1, config.num_heads, config.head_dim)
-        inputs = GQAAttInputs(
+        inputs = gqa_att_inputs(
             q=query,
             k_cache=keys,
             v_cache=values,

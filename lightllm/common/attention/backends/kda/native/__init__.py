@@ -1,1 +1,1 @@
-"""KDA backends over native state: conv and SSM updated in place."""
+"""KDA native。conv 和 SSM 原地更新。"""

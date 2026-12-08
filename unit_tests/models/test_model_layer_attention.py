@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gqa import GQAAttConfig
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
 from lightllm.common.attention import manager as attention_backend_manager
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 

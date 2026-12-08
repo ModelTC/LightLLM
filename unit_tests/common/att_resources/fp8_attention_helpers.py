@@ -5,20 +5,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
+from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.gqa.fa3 import (
-    FA3GQADecodeBackend,
-    FA3DecodeMetadata,
-    FA3GQAPrefillBackend,
-    FA3GQAPrefillMetadata,
-)
-from lightllm.common.attention.backends.gqa.flashinfer import (
-    FlashInferGQAMetadata,
-    FlashInferGQADecodeBackend,
-    FlashInferGQAPrefillBackend,
-)
-from lightllm.common.attention.backends.gqa import gqa_kv_quant_fields
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeMetadata
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillMetadata
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeMetadata
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillMetadata
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
 
 
 class FP8Attention:
@@ -29,15 +25,16 @@ class FP8Attention:
 
     def run(self, *, q, k, v, kv_scales, alloc_func=torch.empty):
         # The AttConfig a layer creates from its cache scales when the model loads.
-        att_config = GQAAttConfig(
+        att_config = gqa_att_config(
             num_heads=q.shape[1],
             num_kv_heads=k.shape[1],
             head_dim=q.shape[2],
             dtype=q.dtype,
-            **gqa_kv_quant_fields(self.kv_type, kv_scales, q.shape[2]),
+            llm_kv_type=self.kv_type,
+            kv_scales=kv_scales,
         )
         backend = self.backend(att_config)
-        inputs = GQAAttInputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
+        inputs = gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
         return backend.forward(InferStateInfo(), self.att_metadata, inputs, out=out, alloc_func=alloc_func)
 
@@ -72,7 +69,9 @@ def fp8_attention(
 
         monkeypatch.setattr(q_per_head_fp8_quant, "q_per_head_static_fp8_quant", quantize)
         monkeypatch.setattr(sgl_utils, "flash_attn_with_kvcache", attend)
-        metadata_cls, extra = (FA3GQAPrefillMetadata, {}) if prefill else (FA3DecodeMetadata, {"max_seqlen_k": 1})
+        metadata_cls, extra = (
+            (FP8FA3GQAPrefillMetadata, {}) if prefill else (FP8FA3GQADecodeMetadata, {"max_seqlen_k": 1})
+        )
         att_metadata = metadata_cls(
             page_table=None,
             cache_seqlens=torch.ones(requests, dtype=torch.int32),
@@ -82,13 +81,14 @@ def fp8_attention(
             page_size=1,
             **extra,
         )
-        return FP8Attention(FA3GQAPrefillBackend if prefill else FA3GQADecodeBackend, "fp8kv_sph", att_metadata)
+        return FP8Attention(FP8FA3GQAPrefillBackend if prefill else FP8FA3GQADecodeBackend, "fp8kv_sph", att_metadata)
     else:
 
         def run(q, paged_kv_cache, k_scale, v_scale, out):
             observed.update(k_scale=k_scale, v_scale=v_scale)
             out.copy_(q)
 
-        att_metadata = FlashInferGQAMetadata(wrapper=SimpleNamespace(run=run), page_size=1)
-        backend = FlashInferGQAPrefillBackend if prefill else FlashInferGQADecodeBackend
+        metadata_cls = FP8FlashInferGQAPrefillMetadata if prefill else FP8FlashInferGQADecodeMetadata
+        att_metadata = metadata_cls(wrapper=SimpleNamespace(run=run), page_size=1)
+        backend = FP8FlashInferGQAPrefillBackend if prefill else FP8FlashInferGQADecodeBackend
         return FP8Attention(backend, "fp8kv_spt", att_metadata)

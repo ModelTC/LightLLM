@@ -21,7 +21,7 @@ from unit_tests.common.attention.build_info import build_info, select_backend
 @pytest.mark.parametrize("use_out", [False, True])
 def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, use_out):
     from lightllm.common.attention.backends.gdn import GDNAttInputs
-    from lightllm.common.attention.backends.gdn import GDNPrefillMetadata
+    from lightllm.common.attention.backends.gdn.native.triton_prefill import TritonGDNPrefillMetadata
     from lightllm.common.attention.kernels.gdn import causal_conv1d, fused_gdn_gating
 
     ssm_states = torch.zeros((1, 1, 2, 2), dtype=cache_dtype)
@@ -53,7 +53,7 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
         ssm_states=ssm_states,
     )
     index = torch.tensor([0], dtype=torch.int64)
-    att_metadata = GDNPrefillMetadata(
+    att_metadata = TritonGDNPrefillMetadata(
         conv_idx=index,
         ssm_idx=index,
         cu_seqlens=torch.tensor([0, 1], dtype=torch.int32),
@@ -264,16 +264,16 @@ def test_cli_accepts_family_phase_backends():
     args = make_argument_parser().parse_args(
         [
             "--att_backend",
-            "gqa.prefill=fa3",
+            "gqa_noquant.prefill=fa3",
             "gdn.prefill=flashqla",
-            "gqa.decode=flashinfer",
+            "gqa_noquant.decode=flashinfer",
             "gdn.decode=triton",
         ]
     )
 
     assert args.att_backend == {
-        "gqa.prefill": "fa3",
+        "gqa_noquant.prefill": "fa3",
         "gdn.prefill": "flashqla",
-        "gqa.decode": "flashinfer",
+        "gqa_noquant.decode": "flashinfer",
         "gdn.decode": "triton",
     }

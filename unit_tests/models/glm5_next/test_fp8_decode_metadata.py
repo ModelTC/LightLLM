@@ -10,9 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.sparse_mla.flashmla import (
-    FP8SparseMLADecodeBackend,
-)
+from lightllm.common.attention.backends.sparse_mla.flashmla_decode import FP8SparseMLADecodeBackend
 from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import (
     write_fp8_e8m0_packed_kv,
 )

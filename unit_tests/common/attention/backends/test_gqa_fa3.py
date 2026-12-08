@@ -11,15 +11,13 @@ from unit_tests.common.attention.backends.step_fixture import (
     configure_infer_state,
     make_infer_state,
 )
-from lightllm.common.attention.backends.gqa import (
-    GQAKVScales,
-    GQAAttConfig,
-    GQAAttInputs,
-)
-from lightllm.common.attention.backends.gqa.fa3 import (
-    FA3GQADecodeBackend,
-    FA3GQAPrefillBackend,
-)
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs, gqa_att_inputs
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig
+from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.sgl_utils import flash_attn_with_kvcache
@@ -212,7 +210,7 @@ def test_fp8_prefill(static_q):
     generator = torch.Generator(device="cuda").manual_seed(4)
     q = torch.randn(sum(query_lengths), q_heads, 64, device="cuda", generator=generator).bfloat16()
     q_scale = q.float().abs().view(q.shape[0], kv_heads, -1).amax(dim=(0, 2)) / FP8_MAX if static_q else None
-    att_config = GQAAttConfig(
+    att_config = FP8KVAttConfig(
         num_heads=q_heads,
         num_kv_heads=kv_heads,
         head_dim=64,
@@ -227,17 +225,17 @@ def test_fp8_prefill(static_q):
         query_lengths,
         b_ready_cache_len=torch.tensor(ready).cuda(),
     )
-    backend = FA3GQAPrefillBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
+    backend = FP8FA3GQAPrefillBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
     att_metadata = backend.create_att_metadata(
         configure_infer_state(batch, attention_backend_manager=AttentionBackendManager())
     )
     assert att_metadata.page_size == 1, "an FP8 cache runs with single-token pages"
     out = torch.empty_like(q)
-    att_inputs = GQAAttInputs(
+    att_inputs = gqa_att_inputs(
         q=q,
         k_cache=k,
         v_cache=v,
-        kv_scales=GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale),
+        kv_scales=FP8KVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale),
     )
     assert backend.forward(InferStateInfo(), att_metadata, att_inputs, out=out) is out
     # Dynamic q scales are per prefill request.
@@ -384,7 +382,7 @@ def test_fp8_decode_layouts(layout, static_q):
     generator = torch.Generator(device="cuda").manual_seed(4)
     q = torch.randn(len(req_ids), q_heads, 64, device="cuda", generator=generator).bfloat16()
     q_scale = q.float().abs().view(q.shape[0], kv_heads, -1).amax(dim=(0, 2)) / FP8_MAX if static_q else None
-    att_config = GQAAttConfig(
+    att_config = FP8KVAttConfig(
         num_heads=q_heads,
         num_kv_heads=kv_heads,
         head_dim=64,
@@ -393,7 +391,7 @@ def test_fp8_decode_layouts(layout, static_q):
         has_q_scale=static_q,
     )
     batch = make_batch(token_map, req_ids, lengths)
-    backend = FA3GQADecodeBackend(
+    backend = FP8FA3GQADecodeBackend(
         role="main",
         att_config=att_config,
         build_info=build_info(max_decode_rows_per_request=rows_per_request, dynamic_verify=dynamic),
@@ -404,11 +402,11 @@ def test_fp8_decode_layouts(layout, static_q):
     )
     assert att_metadata.page_size == 1, "an FP8 cache runs with single-token pages"
     out = torch.empty_like(q)
-    att_inputs = GQAAttInputs(
+    att_inputs = gqa_att_inputs(
         q=q,
         k_cache=k,
         v_cache=v,
-        kv_scales=GQAKVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale),
+        kv_scales=FP8KVScales(k_scale=k_scale, v_scale=v_scale, q_scale=q_scale),
     )
     assert backend.forward(InferStateInfo(), att_metadata, att_inputs, out=out) is out
     q_ref = fp8_round_q(q, kv_heads, decode_groups(req_ids, rows_per_request, dynamic), q_scale)
@@ -485,15 +483,24 @@ def start_args(monkeypatch):
     get_env_start_args.cache_clear()
 
 
-def gqa_config(**fields) -> GQAAttConfig:
-    return GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
+def gqa_config(**fields):
+    from unit_tests.common.attention.build_info import gqa_att
+
+    return gqa_att(**{"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "dtype": torch.bfloat16, **fields})
 
 
 class _Model:
     """The model fields used during attention initialization; its layers run FA3."""
 
     def __init__(self, args, page_size: int, rows_per_request: int) -> None:
-        backends = {"att_backend": {"gqa.prefill": "fa3", "gqa.decode": "fa3"}}
+        backends = {
+            "att_backend": {
+                "gqa_noquant.prefill": "fa3",
+                "gqa_noquant.decode": "fa3",
+                "gqa_fp8kv.prefill": "fa3",
+                "gqa_fp8kv.decode": "fa3",
+            }
+        }
         self.args = SimpleNamespace(
             **{
                 **args,
@@ -657,7 +664,7 @@ def test_layer_group_replays_dynamic_verify_layout_through_cuda_graph(start_args
     q = torch.randn(6, 8, 64, device="cuda", generator=generator).bfloat16()
     if fp8:
         k, v, k_ref, v_ref, k_scale, v_scale = make_fp8_cache(2, seed=8)
-        kv_scales, tol = GQAKVScales(k_scale=k_scale, v_scale=v_scale), FP8_TOL
+        kv_scales, tol = FP8KVScales(k_scale=k_scale, v_scale=v_scale), FP8_TOL
     else:
         _, k, v = make_cache(2, torch.bfloat16, seed=8)
         k_ref, v_ref, kv_scales, tol = k, v, None, 0.02

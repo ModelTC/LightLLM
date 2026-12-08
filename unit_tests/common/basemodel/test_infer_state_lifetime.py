@@ -10,12 +10,12 @@ import torch
 from lightllm.common.basemodel.cuda_graph import CudaGraph
 from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.gqa import GQAAttConfig
-from lightllm.common.attention.backends.gqa.triton import TritonGQAPrefillBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
+from lightllm.common.attention.backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
 from lightllm.common.attention.backends.mla import MLAPrefillAttConfig
-from lightllm.common.attention.backends.mla.triton import TritonMLAPrefillBackend
+from lightllm.common.attention.backends.mla.triton_prefill import TritonMLAPrefillBackend
 from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-from lightllm.common.attention.backends.sparse_mla.fa3 import FA3SparseMLAPrefillBackend
+from lightllm.common.attention.backends.sparse_mla.fa3_prefill import FA3SparseMLAPrefillBackend
 from unit_tests.common.attention.build_info import build_info
 
 

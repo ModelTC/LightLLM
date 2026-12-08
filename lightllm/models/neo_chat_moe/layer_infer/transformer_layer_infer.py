@@ -2,7 +2,7 @@ import os
 import torch
 from functools import partial
 from typing import Tuple
-from lightllm.common.attention.backends.gqa import GQAAttConfig, gqa_kv_quant_fields
+from lightllm.common.attention.backends.gqa import gqa_att_config
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
@@ -30,29 +30,21 @@ class NeoChatMOETransformerLayerInfer(Qwen3MOETransformerLayerInfer):
             state_class=FullAttentionState,
         )
         scales = state.get_layer_kv_scales(logical_layer_id=self.layer_num_)
-        quant_fields = gqa_kv_quant_fields(
+        decode = gqa_att_config(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
             llm_kv_type=model.args.llm_kv_type,
             kv_scales=scales,
-            head_dim=self.head_dim_,
         )
-        decode = GQAAttConfig(
+        prefill = gqa_att_config(
             num_heads=self.tp_q_head_num_,
             num_kv_heads=self.tp_k_head_num_,
             head_dim=self.head_dim_,
             dtype=model.data_type,
-            kv_quant=quant_fields["kv_quant"],
-            kv_quant_group_size=quant_fields["kv_quant_group_size"],
-            has_q_scale=quant_fields["has_q_scale"],
-            bidirectional_image_spans=False,
-        )
-        prefill = GQAAttConfig(
-            num_heads=self.tp_q_head_num_,
-            num_kv_heads=self.tp_k_head_num_,
-            head_dim=self.head_dim_,
-            dtype=model.data_type,
-            kv_quant=quant_fields["kv_quant"],
-            kv_quant_group_size=quant_fields["kv_quant_group_size"],
-            has_q_scale=quant_fields["has_q_scale"],
+            llm_kv_type=model.args.llm_kv_type,
+            kv_scales=scales,
             bidirectional_image_spans=True,
         )
         return LayerAttentionConfig(prefill=prefill, decode=decode)

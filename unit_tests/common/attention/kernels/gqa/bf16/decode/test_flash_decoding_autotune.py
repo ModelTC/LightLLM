@@ -10,8 +10,8 @@ from frozendict import frozendict
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
-from lightllm.common.attention.backends.gqa import GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.triton import TritonGQADecodeBackend
+from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
+from lightllm.common.attention.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
 from lightllm.common.attention.kernels.gqa.bf16.decode import (
     gqa_flash_decoding as decode_module,
     gqa_flash_decoding_stage1 as stage1_module,

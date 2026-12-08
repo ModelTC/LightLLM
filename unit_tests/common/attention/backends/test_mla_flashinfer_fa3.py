@@ -20,18 +20,12 @@ from lightllm.common.attention.backends.mla import (
     MLAPrefillAttConfig,
     MLAPrefillAttInputs,
 )
-from lightllm.common.attention.backends.mla.fa3 import (
-    FA3MLADecodeBackend,
-    FA3MLAPrefillBackend,
-)
-from lightllm.common.attention.backends.mla.flashinfer import (
-    FlashInferMLADecodeBackend,
-    FlashInferMLAPrefillBackend,
-)
-from lightllm.common.attention.backends.mla.triton import (
-    TritonMLADecodeBackend,
-    TritonMLAPrefillBackend,
-)
+from lightllm.common.attention.backends.mla.fa3_decode import FA3MLADecodeBackend
+from lightllm.common.attention.backends.mla.fa3_prefill import FA3MLAPrefillBackend
+from lightllm.common.attention.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
+from lightllm.common.attention.backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
+from lightllm.common.attention.backends.mla.triton_decode import TritonMLADecodeBackend
+from lightllm.common.attention.backends.mla.triton_prefill import TritonMLAPrefillBackend
 from unit_tests.common.attention.build_info import build_info
 
 RANK, ROPE, NOPE, V_DIM, SCALE = 512, 64, 128, 128, 0.1

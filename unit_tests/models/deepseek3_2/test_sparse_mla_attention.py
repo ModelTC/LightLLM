@@ -190,7 +190,7 @@ def test_bf16_fa3_decode_with_rope_matches_reference_and_cuda_graph_replay():
     "heads, strided, legacy", [(64, False, False), (8, False, False), (64, True, False), (64, False, True)]
 )
 def test_bf16_flashmla_prefill_output_and_peak(heads, strided, legacy, monkeypatch, record_property):
-    from lightllm.common.attention.backends.sparse_mla import flashmla
+    from lightllm.common.attention.backends.sparse_mla import flashmla_prefill as flashmla
 
     if legacy:
         monkeypatch.setattr(flashmla, "_bf16_prefill_out_kernel", lambda: None)
