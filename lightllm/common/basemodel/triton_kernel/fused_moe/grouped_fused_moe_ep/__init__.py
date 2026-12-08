@@ -3,6 +3,7 @@
 from lightllm.distributed import dist_group_manager
 
 from .common import (
+    GROUP32_EP_METHODS,
     SUPPORTED_EP_EXPERT_DTYPES,
     check_ep_expert_dtype,
     get_ep_num_sms,
@@ -16,11 +17,14 @@ from .deepgemm import (
     deepgemm_grouped_fp8_nt_contiguous,
     get_mk_alignment_for_contiguous_layout,
     set_mk_alignment_for_contiguous_layout,
+    use_full_deepgemm_sms,
 )
 from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
-from .prefill_decode_sync import fused_experts, fused_experts_impl
+from .humming import get_ep_expert_alignment
+from .prefill_decode_sync import fused_experts, fused_experts_impl, humming_prefill_experts
 
 __all__ = [
+    "GROUP32_EP_METHODS",
     "HAS_DEEPGEMM",
     "SUPPORTED_EP_EXPERT_DTYPES",
     "check_ep_expert_dtype",
@@ -31,10 +35,13 @@ __all__ = [
     "dist_group_manager",
     "fused_experts",
     "fused_experts_impl",
+    "get_ep_expert_alignment",
     "get_ep_num_sms",
     "get_mk_alignment_for_contiguous_layout",
+    "humming_prefill_experts",
     "mega_moe_impl",
     "quantize_fused_experts_input",
     "set_mk_alignment_for_contiguous_layout",
+    "use_full_deepgemm_sms",
     "use_sm100_mega_moe",
 ]

@@ -28,6 +28,7 @@ from lightllm.utils.config_utils import (
     is_hybrid_att_model,
     auto_set_max_req_total_len,
     auto_set_page_size,
+    auto_set_ep_moe_backend,
     auto_set_cpu_cache_token_page_size,
     auto_set_fused_shared_experts,
     auto_set_response_parsers,
@@ -75,6 +76,7 @@ def _launch_subprocesses(args: StartArgs):
 
     _auto_set_prefill_queue_strategy(args)
     auto_set_page_size(args)
+    auto_set_ep_moe_backend(args)
 
     # 通过模型的参数判断是否是多模态模型，包含哪几种模态, 并设置是否启动相应得模块
     if args.disable_vision is None:
@@ -182,6 +184,12 @@ def _launch_subprocesses(args: StartArgs):
 
     if args.enable_dp_prefill_balance:
         assert args.enable_tpsp_mix_mode and args.dp > 1, "need set --enable_tpsp_mix_mode firstly and --dp > 1"
+
+    if args.ep_moe_backend == "deepep_v2_humming":
+        from lightllm.utils.device_utils import is_sm90_gpu
+
+        assert args.enable_ep_moe, "--ep_moe_backend deepep_v2_humming requires --enable_ep_moe"
+        assert is_sm90_gpu(), "--ep_moe_backend deepep_v2_humming requires SM90"
 
     if args.enable_ep_moe:
         allowed_ep_prefill_att_backends = {"auto", "fa3", "triton", "flashqla", "flashkda"}

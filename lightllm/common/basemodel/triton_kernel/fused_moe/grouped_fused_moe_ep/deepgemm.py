@@ -9,19 +9,24 @@ from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
     silu_and_mul_quant_fp8,
 )
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul_mix_quant_ep import (
+    silu_and_mul_masked_post_quant_fwd,
     silu_and_mul_psum_post_quant_fwd,
 )
 from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
     per_token_group_quant_fp8,
 )
+from lightllm.common.basemodel.triton_kernel.quantization.fp8w8a8_block_gemm_kernel import (
+    expanded_grouped_fp8_gemm,
+)
 from lightllm.common.basemodel.triton_kernel.fused_moe.deepep_expanded_layout_kernels import (
+    ep_aligned_expert_offsets,
     ep_build_m_indices,
     ep_compact_metadata,
     ep_gather_chunk,
     ep_zero_padding,
 )
 from lightllm.utils.envs_utils import get_env_use_ue8m0_scales
-from lightllm.utils.device_utils import is_hopper
+from lightllm.utils.device_utils import is_hopper, is_sm90_gpu, is_sm100_gpu
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
 
 logger = init_logger(__name__)
@@ -156,58 +161,111 @@ def decode_masked_group_gemm(
     alpha: Optional[float] = None,
     limit: Optional[float] = None,
     clamp_up_add_one: bool = True,
+    block_size_k: int = 128,
+    humming_gemms=None,
+    use_ue8m0_scales: bool = False,
 ):
     """在 ElasticBuffer 的 expert 连续布局上执行两次 decode grouped GEMM。
 
     ``recv_x`` 的容量按最坏情况固定，便于 CUDA Graph 重放；GPU 上的
-    ``expert_token_psum`` 给出每个 expert 的有效结束位置，DeepGEMM 和中间
+    ``expert_token_psum`` 给出每个 expert 的有效结束位置，DeepGEMM/Humming 和中间
     SwiGLU 只处理这些位置覆盖的行，不需要把计数同步回 CPU。
     """
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
     max_rows, hidden_size = recv_x[0].shape
     intermediate_twice = w1.shape[1]
     intermediate_size = intermediate_twice // 2
-    block_size = 128
+    group32 = block_size_k == 32
+    mxfp8_deepgemm = group32 and w1_scale.dtype == torch.int32
+    expected_m = min(expected_m, max_rows)
 
     gemm_out_a = torch.empty((max_rows, intermediate_twice), device=recv_x[0].device, dtype=dtype)
-    deepgemm_grouped_fp8_nt_contiguous(
-        recv_x,
-        (w1, w1_scale),
-        gemm_out_a,
-        expert_token_psum,
-        use_psum_layout=True,
-        expected_m_for_psum_layout=expected_m,
-    )
+    offsets = None
+    valid_rows = 0
+    if humming_gemms is not None:
+        offsets = ep_aligned_expert_offsets(expert_token_psum, expert_alignment, max_rows)
+        valid_rows = expected_m * w1.shape[0]
+        humming_gemms[0](*recv_x, gemm_out_a, offsets, valid_rows, expert_alignment=expert_alignment)
+    elif mxfp8_deepgemm:
+        deepgemm_grouped_fp8_fp4_nt_contiguous(
+            recv_x, (w1, w1_scale), gemm_out_a, expert_token_psum, use_psum_layout=True
+        )
+    elif group32:
+        expanded_grouped_fp8_gemm(
+            recv_x, (w1, w1_scale), gemm_out_a, expert_token_psum, expert_alignment, expected_m=expected_m
+        )
+    else:
+        deepgemm_grouped_fp8_nt_contiguous(
+            recv_x,
+            (w1, w1_scale),
+            gemm_out_a,
+            expert_token_psum,
+            use_psum_layout=True,
+            expected_m_for_psum_layout=expected_m,
+        )
 
-    qsilu_out = torch.empty((max_rows, intermediate_size), dtype=w1.dtype, device=recv_x[0].device)
+    qsilu_out = torch.empty((max_rows, intermediate_size), dtype=recv_x[0].dtype, device=recv_x[0].device)
     scale_storage = torch.empty(
-        (intermediate_size // block_size, triton.cdiv(max_rows, 4) * 4),
+        (intermediate_size // block_size_k, triton.cdiv(max_rows, 4) * 4),
         dtype=torch.float32,
         device=recv_x[0].device,
     )
     qsilu_out_scale = scale_storage[:, :max_rows].T
-    silu_and_mul_psum_post_quant_fwd(
-        input=gemm_out_a,
-        output=qsilu_out,
-        output_scale=qsilu_out_scale,
-        expert_token_psum=expert_token_psum,
-        expert_alignment=expert_alignment,
-        quant_group_size=block_size,
-        alpha=alpha,
-        limit=limit,
-        clamp_up_add_one=clamp_up_add_one,
-    )
+    effective_ue8m0 = use_ue8m0_scales or group32 or is_sm100_gpu() or get_env_use_ue8m0_scales()
+    if group32 or humming_gemms is not None:
+        silu_and_mul_masked_post_quant_fwd(
+            gemm_out_a,
+            qsilu_out,
+            qsilu_out_scale,
+            block_size_k,
+            expert_token_psum,
+            alpha=alpha,
+            limit=limit,
+            clamp_up_add_one=clamp_up_add_one,
+            expert_alignment=expert_alignment,
+            use_ue8m0_scales=effective_ue8m0,
+            expected_m=expected_m,
+        )
+    else:
+        silu_and_mul_psum_post_quant_fwd(
+            input=gemm_out_a,
+            output=qsilu_out,
+            output_scale=qsilu_out_scale,
+            expert_token_psum=expert_token_psum,
+            expert_alignment=expert_alignment,
+            quant_group_size=block_size_k,
+            alpha=alpha,
+            limit=limit,
+            clamp_up_add_one=clamp_up_add_one,
+            use_ue8m0_scales=effective_ue8m0,
+        )
     del gemm_out_a
 
     gemm_out_b = torch.empty((max_rows, hidden_size), device=recv_x[0].device, dtype=dtype)
-    deepgemm_grouped_fp8_nt_contiguous(
-        (qsilu_out, qsilu_out_scale),
-        (w2, w2_scale),
-        gemm_out_b,
-        expert_token_psum,
-        use_psum_layout=True,
-        expected_m_for_psum_layout=expected_m,
-    )
+    if humming_gemms is not None:
+        humming_gemms[1](qsilu_out, qsilu_out_scale, gemm_out_b, offsets, valid_rows, expert_alignment=expert_alignment)
+    elif mxfp8_deepgemm:
+        deepgemm_grouped_fp8_fp4_nt_contiguous(
+            (qsilu_out, qsilu_out_scale), (w2, w2_scale), gemm_out_b, expert_token_psum, use_psum_layout=True
+        )
+    elif group32:
+        expanded_grouped_fp8_gemm(
+            (qsilu_out, qsilu_out_scale),
+            (w2, w2_scale),
+            gemm_out_b,
+            expert_token_psum,
+            expert_alignment,
+            expected_m=expected_m,
+        )
+    else:
+        deepgemm_grouped_fp8_nt_contiguous(
+            (qsilu_out, qsilu_out_scale),
+            (w2, w2_scale),
+            gemm_out_b,
+            expert_token_psum,
+            use_psum_layout=True,
+            expected_m_for_psum_layout=expected_m,
+        )
     return gemm_out_b
 
 
@@ -231,46 +289,68 @@ def chunked_expanded_moe_forward(
     alpha: Optional[float] = None,
     limit: Optional[float] = None,
     clamp_up_add_one: bool = True,
+    expert_ends: Optional[torch.Tensor] = None,
+    humming_gemms=None,
+    expert_alignment: Optional[int] = None,
+    humming_schedule: Tuple[int, int] = (0, 0),
+    use_ue8m0_scales: Optional[bool] = None,
 ):
     """以最多 32K 行为一个 chunk 执行 expanded MoE，并重写 combine metadata。"""
-    alignment = get_mk_alignment_for_contiguous_layout()
+    group32 = block_size_k == 32
+    mxfp8_deepgemm = group32 and w1_scale.dtype == torch.int32
+    if expert_alignment is not None:
+        alignment = expert_alignment
+    elif group32 and not mxfp8_deepgemm:
+        alignment = 32
+    else:
+        alignment = get_mk_alignment_for_contiguous_layout()
     all_tokens, intermediate_twice = recv_x[0].shape[0], w1.shape[1]
     intermediate_size, hidden_size = intermediate_twice // 2, w2.shape[1]
     assert all_tokens == sum(num_recv_tokens_per_expert_list) and all_tokens % alignment == 0
     assert all_tokens > 0, "chunked_expanded_moe_forward requires non-empty input"
     assert 32768 % alignment == 0
 
-    m_indices = torch.empty(all_tokens, device=recv_x[0].device, dtype=torch.int32)
-    # 与 m_indices 一一对应：0 表示真实 token，1 表示 expert 对齐产生的 padding 行。
-    # padding 行必须在 grouped GEMM 前清零，避免无效数据参与计算。
-    padding_mask = torch.empty_like(m_indices)
-    ep_build_m_indices(num_unaligned_recv_tokens_per_expert, m_indices, padding_mask, alignment)
-    ep_zero_padding(
-        recv_x[0],
-        recv_x[1],
-        recv_topk_weights,
-        padding_mask,
-    )
-    del padding_mask
+    m_indices = None
+    if humming_gemms is None and not group32:
+        m_indices = torch.empty(all_tokens, device=recv_x[0].device, dtype=torch.int32)
+        if expert_ends is not None:
+            ep_build_m_indices(num_unaligned_recv_tokens_per_expert, m_indices, None, alignment)
+            ep_zero_padding(
+                recv_x[0],
+                recv_x[1],
+                recv_topk_weights,
+                None,
+                expert_ends=expert_ends,
+                expert_alignment=alignment,
+            )
+        else:
+            padding_mask = torch.empty_like(m_indices)
+            ep_build_m_indices(num_unaligned_recv_tokens_per_expert, m_indices, padding_mask, alignment)
+            ep_zero_padding(recv_x[0], recv_x[1], recv_topk_weights, padding_mask)
+            del padding_mask
+    elif expert_ends is not None:
+        ep_zero_padding(
+            recv_x[0],
+            recv_x[1],
+            recv_topk_weights,
+            None,
+            expert_ends=expert_ends,
+            expert_alignment=alignment,
+        )
 
     max_chunk_rows = min(all_tokens, 32768)
-    # 不同 rank 接收到的 token 数不同，因此实际 chunk 数也可能不同。Autotuner warmup
-    # 中的分布式通信要求各 rank 进入 autotuning 的次数一致，否则容易发生通信错位。
-    # 所以只允许第一个 chunk 保持 autotuning；从第二个 chunk 开始临时关闭，循环结束
-    # 后再恢复进入函数时的 warmup 状态。零 token rank 的首次调用由外层特殊分支补齐。
     is_autotune_warmup = Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL)
-    # 首个 chunk 的 gather 覆盖所有输出行（无贡献行写 0），后续 chunk 再累加。
     gather_out = torch.empty(
         (recv_src_metadata.shape[0], hidden_size),
         dtype=hidden_dtype,
         device=recv_x[0].device,
     )
-    # GLM expanded-MoE prefill 的加速：Hopper 上把 SwiGLU 和 UE8M0 量化合成一次。
-    # 只匹配 GLM expert（hidden 4096、intermediate 2048、block 128）和它的 clamp SwiGLU
-    # （alpha=1、limit=10、不做 up+1）。warmup 以及其他模型继续走原来的两步。
-    fuse_activation = (
+    effective_ue8m0 = (
+        group32 or is_sm100_gpu() or get_env_use_ue8m0_scales() if use_ue8m0_scales is None else use_ue8m0_scales
+    )
+    fuse_glm_activation = (
         not is_autotune_warmup
-        and get_env_use_ue8m0_scales()
+        and effective_ue8m0
         and hidden_dtype == torch.bfloat16
         and w2.dtype == torch.float8_e4m3fn
         and (hidden_size, intermediate_size, block_size_k) == (4096, 2048, 128)
@@ -278,6 +358,15 @@ def chunked_expanded_moe_forward(
         and limit == 10.0
         and not clamp_up_add_one
         and is_hopper()
+    )
+    fuse_b128_hop = (
+        not is_autotune_warmup
+        and not group32
+        and effective_ue8m0
+        and hidden_dtype == torch.bfloat16
+        and recv_x[0].dtype == torch.float8_e4m3fn
+        and alpha is None
+        and is_sm90_gpu()
     )
     try:
         for chunk_index, chunk_start in enumerate(range(0, all_tokens, max_chunk_rows)):
@@ -291,14 +380,47 @@ def chunked_expanded_moe_forward(
                 dtype=hidden_dtype,
                 device=recv_x[0].device,
             )
-            deepgemm_grouped_fp8_nt_contiguous(
-                (recv_x[0][chunk_start:chunk_end], recv_x[1][chunk_start:chunk_end]),
-                (w1, w1_scale),
-                gemm_out_a,
-                m_indices[chunk_start:chunk_end],
-            )
-            # GLM 这条融合路径只在 896～32768 行更快；更短的尾 chunk 仍先激活再量化。
-            if fuse_activation and 896 <= chunk_rows <= 32768:
+            chunk_x = (recv_x[0][chunk_start:chunk_end], recv_x[1][chunk_start:chunk_end])
+            chunk_offsets = None
+            if humming_gemms is not None:
+                assert expert_ends is not None, "Humming prefill requires expert_ends"
+                chunk_offsets = ep_aligned_expert_offsets(expert_ends, alignment, chunk_rows, chunk_start=chunk_start)
+                humming_gemms[0](
+                    *chunk_x,
+                    gemm_out_a,
+                    chunk_offsets,
+                    chunk_rows,
+                    prefill_rows_per_expert=humming_schedule[0],
+                )
+            elif mxfp8_deepgemm:
+                assert expert_ends is not None, "MXFP8 prefill requires expert_ends"
+                chunk_ends = (expert_ends - chunk_start).clamp(0, chunk_rows).to(torch.int32)
+                deepgemm_grouped_fp8_fp4_nt_contiguous(
+                    chunk_x, (w1, w1_scale), gemm_out_a, chunk_ends, use_psum_layout=True
+                )
+            elif group32:
+                assert expert_ends is not None, "1x32 Triton prefill requires expert_ends"
+                chunk_ends = (expert_ends - chunk_start).clamp(0, chunk_rows).to(torch.int32)
+                expanded_grouped_fp8_gemm(chunk_x, (w1, w1_scale), gemm_out_a, chunk_ends, alignment)
+            else:
+                deepgemm_grouped_fp8_nt_contiguous(
+                    chunk_x,
+                    (w1, w1_scale),
+                    gemm_out_a,
+                    m_indices[chunk_start:chunk_end],
+                )
+
+            if group32 or fuse_b128_hop:
+                qsilu_out, qsilu_out_scale = silu_and_mul_quant_fp8(
+                    input=gemm_out_a,
+                    group_size=block_size_k,
+                    dtype=recv_x[0].dtype,
+                    limit=limit,
+                    alpha=alpha,
+                    use_ue8m0_scales=effective_ue8m0,
+                )
+                del gemm_out_a
+            elif fuse_glm_activation and 896 <= chunk_rows <= 32768:
                 qsilu_out, qsilu_out_scale = silu_and_mul_quant_fp8(
                     input=gemm_out_a,
                     group_size=block_size_k,
@@ -318,7 +440,7 @@ def chunked_expanded_moe_forward(
                     dtype=w2.dtype,
                     column_major_scales=True,
                     scale_tma_aligned=True,
-                    use_ue8m0_scales=get_env_use_ue8m0_scales(),
+                    use_ue8m0_scales=effective_ue8m0,
                 )
                 del silu_out
 
@@ -327,12 +449,30 @@ def chunked_expanded_moe_forward(
                 dtype=hidden_dtype,
                 device=recv_x[0].device,
             )
-            deepgemm_grouped_fp8_nt_contiguous(
-                (qsilu_out, qsilu_out_scale),
-                (w2, w2_scale),
-                gemm_out_b,
-                m_indices[chunk_start:chunk_end],
-            )
+            if humming_gemms is not None:
+                humming_gemms[1](
+                    qsilu_out,
+                    qsilu_out_scale,
+                    gemm_out_b,
+                    chunk_offsets,
+                    chunk_rows,
+                    prefill_rows_per_expert=humming_schedule[1],
+                )
+            elif mxfp8_deepgemm:
+                deepgemm_grouped_fp8_fp4_nt_contiguous(
+                    (qsilu_out, qsilu_out_scale), (w2, w2_scale), gemm_out_b, chunk_ends, use_psum_layout=True
+                )
+            elif group32:
+                expanded_grouped_fp8_gemm(
+                    (qsilu_out, qsilu_out_scale), (w2, w2_scale), gemm_out_b, chunk_ends, alignment
+                )
+            else:
+                deepgemm_grouped_fp8_nt_contiguous(
+                    (qsilu_out, qsilu_out_scale),
+                    (w2, w2_scale),
+                    gemm_out_b,
+                    m_indices[chunk_start:chunk_end],
+                )
             del qsilu_out, qsilu_out_scale
 
             ep_gather_chunk(

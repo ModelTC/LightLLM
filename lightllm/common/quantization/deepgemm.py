@@ -55,10 +55,29 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
         self.weight_scale_suffix = "weight_scale_inv"
         self.has_weight_scale = True
         self.has_weight_zero_point = False
+        self.activation_quant_eps = 1e-10
+        self.gemm_recipe = None
 
     @property
     def method_name(self):
         return "fp8w8a8-b128-deepgemm"
+
+    @torch.no_grad()
+    def warmup(self, weight_pack: WeightPack, max_m: int, dtype: torch.dtype):
+        # SM90 normal GEMM selects layouts by ceil(M / {16, 32, 64, 128, 256}).
+        # Cover each 64-row interval without changing the Triton autotune grid.
+        n, k = weight_pack.weight.shape
+        device = weight_pack.weight.device
+        quant = torch.zeros((max_m, k), dtype=weight_pack.weight.dtype, device=device)
+        out = torch.empty((max_m, n), dtype=dtype, device=device)
+        lengths = sorted({1, 16, 32, max_m, *range(64, max_m + 1, 64)})
+        for m in lengths:
+            if m > max_m:
+                continue
+            # Each M needs its own TMA-aligned column-major scale stride.
+            scale = torch.ones((k // self.block_size, (m + 3) // 4 * 4), dtype=torch.float32, device=device).T[:m]
+            _deepgemm_fp8_nt((quant[:m], scale), (weight_pack.weight, weight_pack.weight_scale), out[:m])
+        torch.cuda.synchronize()
 
     def quantize(self, weight: torch.Tensor, output: WeightPack):
         from lightllm.common.basemodel.triton_kernel.quantization.fp8w8a8_block_quant_kernel import weight_quant
@@ -105,6 +124,7 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
             qinput_tensor, input_scale = per_token_group_quant_fp8(
                 input_tensor,
                 self.block_size,
+                eps=self.activation_quant_eps,
                 dtype=qweight.dtype,
                 column_major_scales=True,
                 scale_tma_aligned=True,
@@ -118,7 +138,37 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
 
         if out is None:
             out = alloc_func((m, n), dtype=input_tensor.dtype, device=input_tensor.device)
-        _deepgemm_fp8_nt((qinput_tensor, input_scale), (qweight, weight_scale), out)
+        if self.gemm_recipe is not None:
+            assert bias is None, f"Bias addition is not supported in {self.method_name}"
+        _deepgemm_fp8_nt((qinput_tensor, input_scale), (qweight, weight_scale), out, recipe=self.gemm_recipe)
+        return out
+
+    def apply_swiglu(self, input_tensor, weight_pack, limit=None, out=None, use_custom_tensor_mananger=True, bias=None):
+        from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_quant_fp8
+
+        if self.use_packed_ue8m0 and self.gemm_recipe is None:
+            # Keep the block-128 packed path on its existing SGLang quantizer.
+            return super().apply_swiglu(input_tensor, weight_pack, limit, out, use_custom_tensor_mananger, bias)
+        alloc_func = self.cache_manager.empty if use_custom_tensor_mananger else torch.empty
+        quant, scale = silu_and_mul_quant_fp8(
+            input_tensor,
+            self.block_size,
+            weight_pack.weight.dtype,
+            limit=limit,
+            alloc_func=alloc_func,
+            use_ue8m0_scales=self.use_ue8m0_scales,
+            use_packed_ue8m0=self.use_packed_ue8m0,
+            eps=self.activation_quant_eps,
+        )
+        if out is None:
+            out = alloc_func(
+                (input_tensor.shape[0], weight_pack.weight.shape[0]),
+                dtype=input_tensor.dtype,
+                device=input_tensor.device,
+            )
+        if self.gemm_recipe is not None:
+            assert bias is None, f"Bias addition is not supported in {self.method_name}"
+        _deepgemm_fp8_nt((quant, scale), (weight_pack.weight, weight_pack.weight_scale), out, recipe=self.gemm_recipe)
         return out
 
     def _create_weight(
@@ -161,6 +211,68 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
             weight_scale_split_dim=-2,
         )
         return mm_param, mm_param_list
+
+
+@QUANTMETHODS.register("fp8w8a8-b32-deepgemm", platform="cuda")
+class DeepGEMMFP8w8a8B32QuantizationMethod(DeepGEMMFP8w8a8B128QuantizationMethod):
+    def __init__(self):
+        super().__init__()
+        self.block_size = 32
+        self.activation_quant_eps = 1e-4
+        self.gemm_recipe = (1, 1, 32)
+        self.weight_scale_suffix = "scale"
+
+    @property
+    def method_name(self):
+        return "fp8w8a8-b32-deepgemm"
+
+    def _create_weight(self, out_dims, in_dim, dtype, device_id, num_experts=1):
+        if not is_sm100_gpu() or (self.hf_quantization_config or {}).get("scale_fmt") != "ue8m0":
+            raise ValueError("fp8w8a8-b32-deepgemm requires SM100 and UE8M0 weight scales")
+        return super()._create_weight(out_dims, in_dim, dtype, device_id, num_experts)
+
+    def apply_rmsnorm(self, input_tensor, weight_pack, norm_weight, eps, bias=None):
+        # Small batches save a launch. Large prefill batches use the separate kernels.
+        if input_tensor.shape[0] > 512:
+            return super().apply_rmsnorm(input_tensor, weight_pack, norm_weight, eps, bias=bias)
+
+        from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import rmsnorm_quant_mxfp8
+
+        assert bias is None, f"Bias addition is not supported in {self.method_name}"
+        normalized, quant, scale = rmsnorm_quant_mxfp8(
+            input_tensor, norm_weight.weight, eps, self.activation_quant_eps, self.cache_manager.empty
+        )
+        out = self.cache_manager.empty(
+            (input_tensor.shape[0], weight_pack.weight.shape[0]), dtype=input_tensor.dtype, device=input_tensor.device
+        )
+        _deepgemm_fp8_nt((quant, scale), (weight_pack.weight, weight_pack.weight_scale), out, recipe=self.gemm_recipe)
+        return normalized, out
+
+    def load_weight_scale(self, weight_scale, weight_pack):
+        if weight_scale is not None:
+            super().load_weight_scale(weight_scale.float(), weight_pack)
+
+
+MXFP8_MOE_QUANT_METHOD = "mxfp8-moe-deepgemm"
+
+
+@QUANTMETHODS.register(MXFP8_MOE_QUANT_METHOD, platform="cuda")
+class MXFP8DeepGEMMQuantizationMethod(DeepGEMMFP8w8a8B32QuantizationMethod):
+    def __init__(self):
+        super().__init__()
+        self.weight_scale_suffix = "weight_scale"
+
+    @property
+    def method_name(self):
+        return MXFP8_MOE_QUANT_METHOD
+
+    def load_weight_scale(self, weight_scale, weight_pack):
+        n, k = weight_pack.weight.shape
+        if weight_scale.shape != (n, k // 32) or weight_scale.dtype not in (torch.uint8, torch.float8_e8m0fnu):
+            raise ValueError("MXFP8 experts expect a [N, K/32] UE8M0 weight scale")
+        scale = weight_scale.view(torch.float8_e8m0fnu).to(device=weight_pack.weight.device, dtype=torch.float32)
+        packed = deep_gemm.transform_sf_into_required_layout(scale, n, k, (1, 1, 32), is_sfa=False)
+        QuantizationMethod.load_weight_scale(self, packed, weight_pack)
 
 
 @QUANTMETHODS.register("fp4fp8-b32-deepgemm", platform="cuda")
@@ -235,7 +347,9 @@ class DeepGEMMFP8FP4B32QuantizationMethod(DeepGEMMBaseQuantizationMethod):
         return mm_param, mm_param_list
 
 
-def _deepgemm_fp8_nt(a_tuple, b_tuple, out):
+def _deepgemm_fp8_nt(a_tuple, b_tuple, out, *, recipe=None):
+    if recipe is not None:
+        return deep_gemm.fp8_gemm_nt(a_tuple, b_tuple, out, recipe=recipe)
     if HAS_DEEPGEMM:
         if hasattr(deep_gemm, "gemm_fp8_fp8_bf16_nt"):
             return deep_gemm.gemm_fp8_fp8_bf16_nt([a_tuple[0], a_tuple[1]], [b_tuple[0], b_tuple[1]], out)

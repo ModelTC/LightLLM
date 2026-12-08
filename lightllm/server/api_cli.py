@@ -858,6 +858,17 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="""Whether to enable ep moe for deepseekv3 model.""",
     )
     parser.add_argument(
+        "--ep_moe_backend",
+        type=str,
+        choices=["auto", "deepep_v2", "deepep_v2_humming"],
+        default="auto",
+        help=(
+            "EP MoE execution backend. 'auto' keeps the existing backend selection; "
+            "'deepep_v2' uses ElasticBuffer for FP8 Decode as well as Prefill; "
+            "'deepep_v2_humming' uses ElasticBuffer and Humming for SM90 V4.1 1x32 FP8 or MXFP4 experts."
+        ),
+    )
+    parser.add_argument(
         "--ep_redundancy_expert_config_path",
         type=str,
         default=None,

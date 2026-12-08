@@ -103,6 +103,55 @@ class CustomProcessGroup:
         return dist.all_gather_into_tensor(output_, input_, group=self.device_group, async_op=async_op)
 
 
+def _should_prefer_deepep_overlap(args, ep_decode_use_v2: bool = False) -> bool:
+    if args.run_mode == "prefill" and not args.enable_prefill_microbatch_overlap:
+        return os.getenv("LIGHTLLM_DEEPEP_PREFILL_PREFER_OVERLAP", "0").strip().upper() in ("ON", "TRUE", "1")
+    if args.run_mode == "decode" and ep_decode_use_v2:
+        raw = os.getenv("LIGHTLLM_DEEPEP_DECODE_PREFER_OVERLAP", "").strip().upper()
+        if not raw:
+            return True
+        if raw in ("0", "FALSE", "OFF"):
+            return False
+        if raw in ("1", "TRUE", "ON"):
+            return True
+        raise ValueError(f"LIGHTLLM_DEEPEP_DECODE_PREFER_OVERLAP must be boolean (0/1/true/false), got {raw!r}")
+    return True
+
+
+def _clamp_even_deepep_sms(sms: int, device_sms: int) -> int:
+    max_sms = device_sms - (device_sms % 2)
+    if max_sms < 2:
+        return max(0, min(sms, device_sms))
+    sms = min(sms, max_sms)
+    sms -= sms % 2
+    return max(2, sms)
+
+
+def _resolve_deepep_prefill_num_sms(
+    default_sms: int, device_sms: int, non_overlap_prefill: bool, decode_v2: bool = False
+) -> int:
+    if default_sms <= 0:
+        return 0
+    if non_overlap_prefill:
+        sms = default_sms
+        override_raw = os.getenv("LIGHTLLM_DEEPEP_PREFILL_NUM_SMS", "").strip()
+        if override_raw:
+            sms = int(override_raw)
+            if sms <= 0:
+                raise ValueError(f"LIGHTLLM_DEEPEP_PREFILL_NUM_SMS must be a positive integer, got {override_raw!r}")
+        return _clamp_even_deepep_sms(sms, device_sms)
+    if decode_v2:
+        override_raw = os.getenv("LIGHTLLM_DEEPEP_DECODE_NUM_SMS", "").strip()
+        if override_raw:
+            sms = int(override_raw)
+            if sms <= 0:
+                raise ValueError(f"LIGHTLLM_DEEPEP_DECODE_NUM_SMS must be a positive integer, got {override_raw!r}")
+            return _clamp_even_deepep_sms(sms, device_sms)
+        if os.getenv("LIGHTLLM_DEEPEP_DECODE_PREFER_OVERLAP", "").strip().upper() in ("0", "FALSE", "OFF"):
+            return _clamp_even_deepep_sms(default_sms, device_sms)
+    return max(0, min(default_sms, max(device_sms - 2, 0)))
+
+
 class DistributeGroupManager:
     def __init__(self):
         self.groups = []
@@ -199,14 +248,23 @@ class DistributeGroupManager:
         self.ll_num_tokens = num_max_dispatch_tokens_per_rank
         self.ll_hidden = hidden_size
         self.ll_num_experts = n_routed_experts + get_redundancy_expert_num() * global_world_size
-        self.ep_buffer = deep_ep.ElasticBuffer(
-            deepep_group,
+        args = get_env_start_args()
+        prefer_overlap_with_compute = _should_prefer_deepep_overlap(args, ep_decode_use_v2=True)
+        elastic_kwargs = dict(
             num_max_tokens_per_rank=self.ll_num_tokens,
             hidden=self.ll_hidden,
             num_topk=num_experts_per_tok,
             use_fp8_dispatch=True,
             allow_multiple_reduction=True,
         )
+        try:
+            self.ep_buffer = deep_ep.ElasticBuffer(
+                deepep_group,
+                prefer_overlap_with_compute=prefer_overlap_with_compute,
+                **elastic_kwargs,
+            )
+        except TypeError:
+            self.ep_buffer = deep_ep.ElasticBuffer(deepep_group, **elastic_kwargs)
         self.ep_mega_moe_buffer = None
 
         if not expert_quant_method_names:
@@ -242,10 +300,22 @@ class DistributeGroupManager:
         self._set_num_sms_for_deep_gemm(theoretical_sms)
 
         # 串行路径会在通信后立即等待，不需要为并行计算预留大部分 SM。
-        # DeepEP 要求 num_sms 为偶数，因此将设备总 SM 数的 60% 向下取偶数。
+        # DeepEP 要求 num_sms 为偶数，默认使用 60% 设备 SM，并允许通过
+        # LIGHTLLM_DEEPEP_{PREFILL,DECODE}_NUM_SMS 显式覆盖。
         device_sms = get_device_sm_count()
-        non_overlap_num_sms = int(device_sms * 0.6) // 2 * 2
-        self.set_ep_num_sms_for_non_overlap(non_overlap_num_sms)
+        default_non_overlap_sms = int(device_sms * 0.6) // 2 * 2
+        non_overlap_prefill = args.run_mode == "prefill" and not args.enable_prefill_microbatch_overlap
+        decode_v2 = args.run_mode == "decode"
+        non_overlap_num_sms = _resolve_deepep_prefill_num_sms(
+            default_non_overlap_sms,
+            device_sms,
+            non_overlap_prefill=non_overlap_prefill,
+            decode_v2=decode_v2,
+        )
+        if non_overlap_num_sms >= 4:
+            self.set_ep_num_sms_for_non_overlap(non_overlap_num_sms)
+        else:
+            self.ep_non_overlap_num_sms = non_overlap_num_sms
         logger.info(
             "DeepEP SM allocation: overlap=%s, non_overlap=%s, device=%s",
             self.ep_num_sms,

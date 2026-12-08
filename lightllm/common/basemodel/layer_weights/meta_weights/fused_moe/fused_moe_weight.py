@@ -64,6 +64,7 @@ class FusedMoeWeight(BaseWeightTpl):
             quant_method=self.quant_method,
             enable_ep_moe=self.enable_ep_moe,
             layer_index=self.layer_num_,
+            ep_moe_backend=getattr(get_env_start_args(), "ep_moe_backend", "auto"),
         )
         # 冗余专家的 CUDA 状态由 DeepGEMM 实现持有。自动更新仍通过权重对象读写同一份 tensor。
         if self.enable_ep_moe:
@@ -363,7 +364,13 @@ class FusedMoeWeight(BaseWeightTpl):
         e_score_correction_bias_load_ok = (
             True if self.e_score_correction_bias is None else getattr(self.e_score_correction_bias, "load_ok", False)
         )
-        return weight_load_ok and per_expert_scale_load_ok and e_score_correction_bias_load_ok
+        loaded = weight_load_ok and per_expert_scale_load_ok and e_score_correction_bias_load_ok
+        if loaded and not getattr(self, "_moe_weight_finalized", False):
+            finalize = getattr(self.quant_method, "finalize_moe_weight", None)
+            if finalize is not None:
+                finalize(self)
+            self._moe_weight_finalized = True
+        return loaded
 
     def _create_weight(self):
         intermediate_size = self.split_inter_size

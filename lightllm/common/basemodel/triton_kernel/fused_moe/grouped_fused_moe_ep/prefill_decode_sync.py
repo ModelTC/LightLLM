@@ -18,7 +18,7 @@ from lightllm.utils.envs_utils import (
 )
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
 
-from .common import check_ep_expert_dtype, get_ep_num_sms
+from .common import GROUP32_EP_METHODS, check_ep_expert_dtype, get_ep_num_sms
 from .deepgemm import (
     chunked_expanded_moe_forward,
     decode_masked_group_gemm,
@@ -26,6 +26,9 @@ from .deepgemm import (
     use_full_deepgemm_sms,
 )
 from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
+from .humming import get_ep_expert_alignment, make_humming_prefill_experts
+from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
+from lightllm.common.quantization.w8a8 import STEP927_POW2_B128_MOE_QUANT_METHOD
 
 
 def fused_experts(
@@ -53,7 +56,15 @@ def fused_experts(
         routed = mega_moe_impl(hidden_states, w13, w2, topk_weights, topk_idx, quant_method)
         return routed if shared is None else routed + shared
 
-    return fused_experts_impl(
+    method_name = getattr(quant_method, "method_name", None)
+    humming_gemms = (w13.humming_gemm, w2.humming_gemm) if method_name in HUMMING_QUANT_METHODS else None
+    use_ue8m0_scales = (
+        method_name in GROUP32_EP_METHODS
+        or method_name == STEP927_POW2_B128_MOE_QUANT_METHOD
+        or get_env_use_ue8m0_scales()
+    )
+    call_fn = humming_prefill_experts if (humming_gemms is not None and is_prefill) else fused_experts_impl
+    return call_fn(
         hidden_states=hidden_states,
         w1=w13.weight,
         w2=w2.weight,
@@ -73,6 +84,9 @@ def fused_experts(
         limit=limit,
         clamp_up_add_one=clamp_up_add_one,
         shared_expert_func=shared_expert_func,
+        humming_gemms=humming_gemms,
+        use_ue8m0_scales=use_ue8m0_scales,
+        expert_alignment=get_ep_expert_alignment(quant_method),
     )
 
 
@@ -96,9 +110,13 @@ def fused_experts_impl(
     clamp_up_add_one: bool = True,
     block_size_k: int = 128,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
+    humming_gemms=None,
+    use_ue8m0_scales: Optional[bool] = None,
+    expert_alignment: Optional[int] = None,
+    run_config: Optional[dict] = None,
 ):
     # Check constraints.
-    assert hidden_states.shape[1] == w1.shape[2], "Hidden size mismatch"
+    assert hidden_states.shape[1] == w1.shape[2] or humming_gemms is not None, "Hidden size mismatch"
     assert topk_weights.shape == topk_idx.shape, "topk shape mismatch"
     assert hidden_states.is_contiguous(), "Hidden_states must be contiguous"
     assert w1.is_contiguous(), "Expert weights1 must be contiguous"
@@ -107,7 +125,20 @@ def fused_experts_impl(
 
     # qaunt hidden_states
     assert use_fp8_w8a8 and use_fp8_all2all, "use_fp8_w8a8 and use_fp8_all2all must be True"
-    assert block_size_k == 128, "block_size_k must be 128"
+    assert block_size_k in (32, 128), f"block_size_k must be 32 or 128, got {block_size_k}"
+    effective_ue8m0 = (
+        block_size_k == 32 or get_env_use_ue8m0_scales() if use_ue8m0_scales is None else use_ue8m0_scales
+    )
+    q_dtype = w1.dtype if w1.dtype == torch.float8_e4m3fn else torch.float8_e4m3fn
+    humming_schedule = (0, 0) if run_config is None else run_config.get("humming_schedule", (0, 0))
+    if run_config is not None and "expert_alignment" in run_config:
+        alignment = run_config["expert_alignment"]
+    elif expert_alignment is not None:
+        alignment = expert_alignment
+    elif block_size_k == 32 and (w1_scale is None or w1_scale.dtype != torch.int32):
+        alignment = 32
+    else:
+        alignment = get_mk_alignment_for_contiguous_layout()
     # With serialized forward submissions and no microbatch overlap, routed GEMMs run
     # after the dispatch wait and before combine, which can overlap the shared expert.
     args = get_env_start_args()
@@ -119,31 +150,16 @@ def fused_experts_impl(
 
     if is_prefill:
         qinput_tensor, input_scale = per_token_group_quant_fp8(
-            hidden_states, block_size_k, dtype=w1.dtype, use_ue8m0_scales=get_env_use_ue8m0_scales()
+            hidden_states, block_size_k, dtype=q_dtype, use_ue8m0_scales=effective_ue8m0
         )
         allocate_on_comm_stream = previous_event is not None
-        # Expanded dispatch directly produces expert-contiguous, alignment-padded inputs:
-        #   recv_x[0]: [num_expanded_tokens, hidden]
-        #   recv_x[1]: [num_expanded_tokens, hidden // block_size_k], with a
-        #              TMA-aligned column-major physical layout
-        #   recv_topk_weights: [num_expanded_tokens]
-        # Here, num_expanded_tokens is the sum of each local expert's token count padded to expert_alignment.
-        # handle.num_recv_tokens_per_expert_list: a Python list of length num_local_experts;
-        #     each value is the expert's token count padded to expert_alignment, and
-        #     their sum is num_expanded_tokens
-        # handle.num_unaligned_recv_tokens_per_expert: [num_local_experts], the actual
-        #     token counts before alignment padding
-        # handle.recv_src_metadata: [num_recv_tokens, topk + 2]; the last topk columns
-        #     map each deduplicated receive token to rows in the expanded tensors
         recv_x, _, recv_topk_weights, handle, _ = buffer.dispatch(
             (qinput_tensor, input_scale),
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_experts=num_experts,
             num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_prefill(),
-            expert_alignment=get_mk_alignment_for_contiguous_layout(),
-            # 当前 prefill 路径同步等待通信完成，不与 grouped GEMM 重叠，
-            # 因此使用非 overlap 配额，让通信可以占用更多 SM。
+            expert_alignment=alignment,
             num_sms=get_ep_num_sms(overlap_with_compute=False),
             previous_event=previous_event,
             async_with_compute_stream=False,
@@ -153,8 +169,6 @@ def fused_experts_impl(
             do_expand=True,
             use_tma_aligned_col_major_sf=True,
         )
-        # Dispatch is synchronous in this path.  Its FP8 source is no longer
-        # needed once the received tensors have been produced.
         del qinput_tensor, input_scale
 
         all_tokens = sum(handle.num_recv_tokens_per_expert_list)
@@ -175,6 +189,11 @@ def fused_experts_impl(
                     alpha=alpha,
                     limit=limit,
                     clamp_up_add_one=clamp_up_add_one,
+                    expert_ends=getattr(handle, "psum_num_recv_tokens_per_expert", None),
+                    humming_gemms=humming_gemms,
+                    expert_alignment=alignment,
+                    humming_schedule=humming_schedule,
+                    use_ue8m0_scales=effective_ue8m0,
                 )
         else:
             gather_out = torch.empty(
@@ -211,20 +230,15 @@ def fused_experts_impl(
         return combined_x
 
     qinput_tensor, input_scale = per_token_group_quant_fp8(
-        hidden_states, block_size_k, dtype=w1.dtype, use_ue8m0_scales=get_env_use_ue8m0_scales()
+        hidden_states, block_size_k, dtype=q_dtype, use_ue8m0_scales=effective_ue8m0
     )
-    # 同一 token 命中目标 rank 上的多个 expert 时，hidden vector 只跨卡
-    # 发送一次；接收端再将其展开成 expert 连续布局。这里的对齐值必须与
-    # DeepGEMM contiguous grouped GEMM 的 M 对齐要求完全一致。
     recv_x, _, recv_topk_weights, ep_handle, _ = buffer.dispatch(
         (qinput_tensor, input_scale),
         topk_idx=topk_idx,
         topk_weights=topk_weights,
         num_experts=num_experts,
         num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_decode(),
-        expert_alignment=get_mk_alignment_for_contiguous_layout(),
-        # 串行 decode 会在 dispatch 内部等待通信完成，因此输出 tensor
-        # 直接归属计算流，并使用非 overlap SM 配额缩短通信时间。
+        expert_alignment=alignment,
         num_sms=get_ep_num_sms(overlap_with_compute=False),
         async_with_compute_stream=False,
         allocate_on_comm_stream=False,
@@ -251,6 +265,9 @@ def fused_experts_impl(
             alpha=alpha,
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
+            block_size_k=block_size_k,
+            humming_gemms=humming_gemms,
+            use_ue8m0_scales=effective_ue8m0,
         )
     # 阶段 1：把按 expert 展开的输出归约回去重接收 token 布局。
     dense_output, compact_metadata = ep_reduce_decode_output(
@@ -307,3 +324,6 @@ def _combine_with_optional_shared_expert(
         event.current_stream_wait()
         combined_x.add_(shared)
     return combined_x
+
+
+humming_prefill_experts = make_humming_prefill_experts(fused_experts_impl)

@@ -5,7 +5,12 @@ import inspect
 import torch
 import torch.distributed as dist
 import random
+import statistics
+import time
 import collections
+import hashlib
+import tempfile
+from functools import lru_cache
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
@@ -19,6 +24,11 @@ from lightllm.common.kernel_config import KernelConfigs
 from lightllm.utils.dist_utils import get_global_world_size, get_global_rank, get_current_rank_in_node
 
 logger = init_logger(__name__)
+
+
+@lru_cache(maxsize=None)
+def _source_digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).digest()
 
 
 class AutotuneLevel:
@@ -36,6 +46,8 @@ class AutotuneKernelType(str, Enum):
     GENERAL = "general"
     # Includes full-attention and linear-attention decode kernels.
     DECODE_ATTENTION = "decode_attention"
+    # Decode-only kernels and a graph warmup phase that also tunes GENERAL/attention.
+    DECODE = "decode"
 
 
 def autotune(
@@ -50,6 +62,7 @@ def autotune(
     warmup_all_exist_config: bool = True,
     benchmark_repeats: int = 3,
     benchmark_retries: int = 3,
+    collective_benchmark: bool = False,
 ):
     """Decorator that constructs and returns an Autotuner wrapper for a Triton kernel.
 
@@ -70,6 +83,7 @@ def autotune(
         mutates_args (List[str], optional): Names of arguments that can be mutated by the kernel.
             During benchmarking, defensive clones are made to avoid side effects. Defaults to ``[]``.
         kernel_type (AutotuneKernelType, optional): Only a matching warmup phase benchmarks this kernel.
+            The DECODE graph phase includes GENERAL and DECODE_ATTENTION kernels as well.
             Other phases still execute it using cached configurations or its default configuration.
         rebuild_input_func (Callable, optional): 调优输入重建回调，主要供 decode attention 算子使用。
             CUDA Graph 初始化时，输入的真实请求长度通常很短，无法代表实际 decode 场景的计算量，
@@ -89,6 +103,8 @@ def autotune(
             最终正式执行；实际搜索仍需由调用方保证状态可以被反复更新，或提供相应的状态保护。
         benchmark_repeats (int): 每次 CUDA Graph 内重复调用的次数；微秒级短算子可增加以降低计时噪声。
         benchmark_retries (int): CUDA Graph 计时采样次数，默认 3。
+        collective_benchmark (bool): Benchmark each candidate eagerly on all ranks in the same order.
+            Use the slowest rank's wall time per trial. Inner autotuners only read their cached configs.
 
     Returns:
         Callable: A callable object that wraps the original function and performs autotuning
@@ -109,6 +125,7 @@ def autotune(
             warmup_all_exist_config=warmup_all_exist_config,
             benchmark_repeats=benchmark_repeats,
             benchmark_retries=benchmark_retries,
+            collective_benchmark=collective_benchmark,
         )
 
     return decorator
@@ -136,6 +153,8 @@ class Autotuner:
     @staticmethod
     def is_kernel_autotune_warmup(kernel_type: AutotuneKernelType) -> bool:
         """Report whether this kernel category is selected for warmup."""
+        if Autotuner._autotune_warmup_kernel_type == AutotuneKernelType.DECODE:
+            return True
         return Autotuner._autotune_warmup_kernel_type == AutotuneKernelType(kernel_type)
 
     @staticmethod
@@ -163,22 +182,26 @@ class Autotuner:
         warmup_all_exist_config: bool = True,
         benchmark_repeats: int = 3,
         benchmark_retries: int = 3,
+        collective_benchmark: bool = False,
     ):
 
         self.configs_gen_func = configs_gen_func
         self.kernel_name = kernel_name
         self.kernel_type = AutotuneKernelType(kernel_type)
         self.rebuild_input_func = rebuild_input_func
-        self.warmup_all_exist_config = warmup_all_exist_config
+        # Collective history can differ between hosts. Replay only the coordinated candidates.
+        self.warmup_all_exist_config = warmup_all_exist_config and not collective_benchmark
         if benchmark_repeats < 1 or benchmark_retries < 1:
             raise ValueError("autotune benchmark repeats and retries must be positive")
         self.benchmark_repeats = benchmark_repeats
         self.benchmark_retries = benchmark_retries
+        self.collective_benchmark = collective_benchmark
         self.fn = fn
         self.static_key_func = static_key_func
         self.run_key_func = run_key_func
         self.run_key_distance_func = run_key_distance_func
         self.cached_configs = {}
+        self._missing_config_keys = set()
         self.fast_match_configs = collections.defaultdict(dict)
         self.warmuped_configs_set = set()
         self.arg_names = [param.name for param in inspect.signature(self.fn).parameters.values()]
@@ -209,12 +232,15 @@ class Autotuner:
         if autotune_level == AutotuneLevel.CLOSE_AUTOTUNE:
             return self.fn(*args, **kwargs)
 
-        # decode attention 在多层中会重复调用，相同配置只需调优一次，避免强制调优拖慢启动。
-        if self.kernel_type == AutotuneKernelType.DECODE_ATTENTION and autotune_level == AutotuneLevel.FORCE_AUTOTUNE:
+        # Graph warmup traverses every layer. Tune each shape once, including GENERAL kernels.
+        if autotune_level == AutotuneLevel.FORCE_AUTOTUNE and (
+            self.kernel_type == AutotuneKernelType.DECODE_ATTENTION
+            or Autotuner._autotune_warmup_kernel_type == AutotuneKernelType.DECODE
+        ):
             autotune_level = AutotuneLevel.ADAPTIVE_AUTOTUNE
             if not getattr(self, "_decode_force_autotune_logged", False):
                 logger.info(
-                    f"Decode attention kernel {self.kernel_name}: FORCE_AUTOTUNE is treated as ADAPTIVE_AUTOTUNE "
+                    f"Decode kernel {self.kernel_name}: FORCE_AUTOTUNE is treated as ADAPTIVE_AUTOTUNE "
                     "to avoid repeated tuning across layers and reduce startup time. Existing configs are reused. "
                     f"To retune, delete the cached config files in '{self.cache_dir}' before restarting "
                     "with LIGHTLLM_TRITON_AUTOTUNE_LEVEL=1 or 2."
@@ -237,6 +263,15 @@ class Autotuner:
                 _copy_kwargs["run_config"] = run_config
                 self.kernel_warmup(static_key, *args, **_copy_kwargs)
 
+        if static_key not in self.cached_configs and autotune_level == AutotuneLevel.USE_AUTOTUNE_HIS_CONFIG:
+            if (dist.is_initialized() and get_current_rank_in_node() == 0) or not dist.is_initialized():
+                logger.warning(
+                    f"No kernel config for {self.kernel_name} in {KernelConfigs.get_config_file_name(static_key)},"
+                    f"the performance may be suboptimal!"
+                    f"You can use LIGHTLLM_TRITON_AUTOTUNE_LEVEL=1 to enable autotune.",
+                )
+            self.cached_configs[static_key] = {}
+
         if Autotuner.is_kernel_autotune_warmup(self.kernel_type) and autotune_level in [
             AutotuneLevel.ADAPTIVE_AUTOTUNE,
             AutotuneLevel.FORCE_AUTOTUNE,
@@ -258,20 +293,30 @@ class Autotuner:
                     world_size=world_size,
                 )
 
-        closest_config = self.fast_match_configs.get(static_key, {}).get(run_key, None)
+        closest_config = self._match_config(static_key, run_key)
         if closest_config is not None:
             kwargs["run_config"] = closest_config
-            return self.fn(*args, **kwargs)
+        return self.fn(*args, **kwargs)
 
+    def get_cached_config(self, **key_args):
+        """Look up the same configuration for a split execution path without running the kernel."""
+        if get_triton_autotune_level() == AutotuneLevel.CLOSE_AUTOTUNE:
+            return None
+        static_key = frozendict(self._static_key(**key_args))
+        self._try_load_cache(static_key)
+        return self._match_config(static_key, str(self._run_key(**key_args)))
+
+    def _match_config(self, static_key, run_key):
+        closest_config = self.fast_match_configs.get(static_key, {}).get(run_key)
+        if closest_config is not None:
+            return closest_config
         all_configs = self.cached_configs.get(static_key, {})
         if len(all_configs) != 0:
             closest_config = min(
                 list(all_configs.items()), key=lambda item: self.run_key_distance_func(run_key, item[0])
             )[1]
-            kwargs["run_config"] = closest_config
             self.fast_match_configs[static_key][run_key] = closest_config
-
-        return self.fn(*args, **kwargs)
+        return closest_config
 
     @property
     def cache_dir(self) -> str:
@@ -282,9 +327,18 @@ class Autotuner:
                     f"Autotuner for kernel {self.kernel_name} requires a visible CUDA/MUSA device "
                     f"to resolve its cache directory, but torch.cuda.is_available() is False."
                 )
+            root = os.environ.get("LIGHTLLM_AUTOTUNE_CACHE_DIR")
+            if root:
+                # Stable across deployment directories, isolated when the wrapper,
+                # kernel, configuration generator or PyTorch/CUDA build changes.
+                fingerprint = hashlib.sha256(str((torch.__version__, torch.version.cuda)).encode())
+                for path in sorted({__file__, inspect.getfile(self.fn), inspect.getfile(self.configs_gen_func)}):
+                    fingerprint.update(_source_digest(path))
+                root = os.path.join(root, fingerprint.hexdigest())
+            else:
+                root = os.path.join(Path(__file__).parent, "autotune_kernel_configs")
             self._cache_dir = os.path.join(
-                Path(__file__).parent,
-                "autotune_kernel_configs",
+                root,
                 get_triton_version(),
                 device_name,
                 self.kernel_name,
@@ -293,7 +347,7 @@ class Autotuner:
         return self._cache_dir
 
     def _try_load_cache(self, static_key):
-        if static_key in self.cached_configs:
+        if static_key in self.cached_configs or static_key in self._missing_config_keys:
             return False
 
         cache_file = os.path.join(self.cache_dir, KernelConfigs.get_config_file_name(static_key))
@@ -303,22 +357,15 @@ class Autotuner:
                 self.cached_configs[static_key] = orjson.loads(f.read())
         else:
             # Cache misses too: repeated checks can block every layer on a remote filesystem.
-            self.cached_configs[static_key] = {}
-            if get_triton_autotune_level() == AutotuneLevel.USE_AUTOTUNE_HIS_CONFIG:
-                if (dist.is_initialized() and get_current_rank_in_node() == 0) or not dist.is_initialized():
-                    logger.warning(
-                        f"No kernel config for {self.kernel_name} in {KernelConfigs.get_config_file_name(static_key)},"
-                        f"the performance may be suboptimal!"
-                        f"You can use LIGHTLLM_TRITON_AUTOTUNE_LEVEL=1 to enable autotune.",
-                    )
+            self._missing_config_keys.add(static_key)
         return True
 
     def kernel_warmup(self, static_key, *args, **kwargs):
-        new_args, new_kwargs, origin_list, new_list = self._mutate_args_clone(args, kwargs)
         run_config = kwargs.get("run_config", {})
         hash_key = str(frozendict(run_config)) + str(static_key)
         if hash_key in self.warmuped_configs_set:
             return
+        new_args, new_kwargs, origin_list, new_list = self._mutate_args_clone(args, kwargs)
         try:
             self.fn(*new_args, **new_kwargs)
             self.warmuped_configs_set.add(hash_key)
@@ -369,9 +416,46 @@ class Autotuner:
         except (OutOfResources, PTXASError, CompileTimeAssertionFailure, RuntimeError, Exception):
             return float("inf")
 
+    def _bench_collective(self, configs, args, kwargs):
+        # DeepEP prefill waits for CPU-visible counts during dispatch, so graph capture cannot time it.
+        group = self._get_autotune_group() if dist.is_initialized() else None
+        args, kwargs, original, scratch = self._mutate_args_clone(args, kwargs)
+
+        def run(config):
+            self.fn(*args, **kwargs, run_config=config)
+            self._recover_mutated_args(original, scratch)
+
+        phase = Autotuner._autotune_warmup_kernel_type
+        Autotuner.end_autotune_warmup()
+        try:
+            # Compile every layout before sampling, then rotate which layout goes first.
+            for config in configs:
+                run(config)
+            samples = [[] for _ in configs]
+            for trial in range(self.benchmark_retries):
+                for offset in range(len(configs)):
+                    index = (trial + offset) % len(configs)
+                    config = configs[index]
+                    run(config)
+                    torch.cuda.synchronize()
+                    if group is not None:
+                        dist.barrier(group=group)
+                    start = time.perf_counter()
+                    for _ in range(self.benchmark_repeats):
+                        run(config)
+                    torch.cuda.synchronize()
+                    samples[index].append((time.perf_counter() - start) * 1000 / self.benchmark_repeats)
+            if group is not None:
+                times = torch.tensor(samples, dtype=torch.float64, device="cpu")
+                dist.all_reduce(times, op=dist.ReduceOp.MAX, group=group)
+                samples = times.tolist()
+            return [statistics.median(row) for row in samples]
+        finally:
+            Autotuner._autotune_warmup_kernel_type = phase
+
     def _autotune(self, args, kwargs, static_key, run_key, rank_id, world_size):
         is_key_all_same = True
-        if world_size > 1:
+        if world_size > 1 and not self.collective_benchmark:
             all_keys = [None for _ in range(world_size)]
             all_key_str = f"{run_key}_{static_key}"
             dist.all_gather_object(all_keys, obj=all_key_str, group=self._get_autotune_group())
@@ -392,26 +476,32 @@ class Autotuner:
         if self.rebuild_input_func is not None:
             args, kwargs = self.rebuild_input_func(*args, **kwargs)
 
-        best_config = None
-        best_time = float("inf")
-
-        bar = tqdm(
-            rank_tuning_configs,
-            desc=f"Autotuning {self.kernel_name} for {run_key}",
-            position=rank_id,
-            dynamic_ncols=True,
-        )
-        enum_configs = enumerate(bar)
-        for i, config in enum_configs:
-            kwargs_with_config = kwargs.copy()
-            kwargs_with_config["run_config"] = config
-            run_time = self._bench(*args, **kwargs_with_config)
-            if run_time < best_time:
-                best_time = run_time
-                best_config = config
-            bar.set_description(
-                f"Autotuning {self.kernel_name} [rank:{rank_id}] for {run_key}, best_time: {best_time:.5f}"
+        if self.collective_benchmark:
+            times = self._bench_collective(rank_tuning_configs, args, kwargs)
+            best_time, best_config = min(zip(times, rank_tuning_configs), key=lambda item: item[0])
+            if rank_id == 0:
+                logger.info(
+                    "%s run_key=%s collective_ms=%s", self.kernel_name, run_key, list(zip(rank_tuning_configs, times))
+                )
+        else:
+            best_config = None
+            best_time = float("inf")
+            bar = tqdm(
+                rank_tuning_configs,
+                desc=f"Autotuning {self.kernel_name} for {run_key}",
+                position=rank_id,
+                dynamic_ncols=True,
             )
+            for config in bar:
+                kwargs_with_config = kwargs.copy()
+                kwargs_with_config["run_config"] = config
+                run_time = self._bench(*args, **kwargs_with_config)
+                if run_time < best_time:
+                    best_time = run_time
+                    best_config = config
+                bar.set_description(
+                    f"Autotuning {self.kernel_name} [rank:{rank_id}] for {run_key}, best_time: {best_time:.5f}"
+                )
 
         update_static_key_list = []
         if world_size > 1:
@@ -445,16 +535,20 @@ class Autotuner:
             self.fast_match_configs.pop(_static_key, None)
 
         # save configs to file
-        if rank_id == 0:
+        if rank_id == 0 or (world_size > 1 and get_current_rank_in_node() == 0):
             for _static_key in update_static_key_list:
                 cache_file = os.path.join(self.cache_dir, KernelConfigs.get_config_file_name(_static_key))
-                with open(cache_file, "wb") as f:
+                # Each node persists the merged result on its own local cache.
+                # Atomic replacement also permits a new checkout to read it
+                # while another service is updating the same configuration.
+                with tempfile.NamedTemporaryFile(dir=self.cache_dir, delete=False) as f:
                     f.write(
                         orjson.dumps(
                             self.cached_configs[_static_key],
                             option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS,
                         )
                     )
+                os.replace(f.name, cache_file)
                 logger.info(f"Saved configs for {self.kernel_name} - {_static_key}")
 
         logger.info(f"rank {rank_id} tuning {self.kernel_name} _static_key {static_key} finished")

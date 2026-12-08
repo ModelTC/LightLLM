@@ -11,8 +11,12 @@ from lightllm.utils.envs_utils import (
     get_redundancy_expert_num,
 )
 from lightllm.utils.dist_utils import get_global_rank, get_global_world_size
+from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
+from lightllm.common.quantization.w8a8 import STEP927_POW2_B128_MOE_QUANT_METHOD
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import (
+    GROUP32_EP_METHODS,
     fused_experts,
+    get_ep_expert_alignment,
     get_ep_num_sms,
     decode_masked_group_gemm,
     chunked_expanded_moe_forward,
@@ -215,7 +219,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             topk_weights=topk_weights,
             num_experts=self.total_expert_num_contain_redundancy,
             num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_decode(),
-            expert_alignment=get_mk_alignment_for_contiguous_layout(),
+            expert_alignment=get_ep_expert_alignment(self.quant_method),
             num_sms=get_ep_num_sms(overlap_with_compute=True),
             async_with_compute_stream=True,
             # Decode 不传 previous_event，输出直接归属计算流；DeepEP 会为
@@ -247,6 +251,9 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
     ):
         w13_weight, w13_scale = w13.weight, w13.weight_scale
         w2_weight, w2_scale = w2.weight, w2.weight_scale
+        method_name = getattr(self.quant_method, "method_name", None)
+        humming_gemms = (w13.humming_gemm, w2.humming_gemm) if method_name in HUMMING_QUANT_METHODS else None
+        use_ue8m0_scales = method_name in GROUP32_EP_METHODS or method_name == STEP927_POW2_B128_MOE_QUANT_METHOD
         return decode_masked_group_gemm(
             recv_x=recv_x,
             expert_token_psum=ep_handle.psum_num_recv_tokens_per_expert,
@@ -260,6 +267,9 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             alpha=alpha,
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
+            block_size_k=self.quant_method.block_size,
+            humming_gemms=humming_gemms,
+            use_ue8m0_scales=use_ue8m0_scales,
         )
 
     def decode_combine(
@@ -314,7 +324,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             topk_weights=topk_weights,
             num_experts=self.total_expert_num_contain_redundancy,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
-            expert_alignment=get_mk_alignment_for_contiguous_layout(),
+            expert_alignment=get_ep_expert_alignment(self.quant_method),
             num_sms=get_ep_num_sms(overlap_with_compute=True),
             previous_event=overlap_event,
             async_with_compute_stream=True,
@@ -360,6 +370,9 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
     ):
         w13_weight, w13_scale = w13.weight, w13.weight_scale
         w2_weight, w2_scale = w2.weight, w2.weight_scale
+        method_name = getattr(self.quant_method, "method_name", None)
+        humming_gemms = (w13.humming_gemm, w2.humming_gemm) if method_name in HUMMING_QUANT_METHODS else None
+        use_ue8m0_scales = method_name in GROUP32_EP_METHODS or method_name == STEP927_POW2_B128_MOE_QUANT_METHOD
         assert recv_topk_idx is None
         all_tokens = sum(num_recv_tokens_per_expert_list)
         if all_tokens > 0:
@@ -378,6 +391,9 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
                 alpha=alpha,
                 limit=limit,
                 clamp_up_add_one=clamp_up_add_one,
+                humming_gemms=humming_gemms,
+                expert_alignment=get_ep_expert_alignment(self.quant_method),
+                use_ue8m0_scales=use_ue8m0_scales,
             )
         else:
             gather_out = torch.empty(

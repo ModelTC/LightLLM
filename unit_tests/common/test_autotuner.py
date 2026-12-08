@@ -1,5 +1,6 @@
 import json
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -43,6 +44,116 @@ def make_kernel(tmp_path, monkeypatch, name, kernel_type=None, warmup_all_exist_
     kernel._cache_dir = str(cache_dir)
     monkeypatch.setattr(kernel, "_bench", bench)
     return kernel, calls, benchmarks, cache_dir / "configs.json"
+
+
+def test_persistent_cache_is_independent_of_checkout_and_invalidates_source(tmp_path, monkeypatch):
+    kernel, _, _, _ = make_kernel(tmp_path, monkeypatch, "persistent")
+    del kernel._cache_dir
+    monkeypatch.setenv("LIGHTLLM_AUTOTUNE_CACHE_DIR", str(tmp_path / "shared"))
+    monkeypatch.setattr(autotuner_module, "get_current_device_name", lambda: "test-gpu")
+    first = kernel.cache_dir
+    assert first.startswith(str(tmp_path / "shared"))
+    assert first.endswith("/test-gpu/persistent")
+    del kernel._cache_dir
+    assert kernel.cache_dir == first
+    del kernel._cache_dir
+    monkeypatch.setattr(autotuner_module, "_source_digest", lambda _: b"modified-kernel")
+    assert kernel.cache_dir != first
+
+
+def test_collective_tunes_every_candidate_by_slowest_rank_and_reuses_cache(tmp_path, monkeypatch):
+    calls = []
+    group = object()
+    peers = {32: 9.0, 64: 3.0, 128: 5.0}
+
+    @autotune(
+        kernel_name="collective",
+        configs_gen_func=lambda: [{"alignment": a} for a in peers],
+        static_key_func=lambda: {},
+        run_key_func=lambda rows: rows,
+        collective_benchmark=True,
+        benchmark_repeats=1,
+        benchmark_retries=3,
+    )
+    def forward(rows, run_config=None):
+        calls.append((run_config["alignment"], Autotuner.is_autotune_warmup()))
+        return run_config
+
+    forward._cache_dir = str(tmp_path)
+    monkeypatch.setattr(autotuner_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(autotuner_module, "get_global_rank", lambda: 8)
+    monkeypatch.setattr(autotuner_module, "get_global_world_size", lambda: 16)
+    monkeypatch.setattr(autotuner_module, "get_current_rank_in_node", lambda: 0)
+    monkeypatch.setattr(forward, "_get_autotune_group", lambda: group)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(autotuner_module.dist, "barrier", lambda group: None)
+
+    def gather(out, obj, group):
+        out[:] = [obj] * len(out)
+
+    monkeypatch.setattr(autotuner_module.dist, "all_gather_object", gather)
+    clock = iter([0.0, 0.001] * 9)
+    monkeypatch.setattr(autotuner_module, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+
+    def reduce_slowest(times, op, group):
+        assert op == torch.distributed.ReduceOp.MAX
+        for row, peer_time in zip(times, peers.values()):
+            row.clamp_min_(peer_time)
+
+    monkeypatch.setattr(autotuner_module.dist, "all_reduce", reduce_slowest)
+    with Autotuner.autotune_warmup():
+        assert forward(64) == {"alignment": 64}
+    order = [32, 64, 128, 64, 128, 32, 128, 32, 64]
+    assert calls == [(a, False) for a in peers] + [(a, False) for a in order for _ in range(2)] + [(64, True)]
+    forward.cached_configs.clear()
+    forward.fast_match_configs.clear()
+    forward._missing_config_keys.clear()
+    assert forward.get_cached_config(rows=65) == {"alignment": 64}
+    assert forward(65) == {"alignment": 64}
+    assert calls[-1] == (64, False)
+    assert json.loads((tmp_path / "configs.json").read_text()) == {"64": {"alignment": 64}}
+
+
+def test_second_node_leader_persists_merged_autotune_results(tmp_path, monkeypatch):
+    kernel, _, _, cache_file = make_kernel(tmp_path, monkeypatch, "second_node")
+    monkeypatch.setattr(autotuner_module, "get_current_rank_in_node", lambda: 0)
+    monkeypatch.setattr(kernel, "_get_autotune_group", lambda: None)
+
+    def gather(output, obj, group):
+        if isinstance(obj, str):
+            output[:] = [obj] * len(output)
+        else:
+            output[:] = [(1.0, obj[1], obj[2], {"block": 2})] * len(output)
+
+    monkeypatch.setattr(autotuner_module.dist, "all_gather_object", gather)
+    kernel._autotune((), {"size": 16}, frozendict({"dtype": "test"}), "16", rank_id=8, world_size=16)
+    assert json.loads(cache_file.read_text()) == {"16": {"block": 2}}
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_missing_config_is_checked_once_and_can_be_tuned_later(tmp_path, monkeypatch, level):
+    monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: level)
+    kernel, calls, benchmarks, cache_file = make_kernel(tmp_path, monkeypatch, "missing_history")
+    exists = autotuner_module.os.path.exists
+    checks = []
+
+    def check(path):
+        if str(path) == str(cache_file):
+            checks.append(path)
+        return exists(path)
+
+    monkeypatch.setattr(autotuner_module.os.path, "exists", check)
+    for size in [8, 16, 8, 32, 16, 8]:
+        assert kernel(size) is None
+    assert len(checks) == 1
+    assert len(calls) == 6 and benchmarks == []
+
+    if level in [AutotuneLevel.ADAPTIVE_AUTOTUNE, AutotuneLevel.FORCE_AUTOTUNE]:
+        with Autotuner.autotune_warmup():
+            assert kernel(16) == {"block": 2}
+        assert len(benchmarks) == 2
+        assert kernel(16) == {"block": 2}
+        assert json.loads(cache_file.read_text()) == {"16": {"block": 2}}
 
 
 @pytest.mark.parametrize("repeat_override,retry_override", [(None, None), (8, 2)])
@@ -191,7 +302,7 @@ def test_excluded_kernel_does_not_enter_distributed_tuning(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("level", [0, 1, 2, 3])
-@pytest.mark.parametrize("kernel_type", [AutotuneKernelType.GENERAL, AutotuneKernelType.DECODE_ATTENTION])
+@pytest.mark.parametrize("kernel_type", list(AutotuneKernelType))
 def test_matching_phase_respects_kernel_autotune_policy(tmp_path, monkeypatch, level, kernel_type):
     monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: level)
     kernel, _, benchmarks, cache_file = make_kernel(tmp_path, monkeypatch, kernel_type.value, kernel_type)
@@ -222,6 +333,18 @@ def test_force_autotune_reuses_decode_configs_across_layers(tmp_path, monkeypatc
                 assert kernel(size) == {"block": 2}
             assert len(benchmarks) == (2 if kernel_type == AutotuneKernelType.DECODE_ATTENTION else 8)
     assert json.loads(cache_file.read_text()) == {"8": {"block": 2}, "16": {"block": 2}}
+
+
+@pytest.mark.parametrize("kernel_type", list(AutotuneKernelType))
+def test_decode_graph_phase_tunes_each_shape_once(tmp_path, monkeypatch, kernel_type):
+    monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: AutotuneLevel.FORCE_AUTOTUNE)
+    kernel, _, benchmarks, cache_file = make_kernel(tmp_path, monkeypatch, kernel_type.value, kernel_type)
+    with Autotuner.autotune_warmup(AutotuneKernelType.DECODE):
+        for size in [32, 64, 128, 384]:
+            for _ in range(3):
+                assert kernel(size) == {"block": 2}
+    assert len(benchmarks) == 8
+    assert set(json.loads(cache_file.read_text())) == {"32", "64", "128", "384"}
 
 
 def test_history_is_warmed_on_load_or_during_autotune_warmup(tmp_path, monkeypatch):
@@ -378,7 +501,7 @@ def test_new_configs_are_warmed_on_later_calls_and_state_is_not_persisted(tmp_pa
     assert reload_calls == [(16, {"block": 2})]
 
 
-def test_warmup_preserves_mutated_input_and_skips_repeated_execution():
+def test_warmup_preserves_mutated_input_and_skips_repeated_execution(monkeypatch):
     executions = []
 
     @autotune(
@@ -397,6 +520,10 @@ def test_warmup_preserves_mutated_input_and_skips_repeated_execution():
     kernel.kernel_warmup(static_key, state, run_config={"block": 1})
     torch.testing.assert_close(state, torch.zeros(4))
 
+    def unexpected_clone(*args, **kwargs):
+        pytest.fail("an already warmed config must not clone output buffers")
+
+    monkeypatch.setattr(kernel, "_mutate_args_clone", unexpected_clone)
     kernel.kernel_warmup(static_key, state, run_config={"block": 1})
     assert executions == [{"block": 1}]
     torch.testing.assert_close(state, torch.zeros(4))

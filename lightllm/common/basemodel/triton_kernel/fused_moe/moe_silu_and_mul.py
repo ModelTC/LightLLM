@@ -4,9 +4,11 @@ import triton
 import triton.language as tl
 from lightllm.common.triton_utils.autotuner import autotune
 from lightllm.utils.config_utils import ffn_use_tanh_approximate_gelu
+from lightllm.utils.sgl_utils import HAS_SGL_KERNEL
+from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import _ceil_to_ue8m0, _pack_ue8m0_scales
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["scale_stride_n"])
 def _silu_and_mul_quant_fp8(
     input_ptr,
     quant_ptr,
@@ -17,19 +19,32 @@ def _silu_and_mul_quant_fp8(
     scale_stride_n,
     limit,
     alpha,
+    eps: tl.constexpr,
     fp8_max: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     GROUPS_PER_CTA: tl.constexpr,
     USE_LIMIT: tl.constexpr,
     USE_ALPHA: tl.constexpr,
     USE_GELU: tl.constexpr,
+    USE_UE8M0_SCALE: tl.constexpr,
+    USE_PACKED_UE8M0: tl.constexpr,
+    USE_SGL_FP32_SCALE: tl.constexpr,
 ):
-    ids = tl.program_id(0) * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
-    rows = ids // (size_n // GROUP_SIZE)
-    group_cols = ids % (size_n // GROUP_SIZE)
+    groups_per_row: tl.constexpr = size_n // GROUP_SIZE
+    if USE_PACKED_UE8M0:
+        row = tl.program_id(0)
+        group_cols = tl.program_id(1) * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+        rows = row + tl.zeros((GROUPS_PER_CTA,), dtype=tl.int32)
+        ids = rows * groups_per_row + group_cols
+        valid = group_cols < groups_per_row
+    else:
+        ids = tl.program_id(0) * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+        rows = ids // groups_per_row
+        group_cols = ids % groups_per_row
+        valid = ids < groups
     cols = tl.arange(0, GROUP_SIZE)[None, :]
-    offsets = rows[:, None] * input_stride + group_cols[:, None] * GROUP_SIZE + cols
-    mask = ids[:, None] < groups
+    offsets = rows[:, None].to(tl.int64) * input_stride + group_cols[:, None] * GROUP_SIZE + cols
+    mask = valid[:, None]
     gate = tl.load(input_ptr + offsets, mask, 0).to(tl.float32)
     up = tl.load(input_ptr + offsets + size_n, mask, 0).to(tl.float32)
     if USE_LIMIT:
@@ -46,29 +61,43 @@ def _silu_and_mul_quant_fp8(
     gate = gate.to(input_ptr.dtype.element_ty)
     # Preserve both rounding boundaries of activation -> BF16 buffer -> FP8.
     value = (up * gate.to(tl.float32)).to(input_ptr.dtype.element_ty).to(tl.float32)
-    scale = tl.maximum(tl.max(tl.abs(value), axis=1), 1e-10) / fp8_max
-    scale = tl.exp2(tl.ceil(tl.log2(scale)))
+    absmax = tl.max(tl.abs(value), axis=1)
+    if USE_SGL_FP32_SCALE:
+        scale = tl.maximum(absmax, eps) / fp8_max
+    else:
+        scale = tl.maximum(absmax, eps) / fp8_max
+    if USE_UE8M0_SCALE or USE_PACKED_UE8M0:
+        scale = _ceil_to_ue8m0(scale)
     quant = tl.clamp(value / scale[:, None], -fp8_max, fp8_max).to(quant_ptr.dtype.element_ty)
-    tl.store(quant_ptr + ids[:, None] * GROUP_SIZE + cols, quant, mask)
-    tl.store(scale_ptr + rows + group_cols * scale_stride_n, scale, ids < groups)
+    tl.store(quant_ptr + ids[:, None].to(tl.int64) * GROUP_SIZE + cols, quant, mask)
+    if USE_PACKED_UE8M0:
+        packs_per_cta: tl.constexpr = GROUPS_PER_CTA // 4
+        packed_cols = tl.program_id(1) * packs_per_cta + tl.arange(0, packs_per_cta)
+        packed = _pack_ue8m0_scales(scale, valid, GROUPS_PER_CTA)
+        tl.store(scale_ptr + row + packed_cols * scale_stride_n, packed, packed_cols < tl.cdiv(groups_per_row, 4))
+    else:
+        tl.store(scale_ptr + rows + group_cols * scale_stride_n, scale, valid)
 
 
 def _get_silu_and_mul_quant_fp8_static_key(
     input: torch.Tensor,
     group_size: int,
-    dtype: torch.dtype,
+    quant: torch.Tensor,
     limit: float | None,
-    alpha: float | None,
+    use_ue8m0_scales: bool,
+    use_packed_ue8m0: bool,
+    alpha: float | None = None,
 ) -> dict:
     key = {
         "N": input.shape[1] // 2,
         "input_dtype": str(input.dtype),
-        "output_dtype": str(dtype),
+        "output_dtype": str(quant.dtype),
         "group_size": group_size,
         "clamp": limit is not None,
         "gelu": ffn_use_tanh_approximate_gelu() and limit is None,
+        "ue8m0": use_ue8m0_scales,
+        **({"packed_ue8m0": True} if use_packed_ue8m0 else {}),
     }
-    # Leave alpha out of the default key so existing autotune caches still match.
     if alpha is not None:
         key["alpha"] = alpha
     return key
@@ -82,19 +111,35 @@ def _get_silu_and_mul_quant_fp8_static_key(
     static_key_func=_get_silu_and_mul_quant_fp8_static_key,
     run_key_func=lambda input: input.shape[0],
 )
-def silu_and_mul_quant_fp8(input, group_size, dtype, limit=None, alloc_func=torch.empty, run_config=None, alpha=None):
-    """Fuse blocked activation with FP8 quantization and TMA-aligned UE8M0 scales."""
+def silu_and_mul_quant_fp8_out(
+    input,
+    group_size,
+    quant,
+    scale,
+    limit=None,
+    use_ue8m0_scales=True,
+    use_packed_ue8m0=False,
+    eps=1e-10,
+    run_config=None,
+    alpha=None,
+):
+    """Fuse blocked activation with FP8 quantization into preallocated output buffers."""
     assert input.ndim == 2 and input.stride(1) == 1
     assert alpha is None or limit is not None
     assert input.shape[1] % (2 * group_size) == 0 and group_size == triton.next_power_of_2(group_size)
     m, n = input.shape[0], input.shape[1] // 2
-    quant = alloc_func((m, n), device=input.device, dtype=dtype)
-    aligned_m = triton.cdiv(m, 4) * 4
-    scale = alloc_func((n // group_size, aligned_m), device=input.device, dtype=torch.float32).T[:m, :]
     if run_config is None:
         run_config = {"GROUPS_PER_CTA": 4, "num_warps": 4}
+    groups_per_cta = run_config["GROUPS_PER_CTA"]
+    if use_packed_ue8m0 and groups_per_cta < 4:
+        groups_per_cta = 4
+        run_config = {**run_config, "GROUPS_PER_CTA": groups_per_cta}
     groups = m * n // group_size
-    _silu_and_mul_quant_fp8[(triton.cdiv(groups, run_config["GROUPS_PER_CTA"]),)](
+    if use_packed_ue8m0:
+        grid = (m, triton.cdiv(n // group_size, groups_per_cta))
+    else:
+        grid = (triton.cdiv(groups, groups_per_cta),)
+    _silu_and_mul_quant_fp8[grid](
         input,
         quant,
         scale,
@@ -104,14 +149,57 @@ def silu_and_mul_quant_fp8(input, group_size, dtype, limit=None, alloc_func=torc
         scale.stride(1),
         limit,
         alpha,
-        torch.finfo(dtype).max,
+        eps,
+        torch.finfo(quant.dtype).max,
         group_size,
         USE_LIMIT=limit is not None,
         USE_ALPHA=alpha is not None,
         USE_GELU=ffn_use_tanh_approximate_gelu() and limit is None,
+        USE_UE8M0_SCALE=use_ue8m0_scales,
+        USE_PACKED_UE8M0=use_packed_ue8m0,
+        USE_SGL_FP32_SCALE=HAS_SGL_KERNEL and not use_ue8m0_scales and not use_packed_ue8m0,
         **run_config,
     )
     return quant, scale
+
+
+def silu_and_mul_quant_fp8(
+    input,
+    group_size,
+    dtype,
+    limit=None,
+    alloc_func=torch.empty,
+    run_config=None,
+    alpha=None,
+    use_ue8m0_scales=True,
+    use_packed_ue8m0=False,
+    eps=1e-10,
+):
+    """Fuse blocked activation with FP8 quantization and TMA-aligned scales."""
+    assert input.ndim == 2 and input.stride(1) == 1
+    assert alpha is None or limit is not None
+    assert input.shape[1] % (2 * group_size) == 0 and group_size == triton.next_power_of_2(group_size)
+    m, n = input.shape[0], input.shape[1] // 2
+    quant = alloc_func((m, n), device=input.device, dtype=dtype)
+    aligned_m = triton.cdiv(m, 4) * 4
+    if use_packed_ue8m0:
+        scale = alloc_func((triton.cdiv(n // group_size, 4), aligned_m), device=input.device, dtype=torch.int32).T[
+            :m, :
+        ]
+    else:
+        scale = alloc_func((n // group_size, aligned_m), device=input.device, dtype=torch.float32).T[:m, :]
+    return silu_and_mul_quant_fp8_out(
+        input=input,
+        group_size=group_size,
+        quant=quant,
+        scale=scale,
+        limit=limit,
+        use_ue8m0_scales=use_ue8m0_scales,
+        use_packed_ue8m0=use_packed_ue8m0,
+        eps=eps,
+        run_config=run_config,
+        alpha=alpha,
+    )
 
 
 @triton.jit(do_not_specialize=["size_m"])

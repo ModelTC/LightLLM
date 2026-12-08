@@ -5,6 +5,7 @@ from .registry import QUANTMETHODS
 from .w8a8 import *
 from .w8a8gx import *
 from .deepgemm import *
+from .humming import *
 from .awq import *
 from .no_quant import *
 from lightllm.utils.log_utils import init_logger
@@ -20,17 +21,46 @@ SUPPORTED_EXPERT_DTYPES = tuple(EXPERT_DTYPE_TO_QUANT_TYPE)
 
 
 class Quantcfg:
-    def __init__(self, network_config, quant_type="none", custom_cfg_path=None, expert_dtype=None):
+    def __init__(
+        self,
+        network_config,
+        quant_type="none",
+        custom_cfg_path=None,
+        expert_dtype=None,
+        *,
+        enable_ep_moe=False,
+        ep_moe_backend="auto",
+        prefill_b128=False,
+    ):
+        self.prefill_b128 = prefill_b128
         self.layer_num = network_config["n_layer"]
         self.quant_type = quant_type
         self.start_args_expert_dtype = expert_dtype
         self.config_expert_dtype = network_config.get("expert_dtype", None)
+        self.model_type = network_config.get("model_type")
+        self.use_humming = enable_ep_moe and ep_moe_backend == "deepep_v2_humming"
         # Parse quant_cfg first so model config only fills missing per-layer fused_moe entries;
         # an explicit startup argument is applied afterward and overrides every layer.
         self._parse_custom_cfg(custom_cfg_path)
         self._parse_network_config(network_config)
 
     def _get_expert_quant_type(self, expert_dtype):
+        quant_config = self.hf_quantization_config or {}
+        if quant_config.get("quant_method") == "mxfp8":
+            if expert_dtype != "fp8":
+                raise ValueError("MXFP8 checkpoints require expert_dtype=fp8")
+            return MXFP8_MOE_QUANT_METHOD
+        expert_block_size = quant_config.get("expert_weight_block_size")
+        if expert_block_size == [1, 32]:
+            if expert_dtype != "fp8" or quant_config.get("scale_fmt") != "ue8m0":
+                raise ValueError("expert_weight_block_size [1, 32] requires FP8 experts with UE8M0 scales")
+            if self.prefill_b128:
+                return STEP927_POW2_B128_MOE_QUANT_METHOD
+            return HUMMING_FP8_QUANT_METHOD if self.use_humming else FP8_MOE_B32_QUANT_METHOD
+        if self.use_humming:
+            if expert_dtype in ("fp4", "mxfp4") and quant_config.get("scale_fmt") == "ue8m0":
+                return HUMMING_FP4_QUANT_METHOD
+            raise ValueError("Humming EP MoE requires a 1x32 FP8 or MXFP4 checkpoint with UE8M0 scales")
         quant_type = EXPERT_DTYPE_TO_QUANT_TYPE.get(expert_dtype)
         if quant_type is None:
             raise ValueError(
@@ -84,7 +114,7 @@ class Quantcfg:
     def _mapping_quant_method(self):
         if self.hf_quantization_method == "fp8":
             block_size = self.hf_quantization_config.get("weight_block_size", None)
-            if block_size == [32, 32]:
+            if block_size == [32, 32] and self.quant_type != "fp8w8a8-b32-deepgemm":
                 self.quant_type = "fp8w8a8-b32-triton"
             elif block_size == [128, 128]:
                 from lightllm.common.quantization.deepgemm import HAS_DEEPGEMM
@@ -95,7 +125,21 @@ class Quantcfg:
                     self.quant_type = "fp8w8a8-b128-vllm"
                 logger.info(f"select fp8w8a8-b128 quant way: {self.quant_type}")
             self._mapping_expert_quant_method()
-
+            if (
+                self.use_humming
+                and self.model_type == "deepseek_v41"
+                and block_size == [32, 32]
+                and self.hf_quantization_config.get("scale_fmt") == "ue8m0"
+            ):
+                for layer_num in range(self.layer_num):
+                    self.quant_cfg[layer_num].setdefault("wq_a", "fp8w8a8-b32-humming")
+        elif self.hf_quantization_method == "mxfp8":
+            block_size = self.hf_quantization_config.get("weight_block_size")
+            scale_fmt = self.hf_quantization_config.get("scale_fmt")
+            if not is_sm100_gpu() or block_size != [1, 32] or scale_fmt != "ue8m0":
+                raise ValueError("MXFP8 requires Blackwell with weight_block_size [1, 32] and UE8M0 scales")
+            self.quant_type = MXFP8_LINEAR_QUANT_METHOD
+            self._mapping_expert_quant_method()
         elif self.hf_quantization_method == "awq":
             self.quant_type = "awq"
             if is_awq_marlin_compatible(self.hf_quantization_config):

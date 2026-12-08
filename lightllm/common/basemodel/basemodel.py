@@ -197,6 +197,7 @@ class TpPartBaseModel:
             )
 
         self._autotune_warmup()
+        self._kernel_warmup()
         self._init_padded_req()
         self._init_cudagraph()
         self._init_prefill_cuda_graph()
@@ -232,7 +233,22 @@ class TpPartBaseModel:
         return
 
     def _init_quant(self):
-        self.quant_cfg = Quantcfg(self.config, self.quant_type, self.quant_cfg_path, self.expert_dtype)
+        from lightllm.common.quantization.w8a8 import use_pow2_b128_moe
+        from lightllm.utils.device_utils import is_sm90_gpu
+
+        prefill_b128 = is_sm90_gpu() and use_pow2_b128_moe(
+            getattr(self.args, "run_mode", "normal"),
+            is_mtp_draft_model=getattr(self, "is_mtp_draft_model", False),
+        )
+        self.quant_cfg = Quantcfg(
+            self.config,
+            self.quant_type,
+            self.quant_cfg_path,
+            self.expert_dtype,
+            enable_ep_moe=getattr(self.args, "enable_ep_moe", False),
+            ep_moe_backend=getattr(self.args, "ep_moe_backend", "auto"),
+            prefill_b128=prefill_b128,
+        )
         logger.info(f"Initial quantization. " f"The default quantization method is {self.quant_cfg.quant_type}")
 
     def _init_weights(self, start_layer_index=0):
@@ -264,6 +280,15 @@ class TpPartBaseModel:
         self.pre_post_weight.verify_load()
         [weight.verify_load() for weight in self.trans_layers_weight]
         return
+
+    def named_weights(self):
+        layers = [
+            ("pre_post", self.pre_post_weight),
+            *((f"layers.{index}", layer) for index, layer in enumerate(self.trans_layers_weight)),
+        ]
+        return {
+            f"{prefix}.{name}": weight for prefix, layer in layers for name, weight in layer.named_weights().items()
+        }
 
     @classmethod
     def create_full_att_states(
@@ -402,6 +427,27 @@ class TpPartBaseModel:
 
     def _init_custom(self):
         pass
+
+    def _kernel_warmup(self):
+        """Warm model-specific kernels before CUDA graph capture."""
+        from lightllm.common.basemodel.layer_weights.meta_weights import MMWeightTpl
+        from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
+        from lightllm.utils.device_utils import is_sm90_gpu
+
+        if getattr(self.args, "run_mode", "normal") not in ("prefill", "normal") or not is_sm90_gpu():
+            return
+        warmed = set()
+        for weight in self.named_weights().values():
+            if (
+                not isinstance(weight, MMWeightTpl)
+                or type(weight.quant_method) is not DeepGEMMFP8w8a8B128QuantizationMethod
+            ):
+                continue
+            key = (weight.mm_param.weight.shape, weight.data_type_)
+            if key in warmed:
+                continue
+            weight.quant_method.warmup(weight.mm_param, self.batch_max_tokens, weight.data_type_)
+            warmed.add(key)
 
     def _init_hidden_collector(self):
         self.hidden_collector_prototype = self.mtp_manager.create_hidden_collector(model=self)
