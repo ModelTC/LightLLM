@@ -157,7 +157,11 @@ class CacheAwarePolicy:
         self.balance_rel_threshold_controller = BalanceRelThresholdController()
 
     async def select_worker(
-        self, workers: List[PD_Client_Obj], request_text: str, loads=None
+        self,
+        workers: List[PD_Client_Obj],
+        request_text: str,
+        loads=None,
+        prefetched_cache=None,
     ) -> tuple[Optional[PD_Client_Obj], PDSelectionExtraInfo]:
         """
         为一次请求选择 prefill worker。
@@ -188,9 +192,12 @@ class CacheAwarePolicy:
             loads = {
                 worker.connection_key: (worker.dispatched_req_num, worker.dispatched_prompt_chars) for worker in workers
             }
-        t_rpc0 = time.perf_counter()
-        cache_worker, cache_match = await self._get_cache_worker(workers, request_text)
-        cache_rpc_ms = (time.perf_counter() - t_rpc0) * 1000.0
+        if prefetched_cache is not None:
+            cache_match, cache_rpc_ms = prefetched_cache
+            cache_worker = self._resolve_cache_worker(workers, cache_match)
+        else:
+            cache_match, cache_rpc_ms = await self.prefetch_cache_match(request_text)
+            cache_worker = self._resolve_cache_worker(workers, cache_match)
 
         if self.config.uncached_cost_routing:
             match_rate = (
@@ -232,24 +239,34 @@ class CacheAwarePolicy:
         self.balance_rel_threshold_controller.append(cache_hit_rate)
         self.balance_rel_threshold_controller.update_config(self.config)
 
-    async def _get_cache_worker(
-        self, workers: List[PD_Client_Obj], request_text: str
-    ) -> tuple[Optional[PD_Client_Obj], PromptCacheMatchResult]:
-        """在指定候选节点中返回达到匹配阈值的 cache 节点。"""
+    async def prefetch_cache_match(self, request_text: str) -> tuple[PromptCacheMatchResult, float]:
+        """Execute the read-only prompt cache prefix match RPC outside selection_lock."""
+        t_rpc0 = time.perf_counter()
         result = await self.prompt_cache_tree.prefix_match_sampled(
             request_text[:: self.config.sample_stride],
             len(request_text),
             self.config.sample_stride,
         )
+        cache_rpc_ms = (time.perf_counter() - t_rpc0) * 1000.0
+        return result, cache_rpc_ms
+
+    def _resolve_cache_worker(
+        self, workers: List[PD_Client_Obj], result: PromptCacheMatchResult
+    ) -> Optional[PD_Client_Obj]:
         match_rate = 0.0 if result.input_char_count == 0 else result.matched_char_count / result.input_char_count
-
         if match_rate <= self.config.cache_threshold or result.prefill_node is None:
-            return None, result
-
+            return None
         for worker in workers:
             if self._matches_worker(result, worker):
-                return worker, result
-        return None, result
+                return worker
+        return None
+
+    async def _get_cache_worker(
+        self, workers: List[PD_Client_Obj], request_text: str
+    ) -> tuple[Optional[PD_Client_Obj], PromptCacheMatchResult]:
+        """在指定候选节点中返回达到匹配阈值的 cache 节点。"""
+        result, _ = await self.prefetch_cache_match(request_text)
+        return self._resolve_cache_worker(workers, result), result
 
     def _select_idle_worker(self, workers: List[PD_Client_Obj], loads) -> Optional[PD_Client_Obj]:
         """随机返回一个空闲节点。"""

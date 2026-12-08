@@ -161,6 +161,7 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
         request_text: Union[str, List[int]],
         loads=None,
         input_token_num: Optional[int] = None,
+        prefetched_cache=None,
     ) -> Tuple[Optional[PD_Client_Obj], PDSelectionExtraInfo]:
         if not workers:
             return None, PDSelectionExtraInfo()
@@ -189,9 +190,12 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
         match_rate = 0.0
         cache_rpc_ms = 0.0
         if is_str_prompt and len(request_text) > 1:
-            t_rpc0 = time.perf_counter()
-            cache_worker, cache_match = await self._get_cache_worker(workers, request_text)
-            cache_rpc_ms = (time.perf_counter() - t_rpc0) * 1000.0
+            if prefetched_cache is not None:
+                cache_match, cache_rpc_ms = prefetched_cache
+                cache_worker = self._resolve_cache_worker(workers, cache_match)
+            else:
+                cache_match, cache_rpc_ms = await self.prefetch_cache_match(request_text)
+                cache_worker = self._resolve_cache_worker(workers, cache_match)
             if cache_match.input_char_count > 0:
                 match_rate = cache_match.matched_char_count / cache_match.input_char_count
 
@@ -308,6 +312,7 @@ class TieredDualPathSelector(LoadBalancedCacheAwareSelector):
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         input_token_num: Optional[int] = None,
+        prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         self._check_available_nodes()
         prompt_tokens = self.policy.estimate_prompt_tokens(prompt, input_token_num=input_token_num)
@@ -317,6 +322,7 @@ class TieredDualPathSelector(LoadBalancedCacheAwareSelector):
             self.prefill_nodes,
             request_text=prompt,
             input_token_num=prompt_tokens,
+            prefetched_cache=prefetched_cache,
         )
 
         self._check_available_nodes()

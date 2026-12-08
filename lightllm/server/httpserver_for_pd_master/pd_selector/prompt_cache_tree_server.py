@@ -12,7 +12,7 @@ from lightllm.utils.net_utils import get_pd_master_unix_socket_address
 from .cache_aware import build_cache_aware_config_from_env
 from .prompt_cache_tree import PromptCacheTree
 
-DEFAULT_MAX_EVICT_PER_INSERT = 2048
+DEFAULT_MAX_EVICT_PER_INSERT = 256
 logger = init_logger(__name__)
 
 

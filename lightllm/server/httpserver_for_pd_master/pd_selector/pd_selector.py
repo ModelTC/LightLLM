@@ -53,12 +53,16 @@ class PDSelector:
     def tracks_decode_load(self) -> bool:
         return False
 
+    async def prefetch_prompt_cache(self, prompt: Union[str, List[int]]):
+        return None
+
     async def select_p_d_node(
         self,
         prompt: Union[str, List[int]],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         input_token_num: Optional[int] = None,
+        prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         raise NotImplementedError("Subclass must implement this method")
 
@@ -206,12 +210,19 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
             return max(1, len(prompt))
         return max(1, len(prompt) // 3)
 
+    async def prefetch_prompt_cache(self, prompt: Union[str, List[int]]):
+        """Run the read-only prompt cache lookup outside selection_lock to prevent FIFO convoys."""
+        if isinstance(prompt, str) and len(prompt) > 1:
+            return await self.policy.prefetch_cache_match(prompt)
+        return None
+
     async def select_p_d_node(
         self,
         prompt: Union[str, List[int]],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         input_token_num: Optional[int] = None,
+        prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         if isinstance(prompt, list):
             if self.decode_balancer is None:
@@ -230,7 +241,11 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
             self.prefill_nodes + self.decode_nodes if self.decode_balancer is not None else self.prefill_nodes
         )
         await self.pd_node_stats.update_dispatched_info(p_nodes=stats_nodes)
-        p_node, selection_extra_info = await self.policy.select_worker(self.prefill_nodes, request_text=prompt)
+        p_node, selection_extra_info = await self.policy.select_worker(
+            self.prefill_nodes,
+            request_text=prompt,
+            prefetched_cache=prefetched_cache,
+        )
         # 前缀查询期间 P 节点可能已经重连；即使 connection_key 相同，旧对象持有的 WebSocket 也已失效。
         # 必须按对象身份确认选中节点仍是当前连接，让上层通过 ServerBusyError 重新选点。
         if not any(node is p_node for node in self.prefill_nodes):

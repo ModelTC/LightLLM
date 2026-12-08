@@ -167,7 +167,16 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         input_token_num: Optional[int] = None,
+        prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
+        if prefetched_cache is not None:
+            return await self.pd_manager.select_p_d_node(
+                prompt,
+                sampling_params,
+                multimodal_params,
+                input_token_num=input_token_num,
+                prefetched_cache=prefetched_cache,
+            )
         return await self.pd_manager.select_p_d_node(
             prompt, sampling_params, multimodal_params, input_token_num=input_token_num
         )
@@ -372,14 +381,23 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             # 内若不串行化，突发请求可能全部依据同一份旧快照选中同一 P 节点。
             # 该锁只约束本 worker 的首次选点和预占，不覆盖后续网络转发与推理。
             select_t0 = time.perf_counter()
+            prefetch_fn = getattr(self.pd_manager.selector, "prefetch_prompt_cache", None)
+            prefetched_cache = await prefetch_fn(prompt) if callable(prefetch_fn) else None
             async with self.pd_manager.selector.selection_lock:
                 if track_decode_load:
                     p_node, d_node, selection_extra_info = await self.select_p_d_node(
-                        prompt, origin_sampling_params, multimodal_params, input_token_num=input_token_num
+                        prompt,
+                        origin_sampling_params,
+                        multimodal_params,
+                        input_token_num=input_token_num,
+                        prefetched_cache=prefetched_cache,
                     )
                 else:
                     p_node, d_node, selection_extra_info = await self.select_p_d_node(
-                        prompt, origin_sampling_params, multimodal_params
+                        prompt,
+                        origin_sampling_params,
+                        multimodal_params,
+                        prefetched_cache=prefetched_cache,
                     )
                 if not p_node or not d_node:
                     logger.error(f"{origin_request_id}: No p_node or d_node found")
@@ -395,17 +413,6 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     ):
                         clamped_hit = min(max(selection_extra_info.estimated_cache_hit_rate, 0.0), 1.0)
                         pending_prefill_load_chars = max(1, int(len(prompt) * (1.0 - clamped_hit)))
-                await self.pd_node_stats.add_dispatched_info(p_node=p_node, chars=pending_prefill_load_chars, req_num=1)
-                if (
-                    getattr(self, "enable_pd_cache_inflight_reserve", False)
-                    and not isinstance(prompt, list)
-                    and len(prompt) >= getattr(self, "pd_cache_inflight_min_chars", 65536)
-                    and selection_extra_info.estimated_cache_hit_rate
-                    < getattr(self, "pd_cache_inflight_max_hit_rate", 0.85)
-                ):
-                    inflight_reserve_token = await self.pd_manager.selector.reserve_prompt_cache(
-                        prompt, p_node, ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0)
-                    )
                 if selection_extra_info.is_long_prefill:
                     p_node.dispatched_long_req_num += 1
                     pending_prefill_is_long = True
@@ -416,9 +423,29 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         if input_token_num and input_token_num > 0
                         else (len(prompt) if isinstance(prompt, list) else max(1, len(prompt) // 3)),
                     )
-                    await self.pd_node_stats.add_dispatched_info(
-                        p_node=d_node, chars=active_decode_load_tokens, req_num=1
+                    await asyncio.gather(
+                        self.pd_node_stats.add_dispatched_info(
+                            p_node=p_node, chars=pending_prefill_load_chars, req_num=1
+                        ),
+                        self.pd_node_stats.add_dispatched_info(
+                            p_node=d_node, chars=active_decode_load_tokens, req_num=1
+                        ),
                     )
+                else:
+                    await self.pd_node_stats.add_dispatched_info(
+                        p_node=p_node, chars=pending_prefill_load_chars, req_num=1
+                    )
+
+            if (
+                getattr(self, "enable_pd_cache_inflight_reserve", False)
+                and not isinstance(prompt, list)
+                and len(prompt) >= getattr(self, "pd_cache_inflight_min_chars", 65536)
+                and selection_extra_info.estimated_cache_hit_rate
+                < getattr(self, "pd_cache_inflight_max_hit_rate", 0.85)
+            ):
+                inflight_reserve_token = await self.pd_manager.selector.reserve_prompt_cache(
+                    prompt, p_node, ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0)
+                )
 
             select_ms = (time.perf_counter() - select_t0) * 1000.0
             cache_rpc_ms = float(getattr(selection_extra_info, "cache_rpc_ms", 0.0) or 0.0)
@@ -1225,10 +1252,23 @@ class PDManager:
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         input_token_num: Optional[int] = None,
+        prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         if getattr(self.selector, "tracks_decode_load", lambda: False)():
+            if prefetched_cache is not None:
+                return await self.selector.select_p_d_node(
+                    prompt,
+                    sampling_params,
+                    multimodal_params,
+                    input_token_num=input_token_num,
+                    prefetched_cache=prefetched_cache,
+                )
             return await self.selector.select_p_d_node(
                 prompt, sampling_params, multimodal_params, input_token_num=input_token_num
+            )
+        if prefetched_cache is not None:
+            return await self.selector.select_p_d_node(
+                prompt, sampling_params, multimodal_params, prefetched_cache=prefetched_cache
             )
         return await self.selector.select_p_d_node(prompt, sampling_params, multimodal_params)
 
