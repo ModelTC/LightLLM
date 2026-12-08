@@ -100,12 +100,21 @@ def _copy_swa_prefix_to_workspace_kernel(
     position = first + block * SWA_PAGE_TOKEN_NUM
     if position >= ready:
         return
-    source_slot = req_idx * SWA_CAPACITY_TOKENS + position % SWA_CAPACITY_TOKENS
-    source = runtime_swa_buffer + layer * RUNTIME_LAYER_STRIDE + source_slot // SWA_PAGE_TOKEN_NUM * PACKED_BYTES
+    # 40-layer SWA runtime/workspace buffers exceed 2 GiB (INT32_MAX bytes), so layer
+    # and page byte offsets must be computed in int64 to avoid signed 32-bit wraparound.
+    layer_i64 = layer.to(tl.int64)
+    block_i64 = block.to(tl.int64)
+    packed_bytes_i64 = tl.cast(PACKED_BYTES, tl.int64)
+    source_slot = req_idx.to(tl.int64) * SWA_CAPACITY_TOKENS + (position % SWA_CAPACITY_TOKENS).to(tl.int64)
+    source = (
+        runtime_swa_buffer
+        + layer_i64 * tl.cast(RUNTIME_LAYER_STRIDE, tl.int64)
+        + (source_slot // SWA_PAGE_TOKEN_NUM) * packed_bytes_i64
+    )
     target = (
         workspace_swa_buffer
-        + layer * WORKSPACE_LAYER_STRIDE
-        + (target_slot // SWA_PAGE_TOKEN_NUM + block) * PACKED_BYTES
+        + layer_i64 * tl.cast(WORKSPACE_LAYER_STRIDE, tl.int64)
+        + (target_slot.to(tl.int64) // SWA_PAGE_TOKEN_NUM + block_i64) * packed_bytes_i64
     )
     lanes = tl.arange(0, BLOCK)
     for chunk in range(0, PACKED_BYTES, BLOCK):
