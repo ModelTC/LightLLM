@@ -1,4 +1,5 @@
 import dataclasses
+import inspect
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -7,6 +8,18 @@ try:
     import flash_mla as flashmla
 except ImportError:
     flashmla = None
+
+
+def _check_flashmla_supports_out(module) -> bool:
+    if module is None:
+        return False
+    try:
+        return "out" in inspect.signature(module.flash_mla_with_kvcache).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+_FLASHMLA_SUPPORTS_OUT = _check_flashmla_supports_out(flashmla)
 
 from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowState
 from lightllm.common.attention_state.full_att.compressed_att.compressed_att_state import CompressedAttentionState
@@ -95,7 +108,7 @@ class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
         packed_kv: Tuple[torch.Tensor, Optional[torch.Tensor]],
         nsa_dict: dict,
         sched_meta: "FlashMLASchedMeta",
-        out: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Attend to SWA plus optional compressed KV and return all padded Q heads."""
         swa_packed, compressed_packed = packed_kv
@@ -106,7 +119,7 @@ class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
             compressed_cache = config.get_attention_view(packed_kv=compressed_packed)
         swa_cache = self.swa_config.get_attention_view(packed_kv=swa_packed)
 
-        padded_out, _ = flashmla.flash_mla_with_kvcache(
+        kwargs = dict(
             q=q.unsqueeze(1),
             k_cache=swa_cache,
             block_table=None,
@@ -123,9 +136,18 @@ class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
             extra_k_cache=compressed_cache,
             extra_indices_in_kvcache=nsa_dict.get("extra_indices"),
             extra_topk_length=nsa_dict.get("extra_lengths"),
-            out=out.unsqueeze(1),
         )
-        return padded_out[:, 0]
+        if _FLASHMLA_SUPPORTS_OUT and out is not None:
+            kwargs["out"] = out.unsqueeze(1)
+            padded_out, _ = flashmla.flash_mla_with_kvcache(**kwargs)
+            return padded_out[:, 0]
+
+        padded_out, _ = flashmla.flash_mla_with_kvcache(**kwargs)
+        result = padded_out[:, 0]
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
 
     def create_att_prefill_state(self, infer_state: "InferStateInfo") -> "_PrefillAttState":
         return _PrefillAttState(backend=self)
@@ -173,7 +195,7 @@ class _PrefillAttState(BasePrefillAttState):
         out: torch.Tensor = None,
     ) -> torch.Tensor:
         nsa_dict = att_control.nsa_prefill_dict
-        if out is None:
+        if out is None and _FLASHMLA_SUPPORTS_OUT:
             out = alloc_func((q.shape[0], q.shape[1], nsa_dict["head_dim_v"]), dtype=q.dtype, device=q.device)
 
         padded_out = self.backend._flashmla_att(
@@ -210,7 +232,11 @@ class _DecodeAttState(BaseDecodeAttState):
         sched_meta_by_ratio = (
             self.capture_sched_meta_by_ratio if torch.cuda.is_current_stream_capturing() else self.sched_meta_by_ratio
         )
-        out = alloc_func((q.shape[0], q.shape[1], nsa_dict["head_dim_v"]), dtype=q.dtype, device=q.device)
+        out = (
+            alloc_func((q.shape[0], q.shape[1], nsa_dict["head_dim_v"]), dtype=q.dtype, device=q.device)
+            if _FLASHMLA_SUPPORTS_OUT
+            else None
+        )
         padded_out = self.backend._flashmla_att(
             q,
             k,
