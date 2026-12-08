@@ -1,4 +1,4 @@
-"""How TpPartBaseModel and lightllm.common.rope.init_model_ropes wire ``model.ropes`` and ``layer.rope`` (CPU-only)."""
+"""How TpPartBaseModel and lightllm.common.rope.build_ropes wire ``model.ropes`` and ``layer.rope`` (CPU-only)."""
 from types import SimpleNamespace
 
 import pytest

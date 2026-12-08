@@ -1,7 +1,11 @@
+import subprocess
+import sys
+
 import pytest
 import torch
 
 from lightllm.common.rope import (
+    ROPE_BACKENDS,
     MRope,
     MultiAxisRope,
     Rope,
@@ -11,7 +15,6 @@ from lightllm.common.rope import (
     register_backend,
     registered_backends,
 )
-from lightllm.common.rope import backends as rope_backends
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="RoPE kernels need CUDA")
 
@@ -282,8 +285,8 @@ def test_triton_and_torch_backends_agree_on_cuda(dtype, is_neox_style):
 
 def test_backend_auto_selection_and_custom_registration(monkeypatch):
     monkeypatch.delenv("LIGHTLLM_ROPE_BACKEND", raising=False)
-    monkeypatch.setattr(rope_backends, "_BACKENDS", dict(rope_backends._BACKENDS))
-    monkeypatch.setattr(rope_backends, "_INSTANCES", dict(rope_backends._INSTANCES))
+    monkeypatch.setattr(ROPE_BACKENDS, "_entries", dict(ROPE_BACKENDS._entries))
+    monkeypatch.setattr(ROPE_BACKENDS, "_instances", dict(ROPE_BACKENDS._instances))
 
     assert "torch" in registered_backends() and "triton" in registered_backends()
     assert get_backend(device="cpu").name == "torch"
@@ -303,11 +306,11 @@ def test_backend_auto_selection_and_custom_registration(monkeypatch):
         def apply_rope(self, q, k, cos, sin, positions, rotary_dim, is_neox_style=True):
             calls.append(("rope", q.shape, cos.shape, rotary_dim, is_neox_style))
 
-        def apply_mrope(self, q, k, cos, sin, positions, rotary_dim, mrope_section, is_interleaved):
-            calls.append(("mrope", mrope_section, is_interleaved))
-
-    register_backend("dummy_chip", DummyChipBackend)
+    # Minimal Day-1 backend: registers for "npu" with priority 10 and omits apply_mrope (falls back to torch).
+    register_backend("dummy_chip", DummyChipBackend, device_types=("npu",), priority=10)
     assert "dummy_chip" in registered_backends()
+    assert get_backend(device="npu").name == "dummy_chip"
+    assert get_backend(device="cpu").name == "torch"
     with pytest.raises(ValueError, match="already registered"):
         register_backend("dummy_chip", DummyChipBackend)
 
@@ -322,3 +325,26 @@ def test_backend_auto_selection_and_custom_registration(monkeypatch):
     q = torch.empty(4, 2, 64)
     rope(torch.arange(4), q)
     assert calls == [("rope", (4, 2, 64), (16, 64), 64, True)]
+
+    # Verify default apply_mrope fallback works when a new chip backend only implements apply_rope.
+    mrope_spec = RopeSpec(head_dim=64, rotary_dim=64, base=10000.0, max_position=16, mrope_section=(12, 10, 10))
+    mrope = MRope(
+        mrope_spec,
+        torch.ones(16, 32, dtype=torch.float32),
+        torch.zeros(16, 32, dtype=torch.float32),
+        backend="dummy_chip",
+    )
+    q_m, k_m = torch.randn(4, 2, 64), torch.randn(4, 1, 64)
+    q_m_before = q_m.clone()
+    mrope(torch.zeros((3, 4), dtype=torch.long), q_m, k_m)
+    torch.testing.assert_close(q_m, q_m_before)
+
+
+def test_rope_package_has_no_upward_or_triton_imports():
+    code = (
+        "import sys, lightllm.common.rope\n"
+        "forbidden = ('triton', 'lightllm.models', 'lightllm.common.basemodel', 'lightllm.utils.envs_utils')\n"
+        "found = [m for m in sys.modules if m.startswith(forbidden)]\n"
+        "assert not found, f'unexpected imports: {found}'\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

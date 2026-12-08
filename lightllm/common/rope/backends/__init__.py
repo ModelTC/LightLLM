@@ -1,11 +1,11 @@
 """Pluggable hardware backends for RoPE execution and table preparation."""
 
 from abc import ABC, abstractmethod
-import importlib
-import os
-from typing import Callable, Dict, Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
 import torch
+
+from lightllm.common.backend_registry import BackendRegistry, default_device_type, lazy_loader
 
 from ..spec import RopeSpec
 
@@ -15,13 +15,13 @@ class RopeBackend(ABC):
 
     To add support for a new accelerator (e.g., Ascend NPU, Cambricon MLU, Moore Threads MUSA):
     1. Subclass ``RopeBackend`` in a module under ``lightllm/common/rope/backends/``.
-    2. Override ``prepare_tables`` if the accelerator requires a non-default layout/dtype.
-    3. Implement ``apply_rope`` and ``apply_mrope``.
-    4. Register the backend lazily with ``register_backend("name", factory)``.
+    2. Implement ``apply_rope`` (required). Optionally override ``prepare_tables`` for custom
+       table packing and ``apply_mrope`` for native multimodal RoPE (defaults to ``torch`` fallback).
+    3. Register lazily via ``register_backend("name", lazy_loader(...), device_types=(...), priority=10)``.
     """
 
     name: str
-    default_device: str = "cuda"
+    default_device: Optional[str] = None
 
     def prepare_tables(
         self,
@@ -32,7 +32,7 @@ class RopeBackend(ABC):
         device: Optional[Union[str, torch.device]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Moves CPU float32 ``cos``/``sin`` tables to the backend device and dtype."""
-        target = self.default_device if device is None else device
+        target = (self.default_device or default_device_type()) if device is None else device
         return cos.to(device=target, dtype=dtype), sin.to(device=target, dtype=dtype)
 
     @abstractmethod
@@ -48,7 +48,6 @@ class RopeBackend(ABC):
     ) -> None:
         """Rotates the first ``rotary_dim`` channels of ``q`` (and optional ``k``) in place."""
 
-    @abstractmethod
     def apply_mrope(
         self,
         q: torch.Tensor,
@@ -61,34 +60,26 @@ class RopeBackend(ABC):
         is_interleaved: bool,
     ) -> None:
         """Rotates ``q`` (and optional ``k``) using 3-axis MRoPE positions ``[3, T]``."""
+        get_backend("torch").apply_mrope(q, k, cos, sin, positions, rotary_dim, mrope_section, is_interleaved)
 
 
-_BACKENDS: Dict[str, Callable[[], RopeBackend]] = {}
-_INSTANCES: Dict[str, RopeBackend] = {}
+ROPE_BACKENDS: BackendRegistry[RopeBackend] = BackendRegistry("RoPE", env_var="LIGHTLLM_ROPE_BACKEND")
 
 
-def register_backend(name: str, factory: Callable[[], RopeBackend]) -> None:
+def register_backend(
+    name: str,
+    factory: Callable[[], RopeBackend],
+    *,
+    device_types: Tuple[str, ...] = ("any",),
+    priority: int = 0,
+) -> None:
     """Registers a lazy factory for a RoPE hardware backend."""
-    key = name.lower()
-    if key in _BACKENDS:
-        raise ValueError(f"RoPE backend {name!r} is already registered")
-    _BACKENDS[key] = factory
+    ROPE_BACKENDS.register(name, factory, device_types=device_types, priority=priority)
 
 
 def registered_backends() -> Tuple[str, ...]:
     """Returns the names of all registered RoPE backends."""
-    return tuple(sorted(_BACKENDS))
-
-
-def _default_backend_name(device: Optional[Union[str, torch.device]] = None) -> str:
-    env_backend = os.getenv("LIGHTLLM_ROPE_BACKEND")
-    if env_backend:
-        return env_backend.strip().lower()
-    if device is not None and torch.device(device).type == "cpu":
-        return "torch"
-    if torch.cuda.is_available():
-        return "triton"
-    return "torch"
+    return ROPE_BACKENDS.names()
 
 
 def get_backend(
@@ -97,29 +88,14 @@ def get_backend(
     device: Optional[Union[str, torch.device]] = None,
 ) -> RopeBackend:
     """Resolves a ``RopeBackend`` by instance, explicit name, ``LIGHTLLM_ROPE_BACKEND``, or device."""
-    if isinstance(backend, RopeBackend):
-        return backend
-    name = _default_backend_name(device=device) if backend is None else backend.strip().lower()
-    if name not in _INSTANCES:
-        factory = _BACKENDS.get(name)
-        if factory is None:
-            raise ValueError(f"unknown RoPE backend {name!r}; registered: {registered_backends()}")
-        _INSTANCES[name] = factory()
-    return _INSTANCES[name]
+    return ROPE_BACKENDS.get(backend, device=device)
 
 
-def _lazy_loader(module_path: str, class_name: str) -> Callable[[], RopeBackend]:
-    def _load() -> RopeBackend:
-        module = importlib.import_module(module_path, package=__name__)
-        return getattr(module, class_name)()
-
-    return _load
-
-
-register_backend("torch", _lazy_loader(".torch_backend", "TorchRopeBackend"))
-register_backend("triton", _lazy_loader(".triton_backend", "TritonRopeBackend"))
+register_backend("torch", lazy_loader(__name__, ".torch_backend", "TorchRopeBackend"), device_types=("any",), priority=0)
+register_backend("triton", lazy_loader(__name__, ".triton_backend", "TritonRopeBackend"), device_types=("cuda",), priority=10)
 
 __all__ = [
+    "ROPE_BACKENDS",
     "RopeBackend",
     "get_backend",
     "register_backend",

@@ -29,6 +29,7 @@ from lightllm.utils.dist_utils import get_dp_world_size, get_current_rank_in_dp
 from lightllm.utils.envs_utils import (
     get_env_start_args,
     get_llm_data_type,
+    get_rope_ntk_alpha,
 )
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelOutput, PostLayerOutput
@@ -45,7 +46,7 @@ from lightllm.utils.torch_memory_saver_utils import (
 )
 from .attention import get_prefill_att_backend_class, get_decode_att_backend_class
 from .attention import BaseAttBackend
-from lightllm.common.rope import init_model_ropes
+from lightllm.common.rope import build_ropes
 
 if TYPE_CHECKING:
     from easydict import EasyDict
@@ -403,10 +404,24 @@ class TpPartBaseModel:
         config = kwargs.setdefault("config", self.config)
         kwargs.setdefault("head_dim", self.head_dim_)
         kwargs.setdefault("max_position", max(self.max_seq_length, config.get("max_position_embeddings", 0)))
+        kwargs.setdefault("ntk_alpha", get_rope_ntk_alpha())
+
+        layer_types = kwargs.pop("layer_types", None)
+        if layer_types is None:
+            cfg_types = config.get("layer_types")
+            layer_types = (
+                ["full_attention"] * len(self.layers_infer)
+                if self.is_mtp_draft_model or not cfg_types
+                else [cfg_types[layer.layer_num_] for layer in self.layers_infer]
+            )
+        assert len(layer_types) == len(self.layers_infer), (len(layer_types), len(self.layers_infer))
+
         if self.is_mtp_draft_model:
-            kwargs.setdefault("layer_types", ["full_attention"] * len(self.layers_infer))
             kwargs.setdefault("shared_ropes", self.main_model.ropes)
-        self.ropes = init_model_ropes(self.layers_infer, dtype=self.data_type, **kwargs)
+
+        self.ropes = build_ropes(layer_types, dtype=self.data_type, **kwargs)
+        for layer, layer_type in zip(self.layers_infer, layer_types):
+            layer.rope = self.ropes[layer_type]
 
     def _init_custom(self):
         pass

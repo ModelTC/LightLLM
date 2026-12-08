@@ -1,10 +1,9 @@
 """Pure PyTorch RoPE backend for CPU, CUDA, and new-accelerator bring-up."""
 
-from typing import Optional, Tuple, Union
+from typing import Optional, Tuple
 
 import torch
 
-from ..spec import RopeSpec
 from . import RopeBackend
 
 
@@ -33,17 +32,6 @@ class TorchRopeBackend(RopeBackend):
     """Reference PyTorch RoPE backend supporting CPU and GPU tensors without Triton."""
 
     name = "torch"
-
-    def prepare_tables(
-        self,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        spec: RopeSpec,
-        dtype: torch.dtype,
-        device: Optional[Union[str, torch.device]] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        target = ("cuda" if torch.cuda.is_available() else "cpu") if device is None else device
-        return cos.to(device=target, dtype=dtype), sin.to(device=target, dtype=dtype)
 
     @torch.no_grad()
     def apply_rope(
