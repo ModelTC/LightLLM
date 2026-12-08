@@ -317,7 +317,7 @@ def test_kda_prefill_metadata_follows_the_att_config(monkeypatch, replay, prefil
             max_q_seq_len=1,
         )
     )
-    assert att_metadata.ssm_idx.tolist() == (req * (1 if replay else 3)).tolist()
+    assert att_metadata.b_ssm_buffer_idx.tolist() == (req * (1 if replay else 3)).tolist()
     if prefill_kernel == "triton":
         assert loaded == []
     else:

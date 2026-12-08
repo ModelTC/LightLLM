@@ -25,16 +25,16 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class FA3SparseMLADecodeMetadata:
-    """cache_seqlens is the number of selected slots each request reads; cu_seqlens_k is its int32
-    prefix sum and cu_seqlens_q the int32 query offsets.
+    """nsa_cache_seqlens is the number of selected slots each request reads, shape [batch].
+    b1_cu_nsa_seq_len is its int32 prefix sum, shape [batch + 1], and b1_cu_q_seq_len the query offsets.
 
     ks, ke, lengths and ragged_mem_index are this step's indexer coordinates.
     """
 
-    cache_seqlens: torch.Tensor
-    cu_seqlens_q: torch.Tensor
-    cu_seqlens_k: torch.Tensor
-    max_seqlen_q: int
+    nsa_cache_seqlens: torch.Tensor
+    b1_cu_q_seq_len: torch.Tensor
+    b1_cu_nsa_seq_len: torch.Tensor
+    max_q_seq_len: int
     ks: torch.Tensor
     ke: torch.Tensor
     lengths: torch.Tensor
@@ -88,10 +88,10 @@ class FA3SparseMLADecodeBackend(
         cu_seqlens_k = padded.cumsum(dim=0, dtype=torch.int32)
         ks, ke, lengths, ragged_mem_index = build_dsv32_indexer_tensors(backend=self, infer_state=infer_state)
         return FA3SparseMLADecodeMetadata(
-            cache_seqlens=cache_seqlens,
-            cu_seqlens_q=infer_state.b1_cu_q_seq_len,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=infer_state.max_q_seq_len,
+            nsa_cache_seqlens=cache_seqlens,
+            b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len,
+            b1_cu_nsa_seq_len=cu_seqlens_k,
+            max_q_seq_len=infer_state.max_q_seq_len,
             ks=ks,
             ke=ke,
             lengths=lengths,
@@ -119,10 +119,10 @@ class FA3SparseMLADecodeBackend(
         )
         selected = dict(
             page_table=att_inputs.topk_cache_indices,
-            cache_seqlens=att_metadata.cache_seqlens,
-            cu_seqlens_q=att_metadata.cu_seqlens_q,
-            cu_seqlens_k_new=att_metadata.cu_seqlens_k,
-            max_seqlen_q=att_metadata.max_seqlen_q,
+            cache_seqlens=att_metadata.nsa_cache_seqlens,
+            cu_seqlens_q=att_metadata.b1_cu_q_seq_len,
+            cu_seqlens_k_new=att_metadata.b1_cu_nsa_seq_len,
+            max_seqlen_q=att_metadata.max_q_seq_len,
             softmax_scale=config.softmax_scale,
             causal=config.causal,
             out=out,

@@ -10,7 +10,7 @@ import triton
 
 from lightllm.common.attention.backend import AttentionBuildInfo, DecodeAttentionBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
-from ..utils import group_fa3_decode_rows
+from ..utils import dynamic_fa3_decode_rows, fixed_fa3_decode_rows, single_fa3_decode_rows
 from . import GQAAttConfig, GQAAttInputs
 from .utils import check_fa3_gqa_config, check_fa3_gqa_inputs
 
@@ -24,16 +24,16 @@ class FA3DecodeMetadata:
 
     # 每个 attention 请求的物理页号。
     page_table: torch.Tensor
-    # 每个请求已经写入的 kv 长度。
-    cache_seqlens: torch.Tensor
-    # query 的 int32 累积起点。投机时一个逻辑请求的多行合成一段。
-    cu_seqlens_q: torch.Tensor
-    # 新写入 kv 的 int32 累积起点。
-    cu_seqlens_k: torch.Tensor
+    # 每个 attention 请求已经写入的 kv 长度，形状 [batch]。
+    b_att_seq_len: torch.Tensor
+    # query 的 int32 累积起点，形状 [batch + 1]。投机时一个逻辑请求的多行合成一段。
+    b1_cu_q_seq_len: torch.Tensor
+    # 新写入 kv 的 int32 累积起点，形状 [batch + 1]。
+    b1_cu_kv_seq_len: torch.Tensor
     # 这一步一个请求最多的 query 行数。
-    max_seqlen_q: int
+    max_q_seq_len: int
     # 这一步实际的最大 kv 长度，只给 kernel 选配置。
-    max_seqlen_k: int
+    max_kv_seq_len: int
     # 页大小。
     page_size: int
 
@@ -86,39 +86,50 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
         from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
 
         page_size = self.page_size
-        cu_seqlens_q, cu_seqlens_k, cache_seqlens, att_req_idx = group_fa3_decode_rows(
-            backend=self,
-            infer_state=infer_state,
-        )
-        rows = att_req_idx.shape[0]
-        if infer_state.graph_mode is not GraphMode.EAGER:
-            width = self.graph_max_kv_seq_len
-            assert width is not None, f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity"
+        if self.dynamic_verify:
+            b1_cu_q_seq_len, b1_cu_kv_seq_len, b_att_seq_len, b_att_req_idx = dynamic_fa3_decode_rows(
+                infer_state=infer_state,
+            )
+        elif self.max_decode_rows_per_request > 1:
+            b1_cu_q_seq_len, b1_cu_kv_seq_len, b_att_seq_len, b_att_req_idx = fixed_fa3_decode_rows(
+                infer_state=infer_state,
+                rows=self.max_decode_rows_per_request,
+            )
         else:
-            width = infer_state.max_kv_seq_len
+            b1_cu_q_seq_len, b1_cu_kv_seq_len, b_att_seq_len, b_att_req_idx = single_fa3_decode_rows(
+                infer_state=infer_state,
+            )
+        rows = b_att_req_idx.shape[0]
+        if infer_state.graph_mode is not GraphMode.EAGER:
+            kv_seq_len_bound = self.graph_max_kv_seq_len
+            assert (
+                kv_seq_len_bound is not None
+            ), f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity"
+        else:
+            kv_seq_len_bound = infer_state.max_kv_seq_len
         assert (
             rows <= self.max_decode_rows
         ), f"FA3 attention batch size {rows} exceeds page-table capacity {self.max_decode_rows}"
         assert (
-            width <= self._max_seq_len
-        ), f"FA3 max KV sequence length {width} exceeds page-table capacity {self._max_seq_len}"
+            kv_seq_len_bound <= self._max_seq_len
+        ), f"FA3 max KV sequence length {kv_seq_len_bound} exceeds page-table capacity {self._max_seq_len}"
 
         buffer = self.get_page_table(infer_state)
-        max_pages = triton.cdiv(width, page_size)
+        max_pages = triton.cdiv(kv_seq_len_bound, page_size)
         page_table = buffer[: rows * max_pages].view(rows, max_pages)
         page_table_copy(
             page_table=page_table[:, : triton.cdiv(infer_state.max_kv_seq_len, page_size)],
             req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
-            b_req_idx=att_req_idx,
+            b_req_idx=b_att_req_idx,
             page_size=page_size,
         )
         return FA3DecodeMetadata(
             page_table=page_table,
-            cache_seqlens=cache_seqlens,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=self.max_decode_rows_per_request,
-            max_seqlen_k=infer_state.max_kv_seq_len,
+            b_att_seq_len=b_att_seq_len,
+            b1_cu_q_seq_len=b1_cu_q_seq_len,
+            b1_cu_kv_seq_len=b1_cu_kv_seq_len,
+            max_q_seq_len=self.max_decode_rows_per_request,
+            max_kv_seq_len=infer_state.max_kv_seq_len,
             page_size=page_size,
         )
 
@@ -148,12 +159,12 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
                 -1, att_metadata.page_size, att_inputs.v_cache.shape[1], att_inputs.v_cache.shape[2]
             ),
             page_table=att_metadata.page_table,
-            cache_seqlens=att_metadata.cache_seqlens,
-            cu_seqlens_q=att_metadata.cu_seqlens_q,
+            cache_seqlens=att_metadata.b_att_seq_len,
+            cu_seqlens_q=att_metadata.b1_cu_q_seq_len,
             # KV 已经在 cache 里，不再追加新的 K、V 段。
             cu_seqlens_k_new=None,
-            max_seqlen_q=att_metadata.max_seqlen_q,
-            max_seqlen_k=att_metadata.max_seqlen_k,
+            max_seqlen_q=att_metadata.max_q_seq_len,
+            max_seqlen_k=att_metadata.max_kv_seq_len,
             softmax_scale=config.softmax_scale,
             causal=config.causal,
             window_size=config.sliding_window,

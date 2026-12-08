@@ -625,10 +625,10 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
     )
     cu_seqlens_k = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
     decode_args = FA3SparseMLADecodeMetadata(
-        cache_seqlens=lengths,
-        cu_seqlens_q=torch.arange(10, dtype=torch.int32, device="cuda"),
-        cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=1,
+        nsa_cache_seqlens=lengths,
+        b1_cu_q_seq_len=torch.arange(10, dtype=torch.int32, device="cuda"),
+        b1_cu_nsa_seq_len=cu_seqlens_k,
+        max_q_seq_len=1,
         ks=indexer,
         ke=indexer,
         lengths=indexer,

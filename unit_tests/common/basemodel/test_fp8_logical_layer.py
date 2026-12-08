@@ -78,13 +78,13 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
         monkeypatch.setattr(q_per_head_fp8_quant, "q_per_head_static_fp8_quant", quantize)
         monkeypatch.setattr(sgl_utils, "flash_attn_with_kvcache", attend)
         metadata_cls = FP8FA3GQAPrefillMetadata if operation == "prefill" else FP8FA3GQADecodeMetadata
-        extra = {} if operation == "prefill" else {"max_seqlen_k": 1}
+        extra = {} if operation == "prefill" else {"max_kv_seq_len": 1}
         att_metadata = metadata_cls(
             page_table=None,
-            cache_seqlens=infer.b_seq_len,
-            cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
-            cu_seqlens_k=None,
-            max_seqlen_q=1,
+            b_att_seq_len=infer.b_seq_len,
+            b1_cu_q_seq_len=torch.tensor([0, 1], dtype=torch.int32),
+            b1_cu_kv_seq_len=None,
+            max_q_seq_len=1,
             page_size=1,
             **extra,
         )

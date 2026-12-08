@@ -70,14 +70,14 @@ def fp8_attention(
         monkeypatch.setattr(q_per_head_fp8_quant, "q_per_head_static_fp8_quant", quantize)
         monkeypatch.setattr(sgl_utils, "flash_attn_with_kvcache", attend)
         metadata_cls, extra = (
-            (FP8FA3GQAPrefillMetadata, {}) if prefill else (FP8FA3GQADecodeMetadata, {"max_seqlen_k": 1})
+            (FP8FA3GQAPrefillMetadata, {}) if prefill else (FP8FA3GQADecodeMetadata, {"max_kv_seq_len": 1})
         )
         att_metadata = metadata_cls(
             page_table=None,
-            cache_seqlens=torch.ones(requests, dtype=torch.int32),
-            cu_seqlens_q=torch.arange(requests + 1, dtype=torch.int32),
-            cu_seqlens_k=None,
-            max_seqlen_q=1,
+            b_att_seq_len=torch.ones(requests, dtype=torch.int32),
+            b1_cu_q_seq_len=torch.arange(requests + 1, dtype=torch.int32),
+            b1_cu_kv_seq_len=None,
+            max_q_seq_len=1,
             page_size=1,
             **extra,
         )

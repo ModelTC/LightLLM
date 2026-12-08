@@ -51,11 +51,11 @@ def run_fp8_fa3_attention(
     from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
     kv_heads, scales = att_config.num_kv_heads, att_inputs.kv_scales
-    requests = att_metadata.cache_seqlens.shape[0]
+    requests = att_metadata.b_att_seq_len.shape[0]
     q = att_inputs.q.reshape(att_inputs.q.shape[0], kv_heads, -1)
     if scales.q_scale is None:
         # 没有静态 scale 时，每个请求用自己的 per-head scale 量化 query。
-        cu_seqlens_q = att_metadata.cu_seqlens_q
+        cu_seqlens_q = att_metadata.b1_cu_q_seq_len
         q, q_scale = q_per_head_fp8_quant(
             q=q,
             seq_lens=cu_seqlens_q[1:] - cu_seqlens_q[:-1],
@@ -77,10 +77,10 @@ def run_fp8_fa3_attention(
         k_descale=scales.k_scale.view(1, kv_heads).expand(requests, kv_heads),
         v_descale=scales.v_scale.view(1, kv_heads).expand(requests, kv_heads),
         page_table=att_metadata.page_table,
-        cache_seqlens=att_metadata.cache_seqlens,
-        cu_seqlens_q=att_metadata.cu_seqlens_q,
-        cu_seqlens_k_new=att_metadata.cu_seqlens_k,
-        max_seqlen_q=att_metadata.max_seqlen_q,
+        cache_seqlens=att_metadata.b_att_seq_len,
+        cu_seqlens_q=att_metadata.b1_cu_q_seq_len,
+        cu_seqlens_k_new=att_metadata.b1_cu_kv_seq_len,
+        max_seqlen_q=att_metadata.max_q_seq_len,
         causal=att_config.causal,
         window_size=(-1, -1),
         softcap=0.0,

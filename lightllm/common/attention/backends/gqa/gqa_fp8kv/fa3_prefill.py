@@ -25,14 +25,14 @@ class FP8FA3GQAPrefillMetadata:
 
     # page_table[i, j] 是请求 i 上第 j 页的物理页号。
     page_table: torch.Tensor
-    # 每个请求已经写入的 kv 长度。
-    cache_seqlens: torch.Tensor
-    # query token 的 int32 累积起点。
-    cu_seqlens_q: torch.Tensor
-    # 新写入 kv 的 int32 累积起点。
-    cu_seqlens_k: torch.Tensor
+    # 每个请求已经写入的 kv 长度，形状 [batch]。
+    b_att_seq_len: torch.Tensor
+    # query token 的 int32 累积起点，形状 [batch + 1]。
+    b1_cu_q_seq_len: torch.Tensor
+    # 新写入 kv 的 int32 累积起点，形状 [batch + 1]。
+    b1_cu_kv_seq_len: torch.Tensor
     # 这一步最长的 query。
-    max_seqlen_q: int
+    max_q_seq_len: int
     # 页大小。
     page_size: int
 
@@ -90,10 +90,10 @@ class FP8FA3GQAPrefillBackend(PrefillAttentionBackend[FP8KVAttConfig, FP8FA3GQAP
         )
         return FP8FA3GQAPrefillMetadata(
             page_table=page_table,
-            cache_seqlens=infer_state.b_seq_len,
-            cu_seqlens_q=infer_state.b1_cu_q_seq_len.int(),
-            cu_seqlens_k=infer_state.b1_cu_kv_seq_len.int(),
-            max_seqlen_q=infer_state.max_q_seq_len,
+            b_att_seq_len=infer_state.b_seq_len,
+            b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len.int(),
+            b1_cu_kv_seq_len=infer_state.b1_cu_kv_seq_len.int(),
+            max_q_seq_len=infer_state.max_q_seq_len,
             page_size=self.page_size,
         )
 
@@ -146,10 +146,10 @@ class FP8FA3GQAPrefillBackend(PrefillAttentionBackend[FP8KVAttConfig, FP8FA3GQAP
             ),
             att_metadata=FP8FA3GQAPrefillMetadata(
                 page_table=page_table,
-                cache_seqlens=cache_seqlens,
-                cu_seqlens_q=cu,
-                cu_seqlens_k=cu,
-                max_seqlen_q=1,
+                b_att_seq_len=cache_seqlens,
+                b1_cu_q_seq_len=cu,
+                b1_cu_kv_seq_len=cu,
+                max_q_seq_len=1,
                 page_size=1,
             ),
             out=out,

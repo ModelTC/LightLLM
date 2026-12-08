@@ -19,10 +19,10 @@ if TYPE_CHECKING:
 class FA3MLAPrefillMetadata:
     """int32 cumulative query and kv offsets of the step's packed, expanded keys and values."""
 
-    cu_seqlens_q: torch.Tensor
-    cu_seqlens_k: torch.Tensor
-    max_seqlen_q: int
-    max_seqlen_k: int
+    b1_cu_q_seq_len: torch.Tensor
+    b1_cu_kv_seq_len: torch.Tensor
+    max_q_seq_len: int
+    max_kv_seq_len: int
 
 
 class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPrefillMetadata, MLAPrefillAttInputs]):
@@ -38,10 +38,10 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3MLAPrefillMetadata:
         return FA3MLAPrefillMetadata(
-            cu_seqlens_q=infer_state.b1_cu_q_seq_len.int(),
-            cu_seqlens_k=infer_state.b1_cu_kv_seq_len.int(),
-            max_seqlen_q=infer_state.max_q_seq_len,
-            max_seqlen_k=infer_state.max_kv_seq_len,
+            b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len.int(),
+            b1_cu_kv_seq_len=infer_state.b1_cu_kv_seq_len.int(),
+            max_q_seq_len=infer_state.max_q_seq_len,
+            max_kv_seq_len=infer_state.max_kv_seq_len,
         )
 
     def forward(
@@ -64,10 +64,10 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
             q=att_inputs.q,
             k=expand_mla_keys(att_inputs, alloc_func),
             v=att_inputs.v,
-            cu_seqlens_q=att_metadata.cu_seqlens_q,
-            cu_seqlens_k=att_metadata.cu_seqlens_k,
-            max_seqlen_q=att_metadata.max_seqlen_q,
-            max_seqlen_k=att_metadata.max_seqlen_k,
+            cu_seqlens_q=att_metadata.b1_cu_q_seq_len,
+            cu_seqlens_k=att_metadata.b1_cu_kv_seq_len,
+            max_seqlen_q=att_metadata.max_q_seq_len,
+            max_seqlen_k=att_metadata.max_kv_seq_len,
             softmax_scale=config.softmax_scale,
             causal=config.causal,
             return_softmax_lse=False,

@@ -54,9 +54,9 @@ def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, 
     )
     index = torch.tensor([0], dtype=torch.int64)
     att_metadata = TritonGDNPrefillMetadata(
-        conv_idx=index,
-        ssm_idx=index,
-        cu_seqlens=torch.tensor([0, 1], dtype=torch.int32),
+        b_conv_buffer_idx=index,
+        b_ssm_buffer_idx=index,
+        b1_cu_q_seq_len=torch.tensor([0, 1], dtype=torch.int32),
         has_initial_state=index > 0,
     )
     out = torch.full((1, 1, 2), float("nan"), dtype=cache_dtype) if use_out else None
@@ -100,15 +100,15 @@ def test_decode_uses_request_slots_without_speculation():
         microbatch_index=0,
     ).create_att_metadata(_decode_batch(b_req_idx))
 
-    assert att_metadata.conv_idx is b_req_idx and att_metadata.ssm_idx is b_req_idx
-    assert att_metadata.cu_seqlens is None and att_metadata.num_accepted_tokens is None
+    assert att_metadata.b_conv_buffer_idx is b_req_idx and att_metadata.b_ssm_buffer_idx is b_req_idx
+    assert att_metadata.b1_cu_q_seq_len is None and att_metadata.b_num_accepted_tokens is None
     replay_args = ReplayGDNDecodeBackend(
         role="main",
         att_config=ReplayGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16),
         build_info=build_info(),
         microbatch_index=0,
     ).create_att_metadata(_decode_batch(b_req_idx))
-    torch.testing.assert_close(replay_args.cu_seqlens, torch.tensor([0, 1, 2], dtype=torch.int32))
+    torch.testing.assert_close(replay_args.b1_cu_q_seq_len, torch.tensor([0, 1, 2], dtype=torch.int32))
 
 
 def test_decode_groups_fixed_speculative_rows():
@@ -123,10 +123,12 @@ def test_decode_groups_fixed_speculative_rows():
         microbatch_index=0,
     ).create_att_metadata(batch)
 
-    torch.testing.assert_close(att_metadata.cu_seqlens, torch.tensor([0, 3, 6], dtype=torch.int32))
-    torch.testing.assert_close(att_metadata.conv_idx, torch.tensor([2, 4], dtype=torch.int32))
-    torch.testing.assert_close(att_metadata.num_accepted_tokens, torch.tensor([2, 3], dtype=torch.int32))
-    torch.testing.assert_close(att_metadata.ssm_idx, torch.tensor([[6, 7, 8], [12, 13, 14]], dtype=torch.int32))
+    torch.testing.assert_close(att_metadata.b1_cu_q_seq_len, torch.tensor([0, 3, 6], dtype=torch.int32))
+    torch.testing.assert_close(att_metadata.b_conv_buffer_idx, torch.tensor([2, 4], dtype=torch.int32))
+    torch.testing.assert_close(att_metadata.b_num_accepted_tokens, torch.tensor([2, 3], dtype=torch.int32))
+    torch.testing.assert_close(
+        att_metadata.b_ssm_buffer_idx, torch.tensor([[6, 7, 8], [12, 13, 14]], dtype=torch.int32)
+    )
     assert att_metadata.max_draft_tokens == 2
     # Replay state keeps one SSM slot per request.
     replay_args = ReplayGDNDecodeBackend(
@@ -135,7 +137,7 @@ def test_decode_groups_fixed_speculative_rows():
         build_info=build_info(max_decode_rows_per_request=3),
         microbatch_index=0,
     ).create_att_metadata(batch)
-    torch.testing.assert_close(replay_args.ssm_idx, torch.tensor([2, 4], dtype=torch.int32))
+    torch.testing.assert_close(replay_args.b_ssm_buffer_idx, torch.tensor([2, 4], dtype=torch.int32))
 
 
 def test_decode_groups_dynamic_speculative_rows(monkeypatch):
@@ -166,11 +168,11 @@ def test_decode_groups_dynamic_speculative_rows(monkeypatch):
         microbatch_index=0,
     ).create_att_metadata(batch)
 
-    assert att_metadata.cu_seqlens is expected_cu_q_seq_len
-    assert att_metadata.conv_idx is expected_conv_buffer_idx
-    assert att_metadata.num_accepted_tokens is expected_num_accepted_tokens
+    assert att_metadata.b1_cu_q_seq_len is expected_cu_q_seq_len
+    assert att_metadata.b_conv_buffer_idx is expected_conv_buffer_idx
+    assert att_metadata.b_num_accepted_tokens is expected_num_accepted_tokens
     torch.testing.assert_close(
-        att_metadata.ssm_idx,
+        att_metadata.b_ssm_buffer_idx,
         torch.tensor(
             [[6, 7, 8], [12, 13, 14], [15, 16, 17], [15, 16, 17], [15, 16, 17]],
             dtype=torch.int32,

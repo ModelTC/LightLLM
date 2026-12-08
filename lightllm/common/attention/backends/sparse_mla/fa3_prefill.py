@@ -25,15 +25,15 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class FA3SparseMLAPrefillMetadata:
-    """The step's requests: request i's keys start at cu_kv_seq_len[i] of the step's ragged key layout and
-    its queries at cu_q_seq_len[i]; total_token_num is the number of keys over all requests.
+    """The step's requests: request i's keys start at b1_cu_kv_seq_len[i] of the step's ragged key layout and
+    its queries at b1_cu_q_seq_len[i]; total_token_num is the number of keys over all requests.
     """
 
     req_to_token_indexs: torch.Tensor
     b_req_idx: torch.Tensor
     total_token_num: int
-    cu_kv_seq_len: torch.Tensor
-    cu_q_seq_len: torch.Tensor
+    b1_cu_kv_seq_len: torch.Tensor
+    b1_cu_q_seq_len: torch.Tensor
 
 
 class FA3SparseMLAPrefillBackend(
@@ -45,8 +45,8 @@ class FA3SparseMLAPrefillBackend(
             req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             total_token_num=infer_state.total_token_num,
-            cu_kv_seq_len=infer_state.b1_cu_kv_seq_len,
-            cu_q_seq_len=infer_state.b1_cu_q_seq_len,
+            b1_cu_kv_seq_len=infer_state.b1_cu_kv_seq_len,
+            b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len,
         )
 
     @torch.no_grad()
@@ -114,8 +114,8 @@ class FA3SparseMLAPrefillBackend(
                     gathered_kv,
                     req_to_token_indexs,
                     b_req_idx,
-                    att_metadata.cu_kv_seq_len,
-                    att_metadata.cu_q_seq_len,
+                    att_metadata.b1_cu_kv_seq_len,
+                    att_metadata.b1_cu_q_seq_len,
                     chunk_start,
                     chunk_token_num,
                     packed_kv.stride(0),
@@ -208,8 +208,8 @@ class FA3SparseMLAPrefillBackend(
                 req_to_token_indexs=torch.zeros(1, tokens, dtype=torch.int32, device="cuda"),
                 b_req_idx=torch.zeros(1, dtype=torch.int32, device="cuda"),
                 total_token_num=tokens,
-                cu_kv_seq_len=torch.tensor([0, tokens], dtype=torch.int32, device="cuda"),
-                cu_q_seq_len=torch.tensor([0, tokens], dtype=torch.int32, device="cuda"),
+                b1_cu_kv_seq_len=torch.tensor([0, tokens], dtype=torch.int32, device="cuda"),
+                b1_cu_q_seq_len=torch.tensor([0, tokens], dtype=torch.int32, device="cuda"),
             ),
             SparseMLAPrefillAttInputs(
                 q=q,

@@ -159,7 +159,7 @@ def test_replay_decode_without_speculation_keeps_its_row_offsets():
     backend = ReplayGDNDecodeBackend(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
     batch = decode_batch([2, 0, 3], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True)
     again = backend.create_att_metadata(decode_batch([1, 3, 2], [1, 1, 1], 1, HOLD, None, dynamic=False, graph=True))
-    assert torch.equal(again.cu_seqlens, torch.arange(4, dtype=torch.int32, device="cuda"))
+    assert torch.equal(again.b1_cu_q_seq_len, torch.arange(4, dtype=torch.int32, device="cuda"))
     # Native state needs no derived tensors: the graph reads b_req_idx, which the caller rewrites in place.
     native = TritonGDNDecodeBackend(
         role="main",
@@ -167,7 +167,7 @@ def test_replay_decode_without_speculation_keeps_its_row_offsets():
         build_info=build_info(),
         microbatch_index=0,
     ).create_att_metadata(batch)
-    assert native.conv_idx is batch.b_req_idx and native.cu_seqlens is None
+    assert native.b_conv_buffer_idx is batch.b_req_idx and native.b1_cu_q_seq_len is None
 
 
 def test_reqs_avoid_the_hold_slot():

@@ -151,14 +151,13 @@ def test_backend_fused_conv_output_and_state(lengths):
     weight = torch.randn(channels, 4, **opts) * 0.125
     conv_states = torch.randn(4, channels, 4, **opts)
     ssm_states = torch.randn(4, heads, 128, 128, device="cuda") * 0.01
-    cu_seqlens = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    b1_cu_q_seq_len = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
     b_ready_cache_len = torch.arange(len(lengths), device="cuda", dtype=torch.int32) % 2 * 7
     slots = torch.arange(1, len(lengths) + 1, device="cuda", dtype=torch.int32)
     att_metadata = KDAPrefillMetadata(
-        conv_idx=slots,
-        ssm_idx=slots,
-        conv_cu_seqlens=cu_seqlens,
-        attn_cu_seqlens=cu_seqlens,
+        b_conv_buffer_idx=slots,
+        b_ssm_buffer_idx=slots,
+        b1_cu_q_seq_len=b1_cu_q_seq_len,
         b_ready_cache_len=b_ready_cache_len,
         max_q_seq_len=max(lengths),
     )
@@ -186,7 +185,7 @@ def test_backend_fused_conv_output_and_state(lengths):
         projection[:, :channels],
         weight,
         expected_conv[..., :3],
-        cu_seqlens,
+        b1_cu_q_seq_len,
         slots,
         b_ready_cache_len > 0,
         heads,
@@ -202,7 +201,7 @@ def test_backend_fused_conv_output_and_state(lengths):
         initial_state=ssm_states[slots].contiguous(),
         output_final_state=True,
         use_qk_l2norm_in_kernel=False,
-        cu_seqlens=cu_seqlens,
+        cu_seqlens=b1_cu_q_seq_len,
         safe_gate=True,
         lower_bound=-5.0,
     )

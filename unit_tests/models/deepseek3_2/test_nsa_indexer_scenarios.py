@@ -470,8 +470,8 @@ def test_fa3_decode_metadata_keeps_topk_seqlens_apart_from_indexer_lengths():
     state.max_q_seq_len = 1
     metadata = backend.create_att_metadata(infer_state=state)
     expected_cache = torch.tensor([10, 12], device="cuda", dtype=torch.int32)
-    torch.testing.assert_close(metadata.cache_seqlens, expected_cache, rtol=0, atol=0)
-    assert not torch.equal(metadata.lengths, metadata.cache_seqlens)
+    torch.testing.assert_close(metadata.nsa_cache_seqlens, expected_cache, rtol=0, atol=0)
+    assert not torch.equal(metadata.lengths, metadata.nsa_cache_seqlens)
     assert metadata.ragged_mem_index.numel() >= 22
     assert metadata.ks.shape == (2,)
 
@@ -551,10 +551,10 @@ def test_cuda_graph_replay_copies_ks_into_the_captured_metadata():
     ks, ke, lengths, ragged = build_dsv32_indexer_tensors(backend=backend, infer_state=captured_state)
     config_key = ("sparse", 64)
     captured = FA3SparseMLADecodeMetadata(
-        cache_seqlens=torch.tensor([5, 6], device="cuda", dtype=torch.int32),
-        cu_seqlens_q=torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32),
-        cu_seqlens_k=torch.tensor([0, 5, 11], device="cuda", dtype=torch.int32),
-        max_seqlen_q=1,
+        nsa_cache_seqlens=torch.tensor([5, 6], device="cuda", dtype=torch.int32),
+        b1_cu_q_seq_len=torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32),
+        b1_cu_nsa_seq_len=torch.tensor([0, 5, 11], device="cuda", dtype=torch.int32),
+        max_q_seq_len=1,
         ks=ks,
         ke=ke,
         lengths=lengths,
@@ -568,10 +568,10 @@ def test_cuda_graph_replay_copies_ks_into_the_captured_metadata():
         backend=backend, infer_state=replay_state
     )
     replay = FA3SparseMLADecodeMetadata(
-        cache_seqlens=torch.tensor([7, 8], device="cuda", dtype=torch.int32),
-        cu_seqlens_q=captured.cu_seqlens_q.clone(),
-        cu_seqlens_k=torch.tensor([0, 7, 15], device="cuda", dtype=torch.int32),
-        max_seqlen_q=1,
+        nsa_cache_seqlens=torch.tensor([7, 8], device="cuda", dtype=torch.int32),
+        b1_cu_q_seq_len=captured.b1_cu_q_seq_len.clone(),
+        b1_cu_nsa_seq_len=torch.tensor([0, 7, 15], device="cuda", dtype=torch.int32),
+        max_q_seq_len=1,
         ks=replay_ks,
         ke=replay_ke,
         lengths=replay_lengths,

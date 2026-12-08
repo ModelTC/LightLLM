@@ -22,14 +22,14 @@ class FA3GQAPrefillMetadata:
 
     # page_table[i, j] 是请求 i 上第 j 页的物理页号，覆盖 token [j * page_size, (j + 1) * page_size)。
     page_table: torch.Tensor
-    # 每个请求已经写入的 kv 长度。
-    cache_seqlens: torch.Tensor
-    # query token 的 int32 累积起点。
-    cu_seqlens_q: torch.Tensor
-    # 新写入 kv 的 int32 累积起点。
-    cu_seqlens_k: torch.Tensor
+    # 每个请求已经写入的 kv 长度，形状 [batch]。
+    b_att_seq_len: torch.Tensor
+    # query token 的 int32 累积起点，形状 [batch + 1]。
+    b1_cu_q_seq_len: torch.Tensor
+    # 新写入 kv 的 int32 累积起点，形状 [batch + 1]。
+    b1_cu_kv_seq_len: torch.Tensor
     # 这一步最长的 query。
-    max_seqlen_q: int
+    max_q_seq_len: int
     # 页大小。
     page_size: int
     # 每个 query token 的 image span 右端，不含该位置。文本 token 为 0。
@@ -92,10 +92,10 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
         )
         return FA3GQAPrefillMetadata(
             page_table=page_table,
-            cache_seqlens=infer_state.b_seq_len,
-            cu_seqlens_q=infer_state.b1_cu_q_seq_len.int(),
-            cu_seqlens_k=infer_state.b1_cu_kv_seq_len.int(),
-            max_seqlen_q=infer_state.max_q_seq_len,
+            b_att_seq_len=infer_state.b_seq_len,
+            b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len.int(),
+            b1_cu_kv_seq_len=infer_state.b1_cu_kv_seq_len.int(),
+            max_q_seq_len=infer_state.max_q_seq_len,
             page_size=self.page_size,
             b_image_token_end=getattr(infer_state, "b_image_token_end", None),
         )
@@ -124,10 +124,10 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
                 -1, att_metadata.page_size, att_inputs.v_cache.shape[1], att_inputs.v_cache.shape[2]
             ),
             page_table=att_metadata.page_table,
-            cache_seqlens=att_metadata.cache_seqlens,
-            cu_seqlens_q=att_metadata.cu_seqlens_q,
-            cu_seqlens_k_new=att_metadata.cu_seqlens_k,
-            max_seqlen_q=att_metadata.max_seqlen_q,
+            cache_seqlens=att_metadata.b_att_seq_len,
+            cu_seqlens_q=att_metadata.b1_cu_q_seq_len,
+            cu_seqlens_k_new=att_metadata.b1_cu_kv_seq_len,
+            max_seqlen_q=att_metadata.max_q_seq_len,
             softmax_scale=config.softmax_scale,
             causal=config.causal,
             softcap=0.0,

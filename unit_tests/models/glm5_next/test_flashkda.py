@@ -170,7 +170,7 @@ def test_prefill_metadata_is_rebuilt_for_each_forward(flash_module, mode):
     prepare_prefill_infer(infer)
     att = backend.create_att_prefill_state(infer)
     att.init_state()
-    first_cu = att.att_metadata.attn_cu_seqlens
+    first_cu = att.att_metadata.b1_cu_q_seq_len_i64
     assert backend.backends["prefill"].flash_kda_fwd is flash_module.fwd
     assert first_cu.dtype == torch.int64
     torch.testing.assert_close(first_cu, infer.b1_cu_q_seq_len.long())
@@ -178,8 +178,8 @@ def test_prefill_metadata_is_rebuilt_for_each_forward(flash_module, mode):
     infer.max_q_seq_len = 2049
     att.init_state()
     assert backend.backends["prefill"].flash_kda_fwd is flash_module.fwd
-    assert att.att_metadata.attn_cu_seqlens.dtype == torch.int64
-    torch.testing.assert_close(att.att_metadata.attn_cu_seqlens, infer.b1_cu_q_seq_len.long())
+    assert att.att_metadata.b1_cu_q_seq_len_i64.dtype == torch.int64
+    torch.testing.assert_close(att.att_metadata.b1_cu_q_seq_len_i64, infer.b1_cu_q_seq_len.long())
 
 
 @pytest.mark.parametrize("heads,length", [(8, 2048), (8, 2049), (16, 8192), (64, 8192), (64, 8193)])
@@ -193,7 +193,7 @@ def test_selected_flashkda_runs_for_every_query_length(flash_module, heads, leng
     attention = kda_attention(model)
     att_metadata = attention.backends["prefill"].create_att_metadata(prefill_batch(length))
     assert attention.backends["prefill"].flash_kda_fwd is flash_module.fwd
-    assert att_metadata.attn_cu_seqlens.dtype == torch.int64
+    assert att_metadata.b1_cu_q_seq_len_i64.dtype == torch.int64
 
 
 def test_explicit_flashkda_overrides_performance_policy(flash_module):
@@ -571,7 +571,7 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
         for current in (infer, infer_ref):
             current.b_ready_cache_len += torch.tensor(lengths, device="cuda", dtype=torch.int32)
     untouched = torch.ones(ssm.shape[0], device="cuda", dtype=torch.bool)
-    untouched[att.att_metadata.ssm_idx] = False
+    untouched[att.att_metadata.b_ssm_buffer_idx] = False
     torch.testing.assert_close(ssm[untouched], before[untouched], rtol=0, atol=0)
 
 

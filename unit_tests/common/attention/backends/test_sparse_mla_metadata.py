@@ -84,9 +84,9 @@ def expected_lengths(lengths, kpool):
 
 def assert_att_state(att_metadata, lengths, kpool):
     cache_seqlens, cu_seqlens_k = expected_lengths(lengths, kpool)
-    assert att_metadata.cu_seqlens_k.dtype == torch.int32
-    torch.testing.assert_close(att_metadata.cache_seqlens.int(), cache_seqlens, rtol=0, atol=0)
-    torch.testing.assert_close(att_metadata.cu_seqlens_k, cu_seqlens_k, rtol=0, atol=0)
+    assert att_metadata.b1_cu_nsa_seq_len.dtype == torch.int32
+    torch.testing.assert_close(att_metadata.nsa_cache_seqlens.int(), cache_seqlens, rtol=0, atol=0)
+    torch.testing.assert_close(att_metadata.b1_cu_nsa_seq_len, cu_seqlens_k, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("kpool", [1, 4])
@@ -94,4 +94,4 @@ def test_fa3_sparse_decode_lengths_follow_the_indexer_selection(kpool):
     lengths = [1, 3, 5, 2047, 2048, 2049, 2051, 2052, 9000]
     att_metadata = fa3_decode(kpool, causal=kpool == 1).create_att_metadata(make_batch(lengths))
     assert_att_state(att_metadata, lengths, kpool)
-    assert att_metadata.max_seqlen_q == 1
+    assert att_metadata.max_q_seq_len == 1

@@ -239,10 +239,10 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
         ragged_mem_index=indexer,
     )
     decode_att_state = FA3SparseMLADecodeMetadata(
-        cache_seqlens=lengths,
-        cu_seqlens_q=state.b1_cu_q_seq_len,
-        cu_seqlens_k=F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)),
-        max_seqlen_q=1,
+        nsa_cache_seqlens=lengths,
+        b1_cu_q_seq_len=state.b1_cu_q_seq_len,
+        b1_cu_nsa_seq_len=F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)),
+        max_q_seq_len=1,
         ks=indexer,
         ke=indexer,
         lengths=indexer,

@@ -17,16 +17,16 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class FlashKDAPrefillMetadata:
-    """打包后的 prefill。请求 i 的 token 从 attn_cu_seqlens[i] 开始。attn 偏移是 int64。"""
+    """打包后的 prefill。请求 i 的 token 从 b1_cu_q_seq_len[i] 开始。FlashKDA 用 int64 的 b1_cu_q_seq_len_i64。"""
 
     # 请求 i 的 conv 状态槽，取请求编号。
-    conv_idx: torch.Tensor
+    b_conv_buffer_idx: torch.Tensor
     # 请求 i 的 SSM 状态槽。按投机行数展开后取第一槽。
-    ssm_idx: torch.Tensor
+    b_ssm_buffer_idx: torch.Tensor
     # conv 用的 int32 累积起点。
-    conv_cu_seqlens: torch.Tensor
+    b1_cu_q_seq_len: torch.Tensor
     # attention 用的 int64 累积起点。
-    attn_cu_seqlens: torch.Tensor
+    b1_cu_q_seq_len_i64: torch.Tensor
     # 请求 i 在这一步之前已经有的 token 数。
     b_ready_cache_len: torch.Tensor
     # 这一步最长的 query。
@@ -53,10 +53,10 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
         slots_per_request = self.att_config.state_draft_capacity + 1
         cu = infer_state.b1_cu_q_seq_len
         return FlashKDAPrefillMetadata(
-            conv_idx=req,
-            ssm_idx=req * slots_per_request,
-            conv_cu_seqlens=cu,
-            attn_cu_seqlens=cu.to(torch.int64).contiguous(),
+            b_conv_buffer_idx=req,
+            b_ssm_buffer_idx=req * slots_per_request,
+            b1_cu_q_seq_len=cu,
+            b1_cu_q_seq_len_i64=cu.to(torch.int64).contiguous(),
             b_ready_cache_len=infer_state.b_ready_cache_len,
             max_q_seq_len=infer_state.max_q_seq_len,
         )
@@ -79,8 +79,8 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
             att_inputs.conv_weight,
             # Prefill uses only the kernel window; speculative columns follow it.
             att_inputs.conv_states[..., : config.conv_kernel_size - 1],
-            att_metadata.conv_cu_seqlens,
-            att_metadata.conv_idx,
+            att_metadata.b1_cu_q_seq_len,
+            att_metadata.b_conv_buffer_idx,
             att_metadata.b_ready_cache_len,
             att_metadata.max_q_seq_len,
             use_qk_l2norm=False,
@@ -96,8 +96,8 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
             A_log=att_inputs.A_log,
             g_bias=att_inputs.dt_bias,
             ssm_states=att_inputs.ssm_states,
-            state_indices=att_metadata.ssm_idx,
-            cu_seqlens=att_metadata.attn_cu_seqlens,
+            state_indices=att_metadata.b_ssm_buffer_idx,
+            cu_seqlens=att_metadata.b1_cu_q_seq_len_i64,
             lower_bound=config.gate_lower_bound,
             flash_kda_fwd=self.flash_kda_fwd,
             qk_normalized=False,
@@ -135,7 +135,7 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
         A_log = torch.randn(heads, dtype=att_config.dtype, device="cuda") * 0.1
         g_bias = torch.randn(heads * dim, dtype=att_config.dtype, device="cuda") * 0.1
         initial_state = torch.randn(1, heads, dim, dim, dtype=att_config.ssm_dtype, device="cuda") * 0.1
-        cu_seqlens = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
+        b1_cu_q_seq_len = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
         state_indices = torch.zeros(1, dtype=torch.int32, device="cuda")
         triton_state = initial_state.clone()
         flash_state = initial_state.clone()
@@ -149,7 +149,7 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
             g_bias=g_bias,
             ssm_states=triton_state,
             state_indices=state_indices,
-            cu_seqlens=cu_seqlens,
+            cu_seqlens=b1_cu_q_seq_len,
             lower_bound=att_config.gate_lower_bound,
             qk_normalized=False,
         )
@@ -163,7 +163,7 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
             g_bias=g_bias,
             ssm_states=flash_state,
             state_indices=state_indices,
-            cu_seqlens=cu_seqlens.to(dtype=torch.int64),
+            cu_seqlens=b1_cu_q_seq_len.to(dtype=torch.int64),
             lower_bound=att_config.gate_lower_bound,
             flash_kda_fwd=flash_kda_fwd,
             qk_normalized=False,

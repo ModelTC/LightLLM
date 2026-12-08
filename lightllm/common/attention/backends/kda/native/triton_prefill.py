@@ -16,16 +16,14 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class KDAPrefillMetadata:
-    """打包后的 prefill。请求 i 的 token 从 attn_cu_seqlens[i] 开始。"""
+    """打包后的 prefill。请求 i 的 token 从 b1_cu_q_seq_len[i] 开始。"""
 
     # 请求 i 的 conv 状态槽，取请求编号。
-    conv_idx: torch.Tensor
+    b_conv_buffer_idx: torch.Tensor
     # 请求 i 的 SSM 状态槽。按投机行数展开后取第一槽。
-    ssm_idx: torch.Tensor
-    # conv 用的 int32 累积起点。
-    conv_cu_seqlens: torch.Tensor
-    # attention 用的 int32 累积起点。
-    attn_cu_seqlens: torch.Tensor
+    b_ssm_buffer_idx: torch.Tensor
+    # query 的 int32 累积起点，形状 [batch + 1]。conv 和 attention 共用。
+    b1_cu_q_seq_len: torch.Tensor
     # 请求 i 在这一步之前已经有的 token 数。
     b_ready_cache_len: torch.Tensor
     # 这一步最长的 query。
@@ -41,10 +39,9 @@ class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata
         req = infer_state.b_req_idx
         slots_per_request = self.att_config.state_draft_capacity + 1
         return KDAPrefillMetadata(
-            conv_idx=req,
-            ssm_idx=req * slots_per_request,
-            conv_cu_seqlens=infer_state.b1_cu_q_seq_len,
-            attn_cu_seqlens=infer_state.b1_cu_q_seq_len,
+            b_conv_buffer_idx=req,
+            b_ssm_buffer_idx=req * slots_per_request,
+            b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len,
             b_ready_cache_len=infer_state.b_ready_cache_len,
             max_q_seq_len=infer_state.max_q_seq_len,
         )
@@ -69,8 +66,8 @@ class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata
             att_inputs.conv_weight,
             # Prefill uses only the kernel window; speculative columns follow it.
             att_inputs.conv_states[..., : config.conv_kernel_size - 1],
-            att_metadata.conv_cu_seqlens,
-            att_metadata.conv_idx,
+            att_metadata.b1_cu_q_seq_len,
+            att_metadata.b_conv_buffer_idx,
             att_metadata.b_ready_cache_len,
             att_metadata.max_q_seq_len,
             use_qk_l2norm=True,
@@ -86,9 +83,9 @@ class KDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, KDAPrefillMetadata
             A_log=att_inputs.A_log,
             g_bias=att_inputs.dt_bias,
             ssm_states=att_inputs.ssm_states,
-            state_indices=att_metadata.ssm_idx,
+            state_indices=att_metadata.b_ssm_buffer_idx,
             qk_normalized=True,
-            cu_seqlens=att_metadata.attn_cu_seqlens,
+            cu_seqlens=att_metadata.b1_cu_q_seq_len,
             lower_bound=config.gate_lower_bound,
             out=None if out is None else out.view(v.shape),
         )

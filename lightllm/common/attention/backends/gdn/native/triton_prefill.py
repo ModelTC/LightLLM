@@ -20,11 +20,11 @@ class TritonGDNPrefillMetadata:
     """打包后的 prefill。请求 i 的 token 从 cu_seqlens[i] 开始。"""
 
     # 请求 i 的 conv 状态槽，取请求编号。
-    conv_idx: torch.Tensor
+    b_conv_buffer_idx: torch.Tensor
     # 请求 i 的 SSM 状态槽。按投机行数展开后取第一槽。
-    ssm_idx: torch.Tensor
+    b_ssm_buffer_idx: torch.Tensor
     # 各请求 query token 的 int32 累积起点。
-    cu_seqlens: torch.Tensor
+    b1_cu_q_seq_len: torch.Tensor
     # 请求 i 是否带着更早的 token。为真时 conv 从已有状态接着算。
     has_initial_state: torch.Tensor
 
@@ -36,9 +36,9 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, TritonGDNPre
         req = infer_state.b_req_idx
         slots_per_request = self.att_config.state_draft_capacity + 1
         return TritonGDNPrefillMetadata(
-            conv_idx=req,
-            ssm_idx=req * slots_per_request,
-            cu_seqlens=infer_state.b1_cu_q_seq_len,
+            b_conv_buffer_idx=req,
+            b_ssm_buffer_idx=req * slots_per_request,
+            b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len,
             has_initial_state=infer_state.b_ready_cache_len > 0,
         )
 
@@ -66,8 +66,8 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, TritonGDNPre
             att_inputs.mixed_qkv.transpose(0, 1),
             att_inputs.conv_weight,
             bias=att_inputs.conv_bias,
-            query_start_loc=att_metadata.cu_seqlens,
-            cache_indices=att_metadata.conv_idx,
+            query_start_loc=att_metadata.b1_cu_q_seq_len,
+            cache_indices=att_metadata.b_conv_buffer_idx,
             has_initial_state=att_metadata.has_initial_state,
             conv_states=conv_states,
             activation=config.activation,
@@ -85,13 +85,13 @@ class TritonGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, TritonGDNPre
             v=value.view(1, tokens, config.num_v_heads, config.v_head_dim),
             g=g.unsqueeze(0),
             beta=beta.unsqueeze(0),
-            initial_state=ssm_states[att_metadata.ssm_idx],
+            initial_state=ssm_states[att_metadata.b_ssm_buffer_idx],
             output_final_state=True,
-            cu_seqlens=att_metadata.cu_seqlens,
+            cu_seqlens=att_metadata.b1_cu_q_seq_len,
             use_qk_l2norm_in_kernel=True,
         )
         # chunk kernel 在 float32 上累加，写回时要转成 SSM 状态自己的 dtype。
-        ssm_states[att_metadata.ssm_idx] = last_state.to(ssm_states.dtype, copy=False)
+        ssm_states[att_metadata.b_ssm_buffer_idx] = last_state.to(ssm_states.dtype, copy=False)
         output = core.view(tokens, config.num_v_heads, config.v_head_dim)
         if out is None:
             return output

@@ -73,15 +73,17 @@ class TritonQuantGQADecodeBackend(
             b_shared_seq_len = torch.where(b_mark_shared_group == 1, 0, infer_state.b_shared_seq_len)
 
         if infer_state.graph_mode is not GraphMode.EAGER:
-            bound = self.graph_max_kv_seq_len
-            assert bound is not None, f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity"
+            kv_seq_len_bound = self.graph_max_kv_seq_len
+            assert (
+                kv_seq_len_bound is not None
+            ), f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity"
         else:
-            bound = infer_state.max_kv_seq_len
+            kv_seq_len_bound = infer_state.max_kv_seq_len
         return TritonQuantGQADecodeMetadata(
             req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             b_seq_len=infer_state.b_seq_len,
-            kv_seq_len_bound=bound,
+            kv_seq_len_bound=kv_seq_len_bound,
             max_kv_seq_len=infer_state.max_kv_seq_len,
             b_shared_seq_len=b_shared_seq_len,
             b_mark_shared_group=b_mark_shared_group,

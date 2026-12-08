@@ -158,7 +158,7 @@ def test_recurrent_decode_reads_each_roles_live_acceptance_index(make_model):
             infer.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(infer)
             index = recurrent[role].mtp_state_index
             torch.testing.assert_close(
-                infer.att_metadata[backend.att_config].num_accepted_tokens,
+                infer.att_metadata[backend.att_config].b_num_accepted_tokens,
                 index[torch.tensor([2, 4])] + 1,
             )
             index.copy_((index + 1) % 3)
