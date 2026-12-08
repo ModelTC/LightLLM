@@ -1,4 +1,4 @@
-"""How TpPartBaseModel and lightllm.common.rope.build_ropes wire ``model.ropes`` and ``layer.rope`` (CPU-only)."""
+"""How model families and lightllm.common.rope.build_ropes wire ``model.ropes`` and ``layer.rope`` (CPU-only)."""
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +13,8 @@ from lightllm.models.gemma4.model import Gemma4TpPartModel
 from lightllm.models.glm4_moe_lite.model import Glm4MoeLiteTpPartModel
 from lightllm.models.glm5_next.model import Glm5NextTpPartModel
 from lightllm.models.llama.model import LlamaTpPartModel
+from lightllm.models.mistral.model import MistralTpPartModel
+from lightllm.models.mistral_mtp.model import MistralMTPModel
 from lightllm.models.neo_chat.model import NeoTpPartModel
 from lightllm.models.qwen3_5.model import Qwen3_5TpPartModel
 from lightllm.models.qwen3_5_dflash.model import Qwen3_5DFlashModel
@@ -94,10 +96,14 @@ def test_models_without_rope_bind_none(model_class):
     assert all(layer.rope is None for layer in model.layers_infer)
 
 
-def test_draft_model_shares_the_target_rope():
-    main = _model(LlamaTpPartModel, {"rope_theta": 10000.0})
+@pytest.mark.parametrize(
+    "main_class,draft_class",
+    [(LlamaTpPartModel, LlamaTpPartModel), (MistralTpPartModel, MistralMTPModel)],
+)
+def test_draft_model_shares_the_target_rope(main_class, draft_class):
+    main = _model(main_class, {"rope_theta": 10000.0})
     main._init_rope(device="cpu")
-    draft = _draft(main)
+    draft = _draft(main, model_class=draft_class)
 
     draft._init_rope(device="cpu")
 

@@ -154,27 +154,12 @@ def rope_fwd(
     rotary_dim: int,
     is_neox_style: bool = True,
 ):
-    """Rotates the first ``rotary_dim`` channels of every head of ``q`` (and ``k``) in place.
-
-    Args:
-        q: ``[T, Hq, head_dim]``; the last dimension must be contiguous enough to address by stride.
-        k: ``[T, Hk, head_dim]`` or None.
-        cos, sin: ``[rows, rotary_dim // 2]`` tables in the dtype of ``q``.
-        positions: integer ``[T]``, the table row of each token.
-        rotary_dim: number of rotated channels per head.
-        is_neox_style: rotate channel ``i`` with ``i + rotary_dim // 2`` (True) or adjacent pairs.
-    """
     num_tokens, head_num_q = q.shape[0], q.shape[1]
+    if num_tokens == 0:
+        return
     has_k = k is not None
     head_num_k = k.shape[1] if has_k else 0
     half_dim = rotary_dim // 2
-    assert rotary_dim <= q.shape[2] and cos.shape[1] == half_dim and sin.shape == cos.shape, (q.shape, cos.shape)
-    assert positions.dim() == 1 and positions.shape[0] == num_tokens, (positions.shape, q.shape)
-    assert cos.stride(1) == 1 and sin.stride(1) == 1
-    if has_k:
-        assert k.shape[0] == num_tokens and rotary_dim <= k.shape[2], (k.shape, q.shape)
-    if num_tokens == 0:
-        return
 
     # Small batches (decode) are latency bound and use short tiles to spread over more programs.
     num_heads = max(head_num_q, head_num_k)

@@ -29,8 +29,7 @@ class Qwen3MOEMTPModel(Qwen3MOEModel):
         return
 
     def _init_custom(self):
-        # Skip the target's model-wide setup (e.g. the DeepEP group); RoPE is shared with the target
-        # by TpPartBaseModel._init_rope.
+        # Skip the target's model-wide setup (e.g. the DeepEP group); RoPE is shared via _init_rope.
         return
 
     def _init_weights(self, start_layer_index=None):

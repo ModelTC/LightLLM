@@ -25,8 +25,7 @@ class Qwen3_5MTPModel(Qwen3_5TpPartModel):
         return
 
     def _init_custom(self):
-        # Skip the target's model-wide setup (e.g. the DeepEP group); RoPE is shared with the target
-        # by TpPartBaseModel._init_rope.
+        # Skip the target's model-wide setup (e.g. the DeepEP group); RoPE is shared via _init_rope.
         return
 
     @classmethod

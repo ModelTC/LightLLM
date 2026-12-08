@@ -36,8 +36,8 @@ class Rope:
 
 class MRope(Rope):
     def __init__(self, config: RopeConfig, cos_cached: torch.Tensor, sin_cached: torch.Tensor):
-        if config.mrope_section is None:
-            raise ValueError("MRope requires RopeConfig.mrope_section")
+        if config.mrope_section is None or len(config.mrope_section) != 3:
+            raise ValueError(f"MRope requires a 3-element mrope_section, got {config.mrope_section}")
         if not config.is_neox_style:
             raise ValueError("MRope only supports NeoX layout")
         super().__init__(config, cos_cached, sin_cached)

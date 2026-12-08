@@ -44,8 +44,8 @@ def _mrope_kernel(
     # Frequency ``i`` takes its angle from the temporal, height or width position of the token:
     # interleaved across frequencies (Qwen3-VL) or in consecutive sections (Qwen2-VL).
     if IS_INTERLEAVED:
-        h_mask = ((half_range % 3) == 1) & (half_range <= 3 * SECTION_H)
-        w_mask = ((half_range % 3) == 2) & (half_range <= 3 * SECTION_W)
+        h_mask = ((half_range % 3) == 1) & (half_range < 3 * SECTION_H)
+        w_mask = ((half_range % 3) == 2) & (half_range < 3 * SECTION_W)
     else:
         h_mask = (SECTION_T <= half_range) & (half_range < SECTION_T + SECTION_H)
         w_mask = SECTION_T + SECTION_H <= half_range
@@ -108,26 +108,10 @@ def mrope_fwd(
     mrope_section: Tuple[int, int, int],
     is_interleaved: bool,
 ):
-    """Multimodal RoPE: rotates the first ``rotary_dim`` channels of q and k in place (NeoX layout).
-
-    Args:
-        q: ``[T, Hq, head_dim]``.
-        k: ``[T, Hk, head_dim]``.
-        cos, sin: ``[rows, rotary_dim // 2]`` tables in the dtype of ``q``.
-        positions: integer ``[3, T]``, the temporal / height / width table row of each token.
-        rotary_dim: number of rotated channels per head.
-        mrope_section: number of frequencies taken from each position axis.
-        is_interleaved: whether the axes are interleaved across frequencies (Qwen3-VL) or in
-            consecutive sections (Qwen2-VL).
-    """
     num_tokens, head_num_q, head_num_k = q.shape[0], q.shape[1], k.shape[1]
-    half_dim = rotary_dim // 2
-    assert rotary_dim <= q.shape[2] and rotary_dim <= k.shape[2] and k.shape[0] == num_tokens, (q.shape, k.shape)
-    assert cos.shape[1] == half_dim and sin.shape == cos.shape and cos.stride(1) == 1 and sin.stride(1) == 1
-    assert positions.shape == (3, num_tokens), (positions.shape, q.shape)
-    assert len(mrope_section) == 3 and sum(mrope_section) == half_dim, (mrope_section, rotary_dim)
     if num_tokens == 0:
         return
+    half_dim = rotary_dim // 2
 
     # Small batches (decode) are latency bound: one token per program, as each token gathers three rows.
     num_heads = max(head_num_q, head_num_k)
