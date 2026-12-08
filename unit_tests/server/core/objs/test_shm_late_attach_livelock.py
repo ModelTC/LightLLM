@@ -279,6 +279,66 @@ class TestShmLateAttachLivelock(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             shm_utils.create_or_link_shm(bad_name, 16, force_mode="link")
 
+    def test_concurrent_force_link_has_zero_poll_serialization_and_waits_for_init_fn(self):
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        # 1) 8 concurrent force_mode="link" threads x 20 links = 160 links must finish in <50ms
+        #    (previously FileLock's 50ms poll_interval caused 50-250ms+ stalls).
+        name = f"parallel_link_{uuid.uuid4().hex[:8]}"
+        base_shm = shm_utils.create_or_link_shm(name, 64, force_mode="create")
+        self._shms_to_cleanup.append(base_shm)
+        barrier = threading.Barrier(8)
+
+        def _link_worker():
+            barrier.wait(timeout=5.0)
+            t0 = time.perf_counter()
+            for _ in range(20):
+                s = shm_utils.create_or_link_shm(name, 64, force_mode="link")
+                s.close()
+            return (time.perf_counter() - t0) * 1000.0
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(_link_worker) for _ in range(8)]
+            elapsed_ms = max(f.result(timeout=5.0) for f in futs)
+        self.assertLess(elapsed_ms, 50.0, f"8-way concurrent force_mode='link' took {elapsed_ms:.2f}ms")
+
+        # 2) force_mode="link" (LOCK_SH) still waits for creator's init_fn (LOCK_EX) to complete.
+        init_name = f"init_block_{uuid.uuid4().hex[:8]}"
+        in_init = threading.Event()
+        release_init = threading.Event()
+
+        def slow_init(shm):
+            in_init.set()
+            release_init.wait(timeout=5.0)
+            shm.buf.cast("i")[0] = 777
+
+        seen_val = []
+
+        def creator():
+            shm = shm_utils.create_or_link_shm(init_name, 16, force_mode="create", init_fn=slow_init)
+            self._shms_to_cleanup.append(shm)
+
+        def linker():
+            self.assertTrue(in_init.wait(timeout=5.0))
+            s = shm_utils.create_or_link_shm(init_name, 16, force_mode="link")
+            try:
+                seen_val.append(s.buf.cast("i")[0])
+            finally:
+                s.close()
+
+        tc = threading.Thread(target=creator)
+        tl = threading.Thread(target=linker)
+        tc.start()
+        tl.start()
+        self.assertTrue(in_init.wait(timeout=5.0))
+        time.sleep(0.03)
+        self.assertEqual(seen_val, [], "linker bypassed LOCK_EX before init_fn finished!")
+        release_init.set()
+        tc.join(timeout=5.0)
+        tl.join(timeout=5.0)
+        self.assertEqual(seen_val, [777])
+
 
 if __name__ == "__main__":
     unittest.main()

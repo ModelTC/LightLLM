@@ -1,7 +1,9 @@
+import contextlib
+import fcntl
+import os
 from multiprocessing import shared_memory
 from threading import RLock
 from unittest.mock import patch
-from filelock import FileLock
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.log_utils import init_logger
 
@@ -51,6 +53,20 @@ def get_service_shm_name(name):
     return name if name.startswith(prefix) else f"{prefix}{name}"
 
 
+@contextlib.contextmanager
+def _flock_shm(lock_name: str, shared: bool = False):
+    """Kernel-blocking flock with 0ms wakeup and shared-reader concurrency for links."""
+    fd = os.open(lock_name, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def create_or_link_shm(name, expected_size, force_mode=None, init_fn=None):
     """
     Args:
@@ -60,7 +76,7 @@ def create_or_link_shm(name, expected_size, force_mode=None, init_fn=None):
             - 'create': force create new shared memory, if exists, delete and create
             - 'link': force link to existing shared memory, if not exists, raise exception
             - None (default): smart mode, link to existing, if not exists, create
-        init_fn: optional callable(shm) invoked inside the per-name FileLock only when a
+        init_fn: optional callable(shm) invoked inside the per-name flock only when a
             new shared memory block is created (never when linking to an existing block).
 
     Returns:
@@ -74,15 +90,15 @@ def create_or_link_shm(name, expected_size, force_mode=None, init_fn=None):
     lock_name = f"/tmp/{name}.lock"
 
     if force_mode == "create":
-        with FileLock(lock_name):
+        with _flock_shm(lock_name, shared=False):
             shm = _force_create_shm(name, expected_size)
             _run_init_fn(shm, init_fn)
             return shm
     elif force_mode == "link":
-        with FileLock(lock_name):
+        with _flock_shm(lock_name, shared=True):
             return _force_link_shm(name, expected_size)
     else:
-        with FileLock(lock_name):
+        with _flock_shm(lock_name, shared=False):
             return _smart_create_or_link_shm(name, expected_size, init_fn=init_fn)
 
 
