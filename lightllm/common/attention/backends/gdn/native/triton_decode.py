@@ -83,7 +83,7 @@ class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, NativeDecodeMe
                 accepted_index=accepted_index,
             )
         # 每个请求占 rows 个连续的循环状态槽。
-        offsets = torch.arange(rows, device=req.device, dtype=req.dtype).view(1, rows)
+        offsets = torch.arange(end=rows, device=req.device, dtype=req.dtype).view(1, rows)
         ssm_idx = (b_conv_buffer_idx * rows).view(-1, 1) + offsets
         return NativeDecodeMetadata(
             b_conv_buffer_idx=b_conv_buffer_idx,
@@ -143,7 +143,7 @@ class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, NativeDecodeMe
                 k=key.view(1, rows, config.num_k_heads, config.k_head_dim),
                 v=values,
                 initial_state=att_inputs.ssm_states,
-                cu_seqlens=att_metadata.b1_cu_q_seq_len.to(torch.long),
+                cu_seqlens=att_metadata.b1_cu_q_seq_len.to(dtype=torch.long),
                 ssm_state_indices=att_metadata.b_ssm_buffer_idx,
                 ssm_state_write_indices=att_metadata.b_ssm_buffer_idx,
                 num_accepted_tokens=att_metadata.b_num_accepted_tokens,

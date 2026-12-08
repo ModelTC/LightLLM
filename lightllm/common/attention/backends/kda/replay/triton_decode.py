@@ -63,7 +63,7 @@ class ReplayKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, ReplayKDADecod
             return ReplayKDADecodeMetadata(
                 b_conv_buffer_idx=req,
                 b_ssm_buffer_idx=req,
-                b1_cu_q_seq_len=torch.arange(req.numel() + 1, dtype=torch.int32, device=req.device),
+                b1_cu_q_seq_len=torch.arange(end=req.numel() + 1, dtype=torch.int32, device=req.device),
                 b_num_accepted_tokens=None,
                 max_draft_tokens=0,
             )

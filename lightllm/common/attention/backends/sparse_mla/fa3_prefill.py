@@ -208,8 +208,8 @@ class FA3SparseMLAPrefillBackend(
                 req_to_token_indexs=torch.zeros(1, tokens, dtype=torch.int32, device="cuda"),
                 b_req_idx=torch.zeros(1, dtype=torch.int32, device="cuda"),
                 total_token_num=tokens,
-                b1_cu_kv_seq_len=torch.tensor([0, tokens], dtype=torch.int32, device="cuda"),
-                b1_cu_q_seq_len=torch.tensor([0, tokens], dtype=torch.int32, device="cuda"),
+                b1_cu_kv_seq_len=torch.tensor(data=[0, tokens], dtype=torch.int32, device="cuda"),
+                b1_cu_q_seq_len=torch.tensor(data=[0, tokens], dtype=torch.int32, device="cuda"),
             ),
             SparseMLAPrefillAttInputs(
                 q=q,

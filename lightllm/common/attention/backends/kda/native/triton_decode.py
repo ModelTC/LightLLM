@@ -81,7 +81,7 @@ class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, NativeKDADecod
                 rows=rows,
                 accepted_index=accepted_index,
             )
-        offsets = torch.arange(rows, device=req.device, dtype=req.dtype).view(1, rows)
+        offsets = torch.arange(end=rows, device=req.device, dtype=req.dtype).view(1, rows)
         ssm_idx = (b_conv_buffer_idx * rows).view(-1, 1) + offsets
         return NativeKDADecodeMetadata(
             b_conv_buffer_idx=b_conv_buffer_idx,

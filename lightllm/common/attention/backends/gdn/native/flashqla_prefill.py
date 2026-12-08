@@ -90,7 +90,7 @@ class FlashQLAGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, FlashQLAGD
             use_qk_l2norm_in_kernel=True,
         )
         # chunk kernel 在 float32 上累加，写回时要转成 SSM 状态自己的 dtype。
-        ssm_states[att_metadata.b_ssm_buffer_idx] = last_state.to(ssm_states.dtype, copy=False)
+        ssm_states[att_metadata.b_ssm_buffer_idx] = last_state.to(dtype=ssm_states.dtype, copy=False)
         output = core.view(tokens, config.num_v_heads, config.v_head_dim)
         if out is None:
             return output
@@ -121,7 +121,7 @@ class FlashQLAGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, FlashQLAGD
             dtype=torch.float32,
             device="cuda",
         )
-        b1_cu_q_seq_len = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
+        b1_cu_q_seq_len = torch.tensor(data=[0, tokens], dtype=torch.int32, device="cuda")
         expected_out, expected_state = fla_chunk_gated_delta_rule(
             q=q,
             k=k,

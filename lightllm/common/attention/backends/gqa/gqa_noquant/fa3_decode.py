@@ -115,7 +115,7 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
         ), f"FA3 max KV sequence length {kv_seq_len_bound} exceeds page-table capacity {self._max_seq_len}"
 
         buffer = self.get_page_table(infer_state)
-        max_pages = triton.cdiv(kv_seq_len_bound, page_size)
+        max_pages = triton.cdiv(x=kv_seq_len_bound, y=page_size)
         page_table = buffer[: rows * max_pages].view(rows, max_pages)
         page_table_copy(
             page_table=page_table[:, : triton.cdiv(infer_state.max_kv_seq_len, page_size)],

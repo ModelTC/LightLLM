@@ -55,7 +55,7 @@ class ReplayFlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, ReplayF
             b_conv_buffer_idx=req,
             b_ssm_buffer_idx=req,
             b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len,
-            b1_cu_q_seq_len_i64=infer_state.b1_cu_q_seq_len.to(torch.int64).contiguous(),
+            b1_cu_q_seq_len_i64=infer_state.b1_cu_q_seq_len.to(dtype=torch.int64).contiguous(),
             b_ready_cache_len=infer_state.b_ready_cache_len,
             max_q_seq_len=infer_state.max_q_seq_len,
         )
@@ -134,7 +134,7 @@ class ReplayFlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, ReplayF
         A_log = torch.randn(heads, dtype=att_config.dtype, device="cuda") * 0.1
         g_bias = torch.randn(heads * dim, dtype=att_config.dtype, device="cuda") * 0.1
         initial_state = torch.randn(1, heads, dim, dim, dtype=att_config.ssm_dtype, device="cuda") * 0.1
-        b1_cu_q_seq_len = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
+        b1_cu_q_seq_len = torch.tensor(data=[0, tokens], dtype=torch.int32, device="cuda")
         state_indices = torch.zeros(1, dtype=torch.int32, device="cuda")
         triton_state = initial_state.clone()
         flash_state = initial_state.clone()
