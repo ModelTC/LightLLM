@@ -18,6 +18,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
+from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.utils.envs_utils import enable_env_vars
 from lightllm.utils.log_utils import init_logger
 from . import GQAAttConfig, GQAAttInputs, GQAKVScales
@@ -81,7 +82,7 @@ def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferState
     page_size = backend.page_size
     cu_seqlens_q, cu_seqlens_k, cache_seqlens, att_req_idx = _group_rows(backend, infer_state)
     rows = att_req_idx.shape[0]
-    if infer_state.uses_cuda_graph:
+    if infer_state.graph_mode is not GraphMode.EAGER:
         width = backend.graph_max_kv_seq_len
         if width is None:
             raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
@@ -97,7 +98,7 @@ def build_fa3_decode_metadata(backend: AttentionBackend, infer_state: InferState
     page_table = buffer[: rows * max_pages].view(rows, max_pages)
     page_table_copy(
         page_table=page_table[:, : triton.cdiv(infer_state.max_kv_seq_len, page_size)],
-        req_to_token_indexs=infer_state.req_to_token_indexs,
+        req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
         b_req_idx=att_req_idx,
         page_size=page_size,
     )
@@ -145,13 +146,15 @@ def _group_rows(backend: AttentionBackend, infer_state: InferStateInfo):
             build_mtp_shared_group_markers,
         )
 
-        markers = build_mtp_shared_group_markers(infer_state.b_req_idx, hold_req_id=infer_state.pad_req_idx)
+        markers = build_mtp_shared_group_markers(
+            infer_state.b_req_idx, hold_req_id=infer_state.req_manager.HOLD_REQUEST_ID
+        )
         (q_lens, kv_lens, att_req_idx, cache_seqlens,) = build_dynamic_spec_fa3_decode_params(
             b_req_idx=infer_state.b_req_idx,
             b_seq_len=infer_state.b_seq_len,
             b_mark_mtp_shared_group=markers,
             att_batch_size=batch_size,
-            hold_req_id=infer_state.pad_req_idx,
+            hold_req_id=infer_state.req_manager.HOLD_REQUEST_ID,
         )
     elif rows > 1:
         assert batch_size % rows == 0, (
@@ -311,7 +314,7 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
         )
         page_table_copy(
             page_table=page_table,
-            req_to_token_indexs=infer_state.req_to_token_indexs,
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             page_size=self.page_size,
         )
@@ -322,7 +325,7 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
             cu_seqlens_k=infer_state.b1_cu_kv_seq_len.int(),
             max_seqlen_q=infer_state.max_q_seq_len,
             page_size=self.page_size,
-            b_image_token_end=infer_state.b_image_token_end,
+            b_image_token_end=getattr(infer_state, "b_image_token_end", None),
         )
 
     def forward(

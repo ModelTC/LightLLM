@@ -89,7 +89,7 @@ def build_recurrent_decode_metadata(backend: AttentionBackend, infer_state: Infe
             b_req_idx=req,
             b_mtp_index=infer_state.b_mtp_index,
             req_to_mtp_state_index=accepted_index,
-            hold_req_id=infer_state.pad_req_idx,
+            hold_req_id=infer_state.req_manager.HOLD_REQUEST_ID,
         )
     else:
         assert infer_state.batch_size % rows == 0, (

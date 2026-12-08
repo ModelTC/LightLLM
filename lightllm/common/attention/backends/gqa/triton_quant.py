@@ -12,6 +12,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
+from lightllm.common.basemodel.infer_struct import GraphMode
 from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
@@ -103,7 +104,7 @@ class TritonQuantGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonQ
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQAPrefillMetadata:
         b_seq_len = infer_state.b_seq_len
         return TritonQuantGQAPrefillMetadata(
-            req_to_token_indexs=infer_state.req_to_token_indexs,
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             b_seq_len=b_seq_len,
             b_q_start_loc=infer_state.b_q_start_loc,
@@ -208,14 +209,14 @@ class TritonQuantGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonQua
             # A one-row group has no cross-request prefix sharing to accelerate.
             b_shared_seq_len = torch.where(b_mark_shared_group == 1, 0, infer_state.b_shared_seq_len)
 
-        if infer_state.uses_cuda_graph:
+        if infer_state.graph_mode is not GraphMode.EAGER:
             bound = self.graph_max_kv_seq_len
             if bound is None:
                 raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
         else:
             bound = infer_state.max_kv_seq_len
         return TritonQuantGQADecodeMetadata(
-            req_to_token_indexs=infer_state.req_to_token_indexs,
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             b_seq_len=infer_state.b_seq_len,
             kv_seq_len_bound=bound,

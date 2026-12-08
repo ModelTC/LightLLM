@@ -14,6 +14,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
+from lightllm.common.basemodel.infer_struct import GraphMode
 from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
 
 if TYPE_CHECKING:
@@ -239,14 +240,17 @@ class FP8SparseMLADecodeBackend(
         """A CUDA graph step keeps the captured scheduler metadata per batch size."""
         import flash_mla
 
-        if infer_state.uses_cuda_graph:
+        if infer_state.graph_mode is not GraphMode.EAGER:
             key = infer_state.batch_size
             if key not in self._graph_sched_meta:
                 self._graph_sched_meta[key] = flash_mla.get_mla_metadata()[0]
             sched_meta = self._graph_sched_meta[key]
         else:
             sched_meta = flash_mla.get_mla_metadata()[0]
-        return FP8SparseMLADecodeMetadata(sched_meta=sched_meta, uses_cuda_graph=infer_state.uses_cuda_graph)
+        return FP8SparseMLADecodeMetadata(
+            sched_meta=sched_meta,
+            uses_cuda_graph=infer_state.graph_mode is not GraphMode.EAGER,
+        )
 
     def forward(
         self,

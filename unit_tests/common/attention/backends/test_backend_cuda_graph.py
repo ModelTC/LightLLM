@@ -280,7 +280,7 @@ def _byte_spans_overlap(left: torch.Tensor, right: torch.Tensor) -> bool:
 def batch_storage(batch):
     return {
         tensor.untyped_storage().data_ptr()
-        for tensor in (*vars(batch).values(), batch.req_to_token_indexs)
+        for tensor in (*vars(batch).values(), batch.req_manager.req_to_token_indexs)
         if isinstance(tensor, torch.Tensor)
     }
 

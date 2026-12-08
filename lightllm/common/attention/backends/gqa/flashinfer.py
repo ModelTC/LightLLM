@@ -13,6 +13,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
+from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.utils.envs_utils import get_env_start_args
 from .. import configure_flashinfer_jit_arch
 from . import GQAAttConfig, GQAAttInputs
@@ -80,7 +81,7 @@ def _page_metadata(infer_state: InferStateInfo, page_size: int, kv_indices: torc
     page_indptr, _ = gen_cumsum_pad0_tensor(b_page_len, b_page_len)
     kv_last_page_len = infer_state.b_seq_len - (b_page_len - 1) * page_size
     repack_kv_index(
-        req_to_token_indexs=infer_state.req_to_token_indexs,
+        req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
         b_req_idx=infer_state.b_req_idx,
         b_token_len=infer_state.b_seq_len,
         b_page_start_loc=page_indptr[:-1],
@@ -316,7 +317,7 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         page_indptr, kv_last_page_len = _page_metadata(infer_state, self.page_size, kv_indices)
 
         key = infer_state.batch_size
-        captured = self._graph_wrappers.get(key) if infer_state.uses_cuda_graph else None
+        captured = self._graph_wrappers.get(key) if infer_state.graph_mode is not GraphMode.EAGER else None
         if captured is not None:
             wrapper, captured_starts, captured_last_page_len = captured
             captured_starts.copy_(page_indptr)
@@ -354,7 +355,7 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
             **self._dtypes,
             non_blocking=True,
         )
-        if infer_state.uses_cuda_graph:
+        if infer_state.graph_mode is not GraphMode.EAGER:
             self._graph_wrappers[key] = (wrapper, page_indptr, kv_last_page_len)
         return FlashInferGQAMetadata(wrapper=wrapper, page_size=self.page_size)
 

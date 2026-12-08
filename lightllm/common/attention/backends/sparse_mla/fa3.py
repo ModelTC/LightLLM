@@ -53,7 +53,7 @@ class FA3SparseMLAPrefillBackend(
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLAPrefillMetadata:
         return FA3SparseMLAPrefillMetadata(
-            req_to_token_indexs=infer_state.req_to_token_indexs,
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             total_token_num=infer_state.total_token_num,
             cu_kv_seq_len=infer_state.b1_cu_kv_seq_len,

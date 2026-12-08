@@ -13,6 +13,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
+from lightllm.common.basemodel.infer_struct import GraphMode
 from .. import configure_flashinfer_jit_arch
 from . import (
     MLADecodeAttConfig,
@@ -222,14 +223,14 @@ class FlashInferMLADecodeBackend(
         kv_indices = self._fixed_page_indices(infer_state)
         q_indptr = torch.arange(infer_state.batch_size + 1, dtype=torch.int32, device=device)
         key = infer_state.batch_size
-        captured = self._graph_wrappers.get(key) if infer_state.uses_cuda_graph else None
+        captured = self._graph_wrappers.get(key) if infer_state.graph_mode is not GraphMode.EAGER else None
         if captured is not None:
             _wrapper, captured_page_indptr, captured_q_indptr = captured
             captured_page_indptr.copy_(page_indptr)
             captured_q_indptr.copy_(q_indptr)
             page_indptr, q_indptr = captured_page_indptr, captured_q_indptr
         repack_kv_index(
-            req_to_token_indexs=infer_state.req_to_token_indexs,
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             b_token_len=infer_state.b_seq_len,
             b_page_start_loc=page_indptr[:-1],
@@ -272,7 +273,7 @@ class FlashInferMLADecodeBackend(
             config.dtype,
             config.dtype,
         )
-        if infer_state.uses_cuda_graph:
+        if infer_state.graph_mode is not GraphMode.EAGER:
             self._graph_wrappers[key] = (wrapper, page_indptr, q_indptr)
         return FlashInferMLADecodeMetadata(wrapper=wrapper, page_size=page_size)
 

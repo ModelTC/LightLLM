@@ -548,9 +548,9 @@ def test_bidirectional_image_spans_prefill_matches_reference(window, head_dim, s
         b_q_start_loc=cu_q[:-1],
         b_ready_cache_len=torch.tensor(ready, device="cuda", dtype=torch.int32),
         max_q_seq_len=max(q_lens),
-        b_image_token_end=image_end,
-        b_image_token_start=image_start,
     )
+    batch.b_image_token_end = image_end
+    batch.b_image_token_start = image_start
     att_config = GQAAttConfig(
         num_heads=q_heads,
         num_kv_heads=kv_heads,

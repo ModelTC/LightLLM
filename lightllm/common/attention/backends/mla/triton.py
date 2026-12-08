@@ -12,6 +12,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
+from lightllm.common.basemodel.infer_struct import GraphMode
 from . import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
@@ -167,12 +168,12 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
         )
 
         key = infer_state.batch_size
-        schedule = self._graph_schedules.get(key) if infer_state.uses_cuda_graph else None
+        schedule = self._graph_schedules.get(key) if infer_state.graph_mode is not GraphMode.EAGER else None
         if schedule is not None:
             update_mla_decode_schedule(schedule, infer_state.b_seq_len)
         else:
             config = self.att_config
-            if infer_state.uses_cuda_graph:
+            if infer_state.graph_mode is not GraphMode.EAGER:
                 tuning_seq_len = self.graph_max_kv_seq_len
                 if tuning_seq_len is None:
                     raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
@@ -186,11 +187,11 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
                 dtype=config.dtype,
                 tuning_seq_len=tuning_seq_len,
             )
-            if infer_state.uses_cuda_graph:
+            if infer_state.graph_mode is not GraphMode.EAGER:
                 self._graph_schedules[key] = schedule
 
         return TritonMLADecodeMetadata(
-            req_to_token_indexs=infer_state.req_to_token_indexs,
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             b_seq_len=infer_state.b_seq_len,
             schedule=schedule,

@@ -55,7 +55,7 @@ def make_infer(lengths, *, capture=False, replay=False, microbatch=0):
     infer.max_q_seq_len = 1
     infer.req_manager = SimpleNamespace(req_to_token_indexs=None, HOLD_REQUEST_ID=len(lengths) + 1)
     infer.graph_mode = GraphMode.CAPTURE if capture else GraphMode.REPLAY if replay else GraphMode.EAGER
-    infer.cuda_graph_max_kv_seq_len = SLOTS if infer.uses_cuda_graph else None
+    infer.cuda_graph_max_kv_seq_len = SLOTS if infer.graph_mode is not GraphMode.EAGER else None
     infer.microbatch_index = microbatch
     (
         infer.b_q_seq_len,

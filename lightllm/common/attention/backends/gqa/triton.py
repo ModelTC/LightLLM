@@ -16,6 +16,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
+from lightllm.common.basemodel.infer_struct import GraphMode
 from . import GQAAttConfig, GQAAttInputs
 
 if TYPE_CHECKING:
@@ -25,8 +26,8 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class TritonGQAPrefillMetadata:
     """Packed prefill queries: request i's queries start at b_q_start_loc[i] and follow its
-    b_ready_cache_len[i] cached tokens. The image-span bounds are per query token (see
-    InferStateInfo.b_image_token_end) and only read by layers with bidirectional image spans.
+    b_ready_cache_len[i] cached tokens. Image-span bounds are per query token and are read only by
+    layers with bidirectional image spans. Gemma4 and Neo fill them; other models leave them absent.
     """
 
     b_req_idx: torch.Tensor
@@ -124,9 +125,9 @@ class TritonGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonGQAPre
             b_seq_len=infer_state.b_seq_len,
             b_ready_cache_len=infer_state.b_ready_cache_len,
             max_q_seq_len=infer_state.max_q_seq_len,
-            req_to_token_indexs=infer_state.req_to_token_indexs,
-            b_image_token_end=infer_state.b_image_token_end,
-            b_image_token_start=infer_state.b_image_token_start,
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
+            b_image_token_end=getattr(infer_state, "b_image_token_end", None),
+            b_image_token_start=getattr(infer_state, "b_image_token_start", None),
         )
 
     def forward(
@@ -249,7 +250,7 @@ class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecod
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonGQADecodeMetadata:
         """Kernels read the request tensors directly. A CUDA graph step bounds lengths by the graph capacity."""
-        if infer_state.uses_cuda_graph:
+        if infer_state.graph_mode is not GraphMode.EAGER:
             bound = self.graph_max_kv_seq_len
             if bound is None:
                 raise ValueError(f"a {infer_state.graph_mode.value} step needs the CUDA graph kv length capacity")
@@ -263,11 +264,13 @@ class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecod
                 build_mtp_shared_group_markers,
             )
 
-            markers = build_mtp_shared_group_markers(infer_state.b_req_idx, hold_req_id=infer_state.pad_req_idx)
+            markers = build_mtp_shared_group_markers(
+                infer_state.b_req_idx, hold_req_id=infer_state.req_manager.HOLD_REQUEST_ID
+            )
 
         cu_kv = infer_state.b1_cu_kv_seq_len
         return TritonGQADecodeMetadata(
-            req_to_token_indexs=infer_state.req_to_token_indexs,
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             b_seq_len=infer_state.b_seq_len,
             kv_seq_len_bound=bound,
