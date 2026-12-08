@@ -1,10 +1,9 @@
-"""Hardware-agnostic RoPE layer operators (``Rope``, ``MRope``, ``MultiAxisRope``) and builder."""
+"""RoPE layer operators (``Rope``, ``MRope``, ``MultiAxisRope``) and per-layer-type builder."""
 
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Type, Union
 
 import torch
 
-from .backends import RopeBackend, get_backend
 from .spec import RopeSpec
 from .tables import build_cos_sin
 
@@ -12,41 +11,27 @@ from .tables import build_cos_sin
 class Rope:
     """Rotary position embedding of one layer type.
 
-    Holds the backend-prepared cos/sin tables described by ``spec`` and delegates in-place rotation
-    to ``self.backend``. Layers call it as ``self.rope(positions, q, k)``.
+    Holds the cos/sin tables described by ``spec`` (``[rows, rotary_dim // 2]``, in the model
+    dtype) and rotates q/k in place. Layers call it as ``self.rope(positions, q, k)``, where
+    ``positions`` holds the table row of each token, normally its position in the sequence.
     """
 
-    def __init__(
-        self,
-        spec: RopeSpec,
-        cos_cached: torch.Tensor,
-        sin_cached: torch.Tensor,
-        backend: Optional[Union[str, RopeBackend]] = None,
-    ):
-        assert cos_cached.shape == sin_cached.shape, (cos_cached.shape, sin_cached.shape)
+    def __init__(self, spec: RopeSpec, cos_cached: torch.Tensor, sin_cached: torch.Tensor):
+        assert cos_cached.shape == sin_cached.shape and cos_cached.shape[-1] == spec.rotary_dim // 2
         self.spec = spec
         self.cos_cached = cos_cached
         self.sin_cached = sin_cached
-        self.backend = get_backend(backend, device=cos_cached.device)
 
     @classmethod
-    def build(
-        cls,
-        spec: RopeSpec,
-        dtype: torch.dtype,
-        device: Optional[Union[str, torch.device]] = None,
-        backend: Optional[Union[str, RopeBackend]] = None,
-    ) -> "Rope":
-        """Builds the tables of ``spec`` and prepares them for ``backend`` in ``dtype``."""
-        rope_backend = get_backend(backend, device=device)
+    def build(cls, spec: RopeSpec, dtype: torch.dtype, device: Union[str, torch.device] = "cuda") -> "Rope":
+        """Builds the tables of ``spec`` and moves them to ``device`` in ``dtype``."""
         cos, sin = build_cos_sin(spec)
-        cos_cached, sin_cached = rope_backend.prepare_tables(cos, sin, spec, dtype, device=device)
-        return cls(spec, cos_cached, sin_cached, backend=rope_backend)
+        return cls(spec, cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype))
 
     @classmethod
     def from_rope(cls, other: "Rope") -> "Rope":
-        """Reuses ``other``'s tables and backend as an instance of ``cls`` (returns ``other`` if already ``cls``)."""
-        return other if type(other) is cls else cls(other.spec, other.cos_cached, other.sin_cached, backend=other.backend)
+        """Reuses ``other``'s tables as an instance of ``cls`` (returns ``other`` if already ``cls``)."""
+        return other if type(other) is cls else cls(other.spec, other.cos_cached, other.sin_cached)
 
     def __call__(
         self,
@@ -56,8 +41,10 @@ class Rope:
         is_neox_style: Optional[bool] = None,
     ) -> None:
         """Rotates the first ``spec.rotary_dim`` channels of every head of q (and k) in place."""
+        from .kernels.rope import rope_fwd
+
         neox = self.spec.is_neox_style if is_neox_style is None else is_neox_style
-        self.backend.apply_rope(q, k, self.cos_cached, self.sin_cached, positions, self.spec.rotary_dim, neox)
+        rope_fwd(q, k, self.cos_cached, self.sin_cached, positions, self.spec.rotary_dim, neox)
 
 
 class MRope(Rope):
@@ -68,19 +55,15 @@ class MRope(Rope):
     ``spec.mrope_interleaved``. ``positions`` is ``[3, T]``.
     """
 
-    def __init__(
-        self,
-        spec: RopeSpec,
-        cos_cached: torch.Tensor,
-        sin_cached: torch.Tensor,
-        backend: Optional[Union[str, RopeBackend]] = None,
-    ):
+    def __init__(self, spec: RopeSpec, cos_cached: torch.Tensor, sin_cached: torch.Tensor):
         assert spec.mrope_section is not None, "MRope needs RopeSpec.mrope_section"
         assert spec.is_neox_style, "MRope only supports the NeoX layout"
-        super().__init__(spec, cos_cached, sin_cached, backend=backend)
+        super().__init__(spec, cos_cached, sin_cached)
 
     def __call__(self, positions: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> None:
-        self.backend.apply_mrope(
+        from .kernels.mrope import mrope_fwd
+
+        mrope_fwd(
             q,
             k,
             self.cos_cached,
@@ -121,8 +104,7 @@ def build_ropes(
     max_position: int,
     dtype: torch.dtype,
     ntk_alpha: float = 1.0,
-    device: Optional[Union[str, torch.device]] = None,
-    backend: Optional[Union[str, RopeBackend]] = None,
+    device: Union[str, torch.device] = "cuda",
     rope_cls: Type[Rope] = Rope,
     shared_ropes: Optional[Mapping[str, Optional[Rope]]] = None,
     is_neox_style: bool = True,
@@ -153,7 +135,7 @@ def build_ropes(
             default_mrope_section=default_mrope_section,
         )
         if spec not in built_by_spec:
-            built_by_spec[spec] = rope_cls.build(spec, dtype=dtype, device=device, backend=backend)
+            built_by_spec[spec] = rope_cls.build(spec, dtype=dtype, device=device)
         ropes[layer_type] = built_by_spec[spec]
 
     return ropes

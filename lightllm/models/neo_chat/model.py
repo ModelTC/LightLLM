@@ -35,7 +35,7 @@ logger = init_logger(__name__)
 class NeoModelBase:
     # Neo rotates the first half of each head with the temporal position and the two quarters of the
     # second half with the height and width positions; height and width share one table.
-    def _init_rope(self, device=None, backend=None):
+    def _init_rope(self, device: str = "cuda"):
         max_pos = max(self.max_seq_length, self.config.get("max_position_embeddings", 0))
         ntk_alpha = get_rope_ntk_alpha()
         temporal = Rope.build(
@@ -44,7 +44,6 @@ class NeoModelBase:
             ),
             dtype=self.data_type,
             device=device,
-            backend=backend,
         )
         hw_config = dict(self.config, rope_theta=self.config.get("rope_theta_hw", 10000.0))
         spatial = Rope.build(
@@ -53,7 +52,6 @@ class NeoModelBase:
             ),
             dtype=self.data_type,
             device=device,
-            backend=backend,
         )
         rope = MultiAxisRope([temporal, spatial, spatial])
         self.ropes = {"full_attention": rope}
