@@ -47,10 +47,6 @@ class DeTokenizationManager:
             req.link_prompt_ids_shm_array()
             req.link_logprobs_shm_array()
 
-            logger.debug(
-                f"detokenization recv req id {req.request_id} " f"cost time {time.time() - recv_obj.time_mark} s"
-            )
-
             decode_req = DecodeReq(req)
             self.req_id_to_out[req.request_id] = decode_req
         return
@@ -86,6 +82,7 @@ class DeTokenizationManager:
                         f"decode_ms={getattr(self, '_last_decode_ms', 0.0):.2f}, "
                         f"release_ms={getattr(self, '_last_release_ms', 0.0):.2f}, "
                         f"active_reqs={len(self.req_id_to_out)}, "
+                        f"queue_depth={getattr(self, '_last_queue_depth', 0)}, "
                         f"decoded_tokens={getattr(self, '_last_decoded_tokens', 0)})"
                     )
 
@@ -103,8 +100,11 @@ class DeTokenizationManager:
         max_tokens_per_req = 16
         decode_start = time.perf_counter()
         total_decoded_tokens = 0
+        queue_depth = 0
         for decode_req in self.req_id_to_out.values():
             decoded_count = 0
+            if decode_req.need_detoken():
+                queue_depth += 1
             while decode_req.need_detoken() and not decode_req.out_queue_is_full():
                 new_token_id, src_index = decode_req.get_next_token_id_and_index()
                 decode_req.output_ids.append(new_token_id)
@@ -140,6 +140,7 @@ class DeTokenizationManager:
                 self.pub_to_httpserver.send_pyobj(None, protocol=pickle.HIGHEST_PROTOCOL)
         self._last_decode_ms = (time.perf_counter() - decode_start) * 1000.0
         self._last_decoded_tokens = total_decoded_tokens
+        self._last_queue_depth = queue_depth
 
         release_start = time.perf_counter()
         self.remove_finished_reqs()
@@ -155,7 +156,6 @@ class DeTokenizationManager:
 
         for decode_req in finished_reqs:
             decode_req.req.can_released_mark = True
-            logger.debug(f"detoken release req id {decode_req.req.request_id}")
             self.shm_req_manager.put_back_req_obj(decode_req.req)
             self.req_id_to_out.pop(decode_req.request_id, None)
         return

@@ -490,7 +490,8 @@ class _DecodeTransModule:
 
             ret = trans_task.createRetObj()
             self.task_out_queue.put(ret)
-            logger.warning(f"trans task ret fail:{ret}")
+            if trans_task.error_info != "aborted req" or self.args.pd_detail_log:
+                logger.warning(f"trans task ret fail:{ret}")
 
             if trans_task.error_info is not None:
                 # 提前终结所有有问题的属于同一个请求的任务。

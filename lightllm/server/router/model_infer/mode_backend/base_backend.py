@@ -694,6 +694,9 @@ class ModeBackend:
                         if self.is_pd_decode_mode:
                             if obj.first_gen_token_id is not None:
                                 req._pending_first_gen_token = (obj.first_gen_token_id, obj.first_gen_token_logprob)
+                                pd_task_num_chk = getattr(req, "pd_task_num", 0)
+                                if pd_task_num_chk > 0 and req.pd_task_success_num < pd_task_num_chk:
+                                    req._pd_out_of_order_att_state = True
                             pending_first = getattr(req, "_pending_first_gen_token", None)
                             if pending_first is not None:
                                 pd_task_num = getattr(req, "pd_task_num", 0)

@@ -1102,8 +1102,18 @@ class DPChunkedPrefillBackend(ModeBackend):
             for req in decode_reqs:
                 ready_ts = getattr(req, "_pd_kv_ready_ts", None)
                 if ready_ts is not None:
-                    handoff_tl.record_decode_queue_wait((now_q - ready_ts) * 1000.0)
+                    q_wait_ms = (now_q - ready_ts) * 1000.0
+                    handoff_tl.record_decode_queue_wait(q_wait_ms)
                     req._pd_kv_ready_ts = None
+                    handoff_tl.maybe_log_slow_handoff(
+                        req_id=req.req_id,
+                        input_len=getattr(getattr(req, "shm_req", None), "input_len", 0),
+                        kv_pages=getattr(req, "pd_task_num", 0),
+                        kv_alloc_wait_ms=getattr(req, "_pd_kv_alloc_ms", 0.0),
+                        nixl_trans_ms=getattr(req, "_pd_nixl_trans_ms", 0.0),
+                        decode_queue_wait_ms=q_wait_ms,
+                        out_of_order_att_state=getattr(req, "_pd_out_of_order_att_state", False),
+                    )
         if timelog is not None:
             timelog.begin()
             if queued_target is not None:
@@ -1429,6 +1439,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                 requests=req_num,
                 verify_rows=model_input.batch_size,
                 accepted_tokens=sum(mtp_accept_len_cpu.tolist()) if (req_num and timelog.active) else 0,
+                free_kv_tokens=g_infer_context.get_can_alloc_token_num(),
             )
         if previous_timing_events is not None:
             timelog.events.update(previous_timing_events)

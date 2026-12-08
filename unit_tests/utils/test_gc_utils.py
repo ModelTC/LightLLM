@@ -11,6 +11,7 @@ class TestGcUtils(unittest.TestCase):
         self._orig_installed = gc_utils._GC_PAUSE_LOGGER_INSTALLED
         self._orig_threshold = gc.get_threshold()
         gc_utils._GC_PAUSE_LOGGER_INSTALLED = False
+        gc_utils._GC_RECENT_PAUSE_MS = 0.0
 
     def tearDown(self):
         gc.callbacks[:] = self._orig_callbacks
@@ -108,6 +109,71 @@ class TestGcUtils(unittest.TestCase):
             gc_utils.configure_process_gc("pd_master")
             mock_thresh.assert_called_once_with(50000, 10, 10)
             self.assertTrue(gc_utils._GC_PAUSE_LOGGER_INSTALLED)
+
+    def test_decode_slow_step_and_slow_handoff_debug_traces(self):
+        import json
+        import logging
+        import torch
+        from lightllm.utils import profiler
+
+        # Ensure zero cuda.synchronize calls
+        with mock.patch.object(torch.cuda, "synchronize", side_effect=AssertionError("no cuda sync")):
+            clock = [0.0]
+            debug_log = mock.Mock()
+            with (
+                mock.patch.object(profiler.time, "perf_counter", side_effect=lambda: clock[0]),
+                mock.patch.object(profiler.time, "monotonic", side_effect=lambda: clock[0]),
+                mock.patch.object(profiler.logger, "isEnabledFor", return_value=True),
+                mock.patch.object(profiler.logger, "debug", debug_log),
+            ):
+                tl = profiler.DecodeTimeLog(every=128, rank=1)
+                tl.events = {
+                    f"{p}_{b}": mock.Mock(elapsed_time=mock.Mock(return_value=10.0))
+                    for p in ("round", "target", "kv_commit", "draft")
+                    for b in ("start", "end")
+                }
+                tl.begin()
+                clock[0] = 0.030
+                tl.finish(requests=10, verify_rows=40, accepted_tokens=20, free_kv_tokens=50000)
+
+                # Non-sampled slow step (>60ms) triggers decode_slow_step DEBUG trace
+                tl.reset_cpu_phases()
+                tl.add_cpu_phase("init_reqs_ms", 42.5)
+                tl.add_cpu_phase("dp_sync_ms", 5.0)
+                tl.begin()
+                clock[0] = 0.110  # 80ms step_period_ms
+                tl.finish(requests=12, verify_rows=48, accepted_tokens=0, free_kv_tokens=48000)
+
+                self.assertEqual(debug_log.call_count, 1)
+                self.assertEqual(debug_log.call_args.args[0], "decode_slow_step %s")
+                payload = json.loads(debug_log.call_args.args[1])
+                self.assertEqual(payload["rank"], 1)
+                self.assertEqual(payload["dominant_phase"], "init_reqs_ms")
+                self.assertAlmostEqual(payload["step_period_ms"], 80.0, places=1)
+                self.assertEqual(payload["free_kv_tokens"], 48000)
+
+                # PD slow handoff trace
+                handoff = profiler.PDDecodeHandoffTimeLog(rank=1)
+                self.assertFalse(
+                    handoff.maybe_log_slow_handoff(
+                        req_id=1, input_len=512, kv_pages=2, kv_alloc_wait_ms=0.2, nixl_trans_ms=100.0, decode_queue_wait_ms=35.0
+                    )
+                )
+                self.assertTrue(
+                    handoff.maybe_log_slow_handoff(
+                        req_id=2,
+                        input_len=131072,
+                        kv_pages=17,
+                        kv_alloc_wait_ms=0.5,
+                        nixl_trans_ms=800.0,
+                        decode_queue_wait_ms=40.0,
+                        out_of_order_att_state=True,
+                    )
+                )
+                self.assertEqual(debug_log.call_args.args[0], "pd_decode_slow_handoff %s")
+                hf_payload = json.loads(debug_log.call_args.args[1])
+                self.assertEqual(hf_payload["req_id"], 2)
+                self.assertTrue(hf_payload["out_of_order_att_state"])
 
 
 if __name__ == "__main__":

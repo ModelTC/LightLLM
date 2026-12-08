@@ -32,6 +32,16 @@ except Exception:
     _PyObject_GC_UnTrack = None
 
 _GC_PAUSE_LOGGER_INSTALLED = False
+_GC_RECENT_PAUSE_MS = 0.0
+
+
+def consume_gc_pause_ms() -> float:
+    """Return and reset accumulated Gen-2 GC pause duration (ms) since last call."""
+    global _GC_RECENT_PAUSE_MS
+    val = _GC_RECENT_PAUSE_MS
+    if val:
+        _GC_RECENT_PAUSE_MS = 0.0
+    return val
 
 
 def gc_untrack(obj: _T) -> _T:
@@ -165,8 +175,11 @@ def attach_gc_pause_logger(
         if phase == "start":
             gc_start[0] = time.perf_counter()
         elif phase == "stop" and gc_start[0] > 0.0:
+            global _GC_RECENT_PAUSE_MS
             elapsed_ms = (time.perf_counter() - gc_start[0]) * 1000.0
             gc_start[0] = 0.0
+            if gen >= 2:
+                _GC_RECENT_PAUSE_MS += elapsed_ms
             if debug_all or elapsed_ms >= warn_ms:
                 logger.warning(
                     "gc_gen2_pause process=%s rank=%s gen=%d elapsed_ms=%.2f collected=%s uncollectable=%s",

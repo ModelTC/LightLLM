@@ -100,10 +100,38 @@ class DecodeTimeLog(threading.local):
                 self.events[name] = torch.cuda.Event(enable_timing=True)
             self.events[name].record()
 
-    def finish(self, requests: int, verify_rows: int, accepted_tokens: int):
+    def finish(
+        self,
+        requests: int,
+        verify_rows: int,
+        accepted_tokens: int,
+        free_kv_tokens: Optional[int] = None,
+    ):
         now_perf = time.perf_counter()
         step_period_ms, global_steps = self._step_clock.record_step(now_perf)
+        from lightllm.utils.gc_utils import consume_gc_pause_ms
+
+        gc_pause_ms = consume_gc_pause_ms()
         if not self.active:
+            if (step_period_ms > 60.0 or gc_pause_ms > 15.0) and logger.isEnabledFor(10):
+                dom_phase, dom_ms = self._dominant_cpu_phase()
+                logger.debug(
+                    "decode_slow_step %s",
+                    json.dumps(
+                        {
+                            "rank": self.rank,
+                            "global_steps": global_steps,
+                            "step_period_ms": round(step_period_ms, 2),
+                            "dominant_phase": dom_phase,
+                            "dominant_ms": round(dom_ms, 2),
+                            "reqs": requests,
+                            "verify_rows": verify_rows,
+                            "free_kv_tokens": free_kv_tokens,
+                            "gc_pause_ms": round(gc_pause_ms, 2),
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
             self.cpu_phases.clear()
             return
         phases = ("target", "kv_commit", "draft")
@@ -127,6 +155,28 @@ class DecodeTimeLog(threading.local):
         sample["step_period_ms"] = step_period_ms
         for key in DECODE_CPU_PHASE_KEYS:
             sample[key] = self.cpu_phases.get(key, 0.0)
+        if (step_period_ms > 60.0 or sample["gpu_bubble_ms"] > 10.0 or gc_pause_ms > 15.0) and logger.isEnabledFor(10):
+            dom_phase, dom_ms = self._dominant_cpu_phase()
+            logger.debug(
+                "decode_slow_step %s",
+                json.dumps(
+                    {
+                        "rank": self.rank,
+                        "global_steps": global_steps,
+                        "step_period_ms": round(step_period_ms, 2),
+                        "gpu_round_ms": round(sample["gpu_round_ms"], 2),
+                        "gpu_bubble_ms": round(sample["gpu_bubble_ms"], 2),
+                        "dominant_phase": dom_phase,
+                        "dominant_ms": round(dom_ms, 2),
+                        "reqs": requests,
+                        "verify_rows": verify_rows,
+                        "accepted_tokens": accepted_tokens,
+                        "free_kv_tokens": free_kv_tokens,
+                        "gc_pause_ms": round(gc_pause_ms, 2),
+                    },
+                    separators=(",", ":"),
+                ),
+            )
         self.cpu_phases.clear()
         sample.update(requests=requests, verify_rows=verify_rows, accepted_tokens=accepted_tokens)
         self.samples.append(sample)
@@ -150,6 +200,17 @@ class DecodeTimeLog(threading.local):
         self.dspark_queue_decisions.clear()
         self.last_report = now
 
+    def _dominant_cpu_phase(self) -> tuple[str, float]:
+        best_k = "none"
+        best_v = 0.0
+        for key in DECODE_CPU_PHASE_KEYS:
+            if key == "queued_wait_ms":
+                continue
+            v = self.cpu_phases.get(key, 0.0)
+            if v > best_v:
+                best_k, best_v = key, v
+        return best_k, best_v
+
 
 class PDDecodeHandoffTimeLog:
     """Windowed pure-CPU logger for PD Decode KV-handoff phases (zero CUDA syncs)."""
@@ -171,6 +232,44 @@ class PDDecodeHandoffTimeLog:
 
     def record_decode_queue_wait(self, elapsed_ms: float) -> None:
         self._record("decode_queue_wait_ms", elapsed_ms)
+
+    def maybe_log_slow_handoff(
+        self,
+        *,
+        req_id: int,
+        input_len: int,
+        kv_pages: int,
+        kv_alloc_wait_ms: float,
+        nixl_trans_ms: float,
+        decode_queue_wait_ms: float,
+        out_of_order_att_state: bool = False,
+    ) -> bool:
+        if not logger.isEnabledFor(10):
+            return False
+        if not (
+            kv_alloc_wait_ms > 20.0
+            or decode_queue_wait_ms > 60.0
+            or out_of_order_att_state
+            or nixl_trans_ms > 5000.0
+        ):
+            return False
+        logger.debug(
+            "pd_decode_slow_handoff %s",
+            json.dumps(
+                {
+                    "rank": self.rank,
+                    "req_id": int(req_id),
+                    "input_len": int(input_len),
+                    "kv_pages": int(kv_pages),
+                    "kv_alloc_wait_ms": round(float(kv_alloc_wait_ms), 2),
+                    "nixl_trans_ms": round(float(nixl_trans_ms), 2),
+                    "decode_queue_wait_ms": round(float(decode_queue_wait_ms), 2),
+                    "out_of_order_att_state": bool(out_of_order_att_state),
+                },
+                separators=(",", ":"),
+            ),
+        )
+        return True
 
     def _record(self, key: str, elapsed_ms: float) -> None:
         val = max(0.0, float(elapsed_ms))

@@ -79,7 +79,9 @@ class PDDecodeNode(ChunkedPrefillBackend):
             self._normal_decode_node_gen_trans_tasks(req_obj=req_obj)
         if handoff_tl is not None:
             now = time.perf_counter()
-            handoff_tl.record_kv_alloc((now - t_alloc) * 1000.0)
+            alloc_ms = (now - t_alloc) * 1000.0
+            handoff_tl.record_kv_alloc(alloc_ms)
+            req_obj._pd_kv_alloc_ms = alloc_ms
             req_obj._pd_kv_enqueue_ts = now
 
     def _filter_not_ready_reqs(self, req_ids: List[int]) -> List[InferReq]:
@@ -113,7 +115,9 @@ class PDDecodeNode(ChunkedPrefillBackend):
                 enqueue_ts = getattr(req_obj, "_pd_kv_enqueue_ts", None)
                 if enqueue_ts is not None:
                     now = time.perf_counter()
-                    handoff_tl.record_nixl_trans((now - enqueue_ts) * 1000.0)
+                    nixl_ms = (now - enqueue_ts) * 1000.0
+                    handoff_tl.record_nixl_trans(nixl_ms)
+                    req_obj._pd_nixl_trans_ms = nixl_ms
                     req_obj._pd_kv_enqueue_ts = None
                     if req_obj.pd_task_failed_num == 0:
                         req_obj._pd_kv_ready_ts = now
