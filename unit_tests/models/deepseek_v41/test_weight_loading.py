@@ -11,7 +11,8 @@ from lightllm.models.deepseek_v41.model import DeepseekV41TpPartModel
 def test_ep_loader_skips_nonlocal_tensor_reads_and_keeps_shared_weights(tmp_path, monkeypatch):
     owner = FusedMoeWeight.__new__(FusedMoeWeight)
     owner.weight_prefix = "layers.0.ffn.experts"
-    owner.local_logic_expert_ids_list = [1, 3]
+    owner.expert_idx_to_local_idx = {1: 0, 3: 1}
+    owner._initial_redundant_expert_idx_to_local_idx = {}
     model = DeepseekV41TpPartModel.__new__(DeepseekV41TpPartModel)
     model.args = SimpleNamespace(enable_ep_moe=True)
     model.trans_layers_weight = [SimpleNamespace(experts=owner)]

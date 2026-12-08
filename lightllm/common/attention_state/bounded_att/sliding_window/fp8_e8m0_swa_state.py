@@ -33,6 +33,12 @@ class FP8E8M0SlidingWindowConfig:
     # 各 TP rank 完整复制 KV；仅 rank 0 写出共享 CPU/PD 区域。
     tp_rank: int = 0
     tp_world_size: int = 1
+    # 可选仅在大小页 / CPU 快照中保存前 N 个逻辑层（如 V4.1 YoCo 仅保存 encoder SWA 层）。
+    checkpoint_layer_count: int | None = None
+
+    @property
+    def effective_checkpoint_layer_count(self) -> int:
+        return len(self.logical_layer_ids) if self.checkpoint_layer_count is None else self.checkpoint_layer_count
 
     @property
     def kv_data_bytes(self) -> int:
@@ -57,6 +63,7 @@ class FP8E8M0SlidingWindowConfig:
         assert self.kv_dim > self.rope_dim >= 0 and (self.kv_dim - self.rope_dim) % 64 == 0
         assert self.logical_layer_ids and len(set(self.logical_layer_ids)) == len(self.logical_layer_ids)
         assert 0 <= self.tp_rank < self.tp_world_size
+        assert 0 <= self.effective_checkpoint_layer_count <= len(self.logical_layer_ids)
         assert self.get_packed_kv_bytes(self.page_token_size) % self.page_token_size == 0
 
 
@@ -108,7 +115,7 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
         pin_memory: bool = True,
     ) -> None:
         """大小页只保存时间有序 KV，不保存 ring padding 或 MTP 候选位置。"""
-        shape = (len(self.config.logical_layer_ids), self.config.window_size, self.config.kv_bytes)
+        shape = (self.config.effective_checkpoint_layer_count, self.config.window_size, self.config.kv_bytes)
         self.big_pages_pool = (
             WindowPagesPool(
                 size=big_page_capacity,
@@ -195,8 +202,8 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
     @deepcopy_result
     @lru_cache(maxsize=None)
     def get_cpu_transfer_regions(self) -> tuple[TransferRegion, ...]:
-        """CPU 快照保存完整近期窗口。"""
-        return self._get_transfer_regions()
+        """CPU 快照保存与大小页一致的近期窗口。"""
+        return self._get_transfer_regions(layer_count=self.config.effective_checkpoint_layer_count)
 
     def write_state_pages_to_cpu(
         self,
@@ -341,8 +348,9 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
         assert pool is not None, f"{page_kind} pages are disabled"
         return pool
 
-    def _get_transfer_regions(self) -> tuple[TransferRegion, ...]:
-        shape = (len(self.config.logical_layer_ids), self.config.window_size, self.config.kv_bytes)
+    def _get_transfer_regions(self, layer_count: int | None = None) -> tuple[TransferRegion, ...]:
+        layers = len(self.config.logical_layer_ids) if layer_count is None else layer_count
+        shape = (layers, self.config.window_size, self.config.kv_bytes)
         return (
             TransferRegion(
                 field="swa",
@@ -363,8 +371,11 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
         state_token_len: int,
         write: bool,
     ) -> None:
+        layer_count = external.shape[0]
+        if layer_count == 0:
+            return
         copy_swa_window(
-            local=self.swa_buffer[:, req_idx],
+            local=self.swa_buffer[:layer_count, req_idx],
             external=external,
             state_token_len=state_token_len,
             config=self.config,

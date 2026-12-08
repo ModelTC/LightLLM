@@ -5,7 +5,7 @@ from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_nor
 from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
 from lightllm.common.quantization.w8a8 import FP8w8a8B128TritonQuantizationMethod
 from .indexer import DeepseekV41IndexInfer
-from ..engram import apply_engram_to_streams
+from ..engram import apply_engram_to_streams, get_engram_prefill_prefetch_max_rows
 from ..infer_struct import DeepseekV41InferStateInfo
 from ..layer_weights.transformer_layer_weight import DeepseekV41TransformerLayerWeight
 from ..triton_kernel.attention import compress_and_normalize_kv_pairs, rotate_and_cache_compressed_kv
@@ -16,6 +16,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)
         self.is_kv_source = layer_num in network_config["kv_source_layer_ids"]
+        self.decoder_start_layer = max(network_config["kv_source_layer_ids"])
         self.next_engram = None
         self.engram_layer_index = (
             network_config["engram_layer_ids"].index(layer_num)
@@ -94,7 +95,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
                 layer_weight,
                 self.eps_,
                 infer_state.dist_group,
-                local_embedding=None if infer_state.is_prefill else infer_state.take_engram_embedding(),
+                local_embedding=infer_state.take_engram_embedding() if infer_state.engram_prefetch is not None else None,
                 text_token_mask=infer_state.input_ids < self.vocab_size if self.has_vision else None,
             ).flatten(1)
         x, res_mix, post_mix, attn_pre = shifted_hc_pre_norm(
@@ -138,7 +139,32 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
     def context_forward(
         self, input_embdings, infer_state: DeepseekV41InferStateInfo, layer_weight: DeepseekV41TransformerLayerWeight
     ):
+        if infer_state.skip_decoder and self.layer_num_ > self.decoder_start_layer:
+            return input_embdings
+        if infer_state.decoder_state is not None:
+            infer_state = infer_state.decoder_state
         x, residual, res_mix, post_mix, attn_pre = self._hc_attn_in(input_embdings, infer_state, layer_weight)
+        if self.is_kv_source:
+            self._write_global_kv(x, infer_state, layer_weight)
+        if self.layer_num_ == self.decoder_start_layer and not infer_state.return_all_prompt_logics:
+            if infer_state.skip_decoder:
+                return (
+                    x.new_empty((0, self.hc_mult * self.embed_dim_)),
+                    x.new_empty((0, self.hc_mult), dtype=torch.float32),
+                )
+            if infer_state.decoder_is_dummy:
+                infer_state = infer_state.init_dummy_decoder_state()
+                x = x[:1]
+                residual = residual[:1]
+                res_mix = res_mix[:1]
+                post_mix = post_mix[:1]
+                attn_pre = attn_pre[:1]
+        if (
+            self.next_engram is not None
+            and infer_state.engram_stream is not None
+            and infer_state.input_ids.shape[0] <= get_engram_prefill_prefetch_max_rows()
+        ):
+            infer_state.prefetch_engram(*self.next_engram)
         x = self.context_attention_forward(x, infer_state, layer_weight)
         x, residual, res_mix, post_mix, ffn_pre = self._hc_ffn_in(
             x, residual, res_mix, post_mix, attn_pre, layer_weight
@@ -160,7 +186,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         return self._hc_ffn_out(x, residual, res_mix, post_mix, ffn_pre)
 
     def _compress_and_index(self, q_lora, x, infer_state: DeepseekV41InferStateInfo, layer_weight):
-        if self.is_kv_source:
+        if self.is_kv_source and not infer_state.is_prefill:
             self._write_global_kv(x, infer_state, layer_weight)
         return self.index_infer.build_metadata(x, q_lora, infer_state, layer_weight)
 

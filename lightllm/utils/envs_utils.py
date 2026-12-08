@@ -409,3 +409,13 @@ def get_pd_long_prefix_affinity_max_age_seconds() -> int:
 @lru_cache(maxsize=None)
 def get_lightllm_url_pool_maxsize() -> int:
     return int(os.getenv("LIGHTLLM_URL_POOL_MAXSIZE", 512))
+
+
+def is_yoco_skip_intermediate_decoder_enabled() -> bool:
+    """Opt-in V4.1 YoCo decoder skip on intermediate chunked-prefill steps."""
+    return os.getenv("LIGHTLLM_YOCO_SKIP_INTERMEDIATE_DECODER", "0").strip().upper() in ("ON", "TRUE", "1")
+
+
+def is_yoco_encoder_only_swa_checkpoint_enabled() -> bool:
+    """Opt-in encoder-only SWA checkpoints for V4.1 (must match on P and D in PD mode)."""
+    return os.getenv("LIGHTLLM_YOCO_ENCODER_ONLY_SWA_CHECKPOINT", "0").strip().upper() in ("ON", "TRUE", "1")

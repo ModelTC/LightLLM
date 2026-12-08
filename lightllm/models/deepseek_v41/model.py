@@ -8,13 +8,14 @@ from transformers import PreTrainedTokenizerFast
 
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.models.deepseek_v4.config import create_swa_config
+from lightllm.common.basemodel.batch_objs import ModelMtpOutputCollector
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
 from lightllm.common.basemodel.triton_kernel.mhc import hc_contract
 from lightllm.models.deepseek_v4.model import DeepseekV4LayerHiddenCollector, DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.layer_weights.pre_and_post_layer_weight import DeepseekV4EmbeddingAndHeadWeight
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from .config import create_compressed_configs, create_compressor_configs
-from .engram import EngramHasher
+from .engram import EngramHasher, get_engram_prefill_prefetch_max_rows
 from .infer_struct import DeepseekV41InferStateInfo
 from .layer_infer.post_layer_infer import DeepseekV41PostLayerInfer
 from .layer_infer.transformer_layer_infer import DeepseekV41TransformerLayerInfer
@@ -41,6 +42,19 @@ class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
         # A layer's completed streams are the next layer's input; ignore the shifted pre-mix.
         streams = hidden[0] if isinstance(hidden, tuple) else hidden
         LayerHiddenCollector.add(self, layer_index, hc_contract(streams, self.model.config["hc_mult"]))
+
+    def finalize(self, infer_state):
+        if infer_state.is_prefill and (
+            getattr(infer_state, "skip_decoder", False) or getattr(infer_state, "decoder_is_dummy", False)
+        ):
+            total_dim = len(self.layer_ids) * self.model.config["hidden_size"]
+            if self.layer_hiddens:
+                empty = self.layer_hiddens[0].new_empty((0, total_dim))
+            else:
+                empty = infer_state.b_req_idx.new_empty((0, total_dim), dtype=self.model.data_type)
+            self.layer_hiddens.clear()
+            return ModelMtpOutputCollector(spec_hidden=empty)
+        return super().finalize(infer_state)
 
 
 class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
@@ -94,8 +108,24 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             create_sliding_window_state,
             create_window_compressor_state,
         )
+        from lightllm.utils.envs_utils import is_yoco_encoder_only_swa_checkpoint_enabled
 
-        swa_config = create_swa_config(model_config, model_logical_layer_ids, tp_rank, tp_world_size)
+        checkpoint_layer_count = None
+        kv_source_layer_ids = model_config.get("kv_source_layer_ids")
+        if (
+            kv_source_layer_ids
+            and 0 in model_logical_layer_ids
+            and not getattr(args, "enable_prompt_logprobs", False)
+            and is_yoco_encoder_only_swa_checkpoint_enabled()
+        ):
+            checkpoint_layer_count = max(kv_source_layer_ids)
+        swa_config = create_swa_config(
+            model_config,
+            model_logical_layer_ids,
+            tp_rank,
+            tp_world_size,
+            checkpoint_layer_count=checkpoint_layer_count,
+        )
         compressor_configs = create_compressor_configs(model_config, model_logical_layer_ids, tp_rank, tp_world_size)
         states = [
             create_sliding_window_state(
@@ -114,7 +144,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         if not self.args.enable_ep_moe or self.is_mtp_draft_model:
             return keys
         owners = {
-            layer.experts.weight_prefix: set(layer.experts.local_logic_expert_ids_list)
+            layer.experts.weight_prefix: set(layer.experts.get_hf_expert_ids())
             for layer in self.trans_layers_weight
         }
         local_keys = []
@@ -142,6 +172,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
 
     def _init_custom(self):
         self._init_to_get_rotary()
+        self._decoder_sync_tensor = torch.zeros(1, dtype=torch.int32, device="cpu")
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
         dist_group_manager.new_deepep_group(
@@ -177,6 +208,43 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             for (_, current), (index, following) in zip(order, order[1:]):
                 self.layers_infer[current].next_engram = (self.trans_layers_weight[following], index)
         super().init_runtime()
+
+    def _sync_prefill_has_decoder(self, local_has_decoder: bool) -> bool:
+        if self.args.dp > 1 and self.args.enable_ep_moe:
+            group = dist_group_manager.dp_control_group
+            if group is None:
+                return True
+            flag = getattr(self, "_decoder_sync_tensor", None)
+            if flag is None:
+                flag = torch.zeros(1, dtype=torch.int32, device="cpu")
+                self._decoder_sync_tensor = flag
+            flag[0] = int(local_has_decoder)
+            torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=group)
+            return bool(flag.item())
+        return local_has_decoder
+
+    def _create_inferstate(self, model_input, microbatch_index=0):
+        from lightllm.utils.envs_utils import is_yoco_skip_intermediate_decoder_enabled
+
+        infer_state = super()._create_inferstate(model_input, microbatch_index)
+        if infer_state.is_prefill and not self.is_mtp_draft_model and is_yoco_skip_intermediate_decoder_enabled():
+            infer_state.b_prefill_has_output_cpu = model_input.b_prefill_has_output_cpu
+            has_output = model_input.b_prefill_has_output_cpu
+            local_has_decoder = self.return_all_prompt_logics or has_output is None or any(has_output)
+            global_has_decoder = self._sync_prefill_has_decoder(local_has_decoder)
+            infer_state.skip_decoder = not global_has_decoder
+            infer_state.decoder_is_dummy = (not local_has_decoder) and global_has_decoder
+        return infer_state
+
+    def _context_forward(self, infer_state):
+        if (
+            not self.is_mtp_draft_model
+            and self.first_engram is not None
+            and infer_state.input_ids.shape[0] <= get_engram_prefill_prefetch_max_rows()
+        ):
+            infer_state.engram_stream = self.engram_stream
+            infer_state.prefetch_engram(*self.first_engram)
+        return super()._context_forward(infer_state)
 
     def _token_forward(self, infer_state):
         if not self.is_mtp_draft_model and self.first_engram is not None:

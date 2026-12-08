@@ -60,6 +60,7 @@ def create_swa_config(
     model_logical_layer_ids: tuple[int, ...],
     tp_rank: int = 0,
     tp_world_size: int = 1,
+    checkpoint_layer_count: int | None = None,
 ) -> FP8E8M0SlidingWindowConfig:
     return FP8E8M0SlidingWindowConfig(
         logical_layer_ids=model_logical_layer_ids,
@@ -68,6 +69,7 @@ def create_swa_config(
         rope_dim=model_config["qk_rope_head_dim"],
         tp_rank=tp_rank,
         tp_world_size=tp_world_size,
+        checkpoint_layer_count=checkpoint_layer_count,
     )
 
 

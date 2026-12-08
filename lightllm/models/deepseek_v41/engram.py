@@ -2,6 +2,7 @@
 
 import math
 import mmap
+import os
 from contextlib import nullcontext
 from filelock import FileLock
 import numpy as np
@@ -18,6 +19,18 @@ from lightllm.utils.dist_utils import get_dp_size
 from lightllm.utils.shm_utils import create_or_link_shm
 
 logger = init_logger(__name__)
+ENGRAM_PREFILL_CHUNK_ROWS = 2048
+ENGRAM_PREFILL_PREFETCH_MAX_ROWS = 8192
+
+
+def get_engram_prefill_prefetch_max_rows() -> int:
+    raw = os.getenv("LIGHTLLM_ENGRAM_PREFILL_PREFETCH_MAX_ROWS", "").strip()
+    if not raw:
+        return ENGRAM_PREFILL_PREFETCH_MAX_ROWS
+    value = int(raw)
+    if value < 0:
+        raise ValueError(f"LIGHTLLM_ENGRAM_PREFILL_PREFETCH_MAX_ROWS must be >= 0, got {raw!r}")
+    return value
 
 
 def _build_compressed_token_id_map(tokenizer):
