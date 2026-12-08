@@ -88,13 +88,15 @@ class Glm5NextTpPartModel(TpPartBaseModel):
             assert (
                 args.linear_att_hash_page_size % config["index_kpool"] == 0
             ), "GLM cache pages must align to index_kpool"
+            index_head_dim = config["index_head_dim"]
             states.append(
                 create_window_compressor_state(
                     config=WindowCompressorStateConfig(
                         logical_layer_ids=full_layers,
                         window_size=config["index_kpool"],
                         compress_stride=config["index_kpool"],
-                        candidate_dim=config["index_head_dim"],
+                        state_dim=2 * index_head_dim,
+                        gate_offset=index_head_dim,
                         target="indexer",
                         dtype=get_torch_dtype(args.data_type),
                         tp_rank=tp_rank,

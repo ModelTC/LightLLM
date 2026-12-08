@@ -226,8 +226,9 @@ def test_pd_state_page_covers_one_snapshot_without_transfer_metadata(
             logical_layer_ids=(1,),
             window_size=4,
             compress_stride=4,
+            state_dim=6,
+            gate_offset=3,
             target="indexer",
-            candidate_dim=3,
             dtype=torch.bfloat16,
         ),
         request_capacity=3,
@@ -246,8 +247,7 @@ def test_pd_state_page_covers_one_snapshot_without_transfer_metadata(
     tail_bytes = (
         len(tail.config.logical_layer_ids)
         * tail.config.window_size
-        * 2
-        * tail.config.candidate_dim
+        * tail.config.state_dim
         * tail.config.dtype.itemsize
     )
     manager = AttentionStateManager(request_capacity=3)
@@ -665,8 +665,9 @@ def test_hybrid_pd_capacity_covers_all_runtime_states_before_storage_allocation(
                 logical_layer_ids=(0,),
                 window_size=4,
                 compress_stride=4,
+                state_dim=2,
+                gate_offset=1,
                 target="indexer",
-                candidate_dim=1,
                 dtype=torch.float32,
             ),
             request_capacity=1,

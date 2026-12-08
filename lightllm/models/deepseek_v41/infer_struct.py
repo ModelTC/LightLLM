@@ -23,33 +23,29 @@ class PagedIndexerMetadata:
 class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
     def __init__(self):
         super().__init__()
-        self.engram_prefetch = None
         self.indexer_metadata: PagedIndexerMetadata | None = None
+        self.engram_prefetch = None
 
     def init_some_extra_state(self, model):
         self.indexer_metadata = None
         super().init_some_extra_state(model)
+        self._engram_prefetcher = model.engram_prefetch
+        self._engram_layers = model.config["engram_layer_ids"]
         self.v41_sparse_selection = None
         self.candidate_block_indices = None
-        self.engram_embedding_row_ids = model.engram_hasher.compute_embedding_row_ids(self)
+        self.engram_embedding_row_ids = model.engram_hasher.compute_embedding_row_ids(
+            self.input_ids,
+            self.mem_index,
+            self.position_ids,
+            self.dsv4_sparse_req_idx,
+            self.req_manager.req_to_token_indexs,
+        )
 
-    def prefetch_engram(self, layer_weight, index):
-        rows = self.engram_embedding_row_ids
-        stream = self.engram_stream
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            embedded = layer_weight.engram_embed_.gather_local(rows[:, index])
-            rows.record_stream(stream)
-            ready = stream.record_event()
-        self.engram_prefetch = embedded, ready
-
-    def take_engram_embedding(self):
-        embedded, ready = self.engram_prefetch
-        self.engram_prefetch = None
-        current = torch.cuda.current_stream()
-        current.wait_event(ready)
-        embedded.record_stream(current)
-        return embedded
+    def prepare_decode(self):
+        if self._engram_prefetcher is not None:
+            rows = self.engram_embedding_row_ids
+            layers = self._engram_layers
+            self.engram_prefetch = self._engram_prefetcher.start(lambda layer: rows[:, layers.index(layer)])
 
     def _init_swa_metadata(self, model):
         """Build causal sliding-window metadata for both text and image tokens."""

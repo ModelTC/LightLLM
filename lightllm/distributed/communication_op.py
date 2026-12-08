@@ -204,7 +204,7 @@ class DistributeGroupManager:
             num_max_tokens_per_rank=self.ll_num_tokens,
             hidden=self.ll_hidden,
             num_topk=num_experts_per_tok,
-            use_fp8_dispatch=True,
+            use_fp8_dispatch="none" not in expert_quant_method_names,
             allow_multiple_reduction=True,
         )
         self.ep_mega_moe_buffer = None

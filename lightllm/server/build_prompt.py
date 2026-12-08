@@ -13,6 +13,7 @@ def init_tokenizer(args, loaded_tokenizer):
     global tokenizer
 
     tokenizer = loaded_tokenizer
+    tokenizer_supports_force_thinking.cache_clear()
     chat_path = args.chat_template
     if chat_path is not None:
         with open(chat_path, "r", encoding="utf-8") as f:
@@ -142,7 +143,7 @@ def _normalize_multimodal_content_types(messages: list) -> None:
                 part["type"] = "audio"
 
 
-async def build_prompt(request, tools) -> str:
+async def build_prompt(request, tools) -> str | list[int]:
     # pydantic格式转成dict， 否则，当根据tokenizer_config.json拼template时，Jinja判断无法识别
     messages = [m.model_dump(by_alias=True, exclude_none=True) for m in request.messages]
     _normalize_tool_call_arguments(messages)

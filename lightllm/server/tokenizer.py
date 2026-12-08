@@ -128,6 +128,10 @@ def get_tokenizer(
         tokenizer = QWen3VLTokenizer(
             tokenizer=tokenizer, image_processor=processor.image_processor, model_cfg=model_cfg
         )
+    elif model_type in ("qwen4_moe", "qwen4_exp", "qwen4_moe_text", "qwen4_exp_text"):
+        from ..models.qwen4_moe.tokenizer import Qwen4MoeTokenizer
+
+        tokenizer = Qwen4MoeTokenizer(tokenizer=tokenizer, model_path=tokenizer_name, model_cfg=model_cfg)
     elif model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe"] and "vision_config" in model_cfg:
         from ..models.qwen3_5.model import QWen3_5Tokenizer
         from transformers import AutoImageProcessor

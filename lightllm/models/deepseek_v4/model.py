@@ -177,13 +177,15 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
                 else (("kv", config.head_dim),)
             )
             for target, head_dim in targets:
+                candidate_dim = head_dim * (2 if window_size > ratio else 1)
                 states.append(
                     create_window_compressor_state(
                         config=WindowCompressorStateConfig(
                             logical_layer_ids=layers,
                             window_size=window_size,
                             compress_stride=ratio,
-                            candidate_dim=head_dim * (2 if window_size > ratio else 1),
+                            state_dim=2 * candidate_dim,
+                            gate_offset=candidate_dim,
                             target=target,
                             tp_rank=tp_rank,
                             tp_world_size=tp_world_size,

@@ -27,7 +27,9 @@ class Qwen35TransformerLayerInfer(Qwen3NextTransformerLayerInfer):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         input = input.view(-1, self.embed_dim_)
         input = self._tpsp_allgather(input=input, infer_state=infer_state)
+        return self._project_qkv(input, infer_state, layer_weight)
 
+    def _project_qkv(self, input, infer_state, layer_weight):
         qkv_gate_out = layer_weight.qkvo_gate_proj.mm(input)
         qkv_out, o_gate = qkv_gate_out.split(
             [

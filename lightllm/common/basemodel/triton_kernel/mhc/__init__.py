@@ -34,7 +34,8 @@ fn: [M, K]，scale: [3]，base: [M] 为可学习参数。
    hc_head：DeepSeek-V4 使用可学习的 sigmoid 门控合并 streams，[T, K] -> [T, H]。
    head 后的最终 RMSNorm 由模型调用。
 
-hc_pre_norm / hc_post 仅支持 S = 4；hc_pre_norm 要求 bf16 激活和 fp32 fn。
+hc_pre_norm 和稠密 hc_post 支持 S = 4。hc_pre_norm 要求 bf16 激活和 fp32 fn。
+hc_post 的 residual_mix 为 None 时，各 stream 独立累加舍入后的门控更新。
 共享算子接入 LightLLM autotune：LIGHTLLM_TRITON_AUTOTUNE_LEVEL=1 在模型
 GENERAL warmup 阶段搜索配置，之后按 GPU、Triton 版本、hidden 和 tokens 复用缓存。
 搜索仅调整 launch / 分片配置及循环展开，保留 FP32 计算、BF16 舍入边界和 Sinkhorn 除法。

@@ -79,10 +79,28 @@ class GatedRMSNormWeight(RMSNormWeight):
         weight_name: str,
         data_type: torch.dtype,
         gate_type: str = "silu",
+        round_before_gate: bool = False,
     ):
         super().__init__(dim=dim, weight_name=weight_name, data_type=data_type)
         assert gate_type in ("silu", "sigmoid")
         self.gate_type = gate_type
+        self.round_before_gate = round_before_gate
+
+    def _native_forward(self, input, gate_value, eps, out=None, alloc_func=torch.empty):
+        values = input.float()
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
+        if self.round_before_gate:
+            normalized = normalized.to(input.dtype)
+        weighted = normalized * self.weight
+        gate = gate_value.reshape_as(input).float()
+        activation = gate.sigmoid()
+        if self.gate_type == "silu":
+            activation.mul_(gate)
+        result = (weighted * activation).to(input.dtype)
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
 
     def _triton_forward(
         self,
@@ -105,6 +123,7 @@ class GatedRMSNormWeight(RMSNormWeight):
             z=gate_value,
             out=out,
             gate_type=self.gate_type,
+            round_before_gate=self.round_before_gate,
         )
 
     def _cuda_forward(

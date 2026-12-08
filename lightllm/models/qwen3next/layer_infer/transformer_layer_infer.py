@@ -70,12 +70,15 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         input = input.view(-1, self.embed_dim_)
         return self._moe_ffn_edp(input=input, infer_state=infer_state, layer_weight=layer_weight)
 
+    def _shared_expert_gate(self, input, layer_weight):
+        return layer_weight.shared_expert_gate.mm(input)
+
     def _compute_shared_expert(
         self, input: torch.Tensor, infer_state: Qwen3NextInferStateInfo, layer_weight: Qwen3NextTransformerLayerWeight
     ):
         input = input.view(-1, self.embed_dim_)
         shared_expert_out = LlamaTransformerLayerInfer._ffn_tp(self, input, infer_state, layer_weight)
-        gate = layer_weight.shared_expert_gate.mm(input)
+        gate = self._shared_expert_gate(input, layer_weight)
         sigmoid_mul_(shared_expert_out, gate)
         return shared_expert_out
 
@@ -85,7 +88,7 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         hidden_states = input.view(-1, self.embed_dim_)
         num_tokens, hidden_dim = hidden_states.shape
         router_logits = layer_weight.moe_gate.mm(hidden_states)
-        shared_expert_gate = layer_weight.shared_expert_gate.mm(hidden_states)
+        shared_expert_gate = self._shared_expert_gate(hidden_states, layer_weight)
         layer_weight.experts.experts(
             hidden_states,
             router_logits=router_logits,
@@ -266,9 +269,7 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
 
         gdn_out = self._linear_post(core_attn_out, z, layer_weight)
 
-        if self.tp_world_size_ > 1:
-            all_reduce(gdn_out, op=dist.ReduceOp.SUM, group=infer_state.dist_group, async_op=False)
-        return gdn_out
+        return self._reduce_linear_output(gdn_out, infer_state)
 
     def token_attention_forward(
         self,
@@ -296,9 +297,12 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         )
         gdn_out = self._linear_post(core_attn_out, z, layer_weight)
 
+        return self._reduce_linear_output(gdn_out, infer_state)
+
+    def _reduce_linear_output(self, output, infer_state):
         if self.tp_world_size_ > 1:
-            all_reduce(gdn_out, op=dist.ReduceOp.SUM, group=infer_state.dist_group, async_op=False)
-        return gdn_out
+            all_reduce(output, op=dist.ReduceOp.SUM, group=infer_state.dist_group, async_op=False)
+        return output
 
     def _linear_in_proj(
         self,

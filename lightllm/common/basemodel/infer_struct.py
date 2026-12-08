@@ -141,6 +141,9 @@ class InferStateInfo:
             ) = gen_decode_params(self.b_seq_len)
             self.b_kv_start_loc = self.b1_cu_kv_seq_len[0:-1]
 
+    def prepare_decode(self):
+        """Prepare model metadata inside the decode forward and its CUDA Graph."""
+
     def init_att_state(self):
         if self.is_prefill:
             if self.prefill_att_state is not None:
