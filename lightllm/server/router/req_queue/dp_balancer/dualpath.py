@@ -1,0 +1,287 @@
+"""DualPath 2D Decode DP balancer (--dp_balancer dualpath).
+
+Simultaneously balances request count (GEMM/MoE batch size) and total KV cache
+length (FlashMLA attention latency & KV memory headroom) across local DP ranks:
+  - Long requests (>= running EMA KV length) route to the DP rank with smallest
+    total KV within bounded batch-size slack, preventing 256K-960K prompts from
+    piling onto one straggler GPU rank.
+  - Short requests (< running EMA KV length) route to the DP rank with lowest
+    request count and HIGHEST total KV (within safe KV capacity), equalizing
+    batch size while keeping low-KV ranks open for upcoming long prompts.
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+from lightllm.server.router.batch import Batch, Req
+from lightllm.server.router.req_queue.base_queue import BaseQueue
+
+from .base import DpBalancer
+from .cache_aware import (
+    DP_CACHE_AWARE_CACHE_THRESHOLD_ENV,
+    DP_CACHE_AWARE_REL_THRESHOLD_ENV,
+    DpCacheAwareBalancer,
+    DpCacheAwareConfig,
+    _read_pos_float_env,
+    _read_unit_float_env,
+)
+
+
+@dataclass(slots=True)
+class DpDualPathConfig:
+    """Configuration for DualPath 2D DP load balancing."""
+
+    initial_kv_mean: float = 32_768.0
+    kv_mean_ema_alpha: float = 0.005
+    long_req_bs_slack_min: int = 2
+    long_req_bs_slack_ratio: float = 0.15
+    short_req_bs_slack: int = 1
+    short_kv_safe_watermark: float = 0.88
+
+
+class DpDualPathBalancer(DpBalancer):
+    """2D DP balancer (DualPath heuristic): simultaneously balances request count and total KV tokens."""
+
+    def __init__(
+        self,
+        dp_size_in_node: int,
+        inner_queues: List[BaseQueue],
+        config: Optional[DpDualPathConfig] = None,
+    ) -> None:
+        super().__init__(dp_size_in_node, inner_queues)
+        self.config = config or DpDualPathConfig()
+        self.running_kv_mean: float = self.config.initial_kv_mean
+
+    def _collect_dp_state(self, current_batch: Optional[Batch]) -> Tuple[List[int], List[int], List[int], List[int]]:
+        req_count = [len(q.waiting_req_list) for q in self.inner_queues]
+        total_kv = [sum(max(1, req.input_len) for req in q.waiting_req_list) for q in self.inner_queues]
+        kv_cap = [int(getattr(q, "max_total_tokens", 0) or 0) for q in self.inner_queues]
+        free_req_slots = [
+            int(getattr(q, "running_max_req_size", 0) or 0) - req_count[i] for i, q in enumerate(self.inner_queues)
+        ]
+
+        if current_batch is not None:
+            for req in current_batch.reqs:
+                dp_index = req.sample_params.suggested_dp_index
+                if 0 <= dp_index < self.dp_size_in_node:
+                    req_count[dp_index] += 1
+                    cur_kv = max(req.input_len, int(getattr(req, "shm_cur_kv_len", 0) or 0))
+                    total_kv[dp_index] += max(1, cur_kv)
+                    free_req_slots[dp_index] -= 1
+
+        return req_count, total_kv, free_req_slots, kv_cap
+
+    def assign_reqs_to_dp(self, current_batch: Batch, reqs_waiting_for_dp_index: List[List[Req]]) -> None:
+        if not reqs_waiting_for_dp_index:
+            return
+
+        cfg = self.config
+        all_dp_indexes = list(range(self.dp_size_in_node))
+        req_count, total_kv, free_req_slots, kv_cap = self._collect_dp_state(current_batch)
+
+        for req_group in reqs_waiting_for_dp_index:
+            group_size = len(req_group)
+            group_kv = sum(max(1, req.input_len) for req in req_group)
+
+            threshold = self.running_kv_mean
+            self.running_kv_mean = (
+                (1.0 - cfg.kv_mean_ema_alpha) * self.running_kv_mean + cfg.kv_mean_ema_alpha * float(group_kv)
+            )
+
+            dp_indexes = [dp for dp in all_dp_indexes if free_req_slots[dp] >= group_size] or all_dp_indexes
+            min_req = min(req_count[dp] for dp in dp_indexes)
+
+            if group_kv >= threshold:
+                # Long request: choose rank with smallest total KV within bounded BS slack.
+                slack = max(cfg.long_req_bs_slack_min, int(cfg.long_req_bs_slack_ratio * max(min_req, 1)))
+                candidates = [dp for dp in dp_indexes if req_count[dp] <= min_req + slack] or dp_indexes
+                best_key = min((total_kv[dp], req_count[dp]) for dp in candidates)
+                tied = [dp for dp in candidates if (total_kv[dp], req_count[dp]) == best_key]
+            else:
+                # Short request (DualPath anti-correlation): choose rank with lowest concurrency
+                # and HIGHEST total KV (within safe KV headroom).
+                candidates = [
+                    dp
+                    for dp in dp_indexes
+                    if req_count[dp] <= min_req + cfg.short_req_bs_slack
+                    and (kv_cap[dp] <= 0 or (total_kv[dp] + group_kv) < cfg.short_kv_safe_watermark * kv_cap[dp])
+                ]
+                if not candidates:
+                    candidates = [dp for dp in dp_indexes if req_count[dp] == min_req] or dp_indexes
+                best_key = min((req_count[dp], -total_kv[dp]) for dp in candidates)
+                tied = [dp for dp in candidates if (req_count[dp], -total_kv[dp]) == best_key]
+
+            selected_dp_index = random.choice(tied)
+            for req in req_group:
+                req.sample_params.suggested_dp_index = selected_dp_index
+            self.inner_queues[selected_dp_index].extend(req_group)
+            req_count[selected_dp_index] += group_size
+            total_kv[selected_dp_index] += group_kv
+            free_req_slots[selected_dp_index] -= group_size
+
+        reqs_waiting_for_dp_index.clear()
+
+
+@dataclass(slots=True)
+class DpTieredCacheAwareConfig(DpCacheAwareConfig):
+    """Configuration for length-tiered cache-aware DP balancing."""
+
+    short_tier_max_tokens: int = 16_384
+    sla_short_max_tokens: int = 32_768
+    long_req_token_threshold: int = 65_536
+    cache_min_load_floor: float = 0.08
+    long_req_penalty_short: float = 2.5
+    long_req_penalty_sla_short: float = 1.8
+    short_lane_protect_mult: float = 5.0
+    short_lane_protect_bias_tokens: float = 262_144.0
+
+    @classmethod
+    def from_env(cls) -> "DpTieredCacheAwareConfig":
+        defaults = cls()
+        return cls(
+            cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, defaults.cache_threshold),
+            balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, defaults.balance_rel_threshold),
+        )
+
+
+class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
+    """Length-tiered cache-aware DP balancer for Prefill, delegating Decode to DualPath 2D."""
+
+    def __init__(
+        self,
+        dp_size_in_node: int,
+        inner_queues: List[BaseQueue],
+        run_mode: str,
+        config: Optional[DpTieredCacheAwareConfig] = None,
+    ) -> None:
+        self.tiered_config = config or DpTieredCacheAwareConfig.from_env()
+        super().__init__(dp_size_in_node, inner_queues, run_mode=run_mode, config=self.tiered_config)
+        self.decode_dualpath = DpDualPathBalancer(dp_size_in_node, inner_queues)
+        # Reserve ~1/6 of local DP ranks (at least 1 when dp >= 2, e.g., rank 0 on DP8)
+        # as a soft-protected short-request fast lane.
+        self.short_reserved_count = max(1, dp_size_in_node // 6) if dp_size_in_node >= 2 else 0
+        self.short_reserved_ranks = frozenset(range(self.short_reserved_count))
+
+    def assign_reqs_to_dp(self, current_batch: Batch, reqs_waiting_for_dp_index: List[List[Req]]) -> None:
+        if not reqs_waiting_for_dp_index:
+            return
+        if self.run_mode == "decode":
+            self.decode_dualpath.assign_reqs_to_dp(current_batch, reqs_waiting_for_dp_index)
+            return
+
+        cfg = self.tiered_config
+        all_dp_indexes = list(range(self.dp_size_in_node))
+
+        total_load_per_dp = [
+            sum(getattr(req, "_dp_cache_aware_est_uncached", req.input_len) for req in queue.waiting_req_list)
+            for queue in self.inner_queues
+        ]
+        long_reqs_per_dp = [
+            sum(
+                1
+                for req in queue.waiting_req_list
+                if getattr(req, "_dp_cache_aware_est_uncached", req.input_len) > cfg.long_req_token_threshold
+            )
+            for queue in self.inner_queues
+        ]
+        req_count_per_dp = [len(queue.waiting_req_list) for queue in self.inner_queues]
+        free_req_slots = [queue.running_max_req_size - len(queue.waiting_req_list) for queue in self.inner_queues]
+
+        if current_batch is not None:
+            for req in current_batch.reqs:
+                dp_index = req.sample_params.suggested_dp_index
+                cur_kv = int(getattr(req, "shm_cur_kv_len", 0) or 0)
+                rem = max(0, req.input_len - cur_kv)
+                if cur_kv == 0:
+                    rem = min(rem, getattr(req, "_dp_cache_aware_est_uncached", rem))
+                total_load_per_dp[dp_index] += rem
+                req_count_per_dp[dp_index] += 1
+                free_req_slots[dp_index] -= 1
+                if rem > cfg.long_req_token_threshold:
+                    long_reqs_per_dp[dp_index] += 1
+
+        for req_group in reqs_waiting_for_dp_index:
+            first_req = req_group[0]
+            group_size = len(req_group)
+            group_load = sum(max(1, req.input_len) for req in req_group)
+            prompt_tokens = max(1, first_req.input_len)
+
+            dp_indexes = [dp for dp in all_dp_indexes if free_req_slots[dp] >= group_size] or all_dp_indexes
+
+            linked_prompt_ids = False
+            if not hasattr(first_req, "shm_prompt_ids"):
+                first_req.link_prompt_ids_shm_array()
+                linked_prompt_ids = True
+            try:
+                prefix_hashes = self.prefix_cache.hash_prefixes(first_req.get_prompt_ids_numpy())
+            finally:
+                if linked_prompt_ids:
+                    first_req.shm_prompt_ids.detach_shm()
+                    del first_req.shm_prompt_ids
+
+            cache_dp_index: Optional[int] = None
+            matched_token_count = 0
+            match_rate = 0.0
+            if not first_req.sample_params.disable_prompt_cache:
+                matched_dp_index, matched_token_count = self.prefix_cache.match(prefix_hashes)
+                match_rate = matched_token_count / prompt_tokens if prompt_tokens else 0.0
+                if match_rate > cfg.cache_threshold and matched_dp_index in dp_indexes:
+                    cache_dp_index = matched_dp_index
+
+            eff_cache_load = max(1, int(round(group_load * max(cfg.cache_min_load_floor, 1.0 - match_rate))))
+
+            best_score: Optional[Tuple[float, int]] = None
+            tied_dps: List[int] = []
+            for dp in dp_indexes:
+                is_cache_hit = cache_dp_index is not None and dp == cache_dp_index
+                work = float(eff_cache_load if is_cache_hit else group_load)
+                projected = float(total_load_per_dp[dp]) + work
+
+                if prompt_tokens < cfg.short_tier_max_tokens:
+                    if long_reqs_per_dp[dp] > 0:
+                        projected *= cfg.long_req_penalty_short
+                    elif dp not in self.short_reserved_ranks:
+                        projected *= 1.15
+                elif prompt_tokens <= cfg.sla_short_max_tokens:
+                    if long_reqs_per_dp[dp] > 0:
+                        projected *= cfg.long_req_penalty_sla_short
+                else:
+                    if dp in self.short_reserved_ranks and work > cfg.sla_short_max_tokens:
+                        projected = projected * cfg.short_lane_protect_mult + cfg.short_lane_protect_bias_tokens
+
+                if is_cache_hit:
+                    projected /= max(1.0, cfg.balance_rel_threshold)
+
+                score = (projected, req_count_per_dp[dp])
+                if best_score is None or score < best_score:
+                    best_score = score
+                    tied_dps = [dp]
+                elif score == best_score:
+                    tied_dps.append(dp)
+
+            selected_dp_index = random.choice(tied_dps)
+            selected_is_cache = selected_dp_index == cache_dp_index
+            eff_factor = max(cfg.cache_min_load_floor, 1.0 - match_rate) if selected_is_cache else 1.0
+            for req in req_group:
+                req.sample_params.suggested_dp_index = selected_dp_index
+                req._dp_cache_aware_est_uncached = (
+                    max(1, int(round(max(1, req.input_len) * eff_factor))) if selected_is_cache else max(1, req.input_len)
+                )
+            self.inner_queues[selected_dp_index].extend(req_group)
+
+            assigned_load = eff_cache_load if selected_is_cache else group_load
+            total_load_per_dp[selected_dp_index] += assigned_load
+            req_count_per_dp[selected_dp_index] += group_size
+            free_req_slots[selected_dp_index] -= group_size
+            if assigned_load > cfg.long_req_token_threshold:
+                long_reqs_per_dp[selected_dp_index] += 1
+
+            insert_start_index = 0
+            if cache_dp_index == selected_dp_index:
+                insert_start_index = (matched_token_count + cfg.block_size - 1) // cfg.block_size
+            self.prefix_cache.insert(prefix_hashes, selected_dp_index, start_index=insert_start_index)
+
+        reqs_waiting_for_dp_index.clear()

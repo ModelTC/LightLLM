@@ -1,0 +1,224 @@
+"""CPU-runnable unittest suite for intra-node DpCacheAwareBalancer uncached-cost routing & PrefillTimeLog."""
+
+from __future__ import annotations
+
+import os
+import random
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from lightllm.server.router.req_queue.dp_balancer.cache_aware import (
+    DP_CACHE_AWARE_CACHE_THRESHOLD_ENV,
+    DP_CACHE_AWARE_REL_THRESHOLD_ENV,
+    DP_CACHE_AWARE_UNCACHED_COST_ENV,
+    DpCacheAwareBalancer,
+    DpCacheAwareConfig,
+)
+from lightllm.utils.profiler import PrefillTimeLog
+
+
+class _FakeQueue:
+    def __init__(self, running_max_req_size: int = 64):
+        self.running_max_req_size = running_max_req_size
+        self.waiting_req_list = []
+
+    def extend(self, req_group):
+        self.waiting_req_list.extend(req_group)
+
+
+class _FakeReq:
+    def __init__(self, prompt_ids: np.ndarray, *, disable_prompt_cache: bool = False, shm_cur_kv_len: int = 0):
+        self._prompt_ids = np.asarray(prompt_ids, dtype=np.int64)
+        self.input_len = int(len(self._prompt_ids))
+        self.shm_cur_kv_len = int(shm_cur_kv_len)
+        self.shm_prompt_ids = True  # Prevent shm attach/detach in unit tests.
+        self.sample_params = SimpleNamespace(
+            suggested_dp_index=-1,
+            disable_prompt_cache=disable_prompt_cache,
+        )
+
+    def get_prompt_ids_numpy(self):
+        return self._prompt_ids
+
+
+class _FakeBatch:
+    def __init__(self, reqs):
+        self.reqs = list(reqs)
+
+
+class TestDpCacheAwareUncachedCost(unittest.TestCase):
+    def setUp(self):
+        self._orig_env = {
+            k: os.environ.get(k)
+            for k in (
+                DP_CACHE_AWARE_UNCACHED_COST_ENV,
+                DP_CACHE_AWARE_REL_THRESHOLD_ENV,
+                DP_CACHE_AWARE_CACHE_THRESHOLD_ENV,
+            )
+        }
+        for k in self._orig_env:
+            os.environ.pop(k, None)
+        self.addCleanup(self._restore_env)
+        random.seed(0)
+
+    def _restore_env(self):
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _make_balancer(self, dp_size: int = 8, *, use_uncached_cost: bool = False, rel_threshold: float = 1.8):
+        queues = [_FakeQueue() for _ in range(dp_size)]
+        cfg = DpCacheAwareConfig(
+            cache_threshold=0.5,
+            balance_rel_threshold=rel_threshold,
+            block_size=256,
+            use_uncached_cost=use_uncached_cost,
+        )
+        return DpCacheAwareBalancer(dp_size, queues, run_mode="prefill", config=cfg), queues
+
+    def test_env_defaults_and_validation(self):
+        queues = [_FakeQueue() for _ in range(4)]
+        bal = DpCacheAwareBalancer(4, queues, run_mode="prefill")
+        self.assertFalse(bal.config.use_uncached_cost)
+        self.assertAlmostEqual(bal.config.balance_rel_threshold, 1.8)
+        self.assertAlmostEqual(bal.config.cache_threshold, 0.5)
+
+        os.environ[DP_CACHE_AWARE_UNCACHED_COST_ENV] = "1"
+        os.environ[DP_CACHE_AWARE_REL_THRESHOLD_ENV] = "2.2"
+        os.environ[DP_CACHE_AWARE_CACHE_THRESHOLD_ENV] = "0.4"
+        bal2 = DpCacheAwareBalancer(4, queues, run_mode="prefill")
+        self.assertTrue(bal2.config.use_uncached_cost)
+        self.assertAlmostEqual(bal2.config.balance_rel_threshold, 2.2)
+        self.assertAlmostEqual(bal2.config.cache_threshold, 0.4)
+
+        os.environ[DP_CACHE_AWARE_UNCACHED_COST_ENV] = "maybe"
+        with self.assertRaises(ValueError):
+            DpCacheAwareBalancer(4, queues, run_mode="prefill")
+
+        os.environ[DP_CACHE_AWARE_UNCACHED_COST_ENV] = "1"
+        os.environ[DP_CACHE_AWARE_REL_THRESHOLD_ENV] = "0"
+        with self.assertRaises(ValueError):
+            DpCacheAwareBalancer(4, queues, run_mode="prefill")
+
+        os.environ[DP_CACHE_AWARE_REL_THRESHOLD_ENV] = "1.8"
+        os.environ[DP_CACHE_AWARE_CACHE_THRESHOLD_ENV] = "1.5"
+        with self.assertRaises(ValueError):
+            DpCacheAwareBalancer(4, queues, run_mode="prefill")
+
+    def test_high_hit_stays_sticky_even_with_idle_ranks_when_enabled(self):
+        prefix = np.arange(1, 50_001, dtype=np.int64)
+        follow = np.concatenate([prefix[:48_000], np.arange(900_001, 902_001, dtype=np.int64)])
+
+        # Enabled: rank 2 has 4K queued load, ranks 0,1,3..7 are idle.
+        # 50K prompt with 96% hit (2K uncached) -> cache_proj=6K <= 50K*1.8=90K -> stays on rank 2!
+        bal_on, queues_on = self._make_balancer(8, use_uncached_cost=True)
+        bal_on.prefix_cache.insert(bal_on.prefix_cache.hash_prefixes(prefix), dp_index=2)
+        busy_req = _FakeReq(np.arange(700_001, 704_001, dtype=np.int64))
+        queues_on[2].extend([busy_req])
+
+        req_on = _FakeReq(follow)
+        bal_on.assign_reqs_to_dp(None, [[req_on]])
+        self.assertEqual(req_on.sample_params.suggested_dp_index, 2)
+        # Cached hit = 47,872 (187*256), uncached = 50,000 - 47,872 = 2,128.
+        self.assertLess(req_on._dp_cache_aware_est_uncached, 2500)
+
+        # Default OFF: original idle-rank branch dumps it off rank 2 onto an idle rank!
+        bal_off, queues_off = self._make_balancer(8, use_uncached_cost=False)
+        bal_off.prefix_cache.insert(bal_off.prefix_cache.hash_prefixes(prefix), dp_index=2)
+        queues_off[2].extend([_FakeReq(np.arange(700_001, 704_001, dtype=np.int64))])
+
+        req_off = _FakeReq(follow)
+        bal_off.assign_reqs_to_dp(None, [[req_off]])
+        self.assertNotEqual(req_off.sample_params.suggested_dp_index, 2)
+        self.assertFalse(hasattr(req_off, "_dp_cache_aware_est_uncached"))
+
+    def test_overloaded_cache_rank_still_spills_to_idle_rank(self):
+        bal, queues = self._make_balancer(4, use_uncached_cost=True, rel_threshold=1.8)
+
+        # Case 1: Short 2K prompt (60% cached -> ~800 unc) on congested rank 1 (16K load) spills to idle rank.
+        short_prefix = np.arange(1, 2_049, dtype=np.int64)
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(short_prefix), dp_index=1)
+        queues[1].extend([_FakeReq(np.arange(10_000, 26_000, dtype=np.int64))])  # 16K load
+        short_req = _FakeReq(np.concatenate([short_prefix[:1_280], np.arange(50_000, 50_768, dtype=np.int64)]))
+        bal.assign_reqs_to_dp(None, [[short_req]])
+        self.assertNotEqual(short_req.sample_params.suggested_dp_index, 1)
+
+        # Case 2: Large 100K prompt (95% cached -> ~5K unc) when rank 0 has 200K real uncached load spills to idle rank.
+        bal2, queues2 = self._make_balancer(4, use_uncached_cost=True, rel_threshold=1.8)
+        big_prefix = np.arange(1, 100_001, dtype=np.int64)
+        bal2.prefix_cache.insert(bal2.prefix_cache.hash_prefixes(big_prefix), dp_index=0)
+        queues2[0].extend([_FakeReq(np.arange(200_000, 400_000, dtype=np.int64))])  # 200K real load
+        big_req = _FakeReq(np.concatenate([big_prefix[:95_000], np.arange(800_000, 805_000, dtype=np.int64)]))
+        bal2.assign_reqs_to_dp(None, [[big_req]])
+        self.assertNotEqual(big_req.sample_params.suggested_dp_index, 0)
+
+    def test_waiting_and_inflight_loads_use_uncached_estimate(self):
+        bal, queues = self._make_balancer(2, use_uncached_cost=True)
+        # Rank 0 has two 100K 95%-cached reqs queued (real uncached = 5K each -> 10K total).
+        prefix = np.arange(1, 100_001, dtype=np.int64)
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(prefix), dp_index=0)
+        # Rank 1 has one 60K uncached req in current_batch (real uncached = 60K).
+        r1 = _FakeReq(np.arange(300_000, 360_000, dtype=np.int64), shm_cur_kv_len=0)
+        r1.sample_params.suggested_dp_index = 1
+        cur_batch = _FakeBatch([r1])
+
+        follow = np.concatenate([prefix[:95_000], np.arange(900_000, 905_000, dtype=np.int64)])
+        c1, c2 = _FakeReq(follow), _FakeReq(follow)
+        bal.assign_reqs_to_dp(cur_batch, [[c1], [c2]])
+        self.assertEqual(c1.sample_params.suggested_dp_index, 0)
+        self.assertEqual(c2.sample_params.suggested_dp_index, 0)
+
+        # Next completely uncached 10K prompt sees rank 0 load ~10K vs rank 1 load 60K -> picks rank 0!
+        new_uncached = _FakeReq(np.arange(500_000, 510_000, dtype=np.int64))
+        bal.assign_reqs_to_dp(cur_batch, [[new_uncached]])
+        self.assertEqual(new_uncached.sample_params.suggested_dp_index, 0)
+
+    def test_prefill_timelog_aggregation_and_unready_event_safety(self):
+        with self.assertRaises(ValueError):
+            PrefillTimeLog(every=0, rank=0)
+
+        # Non-rank-0 never emits a report.
+        tl_r1 = PrefillTimeLog(every=1, rank=1, dp_size=8)
+        tl_r1.begin(local_tokens=4096)
+        self.assertIsNone(tl_r1.finish(requests=2, skip_decoder=True))
+
+        # Rank-0 aggregates wall/gap/kv_trans/dp_toks/skip_decoder accurately.
+        tl = PrefillTimeLog(every=2, rank=0, dp_size=4)
+        tl.record_kv_trans(12.5)
+        tl.begin(local_tokens=8000)
+        tl._cur_dp_toks = [8000, 4000, 4000, 0]  # mean=4000, max=8000, imbalance=2.0
+        self.assertIsNone(tl.finish(requests=3, skip_decoder=True))
+
+        tl.begin(local_tokens=6000)
+        tl._cur_dp_toks = [6000, 6000, 6000, 6000]  # mean=6000, max=6000, imbalance=1.0
+        # Simulate an unready CUDA event (e.g., empty rank 0 skipping sync_event.synchronize()).
+        class _UnreadyEvent:
+            def elapsed_time(self, _other):
+                raise RuntimeError("Both events must be completed before calculating elapsed time")
+
+        tl._cur_events = {"round_start": _UnreadyEvent(), "round_end": _UnreadyEvent()}
+        with patch("lightllm.utils.profiler.logger.info") as mock_log:
+            report = tl.finish(requests=5, skip_decoder=False)
+        self.assertIsNotNone(report)
+        self.assertEqual(report["steps"], 2)
+        self.assertEqual(report["window"], 2)
+        self.assertIsNone(report["gpu_ms"])
+        self.assertAlmostEqual(report["kv_trans_ms"], 6.25)
+        self.assertEqual(report["kv_trans_hits"], 1)
+        self.assertAlmostEqual(report["dp_toks_mean"], 5000.0)
+        self.assertAlmostEqual(report["dp_toks_max"], 7000.0)
+        self.assertAlmostEqual(report["dp_imbalance"], 1.5)
+        self.assertEqual(report["dp_toks_last"], [6000, 6000, 6000, 6000])
+        self.assertAlmostEqual(report["reqs_mean"], 4.0)
+        self.assertAlmostEqual(report["skip_decoder_pct"], 50.0)
+        self.assertEqual(tl.samples, [])
+        mock_log.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

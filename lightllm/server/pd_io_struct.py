@@ -104,6 +104,8 @@ class PD_Client_Obj:
     dispatched_prompt_chars: int = 0
     # 当前派发到该节点且尚未产出首 token 的请求数。
     dispatched_req_num: int = 0
+    # length-tiered 选点用：当前派发到该节点且尚未产出首 token 的长请求数。
+    dispatched_long_req_num: int = 0
 
     dp_index: Optional[int] = None
     # connection_id -> 该 httpserver worker 到本 Master 的存活 websocket。断开后从这里 pop 掉。

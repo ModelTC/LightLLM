@@ -11,21 +11,20 @@ PD Master 的 cache-aware prefill 选点策略。
   - 树中的 prefill_node 对应 worker.connection_key，可区分同一服务的不同 DP 连接；
   - prompt 会按 sample_stride 抽稀后再插入/匹配，降低树的深度与内存；
   - 根据推理侧返回的平均 prompt cache 命中率，动态调整 cache 亲和与负载均衡的权重；
-  - 长且高匹配的前缀按未缓存后缀估算新增工作量，在负载阈值内保留缓存亲和；
-  - 其余请求优先使用空闲节点；所有节点都忙时，用 dispatched_prompt_chars 做负载均衡。
+  - 优先使用 dispatched_req_num 为 0 的空闲节点，避免 GPU 闲置；
+  - 所有节点都忙时，用 worker.dispatched_prompt_chars 做负载均衡。
 
 选点流程见 CacheAwarePolicy.select_worker。
 """
 
 from __future__ import annotations
 
+import os
 import random
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Optional
 
 from lightllm.server.pd_io_struct import PD_Client_Obj
-from lightllm.utils.envs_utils import get_pd_long_prefix_affinity_max_age_seconds
 from lightllm.utils.log_utils import init_logger
 
 from .pd_selector import PDSelectionExtraInfo
@@ -56,10 +55,50 @@ class CacheAwareConfig:
     evict_node_batch: int = 10_000
     # 每隔 sample_stride 个字符抽 1 个作为前缀树 key，降低匹配开销与内存。
     sample_stride: int = 512
-    # 达到长度、命中率和记录新鲜度门槛的历史前缀可以优先于空闲节点，但仍受 balance_rel_threshold 限制。
-    long_prefix_min_chars: int = 65536
-    long_prefix_min_hit_rate: float = 0.8
-    long_prefix_max_age_seconds: int = field(default_factory=get_pd_long_prefix_affinity_max_age_seconds)
+    # Opt-in uncached-work-aware routing (LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST=1):
+    # compares projected uncached work (queue + uncached_req) vs cold work (cold_queue + full_req)
+    # without unconditionally bouncing warm cache hits onto idle cold P nodes.
+    uncached_cost_routing: bool = False
+
+
+def build_cache_aware_config_from_env() -> CacheAwareConfig:
+    """Create CacheAwareConfig, honoring optional env overrides."""
+    kwargs = {}
+    max_node_count_raw = os.getenv("LIGHTLLM_PD_CACHE_TREE_MAX_NODES", "").strip()
+    if max_node_count_raw:
+        max_node_count = int(max_node_count_raw)
+        if max_node_count < 0:
+            raise ValueError(f"LIGHTLLM_PD_CACHE_TREE_MAX_NODES must be >= 0, got {max_node_count_raw!r}")
+        kwargs["max_node_count"] = max_node_count
+    evict_batch_raw = os.getenv("LIGHTLLM_PD_CACHE_TREE_EVICT_BATCH", "").strip()
+    if evict_batch_raw:
+        evict_batch = int(evict_batch_raw)
+        if evict_batch < 1:
+            raise ValueError(f"LIGHTLLM_PD_CACHE_TREE_EVICT_BATCH must be >= 1, got {evict_batch_raw!r}")
+        kwargs["evict_node_batch"] = evict_batch
+
+    uncached_cost = os.getenv("LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST") == "1"
+    if not uncached_cost:
+        return CacheAwareConfig(**kwargs)
+    cache_threshold = float(os.getenv("LIGHTLLM_PD_CACHE_AWARE_THRESHOLD", "0.25"))
+    rel_threshold = float(os.getenv("LIGHTLLM_PD_CACHE_AWARE_REL_THRESHOLD", "2.5"))
+    min_rel_raw = os.getenv("LIGHTLLM_PD_CACHE_AWARE_MIN_REL_THRESHOLD", "").strip()
+    # Pin min_balance_rel_threshold to rel_threshold by default so BalanceRelThresholdController
+    # cannot ratchet an explicit uncached-cost threshold down toward 1.0 over long runs.
+    min_rel_threshold = float(min_rel_raw) if min_rel_raw else rel_threshold
+    if min_rel_threshold < 1.0 or min_rel_threshold > rel_threshold:
+        raise ValueError(
+            f"LIGHTLLM_PD_CACHE_AWARE_MIN_REL_THRESHOLD must be in [1.0, {rel_threshold}], got {min_rel_threshold}"
+        )
+    max_rel_threshold = max(3.0, rel_threshold)
+    return CacheAwareConfig(
+        cache_threshold=cache_threshold,
+        balance_rel_threshold=rel_threshold,
+        min_balance_rel_threshold=min_rel_threshold,
+        max_balance_rel_threshold=max_rel_threshold,
+        uncached_cost_routing=True,
+        **kwargs,
+    )
 
 
 class BalanceRelThresholdController:
@@ -117,7 +156,7 @@ class CacheAwarePolicy:
         self.balance_rel_threshold_controller = BalanceRelThresholdController()
 
     async def select_worker(
-        self, workers: List[PD_Client_Obj], request_text: str
+        self, workers: List[PD_Client_Obj], request_text: str, loads=None
     ) -> tuple[Optional[PD_Client_Obj], PDSelectionExtraInfo]:
         """
         为一次请求选择 prefill worker。
@@ -134,9 +173,9 @@ class CacheAwarePolicy:
           2) 对 request_text 做前缀匹配，计算
              match_rate = matched_char_count / input_char_count；
           3) match_rate > cache_threshold 且命中 prefill_node 仍在线 -> 得到 cache 命中节点；
-          4) 命中长且高匹配前缀时，按未缓存后缀估算缓存节点的新增工作量；
-             其余请求优先选择空闲节点，多个节点空闲时优先选择 cache 命中节点；
-          5) cache 命中节点的预计负载未超过阈值 -> 选择 cache 命中节点；
+          4) 存在 dispatched_req_num 为 0 的空闲节点 -> 强制从空闲节点中选择；
+             多个节点空闲时优先选择 cache 命中节点；
+          5) cache 命中节点负载未严重高于最空闲节点 -> 选择 cache 命中节点；
           6) 未命中或负载严重失衡 -> 选择最空闲节点；
         """
         if not workers:
@@ -144,46 +183,45 @@ class CacheAwarePolicy:
         if len(request_text) <= 1:
             raise ValueError(f"request_text length must be > 1, got {len(request_text)}")
 
+        if loads is None:
+            loads = {
+                worker.connection_key: (worker.dispatched_req_num, worker.dispatched_prompt_chars) for worker in workers
+            }
         cache_worker, cache_match = await self._get_cache_worker(workers, request_text)
-        request_load = len(request_text)
-        matched_chars = min(request_load, max(0, cache_match.matched_char_count))
-        cache_age_seconds = None
-        if cache_match.last_insert_time is not None:
-            cache_age_seconds = max(0.0, time.monotonic() - cache_match.last_insert_time)
-        long_prefix_match = (
-            cache_worker is not None
-            and matched_chars >= self.config.long_prefix_min_chars
-            and matched_chars / request_load >= self.config.long_prefix_min_hit_rate
-            and cache_age_seconds is not None
-            and cache_age_seconds <= self.config.long_prefix_max_age_seconds
-        )
 
-        # 长前缀允许与空闲节点比较预计负载；历史位置仅是缓存提示，不保证 KV 仍驻留。
-        if cache_worker is not None and cache_worker.dispatched_req_num == 0:
-            idle_worker = cache_worker
-        elif long_prefix_match:
-            idle_worker = None
-        else:
-            idle_worker = self._select_idle_worker(workers)
-        if idle_worker is not None:
-            selected_worker = idle_worker
-        else:
-            # 长前缀只把缓存节点这次的新增量算成未命中后缀；普通请求两边都是整段 prompt。
-            cache_new_chars = request_load if not long_prefix_match else max(1, request_load - matched_chars)
-            selected_worker = self._select_worker_by_cache_and_load(
-                workers=workers,
-                cache_worker=cache_worker,
-                request_load=request_load,
-                cache_new_chars=cache_new_chars,
+        if self.config.uncached_cost_routing:
+            match_rate = (
+                0.0
+                if cache_match.input_char_count == 0
+                else cache_match.matched_char_count / cache_match.input_char_count
             )
+            selected_worker = self._select_worker_by_uncached_cost(
+                workers, cache_worker, len(request_text), match_rate, loads
+            )
+        else:
+            # ---- 1. 空闲优先：避免有可用 GPU 闲置 ----
+            if cache_worker is not None and loads[cache_worker.connection_key][0] == 0:
+                idle_worker = cache_worker
+            else:
+                idle_worker = self._select_idle_worker(workers, loads)
+            if idle_worker is not None:
+                selected_worker = idle_worker
+            else:
+                # ---- 2. 所有节点都忙时，在 cache 亲和与负载均衡之间权衡 ----
+                selected_worker = self._select_worker_by_cache_and_load(workers, cache_worker, len(request_text), loads)
 
         selection_extra_info = PDSelectionExtraInfo()
-        if cache_match.prefill_node == selected_worker.connection_key and cache_match.input_char_count != 0:
+        if self._matches_worker(cache_match, selected_worker) and cache_match.input_char_count != 0:
             selection_extra_info = PDSelectionExtraInfo(
                 estimated_cache_hit_rate=cache_match.matched_char_count / cache_match.input_char_count,
                 cache_last_insert_time=cache_match.last_insert_time,
             )
         return selected_worker, selection_extra_info
+
+    @staticmethod
+    def _matches_worker(result, worker: PD_Client_Obj) -> bool:
+        epoch = getattr(result, "prefill_node_epoch", None)
+        return result.prefill_node == worker.connection_key and (epoch is None or epoch == worker.node_id)
 
     def record_prompt_cache_hit_rate(self, cache_hit_rate: float) -> None:
         """记录推理侧上报的真实 cache 命中率，并更新动态负载阈值。"""
@@ -212,13 +250,13 @@ class CacheAwarePolicy:
             return None, result
 
         for worker in workers:
-            if worker.connection_key == result.prefill_node:
+            if self._matches_worker(result, worker):
                 return worker, result
         return None, result
 
-    def _select_idle_worker(self, workers: List[PD_Client_Obj]) -> Optional[PD_Client_Obj]:
+    def _select_idle_worker(self, workers: List[PD_Client_Obj], loads) -> Optional[PD_Client_Obj]:
         """随机返回一个空闲节点。"""
-        idle_workers = [worker for worker in workers if worker.dispatched_req_num == 0]
+        idle_workers = [worker for worker in workers if loads[worker.connection_key][0] == 0]
         if not idle_workers:
             return None
 
@@ -235,15 +273,15 @@ class CacheAwarePolicy:
         workers: List[PD_Client_Obj],
         cache_worker: Optional[PD_Client_Obj],
         request_load: int,
-        cache_new_chars: int,
+        loads,
     ) -> PD_Client_Obj:
-        """比较在途字符数与本次新增字符数。缓存节点的新增量由调用方传入。"""
-        least_loaded_worker = min(workers, key=lambda worker: worker.dispatched_prompt_chars)
-        least_projected_load = least_loaded_worker.dispatched_prompt_chars + request_load
+        """所有节点都忙时，在 cache 亲和与 prompt 负载之间选择节点。"""
+        least_loaded_worker = min(workers, key=lambda worker: loads[worker.connection_key][1])
+        least_projected_load = loads[least_loaded_worker.connection_key][1] + request_load
         cache_projected_load = None
         cache_worker_is_overloaded = False
         if cache_worker is not None:
-            cache_projected_load = cache_worker.dispatched_prompt_chars + cache_new_chars
+            cache_projected_load = loads[cache_worker.connection_key][1] + request_load
             cache_worker_is_overloaded = cache_projected_load > least_projected_load * self.config.balance_rel_threshold
 
         if cache_worker is None or cache_worker_is_overloaded:
@@ -253,13 +291,40 @@ class CacheAwarePolicy:
 
         logger.debug(
             f"CacheAwarePolicy: cache_worker={cache_worker.client_ip_port if cache_worker else None}, "
-            f"cache_worker_load={cache_worker.dispatched_prompt_chars if cache_worker else None}, "
+            f"cache_worker_load={loads[cache_worker.connection_key][1] if cache_worker else None}, "
             f"cache_projected_load={cache_projected_load}, "
             f"least_loaded_worker={least_loaded_worker.client_ip_port}, "
-            f"least_loaded_worker_load={least_loaded_worker.dispatched_prompt_chars}, "
+            f"least_loaded_worker_load={loads[least_loaded_worker.connection_key][1]}, "
             f"least_projected_load={least_projected_load}, "
             f"balance_rel_threshold={self.config.balance_rel_threshold:.4f}, "
             f"cache_worker_is_overloaded={cache_worker_is_overloaded}, "
             f"selected_worker={selected_worker.client_ip_port}"
         )
         return selected_worker
+
+    def _select_worker_by_uncached_cost(
+        self,
+        workers: List[PD_Client_Obj],
+        cache_worker: Optional[PD_Client_Obj],
+        request_load: int,
+        match_rate: float,
+        loads,
+    ) -> PD_Client_Obj:
+        """Unified uncached-work routing: avoid bouncing warm hits onto cold idle nodes unless overloaded."""
+        if cache_worker is not None and loads[cache_worker.connection_key][0] == 0:
+            return cache_worker
+
+        cold_worker = self._select_idle_worker(workers, loads)
+        if cold_worker is None:
+            cold_worker = min(workers, key=lambda worker: loads[worker.connection_key][1])
+
+        if cache_worker is None or cache_worker is cold_worker:
+            return cold_worker
+
+        clamped_hit = min(max(match_rate, 0.0), 1.0)
+        uncached_request_load = max(1, int(request_load * (1.0 - clamped_hit)))
+        cold_projected_load = loads[cold_worker.connection_key][1] + request_load
+        cache_projected_load = loads[cache_worker.connection_key][1] + uncached_request_load
+        if cache_projected_load <= cold_projected_load * self.config.balance_rel_threshold:
+            return cache_worker
+        return cold_worker

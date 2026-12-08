@@ -20,6 +20,8 @@ class PDSelectionExtraInfo:
 
     estimated_cache_hit_rate: float = 0.0
     cache_last_insert_time: Optional[float] = None
+    effective_prefill_load_chars: Optional[int] = None
+    is_long_prefill: bool = False
 
 
 class PDSelector:
@@ -38,8 +40,19 @@ class PDSelector:
         self.prefill_nodes = prefill_nodes
         self.decode_nodes = decode_nodes
 
+    def _check_available_nodes(self):
+        if not self.prefill_nodes or not self.decode_nodes:
+            raise ServerBusyError("No available prefill or decode nodes")
+
+    def tracks_decode_load(self) -> bool:
+        return False
+
     async def select_p_d_node(
-        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         raise NotImplementedError("Subclass must implement this method")
 
@@ -103,27 +116,65 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
 
     def __init__(self, pd_manager):
         from .prompt_cache_tree_client import create_prompt_cache_tree_client
-        from .cache_aware import CacheAwareConfig, CacheAwarePolicy
+        from .cache_aware import CacheAwarePolicy, build_cache_aware_config_from_env
+        from .decode_balancer import build_decode_balancer_from_env
 
         super().__init__(pd_manager)
         self.selection_lock = asyncio.Lock()
-        config = CacheAwareConfig()
+        config = build_cache_aware_config_from_env()
         self.policy = CacheAwarePolicy(
             prompt_cache_tree=create_prompt_cache_tree_client(config=config),
             config=config,
         )
+        self.decode_balancer = build_decode_balancer_from_env()
+
+    def tracks_decode_load(self) -> bool:
+        return self.decode_balancer is not None
+
+    @staticmethod
+    def _estimate_req_kv_tokens(prompt: Union[str, List[int]], input_token_num: Optional[int]) -> int:
+        if input_token_num is not None and input_token_num > 0:
+            return int(input_token_num)
+        if isinstance(prompt, list):
+            return max(1, len(prompt))
+        return max(1, len(prompt) // 3)
 
     async def select_p_d_node(
-        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
-        assert isinstance(prompt, str), "prompt must be a string for cache-aware selection"
-        await self.pd_node_stats.update_dispatched_info(p_nodes=self.prefill_nodes)
+        if isinstance(prompt, list):
+            if self.decode_balancer is None:
+                return await super().select_p_d_node(prompt, sampling_params, multimodal_params)
+            self._check_available_nodes()
+            await self.pd_node_stats.update_dispatched_info(p_nodes=self.decode_nodes)
+            self._check_available_nodes()
+            p_node = self._importance_sampling(self.prefill_nodes)
+            d_node = self.decode_balancer.select_decode_node(
+                self.decode_nodes,
+                req_kv_tokens=self._estimate_req_kv_tokens(prompt, input_token_num),
+            )
+            return p_node, d_node, PDSelectionExtraInfo()
+        self._check_available_nodes()
+        stats_nodes = (
+            self.prefill_nodes + self.decode_nodes if self.decode_balancer is not None else self.prefill_nodes
+        )
+        await self.pd_node_stats.update_dispatched_info(p_nodes=stats_nodes)
         p_node, selection_extra_info = await self.policy.select_worker(self.prefill_nodes, request_text=prompt)
         # 前缀查询期间 P 节点可能已经重连；即使 connection_key 相同，旧对象持有的 WebSocket 也已失效。
         # 必须按对象身份确认选中节点仍是当前连接，让上层通过 ServerBusyError 重新选点。
         if not any(node is p_node for node in self.prefill_nodes):
             raise ServerBusyError("Selected PD connection changed during cache lookup")
-        d_node = self._importance_sampling(self.decode_nodes)
+        if self.decode_balancer is not None:
+            d_node = self.decode_balancer.select_decode_node(
+                self.decode_nodes,
+                req_kv_tokens=self._estimate_req_kv_tokens(prompt, input_token_num),
+            )
+        else:
+            d_node = self._importance_sampling(self.decode_nodes)
 
         logger.debug(
             f"LoadBalancedCacheAwareSelector: selected p_node={p_node.client_ip_port}, "

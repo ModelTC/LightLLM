@@ -1,0 +1,325 @@
+"""Length-tiered cache-aware Prefill routing paired with shared-stats DualPath 2D Decode balancing.
+
+Opt-in via ``--select_p_d_node_strategy tiered_dualpath`` (default remains ``cache_aware``):
+1. Prefill Length-Tier Bucketing (<16K / 16-64K / 64-256K / >=256K):
+   - Dynamically allocates prefill workers across 4 length tiers proportional to EMA
+     effective prefill work share while reserving >= 1 fast-lane engine for short requests.
+   - Protects the short fast lane from head-of-line blocking behind cold long prompts
+     (e.g. 256K-962K), while allowing short requests to spill into idle/light nodes and
+     preserving prefix-cache affinity using effective uncached work ``len * max(floor, 1 - hit)``.
+2. Decode 2D Load Balancing:
+   - Reuses ``DualPathDecodeBalancer`` backed by shared ``pd_node_stats`` across all
+     PD master HTTP workers so multi-worker masters balance active BS and KV cluster-wide.
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+from typing import List, Optional, Sequence, Tuple, Union
+
+from lightllm.server.core.objs import SamplingParams
+from lightllm.server.multimodal_params import MultimodalParams
+from lightllm.server.pd_io_struct import PD_Client_Obj
+from lightllm.utils.error_utils import ServerBusyError
+from lightllm.utils.log_utils import init_logger
+
+from .cache_aware import CacheAwareConfig, CacheAwarePolicy, build_cache_aware_config_from_env
+from .decode_balancer import DualPathDecodeBalancer, DualPathDecodeConfig
+from .pd_selector import LoadBalancedCacheAwareSelector, PDSelectionExtraInfo
+from .prompt_cache_tree import PromptCacheMatchResult
+
+logger = init_logger(__name__)
+
+
+@dataclass(slots=True)
+class LengthTieredCacheAwareConfig(CacheAwareConfig):
+    """Configuration for 4-tier soft-partitioned cache-aware prefill routing."""
+
+    # DeepInfer 4 context-length tiers: <16K, 16-64K, 64-256K, >=256K
+    short_tier_max_tokens: int = 16_384
+    medium_tier_max_tokens: int = 65_536
+    long_tier_max_tokens: int = 262_144
+    # SLA fast-lane ceiling (<=32K short TTFT bucket)
+    sla_short_max_tokens: int = 32_768
+    # Fallback chars/token estimate when input_token_num is unavailable
+    chars_per_token_estimate: float = 2.5
+    # Minimum effective work fraction charged to a cache-hit request (covers KV-read / indexer cost)
+    cache_min_load_floor: float = 0.08
+    # EMA smoothing factor for dynamic 4-tier compute share estimation
+    tier_ema_alpha: float = 0.002
+    # Threshold (in effective uncached tokens) above which an in-flight prefill counts as long
+    long_req_token_threshold: int = 65_536
+    # Soft-partitioning penalties (multipliers on projected effective load)
+    long_req_penalty_short: float = 2.5
+    long_req_penalty_sla_short: float = 1.8
+    short_lane_protect_mult: float = 5.0
+    short_lane_protect_bias_chars: float = 640_000.0
+    cross_tier_penalty: float = 1.20
+    medium_to_short_idle_penalty: float = 2.2
+    medium_to_short_busy_penalty: float = 4.0
+
+    @classmethod
+    def from_env(cls) -> "LengthTieredCacheAwareConfig":
+        """Inherit prompt-cache-tree & cache-aware env overrides cleanly."""
+        base = build_cache_aware_config_from_env()
+        return cls(
+            cache_threshold=base.cache_threshold,
+            balance_rel_threshold=base.balance_rel_threshold,
+            min_balance_rel_threshold=base.min_balance_rel_threshold,
+            max_balance_rel_threshold=base.max_balance_rel_threshold,
+            cache_hit_rate_window_size=base.cache_hit_rate_window_size,
+            balance_rel_threshold_step=base.balance_rel_threshold_step,
+            max_node_count=base.max_node_count,
+            evict_node_batch=base.evict_node_batch,
+            sample_stride=base.sample_stride,
+            uncached_cost_routing=base.uncached_cost_routing,
+        )
+
+
+class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
+    """4-tier soft-partitioned prefill policy combining length tiers, uncached-load cache affinity, and work-stealing."""
+
+    def __init__(
+        self,
+        prompt_cache_tree,
+        config: Optional[LengthTieredCacheAwareConfig] = None,
+    ) -> None:
+        self.tiered_config = config or LengthTieredCacheAwareConfig.from_env()
+        super().__init__(prompt_cache_tree=prompt_cache_tree, config=self.tiered_config)
+        # Warm prior in token scale matching observed DeepSeek-V4.1 uncached work share across
+        # the 4 tiers; dynamically updated via EMA as traffic flows.
+        self.tier_ema_work: List[float] = [s * 60_000.0 for s in (0.10, 0.28, 0.43, 0.19)]
+
+    def get_length_tier(self, prompt_tokens: int) -> int:
+        if prompt_tokens < self.tiered_config.short_tier_max_tokens:
+            return 0
+        if prompt_tokens < self.tiered_config.medium_tier_max_tokens:
+            return 1
+        if prompt_tokens < self.tiered_config.long_tier_max_tokens:
+            return 2
+        return 3
+
+    def estimate_prompt_tokens(
+        self, prompt: Union[str, List[int]], input_token_num: Optional[int] = None
+    ) -> int:
+        if input_token_num is not None and input_token_num > 0:
+            return int(input_token_num)
+        if isinstance(prompt, list):
+            return max(1, len(prompt))
+        return max(1, int(len(prompt) / self.tiered_config.chars_per_token_estimate))
+
+    def allocate_tier_pools(self, workers: Sequence[PD_Client_Obj]) -> List[List[str]]:
+        """Dynamically partition workers across the 4 tiers based on EMA effective work share.
+
+        Guarantees at least 1 engine in tier 0 (short fast lane) whenever len(workers) >= 2.
+        """
+        keys = sorted(worker.connection_key for worker in workers)
+        n = len(keys)
+        if n == 0:
+            return [[], [], [], []]
+        if n == 1:
+            return [list(keys), list(keys), list(keys), list(keys)]
+
+        raw_total = sum(max(0.0, w) for w in self.tier_ema_work)
+        if raw_total > 0.0:
+            raw_shares = [max(0.0, w) / raw_total for w in self.tier_ema_work]
+        else:
+            raw_shares = [0.25, 0.25, 0.25, 0.25]
+        clamped = [max(0.04, s) for s in raw_shares]
+        total = sum(clamped)
+        shares = [s / total for s in clamped]
+
+        counts = [1, 0, 0, 0]
+        remaining = n - 1
+        residuals = [max(0.0, shares[i] * n - counts[i]) for i in range(4)]
+        for _ in range(remaining):
+            best_tier = max(range(4), key=lambda i: residuals[i])
+            counts[best_tier] += 1
+            residuals[best_tier] -= 1.0
+
+        pools: List[List[str]] = []
+        cursor = 0
+        for count in counts:
+            pools.append(keys[cursor : cursor + count])
+            cursor += count
+
+        for i in range(4):
+            if not pools[i]:
+                for offset in (1, -1, 2, -2, 3, -3):
+                    j = i + offset
+                    if 0 <= j < 4 and pools[j]:
+                        pools[i] = list(pools[j])
+                        break
+        return pools
+
+    async def select_worker(
+        self,
+        workers: List[PD_Client_Obj],
+        request_text: Union[str, List[int]],
+        loads=None,
+        input_token_num: Optional[int] = None,
+    ) -> Tuple[Optional[PD_Client_Obj], PDSelectionExtraInfo]:
+        if not workers:
+            return None, PDSelectionExtraInfo()
+
+        cfg = self.tiered_config
+        prompt_tokens = self.estimate_prompt_tokens(request_text, input_token_num=input_token_num)
+        is_str_prompt = isinstance(request_text, str)
+        if is_str_prompt:
+            request_load_chars = max(1, len(request_text))
+        else:
+            request_load_chars = max(1, int(prompt_tokens * cfg.chars_per_token_estimate))
+
+        if loads is None:
+            loads = {
+                worker.connection_key: (worker.dispatched_req_num, worker.dispatched_prompt_chars)
+                for worker in workers
+            }
+
+        cache_worker: Optional[PD_Client_Obj] = None
+        cache_match = PromptCacheMatchResult(
+            prefill_node=None,
+            matched_char_count=0,
+            input_char_count=request_load_chars,
+            last_insert_time=None,
+        )
+        match_rate = 0.0
+        if is_str_prompt and len(request_text) > 1:
+            cache_worker, cache_match = await self._get_cache_worker(workers, request_text)
+            if cache_match.input_char_count > 0:
+                match_rate = cache_match.matched_char_count / cache_match.input_char_count
+
+        eff_cache_load_chars = max(
+            1, int(round(request_load_chars * max(cfg.cache_min_load_floor, 1.0 - match_rate)))
+        )
+        eff_cache_tokens = max(
+            1, int(round(prompt_tokens * max(cfg.cache_min_load_floor, 1.0 - match_rate)))
+        )
+
+        tier_idx = self.get_length_tier(prompt_tokens)
+        pools = self.allocate_tier_pools(workers)
+        short_reserved = set(pools[0]) if len(workers) >= 2 else set()
+        own_pool = set(pools[tier_idx])
+        cache_key = cache_worker.connection_key if cache_worker is not None else None
+
+        best_score: Optional[Tuple[float, int]] = None
+        best_workers: List[PD_Client_Obj] = []
+
+        for worker in workers:
+            key = worker.connection_key
+            req_num, pending_chars = loads[key]
+            # dispatched_long_req_num is worker-local advisory; pending_chars is cluster-shared via pd_node_stats.
+            pending_long = getattr(worker, "dispatched_long_req_num", 0)
+            is_cache_hit = cache_key is not None and key == cache_key
+            work_chars = float(eff_cache_load_chars if is_cache_hit else request_load_chars)
+            work_tokens = eff_cache_tokens if is_cache_hit else prompt_tokens
+
+            projected = float(pending_chars) + work_chars
+
+            if tier_idx == 0:
+                if pending_long > 0:
+                    projected *= cfg.long_req_penalty_short
+                elif key not in own_pool:
+                    projected *= 1.15
+            elif prompt_tokens <= cfg.sla_short_max_tokens:
+                if pending_long > 0:
+                    projected *= cfg.long_req_penalty_sla_short
+                elif key not in own_pool and key not in short_reserved:
+                    projected *= 1.15
+            elif tier_idx == 1:
+                if key in short_reserved:
+                    projected *= (
+                        cfg.medium_to_short_idle_penalty if req_num == 0 else cfg.medium_to_short_busy_penalty
+                    )
+                elif key not in own_pool:
+                    projected *= cfg.cross_tier_penalty
+            else:
+                if key in short_reserved and work_tokens > cfg.sla_short_max_tokens:
+                    projected = projected * cfg.short_lane_protect_mult + cfg.short_lane_protect_bias_chars
+                elif key not in own_pool:
+                    projected *= cfg.cross_tier_penalty
+
+            if is_cache_hit:
+                projected /= max(1.0, cfg.balance_rel_threshold)
+
+            score = (projected, req_num)
+            if best_score is None or score < best_score:
+                best_score = score
+                best_workers = [worker]
+            elif score == best_score:
+                best_workers.append(worker)
+
+        selected_worker = random.choice(best_workers)
+        selected_is_cache = cache_worker is not None and selected_worker is cache_worker
+        effective_load_chars = eff_cache_load_chars if selected_is_cache else request_load_chars
+        effective_tokens = eff_cache_tokens if selected_is_cache else prompt_tokens
+        is_long_prefill = effective_tokens > cfg.long_req_token_threshold
+
+        # Update dynamic 4-tier EMA work shares
+        alpha = cfg.tier_ema_alpha
+        for ti in range(4):
+            self.tier_ema_work[ti] = (1.0 - alpha) * self.tier_ema_work[ti] + (
+                alpha * float(effective_tokens) if ti == tier_idx else 0.0
+            )
+
+        extra = PDSelectionExtraInfo(
+            estimated_cache_hit_rate=(
+                cache_match.matched_char_count / cache_match.input_char_count
+                if self._matches_worker(cache_match, selected_worker) and cache_match.input_char_count > 0
+                else 0.0
+            ),
+            cache_last_insert_time=(
+                cache_match.last_insert_time if self._matches_worker(cache_match, selected_worker) else None
+            ),
+            effective_prefill_load_chars=effective_load_chars,
+            is_long_prefill=is_long_prefill,
+        )
+        return selected_worker, extra
+
+
+class TieredDualPathSelector(LoadBalancedCacheAwareSelector):
+    """PD Master selector combining 4-tier cache-aware Prefill routing with shared-stats DualPath 2D Decode balancing."""
+
+    def __init__(self, pd_manager):
+        super().__init__(pd_manager)
+        config = LengthTieredCacheAwareConfig.from_env()
+        self.policy = LengthTieredCacheAwarePolicy(
+            prompt_cache_tree=self.policy.prompt_cache_tree,
+            config=config,
+        )
+        # Always enable cluster-wide DualPath 2D decode balancing backed by shared pd_node_stats.
+        if self.decode_balancer is None:
+            self.decode_balancer = DualPathDecodeBalancer(DualPathDecodeConfig(mode="dualpath"))
+
+    def tracks_decode_load(self) -> bool:
+        return True
+
+    async def select_p_d_node(
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
+    ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
+        self._check_available_nodes()
+        prompt_tokens = self.policy.estimate_prompt_tokens(prompt, input_token_num=input_token_num)
+
+        await self.pd_node_stats.update_dispatched_info(p_nodes=self.prefill_nodes + self.decode_nodes)
+        p_node, selection_extra_info = await self.policy.select_worker(
+            self.prefill_nodes,
+            request_text=prompt,
+            input_token_num=prompt_tokens,
+        )
+
+        self._check_available_nodes()
+        if not any(node is p_node for node in self.prefill_nodes):
+            raise ServerBusyError("Selected PD connection changed during cache lookup")
+
+        d_node = self.decode_balancer.select_decode_node(self.decode_nodes, req_kv_tokens=prompt_tokens)
+        logger.debug(
+            f"TieredDualPathSelector: selected p_node={p_node.client_ip_port}, "
+            f"d_node={d_node.client_ip_port}, prompt_tokens={prompt_tokens}, "
+            f"hit_rate={selection_extra_info.estimated_cache_hit_rate:.3f}"
+        )
+        return p_node, d_node, selection_extra_info

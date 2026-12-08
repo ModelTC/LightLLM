@@ -1,0 +1,212 @@
+import asyncio
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from lightllm.server.httpserver_for_pd_master.pd_selector.cache_aware import (
+    CacheAwareConfig,
+    CacheAwarePolicy,
+    build_cache_aware_config_from_env,
+)
+from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import PromptCacheTree
+
+
+class _LocalTreeAdapter:
+    def __init__(self, config: CacheAwareConfig):
+        self._tree = PromptCacheTree(
+            sample_stride=config.sample_stride,
+            max_node_count=config.max_node_count,
+            evict_node_batch=config.evict_node_batch,
+        )
+
+    async def insert_sampled(self, key: str, prefill_node: str, sample_stride: int):
+        self._tree.insert_sampled(key, prefill_node, sample_stride)
+
+    async def prefix_match_sampled(self, key: str, input_char_count: int, sample_stride: int):
+        return self._tree.prefix_match_sampled(key, input_char_count, sample_stride)
+
+
+def _worker(address: str, chars: int = 0, reqs: int = 0):
+    return SimpleNamespace(
+        run_status=SimpleNamespace(transfer_available=True),
+        client_ip_port=address,
+        connection_key=address,
+        node_id=None,
+        dispatched_prompt_chars=chars,
+        dispatched_req_num=reqs,
+    )
+
+
+class TestCacheAwareUncachedCost(unittest.TestCase):
+    def test_default_env_preserves_legacy_idle_override(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST", None)
+            cfg = build_cache_aware_config_from_env()
+        self.assertFalse(cfg.uncached_cost_routing)
+        policy = CacheAwarePolicy(_LocalTreeAdapter(cfg), cfg)
+        warm = _worker("10.0.0.1:8000", chars=100, reqs=1)
+        idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
+        prompt = "shared prefix " * 500
+        asyncio.run(policy.prompt_cache_tree.insert_sampled(prompt[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride))
+
+        sel, _ = asyncio.run(policy.select_worker([warm, idle], prompt))
+        self.assertIs(sel, idle)
+
+    def test_uncached_cost_keeps_warm_hit_over_idle_cold_node(self):
+        cfg = CacheAwareConfig(cache_threshold=0.25, balance_rel_threshold=2.5, uncached_cost_routing=True)
+        policy = CacheAwarePolicy(_LocalTreeAdapter(cfg), cfg)
+        # Warm node has 1 small 10K-char req inflight; incoming prompt is 200K chars with ~95% hit (~10K uncached).
+        warm = _worker("10.0.0.1:8000", chars=10_000, reqs=1)
+        idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
+        prefix = "a" * 190_000
+        prompt = prefix + ("b" * 10_000)
+        asyncio.run(policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride))
+
+        sel, extra = asyncio.run(policy.select_worker([warm, idle], prompt))
+        self.assertIs(sel, warm)
+        self.assertGreater(extra.estimated_cache_hit_rate, 0.9)
+
+    def test_uncached_cost_spills_to_idle_when_warm_node_is_heavily_backlogged(self):
+        cfg = CacheAwareConfig(cache_threshold=0.25, balance_rel_threshold=2.5, uncached_cost_routing=True)
+        policy = CacheAwarePolicy(_LocalTreeAdapter(cfg), cfg)
+        # Warm node has 600K chars queued; incoming 20K prompt with 90% hit (2K uncached) -> 602K > 20K * 2.5 = 50K -> spill!
+        warm = _worker("10.0.0.1:8000", chars=600_000, reqs=3)
+        idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
+        prefix = "a" * 18_000
+        prompt = prefix + ("b" * 2_000)
+        asyncio.run(policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride))
+
+        sel, extra = asyncio.run(policy.select_worker([warm, idle], prompt))
+        self.assertIs(sel, idle)
+        self.assertEqual(extra.estimated_cache_hit_rate, 0.0)
+
+    def test_uncached_cost_env_builder_defaults_and_overrides(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST": "1",
+                "LIGHTLLM_PD_CACHE_AWARE_THRESHOLD": "0.3",
+                "LIGHTLLM_PD_CACHE_AWARE_REL_THRESHOLD": "2.8",
+            },
+        ):
+            cfg = build_cache_aware_config_from_env()
+        self.assertTrue(cfg.uncached_cost_routing)
+        self.assertAlmostEqual(cfg.cache_threshold, 0.3)
+        self.assertAlmostEqual(cfg.balance_rel_threshold, 2.8)
+        self.assertAlmostEqual(cfg.min_balance_rel_threshold, 2.8)
+        self.assertGreaterEqual(cfg.max_balance_rel_threshold, 3.0)
+
+    def test_explicit_rel_threshold_never_ratchets_below_itself_over_50k_reqs(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST": "1",
+                "LIGHTLLM_PD_CACHE_AWARE_REL_THRESHOLD": "2.5",
+            },
+            clear=False,
+        ):
+            os.environ.pop("LIGHTLLM_PD_CACHE_AWARE_MIN_REL_THRESHOLD", None)
+            cfg = build_cache_aware_config_from_env()
+        policy = CacheAwarePolicy(_LocalTreeAdapter(cfg), cfg)
+        # Simulate 50,000 requests with monotonically declining hit rates (worst-case downward ratchet).
+        for step in range(50):
+            rate = max(0.05, 0.90 - 0.015 * step)
+            for _ in range(cfg.cache_hit_rate_window_size):
+                policy.record_prompt_cache_hit_rate(rate)
+        self.assertGreaterEqual(cfg.balance_rel_threshold, 2.5)
+        self.assertAlmostEqual(cfg.balance_rel_threshold, 2.5)
+
+        # With 15 warm cached sessions (each 20K uncached = 300K) on warm node vs 3 cold sessions (120K)
+        # on cold node, a 100K-char 90%-hit session (10K uncached) stays on warm (310K <= 220K * 2.5 = 550K)
+        # instead of bouncing to cold as it would if rel_threshold had ratcheted to 1.0 (310K > 220K).
+        warm = _worker("10.0.0.1:8000", chars=15 * 20_000, reqs=15)
+        cold = _worker("10.0.0.2:8000", chars=3 * 40_000, reqs=3)
+        prefix = "x" * 90_000
+        prompt = prefix + ("y" * 10_000)
+        asyncio.run(
+            policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride)
+        )
+        sel, extra = asyncio.run(policy.select_worker([warm, cold], prompt))
+        self.assertIs(sel, warm)
+        self.assertGreater(extra.estimated_cache_hit_rate, 0.85)
+
+    def test_uncached_load_add_and_release_has_zero_leak_or_negative_drift(self):
+        from lightllm.server.httpserver_for_pd_master.pd_selector.pd_node_stats_client import LocalPDNodeStats
+        from lightllm.server.httpserver_for_pd_master.pd_selector.pd_node_stats_server import PDNodeStatsState
+
+        stats = LocalPDNodeStats()
+        rpyc_state = PDNodeStatsState()
+        warm = _worker("10.0.0.1:8000", chars=0, reqs=0)
+
+        # 15 warm cached sessions (200K total, 90% hit -> ~20K uncached each) enqueued then released cleanly.
+        loads = [max(1, int(200_000 * (1.0 - 0.90))) for _ in range(15)]
+        expected_total = sum(loads)
+        for ch in loads:
+            asyncio.run(stats.add_dispatched_info(warm, chars=ch, req_num=1))
+            rpyc_state.add_dispatched_info(warm.connection_key, ch, 1)
+        self.assertEqual(warm.dispatched_prompt_chars, expected_total)
+        self.assertEqual(warm.dispatched_req_num, 15)
+        self.assertEqual(rpyc_state.get_dispatched_info((warm.connection_key,)), ((expected_total, 15),))
+
+        for ch in loads:
+            asyncio.run(stats.sub_dispatched_info(warm, chars=ch, req_num=1))
+            rpyc_state.sub_dispatched_info(warm.connection_key, ch, 1)
+        self.assertEqual(warm.dispatched_prompt_chars, 0)
+        self.assertEqual(warm.dispatched_req_num, 0)
+        self.assertEqual(rpyc_state.get_dispatched_info((warm.connection_key,)), ((0, 0),))
+
+        # Extra defensive release must clamp at 0 (no negative drift).
+        asyncio.run(stats.sub_dispatched_info(warm, chars=500, req_num=1))
+        rpyc_state.sub_dispatched_info(warm.connection_key, 500, 1)
+        self.assertEqual(warm.dispatched_prompt_chars, 0)
+        self.assertEqual(warm.dispatched_req_num, 0)
+        self.assertEqual(rpyc_state.get_dispatched_info((warm.connection_key,)), ((0, 0),))
+
+    def test_min_rel_threshold_validation(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST": "1",
+                "LIGHTLLM_PD_CACHE_AWARE_REL_THRESHOLD": "2.5",
+                "LIGHTLLM_PD_CACHE_AWARE_MIN_REL_THRESHOLD": "3.0",
+            },
+        ):
+            with self.assertRaises(ValueError):
+                build_cache_aware_config_from_env()
+        with patch.dict(
+            os.environ,
+            {
+                "LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST": "1",
+                "LIGHTLLM_PD_CACHE_AWARE_REL_THRESHOLD": "2.5",
+                "LIGHTLLM_PD_CACHE_AWARE_MIN_REL_THRESHOLD": "0.5",
+            },
+        ):
+            with self.assertRaises(ValueError):
+                build_cache_aware_config_from_env()
+
+    def test_cache_tree_capacity_env_overrides_apply_to_config(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LIGHTLLM_PD_CACHE_TREE_MAX_NODES": "8000000",
+                "LIGHTLLM_PD_CACHE_TREE_EVICT_BATCH": "50000",
+            },
+            clear=False,
+        ):
+            os.environ.pop("LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST", None)
+            cfg = build_cache_aware_config_from_env()
+        self.assertFalse(cfg.uncached_cost_routing)
+        self.assertEqual(cfg.max_node_count, 8_000_000)
+        self.assertEqual(cfg.evict_node_batch, 50_000)
+
+        with patch.dict(os.environ, {"LIGHTLLM_PD_CACHE_TREE_MAX_NODES": "-1"}):
+            with self.assertRaises(ValueError):
+                build_cache_aware_config_from_env()
+        with patch.dict(os.environ, {"LIGHTLLM_PD_CACHE_TREE_EVICT_BATCH": "0"}):
+            with self.assertRaises(ValueError):
+                build_cache_aware_config_from_env()
+
+
+if __name__ == "__main__":
+    unittest.main()

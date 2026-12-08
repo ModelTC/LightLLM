@@ -149,9 +149,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         return len(prompt_ids) + image_tokens + audio_tokens + audio_count
 
     async def select_p_d_node(
-        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
-        return await self.pd_manager.select_p_d_node(prompt, sampling_params, multimodal_params)
+        return await self.pd_manager.select_p_d_node(
+            prompt, sampling_params, multimodal_params, input_token_num=input_token_num
+        )
 
     async def _wait_for_pd_master_request_slot(self) -> None:
         """PD Master 请求准入的预留接口，当前不执行限流。"""
@@ -323,6 +329,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         p_node = None
         d_node = None
         pending_prefill_load_chars = None
+        pending_prefill_is_long = False
+        active_decode_load_tokens = None
+        track_decode_load = getattr(self.pd_manager.selector, "tracks_decode_load", lambda: False)()
         self.active_req_ids.add(origin_request_id)
 
         try:
@@ -331,15 +340,42 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             # 内若不串行化，突发请求可能全部依据同一份旧快照选中同一 P 节点。
             # 该锁只约束本 worker 的首次选点和预占，不覆盖后续网络转发与推理。
             async with self.pd_manager.selector.selection_lock:
-                p_node, d_node, selection_extra_info = await self.select_p_d_node(
-                    prompt, origin_sampling_params, multimodal_params
-                )
+                if track_decode_load:
+                    p_node, d_node, selection_extra_info = await self.select_p_d_node(
+                        prompt, origin_sampling_params, multimodal_params, input_token_num=input_token_num
+                    )
+                else:
+                    p_node, d_node, selection_extra_info = await self.select_p_d_node(
+                        prompt, origin_sampling_params, multimodal_params
+                    )
                 if not p_node or not d_node:
                     logger.error(f"{origin_request_id}: No p_node or d_node found")
                     raise Exception(f"{origin_request_id}: No p_node or d_node found")
 
-                pending_prefill_load_chars = len(prompt)
+                if selection_extra_info.effective_prefill_load_chars is not None:
+                    pending_prefill_load_chars = selection_extra_info.effective_prefill_load_chars
+                else:
+                    pending_prefill_load_chars = len(prompt)
+                    if (
+                        os.getenv("LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST") == "1"
+                        and selection_extra_info.estimated_cache_hit_rate > 0.0
+                    ):
+                        clamped_hit = min(max(selection_extra_info.estimated_cache_hit_rate, 0.0), 1.0)
+                        pending_prefill_load_chars = max(1, int(len(prompt) * (1.0 - clamped_hit)))
                 await self.pd_node_stats.add_dispatched_info(p_node=p_node, chars=pending_prefill_load_chars, req_num=1)
+                if selection_extra_info.is_long_prefill:
+                    p_node.dispatched_long_req_num += 1
+                    pending_prefill_is_long = True
+                if track_decode_load:
+                    active_decode_load_tokens = max(
+                        1,
+                        int(input_token_num)
+                        if input_token_num and input_token_num > 0
+                        else (len(prompt) if isinstance(prompt, list) else max(1, len(prompt) // 3)),
+                    )
+                    await self.pd_node_stats.add_dispatched_info(
+                        p_node=d_node, chars=active_decode_load_tokens, req_num=1
+                    )
 
             cache_age_seconds = None
             if selection_extra_info.cache_last_insert_time is not None:
@@ -442,7 +478,11 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     # 先置空再扣减，确保远程减法完成后传播取消时，finally 不会重复释放。
                     if pending_prefill_load_chars is not None:
                         dispatched_prompt_chars = pending_prefill_load_chars
+                        was_long_prefill = pending_prefill_is_long
                         pending_prefill_load_chars = None
+                        pending_prefill_is_long = False
+                        if was_long_prefill:
+                            p_node.dispatched_long_req_num = max(0, p_node.dispatched_long_req_num - 1)
                         await self.pd_node_stats.sub_dispatched_info(
                             p_node=p_node, chars=dispatched_prompt_chars, req_num=1
                         )
@@ -492,8 +532,18 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             self.active_req_ids.discard(origin_request_id)
             if p_node is not None and pending_prefill_load_chars is not None:
                 dispatched_prompt_chars = pending_prefill_load_chars
+                was_long_prefill = pending_prefill_is_long
                 pending_prefill_load_chars = None
+                pending_prefill_is_long = False
+                if was_long_prefill:
+                    p_node.dispatched_long_req_num = max(0, p_node.dispatched_long_req_num - 1)
                 await self.pd_node_stats.sub_dispatched_info(p_node=p_node, chars=dispatched_prompt_chars, req_num=1)
+            if d_node is not None and active_decode_load_tokens is not None:
+                dispatched_decode_tokens = active_decode_load_tokens
+                active_decode_load_tokens = None
+                await self.pd_node_stats.sub_dispatched_info(
+                    p_node=d_node, chars=dispatched_decode_tokens, req_num=1
+                )
             await self.remove_req(block_group_request_id)
         return
 
@@ -1036,6 +1086,14 @@ class PDManager:
         return
 
     async def select_p_d_node(
-        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        input_token_num: Optional[int] = None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
+        if getattr(self.selector, "tracks_decode_load", lambda: False)():
+            return await self.selector.select_p_d_node(
+                prompt, sampling_params, multimodal_params, input_token_num=input_token_num
+            )
         return await self.selector.select_p_d_node(prompt, sampling_params, multimodal_params)

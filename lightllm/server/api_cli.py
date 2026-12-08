@@ -137,7 +137,7 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--select_p_d_node_strategy",
         type=str,
         default="cache_aware",
-        choices=["random", "round_robin", "adaptive_load", "cache_aware"],
+        choices=["random", "round_robin", "adaptive_load", "cache_aware", "tiered_dualpath"],
         help="pd master use this strategy to select p d node; default cache_aware",
     )
     parser.add_argument(
@@ -316,8 +316,9 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--dp_balancer",
         type=str,
         default="bs_balancer",
-        choices=["round_robin", "bs_balancer"],
-        help="the dp balancer type, default is bs_balancer",
+        choices=["round_robin", "bs_balancer", "cache_aware", "dualpath", "tiered_cache_aware"],
+        help="the dp balancer type; cache_aware adds token-prefix affinity, dualpath balances 2D BS+KV for decode, "
+        "tiered_cache_aware protects short-prompt fast-lane DP ranks on prefill; default is bs_balancer",
     )
     parser.add_argument(
         "--max_req_total_len",

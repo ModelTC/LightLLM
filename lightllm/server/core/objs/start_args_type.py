@@ -34,7 +34,8 @@ class StartArgs:
     afs_image_embed_dir: str = field(default=None)
     afs_embed_capacity: int = field(default=250000)
     select_p_d_node_strategy: str = field(
-        default="round_robin", metadata={"choices": ["random", "round_robin", "adaptive_load"]}
+        default="round_robin",
+        metadata={"choices": ["random", "round_robin", "adaptive_load", "cache_aware", "tiered_dualpath"]},
     )
     model_name: str = field(default="default_model_name")
     model_owner: Optional[str] = field(default=None)
@@ -245,7 +246,10 @@ class StartArgs:
     multinode_httpmanager_port: int = field(default=12345)
 
     disable_shm_warning: bool = field(default=False)
-    dp_balancer: str = field(default="bs_balancer", metadata={"choices": ["round_robin", "bs_balancer"]})
+    dp_balancer: str = field(
+        default="bs_balancer",
+        metadata={"choices": ["round_robin", "bs_balancer", "cache_aware", "dualpath", "tiered_cache_aware"]},
+    )
     enable_fused_shared_experts: bool = field(default=False)
     enable_mps: bool = field(default=False)
     multinode_router_gloo_port: int = field(default=20001)

@@ -6,6 +6,12 @@ from .pd_selector import (
     LoadBalancedCacheAwareSelector,
     PDSelectionExtraInfo,
 )
+from .decode_balancer import DualPathDecodeBalancer, DualPathDecodeConfig
+from .tiered_dualpath import (
+    LengthTieredCacheAwareConfig,
+    LengthTieredCacheAwarePolicy,
+    TieredDualPathSelector,
+)
 
 
 def create_selector(selector_type: str, pd_manager) -> PDSelector:
@@ -17,5 +23,7 @@ def create_selector(selector_type: str, pd_manager) -> PDSelector:
         return AdaptiveLoadSelector(pd_manager)
     elif selector_type == "cache_aware":
         return LoadBalancedCacheAwareSelector(pd_manager)
+    elif selector_type == "tiered_dualpath":
+        return TieredDualPathSelector(pd_manager)
     else:
         raise ValueError(f"Invalid selector type: {selector_type}")
