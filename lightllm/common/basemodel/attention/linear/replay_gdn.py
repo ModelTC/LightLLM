@@ -252,7 +252,6 @@ class ReplayGDNDecodeAttState(BaseDecodeAttState):
             layer_weight.linear_dt_bias.weight,
             self.b_conv_buffer_idx,
             self.b_cu_seqlens,
-            run_config=backend.replay_run_config,
         )
         return output, z
 
@@ -289,7 +288,6 @@ class ReplayGDNDecodeAttState(BaseDecodeAttState):
             layer_weight.linear_dt_bias.weight,
             self.b_conv_buffer_idx,
             self.b_cu_seqlens,
-            run_config=backend.replay_run_config,
         )
         return output
 
@@ -328,7 +326,6 @@ def _configure_gdn(backend, model, prefill_kernel) -> None:
     ssm_dtypes = {"bfloat16": torch.bfloat16, "float32": torch.float32}
     backend.ssm_state_dtype = ssm_dtypes.get(get_env_start_args().linear_att_ssm_data_type, torch.bfloat16)
     backend.prefill_kernel = prefill_kernel
-    backend.replay_run_config = None
 
 
 def _split_qkvzba(backend, mixed_qkvzba):

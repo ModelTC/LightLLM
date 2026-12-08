@@ -590,9 +590,8 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                 fp8kv_dsa: use dynamic per-token/group FlashMLA FP8 sparse KV cache
                 for DeepSeek-V3.2 or GLM-5.3 Flash.
                 fp8kv_sph and fp8kv_spt requires --kv_quant_calibration_config_path
-                to load pre-computed FP8 scales, except Qwen4 fp8kv_spt,
-                which uses unit scales and does not accept calibration files.
-                Note: fp8kv_spt requires flashinfer-python>=0.6.5 (default is 0.6.3,
+                to load pre-computed FP8 scales.
+                Note: the FlashInfer fp8kv_spt backend requires flashinfer-python>=0.6.5 (default is 0.6.3,
                 may cause runtime issues). Install with: pip install flashinfer-python==0.6.5""",
     )
     parser.add_argument(

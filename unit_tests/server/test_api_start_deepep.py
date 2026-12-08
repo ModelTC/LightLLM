@@ -94,17 +94,13 @@ def test_decode_node_batch_max_tokens_uses_per_dp_capacity(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize(
-    "model_type,kv_type,requires_calibration",
+    "calibration_path,error,message",
     [
-        ("qwen4_exp", "fp8kv_spt", False),
-        ("qwen4_exp_text", "fp8kv_spt", False),
-        ("qwen4_moe", "fp8kv_spt", False),
-        ("qwen4_moe_text", "fp8kv_spt", False),
-        ("qwen4_exp", "fp8kv_sph", True),
-        ("llama", "fp8kv_spt", True),
+        (None, AssertionError, "requires --kv_quant_calibration_config_path"),
+        ("kv_cache_calib.json", RuntimeError, "startup validation passed"),
     ],
 )
-def test_qsa_unit_scale_fp8_startup(monkeypatch, tmp_path, model_type, kv_type, requires_calibration):
+def test_qsa_fp8_requires_calibration_path(monkeypatch, tmp_path, calibration_path, error, message):
     for name in (
         "_set_envs_and_config",
         "auto_set_max_req_total_len",
@@ -118,10 +114,11 @@ def test_qsa_unit_scale_fp8_startup(monkeypatch, tmp_path, model_type, kv_type, 
         raise RuntimeError("startup validation passed")
 
     monkeypatch.setattr("lightllm.server.api_start.auto_set_response_parsers", stop)
-    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
     args = StartArgs(
         model_dir=str(tmp_path),
-        llm_kv_type=kv_type,
+        llm_kv_type="fp8kv_spt",
+        kv_quant_calibration_config_path=calibration_path,
         running_max_req_size=256,
         max_req_total_len=4096,
         batch_max_tokens=4096,
@@ -132,9 +129,5 @@ def test_qsa_unit_scale_fp8_startup(monkeypatch, tmp_path, model_type, kv_type, 
         disable_audio=True,
         disable_shm_warning=True,
     )
-    if requires_calibration:
-        with pytest.raises(AssertionError, match="requires --kv_quant_calibration_config_path"):
-            _launch_subprocesses(args)
-    else:
-        with pytest.raises(RuntimeError, match="startup validation passed"):
-            _launch_subprocesses(args)
+    with pytest.raises(error, match=message):
+        _launch_subprocesses(args)

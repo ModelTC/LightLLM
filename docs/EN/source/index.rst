@@ -67,6 +67,7 @@ Documentation List
 
    GLM-4.7-Flash Deployment <cookbook/glm4_deployment>
    Qwen3.5 Deployment <cookbook/qwen35_deployment>
+   Qwen4-35B-A3B Deployment <cookbook/qwen4_deployment>
    SenseNova Loop Deployment <cookbook/sensenova_loop_deployment>
 
 .. toctree::

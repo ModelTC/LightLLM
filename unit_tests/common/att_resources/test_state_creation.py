@@ -180,8 +180,9 @@ def test_kpool_creation_preserves_pool_and_mtp_dimensions():
         logical_layer_ids=(3, 7),
         window_size=4,
         compress_stride=4,
+        state_dim=256,
+        gate_offset=128,
         target="indexer",
-        candidate_dim=128,
         dtype=torch.bfloat16,
     )
     state = create_window_compressor_state(

@@ -1,7 +1,5 @@
 import os
 import json
-import inspect
-from transformers import PreTrainedTokenizerBase
 from lightllm.utils.log_utils import init_logger
 from functools import lru_cache
 from lightllm.utils.config_utils import get_model_type_v1
@@ -49,19 +47,6 @@ def init_tokenizer(args, loaded_tokenizer):
     return
 
 
-def _native_chat_encoder():
-    base = getattr(tokenizer, "tokenizer", tokenizer)
-    if base is None or getattr(base, "chat_template", None):
-        return None
-    cls = type(base)
-    if not cls.__module__.startswith("transformers_modules."):
-        return None
-    implementation = getattr(cls, "apply_chat_template", None)
-    if implementation is not None and implementation is not PreTrainedTokenizerBase.apply_chat_template:
-        return base.apply_chat_template
-    return None
-
-
 @lru_cache(maxsize=1)
 def tokenizer_supports_force_thinking() -> bool:
     """Whether this tokenizer supports thinking / reasoning."""
@@ -73,10 +58,6 @@ def tokenizer_supports_force_thinking() -> bool:
     # explicit attribute instead.
     if getattr(tokenizer, "supports_thinking", False):
         logger.info("tokenizer_supports_force_thinking : True (explicit attribute)")
-        return True
-
-    encoder = _native_chat_encoder()
-    if encoder is not None and {"thinking", "enable_thinking"} & inspect.signature(encoder).parameters.keys():
         return True
 
     try:
@@ -167,8 +148,8 @@ async def build_prompt(request, tools) -> str | list[int]:
     messages = [m.model_dump(by_alias=True, exclude_none=True) for m in request.messages]
     _normalize_tool_call_arguments(messages)
     _alias_reasoning_to_reasoning_content(messages)
-    encoder = _native_chat_encoder()
-    if encoder is not None or get_model_type_v1() == "gemma4":
+    if get_model_type_v1() == "gemma4":
+        # gemma4 的 tokenizer 不支持 multimodal 内容类型，所以需要手动转换
         _normalize_multimodal_content_types(messages)
 
     kwargs = {"conversation": messages}
@@ -197,12 +178,7 @@ async def build_prompt(request, tools) -> str | list[int]:
     # 上判断能支持的思考模式种类，再进行设置，才能具备更完备的处理。
 
     try:
-        if encoder is not None:
-            parameters = inspect.signature(encoder).parameters
-            for name in ("thinking", "enable_thinking"):
-                if name not in parameters:
-                    kwargs.pop(name, None)
-            return encoder(**kwargs, tokenize=True, add_generation_prompt=True, tools=tools)
-        return tokenizer.apply_chat_template(**kwargs, tokenize=False, add_generation_prompt=True, tools=tools)
+        input_str = tokenizer.apply_chat_template(**kwargs, tokenize=False, add_generation_prompt=True, tools=tools)
     except Exception as e:
         raise ValueError(f"Failed to build prompt: {e}") from None
+    return input_str

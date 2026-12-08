@@ -98,47 +98,73 @@ def test_shifted_mhc_uses_previous_pre_and_returns_new_coefficients(monkeypatch,
     torch.testing.assert_close(new_pre, expected_pre, atol=1e-4, rtol=1e-5)
 
 
-def test_engram_host_embedding_uses_fp8_scales_and_zeroes_other_tp_rows(monkeypatch):
-    from lightllm.models.deepseek_v41 import engram
+def test_engram_host_embedding_uses_fp8_scales_and_zeroes_other_tp_rows(monkeypatch, runtime_start_args):
+    from lightllm.common.basemodel.layer_weights.meta_weights.engram import EngramPrefetch
+    from lightllm.distributed.communication_op import CustomProcessGroup
+    from lightllm.models.deepseek_v41.layer_weights.engram_weight import DeepseekV41EngramWeight
 
     monkeypatch.setenv("LIGHTLLM_DP_SIZE", "1")
     for key in ("GLOBAL_WORLD_SIZE", "DP_WORLD_SIZE"):
         monkeypatch.setenv("LIGHTLLM_" + key, "2")
-    embedding = engram.EngramEmbeddingWeight("layers.1.engram.embed", num_embeddings=8, embedding_dim=64)
+    weight_name = "layers.1.engram.embed.weight"
+    scale_name = "layers.1.engram.embed.scales_e8m0"
+    embedding = DeepseekV41EngramWeight(
+        weight_name,
+        scale_name,
+        table_rows=8,
+        dim=64,
+        output_dtype=torch.bfloat16,
+        offload=True,
+    )
     raw = torch.randn(8, 64).to(torch.float8_e4m3fn)
     scale = torch.exp2(torch.randint(-4, 0, (8, 2)).float()).to(torch.float8_e8m0fnu)
-    embedding.load_hf_weights({embedding.weight_prefix + ".scale": scale})
+    embedding.load_hf_weights({scale_name: scale})
     assert not embedding.verify_load()
-    embedding.load_hf_weights({embedding.weight_prefix + ".weight": raw})
+    embedding.load_hf_weights({weight_name: raw})
     assert embedding.verify_load()
     assert embedding.verify_load()  # Rechecking a loaded weight keeps its existing CUDA mapping.
     # Inspect this rank's contribution and record the input to the TP sum.
     reduced_shapes = []
 
-    def record_reduce_shape(embeddings, group):
-        reduced_shapes.append(tuple(embeddings.shape))
-
-    monkeypatch.setattr(engram, "all_reduce", record_reduce_shape)
+    tp_group = CustomProcessGroup.__new__(CustomProcessGroup)
+    tp_group.dp_world_size = 2
+    tp_group.all_reduce = lambda embeddings: reduced_shapes.append(tuple(embeddings.shape))
     ids = torch.tensor([[0, 3, 4, 7]], dtype=torch.int64, device="cuda")
-    actual = embedding.lookup_rows(ids, tp_group=None).view(4, 64)
+    actual = embedding.lookup(ids, tp_group=tp_group).view(4, 64)
     expected = (raw.float() * scale.float().repeat_interleave(32, -1)).bfloat16().cuda()
     torch.testing.assert_close(actual[:2], expected[[0, 3]], atol=0, rtol=0)
     assert actual[2:].count_nonzero() == 0
 
-    from lightllm.models.deepseek_v41.infer_struct import DeepseekV41InferStateInfo
+    following_ids = ids.clone()
+    prefetch = EngramPrefetch(((10, embedding), (20, embedding)))
+    layer_indices = {10: 0, 20: 1}
 
-    state = DeepseekV41InferStateInfo()
-    state.engram_embedding_row_ids = ids[:, None]
-    state.engram_stream = torch.cuda.Stream()
+    def lookup_prefetched(prefetch_batch, layer_id, row_ids):
+        prefetched_shard = prefetch_batch.take_shard(layer_id)
+        assert prefetched_shard is not None
+        return embedding.lookup(row_ids, tp_group, prefetched_shard=prefetched_shard).clone()
+
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        state.prefetch_engram(SimpleNamespace(engram_embed_=embedding), 0)
-        gathered = embedding.reduce_embeddings(state.take_engram_embedding(), tp_group=None).clone()
-    assert reduced_shapes == [(1, 4, 64)] * 2
+        empty = embedding._lookup_shard(ids[:0])
+        batch = prefetch.start(lambda layer: (ids, following_ids)[layer_indices[layer]])
+        other_batch = prefetch.start(lambda layer: (following_ids, ids)[layer_indices[layer]])
+        assert batch.take_shard(20) is None
+        gathered = lookup_prefetched(batch, 10, ids)
+        interleaved = lookup_prefetched(other_batch, 10, following_ids)
+        following = lookup_prefetched(batch, 20, following_ids)
+        interleaved_following = lookup_prefetched(other_batch, 20, ids)
+        assert batch.take_shard(20) is None
+    assert empty.shape == (0, 4, 64)
+    assert reduced_shapes == [(1, 4, 64)] * 5
     for row in (1, 3, 0):
         ids.fill_(row)
+        following_ids.fill_(3 - row)
         graph.replay()
-        torch.testing.assert_close(gathered, embedding.lookup_rows(ids, None), atol=0, rtol=0)
+        torch.testing.assert_close(gathered, embedding._lookup_shard(ids).flatten(1), atol=0, rtol=0)
+        torch.testing.assert_close(interleaved, following, atol=0, rtol=0)
+        torch.testing.assert_close(following, embedding._lookup_shard(following_ids).flatten(1), atol=0, rtol=0)
+        torch.testing.assert_close(interleaved_following, gathered, atol=0, rtol=0)
 
 
 def _torch_indexer_topk(logits, lengths, pages, slots, selected_lengths, page_size, candidate_mask, candidate_topk):
@@ -216,20 +242,17 @@ def test_indexer_query_and_cached_key_use_the_same_fp8_scale(compress_ratio):
 @pytest.mark.parametrize("dim", [16, 5120])
 @pytest.mark.parametrize("masked", [False, True])
 def test_engram_gate_matches_reference_and_cuda_graph(dtype, dim, masked):
-    from lightllm.models.deepseek_v41.engram import apply_engram_to_streams
+    from lightllm.models.deepseek_v41.triton_kernel.engram_gate import add_gated_engram_value
 
     tokens, mult = 7, 4
+    generator = torch.Generator(device="cuda").manual_seed(17)
     # Both producers may expose row slices; no contiguous copies are needed.
-    streams = torch.randn(tokens * 2, mult, dim, device="cuda", dtype=dtype)[::2]
-    kv = torch.randn(tokens * 2, (mult + 1) * dim, device="cuda", dtype=dtype)[::2]
+    streams = torch.randn(tokens * 2, mult, dim, device="cuda", dtype=dtype, generator=generator)[::2]
+    kv = torch.randn(tokens * 2, (mult + 1) * dim, device="cuda", dtype=dtype, generator=generator)[::2]
     streams[0].zero_()
     kv[0, : mult * dim].zero_()
-    weight = SimpleNamespace(
-        engram_embed_=SimpleNamespace(lookup_rows=lambda _, tp_group: None),
-        engram_wkv_=SimpleNamespace(mm=lambda _: kv),
-        engram_q_=SimpleNamespace(weight=torch.randn(mult, dim, device="cuda", dtype=dtype)),
-        engram_k_=SimpleNamespace(weight=torch.randn(mult, dim, device="cuda", dtype=dtype)),
-    )
+    query_norm_weight = torch.randn(mult, dim, device="cuda", dtype=dtype, generator=generator)
+    key_norm_weight = torch.randn(mult, dim, device="cuda", dtype=dtype, generator=generator)
     token_mask = torch.arange(tokens, device="cuda") % 2 == 0 if masked else None
     eps = 1e-20
 
@@ -237,7 +260,7 @@ def test_engram_gate_matches_reference_and_cuda_graph(dtype, dim, masked):
         h = streams.float()
         key = kv[:, : mult * dim].float().reshape(tokens, mult, dim)
         value = kv[:, mult * dim :].float()
-        dot = (h * key * weight.engram_q_.weight * weight.engram_k_.weight).sum(-1)
+        dot = (h * key * query_norm_weight * key_norm_weight).sum(-1)
         dot *= torch.rsqrt(h.square().mean(-1) + eps) * torch.rsqrt(key.square().mean(-1) + eps) * dim ** -0.5
         gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
         if token_mask is not None:
@@ -249,12 +272,15 @@ def test_engram_gate_matches_reference_and_cuda_graph(dtype, dim, masked):
         if masked:
             torch.testing.assert_close(actual[~token_mask], streams[~token_mask], atol=0, rtol=0)
 
-    check(apply_engram_to_streams(streams, None, weight, eps, None, token_mask))
+    def run():
+        return add_gated_engram_value(streams, kv, query_norm_weight, key_norm_weight, eps, token_mask)
+
+    check(run())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = apply_engram_to_streams(streams, None, weight, eps, None, token_mask)
-    streams.normal_()
-    kv.normal_()
+        actual = run()
+    streams.normal_(generator=generator)
+    kv.normal_(generator=generator)
     graph.replay()
     check(actual)
 
@@ -325,7 +351,7 @@ def test_q_rope_in_place_matches_separate_output(heads, padded):
 @pytest.mark.parametrize("heads", [2, 8])
 @pytest.mark.parametrize("vision", [False, True])
 def test_engram_fused_hash_matches_torch_for_ragged_inputs_and_graph(monkeypatch, tokens, heads, vision):
-    from lightllm.models.deepseek_v41 import engram
+    from lightllm.models.deepseek_v41 import engram_hasher as engram_hash
 
     config = dict(
         vision_n_layers=int(vision),
@@ -336,10 +362,10 @@ def test_engram_fused_hash_matches_torch_for_ragged_inputs_and_graph(monkeypatch
         engram_vocab_size=101,
         engram_n_heads=heads,
     )
-    monkeypatch.setattr(engram, "_build_compressed_token_id_map", lambda _: (list(range(64)), 64))
+    monkeypatch.setattr(engram_hash, "_build_compressed_token_id_map", lambda _: (list(range(64)), 64))
     length = tokens + 132
     table = torch.randperm(3 * length, device="cuda").int().view(3, length)
-    hasher = engram.EngramHasher(config, None, table.numel())
+    hasher = engram_hash.EngramHasher(config, None, table.numel())
     history = hasher.compressed_token_ids_by_slot
     history.random_(64)
     history[table[:, 126].long()] = -1 if vision else 0
@@ -349,17 +375,14 @@ def test_engram_fused_hash_matches_torch_for_ragged_inputs_and_graph(monkeypatch
     ids = torch.randint(64, (tokens,), device="cuda")
     if vision:
         ids[::5] = 1000
-    state = SimpleNamespace(
-        input_ids=ids,
-        position_ids=position,
-        dsv4_sparse_req_idx=req,
-        mem_index=table[req.long(), position.long()],
-        req_manager=SimpleNamespace(req_to_token_indexs=table),
-    )
+    mem_index = table[req.long(), position.long()]
     before = history.clone()
 
+    def compute_row_ids():
+        return hasher.compute_embedding_row_ids(ids, mem_index, position, req, table)
+
     def reference():
-        history[state.mem_index.long()] = torch.where(ids < 64, ids, -1)
+        history[mem_index.long()] = torch.where(ids < 64, ids, -1)
         positions, reqs = position.long(), req.long()
         blocked = torch.zeros_like(positions, dtype=torch.bool)
         previous_tokens = []
@@ -378,11 +401,11 @@ def test_engram_fused_hash_matches_torch_for_ragged_inputs_and_graph(monkeypatch
     expected = reference()
     expected_history = history.clone()
     history.copy_(before)
-    torch.testing.assert_close(hasher.compute_embedding_row_ids(state), expected, atol=0, rtol=0)
+    torch.testing.assert_close(compute_row_ids(), expected, atol=0, rtol=0)
     torch.testing.assert_close(history, expected_history, atol=0, rtol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = hasher.compute_embedding_row_ids(state)
+        actual = compute_row_ids()
     ids.random_(64)
     history.copy_(before)
     expected = reference()
@@ -395,7 +418,7 @@ def test_engram_fused_hash_matches_torch_for_ragged_inputs_and_graph(monkeypatch
 
 @pytest.mark.parametrize("vision", [False, True])
 def test_engram_restores_cached_tokens_to_shared_and_private_slots(vision):
-    from lightllm.models.deepseek_v41.engram import EngramHasher
+    from lightllm.models.deepseek_v41.engram_hasher import EngramHasher
 
     hasher = EngramHasher.__new__(EngramHasher)
     hasher.has_vision = vision

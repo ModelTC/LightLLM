@@ -426,10 +426,5 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
             dt_bias=layer_weight.linear_dt_bias.weight,
             a_raw=a,
             b_raw=b,
-            run_config=(
-                {"BV": 32, "num_warps": 4, "num_stages": 1}
-                if getattr(backend.model, "linear_att_mtp_match_decode", False)
-                else None
-            ),
         )
         return core_attn_out

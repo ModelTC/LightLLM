@@ -184,7 +184,6 @@ class FusedMoeWeight(BaseWeightTpl):
         topk_weights, topk_ids = self.fuse_moe_impl._prepare_expert_execution(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
-            is_prefill=is_prefill,
         )
         # The shared-expert callback is only implemented on the DeepGEMM path.
         return self.fuse_moe_impl._fused_experts(

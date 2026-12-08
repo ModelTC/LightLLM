@@ -227,7 +227,17 @@ def test_cache_only_matches_full_prefill_cache_writes(monkeypatch, kv_type, requ
         full.allocate_storage(2 * tokens + 2)
         full.storage.fill_(0x5A)
         tail = WindowCompressorState(
-            WindowCompressorStateConfig((layer_id,), 4, 4, 128, "indexer", torch.bfloat16), 4, mtp_step=1
+            WindowCompressorStateConfig(
+                logical_layer_ids=(layer_id,),
+                window_size=4,
+                compress_stride=4,
+                state_dim=256,
+                gate_offset=128,
+                target="indexer",
+                dtype=torch.bfloat16,
+            ),
+            request_capacity=4,
+            mtp_step=1,
         )
         tail.buffer.normal_()
         resources.register_state(role, full)

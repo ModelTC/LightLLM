@@ -58,7 +58,6 @@ torch.backends.cudnn.enabled = True
 
 
 class TpPartBaseModel:
-    decode_graph_class = CudaGraph
     is_mtp_draft_model = False
 
     # weight class
@@ -373,7 +372,7 @@ class TpPartBaseModel:
         self.graph = (
             None
             if self.disable_cudagraph
-            else self.decode_graph_class(
+            else CudaGraph(
                 batch_step_size_before_split=cuda_graph_grow_step_size,
                 split_batch_size=self.args.graph_split_batch_size * decode_tokens_per_request,
                 batch_step_size_after_split=self.args.graph_grow_step_size * cuda_graph_grow_step_size,
@@ -791,6 +790,7 @@ class TpPartBaseModel:
         return model_output
 
     def _token_forward(self, infer_state: InferStateInfo):
+        infer_state.prepare_decode()
         hidden_collector = infer_state.hidden_collector
         input_ids = infer_state.input_ids
         cuda_input_ids = input_ids
@@ -1020,6 +1020,8 @@ class TpPartBaseModel:
 
     @final
     def _overlap_tpsp_token_forward(self, infer_state: InferStateInfo, infer_state1: InferStateInfo):
+        infer_state.prepare_decode()
+        infer_state1.prepare_decode()
         hidden_collector0 = infer_state.hidden_collector
         hidden_collector1 = infer_state1.hidden_collector
         input_embs, input_embs1 = self.pre_infer.overlap_tpsp_token_forward(

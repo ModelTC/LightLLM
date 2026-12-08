@@ -268,10 +268,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
     def tokens(self, prompt, multimodal_params, sampling_params: SamplingParams, kwargs=None):
         kwargs = {} if kwargs is None else kwargs
-        if isinstance(prompt, str) or multimodal_params.images or multimodal_params.audios:
-            prompt_ids = self.tokenizer.encode(prompt, None, **kwargs)
-        else:
-            prompt_ids = list(prompt)
+        prompt_ids = self.tokenizer.encode(prompt, None, **kwargs)
         image_tokens = 0
         audio_tokens = 0
         audio_count = 0

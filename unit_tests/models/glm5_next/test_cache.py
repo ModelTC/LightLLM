@@ -188,8 +188,8 @@ def test_hybrid_checkpoint_restore_and_packed_kv_copy(
         assert not linear.ssm_state[:, 2].any()
     else:
         assert not linear.ssm_state[:, 2 * (linear.mtp_step + 1) : 3 * (linear.mtp_step + 1)].any()
-    assert not tail.buffer[:, 2, :, : tail.config.candidate_dim].any()
-    assert torch.isneginf(tail.buffer[:, 2, :, tail.config.candidate_dim :]).all()
+    assert not tail.buffer[:, 2, :, : tail.config.gate_offset].any()
+    assert torch.isneginf(tail.buffer[:, 2, :, tail.config.gate_offset :]).all()
     assert torch.equal(tail.buffer[:, [0, 1, 3]], unchanged[:, [0, 1, 3]])
     # KV moves carry MLA latents and pooled FP8 bytes; raw keys/gates only
     # belong to live requests. Bytewise equality checks FP8 scale integrity.

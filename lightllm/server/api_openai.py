@@ -222,23 +222,6 @@ def _get_guided_reasoning_end(request: ChatCompletionRequest, tokenizer) -> List
     return token_ids
 
 
-def _parser_uses_special_tokens(tokenizer, tools) -> bool:
-    args = get_env_start_args()
-    markers = set()
-    if args.reasoning_parser:
-        detector = ReasoningParser.DetectorMap[args.reasoning_parser.lower()]()
-        markers.add(detector.think_end_token)
-    if tools:
-        parser = getattr(args, "tool_call_parser", None) or "llama3"
-        detector = FunctionCallParser.ToolCallParserEnum[parser]()
-        markers.update((detector.bot_token, detector.eot_token))
-    special = getattr(tokenizer, "all_special_tokens", ())
-    if isinstance(special, (list, tuple, set)) and markers.intersection(special):
-        return True
-    added = getattr(tokenizer, "added_tokens_decoder", {})
-    return isinstance(added, dict) and any(token.special and token.content in markers for token in added.values())
-
-
 def _process_reasoning_stream(
     index: int,
     delta: str,
@@ -398,9 +381,14 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         "output_top_logprobs": (request.top_logprobs or 0) if request.logprobs else -1,
     }
 
-    if get_env_start_args().reasoning_parser == "gemma4" or _parser_uses_special_tokens(
-        g_objs.httpserver_manager.tokenizer, tools
-    ):
+    # Gemma-4's reasoning delimiters (<|channel>=100, <channel|>=101) are
+    # special tokens. The default skip_special_tokens=True would drop them
+    # from the decoded stream and the Gemma4Detector would be unable to
+    # find the reasoning boundary. Mirrors vllm's
+    # Gemma4ReasoningParser.adjust_request behaviour. Only applied when no
+    # explicit value is supplied so callers can still opt back into the
+    # default if they want.
+    if get_env_start_args().reasoning_parser == "gemma4" and "skip_special_tokens" not in sampling_params_dict:
         sampling_params_dict["skip_special_tokens"] = False
 
     if request.max_completion_tokens is not None:

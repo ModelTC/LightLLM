@@ -22,14 +22,13 @@ from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep impo
 from lightllm.common.basemodel.triton_kernel.fused_moe.deepep_expanded_layout_kernels import (
     ep_reduce_decode_output,
 )
+from lightllm.common.basemodel.triton_kernel.fused_moe.mask_topk import mask_topk
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
 from lightllm.common.basemodel.triton_kernel.redundancy_topk_ids_repair import redundancy_topk_ids_repair
 
 
 class FuseMoeDeepGEMM(FuseMoeBaseImpl):
-    execution_index_dtype = torch.int64
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         world_size = get_global_world_size()
@@ -86,11 +85,10 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
         self,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-        is_prefill: bool,
         shared_expert_gate: Optional[torch.Tensor] = None,
+        token_mask: Optional[torch.Tensor] = None,
     ):
         """在逻辑路由采集之后，生成 DeepEP 实际使用的专家 ID。"""
-        assert is_prefill is not None, "is_prefill must be explicitly specified for fused MoE execution"
         assert shared_expert_gate is None, "fused shared expert as MoE is not supported by DeepGEMM fused MoE"
         if self.redundancy_expert_num > 0:
             # repair 会原地改写 ID。复制后再改，保留已经交给 capture 的逻辑 ID。
@@ -103,6 +101,10 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
                 expert_counter=self.routed_expert_counter_tensor,
                 enable_counter=self.auto_update_redundancy_expert,
             )
+        if token_mask is not None:
+            # False 表示 padding 行。专家 ID 置为 -1、权重置零，DeepEP dispatch 会跳过这些行。
+            # 同一 kernel 直接输出 DeepEP 所需的 int64 专家 ID。
+            return mask_topk(topk_weights, topk_ids, token_mask, index_dtype=torch.int64)
         return topk_weights, topk_ids
 
     # ==================== Prefill / Decode 公共接口 ====================
@@ -161,7 +163,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             num_expert_group=n_group,
             scoring_func=scoring_func,
         )
-        topk_weights, topk_idx = self._prepare_expert_execution(topk_weights, topk_idx, is_prefill=True)
+        topk_weights, topk_idx = self._prepare_expert_execution(topk_weights, topk_idx)
         qinput_tensor = quantize_fused_experts_input(hidden_states, w13, self.quant_method)
         return topk_weights, topk_idx.to(torch.long), qinput_tensor
 
@@ -194,7 +196,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             num_expert_group=n_group,
             scoring_func=scoring_func,
         )
-        topk_weights, topk_idx = self._prepare_expert_execution(topk_weights, topk_idx, is_prefill=False)
+        topk_weights, topk_idx = self._prepare_expert_execution(topk_weights, topk_idx)
         return self.decode_dispatch_with_topk(
             hidden_states=hidden_states,
             w13=w13,

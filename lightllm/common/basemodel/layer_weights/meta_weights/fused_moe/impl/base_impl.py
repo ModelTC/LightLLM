@@ -34,8 +34,6 @@ class FuseMoeBaseImpl(ABC):
     专家路径中则是完成修复后的执行 ID。
     """
 
-    execution_index_dtype = None
-
     def __init__(
         self,
         n_routed_experts: int,
@@ -77,7 +75,6 @@ class FuseMoeBaseImpl(ABC):
         token_mask: Optional[torch.Tensor] = None,
         shared_expert_func=None,
     ) -> torch.Tensor:
-        assert is_prefill is not None, "is_prefill must be explicitly specified for fused MoE execution"
         topk_weights, topk_ids = self._select_experts(
             input_tensor=input_tensor,
             router_logits=router_logits,
@@ -96,16 +93,8 @@ class FuseMoeBaseImpl(ABC):
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             shared_expert_gate=shared_expert_gate,
-            is_prefill=is_prefill,
+            token_mask=token_mask,
         )
-        if token_mask is not None:
-            if token_mask.shape != (input_tensor.shape[0],) or token_mask.dtype != torch.bool:
-                raise ValueError("MoE token mask must contain one boolean per input row")
-            if token_mask.device != input_tensor.device:
-                raise ValueError("MoE token mask must be on the input device")
-            from lightllm.common.basemodel.triton_kernel.fused_moe.mask_topk import mask_topk
-
-            topk_weights, topk_ids = mask_topk(topk_weights, topk_ids, token_mask, self.execution_index_dtype)
         return self._fused_experts(
             input_tensor=input_tensor,
             w13=w13,
@@ -148,8 +137,8 @@ class FuseMoeBaseImpl(ABC):
         self,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-        is_prefill: bool,
         shared_expert_gate: Optional[torch.Tensor] = None,
+        token_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """将逻辑路由结果转换为 MoE kernel 实际需要的执行布局。
 
@@ -166,8 +155,8 @@ class FuseMoeBaseImpl(ABC):
         时，普通 fused shared expert 的追加权重为 1。EP 路径不使用该参数，而是
         单独计算 shared expert，并在应用相同门控后与 routed MoE 输出相加。
 
-        ``is_prefill`` 必须由上层入口显式传入 ``True`` 或 ``False``。即使当前实现
-        尚未使用该信息，也不允许用 ``None`` 隐式表示执行阶段。
+        DeepGEMM 使用逐 token 的布尔 ``token_mask`` 跳过 padding 路由。
+        为 False 的 token 在执行布局中使用无效专家 ID 和零权重。
         """
         pass
 
