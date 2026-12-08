@@ -149,6 +149,68 @@ class TestPDSelectionLockConcurrency(unittest.TestCase):
     def test_default_max_evict_per_insert_bounded(self):
         self.assertEqual(DEFAULT_MAX_EVICT_PER_INSERT, 256)
 
+    def test_remote_cache_tree_client_reads_do_not_block_behind_writes(self):
+        import threading
+        from unittest.mock import patch
+        from lightllm.server.httpserver_for_pd_master.pd_selector import prompt_cache_tree_client
+
+        write_started = threading.Event()
+        release_write = threading.Event()
+        read_completed_while_write_blocked = False
+
+        class _FakeConn:
+            def __init__(self, idx: int):
+                self.idx = idx
+                self.closed = False
+                self.root = self
+
+            def prefix_match_sampled(self, key, input_char_count, sample_stride):
+                return ("10.120.0.20:8129", input_char_count, input_char_count, 123.0)
+
+            def insert_sampled(self, key, prefill_node, sample_stride):
+                write_started.set()
+                release_write.wait(timeout=2.0)
+
+            def reserve_sampled(self, key, prefill_node, sample_stride, ttl_s):
+                return 123.0
+
+            def cancel_inflight_sampled(self, key, prefill_node, sample_stride, reserve_ts):
+                return 1
+
+            def close(self):
+                self.closed = True
+
+        conns = []
+
+        def _fake_connect(socket_path, config=None):
+            c = _FakeConn(len(conns))
+            conns.append(c)
+            return c
+
+        with patch.object(prompt_cache_tree_client, "get_pd_master_unix_socket_address", return_value="/tmp/fake.sock"), patch.object(
+            prompt_cache_tree_client, "unix_connect", side_effect=_fake_connect
+        ), patch.object(prompt_cache_tree_client, "obtain", side_effect=lambda x: x):
+            client = prompt_cache_tree_client.RemotePromptCacheTreeClient()
+            self.assertEqual(len(conns), 1, "read channel connects in __init__; write channel connects lazily")
+
+            async def _run():
+                nonlocal read_completed_while_write_blocked
+                write_task = asyncio.create_task(client.insert_sampled("abc", "10.120.0.20:8129", 16))
+                await asyncio.to_thread(write_started.wait, 1.0)
+                self.assertTrue(write_started.is_set())
+                res = await client.prefix_match_sampled("abc", 48, 16)
+                self.assertEqual(res.prefill_node, "10.120.0.20:8129")
+                self.assertFalse(write_task.done(), "read must finish while write is still blocked")
+                read_completed_while_write_blocked = True
+                release_write.set()
+                await write_task
+
+            asyncio.run(_run())
+            self.assertTrue(read_completed_while_write_blocked)
+            self.assertEqual(len(conns), 2, "separate read and write RPyC connections must be used")
+            self.assertIs(client.connection, conns[0])
+            self.assertIs(client._write_connection, conns[1])
+
 
 if __name__ == "__main__":
     unittest.main()

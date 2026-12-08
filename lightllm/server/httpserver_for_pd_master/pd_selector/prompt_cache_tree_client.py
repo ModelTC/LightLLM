@@ -49,14 +49,23 @@ class RemotePromptCacheTreeClient:
 
     def __init__(self):
         self.socket_path = get_pd_master_unix_socket_address("prompt_cache_tree")
+        # Read channel (prefix_match_sampled) — kept on self.connection/self.async_lock
+        # for backwards compatibility while writes use a dedicated channel so read-path
+        # select_ms never queues behind insert_sampled/reserve_sampled hints.
         self.lock = threading.Lock()
         self.async_lock = asyncio.Lock()
         self.connection = None
         self._prefix_match_rpc = None
+        self._next_reconnect_time = 0.0
+        # Dedicated write channel (insert_sampled, reserve_sampled, cancel_inflight_sampled),
+        # lazily connected on first write.
+        self._write_lock = threading.Lock()
+        self._write_async_lock = asyncio.Lock()
+        self._write_connection = None
         self._insert_rpc = None
         self._reserve_rpc = None
         self._cancel_rpc = None
-        self._next_reconnect_time = 0.0
+        self._write_next_reconnect_time = 0.0
         self._last_error_log_time = 0.0
         self._suppressed_error_count = 0
         self._connect_locked()
@@ -72,9 +81,6 @@ class RemotePromptCacheTreeClient:
                 },
             )
             prefix_match_rpc = conn.root.prefix_match_sampled
-            insert_rpc = conn.root.insert_sampled
-            reserve_rpc = getattr(conn.root, "reserve_sampled", None)
-            cancel_rpc = getattr(conn.root, "cancel_inflight_sampled", None)
         except Exception:
             if conn is not None:
                 try:
@@ -85,10 +91,34 @@ class RemotePromptCacheTreeClient:
             raise
         self.connection = conn
         self._prefix_match_rpc = prefix_match_rpc
+        self._next_reconnect_time = 0.0
+
+    def _connect_write_locked(self) -> None:
+        conn = None
+        try:
+            conn = unix_connect(
+                self.socket_path,
+                config={
+                    "sync_request_timeout": RPC_TIMEOUT_SECONDS,
+                    "allow_pickle": True,
+                },
+            )
+            insert_rpc = conn.root.insert_sampled
+            reserve_rpc = getattr(conn.root, "reserve_sampled", None)
+            cancel_rpc = getattr(conn.root, "cancel_inflight_sampled", None)
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._write_next_reconnect_time = time.monotonic() + RECONNECT_COOLDOWN_SECONDS
+            raise
+        self._write_connection = conn
         self._insert_rpc = insert_rpc
         self._reserve_rpc = reserve_rpc
         self._cancel_rpc = cancel_rpc
-        self._next_reconnect_time = 0.0
+        self._write_next_reconnect_time = 0.0
 
     def _ensure_connected_locked(self) -> None:
         if self.connection is not None:
@@ -98,10 +128,27 @@ class RemotePromptCacheTreeClient:
             raise ConnectionError("Shared prompt cache tree reconnect backoff active")
         self._connect_locked()
 
+    def _ensure_write_connected_locked(self) -> None:
+        if self._write_connection is not None:
+            return
+        now = time.monotonic()
+        if now < self._write_next_reconnect_time:
+            raise ConnectionError("Shared prompt cache tree write reconnect backoff active")
+        self._connect_write_locked()
+
     def _reset_connection_locked(self) -> None:
         conn = self.connection
         self.connection = None
         self._prefix_match_rpc = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _reset_write_connection_locked(self) -> None:
+        conn = self._write_connection
+        self._write_connection = None
         self._insert_rpc = None
         self._reserve_rpc = None
         self._cancel_rpc = None
@@ -147,7 +194,7 @@ class RemotePromptCacheTreeClient:
         )
 
     async def insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
-        await self._run_rpc(
+        await self._run_write_rpc(
             "insert_sampled",
             self._insert_sampled,
             None,
@@ -159,7 +206,7 @@ class RemotePromptCacheTreeClient:
     async def reserve_sampled(
         self, key: str, prefill_node: str, sample_stride: int, ttl_s: float
     ):
-        return await self._run_rpc(
+        return await self._run_write_rpc(
             "reserve_sampled",
             self._reserve_sampled,
             None,
@@ -172,7 +219,7 @@ class RemotePromptCacheTreeClient:
     async def cancel_inflight_sampled(
         self, key: str, prefill_node: str, sample_stride: int, reserve_ts: float
     ) -> int:
-        return await self._run_rpc(
+        return await self._run_write_rpc(
             "cancel_inflight_sampled",
             self._cancel_inflight_sampled,
             0,
@@ -183,17 +230,39 @@ class RemotePromptCacheTreeClient:
         )
 
     async def _run_rpc(self, op_name, operation, fallback, *args):
+        return await self._run_channel_rpc(
+            op_name,
+            operation,
+            fallback,
+            self.async_lock,
+            self.lock,
+            self._reset_connection_locked,
+            *args,
+        )
+
+    async def _run_write_rpc(self, op_name, operation, fallback, *args):
+        return await self._run_channel_rpc(
+            op_name,
+            operation,
+            fallback,
+            self._write_async_lock,
+            self._write_lock,
+            self._reset_write_connection_locked,
+            *args,
+        )
+
+    async def _run_channel_rpc(self, op_name, operation, fallback, async_lock, thread_lock, reset_fn, *args):
         async def run_serialized():
-            async with self.async_lock:
+            async with async_lock:
                 try:
                     return await asyncio.to_thread(operation, *args)
                 except Exception:
-                    with self.lock:
-                        self._reset_connection_locked()
+                    with thread_lock:
+                        reset_fn()
                     raise
 
         try:
-            # 树查询和写入共用一个连接；等待锁和 RPC 执行期间均延后传播取消。
+            # 等待锁和 RPC 执行期间均延后传播取消，避免半途断开连接状态。
             return await await_cancellation_safe(run_serialized())
         except asyncio.CancelledError:
             raise
@@ -220,34 +289,34 @@ class RemotePromptCacheTreeClient:
         )
 
     def _insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
-        with self.lock:
+        with self._write_lock:
             try:
-                self._ensure_connected_locked()
+                self._ensure_write_connected_locked()
                 self._insert_rpc(key, prefill_node, sample_stride)
             except Exception:
-                self._reset_connection_locked()
+                self._reset_write_connection_locked()
                 raise
 
     def _reserve_sampled(self, key: str, prefill_node: str, sample_stride: int, ttl_s: float):
-        with self.lock:
+        with self._write_lock:
             try:
-                self._ensure_connected_locked()
+                self._ensure_write_connected_locked()
                 if self._reserve_rpc is None:
                     return None
                 return obtain(self._reserve_rpc(key, prefill_node, sample_stride, ttl_s))
             except Exception:
-                self._reset_connection_locked()
+                self._reset_write_connection_locked()
                 raise
 
     def _cancel_inflight_sampled(self, key: str, prefill_node: str, sample_stride: int, reserve_ts: float) -> int:
-        with self.lock:
+        with self._write_lock:
             try:
-                self._ensure_connected_locked()
+                self._ensure_write_connected_locked()
                 if self._cancel_rpc is None:
                     return 0
                 return int(obtain(self._cancel_rpc(key, prefill_node, sample_stride, reserve_ts)))
             except Exception:
-                self._reset_connection_locked()
+                self._reset_write_connection_locked()
                 raise
 
 
