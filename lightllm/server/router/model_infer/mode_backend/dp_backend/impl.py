@@ -1,7 +1,16 @@
+import copy
+import os
+from contextlib import nullcontext
+from dataclasses import dataclass
 import torch
 import time
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 from lightllm.common.basemodel.triton_kernel.mtp_utils import gen_b_req_mtp_start_loc
+from lightllm.common.basemodel.triton_kernel.dynamic_mtp_utils import (
+    prepare_dynamic_mtp_model_input,
+    stage_next_dspark_target_rows_dynamic,
+)
+from lightllm.models.deepseek_v4_dspark.runtime_utils import forbid_cuda_sync
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.common.basemodel.batch_objs import ModelOutput, ModelInput
 from lightllm.server.router.model_infer.infer_batch import g_infer_context, InferReq
@@ -15,11 +24,61 @@ from lightllm.server.router.model_infer.mode_backend.pre import (
 from lightllm.server.router.model_infer.mode_backend.overlap_events import OverlapEventPack
 from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
+from lightllm.server.router.model_infer.pin_mem_manager import AsyncPinnedCpuTensor, g_pin_mem_manager
 from lightllm.server.router.model_infer.mtp_speculative.engine import SpecEngine
 from lightllm.server.router.model_infer.mtp_speculative.dp_overlap_engine import DPOverlapSpecEngine
+from lightllm.server.router.model_infer.mtp_speculative.planner import DSparkPlanner, SpecDecodePlan
 from lightllm.server.router.model_infer.mtp_speculative import utils as mtp_utils
 from .control_state import DPControlState
+
+
+def _to_cuda_pinned_decode_input(model_input: ModelInput, key_prefix: str) -> None:
+    """Move CPU decode metadata to CUDA through pinned memory for true async H2D DMA."""
+    batch_size = getattr(model_input, "batch_size", 0)
+    if batch_size <= 0:
+        if hasattr(model_input, "to_cuda"):
+            model_input.to_cuda()
+        return
+    i32_fields = (
+        getattr(model_input, "b_req_idx", None),
+        getattr(model_input, "b_seq_len", None),
+        getattr(model_input, "b_mtp_index", None),
+        getattr(model_input, "b_position_delta", None),
+        getattr(model_input, "b_shared_seq_len", None),
+    )
+    if all(field is not None and field.device.type == "cpu" and field.dtype == torch.int32 for field in i32_fields):
+        pin_i32 = g_pin_mem_manager.alloc_pin_tensor(f"{key_prefix}_i32", 5 * batch_size, torch.int32).view(
+            5, batch_size
+        )
+        for idx, field in enumerate(i32_fields):
+            pin_i32[idx].copy_(field)
+        (
+            model_input.b_req_idx,
+            model_input.b_seq_len,
+            model_input.b_mtp_index,
+            model_input.b_position_delta,
+            model_input.b_shared_seq_len,
+        ) = pin_i32.cuda(non_blocking=True).unbind(0)
+    radix_ids = getattr(model_input, "b_shared_radix_node_id", None)
+    if radix_ids is not None and radix_ids.device.type == "cpu":
+        pin_i64 = g_pin_mem_manager.alloc_pin_tensor(f"{key_prefix}_radix", batch_size, torch.int64)
+        pin_i64.copy_(radix_ids)
+        model_input.b_shared_radix_node_id = pin_i64.cuda(non_blocking=True)
+    if hasattr(model_input, "to_cuda"):
+        model_input.to_cuda()
+
+
+@dataclass
+class QueuedDSparkTarget:
+    requests: List[InferReq]
+    model_input: ModelInput
+    model_output: ModelOutput
+    timing_events: Optional[dict[str, torch.cuda.Event]]
+    timing_start: Optional[float]
+    spec_plan: Optional[SpecDecodePlan] = None
+    selected_row_mask_cpu: Optional[AsyncPinnedCpuTensor] = None
+    run_reqs: Optional[List[InferReq]] = None
+    planner_timing_events: Optional[Tuple[torch.cuda.Event, torch.cuda.Event, torch.cuda.Event]] = None
 
 
 class DPChunkedPrefillBackend(ModeBackend):
@@ -58,6 +117,9 @@ class DPChunkedPrefillBackend(ModeBackend):
                 self.decode = self.decode_normal
 
         self.classed_req_strict_prefill = False
+        self.queue_dspark_target = False
+        self.queued_dspark_target: Optional[QueuedDSparkTarget] = None
+        self.dspark_eos_ids: Optional[torch.Tensor] = None
         return
 
     def init_spec_engine(self):
@@ -85,7 +147,28 @@ class DPChunkedPrefillBackend(ModeBackend):
         self.decode_draft_engine = (
             self.dp_overlap_spec_engine if self.enable_decode_microbatch_overlap else self.spec_engine
         )
+        if (
+            getattr(self, "run_mode", None) in ("decode", "normal")
+            and self.args.mtp_mode == "dspark"
+            and not self.enable_decode_microbatch_overlap
+            and not getattr(self.args, "enable_prefill_eplb", False)
+            and not getattr(self.args, "enable_prefill_decode_mixed", False)
+            and os.getenv("LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET") == "1"
+        ):
+            self._enable_dspark_target_queue()
         return
+
+    def _enable_dspark_target_queue(self):
+        from lightllm.models.deepseek_v41.model import DeepseekV41TpPartModel
+
+        if self.args.mtp_mode != "dspark":
+            raise ValueError("Early target submission requires DSpark speculative mode")
+        if not isinstance(self.model, DeepseekV41TpPartModel) or self.model.graph is None:
+            raise ValueError("Early target submission requires DeepSeek-V4.1 CUDA graphs")
+        if self.args.enable_prefill_eplb or self.args.enable_prefill_decode_mixed:
+            raise ValueError("Early target submission requires separate prefill and fixed expert placement")
+        self.queue_dspark_target = True
+        self.dspark_eos_ids = torch.tensor(self.eos_id, dtype=torch.int64, device="cuda")
 
     def _init_reqs(self, reqs: List[Tuple]):
         if not self.args.enable_dp_prompt_cache_fetch:
@@ -129,6 +212,7 @@ class DPChunkedPrefillBackend(ModeBackend):
 
     def infer_loop(self):
         torch.cuda.set_device(get_current_device_id())
+        timelog = getattr(self, "decode_timelog", None)
         try:
             while True:
                 event_pack = self.overlap_event_manager.get_overlap_event_pack()
@@ -136,6 +220,23 @@ class DPChunkedPrefillBackend(ModeBackend):
                     event_pack._close_overlap()
 
                 event_pack.wait_to_forward()
+
+                if self.inference_stopped.is_set():
+                    # Release the preceding thread's final handoff without issuing
+                    # another collective or submitting more GPU work.
+                    event_pack.notify_post_handle_event.set()
+                    event_pack.notify_pre_post_handle_event.set()
+                    return
+
+                queued_target = self.queued_dspark_target
+                self.queued_dspark_target = None
+                leased_req_indices = frozenset()
+                if self.queue_dspark_target:
+                    # Wait for the previous publication before reading or
+                    # classifying requests so the next step sees finalized lengths.
+                    event_pack.notify_post_handle_and_wait_pre_post_handle()
+                if queued_target is not None:
+                    leased_req_indices = frozenset(req.req_idx for req in queued_target.requests)
 
                 # EPLB polling performs collectives and may commit weights, so keep all ranks ordered before normal
                 # collectives/forward.
@@ -147,17 +248,77 @@ class DPChunkedPrefillBackend(ModeBackend):
                     no_decode=self.classed_req_no_decode,
                     strict_prefill=self.classed_req_strict_prefill,
                     recover_paused=self.control_state_machine.try_recover_paused_reqs(),
+                    leased_req_indices=leased_req_indices,
                 )
 
-                dp_prefill_req_nums, dp_decode_req_nums = self._dp_all_gather_prefill_and_decode_req_num(
-                    prefill_reqs=prefill_reqs, decode_reqs=decode_reqs
+                is_dynamic_queue = self.queue_dspark_target and getattr(
+                    getattr(self, "args", None), "mtp_dynamic_verify", False
                 )
+                next_spec_plan = None
+                if is_dynamic_queue:
+                    width = self.args.mtp_step + 1
+                    next_spec_plan = self.spec_engine.planner.plan_next_queued(
+                        decode_reqs=decode_reqs,
+                        origin_batch_size=len(decode_reqs) * width,
+                    )
+                    reservations, local_queue_veto = self._plan_next_dspark_kv(
+                        decode_reqs,
+                        planned_rows=next_spec_plan.dynamic_batch_size,
+                    )
+                else:
+                    reservations, local_queue_veto = (
+                        self._plan_next_dspark_kv(decode_reqs) if self.queue_dspark_target else (None, None)
+                    )
+                has_prefill, has_decode, allow_early_target = self._dp_all_reduce_req_presence(
+                    prefill_reqs=prefill_reqs, decode_reqs=decode_reqs, allow_early_target=reservations is not None
+                )
+
+                stop = bool(self.dp_control_tensor[2])
+                queue_next = allow_early_target and has_decode and not (stop or has_prefill)
+                if self.queue_dspark_target and timelog is not None and has_decode:
+                    if queue_next:
+                        decision = "queued"
+                    elif stop:
+                        decision = "shutdown"
+                    elif has_prefill:
+                        decision = "prefill"
+                    else:
+                        decision = local_queue_veto or "peer_veto"
+                    counts = timelog.dspark_queue_decisions
+                    counts[decision] = counts.get(decision, 0) + 1
+                if queue_next:
+                    for req, tokens in zip(decode_reqs, reservations):
+                        if tokens:
+                            req.alloc_kv_mem(tokens)
+                if queued_target is not None:
+                    # Consume the same pending graph on every rank. A prefill
+                    # decision or shutdown prevents issuing its successor.
+                    self.control_state_machine.select_run_way(has_prefill=False, has_decode=True)
+                    next_reqs = decode_reqs if queue_next else None
+                    g_infer_context.get_overlap_stream().wait_stream(torch.cuda.current_stream())
+                    pending_reqs = self._compact_queued_dspark_target(queued_target)
+                    if is_dynamic_queue:
+                        self.decode_mtp(
+                            event_pack,
+                            pending_reqs,
+                            queued_target=queued_target,
+                            next_reqs=next_reqs,
+                            next_spec_plan=next_spec_plan if queue_next else None,
+                        )
+                    else:
+                        self.decode_mtp(event_pack, pending_reqs, queued_target=queued_target, next_reqs=next_reqs)
+                    continue
+
+                if stop:
+                    # Carry stop to every rank in the existing control collective.
+                    self.inference_stopped.set()
+                    event_pack.notify_forward_event.set()
+                    event_pack.notify_pre_post_handle()
+                    return
 
                 run_way = self.control_state_machine.select_run_way(
-                    dp_prefill_req_nums=dp_prefill_req_nums,
-                    dp_decode_req_nums=dp_decode_req_nums,
-                    prefill_reqs=prefill_reqs,
-                    decode_reqs=decode_reqs,
+                    has_prefill=has_prefill,
+                    has_decode=has_decode,
                 )
 
                 if run_way.is_prefill():
@@ -174,13 +335,29 @@ class DPChunkedPrefillBackend(ModeBackend):
                     # 进行一次流同步，保证 _try_read_new_reqs 中的一些算子操作，必然已经完成。
                     # 防止后续的推理流程读取到显存中可能存在错误的数据。
                     g_infer_context.get_overlap_stream().wait_stream(torch.cuda.current_stream())
-                    self.decode(
-                        event_pack=event_pack,
-                        decode_reqs=decode_reqs,
-                    )
+                    if queue_next:
+                        if is_dynamic_queue:
+                            self.decode_mtp(
+                                event_pack=event_pack,
+                                decode_reqs=decode_reqs,
+                                next_reqs=decode_reqs,
+                                next_spec_plan=next_spec_plan,
+                            )
+                        else:
+                            self.decode_mtp(
+                                event_pack=event_pack,
+                                decode_reqs=decode_reqs,
+                                next_reqs=decode_reqs,
+                            )
+                    else:
+                        self.decode(
+                            event_pack=event_pack,
+                            decode_reqs=decode_reqs,
+                        )
                     continue
                 elif run_way.is_pass():
-                    event_pack.notify_post_handle_and_wait_pre_post_handle()
+                    if not self.queue_dspark_target:
+                        event_pack.notify_post_handle_and_wait_pre_post_handle()
                     event_pack.notify_forward_and_wait_post_handle()
                     event_pack.notify_pre_post_handle()
                     # 没有请求时少占 CPU；还有请求时短睡，避免挡住下一轮调度。
@@ -507,41 +684,328 @@ class DPChunkedPrefillBackend(ModeBackend):
             event_pack.notify_pre_post_handle()
         return
 
-    def decode_mtp(self, event_pack: OverlapEventPack, decode_reqs: List[InferReq]):
+    def _plan_next_dspark_kv(
+        self, decode_reqs: List[InferReq], planned_rows: Optional[int] = None
+    ) -> tuple[Optional[List[int]], Optional[str]]:
+        """Return the extra KV reservation for two rounds or the reason this rank vetoed it."""
+        width = self.args.mtp_step + 1
+        graph = self.model.graph
+        target_rows = len(decode_reqs) * width if planned_rows is None else int(planned_rows)
+        rows = self.model._align_decode_batch_size(max(1, target_rows))
+        reserve = 2 * width + self.draft_models[0].block_size
+        max_kv_len = 2
+        allocations = []
+        if self.extra_post_req_handle_func is not None:
+            return None, "post_handle"
+        for req in decode_reqs:
+            if req.mtp_step + 1 != width:
+                return None, "verify_width"
+            if req.stop_sequences:
+                return None, "stop_sequences"
+            kv_end = req.cur_kv_len + reserve
+            if kv_end > self.model.req_manager.req_to_token_indexs.shape[1]:
+                return None, "sequence_capacity"
+            max_kv_len = max(max_kv_len, req.cur_kv_len + 2 * width)
+            alloc_need_fn = getattr(req, "kv_cache_alloc_need", None) or getattr(req, "_kv_cache_alloc_need")
+            allocations.append(alloc_need_fn(kv_end))
+        if not graph.can_run(rows, max_kv_len):
+            return None, "graph_limits"
+        if graph.need_capture(rows):
+            return None, "graph_not_captured"
+        if sum(allocations) > g_infer_context.get_can_alloc_token_num():
+            return None, "kv_capacity"
+        return allocations, None
+
+    def _queue_next_dspark_target(
+        self,
+        next_input: ModelInput,
+        next_reqs: List[InferReq],
+        source_groups: List[int],
+        accept_len: torch.Tensor,
+        sampled: torch.Tensor,
+        source_start_loc: Optional[torch.Tensor] = None,
+        next_spec_plan: Optional[SpecDecodePlan] = None,
+    ) -> QueuedDSparkTarget:
+        width = self.args.mtp_step + 1
+        metadata_cpu = g_pin_mem_manager.alloc_pin_tensor(
+            key="dspark_next_target_metadata", size=3 * len(next_reqs), dtype=torch.int32
+        ).view(3, len(next_reqs))
+        metadata = metadata_cpu.numpy()
+        metadata[0] = [req.sampling_param.shm_param.max_new_tokens - req.cur_output_len for req in next_reqs]
+        metadata[1] = [not req.sampling_param.shm_param.ignore_eos for req in next_reqs]
+        metadata[2] = source_groups
+        remaining, eos_enabled, sources = metadata_cpu.cuda(non_blocking=True).unbind(0)
+        _to_cuda_pinned_decode_input(next_input, key_prefix="dspark_next_target")
+        (
+            next_input.b_req_idx,
+            next_input.b_seq_len,
+            next_input.b_mtp_index,
+            next_input.b_position_delta,
+            next_input.b_shared_seq_len,
+            next_input.b_shared_radix_node_id,
+            next_input.input_ids,
+        ) = stage_next_dspark_target_rows_dynamic(
+            (
+                next_input.b_req_idx,
+                next_input.b_seq_len,
+                next_input.b_mtp_index,
+                next_input.b_position_delta,
+                next_input.b_shared_seq_len,
+                next_input.b_shared_radix_node_id,
+            ),
+            accept_len,
+            sampled,
+            remaining,
+            eos_enabled,
+            self.dspark_eos_ids,
+            self.model.req_manager.req_sampling_params_manager.req_to_next_token_ids,
+            width,
+            self.model.req_manager.HOLD_REQUEST_ID,
+            source_groups=sources,
+            source_start_loc=source_start_loc,
+        )
+        if next_input.batch_size:
+            next_input.max_kv_seq_len += width
+        next_input.total_token_num += width * next_input.batch_size
+
+        selected_row_mask_cpu = None
+        if next_spec_plan is not None and next_spec_plan.dynamic_batch_size < next_input.batch_size:
+            next_input, selected_row_mask = prepare_dynamic_mtp_model_input(
+                model_input=next_input,
+                req_num=len(next_reqs),
+                dynamic_batch_size=next_spec_plan.dynamic_batch_size,
+                req_to_next_token_scores=(
+                    self.model.req_manager.req_sampling_params_manager.req_to_next_token_scores
+                ),
+                pre_draft_step=next_spec_plan.pre_draft_step,
+                hold_req_id=self.model.req_manager.HOLD_REQUEST_ID,
+            )
+            selected_row_mask_cpu = g_pin_mem_manager.async_copy_from_gpu_tensor_with_event(
+                key="queued_selected_row_mask",
+                gpu_tensor=selected_row_mask,
+            )
+
+        timing_events = None
+        timing_start = None
+        planner_timing_events = None
+        timelog = getattr(self, "decode_timelog", None)
+        if timelog is not None and self.control_state_machine.step_count % timelog.every == 0:
+            timing_start = time.perf_counter()
+            timing_events = {
+                name: torch.cuda.Event(enable_timing=True) for name in ("round_start", "target_start", "target_end")
+            }
+            timing_events["round_start"].record()
+            timing_events["target_start"].record()
+        elif (
+            timelog is None
+            and isinstance(getattr(self.spec_engine, "planner", None), DSparkPlanner)
+            and self.spec_engine.planner.enable_adaptive_cost
+            and self.control_state_machine.step_count % 8 == 0
+        ):
+            p_round_start = torch.cuda.Event(enable_timing=True)
+            p_target_start = torch.cuda.Event(enable_timing=True)
+            p_target_end = torch.cuda.Event(enable_timing=True)
+            p_round_start.record()
+            p_target_start.record()
+            planner_timing_events = (p_round_start, p_target_start, p_target_end)
+        profiler = getattr(self, "profiler", None)
+        with profiler.phase("dspark.target_verify_queued") if profiler is not None else nullcontext():
+            output = self.model.forward(next_input)
+        if timing_events is not None:
+            timing_events["target_end"].record()
+        elif planner_timing_events is not None:
+            planner_timing_events[2].record()
+        return QueuedDSparkTarget(
+            next_reqs,
+            next_input,
+            output,
+            timing_events,
+            timing_start,
+            spec_plan=next_spec_plan,
+            selected_row_mask_cpu=selected_row_mask_cpu,
+            planner_timing_events=planner_timing_events,
+        )
+
+    def _compact_queued_dspark_target(self, queued: QueuedDSparkTarget) -> List[InferReq]:
+        """Discard parked or aborted requests before sampling the queued output."""
+        width = self.args.mtp_step + 1
+        if queued.selected_row_mask_cpu is not None:
+            queued.selected_row_mask_cpu.wait()
+            mask_list = queued.selected_row_mask_cpu.tensor.tolist()
+            req_row_counts = [sum(mask_list[i * width : (i + 1) * width]) for i in range(len(queued.requests))]
+            req_offsets = []
+            running = 0
+            for count in req_row_counts:
+                req_offsets.append(running)
+                running += count
+        else:
+            req_row_counts = [width] * len(queued.requests)
+            req_offsets = [i * width for i in range(len(queued.requests))]
+
+        live_requests = [
+            (i, req)
+            for i, req in enumerate(queued.requests)
+            if not (req.infer_aborted or req.finish_status.is_finished())
+        ]
+        queued.run_reqs = [req for i, req in live_requests for _ in range(req_row_counts[i])]
+        if queued.selected_row_mask_cpu is not None or len(live_requests) != len(queued.requests):
+            queued.model_input.multimodal_params = [
+                req.multimodal_params if hasattr(req, "multimodal_params") else {"images": [], "audios": []}
+                for req in queued.run_reqs
+            ]
+        if len(live_requests) == len(queued.requests):
+            return queued.requests
+        rows = [req_offsets[i] + pos for i, _ in live_requests for pos in range(req_row_counts[i])]
+        with torch.cuda.stream(g_infer_context.get_overlap_stream()):
+            selected = g_pin_mem_manager.gen_from_list(
+                key="dspark_next_target_live_rows", data=rows, dtype=torch.int64
+            ).cuda(non_blocking=True)
+            next_input = queued.model_input
+            next_input.batch_size = len(rows)
+            for field in (
+                "b_req_idx",
+                "b_seq_len",
+                "b_mtp_index",
+                "b_position_delta",
+                "b_shared_seq_len",
+                "b_shared_radix_node_id",
+                "input_ids",
+            ):
+                setattr(next_input, field, getattr(next_input, field).index_select(0, selected))
+            output = copy.copy(queued.model_output)
+            output.logits = output.logits.index_select(0, selected)
+            if getattr(output, "logits_token_ids", None) is not None:
+                output.logits_token_ids = output.logits_token_ids.index_select(0, selected)
+            output.mtp_collector = copy.copy(output.mtp_collector)
+            output.mtp_collector.spec_hidden = output.mtp_collector.spec_hidden.index_select(0, selected)
+            queued.model_output = output
+        return [req for _, req in live_requests]
+
+    def decode_mtp(
+        self,
+        event_pack: OverlapEventPack,
+        decode_reqs: List[InferReq],
+        queued_target: Optional[QueuedDSparkTarget] = None,
+        next_reqs: Optional[List[InferReq]] = None,
+        next_spec_plan: Optional[SpecDecodePlan] = None,
+    ):
         """复用普通 SpecEngine 执行 DP speculative draft-and-verify。"""
 
-        model_input, run_reqs = prepare_decode_inputs(req_objs=decode_reqs)
+        timelog = getattr(self, "decode_timelog", None)
+        if timelog is not None:
+            timelog.begin()
+            if queued_target is not None:
+                timelog.active = queued_target.timing_events is not None
+                timelog.wall_start = queued_target.timing_start
+        if queued_target is None:
+            model_input, run_reqs = prepare_decode_inputs(req_objs=decode_reqs)
+        else:
+            model_input = queued_target.model_input
+            run_reqs = (
+                queued_target.run_reqs
+                if queued_target.run_reqs is not None
+                else [req for req in decode_reqs for _ in range(1 + req.mtp_step)]
+            )
         spec_engine = self.spec_engine
         req_num = len(decode_reqs)
+        if next_reqs is not None:
+            next_input, _ = prepare_decode_inputs(req_objs=next_reqs)
+            source_by_slot = {req.req_idx: i for i, req in enumerate(decode_reqs)}
+            source_groups = [source_by_slot.get(req.req_idx, -1) for req in next_reqs]
 
+        previous_timing_events = None
+        planner_target_events: Optional[
+            Tuple[torch.cuda.Event, torch.cuda.Event, torch.cuda.Event, torch.cuda.Event]
+        ] = None
+        planner = getattr(spec_engine, "planner", None)
+        is_dspark_planner = isinstance(planner, DSparkPlanner) and planner.enable_adaptive_cost
+        record_planner_timing = (
+            is_dspark_planner
+            and timelog is None
+            and queued_target is None
+            and (self.control_state_machine.step_count % 8 == 0)
+        )
+        profiler = getattr(self, "profiler", None)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
-            spec_plan = spec_engine.plan_decode(
-                model_input=model_input,
-                decode_reqs=decode_reqs,
-            )
-            model_input, async_selected_row_mask_cpu = spec_engine.prepare_decode_model_input(
-                model_input=model_input,
-                req_num=req_num,
-                plan=spec_plan,
-            )
-            model_output = self.model.forward(model_input)
+            if queued_target is None:
+                if timelog is not None:
+                    timelog.mark("round_start")
+                elif record_planner_timing:
+                    p_round_start = torch.cuda.Event(enable_timing=True)
+                    p_target_start = torch.cuda.Event(enable_timing=True)
+                    p_target_end = torch.cuda.Event(enable_timing=True)
+                    p_round_end = torch.cuda.Event(enable_timing=True)
+                    p_round_start.record()
+                    planner_target_events = (p_round_start, p_target_start, p_target_end, p_round_end)
+                spec_plan = spec_engine.plan_decode(
+                    model_input=model_input,
+                    decode_reqs=decode_reqs,
+                )
+                with forbid_cuda_sync():
+                    _to_cuda_pinned_decode_input(model_input, key_prefix="decode_cur_input")
+                    model_input, async_selected_row_mask_cpu = spec_engine.prepare_decode_model_input(
+                        model_input=model_input,
+                        req_num=req_num,
+                        plan=spec_plan,
+                    )
+                    if timelog is not None:
+                        timelog.mark("target_start")
+                    elif planner_target_events is not None:
+                        planner_target_events[1].record()
+                    with profiler.phase("dspark.target_verify") if profiler is not None else nullcontext():
+                        model_output = self.model.forward(model_input)
+                    if timelog is not None:
+                        timelog.mark("target_end")
+                    elif planner_target_events is not None:
+                        planner_target_events[2].record()
+            else:
+                spec_plan = (
+                    queued_target.spec_plan
+                    if queued_target.spec_plan is not None
+                    else SpecDecodePlan(
+                        origin_batch_size=model_input.batch_size,
+                        dynamic_batch_size=model_input.batch_size,
+                        draft_step=self.args.mtp_step,
+                        pre_draft_step=self.args.mtp_step,
+                    )
+                )
+                async_selected_row_mask_cpu = None
+                model_output = queued_target.model_output
+                if queued_target.timing_events is not None:
+                    previous_timing_events = timelog.events.copy()
+                    timelog.events.update(queued_target.timing_events)
+                elif queued_target.planner_timing_events is not None:
+                    p_round_start, p_target_start, p_target_end = queued_target.planner_timing_events
+                    planner_target_events = (
+                        p_round_start,
+                        p_target_start,
+                        p_target_end,
+                        torch.cuda.Event(enable_timing=True),
+                    )
 
             if async_selected_row_mask_cpu is not None:
                 async_selected_row_mask_cpu.wait()
                 selected_rows = async_selected_row_mask_cpu.tensor.tolist()
                 run_reqs = [req for req, selected in zip(run_reqs, selected_rows) if selected]
 
-        # 第二阶段
-        event_pack.notify_post_handle_and_wait_pre_post_handle()
+        # 第二阶段: The queued path already waited for publication at the start of this round.
+        if not getattr(self, "queue_dspark_target", False):
+            event_pack.notify_post_handle_and_wait_pre_post_handle()
 
-        with torch.cuda.stream(g_infer_context.get_overlap_stream()):
+        with torch.cuda.stream(g_infer_context.get_overlap_stream()), forbid_cuda_sync():
+            mtp_accept_len_cpu = None
+            output_topk_logprobs = []
             if req_num > 0:
-                next_token_ids, next_token_logprobs, output_topk_logprobs = sample(
+                sample_ret = sample(
                     model_output.logits,
                     run_reqs,
                     self.eos_id,
                     b_mtp_index=model_input.b_mtp_index,
                 )
+                if len(sample_ret) == 3:
+                    next_token_ids, next_token_logprobs, output_topk_logprobs = sample_ret
+                else:
+                    next_token_ids, next_token_logprobs = sample_ret
                 next_token_ranks = self._get_next_token_ranks(model_output.logits, next_token_ids)
 
                 b_req_mtp_start_loc = gen_b_req_mtp_start_loc(
@@ -612,8 +1076,22 @@ class DPChunkedPrefillBackend(ModeBackend):
                     next_token_ranks=next_token_ranks,
                 )
 
+            if timelog is not None:
+                timelog.mark("round_end")
+            elif planner_target_events is not None:
+                planner_target_events[3].record()
             sync_event = torch.cuda.Event()
             sync_event.record()
+            if next_reqs is not None:
+                self.queued_dspark_target = self._queue_next_dspark_target(
+                    next_input,
+                    next_reqs,
+                    source_groups,
+                    mtp_accept_len,
+                    next_token_ids,
+                    source_start_loc=b_req_mtp_start_loc,
+                    next_spec_plan=next_spec_plan,
+                )
 
         if req_num > 0:
             if spec_plan.skip_verify_sync:
@@ -624,10 +1102,45 @@ class DPChunkedPrefillBackend(ModeBackend):
 
             update_packs = self._pre_post_handle(verify_ok_reqs, is_chuncked_mode=False)
 
-            # 第三阶段
-            event_pack.notify_forward_and_wait_post_handle()
-            sync_event.synchronize()
+        # 第三阶段
+        event_pack.notify_forward_and_wait_post_handle()
+        sync_event.synchronize()
 
+        if is_dspark_planner and req_num > 0:
+            try:
+                if timelog is not None and timelog.active and "target_start" in timelog.events and "target_end" in timelog.events:
+                    target_ms = timelog.events["target_start"].elapsed_time(timelog.events["target_end"])
+                    round_ms = timelog.events["round_start"].elapsed_time(timelog.events["round_end"])
+                    draft_ms = (
+                        timelog.events["kv_commit_start"].elapsed_time(timelog.events["kv_commit_end"])
+                        + timelog.events["draft_start"].elapsed_time(timelog.events["draft_end"])
+                    )
+                    spec_engine.planner.update_runtime(
+                        req_num=req_num,
+                        verify_batch_size=model_input.batch_size,
+                        target_ms=target_ms,
+                        overhead_ms=max(0.0, round_ms - target_ms - draft_ms),
+                    )
+                elif planner_target_events is not None:
+                    p_round_start, p_target_start, p_target_end, p_round_end = planner_target_events
+                    target_ms = p_target_start.elapsed_time(p_target_end)
+                    round_ms = p_round_start.elapsed_time(p_round_end)
+                    draft_est_ms = spec_engine.planner._get_draft_cost_ms(
+                        req_num=req_num,
+                        verify_batch_size=model_input.batch_size,
+                        draft_step=spec_plan.draft_step,
+                    )
+                    spec_engine.planner.update_runtime(
+                        req_num=req_num,
+                        verify_batch_size=model_input.batch_size,
+                        target_ms=target_ms,
+                        overhead_ms=max(0.0, round_ms - target_ms - draft_est_ms),
+                    )
+            except RuntimeError as exc:
+                if "Both events must be completed before calculating elapsed time" not in str(exc):
+                    raise
+
+        if req_num > 0:
             spec_engine.update_planner_statics(
                 plan=spec_plan,
                 proposal=proposal,
@@ -642,23 +1155,31 @@ class DPChunkedPrefillBackend(ModeBackend):
             )
 
             select_mask = accepted_index_cpu.to(dtype=torch.bool)
-            output_topk_logprobs = [row for row, keep in zip(output_topk_logprobs, select_mask.tolist()) if keep]
+            post_kwargs = {}
+            if output_topk_logprobs:
+                post_kwargs["output_topk_logprobs"] = [
+                    row for row, keep in zip(output_topk_logprobs, select_mask.tolist()) if keep
+                ]
             self._post_handle(
                 run_reqs=verify_ok_reqs,
                 next_token_ids=next_token_ids_cpu[select_mask],
                 next_token_logprobs=next_token_logprobs_cpu[select_mask],
                 next_token_ranks=next_token_ranks_cpu[select_mask],
-                output_topk_logprobs=output_topk_logprobs,
                 run_reqs_update_packs=update_packs,
                 extra_post_req_handle_func=self.extra_post_req_handle_func,
+                **post_kwargs,
             )
 
-            # 第四阶段
-            event_pack.notify_pre_post_handle()
-        else:
-            event_pack.notify_forward_and_wait_post_handle()
-            sync_event.synchronize()
-            event_pack.notify_pre_post_handle()
+        # 第四阶段
+        event_pack.notify_pre_post_handle()
+        if timelog is not None and timelog.active:
+            timelog.finish(
+                requests=req_num,
+                verify_rows=model_input.batch_size,
+                accepted_tokens=sum(mtp_accept_len_cpu.tolist()) if req_num else 0,
+            )
+        if previous_timing_events is not None:
+            timelog.events.update(previous_timing_events)
         return
 
     def prefill_overlap_mtp(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq]):

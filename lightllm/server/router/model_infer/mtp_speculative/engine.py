@@ -73,6 +73,7 @@ class SpecEngine:
         model_input: ModelInput,
         req_num: int,
         plan: SpecDecodePlan,
+        hold_req_id: Optional[int] = None,
     ) -> Tuple[ModelInput, Optional[AsyncPinnedCpuTensor]]:
         """Apply target verify-row compaction when the planned batch is smaller."""
 
@@ -82,14 +83,17 @@ class SpecEngine:
 
         from lightllm.common.basemodel.triton_kernel.dynamic_mtp_utils import prepare_dynamic_mtp_model_input
 
+        req_manager = self.backend.model.req_manager
+        if hold_req_id is None:
+            hold_req_id = getattr(req_manager, "HOLD_REQUEST_ID", -1)
+
         model_input, selected_row_mask = prepare_dynamic_mtp_model_input(
             model_input=model_input,
             req_num=req_num,
             dynamic_batch_size=plan.dynamic_batch_size,
-            req_to_next_token_scores=(
-                self.backend.model.req_manager.req_sampling_params_manager.req_to_next_token_scores
-            ),
+            req_to_next_token_scores=(req_manager.req_sampling_params_manager.req_to_next_token_scores),
             pre_draft_step=plan.pre_draft_step,
+            hold_req_id=hold_req_id,
         )
         selected_row_mask_cpu = g_pin_mem_manager.async_copy_from_gpu_tensor_with_event(
             key="selected_row_mask",

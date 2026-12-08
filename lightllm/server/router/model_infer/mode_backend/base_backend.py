@@ -77,6 +77,8 @@ class ModeBackend:
         # 控制 _get_classed_reqs 分类的参数变量，不同的 backend 具有可能需要不同的分类运行条件。
         self.classed_req_no_decode = False
         self.classed_req_strict_prefill = True
+        self.shutdown_requested = threading.Event()
+        self.inference_stopped = threading.Event()
 
         # pd mode callback func
         self.pd_prefill_chunked_handle_func: Optional[Callable[[InferReq, int, float, int], None]] = None
@@ -238,14 +240,12 @@ class ModeBackend:
         )
         # 初始化 dp 模式使用的通信 tensor, 对于非dp模式，不会使用到
         if self.dp_size > 1:
+            self.dp_control_tensor = torch.zeros(4, dtype=torch.int32, device="cpu", requires_grad=False)
             self.dp_reduce_tensor = torch.tensor([0], dtype=torch.int32, device="cuda", requires_grad=False)
-            self.dp_gather_item_tensor = torch.tensor([0], dtype=torch.int32, device="cuda", requires_grad=False)
-            self.dp_all_gather_tensor = torch.tensor(
-                [0 for _ in range(self.global_world_size)], dtype=torch.int32, device="cuda", requires_grad=False
-            )
 
         # 用于协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
-        self.node_broadcast_tensor = torch.tensor([0], dtype=torch.int32, device="cuda", requires_grad=False)
+        self.node_broadcast_tensor = torch.zeros(1, dtype=torch.int32, device="cpu", requires_grad=False)
+        self.node_gloo_group = create_new_group_for_current_node("gloo")
         self.node_nccl_group = create_new_group_for_current_node("nccl")
 
         # 用于在多节点tp模式下协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
@@ -543,8 +543,8 @@ class ModeBackend:
                 self.node_broadcast_tensor.fill_(0)
 
         src_rank_id = self.args.node_rank * self.node_world_size
-        broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_nccl_group, async_op=False)
-        new_buffer_is_ready = self.node_broadcast_tensor.detach().item()
+        broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_gloo_group, async_op=False)
+        new_buffer_is_ready = self.node_broadcast_tensor.item()
         if new_buffer_is_ready:
             self._read_reqs_buffer_and_init_reqs()
 
@@ -557,8 +557,8 @@ class ModeBackend:
                     self.node_broadcast_tensor.fill_(0)
 
             src_rank_id = self.args.node_rank * self.node_world_size
-            broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_nccl_group, async_op=False)
-            new_buffer_is_ready = self.node_broadcast_tensor.detach().item()
+            broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_gloo_group, async_op=False)
+            new_buffer_is_ready = self.node_broadcast_tensor.item()
             if new_buffer_is_ready:
                 self._read_pd_trans_io_buffer_and_update_req_status()
         return
@@ -723,6 +723,7 @@ class ModeBackend:
         no_decode: bool = False,
         strict_prefill: bool = False,
         recover_paused: bool = False,
+        leased_req_indices: frozenset[int] = frozenset(),
     ) -> Tuple[List[InferReq], List[InferReq], int]:
         """按队列策略选择本轮可执行的请求，并为其分配 KV cache。
 
@@ -785,7 +786,8 @@ class ModeBackend:
 
         for req_obj in ready_reqs:
             if req_obj.filter_mark:
-                finished_reqs.append(req_obj)
+                if req_obj.req_idx not in leased_req_indices:
+                    finished_reqs.append(req_obj)
                 continue
 
             if req_obj.wait_pause:
@@ -797,7 +799,7 @@ class ModeBackend:
                 continue
 
             if req_obj.infer_aborted or req_obj.finish_status.is_finished():
-                if support_overlap:
+                if support_overlap or req_obj.req_idx in leased_req_indices:
                     # 延迟处理
                     req_obj.filter_mark = True
                     continue
@@ -1103,23 +1105,21 @@ class ModeBackend:
         )
         return next_token_ids, next_token_ids_cpu, next_token_logprobs_cpu, next_token_ranks_cpu, output_topk_logprobs
 
-    def _dp_all_gather_prefill_and_decode_req_num(
-        self, prefill_reqs: List[InferReq], decode_reqs: List[InferReq]
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Gather the number of prefill requests across all DP ranks.
-        """
-        current_dp_prefill_num = len(prefill_reqs)
-        self.dp_gather_item_tensor.fill_(current_dp_prefill_num)
-        all_gather_into_tensor(self.dp_all_gather_tensor, self.dp_gather_item_tensor, group=None, async_op=False)
-        dp_prefill_req_nums = self.dp_all_gather_tensor.cpu().numpy()
-
-        current_dp_decode_num = len(decode_reqs)
-        self.dp_gather_item_tensor.fill_(current_dp_decode_num)
-        all_gather_into_tensor(self.dp_all_gather_tensor, self.dp_gather_item_tensor, group=None, async_op=False)
-        dp_decode_req_nums = self.dp_all_gather_tensor.cpu().numpy()
-
-        return dp_prefill_req_nums, dp_decode_req_nums
+    def _dp_all_reduce_req_presence(
+        self, prefill_reqs: List[InferReq], decode_reqs: List[InferReq], allow_early_target: bool = False
+    ) -> tuple[bool, bool, bool]:
+        """Return whether any DP rank has prefill or decode requests, and whether early target queueing is allowed."""
+        self.dp_control_tensor[0] = bool(prefill_reqs)
+        self.dp_control_tensor[1] = bool(decode_reqs)
+        self.dp_control_tensor[2] = self.shutdown_requested.is_set()
+        self.dp_control_tensor[3] = not allow_early_target
+        all_reduce(
+            self.dp_control_tensor,
+            op=dist.ReduceOp.MAX,
+            group=dist_group_manager.dp_control_group,
+            async_op=False,
+        )
+        return bool(self.dp_control_tensor[0]), bool(self.dp_control_tensor[1]), not bool(self.dp_control_tensor[3])
 
     def _dp_all_reduce_decode_req_num(self, decode_reqs: List[InferReq]) -> int:
         """

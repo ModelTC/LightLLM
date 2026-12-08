@@ -114,5 +114,7 @@ class DeepseekV4DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
         self.markov_head_type = "vanilla"
 
     def load_hf_weights(self, weights):
-        prepare_fp8_weights(weights, (self.main_proj_weight_,), self.data_type_)
+        quant_config = self.network_config_.get("quantization_config", {})
+        block_size = quant_config.get("weight_block_size", [128, 128])[0]
+        prepare_fp8_weights(weights, (self.main_proj_weight_,), self.data_type_, block_size=block_size)
         return super().load_hf_weights(weights)

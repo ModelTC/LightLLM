@@ -1,6 +1,7 @@
+import bisect
 import gc
 import os
-from typing import List
+from typing import Dict, List, Optional, Tuple
 
 import torch
 from safetensors import safe_open
@@ -10,10 +11,12 @@ import lightllm.utils.petrel_helper as utils
 from lightllm.common.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelOutput
 from lightllm.common.basemodel.layer_weights.meta_weights import ROWMMWeight
+from lightllm.common.basemodel.triton_kernel.dynamic_mtp_utils import copy_and_pad_kv_commit_meta
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4_dspark.infer_struct import (
     DeepseekV4DSparkInferStateInfo,
 )
+from lightllm.models.deepseek_v4_dspark.runtime_utils import DecodePerfCache, allow_cuda_sync
 from lightllm.models.deepseek_v4_dspark.layer_infer.post_layer_infer import (
     DeepseekV4DSparkPostLayerInfer,
 )
@@ -86,9 +89,28 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
 
     def _init_quant(self):
         super()._init_quant()
-        expert_quant_type = self.quant_cfg.get_quant_type(self.config["draft_layer_start_id"] - 1, "fused_moe")
-        for layer_idx in range(self.config["draft_layer_start_id"], len(self.config["compress_ratios"])):
+        draft_start = self.config.get("draft_layer_start_id", self.config["n_layer"])
+        expert_quant_type = self.quant_cfg.get_quant_type(draft_start - 1, "fused_moe")
+        for layer_idx in range(draft_start, len(self.config["compress_ratios"])):
             self.quant_cfg.quant_cfg[layer_idx]["fused_moe"] = expert_quant_type
+        if os.getenv("LIGHTLLM_DSPARK_DENSE_B128", "0") == "1":
+            quant_config = self.config.get("quantization_config") or {}
+            from lightllm.common.quantization.deepgemm import HAS_DEEPGEMM
+
+            if (
+                HAS_DEEPGEMM
+                and quant_config.get("quant_method") == "fp8"
+                and quant_config.get("weight_block_size") == [32, 32]
+            ):
+                self.quant_cfg.quant_type = "fp8w8a8-b128-deepgemm"
+                for layer_idx in range(draft_start, len(self.config["compress_ratios"])):
+                    if self.quant_cfg.quant_cfg[layer_idx].get("wq_a") == "fp8w8a8-b32-humming":
+                        del self.quant_cfg.quant_cfg[layer_idx]["wq_a"]
+                logger.info(
+                    "LIGHTLLM_DSPARK_DENSE_B128=1: upgrading DSpark 32x32 FP8 dense weights "
+                    "to fp8w8a8-b128-deepgemm on load (keeping fused_moe=%s)",
+                    expert_quant_type,
+                )
 
     def _init_weights(self, start_layer_index=None):
         self.pre_post_weight = self.pre_and_post_weight_class(
@@ -154,28 +176,238 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
             layer.sin_compress_table = self._sin_cached_compress
         self.layers_infer[0].context_wkv_weight = self.context_wkv_weight
 
+    def _prefill(self, model_input: ModelInput) -> ModelOutput:
+        if model_input.mtp_draft_input_hiddens is None:
+            return super()._prefill(model_input)
+        return self._commit_kv(model_input)
+
     def _decode(self, model_input: ModelInput) -> ModelOutput:
         if model_input.mtp_draft_input_hiddens is None:
             return super()._decode(model_input)
-        # KV-only commits have no collectives. Empty DP ranks only participate
-        # in the subsequent full draft proposal, through the ordinary padding.
-        if model_input.batch_size == 0:
-            return ModelOutput(logits=model_input.mtp_draft_input_hiddens.new_empty((0, 1)))
+        return self._commit_kv(model_input)
 
-        assert model_input.mtp_draft_input_hiddens.shape[0] == model_input.batch_size
-        infer_state = self._create_inferstate(model_input)
-        infer_state.init_some_extra_state(self)
+    def _create_kv_commit_inferstate(
+        self,
+        *,
+        batch_size: int,
+        b_req_idx: torch.Tensor,
+        b_seq_len: torch.Tensor,
+        mtp_draft_input_hiddens: torch.Tensor,
+    ) -> DeepseekV4DSparkInferStateInfo:
+        """Build minimal decode infer state for KV-only commit, skipping unused KV-index gathers."""
+        infer_state = self.infer_state_class()
+        infer_state.is_prefill = False
+        infer_state.is_draft_model = self.is_mtp_draft_model
+        infer_state.att_state_role = self.att_state_role
+        infer_state.batch_size = batch_size
+        infer_state.b_req_idx = b_req_idx
+        infer_state.b_seq_len = b_seq_len
+        infer_state.req_manager = self.req_manager
+        infer_state.att_state_manager = self.att_state_manager
+        infer_state.mtp_draft_input_hiddens = mtp_draft_input_hiddens
+        infer_state.decode_att_state = self.decode_att_backend.create_att_decode_state(infer_state=infer_state)
+        return infer_state
 
+    def _run_kv_commit_body(self, infer_state: DeepseekV4DSparkInferStateInfo) -> torch.Tensor:
+        infer_state.init_kv_commit_state(self)
         hidden = self.pre_infer.context_forward(None, infer_state, self.pre_post_weight)
         for layer, layer_weight in zip(self.layers_infer, self.trans_layers_weight):
             hidden = layer.context_forward(hidden, infer_state, layer_weight)
+        return hidden
+
+    def _commit_kv_eager(self, model_input: ModelInput) -> ModelOutput:
+        if model_input.is_prefill:
+            infer_state = self._create_inferstate(model_input)
+        else:
+            infer_state = self._create_kv_commit_inferstate(
+                batch_size=model_input.batch_size,
+                b_req_idx=model_input.b_req_idx,
+                b_seq_len=model_input.b_seq_len,
+                mtp_draft_input_hiddens=model_input.mtp_draft_input_hiddens,
+            )
+        hidden = self._run_kv_commit_body(infer_state)
         return ModelOutput(logits=hidden.new_empty((model_input.batch_size, 1)))
+
+    def _replay_kv_commit_graph(self, model_input: ModelInput) -> ModelOutput:
+        batch_size = int(model_input.batch_size)
+        idx = bisect.bisect_left(self._kv_commit_graph_batch_sizes, batch_size)
+        padded_batch_size = self._kv_commit_graph_batch_sizes[idx]
+        static_req_idx, static_seq_len, static_hiddens = self._kv_commit_static_inputs
+        copy_and_pad_kv_commit_meta(
+            src_req_idx=model_input.b_req_idx,
+            src_seq_len=model_input.b_seq_len,
+            dst_req_idx=static_req_idx,
+            dst_seq_len=static_seq_len,
+            live_rows=batch_size,
+            padded_rows=padded_batch_size,
+            hold_req_id=self.req_manager.HOLD_REQUEST_ID,
+        )
+        static_hiddens[:batch_size].copy_(model_input.mtp_draft_input_hiddens, non_blocking=True)
+        self._kv_commit_graphs[padded_batch_size].replay()
+        return ModelOutput(logits=model_input.mtp_draft_input_hiddens.new_empty((batch_size, 1)))
+
+    def _commit_kv(self, model_input: ModelInput) -> ModelOutput:
+        # KV-only commits have no collectives. Empty DP ranks only participate
+        # in the subsequent full draft proposal, through the ordinary padding.
+        if model_input.input_ids.numel() == 0:
+            return ModelOutput(logits=model_input.mtp_draft_input_hiddens.new_empty((0, 1)))
+
+        assert model_input.mtp_draft_input_hiddens.shape[0] == model_input.input_ids.numel()
+        kv_graphs = getattr(self, "_kv_commit_graphs", None)
+        if (
+            not model_input.is_prefill
+            and kv_graphs
+            and model_input.batch_size <= self._kv_commit_graph_batch_sizes[-1]
+        ):
+            return self._replay_kv_commit_graph(model_input)
+        return self._commit_kv_eager(model_input)
 
     def _gen_special_model_input(self, token_num: int):
         assert token_num % self.block_size == 0
         return {
             "mtp_draft_input_hiddens": None,
         }
+
+    def _capture_kv_commit_cudagraphs(self, batch_sizes: List[int]) -> None:
+        if not batch_sizes or self.graph is None:
+            return
+        max_batch_size = int(batch_sizes[-1])
+        in_dim = self.pre_post_weight.main_proj_weight_.in_dim
+        static_req_idx = torch.full((max_batch_size,), self.req_manager.HOLD_REQUEST_ID, dtype=torch.int32, device="cuda")
+        static_seq_len = torch.full((max_batch_size,), 2, dtype=torch.int32, device="cuda")
+        static_hiddens = torch.zeros((max_batch_size, in_dim), dtype=self.data_type, device="cuda")
+        self._kv_commit_static_inputs: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
+            static_req_idx,
+            static_seq_len,
+            static_hiddens,
+        )
+        self._kv_commit_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
+        self._kv_commit_graph_batch_sizes: List[int] = sorted(int(b) for b in batch_sizes)
+
+        with allow_cuda_sync():
+            for batch_size in reversed(self._kv_commit_graph_batch_sizes):
+                req_view = static_req_idx[:batch_size]
+                seq_view = static_seq_len[:batch_size]
+                hid_view = static_hiddens[:batch_size]
+
+                warmup_state = self._create_kv_commit_inferstate(
+                    batch_size=batch_size,
+                    b_req_idx=req_view,
+                    b_seq_len=seq_view,
+                    mtp_draft_input_hiddens=hid_view,
+                )
+                torch.cuda.synchronize()
+                self._run_kv_commit_body(warmup_state)
+                torch.cuda.synchronize()
+
+                graph_obj = torch.cuda.CUDAGraph()
+                capture_state = self._create_kv_commit_inferstate(
+                    batch_size=batch_size,
+                    b_req_idx=req_view,
+                    b_seq_len=seq_view,
+                    mtp_draft_input_hiddens=hid_view,
+                )
+                with self.graph.torch_memory_saver.cuda_graph(graph_obj, pool=self.graph.mempool):
+                    self._run_kv_commit_body(capture_state)
+                graph_obj.replay()
+                self._kv_commit_graphs[batch_size] = graph_obj
+            torch.cuda.synchronize()
+        logger.info(
+            "Captured DSpark decode KV-only commit CUDA graphs for batch_sizes=%s", self._kv_commit_graph_batch_sizes
+        )
+
+    def _init_cudagraph(self):
+        super()._init_cudagraph()
+        self.kv_commit_infer_cost_ms_by_batch_size = {}
+        self._kv_commit_graphs = {}
+        self._kv_commit_graph_batch_sizes = []
+        self._kv_commit_static_inputs = None
+
+        target_graph = self.main_model.graph
+        if target_graph is None:
+            return
+
+        enable_kv_commit_graph = (
+            self.graph is not None
+            and not self.args.enable_decode_microbatch_overlap
+            and os.getenv("LIGHTLLM_DSPARK_KV_COMMIT_CUDAGRAPH", "1") != "0"
+        )
+        if enable_kv_commit_graph:
+            self._capture_kv_commit_cudagraphs(list(target_graph.cuda_graph_batch_sizes))
+
+        if not self.args.mtp_dynamic_verify:
+            return
+
+        cost_batch_sizes = sorted(target_graph.infer_cost_ms_by_batch_size)
+        if not cost_batch_sizes:
+            return
+
+        perf_cache = DecodePerfCache(
+            cache_kind="dspark_kv_commit_graph" if enable_kv_commit_graph else "dspark_kv_commit_eager",
+            model_id=str(getattr(self, "weight_dir_", "")),
+            batch_sizes=cost_batch_sizes,
+            parallel_config={
+                "dp": int(getattr(self.args, "dp", 1)),
+                "tp": int(getattr(self.args, "tp", 1)),
+                "enable_ep_moe": bool(getattr(self.args, "enable_ep_moe", False)),
+                "mtp_step": int(getattr(self.args, "mtp_step", 0)),
+            },
+        )
+        cached_costs = perf_cache.load()
+        if cached_costs is not None:
+            self.kv_commit_infer_cost_ms_by_batch_size = cached_costs
+            logger.info("DSpark KV-only commit costs (ms, cached): %s", self.kv_commit_infer_cost_ms_by_batch_size)
+            return
+
+        with allow_cuda_sync():
+            for batch_size in cost_batch_sizes:
+                if enable_kv_commit_graph and batch_size in self._kv_commit_graphs:
+                    graph_obj = self._kv_commit_graphs[batch_size]
+                    graph_obj.replay()
+                    torch.distributed.barrier()
+                    start = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    start.record()
+                    graph_obj.replay()
+                    end.record()
+                    end.synchronize()
+                else:
+                    zeros = torch.zeros(batch_size, dtype=torch.int32, device="cuda")
+                    model_input = ModelInput(
+                        batch_size=batch_size,
+                        total_token_num=batch_size * 2,
+                        max_q_seq_len=1,
+                        max_kv_seq_len=target_graph.graph_max_len_in_batch,
+                        input_ids=torch.ones(batch_size, dtype=torch.int64, device="cuda"),
+                        b_req_idx=torch.full_like(zeros, self.req_manager.HOLD_REQUEST_ID),
+                        b_seq_len=torch.full_like(zeros, 2),
+                        b_mtp_index=zeros,
+                        b_position_delta=zeros,
+                        b_shared_seq_len=zeros,
+                        b_shared_radix_node_id=torch.full((batch_size,), -1, dtype=torch.int64, device="cuda"),
+                        multimodal_params=[{"images": [], "audios": []} for _ in range(batch_size)],
+                        mtp_draft_input_hiddens=torch.zeros(
+                            (batch_size, self.pre_post_weight.main_proj_weight_.in_dim),
+                            dtype=self.data_type,
+                            device="cuda",
+                        ),
+                    )
+                    self._commit_kv_eager(model_input)
+                    torch.distributed.barrier()
+                    start = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    start.record()
+                    self._commit_kv_eager(model_input)
+                    end.record()
+                    end.synchronize()
+                cost = torch.tensor([start.elapsed_time(end)], dtype=torch.float32, device="cuda")
+                torch.distributed.all_reduce(cost, op=torch.distributed.ReduceOp.MIN)
+                self.kv_commit_infer_cost_ms_by_batch_size[batch_size] = float(cost.item())
+        perf_cache.save(self.kv_commit_infer_cost_ms_by_batch_size)
+        logger.info("DSpark KV-only commit costs (ms): %s", self.kv_commit_infer_cost_ms_by_batch_size)
+
+    def get_mtp_kv_commit_infer_costs(self):
+        return self.kv_commit_infer_cost_ms_by_batch_size
 
     def _autotune_warmup(self):
         return
@@ -227,3 +459,6 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
                     dest_tensor.copy_(getattr(source, name))
             dest.load_ok[:] = source.load_ok
         assert self.context_wkv_weight.verify_load(), "Loading DSpark context WKV projection failed"
+
+    def named_weights(self):
+        return {**super().named_weights(), "context_wkv": self.context_wkv_weight}

@@ -18,28 +18,54 @@ def _fwd_kernel_cumprod_scores(
     b_req_idx,
     max_draft_step,
     BLOCK_SIZE: tl.constexpr,
+    packed_scores=None,
+    PACKED_WIDTH: tl.constexpr = 0,
+    HOLD_REQ_ID: tl.constexpr = -1,
 ):
     cur_index = tl.program_id(0)
     cur_req_idx = tl.load(b_req_idx + cur_index * (max_draft_step + 1))
-    base_ptr = req_to_next_token_scores + cur_req_idx * req_to_next_token_scores_stride
-    tl.store(base_ptr, 1.0)
-
     offset = tl.arange(0, BLOCK_SIZE)
     store_mask = offset < (max_draft_step + 1)
 
-    scores = tl.load(base_ptr + offset, mask=store_mask, other=0.0)
-    # offset 0 是 target sample，本轮恒接受；只有 draft 条件接受概率需要 clamp。
-    scores = tl.where(offset == 0, 1.0, scores)
-    # Clamp draft scheduling scores before converting them to prefix-survival scores.
-    # This makes each request's cumulative acceptance probabilities monotonic,
-    # so global top-k selection cannot pick a later draft row without its prefix.
-    scores = tl.where((offset != 0) & (scores >= 0.99), 0.99, scores)
-    scores = tl.where((offset != 0) & (scores <= 0.01), 0.01, scores)
+    is_hold = (HOLD_REQ_ID >= 0) & (cur_req_idx == HOLD_REQ_ID)
+    if is_hold:
+        # Keep the base row (offset 0) at 1.0 so each request slot retains its
+        # base row, while assigning strictly decreasing sub-floor scores to
+        # draft positions so finished/HOLD rows never steal slots from live
+        # requests and still preserve prefix monotonicity if selected.
+        cumulative_scores = tl.where(
+            offset == 0,
+            1.0,
+            1e-20 * (max_draft_step + 1 - offset).to(tl.float32),
+        )
+    else:
+        base_ptr = req_to_next_token_scores + cur_req_idx * req_to_next_token_scores_stride
+        scores = tl.load(base_ptr + offset, mask=store_mask, other=0.0)
+        # offset 0 是 target sample，本轮恒接受；只有 draft 条件接受概率需要 clamp。
+        scores = tl.where(offset == 0, 1.0, scores)
+        # Clamp draft scheduling scores before converting them to prefix-survival scores.
+        # This makes each request's cumulative acceptance probabilities monotonic,
+        # so global top-k selection cannot pick a later draft row without its prefix.
+        scores = tl.where((offset != 0) & (scores >= 0.99), 0.99, scores)
+        scores = tl.where((offset != 0) & (scores <= 0.01), 0.01, scores)
 
-    cumulative_scores = tl.cumprod(scores, axis=0)
+        cumulative_scores = tl.cumprod(scores, axis=0)
+        tl.store(base_ptr + offset, cumulative_scores, mask=store_mask)
 
-    tl.store(base_ptr + offset, cumulative_scores, mask=store_mask)
+    if packed_scores is not None:
+        tl.store(packed_scores + cur_index * PACKED_WIDTH + offset, cumulative_scores, offset < PACKED_WIDTH)
     return
+
+
+@triton.jit
+def _mark_selected_rows(
+    COMPACT_IDS, SELECTED, size, PACKED_WIDTH: tl.constexpr, ROW_WIDTH: tl.constexpr, BLOCK: tl.constexpr
+):
+    lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = lane < size
+    index = tl.load(COMPACT_IDS + lane, valid, 0).to(tl.int32)
+    dst = index // PACKED_WIDTH * ROW_WIDTH + index % PACKED_WIDTH
+    tl.store(SELECTED + dst, 1, valid)
 
 
 def sample_dynamic_mtp_row_mask(
@@ -48,10 +74,12 @@ def sample_dynamic_mtp_row_mask(
     req_to_next_token_scores: torch.Tensor,
     max_draft_step: int,
     pre_draft_step: int = None,
+    hold_req_id: Optional[int] = -1,
 ) -> torch.Tensor:
     dynamic_batch_size = int(dynamic_batch_size)
     max_draft_step = int(max_draft_step)
     pre_draft_step = max_draft_step if pre_draft_step is None else int(pre_draft_step)
+    hold_req_id = -1 if hold_req_id is None else int(hold_req_id)
     assert 0 <= pre_draft_step <= max_draft_step
     assert b_req_idx.shape[0] % (max_draft_step + 1) == 0
     assert req_to_next_token_scores.is_cuda
@@ -61,25 +89,29 @@ def sample_dynamic_mtp_row_mask(
     assert dynamic_batch_size <= valid_row_num
 
     # Convert each request's conditional scheduling scores to prefix survival scores.
+    scores = torch.empty((valid_row_num,), dtype=req_to_next_token_scores.dtype, device=b_req_idx.device)
     _fwd_kernel_cumprod_scores[(req_num,)](
         req_to_next_token_scores=req_to_next_token_scores,
         req_to_next_token_scores_stride=req_to_next_token_scores.stride(0),
         b_req_idx=b_req_idx,
         max_draft_step=max_draft_step,
         BLOCK_SIZE=triton.next_power_of_2(max_draft_step + 1),
+        packed_scores=scores,
+        PACKED_WIDTH=pre_draft_step + 1,
+        HOLD_REQ_ID=int(hold_req_id),
         num_warps=1,
         num_stages=1,
     )
 
-    request_ids = b_req_idx[:: max_draft_step + 1].long()
-    scores = req_to_next_token_scores.index_select(0, request_ids)[:, : pre_draft_step + 1].flatten()
     compact_ids = torch.topk(scores, k=dynamic_batch_size, sorted=False).indices
-    request_offsets = compact_ids // (pre_draft_step + 1)
-    step_offsets = compact_ids % (pre_draft_step + 1)
-    selected_ids = request_offsets * (max_draft_step + 1) + step_offsets
 
     selected_row_mask = torch.zeros((len(b_req_idx),), dtype=torch.int32, device=b_req_idx.device)
-    selected_row_mask.scatter_(0, selected_ids, 1)
+    if pre_draft_step == max_draft_step:
+        selected_row_mask.scatter_(0, compact_ids, 1)
+    elif dynamic_batch_size:
+        _mark_selected_rows[(triton.cdiv(dynamic_batch_size, 128),)](
+            compact_ids, selected_row_mask, dynamic_batch_size, pre_draft_step + 1, max_draft_step + 1, 128
+        )
     return selected_row_mask
 
 
@@ -309,9 +341,11 @@ def prepare_dynamic_mtp_model_input(
     dynamic_batch_size: int,
     req_to_next_token_scores: torch.Tensor,
     pre_draft_step: Optional[int] = None,
+    hold_req_id: Optional[int] = -1,
 ):
     req_num = int(req_num)
     dynamic_batch_size = int(dynamic_batch_size)
+    hold_req_id = -1 if hold_req_id is None else int(hold_req_id)
     assert not model_input.is_prefill, "prepare_dynamic_mtp_model_input only supports decode inputs"
     assert req_to_next_token_scores is not None
     assert dynamic_batch_size >= req_num
@@ -331,6 +365,7 @@ def prepare_dynamic_mtp_model_input(
         req_to_next_token_scores=req_to_next_token_scores,
         max_draft_step=max_draft_step,
         pre_draft_step=pre_draft_step,
+        hold_req_id=hold_req_id,
     )
 
     model_input = _compact_decode_model_input(
@@ -349,3 +384,159 @@ def prepare_dynamic_mtp_model_input(
 
     model_input.max_q_seq_len = 1
     return model_input, selected_row_mask
+
+
+@triton.jit
+def _stage_next_dspark_target_rows_dynamic_kernel(
+    req,
+    seq,
+    mtp,
+    delta,
+    shared,
+    radix,
+    source_groups,
+    source_start_loc,
+    accepted,
+    sampled,
+    remaining,
+    eos_enabled,
+    eos_ids,
+    token_table,
+    token_table_stride,
+    next_req,
+    next_seq,
+    next_mtp,
+    next_delta,
+    next_shared,
+    next_radix,
+    next_ids,
+    WIDTH: tl.constexpr,
+    HOLD: tl.constexpr,
+    EOS_COUNT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    REMAP: tl.constexpr,
+    HAS_START_LOC: tl.constexpr,
+):
+    group = tl.program_id(0)
+    pos = tl.arange(0, BLOCK)
+    row = group * WIDTH + pos
+    in_group = pos < WIDTH
+    source = tl.load(source_groups + group) if REMAP else group
+    continuing = source >= 0
+    accepted_count = tl.load(accepted + source, continuing, 0)
+    if HAS_START_LOC:
+        src_start = tl.load(source_start_loc + source, continuing, 0)
+        # Compacted sampled tensors only have accepted_count <= verified_len rows for source.
+        tokens = tl.load(sampled + src_start + pos, continuing & (pos < accepted_count), -1)
+    else:
+        tokens = tl.load(sampled + source * WIDTH + pos, in_group & continuing, -1)
+    is_eos = tl.full((BLOCK,), False, tl.int1)
+    for i in tl.static_range(EOS_COUNT):
+        is_eos |= tokens == tl.load(eos_ids + i)
+    stopped = (tl.sum((is_eos & (pos < accepted_count)).to(tl.int32), 0) > 0) & (tl.load(eos_enabled + group) != 0)
+    finished = continuing & (stopped | (accepted_count >= tl.load(remaining + group)))
+
+    req_id = tl.load(req + row, in_group, HOLD)
+    tl.store(next_req + row, tl.where(finished, HOLD, req_id), in_group)
+    tl.store(next_seq + row, tl.where(finished, 2, tl.load(seq + row, in_group, 0) + accepted_count), in_group)
+    tl.store(next_mtp + row, tl.where(finished, 0, tl.load(mtp + row, in_group, 0)), in_group)
+    tl.store(next_delta + row, tl.where(finished, 0, tl.load(delta + row, in_group, 0)), in_group)
+    tl.store(next_shared + row, tl.where(finished, 0, tl.load(shared + row, in_group, 0)), in_group)
+    tl.store(next_radix + row, tl.where(finished, -1, tl.load(radix + row, in_group, -1)), in_group)
+    token_id = tl.load(token_table + req_id * token_table_stride + pos, in_group & ~finished, 1)
+    tl.store(next_ids + row, token_id, in_group)
+
+
+def stage_next_dspark_target_rows_dynamic(
+    row_metadata: tuple[torch.Tensor, ...],
+    accepted: torch.Tensor,
+    sampled: torch.Tensor,
+    remaining: torch.Tensor,
+    eos_enabled: torch.Tensor,
+    eos_ids: torch.Tensor,
+    token_table: torch.Tensor,
+    width: int,
+    hold_req_id: int,
+    source_groups: Optional[torch.Tensor] = None,
+    source_start_loc: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, ...]:
+    """Stage next-step DSpark target rows supporting dynamically compacted previous ``sampled``.
+
+    When ``source_start_loc`` is provided, each continuing request's accepted tokens
+    are read from ``sampled[source_start_loc[source] + pos]`` for ``pos < accepted[source]``,
+    allowing queued target overlap to interoperate with ``--mtp_dynamic_verify``.
+    """
+    rows = row_metadata[0].numel()
+    if not rows:
+        return (*row_metadata, sampled.new_empty((0,), dtype=torch.int64))
+    int32_rows = row_metadata[0].new_empty((5, rows))
+    int64_rows = sampled.new_empty((2, rows), dtype=torch.int64)
+    outputs = (*int32_rows.unbind(0), *int64_rows.unbind(0))
+    dummy_ptr = row_metadata[0]
+    _stage_next_dspark_target_rows_dynamic_kernel[(rows // width,)](
+        *row_metadata,
+        source_groups if source_groups is not None else dummy_ptr,
+        source_start_loc if source_start_loc is not None else dummy_ptr,
+        accepted,
+        sampled,
+        remaining,
+        eos_enabled,
+        eos_ids,
+        token_table,
+        token_table.stride(0),
+        *outputs,
+        width,
+        hold_req_id,
+        eos_ids.numel(),
+        triton.next_power_of_2(width),
+        source_groups is not None,
+        source_start_loc is not None,
+        num_warps=1,
+    )
+    return outputs
+
+
+@triton.jit
+def _copy_and_pad_kv_commit_meta_kernel(
+    src_req_idx,
+    src_seq_len,
+    dst_req_idx,
+    dst_seq_len,
+    live_rows,
+    padded_rows,
+    hold_req_id,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    in_padded = offsets < padded_rows
+    in_live = offsets < live_rows
+    req_val = tl.load(src_req_idx + offsets, mask=in_live, other=hold_req_id)
+    seq_val = tl.load(src_seq_len + offsets, mask=in_live, other=2)
+    tl.store(dst_req_idx + offsets, req_val, mask=in_padded)
+    tl.store(dst_seq_len + offsets, seq_val, mask=in_padded)
+
+
+def copy_and_pad_kv_commit_meta(
+    src_req_idx: torch.Tensor,
+    src_seq_len: torch.Tensor,
+    dst_req_idx: torch.Tensor,
+    dst_seq_len: torch.Tensor,
+    live_rows: int,
+    padded_rows: int,
+    hold_req_id: int,
+) -> None:
+    """Copy live decode KV-commit metadata into static CUDA Graph buffers and pad the tail in one launch."""
+    if padded_rows <= 0:
+        return
+    block = 128
+    _copy_and_pad_kv_commit_meta_kernel[(triton.cdiv(padded_rows, block),)](
+        src_req_idx,
+        src_seq_len,
+        dst_req_idx,
+        dst_seq_len,
+        live_rows,
+        padded_rows,
+        hold_req_id,
+        BLOCK=block,
+        num_warps=4,
+    )

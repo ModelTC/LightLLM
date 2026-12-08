@@ -61,6 +61,10 @@ class BaseMtpPlanner(ABC):
 
         raise NotImplementedError
 
+    def peek_dynamic_batch_size(self, req_num: int, max_batch_size: int) -> int:
+        """Return the dynamic verify batch size that the next ``plan()`` call would pick without mutating state."""
+        return int(max_batch_size)
+
     @abstractmethod
     def update_statics(
         self,
