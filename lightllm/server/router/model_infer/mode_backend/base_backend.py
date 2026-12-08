@@ -1,6 +1,7 @@
 import os
 import numpy as np
 import torch
+import os
 import time
 import threading
 import torch.distributed as dist
@@ -57,7 +58,7 @@ from lightllm.server.multi_level_kv_cache import (
 )
 from .prefill_queue_strategy import create_prefill_queue_strategy
 from .multi_level_kv_cache import MultiLevelKvCacheModule
-from lightllm.utils.profiler import ProcessProfiler, ProfilerCmd, DecodeTimeLog
+from lightllm.utils.profiler import ProcessProfiler, ProfilerCmd, DecodeTimeLog, PrefillTimeLog
 
 
 class ModeBackend:
@@ -75,6 +76,7 @@ class ModeBackend:
         self.enable_prefill_microbatch_overlap = get_env_start_args().enable_prefill_microbatch_overlap
         self.spec_engine = None
         self.decode_timelog = None
+        self.prefill_timelog = None
 
         # 控制 _get_classed_reqs 分类的参数变量，不同的 backend 具有可能需要不同的分类运行条件。
         self.classed_req_no_decode = False
@@ -249,6 +251,14 @@ class ModeBackend:
         self.node_broadcast_tensor = torch.zeros(1, dtype=torch.int32, device="cpu", requires_grad=False)
         self.node_gloo_group = create_new_group_for_current_node("gloo")
         self.node_nccl_group = create_new_group_for_current_node("nccl")
+
+        prefill_timelog_every = int(os.getenv("LIGHTLLM_P_PREFILL_TIMELOG_EVERY", "0"))
+        if prefill_timelog_every > 0 and self.run_mode in ("prefill", "normal"):
+            self.prefill_timelog = PrefillTimeLog(
+                every=prefill_timelog_every,
+                rank=get_global_rank(),
+                dp_size=self.dp_size,
+            )
 
         # 用于在多节点tp模式下协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
         if self.is_multinode_tp:
@@ -793,6 +803,26 @@ class ModeBackend:
         pause_max_req_num = 2
         wait_pause_count = 0
         prefill_tokens = 0
+        partial_first_chunk_scheduled = False
+        partial_cont_chunk_scheduled = False
+        raw_cont_min = os.getenv("LIGHTLLM_PREFILL_CONT_PARTIAL_MIN_TOKENS")
+        cont_partial_min_tokens = int(raw_cont_min) if raw_cont_min and raw_cont_min.strip() else 0
+        if cont_partial_min_tokens < 0:
+            raise ValueError(f"LIGHTLLM_PREFILL_CONT_PARTIAL_MIN_TOKENS must be >= 0, got {raw_cont_min!r}")
+        adaptive_planner = (
+            getattr(self.prefill_queue_strategy, "chunk_planner", None)
+            if (
+                getattr(self.prefill_queue_strategy, "use_adaptive_chunk_budget", False)
+                and not self.disable_chunked_prefill
+            )
+            else None
+        )
+        effective_batch_max_tokens = (
+            min(self.batch_max_tokens, adaptive_planner.max_batch_tokens)
+            if adaptive_planner is not None
+            else getattr(self, "batch_max_tokens", 0)
+        )
+        remaining_compute_budget = adaptive_planner.step_budget if adaptive_planner is not None else 0.0
 
         can_alloc_token_num = g_infer_context.get_can_alloc_token_num()
 
@@ -858,14 +888,75 @@ class ModeBackend:
                 if self.args.run_mode == "prefill" and req_obj.cur_kv_len == req_obj.shm_req.input_len:
                     continue
 
+                if adaptive_planner is not None:
+                    if getattr(req_obj, "prefill_chunk_end", None) is not None:
+                        req_obj.prefill_chunk_end = None
+                    remaining = effective_batch_max_tokens - prefill_tokens
+                    if no_decode and remaining <= 0 and req_obj.cur_kv_len < req_obj.shm_req.input_len:
+                        continue
+                    plan, kv_exhausted = adaptive_planner.plan_step_chunk(
+                        req_obj=req_obj,
+                        remaining_tokens=remaining,
+                        remaining_budget=remaining_compute_budget,
+                        can_alloc_token_num=can_alloc_token_num,
+                        is_first_in_batch=(len(prefill_reqs) == 0),
+                    )
+                    if plan is not None:
+                        chunk_end, token_num, alloc_token_num, step_cost = plan
+                        req_obj.alloc_kv_mem(alloc_token_num)
+                        if chunk_end is not None:
+                            req_obj.prefill_chunk_end = chunk_end
+                        prefill_tokens += token_num
+                        remaining_compute_budget = max(0.0, remaining_compute_budget - step_cost)
+                        prefill_reqs.append(req_obj)
+                        can_alloc_token_num -= alloc_token_num
+                        self._report_prefill_first_last_chunk(req_obj=req_obj)
+                    elif kv_exhausted and wait_pause_count < pause_max_req_num:
+                        req_obj.wait_pause = True
+                        wait_pause_count += 1
+                    continue
+
+                if getattr(req_obj, "prefill_chunk_end", None) is not None:
+                    req_obj.prefill_chunk_end = None
                 # 计算预算按本轮实际处理的 token 数累计，KV 预算按需要额外分配的页容量扣减。
                 token_num, alloc_token_num = req_obj.prefill_need_token_num(
                     is_chuncked_prefill=not self.disable_chunked_prefill
                 )
-                if prefill_tokens + token_num > self.batch_max_tokens:
+                remaining = self.batch_max_tokens - prefill_tokens
+                if no_decode and remaining <= 0 and req_obj.cur_kv_len < req_obj.shm_req.input_len:
                     continue
+                chunk_end = None
+                if token_num > remaining:
+                    can_partial_first = (
+                        no_decode
+                        and not self.disable_chunked_prefill
+                        and remaining >= self.args.page_size
+                        and req_obj.cur_kv_len == 0
+                        and not partial_first_chunk_scheduled
+                        and req_obj.shm_req.input_len > self.args.chunked_prefill_size
+                    )
+                    can_partial_cont = (
+                        cont_partial_min_tokens > 0
+                        and no_decode
+                        and not self.disable_chunked_prefill
+                        and remaining >= max(self.args.page_size, cont_partial_min_tokens)
+                        and req_obj.cur_kv_len > 0
+                        and not partial_cont_chunk_scheduled
+                    )
+                    if not (can_partial_first or can_partial_cont):
+                        continue
+                    fitted = req_obj.fit_prefill_chunk(remaining, can_alloc_token_num)
+                    if fitted is None:
+                        continue
+                    chunk_end, token_num, alloc_token_num = fitted
                 if alloc_token_num <= can_alloc_token_num:
                     req_obj.alloc_kv_mem(alloc_token_num)
+                    if chunk_end is not None:
+                        req_obj.prefill_chunk_end = chunk_end
+                        if req_obj.cur_kv_len == 0:
+                            partial_first_chunk_scheduled = True
+                        else:
+                            partial_cont_chunk_scheduled = True
                     prefill_tokens += token_num
                     prefill_reqs.append(req_obj)
                     can_alloc_token_num -= alloc_token_num
@@ -979,6 +1070,8 @@ class ModeBackend:
             req_obj: InferReq = req_obj
             if is_chuncked_mode:
                 new_kv_len = req_obj.get_chuncked_input_token_len()
+                if getattr(req_obj, "prefill_chunk_end", None) is not None:
+                    req_obj.prefill_chunk_end = None
             else:
                 new_kv_len = req_obj.get_cur_total_len()
             req_obj.cur_kv_len = new_kv_len

@@ -5,12 +5,19 @@ import pytest
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs import FinishStatus
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
-from lightllm.server.router.model_infer.infer_batch import InferReq
+from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.server.router.model_infer.mode_backend.prefill_queue_strategy import (
     PREFILL_QUEUE_STRATEGIES,
     PrefillQueueStrategy,
     create_prefill_queue_strategy,
 )
+
+
+@pytest.fixture(autouse=True)
+def prefill_model(monkeypatch):
+    model = SimpleNamespace(prefill_replay_window=0)
+    monkeypatch.setattr(g_infer_context, "backend", SimpleNamespace(model=model))
+    return model
 
 
 def req(
@@ -30,6 +37,7 @@ def req(
     request.req_id = group_id
     request.cur_kv_len = kv_len
     request.cur_output_len = 0 if total_len is None else total_len - input_len
+    request.mm_input_spans = []
     request.finish_status = FinishStatus(finish_status)
     request.infer_aborted = infer_aborted
     request.filter_mark = filter_mark
@@ -318,6 +326,27 @@ def test_hrrn_aging_starts_at_first_sort_and_survives_later_sorts():
     assert policy.reorder(requests) == [short_request, long_request]
 
 
+def test_hrrn_ages_pd_continuation_since_last_published_page():
+    long_request = req(1, 192293, kv_len=8192)
+    cached_request = req(2, 192293, kv_len=8192)
+    short_request = req(3, 1024)
+    policy = strategy("hrrn", processed_prefill_tokens=980000)
+    policy.backend.args.chunked_prefill_size = 8192
+    policy.reorder([long_request, cached_request], no_decode=True)
+    policy.backend.processed_prefill_tokens = 999488
+    policy.reorder([short_request], no_decode=True)
+
+    policy.backend.processed_prefill_tokens = 1000000
+    requests = [cached_request, long_request, short_request]
+    assert policy.reorder(requests, no_decode=True) == [short_request, long_request, cached_request]
+
+    long_request.pd_resume_processed_tokens = 991808
+    assert policy.reorder(requests, no_decode=True) == [long_request, short_request, cached_request]
+
+    long_request.pd_resume_processed_tokens = 1000000
+    assert policy.reorder(requests, no_decode=True) == [short_request, long_request, cached_request]
+
+
 def test_hrrn_binds_uncached_tokens_once_and_uses_request_id_tiebreaker():
     less_cached = req(2, 100, kv_len=0)
     equally_cached_later_id = req(3, 100, kv_len=90)
@@ -336,6 +365,21 @@ def test_hrrn_binds_uncached_tokens_once_and_uses_request_id_tiebreaker():
     assert policy.reorder(requests) == [more_cached, equally_cached_later_id, less_cached]
 
 
+@pytest.mark.parametrize("mm_spans, cost", [([], 160), ([(3900, 4040)], 228)])
+def test_hrrn_charges_cached_window_replay(prefill_model, mm_spans, cost):
+    prefill_model.prefill_replay_window = 128
+    cached = req(1, 4128, kv_len=4096)
+    cached.mm_input_spans = mm_spans
+    uncached = req(2, 128)
+    policy = strategy("hrrn")
+    policy.reorder([cached, uncached], no_decode=True)
+    policy.backend.processed_prefill_tokens = 8192
+
+    assert policy.reorder([cached, uncached], no_decode=True) == [uncached, cached]
+    assert cached.uncached_prefill_tokens == cost
+    assert uncached.uncached_prefill_tokens == 128
+
+
 def test_hrrn_keeps_internal_high_priority_requests_first():
     shortest_normal = req(1, 2, priority=0)
     long_high_priority = req(2, 1000, priority=-1)
@@ -344,6 +388,35 @@ def test_hrrn_keeps_internal_high_priority_requests_first():
         long_high_priority,
         shortest_normal,
     ]
+
+
+def test_hrrn_resume_promotes_one_published_continuation_per_token_interval():
+    high = req(1, 1024, priority=-1)
+    short = req(2, 512)
+    cached = req(3, 65536, kv_len=8192)
+    older = req(4, 131072, kv_len=8192)
+    newer = req(5, 131072, kv_len=8192)
+    older.pd_resume_processed_tokens = 0
+    newer.pd_resume_processed_tokens = 1024
+
+    policy = strategy("hrrn_resume")
+    policy.backend.args.chunked_prefill_size = 8192
+    policy.backend.batch_max_tokens = 8192
+    requests = [short, cached, newer, high, older]
+    policy.reorder(requests, no_decode=True)
+
+    policy.backend.processed_prefill_tokens = 4 * 8192 - 1
+    assert policy.reorder(requests, no_decode=True)[:2] == [high, short]
+    policy.backend.processed_prefill_tokens += 1025
+    assert policy.reorder(requests, no_decode=True)[:3] == [high, older, short]
+
+    # The other continuation is overdue but the next priority opportunity
+    # opens only after the rank advances another four batches' worth of tokens.
+    older.pd_resume_processed_tokens = policy.backend.processed_prefill_tokens + 8192
+    policy.backend.processed_prefill_tokens += 4 * 8192 - 1
+    assert policy.reorder(requests, no_decode=True)[:2] == [high, short]
+    policy.backend.processed_prefill_tokens += 1
+    assert policy.reorder(requests, no_decode=True)[:3] == [high, newer, short]
 
 
 @pytest.mark.parametrize("name", PREFILL_QUEUE_STRATEGIES)
@@ -390,7 +463,7 @@ def test_cli_default_and_invalid_strategy():
     parser = make_argument_parser()
     assert parser.parse_args([]).prefill_queue_strategy == "auto"
     assert parser.parse_args(["--prefill_queue_strategy", "auto"]).prefill_queue_strategy == "auto"
-    assert set(PREFILL_QUEUE_STRATEGIES) == {"default", "promote_shortest", "hrrn"}
+    assert set(PREFILL_QUEUE_STRATEGIES) == {"default", "promote_shortest", "hrrn", "hrrn_resume", "adaptive_hrrn"}
     for name in ("unknown", "none"):
         with pytest.raises(SystemExit):
             parser.parse_args(["--prefill_queue_strategy", name])

@@ -84,6 +84,189 @@ class DecodeTimeLog(threading.local):
         self.last_report = now
 
 
+class PrefillTimeLog:
+    """Lightweight opt-in Prefill step timelog (LIGHTLLM_P_PREFILL_TIMELOG_EVERY).
+
+    Measures per-round GPU phases (after the existing completion sync, zero extra
+    GPU syncs), inter-round wall gap, cross-DP KV transfer time, YoCo skip-decoder
+    hit rate, and DP token distribution across all DP ranks via CPU Gloo.
+    """
+
+    def __init__(self, every: int, rank: int, dp_size: int = 1):
+        if every <= 0:
+            raise ValueError(f"PrefillTimeLog every must be > 0, got {every}")
+        self.every = int(every)
+        self.rank = int(rank)
+        self.dp_size = max(1, int(dp_size))
+        self._lock = threading.Lock()
+        self.steps = 0
+        self._last_end: Optional[float] = None
+        self._last_start: Optional[float] = None
+        self._pending_kv_trans_ms = 0.0
+        self._pending_kv_trans_hits = 0
+        self._cur_wall_start: Optional[float] = None
+        self._cur_gap_ms = 0.0
+        self._cur_step_period_ms = 0.0
+        self._cur_dp_toks: list[int] = []
+        self._cur_events: dict[str, Any] = {}
+        self._cur_ctx: Optional[dict[str, Any]] = None
+        self.samples: list[dict[str, Any]] = []
+
+    def record_kv_trans(self, elapsed_ms: float) -> None:
+        with self._lock:
+            self._pending_kv_trans_ms += float(elapsed_ms)
+            self._pending_kv_trans_hits += 1
+
+    def begin(self, local_tokens: int, dp_control_group: Any = None) -> dict[str, Any]:
+        dp_toks = [int(local_tokens)]
+        if self.dp_size > 1 and dp_control_group is not None:
+            import torch.distributed as dist
+
+            if dist.is_available() and dist.is_initialized():
+                group_world = dist.get_world_size(group=dp_control_group)
+                local_t = torch.tensor([int(local_tokens)], dtype=torch.int64, device="cpu")
+                gathered = [torch.zeros(1, dtype=torch.int64, device="cpu") for _ in range(group_world)]
+                dist.all_gather(gathered, local_t, group=dp_control_group)
+                dp_toks = [int(t.item()) for t in gathered]
+        now = time.perf_counter()
+        with self._lock:
+            gap_ms = 0.0 if self._last_end is None else max(0.0, (now - self._last_end) * 1000.0)
+            step_period_ms = 0.0 if self._last_start is None else max(0.0, (now - self._last_start) * 1000.0)
+            self._last_start = now
+            kv_trans_ms = self._pending_kv_trans_ms
+            kv_trans_hits = self._pending_kv_trans_hits
+            self._pending_kv_trans_ms = 0.0
+            self._pending_kv_trans_hits = 0
+            ctx: dict[str, Any] = {
+                "wall_start": now,
+                "gap_ms": gap_ms,
+                "step_period_ms": step_period_ms,
+                "kv_trans_ms": kv_trans_ms,
+                "kv_trans_hits": kv_trans_hits,
+                "dp_toks": dp_toks,
+                "events": {},
+            }
+            self._cur_gap_ms = gap_ms
+            self._cur_step_period_ms = step_period_ms
+            self._cur_wall_start = now
+            self._cur_dp_toks = dp_toks
+            self._cur_events = ctx["events"]
+            self._cur_ctx = ctx
+            return ctx
+
+    def mark(self, name: str, ctx: Optional[dict[str, Any]] = None) -> None:
+        if self.rank != 0 or not torch.cuda.is_available():
+            return
+        ev = torch.cuda.Event(enable_timing=True)
+        ev.record()
+        with self._lock:
+            events = ctx["events"] if ctx is not None else self._cur_events
+            events[name] = ev
+
+    def finish(
+        self,
+        requests: int,
+        skip_decoder: bool = False,
+        ctx: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
+        now = time.perf_counter()
+        with self._lock:
+            self.steps += 1
+            active_ctx = ctx if ctx is not None else getattr(self, "_cur_ctx", None)
+            if active_ctx is not None:
+                wall_round_ms = (now - active_ctx["wall_start"]) * 1000.0
+                gap_ms = active_ctx["gap_ms"]
+                step_period_ms = active_ctx["step_period_ms"]
+                kv_trans_ms = active_ctx["kv_trans_ms"]
+                kv_trans_hits = active_ctx["kv_trans_hits"]
+                events = active_ctx["events"]
+                dp_toks = list(active_ctx["dp_toks"]) if ctx is not None else list(self._cur_dp_toks)
+                if ctx is None and self._cur_events is not events:
+                    events = self._cur_events
+            else:
+                wall_round_ms = (now - self._cur_wall_start) * 1000.0 if self._cur_wall_start is not None else 0.0
+                gap_ms = self._cur_gap_ms
+                step_period_ms = self._cur_step_period_ms
+                kv_trans_ms = self._pending_kv_trans_ms
+                kv_trans_hits = self._pending_kv_trans_hits
+                self._pending_kv_trans_ms = 0.0
+                self._pending_kv_trans_hits = 0
+                events = self._cur_events
+                dp_toks = list(self._cur_dp_toks)
+            self._last_end = now
+
+            if self.rank != 0:
+                return None
+
+            gpu_total_ms = None
+            forward_ms = None
+            dspark_ms = None
+            if "round_start" in events and "round_end" in events:
+                try:
+                    gpu_total_ms = float(events["round_start"].elapsed_time(events["round_end"]))
+                    if "forward_start" in events and "forward_end" in events:
+                        forward_ms = float(events["forward_start"].elapsed_time(events["forward_end"]))
+                    if "dspark_start" in events and "dspark_end" in events:
+                        dspark_ms = float(events["dspark_start"].elapsed_time(events["dspark_end"]))
+                except RuntimeError as exc:
+                    if "Both events must be completed before calculating elapsed time" not in str(exc):
+                        raise
+
+            dp_toks = dp_toks or [0]
+            dp_mean = sum(dp_toks) / len(dp_toks)
+            dp_max = max(dp_toks)
+            dp_imb = (dp_max / dp_mean) if dp_mean > 0.0 else 1.0
+            self.samples.append(
+                {
+                    "wall_round_ms": wall_round_ms,
+                    "gap_ms": gap_ms,
+                    "step_period_ms": step_period_ms,
+                    "gpu_ms": gpu_total_ms,
+                    "forward_ms": forward_ms,
+                    "dspark_ms": dspark_ms,
+                    "kv_trans_ms": kv_trans_ms,
+                    "kv_trans_hits": kv_trans_hits,
+                    "dp_toks_mean": dp_mean,
+                    "dp_toks_max": float(dp_max),
+                    "dp_imbalance": dp_imb,
+                    "dp_toks": dp_toks,
+                    "reqs": int(requests),
+                    "skip_decoder": 1.0 if skip_decoder else 0.0,
+                }
+            )
+            if len(self.samples) < self.every:
+                return None
+
+            n = len(self.samples)
+
+            def _mean_opt(key: str) -> Optional[float]:
+                vals = [row[key] for row in self.samples if row[key] is not None]
+                return round(sum(vals) / len(vals), 2) if vals else None
+
+            report = {
+                "rank": self.rank,
+                "steps": self.steps,
+                "window": n,
+                "wall_round_ms": round(sum(r["wall_round_ms"] for r in self.samples) / n, 2),
+                "step_period_ms": round(sum(r["step_period_ms"] for r in self.samples) / n, 2),
+                "gap_ms": round(sum(r["gap_ms"] for r in self.samples) / n, 2),
+                "gpu_ms": _mean_opt("gpu_ms"),
+                "forward_ms": _mean_opt("forward_ms"),
+                "dspark_ms": _mean_opt("dspark_ms"),
+                "kv_trans_ms": round(sum(r["kv_trans_ms"] for r in self.samples) / n, 2),
+                "kv_trans_hits": int(sum(r["kv_trans_hits"] for r in self.samples)),
+                "dp_toks_mean": round(sum(r["dp_toks_mean"] for r in self.samples) / n, 1),
+                "dp_toks_max": round(sum(r["dp_toks_max"] for r in self.samples) / n, 1),
+                "dp_imbalance": round(sum(r["dp_imbalance"] for r in self.samples) / n, 3),
+                "dp_toks_last": self.samples[-1]["dp_toks"],
+                "reqs_mean": round(sum(r["reqs"] for r in self.samples) / n, 2),
+                "skip_decoder_pct": round(100.0 * sum(r["skip_decoder"] for r in self.samples) / n, 1),
+            }
+            logger.info("prefill_timelog %s", json.dumps(report, separators=(",", ":")))
+            self.samples.clear()
+            return report
+
+
 class ProcessProfiler:
     def __init__(
         self,

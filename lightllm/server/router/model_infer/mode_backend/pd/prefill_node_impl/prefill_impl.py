@@ -139,6 +139,11 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
             trans_task_list[-1].first_gen_token_id = next_token_id
             trans_task_list[-1].first_gen_token_logprob = next_token_prob
 
+        if trans_task_list:
+            req_obj.pd_resume_processed_tokens = (
+                None if prefill_finished else getattr(self, "processed_prefill_tokens", 0)
+            )
+
         if self.is_master_in_dp:
             for trans_task in trans_task_list:
                 self.info_queue.put(trans_task)
@@ -153,6 +158,9 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
         大家一起建传输任务。否则仍挂闭包，等 Router 的通知。
         """
         prefill_finished = req_obj.cur_kv_len == req_obj.shm_req.input_len
+        req_obj.pd_resume_processed_tokens = (
+            None if prefill_finished else getattr(self, "processed_prefill_tokens", 0)
+        )
         if not prefill_finished or output_len < 1:
             return
         if hasattr(req_obj, "pd_wait_decode_kv_info_ready"):

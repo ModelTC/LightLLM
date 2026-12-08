@@ -190,7 +190,10 @@ class DPChunkedPrefillBackend(ModeBackend):
             import torch.distributed as dist
 
             dist.barrier(group=self.node_nccl_group)
+        kv_trans_t0 = time.perf_counter() if (transfer_tasks and getattr(self, "prefill_timelog", None) is not None) else 0.0
         self.dp_kv_shared_module.kv_trans(trans_tasks=transfer_tasks)
+        if transfer_tasks and getattr(self, "prefill_timelog", None) is not None:
+            self.prefill_timelog.record_kv_trans((time.perf_counter() - kv_trans_t0) * 1000.0)
 
         # other_dp_reqs 只是为本 DP 做完 prefix cache / KV 拉取后的临时本地对象，
         # 真正推理仍在其归属 DP 上进行。这里仅清理本 DP 的 InferReq 与 KV 引用，
@@ -332,10 +335,24 @@ class DPChunkedPrefillBackend(ModeBackend):
                     # 防止后续的推理流程读取到显存中可能存在错误的数据。
                     g_infer_context.get_overlap_stream().wait_stream(torch.cuda.current_stream())
                     self.processed_prefill_tokens += prefill_tokens
-                    self.prefill(
-                        event_pack=event_pack,
-                        prefill_reqs=prefill_reqs,
-                    )
+                    prefill_timelog = getattr(self, "prefill_timelog", None)
+                    if prefill_timelog is not None:
+                        from lightllm.distributed import dist_group_manager
+
+                        timelog_ctx = prefill_timelog.begin(
+                            local_tokens=prefill_tokens,
+                            dp_control_group=dist_group_manager.dp_control_group,
+                        )
+                        self.prefill(
+                            event_pack=event_pack,
+                            prefill_reqs=prefill_reqs,
+                            timelog_ctx=timelog_ctx,
+                        )
+                    else:
+                        self.prefill(
+                            event_pack=event_pack,
+                            prefill_reqs=prefill_reqs,
+                        )
                     continue
                 elif run_way.is_decode():
                     # 进行一次流同步，保证 _try_read_new_reqs 中的一些算子操作，必然已经完成。
@@ -379,11 +396,18 @@ class DPChunkedPrefillBackend(ModeBackend):
         self,
         event_pack: OverlapEventPack,
         prefill_reqs: List[InferReq],
+        timelog_ctx=None,
     ):
+        tl = self.prefill_timelog
         model_input, run_reqs = prepare_prefill_inputs(prefill_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
         run_reqs_num = len(run_reqs)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
+            if tl is not None:
+                tl.mark("round_start", ctx=timelog_ctx)
+                tl.mark("forward_start", ctx=timelog_ctx)
             model_output = self.model.forward(model_input)
+            if tl is not None:
+                tl.mark("forward_end", ctx=timelog_ctx)
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
 
         # 第二阶段
@@ -409,8 +433,12 @@ class DPChunkedPrefillBackend(ModeBackend):
                     b_req_idx=model_input.b_req_idx,
                     reqs=run_reqs,
                 )
+                if tl is not None:
+                    tl.mark("round_end", ctx=timelog_ctx)
                 sync_event = torch.cuda.Event()
                 sync_event.record()
+            elif tl is not None:
+                tl.mark("round_end", ctx=timelog_ctx)
 
         if run_reqs_num > 0:
             update_packs = self._pre_post_handle(run_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
@@ -418,6 +446,12 @@ class DPChunkedPrefillBackend(ModeBackend):
             # 第三阶段
             event_pack.notify_forward_and_wait_post_handle()
             sync_event.synchronize()
+            if tl is not None:
+                tl.finish(
+                    requests=run_reqs_num,
+                    skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
+                    ctx=timelog_ctx,
+                )
             self._post_handle(
                 run_reqs=run_reqs,
                 next_token_ids=next_token_ids_cpu,
@@ -432,6 +466,12 @@ class DPChunkedPrefillBackend(ModeBackend):
             event_pack.notify_pre_post_handle()
         else:
             event_pack.notify_forward_and_wait_post_handle()
+            if tl is not None:
+                tl.finish(
+                    requests=0,
+                    skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
+                    ctx=timelog_ctx,
+                )
             event_pack.notify_pre_post_handle()
         return
 
@@ -486,7 +526,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             event_pack.notify_pre_post_handle()
         return
 
-    def prefill_overlap(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq]):
+    def prefill_overlap(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq], timelog_ctx=None):
         (
             model_input0,
             run_reqs0,
@@ -616,7 +656,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             event_pack.notify_pre_post_handle()
         return
 
-    def prefill_mtp(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq]):
+    def prefill_mtp(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq], timelog_ctx=None):
         # main model prefill
         model_input, run_reqs = prepare_prefill_inputs(
             prefill_reqs,
@@ -1188,7 +1228,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             timelog.events.update(previous_timing_events)
         return
 
-    def prefill_overlap_mtp(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq]):
+    def prefill_overlap_mtp(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq], timelog_ctx=None):
         (
             model_input0,
             run_reqs0,

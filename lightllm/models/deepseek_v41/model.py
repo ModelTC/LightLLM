@@ -234,6 +234,9 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             global_has_decoder = self._sync_prefill_has_decoder(local_has_decoder)
             infer_state.skip_decoder = not global_has_decoder
             infer_state.decoder_is_dummy = (not local_has_decoder) and global_has_decoder
+            self._last_prefill_skip_decoder = bool(infer_state.skip_decoder)
+        elif infer_state.is_prefill and not self.is_mtp_draft_model:
+            self._last_prefill_skip_decoder = False
         return infer_state
 
     def _context_forward(self, infer_state):

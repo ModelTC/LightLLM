@@ -18,7 +18,7 @@ from lightllm.server.router.dynamic_prompt.hybrid_att_radix_cache import (
 from lightllm.utils.log_utils import init_logger
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.utils.envs_utils import get_env_start_args, enable_thinking_budget
-from lightllm.utils.multimodal_chunk_utils import adjust_mm_chunk_end, get_mm_input_spans
+from lightllm.utils.multimodal_chunk_utils import adjust_mm_chunk_end, clamp_mm_cache_len, get_mm_input_spans
 from lightllm.server.pd_io_struct import PDDecodeNodeInfo
 from lightllm.server.embed_cache.embed_cache_client import CpuEmbedCacheClient
 from lightllm.server.multi_level_kv_cache import CachePlacementController, CacheTier
@@ -502,6 +502,9 @@ class InferSamplingParams:
 
 
 class InferReq:
+    prefill_chunk_end: Optional[int] = None
+    pd_resume_processed_tokens: Optional[int] = None
+
     class _CpuCacheTaskStatus(enum.Enum):
         NOT_STARTED = 0
         RUNNING = 1
@@ -560,6 +563,8 @@ class InferReq:
         self.pd_task_success_num: int = 0
         self.pd_task_failed_num: int = 0
         self.pd_trans_device_id: int = -1
+        self.prefill_chunk_end: Optional[int] = None
+        self.pd_resume_processed_tokens: Optional[int] = None
 
         # hybrid checkpoint 槽位：prefill 到达边界后保存运行态，供请求释放时插入 radix cache。
         # 方便被后续的请求使用，因为这种资源是有限的，也可能不存在的情况，申请不到时, 为None，则这种小块对应长度的 kv 无法
@@ -854,39 +859,37 @@ class InferReq:
         token_ids = self.get_input_token_ids()[start:cached_prefix_len].tolist()
         return [(self.req_idx, position, token_id) for position, token_id in enumerate(token_ids, start)]
 
+    def get_prefill_input_start(self, end):
+        """Replay a cached encoder window when this extend cannot fill the decoder tail."""
+        backend = getattr(g_infer_context, "backend", None)
+        model = getattr(backend, "model", None)
+        window = getattr(model, "prefill_replay_window", 0)
+        start = self.cur_kv_len
+        if window and end - start < window:
+            start = clamp_mm_cache_len(max(0, start - window), self.mm_input_spans)
+        return start
+
     def get_chuncked_input_token_ids(self):
-        chunked_start = self.cur_kv_len
-        chunked_end = min(self.get_cur_total_len(), chunked_start + self.args.chunked_prefill_size)
-        chunked_end = adjust_mm_chunk_end(chunked_start, chunked_end, self.mm_input_spans)
-        return self.shm_req.shm_prompt_ids.arr[0:chunked_end]
+        return self.shm_req.shm_prompt_ids.arr[: self.get_chuncked_input_token_len()]
 
     def get_chuncked_input_token_ids_for_hybrid_att(self):
-        big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
+        return self.shm_req.shm_prompt_ids.arr[: self.get_chuncked_input_token_len_for_hybrid_att()]
 
+    def get_chuncked_input_token_len(self, chunk_size: Optional[int] = None):
+        if self.prefill_chunk_end is not None:
+            return self.prefill_chunk_end
+        chunk_size = self.args.chunked_prefill_size if chunk_size is None else chunk_size
         chunked_start = self.cur_kv_len
-        chunked_end = chunked_start + self.args.chunked_prefill_size
-        big_page_end = ((chunked_start // big_page_token_num) + 1) * big_page_token_num
-        total_end = self.get_cur_total_len()
-        end = min(total_end, chunked_end, big_page_end)
-
-        if chunked_start < self.hybrid_cache_len < end and not any(
-            start < self.hybrid_cache_len < stop for start, stop in self.mm_input_spans
-        ):
-            # 多模态块内部不会保存 checkpoint，不能为它额外切分。
-            end = self.hybrid_cache_len
-
-        end = adjust_mm_chunk_end(chunked_start, end, self.mm_input_spans)
-        return self.shm_req.shm_prompt_ids.arr[0:end]
-
-    def get_chuncked_input_token_len(self):
-        chunked_start = self.cur_kv_len
-        chunked_end = min(self.get_cur_total_len(), chunked_start + self.args.chunked_prefill_size)
+        chunked_end = min(self.get_cur_total_len(), chunked_start + chunk_size)
         return adjust_mm_chunk_end(chunked_start, chunked_end, self.mm_input_spans)
 
-    def get_chuncked_input_token_len_for_hybrid_att(self):
+    def get_chuncked_input_token_len_for_hybrid_att(self, chunk_size: Optional[int] = None):
+        if self.prefill_chunk_end is not None:
+            return self.prefill_chunk_end
+        chunk_size = self.args.chunked_prefill_size if chunk_size is None else chunk_size
         big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
         chunked_start = self.cur_kv_len
-        chunked_end = chunked_start + self.args.chunked_prefill_size
+        chunked_end = chunked_start + chunk_size
         big_page_end = ((chunked_start // big_page_token_num) + 1) * big_page_token_num
         total_end = self.get_cur_total_len()
         end = min(total_end, chunked_end, big_page_end)
@@ -979,9 +982,17 @@ class InferReq:
             target_kv_len = self.get_chuncked_input_token_len()
         else:
             target_kv_len = self.get_cur_total_len()
-        token_num = target_kv_len - self.cur_kv_len
+        token_num = target_kv_len - self.get_prefill_input_start(target_kv_len)
         alloc_token_num = self.kv_cache_alloc_need(target_kv_len)
         return token_num, alloc_token_num
+
+    def fit_prefill_chunk(self, token_budget: int, kv_budget: int) -> Optional[Tuple[int, int, int]]:
+        end = self.get_chuncked_input_token_len(chunk_size=min(token_budget, self.args.chunked_prefill_size))
+        tokens = end - self.get_prefill_input_start(end)
+        if end <= self.cur_kv_len or tokens > token_budget:
+            return None
+        alloc = self.kv_cache_alloc_need(end)
+        return (end, tokens, alloc) if alloc <= kv_budget else None
 
     def decode_need_token_num(self) -> Tuple[int, int]:
         """返回 (decode 需要的 token 数, 需要额外分配的 KV token 容量)。
