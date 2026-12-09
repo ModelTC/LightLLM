@@ -185,9 +185,14 @@ def _compute_shared_l2_aligned_tokens(
     big_page_tokens: int,
     min_tokens: int,
     min_restore_tokens: int,
-    max_restore_pages: int,
+    max_restore_pages: int = 0,
 ) -> int:
-    """Return big-page-aligned tokens recoverable via Node-Shared Host-DRAM L2, or 0 if ineligible."""
+    """Return node-wide big-page-aligned tokens in Shared L2, or 0 if ineligible.
+
+    Per-candidate ``max_restore_pages`` capping is applied relative to each candidate rank's
+    ``base_aligned`` inside :func:`_shared_l2_effective_hit_and_restore` (passing ``max_restore_pages``
+    here is kept only for optional callers checking cold-rank single-tx capacity).
+    """
     if big_page_tokens <= 0 or input_len < min_tokens or input_len <= 1 or node_matched_tokens <= 0:
         return 0
     raw_cap = min(input_len - 1, node_matched_tokens)
@@ -207,18 +212,22 @@ def _shared_l2_effective_hit_and_restore(
     big_page_tokens: int,
     min_tokens: int,
     min_restore_tokens: int,
+    max_restore_pages: int = 0,
 ) -> Tuple[int, int]:
     """Return ``(effective_cached_tokens, l2_restored_tokens)`` for one request on a candidate rank."""
     hbm_hit = min(max(0, input_len), max(0, hbm_matched))
     if shared_l2_aligned <= 0 or big_page_tokens <= 0 or input_len < min_tokens or input_len <= 1:
         return hbm_hit, 0
+    # HostPrefixL2 restores from the big-page boundary at/below local HBM match up to
+    # min(max_len, base_aligned + max_restore_pages * big_page_tokens).
+    base_aligned = (hbm_hit // big_page_tokens) * big_page_tokens
     target = min(input_len - 1, shared_l2_aligned)
     target = (target // big_page_tokens) * big_page_tokens
-    if target - hbm_hit < min_restore_tokens:
+    if max_restore_pages > 0:
+        target = min(target, base_aligned + max_restore_pages * big_page_tokens)
+    if target <= base_aligned or (target - hbm_hit) < min_restore_tokens:
         return hbm_hit, 0
-    # HostPrefixL2 restores from the big-page boundary at/below local HBM match up to target.
-    base_aligned = (hbm_hit // big_page_tokens) * big_page_tokens
-    return target, max(0, target - base_aligned)
+    return target, target - base_aligned
 
 
 def _shared_l2_req_work(
@@ -235,12 +244,29 @@ def _shared_l2_req_work(
         big_page_tokens=config.shared_l2_big_page_tokens,
         min_tokens=config.shared_l2_min_tokens,
         min_restore_tokens=config.shared_l2_min_restore_tokens,
+        max_restore_pages=config.shared_l2_max_restore_pages,
     )
     uncached = max(1, input_len - eff_hit)
     if l2_restored > 0 and config.shared_l2_h2d_cost_ratio > 0.0:
         h2d_cost = max(1, int(round(l2_restored * config.shared_l2_h2d_cost_ratio)))
         return min(max(1, input_len), uncached + h2d_cost), l2_restored
     return uncached, l2_restored
+
+
+def _maybe_create_shared_l2_status_reader():
+    """Return a lock-free NodeSharedL2StatusReader if available, else None."""
+    try:
+        from lightllm.common.kv_cache.host_prefix_l2 import NodeSharedL2StatusReader
+    except Exception:
+        return None
+    try:
+        return NodeSharedL2StatusReader()
+    except Exception:
+        return None
+
+
+def _req_tracking_key(req) -> Tuple[int, object]:
+    return (id(req), getattr(req, "request_id", None))
 
 
 def _shared_l2_group_work(
@@ -313,6 +339,8 @@ class TokenPrefixCache:
         self.evict_entries = evict_entries
         # Maps cumulative prefix hash -> bitmask of owning local DP ranks (1 << dp_index).
         self._prefix_to_dp: OrderedDict[int, int] = OrderedDict()
+        # Maps cumulative prefix hash -> bitmask of DP ranks that have *completed* prefill for this prefix.
+        self._prefix_to_committed_dp: Dict[int, int] = {}
 
     def hash_prefixes(self, prompt_ids) -> List[PrefixHash]:
         cacheable_token_count = max(0, len(prompt_ids) - 1)
@@ -399,6 +427,34 @@ class TokenPrefixCache:
                 break
         return dp_to_tokens
 
+    def match_committed_owners(
+        self,
+        prefix_hashes: List[PrefixHash],
+        allowed_dp_mask: Optional[int] = None,
+        min_token_count: int = 1,
+    ) -> Tuple[int, int]:
+        """Return ``(owner_mask, token_count)`` for the deepest *committed* prefix block."""
+        if not prefix_hashes or allowed_dp_mask == 0 or not self._prefix_to_committed_dp:
+            return 0, 0
+        floor_idx = max(0, (min_token_count - 1) // self.block_size) if min_token_count > 0 else 0
+        if floor_idx >= len(prefix_hashes):
+            return 0, 0
+        committed_map = self._prefix_to_committed_dp
+        prefix_to_dp = self._prefix_to_dp
+        for idx in range(len(prefix_hashes) - 1, floor_idx - 1, -1):
+            prefix_hash, token_count = prefix_hashes[idx]
+            owner_mask = committed_map.get(prefix_hash)
+            if not owner_mask:
+                continue
+            if allowed_dp_mask is not None:
+                owner_mask &= allowed_dp_mask
+                if not owner_mask:
+                    continue
+            if prefix_hash in prefix_to_dp:
+                prefix_to_dp.move_to_end(prefix_hash)
+            return owner_mask, token_count
+        return 0, 0
+
     def match(self, prefix_hashes: List[PrefixHash]) -> Tuple[Optional[int], int]:
         owner_mask, token_count = self.match_owners(prefix_hashes)
         if not owner_mask:
@@ -406,7 +462,14 @@ class TokenPrefixCache:
         # Return lowest-index owning DP rank deterministically for single-owner callers.
         return (owner_mask & -owner_mask).bit_length() - 1, token_count
 
-    def insert(self, prefix_hashes: List[PrefixHash], dp_index: int, start_index: int = 0) -> None:
+    def insert(
+        self,
+        prefix_hashes: List[PrefixHash],
+        dp_index: int,
+        start_index: int = 0,
+        *,
+        committed: bool = True,
+    ) -> None:
         if dp_index < 0:
             raise ValueError(f"dp_index must be >= 0, got {dp_index}")
         bit = 1 << dp_index
@@ -414,11 +477,29 @@ class TokenPrefixCache:
             prefix_hash = prefix_hashes[prefix_index][0]
             self._prefix_to_dp[prefix_hash] = self._prefix_to_dp.get(prefix_hash, 0) | bit
             self._prefix_to_dp.move_to_end(prefix_hash)
+            if committed:
+                self._prefix_to_committed_dp[prefix_hash] = self._prefix_to_committed_dp.get(prefix_hash, 0) | bit
 
         if len(self._prefix_to_dp) > self.max_entries:
             evict_count = len(self._prefix_to_dp) - self.max_entries + self.evict_entries
             for _ in range(min(evict_count, len(self._prefix_to_dp))):
-                self._prefix_to_dp.popitem(last=False)
+                evicted_hash, _ = self._prefix_to_dp.popitem(last=False)
+                self._prefix_to_committed_dp.pop(evicted_hash, None)
+
+    def mark_committed(self, prefix_hashes: List[PrefixHash], dp_index: int) -> None:
+        """Promote previously inserted prefix hashes on ``dp_index`` to committed status."""
+        if dp_index < 0 or not prefix_hashes:
+            return
+        bit = 1 << dp_index
+        prefix_to_dp = self._prefix_to_dp
+        committed_map = self._prefix_to_committed_dp
+        for prefix_hash, _ in prefix_hashes:
+            if prefix_hash in prefix_to_dp:
+                committed_map[prefix_hash] = committed_map.get(prefix_hash, 0) | bit
+
+    def clear_committed(self) -> None:
+        """Invalidate all committed markers (e.g. after backend L2 flush/generation bump)."""
+        self._prefix_to_committed_dp.clear()
 
     def __len__(self) -> int:
         return len(self._prefix_to_dp)
@@ -434,18 +515,18 @@ class DpCacheAwareBalancer(DpBalancer):
         run_mode: str,
         config: Optional[DpCacheAwareConfig] = None,
         args=None,
+        shared_l2_status_reader=None,
     ) -> None:
         super().__init__(dp_size_in_node, inner_queues)
         self.run_mode = run_mode
         if args is None and inner_queues:
             args = getattr(inner_queues[0], "args", None)
+        env_configured = config is None
         if config is None:
             use_uncached_cost = _read_bool_env(DP_CACHE_AWARE_UNCACHED_COST_ENV, False)
             default_min_matched = 4096 if use_uncached_cost else 0
             max_cache_entries = _read_nonneg_int_env((DP_CACHE_AWARE_MAX_ENTRIES_ENV,), 1_000_000)
             evict_entries = min(10_000, max(1, max_cache_entries // 10))
-            shared_l2_rel_threshold = _read_pos_float_env(DP_CACHE_AWARE_SHARED_L2_REL_THRESHOLD_ENV, 1.35)
-            shared_l2_h2d_cost_ratio = _read_nonneg_float_env(DP_CACHE_AWARE_SHARED_L2_H2D_COST_RATIO_ENV, 0.01)
             shared_l2_env_on = _is_l2_flag_enabled(HOST_PREFIX_L2_ENABLE_ENV) and _is_l2_flag_enabled(
                 HOST_PREFIX_L2_NODE_SHARED_ENV
             )
@@ -455,7 +536,11 @@ class DpCacheAwareBalancer(DpBalancer):
                 )
             else:
                 shared_l2_ok, shared_l2_big_page_tokens = False, 8192
+            # Parse/validate shared-L2 knobs ONLY when Node-Shared L2 is actually enabled
+            # so malformed unused env vars can never break default-OFF/private/CP startup.
             if shared_l2_ok:
+                shared_l2_rel_threshold = _read_pos_float_env(DP_CACHE_AWARE_SHARED_L2_REL_THRESHOLD_ENV, 1.35)
+                shared_l2_h2d_cost_ratio = _read_nonneg_float_env(DP_CACHE_AWARE_SHARED_L2_H2D_COST_RATIO_ENV, 0.01)
                 shared_l2_min_tokens = max(0, int(os.getenv(HOST_PREFIX_L2_MIN_TOKENS_ENV, "32768") or "32768"))
                 shared_l2_min_restore_tokens = max(
                     1, int(os.getenv(HOST_PREFIX_L2_MIN_RESTORE_TOKENS_ENV, "8192") or "8192")
@@ -464,6 +549,8 @@ class DpCacheAwareBalancer(DpBalancer):
                     1, int(os.getenv(HOST_PREFIX_L2_MAX_RESTORE_PAGES_ENV, "64") or "64")
                 )
             else:
+                shared_l2_rel_threshold = 1.35
+                shared_l2_h2d_cost_ratio = 0.01
                 shared_l2_min_tokens = 32_768
                 shared_l2_min_restore_tokens = 8192
                 shared_l2_max_restore_pages = 64
@@ -492,6 +579,102 @@ class DpCacheAwareBalancer(DpBalancer):
             max_entries=self.config.max_cache_entries,
             evict_entries=self.config.evict_entries,
         )
+        # Track in-flight dispatches so prefixes are promoted to L2-committed status only after
+        # completion (preserving S1 in-flight coalescing on the owner rank while prefill is running).
+        self._inflight_dispatches: OrderedDict[Tuple[int, object], Tuple[object, int, List[PrefixHash], int, bool]] = (
+            OrderedDict()
+        )
+        self._shared_l2_last_generation: Optional[int] = None
+        if shared_l2_status_reader is not None:
+            self._shared_l2_status_reader = shared_l2_status_reader
+        elif env_configured and self.config.shared_l2_enabled:
+            self._shared_l2_status_reader = _maybe_create_shared_l2_status_reader()
+        else:
+            self._shared_l2_status_reader = None
+
+    def close(self) -> None:
+        reader = self._shared_l2_status_reader
+        self._shared_l2_status_reader = None
+        if reader is not None and hasattr(reader, "close"):
+            try:
+                reader.close()
+            except Exception:
+                pass
+
+    def _is_shared_l2_backend_ready(self) -> bool:
+        """Fail closed unless backend Node-Shared L2 is active and reports ready_pages > 0."""
+        reader = self._shared_l2_status_reader
+        if reader is None:
+            return True
+        try:
+            status = reader.get_status()
+        except Exception:
+            return False
+        if not isinstance(status, dict) or int(status.get("active", 0)) != 1:
+            return False
+        gen = status.get("generation")
+        if gen is not None:
+            gen_int = int(gen)
+            if self._shared_l2_last_generation is not None and gen_int != self._shared_l2_last_generation:
+                self.prefix_cache.clear_committed()
+            self._shared_l2_last_generation = gen_int
+        return int(status.get("ready_pages", 0)) > 0
+
+    def _reconcile_inflight_dispatches(self, current_batch: Optional[Batch]) -> None:
+        """Promote completed in-flight dispatches to committed prefix status; drop aborted ones."""
+        if not self._inflight_dispatches:
+            return
+        active_reqs: Dict[Tuple[int, object], object] = {}
+        for queue in self.inner_queues:
+            for req in queue.waiting_req_list:
+                active_reqs[_req_tracking_key(req)] = req
+        if current_batch is not None:
+            for req in current_batch.reqs:
+                active_reqs[_req_tracking_key(req)] = req
+
+        for req_key, (req_obj, dp_index, track_hashes, input_len, was_aborted) in list(
+            self._inflight_dispatches.items()
+        ):
+            live_req = active_reqs.get(req_key)
+            if live_req is not None:
+                if getattr(live_req, "is_aborted", False):
+                    if not was_aborted:
+                        self._inflight_dispatches[req_key] = (req_obj, dp_index, track_hashes, input_len, True)
+                    continue
+                cur_kv = int(getattr(live_req, "shm_cur_kv_len", 0) or 0)
+                if input_len > 0 and cur_kv >= input_len:
+                    self._inflight_dispatches.pop(req_key, None)
+                    self.prefix_cache.mark_committed(track_hashes, dp_index)
+                continue
+
+            self._inflight_dispatches.pop(req_key, None)
+            same_req_identity = getattr(req_obj, "request_id", None) == req_key[1]
+            aborted = was_aborted or (same_req_identity and bool(getattr(req_obj, "is_aborted", False)))
+            if not aborted:
+                self.prefix_cache.mark_committed(track_hashes, dp_index)
+
+    def _record_inflight_dispatch(self, req: Req, dp_index: int, prefix_hashes: List[PrefixHash]) -> None:
+        if not prefix_hashes:
+            return
+        big_page_tokens = self.config.shared_l2_big_page_tokens
+        if big_page_tokens > 0 and big_page_tokens % self.prefix_cache.block_size == 0:
+            track_hashes = [ph for ph in prefix_hashes if ph[1] % big_page_tokens == 0]
+            if not track_hashes:
+                return
+        else:
+            track_hashes = prefix_hashes
+        req_key = _req_tracking_key(req)
+        self._inflight_dispatches[req_key] = (
+            req,
+            dp_index,
+            track_hashes,
+            int(req.input_len),
+            bool(getattr(req, "is_aborted", False)),
+        )
+        self._inflight_dispatches.move_to_end(req_key)
+        max_tracked = max(4096, 8 * sum(max(1, int(getattr(q, "running_max_req_size", 64))) for q in self.inner_queues))
+        while len(self._inflight_dispatches) > max_tracked:
+            self._inflight_dispatches.popitem(last=False)
 
     def assign_reqs_to_dp(self, current_batch: Batch, reqs_waiting_for_dp_index: List[List[Req]]) -> None:
         if not reqs_waiting_for_dp_index:
@@ -499,6 +682,11 @@ class DpCacheAwareBalancer(DpBalancer):
 
         prefill = self.run_mode == "prefill"
         shared_l2_active = prefill and self.dp_size_in_node > 1 and self.config.shared_l2_enabled
+        if shared_l2_active:
+            self._reconcile_inflight_dispatches(current_batch)
+            shared_l2_backend_ready = self._is_shared_l2_backend_ready()
+        else:
+            shared_l2_backend_ready = False
         use_uncached_cost = prefill and (self.config.use_uncached_cost or shared_l2_active)
         all_dp_indexes = range(self.dp_size_in_node)
         all_node_dp_mask = (1 << self.dp_size_in_node) - 1
@@ -562,25 +750,27 @@ class DpCacheAwareBalancer(DpBalancer):
                 min_tok = _min_qualifying_tokens(
                     first_req.input_len, self.config.cache_threshold, self.config.min_matched_tokens
                 )
-                if shared_l2_active and first_req.input_len >= self.config.shared_l2_min_tokens:
+                if shared_l2_active and shared_l2_backend_ready and first_req.input_len >= self.config.shared_l2_min_tokens:
                     l2_floor_tok = max(self.config.shared_l2_big_page_tokens, self.config.shared_l2_min_restore_tokens)
-                    _, node_best_matched = self.prefix_cache.match_owners(
+                    _, node_best_matched = self.prefix_cache.match_committed_owners(
                         prefix_hashes,
                         allowed_dp_mask=all_node_dp_mask,
                         min_token_count=l2_floor_tok,
                     )
+                    # Do NOT clip by max_restore_pages from root 0 here; per-candidate capping
+                    # relative to base_aligned happens inside _shared_l2_effective_hit_and_restore.
                     shared_l2_aligned = _compute_shared_l2_aligned_tokens(
                         first_req.input_len,
                         node_best_matched,
                         big_page_tokens=self.config.shared_l2_big_page_tokens,
                         min_tokens=self.config.shared_l2_min_tokens,
                         min_restore_tokens=self.config.shared_l2_min_restore_tokens,
-                        max_restore_pages=self.config.shared_l2_max_restore_pages,
+                        max_restore_pages=0,
                     )
 
-                match_min_tok = (
-                    min(min_tok, self.config.shared_l2_big_page_tokens) if shared_l2_aligned > 0 else min_tok
-                )
+                # When shared_l2_aligned > 0, include sub-page partial HBM matches (< big_page_tokens)
+                # so the (target - hbm_hit >= min_restore_tokens) gate matches HostPrefixL2Manager exactly.
+                match_min_tok = 1 if shared_l2_aligned > 0 else min_tok
                 raw_matches = self.prefix_cache.match_all_owners(
                     prefix_hashes, allowed_dp_mask=allowed_dp_mask, min_token_count=match_min_tok
                 )
@@ -750,6 +940,10 @@ class DpCacheAwareBalancer(DpBalancer):
             if prefill:
                 free_req_slots[selected_dp_index] -= group_size
             if not first_req.sample_params.disable_prompt_cache:
-                self.prefix_cache.insert(prefix_hashes, selected_dp_index)
+                if shared_l2_active:
+                    self.prefix_cache.insert(prefix_hashes, selected_dp_index, committed=False)
+                    self._record_inflight_dispatch(first_req, selected_dp_index, prefix_hashes)
+                else:
+                    self.prefix_cache.insert(prefix_hashes, selected_dp_index)
 
         reqs_waiting_for_dp_index.clear()

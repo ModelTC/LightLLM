@@ -50,11 +50,16 @@ class _FakeReq:
         disable_prompt_cache: bool = False,
         shm_cur_kv_len: int = 0,
         dp: int = -1,
+        request_id: int | None = None,
+        is_aborted: bool = False,
     ):
         self._prompt_ids = np.asarray(prompt_ids, dtype=np.int64)
         self.input_len = int(len(self._prompt_ids) if input_len is None else input_len)
         self.shm_cur_kv_len = int(shm_cur_kv_len)
         self.shm_prompt_ids = True  # Prevent shm attach/detach in unit tests.
+        self.is_aborted = bool(is_aborted)
+        if request_id is not None:
+            self.request_id = request_id
         self.sample_params = SimpleNamespace(
             suggested_dp_index=dp,
             disable_prompt_cache=disable_prompt_cache,
@@ -62,6 +67,18 @@ class _FakeReq:
 
     def get_prompt_ids_numpy(self):
         return self._prompt_ids
+
+
+class _FakeStatusReader:
+    def __init__(self, status=None):
+        self.status = status
+        self.closed = False
+
+    def get_status(self):
+        return self.status
+
+    def close(self):
+        self.closed = True
 
 
 class _FakeBatch:
@@ -131,6 +148,7 @@ class TestDpCacheAwareSharedL2(unittest.TestCase):
         shared_l2_h2d_cost_ratio: float = 0.01,
         running_max_req_size: int = 64,
         run_mode: str = "prefill",
+        shared_l2_status_reader=None,
     ):
         queues = [_FakeQueue(running_max_req_size=running_max_req_size) for _ in range(dp_size)]
         cfg = DpCacheAwareConfig(
@@ -147,7 +165,16 @@ class TestDpCacheAwareSharedL2(unittest.TestCase):
             shared_l2_max_restore_pages=shared_l2_max_restore_pages,
             shared_l2_h2d_cost_ratio=shared_l2_h2d_cost_ratio,
         )
-        return DpCacheAwareBalancer(dp_size, queues, run_mode=run_mode, config=cfg), queues
+        return (
+            DpCacheAwareBalancer(
+                dp_size,
+                queues,
+                run_mode=run_mode,
+                config=cfg,
+                shared_l2_status_reader=shared_l2_status_reader,
+            ),
+            queues,
+        )
 
     def test_env_gating_args_eligibility_and_factory_wiring(self):
         queues = [_FakeQueue() for _ in range(8)]
@@ -655,12 +682,12 @@ class TestDpCacheAwareSharedL2(unittest.TestCase):
             while running_reqs or any(q.waiting_req_list for q in queues):
                 _run_prefill_step(in_steady=False)
 
-            sorted_imb = sorted(imbalances)
-            p90_idx = min(len(sorted_imb) - 1, int(0.9 * len(sorted_imb)))
+            sorted_steady = sorted(steady_imbalances)
+            steady_p90_idx = min(len(sorted_steady) - 1, int(0.9 * len(sorted_steady)))
             return {
                 "mean_imb": sum(imbalances) / len(imbalances),
                 "steady_mean_imb": sum(steady_imbalances) / len(steady_imbalances),
-                "p90_imb": sorted_imb[p90_idx],
+                "steady_p90_imb": sorted_steady[steady_p90_idx],
                 "idle_step_frac": idle_rank_steps / max(1, total_steps),
                 "steady_idle_frac": steady_idle_steps / max(1, len(steady_imbalances)),
                 "dp_toks_mean": sum(dp_toks_means) / len(dp_toks_means),
@@ -676,12 +703,245 @@ class TestDpCacheAwareSharedL2(unittest.TestCase):
 
         # Node-Shared L2 aware balancing dramatically reduces imbalance and lifts throughput!
         self.assertLess(shared["steady_mean_imb"], 1.15, f"expected balanced steady state, got {shared} vs {legacy}")
-        self.assertLess(shared["steady_idle_frac"], 0.10, f"expected near-zero steady idle, got {shared} vs {legacy}")
-        self.assertLess(shared["mean_imb"], 1.50, f"expected low full-run mean_imb, got {shared} vs {legacy}")
-        self.assertLess(shared["p90_imb"], 1.35, f"expected low p90_imb, got {shared} vs {legacy}")
+        self.assertLess(shared["steady_p90_imb"], 1.25, f"expected balanced steady p90, got {shared} vs {legacy}")
+        self.assertLess(shared["steady_idle_frac"], 0.05, f"expected near-zero steady idle, got {shared} vs {legacy}")
+        self.assertLess(shared["mean_imb"], legacy["mean_imb"] * 0.55, f"{shared} vs {legacy}")
         self.assertLess(shared["idle_step_frac"], 0.25, f"expected low idle_step_frac, got {shared} vs {legacy}")
         self.assertGreater(shared["dp_toks_mean"], legacy["dp_toks_mean"] * 2.0, f"{shared} vs {legacy}")
         self.assertLess(shared["total_steps"], legacy["total_steps"] * 0.50, f"{shared} vs {legacy}")
+
+    def test_f2_inflight_concurrent_prompts_coalesce_on_owner_until_committed(self):
+        """Regression for Astra F2: never spill uncommitted in-flight prefixes to cold siblings."""
+        bal, queues = self._make_balancer(
+            8,
+            rel_threshold=8.0,
+            shared_l2_enabled=True,
+            shared_l2_rel_threshold=1.35,
+            shared_l2_big_page_tokens=8192,
+            shared_l2_min_tokens=16_384,
+            shared_l2_min_restore_tokens=8192,
+            shared_l2_h2d_cost_ratio=0.01,
+        )
+        prefix = np.arange(1, 98_561, dtype=np.int64)
+        p1 = np.concatenate([prefix[:98_304], np.arange(900_000, 901_696, dtype=np.int64)])
+        p2 = np.concatenate([prefix[:98_304], np.arange(910_000, 911_696, dtype=np.int64)])
+        p3 = np.concatenate([prefix[:98_304], np.arange(920_000, 921_696, dtype=np.int64)])
+        p4 = np.concatenate([prefix[:98_304], np.arange(930_000, 931_696, dtype=np.int64)])
+
+        # 1) Same-tick concurrent pair [[r1], [r2]] on brand-new cold prefix:
+        # r1 goes to some owner DP; r2 MUST stay on the SAME owner DP for prefill-inflight-coalesce!
+        r1 = _FakeReq(p1, request_id=101)
+        r2 = _FakeReq(p2, request_id=102)
+        bal.assign_reqs_to_dp(None, [[r1], [r2]])
+        owner_dp = r1.sample_params.suggested_dp_index
+        self.assertEqual(r2.sample_params.suggested_dp_index, owner_dp)
+        # r1 was cold (100K), r2 hit owner's in-flight prefix (1,696 uncached, no L2 spillover).
+        self.assertEqual(r1._dp_cache_aware_est_uncached, 100_000)
+        self.assertEqual(r2._dp_cache_aware_est_uncached, 1_696)
+
+        # 2) Move r1 into current_batch mid-prefill (shm_cur_kv_len=32,768 < 100,000):
+        # STILL in-flight -> r3 MUST still coalesce onto owner_dp!
+        queues[owner_dp].waiting_req_list.remove(r1)
+        r1.shm_cur_kv_len = 32_768
+        cur_batch = _FakeBatch([r1])
+        r3 = _FakeReq(p3, request_id=103)
+        bal.assign_reqs_to_dp(cur_batch, [[r3]])
+        self.assertEqual(r3.sample_params.suggested_dp_index, owner_dp)
+
+        # 3) Now r1 completes (leaves current_batch), while owner_dp still has heavy queued load (50K):
+        # Next tick promotes prefix to committed -> r4 NOW safely spills to an idle sibling with post-L2 cost!
+        queues[owner_dp].waiting_req_list.clear()
+        queues[owner_dp].extend([_FakeReq(np.arange(700_000, 750_000, dtype=np.int64), request_id=199)])
+        r4 = _FakeReq(p4, request_id=104)
+        bal.assign_reqs_to_dp(_FakeBatch([]), [[r4]])
+        self.assertNotEqual(r4.sample_params.suggested_dp_index, owner_dp)
+        self.assertEqual(r4._dp_cache_aware_est_uncached, 1_696 + 983)
+
+    def test_f2_aborted_request_does_not_commit_and_shm_pool_reuse_is_safe(self):
+        bal, queues = self._make_balancer(4, rel_threshold=8.0, shared_l2_enabled=True, shared_l2_rel_threshold=1.35)
+        prefix = np.arange(1, 98_561, dtype=np.int64)
+        p1 = np.concatenate([prefix[:98_304], np.arange(900_000, 901_696, dtype=np.int64)])
+        p2 = np.concatenate([prefix[:98_304], np.arange(910_000, 911_696, dtype=np.int64)])
+
+        # Aborted request leaves queue without committing prefix.
+        aborted_req = _FakeReq(p1, request_id=201)
+        bal.assign_reqs_to_dp(None, [[aborted_req]])
+        owner_dp = aborted_req.sample_params.suggested_dp_index
+        aborted_req.is_aborted = True
+        queues[owner_dp].waiting_req_list.clear()
+        queues[owner_dp].extend([_FakeReq(np.arange(700_000, 760_000, dtype=np.int64), request_id=202)])
+
+        # Prefix was NOT committed -> r2 uses original rel=8.0 HBM affinity (stays on owner_dp).
+        r2 = _FakeReq(p2, request_id=203)
+        bal.assign_reqs_to_dp(None, [[r2]])
+        self.assertEqual(r2.sample_params.suggested_dp_index, owner_dp)
+
+        # Simulate ShmReqManager object reuse: r2 completes and its Python Req object is reused
+        # for a new aborted request (different request_id) before the next assign_reqs_to_dp call.
+        queues[owner_dp].waiting_req_list.remove(r2)
+        r2.request_id = 999  # reused slot!
+        r2.is_aborted = True  # new request's abort flag must NOT suppress r2 (id=203) commit!
+        p3 = np.concatenate([prefix[:98_304], np.arange(920_000, 921_696, dtype=np.int64)])
+        r3 = _FakeReq(p3, request_id=204)
+        bal.assign_reqs_to_dp(None, [[r3]])
+        # r2 (203) was promoted to committed, so r3 spills off overloaded owner_dp with post-L2 cost!
+        self.assertNotEqual(r3.sample_params.suggested_dp_index, owner_dp)
+        self.assertEqual(r3._dp_cache_aware_est_uncached, 1_696 + 983)
+
+    def test_f2_backend_status_reader_fail_closed_and_generation_invalidation(self):
+        reader = _FakeStatusReader(status=None)  # Backend L2 init failed / returned None
+        bal, queues = self._make_balancer(
+            4,
+            rel_threshold=8.0,
+            shared_l2_enabled=True,
+            shared_l2_rel_threshold=1.35,
+            shared_l2_status_reader=reader,
+        )
+        prefix = np.arange(1, 98_561, dtype=np.int64)
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(prefix), dp_index=0)
+        queues[0].extend([_FakeReq(np.arange(700_000, 760_000, dtype=np.int64))])  # 60K load
+
+        def _req(i: int):
+            base = 900_000 + i * 10_000
+            return _FakeReq(np.concatenate([prefix[:98_304], np.arange(base, base + 1_696, dtype=np.int64)]))
+
+        # 1) status=None -> fail-closed to legacy rel=8.0 (stays on rank 0).
+        r1 = _req(1)
+        bal.assign_reqs_to_dp(None, [[r1]])
+        self.assertEqual(r1.sample_params.suggested_dp_index, 0)
+
+        # 2) active=1 but ready_pages=0 (cold HBM, EAGER_SPILL=0) -> fail-closed (stays on rank 0).
+        reader.status = {"active": 1, "ready_pages": 0, "generation": 1}
+        r2 = _req(2)
+        bal.assign_reqs_to_dp(None, [[r2]])
+        self.assertEqual(r2.sample_params.suggested_dp_index, 0)
+
+        # 3) active=1 and ready_pages > 0 -> shared-L2 spillover activates!
+        reader.status = {"active": 1, "ready_pages": 16, "generation": 1}
+        r3 = _req(3)
+        bal.assign_reqs_to_dp(None, [[r3]])
+        spilled_dp = r3.sample_params.suggested_dp_index
+        self.assertNotEqual(spilled_dp, 0)
+        self.assertEqual(r3._dp_cache_aware_est_uncached, 1_696 + 983)
+
+        # 4) Generation bump (flush_cache / recovery) clears committed prefixes:
+        # Even with 60K load on BOTH existing HBM owners (0 and spilled_dp) while other ranks are idle,
+        # r4 MUST stay on an existing HBM owner (legacy rel=8.0) instead of spilling to a cold rank!
+        queues[spilled_dp].extend([_FakeReq(np.arange(760_000, 820_000, dtype=np.int64))])  # 60K load
+        reader.status = {"active": 1, "ready_pages": 4, "generation": 2}
+        r4 = _req(4)
+        bal.assign_reqs_to_dp(None, [[r4]])
+        self.assertEqual(bal.prefix_cache.match_committed_owners(bal.prefix_cache.hash_prefixes(prefix)), (0, 0))
+        self.assertIn(r4.sample_params.suggested_dp_index, (0, spilled_dp))
+        self.assertEqual(r4._dp_cache_aware_est_uncached, 1_696)
+
+        bal.close()
+        self.assertTrue(reader.closed)
+
+    def test_f7_per_candidate_max_restore_pages_and_subpage_partial_hbm(self):
+        """Regression for Astra F7: cap max_restore_pages from base_aligned and include sub-page HBM hits."""
+        # Part A: Per-candidate max_restore_pages from base_aligned (NOT root 0).
+        # 700K prompt, 80 big pages (655,360) committed on overloaded rank 0, max_restore_pages=64 (524,288).
+        # Rank 1 holds 32 big pages (262,144) in HBM -> can restore all 48 remaining pages up to 655,360!
+        # Cold Rank 2 is capped at 0 + 64*8192 = 524,288 (leaves 175,712 uncached).
+        self.assertEqual(
+            _shared_l2_effective_hit_and_restore(
+                700_000,
+                262_144,
+                655_360,
+                big_page_tokens=8192,
+                min_tokens=16_384,
+                min_restore_tokens=8192,
+                max_restore_pages=64,
+            ),
+            (655_360, 655_360 - 262_144),
+        )
+        self.assertEqual(
+            _shared_l2_effective_hit_and_restore(
+                700_000,
+                0,
+                655_360,
+                big_page_tokens=8192,
+                min_tokens=16_384,
+                min_restore_tokens=8192,
+                max_restore_pages=64,
+            ),
+            (524_288, 524_288),
+        )
+
+        # End-to-end balancer check with smaller max_restore_pages=4 (32,768) for fast hashing:
+        # 65,536-token prompt, 6 big pages (49,152) committed on busy rank 0.
+        # Rank 1 has 2 big pages (16,384) -> restores 4 pages up to 49,152 (unc=16,384 + 328 = 16,712).
+        # Cold Rank 2 capped at 4 pages = 32,768 (unc=32,768 + 328 = 33,096).
+        bal, queues = self._make_balancer(
+            3,
+            shared_l2_enabled=True,
+            shared_l2_big_page_tokens=8192,
+            shared_l2_min_tokens=16_384,
+            shared_l2_min_restore_tokens=8192,
+            shared_l2_max_restore_pages=4,
+            shared_l2_h2d_cost_ratio=0.01,
+        )
+        p49k = np.arange(1, 49_409, dtype=np.int64)  # 49,152 full tokens
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(p49k), dp_index=0)
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(p49k[:16_640]), dp_index=1)
+        queues[0].extend([_FakeReq(np.arange(800_000, 860_000, dtype=np.int64))])  # 60K load
+        req = _FakeReq(np.concatenate([p49k[:49_152], np.arange(500_000, 516_384, dtype=np.int64)]))
+        self.assertEqual(req.input_len, 65_536)
+        bal.assign_reqs_to_dp(None, [[req]])
+        self.assertEqual(req.sample_params.suggested_dp_index, 1)
+        self.assertEqual(req._dp_cache_aware_est_uncached, (65_536 - 49_152) + 328)
+
+        # Part B: Sub-page partial HBM match (< big_page_tokens=8192) must NOT be dropped!
+        # 40K prompt, 1 big page (8,192) committed on overloaded rank 0; min_restore_tokens=8,192.
+        # Rank 1 holds 4,096 (< 8,192) in HBM: 8,192 - 4,096 = 4,096 < min_restore_tokens -> NO L2 restore (work=35,904).
+        # Cold Rank 2 holds 0: 8,192 - 0 = 8,192 >= min_restore_tokens -> L2 restores 8,192 (work=31,808 + 82 = 31,890).
+        # Balancer MUST pick Cold Rank 2 (31,890) over partial-HBM Rank 1 (35,904)!
+        bal_sub, queues_sub = self._make_balancer(
+            3,
+            cache_threshold=0.5,
+            min_matched_tokens=0,
+            shared_l2_enabled=True,
+            shared_l2_big_page_tokens=8192,
+            shared_l2_min_tokens=16_384,
+            shared_l2_min_restore_tokens=8192,
+            shared_l2_h2d_cost_ratio=0.01,
+        )
+        p8k = np.arange(1, 8_449, dtype=np.int64)  # 8,192 full tokens
+        bal_sub.prefix_cache.insert(bal_sub.prefix_cache.hash_prefixes(p8k), dp_index=0)
+        bal_sub.prefix_cache.insert(bal_sub.prefix_cache.hash_prefixes(p8k[:4_352]), dp_index=1)  # 4,096 sub-page
+        queues_sub[0].extend([_FakeReq(np.arange(800_000, 860_000, dtype=np.int64))])  # 60K load
+        req_sub = _FakeReq(np.concatenate([p8k[:8_192], np.arange(500_000, 531_808, dtype=np.int64)]))
+        self.assertEqual(req_sub.input_len, 40_000)
+        bal_sub.assign_reqs_to_dp(None, [[req_sub]])
+        self.assertEqual(req_sub.sample_params.suggested_dp_index, 2)
+        self.assertEqual(req_sub._dp_cache_aware_est_uncached, (40_000 - 8_192) + 82)
+
+    def test_f10_unused_shared_l2_env_vars_ignored_when_disabled(self):
+        """Regression for Astra F10: malformed SHARED_L2_* env vars never break default-OFF startup."""
+        queues = [_FakeQueue() for _ in range(8)]
+        hybrid_args = self._hybrid_args()
+
+        os.environ[DP_CACHE_AWARE_SHARED_L2_REL_THRESHOLD_ENV] = "not_a_float"
+        os.environ[DP_CACHE_AWARE_SHARED_L2_H2D_COST_RATIO_ENV] = "-99"
+
+        # Default OFF (neither L2 env set) -> succeeds without raising!
+        bal_off = DpCacheAwareBalancer(8, queues, run_mode="prefill", args=hybrid_args)
+        self.assertFalse(bal_off.config.shared_l2_enabled)
+
+        # Private L2 ON, NODE_SHARED OFF -> succeeds without raising!
+        os.environ[HOST_PREFIX_L2_ENABLE_ENV] = "1"
+        bal_priv = DpCacheAwareBalancer(8, queues, run_mode="prefill", args=hybrid_args)
+        self.assertFalse(bal_priv.config.shared_l2_enabled)
+
+        # Both ON but decode mode (ineligible) -> fails closed without raising!
+        os.environ[HOST_PREFIX_L2_NODE_SHARED_ENV] = "1"
+        bal_dec = DpCacheAwareBalancer(8, queues, run_mode="decode", args=self._hybrid_args(run_mode="decode"))
+        self.assertFalse(bal_dec.config.shared_l2_enabled)
+
+        # Both ON and eligible prefill -> validates and raises ValueError!
+        with self.assertRaises(ValueError):
+            DpCacheAwareBalancer(8, queues, run_mode="prefill", args=hybrid_args)
 
 
 if __name__ == "__main__":
