@@ -13,6 +13,7 @@ from lightllm.utils.dist_utils import get_global_rank
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.device_utils import kv_trans_use_p2p
 from lightllm.utils.profiler import PDDecodeHandoffTimeLog
+from ..helper import get_pd_kv_wait_timeout_secs
 
 logger = init_logger(__name__)
 
@@ -311,7 +312,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
             request_id=req_obj.req_id,
             start_kv_index=kv_start_index,
             end_kv_index=kv_end_index,
-            time_out_secs=180,
+            time_out_secs=get_pd_kv_wait_timeout_secs(is_prefill=False),
             pd_master_node_id=req_obj.sampling_param.pd_master_node_id,
             prefill_dp_index=None,
             decode_dp_index=self.dp_rank_in_node,

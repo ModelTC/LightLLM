@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
+import os
 import pickle
 from typing import TYPE_CHECKING, List, Union
 
@@ -14,6 +17,23 @@ from lightllm.server.core.objs import FinishStatus, SamplingParams
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PDUpKVStatus, PD_Client_Obj
 from lightllm.utils.error_utils import ClientDisconnected, RequestStopped, ServerBusyError
+
+DEFAULT_PD_PREFILL_PROMPT_IDS_TIMEOUT_SECS = 60.0
+PD_PREFILL_PROMPT_IDS_TIMEOUT_SECS_ENV = "LIGHTLLM_PD_PREFILL_PROMPT_IDS_TIMEOUT_SECS"
+PEER_ABORT_SEND_TIMEOUT_SECS = 1.0
+
+
+def get_pd_prefill_prompt_ids_timeout_secs() -> float:
+    raw = os.getenv(PD_PREFILL_PROMPT_IDS_TIMEOUT_SECS_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_PD_PREFILL_PROMPT_IDS_TIMEOUT_SECS
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{PD_PREFILL_PROMPT_IDS_TIMEOUT_SECS_ENV} must be a positive float, got {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{PD_PREFILL_PROMPT_IDS_TIMEOUT_SECS_ENV} must be a positive float, got {raw!r}")
+    return value
 
 if TYPE_CHECKING:
     from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster, ReqStatus
@@ -57,7 +77,7 @@ class HttpPdNormalManagerHelper:
                 await self._wait_for_event_or_disconnect(
                     prefill_prompt_ids_event,
                     request,
-                    timeout=60,
+                    timeout=get_pd_prefill_prompt_ids_timeout_secs(),
                     group_request_id=group_request_id,
                     origin_request_id=origin_request_id,
                     stage="prefill",
@@ -116,6 +136,7 @@ class HttpPdNormalManagerHelper:
 
             first_token_gen = False
             needs_prefill_first_token = decode_node_info.ready_kv_len != len(prompt_ids) - 1
+            peer_abort_sent = False
             prompt_cache_len_from_prefill = await self._wait_for_prefill_token_if_needed(
                 req_status=req_status,
                 request=request,
@@ -138,7 +159,18 @@ class HttpPdNormalManagerHelper:
                     )
                 if await req_status.can_read(self.req_id_to_out_inf):
                     token_list = await req_status.pop_all_tokens()
+                    if not first_token_gen:
+                        early_error = next((item for item in token_list if item[3].is_error_finished()), None)
+                        if early_error is not None:
+                            token_list = [early_error]
                     for sub_req_id, request_output, metadata, finish_status in token_list:
+                        if finish_status.is_error_finished() and not peer_abort_sent:
+                            peer_abort_sent = True
+                            await self._abort_opposite_peer_once(
+                                req_status=req_status,
+                                group_request_id=group_request_id,
+                                error_node_mode=metadata.get("node_mode"),
+                            )
                         output_index = metadata.get("count_output_tokens")
                         # 因为 pd 的 prefill 和 decode 节点都有可能上报首token，所以需要做一下过滤。
                         # Prefill 已返回首 token 后，Decode 若在出首 token 前遇到 KV 传输错误或取消，
@@ -166,6 +198,50 @@ class HttpPdNormalManagerHelper:
 
         return
 
+    async def _send_peer_abort_bounded(
+        self: HttpServerManagerForPDMaster,
+        websocket,
+        group_request_id: int,
+        peer_role: str,
+        timeout: float | None = None,
+    ) -> None:
+        if websocket is None:
+            return
+        if timeout is None:
+            timeout = PEER_ABORT_SEND_TIMEOUT_SECS
+        from lightllm.server.httpserver_for_pd_master.manager import logger
+
+        payload = pickle.dumps((ObjType.ABORT, group_request_id))
+        try:
+            await asyncio.wait_for(websocket.send_bytes(payload), timeout=timeout)
+        except Exception as exc:
+            logger.warning(
+                f"group_request_id: {group_request_id} failed to send peer ABORT to {peer_role} "
+                f"within {timeout}s: {type(exc).__name__}: {exc}"
+            )
+
+    async def _abort_opposite_peer_once(
+        self: HttpServerManagerForPDMaster,
+        req_status: "ReqStatus",
+        group_request_id: int,
+        error_node_mode: str | None,
+    ) -> None:
+        if getattr(req_status, "_pd_peer_abort_sent", False):
+            return
+        req_status._pd_peer_abort_sent = True
+        if error_node_mode == "prefill":
+            await self._send_peer_abort_bounded(
+                getattr(req_status, "d_websocket", None),
+                group_request_id=group_request_id,
+                peer_role="decode",
+            )
+        else:
+            await self._send_peer_abort_bounded(
+                getattr(req_status, "p_websocket", None),
+                group_request_id=group_request_id,
+                peer_role="prefill",
+            )
+
     async def _wait_for_prefill_token_if_needed(
         self: HttpServerManagerForPDMaster,
         req_status: "ReqStatus",
@@ -190,6 +266,20 @@ class HttpPdNormalManagerHelper:
                 continue
 
             new_tokens.extend(await req_status.pop_all_tokens())
+
+            # 若任意一端在首 token 发布前已经返回错误/中止终态，优先将该错误作为唯一终态透传，
+            # 防止同批中后到的 Prefill 正常首 token 盖过失败、触发错误的 prompt cache 插入或导致
+            # max_new_tokens=1 误报成功；同时向对端发送有界超时 ABORT 回收资源。
+            for token in new_tokens:
+                finish_status = token[3]
+                if finish_status.is_error_finished():
+                    await req_status.put_tokens_to_front([token])
+                    await self._abort_opposite_peer_once(
+                        req_status=req_status,
+                        group_request_id=group_request_id,
+                        error_node_mode=token[2].get("node_mode"),
+                    )
+                    return ready_kv_len
 
             for index, token in enumerate(new_tokens):
                 metadata = token[2]

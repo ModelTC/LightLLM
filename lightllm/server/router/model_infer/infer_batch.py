@@ -1314,6 +1314,10 @@ class InferReqUpdatePack:
         # 分块 prefill 后，形成对应的pd 分块传输处理。
         if pd_prefill_chunked_handle_func is not None:
             pd_prefill_chunked_handle_func(self.req_obj, next_token_id, next_token_logprob, self.output_len)
+            if self.req_obj.finish_status.is_error_finished():
+                # PD transfer failure already latched FINISHED_ERROR and wrote the terminal EOS slot;
+                # skip writing the sampled token so detokenizer never observes an overwritten EOS slot.
+                return
 
         if self.output_len <= 0:
             return
