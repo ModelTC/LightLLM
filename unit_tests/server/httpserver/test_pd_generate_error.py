@@ -576,7 +576,7 @@ def test_build_multimodal_params_file_url_policy(monkeypatch, tmp_path):
         messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"file://{img_file}"}}]}],
     )
     monkeypatch.delenv("LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH", raising=False)
-    with pytest.raises(ValueError, match="disabled"):
+    with pytest.raises(ValueError, match="HTTP\\(S\\) URL or a base64 image data URL"):
         _build_multimodal_params(req)
 
     monkeypatch.setenv("LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH", str(tmp_path))
@@ -637,3 +637,88 @@ def test_pd_master_abort_completes_under_cancelled_anyio_and_task_cancel():
         ("prefill", (ObjType.ABORT, 888)),
         ("decode", (ObjType.ABORT, 888)),
     ]
+
+
+def test_pd_master_generate_cancel_during_add_dispatched_info_preserves_sibling_load():
+    from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
+    from lightllm.server.httpserver_for_pd_master.pd_selector import PDSelectionExtraInfo
+
+    p_node = SimpleNamespace(connection_key="p0", dispatched_long_req_num=0, sub_connections={})
+    d_node = SimpleNamespace(connection_key="d0", dispatched_long_req_num=0, sub_connections={})
+
+    # Active sibling request already owns 500 chars on p0 and 200 tokens on d0.
+    loads = {"p0": [500, 1], "d0": [200, 1]}
+    add_started = asyncio.Event()
+    allow_add_finish = asyncio.Event()
+
+    class _Stats:
+        async def add_dispatched_info(self, p_node, chars, req_num):
+            add_started.set()
+            await allow_add_finish.wait()
+            if p_node.connection_key == "d0":
+                raise RuntimeError("decode stats RPC failed")
+            loads[p_node.connection_key][0] += chars
+            loads[p_node.connection_key][1] += req_num
+
+        async def sub_dispatched_info(self, p_node, chars, req_num):
+            loads[p_node.connection_key][0] -= chars
+            loads[p_node.connection_key][1] -= req_num
+
+    mgr = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+    mgr.args = SimpleNamespace(pd_prefill_first=False, max_req_total_len=4096)
+    mgr.id_gen = SimpleNamespace(generate_id=lambda: 901)
+    mgr.active_req_ids = set()
+    mgr.req_id_to_out_inf = {}
+    mgr.pd_node_stats = _Stats()
+    mgr.pd_manager = SimpleNamespace(
+        decode_nodes=[d_node, SimpleNamespace(connection_key="d1")],
+        selector=SimpleNamespace(
+            selection_lock=asyncio.Lock(),
+            tracks_decode_load=lambda: True,
+        ),
+    )
+
+    async def fake_select(*_args, **_kwargs):
+        return p_node, d_node, PDSelectionExtraInfo(effective_prefill_load_chars=120, is_long_prefill=True)
+
+    mgr.select_p_d_node = fake_select
+    mgr.abort = MagicMock(side_effect=lambda *a, **kw: asyncio.sleep(0))
+    mgr.remove_req = MagicMock(side_effect=lambda *a, **kw: asyncio.sleep(0))
+
+    async def run():
+        sp = SimpleNamespace(
+            group_request_id=901,
+            max_new_tokens=8,
+            best_of=1,
+            n=1,
+            clone=lambda: SimpleNamespace(group_request_id=901, max_new_tokens=8, best_of=1, n=1),
+        )
+        gen = mgr._generate_one_attempt(
+            prompt="hello world",
+            origin_sampling_params=sp,
+            multimodal_params=MultimodalParams(),
+            request=None,
+            start_time=0.0,
+            origin_request_id=901,
+            input_token_num=30,
+        )
+
+        async def consume():
+            async for _ in gen:
+                pass
+
+        task = asyncio.create_task(consume())
+        await add_started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        allow_add_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        pending = list(getattr(mgr, "_pending_bg_tasks", ()))
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    asyncio.run(run())
+    # Prefill add committed and was subtracted; decode add failed so sibling decode load was NOT subtracted.
+    assert loads == {"p0": [500, 1], "d0": [200, 1]}
+    assert p_node.dispatched_long_req_num == 0

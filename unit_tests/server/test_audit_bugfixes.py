@@ -206,6 +206,131 @@ def test_visual_worker_survives_exception_and_manager_aborts_failed_request(monk
     asyncio.run(vm2.handle_images([SimpleNamespace(uuid="a"), SimpleNamespace(uuid="b")]))
     assert all(ev.is_set() for ev in captured_events)
 
+    # Verifier-2 #3: Partial RPC submission failure still drains accepted sibling DP worker events.
+    vm3 = VisualManager.__new__(VisualManager)
+    vm3.vit_dp = 2
+    vm3.lock = asyncio.Lock()
+    accepted_done = []
+
+    async def partial_infer(dp_index, images, events):
+        if dp_index == 1:
+            raise RuntimeError("dp1 rpc down")
+
+        def finish_dp0():
+            threading.Event().wait(0.02)
+            accepted_done.append(dp_index)
+            events[0].set()
+
+        threading.Thread(target=finish_dp0, daemon=True).start()
+
+    vm3.infer_images = partial_infer
+    with pytest.raises(RuntimeError, match="dp1 rpc down"):
+        asyncio.run(vm3.handle_images([SimpleNamespace(uuid="x"), SimpleNamespace(uuid="y")]))
+    assert accepted_done == [0]
+
+    # Verifier-2 #4: Broken event.set/set_failed on one waiter does not starve remaining waiters.
+    ev_ok = threading.Event()
+    broken_event = SimpleNamespace(set=MagicMock(side_effect=EOFError("rpyc dropped")))
+    server._wake_failed_images(
+        [SimpleNamespace(event=broken_event), SimpleNamespace(event=ev_ok)],
+        error_msg="boom",
+    )
+    assert ev_ok.is_set()
+
+    # Verifier-2 #5: VisualOnlyManager / handle_images raises when worker marks event failed.
+    vm4 = VisualManager.__new__(VisualManager)
+    vm4.vit_dp = 1
+    vm4.lock = asyncio.Lock()
+
+    async def fail_worker_infer(_dp_index, images, events):
+        for img, ev in zip(images, events):
+            img.event = ev
+        server._wake_failed_images(images, error_msg="afs write failed")
+
+    vm4.infer_images = fail_worker_infer
+    with pytest.raises(RuntimeError, match="afs write failed"):
+        asyncio.run(vm4.handle_images([SimpleNamespace(uuid="z")]))
+
+
+def test_decode_fail_loop_defers_release_for_proc_quarantined_handle(monkeypatch):
+    import numpy as np
+    from lightllm.server.pd_io_struct import PDChunckedTransTask
+    from lightllm.server.router.model_infer.mode_backend.pd.decode_node_impl import decode_trans_process
+
+    class _ProcHandle:
+        def __init__(self):
+            self.status = "PROC"
+
+        def check_status(self):
+            return self.status
+
+    class _Stop(BaseException):
+        pass
+
+    class _OneShotQueue:
+        def __init__(self, item):
+            self._items = [item]
+
+        def get(self):
+            if self._items:
+                return self._items.pop(0)
+            raise _Stop()
+
+    released = []
+    recycled = []
+    d_mod = decode_trans_process._DecodeTransModule.__new__(decode_trans_process._DecodeTransModule)
+    d_mod.device_id = 0
+    d_mod.args = SimpleNamespace(pd_node_id=2, pd_detail_log=False)
+    d_mod.page_index_queue = SimpleNamespace(put=lambda idx: recycled.append(idx))
+    d_mod.task_out_queue = queue.Queue()
+    d_mod._abort = lambda **kwargs: None
+    d_mod.transporter = SimpleNamespace(
+        release_xfer_handle=lambda h: released.append(h),
+        send_error_info_to_prefill_node=lambda trans_task: None,
+    )
+    handle = _ProcHandle()
+    task = PDChunckedTransTask(
+        request_id=42,
+        start_kv_index=0,
+        end_kv_index=1,
+        time_out_secs=10,
+        pd_master_node_id=1,
+        prefill_dp_index=0,
+        decode_dp_index=0,
+        src_device_id=0,
+        dst_device_id=0,
+        mem_indexes=np.array([0], dtype=np.int32),
+        prefill_agent_name="p0",
+        prefill_agent_metadata=b"meta",
+        prefill_num_pages=1,
+        prefill_page_reg_desc=b"desc",
+        decode_agent_name=None,
+        decode_agent_metadata=None,
+        decode_num_pages=None,
+        decode_page_reg_desc=None,
+        first_gen_token_id=1,
+        first_gen_token_logprob=0.0,
+        transfer_time_out_secs=10,
+    )
+    task.dst_page_index = 7
+    task.xfer_handle = handle
+    task.error_info = "nccl timeout"
+    d_mod.failed_queue = _OneShotQueue(task)
+    monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _d: None)
+
+    with pytest.raises(_Stop):
+        d_mod.fail_loop()
+
+    # Handle is still PROC and quarantined: must NOT be released or recycled yet.
+    assert released == []
+    assert recycled == []
+
+    # Once handle finishes, quarantine drain releases handle once and recycles page.
+    handle.status = "ERR"
+    assert d_mod._drain_quarantined_pages() == [7]
+    assert released == [handle]
+    assert recycled == [7]
+
 
 def test_watchdog_and_health_monitor_and_planner_empty_table(monkeypatch):
     exited = []

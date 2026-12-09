@@ -437,6 +437,8 @@ def _build_multimodal_params(request: ChatCompletionRequest) -> MultimodalParams
                         else:
                             raise ValueError("Unrecognized image input.")
                     elif img.startswith("file://"):
+                        if not os.getenv("LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH", "").strip():
+                            raise ValueError("Image input must be an HTTP(S) URL or a base64 image data URL.")
                         target_path = resolve_allowed_local_media_path(img[7:])
                         multimodal_params_dict["images"].append({"type": "file", "data": str(target_path)})
                     else:

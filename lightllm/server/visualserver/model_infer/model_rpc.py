@@ -283,7 +283,7 @@ class VisualModelRpcServer(rpyc.Service):
 
         return tasks
 
-    def _wake_failed_images(self, images: List[ImageItem]) -> None:
+    def _wake_failed_images(self, images: List[ImageItem], error_msg: str = "") -> None:
         if self.tp_rank_id == 0:
             for image in images:
                 cuda_event = getattr(image, "cuda_event", None)
@@ -298,7 +298,14 @@ class VisualModelRpcServer(rpyc.Service):
             for image in images:
                 event = getattr(image, "event", None)
                 if event is not None:
-                    event.set()
+                    try:
+                        set_failed = getattr(event, "set_failed", None)
+                        if callable(set_failed):
+                            set_failed(error_msg)
+                        else:
+                            event.set()
+                    except Exception:
+                        logger.exception("Failed waking image waiter during visual failure recovery")
 
     def _infer_worker(self):
         """
@@ -331,7 +338,7 @@ class VisualModelRpcServer(rpyc.Service):
 
             except Exception as e:
                 logger.exception(str(e))
-                self._wake_failed_images(images)
+                self._wake_failed_images(images, error_msg=str(e))
 
     def _store_to_cpu_cache(self, all_img_embeds, valid_ids, images):
         for i in range(len(images)):
@@ -377,7 +384,7 @@ class VisualModelRpcServer(rpyc.Service):
 
             except Exception as e:
                 logger.exception(str(e))
-                self._wake_failed_images(images)
+                self._wake_failed_images(images, error_msg=str(e))
 
     def _commit_to_afs(self, images):
         if self.tp_rank_id == 0:

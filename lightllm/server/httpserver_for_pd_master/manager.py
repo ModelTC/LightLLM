@@ -424,6 +424,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         pending_prefill_load_chars = None
         pending_prefill_is_long = False
         active_decode_load_tokens = None
+        pending_add_p_task: Optional[asyncio.Task] = None
+        pending_add_d_task: Optional[asyncio.Task] = None
         local_inflight_reserve_token = None
         inflight_reserve_task: Optional[asyncio.Task] = None
         inflight_committed = False
@@ -474,37 +476,69 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     raise Exception(f"{origin_request_id}: No p_node or d_node found")
 
                 if selection_extra_info.effective_prefill_load_chars is not None:
-                    pending_prefill_load_chars = selection_extra_info.effective_prefill_load_chars
+                    prefill_load_chars = selection_extra_info.effective_prefill_load_chars
                 else:
-                    pending_prefill_load_chars = len(prompt)
+                    prefill_load_chars = len(prompt)
                     if (
                         os.getenv("LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST") == "1"
                         and selection_extra_info.estimated_cache_hit_rate > 0.0
                     ):
                         clamped_hit = min(max(selection_extra_info.estimated_cache_hit_rate, 0.0), 1.0)
-                        pending_prefill_load_chars = max(1, int(len(prompt) * (1.0 - clamped_hit)))
+                        prefill_load_chars = max(1, int(len(prompt) * (1.0 - clamped_hit)))
                 if selection_extra_info.is_long_prefill:
                     p_node.dispatched_long_req_num += 1
                     pending_prefill_is_long = True
                 if track_decode_load and not getattr(getattr(self, "args", None), "pd_prefill_first", False):
-                    active_decode_load_tokens = max(
+                    decode_load_tokens = max(
                         1,
                         int(input_token_num)
                         if input_token_num and input_token_num > 0
                         else (len(prompt) if isinstance(prompt, list) else max(1, len(prompt) // 3)),
                     )
-                    await asyncio.gather(
+                    add_p_task = self._track_bg_task(
                         self.pd_node_stats.add_dispatched_info(
-                            p_node=p_node, chars=pending_prefill_load_chars, req_num=1
-                        ),
-                        self.pd_node_stats.add_dispatched_info(
-                            p_node=d_node, chars=active_decode_load_tokens, req_num=1
-                        ),
+                            p_node=p_node, chars=prefill_load_chars, req_num=1
+                        )
                     )
+                    add_d_task = self._track_bg_task(
+                        self.pd_node_stats.add_dispatched_info(
+                            p_node=d_node, chars=decode_load_tokens, req_num=1
+                        )
+                    )
+                    pending_add_p_task = add_p_task
+                    pending_add_d_task = add_d_task
+                    pending_prefill_load_chars = prefill_load_chars
+                    active_decode_load_tokens = decode_load_tokens
+                    add_results = await asyncio.gather(
+                        asyncio.shield(add_p_task),
+                        asyncio.shield(add_d_task),
+                        return_exceptions=True,
+                    )
+                    pending_add_p_task = None
+                    pending_add_d_task = None
+                    if isinstance(add_results[0], BaseException):
+                        pending_prefill_load_chars = None
+                    if isinstance(add_results[1], BaseException):
+                        active_decode_load_tokens = None
+                    for res in add_results:
+                        if isinstance(res, BaseException):
+                            raise res
                 else:
-                    await self.pd_node_stats.add_dispatched_info(
-                        p_node=p_node, chars=pending_prefill_load_chars, req_num=1
+                    add_p_task = self._track_bg_task(
+                        self.pd_node_stats.add_dispatched_info(
+                            p_node=p_node, chars=prefill_load_chars, req_num=1
+                        )
                     )
+                    pending_add_p_task = add_p_task
+                    pending_prefill_load_chars = prefill_load_chars
+                    try:
+                        await asyncio.shield(add_p_task)
+                    except BaseException as exc:
+                        if not isinstance(exc, asyncio.CancelledError):
+                            pending_prefill_load_chars = None
+                            pending_add_p_task = None
+                        raise
+                    pending_add_p_task = None
 
                 should_reserve_inflight = (
                     getattr(self, "enable_pd_cache_inflight_reserve", False)
@@ -799,18 +833,21 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
         finally:
             self.active_req_ids.discard(origin_request_id)
+            if p_node is not None and pending_prefill_is_long:
+                pending_prefill_is_long = False
+                p_node.dispatched_long_req_num = max(0, p_node.dispatched_long_req_num - 1)
             dispatched_prompt_chars = None
             if p_node is not None and pending_prefill_load_chars is not None:
                 dispatched_prompt_chars = pending_prefill_load_chars
-                was_long_prefill = pending_prefill_is_long
                 pending_prefill_load_chars = None
-                pending_prefill_is_long = False
-                if was_long_prefill:
-                    p_node.dispatched_long_req_num = max(0, p_node.dispatched_long_req_num - 1)
             dispatched_decode_tokens = None
             if d_node is not None and active_decode_load_tokens is not None:
                 dispatched_decode_tokens = active_decode_load_tokens
                 active_decode_load_tokens = None
+            add_p_task_to_wait = pending_add_p_task
+            pending_add_p_task = None
+            add_d_task_to_wait = pending_add_d_task
+            pending_add_d_task = None
             if p_node is not None and local_inflight_reserve_token is not None and not isinstance(prompt, list):
                 cancel_local_fn = getattr(self.pd_manager.selector, "cancel_local_inflight_cache", None)
                 if callable(cancel_local_fn):
@@ -831,9 +868,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             pending_bg = [t for t in post_t1_tasks if not t.done()]
 
             async def _finalize_generate() -> None:
-                if p_node is not None and dispatched_prompt_chars is not None:
+                chars_to_sub_p = dispatched_prompt_chars
+                if add_p_task_to_wait is not None:
+                    try:
+                        await add_p_task_to_wait
+                    except BaseException:
+                        chars_to_sub_p = None
+                if p_node is not None and chars_to_sub_p is not None:
                     await self.pd_node_stats.sub_dispatched_info(
-                        p_node=p_node, chars=dispatched_prompt_chars, req_num=1
+                        p_node=p_node, chars=chars_to_sub_p, req_num=1
                     )
                 if pending_bg:
                     try:
@@ -896,9 +939,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             reserve_task_to_clean.add_done_callback(_cancel_late_reserve)
                     elif not reserve_task_to_clean.done():
                         await asyncio.sleep(0)
-                if d_node is not None and dispatched_decode_tokens is not None:
+                tokens_to_sub_d = dispatched_decode_tokens
+                if add_d_task_to_wait is not None:
+                    try:
+                        await add_d_task_to_wait
+                    except BaseException:
+                        tokens_to_sub_d = None
+                if d_node is not None and tokens_to_sub_d is not None:
                     await self.pd_node_stats.sub_dispatched_info(
-                        p_node=d_node, chars=dispatched_decode_tokens, req_num=1
+                        p_node=d_node, chars=tokens_to_sub_d, req_num=1
                     )
                 await self.remove_req(block_group_request_id)
 

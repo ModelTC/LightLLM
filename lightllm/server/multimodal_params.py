@@ -210,23 +210,20 @@ def resolve_allowed_local_media_path_with_root(raw_path: str) -> Tuple[Path, Pat
     """Validate and resolve a local media path and its pinned root under LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH."""
     allowed_root = os.getenv("LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH", "").strip()
     if not allowed_root:
-        raise ValueError(
-            "Local file:// image URLs are disabled (image input must be an HTTP(S) URL or a base64 image data URL); "
-            "set LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH to allow."
-        )
+        raise ValueError("Local file:// image URLs are disabled.")
     if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
         raise ValueError("Local file:// image path must be a non-empty string.")
     try:
         root_path = Path(allowed_root).resolve()
         if not root_path.is_dir():
-            raise ValueError("LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH must be an existing directory.")
+            raise ValueError("Local file:// image root directory is invalid.")
         target_path = Path(raw_path).resolve()
     except ValueError:
         raise
     except (OSError, RuntimeError) as exc:
         raise ValueError("Local file:// image path could not be resolved.") from exc
     if not target_path.is_relative_to(root_path):
-        raise ValueError("Local file:// image path is outside LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH.")
+        raise ValueError("Local file:// image path is outside allowed local media directory.")
     return root_path, target_path
 
 

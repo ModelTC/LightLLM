@@ -557,10 +557,10 @@ class _DecodeTransModule:
 
     def _quarantine_or_recycle_page(
         self, trans_task: PDChunckedTransTask, had_local_xfer_handle: bool = False
-    ) -> None:
+    ) -> bool:
         page_index = trans_task.dst_page_index
         if page_index is None:
-            return
+            return False
         trans_task.dst_page_index = None
         task_key = trans_task.get_key()
         cooldown_sec = getattr(self, "_page_quarantine_cooldown_sec", 0.0)
@@ -577,7 +577,7 @@ class _DecodeTransModule:
         if not needs_quarantine:
             self._release_inbound_write_ref(task_key)
             self.page_index_queue.put(page_index)
-            return
+            return False
         release_at = time.monotonic() + max(cooldown_sec, 0.0)
         quarantine_lock = getattr(self, "_quarantine_lock", None)
         if quarantine_lock is None:
@@ -603,12 +603,14 @@ class _DecodeTransModule:
             f"Quarantined decode dst_page_index={page_index} for task={task_key} "
             f"(local_recv_running={local_recv_running}, cooldown={cooldown_sec:.1f}s)"
         )
+        return local_recv_running
 
     def _release_quarantined_page_for_key(self, task_key: str) -> bool:
         quarantine_lock = getattr(self, "_quarantine_lock", None)
         if quarantine_lock is None:
             return False
         page_index = None
+        local_handle = None
         with quarantine_lock:
             candidate_page = self._quarantined_keys.get(task_key)
             if candidate_page is not None:
@@ -616,10 +618,14 @@ class _DecodeTransModule:
                 # For local NCCL receives, never recycle while the local recv stream is still running.
                 if entry is not None and entry[2] is not None and self._is_xfer_handle_still_running(entry[2]):
                     return False
+                local_handle = entry[2] if entry is not None else None
                 self._quarantined_keys.pop(task_key, None)
                 self._quarantined_pages.pop(candidate_page, None)
                 page_index = candidate_page
         if page_index is not None:
+            transporter = getattr(self, "transporter", None)
+            if local_handle is not None and transporter is not None and hasattr(transporter, "release_xfer_handle"):
+                transporter.release_xfer_handle(local_handle)
             self._release_inbound_write_ref(task_key)
             self.page_index_queue.put(page_index)
             return True
@@ -632,7 +638,7 @@ class _DecodeTransModule:
         if now_monotonic is None:
             now_monotonic = time.monotonic()
         require_ack = getattr(self, "_quarantine_require_ack", True)
-        released_entries: List[tuple[int, str]] = []
+        released_entries: List[tuple[int, str, object]] = []
         nixl_candidates: List[tuple[int, str, Optional[str]]] = []
         with quarantine_lock:
             for page_index, entry in list(self._quarantined_pages.items()):
@@ -645,7 +651,7 @@ class _DecodeTransModule:
                     self._quarantined_pages.pop(page_index, None)
                     if self._quarantined_keys.get(task_key) == page_index:
                         self._quarantined_keys.pop(task_key, None)
-                    released_entries.append((page_index, task_key))
+                    released_entries.append((page_index, task_key, local_handle))
                 else:
                     if require_ack or now_monotonic < release_at:
                         continue
@@ -679,10 +685,13 @@ class _DecodeTransModule:
                     self._quarantined_pages.pop(page_index, None)
                     if self._quarantined_keys.get(task_key) == page_index:
                         self._quarantined_keys.pop(task_key, None)
-                    released_entries.append((page_index, task_key))
+                    released_entries.append((page_index, task_key, None))
 
         released_pages: List[int] = []
-        for page_index, task_key in released_entries:
+        transporter = getattr(self, "transporter", None)
+        for page_index, task_key, local_handle in released_entries:
+            if local_handle is not None and transporter is not None and hasattr(transporter, "release_xfer_handle"):
+                transporter.release_xfer_handle(local_handle)
             self._release_inbound_write_ref(task_key)
             self.page_index_queue.put(page_index)
             released_pages.append(page_index)
@@ -823,9 +832,15 @@ class _DecodeTransModule:
                 trans_task.xfer_handle = None
 
             # Quarantine exposed NIXL pages or still-running local recv pages until safe cooldown/completion.
-            self._quarantine_or_recycle_page(trans_task, had_local_xfer_handle=had_xfer_handle)
+            quarantined_local_handle = self._quarantine_or_recycle_page(
+                trans_task, had_local_xfer_handle=had_xfer_handle
+            )
 
-            if trans_task.xfer_handle is not None:
+            if (
+                not quarantined_local_handle
+                and trans_task.xfer_handle is not None
+                and not self._is_xfer_handle_still_running(trans_task.xfer_handle)
+            ):
                 self.transporter.release_xfer_handle(trans_task.xfer_handle)
                 trans_task.xfer_handle = None
 

@@ -28,6 +28,26 @@ from rpyc.utils.classic import obtain
 logger = init_logger(__name__)
 
 
+class _ImageCompletionEvent(threading.Event):
+    """Completion event carrying failure state, with exposed_* hooks for hardened RPyC netrefs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+        self.error_msg: Optional[str] = None
+
+    def set_failed(self, error_msg: str = "") -> None:
+        self.failed = True
+        self.error_msg = error_msg or "Visual inference worker failed"
+        self.set()
+
+    def exposed_set(self) -> None:
+        self.set()
+
+    def exposed_set_failed(self, error_msg: str = "") -> None:
+        self.set_failed(error_msg)
+
+
 class VisualManager:
     def __init__(
         self,
@@ -149,28 +169,45 @@ class VisualManager:
         for image in images_need_infer:
             self.cur_dp_index += 1
             select_dp = self.cur_dp_index % self.vit_dp
-            dp_to_handle_images[select_dp].append((image, threading.Event()))
+            dp_to_handle_images[select_dp].append((image, _ImageCompletionEvent()))
 
+        submitted_dps = []
         taskes = []
         for dp_index in range(self.vit_dp):
             _images = dp_to_handle_images[dp_index]
             if _images:
+                submitted_dps.append(dp_index)
                 taskes.append(
                     self.infer_images(dp_index, images=[e[0] for e in _images], events=[e[1] for e in _images])
                 )
 
         async with self.lock:
-            try:
-                await asyncio.gather(*taskes)
-            except BaseException as e:
-                logger.exception(str(e))
-                raise e
+            results = await asyncio.gather(*taskes, return_exceptions=True)
 
-        # Wait for every submitted image event (not only the last one) so an out-of-order
-        # inference failure cannot release cache refs while an earlier image's store is still running.
-        for dp_index in range(self.vit_dp):
+        first_submit_exc = None
+        accepted_dps = []
+        for dp_index, res in zip(submitted_dps, results):
+            if isinstance(res, BaseException):
+                logger.exception(str(res))
+                if first_submit_exc is None:
+                    first_submit_exc = res
+            else:
+                accepted_dps.append(dp_index)
+
+        # Wait for every submitted image event on every DP worker that accepted its batch before
+        # propagating any submission error or returning, so cache refs are never released while
+        # an accepted worker is still writing embeddings.
+        first_worker_error = None
+        for dp_index in accepted_dps:
             for _, event in dp_to_handle_images[dp_index]:
                 await asyncio.to_thread(event.wait)
+                if getattr(event, "failed", False) and first_worker_error is None:
+                    first_worker_error = getattr(event, "error_msg", None) or "Visual inference worker failed"
+
+        if first_submit_exc is not None:
+            raise first_submit_exc
+        if first_worker_error is not None:
+            raise RuntimeError(first_worker_error)
         return
 
     async def infer_images(self, dp_index: int, images, events):
