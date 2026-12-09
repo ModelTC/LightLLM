@@ -343,19 +343,33 @@ class InferenceContext:
         value = req.token_index.get_cpu_token_indexes(0, publish_len)
         state_idxs = [None for _ in range(cur_page_num)]
         l2_eligible, l2_max_prefix_len = self._get_req_l2_spill_bounds(req)
+        # F1: avoid O(N^2) re-enqueuing already-published [0, shared_kv_len] ancestor big pages
+        # on every progressive publish; enqueue ONLY newly published (shared_kv_len, publish_len] nodes.
+        enqueue_in_insert = l2_eligible and shared_kv_len == 0
         prefix_len, new_shared_node = self.radix_cache.insert(
             key,
             value,
             block_hashs=block_hashs,
             block_state_idxs=state_idxs,
             len_to_big_page_id=sub_big_pages,
-            l2_eligible=l2_eligible,
-            l2_max_prefix_len=l2_max_prefix_len,
+            l2_eligible=enqueue_in_insert,
+            l2_max_prefix_len=l2_max_prefix_len if enqueue_in_insert else None,
         )
         assert prefix_len == shared_kv_len, (
             f"progressive_publish_hybrid_prefix expected prefix_len={shared_kv_len}, got {prefix_len}"
         )
         assert new_shared_node is not None and new_shared_node.node_prefix_total_len == publish_len
+        if l2_eligible and not enqueue_in_insert:
+            new_big_nodes = []
+            cur = new_shared_node
+            while cur is not None and cur is not base_node and cur.node_prefix_total_len > shared_kv_len:
+                if cur.is_big_page_node() and (
+                    l2_max_prefix_len is None or cur.node_prefix_total_len <= l2_max_prefix_len
+                ):
+                    new_big_nodes.append(cur)
+                cur = cur.parent
+            for node in reversed(new_big_nodes):
+                self.radix_cache.enqueue_l2_spill_candidate(node)
         # Pin the deeper shared node BEFORE decrementing the old ancestor so refcounts never dip to 0.
         self.radix_cache.add_node_ref_counter(new_shared_node)
         if req.shared_kv_node is not None:

@@ -573,9 +573,17 @@ class PrefillTimeLog:
                     "l2_restored_toks": int(l2_stats.get("l2_restored_toks_total", 0)),
                 }
                 if is_node_shared:
-                    cur_totals["l2_dedup_skips"] = int(l2_stats.get("l2_shared_dedup_skips_total", l2_stats.get("l2_dedup_skips_total", 0)))
-                    cur_totals["l2_cross_rank_hits"] = int(
-                        l2_stats.get("l2_shared_cross_rank_restore_hits_total", l2_stats.get("l2_cross_rank_restore_hits_total", 0))
+                    # Rank-local counters (matching rank-0 l2_spills / l2_restores above).
+                    cur_totals["l2_dedup_skips"] = int(l2_stats.get("l2_dedup_skips_total", 0))
+                    cur_totals["l2_cross_rank_hits"] = int(l2_stats.get("l2_cross_rank_restore_hits_total", 0))
+                    # Explicit node-wide shared slab counters (prefixed l2_shared_*).
+                    cur_totals["l2_shared_spills"] = int(l2_stats.get("l2_shared_spills_total", 0))
+                    cur_totals["l2_shared_dedup_skips"] = int(l2_stats.get("l2_shared_dedup_skips_total", 0))
+                    cur_totals["l2_shared_foreign_dedup_skips"] = int(
+                        l2_stats.get("l2_shared_foreign_dedup_skips_total", 0)
+                    )
+                    cur_totals["l2_shared_cross_rank_hits"] = int(
+                        l2_stats.get("l2_shared_cross_rank_restore_hits_total", 0)
                     )
                     cur_totals["l2_shared_evictions"] = int(l2_stats.get("l2_shared_evictions_total", 0))
                 if self._last_l2_totals is None:
@@ -733,6 +741,14 @@ class PrefillTimeLog:
                     report["l2_node_shared"] = 1
                     report["l2_dedup_skips"] = int(sum(row.get("l2_dedup_skips", 0) for row in l2_rows))
                     report["l2_cross_rank_hits"] = int(sum(row.get("l2_cross_rank_hits", 0) for row in l2_rows))
+                    report["l2_shared_spills"] = int(sum(row.get("l2_shared_spills", 0) for row in l2_rows))
+                    report["l2_shared_dedup_skips"] = int(sum(row.get("l2_shared_dedup_skips", 0) for row in l2_rows))
+                    report["l2_shared_foreign_dedup_skips"] = int(
+                        sum(row.get("l2_shared_foreign_dedup_skips", 0) for row in l2_rows)
+                    )
+                    report["l2_shared_cross_rank_hits"] = int(
+                        sum(row.get("l2_shared_cross_rank_hits", 0) for row in l2_rows)
+                    )
                     report["l2_shared_evictions"] = int(sum(row.get("l2_shared_evictions", 0) for row in l2_rows))
                     report["l2_shared_pages_used"] = int(l2_rows[-1].get("l2_shared_pages_used", 0))
                     report["l2_shared_pages_capacity"] = int(l2_rows[-1].get("l2_shared_pages_capacity", 0))

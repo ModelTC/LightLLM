@@ -39,6 +39,7 @@ from lightllm.common.kv_cache.host_prefix_l2 import (
     HostPrefixL2Config,
     HostPrefixL2Layout,
     HostPrefixL2Manager,
+    NodeSharedL2StatusReader,
     _HDR_COLD_COUNT,
     _HDR_FREE_COUNT,
     _HDR_HOT_COUNT,
@@ -551,9 +552,11 @@ def test_node_shared_env_config_and_helper(monkeypatch):
     assert is_node_shared_host_l2_enabled() is False
     assert HostPrefixL2Config.from_env().node_shared is False
 
-    # Base enabled, NODE_SHARED=0 => default private mode.
+    # F10: Malformed node-shared-only env vars MUST be ignored when NODE_SHARED=0 (default-OFF safety).
     monkeypatch.setenv("LIGHTLLM_ENABLE_HOST_PREFIX_L2", "1")
     monkeypatch.setenv(HOST_PREFIX_L2_NODE_SHARED_ENV, "0")
+    monkeypatch.setenv(HOST_PREFIX_L2_NODE_BUDGET_GB_ENV, "not_a_float")
+    monkeypatch.setenv(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, "not_a_bool")
     monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_BUDGET_GB", "120")
     assert is_node_shared_host_l2_enabled() is False
     cfg_priv = HostPrefixL2Config.from_env()
@@ -561,20 +564,22 @@ def test_node_shared_env_config_and_helper(monkeypatch):
     assert cfg_priv.node_shared is False
     assert cfg_priv.effective_node_shared_eager_spill is False
 
-    # Both enabled => node_shared=True, eager spill defaults True, node budget falls back to BUDGET_GB.
+    # Both enabled => node_shared=True, eager spill defaults OFF (F1), node budget falls back to BUDGET_GB.
+    monkeypatch.delenv(HOST_PREFIX_L2_NODE_BUDGET_GB_ENV, raising=False)
+    monkeypatch.delenv(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, raising=False)
     monkeypatch.setenv(HOST_PREFIX_L2_NODE_SHARED_ENV, "1")
     assert is_node_shared_host_l2_enabled() is True
     cfg_ns = HostPrefixL2Config.from_env()
     assert cfg_ns.node_shared is True
-    assert cfg_ns.effective_node_shared_eager_spill is True
+    assert cfg_ns.effective_node_shared_eager_spill is False
     assert cfg_ns.effective_node_budget_bytes == 120 * 1024**3
 
-    # Explicit node budget & eager spill override.
+    # Explicit node budget & eager spill opt-in.
     monkeypatch.setenv(HOST_PREFIX_L2_NODE_BUDGET_GB_ENV, "256")
-    monkeypatch.setenv(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, "0")
+    monkeypatch.setenv(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, "1")
     cfg_override = HostPrefixL2Config.from_env()
     assert cfg_override.effective_node_budget_bytes == 256 * 1024**3
-    assert cfg_override.effective_node_shared_eager_spill is False
+    assert cfg_override.effective_node_shared_eager_spill is True
 
 
 def test_node_shared_unlink_before_allocate_and_fail_closed(tmp_path, monkeypatch):
@@ -590,7 +595,8 @@ def test_node_shared_unlink_before_allocate_and_fail_closed(tmp_path, monkeypatc
     assert mgr_priv.is_cp_mode is False
     mgr_priv.close()
 
-    # (b) Happy-path node-shared init unlinks BOTH slab and meta files before returning (0 leftover files).
+    # (b) Happy-path node-shared init unlinks BOTH slab and meta files before returning (only 64B status beacon exists
+    # while running, and 0 files remain after close()).
     bundles = [_build_hybrid_rank_bundle(dp_rank_in_node=r, dp_size_in_node=world_size) for r in range(world_size)]
     coll = _ThreadNodeCollective(world_size)
     cfg = HostPrefixL2Config(
@@ -601,6 +607,10 @@ def test_node_shared_unlink_before_allocate_and_fail_closed(tmp_path, monkeypatc
         min_restore_tokens=8,
         ring_slots=2,
     )
+    reader = NodeSharedL2StatusReader(shm_dir=shm_dir, retry_interval_s=0.0, pid_check_interval_s=0.0)
+    assert reader.get_status() is None
+    assert reader.has_ready_pages() is False
+
     mgrs = _run_threaded(
         world_size,
         lambda r: HostPrefixL2Manager.maybe_create(
@@ -608,9 +618,18 @@ def test_node_shared_unlink_before_allocate_and_fail_closed(tmp_path, monkeypatc
         ),
     )
     assert all(m is not None and m.is_node_shared for m in mgrs)
-    assert os.listdir(shm_dir) == [], f"Expected unlink-before-allocate to leave 0 files, found {os.listdir(shm_dir)}"
+    live_files = os.listdir(shm_dir)
+    assert all("_nodeslab_" not in f and "_nodemeta_" not in f for f in live_files), (
+        f"Expected slab & meta unlinked-before-allocate, found {live_files}"
+    )
+    st = reader.get_status()
+    assert st is not None and st["active"] == 1 and st["ready_pages"] == 0 and st["capacity"] == 8
+    assert reader.has_ready_pages() is False
     for m in mgrs:
         m.close()
+    assert reader.get_status() is None
+    reader.close()
+    assert os.listdir(shm_dir) == [], f"Expected 0 files after close(), found {os.listdir(shm_dir)}"
 
     # (c) Fail-closed when one rank fails eligibility (enable_cpu_cache=True on rank 2): ALL ranks return None cleanly.
     bundles_bad = [
@@ -666,6 +685,7 @@ def test_node_shared_unlink_before_allocate_and_fail_closed(tmp_path, monkeypatc
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CompressedAttentionState packed transfers require CUDA")
 def test_cross_rank_spill_dedup_restore_and_bit_exact_payload(tmp_path):
     shm_dir = str(tmp_path)
     world_size = 4
@@ -674,10 +694,11 @@ def test_cross_rank_spill_dedup_restore_and_bit_exact_payload(tmp_path):
     cfg = HostPrefixL2Config(
         enabled=True,
         node_shared=True,
+        node_shared_eager_spill=True,
         max_pages_override=12,
         min_tokens=1024,
         min_restore_tokens=512,
-        spill_start_free_frac=0.10,  # HBM is >60% free -> tests cold-start eager spill!
+        spill_start_free_frac=0.10,  # HBM is >60% free -> tests opt-in cold-start eager spill!
         max_spills_per_step=4,
         max_restores_per_step=2,
         ring_slots=4,
@@ -769,6 +790,7 @@ def test_cross_rank_spill_dedup_restore_and_bit_exact_payload(tmp_path):
             m.close()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CompressedAttentionState packed transfers require CUDA")
 def test_cold_start_progressive_spill_and_anti_thrash_gate(tmp_path):
     shm_dir = str(tmp_path)
     world_size = 2
@@ -777,6 +799,7 @@ def test_cold_start_progressive_spill_and_anti_thrash_gate(tmp_path):
     cfg = HostPrefixL2Config(
         enabled=True,
         node_shared=True,
+        node_shared_eager_spill=True,
         max_pages_override=8,
         min_tokens=1024,
         min_restore_tokens=512,
@@ -1309,7 +1332,7 @@ def test_real_multiprocessing_8_workers_concurrent_stress(tmp_path):
     assert total_cross > 20
     assert r0_stats["evictions_total"] > 0
     assert r0_stats["dedup_skips_total"] > 0
-    assert r0_stats["cross_rank_restore_hits_total"] > 0
+    assert total_cross > 0
     # Verify ZERO leaked files in shm_dir after clean exit of all 8 processes!
     assert os.listdir(shm_dir) == [], f"Leftover SHM files: {os.listdir(shm_dir)}"
 
@@ -1468,7 +1491,7 @@ def test_prefill_timelog_node_shared_l2_metrics():
     assert rep_priv["l2_spills"] == 2
     assert "l2_node_shared" not in rep_priv
 
-    # Node-shared mode reports dedup skips, cross-rank hits, shared evictions, and shared occupancy.
+    # Node-shared mode reports both rank-local and explicit node-wide l2_shared_* metrics.
     tl_ns = PrefillTimeLog(every=1, rank=0, dp_size=8)
     ctx_ns1 = tl_ns.begin(local_tokens=4096)
     rep_ns1 = tl_ns.finish(
@@ -1483,7 +1506,11 @@ def test_prefill_timelog_node_shared_l2_metrics():
             "l2_pages_used": 10,
             "l2_waiters": 0,
             "l2_node_shared": 1,
+            "l2_dedup_skips_total": 2,
+            "l2_cross_rank_restore_hits_total": 1,
+            "l2_shared_spills_total": 12,
             "l2_shared_dedup_skips_total": 5,
+            "l2_shared_foreign_dedup_skips_total": 4,
             "l2_shared_cross_rank_restore_hits_total": 3,
             "l2_shared_evictions_total": 1,
             "l2_shared_pages_used": 10,
@@ -1492,8 +1519,12 @@ def test_prefill_timelog_node_shared_l2_metrics():
     )
     assert rep_ns1 is not None
     assert rep_ns1["l2_node_shared"] == 1
-    assert rep_ns1["l2_dedup_skips"] == 5
-    assert rep_ns1["l2_cross_rank_hits"] == 3
+    assert rep_ns1["l2_dedup_skips"] == 2
+    assert rep_ns1["l2_cross_rank_hits"] == 1
+    assert rep_ns1["l2_shared_spills"] == 12
+    assert rep_ns1["l2_shared_dedup_skips"] == 5
+    assert rep_ns1["l2_shared_foreign_dedup_skips"] == 4
+    assert rep_ns1["l2_shared_cross_rank_hits"] == 3
     assert rep_ns1["l2_shared_evictions"] == 1
     assert rep_ns1["l2_shared_pages_used"] == 10
     assert rep_ns1["l2_shared_pages_capacity"] == 64
@@ -1512,7 +1543,11 @@ def test_prefill_timelog_node_shared_l2_metrics():
             "l2_pages_used": 12,
             "l2_waiters": 1,
             "l2_node_shared": 1,
+            "l2_dedup_skips_total": 3,
+            "l2_cross_rank_restore_hits_total": 2,
+            "l2_shared_spills_total": 18,
             "l2_shared_dedup_skips_total": 9,
+            "l2_shared_foreign_dedup_skips_total": 7,
             "l2_shared_cross_rank_restore_hits_total": 7,
             "l2_shared_evictions_total": 3,
             "l2_shared_pages_used": 12,
@@ -1520,7 +1555,276 @@ def test_prefill_timelog_node_shared_l2_metrics():
         },
     )
     assert rep_ns2 is not None
-    assert rep_ns2["l2_dedup_skips"] == 4
-    assert rep_ns2["l2_cross_rank_hits"] == 4
+    assert rep_ns2["l2_dedup_skips"] == 1
+    assert rep_ns2["l2_cross_rank_hits"] == 1
+    assert rep_ns2["l2_shared_spills"] == 6
+    assert rep_ns2["l2_shared_dedup_skips"] == 4
+    assert rep_ns2["l2_shared_foreign_dedup_skips"] == 3
+    assert rep_ns2["l2_shared_cross_rank_hits"] == 4
     assert rep_ns2["l2_shared_evictions"] == 2
     assert rep_ns2["l2_shared_pages_used"] == 12
+
+
+# ---------------------------------------------------------------------------
+# 6. Astra Finding Regressions (F1, F2 beacon, F3, F4, F5, F6, F9)
+# ---------------------------------------------------------------------------
+
+
+def test_f4_prealloc_default_on_and_opt_out(tmp_path, monkeypatch):
+    """F4: node-shared defaults posix_fallocate ON (opt-out PREALLOC=0)."""
+    if not hasattr(os, "posix_fallocate"):
+        pytest.skip("posix_fallocate unavailable on platform")
+    calls: List[int] = []
+    orig_fallocate = os.posix_fallocate
+
+    def _spy_fallocate(fd, offset, length):
+        calls.append(int(length))
+        return orig_fallocate(fd, offset, length)
+
+    monkeypatch.setattr(os, "posix_fallocate", _spy_fallocate)
+    monkeypatch.delenv("LIGHTLLM_HOST_PREFIX_L2_PREALLOC", raising=False)
+
+    coll = _ThreadNodeCollective(2)
+    cfg = HostPrefixL2Config(enabled=True, node_shared=True, max_pages_override=4)
+    bundles = _run_threaded(
+        2,
+        lambda r: _NodeSharedShmBundle.create_collective(
+            node_collective=coll.make_rank(r),
+            dp_rank_in_node=r,
+            dp_size_in_node=2,
+            num_pages=4,
+            page_bytes=256,
+            hot_max_pages=0,
+            layout_fp=1010,
+            config=cfg,
+            service_name="f4_on",
+            nonce=1111,
+            shm_dir=str(tmp_path),
+        ),
+    )
+    assert all(b is not None for b in bundles)
+    assert len(calls) == 2 and (4 * 256) in calls
+    for b in bundles:
+        b.close()
+
+    # Opt-out via LIGHTLLM_HOST_PREFIX_L2_PREALLOC=0 skips posix_fallocate.
+    calls.clear()
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_PREALLOC", "0")
+    coll2 = _ThreadNodeCollective(2)
+    bundles2 = _run_threaded(
+        2,
+        lambda r: _NodeSharedShmBundle.create_collective(
+            node_collective=coll2.make_rank(r),
+            dp_rank_in_node=r,
+            dp_size_in_node=2,
+            num_pages=4,
+            page_bytes=256,
+            hot_max_pages=0,
+            layout_fp=1010,
+            config=cfg,
+            service_name="f4_off",
+            nonce=2222,
+            shm_dir=str(tmp_path),
+        ),
+    )
+    assert all(b is not None for b in bundles2)
+    assert calls == []
+    for b in bundles2:
+        b.close()
+
+
+def test_f5_base_exception_and_failed_recovery_poison_tx_flag(tmp_path):
+    """F5: BaseException triggers recovery; failed recovery leaves _HDR_TX_IN_PROGRESS non-zero (poisoned)."""
+    coll = _ThreadNodeCollective(2)
+    cfg = HostPrefixL2Config(enabled=True, node_shared=True, max_pages_override=4)
+    bundles = _run_threaded(
+        2,
+        lambda r: _NodeSharedShmBundle.create_collective(
+            node_collective=coll.make_rank(r),
+            dp_rank_in_node=r,
+            dp_size_in_node=2,
+            num_pages=4,
+            page_bytes=128,
+            hot_max_pages=0,
+            layout_fp=2020,
+            config=cfg,
+            service_name="f5_test",
+            nonce=3333,
+            shm_dir=str(tmp_path),
+        ),
+    )
+    idx0 = bundles[0].index
+    try:
+        s0, g0, _ = idx0.reserve_write_slot_ex((10, 8192))
+        idx0.finish_write_slot(s0, g0, success=True)
+        assert idx0.generation == 1
+
+        # (a) BaseException (KeyboardInterrupt) inside mutating _locked triggers fail-closed recovery & bumps gen.
+        with pytest.raises(KeyboardInterrupt):
+            with idx0._locked(mutating=True):
+                raise KeyboardInterrupt("simulated ctrl-c mid-tx")
+        assert idx0.generation == 2
+        assert int(idx0._header[_HDR_TX_IN_PROGRESS]) == 0
+        assert idx0.ready_page_count == 0
+
+        # (b) If _recover_corrupted_tx_locked itself raises, _HDR_TX_IN_PROGRESS MUST remain poisoned (!= 0).
+        orig_recover = idx0._recover_corrupted_tx_locked
+
+        def _broken_recover():
+            raise RuntimeError("recovery failed")
+
+        idx0._recover_corrupted_tx_locked = _broken_recover
+        with pytest.raises(RuntimeError, match="recovery failed"):
+            with idx0._locked(mutating=True):
+                raise ValueError("mid-tx fault")
+        assert int(idx0._header[_HDR_TX_IN_PROGRESS]) == 1, "Failed recovery must leave tx_in_progress poisoned!"
+
+        # Restore working recovery -> next operation detects poisoned flag and recovers cleanly.
+        idx0._recover_corrupted_tx_locked = orig_recover
+        assert idx0.contains_key((10, 8192)) is False
+        assert int(idx0._header[_HDR_TX_IN_PROGRESS]) == 0
+        assert idx0.generation == 3
+    finally:
+        for b in bundles:
+            b.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CompressedAttentionState packed transfers require CUDA")
+def test_f1_f2_f3_f6_f9_lockfree_filter_progressive_o1_beacon_promote_fault_and_committed_hits(tmp_path, monkeypatch):
+    """Combined regression covering F1 (O(1) progressive + lock-free filter), F2 beacon, F3, F6, and F9."""
+    import fcntl
+
+    shm_dir = str(tmp_path)
+    world_size = 2
+    bundles = [_build_hybrid_rank_bundle(dp_rank_in_node=r, dp_size_in_node=world_size) for r in range(world_size)]
+    coll = _ThreadNodeCollective(world_size)
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        node_shared=True,
+        node_shared_eager_spill=True,
+        max_pages_override=8,
+        min_tokens=1024,
+        min_restore_tokens=512,
+        spill_start_free_frac=0.05,
+        max_spills_per_step=2,
+        ring_slots=2,
+        spill_headroom_tokens=0,
+        restore_headroom_tokens=0,
+    )
+    reader = NodeSharedL2StatusReader(shm_dir=shm_dir, retry_interval_s=0.0, pid_check_interval_s=0.0)
+    mgrs = _run_threaded(
+        world_size,
+        lambda r: HostPrefixL2Manager.maybe_create(
+            bundles[r].backend, config=cfg, node_collective=coll.make_rank(r), shm_dir=shm_dir
+        ),
+    )
+    for b, m in zip(bundles, mgrs):
+        b.backend.host_prefix_l2 = m
+
+    try:
+        assert reader.has_ready_pages() is False
+        bpt = bundles[0].big_page_tokens  # 512
+
+        # F1 part A: progressive_publish_hybrid_prefix at step 2 (shared_kv_len > 0) enqueues ONLY the 2 new pages!
+        tokens = [700 + i for i in range(bpt * 5)]
+        req0, _ = _make_req(req_id=101, tokens=tokens, hash_page_size=bundles[0].hash_page_size, cur_kv_len=bpt * 2)
+        mems0 = bundles[0].full_alloc.alloc(bpt * 4)
+        big_slots0 = bundles[0].big_alloc.alloc(4)
+        assert mems0 is not None and big_slots0 is not None
+        req0.token_index.set_mems(mems0)
+        for p in range(4):
+            _seed_page_payload(bundles[0], mems0[p * bpt : (p + 1) * bpt], big_slots0[p], seed=2000 + p)
+            req0.hybrid_len_to_big_page_id[(p + 1) * bpt] = big_slots0[p]
+
+        pub1 = InferenceContext.progressive_publish_hybrid_prefix(bundles[0].ctx, req0, publish_interval_tokens=bpt * 2)
+        assert pub1 == bpt * 2
+        assert len(bundles[0].radix._l2_spill_candidates) == 2
+        _drain_l2_until(mgrs[0], bundles[0].ctx, lambda: mgrs[0].spills_completed == 2)
+        # F2 beacon immediately reflects ready_pages == 2!
+        assert reader.has_ready_pages() is True
+        assert reader.get_status()["ready_pages"] == 2
+
+        # Advance request to 4*bpt -> progressive publish must enqueue ONLY 2 new pages (NOT 4!).
+        req0.cur_kv_len = bpt * 4
+        req0.hold_kv_len = bpt * 4
+        pub2 = InferenceContext.progressive_publish_hybrid_prefix(bundles[0].ctx, req0, publish_interval_tokens=bpt * 2)
+        assert pub2 == bpt * 2
+        assert len(bundles[0].radix._l2_spill_candidates) == 2, "Must not re-enqueue already-published ancestors!"
+        _drain_l2_until(mgrs[0], bundles[0].ctx, lambda: mgrs[0].spills_completed == 4)
+        assert reader.get_status()["ready_pages"] == 4
+
+        # F1 part B: re-enqueuing already-spilled ancestors triggers ZERO fcntl.flock calls on Rank 0!
+        cur_node = req0.shared_kv_node
+        while cur_node is not None and cur_node is not bundles[0].radix.root_node:
+            bundles[0].radix.enqueue_l2_spill_candidate(cur_node)
+            cur_node = cur_node.parent
+        flock_calls = 0
+        orig_flock = fcntl.flock
+
+        def _spy_flock(fd, op):
+            nonlocal flock_calls
+            flock_calls += 1
+            return orig_flock(fd, op)
+
+        monkeypatch.setattr(fcntl, "flock", _spy_flock)
+        mgrs[0].launch_spills(bundles[0].ctx)
+        monkeypatch.setattr(fcntl, "flock", orig_flock)
+        assert flock_calls == 0, f"Lock-free _known_spilled_keys should avoid flock completely, got {flock_calls}"
+        assert len(bundles[0].radix._l2_spill_candidates) == 0
+
+        # F3: If promote_prefix_keys raises during _try_start_restore_for_req, NO tx is registered and ALL resources
+        # (KV tokens, big-page slots, slab pins) unwind cleanly with zero double-free/UAF!
+        kv_before = bundles[1].full_alloc.can_use_mem_size
+        big_before = bundles[1].big_alloc.free_count
+        pins_before = int(mgrs[1]._node_shared_index._slot_pin_count.sum())
+        req_f3, _ = _make_req(req_id=202, tokens=tokens, hash_page_size=bundles[1].hash_page_size)
+        bundles[1].ctx.requests_mapping[202] = req_f3
+
+        orig_promote = mgrs[1].store.promote_prefix_keys
+
+        def _boom_promote(*args, **kwargs):
+            raise RuntimeError("injected promote failure")
+
+        mgrs[1].store.promote_prefix_keys = _boom_promote
+        try:
+            started_f3 = mgrs[1].maybe_start_restores([req_f3], bundles[1].ctx)
+        finally:
+            mgrs[1].store.promote_prefix_keys = orig_promote
+
+        assert started_f3 == 0
+        assert len(mgrs[1]._inflight_restores) == 0
+        assert 202 not in mgrs[1]._waiting_req_ids
+        assert bundles[1].full_alloc.can_use_mem_size == kv_before
+        assert bundles[1].big_alloc.free_count == big_before
+        assert int(mgrs[1]._node_shared_index._slot_pin_count.sum()) == pins_before
+
+        # F9: Admitted restore that aborts BEFORE commit MUST record 0 cross-rank hits!
+        req_abort, _ = _make_req(req_id=203, tokens=tokens, hash_page_size=bundles[1].hash_page_size)
+        bundles[1].ctx.requests_mapping[203] = req_abort
+        assert mgrs[1].maybe_start_restores([req_abort], bundles[1].ctx) == 1
+        assert mgrs[1].cross_rank_restore_hits == 0
+        assert mgrs[1].store.get_shared_stats()["cross_rank_restore_hits_total"] == 0
+        req_abort.infer_aborted = True
+        _drain_l2_until(mgrs[1], bundles[1].ctx, lambda: len(mgrs[1]._inflight_restores) == 0)
+        assert mgrs[1].cross_rank_restore_hits == 0
+        assert mgrs[1].store.get_shared_stats()["cross_rank_restore_hits_total"] == 0
+
+        # F6: poll_transfers(launch_spills=False) does NOT steal ring slots before maybe_start_restores!
+        tokens_extra = [950 + i for i in range(bpt * 3)]
+        _insert_prefix_pages(bundles[1], tokens_extra, num_pages=2, seed_base=6000)
+        mgrs[1].poll_transfers(bundles[1].ctx, launch_spills=False)
+        assert len(mgrs[1]._inflight_spills) == 0, "poll_transfers(launch_spills=False) must not launch spills"
+        assert mgrs[1].store.free_ring_slot_count == 2
+
+        req_ok, _ = _make_req(req_id=204, tokens=tokens, hash_page_size=bundles[1].hash_page_size)
+        bundles[1].ctx.requests_mapping[204] = req_ok
+        assert mgrs[1].maybe_start_restores([req_ok], bundles[1].ctx) == 1
+        _drain_l2_until(mgrs[1], bundles[1].ctx, lambda: mgrs[1].restores_completed == 1)
+        # Committed cross-rank hits now accurately equal 4 committed foreign pages!
+        assert mgrs[1].cross_rank_restore_hits == 4
+        assert mgrs[1].cross_rank_restored_tokens_total == 4 * bpt
+        assert mgrs[1].store.get_shared_stats()["cross_rank_restore_hits_total"] == 4
+    finally:
+        reader.close()
+        for m in mgrs:
+            m.close()

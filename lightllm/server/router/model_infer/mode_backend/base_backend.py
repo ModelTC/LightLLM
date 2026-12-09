@@ -1995,16 +1995,21 @@ class ModeBackend:
 
         # Advance in-process Host-DRAM L2 restores and spills BEFORE empty-queue early return
         # so pinned HBM refs and staging ring slots always drain promptly.
+        # F6: defer spill launches until AFTER maybe_start_restores (single per-step budget)
+        # so foreground restores always get first dibs on staging ring slots.
         host_l2 = getattr(self, "host_prefix_l2", None)
         if host_l2 is not None:
-            host_l2.poll_transfers(g_infer_context)
+            host_l2.poll_transfers(g_infer_context, launch_spills=False)
 
         if req_ids is None:
             req_ids = g_infer_context.infer_req_ids
 
         if len(req_ids) == 0:
-            if host_l2 is not None and host_l2.is_cp_mode:
-                host_l2.maybe_start_restores([], g_infer_context, leased_req_indices=leased_req_indices)
+            if host_l2 is not None:
+                if host_l2.is_cp_mode:
+                    host_l2.maybe_start_restores([], g_infer_context, leased_req_indices=leased_req_indices)
+                else:
+                    host_l2.launch_spills(g_infer_context)
             if yoco_phase_select_fn is not None:
                 # Empty DP/CP replicas must still participate in the single lockstep phase vote.
                 yoco_phase_select_fn([], frozenset())
@@ -2016,9 +2021,7 @@ class ModeBackend:
         support_overlap = self.support_overlap
         tl = getattr(self, "prefill_timelog", None)
         t_prep0 = time.perf_counter() if tl is not None else 0.0
-        published_toks = self._progressive_publish_ready_reqs(ready_reqs, leased_req_indices=leased_req_indices)
-        if published_toks > 0 and host_l2 is not None and getattr(host_l2, "is_node_shared", False):
-            host_l2.maybe_launch_eager_spills(g_infer_context)
+        self._progressive_publish_ready_reqs(ready_reqs, leased_req_indices=leased_req_indices)
         rematch_ms = self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
         if host_l2 is not None and not host_l2.is_cp_mode and host_l2.consume_rematch_needed():
             rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
@@ -2053,11 +2056,13 @@ class ModeBackend:
         if host_l2 is not None:
             started_l2 = host_l2.maybe_start_restores(ready_reqs, g_infer_context, leased_req_indices=leased_req_indices)
             if not host_l2.is_cp_mode and started_l2 > 0:
-                committed_now = host_l2.poll_transfers(g_infer_context)
+                committed_now = host_l2.poll_transfers(g_infer_context, launch_spills=False)
                 if committed_now > 0 or host_l2.consume_rematch_needed():
                     rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
             elif not host_l2.is_cp_mode and host_l2.consume_rematch_needed():
                 rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
+            if not host_l2.is_cp_mode:
+                host_l2.launch_spills(g_infer_context)
         inflight_leader_index = self._build_inflight_leader_index(ready_reqs)
         need_sched_now = inflight_leader_index is not None or (host_l2 is not None and host_l2.has_waiting_reqs())
         coalesce_now = self._sync_tp_monotonic_now() if need_sched_now else 0.0

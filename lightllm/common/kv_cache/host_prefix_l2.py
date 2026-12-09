@@ -86,7 +86,20 @@ _HDR_CROSS_RANK_HITS_TOTAL = 22
 _HDR_SAME_RANK_HITS_TOTAL = 23
 _HDR_SPILLS_COMPLETED_TOTAL = 24
 _HDR_DEAD_RANK_RECLAIMS_TOTAL = 25
+_HDR_FOREIGN_DEDUP_SKIPS_TOTAL = 26
+_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL = 27
 _HDR_LEN = 64
+
+# Tiny 64-byte read-only status beacon for router <-> infer-worker readiness check (F2).
+_STATUS_BEACON_MAGIC = 0x4C4C4D4C32535431  # "LLML2ST1"
+_STATUS_BEACON_BYTES = 64
+_STAT_MAGIC = 0
+_STAT_ACTIVE = 1
+_STAT_READY_PAGES = 2
+_STAT_GENERATION = 3
+_STAT_CAPACITY = 4
+_STAT_LEADER_PID = 5
+_STAT_BIG_PAGE_TOKENS = 6
 
 _SLOT_EMPTY = 0
 _SLOT_WRITING = 1
@@ -505,6 +518,163 @@ def _compute_node_shared_meta_layout(num_pages: int, num_ranks: int) -> Tuple[in
     return ht_cap, offsets, off
 
 
+def _node_shared_status_path(service_name: Optional[str] = None, shm_dir: Optional[str] = None) -> str:
+    resolved_dir = shm_dir or _resolve_l2_shm_dir()
+    svc = (service_name if service_name is not None else os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "")).strip()
+    safe_service = (svc or "l2node").replace("/", "_")
+    return os.path.join(resolved_dir, f"{safe_service}_lightllm_l2_nodestatus")
+
+
+def _finalize_status_beacon(res: Dict[str, Any]) -> None:
+    mm = res.get("mm")
+    res["mm"] = None
+    if mm is not None:
+        try:
+            mm.close()
+        except Exception:
+            pass
+    fd = res.get("fd")
+    res["fd"] = None
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    path = res.get("unlink_path")
+    inode = res.get("unlink_inode")
+    res["unlink_path"] = None
+    res["unlink_inode"] = None
+    if path and inode is not None:
+        try:
+            st = os.stat(path)
+            if (int(st.st_dev), int(st.st_ino)) == inode:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+class NodeSharedL2StatusReader:
+    """Zero-lock read-only SHM reader for router processes to check Node-Shared L2 readiness."""
+
+    def __init__(
+        self,
+        service_name: Optional[str] = None,
+        shm_dir: Optional[str] = None,
+        *,
+        retry_interval_s: float = 0.25,
+        pid_check_interval_s: float = 0.5,
+    ) -> None:
+        self._path = _node_shared_status_path(service_name=service_name, shm_dir=shm_dir)
+        self._retry_interval_s = max(0.0, float(retry_interval_s))
+        self._pid_check_interval_s = max(0.0, float(pid_check_interval_s))
+        self._lock = threading.Lock()
+        self._fd: Optional[int] = None
+        self._mm: Optional[mmap.mmap] = None
+        self._arr: Optional[np.ndarray] = None
+        self._inode: Optional[Tuple[int, int]] = None
+        self._last_open_attempt: float = 0.0
+        self._last_pid_check: float = 0.0
+        self._last_pid_alive: bool = False
+        self._last_pid_val: int = 0
+        self._closed: bool = False
+
+    def _detach_locked(self) -> None:
+        self._arr = None
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except Exception:
+                pass
+            self._mm = None
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        self._inode = None
+        self._last_pid_val = 0
+        self._last_pid_alive = False
+
+    def _try_attach_locked(self, now: float) -> bool:
+        if self._arr is not None:
+            return True
+        if self._retry_interval_s > 0.0 and (now - self._last_open_attempt) < self._retry_interval_s:
+            return False
+        self._last_open_attempt = now
+        fd: Optional[int] = None
+        mm: Optional[mmap.mmap] = None
+        try:
+            fd = os.open(self._path, os.O_RDONLY)
+            st = os.fstat(fd)
+            if st.st_size < _STATUS_BEACON_BYTES:
+                os.close(fd)
+                return False
+            mm = mmap.mmap(fd, _STATUS_BEACON_BYTES, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+            arr = np.frombuffer(mm, dtype=np.int64, count=8, offset=0)
+            self._fd = fd
+            self._mm = mm
+            self._arr = arr
+            self._inode = (int(st.st_dev), int(st.st_ino))
+            return True
+        except OSError:
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return False
+
+    def get_status(self) -> Optional[Dict[str, int]]:
+        """Return live shared-L2 status dict, or None (fail-closed) when inactive/uninitialized."""
+        with self._lock:
+            if self._closed:
+                return None
+            now = time.monotonic()
+            if not self._try_attach_locked(now):
+                return None
+            arr = self._arr
+            if arr is None or int(arr[_STAT_MAGIC]) != _STATUS_BEACON_MAGIC or int(arr[_STAT_ACTIVE]) != 1:
+                self._detach_locked()
+                return None
+            leader_pid = int(arr[_STAT_LEADER_PID])
+            if leader_pid <= 0:
+                self._detach_locked()
+                return None
+            if (
+                leader_pid != self._last_pid_val
+                or self._pid_check_interval_s == 0.0
+                or (now - self._last_pid_check) >= self._pid_check_interval_s
+            ):
+                self._last_pid_val = leader_pid
+                self._last_pid_check = now
+                self._last_pid_alive = _is_pid_alive(leader_pid)
+            if not self._last_pid_alive:
+                self._detach_locked()
+                return None
+            return {
+                "active": 1,
+                "ready_pages": max(0, int(arr[_STAT_READY_PAGES])),
+                "generation": int(arr[_STAT_GENERATION]),
+                "capacity": int(arr[_STAT_CAPACITY]),
+                "big_page_tokens": int(arr[_STAT_BIG_PAGE_TOKENS]),
+            }
+
+    def has_ready_pages(self) -> bool:
+        st = self.get_status()
+        return st is not None and st["ready_pages"] > 0
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._detach_locked()
+
+
 class _NodeSharedL2Index:
     """Cross-process SHM metadata index + prefix-safe two-tier SLRU with flock & crash safety.
 
@@ -533,11 +703,19 @@ class _NodeSharedL2Index:
         page_bytes: int,
         hot_max_pages: int,
         layout_fp: int,
+        status_fd: Optional[int] = None,
+        status_mm: Optional[mmap.mmap] = None,
+        status_unlink_path: Optional[str] = None,
+        status_unlink_inode: Optional[Tuple[int, int]] = None,
     ) -> None:
         self._res: Dict[str, Any] = {}
         self._finalizer: Optional[weakref.finalize] = None
+        self._status_res: Dict[str, Any] = {}
+        self._status_finalizer: Optional[weakref.finalize] = None
         self._meta_fd: Optional[int] = meta_fd
         self._meta_mm: Optional[mmap.mmap] = meta_mm
+        self._status_mm: Optional[mmap.mmap] = status_mm
+        self._status_arr: Optional[np.ndarray] = None
         self.rank = int(rank)
         self.num_ranks = int(num_ranks)
         self.num_pages = int(num_pages)
@@ -556,6 +734,8 @@ class _NodeSharedL2Index:
             self._ht_mask = ht_cap - 1
 
             self._bind_views(meta_mm, offsets)
+            if status_mm is not None and len(status_mm) >= _STATUS_BEACON_BYTES:
+                self._status_arr = np.frombuffer(status_mm, dtype=np.int64, count=8, offset=0)
 
             if (
                 int(self._header[_HDR_MAGIC]) != _NODE_SHARED_MAGIC
@@ -574,14 +754,29 @@ class _NodeSharedL2Index:
         except Exception:
             # Release all views and relinquish fd/mm ownership so caller cleans them up once (no double-close).
             self._clear_views()
+            self._status_arr = None
+            self._status_mm = None
             self._meta_mm = None
             self._meta_fd = None
             self._closed = True
             raise
 
-        # Register finalizer ONLY after validation and PID registration succeed so ownership transfers atomically.
+        # Register finalizers ONLY after validation and PID registration succeed so ownership transfers atomically.
         self._res = {"fd": meta_fd, "mm": meta_mm}
         self._finalizer = weakref.finalize(self, _finalize_shared_slab, self._res)
+        if status_fd is not None or status_mm is not None:
+            self._status_res = {
+                "fd": status_fd,
+                "mm": status_mm,
+                "unlink_path": status_unlink_path,
+                "unlink_inode": status_unlink_inode,
+            }
+            self._status_finalizer = weakref.finalize(self, _finalize_status_beacon, self._status_res)
+
+    def _sync_status_beacon_locked(self) -> None:
+        if self._status_arr is not None and self._header is not None:
+            self._status_arr[_STAT_READY_PAGES] = int(self._header[_HDR_READY_COUNT])
+            self._status_arr[_STAT_GENERATION] = int(self._header[_HDR_GENERATION])
 
     def _bind_views(self, mm: mmap.mmap, offsets: Dict[str, int]) -> None:
         n = self.num_pages
@@ -698,19 +893,21 @@ class _NodeSharedL2Index:
             try:
                 if int(self._header[_HDR_TX_IN_PROGRESS]) != 0:
                     self._recover_corrupted_tx_locked()
-                if mutating:
-                    self._header[_HDR_TX_IN_PROGRESS] = self.rank + 1
+                if not mutating:
+                    yield
+                    return
+                self._header[_HDR_TX_IN_PROGRESS] = self.rank + 1
+                completed_cleanly = False
                 try:
                     yield
-                except Exception:
-                    if mutating:
-                        try:
-                            self._recover_corrupted_tx_locked()
-                        except Exception:
-                            pass
+                    completed_cleanly = True
+                except BaseException:
+                    # Attempt fail-closed recovery; ONLY clear _HDR_TX_IN_PROGRESS if recovery itself completes.
+                    self._recover_corrupted_tx_locked()
+                    completed_cleanly = True
                     raise
                 finally:
-                    if mutating and self._header is not None:
+                    if completed_cleanly and self._header is not None:
                         self._header[_HDR_TX_IN_PROGRESS] = 0
             finally:
                 fcntl.flock(self._meta_fd, fcntl.LOCK_UN)
@@ -964,6 +1161,7 @@ class _NodeSharedL2Index:
         self._slot_writer_rank[best_slot] = -1
         self._slot_restore_hits[best_slot] = 0
         self._slot_version[best_slot] += 1
+        self._sync_status_beacon_locked()
         return best_slot
 
     def _alloc_or_evict_slot_locked(self) -> int:
@@ -1026,6 +1224,7 @@ class _NodeSharedL2Index:
             self._slot_free_next[idxs[-1]] = -1
             self._header[_HDR_FREE_HEAD] = int(idxs[0])
             self._header[_HDR_FREE_COUNT] = int(idxs.size)
+        self._sync_status_beacon_locked()
         return gen
 
     @property
@@ -1034,6 +1233,12 @@ class _NodeSharedL2Index:
             if self._closed or self._header is None:
                 return 0
             return int(self._header[_HDR_GENERATION])
+
+    def get_evictions_total(self) -> int:
+        with self._thread_lock:
+            if self._closed or self._header is None:
+                return 0
+            return int(self._header[_HDR_EVICTIONS_TOTAL])
 
     def has_ready_entries(self) -> bool:
         with self._thread_lock:
@@ -1058,30 +1263,49 @@ class _NodeSharedL2Index:
                 return False
             return int(self._slot_generation[s]) == int(self._header[_HDR_GENERATION])
 
-    def contains_or_touch_key(self, key: Tuple[int, int]) -> bool:
-        """Spill deduplication check: if key is READY (touch recency) or WRITING by a live rank, return True."""
+    def contains_or_touch_key_ex(self, key: Tuple[int, int]) -> Tuple[bool, bool]:
+        """Spill deduplication check returning ``(present, is_foreign)``.
+
+        If key is READY (touches recency) or WRITING by a live rank, returns ``(True, is_foreign)``
+        and records separate foreign vs same-rank dedup telemetry.
+        """
         if self._closed or self._header is None:
-            return False
+            return False, False
         h_lo, h_hi, pe = _key_to_u64_triple(key)
         with self._locked(mutating=True):
             s = self._ht_find_locked(h_lo, h_hi, pe)
             if s < 0:
-                return False
+                return False, False
             gen = int(self._header[_HDR_GENERATION])
             if int(self._slot_generation[s]) != gen:
-                return False
+                return False, False
             st = int(self._slot_state[s])
             if st == _SLOT_READY:
+                owner = int(self._slot_owner_rank[s])
+                is_foreign = owner >= 0 and owner != self.rank
                 self._lru_move_to_tail_locked(s)
                 self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
-                return True
+                if is_foreign:
+                    self._header[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL] += 1
+                else:
+                    self._header[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL] += 1
+                return True, is_foreign
             if st == _SLOT_WRITING:
                 writer = int(self._slot_writer_rank[s])
                 if self._reclaim_rank_if_dead_locked(writer):
-                    return False
+                    return False, False
+                is_foreign = writer >= 0 and writer != self.rank
                 self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
-                return True
-            return False
+                if is_foreign:
+                    self._header[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL] += 1
+                else:
+                    self._header[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL] += 1
+                return True, is_foreign
+            return False, False
+
+    def contains_or_touch_key(self, key: Tuple[int, int]) -> bool:
+        present, _is_foreign = self.contains_or_touch_key_ex(key)
+        return present
 
     def reserve_write_slot_ex(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool]:
         """Atomically reserve & pin a slab slot for writing ``key``.
@@ -1101,9 +1325,15 @@ class _NodeSharedL2Index:
                 if st == _SLOT_WRITING and self._reclaim_rank_if_dead_locked(int(self._slot_writer_rank[existing])):
                     existing = -1
                 else:
+                    owner = int(self._slot_owner_rank[existing])
+                    is_foreign = owner >= 0 and owner != self.rank
                     if st == _SLOT_READY:
                         self._lru_move_to_tail_locked(existing)
                     self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
+                    if is_foreign:
+                        self._header[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL] += 1
+                    else:
+                        self._header[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL] += 1
                     return None, 0, True
 
             s = self._alloc_or_evict_slot_locked()
@@ -1148,6 +1378,7 @@ class _NodeSharedL2Index:
                 self._header[_HDR_READY_COUNT] += 1
                 self._lru_push_tail_locked(s, _TIER_COLD)
                 self._header[_HDR_SPILLS_COMPLETED_TOTAL] += 1
+                self._sync_status_beacon_locked()
             else:
                 if is_active_writer:
                     self._ht_delete_slot_locked(s)
@@ -1159,13 +1390,16 @@ class _NodeSharedL2Index:
                 if int(self._slot_state[s]) == _SLOT_EMPTY and int(self._slot_pin_count[s]) == 0:
                     self._free_push_locked(s)
 
-    def lookup_and_pin_prefix(self, keys: List[Tuple[int, int]]) -> List[Tuple[Tuple[int, int], int, int]]:
+    def lookup_and_pin_prefix_ex(
+        self, keys: List[Tuple[int, int]]
+    ) -> List[Tuple[Tuple[int, int], int, int, int]]:
+        """Lookup and pin contiguous READY prefix returning ``[(key, slot_id, gen, owner_rank), ...]``."""
         if not keys:
             return []
         with self._thread_lock:
             if self._closed or self._header is None or int(self._header[_HDR_READY_COUNT]) <= 0:
                 return []
-        pinned: List[Tuple[Tuple[int, int], int, int]] = []
+        pinned: List[Tuple[Tuple[int, int], int, int, int]] = []
         with self._locked(mutating=True):
             gen = int(self._header[_HDR_GENERATION])
             for key in keys:
@@ -1184,11 +1418,24 @@ class _NodeSharedL2Index:
                 self._slot_rank_pins[s, self.rank] = int(self._slot_rank_pins[s, self.rank]) + 1
                 self._slot_pin_count[s] = int(self._slot_pin_count[s]) + 1
                 self._rank_total_pins[self.rank] += 1
-                pinned.append((key, s, gen))
+                pinned.append((key, s, gen, int(self._slot_owner_rank[s])))
         return pinned
 
+    def lookup_and_pin_prefix(self, keys: List[Tuple[int, int]]) -> List[Tuple[Tuple[int, int], int, int]]:
+        return [(k, s, g) for k, s, g, _owner in self.lookup_and_pin_prefix_ex(keys)]
+
+    def record_committed_restore_hits(self, cross_rank_pages: int, same_rank_pages: int) -> None:
+        """Record actual committed restore pages in shared telemetry (called on radix commit, not pre-H2D)."""
+        if (cross_rank_pages <= 0 and same_rank_pages <= 0) or self._closed or self._header is None:
+            return
+        with self._locked(mutating=True):
+            if cross_rank_pages > 0:
+                self._header[_HDR_CROSS_RANK_HITS_TOTAL] += int(cross_rank_pages)
+            if same_rank_pages > 0:
+                self._header[_HDR_SAME_RANK_HITS_TOTAL] += int(same_rank_pages)
+
     def promote_prefix_keys(self, keys: List[Tuple[int, int]], generation: Optional[int] = None) -> Tuple[int, int]:
-        """Promote restored keys in two-tier SLRU (root-MRU order); return ``(cross_rank_hits, same_rank_hits)``."""
+        """Promote restored keys in two-tier SLRU (root-MRU order); returns ``(cross_rank_pages, same_rank_pages)``."""
         if not keys or self._closed or self._header is None:
             return 0, 0
         cross_hits = 0
@@ -1214,10 +1461,6 @@ class _NodeSharedL2Index:
                 if self.hot_max_pages <= 0:
                     self._lru_move_to_tail_locked(s)
                 valid.append(s)
-            if cross_hits > 0:
-                self._header[_HDR_CROSS_RANK_HITS_TOTAL] += cross_hits
-            if same_hits > 0:
-                self._header[_HDR_SAME_RANK_HITS_TOTAL] += same_hits
             if self.hot_max_pages > 0 and valid:
                 # Promote deepest pages first so shallow/root ancestor pages sit at MRU tail of HOT.
                 for s in reversed(valid):
@@ -1274,6 +1517,8 @@ class _NodeSharedL2Index:
                     "free_count": 0,
                     "evictions_total": 0,
                     "dedup_skips_total": 0,
+                    "foreign_dedup_skips_total": 0,
+                    "same_rank_dedup_skips_total": 0,
                     "cross_rank_restore_hits_total": 0,
                     "same_rank_restore_hits_total": 0,
                     "spills_completed_total": 0,
@@ -1287,6 +1532,8 @@ class _NodeSharedL2Index:
                 "free_count": int(hdr[_HDR_FREE_COUNT]),
                 "evictions_total": int(hdr[_HDR_EVICTIONS_TOTAL]),
                 "dedup_skips_total": int(hdr[_HDR_DEDUP_SKIPS_TOTAL]),
+                "foreign_dedup_skips_total": int(hdr[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL]),
+                "same_rank_dedup_skips_total": int(hdr[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL]),
                 "cross_rank_restore_hits_total": int(hdr[_HDR_CROSS_RANK_HITS_TOTAL]),
                 "same_rank_restore_hits_total": int(hdr[_HDR_SAME_RANK_HITS_TOTAL]),
                 "spills_completed_total": int(hdr[_HDR_SPILLS_COMPLETED_TOTAL]),
@@ -1304,13 +1551,22 @@ class _NodeSharedL2Index:
             if self._closed:
                 return
             self._closed = True
+            if self.rank == 0 and self._status_arr is not None:
+                try:
+                    self._status_arr[_STAT_ACTIVE] = 0
+                except Exception:
+                    pass
             # Drop all NumPy buffer views BEFORE closing mmap to avoid BufferError,
             # and run finalizer inside _thread_lock so no unlocked header read can race with mm.close().
             self._clear_views()
+            self._status_arr = None
+            self._status_mm = None
             self._meta_mm = None
             self._meta_fd = None
             if self._finalizer is not None and self._finalizer.alive:
                 self._finalizer()
+            if self._status_finalizer is not None and self._status_finalizer.alive:
+                self._status_finalizer()
 
 
 class _NodeSharedShmBundle:
@@ -1347,6 +1603,7 @@ class _NodeSharedShmBundle:
         service_name: str,
         nonce: int,
         shm_dir: Optional[str] = None,
+        big_page_tokens: int = 0,
     ) -> Optional["_NodeSharedShmBundle"]:
         is_creator = int(dp_rank_in_node) == 0
         slab_bytes = int(num_pages) * int(page_bytes)
@@ -1355,11 +1612,14 @@ class _NodeSharedShmBundle:
         safe_service = service_name.replace("/", "_")
         slab_path = os.path.join(resolved_dir, f"{safe_service}_lightllm_l2_nodeslab_{nonce}")
         meta_path = os.path.join(resolved_dir, f"{safe_service}_lightllm_l2_nodemeta_{nonce}")
+        status_path = _node_shared_status_path(service_name=service_name, shm_dir=resolved_dir)
 
         slab_fd: Optional[int] = None
         meta_fd: Optional[int] = None
+        status_fd: Optional[int] = None
         slab_mm: Optional[mmap.mmap] = None
         meta_mm: Optional[mmap.mmap] = None
+        status_mm: Optional[mmap.mmap] = None
         slab_tensor: Optional[torch.Tensor] = None
         slab_obj: Optional[_SharedShmSlab] = None
         index_obj: Optional[_NodeSharedL2Index] = None
@@ -1369,6 +1629,7 @@ class _NodeSharedShmBundle:
         created_meta = False
         unlinked_slab = False
         unlinked_meta = False
+        status_inode: Optional[Tuple[int, int]] = None
 
         try:
             if is_creator:
@@ -1462,15 +1723,19 @@ class _NodeSharedShmBundle:
             if open_ok != 1:
                 return None
 
-            size_ok = np.zeros(1, dtype=np.int64)
+            size_ok = np.zeros(3, dtype=np.int64)
             if is_creator and slab_fd is not None and meta_fd is not None and unlink_ok:
                 try:
                     os.ftruncate(slab_fd, slab_bytes)
-                    if os.getenv("LIGHTLLM_HOST_PREFIX_L2_PREALLOC", "0").strip() == "1" and hasattr(
-                        os, "posix_fallocate"
-                    ):
+                    # F4: default posix_fallocate ON in node-shared mode (opt-out via PREALLOC=0)
+                    # to eliminate late SIGBUS on tmpfs exhaustion and live first-touch minor page faults.
+                    raw_prealloc = os.getenv("LIGHTLLM_HOST_PREFIX_L2_PREALLOC", "").strip()
+                    do_prealloc = (raw_prealloc != "0") if raw_prealloc else True
+                    if do_prealloc and hasattr(os, "posix_fallocate"):
                         os.posix_fallocate(slab_fd, 0, slab_bytes)
                     os.ftruncate(meta_fd, meta_bytes)
+                    if do_prealloc and hasattr(os, "posix_fallocate"):
+                        os.posix_fallocate(meta_fd, 0, meta_bytes)
                     meta_mm = mmap.mmap(meta_fd, meta_bytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
                     _NodeSharedL2Index.initialize_shm_buffer(
                         meta_mm,
@@ -1480,7 +1745,33 @@ class _NodeSharedShmBundle:
                         hot_max_pages=hot_max_pages,
                         layout_fp=layout_fp,
                     )
+                    # Initialize 64-byte read-only status beacon (active=0 until all ranks confirm map_ok).
+                    try:
+                        os.unlink(status_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        pass
+                    status_fd = os.open(status_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                    st_b = os.fstat(status_fd)
+                    status_inode = (int(st_b.st_dev), int(st_b.st_ino))
+                    os.ftruncate(status_fd, _STATUS_BEACON_BYTES)
+                    status_mm = mmap.mmap(
+                        status_fd, _STATUS_BEACON_BYTES, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE
+                    )
+                    s_arr = np.frombuffer(status_mm, dtype=np.int64, count=8, offset=0)
+                    s_arr.fill(0)
+                    s_arr[_STAT_MAGIC] = _STATUS_BEACON_MAGIC
+                    s_arr[_STAT_ACTIVE] = 0
+                    s_arr[_STAT_READY_PAGES] = 0
+                    s_arr[_STAT_GENERATION] = 1
+                    s_arr[_STAT_CAPACITY] = int(num_pages)
+                    s_arr[_STAT_LEADER_PID] = int(os.getpid())
+                    s_arr[_STAT_BIG_PAGE_TOKENS] = int(big_page_tokens)
+                    del s_arr
                     size_ok[0] = 1
+                    size_ok[1] = status_inode[0]
+                    size_ok[2] = status_inode[1]
                 except Exception as exc:
                     logger.warning(
                         "HostPrefixL2 node-shared sizing/init failed (slab=%.2f GiB, meta=%.2f MiB): %s",
@@ -1503,6 +1794,12 @@ class _NodeSharedShmBundle:
                     _try_advise_hugepage(slab_tensor)
                 if meta_mm is None:
                     meta_mm = mmap.mmap(meta_fd, meta_bytes, flags=mmap.MAP_SHARED, prot=prot_rw)
+                if not is_creator:
+                    status_fd = os.open(status_path, os.O_RDWR)
+                    st_b = os.fstat(status_fd)
+                    if int(st_b.st_dev) != int(size_ok[1]) or int(st_b.st_ino) != int(size_ok[2]):
+                        raise OSError("HostPrefixL2 node-shared status beacon inode mismatch")
+                    status_mm = mmap.mmap(status_fd, _STATUS_BEACON_BYTES, flags=mmap.MAP_SHARED, prot=prot_rw)
                 index_obj = _NodeSharedL2Index(
                     meta_fd=meta_fd,
                     meta_mm=meta_mm,
@@ -1512,10 +1809,16 @@ class _NodeSharedShmBundle:
                     page_bytes=page_bytes,
                     hot_max_pages=hot_max_pages,
                     layout_fp=layout_fp,
+                    status_fd=status_fd,
+                    status_mm=status_mm,
+                    status_unlink_path=status_path if is_creator else None,
+                    status_unlink_inode=status_inode if is_creator else None,
                 )
-                # Ownership of meta_fd & meta_mm transferred to index_obj.
+                # Ownership of meta_fd, meta_mm, status_fd, status_mm transferred to index_obj.
                 meta_fd = None
                 meta_mm = None
+                status_fd = None
+                status_mm = None
                 slab_obj = _SharedShmSlab(
                     fd=slab_fd,
                     mm=slab_mm,
@@ -1535,6 +1838,9 @@ class _NodeSharedShmBundle:
             map_ok = int(node_collective.all_reduce_int64([local_map_ok], op="min")[0])
             if map_ok != 1 or slab_obj is None or index_obj is None:
                 return None
+
+            if is_creator and index_obj._status_arr is not None:
+                index_obj._status_arr[_STAT_ACTIVE] = 1
 
             bundle = cls(slab=slab_obj, index=index_obj)
             return bundle
@@ -1561,6 +1867,11 @@ class _NodeSharedShmBundle:
                         meta_mm.close()
                     except Exception:
                         pass
+                if status_mm is not None:
+                    try:
+                        status_mm.close()
+                    except Exception:
+                        pass
                 if slab_fd is not None:
                     try:
                         os.close(slab_fd)
@@ -1569,6 +1880,11 @@ class _NodeSharedShmBundle:
                 if meta_fd is not None:
                     try:
                         os.close(meta_fd)
+                    except OSError:
+                        pass
+                if status_fd is not None:
+                    try:
+                        os.close(status_fd)
                     except OSError:
                         pass
                 if is_creator:
@@ -1580,6 +1896,13 @@ class _NodeSharedShmBundle:
                     if created_meta and not unlinked_meta:
                         try:
                             os.unlink(meta_path)
+                        except OSError:
+                            pass
+                    if status_inode is not None:
+                        try:
+                            st = os.stat(status_path)
+                            if (int(st.st_dev), int(st.st_ino)) == status_inode:
+                                os.unlink(status_path)
                         except OSError:
                             pass
 
@@ -1636,7 +1959,7 @@ class HostPrefixL2Config:
     hot_evict_max_fraction: float = 0.25
     node_shared: bool = False
     node_budget_bytes: int = 0  # If > 0, total node-wide shared slab bytes; 0 => falls back to budget_bytes
-    node_shared_eager_spill: Optional[bool] = None  # None => True when node_shared=True, else False
+    node_shared_eager_spill: bool = False  # Opt-in eager spill on cold HBM (default OFF)
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.spill_start_free_frac <= 1.0:
@@ -1656,9 +1979,7 @@ class HostPrefixL2Config:
 
     @property
     def effective_node_shared_eager_spill(self) -> bool:
-        if self.node_shared_eager_spill is None:
-            return bool(self.node_shared)
-        return bool(self.node_shared_eager_spill)
+        return bool(self.node_shared and self.node_shared_eager_spill)
 
     @classmethod
     def from_env(cls) -> "HostPrefixL2Config":
@@ -1701,18 +2022,19 @@ class HostPrefixL2Config:
             os.getenv("LIGHTLLM_HOST_PREFIX_L2_HOT_EVICT_MAX_FRACTION", "0.25") or "0.25"
         )
         node_shared = os.getenv(HOST_PREFIX_L2_NODE_SHARED_ENV, "0").strip() == "1"
-        raw_node_budget = os.getenv(HOST_PREFIX_L2_NODE_BUDGET_GB_ENV, "").strip()
-        if raw_node_budget:
-            node_budget_gb = float(raw_node_budget)
-            if node_budget_gb <= 0.0:
-                raise ValueError(f"{HOST_PREFIX_L2_NODE_BUDGET_GB_ENV} must be > 0, got {node_budget_gb}")
-            node_budget_bytes = int(node_budget_gb * 1024 * 1024 * 1024)
-        else:
-            node_budget_bytes = 0
-        raw_eager = os.getenv(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, "").strip()
-        node_shared_eager_spill = (
-            _read_bool_env(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, node_shared) if raw_eager else None
-        )
+        node_budget_bytes = 0
+        node_shared_eager_spill = False
+        # F10: parse/validate node-shared-only env vars ONLY when node_shared is actually enabled.
+        if node_shared:
+            raw_node_budget = os.getenv(HOST_PREFIX_L2_NODE_BUDGET_GB_ENV, "").strip()
+            if raw_node_budget:
+                node_budget_gb = float(raw_node_budget)
+                if node_budget_gb <= 0.0:
+                    raise ValueError(f"{HOST_PREFIX_L2_NODE_BUDGET_GB_ENV} must be > 0, got {node_budget_gb}")
+                node_budget_bytes = int(node_budget_gb * 1024 * 1024 * 1024)
+            raw_eager = os.getenv(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, "").strip()
+            if raw_eager:
+                node_shared_eager_spill = _read_bool_env(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, False)
         return cls(
             enabled=enabled,
             min_tokens=min_tokens,
@@ -1989,6 +2311,11 @@ class HostPrefixL2Store:
     def generation(self, value: int) -> None:
         self._generation = int(value)
 
+    def get_evictions_total(self) -> int:
+        if self._shared_index is not None:
+            return self._shared_index.get_evictions_total()
+        return 0
+
     def has_ready_entries(self) -> bool:
         if self._shared_index is not None:
             return self._shared_index.has_ready_entries()
@@ -2030,11 +2357,16 @@ class HostPrefixL2Store:
             meta = self._slots[slot_id]
             return meta.generation == self._generation
 
+    def contains_or_touch_key_ex(self, key: Tuple[int, int]) -> Tuple[bool, bool]:
+        """Check if ``key`` is indexed returning ``(present, is_foreign)``; touches recency on READY in shared mode."""
+        if self._shared_index is not None:
+            return self._shared_index.contains_or_touch_key_ex(key)
+        return self.contains_key(key), False
+
     def contains_or_touch_key(self, key: Tuple[int, int]) -> bool:
         """Check if ``key`` is already indexed; in node-shared mode also touch recency on READY dedup hit."""
-        if self._shared_index is not None:
-            return self._shared_index.contains_or_touch_key(key)
-        return self.contains_key(key)
+        present, _is_foreign = self.contains_or_touch_key_ex(key)
+        return present
 
     def reserve_write_slot_ex(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool]:
         """Reserve & pin a slab slot for writing ``key``. Returns ``(slot_id, generation, is_dedup)``."""
@@ -2095,6 +2427,18 @@ class HostPrefixL2Store:
                 meta.is_hot = False
                 if meta.pin_count == 0:
                     self._free_slab_slots.append(slot_id)
+
+    def lookup_and_pin_prefix_ex(
+        self, keys: List[Tuple[int, int]]
+    ) -> List[Tuple[Tuple[int, int], int, int, int]]:
+        """Lookup and pin contiguous READY prefix returning ``[(key, slot_id, generation, owner_rank), ...]``."""
+        if self._shared_index is not None:
+            return self._shared_index.lookup_and_pin_prefix_ex(keys)
+        return [(k, s, g, -1) for k, s, g in self.lookup_and_pin_prefix(keys)]
+
+    def record_committed_restore_hits(self, cross_rank_pages: int, same_rank_pages: int) -> None:
+        if self._shared_index is not None:
+            self._shared_index.record_committed_restore_hits(cross_rank_pages, same_rank_pages)
 
     def lookup_and_pin_prefix(self, keys: List[Tuple[int, int]]) -> List[Tuple[Tuple[int, int], int, int]]:
         """Lookup a contiguous prefix of ready keys and pin their slab slots (promotion-neutral).
@@ -2211,6 +2555,8 @@ class HostPrefixL2Store:
             "free_count": len(self._free_slab_slots),
             "evictions_total": 0,
             "dedup_skips_total": 0,
+            "foreign_dedup_skips_total": 0,
+            "same_rank_dedup_skips_total": 0,
             "cross_rank_restore_hits_total": 0,
             "same_rank_restore_hits_total": 0,
             "spills_completed_total": 0,
@@ -2273,6 +2619,7 @@ class _RestorePageState:
     done_event: Optional[torch.cuda.Event] = None
     stage: str = "queued"  # queued -> cpu_copy -> h2d_copy -> done | aborted
     cuda_submitted: bool = False
+    source_owner_rank: int = -1
 
 
 @dataclass
@@ -2421,12 +2768,23 @@ class HostPrefixL2Manager:
         self._cp_frame_buf = np.zeros(_CP_FRAME_LEN, dtype=np.int64) if self._is_cp_mode else None
 
         # Metrics counters (read-only telemetry).
+        self._dp_rank_in_node: int = int(getattr(backend, "dp_rank_in_node", 0))
         self.spills_completed: int = 0
         self.spills_dropped: int = 0
         self.spill_dedup_skips: int = 0
+        self.spill_foreign_dedup_skips: int = 0
+        self.spill_same_rank_dedup_skips: int = 0
         self.restores_completed: int = 0
         self.restored_tokens_total: int = 0
         self.cross_rank_restore_hits: int = 0
+        self.cross_rank_restored_tokens_total: int = 0
+
+        # F1: lock-free per-rank already-spilled key filter (invalidated on generation or eviction change)
+        # so re-enqueued ancestor big pages never hammer fcntl.flock.
+        self._known_spilled_gen: int = self.store.generation
+        self._known_spilled_evictions: int = self.store.get_evictions_total()
+        self._known_spilled_keys: Set[Tuple[int, int]] = set()
+        self._known_spilled_max_entries: int = max(4096, int(self.store.num_pages) * 2)
 
         # Hook flush_cache on radix_cache so cache flushes invalidate host L2 immediately.
         self.radix_cache.register_flush_callback(self.on_flush_cache)
@@ -2468,21 +2826,30 @@ class HostPrefixL2Manager:
             "l2_waiters": int(len(self._waiting_req_ids)),
             "l2_node_shared": 1 if self._is_node_shared else 0,
             "l2_dedup_skips_total": int(self.spill_dedup_skips),
+            "l2_foreign_dedup_skips_total": int(self.spill_foreign_dedup_skips),
+            "l2_same_rank_dedup_skips_total": int(self.spill_same_rank_dedup_skips),
             "l2_cross_rank_restore_hits_total": int(self.cross_rank_restore_hits),
+            "l2_cross_rank_restored_toks_total": int(self.cross_rank_restored_tokens_total),
         }
         if self._is_node_shared:
             sh = self.store.get_shared_stats()
             snap["l2_shared_pages_used"] = int(sh["ready_count"])
             snap["l2_shared_pages_capacity"] = int(sh["num_pages"])
+            snap["l2_shared_spills_total"] = int(sh["spills_completed_total"])
             snap["l2_shared_evictions_total"] = int(sh["evictions_total"])
             snap["l2_shared_dedup_skips_total"] = int(sh["dedup_skips_total"])
+            snap["l2_shared_foreign_dedup_skips_total"] = int(sh["foreign_dedup_skips_total"])
+            snap["l2_shared_same_rank_dedup_skips_total"] = int(sh["same_rank_dedup_skips_total"])
             snap["l2_shared_cross_rank_restore_hits_total"] = int(sh["cross_rank_restore_hits_total"])
             snap["l2_shared_dead_rank_reclaims_total"] = int(sh["dead_rank_reclaims_total"])
         else:
             snap["l2_shared_pages_used"] = 0
             snap["l2_shared_pages_capacity"] = 0
+            snap["l2_shared_spills_total"] = 0
             snap["l2_shared_evictions_total"] = 0
             snap["l2_shared_dedup_skips_total"] = 0
+            snap["l2_shared_foreign_dedup_skips_total"] = 0
+            snap["l2_shared_same_rank_dedup_skips_total"] = 0
             snap["l2_shared_cross_rank_restore_hits_total"] = 0
             snap["l2_shared_dead_rank_reclaims_total"] = 0
         return snap
@@ -2874,6 +3241,7 @@ class HostPrefixL2Manager:
                 service_name=service_name,
                 nonce=nonce,
                 shm_dir=shm_dir,
+                big_page_tokens=big_page_tokens,
             )
             if bundle is None:
                 return None
@@ -3023,6 +3391,9 @@ class HostPrefixL2Manager:
         """Invalidate L2 index and drain/release all in-flight transfers safely."""
         with self._op_lock:
             self.store.invalidate_all()
+            self._known_spilled_keys.clear()
+            self._known_spilled_gen = self.store.generation
+            self._known_spilled_evictions = self.store.get_evictions_total()
             self._drain_local_transfers()
 
     def _release_waiter_from_tx(self, tx: _InflightRestore, req_id: int) -> None:
@@ -3094,11 +3465,13 @@ class HostPrefixL2Manager:
                 return False
             return True
 
-    def poll_transfers(self, g_infer_context) -> int:
+    def poll_transfers(self, g_infer_context, *, launch_spills: bool = True) -> int:
         """Advance all in-flight restores and spills on the serialized scheduler thread.
 
         MUST be called before any empty-queue early return in ``_get_classed_reqs`` so
         background transfers always drain and release pinned HBM refs / staging slots.
+        Pass ``launch_spills=False`` when ``launch_spills()`` will be called once after
+        ``maybe_start_restores`` on the same step (giving foreground restores first dibs on ring slots).
         Returns total tokens committed into ``radix_cache`` on this poll.
         """
         with self._op_lock:
@@ -3113,8 +3486,16 @@ class HostPrefixL2Manager:
             # 2. Advance in-flight spills.
             self._poll_spills()
             # 3. Launch new speculative spills using only ring slots not needed by queued restore pages.
-            self._maybe_launch_spills(g_infer_context)
+            if launch_spills:
+                self._maybe_launch_spills(g_infer_context)
             return committed_tokens
+
+    def launch_spills(self, g_infer_context) -> None:
+        """Launch up to ``max_spills_per_step`` speculative spills (single per-step budget after restore admission)."""
+        with self._op_lock:
+            if self._closed or self._is_cp_mode:
+                return
+            self._maybe_launch_spills(g_infer_context)
 
     def _prune_timed_out_reqs(self, g_infer_context) -> None:
         if not self._timed_out_req_targets:
@@ -3417,7 +3798,7 @@ class HostPrefixL2Manager:
         if big_alloc is None:
             return False
 
-        pinned = self.store.lookup_and_pin_prefix(probe_keys)
+        pinned = self.store.lookup_and_pin_prefix_ex(probe_keys)
         if not pinned:
             return False
 
@@ -3454,7 +3835,7 @@ class HostPrefixL2Manager:
                 return False
 
             # Unpin excess pinned pages we won't restore.
-            for _, slot_id, _ in pinned[take_pages:]:
+            for _, slot_id, _, _ in pinned[take_pages:]:
                 self.store.unpin_read_slot(slot_id)
             pinned = pinned[:take_pages]
 
@@ -3479,7 +3860,7 @@ class HostPrefixL2Manager:
             token_ids = torch.tensor(req.shm_req.shm_prompt_ids.arr[start_len:target_end], dtype=torch.int64, device="cpu")
 
             pages: List[_RestorePageState] = []
-            for idx, ((key, slot_id, _gen), big_slot) in enumerate(zip(pinned, big_slots)):
+            for idx, ((key, slot_id, _gen, owner_rank), big_slot) in enumerate(zip(pinned, big_slots)):
                 p_start = idx * self.big_page_tokens
                 p_end = p_start + self.big_page_tokens
                 pages.append(
@@ -3489,6 +3870,7 @@ class HostPrefixL2Manager:
                         slab_slot=slot_id,
                         kv_mems_cpu=kv_alloc[p_start:p_end].clone(),
                         big_page_slot=int(big_slot),
+                        source_owner_rank=int(owner_rank),
                     )
                 )
 
@@ -3506,12 +3888,12 @@ class HostPrefixL2Manager:
                 published_count=0,
                 published_end=start_len,
             )
+            # F3: call fallible promote_prefix_keys BEFORE registering tx & transferring ownership,
+            # so any exception unwinds locally in `finally` with zero double-free/UAF risk.
+            self.store.promote_prefix_keys([p.key for p in pages], generation=tx.generation)
+            # Non-fallible registration & ownership transfer into tx.
             self._inflight_restores.append(tx)
             self._waiting_req_ids[req.req_id] = tx
-            cross_hits, _same_hits = self.store.promote_prefix_keys([p.key for p in pages], generation=tx.generation)
-            if cross_hits > 0:
-                self.cross_rank_restore_hits += cross_hits
-            # Ownership transferred cleanly to tx.
             pinned = []
             kv_alloc = None
             big_slots = None
@@ -3529,7 +3911,7 @@ class HostPrefixL2Manager:
                 big_alloc.free(big_slots)
             if kv_alloc is not None:
                 self.att_state_manager.full_att_allocator.free(kv_alloc)
-            for _, slot_id, _ in pinned:
+            for _, slot_id, _, _ in pinned:
                 self.store.unpin_read_slot(slot_id)
 
     def _copy_slab_to_ring(self, slab_slot: int, ring_slot: int) -> None:
@@ -3886,6 +4268,8 @@ class HostPrefixL2Manager:
 
         added_tokens = 0
         published_any = False
+        committed_cross_rank_pages = 0
+        committed_same_rank_pages = 0
         try:
             for idx in range(tx.published_count, end_idx):
                 page = tx.pages[idx]
@@ -3914,6 +4298,11 @@ class HostPrefixL2Manager:
                     page.kv_mems_cpu = None
                     page.big_page_slot = -1
                     added_tokens += self.big_page_tokens
+                    if self._is_node_shared:
+                        if page.source_owner_rank >= 0 and page.source_owner_rank != self._dp_rank_in_node:
+                            committed_cross_rank_pages += 1
+                        else:
+                            committed_same_rank_pages += 1
                 page.done_event = None
                 # Pin the new canonical child BEFORE releasing the previous transaction anchor pin.
                 self.radix_cache.add_node_ref_counter(child_node)
@@ -3926,11 +4315,19 @@ class HostPrefixL2Manager:
                 published_any = True
             if added_tokens > 0:
                 self.restored_tokens_total += added_tokens
+            if committed_cross_rank_pages > 0 or committed_same_rank_pages > 0:
+                self.cross_rank_restore_hits += committed_cross_rank_pages
+                self.cross_rank_restored_tokens_total += committed_cross_rank_pages * self.big_page_tokens
+                self.store.record_committed_restore_hits(committed_cross_rank_pages, committed_same_rank_pages)
             return added_tokens, published_any, False
         except Exception as exc:
             logger.warning("HostPrefixL2 restore commit failed mid-prefix: %s", exc)
             if added_tokens > 0:
                 self.restored_tokens_total += added_tokens
+            if committed_cross_rank_pages > 0 or committed_same_rank_pages > 0:
+                self.cross_rank_restore_hits += committed_cross_rank_pages
+                self.cross_rank_restored_tokens_total += committed_cross_rank_pages * self.big_page_tokens
+                self.store.record_committed_restore_hits(committed_cross_rank_pages, committed_same_rank_pages)
             return added_tokens, published_any, True
 
     def _commit_restore_tx(self, tx: _InflightRestore, g_infer_context) -> int:
@@ -4073,6 +4470,8 @@ class HostPrefixL2Manager:
                 self.store.release_ring_slot(sp.ring_slot)
                 if ok and sp.generation == self.store.generation:
                     self.spills_completed += 1
+                    if self._is_node_shared:
+                        self._remember_spilled_key(sp.key)
                 else:
                     self.spills_dropped += 1
         self._inflight_spills = remaining
@@ -4129,8 +4528,22 @@ class HostPrefixL2Manager:
                 union_tokens += node_obj.node_value_len
         return newly_pinned, union_tokens
 
+    def _sync_known_spilled_cache(self) -> None:
+        cur_gen = self.store.generation
+        cur_evict = self.store.get_evictions_total()
+        if cur_gen != self._known_spilled_gen or cur_evict != self._known_spilled_evictions:
+            self._known_spilled_keys.clear()
+            self._known_spilled_gen = cur_gen
+            self._known_spilled_evictions = cur_evict
+
+    def _remember_spilled_key(self, key: Tuple[int, int]) -> None:
+        self._sync_known_spilled_cache()
+        if len(self._known_spilled_keys) >= self._known_spilled_max_entries:
+            self._known_spilled_keys.clear()
+        self._known_spilled_keys.add(key)
+
     def maybe_launch_eager_spills(self, g_infer_context) -> None:
-        """Proactively launch node-shared spills right after progressive publish (zero-op when disabled)."""
+        """Proactively launch node-shared spills (zero-op when node_shared_eager_spill is disabled)."""
         if not self._is_node_shared or not self.config.effective_node_shared_eager_spill:
             return
         with self._op_lock:
@@ -4154,6 +4567,8 @@ class HostPrefixL2Manager:
             # completely to active foreground restores so H2D restore latency never suffers.
             if self._inflight_restores:
                 return
+        if self._is_node_shared:
+            self._sync_known_spilled_cache()
         overlap_stream = g_infer_context.get_overlap_stream() if self.use_cuda else None
         # Reserve ring slots for any active restore with queued pages so foreground restores
         # never starve, while allowing spills to use spare ring slots concurrently.
@@ -4188,9 +4603,18 @@ class HostPrefixL2Manager:
                 work_checked += 1
                 continue
             key = (int(node.page_hash), int(node.node_prefix_total_len))
-            if self.store.contains_or_touch_key(key):
+            # F1: lock-free local filter BEFORE acquiring fcntl.flock!
+            if self._is_node_shared and key in self._known_spilled_keys:
+                continue
+            present, is_foreign = self.store.contains_or_touch_key_ex(key)
+            if present:
                 if self._is_node_shared:
                     self.spill_dedup_skips += 1
+                    if is_foreign:
+                        self.spill_foreign_dedup_skips += 1
+                    else:
+                        self.spill_same_rank_dedup_skips += 1
+                    self._remember_spilled_key(key)
                 continue
             work_checked += 1
 
@@ -4221,6 +4645,8 @@ class HostPrefixL2Manager:
                 if is_dedup:
                     if self._is_node_shared:
                         self.spill_dedup_skips += 1
+                        self.spill_foreign_dedup_skips += 1
+                        self._remember_spilled_key(key)
                 else:
                     self.spills_dropped += 1
                 continue
@@ -4798,6 +5224,8 @@ class HostPrefixL2Manager:
                 self.store.release_ring_slot(sp.ring_slot)
                 if ok and sp.generation == self.store.generation:
                     self.spills_completed += 1
+                    if self._is_node_shared:
+                        self._remember_spilled_key(sp.key)
                 else:
                     self.spills_dropped += 1
 
