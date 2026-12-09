@@ -37,15 +37,18 @@ EXP_ROOT=/data6/exp_logs/step927-p4-laneA exp -m "Phase6 7-Node 6P1D 5100c1da65 
     --cpu-cache-gb 0 --decode-gc-freeze \
     --decode-moe-b128 --decode-static-eplb /data/step927-pd-logs/decode_eplb_fullperm_40x8x0_b9.json \
     --dspark-dense-b128 --dspark-queue-next --dspark-draft-graph-grow-step 8 \
-    --deepep-decode-num-sms 48 --yoco-encoder-only-swa \
+    --deepep-decode-num-sms 48 --yoco-skip-decoder --yoco-encoder-only-swa \
     --decode-dp-balancer dualpath --pd-decode-balancer dualpath \
     --pd-selector-strategy cache_aware \
     --cache-aware-uncached-cost --cache-aware-threshold 0.25 --cache-aware-rel-threshold 2.5 \
     --cache-tree-max-nodes 24000000 --pd-cache-inflight-reserve \
     --prefill-dp-balancer tiered_cache_aware --dp-cache-aware-uncached-cost \
-    --prefill-inflight-coalesce --prefill-enable-overlap --prefill-timelog-every 100 \
+    --dp-cache-aware-cache-threshold 0.25 --dp-cache-aware-rel-threshold 2.5 \
+    --prefill-queue-strategy hrrn_resume \
     --hrrn-base-credit-tokens 4096 --hrrn-max-wait-s 6 --hrrn-max-wait-interval 1.5 \
-    --enable-mps-decode --log-level debug
+    --enable-prefill-eplb --eplb-step-interval 200 --eplb-gain-threshold 0.10 \
+    --prefill-inflight-coalesce --prefill-enable-overlap --prefill-timelog-every 100 \
+    --enable-mps --log-level debug
 ```
 
 ### Official LLM Bench Platform Test & `SLA_v2` Grading
