@@ -1,9 +1,9 @@
 import contextlib
 import fcntl
 import os
-from multiprocessing import shared_memory
+import threading
+from multiprocessing import resource_tracker, shared_memory
 from threading import RLock
-from unittest.mock import patch
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.log_utils import init_logger
 
@@ -13,8 +13,10 @@ logger = init_logger(__name__)
 class ServiceSharedMemory(shared_memory.SharedMemory):
     """Shared memory reclaimed by the launcher's dedicated cleanup process."""
 
-    # patch() changes process-wide functions. Share one lock across all instances
-    # so concurrent calls through this class cannot restore patches out of order.
+    # Mutating resource_tracker attributes is process-global. Share one lock across all
+    # instances so concurrent ServiceSharedMemory calls cannot restore callbacks out of order.
+    # Filtering by calling thread ID ensures concurrent ordinary SharedMemory calls on other
+    # threads still reach the real resource_tracker.
     # RLock also allows the constructor to call unlink() if initialization fails.
     _tracking_lock = RLock()
 
@@ -25,16 +27,38 @@ class ServiceSharedMemory(shared_memory.SharedMemory):
         # LightLLM reclaims service-owned blocks via its launcher cleanup process,
         # so skip tracking for both creation and attachment.
         # Workaround: https://stackoverflow.com/q/62748654/9191338
+        tid = threading.get_ident()
         with self._tracking_lock:
-            with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
+            orig_register = resource_tracker.register
+
+            def _filtered_register(*args, **kwargs):
+                if threading.get_ident() == tid:
+                    return None
+                return orig_register(*args, **kwargs)
+
+            resource_tracker.register = _filtered_register
+            try:
                 super().__init__(name=name, create=create, size=size)
+            finally:
+                resource_tracker.register = orig_register
 
     def unlink(self):
         # These blocks bypass registration, so suppress unregister as well.
         # Unregistering an unknown name would raise KeyError in the tracker process.
+        tid = threading.get_ident()
         with self._tracking_lock:
-            with patch("multiprocessing.resource_tracker.unregister", lambda *args, **kwargs: None):
+            orig_unregister = resource_tracker.unregister
+
+            def _filtered_unregister(*args, **kwargs):
+                if threading.get_ident() == tid:
+                    return None
+                return orig_unregister(*args, **kwargs)
+
+            resource_tracker.unregister = _filtered_unregister
+            try:
                 super().unlink()
+            finally:
+                resource_tracker.unregister = orig_unregister
 
 
 def get_service_shm_name(name):

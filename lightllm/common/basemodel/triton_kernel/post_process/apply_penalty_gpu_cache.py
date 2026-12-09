@@ -27,6 +27,8 @@ def _fwd_kernel_apply_penalty_cache(
     cur_freqency = tl.load(req_to_frequency_penalty + cur_req_idx)
     cur_presence = tl.load(req_to_presence_penalty + cur_req_idx)
     cur_repetition = tl.load(req_to_repetition_penalty + cur_req_idx)
+    if cur_freqency == 0.0 and cur_presence == 0.0 and cur_repetition == 1.0:
+        return
 
     token_ids = BLOCK_P * block_idx + tl.arange(0, BLOCK_P)
     mask = token_ids < vocab_size

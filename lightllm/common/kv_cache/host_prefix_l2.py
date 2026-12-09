@@ -42,6 +42,7 @@ from sortedcontainers import SortedDict
 import torch
 
 from lightllm.common.attention_state.types import StateTransferLayout
+from lightllm.server.router.model_infer.infer_batch import get_req_hybrid_block_hashs
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -2075,7 +2076,7 @@ class HostPrefixL2Manager:
         if max_len <= start_len or (max_len - req_kv_len) < self.config.min_restore_tokens:
             return False
 
-        all_hashes = req.shm_req.hybrid_token_hash_list.get_all()
+        all_hashes = get_req_hybrid_block_hashs(req)
         max_pages_by_hash = (len(all_hashes) // self.big_page_num) * self.big_page_tokens
         max_len = min(max_len, max_pages_by_hash)
         if max_len <= start_len or (max_len - req_kv_len) < self.config.min_restore_tokens:
@@ -3869,7 +3870,7 @@ class HostPrefixL2Manager:
                 max_len = (raw_cap // self.big_page_tokens) * self.big_page_tokens
                 if max_len <= start_len:
                     continue
-                all_hashes = req.shm_req.hybrid_token_hash_list.get_all()
+                all_hashes = get_req_hybrid_block_hashs(req)
                 max_len = min(max_len, (len(all_hashes) // self.big_page_num) * self.big_page_tokens)
                 if max_len <= start_len:
                     continue
@@ -3999,7 +4000,7 @@ class HostPrefixL2Manager:
             if req.cur_kv_len == start_len:
                 end_len = start_len + take_pages * self.big_page_tokens
                 pre_media_limit = self.get_pre_media_text_limit(req)
-                all_hashes = req.shm_req.hybrid_token_hash_list.get_all()
+                all_hashes = get_req_hybrid_block_hashs(req)
                 base_node = req.shared_kv_node if req.shared_kv_node is not None else self.radix_cache.root_node
                 if (
                     req.shm_req.input_len > end_len
