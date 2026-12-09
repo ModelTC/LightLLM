@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 
 from dataclasses import dataclass
 from math import prod
@@ -292,6 +293,12 @@ class WindowCompressorState(BoundedAttentionState):
     # 四、DP：相同方案的快照及请求运行态复制
     # ========================================================================
 
+    @property
+    def uses_cpu_dp_big_page_copy(self) -> bool:
+        raw = os.getenv("LIGHTLLM_DP_CPU_COPY_BIG_PAGES", "1").strip().lower()
+        enabled = raw not in ("0", "false", "no", "off")
+        return enabled and self.big_pages_pool is not None and self.big_pages_pool.buffer.device.type == "cpu"
+
     def copy_big_pages_from_dp(
         self,
         src_page_ids: list[int],
@@ -300,13 +307,20 @@ class WindowCompressorState(BoundedAttentionState):
     ) -> None:
         """复制已保存的大页，调用方保持槽位及 stream 依赖一致。"""
         assert self.config == remote_dp_bounded_state.config
-        if self.big_pages_pool is not None:
-            copy_bounded_att_tensors(
-                copies=[
-                    (remote_dp_bounded_state.big_pages_pool.buffer[src], self.big_pages_pool.buffer[dst])
-                    for src, dst in zip(src_page_ids, dst_page_ids)
-                ]
-            )
+        if self.big_pages_pool is None or not src_page_ids:
+            return
+        src_buf = remote_dp_bounded_state.big_pages_pool.buffer
+        dst_buf = self.big_pages_pool.buffer
+        raw = os.getenv("LIGHTLLM_DP_CPU_COPY_BIG_PAGES", "1").strip().lower()
+        if raw not in ("0", "false", "no", "off") and src_buf.device.type == "cpu" and dst_buf.device.type == "cpu":
+            if torch.cuda.is_available():
+                torch.cuda.current_stream().synchronize()
+            for src, dst in zip(src_page_ids, dst_page_ids):
+                dst_buf[dst].copy_(src_buf[src])
+            return
+        copy_bounded_att_tensors(
+            copies=[(src_buf[src], dst_buf[dst]) for src, dst in zip(src_page_ids, dst_page_ids)]
+        )
 
     def copy_runtime_state_from_dp(
         self,

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 
 from dataclasses import dataclass
 from math import prod
 
 import torch
+
+from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.log_utils import init_logger
 
 from ...utils import deepcopy_result
 from ...types import PageKind, StateTransferLayout, TensorField, TransferRegion
@@ -16,6 +20,20 @@ from ..copy_kernel import copy_bounded_att_tensors
 from ..transfer_utils import bounded_att_buffer_copies
 from ..window_pages_pool import WindowPagesPool
 from .fp8_e8m0_swa_transfer import copy_swa_window
+
+logger = init_logger(__name__)
+PREFILL_SWA_RING_MTP_ZERO_ENV = "LIGHTLLM_PREFILL_SWA_RING_MTP_ZERO"
+DP_CPU_COPY_BIG_PAGES_ENV = "LIGHTLLM_DP_CPU_COPY_BIG_PAGES"
+
+
+def _is_prefill_swa_ring_mtp_zero_enabled() -> bool:
+    raw = os.getenv(PREFILL_SWA_RING_MTP_ZERO_ENV, "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _is_dp_cpu_copy_big_pages_enabled() -> bool:
+    raw = os.getenv(DP_CPU_COPY_BIG_PAGES_ENV, "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 @dataclass(frozen=True)
@@ -84,10 +102,27 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
         self.config = config
         self.state_name: str | None = None
         self.request_capacity = request_capacity
-        self.mtp_step = mtp_step
+        effective_mtp_step = mtp_step
+        if effective_mtp_step > 0 and _is_prefill_swa_ring_mtp_zero_enabled():
+            try:
+                run_mode = getattr(get_env_start_args(), "run_mode", None)
+            except Exception:
+                run_mode = None
+            if run_mode == "prefill":
+                effective_mtp_step = 0
+                logger.info(
+                    "Dedicated Prefill SWA ring mtp_step=%d -> 0 (%s=1): window=%d, page=%d",
+                    mtp_step,
+                    PREFILL_SWA_RING_MTP_ZERO_ENV,
+                    config.window_size,
+                    config.page_token_size,
+                )
+        self.mtp_step = effective_mtp_step
         self._logical_to_storage_layer = {layer: index for index, layer in enumerate(config.logical_layer_ids)}
         page_tokens = config.page_token_size
-        self.swa_capacity_tokens = (config.window_size + 2 * mtp_step + page_tokens - 1) // page_tokens * page_tokens
+        self.swa_capacity_tokens = (
+            (config.window_size + 2 * effective_mtp_step + page_tokens - 1) // page_tokens * page_tokens
+        )
         self.HOLD_REQUEST_ID = request_capacity - 1
         self.HOLD_SWA_SLOT = self.HOLD_REQUEST_ID * self.swa_capacity_tokens
         self.swa_buffer = torch.zeros(
@@ -258,6 +293,14 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
     # 四、DP：相同方案的快照及请求运行态复制
     # ========================================================================
 
+    @property
+    def uses_cpu_dp_big_page_copy(self) -> bool:
+        return (
+            _is_dp_cpu_copy_big_pages_enabled()
+            and self.big_pages_pool is not None
+            and self.big_pages_pool.buffer.device.type == "cpu"
+        )
+
     def copy_big_pages_from_dp(
         self,
         src_page_ids: list[int],
@@ -266,13 +309,20 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
     ) -> None:
         """复制已保存的大页，调用方保持槽位及 stream 依赖一致。"""
         assert self.config == remote_dp_bounded_state.config
-        if self.big_pages_pool is not None:
-            copy_bounded_att_tensors(
-                copies=[
-                    (remote_dp_bounded_state.big_pages_pool.buffer[src], self.big_pages_pool.buffer[dst])
-                    for src, dst in zip(src_page_ids, dst_page_ids)
-                ]
-            )
+        if self.big_pages_pool is None or not src_page_ids:
+            return
+        src_buf = remote_dp_bounded_state.big_pages_pool.buffer
+        dst_buf = self.big_pages_pool.buffer
+        if _is_dp_cpu_copy_big_pages_enabled() and src_buf.device.type == "cpu" and dst_buf.device.type == "cpu":
+            # Ensure prior entry NCCL barrier / GPU snapshot saves on current_stream are host-visible.
+            if torch.cuda.is_available():
+                torch.cuda.current_stream().synchronize()
+            for src, dst in zip(src_page_ids, dst_page_ids):
+                dst_buf[dst].copy_(src_buf[src])
+            return
+        copy_bounded_att_tensors(
+            copies=[(src_buf[src], dst_buf[dst]) for src, dst in zip(src_page_ids, dst_page_ids)]
+        )
 
     def copy_runtime_state_from_dp(
         self,
@@ -282,9 +332,12 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
     ) -> None:
         """直接复制相同配置和 MTP 容量的物理 ring，不创建快照。"""
         assert self.config == remote_dp_bounded_state.config and self.mtp_step == remote_dp_bounded_state.mtp_step
+        layers = self.config.effective_checkpoint_layer_count
+        if layers <= 0 or not src_req_indices:
+            return
         copy_bounded_att_tensors(
             copies=[
-                (remote_dp_bounded_state.swa_buffer[:, src], self.swa_buffer[:, dst])
+                (remote_dp_bounded_state.swa_buffer[:layers, src], self.swa_buffer[:layers, dst])
                 for src, dst in zip(src_req_indices, dst_req_indices)
             ]
         )

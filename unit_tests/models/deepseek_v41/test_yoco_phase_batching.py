@@ -130,11 +130,11 @@ class TestYoCoPhaseBatching(unittest.TestCase):
             )
         )
 
-        # Active on DP=8 Prefill with defaults: max_encoder_streak=1, min_encoder_ranks=8
+        # Active on DP=8 Prefill with tuned defaults: max_encoder_streak=3, min_encoder_ranks=7
         batcher = create_yoco_phase_batcher(self._make_backend_stub())
         self.assertIsNotNone(batcher)
-        self.assertEqual(batcher.max_encoder_streak, 1)
-        self.assertEqual(batcher.min_encoder_ranks, 8)
+        self.assertEqual(batcher.max_encoder_streak, 3)
+        self.assertEqual(batcher.min_encoder_ranks, 7)
 
         # Custom env overrides & validation
         os.environ[YOCO_PHASE_MAX_ENCODER_STREAK_ENV] = "2"

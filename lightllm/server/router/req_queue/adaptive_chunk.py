@@ -43,8 +43,8 @@ class AdaptiveChunkConfig:
     """Parameters for quadratic budget-based adaptive prefill chunking."""
 
     # Relative quadratic attention/indexer cost per 100K cached prefix tokens.
-    # At 0.40, c=0 -> 1.0x linear, c=250K -> ~2.0x, c=500K -> ~3.0x.
-    quad_cost_per_100k: float = 0.40
+    # Calibrated for sparse DeepSeek-V4.1 (C2/C4): at 0.10, c=0 -> 1.0x, c=500K -> ~1.5x, c=960K -> ~1.96x.
+    quad_cost_per_100k: float = 0.10
     # Optional explicit per-step budget in token-equivalent units; None derives from chunked_prefill_size at c=0.
     step_budget_tokens: Optional[float] = None
     # Minimum chunk size (tokens) when shrinking a long-context request.
@@ -57,7 +57,7 @@ class AdaptiveChunkConfig:
         budget_env = os.getenv("LIGHTLLM_ADAPTIVE_CHUNK_BUDGET_TOKENS")
         step_budget = float(budget_env) if budget_env else None
         return cls(
-            quad_cost_per_100k=max(0.0, _read_env_float("LIGHTLLM_ADAPTIVE_CHUNK_QUAD_PER_100K", 0.40)),
+            quad_cost_per_100k=max(0.0, _read_env_float("LIGHTLLM_ADAPTIVE_CHUNK_QUAD_PER_100K", 0.10)),
             step_budget_tokens=step_budget,
             min_chunk_tokens=max(1, _read_env_int("LIGHTLLM_ADAPTIVE_CHUNK_MIN_TOKENS", 256)),
             max_safe_q_rows=_read_env_int("LIGHTLLM_ADAPTIVE_CHUNK_MAX_SAFE_ROWS", SM90_FLASHMLA_MAX_SAFE_Q_ROWS),

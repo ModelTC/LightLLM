@@ -1,3 +1,4 @@
+import os
 import torch
 import triton
 from contextlib import contextmanager
@@ -360,7 +361,6 @@ def chunked_expanded_moe_forward(
         and not group32
         and not mxfp8_deepgemm
         and expert_ends is not None
-        and all_tokens <= 65536
         and is_sm90_gpu()
         and HAS_DEEPGEMM
         and (
@@ -369,7 +369,12 @@ def chunked_expanded_moe_forward(
         )
     )
     if use_b128_psum:
-        max_chunk_rows = all_tokens
+        raw_psum_chunk = os.getenv("LIGHTLLM_B128_PSUM_MAX_CHUNK_ROWS", "").strip()
+        psum_limit = 65536 if not raw_psum_chunk else int(raw_psum_chunk)
+        if psum_limit < alignment:
+            psum_limit = alignment
+        psum_limit = (psum_limit // alignment) * alignment
+        max_chunk_rows = min(all_tokens, psum_limit)
 
     m_indices = None
     if humming_gemms is None and not group32 and not use_b128_psum:
@@ -464,13 +469,19 @@ def chunked_expanded_moe_forward(
                 chunk_ends = (expert_ends - chunk_start).clamp(0, chunk_rows).to(torch.int32)
                 expanded_grouped_fp8_gemm(chunk_x, (w1, w1_scale), gemm_out_a, chunk_ends, alignment)
             elif use_b128_psum:
+                chunk_ends = (
+                    expert_ends
+                    if (chunk_start == 0 and chunk_end == all_tokens)
+                    else (expert_ends - chunk_start).clamp(0, chunk_rows).to(torch.int32)
+                )
+                chunk_expected_m = max(1, min(chunk_rows, expected_m_psum))
                 deepgemm_grouped_fp8_nt_contiguous(
                     chunk_x,
                     (w1, w1_scale),
                     gemm_out_a,
-                    expert_ends,
+                    chunk_ends,
                     use_psum_layout=True,
-                    expected_m_for_psum_layout=expected_m_psum,
+                    expected_m_for_psum_layout=chunk_expected_m,
                 )
             else:
                 deepgemm_grouped_fp8_nt_contiguous(
@@ -541,9 +552,9 @@ def chunked_expanded_moe_forward(
                     (qsilu_out, qsilu_out_scale),
                     (w2, w2_scale),
                     gemm_out_b,
-                    expert_ends,
+                    chunk_ends,
                     use_psum_layout=True,
-                    expected_m_for_psum_layout=expected_m_psum,
+                    expected_m_for_psum_layout=chunk_expected_m,
                 )
             else:
                 deepgemm_grouped_fp8_nt_contiguous(

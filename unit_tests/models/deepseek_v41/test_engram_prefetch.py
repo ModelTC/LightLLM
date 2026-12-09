@@ -12,7 +12,7 @@ from lightllm.models.deepseek_v41.model import DeepseekV41TpPartModel
 
 def test_get_engram_prefill_prefetch_max_rows_defaults_and_validation(monkeypatch):
     monkeypatch.delenv("LIGHTLLM_ENGRAM_PREFILL_PREFETCH_MAX_ROWS", raising=False)
-    assert engram_module.get_engram_prefill_prefetch_max_rows() == 8192
+    assert engram_module.get_engram_prefill_prefetch_max_rows() == 16384
 
     monkeypatch.setenv("LIGHTLLM_ENGRAM_PREFILL_PREFETCH_MAX_ROWS", "4096")
     assert engram_module.get_engram_prefill_prefetch_max_rows() == 4096

@@ -1,5 +1,6 @@
 """V4.1 conditional memory, following DeepSeek's MIT-licensed inference/engram.py."""
 
+import ctypes
 import math
 import mmap
 import os
@@ -15,12 +16,16 @@ from lightllm.common.basemodel.layer_weights.meta_weights.base_weight import Bas
 from lightllm.distributed.communication_op import all_reduce
 from lightllm.utils.cuda_host_memory import register_cpu_tensor_storage
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.dist_utils import get_dp_size
-from lightllm.utils.shm_utils import create_or_link_shm
+from lightllm.utils.dist_utils import get_current_device_id, get_dp_size, get_node_world_size
+from lightllm.utils.shm_utils import create_or_link_shm, get_service_shm_name
 
 logger = init_logger(__name__)
 ENGRAM_PREFILL_CHUNK_ROWS = 2048
-ENGRAM_PREFILL_PREFETCH_MAX_ROWS = 8192
+ENGRAM_PREFILL_PREFETCH_MAX_ROWS = 16384
+ENGRAM_GATHER_MAX_CTAS = 16
+ENGRAM_NUMA_MIN_FREE_GIB = 420.0
+_MPOL_BIND = 2
+_SYS_MBIND_BY_ARCH = {"x86_64": 237, "aarch64": 235}
 
 
 def get_engram_prefill_prefetch_max_rows() -> int:
@@ -31,6 +36,157 @@ def get_engram_prefill_prefetch_max_rows() -> int:
     if value < 0:
         raise ValueError(f"LIGHTLLM_ENGRAM_PREFILL_PREFETCH_MAX_ROWS must be >= 0, got {raw!r}")
     return value
+
+
+def get_engram_gather_max_ctas() -> int:
+    raw = os.getenv("LIGHTLLM_ENGRAM_GATHER_MAX_CTAS", "").strip()
+    if not raw:
+        return ENGRAM_GATHER_MAX_CTAS
+    value = int(raw)
+    if value < 0:
+        raise ValueError(f"LIGHTLLM_ENGRAM_GATHER_MAX_CTAS must be >= 0, got {raw!r}")
+    return value
+
+
+def _is_engram_numa_local_shm_enabled() -> bool:
+    raw = os.getenv("LIGHTLLM_ENGRAM_NUMA_LOCAL_SHM", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _get_engram_numa_min_free_bytes() -> int:
+    raw = os.getenv("LIGHTLLM_ENGRAM_NUMA_MIN_FREE_GIB", "").strip()
+    gib = ENGRAM_NUMA_MIN_FREE_GIB if not raw else float(raw)
+    if gib < 0.0:
+        raise ValueError(f"LIGHTLLM_ENGRAM_NUMA_MIN_FREE_GIB must be >= 0, got {raw!r}")
+    return int(gib * (1024 ** 3))
+
+
+def _get_online_numa_nodes() -> list[int]:
+    try:
+        with open("/sys/devices/system/node/online", "r", encoding="utf-8") as f:
+            spec = f.read().strip()
+    except OSError:
+        return []
+    nodes: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            nodes.extend(range(int(lo), int(hi) + 1))
+        else:
+            nodes.append(int(part))
+    return sorted(set(nodes))
+
+
+def _detect_local_gpu_numa_node() -> int | None:
+    override = os.getenv("LIGHTLLM_ENGRAM_NUMA_NODE", "").strip()
+    if override:
+        val = int(override)
+        if val < 0:
+            raise ValueError(f"LIGHTLLM_ENGRAM_NUMA_NODE must be >= 0, got {override!r}")
+        return val
+    nodes = _get_online_numa_nodes()
+    # Restrict NUMA-local Engram replicas strictly to 2-socket hosts so 4+ socket machines
+    # do not silently allocate 4x+ copies of the 188.8 GiB tables.
+    if len(nodes) != 2:
+        return None
+    try:
+        device_id = int(get_current_device_id())
+    except Exception:
+        device_id = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+    # Resolve physical GPU index through CUDA_VISIBLE_DEVICES when set.
+    phys_gpu = device_id
+    vis = os.getenv("CUDA_VISIBLE_DEVICES", "").strip()
+    if vis:
+        entries = [e.strip() for e in vis.split(",") if e.strip()]
+        if 0 <= device_id < len(entries) and entries[device_id].isdigit():
+            phys_gpu = int(entries[device_id])
+    # Try PCI sysfs lookup via pynvml if available.
+    try:
+        import pynvml  # type: ignore
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(phys_gpu)
+            pci_info = pynvml.nvmlDeviceGetPciInfo(handle)
+            bus_id = pci_info.busId.decode("utf-8") if isinstance(pci_info.busId, bytes) else str(pci_info.busId)
+            bus_id = bus_id.lower()
+            if len(bus_id) == 16 and bus_id.startswith("00000000:"):
+                bus_id = bus_id[4:]
+            with open(f"/sys/bus/pci/devices/{bus_id}/numa_node", "r", encoding="utf-8") as f:
+                numa = int(f.read().strip())
+            if numa in nodes:
+                return numa
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        pass
+    # Fallback: split node ranks evenly across online NUMA sockets (e.g. 0..3 -> numa0, 4..7 -> numa1).
+    try:
+        world = max(1, int(get_node_world_size()))
+    except Exception:
+        world = max(1, torch.cuda.device_count() if torch.cuda.is_available() else 1)
+    idx = min(len(nodes) - 1, (max(0, device_id) * len(nodes)) // max(1, world))
+    return nodes[idx]
+
+
+def _mbind_memory(addr: int, size: int, numa_node: int) -> bool:
+    sys_mbind = _SYS_MBIND_BY_ARCH.get(os.uname().machine)
+    if sys_mbind is None:
+        logger.warning("Unsupported architecture %s for Engram NUMA mbind", os.uname().machine)
+        return False
+    if numa_node < 0 or numa_node >= 64:
+        logger.warning("Engram NUMA node %d out of 64-node mbind range", numa_node)
+        return False
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    aligned_size = ((size + page_size - 1) // page_size) * page_size
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        nodemask = ctypes.c_ulong(1 << numa_node)
+        libc.syscall.restype = ctypes.c_long
+        ret = libc.syscall(
+            ctypes.c_long(sys_mbind),
+            ctypes.c_void_p(addr),
+            ctypes.c_ulong(aligned_size),
+            ctypes.c_int(_MPOL_BIND),
+            ctypes.byref(nodemask),
+            ctypes.c_ulong(ctypes.sizeof(nodemask) * 8 + 1),
+            ctypes.c_uint(0),
+        )
+        if ret != 0:
+            logger.warning(
+                "mbind(MPOL_BIND, node=%d) failed for Engram shm (errno=%d); falling back",
+                numa_node,
+                ctypes.get_errno(),
+            )
+            return False
+        return True
+    except Exception as exc:
+        logger.warning("mbind(MPOL_BIND, node=%d) failed for Engram shm: %s", numa_node, exc)
+        return False
+
+
+def _probe_mbind_supported(numa_node: int) -> bool:
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    probe = mmap.mmap(-1, page_size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    try:
+        buf_view = ctypes.c_char.from_buffer(probe)
+        addr = ctypes.addressof(buf_view)
+        ok = _mbind_memory(addr, page_size, numa_node)
+        del buf_view
+        return ok
+    finally:
+        probe.close()
+
+
+def _get_shm_free_bytes(path: str = "/dev/shm") -> int:
+    try:
+        st = os.statvfs(path)
+        return int(st.f_bavail) * int(st.f_frsize)
+    except OSError:
+        return 0
 
 
 def _build_compressed_token_id_map(tokenizer):
@@ -283,28 +439,36 @@ def _lookup_fp8_embedding_shard_kernel(
     fp8_weights,
     e8m0_scale_exponents,
     output_embeddings,
+    total_rows,
     SHARD_ROW_START: tl.constexpr,
     SHARD_ROW_END: tl.constexpr,
     EMBEDDING_DIM: tl.constexpr,
     BLOCK_EMBEDDING: tl.constexpr,
 ):
-    output_row = tl.program_id(0)
-    embedding_row_id = tl.load(embedding_row_ids + output_row)
-    row_in_shard = (embedding_row_id >= SHARD_ROW_START) & (embedding_row_id < SHARD_ROW_END)
-    shard_row = embedding_row_id - SHARD_ROW_START
+    pid = tl.program_id(0).to(tl.int64)
+    num_pids = tl.num_programs(0).to(tl.int64)
+    total_rows_i64 = tl.cast(total_rows, tl.int64)
     embedding_column = tl.arange(0, BLOCK_EMBEDDING)
     valid_column = embedding_column < EMBEDDING_DIM
-    fp8_value = tl.load(
-        fp8_weights + shard_row * EMBEDDING_DIM + embedding_column, row_in_shard & valid_column, 0.0
-    ).to(tl.float32)
-    # Each E8M0 scale covers 32 consecutive embedding values.
-    scale_exponent = tl.load(
-        e8m0_scale_exponents + shard_row * (EMBEDDING_DIM // 32) + embedding_column // 32,
-        row_in_shard & valid_column,
-        0,
-    ).to(tl.uint32)
-    scale = (scale_exponent << 23).to(tl.float32, bitcast=True)
-    tl.store(output_embeddings + output_row * EMBEDDING_DIM + embedding_column, fp8_value * scale, valid_column)
+    scale_col = embedding_column // 32
+    scale_stride: tl.constexpr = EMBEDDING_DIM // 32
+    for output_row in range(pid, total_rows_i64, num_pids):
+        embedding_row_id = tl.load(embedding_row_ids + output_row)
+        row_in_shard = (embedding_row_id >= SHARD_ROW_START) & (embedding_row_id < SHARD_ROW_END)
+        shard_row = embedding_row_id - SHARD_ROW_START
+        fp8_value = tl.load(
+            fp8_weights + shard_row * EMBEDDING_DIM + embedding_column,
+            row_in_shard & valid_column,
+            0.0,
+        ).to(tl.float32)
+        # Each E8M0 scale covers 32 consecutive embedding values.
+        scale_exponent = tl.load(
+            e8m0_scale_exponents + shard_row * scale_stride + scale_col,
+            row_in_shard & valid_column,
+            0,
+        ).to(tl.uint32)
+        scale = (scale_exponent << 23).to(tl.float32, bitcast=True)
+        tl.store(output_embeddings + output_row * EMBEDDING_DIM + embedding_column, fp8_value * scale, valid_column)
 
 
 class EngramEmbeddingWeight(BaseWeightTpl):
@@ -317,7 +481,54 @@ class EngramEmbeddingWeight(BaseWeightTpl):
         self._shard_row_capacity = (num_embeddings + self.tp_world_size_ - 1) // self.tp_world_size_
         self._shard_row_start = self.tp_rank_ * self._shard_row_capacity
         self._shard_row_end = min(num_embeddings, self._shard_row_start + self._shard_row_capacity)
+        self._numa_node: int | None = None
         self._create_weight()
+
+    def _resolve_dp_shm_target(self, table_bytes: int) -> tuple[str, int | None]:
+        base_name = f"{self.weight_prefix}_tp{self.tp_rank_}"
+        if not _is_engram_numa_local_shm_enabled():
+            return base_name, None
+        numa_node = _detect_local_gpu_numa_node()
+        if numa_node is None:
+            logger.info("Engram NUMA-local shm skipped for %s (single NUMA socket)", base_name)
+            return base_name, None
+        numa_name = f"{base_name}_numa{numa_node}"
+        phys_base = get_service_shm_name(base_name)
+        phys_numa = get_service_shm_name(numa_name)
+        min_free_bytes = _get_engram_numa_min_free_bytes()
+        existing_numa = os.path.exists(f"/dev/shm/{phys_numa}")
+        existing_base = os.path.exists(f"/dev/shm/{phys_base}")
+        if existing_base and not existing_numa:
+            logger.info("Engram NUMA-local shm falling back to existing shared %s", base_name)
+            return base_name, None
+        if not existing_numa:
+            # Account for total new replica bytes (up to 2 replicas across the 2 sockets) in addition
+            # to the configured /dev/shm free-space floor.
+            online_nodes = _get_online_numa_nodes()
+            existing_socket_replicas = sum(
+                1
+                for n in (online_nodes if len(online_nodes) == 2 else (numa_node,))
+                if os.path.exists(f"/dev/shm/{get_service_shm_name(f'{base_name}_numa{n}')}")
+            )
+            remaining_replicas = max(1, (2 if len(online_nodes) == 2 else 1) - existing_socket_replicas)
+            required_bytes = max(min_free_bytes, remaining_replicas * (table_bytes + 2))
+            free_bytes = _get_shm_free_bytes("/dev/shm")
+            if free_bytes < required_bytes:
+                logger.warning(
+                    "Engram NUMA-local shm skipped for %s: /dev/shm free %.1f GiB < %.1f GiB required",
+                    base_name,
+                    free_bytes / (1024 ** 3),
+                    required_bytes / (1024 ** 3),
+                )
+                return base_name, None
+        if not _probe_mbind_supported(numa_node):
+            logger.warning(
+                "Engram NUMA-local shm skipped for %s: mbind(MPOL_BIND, node=%d) unavailable",
+                base_name,
+                numa_node,
+            )
+            return base_name, None
+        return numa_name, numa_node
 
     def _create_weight(self):
         weight_bytes = self._shard_row_capacity * self.embedding_dim
@@ -328,10 +539,48 @@ class EngramEmbeddingWeight(BaseWeightTpl):
         )
         table_bytes = weight_bytes + scale_bytes
         self._host_shm = None
+        self._numa_node = None
         if get_dp_size() > 1:
-            # DP ranks on this node read the same TP shard; pin one physical table per node.
-            self._host_shm = create_or_link_shm(f"{self.weight_prefix}_tp{self.tp_rank_}", table_bytes + 2)
-            self._host_mapping = self._host_shm._mmap
+            # Hold a node-wide allocation lock across decision, shm creation, and mbind so concurrent
+            # ranks never race on /dev/shm free space or create an extra fallback replica.
+            base_name = f"{self.weight_prefix}_tp{self.tp_rank_}"
+            phys_base = get_service_shm_name(base_name)
+            with FileLock(f"/tmp/{phys_base}.numa.alloc.lock"):
+                shm_name, bind_numa_node = self._resolve_dp_shm_target(table_bytes)
+                phys_target = get_service_shm_name(shm_name)
+                created_new_numa = bind_numa_node is not None and not os.path.exists(f"/dev/shm/{phys_target}")
+                self._host_shm = create_or_link_shm(shm_name, table_bytes + 2)
+                self._host_mapping = self._host_shm._mmap
+                if bind_numa_node is not None:
+                    # Bind virtual address range to the local NUMA socket BEFORE first-touch writes.
+                    buf_view = ctypes.c_char.from_buffer(self._host_mapping)
+                    addr = ctypes.addressof(buf_view)
+                    bound = _mbind_memory(addr, table_bytes + 2, bind_numa_node)
+                    del buf_view
+                    if bound:
+                        self._numa_node = bind_numa_node
+                        logger.info(
+                            "Bound Engram shm %s (%.2f GiB) to NUMA node %d",
+                            shm_name,
+                            table_bytes / 2**30,
+                            bind_numa_node,
+                        )
+                    elif created_new_numa:
+                        # Unlink the newly created unbound NUMA shm and fall back to base shared table.
+                        logger.warning(
+                            "mbind failed on newly created %s; unlinking and falling back to %s",
+                            shm_name,
+                            base_name,
+                        )
+                        try:
+                            self._host_shm.close()
+                        finally:
+                            try:
+                                self._host_shm.unlink()
+                            except FileNotFoundError:
+                                pass
+                        self._host_shm = create_or_link_shm(base_name, table_bytes + 2)
+                        self._host_mapping = self._host_shm._mmap
             self._loaded_components = np.ndarray((2,), dtype=np.uint8, buffer=self._host_mapping, offset=table_bytes)
             self._load_lock = FileLock(f"/tmp/{self._host_shm.name}.load.lock")
         else:
@@ -377,11 +626,17 @@ class EngramEmbeddingWeight(BaseWeightTpl):
         embeddings = torch.empty(
             (*embedding_row_ids.shape, self.embedding_dim), dtype=torch.bfloat16, device=embedding_row_ids.device
         )
-        _lookup_fp8_embedding_shard_kernel[(embedding_row_ids.numel(),)](
+        total_rows = embedding_row_ids.numel()
+        if total_rows == 0:
+            return embeddings
+        max_ctas = get_engram_gather_max_ctas()
+        grid_ctas = min(total_rows, max_ctas) if max_ctas > 0 else total_rows
+        _lookup_fp8_embedding_shard_kernel[(grid_ctas,)](
             embedding_row_ids,
             self._host_fp8_weights,
             self._host_e8m0_scales.view(torch.uint8),
             embeddings,
+            total_rows,
             self._shard_row_start,
             self._shard_row_end,
             self.embedding_dim,

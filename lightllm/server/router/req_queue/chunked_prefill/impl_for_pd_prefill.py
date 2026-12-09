@@ -1,7 +1,13 @@
+import os
 import uuid
 from typing import Tuple
 from ...batch import Batch, Req
 from lightllm.server.router.req_queue.base_queue import BaseQueue
+from lightllm.server.router.req_queue.dp_base_queue import (
+    estimate_req_remaining_runnable_tokens,
+    get_dp_late_binding_token_cap,
+    is_dp_late_binding_enabled,
+)
 from lightllm.utils.log_utils import init_logger
 
 
@@ -14,6 +20,10 @@ class PDPrefillQueue(BaseQueue):
     def __init__(self, args, router, dp_index, dp_size_in_node) -> None:
         super().__init__(args, router, dp_index, dp_size_in_node)
         self._bypassed_request_id = None
+        self._late_binding_enabled = (
+            is_dp_late_binding_enabled() and self.dp_size_in_node > 1 and getattr(args, "run_mode", None) == "prefill"
+        )
+        self._late_binding_token_cap = get_dp_late_binding_token_cap(args) if self._late_binding_enabled else 0
         logger.info(
             "PD prefill requests normally generate only one output token; "
             "estimate peak KV usage by summing each request's a_len + b_len, "
@@ -68,26 +78,55 @@ class PDPrefillQueue(BaseQueue):
 
         estimated_peak_token_num = self._caclu_batch_estimated_peak_token_num(current_batch)
         batch_req_num = exist_req_num
+        late_binding_enabled = getattr(self, "_late_binding_enabled", False)
+        late_binding_token_cap = getattr(self, "_late_binding_token_cap", 0)
+        admitted_runnable_tokens = 0
+        if late_binding_enabled and current_batch is not None:
+            for req in current_batch.reqs:
+                if req.sample_params.suggested_dp_index == self.dp_index:
+                    admitted_runnable_tokens += estimate_req_remaining_runnable_tokens(req)
 
         can_run_list = []
 
         waiting_queue = self.waiting_req_list
 
         for req in waiting_queue:
+            same_group_as_prev = (
+                bool(can_run_list)
+                and getattr(req, "group_req_id", None) is not None
+                and getattr(req, "group_req_id", None) == getattr(can_run_list[-1], "group_req_id", None)
+            )
+            if (
+                late_binding_enabled
+                and not same_group_as_prev
+                and not req.sample_params.high_priority_request
+                and (exist_req_num > 0 or len(can_run_list) > 0)
+                and admitted_runnable_tokens >= late_binding_token_cap
+            ):
+                break
             ok_insert, next_peak, next_count = self._can_add_new_req(
                 req=req, estimated_peak_token_num=estimated_peak_token_num, batch_req_num=batch_req_num
             )
             if not ok_insert:
                 break
             estimated_peak_token_num, batch_req_num = next_peak, next_count
+            if late_binding_enabled:
+                admitted_runnable_tokens += estimate_req_remaining_runnable_tokens(req)
             can_run_list.append(req)
 
         first_waiting = len(can_run_list)
+        effective_strategy = os.getenv("LIGHTLLM_PREFILL_QUEUE_STRATEGY", "").strip() or self.args.prefill_queue_strategy
+        late_binding_capped = (
+            late_binding_enabled
+            and (exist_req_num > 0 or len(can_run_list) > 0)
+            and admitted_runnable_tokens >= late_binding_token_cap
+        )
         if (
             first_waiting < len(waiting_queue)
             and batch_req_num < self.running_max_req_size
+            and not late_binding_capped
             and self.args.enable_cpu_cache
-            and self.args.prefill_queue_strategy in ("hrrn_resume", "adaptive_hrrn")
+            and effective_strategy in ("hrrn_resume", "adaptive_hrrn", "sla_srpt", "adaptive_sla_srpt")
             and not self.args.diverse_mode
         ):
             blocked = waiting_queue[first_waiting]

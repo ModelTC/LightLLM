@@ -53,12 +53,17 @@ def transfer_packed_pages(
     # 阶段一：准备索引，不预选或复制 payload。
     # token_indices[i] 是第 i 个 token 的 GPU 物理槽位，直接使用传入的 dtype 和 stride。
     # 跨 GPU 的 KV 由传输进程通过现有 IPC peer 映射导入当前设备，kernel 沿当前流访问。
-    # page_ids[j] 是第 j 个逻辑页对应的外部物理页 ID，允许不连续、不递增。
-    # CPU/PD、单页/多页统一通过 pinned 索引异步提交到 GPU，临时显存只与页数有关。
-    page_ids = torch.tensor(data=page_indices, dtype=torch.int64, pin_memory=True).to(
-        device=torch.cuda.current_device(),
-        non_blocking=True,
-    )
+    # 单页无 ready 标记（PD NIXL 传输全部走此路径）直接以标量 single_page_id 传入，
+    # 避免每页一次 cudaHostAlloc + H2D 拷贝。
+    use_single_page_scalar = len(page_indices) == 1 and not (write and page_readies is not None)
+    single_page_id = int(page_indices[0]) if use_single_page_scalar else 0
+    if use_single_page_scalar:
+        page_ids = token_indices
+    else:
+        page_ids = torch.tensor(data=page_indices, dtype=torch.int64, pin_memory=True).to(
+            device=torch.cuda.current_device(),
+            non_blocking=True,
+        )
 
     # ready 标记按逻辑页排列，保留完整 token/page 索引，避免跳过中间页后错位。
     # 本 State 的全部字段共享此 Tensor；PD 和读回路径不需要 ready 标记。
@@ -130,6 +135,8 @@ def transfer_packed_pages(
             PAGE_IDS=page_ids,
             PAGE_READIES=page_readies_tensor,
             HAS_PAGE_READIES=page_readies_tensor is not None,
+            SINGLE_PAGE=use_single_page_scalar,
+            single_page_id=single_page_id,
             token_count=token_count,
             element_count=elements,
             LOCAL_STRIDES=local.stride(),
@@ -150,7 +157,7 @@ def transfer_packed_pages(
 # ========================================================================
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["single_page_id", "token_count", "element_count"])
 def _copy_packed_pages(
     # 数据指针：一次处理一个字段；调用方已应用 TP 切片，两侧 dtype 相同。
     LOCAL,  # GPU 视图：[layer, token_slot, head, dim]。
@@ -160,6 +167,7 @@ def _copy_packed_pages(
     PAGE_IDS,  # GPU 页索引 Tensor，PAGE_IDS[token // PAGE_TOKENS] 给出外部物理页 ID。
     PAGE_READIES,  # 可选的 GPU bool 数组；True 表示该逻辑页已就绪，禁止覆盖。
     # 本次搬运范围：只覆盖有效 token，不包含尾页空余位置。
+    single_page_id,  # SINGLE_PAGE=True 时的标量外部页 ID。
     token_count,  # 本次有效 token 数；调用方保证大于 0。
     element_count,  # layer 数 × token_count × HEADS × WIDTH，单位为转换后的搬运单元。
     # 编译期寻址配置：stride 的单位是元素数，不是字节数。
@@ -172,6 +180,7 @@ def _copy_packed_pages(
     # 编译期搬运配置。
     ELEMENT_BYTES: tl.constexpr,  # 单个元素字节数，用于选择同宽整数指针。
     HAS_PAGE_READIES: tl.constexpr,  # 无 ready 标记时编译掉检查，保持 PD/读回路径。
+    SINGLE_PAGE: tl.constexpr,  # True：单页标量直传，免除 pinned 索引分配与 H2D。
     WRITE: tl.constexpr,  # True：KV→外部页；False：外部页→KV。
     BLOCK: tl.constexpr,  # 每个 program 每轮处理的搬运单元数。
     NUM_STAGES: tl.constexpr,  # tl.range 的循环流水深度，不是 launch 的同名选项。
@@ -220,7 +229,10 @@ def _copy_packed_pages(
             head = offsets // WIDTH % HEADS
             storage_layer_index = offsets // (WIDTH * HEADS * token_count)
             slot = tl.load(pointer=TOKEN_IDS + token * TOKEN_STRIDE, mask=valid, other=0).to(dtype=tl.int64)
-            page = tl.load(pointer=PAGE_IDS + token // PAGE_TOKENS, mask=valid, other=0).to(dtype=tl.int64)
+            if SINGLE_PAGE:
+                page = tl.cast(input=single_page_id, dtype=tl.int64)
+            else:
+                page = tl.load(pointer=PAGE_IDS + token // PAGE_TOKENS, mask=valid, other=0).to(dtype=tl.int64)
 
             # 阶段四：按各轴真实 stride 计算元素偏移，兼容 TP 切片及轴顺序调整后的视图。
             # EXTERNAL 已指向当前字段在联合页中的起点；这里无需再次加 region.byte_start。

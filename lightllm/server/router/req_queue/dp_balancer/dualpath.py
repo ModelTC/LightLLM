@@ -141,13 +141,28 @@ class DpTieredCacheAwareConfig(DpCacheAwareConfig):
     allow_idle_short_lane_borrow: bool = False
 
     @classmethod
-    def from_env(cls) -> "DpTieredCacheAwareConfig":
+    def from_env(cls, args=None) -> "DpTieredCacheAwareConfig":
+        import os
         from .cache_aware import _read_bool_env
 
         defaults = cls()
+        raw_chunk_budget = os.getenv("LIGHTLLM_DP_TIERED_NEXT_STEP_CHUNK_BUDGET", "").strip()
+        if raw_chunk_budget:
+            next_step_chunk_budget = int(raw_chunk_budget)
+            if next_step_chunk_budget <= 0:
+                raise ValueError(
+                    f"LIGHTLLM_DP_TIERED_NEXT_STEP_CHUNK_BUDGET must be > 0, got {raw_chunk_budget!r}"
+                )
+        elif args is not None and getattr(args, "chunked_prefill_size", None):
+            next_step_chunk_budget = max(1, int(args.chunked_prefill_size))
+        elif args is not None and getattr(args, "batch_max_tokens", None):
+            next_step_chunk_budget = max(1, int(args.batch_max_tokens))
+        else:
+            next_step_chunk_budget = defaults.next_step_chunk_budget
         return cls(
             cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, defaults.cache_threshold),
             balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, defaults.balance_rel_threshold),
+            next_step_chunk_budget=next_step_chunk_budget,
             allow_idle_short_lane_borrow=_read_bool_env(
                 "LIGHTLLM_DP_TIERED_IDLE_SHORT_BORROW", defaults.allow_idle_short_lane_borrow
             ),
@@ -163,8 +178,11 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
         inner_queues: List[BaseQueue],
         run_mode: str,
         config: Optional[DpTieredCacheAwareConfig] = None,
+        args=None,
     ) -> None:
-        self.tiered_config = config or DpTieredCacheAwareConfig.from_env()
+        if args is None and inner_queues:
+            args = getattr(inner_queues[0], "args", None)
+        self.tiered_config = config or DpTieredCacheAwareConfig.from_env(args=args)
         super().__init__(dp_size_in_node, inner_queues, run_mode=run_mode, config=self.tiered_config)
         self.decode_dualpath = DpDualPathBalancer(dp_size_in_node, inner_queues)
         # Reserve ~1/6 of local DP ranks (at least 1 when dp >= 2, e.g., rank 0 on DP8)
@@ -172,7 +190,14 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
         self.short_reserved_count = max(1, dp_size_in_node // 6) if dp_size_in_node >= 2 else 0
         self.short_reserved_ranks = frozenset(range(self.short_reserved_count))
 
-    def assign_reqs_to_dp(self, current_batch: Batch, reqs_waiting_for_dp_index: List[List[Req]]) -> None:
+    def assign_reqs_to_dp(
+        self,
+        current_batch: Batch,
+        reqs_waiting_for_dp_index: List[List[Req]],
+        *,
+        eligible_dp_ranks: Optional[List[int]] = None,
+        extra_pending_short_groups: int = 0,
+    ) -> None:
         if not reqs_waiting_for_dp_index:
             return
         if self.run_mode == "decode":
@@ -180,7 +205,13 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
             return
 
         cfg = self.tiered_config
-        all_dp_indexes = list(range(self.dp_size_in_node))
+        all_dp_indexes = (
+            [dp for dp in eligible_dp_ranks if 0 <= dp < self.dp_size_in_node]
+            if eligible_dp_ranks is not None
+            else list(range(self.dp_size_in_node))
+        )
+        if not all_dp_indexes:
+            all_dp_indexes = list(range(self.dp_size_in_node))
 
         chunk_budget = max(1, int(cfg.next_step_chunk_budget))
         total_load_per_dp = [
@@ -222,7 +253,7 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                 if rem > cfg.long_req_token_threshold:
                     long_reqs_per_dp[dp_index] += 1
 
-        pending_short_groups = sum(
+        pending_short_groups = max(0, int(extra_pending_short_groups)) + sum(
             1 for grp in reqs_waiting_for_dp_index if max(1, grp[0].input_len) <= cfg.sla_short_max_tokens
         )
 
@@ -260,7 +291,7 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
 
             non_reserved_saturated = all(
                 next_step_runnable_per_dp[dp] >= chunk_budget
-                for dp in dp_indexes
+                for dp in range(self.dp_size_in_node)
                 if dp not in self.short_reserved_ranks
             )
             can_borrow_idle_short_lane = (
@@ -276,11 +307,14 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                 is_cache_hit = cache_dp_index is not None and dp == cache_dp_index
                 work = float(eff_cache_load if is_cache_hit else group_load)
                 projected = float(total_load_per_dp[dp]) + work
+                # Allow clean Rank-0 borrow whenever Rank 0 is under-filled on the next chunk step
+                # and holds no long request yet, so Rank 0 does not idle when non-reserved ranks
+                # are saturated while still yielding at the next chunk quantum when a short arrives.
                 is_idle_short_borrow = (
                     can_borrow_idle_short_lane
                     and dp in self.short_reserved_ranks
-                    and total_load_per_dp[dp] == 0
-                    and req_count_per_dp[dp] == 0
+                    and next_step_runnable_per_dp[dp] < chunk_budget
+                    and long_reqs_per_dp[dp] == 0
                 )
 
                 if prompt_tokens < cfg.short_tier_max_tokens:

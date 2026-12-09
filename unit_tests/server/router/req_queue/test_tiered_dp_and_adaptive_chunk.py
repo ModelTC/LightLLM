@@ -133,18 +133,31 @@ class TestTieredDPAndAdaptiveChunk(unittest.TestCase):
 
     def test_adaptive_chunk_planner_quadratic_shrink_and_sm90_cap(self):
         # Hard cap at SM90_FLASHMLA_MAX_SAFE_Q_ROWS (11,520) even if batch_max_tokens=16384.
+        # Default sparse V4.1 calibration is quad_cost_per_100k=0.10 (c=500K -> ~1.5x -> ~5376).
         planner = AdaptiveChunkBudgetPlanner(chunked_prefill_size=8192, batch_max_tokens=16384, page_size=256)
         self.assertEqual(planner.max_batch_tokens, SM90_FLASHMLA_MAX_SAFE_Q_ROWS)
         self.assertEqual(planner.max_chunk_tokens, 8192)
+        self.assertAlmostEqual(planner.config.quad_cost_per_100k, 0.10)
 
-        # At c=0, full 8192 fits inside step_budget; at c=500K (~3x cost), q shrinks to ~2560 (256-aligned).
         q_c0 = planner.solve_max_q(prefix_len=0, remaining_budget=planner.step_budget, max_q=8192)
         q_c500k = planner.solve_max_q(prefix_len=500_000, remaining_budget=planner.step_budget, max_q=8192)
         self.assertEqual(q_c0, 8192)
         self.assertEqual(q_c500k % 256, 0)
-        self.assertGreaterEqual(q_c500k, 2048)
-        self.assertLessEqual(q_c500k, 3072)
+        self.assertGreaterEqual(q_c500k, 4608)
+        self.assertLessEqual(q_c500k, 5888)
         self.assertLessEqual(planner.chunk_cost(q_c500k, 500_000), planner.step_budget + 1e-6)
+
+        # Explicit 0.40 config still shrinks c=500K (~3x cost) to ~2560 (256-aligned).
+        planner_040 = AdaptiveChunkBudgetPlanner(
+            chunked_prefill_size=8192,
+            batch_max_tokens=16384,
+            page_size=256,
+            config=AdaptiveChunkConfig(quad_cost_per_100k=0.40),
+        )
+        q_c500k_040 = planner_040.solve_max_q(prefix_len=500_000, remaining_budget=planner_040.step_budget, max_q=8192)
+        self.assertEqual(q_c500k_040 % 256, 0)
+        self.assertGreaterEqual(q_c500k_040, 2048)
+        self.assertLessEqual(q_c500k_040, 3072)
 
         # Forward progress guaranteed even on extreme 960K prompt with tiny budget.
         fake_req = SimpleNamespace(

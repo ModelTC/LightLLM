@@ -1,11 +1,13 @@
 """V4.1 KV pair compression, packed KV cache writes, and sparse indexer selection."""
 
+import os
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_num_warps
+from lightllm.utils.envs_utils import get_env_start_args
 
 
 @triton.jit
@@ -507,6 +509,62 @@ def _paged_topk_transform(
     tl.store(LENGTHS + row, count)
 
 
+def _is_prefill_topk_enabled() -> bool:
+    raw = os.getenv("LIGHTLLM_INDEXER_USE_PREFILL_TOPK", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _should_use_prefill_topk(vllm_ops, num_rows: int, *, page_rows=None) -> bool:
+    if not _is_prefill_topk_enabled() or not hasattr(vllm_ops, "top_k_per_row_prefill"):
+        return False
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return False
+    try:
+        run_mode = getattr(get_env_start_args(), "run_mode", None)
+    except Exception:
+        run_mode = None
+    # Never route eager Decode (including MTP next_n>1 which sets page_rows or >128 rows) to prefill top-k.
+    if run_mode == "decode":
+        return False
+    if run_mode == "prefill":
+        return True
+    return page_rows is not None or num_rows > 128
+
+
+def _run_vllm_top_k_per_row(vllm_ops, logits, lengths, out_indices, topk: int, *, page_rows=None) -> None:
+    num_rows = logits.shape[0]
+    if num_rows == 0:
+        return
+    if _should_use_prefill_topk(vllm_ops, num_rows, page_rows=page_rows):
+        cu_seqlen_ke = (
+            lengths
+            if (lengths.dtype == torch.int32 and lengths.is_contiguous())
+            else lengths.to(dtype=torch.int32).contiguous()
+        )
+        cu_seqlen_ks = torch.zeros_like(cu_seqlen_ke)
+        vllm_ops.top_k_per_row_prefill(
+            logits,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            out_indices,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            topk,
+        )
+    else:
+        vllm_ops.top_k_per_row_decode(
+            logits,
+            1,
+            lengths,
+            out_indices,
+            num_rows,
+            logits.stride(0),
+            1,
+            topk,
+        )
+
+
 def select_indexer_candidates(logits, lengths, indices):
     from lightllm.utils.vllm_utils import vllm_ops
 
@@ -525,16 +583,7 @@ def select_indexer_candidates(logits, lengths, indices):
         topk,
         128,
     )
-    vllm_ops.top_k_per_row_decode(
-        scores,
-        1,
-        topk_lengths,
-        indices,
-        scores.shape[0],
-        scores.stride(0),
-        1,
-        topk,
-    )
+    _run_vllm_top_k_per_row(vllm_ops, scores, topk_lengths, indices, topk)
     _sort_candidates[(logits.shape[0],)](
         indices,
         lengths,
@@ -548,16 +597,8 @@ def select_paged_topk(logits, lengths, pages, slots, selected_lengths, candidate
 
     raw = torch.empty_like(slots)
     topk = slots.shape[1]
-    vllm_ops.top_k_per_row_decode(
-        logits,
-        1,
-        lengths if candidate_blocks is None else lengths.clamp_max(logits.shape[1]),
-        raw,
-        logits.shape[0],
-        logits.stride(0),
-        1,
-        topk,
-    )
+    effective_lengths = lengths if candidate_blocks is None else lengths.clamp_max(logits.shape[1])
+    _run_vllm_top_k_per_row(vllm_ops, logits, effective_lengths, raw, topk, page_rows=page_rows)
     _paged_topk_transform[(logits.shape[0],)](
         logits,
         raw,

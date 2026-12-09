@@ -226,3 +226,199 @@ class AdaptiveHRRNPrefillStrategy(HRRNResumePrefillStrategy):
                 page_size=page_size,
             )
         return self._chunk_planner
+
+
+class SLASRPTPrefillStrategy(PrefillQueueStrategy):
+    """4-tier deadline-aware SRPT prefill scheduler (opt-in via ``sla_srpt``).
+
+    Tiers for normal requests (negative ``infer_high_priority`` always stays strictly first):
+      - Tier 0 (Hard-deadline anti-180s-timeout): requests with ``wait + est_rem >= hard_deadline_s``
+        (default 80s), rate-limited to 1 promotion every ``hard_deadline_interval_batches`` batches
+        so monsters never hit the 180s PD timeout and never convoy-starve short requests.
+      - Tier 1 (Salvageable urgent S/M/L): ``0 <= slack < urgent_slack`` for S/M/L SLA buckets,
+        ordered by shortest remaining tokens (SRPT) to maximize SLA-passing completions.
+      - Tier 2 (Feasible S/M/L): ``slack >= urgent_slack``, ordered by SRPT.
+      - Tier 3 (Infeasible monsters): ``slack < 0``, ordered by shortest remaining tokens (preventing
+        convoy collapse while Tier 0 guarantees bounded tail completion).
+    """
+
+    def __init__(self, backend):
+        super().__init__(backend)
+        self.hard_deadline_s = _read_pos_float_env("LIGHTLLM_SLA_SRPT_HARD_DEADLINE_S", 80.0)
+        self.hard_deadline_interval_batches = _read_pos_float_env(
+            "LIGHTLLM_SLA_SRPT_HARD_DEADLINE_INTERVAL_BATCHES", 2.0
+        )
+        self.est_rank_tok_per_sec = _read_pos_float_env("LIGHTLLM_SLA_SRPT_RANK_TOK_PER_SEC", 18_000.0)
+        self.quad_cost_per_100k = _read_nonneg_float_env("LIGHTLLM_SLA_SRPT_QUAD_PER_100K", 0.10)
+        # SLA_v2 TTFT budgets (b_i), safety guards (g_i), and urgency slack thresholds (u_i).
+        self.short_max_tokens = 32_768
+        self.med_max_tokens = 131_072
+        self.short_budget_s = _read_pos_float_env("LIGHTLLM_SLA_SRPT_SHORT_BUDGET_S", 5.0)
+        self.med_budget_s = _read_pos_float_env("LIGHTLLM_SLA_SRPT_MED_BUDGET_S", 10.0)
+        self.long_budget_s = _read_pos_float_env("LIGHTLLM_SLA_SRPT_LONG_BUDGET_S", 30.0)
+        self.short_guard_s = _read_nonneg_float_env("LIGHTLLM_SLA_SRPT_SHORT_GUARD_S", 0.5)
+        self.med_guard_s = _read_nonneg_float_env("LIGHTLLM_SLA_SRPT_MED_GUARD_S", 1.0)
+        self.long_guard_s = _read_nonneg_float_env("LIGHTLLM_SLA_SRPT_LONG_GUARD_S", 2.0)
+        self.short_urgent_slack_s = _read_nonneg_float_env("LIGHTLLM_SLA_SRPT_SHORT_URGENT_SLACK_S", 1.5)
+        self.med_urgent_slack_s = _read_nonneg_float_env("LIGHTLLM_SLA_SRPT_MED_URGENT_SLACK_S", 2.5)
+        self.long_urgent_slack_s = _read_nonneg_float_env("LIGHTLLM_SLA_SRPT_LONG_URGENT_SLACK_S", 5.0)
+        self.next_hard_deadline_tokens = 0
+        # Track the last promoted hard-deadline req and its cur_kv_len so cooldown is only
+        # charged once the promoted req actually makes progress (not skipped by YoCo/coalesce).
+        self._pending_hard_deadline_req_id = None
+        self._pending_hard_deadline_kv_len = -1
+
+    def _sync_tp_now(self, now: float) -> float:
+        """Ensure TP peers inside the same DP replica observe an identical scheduling timestamp."""
+        dp_world_size = int(getattr(self.backend, "dp_world_size", 1) or 1)
+        if dp_world_size <= 1:
+            return now
+        try:
+            import torch
+            import torch.distributed as dist
+
+            if not dist.is_initialized():
+                return now
+            from lightllm.distributed.communication_op import dist_group_manager
+
+            sync_group = None
+            if len(dist_group_manager) > 0:
+                default_group = dist_group_manager.get_default_group()
+                sync_group = getattr(default_group, "device_group", None)
+            if sync_group is None:
+                sync_group = getattr(dist_group_manager, "dp_control_group", None)
+            if sync_group is None:
+                return now
+            backend_name = dist.get_backend(sync_group)
+            device = "cuda" if backend_name == "nccl" and torch.cuda.is_available() else "cpu"
+            ts = torch.tensor([now], dtype=torch.float64, device=device)
+            dist.all_reduce(ts, op=dist.ReduceOp.MAX, group=sync_group)
+            return float(ts.item())
+        except Exception:
+            return now
+
+    @staticmethod
+    def _get_arrival_monotonic_time(req: "InferReq", now: float) -> float:
+        if hasattr(req, "arrival_monotonic_time"):
+            return float(req.arrival_monotonic_time)
+        # Prefer the router's shared monotonic arrival timestamp so router late-binding wait is preserved
+        # and all TP peers observe the exact same arrival timestamp.
+        shared_ts = getattr(req.shm_req, "router_arrival_time", 0.0)
+        if shared_ts and float(shared_ts) > 0.0:
+            req.arrival_monotonic_time = float(shared_ts)
+        else:
+            req.arrival_monotonic_time = now
+        return float(req.arrival_monotonic_time)
+
+    def _estimate_remaining_service_s(self, req: "InferReq", rem_toks: int) -> float:
+        if rem_toks <= 0:
+            return 0.0
+        prefix = max(0, int(req.cur_kv_len))
+        quad_factor = 1.0 + self.quad_cost_per_100k * (prefix + 0.5 * rem_toks) / 100_000.0
+        return (float(rem_toks) / self.est_rank_tok_per_sec) * quad_factor
+
+    def _sla_params(self, input_len: int):
+        if input_len <= self.short_max_tokens:
+            return self.short_budget_s, self.short_guard_s, self.short_urgent_slack_s
+        if input_len <= self.med_max_tokens:
+            return self.med_budget_s, self.med_guard_s, self.med_urgent_slack_s
+        return self.long_budget_s, self.long_guard_s, self.long_urgent_slack_s
+
+    def reorder_prefill(self, prefill_reqs: List["InferReq"], *, now_s: float | None = None) -> List["InferReq"]:
+        high_priority_reqs = [req for req in prefill_reqs if infer_priority(req) < 0]
+        normal_reqs = [req for req in prefill_reqs if infer_priority(req) >= 0]
+        if not normal_reqs:
+            return high_priority_reqs
+
+        now = self._sync_tp_now(time.monotonic()) if now_s is None else float(now_s)
+        processed_prefill_tokens = getattr(self.backend, "processed_prefill_tokens", 0) or 0
+
+        # Check if a previously promoted Tier-0 req actually advanced (or finished/left queue).
+        if self._pending_hard_deadline_req_id is not None:
+            pending_req = next((r for r in normal_reqs if r.req_id == self._pending_hard_deadline_req_id), None)
+            if pending_req is None or pending_req.cur_kv_len > self._pending_hard_deadline_kv_len:
+                args = getattr(self.backend, "args", None)
+                batch_max = (
+                    getattr(self.backend, "batch_max_tokens", None)
+                    or getattr(args, "batch_max_tokens", None)
+                    or getattr(args, "chunked_prefill_size", None)
+                    or 8192
+                )
+                interval = max(1, int(round(self.hard_deadline_interval_batches * batch_max)))
+                self.next_hard_deadline_tokens = processed_prefill_tokens + interval
+                self._pending_hard_deadline_req_id = None
+                self._pending_hard_deadline_kv_len = -1
+
+        hard_deadline_candidates = []
+        tier_entries = []
+
+        for req in normal_reqs:
+            arrival_t = self._get_arrival_monotonic_time(req, now)
+            wait_s = max(0.0, now - arrival_t)
+            rem_toks = remaining_prefill_tokens(req)
+            est_rem_s = self._estimate_remaining_service_s(req, rem_toks)
+            budget_s, guard_s, urgent_slack_s = self._sla_params(int(req.shm_req.input_len))
+            slack_s = (budget_s - guard_s - wait_s) - est_rem_s
+
+            if rem_toks > 0 and (wait_s + est_rem_s) >= self.hard_deadline_s:
+                # Order overdue candidates strictly by most overdue (wait + est_rem), then oldest arrival & req_id.
+                hard_deadline_candidates.append((-(wait_s + est_rem_s), arrival_t, req.req_id, req))
+
+            if slack_s < 0.0:
+                tier = 3
+                sort_key = (tier, rem_toks, arrival_t, req.req_id)
+            elif slack_s < urgent_slack_s:
+                tier = 1
+                sort_key = (tier, rem_toks, slack_s, req.req_id)
+            else:
+                tier = 2
+                sort_key = (tier, rem_toks, arrival_t, req.req_id)
+            tier_entries.append((sort_key, req))
+
+        tier_entries.sort(key=lambda item: item[0])
+        ordered_normal = [req for _, req in tier_entries]
+
+        # Tier 0: rate-limited hard-deadline promotion to prevent 180s PD timeouts without convoying.
+        if hard_deadline_candidates and (
+            self._pending_hard_deadline_req_id is not None
+            or processed_prefill_tokens >= self.next_hard_deadline_tokens
+        ):
+            hard_deadline_candidates.sort(key=lambda item: item[:3])
+            promoted_req = hard_deadline_candidates[0][3]
+            try:
+                idx = ordered_normal.index(promoted_req)
+                if idx > 0:
+                    ordered_normal.insert(0, ordered_normal.pop(idx))
+            except ValueError:
+                pass
+            self._pending_hard_deadline_req_id = promoted_req.req_id
+            self._pending_hard_deadline_kv_len = promoted_req.cur_kv_len
+
+        high_priority_reqs.extend(ordered_normal)
+        return high_priority_reqs
+
+
+class AdaptiveSLASRPTPrefillStrategy(SLASRPTPrefillStrategy):
+    """4-tier SLA-SRPT ordering paired with calibrated quadratic budget adaptive chunking."""
+
+    use_adaptive_chunk_budget = True
+
+    def __init__(self, backend):
+        super().__init__(backend)
+        self._chunk_planner = None
+
+    @property
+    def chunk_planner(self):
+        if self._chunk_planner is None:
+            from lightllm.server.router.req_queue.adaptive_chunk import AdaptiveChunkBudgetPlanner
+
+            args = self.backend.args
+            batch_max = getattr(self.backend, "batch_max_tokens", None) or getattr(args, "batch_max_tokens", None) or 8192
+            chunk_size = getattr(args, "chunked_prefill_size", None) or batch_max
+            page_size = getattr(args, "page_size", None) or 256
+            self._chunk_planner = AdaptiveChunkBudgetPlanner(
+                chunked_prefill_size=chunk_size,
+                batch_max_tokens=batch_max,
+                page_size=page_size,
+            )
+        return self._chunk_planner

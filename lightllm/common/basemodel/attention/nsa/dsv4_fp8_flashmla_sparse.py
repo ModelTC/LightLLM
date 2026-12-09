@@ -1,5 +1,6 @@
 import dataclasses
 import inspect
+import os
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -20,6 +21,14 @@ def _check_flashmla_supports_out(module) -> bool:
 
 
 _FLASHMLA_SUPPORTS_OUT = _check_flashmla_supports_out(flashmla)
+PREFILL_SWA_1L_SCRATCH_ENV = "LIGHTLLM_PREFILL_SWA_1L_SCRATCH"
+_FLASHMLA_SM90_MAX_SAFE_Q_ROWS = 11_520
+_FLASHMLA_Q_SLICE_ROWS = 8_192
+
+
+def is_prefill_swa_1l_scratch_enabled() -> bool:
+    raw = os.getenv(PREFILL_SWA_1L_SCRATCH_ENV, "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowState
 from lightllm.common.attention_state.full_att.compressed_att.compressed_att_state import CompressedAttentionState
@@ -80,7 +89,14 @@ class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
         token_num = regions * capacity + page_token_num
         # 物理行宽由 SWA 原子配置给出，backend 仅决定 workspace 的 token 容量。
         slot_bytes = swa_config.get_packed_kv_bytes(page_token_num) // page_token_num
-        layer_count = len(swa_config.logical_layer_ids)
+        use_1l_scratch = (
+            is_prefill_swa_1l_scratch_enabled()
+            and model.args.run_mode == "prefill"
+            and not model.args.enable_prefill_microbatch_overlap
+            and not getattr(model.args, "enable_prefill_cudagraph", False)
+            and len(swa_config.logical_layer_ids) > 1
+        )
+        layer_count = 1 if use_1l_scratch else len(swa_config.logical_layer_ids)
         buffer = cls.get_gpu_workspace_buffer(
             key_name=f"deepseek_v4_swa_prefill_{model.att_state_role}",
             workspace_size=layer_count * token_num * slot_bytes,
@@ -92,14 +108,39 @@ class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
         state = infer_state.swa_state
         swa_buffer = state.get_layer_view(logical_layer_id=logical_layer_id)
         config = state.config
-        swa = swa_buffer.view(-1, config.get_packed_kv_bytes(config.page_token_size))
+        packed_page_bytes = config.get_packed_kv_bytes(config.page_token_size)
+        swa = swa_buffer.view(-1, packed_page_bytes)
         ratio = self.layer_compress_ratios[logical_layer_id]
         compressed_kv = infer_state.get_compressed_kv_view(logical_layer_id=logical_layer_id).kv if ratio else None
         if infer_state.is_prefill:
-            swa = infer_state.prefill_att_state.swa_buffer[config.logical_layer_ids.index(logical_layer_id)].view(
-                -1,
-                config.get_packed_kv_bytes(config.page_token_size),
-            )
+            prefill_state = infer_state.prefill_att_state
+            storage_layer = config.logical_layer_ids.index(logical_layer_id)
+            if prefill_state.swa_buffer.shape[0] == 1 and len(config.logical_layer_ids) > 1:
+                # Stage this layer's SWA prefix into scratch[0] on its first access (before fused KV write).
+                # Note: on a mixed DP step, the *parent* encoder state has decoder_is_dummy=True while
+                # running real encoder layers 0..19 (with dsv4_swa_runtime_write_slots set to a Tensor).
+                # Only the shallow-copied 1-row HOLD decoder child sets dsv4_swa_runtime_write_slots=None.
+                is_dummy_decoder_child = (
+                    getattr(infer_state, "decoder_is_dummy", False)
+                    and getattr(infer_state, "dsv4_swa_runtime_write_slots", "set") is None
+                )
+                if prefill_state._lazy_staged_layer != storage_layer:
+                    if not is_dummy_decoder_child and prefill_state._lazy_swa_state is not None:
+                        from lightllm.models.deepseek_v4.triton_kernel.swa_cache import (
+                            copy_swa_prefix_layer_to_workspace,
+                        )
+
+                        copy_swa_prefix_layer_to_workspace(
+                            swa_state=prefill_state._lazy_swa_state,
+                            prefill_state=prefill_state,
+                            storage_layer=storage_layer,
+                            b_req_idx=prefill_state._lazy_b_req_idx,
+                            b_ready_cache_len=prefill_state._lazy_b_ready_cache_len,
+                        )
+                    prefill_state._lazy_staged_layer = storage_layer
+                swa = prefill_state.swa_buffer[0].view(-1, packed_page_bytes)
+            else:
+                swa = prefill_state.swa_buffer[storage_layer].view(-1, packed_page_bytes)
         return swa, compressed_kv
 
     def _flashmla_att(
@@ -118,6 +159,37 @@ class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
             config = self.compressed_configs[nsa_dict["compress_ratio"]]
             compressed_cache = config.get_attention_view(packed_kv=compressed_packed)
         swa_cache = self.swa_config.get_attention_view(packed_kv=swa_packed)
+
+        if (
+            q.shape[0] > _FLASHMLA_SM90_MAX_SAFE_Q_ROWS
+            and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+        ):
+            # SM90 FlashMLA sparse scheduler smem caps single-call Q rows at 11,622; slice eager prefill safely.
+            target_out = (
+                out
+                if out is not None
+                else torch.empty((q.shape[0], q.shape[1], nsa_dict["head_dim_v"]), dtype=q.dtype, device=q.device)
+            )
+            extra_indices = nsa_dict.get("extra_indices")
+            extra_lengths = nsa_dict.get("extra_lengths")
+            for start in range(0, q.shape[0], _FLASHMLA_Q_SLICE_ROWS):
+                end = min(start + _FLASHMLA_Q_SLICE_ROWS, q.shape[0])
+                slice_meta = flashmla.get_mla_metadata()[0]
+                slice_dict = {
+                    **nsa_dict,
+                    "swa_indices": nsa_dict["swa_indices"][start:end],
+                    "swa_lengths": nsa_dict["swa_lengths"][start:end],
+                    "extra_indices": extra_indices[start:end] if extra_indices is not None else None,
+                    "extra_lengths": extra_lengths[start:end] if extra_lengths is not None else None,
+                }
+                self._flashmla_att(
+                    q[start:end],
+                    packed_kv,
+                    slice_dict,
+                    slice_meta,
+                    out=target_out[start:end],
+                )
+            return target_out
 
         kwargs = dict(
             q=q.unsqueeze(1),
@@ -159,9 +231,16 @@ class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
 @dataclasses.dataclass
 class _PrefillAttState(BasePrefillAttState):
     sched_meta_by_ratio: dict[int, "FlashMLASchedMeta"] | None = None
+    _lazy_swa_state: object | None = None
+    _lazy_b_req_idx: Optional[torch.Tensor] = None
+    _lazy_b_ready_cache_len: Optional[torch.Tensor] = None
+    _lazy_staged_layer: Optional[int] = None
 
     def prepare_swa_workspace(self, infer_state):
-        from lightllm.models.deepseek_v4.triton_kernel.swa_cache import prepare_swa_prefill_workspace
+        from lightllm.models.deepseek_v4.triton_kernel.swa_cache import (
+            prepare_swa_prefill_workspace,
+            prepare_swa_prefill_workspace_offsets,
+        )
 
         swa_state = infer_state.swa_state
         self.swa_buffer, capacity = self.backend.get_swa_prefill_workspace(self.backend.model, swa_state.config)
@@ -172,14 +251,32 @@ class _PrefillAttState(BasePrefillAttState):
         self.swa_prefill_workspace_offsets = torch.full(
             (swa_state.request_capacity,), -1, dtype=torch.int32, device=self.swa_buffer.device
         )
-        prepare_swa_prefill_workspace(
-            swa_state=swa_state,
-            prefill_state=self,
-            b_req_idx=infer_state.b_req_idx,
-            b_ready_cache_len=infer_state.b_ready_cache_len,
-            b_seq_len=infer_state.b_seq_len,
-            workspace_base=infer_state.microbatch_index * capacity,
-        )
+        if self.swa_buffer.shape[0] == 1 and len(swa_state.config.logical_layer_ids) > 1:
+            prepare_swa_prefill_workspace_offsets(
+                swa_state=swa_state,
+                prefill_state=self,
+                b_req_idx=infer_state.b_req_idx,
+                b_ready_cache_len=infer_state.b_ready_cache_len,
+                b_seq_len=infer_state.b_seq_len,
+                workspace_base=infer_state.microbatch_index * capacity,
+            )
+            self._lazy_swa_state = swa_state
+            self._lazy_b_req_idx = infer_state.b_req_idx
+            self._lazy_b_ready_cache_len = infer_state.b_ready_cache_len
+            self._lazy_staged_layer = None
+        else:
+            self._lazy_swa_state = None
+            self._lazy_b_req_idx = None
+            self._lazy_b_ready_cache_len = None
+            self._lazy_staged_layer = None
+            prepare_swa_prefill_workspace(
+                swa_state=swa_state,
+                prefill_state=self,
+                b_req_idx=infer_state.b_req_idx,
+                b_ready_cache_len=infer_state.b_ready_cache_len,
+                b_seq_len=infer_state.b_seq_len,
+                workspace_base=infer_state.microbatch_index * capacity,
+            )
 
     def init_state(self):
         self.sched_meta_by_ratio = {ratio: flashmla.get_mla_metadata()[0] for ratio in self.backend.compress_ratios}

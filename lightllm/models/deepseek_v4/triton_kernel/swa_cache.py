@@ -122,7 +122,54 @@ def _copy_swa_prefix_to_workspace_kernel(
         tl.store(target + offset, tl.load(source + offset, offset < PACKED_BYTES, 0), offset < PACKED_BYTES)
 
 
-def prepare_swa_prefill_workspace(swa_state, prefill_state, b_req_idx, b_ready_cache_len, b_seq_len, workspace_base):
+@triton.jit
+def _copy_swa_prefix_single_layer_to_workspace_kernel(
+    runtime_swa_buffer,
+    workspace_swa_buffer,
+    swa_prefill_workspace_offsets,
+    b_req_idx,
+    b_ready_cache_len,
+    storage_layer,
+    SWA_CAPACITY_TOKENS: tl.constexpr,
+    SLIDING_WINDOW: tl.constexpr,
+    SWA_PAGE_TOKEN_NUM: tl.constexpr,
+    HOLD_REQUEST_ID: tl.constexpr,
+    RUNTIME_LAYER_STRIDE: tl.constexpr,
+    PACKED_BYTES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    batch, block = tl.program_id(0), tl.program_id(1)
+    req_idx = tl.load(b_req_idx + batch)
+    target_slot = tl.load(swa_prefill_workspace_offsets + req_idx)
+    if req_idx == HOLD_REQUEST_ID:
+        return
+    ready = tl.load(b_ready_cache_len + batch)
+    first = tl.maximum(0, ready - SLIDING_WINDOW + 1) // SWA_PAGE_TOKEN_NUM * SWA_PAGE_TOKEN_NUM
+    position = first + block * SWA_PAGE_TOKEN_NUM
+    if position >= ready:
+        return
+    layer_i64 = tl.cast(storage_layer, tl.int64)
+    block_i64 = block.to(tl.int64)
+    packed_bytes_i64 = tl.cast(PACKED_BYTES, tl.int64)
+    source_slot = req_idx.to(tl.int64) * SWA_CAPACITY_TOKENS + (position % SWA_CAPACITY_TOKENS).to(tl.int64)
+    source = (
+        runtime_swa_buffer
+        + layer_i64 * tl.cast(RUNTIME_LAYER_STRIDE, tl.int64)
+        + (source_slot // SWA_PAGE_TOKEN_NUM) * packed_bytes_i64
+    )
+    target = (
+        workspace_swa_buffer
+        + (target_slot.to(tl.int64) // SWA_PAGE_TOKEN_NUM + block_i64) * packed_bytes_i64
+    )
+    lanes = tl.arange(0, BLOCK)
+    for chunk in range(0, PACKED_BYTES, BLOCK):
+        offset = chunk + lanes
+        tl.store(target + offset, tl.load(source + offset, offset < PACKED_BYTES, 0), offset < PACKED_BYTES)
+
+
+def prepare_swa_prefill_workspace_offsets(
+    swa_state, prefill_state, b_req_idx, b_ready_cache_len, b_seq_len, workspace_base
+):
     if not b_req_idx.numel():
         return
     config = swa_state.config
@@ -139,6 +186,44 @@ def prepare_swa_prefill_workspace(swa_state, prefill_state, b_req_idx, b_ready_c
         swa_workspace_base=workspace_base,
         BLOCK=triton.next_power_of_2(b_req_idx.numel()),
         num_warps=4,
+    )
+
+
+def copy_swa_prefix_layer_to_workspace(swa_state, prefill_state, storage_layer: int, b_req_idx, b_ready_cache_len):
+    """Copy a single layer's SWA prefix from persistent ring into 1-layer scratch workspace[0]."""
+    if not b_req_idx.numel():
+        return
+    config = swa_state.config
+    workspace_swa_buffer = prefill_state.swa_buffer
+    _copy_swa_prefix_single_layer_to_workspace_kernel[
+        (
+            b_req_idx.numel(),
+            triton.cdiv(config.window_size - 1, config.page_token_size) + 1,
+        )
+    ](
+        runtime_swa_buffer=swa_state.swa_buffer,
+        workspace_swa_buffer=workspace_swa_buffer[0],
+        swa_prefill_workspace_offsets=prefill_state.swa_prefill_workspace_offsets,
+        b_req_idx=b_req_idx,
+        b_ready_cache_len=b_ready_cache_len,
+        storage_layer=int(storage_layer),
+        SWA_CAPACITY_TOKENS=swa_state.swa_capacity_tokens,
+        SLIDING_WINDOW=config.window_size,
+        SWA_PAGE_TOKEN_NUM=config.page_token_size,
+        HOLD_REQUEST_ID=swa_state.HOLD_REQUEST_ID,
+        RUNTIME_LAYER_STRIDE=swa_state.swa_buffer.stride(0),
+        PACKED_BYTES=config.get_packed_kv_bytes(config.page_token_size),
+        BLOCK=4096,
+        num_warps=4,
+    )
+
+
+def prepare_swa_prefill_workspace(swa_state, prefill_state, b_req_idx, b_ready_cache_len, b_seq_len, workspace_base):
+    if not b_req_idx.numel():
+        return
+    config = swa_state.config
+    prepare_swa_prefill_workspace_offsets(
+        swa_state, prefill_state, b_req_idx, b_ready_cache_len, b_seq_len, workspace_base
     )
     workspace_swa_buffer = prefill_state.swa_buffer
     _copy_swa_prefix_to_workspace_kernel[
