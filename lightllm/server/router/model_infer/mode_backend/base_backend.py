@@ -1913,16 +1913,21 @@ class ModeBackend:
         max_wait_s = getattr(self, "prefill_coalesce_max_wait_s", 15.0)
         if max_wait_s <= 0.0:
             return False
+        hard_max_wait_s = getattr(self, "prefill_coalesce_hard_max_wait_s", None)
+        if hard_max_wait_s is None:
+            hard_max_wait_s = max(max_wait_s * 6.0, 90.0)
+        first_t = getattr(req_obj, "_coalesce_first_start_time", None)
+        if first_t is not None and hard_max_wait_s > 0.0 and (now - first_t) >= hard_max_wait_s:
+            # Follower already started waiting behind a prior leader and reached the hard deadline;
+            # never bypass hard_max_wait_s even if the replacement leader is currently queued.
+            req_obj._coalesce_expired_leader_id = matched_leader_req.req_id
+            return False
         if not matched_leader_started:
             # Leader is still queued behind other work: defer follower without burning max_wait_s.
             # If the leader is admitted later in this same tick, the admission loop stamps _coalesce_start_time.
             req_obj._coalesce_pending_leader_id = matched_leader_req.req_id
             return True
-        hard_max_wait_s = getattr(self, "prefill_coalesce_hard_max_wait_s", None)
-        if hard_max_wait_s is None:
-            hard_max_wait_s = max(max_wait_s * 6.0, 90.0)
         start_t = getattr(req_obj, "_coalesce_start_time", None)
-        first_t = getattr(req_obj, "_coalesce_first_start_time", None)
         last_kv = getattr(req_obj, "_coalesce_last_kv_len", None)
         if start_t is None:
             req_obj._coalesce_start_time = now
@@ -2374,6 +2379,11 @@ class ModeBackend:
                     if fitted is None:
                         continue
                     chunk_end, token_num, alloc_token_num = fitted
+                    if can_partial_first and len(prefill_reqs) > 0 and token_num < min_partial_first:
+                        # fit_prefill_chunk may shrink token_num below min_partial_first (e.g. stopping
+                        # before an indivisible media span); avoid latching _prefill_started on a tiny
+                        # partial first chunk when other prefill work is already in this batch.
+                        continue
                 if alloc_token_num <= can_alloc_token_num:
                     req_obj.alloc_kv_mem(alloc_token_num)
                     if chunk_end is not None:

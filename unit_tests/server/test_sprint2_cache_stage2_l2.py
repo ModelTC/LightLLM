@@ -4839,13 +4839,49 @@ def test_l2_pre_media_pure_text_prefix_spill_and_restore_fail_closed():
             mm_input_spans=(),
             multimodal_params=SimpleNamespace(images=[object()], audios=[]),
         )
+        # Malformed bounds: inverted span (start >= end), end > input_len, and media start_idx == input_len.
+        input_len = len(rec.token_ids) + 1
+        mm_req_inverted = _FakeReq(
+            req_id=9813,
+            token_ids=rec.token_ids + [1],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+            mm_input_spans=((mm_start, mm_start - 16),),
+        )
+        mm_req_oob_end = _FakeReq(
+            req_id=9814,
+            token_ids=rec.token_ids + [1],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+            mm_input_spans=((mm_start, input_len + 1),),
+        )
+        mm_req_eq_len = _FakeReq(
+            req_id=9815,
+            token_ids=rec.token_ids + [1],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+            mm_input_spans=(),
+            multimodal_params=SimpleNamespace(images=[{"start_idx": input_len}], audios=[]),
+        )
         assert h.l2.get_pre_media_text_limit(mm_req_good) == mm_start
         assert h.l2.get_pre_media_text_limit(mm_req_bad) == 0
+        assert h.l2.get_pre_media_text_limit(mm_req_inverted) == 0
+        assert h.l2.get_pre_media_text_limit(mm_req_oob_end) == 0
+        assert h.l2.get_pre_media_text_limit(mm_req_eq_len) == 0
 
         ctx = h.ctx
         ctx._is_req_l2_eligible = InferenceContext._is_req_l2_eligible.__get__(ctx, InferenceContext)
         assert ctx._is_req_l2_eligible(mm_req_good) is True
         assert ctx._is_req_l2_eligible(mm_req_bad) is False
+        assert ctx._is_req_l2_eligible(mm_req_inverted) is False
+        assert ctx._is_req_l2_eligible(mm_req_oob_end) is False
+        assert ctx._is_req_l2_eligible(mm_req_eq_len) is False
 
         big_slots = list(h.att_mgr.bounded_att_big_page_allocator.alloc(4))
         kv_slots = h.att_mgr.full_att_allocator.alloc(4 * h.big_page_tokens)
@@ -4872,8 +4908,14 @@ def test_l2_pre_media_pure_text_prefix_spill_and_restore_fail_closed():
         assert all(h.l2.store.contains_key(k) for k in keys)
         h.radix.clear_tree_nodes()
 
-        h.ctx.requests_mapping = {mm_req_good.req_id: mm_req_good, mm_req_bad.req_id: mm_req_bad}
-        assert h.l2.maybe_start_restores([mm_req_bad], h.ctx) == 0
+        h.ctx.requests_mapping = {
+            mm_req_good.req_id: mm_req_good,
+            mm_req_bad.req_id: mm_req_bad,
+            mm_req_inverted.req_id: mm_req_inverted,
+            mm_req_oob_end.req_id: mm_req_oob_end,
+            mm_req_eq_len.req_id: mm_req_eq_len,
+        }
+        assert h.l2.maybe_start_restores([mm_req_bad, mm_req_inverted, mm_req_oob_end, mm_req_eq_len], h.ctx) == 0
         assert h.l2.maybe_start_restores([mm_req_good], h.ctx) == 1
         restored = _poll_until_idle(h.l2, h.ctx)
         assert restored == 2 * h.big_page_tokens
@@ -5087,5 +5129,104 @@ def test_l2_multiworker_out_of_order_abort_and_flush_ownership():
         assert h.att_mgr.bounded_att_big_page_allocator.free_count == 16
         snap = h.l2.get_telemetry_snapshot()
         assert snap["l2_pages_used"] == 0 and snap["l2_waiters"] == 0 and snap["l2_spills_total"] == 8
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_head_scan_cap_rotates_past_512_short_reqs_and_rejected_probe_does_not_promote_slru():
+    """Head pass caps at 256 when queue > 512 so rotation reaches tail; rejected probes do not promote SLRU."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=12,  # hot_max_pages = 3
+        ring_slots=4,
+        max_pages_per_restore=4,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=512 * 16,
+        spill_headroom_tokens=0,
+        restore_headroom_tokens=0,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+        max_spills_per_step=4,
+        hot_evict_max_fraction=0.25,
+    )
+    h = _make_harness(device="cuda", token_capacity=16384, big_page_capacity=32, config=cfg)
+    try:
+        # 1) Spill prefix A (3 pages) and B (3 pages); restore A to fill _hot_lru (cap=3).
+        rec_a = _insert_filled_pages(h, num_big_pages=3, seed=9901, l2_eligible=True, fragmented=False)
+        rec_b = _insert_filled_pages(h, num_big_pages=3, seed=9902, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+
+        req_a = _FakeReq(
+            req_id=9901,
+            token_ids=rec_a.token_ids + [1],
+            block_hashs=rec_a.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        req_b = _FakeReq(
+            req_id=9902,
+            token_ids=rec_b.token_ids + [1],
+            block_hashs=rec_b.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {req_a.req_id: req_a, req_b.req_id: req_b}
+        assert h.l2.maybe_start_restores([req_a], h.ctx) == 1
+        assert _poll_until_idle(h.l2, h.ctx) == 3 * h.big_page_tokens
+        if req_a.shared_kv_node is not None:
+            h.radix.dec_node_ref_counter(req_a.shared_kv_node)
+            req_a.shared_kv_node = None
+        h.radix.clear_tree_nodes()
+
+        a_keys = [(rec_a.hashes[(p + 1) * h.big_page_num - 1], (p + 1) * h.big_page_tokens) for p in range(3)]
+        b_keys = [(rec_b.hashes[(p + 1) * h.big_page_num - 1], (p + 1) * h.big_page_tokens) for p in range(3)]
+        assert set(h.l2.store._hot_lru.keys()) == set(a_keys)
+
+        # Probe req_b when can_alloc == 0 (restore rejected): MUST NOT promote B or displace A from _hot_lru!
+        orig_can_alloc = h.ctx.get_can_alloc_token_num
+        h.ctx.get_can_alloc_token_num = lambda: 0
+        try:
+            assert h.l2.maybe_start_restores([req_b], h.ctx) == 0
+        finally:
+            h.ctx.get_can_alloc_token_num = orig_can_alloc
+        assert set(h.l2.store._hot_lru.keys()) == set(a_keys)
+        assert all(k not in h.l2.store._hot_lru for k in b_keys)
+
+        # 2) Queue of 600 reqs where 0..550 are short (<min_tokens) and idx 580 is req_b:
+        #    head pass caps at 256, so rotating pass advances cursor and reaches idx 580!
+        short_reqs = [
+            _FakeReq(
+                req_id=10000 + i,
+                token_ids=[i] * 256,
+                block_hashs=[i, i + 1],
+                hash_page_size=h.hash_page_size,
+                big_page_num=h.big_page_num,
+                radix_cache=h.radix,
+            )
+            for i in range(599)
+        ]
+        queue = short_reqs[:580] + [req_b] + short_reqs[580:]
+        h.ctx.requests_mapping = {r.req_id: r for r in queue}
+        h.l2._restore_scan_offset = 0
+        started_total = 0
+        offsets = []
+        for _ in range(3):
+            started_total += h.l2.maybe_start_restores(queue, h.ctx)
+            offsets.append(h.l2._restore_scan_offset)
+            if started_total > 0:
+                break
+        assert started_total == 1
+        assert any(off > 0 for off in offsets)
+        assert _poll_until_idle(h.l2, h.ctx) == 3 * h.big_page_tokens
+        if req_b.shared_kv_node is not None:
+            h.radix.dec_node_ref_counter(req_b.shared_kv_node)
+            req_b.shared_kv_node = None
+        h.radix.clear_tree_nodes()
     finally:
         h.l2.close()

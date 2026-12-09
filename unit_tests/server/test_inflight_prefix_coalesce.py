@@ -763,3 +763,70 @@ def test_partial_first_min_tokens_guard_prevents_tiny_tail_latching_started(monk
     )
     assert {r.req_id for r in prefill_reqs2} == {0, 2}
     assert long_req._prefill_started is True
+
+
+def test_coalesce_queued_replacement_leader_cannot_bypass_hard_max_wait(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(
+        "lightllm.server.router.model_infer.mode_backend.base_backend.time.monotonic",
+        lambda: now[0],
+    )
+    radix = _FakeHybridRadixCache()
+    shared_hashes = [8500 + i for i in range(128)]
+    leader1 = _FakeHybridReq(req_id=1, input_len=65536, block_hashs=shared_hashes, cur_kv_len=0)
+    leader2 = _FakeHybridReq(req_id=2, input_len=65536, block_hashs=shared_hashes, cur_kv_len=0)
+    follower = _FakeHybridReq(req_id=3, input_len=65536, block_hashs=shared_hashes, cur_kv_len=0)
+
+    backend = _make_fake_backend(
+        monkeypatch, [leader1, leader2, follower], radix, enable_coalesce=True, max_wait_s=10.0
+    )
+    backend.prefill_coalesce_hard_max_wait_s = 25.0
+    backend.batch_max_tokens = 16384
+    monkeypatch.setattr(g_infer_context, "get_can_alloc_token_num", lambda: 1_000_000)
+    monkeypatch.setattr(g_infer_context, "filter_reqs", MagicMock())
+    monkeypatch.setattr(g_infer_context, "pause_reqs", MagicMock())
+    monkeypatch.setattr(g_infer_context, "recover_paused_reqs", MagicMock())
+
+    # t=1000: leader1 admitted, follower starts waiting (_coalesce_first_start_time=1000.0).
+    prefill_reqs, _, _ = backend._get_classed_reqs(
+        req_ids=[1, 3], no_decode=True, strict_prefill=True, leased_req_indices=set()
+    )
+    assert [r.req_id for r in prefill_reqs] == [1]
+    assert follower._coalesce_first_start_time == 1000.0
+
+    # t=1026: leader1 gone, queued unstarted leader2 appears ahead of follower.
+    # Follower already exceeded hard_max_wait_s=25s -> MUST NOT defer behind queued leader2!
+    now[0] = 1026.0
+    idx = backend._build_inflight_leader_index([leader2, follower])
+    assert backend._should_defer_coalesced_follower(follower, idx, now=1026.0) is False
+    assert follower._coalesce_expired_leader_id == 2
+
+
+def test_partial_first_min_tokens_enforced_after_fit_prefill_chunk_shrink(monkeypatch):
+    radix = _FakeHybridRadixCache()
+    short_req = _FakeHybridReq(req_id=1, input_len=8192, block_hashs=[400 + i for i in range(16)], cur_kv_len=0)
+    long_req = _FakeHybridReq(req_id=2, input_len=65536, block_hashs=[500 + i for i in range(128)], cur_kv_len=0)
+    # Simulate fit_prefill_chunk shrinking below min_partial_first (e.g. indivisible media span at tok 512).
+    long_req.fit_prefill_chunk = lambda rem, can_alloc: (512, 512, 512)
+
+    backend = _make_fake_backend(monkeypatch, [short_req, long_req], radix, enable_coalesce=True, max_wait_s=15.0)
+    backend.prefill_partial_first_min_tokens = 2048
+    monkeypatch.setattr(g_infer_context, "get_can_alloc_token_num", lambda: 1_000_000)
+    monkeypatch.setattr(g_infer_context, "filter_reqs", MagicMock())
+    monkeypatch.setattr(g_infer_context, "pause_reqs", MagicMock())
+    monkeypatch.setattr(g_infer_context, "recover_paused_reqs", MagicMock())
+
+    # remaining=4096 >= 2048, but fit_prefill_chunk shrinks to 512 < 2048 -> skipped when batch non-empty.
+    backend.batch_max_tokens = 8192 + 4096
+    prefill_reqs, _, _ = backend._get_classed_reqs(
+        req_ids=[1, 2], no_decode=True, strict_prefill=True, leased_req_indices=set()
+    )
+    assert [r.req_id for r in prefill_reqs] == [1]
+    assert long_req._prefill_started is False
+
+    # Empty batch (len(prefill_reqs) == 0) is exempt so progress is guaranteed.
+    prefill_reqs_empty, _, _ = backend._get_classed_reqs(
+        req_ids=[2], no_decode=True, strict_prefill=True, leased_req_indices=set()
+    )
+    assert [r.req_id for r in prefill_reqs_empty] == [2]
+    assert long_req._prefill_started is True

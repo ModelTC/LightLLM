@@ -740,9 +740,11 @@ class HostPrefixL2Store:
                     self._free_slab_slots.append(slot_id)
 
     def lookup_and_pin_prefix(self, keys: List[Tuple[int, int]]) -> List[Tuple[Tuple[int, int], int, int]]:
-        """Lookup a contiguous prefix of ready keys and pin their slab slots.
+        """Lookup a contiguous prefix of ready keys and pin their slab slots (promotion-neutral).
 
         Stops at the first missing or non-ready key. Returns ``[(key, slot_id, generation), ...]``.
+        LRU/hot-tier promotion is deferred to ``promote_prefix_keys`` once a restore is admitted so
+        rejected or truncated probes under KV pressure never displace genuinely restored hot prefixes.
         """
         pinned: List[Tuple[Tuple[int, int], int, int]] = []
         with self._lock:
@@ -755,15 +757,34 @@ class HostPrefixL2Store:
                 if not meta.ready or meta.generation != gen:
                     break
                 meta.pin_count += 1
+                pinned.append((key, slot_id, gen))
+        return pinned
+
+    def promote_prefix_keys(self, keys: List[Tuple[int, int]], generation: Optional[int] = None) -> None:
+        """Promote actually admitted/restored prefix keys in LRU / two-tier SLRU (root-MRU order)."""
+        if not keys:
+            return
+        with self._lock:
+            gen = self.generation
+            if generation is not None and generation != gen:
+                return
+            valid: List[Tuple[Tuple[int, int], int]] = []
+            for key in keys:
+                slot_id = self._index.get(key)
+                if slot_id is None:
+                    continue
+                meta = self._slots[slot_id]
+                if not meta.ready or meta.generation != gen:
+                    continue
                 meta.restore_hits += 1
                 self._index.move_to_end(key)
                 if self._hot_max_pages <= 0 and key in self._cold_lru:
                     self._cold_lru.move_to_end(key)
-                pinned.append((key, slot_id, gen))
-            if self._hot_max_pages > 0 and pinned:
+                valid.append((key, slot_id))
+            if self._hot_max_pages > 0 and valid:
                 # Promote deepest pages first so shallow/root ancestor pages sit at the MRU end
                 # of _hot_lru and are never demoted ahead of their own dependent tail pages.
-                for key, slot_id, _ in reversed(pinned):
+                for key, slot_id in reversed(valid):
                     meta = self._slots[slot_id]
                     if meta.is_hot:
                         self._hot_lru.move_to_end(key)
@@ -777,7 +798,6 @@ class HostPrefixL2Store:
                     old_meta.is_hot = False
                     if self._index.get(old_key) == old_slot_id:
                         self._cold_lru[old_key] = old_slot_id
-        return pinned
 
     def unpin_read_slot(self, slot_id: int) -> None:
         with self._lock:
@@ -1525,8 +1545,9 @@ class HostPrefixL2Manager:
             #    rotating indices actually examined before stopping on max_probes, ensuring tail
             #    requests in large queues (e.g. >32 eligible misses at head) are always reached.
             head_probe_budget = max_probes // 2
+            head_scan_limit = (max_total_scan // 2) if count > max_total_scan else max_total_scan
             head_scanned: Set[int] = set()
-            for idx in range(max_total_scan):
+            for idx in range(head_scan_limit):
                 if probes >= head_probe_budget:
                     break
                 head_scanned.add(idx)
@@ -1625,8 +1646,16 @@ class HostPrefixL2Manager:
             for span in spans:
                 if not isinstance(span, (tuple, list)) or len(span) < 2:
                     return 0
-                start = span[0]
-                if isinstance(start, bool) or not isinstance(start, int) or start < 0 or start > input_len:
+                start, end = span[0], span[1]
+                if (
+                    isinstance(start, bool)
+                    or isinstance(end, bool)
+                    or not isinstance(start, int)
+                    or not isinstance(end, int)
+                    or start < 0
+                    or start >= end
+                    or end > input_len
+                ):
                     return 0
                 earliest = start if earliest is None else min(earliest, start)
 
@@ -1636,7 +1665,7 @@ class HostPrefixL2Manager:
                     start = item.get("start_idx")
                 else:
                     start = getattr(item, "start_idx", None)
-                if isinstance(start, bool) or not isinstance(start, int) or start < 0 or start > input_len:
+                if isinstance(start, bool) or not isinstance(start, int) or start < 0 or start >= input_len:
                     return 0
                 earliest = start if earliest is None else min(earliest, start)
 
@@ -1867,6 +1896,7 @@ class HostPrefixL2Manager:
             )
             self._inflight_restores.append(tx)
             self._waiting_req_ids[req.req_id] = tx
+            self.store.promote_prefix_keys([p.key for p in pages], generation=tx.generation)
             # Ownership transferred cleanly to tx.
             pinned = []
             kv_alloc = None
@@ -3744,6 +3774,8 @@ class HostPrefixL2Manager:
                 f"HostPrefixL2 CP post-eviction allocation diverged on rank {self._cp_rank} "
                 f"(txid={txid}, local_alloc_ok={local_alloc_ok})"
             )
+        if self._is_cp_leader and tx is not None:
+            self.store.promote_prefix_keys([p.key for p in tx.pages], generation=tx.generation)
         return True
 
     def _maybe_start_restores_cp(self, ready_reqs: list, g_infer_context, leased_req_indices) -> int:
