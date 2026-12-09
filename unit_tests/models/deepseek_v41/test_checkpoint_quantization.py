@@ -15,13 +15,11 @@ pytestmark = [
 def test_v41_workspace_skips_v4_compressor_scratch(monkeypatch):
     from lightllm.models.deepseek_v41.model import DeepseekV41TpPartModel, dist_group_manager
 
-    init_rotary = Mock()
     init_deepep = Mock()
     quant_methods = ["fp4"]
     monkeypatch.setattr(dist_group_manager, "get_moe_quant_methods", Mock(return_value=quant_methods))
     monkeypatch.setattr(dist_group_manager, "new_deepep_group", init_deepep)
     model = SimpleNamespace(
-        _init_to_get_rotary=init_rotary,
         tp_world_size_=2,
         batch_max_tokens=129,
         trans_layers_weight=[],
@@ -30,7 +28,6 @@ def test_v41_workspace_skips_v4_compressor_scratch(monkeypatch):
 
     DeepseekV41TpPartModel._init_custom(model)
 
-    init_rotary.assert_called_once_with()
     assert model.dsv4_workspace.token_capacity == 130
     assert model.dsv4_workspace.c128_compress_scratch is None
     assert model.dsv4_workspace.c4_prefill_aux is None

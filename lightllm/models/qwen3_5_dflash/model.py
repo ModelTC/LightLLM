@@ -8,7 +8,6 @@ class Qwen3_5DFlashModel(Qwen3DFlashModel):
     """Adapter for a Qwen3 DFlash checkpoint paired with a Qwen3.5 target."""
 
     pre_and_post_weight_class = Qwen35DFlashPreAndPostLayerWeight
-    share_main_model_rope = False
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

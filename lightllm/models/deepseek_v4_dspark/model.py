@@ -139,19 +139,9 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
         ]
 
     def _init_custom(self):
-        self._freqs_cis_sliding = self.main_model._freqs_cis_sliding
-        self._freqs_cis_compress = self.main_model._freqs_cis_compress
-        self._cos_cached_sliding = self.main_model._cos_cached_sliding
-        self._sin_cached_sliding = self.main_model._sin_cached_sliding
-        self._cos_cached_compress = self.main_model._cos_cached_compress
-        self._sin_cached_compress = self.main_model._sin_cached_compress
         self.dsv4_workspace = self.main_model.dsv4_workspace
         self.block_size = int(self.config["block_size"])
         self.mask_token_id = self.config["dspark_noise_token_id"]
-        for layer in self.layers_infer:
-            layer.freqs_cis = self._freqs_cis_sliding
-            layer.cos_compress_table = self._cos_cached_compress
-            layer.sin_compress_table = self._sin_cached_compress
         self.layers_infer[0].context_wkv_weight = self.context_wkv_weight
 
     def _decode(self, model_input: ModelInput) -> ModelOutput:

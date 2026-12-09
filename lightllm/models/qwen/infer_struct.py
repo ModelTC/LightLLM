@@ -12,8 +12,8 @@ class QwenInferStateInfo(LlamaInferStateInfo):
 
     def init_some_extra_state(self, model):
         super().init_some_extra_state(model)
-        rope = model.layers_infer[0].rope
-        if rope.config.scaling_type == "ntk_alpha_set":
+        if model.config.get("use_dynamic_ntk", False) and model.config.get("use_logn_attn", False):
+            max_position = max(model.max_seq_length, model.config.get("max_position_embeddings", 0))
             ntk_ids = torch.clamp(
                 torch.ceil(torch.log2(self.b_seq_len / model.config.get("seq_length", 2048)) + 1),
                 0,
@@ -24,7 +24,7 @@ class QwenInferStateInfo(LlamaInferStateInfo):
                 if self.is_prefill
                 else ntk_ids
             )
-            self.rope_position_ids = token_ntk_ids * rope.config.max_position + self.position_ids
+            self.rope_position_ids = token_ntk_ids * max_position + self.position_ids
         if model.logn_tensor is not None:
             self.logn_values = torch.index_select(model.logn_tensor, 0, self.position_ids).view(-1)
         return

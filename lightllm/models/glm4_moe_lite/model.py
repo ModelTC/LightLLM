@@ -14,6 +14,13 @@ class Glm4MoeLiteTpPartModel(Deepseek2TpPartModel):
     def __init__(self, kvargs):
         super().__init__(kvargs)
 
+    @classmethod
+    def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:
+        config = super().normalize_model_config(model_config)
+        if not config.get("rope_scaling") and "rope_theta" not in config:
+            config["rope_theta"] = 1000000.0
+        return config
+
     def _init_config(self):
         super()._init_config()
         if "scoring_func" not in self.config:

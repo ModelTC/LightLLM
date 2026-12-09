@@ -1,9 +1,19 @@
-from lightllm.common.rope import MRope
+from lightllm.common.rope import MRope, get_rope
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 
 
 class Qwen2VLTransformerLayerInfer(LlamaTransformerLayerInfer):
-    rope_cls = MRope
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+            rope_cls=MRope,
+        )
+
     def _get_qkv(self, input, infer_state, layer_weight):
         input = self._tpsp_allgather(input, infer_state)
         q = layer_weight.q_proj.mm(input)

@@ -6,6 +6,7 @@ from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepse
 from lightllm.models.deepseek3_2.layer_weights.transformer_layer_weight import Deepseek3_2TransformerLayerWeight
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
 from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.common.rope import get_rope
 from lightllm.models.deepseek3_2.triton_kernel.act_quant import act_quant
 from lightllm.models.deepseek3_2.triton_kernel.destindex_copy_indexer_ks import destindex_copy_indexer_ks
 from lightllm.models.deepseek3_2.triton_kernel.extract_indexer_ks import extract_indexer_ks
@@ -22,6 +23,10 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             layer_idx=self.layer_num_, network_config=self.network_config_, tp_world_size=self.tp_world_size_
         )
         return
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        super().init_rope(dtype, max_seq_length, device=device)
+        self.indexer.init_rope(dtype, max_seq_length, device=device)
 
     def _get_qkv(
         self,
@@ -83,7 +88,6 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             infer_state=infer_state,
             att_state=att_state,
             layer_weight=layer_weight,
-            rope=self.rope,
         )
         del infer_state.get_topk_indices_params
 
@@ -132,7 +136,6 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             infer_state=infer_state,
             att_state=att_state,
             layer_weight=layer_weight,
-            rope=self.rope,
         )
         del infer_state.get_topk_indices_params
 
@@ -180,6 +183,18 @@ class NsaInfer:
         self.index_n_heads_scale = (self.index_n_heads ** -0.5) * self.softmax_scale
         self.tp_world_size_ = tp_world_size
         self.tp_index_n_heads = self.index_n_heads // self.tp_world_size_
+        self.rope = None
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.qk_rope_head_dim,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+            is_neox_style=True,
+        )
 
     def _get_indices(
         self,
@@ -188,10 +203,9 @@ class NsaInfer:
         infer_state: Deepseek2InferStateInfo,
         att_state: Any,
         layer_weight: Deepseek3_2TransformerLayerWeight,
-        rope: Any,
     ):
 
-        q, k = self._get_q_k_bf16(hidden_states, q_lora, infer_state, layer_weight, rope=rope)
+        q, k = self._get_q_k_bf16(hidden_states, q_lora, infer_state, layer_weight)
 
         if self.tp_world_size_ > 1:
             q_merge = torch.empty(
@@ -290,19 +304,16 @@ class NsaInfer:
         q_lora: torch.Tensor,
         infer_state: Deepseek2InferStateInfo,
         layer_weight: Deepseek3_2TransformerLayerWeight,
-        rope: Any,
     ):
         q = layer_weight.wq_b_proj_.mm(q_lora).view(-1, self.tp_index_n_heads, self.index_head_dim)
         k = layer_weight.wk_proj_.mm(hidden_states)
 
         k = layer_weight.k_norm_(k, eps=self.eps)
 
-        # The indexer applies the same rotation as the main attention but in the NeoX layout.
-        rope(
+        self.rope(
             infer_state.position_ids,
             q[:, :, : self.qk_rope_head_dim],
             k[:, None, : self.qk_rope_head_dim],
-            is_neox_style=True,
         )
 
         q = self._rotate_activation(q)

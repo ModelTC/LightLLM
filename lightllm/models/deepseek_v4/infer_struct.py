@@ -92,6 +92,8 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         self.first_logical_layer_id = model.layers_infer[0].layer_num_
         self.first_c4_logical_layer_id = None
         has_c128_layer = False
+        sliding_rope = None
+        compress_rope = None
         ratios = model.config["compress_ratios"]
         for layer in model.layers_infer:
             compress_ratio = ratios[layer.layer_num_] if layer.layer_num_ < len(ratios) else 0
@@ -99,6 +101,10 @@ class DeepseekV4InferStateInfo(InferStateInfo):
                 self.first_c4_logical_layer_id = layer.layer_num_
             if compress_ratio == 128:
                 has_c128_layer = True
+            if compress_ratio == 0 and sliding_rope is None:
+                sliding_rope = layer.rope
+            elif compress_ratio != 0 and compress_rope is None:
+                compress_rope = layer.rope
         self.c4_indexer_metadata = None  # Rebuild for each eager forward or graph capture.
         self.dsv4_c4_indices = None
         self.dsv4_c4_lengths = None
@@ -108,20 +114,18 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         if self.is_prefill:
             self.prefill_att_state.prepare_swa_workspace(self)
         pos = self.position_ids
-        (
-            self.position_cos_sliding,
-            self.position_sin_sliding,
-            self.position_cos_compress,
-            self.position_sin_compress,
-        ) = gather_rope_tables(
-            pos,
-            (
-                model._cos_cached_sliding,
-                model._sin_cached_sliding,
-                model._cos_cached_compress,
-                model._sin_cached_compress,
-            ),
-        )
+        tables = []
+        if sliding_rope is not None:
+            tables.extend((sliding_rope.cos_cached, sliding_rope.sin_cached))
+        if compress_rope is not None:
+            tables.extend((compress_rope.cos_cached, compress_rope.sin_cached))
+        gathered = gather_rope_tables(pos, tuple(tables)) if tables else ()
+        idx = 0
+        if sliding_rope is not None:
+            self.position_cos_sliding, self.position_sin_sliding = gathered[idx], gathered[idx + 1]
+            idx += 2
+        if compress_rope is not None:
+            self.position_cos_compress, self.position_sin_compress = gathered[idx], gathered[idx + 1]
         # Per-token request id (decode: one token per req; prefill: ragged -> repeat by q-len).
         # Layer-independent; the swa kernel + build_metadata's c4/c128 readers all reuse it.
         if self.is_prefill:

@@ -8,8 +8,7 @@ from lightllm.models.llama.layer_weights.transformer_layer_weight import LlamaTr
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.common.basemodel import TransformerLayerInferTpl
-from lightllm.common.rope import Rope, get_rope
-from lightllm.utils.envs_utils import get_rope_ntk_alpha
+from lightllm.common.rope import get_rope
 from lightllm.distributed.communication_op import all_gather_into_tensor, reduce_scatter_tensor
 from lightllm.utils.log_utils import init_logger
 
@@ -17,10 +16,6 @@ logger = init_logger(__name__)
 
 
 class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
-    rope_cls = Rope
-    mrope_interleaved = None
-    default_mrope_section = None
-
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)
         self.eps_ = network_config["rms_norm_eps"]
@@ -35,10 +30,7 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
         self._bind_func()
         return
 
-    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda", shared_rope=None):
-        if shared_rope is not None:
-            self.rope = self.rope_cls.from_rope(shared_rope)
-            return
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
         cfg_types = self.network_config_.get("layer_types")
         layer_type = cfg_types[self.layer_num_] if cfg_types and self.layer_num_ < len(cfg_types) else None
         max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
@@ -48,11 +40,7 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
             max_position=max_position,
             dtype=dtype,
             device=device,
-            rope_cls=self.rope_cls,
             layer_type=layer_type,
-            ntk_alpha=get_rope_ntk_alpha(),
-            mrope_interleaved=self.mrope_interleaved,
-            default_mrope_section=self.default_mrope_section,
         )
 
     def _bind_func(self):

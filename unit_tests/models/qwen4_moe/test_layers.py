@@ -2,10 +2,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from lightllm.common.rope import MRope, RopeConfig
 from lightllm.models.qwen4_moe.layer_infer.indexer import Qwen4QSAIndexer
 from lightllm.models.qwen4_moe.layer_weights.pre_and_post_layer_weight import Qwen4MoeLMHeadWeight
 from lightllm.models.qwen4_moe.triton_kernel.hyper_connection import project_and_mix
-from lightllm.models.qwen4_moe.triton_kernel.input_metadata import combine_mrope
 from lightllm.models.qwen4_moe.vision import Qwen4MoeVisionTransformer
 from .helpers import checkpoint, load_checkpoint, make_model, qwen4_config, qwen4_weight_environment
 
@@ -115,14 +115,26 @@ def test_vision_interpolation_and_packed_frames(monkeypatch, runtime_start_args)
     torch.testing.assert_close(packed, split, atol=0.016, rtol=0.016)
 
 
-def test_combine_mrope_gathers_interleaved_axes_and_1d_positions():
+def test_mrope_gather_cos_sin_handles_interleaved_axes_and_1d_positions():
     torch.manual_seed(42)
     cos_table = torch.randn(64, 32, device="cuda", dtype=torch.bfloat16)
     sin_table = torch.randn(64, 32, device="cuda", dtype=torch.bfloat16)
     sections = (11, 11, 10)
+    rope = MRope(
+        RopeConfig(
+            head_dim=256,
+            rotary_dim=64,
+            base=10000000.0,
+            max_position=64,
+            mrope_section=sections,
+            mrope_interleaved=True,
+        ),
+        cos_table,
+        sin_table,
+    )
 
     positions_3d = torch.randint(0, 64, (3, 13), device="cuda", dtype=torch.int64)
-    cos, sin = combine_mrope(cos_table, sin_table, positions_3d, sections)
+    cos, sin = rope.gather_cos_sin(positions_3d, repeat_half=True)
     axis = torch.zeros(32, dtype=torch.long, device="cuda")
     for i in range(32):
         if i % 3 == 1 and i < 3 * sections[1]:
@@ -135,6 +147,6 @@ def test_combine_mrope_gathers_interleaved_axes_and_1d_positions():
     torch.testing.assert_close(sin, sin_table[rows, cols].repeat(1, 2), atol=0, rtol=0)
 
     positions_1d = torch.randint(0, 64, (7,), device="cuda", dtype=torch.int32)
-    cos_1d, sin_1d = combine_mrope(cos_table, sin_table, positions_1d, sections)
+    cos_1d, sin_1d = rope.gather_cos_sin(positions_1d, repeat_half=True)
     torch.testing.assert_close(cos_1d, cos_table[positions_1d.long()].repeat(1, 2), atol=0, rtol=0)
     torch.testing.assert_close(sin_1d, sin_table[positions_1d.long()].repeat(1, 2), atol=0, rtol=0)

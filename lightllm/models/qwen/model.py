@@ -7,6 +7,7 @@ from .layer_weights.transformer_layer_weight import QwenTransformerLayerWeight
 from .infer_struct import QwenInferStateInfo
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.common.build_utils import repair_config
+from lightllm.common.rope import qwen_ntk_alphas
 
 
 class QWenTpPartModel(LlamaTpPartModel):
@@ -35,10 +36,12 @@ class QWenTpPartModel(LlamaTpPartModel):
         """
         init qwen dynamic_ntk and logn_attn
         """
-        rope = self.layers_infer[0].rope
-        if rope.config.scaling_type == "ntk_alpha_set":
-            # The table holds one block of ``config.max_position`` rows per NTK alpha; requests select a block.
-            self.max_ntk_alpha = rope.cos_cached.shape[0] // rope.config.max_position - 1
+        if self.config.get("use_dynamic_ntk", False) and self.config.get("use_logn_attn", False):
+            alphas = qwen_ntk_alphas(
+                int(self.config.get("max_position_embeddings", 8 * 1024)),
+                int(self.config.get("seq_length", 2048)),
+            )
+            self.max_ntk_alpha = len(alphas) - 1
             self._init_qwen_logn_attn()
         else:
             self.logn_tensor = None

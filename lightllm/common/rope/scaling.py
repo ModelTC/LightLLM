@@ -93,7 +93,7 @@ def _yarn_linear_ramp_mask(low, high, dim):
     return torch.clamp((torch.arange(dim, dtype=torch.float32) - low) / (high - low), 0, 1)
 
 
-def _yarn_mscale(scale, mscale=1.0):
+def yarn_mscale(scale, mscale=1.0):
     if scale <= 1:
         return 1.0
     return 0.1 * mscale * math.log(scale) + 1.0
@@ -115,9 +115,9 @@ def _yarn(cfg: RopeConfig) -> Tuple[torch.Tensor, torch.Tensor]:
     if attention_factor is None:
         mscale, mscale_all_dim = p.get("mscale"), p.get("mscale_all_dim")
         if mscale and mscale_all_dim:
-            attention_factor = _yarn_mscale(scale, mscale) / _yarn_mscale(scale, mscale_all_dim)
+            attention_factor = yarn_mscale(scale, mscale) / yarn_mscale(scale, mscale_all_dim)
         else:
-            attention_factor = _yarn_mscale(scale)
+            attention_factor = yarn_mscale(scale)
     t = torch.arange(0, cfg.max_position, device="cpu", dtype=torch.float32)
     return _cos_sin(t, inv_freq, float(attention_factor))
 

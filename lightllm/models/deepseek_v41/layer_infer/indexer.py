@@ -3,6 +3,7 @@ import torch
 import triton
 
 from lightllm.common.basemodel import BaseLayerInfer
+from lightllm.models.deepseek_v4.config import build_dsv4_compress_rope
 from lightllm.models.deepseek_v4.triton_kernel.build_compressed_kv_indices import build_compressed_kv_indices
 from ..triton_kernel.attention import (
     candidate_indexer_logits,
@@ -17,6 +18,7 @@ from ..triton_kernel.indexer import rotate_and_cache_indexer_keys, rotate_and_qu
 class DeepseekV41IndexInfer(BaseLayerInfer):
     def __init__(self, layer_idx, network_config):
         self.layer_idx_ = layer_idx
+        self.network_config_ = network_config
         self.compress_ratio = network_config["compress_ratios"][layer_idx]
         self.index_topk = network_config["index_topk"]
         self.index_n_heads = network_config["index_n_heads"]
@@ -26,13 +28,17 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         self.is_index_source = layer_idx in network_config["index_source_layer_ids"]
         self.candidate_source = network_config["candidate_source_layer_id"]
         self.candidate_topk_blocks = network_config["candidate_topk_blocks"]
-        self.freqs_cis = None
+        self.rope = None
+
+    def init_rope(self, max_seq_length: int, device: str = "cuda"):
+        if self.compress_ratio or self.is_index_source:
+            self.rope = build_dsv4_compress_rope(self.network_config_, max_seq_length, device=device)
 
     def write_indexer_k(self, latent, infer_state, layer_weight):
         key = layer_weight.idx_k_norm_(layer_weight.idx_wk_.mm(latent), eps=self.eps)
         rotate_and_cache_indexer_keys(
             key,
-            self.freqs_cis,
+            self.rope.freqs_cis,
             infer_state.mem_index,
             infer_state.position_ids,
             infer_state.get_compressed_kv_view(self.layer_idx_).indexer_k,
@@ -60,7 +66,7 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             query,
             weights,
             self.indexer_weight_scale,
-            self.freqs_cis,
+            self.rope.freqs_cis,
             infer_state.position_ids,
             query_fp8_out=self.alloc_tensor(query.shape, torch.float8_e4m3fn, device=x.device),
             scaled_head_weights_out=self.alloc_tensor((tokens, self.index_n_heads, 1), torch.float32, device=x.device),

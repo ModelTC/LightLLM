@@ -19,6 +19,7 @@ def _gather_rope_tables_kernel(
     rows,
     POS_STRIDE: tl.constexpr,
     WIDTH: tl.constexpr,
+    NUM_TABLES: tl.constexpr,
     TABLE_STRIDES: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -27,7 +28,7 @@ def _gather_rope_tables_kernel(
     valid = offset < size
     position = tl.load(position_ids + (offset // WIDTH) * POS_STRIDE, mask=valid, other=0)
     column = offset % WIDTH
-    for index in tl.static_range(4):
+    for index in tl.static_range(NUM_TABLES):
         stride_row, stride_col = TABLE_STRIDES[index]
         value = tl.load(tables[index] + position * stride_row + column * stride_col, mask=valid, other=0)
         tl.store(out + index * size + offset, value, mask=valid)
@@ -35,11 +36,20 @@ def _gather_rope_tables_kernel(
 
 def gather_rope_tables(position_ids: torch.Tensor, tables: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
     rows, width = position_ids.numel(), tables[0].shape[1]
-    out = torch.empty((4, rows, width), dtype=tables[0].dtype, device=position_ids.device)
+    num_tables = len(tables)
+    out = torch.empty((num_tables, rows, width), dtype=tables[0].dtype, device=position_ids.device)
     block = 256
     if rows:
         _gather_rope_tables_kernel[(triton.cdiv(rows * width, block),)](
-            position_ids, tables, out, rows, position_ids.stride(0), width, tuple(t.stride() for t in tables), block
+            position_ids,
+            tables,
+            out,
+            rows,
+            position_ids.stride(0),
+            width,
+            num_tables,
+            tuple(t.stride() for t in tables),
+            block,
         )
     return out.unbind(0)
 

@@ -40,14 +40,14 @@ class MlaFlashInferAttBackend(BaseAttBackend):
             ),
         ]
 
-        from lightllm.models.llama.yarn_rotary_utils import get_deepseek_mscale
+        from lightllm.common.rope import yarn_mscale
 
         if model.config["rope_scaling"] is not None:
             rope_scaling = model.config["rope_scaling"]
             mscale_all_dim = rope_scaling.get("mscale_all_dim", 0)
             scaling_factor = rope_scaling["factor"]
             if mscale_all_dim:
-                mscale = get_deepseek_mscale(scaling_factor, mscale_all_dim)
+                mscale = yarn_mscale(scaling_factor, mscale_all_dim)
                 self.softmax_scale = self.softmax_scale * mscale * mscale
         return
 

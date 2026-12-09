@@ -37,10 +37,10 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         self.is_linear_attention_layer = (layer_num + 1) % num_full_attention_layers != 0
         return
 
-    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda", shared_rope=None):
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
         if self.is_linear_attention_layer:
             return
-        super().init_rope(dtype, max_seq_length, device=device, shared_rope=shared_rope)
+        super().init_rope(dtype, max_seq_length, device=device)
 
     def _bind_func(self):
         super()._bind_func()

@@ -17,7 +17,6 @@ class Qwen3DFlash2Model(Qwen3DFlashModel):
     transformer_weight_class = Qwen3DFlash2TransformerLayerWeight
     post_layer_infer_class = Qwen3DFlash2PostLayerInfer
     transformer_layer_infer_class = Qwen3DFlash2TransformerLayerInfer
-    share_main_model_rope = False
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

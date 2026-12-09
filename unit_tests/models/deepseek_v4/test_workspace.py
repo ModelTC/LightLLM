@@ -27,15 +27,6 @@ def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, dra
     main.config = {"head_dim": 512, "block_size": 3, "dspark_noise_token_id": 1}
     main.layers_infer = [SimpleNamespace(compress_ratio=0)]
     main.dsv4_workspace = DeepseekV4Workspace(main)
-    for name in (
-        "_freqs_cis_sliding",
-        "_freqs_cis_compress",
-        "_cos_cached_sliding",
-        "_sin_cached_sliding",
-        "_cos_cached_compress",
-        "_sin_cached_compress",
-    ):
-        setattr(main, name, torch.ones((1, 32), device="cuda"))
     main._init_att_backend()
     buffer = main.dsv4_workspace.flashmla_prefill_q
     buffer[:, :2].fill_(2)

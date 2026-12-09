@@ -13,7 +13,6 @@ from lightllm.models.gemma4.triton_kernel.context_attention_fwd_gemma4_mm import
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.common.rope import get_rope
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.utils.envs_utils import get_rope_ntk_alpha
 
 
 class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
@@ -89,7 +88,7 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
 
         self.ple_static_buffer = None
 
-    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda", shared_rope=None):
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
         self.rope = get_rope(
             self.network_config_,
             head_dim=self.head_dim_,
@@ -97,7 +96,6 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
             dtype=dtype,
             device=device,
             layer_type="sliding_attention" if self.is_sliding else "full_attention",
-            ntk_alpha=get_rope_ntk_alpha(),
         )
 
     def _get_qkv(self, input, infer_state: InferStateInfo, layer_weight: Gemma4TransformerLayerWeight) -> torch.Tensor:

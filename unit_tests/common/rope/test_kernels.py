@@ -76,16 +76,15 @@ def test_rope_matches_reference(dtype, head_dim, rotary_dim, q_heads, k_heads, i
 
 @requires_cuda
 @pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
-def test_rope_without_k_and_layout_override(position_dtype):
+def test_rope_without_k(position_dtype):
     torch.manual_seed(0)
-    rope = _rope(64, 64, torch.bfloat16, is_neox_style=False)
+    rope = _rope(64, 64, torch.bfloat16, is_neox_style=True)
     q = torch.randn(9, 4, 64, dtype=torch.bfloat16, device="cuda")
     positions = torch.arange(100, 109, device="cuda", dtype=position_dtype)
     cos, sin = rope.cos_cached[positions.long()], rope.sin_cached[positions.long()]
     expected = _rotate_reference(q, cos, sin, 64, is_neox_style=True)
 
-    # The DeepSeek-V3.2 indexer applies the GPT-J tables in the NeoX layout.
-    rope(positions, q, is_neox_style=True)
+    rope(positions, q)
 
     _assert_rotated(q, expected, 64, torch.bfloat16)
 
@@ -185,6 +184,38 @@ def test_multi_axis_rope_rotates_each_section_with_its_axis():
 
     torch.testing.assert_close(q, expected_q, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(k, expected_k, rtol=2e-2, atol=2e-2)
+
+
+@requires_cuda
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("repeat_half", [False, True])
+def test_mrope_gather_cos_sin_matches_reference(interleaved, repeat_half):
+    torch.manual_seed(0)
+    cfg = RopeConfig(
+        head_dim=128,
+        rotary_dim=64,
+        base=1000000.0,
+        max_position=256,
+        mrope_section=(11, 11, 10),
+        mrope_interleaved=interleaved,
+    )
+    rope = MRope.build(cfg, dtype=torch.bfloat16, device="cuda")
+
+    positions_3d = torch.randint(0, 256, (3, 13), device="cuda", dtype=torch.int64)
+    cos, sin = rope.gather_cos_sin(positions_3d, repeat_half=repeat_half)
+    exp_cos, exp_sin = _mrope_angles(rope, positions_3d)
+    if repeat_half:
+        exp_cos, exp_sin = exp_cos.repeat(1, 2), exp_sin.repeat(1, 2)
+    torch.testing.assert_close(cos, exp_cos, atol=0, rtol=0)
+    torch.testing.assert_close(sin, exp_sin, atol=0, rtol=0)
+
+    positions_1d = torch.randint(0, 256, (7,), device="cuda", dtype=torch.int32)
+    cos_1d, sin_1d = rope.gather_cos_sin(positions_1d, repeat_half=repeat_half)
+    exp_cos_1d, exp_sin_1d = rope.cos_cached[positions_1d.long()], rope.sin_cached[positions_1d.long()]
+    if repeat_half:
+        exp_cos_1d, exp_sin_1d = exp_cos_1d.repeat(1, 2), exp_sin_1d.repeat(1, 2)
+    torch.testing.assert_close(cos_1d, exp_cos_1d, atol=0, rtol=0)
+    torch.testing.assert_close(sin_1d, exp_sin_1d, atol=0, rtol=0)
 
 
 def test_rope_package_has_no_upward_or_triton_imports():

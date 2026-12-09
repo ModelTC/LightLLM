@@ -11,5 +11,5 @@ class TransformerLayerInfer(BaseLayerInfer):
         self.rope = None
         return
 
-    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda", shared_rope=None):
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
         pass

@@ -18,7 +18,7 @@ class Qwen4MoeMTPModel(Qwen4MoeTpPartModel):
         super().__init__(kvargs)
 
     def _init_custom(self):
-        # Skip the target's model-wide setup (e.g. the DeepEP group); RoPE is shared via _init_rope.
+        # Skip the target's model-wide setup (e.g. the DeepEP group).
         return
 
     @classmethod

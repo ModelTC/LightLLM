@@ -1,7 +1,7 @@
 import torch
 from typing import Tuple
 
-from lightllm.common.rope import MRope
+from lightllm.common.rope import MRope, get_rope
 from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
     Qwen3NextTransformerLayerInfer,
 )
@@ -12,9 +12,21 @@ from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 
 
 class Qwen35TransformerLayerInfer(Qwen3NextTransformerLayerInfer):
-    rope_cls = MRope
-    mrope_interleaved = True
-    default_mrope_section = (11, 11, 10)
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        if self.is_linear_attention_layer:
+            return
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+            rope_cls=MRope,
+            mrope_interleaved=True,
+            default_mrope_section=(11, 11, 10),
+        )
+
     def _get_qkv(
         self,
         input: torch.Tensor,

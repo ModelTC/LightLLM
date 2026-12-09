@@ -8,13 +8,22 @@ from .scaling import build_cos_sin
 
 
 class _RopeTable:
-    def __init__(self, cos: torch.Tensor, sin: torch.Tensor):
+    def __init__(self, cos: torch.Tensor, sin: torch.Tensor, freqs_cis: Optional[torch.Tensor] = None):
         self.cos = cos
         self.sin = sin
+        self.freqs_cis = freqs_cis
 
 
 _table_cache: "WeakValueDictionary[Tuple[Any, ...], _RopeTable]" = WeakValueDictionary()
 _rope_cache: "WeakValueDictionary[Tuple[Any, ...], Rope]" = WeakValueDictionary()
+
+
+def _make_table(config: RopeConfig, dtype: torch.dtype, device: Union[str, torch.device]) -> _RopeTable:
+    cos, sin = build_cos_sin(config)
+    if dtype == torch.complex64:
+        freqs_cis = torch.complex(cos.to(device=device), sin.to(device=device))
+        return _RopeTable(freqs_cis.real, freqs_cis.imag, freqs_cis=freqs_cis)
+    return _RopeTable(cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype))
 
 
 class Rope:
@@ -29,29 +38,29 @@ class Rope:
         self.cos_cached = cos_cached
         self.sin_cached = sin_cached
         self._table = _table
+        self._freqs_cis: Optional[torch.Tensor] = None
 
     @classmethod
     def build(cls, config: RopeConfig, dtype: torch.dtype, device: Union[str, torch.device] = "cuda") -> "Rope":
-        cos, sin = build_cos_sin(config)
-        return cls(config, cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype))
+        table = _make_table(config, dtype, device)
+        return cls(config, table.cos, table.sin, _table=table)
 
-    @classmethod
-    def from_rope(cls, other: "Rope") -> "Rope":
-        if type(other) is cls:
-            return other
-        return cls(other.config, other.cos_cached, other.sin_cached, _table=other._table)
+    @property
+    def freqs_cis(self) -> torch.Tensor:
+        if self._table is not None:
+            if self._table.freqs_cis is None:
+                self._table.freqs_cis = torch.complex(self.cos_cached.float(), self.sin_cached.float())
+            return self._table.freqs_cis
+        if self._freqs_cis is None:
+            self._freqs_cis = torch.complex(self.cos_cached.float(), self.sin_cached.float())
+        return self._freqs_cis
 
-    def __call__(
-        self,
-        positions: torch.Tensor,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor] = None,
-        is_neox_style: Optional[bool] = None,
-    ) -> None:
+    def __call__(self, positions: torch.Tensor, q: torch.Tensor, k: Optional[torch.Tensor] = None) -> None:
         from .kernels.rope import rope_fwd
 
-        neox = self.config.is_neox_style if is_neox_style is None else is_neox_style
-        rope_fwd(q, k, self.cos_cached, self.sin_cached, positions, self.config.rotary_dim, neox)
+        cos = self.cos_cached if self.cos_cached.stride(1) == 1 else self.cos_cached.contiguous()
+        sin = self.sin_cached if self.sin_cached.stride(1) == 1 else self.sin_cached.contiguous()
+        rope_fwd(q, k, cos, sin, positions, self.config.rotary_dim, self.config.is_neox_style)
 
 
 class MRope(Rope):
@@ -82,6 +91,18 @@ class MRope(Rope):
             self.config.mrope_interleaved,
         )
 
+    def gather_cos_sin(self, positions: torch.Tensor, *, repeat_half: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
+        from .kernels.mrope import gather_mrope_cos_sin
+
+        return gather_mrope_cos_sin(
+            self.cos_cached,
+            self.sin_cached,
+            positions,
+            self.config.mrope_section,
+            self.config.mrope_interleaved,
+            repeat_half=repeat_half,
+        )
+
 
 class MultiAxisRope:
     def __init__(self, axes: Sequence[Rope]):
@@ -105,7 +126,7 @@ def get_rope(
     head_dim: Optional[int] = None,
     max_position: Optional[int] = None,
     layer_type: Optional[str] = None,
-    ntk_alpha: float = 1.0,
+    ntk_alpha: Optional[float] = None,
     is_neox_style: bool = True,
     mrope_interleaved: Optional[bool] = None,
     default_mrope_section: Optional[Tuple[int, ...]] = None,
@@ -115,6 +136,10 @@ def get_rope(
     else:
         if head_dim is None or max_position is None:
             raise ValueError("head_dim and max_position are required when building from an HF config dict")
+        if ntk_alpha is None:
+            from lightllm.utils.envs_utils import get_rope_ntk_alpha
+
+            ntk_alpha = get_rope_ntk_alpha()
         rope_cfg = RopeConfig.from_hf_config(
             config,
             head_dim=head_dim,
@@ -136,8 +161,7 @@ def get_rope(
 
     table = _table_cache.get(table_key)
     if table is None:
-        cos, sin = build_cos_sin(rope_cfg)
-        table = _RopeTable(cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype))
+        table = _make_table(rope_cfg, dtype, device)
         _table_cache[table_key] = table
 
     rope = rope_cls(rope_cfg, table.cos, table.sin, _table=table)

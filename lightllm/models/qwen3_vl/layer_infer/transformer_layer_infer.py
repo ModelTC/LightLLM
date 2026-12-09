@@ -1,6 +1,7 @@
 import torch
 from typing import Tuple
 from lightllm.common.basemodel.infer_struct import InferStateInfo
+from lightllm.common.rope import MRope, get_rope
 from lightllm.models.qwen3.layer_weights.transformer_layer_weight import Qwen3TransformerLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
@@ -10,10 +11,21 @@ from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 
 
 class Qwen3VLTransformerLayerInfer(Qwen2VLTransformerLayerInfer):
-    mrope_interleaved = True
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)
         self.head_dim_ = network_config["head_dim"]
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+            rope_cls=MRope,
+            mrope_interleaved=True,
+        )
 
     def _get_qkv(
         self,

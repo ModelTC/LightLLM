@@ -11,10 +11,17 @@ import torch.distributed as dist
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.common.basemodel.attention.base_att import AttControl
 from lightllm.common.rope import MultiAxisRope, get_rope
-from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
+
+
+def build_neo_rope(network_config: dict, head_dim: int, max_seq_length: int, dtype, device: str = "cuda"):
+    max_pos = max(max_seq_length, network_config.get("max_position_embeddings", 0))
+    temporal = get_rope(network_config, head_dim=head_dim // 2, max_position=max_pos, dtype=dtype, device=device)
+    hw_config = dict(network_config, rope_theta=network_config.get("rope_theta_hw", 10000.0))
+    spatial = get_rope(hw_config, head_dim=head_dim // 4, max_position=max_pos, dtype=dtype, device=device)
+    return MultiAxisRope([temporal, spatial, spatial])
 
 
 class NeoChatTransformerLayerInfer(Qwen3TransformerLayerInfer):
@@ -22,27 +29,8 @@ class NeoChatTransformerLayerInfer(Qwen3TransformerLayerInfer):
         super().__init__(data_type, network_config)
         return
 
-    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda", shared_rope=None):
-        max_pos = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
-        ntk_alpha = get_rope_ntk_alpha()
-        temporal = get_rope(
-            self.network_config_,
-            head_dim=self.head_dim_ // 2,
-            max_position=max_pos,
-            dtype=dtype,
-            ntk_alpha=ntk_alpha,
-            device=device,
-        )
-        hw_config = dict(self.network_config_, rope_theta=self.network_config_.get("rope_theta_hw", 10000.0))
-        spatial = get_rope(
-            hw_config,
-            head_dim=self.head_dim_ // 4,
-            max_position=max_pos,
-            dtype=dtype,
-            ntk_alpha=ntk_alpha,
-            device=device,
-        )
-        self.rope = MultiAxisRope([temporal, spatial, spatial])
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        self.rope = build_neo_rope(self.network_config_, self.head_dim_, max_seq_length, dtype, device=device)
 
     def _get_qkv(self, input, infer_state: NeoChatInferStateInfo, layer_weight: NeoChatTransformerLayerWeight):
         input = input.view(-1, self.embed_dim_)

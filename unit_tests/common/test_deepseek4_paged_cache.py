@@ -1332,8 +1332,8 @@ def test_forward_indices_are_isolated_and_graph_inputs_refresh(cache, is_prefill
     model.graph = SimpleNamespace(can_run=lambda *args: True, graph_max_len_in_batch=16384)
     model.dsv4_workspace = DeepseekV4Workspace(model)
     rope = torch.zeros((1024, 32), device="cuda")
-    model._cos_cached_sliding = model._sin_cached_sliding = rope
-    model._cos_cached_compress = model._sin_cached_compress = rope
+    for layer in model.layers_infer:
+        layer.rope = SimpleNamespace(cos_cached=rope, sin_cached=rope)
 
     def make_state(lengths, microbatch_index):
         state = DeepseekV4InferStateInfo()
@@ -1443,8 +1443,8 @@ def test_dspark_swa_metadata_is_built_once(cache, monkeypatch, microbatch_index,
     model.block_size = 3
     model.dsv4_workspace = DeepseekV4Workspace(model)
     rope = torch.zeros((512, 32), device="cuda")
-    model._cos_cached_sliding = model._sin_cached_sliding = rope
-    model._cos_cached_compress = model._sin_cached_compress = rope
+    for layer in model.layers_infer:
+        layer.rope = SimpleNamespace(cos_cached=rope, sin_cached=rope)
     state = DeepseekV4DSparkInferStateInfo()
     state.is_prefill, state.microbatch_index = mode == "prefill", microbatch_index
     state.is_draft_model = True
@@ -1736,7 +1736,7 @@ def test_prefill_fused_writer_preserves_old_prefix_and_runtime_tail(cache):
     angles = torch.randn((2048, 32), device="cuda")
     freqs = torch.complex(angles.cos(), angles.sin())
     layer = DeepseekV4TransformerLayerInfer.__new__(DeepseekV4TransformerLayerInfer)
-    layer.layer_num_, layer.eps_, layer.freqs_cis = 2, 1e-6, freqs
+    layer.layer_num_, layer.eps_, layer.rope = 2, 1e-6, SimpleNamespace(freqs_cis=freqs)
     layer_weight = SimpleNamespace(kv_norm_=SimpleNamespace(weight=weight))
     for start, end in ((0, 255), (255, 641), (641, 1100), (1100, 2048)):
         _prepare_swa(requests, req, start, end)
@@ -1870,8 +1870,8 @@ def test_image_metadata_and_embeddings_preserve_canonical_cache(cache, prefix_le
     model.config["vision_max_n_token"] = 384
     model.dsv4_workspace = None
     rope = torch.zeros((len(input_ids), 32), device="cuda")
-    model._cos_cached_sliding = model._sin_cached_sliding = rope
-    model._cos_cached_compress = model._sin_cached_compress = rope
+    for layer in model.layers_infer:
+        layer.rope = SimpleNamespace(cos_cached=rope, sin_cached=rope)
     state = DeepseekV4InferStateInfo()
     state.is_prefill = True
     state.req_manager, state.mem_manager = requests, manager
@@ -1925,8 +1925,8 @@ def test_prefill_metadata_does_not_read_cuda_scalars(cache, padding_tokens):
     model = backend.model
     model.has_vision = False
     rope = torch.zeros((8, 32), device="cuda")
-    model._cos_cached_sliding = model._sin_cached_sliding = rope
-    model._cos_cached_compress = model._sin_cached_compress = rope
+    for layer in model.layers_infer:
+        layer.rope = SimpleNamespace(cos_cached=rope, sin_cached=rope)
 
     model.dsv4_workspace = DeepseekV4Workspace(model)
     real_tokens = 5 - padding_tokens

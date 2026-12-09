@@ -140,7 +140,6 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         assert self.config["candidate_block_size"] == 8, "the V4.1 indexer selects blocks of eight keys"
 
     def _init_custom(self):
-        self._init_to_get_rotary()
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
         dist_group_manager.new_deepep_group(

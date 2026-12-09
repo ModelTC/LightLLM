@@ -33,30 +33,55 @@ def test_pre_layer_decode_uses_current_graph_mode(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_rotary_cache_keeps_unscaled_swa_and_yarn_compression():
+    from lightllm.models.deepseek_v4.layer_infer.compressor import CompressorInfer
+    from lightllm.models.deepseek_v4.layer_infer.indexer import DeepseekV4IndexInfer
+
     model = DeepseekV4TpPartModel.__new__(DeepseekV4TpPartModel)
     model.config = dict(
         qk_rope_head_dim=64,
+        head_dim=512,
+        index_head_dim=128,
+        index_n_heads=32,
+        index_topk=512,
+        rms_norm_eps=1e-6,
+        compress_ratios=[0, 4, 128],
         rope_theta=10000,
         compress_rope_theta=160000,
         max_position_embeddings=8193,
         rope_scaling=dict(type="yarn", factor=16, original_max_position_embeddings=65536, beta_fast=32, beta_slow=1),
     )
     model.max_seq_length = 8193
-    model.layers_infer = [SimpleNamespace(compress_ratio=ratio, index_infer=SimpleNamespace()) for ratio in (0, 4, 128)]
-    model._init_to_get_rotary()
+    model.data_type = torch.bfloat16
+    model.layers_infer = []
+    for i, ratio in enumerate((0, 4, 128)):
+        layer = DeepseekV4TransformerLayerInfer.__new__(DeepseekV4TransformerLayerInfer)
+        layer.layer_num_ = i
+        layer.network_config_ = model.config
+        layer.compress_ratio = ratio
+        layer.rope = None
+        layer.compressor = CompressorInfer(i, model.config, tp_world_size=1)
+        layer.index_infer = DeepseekV4IndexInfer(i, model.config, tp_world_size=1)
+        model.layers_infer.append(layer)
+    model._init_rope()
 
-    positions = torch.tensor([0, 1, 127, 1023, 8192], device="cuda")
-    exponents = torch.arange(0, 64, 2, device="cuda", dtype=torch.float32) / 64
+    sliding_rope = model.layers_infer[0].rope
+    compress_rope = model.layers_infer[1].rope
+    positions = torch.tensor([0, 1, 127, 1023, 8192])
+    exponents = torch.arange(0, 64, 2, dtype=torch.float32) / 64
     angles = torch.outer(positions.float(), 1.0 / (10000 ** exponents))
-    expected = torch.complex(angles.cos(), angles.sin())
-    torch.testing.assert_close(model._freqs_cis_sliding[positions], expected, rtol=1e-6, atol=1e-6)
+    expected = torch.complex(angles.cos(), angles.sin()).cuda()
+    torch.testing.assert_close(sliding_rope.freqs_cis[positions.cuda()], expected, rtol=1e-6, atol=1e-6)
     unscaled_compress = torch.outer(positions.float(), 1.0 / (160000 ** exponents))
     assert not torch.allclose(
-        model._freqs_cis_compress[positions], torch.complex(unscaled_compress.cos(), unscaled_compress.sin())
+        compress_rope.freqs_cis[positions.cuda()],
+        torch.complex(unscaled_compress.cos(), unscaled_compress.sin()).cuda(),
     )
-    assert model.layers_infer[0].freqs_cis is model._freqs_cis_sliding
-    for layer in model.layers_infer[1:]:
-        assert layer.freqs_cis is model._freqs_cis_compress
+    assert model.layers_infer[2].rope is compress_rope
+    assert model.layers_infer[1].compressor.rope is compress_rope
+    assert model.layers_infer[1].index_infer.rope is compress_rope
+    assert model.layers_infer[1].index_infer.indexer_compressor.rope is compress_rope
+    assert model.layers_infer[0].compressor.rope is None
+    assert model.layers_infer[0].index_infer.rope is None
 
 
 @pytest.mark.parametrize(

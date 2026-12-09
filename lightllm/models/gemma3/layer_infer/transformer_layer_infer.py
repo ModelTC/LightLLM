@@ -5,7 +5,6 @@ from lightllm.models.gemma3.layer_weights.transformer_layer_weight import Gemma3
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.common.rope import get_rope
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.utils.envs_utils import get_rope_ntk_alpha
 
 
 class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
@@ -20,7 +19,7 @@ class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.sliding_window_pattern = 6
         return
 
-    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda", shared_rope=None):
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
         is_sliding = bool((self.layer_num_ + 1) % self.sliding_window_pattern)
         config = self.network_config_
         if is_sliding and "rope_local_base_freq" in config:
@@ -32,7 +31,6 @@ class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
             max_position=max_position,
             dtype=dtype,
             device=device,
-            ntk_alpha=get_rope_ntk_alpha(),
         )
 
     def _get_qkv(

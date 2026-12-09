@@ -15,6 +15,7 @@ from lightllm.utils.dist_utils import get_global_world_size
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 from .compressor import CompressorInfer
 from .indexer import DeepseekV4IndexInfer
+from ..config import build_dsv4_compress_rope, build_dsv4_sliding_rope
 from ..triton_kernel.rotary_emb import inverse_rotary_emb
 from ..infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.triton_kernel.topk_softplus_sqrt import topk_softplus_sqrt
@@ -50,13 +51,6 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.has_vision = network_config.get("vision_n_layers", 0) > 0
         self.vocab_size = network_config["vocab_size"]
         self.is_last_layer = layer_num == network_config["n_layer"] - 1
-        # complex64 rope table for this layer's variant (sliding / compressed); set by
-        # DeepseekV4TpPartModel._init_to_get_rotary once the tables are built. The full compress
-        # cos/sin tables (compressor entry rope uses entry positions, not token positions) are
-        # wired there too.
-        self.freqs_cis = None
-        self.cos_compress_table = None
-        self.sin_compress_table = None
         self.num_experts_per_tok = network_config["num_experts_per_tok"]
         self.routed_scaling_factor = network_config["routed_scaling_factor"]
         self.swiglu_limit = float(network_config["swiglu_limit"])
@@ -74,6 +68,16 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.index_infer = DeepseekV4IndexInfer(
             layer_idx=self.layer_num_, network_config=self.network_config_, tp_world_size=self.tp_world_size_
         )
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        if self.compress_ratio:
+            self.rope = build_dsv4_compress_rope(self.network_config_, max_seq_length, device=device)
+        else:
+            self.rope = build_dsv4_sliding_rope(self.network_config_, max_seq_length, device=device)
+        if getattr(self, "compressor", None) is not None:
+            self.compressor.init_rope(max_seq_length, device=device)
+        if getattr(self, "index_infer", None) is not None:
+            self.index_infer.init_rope(max_seq_length, device=device)
 
     def _hc_attn_in(self, input_embdings, layer_weight: DeepseekV4TransformerLayerWeight):
         """Run attention pre + norm. Later layers also finish the previous FFN post.
@@ -363,7 +367,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             kv=kv,
             kv_norm_weight=layer_weight.kv_norm_.weight,
             eps=self.eps_,
-            freqs_cis=self.freqs_cis,
+            freqs_cis=self.rope.freqs_cis,
             position_ids=infer_state.position_ids,
             swa_write_slots=infer_state.dsv4_swa_write_slots,
             swa_runtime_write_slots=infer_state.dsv4_swa_runtime_write_slots,
@@ -403,7 +407,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             q_in,
             q[:, : self.tp_q_head_num_, :],
             self.eps_,
-            self.freqs_cis,
+            self.rope.freqs_cis,
             infer_state.position_ids,
         )
         return q
@@ -460,7 +464,6 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         return self._context_attention_kernel(q, q_lora, x, infer_state, layer_weight)
 
     def _compress_and_index(self, q_lora, x, infer_state: DeepseekV4InferStateInfo, layer_weight):
-        cos_table, sin_table = self.cos_compress_table, self.sin_compress_table
         c4_aux = infer_state.dsv4_workspace.c4_prefill_aux if infer_state.dsv4_workspace is not None else None
         if (
             infer_state.is_prefill
@@ -479,8 +482,6 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
                     x,
                     infer_state,
                     layer_weight,
-                    cos_table,
-                    sin_table,
                     use_custom_tensor_manager=False,
                     c4_aux_workspace=c4_aux,
                 )
@@ -492,16 +493,16 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
                     use_custom_tensor_manager=False,
                     c4_aux_workspace=c4_aux,
                 )
-            self.compressor.compress(x, infer_state, layer_weight, cos_table, sin_table)
+            self.compressor.compress(x, infer_state, layer_weight)
             main_stream.wait_stream(aux_stream)  # join before prefill_att reads the indices / latent KV
             # C4 indices and lengths are allocated on aux and consumed on main.
             meta["extra_indices"].record_stream(main_stream)
             meta["extra_lengths"].record_stream(main_stream)
             return meta
 
-        self.compressor.compress(x, infer_state, layer_weight, cos_table, sin_table)
+        self.compressor.compress(x, infer_state, layer_weight)
         # write c4 Lightning-Indexer keys BEFORE build_metadata so the scorer reads fresh+accumulated entries.
-        self.index_infer.write_indexer_k(x, infer_state, layer_weight, cos_table, sin_table)
+        self.index_infer.write_indexer_k(x, infer_state, layer_weight)
         return self.index_infer.build_metadata(x, q_lora, infer_state, layer_weight)
 
     def _context_attention_kernel(

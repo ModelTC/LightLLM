@@ -47,7 +47,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             kv=kv,
             kv_norm_weight=layer_weight.kv_norm_.weight,
             eps=self.eps_,
-            freqs_cis=self.freqs_cis,
+            freqs_cis=self.rope.freqs_cis,
             position_ids=infer_state.position_ids,
             swa_write_slots=infer_state.dsv4_swa_write_slots,
             swa_runtime_write_slots=infer_state.dsv4_swa_runtime_write_slots,
@@ -75,7 +75,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             q_in = wq_b.mm(q_lora).view(shape)
             q = self._alloc_q(tokens, infer_state, q_in)
             q_heads = q[:, : self.tp_q_head_num_, :]
-        apply_attention_query_rope(q_in, q_heads, self.freqs_cis, infer_state.position_ids)
+        apply_attention_query_rope(q_in, q_heads, self.rope.freqs_cis, infer_state.position_ids)
         return q
 
     def _hc_attn_in(self, input_embdings, infer_state, layer_weight):
@@ -191,7 +191,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         self.index_infer.write_indexer_k(latent, infer_state, layer_weight)
         rotate_and_cache_compressed_kv(
             latent,
-            self.freqs_cis,
+            self.rope.freqs_cis,
             infer_state.mem_index,
             infer_state.position_ids,
             infer_state.get_compressed_kv_view(self.layer_num_).kv,
