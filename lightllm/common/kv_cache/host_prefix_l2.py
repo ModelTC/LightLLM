@@ -24,7 +24,7 @@ from __future__ import annotations
 import collections
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 from math import prod
 import mmap
@@ -38,6 +38,7 @@ import warnings
 import weakref
 
 import numpy as np
+from sortedcontainers import SortedDict
 import torch
 
 from lightllm.common.attention_state.types import StateTransferLayout
@@ -585,6 +586,10 @@ class HostPrefixL2Layout:
 class _SlabSlotMeta:
     slot_id: int
     key: Optional[Tuple[int, int]] = None  # (page_hash, prefix_end_tokens)
+    parent_key: Optional[Tuple[int, int]] = None
+    parent_slot: int = -1
+    child_slots: Set[int] = field(default_factory=set)
+    lru_seq: int = 0
     generation: int = 0
     ready: bool = False
     pin_count: int = 0
@@ -651,6 +656,13 @@ class HostPrefixL2Store:
         # of num_pages) so 1-turn cold floods evict cold entries before reused prefixes.
         self._cold_lru: "collections.OrderedDict[Tuple[int, int], int]" = collections.OrderedDict()
         self._hot_lru: "collections.OrderedDict[Tuple[int, int], int]" = collections.OrderedDict()
+        # Prefix-tree leaf-only eviction indexes (lru_seq -> slot_id): internal ancestor pages with
+        # live children in the slab are never evicted ahead of their dependent tail pages, preventing
+        # root-first decapitation and unreachable zombie tails.
+        self._cold_leaf_lru: SortedDict[int, int] = SortedDict()
+        self._hot_leaf_lru: SortedDict[int, int] = SortedDict()
+        self._orphan_children: Dict[Tuple[int, int], Set[int]] = {}
+        self._lru_seq_counter: int = 0
         hot_frac = max(0.0, min(0.75, float(config.hot_evict_max_fraction)))
         self._hot_max_pages: int = int(self.num_pages * hot_frac) if (hot_frac > 0.0 and self.num_pages >= 8) else 0
         self._lock = threading.Lock()
@@ -691,12 +703,176 @@ class HostPrefixL2Store:
             meta = self._slots[slot_id]
             return meta.generation == self.generation
 
-    def reserve_write_slot(self, key: Tuple[int, int]) -> Optional[Tuple[int, int]]:
+    def is_key_ready(self, key: Tuple[int, int]) -> bool:
+        """O(1) promotion-neutral check whether ``key`` is ready to restore in the current generation."""
+        with self._lock:
+            slot_id = self._index.get(key)
+            if slot_id is None:
+                return False
+            meta = self._slots[slot_id]
+            return meta.ready and meta.generation == self.generation
+
+    def ready_prefix_end(self, keys: Sequence[Tuple[int, int]]) -> int:
+        """Promotion-neutral, pin-free check returning the deepest contiguous ready ``prefix_end`` (or 0)."""
+        end = 0
+        with self._lock:
+            gen = self.generation
+            for key in keys:
+                slot_id = self._index.get(key)
+                if slot_id is None:
+                    break
+                meta = self._slots[slot_id]
+                if not meta.ready or meta.generation != gen:
+                    break
+                end = int(key[1])
+        return end
+
+    def touch_key(self, key: Tuple[int, int]) -> bool:
+        """Return True if ``key`` is already indexed in current generation, refreshing LRU if ready."""
+        with self._lock:
+            slot_id = self._index.get(key)
+            if slot_id is None:
+                return False
+            meta = self._slots[slot_id]
+            if meta.generation != self.generation:
+                return False
+            if meta.ready:
+                self._index.move_to_end(key)
+                if meta.is_hot:
+                    if key in self._hot_lru:
+                        self._hot_lru.move_to_end(key)
+                elif key in self._cold_lru:
+                    self._cold_lru.move_to_end(key)
+                self._bump_lru_seq_locked(slot_id)
+            return True
+
+    def _next_lru_seq_locked(self) -> int:
+        self._lru_seq_counter += 1
+        return self._lru_seq_counter
+
+    def _remove_from_leaf_lrus_locked(self, meta: _SlabSlotMeta) -> None:
+        seq = meta.lru_seq
+        if seq <= 0:
+            return
+        if self._cold_leaf_lru.get(seq) == meta.slot_id:
+            del self._cold_leaf_lru[seq]
+        if self._hot_leaf_lru.get(seq) == meta.slot_id:
+            del self._hot_leaf_lru[seq]
+
+    def _sync_leaf_membership_locked(self, slot_id: int) -> None:
+        meta = self._slots[slot_id]
+        self._remove_from_leaf_lrus_locked(meta)
+        if meta.key is None or meta.child_slots:
+            return
+        if meta.lru_seq <= 0:
+            meta.lru_seq = self._next_lru_seq_locked()
+        if meta.is_hot:
+            self._hot_leaf_lru[meta.lru_seq] = slot_id
+        else:
+            self._cold_leaf_lru[meta.lru_seq] = slot_id
+
+    def _bump_lru_seq_locked(self, slot_id: int) -> None:
+        meta = self._slots[slot_id]
+        self._remove_from_leaf_lrus_locked(meta)
+        meta.lru_seq = self._next_lru_seq_locked()
+        self._sync_leaf_membership_locked(slot_id)
+
+    def _link_slot_tree_locked(
+        self,
+        slot_id: int,
+        key: Tuple[int, int],
+        parent_key: Optional[Tuple[int, int]],
+    ) -> None:
+        meta = self._slots[slot_id]
+        # Enforce strict prefix-length monotonicity (parent_end < key_end) so cycles are impossible.
+        valid_parent = (
+            parent_key
+            if (parent_key is not None and parent_key != key and int(parent_key[1]) < int(key[1]))
+            else None
+        )
+        meta.parent_key = valid_parent
+        meta.parent_slot = -1
+        meta.child_slots.clear()
+
+        orphans = self._orphan_children.pop(key, None)
+        if orphans:
+            for child_sid in orphans:
+                cmeta = self._slots[child_sid]
+                if (
+                    cmeta.key is not None
+                    and self._index.get(cmeta.key) == child_sid
+                    and cmeta.parent_key == key
+                    and cmeta.parent_slot == -1
+                ):
+                    cmeta.parent_slot = slot_id
+                    meta.child_slots.add(child_sid)
+
+        if valid_parent is not None:
+            parent_sid = self._index.get(valid_parent)
+            if parent_sid is not None and parent_sid != slot_id and self._slots[parent_sid].key == valid_parent:
+                pmeta = self._slots[parent_sid]
+                meta.parent_slot = parent_sid
+                pmeta.child_slots.add(slot_id)
+                self._sync_leaf_membership_locked(parent_sid)
+            else:
+                self._orphan_children.setdefault(valid_parent, set()).add(slot_id)
+
+        meta.lru_seq = self._next_lru_seq_locked()
+        self._sync_leaf_membership_locked(slot_id)
+
+    def _unlink_slot_tree_locked(self, slot_id: int) -> None:
+        meta = self._slots[slot_id]
+        self._remove_from_leaf_lrus_locked(meta)
+
+        if meta.parent_slot >= 0:
+            parent_sid = meta.parent_slot
+            pmeta = self._slots[parent_sid]
+            pmeta.child_slots.discard(slot_id)
+            meta.parent_slot = -1
+            if pmeta.key is not None and self._index.get(pmeta.key) == parent_sid:
+                self._sync_leaf_membership_locked(parent_sid)
+        elif meta.parent_key is not None:
+            orphans = self._orphan_children.get(meta.parent_key)
+            if orphans is not None:
+                orphans.discard(slot_id)
+                if not orphans:
+                    del self._orphan_children[meta.parent_key]
+
+        if meta.child_slots:
+            for child_sid in list(meta.child_slots):
+                cmeta = self._slots[child_sid]
+                if cmeta.parent_slot == slot_id:
+                    cmeta.parent_slot = -1
+                    if (
+                        cmeta.key is not None
+                        and self._index.get(cmeta.key) == child_sid
+                        and cmeta.parent_key is not None
+                    ):
+                        self._orphan_children.setdefault(cmeta.parent_key, set()).add(child_sid)
+            meta.child_slots.clear()
+
+        meta.parent_key = None
+        meta.lru_seq = 0
+
+    def reserve_write_slot(
+        self,
+        key: Tuple[int, int],
+        *,
+        parent_key: Optional[Tuple[int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
         """Reserve & pin a slab slot for writing ``key``. Returns ``(slot_id, generation)`` or None."""
         with self._lock:
             if key in self._index:
                 return None
-            slot_id = self._alloc_or_evict_slab_slot_locked()
+            valid_parent = (
+                parent_key
+                if (parent_key is not None and parent_key != key and int(parent_key[1]) < int(key[1]))
+                else None
+            )
+            slot_id = self._alloc_or_evict_slab_slot_locked(
+                exclude_key=valid_parent,
+                require_parent_resident=(valid_parent is not None),
+            )
             if slot_id is None:
                 return None
             meta = self._slots[slot_id]
@@ -708,6 +884,7 @@ class HostPrefixL2Store:
             meta.is_hot = False
             self._index[key] = slot_id
             self._cold_lru[key] = slot_id
+            self._link_slot_tree_locked(slot_id, key, valid_parent)
             return slot_id, meta.generation
 
     def finish_write_slot(self, slot_id: int, generation: int, success: bool) -> None:
@@ -724,8 +901,10 @@ class HostPrefixL2Store:
                         self._hot_lru.move_to_end(meta.key)
                     elif meta.key in self._cold_lru:
                         self._cold_lru.move_to_end(meta.key)
+                    self._bump_lru_seq_locked(slot_id)
             else:
                 # Failed or flushed while writing: unlink and return to free list when unpinned.
+                self._unlink_slot_tree_locked(slot_id)
                 if meta.key is not None and self._index.get(meta.key) == slot_id:
                     del self._index[meta.key]
                     self._cold_lru.pop(meta.key, None)
@@ -783,7 +962,7 @@ class HostPrefixL2Store:
                 valid.append((key, slot_id))
             if self._hot_max_pages > 0 and valid:
                 # Promote deepest pages first so shallow/root ancestor pages sit at the MRU end
-                # of _hot_lru and are never demoted ahead of their own dependent tail pages.
+                # of _hot_lru and receive newer lru_seq than their dependent tail pages.
                 for key, slot_id in reversed(valid):
                     meta = self._slots[slot_id]
                     if meta.is_hot:
@@ -792,12 +971,17 @@ class HostPrefixL2Store:
                         self._cold_lru.pop(key, None)
                         meta.is_hot = True
                         self._hot_lru[key] = slot_id
+                    self._bump_lru_seq_locked(slot_id)
                 while len(self._hot_lru) > self._hot_max_pages:
                     old_key, old_slot_id = self._hot_lru.popitem(last=False)
                     old_meta = self._slots[old_slot_id]
                     old_meta.is_hot = False
                     if self._index.get(old_key) == old_slot_id:
                         self._cold_lru[old_key] = old_slot_id
+                        self._sync_leaf_membership_locked(old_slot_id)
+            elif valid:
+                for _key, slot_id in reversed(valid):
+                    self._bump_lru_seq_locked(slot_id)
 
     def unpin_read_slot(self, slot_id: int) -> None:
         with self._lock:
@@ -813,6 +997,10 @@ class HostPrefixL2Store:
             for key, slot_id in list(self._index.items()):
                 meta = self._slots[slot_id]
                 meta.key = None
+                meta.parent_key = None
+                meta.parent_slot = -1
+                meta.child_slots.clear()
+                meta.lru_seq = 0
                 meta.ready = False
                 meta.restore_hits = 0
                 meta.is_hot = False
@@ -821,27 +1009,56 @@ class HostPrefixL2Store:
             self._index.clear()
             self._cold_lru.clear()
             self._hot_lru.clear()
+            self._cold_leaf_lru.clear()
+            self._hot_leaf_lru.clear()
+            self._orphan_children.clear()
             self._ready_count = 0
             return self.generation
 
-    def _alloc_or_evict_slab_slot_locked(self) -> Optional[int]:
+    def _alloc_or_evict_slab_slot_locked(
+        self,
+        *,
+        exclude_key: Optional[Tuple[int, int]] = None,
+        require_parent_resident: bool = False,
+    ) -> Optional[int]:
         if self._free_slab_slots:
             return self._free_slab_slots.popleft()
-        # Evict oldest unpinned cold entry first, preserving restore-hit hot prefixes under
-        # 1-turn cold floods; fall back to oldest unpinned hot entry if all cold entries are pinned.
-        for tier_lru in (self._cold_lru, self._hot_lru):
-            for key, slot_id in tier_lru.items():
+        # Never evict reachable resident pages to admit a child page whose parent is not resident
+        # (e.g. descendants of a rejected spill on an over-capacity chain would otherwise evict
+        # the usable prefix and leave unreachable orphans in the slab).
+        if require_parent_resident and (exclude_key is None or exclude_key not in self._index):
+            return None
+        # Evict oldest unpinned cold LEAF first (preserving ancestors of resident tail pages and
+        # hot restore-hit prefixes); fall back to oldest unpinned hot LEAF if all cold leaves are
+        # pinned/excluded.
+        for leaf_lru in (self._cold_leaf_lru, self._hot_leaf_lru):
+            stale_seqs: List[int] = []
+            chosen_slot: Optional[int] = None
+            for seq, slot_id in leaf_lru.items():
                 meta = self._slots[slot_id]
-                if meta.pin_count == 0:
-                    del tier_lru[key]
+                if meta.key is None or self._index.get(meta.key) != slot_id or meta.child_slots:
+                    stale_seqs.append(seq)
+                    continue
+                if meta.pin_count == 0 and (exclude_key is None or meta.key != exclude_key):
+                    chosen_slot = slot_id
+                    break
+            for seq in stale_seqs:
+                leaf_lru.pop(seq, None)
+            if chosen_slot is not None:
+                meta = self._slots[chosen_slot]
+                key = meta.key
+                self._unlink_slot_tree_locked(chosen_slot)
+                if key is not None:
                     self._index.pop(key, None)
-                    meta.key = None
-                    if meta.ready:
-                        self._ready_count = max(0, self._ready_count - 1)
-                    meta.ready = False
-                    meta.restore_hits = 0
-                    meta.is_hot = False
-                    return slot_id
+                    self._cold_lru.pop(key, None)
+                    self._hot_lru.pop(key, None)
+                meta.key = None
+                if meta.ready:
+                    self._ready_count = max(0, self._ready_count - 1)
+                meta.ready = False
+                meta.restore_hits = 0
+                meta.is_hot = False
+                return chosen_slot
         return None
 
 
@@ -1009,6 +1226,10 @@ class HostPrefixL2Manager:
         self._cp_peer_spill_pins: Dict[int, _CpPeerSpillPin] = {}
         self._inflight_restores: List[_InflightRestore] = []
         self._waiting_req_ids: Dict[int, _InflightRestore] = {}
+        # Single-DP verified L2 hits deferred for 1+ steps when max_restores_per_step or ring_slots
+        # is temporarily saturated by active restores, preventing premature cold prefill start.
+        # OrderedDict preserves fair round-robin revalidation order: req_id -> (started_at_monotonic, target_end_tokens).
+        self._deferred_restore_waiters: "collections.OrderedDict[int, Tuple[float, int]]" = collections.OrderedDict()
         self._restore_scan_offset = 0
         self._timed_out_req_targets: Dict[int, int] = {}
         self._rematch_needed: bool = False
@@ -1055,7 +1276,7 @@ class HostPrefixL2Manager:
             "l2_restores_total": int(self.restores_completed),
             "l2_restored_toks_total": int(self.restored_tokens_total),
             "l2_pages_used": int(self.store.ready_page_count),
-            "l2_waiters": int(len(self._waiting_req_ids)),
+            "l2_waiters": int(len(self._waiting_req_ids) + len(self._deferred_restore_waiters)),
         }
 
     @property
@@ -1411,6 +1632,7 @@ class HostPrefixL2Manager:
                 self._drain_and_abort_restore(tx)
                 self._inflight_restores.pop(0)
             self._waiting_req_ids.clear()
+            self._deferred_restore_waiters.clear()
             self._timed_out_req_targets.clear()
 
     def _release_waiter_from_tx(self, tx: _InflightRestore, req_id: int) -> None:
@@ -1424,13 +1646,13 @@ class HostPrefixL2Manager:
         with self._op_lock:
             if self._closed:
                 return False
-            return bool(self._waiting_req_ids)
+            return bool(self._waiting_req_ids or self._deferred_restore_waiters)
 
     def is_req_waiting_restore_readonly(self, req_id: int) -> bool:
         with self._op_lock:
             if self._closed:
                 return False
-            return req_id in self._waiting_req_ids
+            return req_id in self._waiting_req_ids or req_id in self._deferred_restore_waiters
 
     def consume_rematch_needed(self) -> bool:
         with self._op_lock:
@@ -1441,22 +1663,31 @@ class HostPrefixL2Manager:
     def expire_timed_out_waiters(self, req_ids: Sequence[int], now: float) -> List[int]:
         """Expire timed-out single-DP waiters before scheduling/budget snapshotting; returns expired req IDs."""
         with self._op_lock:
-            if self._closed or self._is_cp_mode or not self._waiting_req_ids:
+            if self._closed or self._is_cp_mode or not (self._waiting_req_ids or self._deferred_restore_waiters):
                 return []
             expired: List[int] = []
             for req_id in req_ids:
                 tx = self._waiting_req_ids.get(req_id)
-                if tx is None:
+                if tx is not None:
+                    started_at = tx.waiter_started_at.get(req_id, now)
+                    if (now - started_at) >= self.config.max_restore_wait_s:
+                        target_end = tx.waiter_target_end.get(req_id, tx.target_end)
+                        prev = self._timed_out_req_targets.get(req_id, 0)
+                        self._timed_out_req_targets[req_id] = max(prev, target_end)
+                        if tx.published_end > tx.start_len:
+                            self._rematch_needed = True
+                        self._release_waiter_from_tx(tx, req_id)
+                        expired.append(req_id)
                     continue
-                started_at = tx.waiter_started_at.get(req_id, now)
-                if (now - started_at) >= self.config.max_restore_wait_s:
-                    target_end = tx.waiter_target_end.get(req_id, tx.target_end)
-                    prev = self._timed_out_req_targets.get(req_id, 0)
-                    self._timed_out_req_targets[req_id] = max(prev, target_end)
-                    if tx.published_end > tx.start_len:
+                deferred = self._deferred_restore_waiters.get(req_id)
+                if deferred is not None:
+                    started_at, target_end = deferred
+                    if (now - started_at) >= self.config.max_restore_wait_s:
+                        prev = self._timed_out_req_targets.get(req_id, 0)
+                        self._timed_out_req_targets[req_id] = max(prev, target_end)
+                        self._deferred_restore_waiters.pop(req_id, None)
                         self._rematch_needed = True
-                    self._release_waiter_from_tx(tx, req_id)
-                    expired.append(req_id)
+                        expired.append(req_id)
             return expired
 
     def is_req_waiting_restore(self, req_id: int, now: float) -> bool:
@@ -1465,7 +1696,19 @@ class HostPrefixL2Manager:
                 return False
             tx = self._waiting_req_ids.get(req_id)
             if tx is None:
-                return False
+                deferred = self._deferred_restore_waiters.get(req_id)
+                if deferred is None:
+                    return False
+                if self._is_cp_mode:
+                    return True
+                started_at, target_end = deferred
+                if (now - started_at) >= self.config.max_restore_wait_s:
+                    prev = self._timed_out_req_targets.get(req_id, 0)
+                    self._timed_out_req_targets[req_id] = max(prev, target_end)
+                    self._deferred_restore_waiters.pop(req_id, None)
+                    self._rematch_needed = True
+                    return False
+                return True
             if self._is_cp_mode:
                 # In CP mode, timeouts are decided solely by leader in ADMIT so wait membership
                 # is 100% identical across all CP ranks (no local wall-clock divergence).
@@ -1526,9 +1769,15 @@ class HostPrefixL2Manager:
                     return 0
                 return self._maybe_start_restores_cp(ready_reqs, g_infer_context, leased_req_indices)
         if (not self.store.has_ready_entries() and not self._inflight_restores) or not ready_reqs:
+            if self._deferred_restore_waiters:
+                with self._op_lock:
+                    if self._deferred_restore_waiters:
+                        self._deferred_restore_waiters.clear()
+                        self._rematch_needed = True
             return 0
         with self._op_lock:
             if self._closed:
+                self._deferred_restore_waiters.clear()
                 return 0
             min_tokens = self.config.min_tokens
             started = 0
@@ -1536,25 +1785,91 @@ class HostPrefixL2Manager:
             max_probes = 32
             count = len(ready_reqs)
             max_total_scan = min(count, 512)
-            # Split probe budget cleanly:
-            # 1) Head pass scans forward from index 0 (in priority order) until up to max_probes//2
-            #    ELIGIBLE requests have been probed, skipping ineligible short/started requests so
-            #    short prompts at the head of CacheSRPT/HRRN never starve L2 probing of the next
-            #    eligible >=min_tokens request.
-            # 2) Rotating pass starts at _restore_scan_offset and advances the cursor ONLY across
-            #    rotating indices actually examined before stopping on max_probes, ensuring tail
-            #    requests in large queues (e.g. >32 eligible misses at head) are always reached.
-            head_probe_budget = max_probes // 2
+
+            # Fairly revalidate a bounded slice of previously verified deferred waiters within
+            # the shared max_probes budget (O(budget) via requests_mapping, zero full-queue scan).
+            # Unvisited waiters keep their original deadlines in _deferred_restore_waiters and
+            # advance to the front on the next tick.
+            revalidated_ids: Set[int] = set()
+            if self._deferred_restore_waiters:
+                req_map = g_infer_context.requests_mapping
+                # For bounded queues (<= max_total_scan), also cross-check exact ready_reqs membership
+                # so requests withheld from ready_reqs by caller/subclass filters are not launched ahead
+                # of runnable prefill; for larger queues, _is_restore_eligible gates grammar/PD/CPU state.
+                ready_ids: Optional[Set[int]] = {r.req_id for r in ready_reqs} if count <= max_total_scan else None
+                cur_radix_epoch = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
+                now_reval = time.monotonic()
+                deferred_probe_budget = max_probes // 2
+                deferred_probes = 0
+                # Bound cleanup iterations so departed/ineligible entries cannot cause O(N) stalls.
+                max_deferred_pops = min(len(self._deferred_restore_waiters), max_probes * 2)
+                for _ in range(max_deferred_pops):
+                    if not self._deferred_restore_waiters or deferred_probes >= deferred_probe_budget:
+                        break
+                    req_id, (orig_started_at, orig_target) = self._deferred_restore_waiters.popitem(last=False)
+                    req = req_map.get(req_id)
+                    if (
+                        req is None
+                        or (ready_ids is not None and req_id not in ready_ids)
+                        or req.shm_req.input_len < min_tokens
+                        or req_id in self._waiting_req_ids
+                        or not self._is_restore_eligible(req, leased_req_indices)
+                    ):
+                        if req is not None and getattr(req, "_radix_match_epoch", cur_radix_epoch) != cur_radix_epoch:
+                            self._rematch_needed = True
+                        continue
+                    if (now_reval - orig_started_at) >= self.config.max_restore_wait_s:
+                        prev_to = self._timed_out_req_targets.get(req_id, 0)
+                        self._timed_out_req_targets[req_id] = max(prev_to, orig_target)
+                        if getattr(req, "_radix_match_epoch", cur_radix_epoch) != cur_radix_epoch:
+                            self._rematch_needed = True
+                        continue
+                    allow_launch = (
+                        started < self.config.max_restores_per_step
+                        and len(self._inflight_restores) < self.store.ring_slots
+                    )
+                    if not allow_launch and not self._inflight_restores:
+                        if getattr(req, "_radix_match_epoch", cur_radix_epoch) != cur_radix_epoch:
+                            self._rematch_needed = True
+                        continue
+                    revalidated_ids.add(req_id)
+                    deferred_probes += 1
+                    probes += 1
+                    if self._try_start_restore_for_req(
+                        req,
+                        g_infer_context,
+                        allow_launch,
+                        prev_deferred={req_id: (orig_started_at, orig_target)},
+                    ):
+                        started += 1
+                    elif (
+                        req_id not in self._waiting_req_ids
+                        and req_id not in self._deferred_restore_waiters
+                        and getattr(req, "_radix_match_epoch", cur_radix_epoch) != cur_radix_epoch
+                    ):
+                        self._rematch_needed = True
+
+            # Split remaining probe budget cleanly across head priority scan and rotating tail scan:
+            # 1) Head pass scans forward from index 0 (in priority order) until up to half of the
+            #    remaining probe budget is used on ELIGIBLE requests, skipping short/started requests.
+            # 2) Rotating pass starts at _restore_scan_offset and uses the rest of max_probes so
+            #    total probes (deferred revalidation + head + rotating) never exceed max_probes.
+            remaining_probes = max(0, max_probes - probes)
+            head_probe_limit = probes + (remaining_probes + 1) // 2
             head_scan_limit = (max_total_scan // 2) if count > max_total_scan else max_total_scan
             head_scanned: Set[int] = set()
             for idx in range(head_scan_limit):
-                if probes >= head_probe_budget:
+                if probes >= head_probe_limit:
                     break
                 head_scanned.add(idx)
                 req = ready_reqs[idx]
                 if req.shm_req.input_len < min_tokens:
                     continue
-                if req.req_id in self._waiting_req_ids:
+                if (
+                    req.req_id in self._waiting_req_ids
+                    or req.req_id in self._deferred_restore_waiters
+                    or req.req_id in revalidated_ids
+                ):
                     continue
                 if not self._is_restore_eligible(req, leased_req_indices):
                     continue
@@ -1583,7 +1898,11 @@ class HostPrefixL2Manager:
                 # Fast length gate BEFORE any hash materialization, locks, or tree walks.
                 if req.shm_req.input_len < min_tokens:
                     continue
-                if req.req_id in self._waiting_req_ids:
+                if (
+                    req.req_id in self._waiting_req_ids
+                    or req.req_id in self._deferred_restore_waiters
+                    or req.req_id in revalidated_ids
+                ):
                     continue
                 if not self._is_restore_eligible(req, leased_req_indices):
                     continue
@@ -1595,6 +1914,19 @@ class HostPrefixL2Manager:
                 probes += 1
                 if self._try_start_restore_for_req(req, g_infer_context, allow_launch):
                     started += 1
+            if (
+                self._deferred_restore_waiters
+                and not self._inflight_restores
+                and (
+                    not self.store.has_ready_entries()
+                    or self.config.max_restores_per_step <= 0
+                    or self.store.ring_slots <= 0
+                )
+            ):
+                # Only bulk-clear when no restore can possibly launch (empty L2 or zero launch capacity);
+                # unvisited waiters (#17+) otherwise keep their original deadlines for the next tick.
+                self._deferred_restore_waiters.clear()
+                self._rematch_needed = True
             self._restore_scan_offset = last_rot_idx
             # Kick pipeline stages immediately so CPU copy starts without waiting another step.
             if started > 0:
@@ -1685,6 +2017,13 @@ class HostPrefixL2Manager:
             or getattr(req, "skip_radix_cache", False)
             or not req.cpu_cache_load_task_status.is_not_started()
             or not req.cpu_cache_offload_task_status.is_not_started()
+            or getattr(req, "_grammar_sync_pending", False)
+            or (callable(getattr(req, "is_output_constraint_ready", None)) and not req.is_output_constraint_ready())
+            or getattr(req, "pd_task_failed_num", 0) > 0
+            or (
+                getattr(req, "pd_task_num", 0)
+                != (getattr(req, "pd_task_failed_num", 0) + getattr(req, "pd_task_success_num", 0))
+            )
         ):
             return False
         pre_media_limit = self.get_pre_media_text_limit(req)
@@ -1717,7 +2056,14 @@ class HostPrefixL2Manager:
             return False
         return True
 
-    def _try_start_restore_for_req(self, req, g_infer_context, allow_launch: bool = True) -> bool:
+    def _try_start_restore_for_req(
+        self,
+        req,
+        g_infer_context,
+        allow_launch: bool = True,
+        *,
+        prev_deferred: Optional[Dict[int, Tuple[float, int]]] = None,
+    ) -> bool:
         req_kv_len = int(req.cur_kv_len)
         start_len = 0 if req.shared_kv_node is None else int(req.shared_kv_node.node_prefix_total_len)
         hybrid_cache_len = req.hybrid_cache_len or 0
@@ -1753,14 +2099,24 @@ class HostPrefixL2Manager:
             return False
 
         # O(1) guard: if the first missing big page is already resident in HBM radix cache, skip L2.
+        # If this request was previously deferred (so pre-reorder rematch skipped it), request a
+        # post-probe rematch so it binds the newly published HBM prefix before prefill starts.
+        was_deferred = prev_deferred is not None and req.req_id in prev_deferred
         base_node = req.shared_kv_node if req.shared_kv_node is not None else self.radix_cache.root_node
         if probe_keys[0][0] in base_node.children:
+            if was_deferred:
+                self._rematch_needed = True
             return False
 
         # Coalesce concurrent requests onto an in-flight restore ONLY for their actual contiguous
         # unpublished shared missing prefix (avoiding stalling a divergent prompt behind an oversized leader tx).
         first_key = probe_keys[0]
         now = time.monotonic()
+        wait_started_at = prev_deferred[req.req_id][0] if was_deferred else now
+        if (now - wait_started_at) >= self.config.max_restore_wait_s:
+            suppressed_end = prev_deferred[req.req_id][1] if was_deferred else max_len
+            self._timed_out_req_targets[req.req_id] = max(timed_out_target, suppressed_end)
+            return False
         for existing_tx in self._inflight_restores:
             if (
                 not existing_tx.aborted
@@ -1794,12 +2150,23 @@ class HostPrefixL2Manager:
                 if timed_out_target >= waiter_target:
                     return False
                 existing_tx.waiter_req_ids.add(req.req_id)
-                existing_tx.waiter_started_at[req.req_id] = now
+                existing_tx.waiter_started_at[req.req_id] = wait_started_at
                 existing_tx.waiter_target_end[req.req_id] = waiter_target
                 self._waiting_req_ids[req.req_id] = existing_tx
                 return False
 
         if not allow_launch:
+            # When active restores temporarily saturate max_restores_per_step or ring_slots,
+            # defer ONLY verified L2-ready hits whose contiguous ready prefix meets
+            # min_restore_tokens (recording the verified end, not full prompt max_len).
+            if self._inflight_restores:
+                verified_end = self.store.ready_prefix_end(probe_keys)
+                if (
+                    verified_end > start_len
+                    and (verified_end - req_kv_len) >= self.config.min_restore_tokens
+                    and timed_out_target < verified_end
+                ):
+                    self._deferred_restore_waiters[req.req_id] = (wait_started_at, verified_end)
             return False
         big_alloc = self.att_state_manager.bounded_att_big_page_allocator
         if big_alloc is None:
@@ -1882,7 +2249,7 @@ class HostPrefixL2Manager:
 
             tx = _InflightRestore(
                 waiter_req_ids={req.req_id},
-                waiter_started_at={req.req_id: now},
+                waiter_started_at={req.req_id: wait_started_at},
                 waiter_target_end={req.req_id: target_end},
                 restoring_keys=frozenset(p.key for p in pages),
                 generation=pinned[0][2],
@@ -2515,6 +2882,15 @@ class HostPrefixL2Manager:
                 union_tokens += node_obj.node_value_len
         return newly_pinned, union_tokens
 
+    @staticmethod
+    def _big_page_parent_key(node, root_node) -> Optional[Tuple[int, int]]:
+        parent = getattr(node, "parent", None)
+        if parent is None or parent is root_node:
+            return None
+        if not parent.is_big_page_node() or parent.page_hash is None:
+            return None
+        return (int(parent.page_hash), int(parent.node_prefix_total_len))
+
     def _maybe_launch_spills(self, g_infer_context) -> None:
         queue = getattr(self.radix_cache, "_l2_spill_candidates", None)
         if not queue:
@@ -2559,7 +2935,7 @@ class HostPrefixL2Manager:
                 work_checked += 1
                 continue
             key = (int(node.page_hash), int(node.node_prefix_total_len))
-            if self.store.contains_key(key):
+            if self.store.touch_key(key):
                 continue
             work_checked += 1
 
@@ -2584,7 +2960,8 @@ class HostPrefixL2Manager:
             if ring_slot is None:
                 self.spills_dropped += 1
                 break
-            reserved = self.store.reserve_write_slot(key)
+            parent_key = self._big_page_parent_key(node, self.radix_cache.root_node)
+            reserved = self.store.reserve_write_slot(key, parent_key=parent_key)
             if reserved is None:
                 self.store.release_ring_slot(ring_slot)
                 self.spills_dropped += 1
@@ -3199,7 +3576,7 @@ class HostPrefixL2Manager:
                     ):
                         continue
                     key = (int(node.page_hash), int(node.node_prefix_total_len))
-                    if self.store.contains_key(key):
+                    if self.store.touch_key(key):
                         continue
                     newly_pinned, union_spill_pinned = self._compute_spill_pinned_union_tokens(
                         node, extra_pending_nodes=[s.node for _, s in launched]
@@ -3214,7 +3591,8 @@ class HostPrefixL2Manager:
                     if ring_slot is None:
                         self.spills_dropped += 1
                         break
-                    reserved = self.store.reserve_write_slot(key)
+                    parent_key = self._big_page_parent_key(node, self.radix_cache.root_node)
+                    reserved = self.store.reserve_write_slot(key, parent_key=parent_key)
                     if reserved is None:
                         self.store.release_ring_slot(ring_slot)
                         self.spills_dropped += 1
