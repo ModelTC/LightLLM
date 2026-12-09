@@ -800,6 +800,51 @@ class TestDpCacheAwareSharedL2(unittest.TestCase):
         self.assertNotEqual(r4.sample_params.suggested_dp_index, owner_dp)
         self.assertEqual(r4._dp_cache_aware_est_uncached, 1_696 + 983)
 
+    def test_v3_short_producer_below_l2_min_tokens_is_never_committed(self):
+        """A completed producer shorter than shared_l2_min_tokens is never spilled to Host L2 by the
+        backend, so its prefix must not be credited as an L2 restore for a longer follow-up turn."""
+        bal, queues = self._make_balancer(
+            8,
+            rel_threshold=8.0,
+            shared_l2_enabled=True,
+            shared_l2_rel_threshold=1.35,
+            shared_l2_big_page_tokens=8192,
+            shared_l2_min_tokens=32_768,
+            shared_l2_min_restore_tokens=8192,
+            shared_l2_status_reader=_FakeStatusReader(
+                status={"active": 1, "ready_pages": 100, "generation": 1, "incarnation": 7}
+            ),
+        )
+        prefix = np.arange(1, 24_577, dtype=np.int64)  # 24,576 tokens = 3 big pages
+        short_turn = np.concatenate([prefix, np.arange(500_000, 501_424, dtype=np.int64)])  # 26,000 < 32,768
+        producer = _FakeReq(short_turn, request_id=301)
+        bal.assign_reqs_to_dp(None, [[producer]])
+        owner_dp = producer.sample_params.suggested_dp_index
+        # Producer completes and leaves the queue cleanly.
+        queues[owner_dp].waiting_req_list.remove(producer)
+        # Owner is now heavily loaded relative to its idle siblings.
+        queues[owner_dp].extend([_FakeReq(np.arange(700_000, 760_000, dtype=np.int64), request_id=302)])
+
+        follow = np.concatenate([short_turn, np.arange(800_000, 814_000, dtype=np.int64)])  # 40,000 tokens
+        r2 = _FakeReq(follow, request_id=303)
+        bal.assign_reqs_to_dp(_FakeBatch([]), [[r2]])
+        self.assertEqual(bal.prefix_cache.match_committed_owners(bal.prefix_cache.hash_prefixes(follow)), (0, 0))
+        # No phantom L2 credit: whichever rank is chosen, the estimate never assumes a Host-L2 restore.
+        if r2.sample_params.suggested_dp_index != owner_dp:
+            self.assertEqual(r2._dp_cache_aware_est_uncached, 40_000)
+
+        # Control: an eligible (>= 32,768) producer on the same prefix IS committed after completion.
+        long_turn = np.concatenate([prefix, np.arange(600_000, 610_000, dtype=np.int64)])  # 34,576 tokens
+        producer2 = _FakeReq(long_turn, request_id=304)
+        bal.assign_reqs_to_dp(None, [[producer2]])
+        dp2 = producer2.sample_params.suggested_dp_index
+        queues[dp2].waiting_req_list.remove(producer2)
+        bal.assign_reqs_to_dp(_FakeBatch([]), [[_FakeReq(np.arange(2_000_000, 2_000_100, dtype=np.int64))]])
+        committed_mask, committed_tok = bal.prefix_cache.match_committed_owners(
+            bal.prefix_cache.hash_prefixes(long_turn)
+        )
+        self.assertEqual((committed_mask, committed_tok), (1 << dp2, 32_768))
+
     def test_f2_backend_status_reader_fail_closed_and_generation_invalidation(self):
         reader = _FakeStatusReader(status=None)  # Backend L2 init failed / returned None
         bal, queues = self._make_balancer(

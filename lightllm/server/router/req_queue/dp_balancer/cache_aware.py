@@ -688,6 +688,11 @@ class DpCacheAwareBalancer(DpBalancer):
     def _record_inflight_dispatch(self, req: Req, dp_index: int, prefix_hashes: List[PrefixHash]) -> None:
         if not prefix_hashes:
             return
+        # HostPrefixL2 never spills prefixes of requests shorter than min_tokens
+        # (InferenceContext._get_req_l2_spill_bounds), so they must not become L2-committed
+        # restore credit for later longer requests routed to cold sibling ranks.
+        if int(req.input_len) < self.config.shared_l2_min_tokens:
+            return
         big_page_tokens = self.config.shared_l2_big_page_tokens
         if big_page_tokens > 0 and big_page_tokens % self.prefix_cache.block_size == 0:
             track_hashes = [ph for ph in prefix_hashes if ph[1] % big_page_tokens == 0]
