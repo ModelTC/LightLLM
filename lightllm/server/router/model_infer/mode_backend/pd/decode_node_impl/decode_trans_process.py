@@ -200,11 +200,13 @@ class _DecodeTransModule:
         self._timeout_check_interval_sec = _parse_timeout_check_interval_sec()
         self._decode_transfer_timeout_secs = get_pd_transfer_timeout_secs(is_prefill=False)
         self._page_quarantine_cooldown_sec = _parse_page_quarantine_cooldown_sec()
-        self._quarantine_require_ack = os.getenv("LIGHTLLM_PD_QUARANTINE_REQUIRE_ACK", "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
+        # Fail closed by default: keep advertised NIXL pages + inbound-write refs quarantined until
+        # explicit DONE or peer_write_quiesced ACK unless operator opts into cooldown-only recovery.
+        self._quarantine_require_ack = os.getenv("LIGHTLLM_PD_QUARANTINE_REQUIRE_ACK", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
         )
         self._quarantine_lock = threading.Lock()
         # dst_page_index -> (task_key, release_monotonic_deadline, optional_xfer_handle, prefill_agent_name)
@@ -370,6 +372,17 @@ class _DecodeTransModule:
                                         f"{notify_obj.to_str()}"
                                     )
 
+                            # For two-sided matched transports (NCCL), coordinate peer communicator reset
+                            # on Decode when Prefill reports an abort/unmatched-READY error.
+                            peer_name = (
+                                local_trans_task.prefill_agent_name
+                                if local_trans_task is not None and local_trans_task.prefill_agent_name
+                                else notify_obj.prefill_agent_name
+                            )
+                            self._reset_matched_peer_if_needed(
+                                peer_name, f"prefill error notify req={notify_obj.request_id}"
+                            )
+
                             self._abort(
                                 request_id=notify_obj.request_id,
                                 error_info=notify_obj.error_info,
@@ -461,10 +474,46 @@ class _DecodeTransModule:
                     self._quarantine_or_recycle_page(popped)
                     timeout_tasks.append(popped)
 
+        reset_peers = set()
         for trans_task in timeout_tasks:
+            if (
+                trans_task.prefill_agent_name
+                and trans_task.prefill_agent_name not in reset_peers
+                and (getattr(trans_task, "_ready_sent", False) or trans_task.xfer_handle is not None)
+            ):
+                reset_peers.add(trans_task.prefill_agent_name)
+                self._reset_matched_peer_if_needed(
+                    trans_task.prefill_agent_name,
+                    f"decode timeout req={trans_task.request_id}",
+                )
             trans_task.error_info = "time out in accept_peer_task_loop"
             self.failed_queue.put(trans_task)
         return
+
+    def _is_matched_two_sided_transport(self) -> bool:
+        transporter = getattr(self, "transporter", None)
+        if transporter is None:
+            return False
+        return bool(
+            getattr(transporter, "requires_matched_send", False)
+            or type(transporter).__name__ == "NcclKVTransporter"
+        )
+
+    def _reset_matched_peer_if_needed(self, peer_name: Optional[str], reason: str) -> None:
+        """Tear down/reset a matched two-sided (NCCL) peer communicator on Decode to stay paired with Prefill."""
+        if not peer_name or not self._is_matched_two_sided_transport():
+            return
+        transporter = getattr(self, "transporter", None)
+        if transporter is None or not hasattr(transporter, "remove_remote_agent"):
+            return
+        logger.warning(
+            f"Resetting Decode two-sided matched peer communicator peer={peer_name} ({reason}) "
+            f"to stay synchronized with Prefill"
+        )
+        try:
+            transporter.remove_remote_agent(peer_name=peer_name)
+        except BaseException as e:
+            logger.warning(f"Failed resetting Decode matched peer {peer_name}: {e}")
 
     def _is_xfer_handle_still_running(self, xfer_handle) -> bool:
         if xfer_handle is None:
@@ -490,19 +539,17 @@ class _DecodeTransModule:
             transporter.release_inbound_write_ref(task_key)
 
     def _fence_unresponsive_peer(self, peer_name: Optional[str]) -> bool:
-        """Fence an unresponsive peer; return True only when native removal completed."""
+        """Fence an unresponsive peer; fail closed unless native removal explicitly returns True."""
         if not peer_name:
-            return True
+            return False
         transporter = getattr(self, "transporter", None)
         if transporter is None:
             return False
         try:
             if hasattr(transporter, "fence_remote_agent"):
-                res = transporter.fence_remote_agent(peer_name)
-                return True if res is None else bool(res)
+                return transporter.fence_remote_agent(peer_name) is True
             if hasattr(transporter, "remove_remote_agent"):
-                res = transporter.remove_remote_agent(peer_name)
-                return True if res is None else bool(res)
+                return transporter.remove_remote_agent(peer_name) is True
             return False
         except BaseException as e:
             logger.warning(f"Failed fencing unresponsive prefill peer {peer_name}: {e}")
@@ -581,7 +628,7 @@ class _DecodeTransModule:
             return []
         if now_monotonic is None:
             now_monotonic = time.monotonic()
-        require_ack = getattr(self, "_quarantine_require_ack", False)
+        require_ack = getattr(self, "_quarantine_require_ack", True)
         released_entries: List[tuple[int, str]] = []
         nixl_candidates: List[tuple[int, str, Optional[str]]] = []
         with quarantine_lock:
@@ -776,6 +823,13 @@ class _DecodeTransModule:
                 logger.warning(f"trans task ret fail:{ret}")
 
             if trans_task.error_info is not None:
+                if trans_task.prefill_agent_name and (
+                    getattr(trans_task, "_ready_sent", False) or trans_task.xfer_handle is not None
+                ):
+                    self._reset_matched_peer_if_needed(
+                        trans_task.prefill_agent_name,
+                        f"decode fail_loop req={trans_task.request_id}",
+                    )
                 # 提前终结所有有问题的属于同一个请求的任务。
                 self._abort(
                     request_id=trans_task.request_id,

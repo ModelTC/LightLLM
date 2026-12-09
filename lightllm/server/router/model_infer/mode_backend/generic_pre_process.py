@@ -21,6 +21,10 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     b_mtp_index = []
     b_prefill_has_output = []
     b_is_decode_req = []
+    backend = getattr(g_infer_context, "backend", None)
+    is_pd_prefill_backend = (
+        backend is not None and getattr(backend, "pd_prefill_chunked_handle_func", None) is not None
+    )
 
     for req in req_objs:
         run_reqs.append(req)
@@ -54,7 +58,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
             del req.is_decode_req_mixed_in_prefill
         else:
             b_is_decode_req.append(False)
-        if hasattr(req, "pd_pending_post_handle_count"):
+        if is_pd_prefill_backend and not is_mixed_decode and hasattr(req, "pd_pending_post_handle_count"):
             req.pd_pending_post_handle_count += 1
 
     # DP 模式下某个 rank 可能没有本地请求。这里保留真实的 0 shape，

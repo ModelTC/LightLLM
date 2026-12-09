@@ -8,6 +8,7 @@ import torch
 from transformers import PreTrainedTokenizerFast
 
 from lightllm.distributed.communication_op import dist_group_manager
+from lightllm.utils.log_utils import init_logger
 from lightllm.models.deepseek_v4.config import create_swa_config
 from lightllm.common.basemodel.batch_objs import ModelMtpOutputCollector
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
     from lightllm.common.attention_state.bounded_att.base_state import BoundedAttentionState
     from lightllm.common.attention_state.full_att.base_state import FullAttentionState
     from lightllm.server.core.objs.start_args_type import StartArgs
+
+
+logger = init_logger(__name__)
 
 
 class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
@@ -241,16 +245,29 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         self._shm_dp_control = None
         self._prefetched_prefill_global_has_decoder = None
         self.prefill_decoder_window = 0 if self.is_mtp_draft_model else int(self.config["sliding_window"])
+        sliding_window = int(self.config["sliding_window"])
+        args = getattr(self, "args", None)
+        chunked_size = int(getattr(args, "chunked_prefill_size", 0) or 0) if args is not None else 0
+        chunked_enabled = not bool(getattr(args, "disable_chunked_prefill", False)) if args is not None else False
+        self._yoco_chunk_too_small = bool(chunked_enabled and 0 < chunked_size < sliding_window)
+        if self._yoco_chunk_too_small and (
+            is_yoco_skip_intermediate_decoder_enabled() or is_yoco_encoder_only_swa_checkpoint_enabled()
+        ):
+            logger.warning(
+                f"chunked_prefill_size={chunked_size} < sliding_window={sliding_window}; "
+                f"disabling YoCo intermediate decoder skip so decoder SWA stays fully populated"
+            )
         self.yoco_decoder_tail_window = (
             0
             if (
                 self.is_mtp_draft_model
                 or getattr(self, "return_all_prompt_logics", False)
+                or self._yoco_chunk_too_small
                 or not (
                     is_yoco_skip_intermediate_decoder_enabled() or is_yoco_encoder_only_swa_checkpoint_enabled()
                 )
             )
-            else int(self.config["sliding_window"])
+            else sliding_window
         )
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
@@ -325,7 +342,12 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             infer_state.prefill_active_q_len_mod4_aligned = getattr(
                 model_input, "prefill_active_q_len_mod4_aligned", None
             )
-        if infer_state.is_prefill and not self.is_mtp_draft_model and is_yoco_skip_intermediate_decoder_enabled():
+        if (
+            infer_state.is_prefill
+            and not self.is_mtp_draft_model
+            and not getattr(self, "_yoco_chunk_too_small", False)
+            and is_yoco_skip_intermediate_decoder_enabled()
+        ):
             if Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL):
                 infer_state.yoco_decoder_tail_slice = False
                 infer_state.skip_decoder = False

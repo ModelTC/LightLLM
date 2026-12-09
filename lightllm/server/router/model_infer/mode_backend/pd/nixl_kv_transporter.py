@@ -314,17 +314,25 @@ class NixlKVTransporter:
         peer_name: str,
         expected_agent: Optional[PDAgentMetadata] = None,
         mark_stale: bool = True,
+        deadline: Optional[float] = None,
     ) -> bool:
-        """Mark stale and tear down a peer outside _remote_agents_lock; return True iff fully removed."""
+        """Mark stale and tear down a peer outside _remote_agents_lock; return True iff native removal completed."""
         self._ensure_sync_state()
         with self._remote_agents_lock:
             cond = self._agents_cond
             while peer_name in self._peer_transitions:
-                cond.wait(timeout=0.05)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    cond.wait(timeout=min(0.05, remaining))
+                else:
+                    cond.wait(timeout=0.05)
             remote_agent = self.remote_agents.get(peer_name)
             if remote_agent is None:
                 if expected_agent is None:
                     logger.warning(f"try to remove remote agent, but peer name {peer_name} agent did not exist")
+                    return False
                 return True
             if expected_agent is not None and remote_agent is not expected_agent:
                 return True
@@ -527,7 +535,7 @@ class NixlKVTransporter:
     def fence_remote_agent(self, peer_name: Optional[str]) -> bool:
         """Mark an unresponsive peer stale and tear it down; return True only when native removal completed."""
         if not peer_name:
-            return True
+            return False
         return self.remove_remote_agent(peer_name)
 
     def connect_add_remote_agent(self, remote_agent: PDAgentMetadata):
@@ -776,7 +784,9 @@ class NixlKVTransporter:
                 if getattr(agent, "inflight_xfers", 0) == 0 and getattr(agent, "agent_name", None) is not None
             ]
         for agent in initial_idle:
-            self._try_finalize_remove_agent(agent.agent_name, expected_agent=agent, mark_stale=False)
+            if time.monotonic() >= deadline:
+                break
+            self._try_finalize_remove_agent(agent.agent_name, expected_agent=agent, mark_stale=False, deadline=deadline)
 
         with self._remote_agents_lock:
             cond = getattr(self, "_agents_cond", None)
@@ -795,7 +805,9 @@ class NixlKVTransporter:
                 if getattr(agent, "inflight_xfers", 0) == 0 and getattr(agent, "agent_name", None) is not None
             ]
         for agent in final_idle:
-            self._try_finalize_remove_agent(agent.agent_name, expected_agent=agent, mark_stale=False)
+            if time.monotonic() >= deadline:
+                break
+            self._try_finalize_remove_agent(agent.agent_name, expected_agent=agent, mark_stale=False, deadline=deadline)
 
         with self._remote_agents_lock:
             still_active = sum(getattr(agent, "inflight_xfers", 0) for agent in self.remote_agents.values())

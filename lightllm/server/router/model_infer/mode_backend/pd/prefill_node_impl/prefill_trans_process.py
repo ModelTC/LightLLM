@@ -249,16 +249,35 @@ class _PrefillTransModule:
             prefill_timeout = 66.0
         return max(300.0, prefill_timeout * 2.0 + 60.0)
 
+    def _inc_active_req_task_locked(self, request_id: int) -> None:
+        counts = getattr(self, "_active_req_task_counts", None)
+        if counts is None:
+            counts = {}
+            self._active_req_task_counts = counts
+        counts[request_id] = counts.get(request_id, 0) + 1
+
+    def _dec_active_req_task(self, request_id: int) -> None:
+        counts = getattr(self, "_active_req_task_counts", None)
+        if not counts:
+            return
+        with self.waiting_dict_lock:
+            cur = counts.get(request_id, 0)
+            if cur <= 1:
+                counts.pop(request_id, None)
+            else:
+                counts[request_id] = cur - 1
+
     def _record_aborted_request_locked(self, request_id: int) -> None:
         aborted = getattr(self, "_aborted_request_ids", None)
         if aborted is None:
             aborted = {}
             self._aborted_request_ids = aborted
+        counts = getattr(self, "_active_req_task_counts", None) or {}
         now = time.monotonic()
-        # Prune expired tombstones lazily to keep the table bounded.
+        # Prune expired tombstones lazily only after no active tasks for that request_id remain.
         if len(aborted) > 256:
             for req_id, exp in list(aborted.items()):
-                if exp <= now:
+                if exp <= now and counts.get(req_id, 0) <= 0:
                     aborted.pop(req_id, None)
         aborted[request_id] = now + self._get_abort_tombstone_ttl_sec()
 
@@ -269,6 +288,10 @@ class _PrefillTransModule:
         exp = aborted.get(request_id)
         if exp is None:
             return False
+        counts = getattr(self, "_active_req_task_counts", None) or {}
+        if counts.get(request_id, 0) > 0:
+            # Keep cancellation active as long as any task for this request_id is still queued/in-flight.
+            return True
         if exp <= time.monotonic():
             aborted.pop(request_id, None)
             return False
@@ -323,10 +346,18 @@ class _PrefillTransModule:
             page_index = self.page_index_queue.get()
             trans_task = obj
             trans_task.src_page_index = page_index
+            with self.waiting_dict_lock:
+                self._inc_active_req_task_locked(trans_task.request_id)
+                already_aborted = self._is_request_aborted_locked(trans_task.request_id)
 
-            # 初次校验 time out
-            if trans_task.time_out():
+            # 初次校验 abort / time out
+            if already_aborted:
+                trans_task.error_info = "aborted req in recv_task_loop"
+                trans_task.peer_write_quiesced = True
+                self.failed_queue.put(trans_task)
+            elif trans_task.time_out():
                 trans_task.error_info = "time out in recv_task_loop"
+                trans_task.peer_write_quiesced = True
                 self.failed_queue.put(trans_task)
             else:
                 self.local_copy_kv_queue.put(trans_task)
@@ -364,6 +395,41 @@ class _PrefillTransModule:
             self.ready_transfer_queue.put((sync_event, trans_task))
         return
 
+    def _dispatch_ready_transfer_task(self, trans_task: PDChunckedTransTask) -> None:
+        key = trans_task.get_key()
+        with self.waiting_dict_lock:
+            if self._is_request_aborted_locked(trans_task.request_id):
+                trans_task.error_info = "aborted req before REQUEST"
+                trans_task.peer_write_quiesced = True
+                self.failed_queue.put(trans_task)
+                return
+            if trans_task.time_out():
+                trans_task.error_info = "time out before REQUEST"
+                trans_task.peer_write_quiesced = True
+                self.failed_queue.put(trans_task)
+                return
+            # Set _request_sent atomically inside waiting_dict_lock so _abort never races with REQUEST.
+            trans_task._request_sent = True
+            self.waiting_dict[key] = trans_task
+        try:
+            self.transporter.send_write_request_task_to_decode_node(trans_task)
+            if self.args.pd_detail_log:
+                logger.debug(f"send WRITE request to decode: {key}")
+        except BaseException as e:
+            with self.waiting_dict_lock:
+                existing = self.waiting_dict.get(key)
+                if existing is trans_task and existing.xfer_handle is None:
+                    removed_task = self.waiting_dict.pop(key, None)
+                else:
+                    removed_task = None
+            logger.error(f"send WRITE request to decode failed: {trans_task.to_str()}")
+            logger.exception(str(e))
+            if removed_task is not None:
+                self.transporter.remove_remote_agent(peer_name=removed_task.decode_agent_name)
+                removed_task.error_info = f"send WRITE request to decode failed: {str(e)}"
+                removed_task.peer_write_quiesced = True
+                self.failed_queue.put(removed_task)
+
     @log_exception
     def ready_transfer_loop(self):
         torch.cuda.set_device(self.device_id)
@@ -372,28 +438,7 @@ class _PrefillTransModule:
             trans_task: PDChunckedTransTask = trans_task
             sync_event: torch.cuda.Event = sync_event
             sync_event.synchronize()
-            key = trans_task.get_key()
-            try:
-                trans_task._request_sent = True
-                with self.waiting_dict_lock:
-                    self.waiting_dict[key] = trans_task
-                self.transporter.send_write_request_task_to_decode_node(trans_task)
-                if self.args.pd_detail_log:
-                    logger.debug(f"send WRITE request to decode: {key}")
-            except BaseException as e:
-                with self.waiting_dict_lock:
-                    existing = self.waiting_dict.get(key)
-                    if existing is trans_task and existing.xfer_handle is None:
-                        removed_task = self.waiting_dict.pop(key, None)
-                    else:
-                        removed_task = None
-                logger.error(f"send WRITE request to decode failed: {trans_task.to_str()}")
-                logger.exception(str(e))
-                if removed_task is not None:
-                    self.transporter.remove_remote_agent(peer_name=removed_task.decode_agent_name)
-                    removed_task.error_info = f"send WRITE request to decode failed: {str(e)}"
-                    self.failed_queue.put(removed_task)
-                continue
+            self._dispatch_ready_transfer_task(trans_task)
         return
 
     @log_exception
@@ -426,12 +471,21 @@ class _PrefillTransModule:
                             key = notify_obj.get_key()
                             with self.waiting_dict_lock:
                                 trans_task = self.waiting_dict.pop(key, None)
+                                req_aborted = (
+                                    trans_task is not None and self._is_request_aborted_locked(trans_task.request_id)
+                                )
                             if trans_task is not None:
                                 trans_task.dst_page_index = notify_obj.dst_page_index
-                                # Start Prefill's transfer deadline on READY arrival so the
-                                # READY-to-RDMA-submit queue interval is strictly bounded (< Decode timeout).
-                                trans_task.start_trans_time = time.time()
-                                self.write_peer_kv_queue.put(trans_task)
+                                # Preserve an existing start_trans_time so a delayed READY cannot reset
+                                # an aging transfer deadline; only initialize if not yet started.
+                                if trans_task.start_trans_time is None:
+                                    trans_task.start_trans_time = time.time()
+                                if req_aborted and not self._is_matched_two_sided_transport():
+                                    trans_task.error_info = "aborted req on READY arrival"
+                                    trans_task.peer_write_quiesced = True
+                                    self.failed_queue.put(trans_task)
+                                else:
+                                    self.write_peer_kv_queue.put(trans_task)
                                 if self.args.pd_detail_log:
                                     logger.debug(
                                         f"recv WRITE ready from decode request_id={trans_task.request_id} "
@@ -541,6 +595,7 @@ class _PrefillTransModule:
         if peer_name is None and failed_tasks:
             peer_name = failed_tasks[0].decode_agent_name
         if check_running and self._is_raw_handle_still_running(raw_handle):
+            now = time.monotonic()
             lock, cleanups = self._get_deferred_cleanups()
             with lock:
                 cleanups.append(
@@ -549,8 +604,8 @@ class _PrefillTransModule:
                         "pages": list(pages),
                         "failed_tasks": list(failed_tasks),
                         "peer_name": peer_name,
-                        "deferred_at": time.monotonic(),
-                        "escalated": False,
+                        "deferred_at": now,
+                        "next_escalate_at": now + self._get_proc_escalation_sec(),
                     }
                 )
             logger.warning(
@@ -563,6 +618,7 @@ class _PrefillTransModule:
             self.transporter.release_xfer_handle(raw_handle)
             return True
         except BaseException as e:
+            now = time.monotonic()
             lock, cleanups = self._get_deferred_cleanups()
             with lock:
                 cleanups.append(
@@ -571,8 +627,8 @@ class _PrefillTransModule:
                         "pages": list(pages),
                         "failed_tasks": list(failed_tasks),
                         "peer_name": peer_name,
-                        "deferred_at": time.monotonic(),
-                        "escalated": False,
+                        "deferred_at": now,
+                        "next_escalate_at": now + self._get_proc_escalation_sec(),
                     }
                 )
             logger.error(
@@ -607,26 +663,36 @@ class _PrefillTransModule:
         for entry in pending:
             raw_handle = entry["raw_handle"]
             if self._is_raw_handle_still_running(raw_handle):
-                elapsed = now_monotonic - entry.get("deferred_at", now_monotonic)
-                if not entry.get("escalated", False) and elapsed >= escalation_sec:
-                    entry["escalated"] = True
+                deferred_at = entry.get("deferred_at", now_monotonic)
+                next_escalate_at = entry.get("next_escalate_at", deferred_at + escalation_sec)
+                if now_monotonic >= next_escalate_at:
+                    elapsed = now_monotonic - deferred_at
+                    entry["next_escalate_at"] = now_monotonic + max(escalation_sec, 0.01)
                     peer_name = entry.get("peer_name")
                     logger.error(
                         f"Prefill handle stayed PROC for {elapsed:.1f}s (threshold={escalation_sec:.1f}s, "
-                        f"peer={peer_name}, pages={entry['pages']}); escalating to cancel/peer reset "
-                        f"while retaining source pages until quiescence"
+                        f"peer={peer_name}, pages={entry['pages']}); escalating to cancel/peer reset"
                     )
-                    # Request native cancellation (NIXL) and peer reset (NCCL communicator teardown / NIXL stale).
-                    try:
-                        if not self._is_matched_two_sided_transport():
-                            self.transporter.release_xfer_handle(raw_handle)
-                    except BaseException as e:
-                        logger.warning(f"Escalation release_xfer_handle raised (keeping deferred): {e}")
                     if peer_name and hasattr(self.transporter, "remove_remote_agent"):
                         try:
                             self.transporter.remove_remote_agent(peer_name=peer_name)
                         except BaseException as e:
                             logger.warning(f"Escalation remove_remote_agent({peer_name}) raised: {e}")
+                    if not self._is_matched_two_sided_transport():
+                        # For NIXL, native release_xfer_handle cancels and destroys the handle.
+                        # Finalize once immediately upon success (never re-query or double-free);
+                        # retain and retry with backoff if native release raises.
+                        try:
+                            self.transporter.release_xfer_handle(raw_handle)
+                        except BaseException as e:
+                            logger.warning(f"Escalation release_xfer_handle raised (will retry): {e}")
+                            still_pending.append(entry)
+                            continue
+                        drained_count += 1
+                        for page_idx in entry["pages"]:
+                            self.page_index_queue.put(page_idx)
+                        self._send_quiescence_acks(entry["failed_tasks"])
+                        continue
                 still_pending.append(entry)
                 continue
             try:
@@ -942,6 +1008,7 @@ class _PrefillTransModule:
         ret.first_gen_token_id = None
         ret.first_gen_token_logprob = None
         self.task_out_queue.put(ret)
+        self._dec_active_req_task(trans_task.request_id)
 
         if self.args.pd_detail_log:
             if trans_task.start_trans_time is not None:
@@ -986,6 +1053,7 @@ class _PrefillTransModule:
 
         if released_ok and quiesced_siblings:
             self._send_quiescence_acks(quiesced_siblings)
+        self._dec_active_req_task(trans_task.request_id)
 
     @log_exception
     def fail_loop(self):

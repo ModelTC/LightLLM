@@ -301,7 +301,9 @@ class InferenceContext:
             total_len = int(shm_req.input_len)
             hash_page_size = self.args.linear_att_hash_page_size
             hash_size = int(shm_req.hybrid_token_hash_list.size)
-            match_tokens = min(hash_size * hash_page_size, total_len - 1)
+            yoco_tail_window = get_yoco_decoder_tail_window()
+            max_match_cap = max(0, total_len - yoco_tail_window) if yoco_tail_window > 0 else (total_len - 1)
+            match_tokens = min(hash_size * hash_page_size, max_match_cap)
             match_tokens = max(0, match_tokens) // hash_page_size * hash_page_size
             if match_tokens <= 1:
                 return 0, True
@@ -1070,7 +1072,17 @@ class InferReq:
         # 申请 hybrid attention 模型使用的缓存资源
         if g_infer_context.is_hybrid_att_model:
             block_num = self.shm_req.hybrid_token_hash_list.size
-            self.hybrid_cache_len = block_num * self.args.linear_att_hash_page_size
+            hash_page_size = self.args.linear_att_hash_page_size
+            raw_hybrid_cache_len = block_num * hash_page_size
+            yoco_tail_window = get_yoco_decoder_tail_window()
+            if yoco_tail_window > 0:
+                # Clamp hybrid_cache_len so local checkpointing, radix matching, and Host L2 restore
+                # all stop >= yoco_tail_window tokens before prompt end (preserving full decoder SWA).
+                max_cache_len = max(0, self.shm_req.input_len - yoco_tail_window)
+                max_cache_len = (max_cache_len // hash_page_size) * hash_page_size
+                self.hybrid_cache_len = min(raw_hybrid_cache_len, max_cache_len)
+            else:
+                self.hybrid_cache_len = raw_hybrid_cache_len
             self.hybrid_len_to_big_page_id = SortedDict()
 
         return
@@ -1417,9 +1429,18 @@ class InferReq:
         big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
         chunked_end = chunked_start + chunk_size
         big_page_end = ((chunked_start // big_page_token_num) + 1) * big_page_token_num
-        end = min(total_end, chunked_end, big_page_end)
-        if chunked_start < self.hybrid_cache_len < end and not any(
-            start < self.hybrid_cache_len < stop for start, stop in self.mm_input_spans
+        yoco_tail_window = get_yoco_decoder_tail_window()
+        tail_cutoff = total_end - yoco_tail_window if yoco_tail_window > 0 else total_end
+        if yoco_tail_window > 0 and big_page_end > tail_cutoff:
+            # Never split inside the final decoder SWA tail for a big-page boundary beyond hybrid_cache_len.
+            end = min(total_end, chunked_end)
+        else:
+            end = min(total_end, chunked_end, big_page_end)
+        if (
+            self.hybrid_cache_len is not None
+            and chunked_start < self.hybrid_cache_len < end
+            and not (yoco_tail_window > 0 and self.hybrid_cache_len > tail_cutoff)
+            and not any(start < self.hybrid_cache_len < stop for start, stop in self.mm_input_spans)
         ):
             end = self.hybrid_cache_len
         end = adjust_mm_chunk_end(chunked_start, end, self.mm_input_spans)
@@ -1516,7 +1537,12 @@ class InferReq:
         end = self.get_chuncked_input_token_len(chunk_size=min(token_budget, self.args.chunked_prefill_size))
         total_end = self.get_cur_total_len()
         yoco_tail_window = get_yoco_decoder_tail_window()
-        if yoco_tail_window > 0 and end < total_end and (total_end - end) < yoco_tail_window:
+        if (
+            yoco_tail_window > 0
+            and self.args.chunked_prefill_size >= yoco_tail_window
+            and end < total_end
+            and (total_end - end) < yoco_tail_window
+        ):
             # Refuse to split inside the final decoder SWA tail; wait for a step with enough budget
             # to process the full <= 128-token tail atomically.
             return None

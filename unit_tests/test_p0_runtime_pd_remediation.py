@@ -105,7 +105,10 @@ def test_p0_mod_01_deepseek_v41_sets_yoco_decoder_tail_window(
 
 def test_p0_mod_01_yoco_prefix_clamp_chunk_sizing_and_budget_guard(monkeypatch):
     fake_ctx = SimpleNamespace(
-        backend=SimpleNamespace(model=SimpleNamespace(prefill_decoder_window=128, yoco_decoder_tail_window=128)),
+        backend=SimpleNamespace(
+            model=SimpleNamespace(prefill_decoder_window=128, yoco_decoder_tail_window=128),
+            pd_prefill_chunked_handle_func=lambda *_a: None,
+        ),
         token_lookback_depth=2,
         is_hybrid_att_model=True,
         radix_cache=None,
@@ -489,7 +492,7 @@ def test_p0_mem_01_atomic_shm_lock_detects_sigkilled_holder_and_poisons(monkeypa
 
     lock_name = f"dead_holder_{uuid.uuid4().hex[:8]}"
     lock = AtomicShmLock(lock_name, timeout_sec=10.0, liveness_check_interval_sec=0.02)
-    ctx = mp.get_context("spawn")
+    ctx = mp.get_context("fork")
     acquired_ev = ctx.Event()
     proc = ctx.Process(target=_sigkill_lock_holder_child, args=(svc, lock_name, acquired_ev))
     try:
@@ -737,12 +740,16 @@ def test_p0_pd_01_decode_quarantines_exposed_page_and_releases_on_late_done_or_c
     assert mod._release_quarantined_page_for_key(t1.get_key()) is False
     assert mod._drain_quarantined_pages(time.monotonic() + 10.0) == []
 
-    # Case 3: No late done -> page 5 stays quarantined until cooldown elapses, then drains.
+    # Case 3: Default fail-closed mode (_quarantine_require_ack=True) keeps page 5 quarantined past cooldown;
+    # opting into cooldown recovery (_quarantine_require_ack=False) fences and drains after cooldown.
     t2 = _make_pd_task(req_id=11)
     t2.dst_page_index = 5
     t2._ready_sent = True
     t2._write_done_received = False
     mod._quarantine_or_recycle_page(t2)
+    assert mod._drain_quarantined_pages(time.monotonic() + 1.0) == []
+    assert mod.page_index_queue.empty()
+    mod._quarantine_require_ack = False
     assert mod._drain_quarantined_pages(time.monotonic()) == []
     assert mod.page_index_queue.empty()
     released = mod._drain_quarantined_pages(time.monotonic() + 1.0)
@@ -1496,7 +1503,7 @@ def test_astra_r2_2_decode_quarantine_cooldown_positive_and_peer_fence(monkeypat
         release_inbound_write_ref=lambda _k: None,
     )
     mod.transporter = SimpleNamespace(
-        fence_remote_agent=lambda peer: fenced.append(peer),
+        fence_remote_agent=lambda peer: (fenced.append(peer) is None),
         release_inbound_write_ref=lambda _k: None,
     )
 
@@ -1834,11 +1841,13 @@ def test_v2_issue5_prefill_proc_handle_escalates_and_retains_pages_until_quiesce
         prefill_trans_process as prefill_trans_mod,
     )
 
-    class _StuckHandle:
+    class _StrictNixlHandle:
         def __init__(self):
             self.status = "PROC"
+            self.freed = False
 
         def check_status(self):
+            assert not self.freed, "UAF: queried handle status after native release!"
             return self.status
 
     mod = prefill_trans_mod._PrefillTransModule.__new__(prefill_trans_mod._PrefillTransModule)
@@ -1852,13 +1861,20 @@ def test_v2_issue5_prefill_proc_handle_escalates_and_retains_pages_until_quiesce
     mod.args = SimpleNamespace(pd_detail_log=False)
 
     events = []
-    h = _StuckHandle()
+    h = _StrictNixlHandle()
+    fail_first_release = {"flag": True}
 
     def _remove_peer(peer_name):
         events.append(("remove", peer_name))
 
     def _release_handle(handle):
-        events.append(("release", handle is h))
+        assert not handle.freed, "Double-free: release_xfer_handle called twice on freed handle!"
+        if fail_first_release["flag"]:
+            fail_first_release["flag"] = False
+            events.append(("release_fail", True))
+            raise RuntimeError("transient cancel failure")
+        handle.freed = True
+        events.append(("release_ok", True))
 
     mod.transporter = SimpleNamespace(
         requires_matched_send=False,
@@ -1884,17 +1900,22 @@ def test_v2_issue5_prefill_proc_handle_escalates_and_retains_pages_until_quiesce
     assert ("remove", "decode_stuck") not in events
     assert mod.page_index_queue.empty()
 
-    # Past threshold: escalates to native cancel + peer reset, STILL holds page 14 while PROC!
+    # First escalation past threshold: release_xfer_handle raises -> retains page 14 and schedules retry!
     assert mod._drain_deferred_handle_cleanups(now_monotonic=t0 + 6.0) == 0
-    assert ("release", True) in events
     assert ("remove", "decode_stuck") in events
+    assert ("release_fail", True) in events
     assert mod.page_index_queue.empty()
+    assert not h.freed
 
-    # Once peer reset makes handle terminal, drain recycles page 14 and sends quiescence ACK.
-    h.status = "ERR"
-    assert mod._drain_deferred_handle_cleanups(now_monotonic=t0 + 7.0) == 1
+    # Second escalation after backoff: release_xfer_handle succeeds -> finalizes ONCE immediately!
+    assert mod._drain_deferred_handle_cleanups(now_monotonic=t0 + 12.0) == 1
+    assert ("release_ok", True) in events
+    assert h.freed
     assert mod.page_index_queue.get_nowait() == 14
     assert ("ack", task.get_key(), True) in events
+    # Subsequent drain ticks MUST NOT re-query or double-free the released handle!
+    assert mod._drain_deferred_handle_cleanups(now_monotonic=t0 + 20.0) == 0
+    assert len(mod._deferred_handle_cleanups) == 0
 
 
 def test_v2_issue6_atomic_lock_fails_closed_on_live_size_mismatch_without_unlinking(monkeypatch):
@@ -1991,3 +2012,319 @@ def test_v2_issue8_prefill_abort_tombstone_ttl_scales_with_timeout(monkeypatch):
 
     monkeypatch.setenv("LIGHTLLM_PD_ABORT_TOMBSTONE_TTL_SEC", "600")
     assert mod._get_abort_tombstone_ttl_sec() == 600.0
+
+
+# ============================================================================
+# 10. Verifier-2 Round-2 Regression Tests (#305 Findings #1..#7)
+# ============================================================================
+
+
+def test_v2_r2_issue1_hybrid_big_page_and_hybrid_cache_len_tail_no_deadlock_and_foreign_probe_parity(monkeypatch):
+    fake_model = SimpleNamespace(prefill_decoder_window=128, yoco_decoder_tail_window=128)
+    seen_probes = []
+
+    class _FakeRadix:
+        def probe_prefix_len_by_hashes(self, *, block_hashs, **_kw):
+            seen_probes.append(len(block_hashs) * 64)
+            return len(block_hashs) * 64
+
+    args = SimpleNamespace(
+        chunked_prefill_size=512,
+        page_size=64,
+        linear_att_hash_page_size=64,
+        linear_att_page_block_num=16,  # big_page = 1024
+        max_req_total_len=65536,
+        disable_chunked_mm_input=False,
+    )
+    ctx = InferenceContext()
+    ctx.radix_cache = _FakeRadix()
+    ctx.args = args
+    ctx.is_hybrid_att_model = True
+    ctx.backend = SimpleNamespace(model=fake_model, args=args)
+    ctx.get_can_alloc_token_num = lambda: 8192
+    monkeypatch.setattr("lightllm.server.router.model_infer.infer_batch.g_infer_context", ctx)
+
+    # 1) Exact repro from #305: total_end=1074, chunk_size=512, big_page=1024, hash_page=64!
+    total_end = 1074
+    req = InferReq.__new__(InferReq)
+    req.req_idx = 0
+    req.cur_kv_len = 0
+    req.hold_kv_len = 0
+    req.cur_output_len = 0
+    req.mm_input_spans = []
+    req.prefill_chunk_end = None
+    req.args = args
+    req.shm_req = SimpleNamespace(
+        input_len=total_end,
+        shm_prompt_ids=SimpleNamespace(arr=np.arange(total_end, dtype=np.int64)),
+        hybrid_token_hash_list=SimpleNamespace(size=total_end // 64, get_all=lambda: list(range(total_end // 64))),
+        sample_params=SimpleNamespace(disable_prompt_cache=False),
+    )
+    # Even if hybrid_cache_len was un-clamped (1024) or properly clamped (896): NEVER stop at 1024!
+    req.hybrid_cache_len = 1024
+    # Chunk 1: [0, 512)
+    assert req.get_chuncked_input_token_len_for_hybrid_att() == 512
+    req.cur_kv_len = 512
+    req.hold_kv_len = 512
+    # Chunk 2: [512, 946) (clamped from 1024 to 1074-128=946, leaving 128!)
+    assert req.get_chuncked_input_token_len_for_hybrid_att() == 946
+    req.cur_kv_len = 946
+    req.hold_kv_len = 960
+    # Chunk 3: [946, 1074) -> big_page_end=1024 and hybrid_cache_len=1024 are skipped -> full 128-token final chunk!
+    assert req.get_chuncked_input_token_len_for_hybrid_att() == 1074
+    req.get_chuncked_input_token_len = req.get_chuncked_input_token_len_for_hybrid_att
+    fitted = req.fit_prefill_chunk(token_budget=512, kv_budget=1024)
+    assert fitted is not None and fitted[0] == 1074 and fitted[1] == 128
+
+    # 2) Clamped hybrid_cache_len = 896 (floor((1074-128)/64)*64): Chunk 2 stops at 896, Chunk 3 runs [896, 1074) (178>=128).
+    req.cur_kv_len = 512
+    req.hold_kv_len = 512
+    req.hybrid_cache_len = 896
+    assert req.get_chuncked_input_token_len_for_hybrid_att() == 896
+    req.cur_kv_len = 896
+    req.hold_kv_len = 896
+    assert req.get_chuncked_input_token_len_for_hybrid_att() == 1074
+    fitted2 = req.fit_prefill_chunk(token_budget=512, kv_budget=1024)
+    assert fitted2 is not None and fitted2[0] == 1074 and fitted2[1] == 178
+
+    # 3) Foreign-rank probe_hybrid_prefix_len_fast agrees with probe_hybrid_prefix_len (both cap at 896, NOT 1024!).
+    ctx.shm_req_manager = SimpleNamespace(
+        get_req_obj_by_index=lambda _i: req.shm_req,
+        put_back_req_obj=lambda _r: None,
+    )
+    ctx.is_shm_req_cross_dp_fetch_eligible = lambda _r: True
+    fast_len, eligible = ctx.probe_hybrid_prefix_len_fast(0, None)
+    local_len = ctx.probe_hybrid_prefix_len(req.shm_req, total_len=total_end, image_block_spans=[])
+    assert eligible is True
+    assert fast_len == local_len == 896
+
+    # 4) total_len=100 with chunk_size=64 < 128: model disables YoCo skip cleanly AND fit_prefill_chunk never deadlocks!
+    monkeypatch.setenv("LIGHTLLM_YOCO_SKIP_INTERMEDIATE_DECODER", "1")
+    small_model = DeepseekV41TpPartModel.__new__(DeepseekV41TpPartModel)
+    small_model.is_mtp_draft_model = False
+    small_model.return_all_prompt_logics = False
+    small_model.args = SimpleNamespace(chunked_prefill_size=64, disable_chunked_prefill=False)
+    small_model.config = {
+        "sliding_window": 128,
+        "n_routed_experts": 1,
+        "hidden_size": 16,
+        "num_experts_per_tok": 1,
+        "moe_intermediate_size": 16,
+    }
+    small_model.trans_layers_weight = []
+    small_model._init_to_get_rotary = lambda: None
+    monkeypatch.setattr("lightllm.models.deepseek_v41.model.DeepseekV4Workspace", lambda _m: None)
+    monkeypatch.setattr(
+        "lightllm.models.deepseek_v41.model.dist_group_manager",
+        SimpleNamespace(new_deepep_group=lambda **_k: None, get_moe_quant_methods=lambda _w: []),
+    )
+    small_model._init_custom()
+    assert small_model.yoco_decoder_tail_window == 0
+    assert small_model._yoco_chunk_too_small is True
+
+    # Even if a mock sets yoco_decoder_tail_window=128 with chunk_size=64, fit_prefill_chunk still progresses!
+    small_req = InferReq.__new__(InferReq)
+    small_req.cur_kv_len = 0
+    small_req.hold_kv_len = 0
+    small_req.cur_output_len = 0
+    small_req.mm_input_spans = []
+    small_req.prefill_chunk_end = None
+    small_req.args = SimpleNamespace(chunked_prefill_size=64, page_size=64)
+    small_req.shm_req = SimpleNamespace(input_len=100)
+    fitted_small = small_req.fit_prefill_chunk(token_budget=64, kv_budget=1024)
+    assert fitted_small is not None and fitted_small[0] == 64 and fitted_small[1] == 64
+
+
+def test_v2_r2_issue2_decode_fence_fails_closed_on_missing_or_absent_peer():
+    fake = _FakeNixlAgent()
+    t = _make_fake_transporter(fake)
+    # Absent peer or empty peer name MUST return False (fail closed).
+    assert t.fence_remote_agent("") is False
+    assert t.fence_remote_agent(None) is False
+    assert t.fence_remote_agent("never_connected_peer") is False
+
+    mod = decode_trans_mod._DecodeTransModule.__new__(decode_trans_mod._DecodeTransModule)
+    mod._page_quarantine_cooldown_sec = 0.01
+    mod._quarantine_require_ack = False
+    mod._quarantine_lock = threading.Lock()
+    mod._quarantined_pages = {}
+    mod._quarantined_keys = {}
+    mod.page_index_queue = queue.Queue()
+    # Non-boolean None return from fence must fail closed!
+    mod.transporter = SimpleNamespace(fence_remote_agent=lambda _p: None)
+    assert mod._fence_unresponsive_peer("peer_x") is False
+    assert mod._fence_unresponsive_peer(None) is False
+    assert mod._fence_unresponsive_peer("") is False
+
+
+def test_v2_r2_issue4_nccl_coordinated_two_sided_reset_and_second_transfer():
+    from lightllm.server.router.model_infer.mode_backend.pd.prefill_node_impl import (
+        prefill_trans_process as prefill_trans_mod,
+    )
+
+    prefill_resets = []
+    decode_resets = []
+    sent_to_decode = []
+
+    p_mod = prefill_trans_mod._PrefillTransModule.__new__(prefill_trans_mod._PrefillTransModule)
+    p_mod.waiting_dict_lock = threading.Lock()
+    p_mod.waiting_dict = {}
+    p_mod._aborted_request_ids = {}
+    p_mod._active_req_task_counts = {}
+    p_mod.failed_queue = queue.Queue()
+    p_mod.args = SimpleNamespace(pd_detail_log=False)
+    p_mod.transporter = SimpleNamespace(
+        requires_matched_send=True,
+        send_write_request_task_to_decode_node=lambda task: sent_to_decode.append(task.request_id),
+        remove_remote_agent=lambda peer_name: prefill_resets.append(peer_name),
+        send_error_info_to_decode_node=lambda trans_task: None,
+    )
+
+    d_mod = decode_trans_mod._DecodeTransModule.__new__(decode_trans_mod._DecodeTransModule)
+    d_mod.waiting_dict_lock = threading.Lock()
+    d_mod.waiting_dict = {}
+    d_mod._quarantine_lock = threading.Lock()
+    d_mod._quarantined_pages = {}
+    d_mod._quarantined_keys = {}
+    d_mod._page_quarantine_cooldown_sec = 60.0
+    d_mod._quarantine_require_ack = True
+    d_mod.failed_queue = queue.Queue()
+    d_mod.page_index_queue = queue.Queue()
+    d_mod.transporter = SimpleNamespace(
+        requires_matched_send=True,
+        remove_remote_agent=lambda peer_name: decode_resets.append(peer_name),
+    )
+
+    # 1) Req 1 sends REQUEST; then aborts BEFORE READY arrives -> Prefill resets peer comm!
+    t1 = _make_pd_task(req_id=1001)
+    t1.decode_agent_name = "decode_pair"
+    t1.prefill_agent_name = "prefill_pair"
+    p_mod._dispatch_ready_transfer_task(t1)
+    assert sent_to_decode == [1001]
+    p_mod._abort(request_id=1001)
+    assert prefill_resets == ["decode_pair"]
+
+    # 2) Decode had posted recv for req 1001 and times out (or receives Prefill error) -> Decode resets peer comm too!
+    d1 = _make_pd_task(req_id=1001)
+    d1.prefill_agent_name = "prefill_pair"
+    d1.dst_page_index = 2
+    d1._ready_sent = True
+    d1.transfer_time_out_secs = 1
+    d1.start_trans_time = time.time() - 5.0
+    d1.shared_time_out_mark = decode_trans_mod._SharedTimeOutMark()
+    d_mod.waiting_dict[d1.get_key()] = d1
+    d_mod._check_tasks_time_out()
+    assert decode_resets == ["prefill_pair"]
+
+    # 3) Second request (1002) on the same peer dispatches cleanly on the reset peer communicator!
+    t2 = _make_pd_task(req_id=1002)
+    t2.decode_agent_name = "decode_pair"
+    p_mod._dispatch_ready_transfer_task(t2)
+    assert sent_to_decode == [1001, 1002]
+    assert t2.get_key() in p_mod.waiting_dict
+
+
+def test_v2_r2_issue5_prefill_ready_transfer_checks_abort_and_active_task_pins_tombstone():
+    from lightllm.server.router.model_infer.mode_backend.pd.prefill_node_impl import (
+        prefill_trans_process as prefill_trans_mod,
+    )
+
+    p_mod = prefill_trans_mod._PrefillTransModule.__new__(prefill_trans_mod._PrefillTransModule)
+    p_mod.waiting_dict_lock = threading.Lock()
+    p_mod.waiting_dict = {}
+    p_mod._aborted_request_ids = {}
+    p_mod._active_req_task_counts = {}
+    p_mod._abort_tombstone_ttl_sec = 0.01
+    p_mod.failed_queue = queue.Queue()
+    p_mod.args = SimpleNamespace(pd_detail_log=False)
+    sent_requests = []
+    p_mod.transporter = SimpleNamespace(
+        requires_matched_send=False,
+        send_write_request_task_to_decode_node=lambda t: sent_requests.append(t.request_id),
+        remove_remote_agent=lambda peer_name: None,
+    )
+
+    # Task enters pipeline (active count=1), gets aborted, and waits past tombstone TTL -> still aborted!
+    t_aborted = _make_pd_task(req_id=1010)
+    with p_mod.waiting_dict_lock:
+        p_mod._inc_active_req_task_locked(1010)
+    p_mod._abort(request_id=1010)
+    time.sleep(0.03)
+    p_mod._dispatch_ready_transfer_task(t_aborted)
+    assert sent_requests == []
+    failed = p_mod.failed_queue.get_nowait()
+    assert failed.request_id == 1010
+    assert failed.peer_write_quiesced is True
+
+
+def test_v2_r2_issue6_nixl_shutdown_respects_drain_deadline_during_blocked_transition():
+    fake = _FakeNixlAgent()
+    t = _make_fake_transporter(fake)
+    fake.deregistered = 0
+    fake.deregister_memory = lambda _desc: setattr(fake, "deregistered", fake.deregistered + 1)
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_add = fake.add_remote_agent
+
+    def _slow_add(meta_bytes):
+        entered.set()
+        release.wait(timeout=5.0)
+        return orig_add(meta_bytes)
+
+    fake.add_remote_agent = _slow_add
+    meta = PDAgentMetadata(
+        agent_name="peer_slow",
+        agent_metadata=b"peer_slow",
+        num_pages=4,
+        page_reg_desc=pickle.dumps({"memory": b"mem", "pd_page_kind_payload_bytes": t.pd_page_kind_payload_bytes}),
+    )
+
+    def _run_connect():
+        try:
+            t.connect_add_remote_agent(meta)
+        except RuntimeError:
+            pass
+
+    th = threading.Thread(target=_run_connect)
+    th.start()
+    try:
+        assert entered.wait(timeout=3.0)
+        t0 = time.monotonic()
+        t.shutdown(drain_timeout_sec=0.05)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5, f"shutdown() hung for {elapsed:.3f}s past 0.05s drain_timeout_sec"
+        assert fake.deregistered == 0
+    finally:
+        release.set()
+        th.join(timeout=5.0)
+
+
+def test_v2_r2_issue7_non_pd_prepare_prefill_inputs_does_not_drift_pending_counter(monkeypatch):
+    fake_ctx = SimpleNamespace(
+        backend=SimpleNamespace(model=SimpleNamespace(prefill_decoder_window=0)),
+        token_lookback_depth=0,
+    )
+    monkeypatch.setattr(generic_pre_process, "g_infer_context", fake_ctx)
+    orig_empty = torch.empty
+    monkeypatch.setattr(
+        generic_pre_process.torch,
+        "empty",
+        lambda *args, pin_memory=False, **kwargs: orig_empty(*args, **kwargs),
+    )
+
+    req = InferReq.__new__(InferReq)
+    req.req_idx = 0
+    req.cur_kv_len = 0
+    req.cur_output_len = 0
+    req.mm_input_spans = []
+    req.multimodal_params = {"images": [], "audios": []}
+    req.token_lookback_taken = True
+    req.pd_pending_post_handle_count = 0
+    req.prefill_chunk_end = None
+    req.args = SimpleNamespace(chunked_prefill_size=512)
+    req.shm_req = SimpleNamespace(input_len=32, shm_prompt_ids=SimpleNamespace(arr=np.arange(32, dtype=np.int64)))
+
+    generic_pre_process.prepare_prefill_inputs([req], is_chuncked_mode=True)
+    # Non-PD backend MUST NOT increment pd_pending_post_handle_count!
+    assert req.pd_pending_post_handle_count == 0
