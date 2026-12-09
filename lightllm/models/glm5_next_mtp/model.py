@@ -3,6 +3,8 @@ from copy import deepcopy
 import torch
 
 from lightllm.common.basemodel import TpPartBaseModel
+from lightllm.common.basemodel.batch_objs import ModelInput
+from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.models.glm5_next.prefill_workspace import prepare_sparse_prefill_workspaces
 from lightllm.models.glm5_next.layer_weights.transformer_layer_weight import Glm5NextTransformerLayerWeight
 from .layer_infer.post_layer_infer import Glm5NextMTPPostLayerInfer
@@ -38,8 +40,17 @@ class Glm5NextMTPModel(TpPartBaseModel):
         # preceding draft output.
         return args.mtp_mode == "eagle_with_att" or (args.mtp_mode == "vanilla_with_att" and args.mtp_step == 1)
 
-    def _create_inferstate(self, model_input, microbatch_index=0, **kwargs):
-        infer_state = super()._create_inferstate(model_input, microbatch_index=microbatch_index, **kwargs)
+    def _create_inferstate(
+        self,
+        model_input: ModelInput,
+        microbatch_index: int = 0,
+        graph_mode: GraphMode = GraphMode.EAGER,
+    ) -> InferStateInfo:
+        infer_state = super()._create_inferstate(
+            model_input=model_input,
+            microbatch_index=microbatch_index,
+            graph_mode=graph_mode,
+        )
         # Keep the mode-specific marker on this model's infer state so the
         # generic BaseModel pipeline remains unchanged.
         infer_state.prefill_kv_only = infer_state.is_prefill and self._supports_prefill_kv_only()
