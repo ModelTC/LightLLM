@@ -597,7 +597,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         _new_logprob_buffer()
         logprob_buffers = collections.defaultdict(_new_logprob_buffer)
 
-    sampling_params._skip_output_logprobs_metadata = True
+    sampling_params.skip_output_logprobs_metadata = True
     results_generator = g_objs.httpserver_manager.generate(
         prompt, sampling_params, multimodal_params, request=raw_request
     )
@@ -1267,7 +1267,7 @@ async def _process_prompts_completion(
         # 深拷贝整个结构体缓冲区，确保每个 prompt 的参数（含嵌套字段）拥有独立内存，
         # 避免仅复制引用或创建共享缓冲区视图时，原地修改仍影响其他请求。
         individual_sampling_params = SamplingParams.from_buffer_copy(sampling_params)
-        individual_sampling_params._skip_output_logprobs_metadata = True
+        individual_sampling_params.skip_output_logprobs_metadata = True
 
         # Convert token array to string for _collect_generation_results
         prompt_str = prompt
@@ -1296,7 +1296,7 @@ async def _handle_streaming_completion(
 ) -> Response:
     from .api_http import g_objs
 
-    sampling_params._skip_output_logprobs_metadata = True
+    sampling_params.skip_output_logprobs_metadata = True
     results_generator = g_objs.httpserver_manager.generate(
         prompt, sampling_params, multimodal_params, request=raw_request
     )

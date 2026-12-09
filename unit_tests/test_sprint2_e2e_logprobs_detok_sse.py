@@ -115,9 +115,14 @@ def test_httpserver_gates_legacy_output_logprobs_metadata(monkeypatch):
     sp_default.output_top_logprobs = -1
     sp_default.prompt_logprobs = -1
 
-    # PD mode defaults to skipping unconditional HF tokenizer.decode().
+    # PD mode preserves legacy logprobs unless PD Master propagated skip_output_logprobs_metadata=True.
     mgr.pd_mode = NodeRole.D
-    assert mgr._needs_output_logprobs_metadata(sp_default, None) is False
+    assert mgr._needs_output_logprobs_metadata(sp_default, None) is True
+    sp_pd_openai = SamplingParams()
+    sp_pd_openai.output_top_logprobs = -1
+    sp_pd_openai.prompt_logprobs = -1
+    sp_pd_openai.skip_output_logprobs_metadata = True
+    assert mgr._needs_output_logprobs_metadata(sp_pd_openai, None) is False
 
     # Normal mode skips for OpenAI/Responses/Anthropic paths, keeps for /generate.
     mgr.pd_mode = NodeRole.NORMAL

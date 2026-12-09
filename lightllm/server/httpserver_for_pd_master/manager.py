@@ -24,7 +24,11 @@ from fastapi import Request
 from lightllm.utils.log_utils import init_logger
 from lightllm.server.metrics.manager import MetricClient
 from lightllm.utils.statics_utils import MovingAverage
-from lightllm.server.httpserver.manager import AsyncQueue
+from lightllm.server.httpserver.manager import (
+    AsyncQueue,
+    _parse_skip_output_logprobs_env,
+    needs_output_logprobs_metadata,
+)
 from lightllm.server.httpserver.stop_seq_match import wrap_stop_match_stream
 from lightllm.server.httpserver.grammar import create_output_grammar_compiler
 from lightllm.utils.error_utils import ClientDisconnected, InvalidRequestError, RequestStopped, ServerBusyError
@@ -111,6 +115,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
         self.first_time_costs = MovingAverage()
         self.per_token_costs = MovingAverage()
+        self._skip_output_logprobs_override = _parse_skip_output_logprobs_env()
         from lightllm.utils.gc_utils import configure_process_gc
 
         configure_process_gc(process_label="pd_master", default_threshold=(50000, 20, 20))
@@ -306,6 +311,11 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         )
 
         origin_sampling_params = SamplingParams.from_buffer_copy(sampling_params)
+        origin_sampling_params.skip_output_logprobs_metadata = not needs_output_logprobs_metadata(
+            sampling_params,
+            request,
+            override=getattr(self, "_skip_output_logprobs_override", None),
+        )
         origin_group_request_id = self.id_gen.generate_id()
 
         # Record one user request even when it is expanded into multiple independent

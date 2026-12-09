@@ -75,6 +75,41 @@ def _parse_skip_output_logprobs_env() -> Optional[bool]:
     return None
 
 
+def needs_output_logprobs_metadata(
+    sampling_params: SamplingParams,
+    request: Optional[Request],
+    override: Optional[bool] = None,
+) -> bool:
+    """Gate legacy per-token metadata['logprobs'] HF tokenizer.decode() calls.
+
+    OpenAI Chat, Completions, Responses, and Anthropic endpoints never read
+    metadata['logprobs'] (OpenAI chat logprobs use metadata['id'], metadata['logprob'],
+    and metadata['output_top_logprobs']). Skipping the unconditional Python HF
+    tokenizer.decode([token_id]) frees the single httpserver event-loop core.
+
+    In PD mode, PD Master evaluates the client endpoint and propagates
+    ``sampling_params.skip_output_logprobs_metadata`` to P/D workers over the wire.
+    When omitted (e.g. legacy `/generate`, `/generate_stream`, `--use_tgi_api`, or
+    older PD Masters), this defaults to ``True`` so legacy endpoints keep receiving
+    per-token `metadata['logprobs']`.
+    """
+    if getattr(sampling_params, "output_top_logprobs", -1) >= 0 or getattr(sampling_params, "prompt_logprobs", -1) >= 0:
+        return True
+    if override is None:
+        override = _parse_skip_output_logprobs_env()
+    if override is not None:
+        return not override
+    if getattr(sampling_params, "skip_output_logprobs_metadata", False) or getattr(
+        sampling_params, "_skip_output_logprobs_metadata", False
+    ):
+        return False
+    if request is not None:
+        path = getattr(getattr(request, "url", None), "path", "") or ""
+        if path.startswith(_OPENAI_COMPAT_LOGPROBS_FREE_PATHS):
+            return False
+    return True
+
+
 def _compute_grammar_digest(payload: bytes) -> bytes:
     return hashlib.blake2b(payload, digest_size=16).digest()
 
@@ -187,30 +222,11 @@ class HttpServerManager(HttpRlManagerHelper, object):
         sampling_params: SamplingParams,
         request: Optional[Request],
     ) -> bool:
-        """Gate legacy per-token metadata['logprobs'] HF tokenizer.decode() calls.
-
-        OpenAI Chat, Responses, and Anthropic endpoints never read metadata['logprobs']
-        (OpenAI chat logprobs use metadata['id'], metadata['logprob'], and
-        metadata['output_top_logprobs']). Skipping the unconditional Python HF
-        tokenizer.decode([token_id]) frees the single httpserver event-loop core.
-        """
-        if sampling_params.output_top_logprobs >= 0 or sampling_params.prompt_logprobs >= 0:
-            return True
-        override = getattr(self, "_skip_output_logprobs_override", None)
-        if override is None:
-            override = _parse_skip_output_logprobs_env()
-        if override is not None:
-            return not override
-        pd_mode = getattr(self, "pd_mode", None)
-        if pd_mode is not None and pd_mode.is_P_or_D():
-            return False
-        if getattr(sampling_params, "_skip_output_logprobs_metadata", False):
-            return False
-        if request is not None:
-            path = getattr(getattr(request, "url", None), "path", "") or ""
-            if path.startswith(_OPENAI_COMPAT_LOGPROBS_FREE_PATHS):
-                return False
-        return True
+        return needs_output_logprobs_metadata(
+            sampling_params,
+            request,
+            override=getattr(self, "_skip_output_logprobs_override", None),
+        )
 
     async def _get_compiled_grammar_digest(
         self, sampling_params: SamplingParams, compiled_grammar: bytes

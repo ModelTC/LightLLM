@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, List, Union
 from fastapi import Request
 
 from lightllm.server.core.objs import FinishStatus, SamplingParams
+from lightllm.server.httpserver.manager import needs_output_logprobs_metadata
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PDUpKVStatus, PD_Client_Obj
 from lightllm.utils.error_utils import ClientDisconnected, RequestStopped, ServerBusyError
@@ -57,6 +58,12 @@ class HttpPdNormalManagerHelper:
 
         group_request_id = sampling_params.group_request_id
         sampling_params.pd_master_node_id.initialize(self.args.pd_node_id)
+        if hasattr(sampling_params, "skip_output_logprobs_metadata"):
+            sampling_params.skip_output_logprobs_metadata = not needs_output_logprobs_metadata(
+                sampling_params,
+                request,
+                override=getattr(self, "_skip_output_logprobs_override", None),
+            )
         p_websocket = p_node.pick_websocket()
         d_websocket = d_node.pick_websocket()
         if p_websocket is None or d_websocket is None:
