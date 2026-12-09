@@ -533,29 +533,23 @@ PD 分离模式参数
 .. option:: --att_backend
 
     按算法族和阶段选择注意力实现，每项写作 ``FAMILY.PHASE=BACKEND``。算法族为 ``gqa``（MHA/MQA/GQA）、
-    ``mla``、``sparse_mla``、``gdn``（Qwen3.5 线性注意力）和 ``kda``（GLM-5.3-Flash 线性注意力），
+    ``mla``、``sparse_mla``、``cx_swa``、``qsa``、``gdn``（Qwen3.5 线性注意力）和 ``kda``（GLM-5.3-Flash 线性注意力），
     阶段为 ``prefill`` 和 ``decode``。未指定的项按 ``auto`` 处理：选择支持该层且在当前 GPU 上通过验证的
-    最佳实现，否则回退到 ``triton``。
+    最佳实现。支持 ``triton`` 的配置可以回退到该实现。
 
     * ``gqa.prefill``、``mla.prefill``：``auto``（fa3 > flashinfer > triton）、``fa3``、``flashinfer``、``triton``
     * ``gqa.decode``、``mla.decode``：``auto``（flashinfer > fa3 > triton；``--mtp_step`` 大于 0 时 fa3 优先）、
       ``fa3``、``flashinfer``、``triton``
-    * ``sparse_mla.prefill``、``sparse_mla.decode``：``auto``、``flashmla_sparse``
+    * ``sparse_mla.prefill``、``sparse_mla.decode``：``auto``、``flashmla_sparse``、``flashmla``、``fa3``（取决于 KV 布局）
+    * ``cx_swa.prefill``、``cx_swa.decode``：``auto``、``flashmla``
+    * ``qsa.prefill``、``qsa.decode``：``auto``、``fa3``
     * ``gdn.prefill``：``auto``（flashqla > triton）、``flashqla``、``triton``
     * ``kda.prefill``：``auto``（Hopper、BF16 计算和 BF16 状态且 FlashKDA 可加载时使用，选中后每步都走 FlashKDA）、``triton``、``flashkda``
     * ``gdn.decode``、``kda.decode``：``auto``、``triton``
 
     示例：``--att_backend gqa.prefill=fa3 gqa.decode=flashinfer gdn.prefill=flashqla``。
 
-.. option:: --llm_prefill_att_backend
-
-    已弃用，请使用 :option:`--att_backend`。第一个值指定全注意力 prefill 实现，可选的第二个值指定线性注意力实现；
-    ``--att_backend`` 中的项优先。
-
-.. option:: --llm_decode_att_backend
-
-    已弃用，请使用 :option:`--att_backend`。第一个值指定全注意力 decode 实现，可选的第二个值指定线性注意力实现；
-    ``--att_backend`` 中的项优先。
+    请将旧配置中的 ``--llm_prefill_att_backend`` 和 ``--llm_decode_att_backend`` 替换为 ``--att_backend`` 的阶段配置。
 
 .. option:: --llm_kv_type
 

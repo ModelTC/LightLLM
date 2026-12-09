@@ -525,7 +525,7 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         metavar="FAMILY.PHASE=BACKEND",
         help="""attention implementation per algorithm family and phase, for example
                 gqa.prefill=fa3 gqa.decode=flashinfer gdn.prefill=flashqla kda.prefill=flashkda.
-                Families: gqa, mla, sparse_mla, cx_swa, gdn, kda; phases: prefill, decode. Entries that are
+                Families: gqa, mla, sparse_mla, cx_swa, gdn, kda, qsa; phases: prefill, decode. Entries that are
                 omitted use auto, which picks the best validated implementation for the GPU
                 (full attention prefill: fa3 > flashinfer > triton; decode: flashinfer > fa3 > triton,
                 or fa3 first when mtp_step > 0; GDN prefill: flashqla > triton; KDA auto runs

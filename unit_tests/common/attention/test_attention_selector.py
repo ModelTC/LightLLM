@@ -599,6 +599,10 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
         "kda.prefill": "flashkda",
     }
     assert parser.parse_args([]).att_backend == {}
+    help_text = parser.format_help()
+    assert "Families: gqa, mla, sparse_mla, cx_swa, gdn, kda, qsa" in help_text
+    assert "--llm_prefill_att_backend" not in help_text
+    assert "--llm_decode_att_backend" not in help_text
     for bad in (
         ["gqa.prefill"],
         ["gqa.prefill=flashqla"],

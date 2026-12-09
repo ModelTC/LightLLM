@@ -160,7 +160,7 @@ backend.forward(infer_state, att_metadata, att_inputs, *, out, alloc_func=torch.
 
 ## 5. 选择实现
 
-- 实现名称与命令行一致：`--att_backend FAMILY.PHASE=BACKEND` 按算法族和阶段指定实现，例如 `gqa.prefill=fa3`、`gdn.prefill=flashqla`；算法族名来自注册表中的 `Family.name`（`gqa`、`mla`、`sparse_mla`、`cx_swa`、`gdn`、`kda`），未指定的项为 `auto`。命令行解析时按注册表校验键和实现名。
+- 实现名称与命令行一致：`--att_backend FAMILY.PHASE=BACKEND` 按算法族和阶段指定实现，例如 `gqa.prefill=fa3`、`gdn.prefill=flashqla`；算法族名来自注册表中的 `Family.name`（`gqa`、`mla`、`sparse_mla`、`cx_swa`、`gdn`、`kda`、`qsa`），未指定的项为 `auto`。命令行解析时按注册表校验键和实现名。
 - 一个名称可以对应同一族的多个 backend，取第一个能用该 `AttConfig` 构造的 backend。未量化、分组整数和 FP8 是各自的 GQA 配置，命令行都叫 `gqa`。分组整数只登记 `triton`，显式写 `fa3` 或 `flashinfer` 会在加载时拒绝。稀疏 MLA 可显式选择 `flashmla` 或 `fa3`，不支持该 cache 格式时直接报错；兼容名称 `flashmla_sparse` 和 `auto` 保留原有的按格式选择 FlashMLA/FA3 的行为；KDA 的 `flashkda` 与 `triton` 是各自的 prefill backend，选中 FlashKDA 之后每步都走 FlashKDA。
 - `--llm_kv_type` 决定 `AttConfig` 的 `kv_quant`，选择器只在接受该量化方式的实现中挑选。
 - `auto` 按优先级依次尝试：backend 能以该 `AttConfig` 构造（不抛出 `NotImplementedError`），且 `check_runtime_available` 通过。先构造再检查，因为检查要启动子进程。都不满足时退回 Triton（Triton 没有机器检查）。例如 Neo 的图像 span 不被 FlashInfer 支持，会被自动跳过。
@@ -226,6 +226,7 @@ sequenceDiagram
 | `mla` | `MLAPrefillAttConfig`、`MLADecodeAttConfig` | `triton`、`flashinfer`、`fa3` | softmax scale（含 YaRN mscale）由模型层计算并写入 `AttConfig`。Triton decode 的 split 调度由 `create_att_metadata` 在第一层之前生成；GLM 256 维 prefill 使用专用 kernel。 |
 | `sparse_mla` | `SparseMLAAttConfig` | `fa3`、`flashmla`、`flashmla_sparse` | DeepSeek V3.2、GLM-5。top-k、kpool 等 `create_att_metadata` 依赖的参数在 `AttConfig` 中。top-k 索引由模型层的 indexer 计算并通过 `AttInputs` 传入。每一步 sparse metadata 都带 ks、ke、lengths 和 ragged slot map，由 `create_att_metadata` 写入。decode 的 slot map 从 reused buffer 切，一块按最大 decode 行数乘序列容量，两个 microbatch 各切一刀。建 metadata 前游标归零，eager 和 CUDA graph 都写这一段。eager 只露出当步的 `total_token_num` 个槽；capture/replay 按 `batch_size * graph_max_kv_seq_len` 露出，因为图捕获的是这块 view 的长度，而捕获函数会在 metadata 建完后把 `total_token_num` 改成 graph 容量。DeepSeek V3.2 的 indexer 读这四项。GLM-5 自己的 indexer 元数据（`Glm5NextInferStateInfo.nsa_metadata`）仍在模型的 `InferStateInfo` 上。 |
 | `cx_swa` | `CxSWAAttConfig` | `flashmla` | DeepSeek V4 系列。x 是 `compress_ratio`：每 x 个原始 token 压成压缩 cache 的一行，0 表示只有滑窗。V4 用 C4、C128，V4.1 用 C1、C2。只有 FlashMLA 一种实现。 |
+| `qsa` | `QSAAttConfig`、`FP8QSAAttConfig` | `fa3` | Qwen4。indexer 选出页表后由 FA3 计算。未量化和 FP8 KV 的命令行都是 `qsa`。 |
 | `gdn` | `GDNAttConfig` | `triton`、`flashqla`（prefill） | Gated DeltaNet（Qwen3-Next 等）。`native/` 更新 conv 与 SSM；`replay/` 的 prefill 继承 native，decode 追加 history。 |
 | `kda` | `KDAAttConfig` | `triton`、`flashkda` | Kimi Delta Attention（GLM-5-Next 线性层）。Triton prefill 只走 Triton。FlashKDA prefill 自己加载 kernel，选中后每步都走 FlashKDA。`replay/` 继承同一种实现，conv 不同时才替换 `forward`。 |
 

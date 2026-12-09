@@ -562,15 +562,17 @@ Performance Optimization Parameters
 .. option:: --att_backend
 
     Choose the attention implementation per algorithm family and phase, as ``FAMILY.PHASE=BACKEND``
-    entries. Families are ``gqa`` (MHA/MQA/GQA), ``mla``, ``sparse_mla``, ``gdn`` (Qwen3.5 linear
+    entries. Families are ``gqa`` (MHA/MQA/GQA), ``mla``, ``sparse_mla``, ``cx_swa``, ``qsa``, ``gdn`` (Qwen3.5 linear
     attention) and ``kda`` (GLM-5.3-Flash linear attention); phases are ``prefill`` and ``decode``.
     Entries that are omitted use ``auto``, which picks the best implementation that supports the layer
-    and passes validation on the GPU, falling back to ``triton``.
+    and passes validation on the GPU. Configurations with Triton support can fall back to ``triton``.
 
     * ``gqa.prefill``, ``mla.prefill``: ``auto`` (fa3 > flashinfer > triton), ``fa3``, ``flashinfer``, ``triton``
     * ``gqa.decode``, ``mla.decode``: ``auto`` (flashinfer > fa3 > triton; fa3 first when ``--mtp_step`` > 0),
       ``fa3``, ``flashinfer``, ``triton``
-    * ``sparse_mla.prefill``, ``sparse_mla.decode``: ``auto``, ``flashmla_sparse``
+    * ``sparse_mla.prefill``, ``sparse_mla.decode``: ``auto``, ``flashmla_sparse``, ``flashmla``, ``fa3`` (subject to KV layout)
+    * ``cx_swa.prefill``, ``cx_swa.decode``: ``auto``, ``flashmla``
+    * ``qsa.prefill``, ``qsa.decode``: ``auto``, ``fa3``
     * ``gdn.prefill``: ``auto`` (flashqla > triton), ``flashqla``, ``triton``
     * ``gdn.decode``, ``kda.decode``: ``auto``, ``triton``
 
@@ -602,17 +604,7 @@ Performance Optimization Parameters
     with FlashKDA. It does not quantize KDA inputs or recurrent state to FP8. KDA's persistent
     state layout is unchanged for decode, MTP, prefix-cache restore and PD transfer.
 
-.. option:: --llm_prefill_att_backend
-
-    Deprecated, use :option:`--att_backend`. The first value names the full-attention prefill
-    implementation and the optional second value the linear-attention one. ``--att_backend`` entries take
-    precedence.
-
-.. option:: --llm_decode_att_backend
-
-    Deprecated, use :option:`--att_backend`. The first value names the full-attention decode
-    implementation and the optional second value the linear-attention one. ``--att_backend`` entries take
-    precedence.
+    Migrate existing ``--llm_prefill_att_backend`` and ``--llm_decode_att_backend`` settings to phase entries under ``--att_backend``.
 
 .. option:: --llm_kv_type
 
