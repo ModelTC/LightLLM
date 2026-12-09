@@ -191,6 +191,14 @@ class _PrefillTransModule:
             threading.Thread(target=func, daemon=True).start()
         return
 
+    def _get_local_replica_rank(self, dp_rank_in_node: int) -> Optional[int]:
+        if self.dp_world_size <= 1:
+            return None
+        group_start = dp_rank_in_node * self.dp_world_size
+        if group_start <= self.device_id < group_start + self.dp_world_size:
+            return self.device_id - group_start
+        return None
+
     def _warmup(self):
         for dp_index in range(self.args.dp // self.args.nnodes):
             with torch.cuda.stream(stream=self.copy_cuda_stream):
@@ -204,6 +212,7 @@ class _PrefillTransModule:
                     pd_page_index=0,
                     dp_rank_in_node=dp_index,
                     tp_world_size=self.dp_world_size,
+                    prefer_local_replica_rank=self._get_local_replica_rank(dp_index),
                 )
                 torch.cuda.current_stream().synchronize()
         return
@@ -272,6 +281,7 @@ class _PrefillTransModule:
                     task_kind=trans_task.page_kind,
                     req_idx=trans_task.req_idx,
                     state_token_len=trans_task.end_kv_index if trans_task.page_kind == "att_state" else None,
+                    prefer_local_replica_rank=self._get_local_replica_rank(trans_task.prefill_dp_index),
                 )
                 sync_event = torch.cuda.Event()
                 sync_event.record()

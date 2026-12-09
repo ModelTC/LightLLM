@@ -15,11 +15,17 @@ class DeepseekV4PreLayerInfer(LlamaMultimodalPreLayerInfer):
         return
 
     def context_forward(self, input_ids, infer_state: DeepseekV4InferStateInfo, layer_weight):
+        embed_input_ids = getattr(infer_state, "cp_global_input_ids", None)
+        if embed_input_ids is None:
+            embed_input_ids = input_ids
         if self.has_vision:
-            input_embdings = super().context_forward(input_ids, infer_state, layer_weight)
+            input_embdings = super().context_forward(embed_input_ids, infer_state, layer_weight)
         else:
-            input_embdings = LlamaPreLayerInfer.context_forward(self, input_ids, infer_state, layer_weight)
+            input_embdings = LlamaPreLayerInfer.context_forward(self, embed_input_ids, infer_state, layer_weight)
         infer_state.mtp_draft_input_hiddens = None
+        cp_plan = getattr(infer_state, "cp_plan", None)
+        if cp_plan is not None:
+            input_embdings = cp_plan.slice_global_tensor(input_embdings, pad_value=0)
         return hc_expand(input_embdings, self.hc_mult)
 
     def token_forward(self, input_ids, infer_state: DeepseekV4InferStateInfo, layer_weight):

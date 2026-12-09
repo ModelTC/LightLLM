@@ -225,10 +225,19 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
     ) -> PDChunckedTransTask:
         # 确定传输设备
         if req_obj.pd_trans_device_id == -1:
-            if not hasattr(self, "pd_iter_device_id"):
-                self.pd_iter_device_id = 0
-            req_obj.pd_trans_device_id = self.pd_iter_device_id
-            self.pd_iter_device_id = (self.pd_iter_device_id + 1) % self.node_world_size
+            from lightllm.models.deepseek_v41.prefill_cp import is_deepseek_v41_prefill_cp_enabled
+
+            if is_deepseek_v41_prefill_cp_enabled(self.args, self.dp_world_size):
+                group_base = self.dp_rank_in_node * self.dp_world_size
+                if not hasattr(self, "pd_iter_cp_offset"):
+                    self.pd_iter_cp_offset = 0
+                req_obj.pd_trans_device_id = group_base + self.pd_iter_cp_offset
+                self.pd_iter_cp_offset = (self.pd_iter_cp_offset + 1) % self.dp_world_size
+            else:
+                if not hasattr(self, "pd_iter_device_id"):
+                    self.pd_iter_device_id = 0
+                req_obj.pd_trans_device_id = self.pd_iter_device_id
+                self.pd_iter_device_id = (self.pd_iter_device_id + 1) % self.node_world_size
 
         pd_decode_node_info = req_obj.sampling_param.pd_decode_node
         if page_kind == "kv":

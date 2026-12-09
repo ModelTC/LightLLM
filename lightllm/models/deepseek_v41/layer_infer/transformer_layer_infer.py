@@ -8,6 +8,7 @@ from .indexer import DeepseekV41IndexInfer
 from ..engram import apply_engram_to_streams, get_engram_prefill_prefetch_max_rows
 from ..infer_struct import DeepseekV41InferStateInfo
 from ..layer_weights.transformer_layer_weight import DeepseekV41TransformerLayerWeight
+from ..prefill_cp import is_deepseek_v41_prefill_cp_enabled
 from ..triton_kernel.attention import (
     compress_and_normalize_kv_pairs,
     gather_decoder_activations,
@@ -27,6 +28,11 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             if layer_num in network_config["engram_layer_ids"]
             else None
         )
+
+    def _get_attn_tp_world_size(self) -> int:
+        if is_deepseek_v41_prefill_cp_enabled(dp_world_size=self.tp_world_size_):
+            return 1
+        return self.tp_world_size_
 
     def _init_compress_and_index(self):
         self.index_infer = DeepseekV41IndexInfer(self.layer_num_, self.network_config_)
@@ -49,14 +55,24 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         state = infer_state.swa_state
         att_state = infer_state.prefill_att_state if infer_state.is_prefill else infer_state.decode_att_state
         swa, _ = att_state.backend.get_att_input_params(infer_state, self.layer_num_)
+        cp_plan = getattr(infer_state, "cp_plan", None) if infer_state.is_prefill else None
+        if cp_plan is not None:
+            kv = cp_plan.gather_to_global(kv, infer_state.dist_group, alloc_func=self.alloc_tensor)
+            position_ids = infer_state.cp_global_position_ids
+            swa_write_slots = infer_state.cp_global_swa_write_slots
+            swa_runtime_write_slots = infer_state.cp_global_swa_runtime_write_slots
+        else:
+            position_ids = infer_state.position_ids
+            swa_write_slots = infer_state.dsv4_swa_write_slots
+            swa_runtime_write_slots = infer_state.dsv4_swa_runtime_write_slots
         fused_kv_norm_rope_to_swa(
             kv=kv,
             kv_norm_weight=layer_weight.kv_norm_.weight,
             eps=self.eps_,
             freqs_cis=self.freqs_cis,
-            position_ids=infer_state.position_ids,
-            swa_write_slots=infer_state.dsv4_swa_write_slots,
-            swa_runtime_write_slots=infer_state.dsv4_swa_runtime_write_slots,
+            position_ids=position_ids,
+            swa_write_slots=swa_write_slots,
+            swa_runtime_write_slots=swa_runtime_write_slots,
             swa_kv_buffer=swa,
             swa_page_token_num=state.config.page_token_size,
             req_to_swa=state.get_layer_view(logical_layer_id=self.layer_num_),
@@ -152,6 +168,15 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             self._write_global_kv(x, infer_state, layer_weight)
         if self.layer_num_ == self.decoder_start_layer and not infer_state.return_all_prompt_logics:
             if infer_state.skip_decoder:
+                # Under prefill CP, layer 20's _write_global_kv runs on each rank's
+                # stream after the projected all-gather. Issue a stream-ordered CP
+                # collective before returning so rank 0 cannot enqueue a PD transfer
+                # from a peer replica before that replica's KV/Indexer-K writes land.
+                if getattr(infer_state, "cp_plan", None) is not None:
+                    from lightllm.distributed.communication_op import all_reduce
+
+                    sync_buf = x.new_zeros((1,), dtype=torch.int32)
+                    all_reduce(sync_buf, group=infer_state.dist_group, async_op=False)
                 return (
                     x.new_empty((0, self.hc_mult * self.embed_dim_)),
                     x.new_empty((0, self.hc_mult), dtype=torch.float32),
@@ -159,10 +184,26 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             if infer_state.decoder_is_dummy or getattr(infer_state, "yoco_decoder_tail_slice", False):
                 if getattr(infer_state, "init_decoder_state", None) is not None:
                     rows = infer_state.init_decoder_state()
-                    x, residual, res_mix, post_mix, attn_pre = gather_decoder_activations(
-                        rows, x, residual, res_mix, post_mix, attn_pre
-                    )
-                    infer_state = infer_state.decoder_state
+                    decoder_state = infer_state.decoder_state
+                    decoder_cp_plan = getattr(decoder_state, "cp_plan", None)
+                    if infer_state.decoder_is_dummy:
+                        x = x[:1]
+                        residual = residual[:1]
+                        res_mix = res_mix[:1]
+                        post_mix = post_mix[:1]
+                        attn_pre = attn_pre[:1]
+                    elif decoder_cp_plan is not None:
+                        if decoder_cp_plan.parent_local_indices is not None:
+                            x = decoder_cp_plan.slice_parent_local_activations(x, pad_value=0)
+                            residual = decoder_cp_plan.slice_parent_local_activations(residual, pad_value=0)
+                            res_mix = decoder_cp_plan.slice_parent_local_activations(res_mix, pad_value=0)
+                            post_mix = decoder_cp_plan.slice_parent_local_activations(post_mix, pad_value=0)
+                            attn_pre = decoder_cp_plan.slice_parent_local_activations(attn_pre, pad_value=0)
+                    else:
+                        x, residual, res_mix, post_mix, attn_pre = gather_decoder_activations(
+                            rows, x, residual, res_mix, post_mix, attn_pre
+                        )
+                    infer_state = decoder_state
                 else:
                     infer_state = infer_state.init_dummy_decoder_state()
                     x = x[:1]
@@ -207,13 +248,23 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             (x.shape[0], self.head_dim_ * ratio), dtype=torch.float32 if ratio == 2 else x.dtype, device=x.device
         )
         layer_weight.compressor_wkv_gate_.mm(x, out=projected)
+        cp_plan = getattr(infer_state, "cp_plan", None) if infer_state.is_prefill else None
+        if cp_plan is not None:
+            projected = cp_plan.gather_to_global(projected, infer_state.dist_group, alloc_func=self.alloc_tensor)
+            sparse_req_idx = infer_state.cp_global_dsv4_sparse_req_idx
+            position_ids = infer_state.cp_global_position_ids
+            mem_index = infer_state.cp_global_mem_index
+        else:
+            sparse_req_idx = infer_state.dsv4_sparse_req_idx
+            position_ids = infer_state.position_ids
+            mem_index = infer_state.mem_index
         if ratio == 2:
             kv_candidates, pooling_logits = projected.split(self.head_dim_, -1)
             latent = compress_and_normalize_kv_pairs(
                 kv_candidates,
                 pooling_logits,
-                infer_state.dsv4_sparse_req_idx,
-                infer_state.position_ids,
+                sparse_req_idx,
+                position_ids,
                 infer_state.get_compressor_state(self.layer_num_).get_layer_view(self.layer_num_),
                 infer_state.req_manager.HOLD_REQUEST_ID,
                 layer_weight.compressor_norm_.weight,
@@ -222,12 +273,14 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         else:
             latent = layer_weight.compressor_norm_(projected, eps=self.eps_)
         # Main KV and indexer K share the normalized latent, with separate projections and RoPE.
-        self.index_infer.write_indexer_k(latent, infer_state, layer_weight)
+        self.index_infer.write_indexer_k(
+            latent, infer_state, layer_weight, mem_index=mem_index, position_ids=position_ids
+        )
         rotate_and_cache_compressed_kv(
             latent,
             self.freqs_cis,
-            infer_state.mem_index,
-            infer_state.position_ids,
+            mem_index,
+            position_ids,
             infer_state.get_compressed_kv_view(self.layer_num_).kv,
             ratio,
             infer_state.get_compressed_kv_state(self.layer_num_).config.block_token_size // ratio,

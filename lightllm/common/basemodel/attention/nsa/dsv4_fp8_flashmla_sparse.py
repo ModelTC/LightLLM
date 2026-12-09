@@ -46,7 +46,8 @@ class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
     def __init__(self, model):
         super().__init__(model=model)
 
-        self.tp_q_head_num = model.config["num_attention_heads"] // model.tp_world_size_
+        attn_tp_world_size = 1 if getattr(model, "enable_prefill_cp", False) else model.tp_world_size_
+        self.tp_q_head_num = model.config["num_attention_heads"] // attn_tp_world_size
         # Sparse FlashMLA uses 64-head tiles; TP can leave fewer local Q heads.
         self.padded_q_head_num = ((self.tp_q_head_num + 63) // 64) * 64
         manager = model.att_state_manager

@@ -2,13 +2,50 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 import torch
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from lightllm.common.attention_state.manager import AttentionStateManager
+    from lightllm.common.attention_state.types import StateTransferLayout
     from typing import Literal
+
+
+def _is_rank0_replicated_write_layout(
+    tp_transfer_layouts: Sequence[Mapping[str, StateTransferLayout]],
+) -> bool:
+    """Return True when rank 0 owns every write region and ranks 1..tp-1 are exact replicas."""
+    if len(tp_transfer_layouts) <= 1:
+        return False
+    rank0_layouts = tp_transfer_layouts[0]
+    if not rank0_layouts:
+        return False
+    for layout in rank0_layouts.values():
+        if not layout.regions or not all(region.write_enabled for region in layout.regions):
+            return False
+    for peer_layouts in tp_transfer_layouts[1:]:
+        if set(peer_layouts.keys()) != set(rank0_layouts.keys()):
+            return False
+        for state_name, peer_layout in peer_layouts.items():
+            if any(region.write_enabled for region in peer_layout.regions):
+                return False
+        if _enable_all_regions_write(peer_layouts) != dict(rank0_layouts):
+            return False
+    return True
+
+
+def _enable_all_regions_write(
+    state_layouts: Mapping[str, StateTransferLayout],
+) -> dict[str, StateTransferLayout]:
+    return {
+        state_name: replace(
+            layout,
+            regions=tuple(replace(region, write_enabled=True) for region in layout.regions),
+        )
+        for state_name, layout in state_layouts.items()
+    }
 
 
 def allocate_transfer_buffer(resources: AttentionStateManager, page_count: int, device: str | torch.device | int):
@@ -28,6 +65,7 @@ def copy_page(
     task_kind: Literal["kv", "att_state"] = "kv",
     req_idx: int | None = None,
     state_token_len: int | None = None,
+    prefer_local_replica_rank: int | None = None,
 ) -> None:
     """选择节点内指定 DP 的 TP 组，检查整组布局后提交 PD 页面读写。
 
@@ -58,7 +96,22 @@ def copy_page(
         ), "PD page layout does not match this group"
         tp_transfer_layouts.append(state_layouts)
 
-    for att_manager, state_layouts in zip(tp_att_managers, tp_transfer_layouts):
+    if (
+        write_to_pd_page
+        and prefer_local_replica_rank is not None
+        and 0 <= prefer_local_replica_rank < tp_world_size
+        and _is_rank0_replicated_write_layout(tp_transfer_layouts)
+    ):
+        selected_pairs = [
+            (
+                tp_att_managers[prefer_local_replica_rank],
+                _enable_all_regions_write(tp_transfer_layouts[prefer_local_replica_rank]),
+            )
+        ]
+    else:
+        selected_pairs = list(zip(tp_att_managers, tp_transfer_layouts))
+
+    for att_manager, state_layouts in selected_pairs:
         pd_operator = att_manager.get_pd_operator()
         match task_kind:
             case "kv":

@@ -62,11 +62,15 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.routed_scaling_factor = network_config["routed_scaling_factor"]
         self.swiglu_limit = float(network_config["swiglu_limit"])
         self.softmax_scale = (self.qk_nope_head_dim + self.qk_rope_head_dim) ** (-0.5)
-        self.tp_q_head_num_ = self.num_heads // self.tp_world_size_
+        self.attn_tp_world_size_ = self._get_attn_tp_world_size()
+        self.tp_q_head_num_ = self.num_heads // self.attn_tp_world_size_
         self.flashmla_q_head_num_ = self.tp_q_head_num_
-        self.tp_groups = self.o_groups // self.tp_world_size_
+        self.tp_groups = self.o_groups // self.attn_tp_world_size_
         self.enable_ep_moe = get_env_start_args().enable_ep_moe
         self._init_compress_and_index()
+
+    def _get_attn_tp_world_size(self) -> int:
+        return self.tp_world_size_
 
     def _init_compress_and_index(self):
         self.compressor = CompressorInfer(
@@ -429,6 +433,8 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             layer_weight.wo_a_.bmm(o, out=o_out.transpose(0, 1))
             o = o_out.view(T, -1)  # [T, groups*o_lora]
         o = layer_weight.wo_b_.mm(o)
+        if getattr(self, "attn_tp_world_size_", None) == 1 and getattr(self, "tp_world_size_", 1) > 1:
+            return o
         return self._tpsp_reduce(input=o, infer_state=infer_state)
 
     # ------------------------------------------------------------------ attention (prefill)

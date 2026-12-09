@@ -21,6 +21,7 @@ from .infer_struct import DeepseekV41InferStateInfo
 from .layer_infer.post_layer_infer import DeepseekV41PostLayerInfer
 from .layer_infer.transformer_layer_infer import DeepseekV41TransformerLayerInfer
 from .layer_weights.transformer_layer_weight import DeepseekV41TransformerLayerWeight
+from .prefill_cp import is_deepseek_v41_prefill_cp_enabled, is_prefill_cp_requested
 
 if TYPE_CHECKING:
     from easydict import EasyDict
@@ -56,17 +57,36 @@ class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
             self.layer_hiddens.clear()
             return ModelMtpOutputCollector(spec_hidden=empty)
         decoder = getattr(infer_state, "decoder_state", None)
+        active_state = decoder if decoder is not None else infer_state
+        active_cp_plan = getattr(active_state, "cp_plan", None) if infer_state.is_prefill else None
         if decoder is not None:
             decoder_start = max(self.model.config["kv_source_layer_ids"])
             # Configurations may select an encoder layer as well as decoder layers.
+            if active_cp_plan is not None:
+                self.layer_hiddens = [
+                    (
+                        active_cp_plan.slice_parent_local_activations(hidden, pad_value=0)
+                        if active_cp_plan.parent_local_indices is not None
+                        else hidden
+                    )
+                    if layer < decoder_start
+                    else hidden
+                    for layer, hidden in zip(sorted(self.layer_ids), self.layer_hiddens)
+                ]
+            else:
+                self.layer_hiddens = [
+                    hidden[infer_state.decoder_token_indices] if layer < decoder_start else hidden
+                    for layer, hidden in zip(sorted(self.layer_ids), self.layer_hiddens)
+                ]
+        if active_cp_plan is not None and self.layer_hiddens:
             self.layer_hiddens = [
-                hidden[infer_state.decoder_token_indices] if layer < decoder_start else hidden
-                for layer, hidden in zip(sorted(self.layer_ids), self.layer_hiddens)
+                active_cp_plan.gather_to_global(hidden, active_state.dist_group) for hidden in self.layer_hiddens
             ]
-        output = super().finish_output(decoder if decoder is not None else infer_state)
+        output = super().finish_output(active_state)
         if decoder is not None:
             output.spec_hidden_prefill_ready_cache_len = decoder.b_ready_cache_len
-            output.spec_hidden_prefill_input_ids = decoder.input_ids
+            cp_global_ids = getattr(decoder, "cp_global_input_ids", None)
+            output.spec_hidden_prefill_input_ids = decoder.input_ids if cp_global_ids is None else cp_global_ids
             output.spec_hidden_prefill_start_loc = decoder.b_q_start_loc
         return output
 
@@ -172,6 +192,22 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
 
     def _verify_params(self):
         super()._verify_params()
+        cp_requested = is_prefill_cp_requested(self.args)
+        self.enable_prefill_cp = (not self.is_mtp_draft_model) and is_deepseek_v41_prefill_cp_enabled(
+            self.args, self.tp_world_size_
+        )
+        self.cp_rank_ = self.tp_rank_ if self.enable_prefill_cp else 0
+        self.cp_size_ = self.tp_world_size_ if self.enable_prefill_cp else 1
+        if cp_requested:
+            if self.is_mtp_draft_model:
+                raise ValueError("DeepSeek-V4.1 prefill CP does not support MTP draft models")
+            if getattr(self.args, "run_mode", None) != "prefill":
+                raise ValueError("DeepSeek-V4.1 --enable_prefill_cp requires --run_mode prefill")
+        if self.enable_prefill_cp:
+            if not self.args.enable_ep_moe:
+                raise ValueError("DeepSeek-V4.1 prefill CP requires --enable_ep_moe")
+            if self.return_all_prompt_logics:
+                raise ValueError("DeepSeek-V4.1 prefill CP does not support --return_all_prompt_logics")
         if self.args.mtp_mode not in (None, "dspark"):
             raise ValueError("DeepSeek-V4.1 supports only DSpark speculative decoding")
         if (

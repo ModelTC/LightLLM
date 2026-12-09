@@ -4,8 +4,20 @@ from .base_weight import BaseWeightTpl
 
 
 class TpAttSinkWeight(BaseWeightTpl):
-    def __init__(self, all_q_head_num: int, weight_name: str, data_type, head_padding_multiple: int = 1):
+    def __init__(
+        self,
+        all_q_head_num: int,
+        weight_name: str,
+        data_type,
+        head_padding_multiple: int = 1,
+        tp_rank: int = None,
+        tp_world_size: int = None,
+    ):
         super().__init__()
+        if tp_rank is not None:
+            self.tp_rank_ = tp_rank
+        if tp_world_size is not None:
+            self.tp_world_size_ = tp_world_size
         self.all_q_head_num = all_q_head_num
         self.weight_name = weight_name
         self.data_type_ = data_type

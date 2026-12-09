@@ -474,8 +474,21 @@ def _lookup_fp8_embedding_shard_kernel(
 class EngramEmbeddingWeight(BaseWeightTpl):
     """One row-sharded FP8 table in pinned host memory; the GPU reads it through UVA."""
 
-    def __init__(self, weight_prefix, num_embeddings, embedding_dim):
+    def __init__(
+        self,
+        weight_prefix,
+        num_embeddings,
+        embedding_dim,
+        tp_rank: int | None = None,
+        tp_world_size: int | None = None,
+        force_shared_shm: bool = False,
+    ):
         super().__init__()
+        if tp_rank is not None:
+            self.tp_rank_ = tp_rank
+        if tp_world_size is not None:
+            self.tp_world_size_ = tp_world_size
+        self._force_shared_shm = bool(force_shared_shm)
         self.weight_prefix = weight_prefix
         self.embedding_dim = embedding_dim
         self._shard_row_capacity = (num_embeddings + self.tp_world_size_ - 1) // self.tp_world_size_
@@ -540,7 +553,7 @@ class EngramEmbeddingWeight(BaseWeightTpl):
         table_bytes = weight_bytes + scale_bytes
         self._host_shm = None
         self._numa_node = None
-        if get_dp_size() > 1:
+        if get_dp_size() > 1 or self._force_shared_shm:
             # Hold a node-wide allocation lock across decision, shm creation, and mbind so concurrent
             # ranks never race on /dev/shm free space or create an extra fallback replica.
             base_name = f"{self.weight_prefix}_tp{self.tp_rank_}"
@@ -548,7 +561,18 @@ class EngramEmbeddingWeight(BaseWeightTpl):
             with FileLock(f"/tmp/{phys_base}.numa.alloc.lock"):
                 shm_name, bind_numa_node = self._resolve_dp_shm_target(table_bytes)
                 phys_target = get_service_shm_name(shm_name)
-                created_new_numa = bind_numa_node is not None and not os.path.exists(f"/dev/shm/{phys_target}")
+                target_exists = os.path.exists(f"/dev/shm/{phys_target}")
+                if not target_exists:
+                    free_bytes = _get_shm_free_bytes("/dev/shm")
+                    if free_bytes > 0 and free_bytes < table_bytes + 2:
+                        import errno
+
+                        raise OSError(
+                            errno.ENOSPC,
+                            f"Insufficient /dev/shm free space for Engram {shm_name}: "
+                            f"free {free_bytes / 2**30:.2f} GiB < required {(table_bytes + 2) / 2**30:.2f} GiB",
+                        )
+                created_new_numa = bind_numa_node is not None and not target_exists
                 self._host_shm = create_or_link_shm(shm_name, table_bytes + 2)
                 self._host_mapping = self._host_shm._mmap
                 if bind_numa_node is not None:

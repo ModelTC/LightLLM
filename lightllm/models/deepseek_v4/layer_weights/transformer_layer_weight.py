@@ -66,11 +66,15 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
         self._init_hyper_connection()
 
     # ------------------------------------------------------------------ attention
+    def _get_attn_tp_params(self):
+        return self.tp_rank_, self.tp_world_size_
+
     def _init_qkvo(self):
         p = f"{self.prefix}.attn"
+        attn_tp_rank, attn_tp_world_size = self._get_attn_tp_params()
         # q low-rank A and kv (single replicated head) both consume the same attention input ->
         # fuse into one fp8 GEMM; _get_qkv splits the [q_lora_rank | head_dim] output. (q_b is
-        # column-parallel over heads.)
+        # column-parallel over heads unless replicated under prefill CP.)
         self.wq_a_wkv_ = ROWMMWeight(
             in_dim=self.hidden,
             out_dims=[self.q_lora_rank, self.head_dim],
@@ -86,6 +90,8 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
             weight_names=f"{p}.wq_b.weight",
             data_type=self.data_type_,
             quant_method=self.get_quant_method("wq_b"),
+            tp_rank=attn_tp_rank,
+            tp_world_size=attn_tp_world_size,
         )
         self.q_norm_ = RMSNormWeight(dim=self.q_lora_rank, weight_name=f"{p}.q_norm.weight", data_type=self.data_type_)
         self.kv_norm_ = RMSNormWeight(dim=self.head_dim, weight_name=f"{p}.kv_norm.weight", data_type=self.data_type_)
@@ -95,13 +101,15 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
             weight_name=f"{p}.attn_sink",
             data_type=torch.float32,
             head_padding_multiple=64,
+            tp_rank=attn_tp_rank,
+            tp_world_size=attn_tp_world_size,
         )
         # grouped low-rank output projection (wo_a per-group [in, o_lora], wo_b row-parallel
         # [groups*o_lora -> hidden]).
         per_group_in = self.n_heads * self.head_dim // self.o_groups
         # Match the official BF16 wo_a computation; FP8 checkpoint weights are dequantized on load.
         # A single local group uses GEMM; multiple groups use batched GEMM.
-        self.o_proj_use_mm = (self.o_groups // self.tp_world_size_) == 1
+        self.o_proj_use_mm = (self.o_groups // attn_tp_world_size) == 1
         if (self.network_config_.get("quantization_config") or {}).get("quant_method") == "mxfp8":
             self._pending_wo_a = {}
         if self.o_proj_use_mm:
@@ -111,6 +119,8 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
                 weight_names=f"{p}.wo_a.weight",
                 data_type=self.data_type_,
                 quant_method=None,
+                tp_rank=attn_tp_rank,
+                tp_world_size=attn_tp_world_size,
             )
         else:
             self.wo_a_ = ROWBMMWeight(
@@ -120,6 +130,8 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
                 weight_names=f"{p}.wo_a.weight",
                 data_type=self.data_type_,
                 quant_method=None,
+                tp_rank=attn_tp_rank,
+                tp_world_size=attn_tp_world_size,
             )
         self.wo_b_ = COLMMWeight(
             in_dim=self.o_groups * self.o_lora_rank,
@@ -127,6 +139,8 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
             weight_names=f"{p}.wo_b.weight",
             data_type=self.data_type_,
             quant_method=self.get_quant_method("wo_b"),
+            tp_rank=attn_tp_rank,
+            tp_world_size=attn_tp_world_size,
         )
 
     # ------------------------------------------------------------------ compressor / indexer

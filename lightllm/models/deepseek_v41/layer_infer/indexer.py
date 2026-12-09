@@ -28,13 +28,13 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         self.candidate_topk_blocks = network_config["candidate_topk_blocks"]
         self.freqs_cis = None
 
-    def write_indexer_k(self, latent, infer_state, layer_weight):
+    def write_indexer_k(self, latent, infer_state, layer_weight, *, mem_index=None, position_ids=None):
         key = layer_weight.idx_k_norm_(layer_weight.idx_wk_.mm(latent), eps=self.eps)
         rotate_and_cache_indexer_keys(
             key,
             self.freqs_cis,
-            infer_state.mem_index,
-            infer_state.position_ids,
+            infer_state.mem_index if mem_index is None else mem_index,
+            infer_state.position_ids if position_ids is None else position_ids,
             infer_state.get_compressed_kv_view(self.layer_idx_).indexer_k,
             self.compress_ratio,
             infer_state.get_compressed_kv_state(self.layer_idx_).config.block_token_size // self.compress_ratio,
@@ -94,9 +94,19 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         query, weights = self._project_indexer_q(x, q_lora, infer_state, layer_weight)
         packed = infer_state.get_compressed_kv_view(self.layer_idx_).indexer_k
         cache = packed.view(packed.shape[0], 64, 1, self.index_head_dim + 4)
+        indexer_b_req_idx = getattr(infer_state, "indexer_b_req_idx", None)
+        if indexer_b_req_idx is None:
+            indexer_b_req_idx = infer_state.b_req_idx
+        # DeepGEMM SM90 fp8_mqa_logits (compressed logits mode) lacks an upper-bound
+        # guard on per-row writes when a BLOCK_Q=4 tile spans multiple requests with
+        # different starts; under CP (where requests have fewer local rows per rank
+        # and pad rows share request 0), keep dense mode strictly for single-request
+        # batches and use paged MQA logits for multi-request batches.
+        cp_multi_req = getattr(infer_state, "cp_plan", None) is not None and indexer_b_req_idx.numel() > 1
         dense = (
             infer_state.is_prefill
             and infer_state.max_q_seq_len > 1
+            and not cp_multi_req
             and max(1, infer_state.total_token_num // ratio) * (self.index_head_dim + 4) <= 256 * 1024 * 1024
         )
         meta = infer_state.get_indexer_metadata(

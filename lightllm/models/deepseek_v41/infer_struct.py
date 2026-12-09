@@ -10,6 +10,7 @@ from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.triton_kernel.build_c4_indexer_page_table import build_c4_indexer_page_table
 from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import build_swa_indices
 from .triton_kernel.attention import bound_swa_replay, build_decoder_lengths, build_decoder_tail_rows
+from .prefill_cp import PrefillCPPlan
 
 INDEXER_PREFILL_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 INDEXER_DECODE_LOGITS_BUDGET_BYTES = 256 * 1024 * 1024
@@ -290,6 +291,23 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
     indexer_b_req_idx: torch.Tensor | None = None
     indexer_b_seq_len: torch.Tensor | None = None
     indexer_token_to_batch_idx: torch.Tensor | None = None
+    cp_plan: PrefillCPPlan | None = None
+    cp_global_input_ids: torch.Tensor | None = None
+    cp_global_mem_index: torch.Tensor | None = None
+    cp_global_position_ids: torch.Tensor | None = None
+    cp_global_dsv4_sparse_req_idx: torch.Tensor | None = None
+    cp_global_token_to_batch_idx: torch.Tensor | None = None
+    cp_global_swa_indices: torch.Tensor | None = None
+    cp_global_swa_lengths: torch.Tensor | None = None
+    cp_global_swa_write_slots: torch.Tensor | None = None
+    cp_global_swa_runtime_write_slots: torch.Tensor | None = None
+    cp_global_pos_cos_sliding: torch.Tensor | None = None
+    cp_global_pos_sin_sliding: torch.Tensor | None = None
+    cp_global_pos_cos_compress: torch.Tensor | None = None
+    cp_global_pos_sin_compress: torch.Tensor | None = None
+    cp_global_engram_embedding_row_ids: torch.Tensor | None = None
+    cp_global_image_left: torch.Tensor | None = None
+    cp_global_image_right: torch.Tensor | None = None
 
     def __init__(self):
         super().__init__()
@@ -308,6 +326,79 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         self.indexer_b_req_idx = None
         self.indexer_b_seq_len = None
         self.indexer_token_to_batch_idx = None
+        self.cp_plan = None
+        self._clear_cp_global_fields()
+
+    def _clear_cp_global_fields(self):
+        self.cp_global_input_ids = None
+        self.cp_global_mem_index = None
+        self.cp_global_position_ids = None
+        self.cp_global_dsv4_sparse_req_idx = None
+        self.cp_global_token_to_batch_idx = None
+        self.cp_global_swa_indices = None
+        self.cp_global_swa_lengths = None
+        self.cp_global_swa_write_slots = None
+        self.cp_global_swa_runtime_write_slots = None
+        self.cp_global_pos_cos_sliding = None
+        self.cp_global_pos_sin_sliding = None
+        self.cp_global_pos_cos_compress = None
+        self.cp_global_pos_sin_compress = None
+        self.cp_global_engram_embedding_row_ids = None
+        self.cp_global_image_left = None
+        self.cp_global_image_right = None
+
+    def _apply_cp_plan_to_state(self, cp_plan: PrefillCPPlan):
+        """Store global write-path metadata and replace active query-path tensors with local CP shards."""
+        hold_req_id = self.req_manager.HOLD_REQUEST_ID
+        hold_swa_slot = self.prefill_att_state.HOLD_SWA_SLOT
+        hold_mem_slot = self.req_manager.req_to_token_indexs[hold_req_id, 0]
+
+        self.cp_plan = cp_plan
+        self.cp_global_input_ids = self.input_ids
+        self.cp_global_mem_index = self.mem_index
+        self.cp_global_position_ids = self.position_ids
+        self.cp_global_dsv4_sparse_req_idx = self.dsv4_sparse_req_idx
+        self.cp_global_token_to_batch_idx = self._dsv4_token_to_batch_idx
+        self.cp_global_swa_indices = self.dsv4_swa_indices
+        self.cp_global_swa_lengths = self.dsv4_swa_lengths
+        self.cp_global_swa_write_slots = self.dsv4_swa_write_slots
+        self.cp_global_swa_runtime_write_slots = self.dsv4_swa_runtime_write_slots
+        self.cp_global_pos_cos_sliding = self.position_cos_sliding
+        self.cp_global_pos_sin_sliding = self.position_sin_sliding
+        self.cp_global_pos_cos_compress = self.position_cos_compress
+        self.cp_global_pos_sin_compress = self.position_sin_compress
+        self.cp_global_engram_embedding_row_ids = self.engram_embedding_row_ids
+        self.cp_global_image_left = self.dsv4_image_left
+        self.cp_global_image_right = self.dsv4_image_right
+
+        self.input_ids = cp_plan.slice_global_tensor(self.cp_global_input_ids, pad_value=0)
+        self.position_ids = cp_plan.slice_global_tensor(self.cp_global_position_ids, pad_value=0)
+        local_mem_index = cp_plan.slice_global_tensor(self.cp_global_mem_index, pad_value=0)
+        if cp_plan.pad_tokens > 0:
+            local_mem_index[cp_plan.local_real_tokens :] = hold_mem_slot
+        self.mem_index = local_mem_index
+        self.dsv4_sparse_req_idx = cp_plan.slice_global_tensor(self.cp_global_dsv4_sparse_req_idx, pad_value=hold_req_id)
+        self._dsv4_token_to_batch_idx = cp_plan.slice_global_tensor(self.cp_global_token_to_batch_idx, pad_value=0)
+        self.dsv4_moe_valid_rows = cp_plan.local_valid_mask & (self.dsv4_sparse_req_idx != hold_req_id)
+        self.dsv4_swa_indices = cp_plan.slice_swa_indices(self.cp_global_swa_indices, hold_swa_slot)
+        self.dsv4_swa_lengths = cp_plan.slice_global_tensor(self.cp_global_swa_lengths, pad_value=1)
+        self.dsv4_swa_write_slots = cp_plan.slice_global_tensor(self.cp_global_swa_write_slots, pad_value=hold_swa_slot)
+        if self.cp_global_swa_runtime_write_slots is not None:
+            self.dsv4_swa_runtime_write_slots = cp_plan.slice_global_tensor(
+                self.cp_global_swa_runtime_write_slots, pad_value=hold_swa_slot
+            )
+        self.position_cos_sliding = cp_plan.slice_global_tensor(self.cp_global_pos_cos_sliding, pad_value=1.0)
+        self.position_sin_sliding = cp_plan.slice_global_tensor(self.cp_global_pos_sin_sliding, pad_value=0.0)
+        self.position_cos_compress = cp_plan.slice_global_tensor(self.cp_global_pos_cos_compress, pad_value=1.0)
+        self.position_sin_compress = cp_plan.slice_global_tensor(self.cp_global_pos_sin_compress, pad_value=0.0)
+        if self.cp_global_engram_embedding_row_ids is not None:
+            self.engram_embedding_row_ids = cp_plan.slice_global_tensor(
+                self.cp_global_engram_embedding_row_ids, pad_value=0
+            )
+        if self.cp_global_image_left is not None:
+            self.dsv4_image_left = cp_plan.slice_global_tensor(self.cp_global_image_left, pad_value=0)
+        if self.cp_global_image_right is not None:
+            self.dsv4_image_right = cp_plan.slice_global_tensor(self.cp_global_image_right, pad_value=0)
 
     def init_some_extra_state(self, model):
         self.indexer_metadata = None
@@ -323,6 +414,16 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         self.indexer_b_req_idx = None
         self.indexer_b_seq_len = None
         self.indexer_token_to_batch_idx = None
+        self.cp_plan = None
+        self._clear_cp_global_fields()
+        if getattr(model, "enable_prefill_cp", False) and self.is_prefill:
+            cp_plan = PrefillCPPlan.create_interleave(
+                global_num_tokens=int(self.input_ids.numel()),
+                cp_rank=int(model.cp_rank_),
+                cp_size=int(model.cp_size_),
+                device=self.input_ids.device,
+            )
+            self._apply_cp_plan_to_state(cp_plan)
 
     def init_dummy_decoder_state(self):
         """Build a 1-row HOLD decoder state so empty DP/EP ranks join collectives safely."""
@@ -345,10 +446,16 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         )
         state.input_ids = self.input_ids.new_ones((1,))
         state.position_ids = self.position_ids.new_zeros((1,))
-        state.mem_index = self.mem_index[rows]
+        req_to_token_indexs = getattr(self.req_manager, "req_to_token_indexs", None)
+        if req_to_token_indexs is not None:
+            state.mem_index = req_to_token_indexs[hold_req_id : hold_req_id + 1, 0].to(dtype=self.mem_index.dtype)
+        else:
+            state.mem_index = self.mem_index[rows]
         state.dsv4_sparse_req_idx = self.dsv4_sparse_req_idx.new_full((1,), hold_req_id)
         state.dsv4_moe_valid_rows = torch.zeros((1,), dtype=torch.bool, device=self.b_req_idx.device)
         state._dsv4_token_to_batch_idx = self._dsv4_token_to_batch_idx.new_zeros((1,))
+        state.cp_plan = None
+        state._clear_cp_global_fields()
         for name in (
             "position_cos_sliding",
             "position_sin_sliding",
@@ -423,8 +530,13 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
                     self.b1_cu_q_seq_len, state.b1_cu_q_seq_len, self.prefill_tail_token_num, window
                 )
             else:
-                batch = self._dsv4_token_to_batch_idx.long()
-                rows = (self.position_ids >= state.b_ready_cache_len[batch]).nonzero(as_tuple=True)[0]
+                batch = (
+                    self.cp_global_token_to_batch_idx.long()
+                    if self.cp_plan is not None
+                    else self._dsv4_token_to_batch_idx.long()
+                )
+                global_pos = self.cp_global_position_ids if self.cp_plan is not None else self.position_ids
+                rows = (global_pos >= state.b_ready_cache_len[batch]).nonzero(as_tuple=True)[0]
             if has_skipped_reqs:
                 active_indices = torch.tensor(
                     [idx for idx, keep in enumerate(has_output_cpu) if keep],
@@ -441,6 +553,66 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         state.prefill_att_state.init_state()
         state.indexer_metadata = None
         state.c4_indexer_metadata = None
+        if self.cp_plan is not None:
+            # Slice global encoder fields first, bound SWA replay globally so pad rows stay HOLD-safe,
+            # then apply the owner-preserving tail CP plan (zero redistribution at layer 20).
+            state.input_ids = self.cp_global_input_ids[rows]
+            state.mem_index = self.cp_global_mem_index[rows]
+            state.position_ids = self.cp_global_position_ids[rows]
+            state.position_cos_sliding = self.cp_global_pos_cos_sliding[rows]
+            state.position_sin_sliding = self.cp_global_pos_sin_sliding[rows]
+            state.position_cos_compress = self.cp_global_pos_cos_compress[rows]
+            state.position_sin_compress = self.cp_global_pos_sin_compress[rows]
+            state.dsv4_sparse_req_idx = self.cp_global_dsv4_sparse_req_idx[rows]
+            state.dsv4_swa_write_slots = self.cp_global_swa_write_slots[rows]
+            state._dsv4_token_to_batch_idx = self.cp_global_token_to_batch_idx[rows]
+            state.dsv4_swa_indices = self.cp_global_swa_indices
+            state.dsv4_swa_lengths = self.cp_global_swa_lengths
+            if self.cp_global_swa_runtime_write_slots is not None:
+                state.dsv4_swa_runtime_write_slots = self.cp_global_swa_runtime_write_slots[rows]
+            if self.cp_global_image_left is not None:
+                state.dsv4_image_left = self.cp_global_image_left[rows]
+            if self.cp_global_image_right is not None:
+                state.dsv4_image_right = self.cp_global_image_right[rows]
+            if self.cp_global_engram_embedding_row_ids is not None:
+                state.engram_embedding_row_ids = self.cp_global_engram_embedding_row_ids[rows]
+            bound_swa_replay(state, rows=rows, window=window)
+            if isinstance(rows, slice) and rows == slice(None):
+                tail_cp_plan = self.cp_plan
+            else:
+                tail_cp_plan = PrefillCPPlan.create_tail_plan(self.cp_plan, rows)
+            state._apply_cp_plan_to_state(tail_cp_plan)
+            if has_skipped_reqs and state.decoder_active_req_indices is not None:
+                active_indices = state.decoder_active_req_indices
+                state.indexer_b_req_idx = self.b_req_idx.index_select(0, active_indices)
+                state.indexer_b_seq_len = self.b_seq_len.index_select(0, active_indices)
+                active_map = torch.zeros(
+                    (self.b_seq_len.numel(),),
+                    dtype=state._dsv4_token_to_batch_idx.dtype,
+                    device=active_indices.device,
+                )
+                active_map[active_indices] = torch.arange(
+                    active_indices.numel(),
+                    dtype=active_map.dtype,
+                    device=active_indices.device,
+                )
+                state.indexer_token_to_batch_idx = active_map[state._dsv4_token_to_batch_idx.long()]
+                active_max_kv, active_total_tokens = torch.stack(
+                    (state.indexer_b_seq_len.max().to(torch.int64), state.indexer_b_seq_len.sum().to(torch.int64))
+                ).tolist()
+                state.max_kv_seq_len = int(active_max_kv)
+                state.total_token_num = int(active_total_tokens)
+            state.max_q_seq_len = min(self.max_q_seq_len, window)
+            if tail_cp_plan.parent_local_indices is not None:
+                state.v41_sparse_selection = None
+                state.candidate_block_indices = None
+            else:
+                state.v41_sparse_selection = self.v41_sparse_selection
+                state.candidate_block_indices = self.candidate_block_indices
+            state.engram_prefetch = None
+            self.decoder_state = state
+            self.decoder_token_indices = rows
+            return rows
         for name in (
             "input_ids",
             "mem_index",

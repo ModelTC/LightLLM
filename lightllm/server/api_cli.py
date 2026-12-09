@@ -509,6 +509,11 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="inference backend will use dp balance, need set --enable_tpsp_mix_mode first",
     )
     parser.add_argument(
+        "--enable_prefill_cp",
+        action="store_true",
+        help="enable replicated-KV interleave Prefill Context Parallelism (DeepSeek-V4.1 prefill only)",
+    )
+    parser.add_argument(
         "--enable_prefill_microbatch_overlap",
         action="store_true",
         help="""inference backend will use microbatch overlap mode for prefill.

@@ -63,6 +63,11 @@ class DeepseekV4Workspace:
         # Eager prefill and CUDA graph buckets may pad tokens to a full TP group.
         tp = model.tp_world_size_
         self.token_capacity = ((int(model.batch_max_tokens) + tp - 1) // tp) * tp
+        if getattr(model, "enable_prefill_cp", False):
+            cp_size = max(1, int(getattr(model, "cp_size_", tp)))
+            self.prefill_q_token_capacity = max(1, (int(model.batch_max_tokens) + cp_size - 1) // cp_size)
+        else:
+            self.prefill_q_token_capacity = self.token_capacity
         self.flashmla_prefill_q = None
         self.c4_prefill_aux = None
         self.c128_compress_scratch = None
@@ -99,13 +104,13 @@ class DeepseekV4Workspace:
 
     def init_flashmla_prefill_q(self, tp_q_head_num: int, padded_q_head_num: int, head_dim: int, dtype: torch.dtype):
         self.flashmla_prefill_q = torch.empty(
-            (self.token_capacity, padded_q_head_num, head_dim), dtype=dtype, device="cuda"
+            (self.prefill_q_token_capacity, padded_q_head_num, head_dim), dtype=dtype, device="cuda"
         )
         self.flashmla_prefill_q[:, tp_q_head_num:, :].zero_()
 
     def get_flashmla_prefill_q(self, token_num: int):
-        if token_num > self.token_capacity:
+        if token_num > self.prefill_q_token_capacity:
             raise ValueError(
-                f"DeepSeek-V4 Q workspace capacity {self.token_capacity} is smaller than {token_num} tokens"
+                f"DeepSeek-V4 Q workspace capacity {self.prefill_q_token_capacity} is smaller than {token_num} tokens"
             )
         return self.flashmla_prefill_q[:token_num]

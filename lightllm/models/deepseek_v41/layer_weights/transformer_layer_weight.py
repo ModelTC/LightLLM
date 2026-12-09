@@ -5,9 +5,13 @@ from lightllm.common.basemodel.layer_weights.meta_weights import (
 )
 from lightllm.models.deepseek_v4.layer_weights.transformer_layer_weight import DeepseekV4TransformerLayerWeight
 from ..engram import EngramEmbeddingWeight
+from ..prefill_cp import get_effective_attn_tp, is_deepseek_v41_prefill_cp_enabled
 
 
 class DeepseekV41TransformerLayerWeight(DeepseekV4TransformerLayerWeight):
+    def _get_attn_tp_params(self):
+        return get_effective_attn_tp(tp_rank=self.tp_rank_, tp_world_size=self.tp_world_size_)
+
     def _parse_config(self):
         super()._parse_config()
         self.has_compressor = self.layer_num_ in self.network_config_["kv_source_layer_ids"]
@@ -20,10 +24,14 @@ class DeepseekV41TransformerLayerWeight(DeepseekV4TransformerLayerWeight):
             cfg = self.network_config_
             prefix = f"{self.prefix}.engram"
             index = cfg["engram_layer_ids"].index(self.layer_num_)
+            cp_enabled = is_deepseek_v41_prefill_cp_enabled(dp_world_size=self.tp_world_size_)
             self.engram_embed_ = EngramEmbeddingWeight(
                 f"{prefix}.embed",
                 cfg["engram_num_embeddings"][index],
                 cfg["engram_head_dim"],
+                tp_rank=0 if cp_enabled else None,
+                tp_world_size=1 if cp_enabled else None,
+                force_shared_shm=cp_enabled,
             )
             self.engram_wkv_ = ROWMMWeight(
                 in_dim=(cfg["engram_max_ngram_size"] - 1) * cfg["engram_n_heads"] * cfg["engram_head_dim"],

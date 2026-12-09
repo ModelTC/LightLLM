@@ -1,7 +1,9 @@
 import torch
+import torch.distributed as dist
 
 from lightllm.common.basemodel.batch_objs import PostLayerOutput
 from lightllm.common.basemodel.triton_kernel.mhc import hc_combine
+from lightllm.distributed.communication_op import all_reduce
 from lightllm.models.llama.layer_infer.post_layer_infer import LlamaPostLayerInfer
 
 
@@ -35,6 +37,24 @@ class DeepseekV41PostLayerInfer(LlamaPostLayerInfer):
         streams, pre_mix = input_embdings
         if infer_state.is_prefill and not infer_state.return_all_prompt_logics:
             cu_q_lens = getattr(infer_state, "decoder_active_cu_q_lens", None)
+            cp_plan = getattr(infer_state, "cp_plan", None)
+            if cp_plan is not None:
+                active_cu = cu_q_lens if cu_q_lens is not None else infer_state.b1_cu_q_seq_len
+                num_reqs = int(active_cu.shape[0] - 1)
+                last_global_indices = active_cu[1:].to(torch.long) - 1
+                owners = cp_plan.owner_of(last_global_indices)
+                slots = cp_plan.local_slot_of(last_global_indices)
+                owned_mask = owners == cp_plan.cp_rank
+                hidden_dim = streams.shape[1] // pre_mix.shape[1]
+                last_input = streams.new_zeros((num_reqs, hidden_dim))
+                if bool(owned_mask.any()):
+                    owned_slots = slots[owned_mask]
+                    last_input[owned_mask] = hc_combine(
+                        streams.index_select(0, owned_slots),
+                        pre_mix.index_select(0, owned_slots),
+                    )
+                all_reduce(last_input, op=dist.ReduceOp.SUM, group=infer_state.dist_group, async_op=False)
+                return last_input, num_reqs
             if cu_q_lens is not None:
                 last_input = hc_combine(streams, pre_mix, cu_q_lens=cu_q_lens)
                 return last_input, cu_q_lens.shape[0] - 1
