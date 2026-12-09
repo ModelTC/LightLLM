@@ -446,7 +446,21 @@ def chunked_expanded_moe_forward(
                 dtype=hidden_dtype,
                 device=recv_x[0].device,
             )
-            chunk_x = (recv_x[0][chunk_start:chunk_end], recv_x[1][chunk_start:chunk_end])
+            chunk_sf = recv_x[1][chunk_start:chunk_end]
+            if (
+                chunk_rows < all_tokens
+                and humming_gemms is None
+                and (not group32 or mxfp8_deepgemm)
+                and chunk_sf.stride(0) == 1
+                and chunk_sf.stride(1) != triton.cdiv(chunk_rows, 4) * 4
+            ):
+                # DeepGEMM requires TMA-aligned column-major scale stride == align(chunk_rows, 4)
+                # for both FP8 B128 and SM100 MXFP8 grouped GEMM paths.
+                aligned_chunk_m = triton.cdiv(chunk_rows, 4) * 4
+                repacked = torch.empty((chunk_sf.shape[1], aligned_chunk_m), dtype=chunk_sf.dtype, device=chunk_sf.device)
+                repacked[:, :chunk_rows].copy_(chunk_sf.T)
+                chunk_sf = repacked[:, :chunk_rows].T
+            chunk_x = (recv_x[0][chunk_start:chunk_end], chunk_sf)
             chunk_offsets = None
             if humming_gemms is not None:
                 assert expert_ends is not None, "Humming prefill requires expert_ends"

@@ -56,6 +56,11 @@ def _pack_decode_next2_groups_kernel(
     chunk_id = tl.program_id(0)
     start = chunk_id * rows_per_chunk
     chunk_len = tl.minimum(rows_per_chunk, num_rows - start)
+    if chunk_id == 0:
+        # DeepGEMM's PagedMQALogitsScheduler constructor reads context_lens[batch_size]
+        # on idle SMs before checking fetch_next_task() == false; keep one mapped guard row.
+        tl.store(group_context_lens_ptr + num_rows * 2, 1)
+        tl.store(group_context_lens_ptr + num_rows * 2 + 1, 1)
     if chunk_len <= 0:
         return
     last_group = chunk_len - 1
@@ -142,7 +147,10 @@ def pack_decode_next2_groups(
     device = req_idx.device
     group_req_idx = torch.empty((num_rows,), dtype=req_idx.dtype, device=device)
     group_max_len = torch.empty((num_rows,), dtype=torch.int32, device=device)
-    group_context_lens = torch.empty((num_rows, 2), dtype=torch.int32, device=device)
+    # Allocate one trailing sentinel row in the backing storage so DeepGEMM's
+    # PagedMQALogitsScheduler idle-SM read at context_lens[batch_size] stays in bounds.
+    group_context_lens_backing = torch.empty((num_rows + (1 if num_rows > 0 else 0), 2), dtype=torch.int32, device=device)
+    group_context_lens = group_context_lens_backing[:num_rows]
     gather_indices = torch.empty((2 * num_rows,), dtype=torch.int64, device=device)
     grouped_valid_lengths = torch.empty((2 * num_rows,), dtype=torch.int32, device=device)
     row_to_grouped_slot = torch.empty((num_rows,), dtype=torch.int64, device=device)
@@ -216,6 +224,8 @@ def pack_decode_next2_groups(
                 grouped_valid_lengths[2 * (start + g)] = 0
                 grouped_valid_lengths[2 * (start + g) + 1] = 0
                 g += 1
+        group_context_lens_backing[num_rows, 0] = 1
+        group_context_lens_backing[num_rows, 1] = 1
         return (
             group_req_idx,
             group_max_len,
@@ -232,7 +242,7 @@ def pack_decode_next2_groups(
         valid_lengths,
         group_req_idx,
         group_max_len,
-        group_context_lens,
+        group_context_lens_backing,
         gather_indices,
         grouped_valid_lengths,
         row_to_grouped_slot,
@@ -785,7 +795,15 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
                 for start in range(0, num_rows, rows_per_chunk)
             )
         else:
-            context_lengths = valid_lengths.clamp_min(1).view(-1, 1)
+            # DeepGEMM's PagedMQALogitsScheduler constructor unconditionally loads
+            # context_lens[batch_size] on idle SMs (where schedule_meta[sm].x == batch_size)
+            # before fetch_next_task() returns false. Keep one trailing sentinel row in the
+            # backing storage so the final chunk view always has a mapped guard element.
+            context_lengths_backing = torch.empty((num_rows + 1, 1), dtype=torch.int32, device=valid_lengths.device)
+            if num_rows > 0:
+                torch.clamp_min(valid_lengths, 1, out=context_lengths_backing[:num_rows, 0])
+            context_lengths_backing[num_rows:].fill_(1)
+            context_lengths = context_lengths_backing[:num_rows]
             req_idx_for_pages = self.indexer_b_req_idx if self.indexer_b_req_idx is not None else self.b_req_idx
             seq_len_for_pages = self.indexer_b_seq_len if self.indexer_b_seq_len is not None else self.b_seq_len
             token_to_batch = (

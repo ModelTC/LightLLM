@@ -1079,6 +1079,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                     b_req_idx=model_input.b_req_idx,
                     reqs=run_reqs,
                 )
+                self._sync_prefill_cp_replica_writes(model_output.logits.device)
                 if tl is not None:
                     tl.mark("round_end", ctx=timelog_ctx)
                 sync_event = torch.cuda.Event()
@@ -1230,6 +1231,7 @@ class DPChunkedPrefillBackend(ModeBackend):
 
                 if g_infer_context.is_hybrid_att_model:
                     g_infer_context.save_hybrid_state_to_cache(b_req_idx=b_req_idx, reqs=run_reqs)
+                self._sync_prefill_cp_replica_writes(logits.device)
 
                 sync_event = torch.cuda.Event()
                 sync_event.record()
@@ -1382,6 +1384,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                 tl.mark("dspark_end", ctx=timelog_ctx)
             if req_num > 0:
                 g_infer_context.save_hybrid_state_to_cache(b_req_idx=b_req_idx, reqs=run_reqs)
+                self._sync_prefill_cp_replica_writes(model_output.logits.device)
 
             if tl is not None:
                 tl.mark("round_end", ctx=timelog_ctx)
@@ -2178,6 +2181,8 @@ class DPChunkedPrefillBackend(ModeBackend):
 
             if req_num > 0 and g_infer_context.is_hybrid_att_model:
                 g_infer_context.save_hybrid_state_to_cache(b_req_idx=b_req_idx, reqs=run_reqs)
+            if req_num > 0:
+                self._sync_prefill_cp_replica_writes(logits.device)
 
             sync_event = torch.cuda.Event()
             sync_event.record()

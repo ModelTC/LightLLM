@@ -241,7 +241,14 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         from .triton_kernel.build_c4_indexer_page_table import build_c4_indexer_page_table
 
         valid_len = ((self.position_ids + 1) // 4).to(torch.int32)
-        ctx_lens = valid_len.clamp_min(1).view(-1, 1)
+        num_rows = int(valid_len.numel())
+        # DeepGEMM's PagedMQALogitsScheduler constructor loads context_lens[batch_size]
+        # on idle SMs before checking fetch_next_task() == false; keep one mapped guard row.
+        ctx_lens_backing = torch.empty((num_rows + 1, 1), dtype=torch.int32, device=valid_len.device)
+        if num_rows > 0:
+            torch.clamp_min(valid_len, 1, out=ctx_lens_backing[:num_rows, 0])
+        ctx_lens_backing[num_rows:].fill_(1)
+        ctx_lens = ctx_lens_backing[:num_rows]
         torch.clamp(valid_len, min=1, max=self.dsv4_c4_indices.shape[1], out=self.dsv4_c4_lengths)
         page_table = build_c4_indexer_page_table(
             self.dsv4_sparse_req_idx,

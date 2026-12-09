@@ -852,6 +852,19 @@ class ModeBackend:
         self.multi_level_cache_module.load_cpu_cache_to_reqs(reqs=req_objs)
         return
 
+    def _sync_prefill_cp_replica_writes(self, device: torch.device) -> None:
+        """Stream-order all CP replicas before rank 0's sync_event releases PD transfers."""
+        model = getattr(self, "model", None)
+        if not getattr(model, "enable_prefill_cp", False) or device.type != "cuda":
+            return
+        if not getattr(dist_group_manager, "groups", None):
+            return
+        sync_buf = getattr(self, "_cp_replica_sync_buf", None)
+        if sync_buf is None or sync_buf.device != device:
+            sync_buf = torch.zeros((1,), dtype=torch.int32, device=device)
+            self._cp_replica_sync_buf = sync_buf
+        all_reduce(sync_buf, group=dist_group_manager.get_default_group(), async_op=False)
+
     def close_shm_collectives(self) -> None:
         """Close and unlink any attached single-DP SHM scheduling collective."""
         coll = getattr(self, "_shm_tp_sched", None)

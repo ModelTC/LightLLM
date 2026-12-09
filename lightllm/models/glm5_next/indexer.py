@@ -148,7 +148,15 @@ class Glm5NextNsaInfer:
     def _get_decode_indices(self, q_fp8, weights, indexer_k, infer_state, att_state, max_pools):
         import deep_gemm
 
-        q_pool_seq_len = (att_state.q_kv_seq_len // 4).view(-1, 1)
+        raw_pool_seq_len = (att_state.q_kv_seq_len // 4).to(dtype=torch.int32)
+        num_rows = int(raw_pool_seq_len.numel())
+        # DeepGEMM's PagedMQALogitsScheduler constructor loads context_lens[batch_size]
+        # on idle SMs before checking fetch_next_task() == false; keep one mapped guard row.
+        q_pool_seq_len_backing = torch.empty((num_rows + 1, 1), dtype=torch.int32, device=raw_pool_seq_len.device)
+        if num_rows > 0:
+            q_pool_seq_len_backing[:num_rows, 0].copy_(raw_pool_seq_len)
+        q_pool_seq_len_backing[num_rows:].fill_(1)
+        q_pool_seq_len = q_pool_seq_len_backing[:num_rows]
         indexer_k_pages, block_table = gather_paged_pools(
             indexer_k,
             infer_state.req_manager.req_to_token_indexs,

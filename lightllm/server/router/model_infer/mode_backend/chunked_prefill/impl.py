@@ -140,6 +140,7 @@ class ChunkedPrefillBackend(ModeBackend):
                 b_req_idx=model_input.b_req_idx,
                 reqs=run_reqs,
             )
+            self._sync_prefill_cp_replica_writes(model_output.logits.device)
             sync_event = torch.cuda.Event()
             sync_event.record()
         update_packs = self._pre_post_handle(run_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
@@ -248,6 +249,7 @@ class ChunkedPrefillBackend(ModeBackend):
                 b_req_idx=model_input.b_req_idx,
                 reqs=run_reqs,
             )
+            self._sync_prefill_cp_replica_writes(model_output.logits.device)
             sync_event = torch.cuda.Event()
             sync_event.record()
 
