@@ -473,6 +473,14 @@ class TestYoCoPhaseBatching(unittest.TestCase):
                     return False
                 return True
 
+            is_cp_mode = False
+
+            def consume_rematch_needed(self):
+                return False
+
+            def expire_timed_out_waiters(self, *_a, **_kw):
+                return []
+
         def fake_should_defer(req_obj, leader_index, now):
             if req_obj.req_id != 2:
                 return False
