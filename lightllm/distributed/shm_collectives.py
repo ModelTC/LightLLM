@@ -25,14 +25,13 @@ Correctness & ABA Safety Proof
 
 from __future__ import annotations
 
-import atexit
 import ctypes
 import mmap
 import os
 import platform
 import time
 import weakref
-from typing import List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 
@@ -89,6 +88,40 @@ def _compute_layout(world_size: int, max_elems: int) -> tuple[int, int, int, int
     return arrive_offset, bank0_offset, bank_stride, slot_stride, total_bytes
 
 
+def _unlink_if_same_inode(path: str, inode: Optional[tuple[int, int]]) -> None:
+    if inode is None:
+        return
+    try:
+        st = os.stat(path)
+        if (st.st_dev, st.st_ino) != inode:
+            return
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def _finalize_shm_resources(res: Dict[str, Any]) -> None:
+    """Release mmap/fd (and unlink creator inode) on GC or interpreter exit if unclosed."""
+    mm = res.get("mm")
+    res["mm"] = None
+    if mm is not None:
+        try:
+            mm.close()
+        except Exception:
+            pass
+    fd = res.get("fd")
+    res["fd"] = None
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    inode = res.get("inode")
+    res["inode"] = None
+    if res.get("unlink") and inode is not None:
+        _unlink_if_same_inode(res["path"], inode)
+
+
 class ShmNodeCollective:
     """Lock-free single-node `/dev/shm` collective group for small int64 arrays."""
 
@@ -105,11 +138,14 @@ class ShmNodeCollective:
         spin_iters: int = 2000,
         shm_dir: Optional[str] = None,
         service_name: Optional[str] = None,
+        generation: Optional[str] = None,
     ) -> None:
         if not name or "/" in name:
             raise ValueError(f"Invalid collective name: {name!r}")
         if service_name is not None and (not service_name or "/" in service_name):
             raise ValueError(f"Invalid service_name: {service_name!r}")
+        if generation is not None and (not generation or "/" in generation):
+            raise ValueError(f"Invalid generation: {generation!r}")
         if world_size < 1:
             raise ValueError(f"world_size must be >= 1, got {world_size}")
         if not (0 <= rank < world_size):
@@ -126,6 +162,7 @@ class ShmNodeCollective:
 
         self.name = name
         self.service_name = service_name
+        self.generation = generation
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.max_elems = int(max_elems)
@@ -133,8 +170,11 @@ class ShmNodeCollective:
         self.spin_iters = max(1, int(spin_iters))
         self._is_creator = (self.rank == 0) if create is None else bool(create)
         self._shm_dir = shm_dir or _resolve_shm_dir()
+        suffix = f"{name}_{generation}" if generation is not None else name
         filename = (
-            f"{service_name}_lightllm_shm_coll_{name}" if service_name is not None else f"lightllm_shm_coll_{name}"
+            f"{service_name}_lightllm_shm_coll_{suffix}"
+            if service_name is not None
+            else f"lightllm_shm_coll_{suffix}"
         )
         self._path = os.path.join(self._shm_dir, filename)
         self._epoch = 0
@@ -144,6 +184,8 @@ class ShmNodeCollective:
         self._poisoned_cell: Optional[ctypes.c_int64] = None
         self._fd: Optional[int] = None
         self._mm: Optional[mmap.mmap] = None
+        self._res: Optional[Dict[str, Any]] = None
+        self._finalizer: Optional[weakref.finalize] = None
 
         arrive_offset, bank0_offset, bank_stride, slot_stride, total_bytes = _compute_layout(
             self.world_size, self.max_elems
@@ -176,6 +218,14 @@ class ShmNodeCollective:
 
         self._fd = fd
         self._mm = mm
+        self._res = {
+            "mm": mm,
+            "fd": fd,
+            "path": self._path,
+            "inode": self._inode,
+            "unlink": self._is_creator,
+        }
+        self._finalizer = weakref.finalize(self, _finalize_shm_resources, self._res)
 
         # Copy header scalars and drop the numpy view BEFORE any error-path close()
         # so mmap.close() never raises BufferError and leaks self._fd.
@@ -584,12 +634,19 @@ class ShmNodeCollective:
         if self._closed:
             return
         self._closed = True
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
         # Release all numpy and ctypes buffer views before closing mmap.
         self._arrive_cells = []
         self._peer_arrive_cells = []
         self._my_arrive_cell = None
         self._poisoned_cell = None
         self._bank_arrays = []
+        if self._res is not None:
+            self._res["mm"] = None
+            self._res["fd"] = None
+            self._res["inode"] = None
         if self._mm is not None:
             self._mm.close()
             self._mm = None
@@ -600,31 +657,13 @@ class ShmNodeCollective:
             self.unlink()
 
     def unlink(self) -> None:
-        if self._inode is None:
-            return
-        try:
-            st = os.stat(self._path)
-            if (st.st_dev, st.st_ino) != self._inode:
-                return
-            os.unlink(self._path)
-        except FileNotFoundError:
-            pass
+        _unlink_if_same_inode(self._path, self._inode)
 
     def __enter__(self) -> "ShmNodeCollective":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close(unlink=self._is_creator)
-
-
-def _atexit_close_collective(ref: "weakref.ReferenceType[ShmNodeCollective]") -> None:
-    coll = ref()
-    if coll is None:
-        return
-    try:
-        coll.close(unlink=coll._is_creator)
-    except Exception:
-        pass
 
 
 def create_service_shm_collective(
@@ -639,6 +678,7 @@ def create_service_shm_collective(
     default_timeout_sec: float = 300.0,
     spin_iters: int = 2000,
     service_name: Optional[str] = None,
+    generation: Optional[str] = None,
     shm_dir: Optional[str] = None,
 ) -> Optional[ShmNodeCollective]:
     """Create a service-scoped single-node SHM collective, or return None to fall back to Gloo.
@@ -648,8 +688,9 @@ def create_service_shm_collective(
     - ``nnodes == 1`` and ``dp_size_in_node > 1`` and ``world_size > 1``
     - ``LIGHTLLM_UNIQUE_SERVICE_NAME_ID`` (or explicit ``service_name``) is set
 
-    Backing files are named ``{service_name}_lightllm_shm_coll_{name}`` so LightLLM's
-    launcher ``ServiceShmCleanup`` automatically reclaims them even after SIGKILL/crash.
+    Backing files are named ``{service_name}_lightllm_shm_coll_{name}[_{generation}]`` so
+    LightLLM's launcher ``ServiceShmCleanup`` automatically reclaims them even after SIGKILL/crash,
+    and ``weakref.finalize`` releases mmap/fd resources on both GC and clean interpreter exit.
     """
     if not is_shm_node_collectives_enabled():
         return None
@@ -660,7 +701,7 @@ def create_service_shm_collective(
     )
     if not resolved_service_name:
         return None
-    coll = ShmNodeCollective(
+    return ShmNodeCollective(
         name=name,
         rank=rank,
         world_size=world_size,
@@ -671,6 +712,5 @@ def create_service_shm_collective(
         spin_iters=spin_iters,
         shm_dir=shm_dir,
         service_name=resolved_service_name,
+        generation=generation,
     )
-    atexit.register(_atexit_close_collective, weakref.ref(coll))
-    return coll

@@ -17,6 +17,7 @@ from lightllm.utils.log_utils import init_logger
 logger = init_logger(__name__)
 
 _REQUEST_REMOVAL_FALLBACK_TIMEOUT_SEC = 0.05
+_REQUEST_REMOVAL_OBSERVABLE_RECHECK_SEC = 1.0
 
 
 class _ObservableReqDict(dict):
@@ -93,8 +94,9 @@ async def _wait_for_request_removal(
     group_request_id: int,
     *,
     poll_fallback_sec: float = _REQUEST_REMOVAL_FALLBACK_TIMEOUT_SEC,
+    observable_recheck_sec: float = _REQUEST_REMOVAL_OBSERVABLE_RECHECK_SEC,
 ) -> None:
-    """Wait until ``group_request_id`` leaves ``manager.req_id_to_out_inf`` via zero-timer event wakeup."""
+    """Wait until ``group_request_id`` leaves ``manager.req_id_to_out_inf`` via event-driven wakeup."""
     while group_request_id in manager.req_id_to_out_inf:
         req_map = _ensure_observable_req_map(manager)
         if not isinstance(req_map, _ObservableReqDict):
@@ -105,7 +107,11 @@ async def _wait_for_request_removal(
         ev = req_map.register_removal_waiter(group_request_id)
         try:
             while group_request_id in req_map and manager.req_id_to_out_inf is req_map:
-                await ev.wait()
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=observable_recheck_sec)
+                except asyncio.TimeoutError:
+                    # Low-frequency guard so replacing manager.req_id_to_out_inf externally cannot hang.
+                    continue
                 if group_request_id not in req_map or manager.req_id_to_out_inf is not req_map:
                     break
                 # Key was removed and re-inserted before this coroutine resumed; re-arm waiter.

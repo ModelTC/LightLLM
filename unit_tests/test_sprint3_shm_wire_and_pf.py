@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import gc
 import logging
 import multiprocessing as mp
 import os
+import socket
 import threading
 import time
 from types import SimpleNamespace
@@ -15,6 +18,7 @@ import uuid
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
 
 from lightllm.distributed.shm_collectives import (
     LIGHTLLM_SHM_NODE_COLLECTIVES_ENV,
@@ -587,7 +591,6 @@ def test_pd_pf_per_request_logs_demoted_to_debug(caplog):
         assert info_records == [], f"Unexpected INFO logs: {[r.getMessage() for r in info_records]}"
 
     asyncio.run(asyncio.wait_for(run(), timeout=3.0))
-
     # Source-level guard: neither pd_pf_prefill_node nor pd_pf_master should emit logger.info on hot paths.
     import inspect
 
@@ -690,3 +693,131 @@ def test_codex_regression_init_model_validates_env_and_non_observable_req_map(mo
 
     asyncio.run(asyncio.wait_for(run(), timeout=3.0))
 
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _worker_gloo_startup_agreement(rank: int, world_size: int, port: int, local_enabled: bool, out_q):
+    impl = _import_dp_impl()
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        group = dist.new_group(ranks=list(range(world_size)), backend="gloo")
+        agreed, nonce = impl.DPChunkedPrefillBackend._agree_shm_startup(
+            sync_group=group,
+            rank=rank,
+            local_enabled=local_enabled,
+        )
+        out_q.put((rank, agreed, nonce))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_verifier_gloo_startup_agreement_and_generation_nonce(tmp_path):
+    ctx = mp.get_context("spawn")
+
+    # Case 1: Both ranks enabled -> both agree True and receive identical rank-0 generation nonce.
+    port1 = _find_free_port()
+    q1 = ctx.Queue()
+    procs1 = [
+        ctx.Process(target=_worker_gloo_startup_agreement, args=(r, 2, port1, True, q1))
+        for r in range(2)
+    ]
+    for p in procs1:
+        p.start()
+    for p in procs1:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+    res1 = sorted(q1.get(timeout=5) for _ in range(2))
+    assert res1[0][1] is True and res1[1][1] is True
+    assert res1[0][2] is not None and res1[0][2] == res1[1][2]
+    nonce = res1[0][2]
+
+    # Verify generation nonce isolates SHM file from any stale prior-run file under the same service ID.
+    svc = f"gen_{uuid.uuid4().hex[:8]}_0"
+    stale_path = tmp_path / f"{svc}_lightllm_shm_coll_dp_control"
+    stale_path.write_bytes(b"stale")
+    coll = create_service_shm_collective(
+        "dp_control",
+        rank=0,
+        world_size=2,
+        nnodes=1,
+        dp_size_in_node=2,
+        max_elems=8,
+        service_name=svc,
+        generation=nonce,
+        shm_dir=str(tmp_path),
+    )
+    assert coll is not None
+    gen_path = tmp_path / f"{svc}_lightllm_shm_coll_dp_control_{nonce}"
+    assert gen_path.exists()
+    assert gen_path.name.startswith(f"{svc}_")
+    coll.close(unlink=True)
+    assert not gen_path.exists()
+
+    # Case 2: Rank 0 enabled, Rank 1 disabled -> all_reduce(MIN) makes BOTH ranks agree False!
+    port2 = _find_free_port()
+    q2 = ctx.Queue()
+    procs2 = [
+        ctx.Process(target=_worker_gloo_startup_agreement, args=(r, 2, port2, r == 0, q2))
+        for r in range(2)
+    ]
+    for p in procs2:
+        p.start()
+    for p in procs2:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+    res2 = sorted(q2.get(timeout=5) for _ in range(2))
+    assert res2 == [(0, False, None), (1, False, None)]
+
+
+def test_verifier_shm_collective_gc_closes_fd_and_unlinks_without_explicit_close(tmp_path):
+    name = f"gcfinal_{uuid.uuid4().hex[:8]}"
+    coll = ShmNodeCollective(
+        name=name,
+        rank=0,
+        world_size=2,
+        max_elems=8,
+        create=True,
+        shm_dir=str(tmp_path),
+    )
+    fd = coll._fd
+    path = coll._path
+    assert fd is not None
+    assert os.path.exists(path)
+
+    # Drop reference without calling close() -> weakref.finalize must close raw fd and unlink creator file.
+    del coll
+    gc.collect()
+
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(fd)
+    assert exc_info.value.errno == errno.EBADF
+    assert not os.path.exists(path)
+
+
+def test_verifier_wait_for_request_removal_handles_external_map_replacement():
+    async def run():
+        mgr = SimpleNamespace(req_id_to_out_inf={99: SimpleNamespace()})
+        waiter = asyncio.create_task(
+            pd_pf_prefill_node._wait_for_request_removal(
+                mgr, 99, poll_fallback_sec=0.005, observable_recheck_sec=0.02
+            )
+        )
+        await asyncio.sleep(0.01)
+        assert not waiter.done()
+        assert isinstance(mgr.req_id_to_out_inf, _ObservableReqDict)
+        old_map = mgr.req_id_to_out_inf
+
+        # Replace req_id_to_out_inf externally without calling pop() on old_map.
+        mgr.req_id_to_out_inf = {}
+        await asyncio.wait_for(waiter, timeout=0.5)
+        assert old_map._removal_waiters == {}
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3.0))

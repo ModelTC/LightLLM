@@ -164,6 +164,31 @@ class DPChunkedPrefillBackend(ModeBackend):
         finally:
             self._shm_init_gate.set()
 
+    @staticmethod
+    def _agree_shm_startup(
+        *,
+        sync_group,
+        rank: int,
+        local_enabled: bool,
+    ) -> Tuple[bool, Optional[str]]:
+        """Agree across all ranks on SHM enablement (all_reduce MIN) and a rank-0 generation nonce."""
+        import torch.distributed as dist
+
+        if sync_group is None or not dist.is_available() or not dist.is_initialized():
+            return local_enabled, None
+
+        flag = torch.tensor([1 if local_enabled else 0], dtype=torch.int32, device="cpu")
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=sync_group)
+        if not bool(flag.item()):
+            return False, None
+
+        nonce_box: List[Optional[str]] = [f"{os.getpid()}_{time.monotonic_ns()}" if rank == 0 else None]
+        dist.broadcast_object_list(nonce_box, src=0, group=sync_group)
+        nonce = nonce_box[0]
+        if not nonce:
+            return False, None
+        return True, str(nonce)
+
     def _ensure_shm_collectives(self) -> None:
         """Lazily initialize single-node `/dev/shm` collectives once across both infer_loop threads."""
         if getattr(self, "_shm_collectives_initialized", False):
@@ -183,6 +208,21 @@ class DPChunkedPrefillBackend(ModeBackend):
                 self._shm_collectives_initialized = True
                 return
 
+            local_enabled = is_shm_node_collectives_enabled() and bool(os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID"))
+            from lightllm.distributed import dist_group_manager
+
+            sync_group = getattr(dist_group_manager, "dp_control_group", None)
+            if sync_group is None:
+                sync_group = getattr(self, "node_gloo_group", None)
+            agreed_enabled, generation = self._agree_shm_startup(
+                sync_group=sync_group,
+                rank=rank,
+                local_enabled=local_enabled,
+            )
+            if not agreed_enabled:
+                self._shm_collectives_initialized = True
+                return
+
             created = []
             try:
                 def _make(name: str, max_elems: int):
@@ -193,6 +233,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                         nnodes=nnodes,
                         dp_size_in_node=dp_size_in_node,
                         max_elems=max_elems,
+                        generation=generation,
                     )
                     if coll is not None:
                         created.append(coll)
@@ -250,9 +291,11 @@ class DPChunkedPrefillBackend(ModeBackend):
                 logger = getattr(self, "logger", None)
                 if logger is not None:
                     logger.info(
-                        "Enabled single-node ShmNodeCollective groups (world_size=%d, dp_size_in_node=%d, groups=%s)",
+                        "Enabled single-node ShmNodeCollective groups "
+                        "(world_size=%d, dp_size_in_node=%d, generation=%s, groups=%s)",
                         world_size,
                         dp_size_in_node,
+                        generation,
                         active_names,
                     )
 
