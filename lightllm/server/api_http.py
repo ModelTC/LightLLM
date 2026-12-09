@@ -36,6 +36,7 @@ import multiprocessing as mp
 from typing import AsyncGenerator, Union
 from typing import Callable
 from lightllm.server import TokenLoad
+from lightllm.server.pd_heartbeat import PDHeartbeatLag
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import Response, JSONResponse
 from lightllm.server.core.objs.sampling_params import SamplingParams
@@ -75,6 +76,7 @@ logger = init_logger(__name__)
 
 @dataclass
 class G_Objs:
+    pd_heartbeat_lag: PDHeartbeatLag = None
     app: FastAPI = None
     metric_client: MetricClient = None
     args: StartArgs = None
@@ -584,6 +586,8 @@ async def profiler_stop() -> Response:
 @app.on_event("shutdown")
 async def shutdown():
     logger.info("Received signal to shutdown. Performing graceful shutdown...")
+    if g_objs.pd_heartbeat_lag is not None:
+        g_objs.pd_heartbeat_lag.close()
     await asyncio.sleep(3)
 
     # 杀掉所有子进程
@@ -603,6 +607,8 @@ async def startup_event():
     logger.info("server start up")
     loop = asyncio.get_event_loop()
     g_objs.set_args(get_env_start_args())
+    if g_objs.args.run_mode == "pd_master":
+        g_objs.pd_heartbeat_lag = PDHeartbeatLag(loop)
     loop.create_task(g_objs.httpserver_manager.handle_loop())
     logger.info(f"server start up ok, loop use is {asyncio.get_event_loop()}")
     return

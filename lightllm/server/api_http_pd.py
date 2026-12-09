@@ -22,6 +22,8 @@ logger = init_logger(__name__)
 
 router = APIRouter()
 
+_PD_READ_TIMEOUT = 30
+
 
 @router.websocket("/pd_register")
 async def register_and_keep_alive(websocket: WebSocket):
@@ -36,12 +38,23 @@ async def register_and_keep_alive(websocket: WebSocket):
     pd_client = await g_objs.httpserver_manager.register_pd(regist_json, websocket)
 
     try:
-        heartbeat_timeout_seconds = 30
         while True:
             # Avoid creating a new Task per message so queued PD token packs
             # can be drained without extra event-loop scheduling.
-            with fail_after(heartbeat_timeout_seconds):
-                data = await websocket.receive_bytes()
+            try:
+                with fail_after(_PD_READ_TIMEOUT) as scope:
+                    data = await websocket.receive_bytes()
+            except TimeoutError:
+                lag = g_objs.pd_heartbeat_lag
+                if (
+                    not scope.cancel_called
+                    or lag is None
+                    or not lag.stalled_during(scope.deadline - _PD_READ_TIMEOUT)
+                ):
+                    raise
+                logger.warning("PD read timeout during local event-loop stall, retrying once: %s", websocket.client)
+                with fail_after(_PD_READ_TIMEOUT):
+                    data = await websocket.receive_bytes()
             obj = pickle.loads(data)
             if isinstance(obj, tuple) and obj and obj[0] == ObjType.HEARTBEAT:
                 if len(obj) == 2:
@@ -50,14 +63,14 @@ async def register_and_keep_alive(websocket: WebSocket):
             await g_objs.httpserver_manager.put_to_handle_queue(obj)
 
     except TimeoutError:
-        logger.warning(f"client {regist_json} heartbeat timed out after {heartbeat_timeout_seconds} seconds")
+        logger.warning(f"client {regist_json} heartbeat timed out after {_PD_READ_TIMEOUT} seconds")
         try:
             await websocket.close(code=1011, reason="PD heartbeat timed out")
-        except BaseException:
+        except Exception:
             logger.debug(f"failed to close timed-out client {regist_json}", exc_info=True)
     except WebSocketDisconnect as e:
         logger.info(f"client {regist_json} disconnected: {str(e)}")
-    except BaseException as e:
+    except Exception as e:
         logger.error(f"client {regist_json} has error {str(e)}")
         logger.exception(str(e))
     finally:

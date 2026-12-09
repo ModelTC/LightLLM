@@ -3,8 +3,9 @@
 import asyncio
 import json
 import pickle
+import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -24,7 +25,7 @@ def _websocket(**overrides):
     return SimpleNamespace(**values)
 
 
-def _manager(monkeypatch, **overrides):
+def _manager(monkeypatch, *, lag=None, **overrides):
     values = dict(
         register_pd=AsyncMock(),
         remove_pd=AsyncMock(),
@@ -34,7 +35,7 @@ def _manager(monkeypatch, **overrides):
     )
     values.update(overrides)
     manager = SimpleNamespace(**values)
-    monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(httpserver_manager=manager))
+    monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(httpserver_manager=manager, pd_heartbeat_lag=lag))
     return manager
 
 
@@ -80,3 +81,101 @@ def test_kv_status_is_forwarded_without_registration_or_reply(monkeypatch):
     asyncio.run(api_http_pd.kv_move_status(websocket))
     manager.update_req_status.assert_awaited_once_with(status)
     websocket.send_bytes.assert_not_awaited()
+
+
+def test_lag_sampler_handles_either_deadline_callback_order():
+    from lightllm.server.pd_heartbeat import PDHeartbeatLag
+
+    loop = Mock()
+    loop.time.return_value = 100.0
+    monitor = PDHeartbeatLag(loop)
+    loop.time.return_value = 120.0
+    assert monitor.stalled_during(100.0)
+    monitor._tick()
+    assert monitor.stalled_during(100.0)
+    assert not monitor.stalled_during(112.0)  # Only eight seconds overlapped.
+    assert not monitor.stalled_during(121.0)  # Historical gap.
+    monitor.close()
+    loop.call_later.return_value.cancel.assert_called_once()
+
+
+def test_stall_recovers_queued_frame_without_unregistering_first(monkeypatch):
+    from fastapi import WebSocketDisconnect
+    from lightllm.server.pd_heartbeat import PDHeartbeatLag
+
+    async def run():
+        monkeypatch.setattr(api_http_pd, "_PD_READ_TIMEOUT", 0.03)
+        monkeypatch.setattr(PDHeartbeatLag, "SAMPLE_SECONDS", 0.002)
+        monkeypatch.setattr(PDHeartbeatLag, "STALL_SECONDS", 0.02)
+        lag = PDHeartbeatLag(asyncio.get_running_loop())
+        manager = _manager(monkeypatch, lag=lag)
+        frames = iter(["stall", "frame", "disconnect"])
+
+        async def receive():
+            frame = next(frames)
+            if frame == "stall":
+                time.sleep(0.06)  # Block just this test's event loop beyond the deadline.
+                await asyncio.Event().wait()
+            if frame == "frame":
+                manager.remove_pd.assert_not_awaited()
+                return pickle.dumps(("test-payload",))
+            raise WebSocketDisconnect()
+
+        ws = _websocket(receive_bytes=receive)
+        try:
+            await asyncio.wait_for(api_http_pd.register_and_keep_alive(ws), timeout=1)
+        finally:
+            lag.close()
+        ws.close.assert_not_awaited()
+        manager.put_to_handle_queue.assert_awaited_once_with(("test-payload",))
+        manager.remove_pd.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_retry_is_bounded_even_if_master_is_still_slow(monkeypatch):
+    async def run():
+        lag = Mock()
+        lag.stalled_during.return_value = True
+        manager = _manager(monkeypatch, lag=lag)
+        monkeypatch.setattr(api_http_pd, "_PD_READ_TIMEOUT", 0.01)
+        receive = AsyncMock(side_effect=asyncio.Event().wait)
+        ws = _websocket(receive_bytes=receive)
+        await asyncio.wait_for(api_http_pd.register_and_keep_alive(ws), timeout=1)
+        assert receive.await_count == 2
+        lag.stalled_during.assert_called_once()
+        ws.close.assert_awaited_once_with(code=1011, reason="PD heartbeat timed out")
+        manager.remove_pd.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_normal_frames_do_not_consult_lag_and_cancellation_propagates(monkeypatch):
+    from lightllm.server.pd_io_struct import ObjType
+
+    async def run():
+        lag = Mock()
+        pd_manager = Mock()
+        manager = _manager(monkeypatch, lag=lag, pd_manager=pd_manager)
+        frames = [("payload",), (ObjType.HEARTBEAT, False)]
+        waiting = asyncio.Event()
+
+        async def receive():
+            if frames:
+                return pickle.dumps(frames.pop(0))
+            waiting.set()
+            await asyncio.Event().wait()
+
+        ws = _websocket(receive_bytes=receive)
+        task = asyncio.create_task(api_http_pd.register_and_keep_alive(ws))
+        await asyncio.wait_for(waiting.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        lag.stalled_during.assert_not_called()
+        pd_manager.update_transfer_availability.assert_called_once_with(manager.register_pd.return_value, False)
+        manager.put_to_handle_queue.assert_awaited_once_with(("payload",))
+        manager.remove_pd.assert_awaited_once()
+        ws.close.assert_not_awaited()
+
+    asyncio.run(run())
