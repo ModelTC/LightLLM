@@ -81,11 +81,13 @@ def _detect_pix_hca_from_sysfs_or_env(
 def configure_nixl_pix_hca(device_id: int) -> Optional[str]:
     """Pin UCX_NET_DEVICES to the GPU's PIX-local HCA before create_kv_transporter().
 
-    Opt-out via LIGHTLLM_NIXL_PIX_HCA_PIN=0. Supports explicit LIGHTLLM_NIXL_PIX_HCA_MAP
+    Opt-in via LIGHTLLM_NIXL_PIX_HCA_PIN=1 (disabled by default because rail-optimized
+    RoCE clusters place mlx5_10..17 on separate subnets and break cross-rank KV transfers
+    when pinned to a single HCA). Supports explicit LIGHTLLM_NIXL_PIX_HCA_MAP
     (either 'mlx5_10:1,mlx5_11:1,...' or '0=mlx5_10:1,1=mlx5_11:1,...') or auto-detection
     of 8-HCA ConnectX-7 hosts. Graceful no-op when topology does not match.
     """
-    if os.getenv("LIGHTLLM_NIXL_PIX_HCA_PIN", "1").strip().lower() in ("0", "false", "no", "off"):
+    if os.getenv("LIGHTLLM_NIXL_PIX_HCA_PIN", "0").strip().lower() not in ("1", "true", "yes", "on"):
         return None
     existing = os.getenv("UCX_NET_DEVICES", "").strip()
     # Respect an explicit single-device UCX_NET_DEVICES override unless LIGHTLLM_NIXL_PIX_HCA_MAP is set.

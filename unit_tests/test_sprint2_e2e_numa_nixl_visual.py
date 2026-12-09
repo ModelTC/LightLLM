@@ -85,9 +85,14 @@ def test_configure_nixl_pix_hca_modes(monkeypatch, tmp_path):
     monkeypatch.delenv("LIGHTLLM_NIXL_PIX_HCA_MAP", raising=False)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
-    # Mode 1: Multi-device UCX_NET_DEVICES exported by deploy_pd.sh
+    # Mode 0: Disabled by default (safe for rail-optimized multi-subnet RoCE clusters).
     all8 = ",".join(f"mlx5_{10 + i}:1" for i in range(8))
     monkeypatch.setenv("UCX_NET_DEVICES", all8)
+    assert nixl_mod.configure_nixl_pix_hca(3) is None
+    assert os.environ["UCX_NET_DEVICES"] == all8
+
+    # Mode 1: Opt-in via LIGHTLLM_NIXL_PIX_HCA_PIN=1 with multi-device UCX_NET_DEVICES
+    monkeypatch.setenv("LIGHTLLM_NIXL_PIX_HCA_PIN", "1")
     assert nixl_mod.configure_nixl_pix_hca(3) == "mlx5_13:1"
     assert os.environ["UCX_NET_DEVICES"] == "mlx5_13:1"
 
@@ -107,7 +112,7 @@ def test_configure_nixl_pix_hca_modes(monkeypatch, tmp_path):
         (ib_root / f"mlx5_{10 + i}").mkdir(parents=True)
     assert nixl_mod._detect_pix_hca_from_sysfs_or_env(6, existing_ucx_devices="", ib_root=str(ib_root)) == "mlx5_16:1"
 
-    # Mode 4: Opt-out via LIGHTLLM_NIXL_PIX_HCA_PIN=0
+    # Mode 4: Explicit opt-out via LIGHTLLM_NIXL_PIX_HCA_PIN=0
     monkeypatch.setenv("LIGHTLLM_NIXL_PIX_HCA_PIN", "0")
     assert nixl_mod.configure_nixl_pix_hca(0) is None
 
@@ -120,7 +125,7 @@ def test_configure_nixl_pix_hca_modes(monkeypatch, tmp_path):
     )
 
     # Mode 6: GPU UUIDs in CUDA_VISIBLE_DEVICES must gracefully no-op (never map logical idx to wrong NIC).
-    monkeypatch.delenv("LIGHTLLM_NIXL_PIX_HCA_PIN", raising=False)
+    monkeypatch.setenv("LIGHTLLM_NIXL_PIX_HCA_PIN", "1")
     monkeypatch.delenv("LIGHTLLM_NIXL_PIX_HCA_MAP", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaaa-bbbb,GPU-cccc-dddd")
     monkeypatch.setenv("UCX_NET_DEVICES", all8)
