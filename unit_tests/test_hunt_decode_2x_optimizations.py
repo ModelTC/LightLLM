@@ -174,6 +174,19 @@ def test_dspark_planner_timing_queued_inactive_timelog_and_active_collision():
     def _fake_stage(tensors, *args, **kwargs):
         return (*tensors, torch.empty((0,), dtype=torch.int64))
 
+    class _CpuPinWrap:
+        def __init__(self, tensor):
+            self._t = tensor
+
+        def view(self, *shape):
+            return _CpuPinWrap(self._t.view(*shape))
+
+        def numpy(self):
+            return self._t.numpy()
+
+        def cuda(self, non_blocking=False):
+            return self._t
+
     # Step 8 with timelog.every=128: must record planner_timing_events, not full timing_events.
     backend.control_state_machine = SimpleNamespace(step_count=8)
     with mock.patch.object(impl, "_to_cuda_pinned_decode_input", lambda *args, **kwargs: None), mock.patch.object(
@@ -181,7 +194,7 @@ def test_dspark_planner_timing_queued_inactive_timelog_and_active_collision():
     ), mock.patch.object(
         impl.g_pin_mem_manager,
         "alloc_pin_tensor",
-        lambda key, size, dtype: torch.zeros((size,), dtype=dtype),
+        lambda key, size, dtype: _CpuPinWrap(torch.zeros((size,), dtype=dtype)),
     ), mock.patch.object(impl.torch.cuda, "Event", lambda enable_timing=False: _FakeEvent()):
         queued_planner = backend._queue_next_dspark_target(
             next_input=_make_next_input(),
@@ -231,7 +244,7 @@ def test_dspark_planner_timing_queued_inactive_timelog_and_active_collision():
     ), mock.patch.object(
         impl.g_pin_mem_manager,
         "alloc_pin_tensor",
-        lambda key, size, dtype: torch.zeros((size,), dtype=dtype),
+        lambda key, size, dtype: _CpuPinWrap(torch.zeros((size,), dtype=dtype)),
     ), mock.patch.object(impl.torch.cuda, "Event", lambda enable_timing=False: _FakeEvent()):
         queued_full = backend._queue_next_dspark_target(
             next_input=_make_next_input(),
@@ -482,3 +495,78 @@ def test_accept_peer_task_loop_throttles_timeout_scans_and_fires_first_pass(monk
 
     assert polls[0] == 4
     assert scan_calls == [1, 4]
+
+
+@pytest.mark.parametrize("raw,expected", [("", 0.5), ("   ", 0.5), ("0", 0.0), ("0.0", 0.0), ("1.25", 1.25)])
+def test_parse_timeout_check_interval_valid_values(monkeypatch, raw, expected):
+    monkeypatch.setenv("LIGHTLLM_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC", raw)
+    assert decode_trans_process._parse_timeout_check_interval_sec() == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("raw", ["abc", "inf", "-inf", "nan", "-0.1", "-1"])
+def test_parse_timeout_check_interval_rejects_invalid_values(monkeypatch, raw):
+    monkeypatch.setenv("LIGHTLLM_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC", raw)
+    with pytest.raises(ValueError, match="LIGHTLLM_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC"):
+        decode_trans_process._parse_timeout_check_interval_sec()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_compact_constraint_mask_staging_pool_bounded_and_contiguous_across_widths(monkeypatch):
+    vocab_size = 256
+    words = vocab_size // 32
+    cap = 32
+    manager = SimpleNamespace(
+        vocab_size=vocab_size,
+        req_to_bitmask=torch.zeros((cap, 6, words), dtype=torch.int32, pin_memory=True),
+        req_to_bitmask_enabled=torch.zeros(cap, dtype=torch.bool, pin_memory=True),
+    )
+    manager.req_to_bitmask_enabled[2] = True
+    manager.req_to_bitmask[2, :, 0] = 0b1010
+    reqs = [SimpleNamespace(req_idx=2)]
+    b_req_idx = torch.tensor([2], dtype=torch.int32, device="cuda")
+
+    # 1. Verify width=6 -> width=1 switch keeps the staged H2D tensor contiguous & pinned.
+    uploaded_meta = []
+    orig_cuda = torch.Tensor.cuda
+
+    def track_cuda(tensor, *args, **kwargs):
+        if tensor.ndim == 3 and tensor.shape[2] == words:
+            uploaded_meta.append((tuple(tensor.shape), tensor.is_contiguous(), tensor.is_pinned()))
+        return orig_cuda(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "cuda", track_cuda)
+    logits_mtp = torch.zeros((1, vocab_size), dtype=torch.float32, device="cuda")
+    generic_post_process._apply_output_constraint_mask_compacted(
+        logits=logits_mtp,
+        reqs=reqs,
+        b_req_idx=b_req_idx,
+        sampling_params_manager=manager,
+        b_mtp_index=torch.tensor([0], dtype=torch.int32, device="cuda"),
+    )
+    torch.cuda.synchronize()
+    logits_plain = torch.zeros((1, vocab_size), dtype=torch.float32, device="cuda")
+    generic_post_process._apply_output_constraint_mask_compacted(
+        logits=logits_plain,
+        reqs=reqs,
+        b_req_idx=b_req_idx,
+        sampling_params_manager=manager,
+        b_mtp_index=None,
+    )
+    torch.cuda.synchronize()
+    assert uploaded_meta == [((1, 6, words), True, True), ((1, 1, words), True, True)]
+    assert torch.isfinite(logits_plain[0]).nonzero().flatten().tolist() == [1, 3]
+
+    # 2. Verify pool never grows past _MAX_COMPACT_BITMASK_STAGING_SLOTS when all slots stay busy.
+    monkeypatch.setattr(generic_post_process._CompactBitmaskStagingSlot, "is_ready", lambda self: False)
+    for _ in range(generic_post_process._MAX_COMPACT_BITMASK_STAGING_SLOTS + 4):
+        logits = torch.zeros((1, vocab_size), dtype=torch.float32, device="cuda")
+        generic_post_process._apply_output_constraint_mask_compacted(
+            logits=logits,
+            reqs=reqs,
+            b_req_idx=b_req_idx,
+            sampling_params_manager=manager,
+            b_mtp_index=None,
+        )
+        assert torch.isfinite(logits[0]).nonzero().flatten().tolist() == [1, 3]
+    assert len(manager._compact_bitmask_staging_pool) == generic_post_process._MAX_COMPACT_BITMASK_STAGING_SLOTS
+

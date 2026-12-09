@@ -1,3 +1,4 @@
+import math
 import os
 import torch
 import time
@@ -30,6 +31,24 @@ from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.process_check import install_fatal_thread_excepthook, start_parent_check_thread
 
 logger = init_logger(__name__)
+DEFAULT_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC = 0.5
+
+
+def _parse_timeout_check_interval_sec() -> float:
+    raw = os.getenv("LIGHTLLM_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC", "").strip()
+    if not raw:
+        return DEFAULT_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"LIGHTLLM_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC must be a finite non-negative float, got {raw!r}"
+        ) from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(
+            f"LIGHTLLM_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC must be a finite non-negative float, got {raw!r}"
+        )
+    return value
 
 
 def start_decode_trans_process(
@@ -158,6 +177,7 @@ class _DecodeTransModule:
             pd_page_kind_payload_bytes=pd_page_kind_payload_bytes,
         )
         self._poll_active_sleep_sec = max(0.0, float(os.getenv("LIGHTLLM_PD_TRANS_POLL_INTERVAL_SEC", "0.0002")))
+        self._timeout_check_interval_sec = _parse_timeout_check_interval_sec()
         self.recv_task_group_queue = queue.Queue()
         self.waiting_dict_lock = threading.Lock()
         self.waiting_dict: Dict[str, PDChunckedTransTask] = {}
@@ -271,9 +291,9 @@ class _DecodeTransModule:
         self,
     ):
         torch.cuda.set_device(self.device_id)
-        timeout_check_interval = max(
-            0.0, float(os.getenv("LIGHTLLM_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC", "0.5"))
-        )
+        timeout_check_interval = getattr(self, "_timeout_check_interval_sec", None)
+        if timeout_check_interval is None:
+            timeout_check_interval = _parse_timeout_check_interval_sec()
         next_timeout_check = 0.0
         while True:
             # notify update
