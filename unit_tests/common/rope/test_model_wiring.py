@@ -69,13 +69,17 @@ def _draft(main_model, model_class=LlamaTpPartModel, config=None, num_layers=1, 
     return draft
 
 
-def test_layers_of_one_type_share_one_rope():
+def _same_tables(a: Rope, b: Rope) -> bool:
+    return a.cos_cached is b.cos_cached and a.sin_cached is b.sin_cached
+
+
+def test_layers_of_one_type_share_one_table():
     model = _model(LlamaTpPartModel, {"rope_theta": 10000.0, "max_position_embeddings": 64})
 
     model._init_rope(device="cpu")
 
     rope = model.layers_infer[0].rope
-    assert all(layer.rope is rope for layer in model.layers_infer)
+    assert all(_same_tables(layer.rope, rope) for layer in model.layers_infer)
     assert rope.config.max_position == 128 and rope.cos_cached.shape == (128, 32)
 
 
@@ -93,16 +97,17 @@ def test_layer_types_select_the_rope_of_each_type():
 
     sliding, full = model.layers_infer[0].rope, model.layers_infer[1].rope
     assert sliding.config.base == 10000.0 and full.config.base == 1000000.0 and full.config.scaling_type == "linear"
-    assert [layer.rope for layer in model.layers_infer] == [sliding, full, sliding]
+    assert _same_tables(model.layers_infer[2].rope, sliding)
+    assert not _same_tables(sliding, full)
 
 
-def test_get_rope_caches_instances_and_shares_tables():
+def test_get_rope_shares_tables_across_calls_and_classes():
     cfg = {"rope_theta": 123456.0, "rope_scaling": {"type": "mrope", "mrope_section": [8, 8, 16]}}
     r1 = get_rope(cfg, head_dim=64, max_position=32, dtype=torch.float32, device="cpu")
     r2 = get_rope(cfg, head_dim=64, max_position=32, dtype=torch.float32, device="cpu")
     m1 = get_rope(cfg, head_dim=64, max_position=32, dtype=torch.float32, device="cpu", rope_cls=MRope)
-    assert r1 is r2
-    assert m1 is not r1 and m1.cos_cached is r1.cos_cached and m1.sin_cached is r1.sin_cached
+    assert _same_tables(r1, r2) and _same_tables(r1, m1)
+    assert type(r1) is Rope and type(m1) is MRope
 
 
 @pytest.mark.parametrize("model_class", [BloomTpPartModel, Glm5NextTpPartModel])
@@ -125,7 +130,7 @@ def test_draft_model_with_matching_config_shares_target_rope_via_cache(main_clas
 
     draft._init_rope(device="cpu")
 
-    assert draft.layers_infer[0].rope is main.layers_infer[0].rope
+    assert _same_tables(draft.layers_infer[0].rope, main.layers_infer[0].rope)
 
 
 @pytest.mark.parametrize("draft_class", [LlamaTpPartModel, Qwen3EagleModel])
@@ -165,7 +170,7 @@ def test_draft_model_with_different_config_builds_its_own_rope(draft_class):
     draft._init_rope(device="cpu")
 
     rope = draft.layers_infer[0].rope
-    assert rope is not main.layers_infer[0].rope
+    assert not _same_tables(rope, main.layers_infer[0].rope)
     assert type(rope) is Rope and rope.config.base == 500000.0 and rope.config.rotary_dim == 32
 
 
@@ -218,7 +223,7 @@ def test_qwen35_uses_interleaved_mrope_and_mtp_shares_it(main_class, mtp_class):
         head_dim=256,
     )
     mtp._init_rope(device="cpu")
-    assert mtp.layers_infer[0].rope is full
+    assert type(mtp.layers_infer[0].rope) is MRope and _same_tables(mtp.layers_infer[0].rope, full)
 
 
 def test_gemma3_global_layers_use_full_attention_rope():
@@ -240,7 +245,8 @@ def test_gemma3_global_layers_use_full_attention_rope():
     sliding, full = model.layers_infer[0].rope, model.layers_infer[5].rope
     assert sliding.config.base == 10000.0 and sliding.config.scaling_type == "default" and sliding.config.head_dim == 256
     assert full.config.base == 1000000.0 and full.config.scaling_type == "linear"
-    assert [layer.rope for layer in model.layers_infer] == [sliding] * 5 + [full]
+    assert all(_same_tables(layer.rope, sliding) for layer in model.layers_infer[:5])
+    assert not _same_tables(sliding, full)
 
 
 def test_gemma4_uses_per_layer_head_dims_and_capped_max_position():
@@ -319,8 +325,8 @@ def test_deepseek3_2_indexer_owns_neox_rope_sharing_main_tables():
     attn_rope = model.layers_infer[0].rope
     idx_rope = model.layers_infer[0].indexer.rope
     assert not attn_rope.config.is_neox_style and idx_rope.config.is_neox_style
-    assert idx_rope is model.layers_infer[1].indexer.rope
-    assert idx_rope.cos_cached is attn_rope.cos_cached and idx_rope.sin_cached is attn_rope.sin_cached
+    assert _same_tables(idx_rope, model.layers_infer[1].indexer.rope)
+    assert _same_tables(idx_rope, attn_rope)
 
 
 def test_deepseek_v4_and_v41_wire_sliding_compress_and_draft_ropes_via_cache():
@@ -360,10 +366,10 @@ def test_deepseek_v4_and_v41_wire_sliding_compress_and_draft_ropes_via_cache():
     assert sliding.freqs_cis.dtype == torch.complex64 and compress.freqs_cis.dtype == torch.complex64
     assert sliding.cos_cached.data_ptr() == sliding.freqs_cis.real.data_ptr()
     assert sliding.config.scaling_type == "default" and compress.config.scaling_type == "yarn"
-    assert v4.layers_infer[2].rope is compress
-    assert v4.layers_infer[1].compressor.rope is compress
-    assert v4.layers_infer[1].index_infer.rope is compress
-    assert v4.layers_infer[1].index_infer.indexer_compressor.rope is compress
+    assert v4.layers_infer[2].rope.freqs_cis is compress.freqs_cis
+    assert v4.layers_infer[1].compressor.rope.freqs_cis is compress.freqs_cis
+    assert v4.layers_infer[1].index_infer.rope.freqs_cis is compress.freqs_cis
+    assert v4.layers_infer[1].index_infer.indexer_compressor.rope.freqs_cis is compress.freqs_cis
     assert v4.layers_infer[0].compressor.rope is None and v4.layers_infer[0].index_infer.rope is None
 
     for draft_cls in (DeepseekV4MTPModel, DeepseekV4DSparkModel):
@@ -376,7 +382,7 @@ def test_deepseek_v4_and_v41_wire_sliding_compress_and_draft_ropes_via_cache():
             layer_fields=lambda i: {"compress_ratio": 0, "compressor": None, "index_infer": None},
         )
         draft._init_rope(device="cpu")
-        assert draft.layers_infer[0].rope is sliding
+        assert draft.layers_infer[0].rope.freqs_cis is sliding.freqs_cis
 
     v41_config = {
         **config,
@@ -396,9 +402,9 @@ def test_deepseek_v4_and_v41_wire_sliding_compress_and_draft_ropes_via_cache():
         },
     )
     v41._init_rope(device="cpu")
-    assert v41.layers_infer[0].rope is sliding
-    assert v41.layers_infer[1].rope is compress
-    assert v41.layers_infer[1].index_infer.rope is compress
+    assert v41.layers_infer[0].rope.freqs_cis is sliding.freqs_cis
+    assert v41.layers_infer[1].rope.freqs_cis is compress.freqs_cis
+    assert v41.layers_infer[1].index_infer.rope.freqs_cis is compress.freqs_cis
     assert v41.layers_infer[0].index_infer.rope is None
 
 
@@ -441,4 +447,4 @@ def test_neo_chat_builds_multi_axis_rope_with_shared_spatial_table():
     assert temporal.config.head_dim == 64 and temporal.config.base == 1000000.0
     assert h_rope is w_rope
     assert h_rope.config.head_dim == 32 and h_rope.config.base == 10000.0
-    assert rope1.axes[0] is temporal and rope1.axes[1] is h_rope
+    assert _same_tables(rope1.axes[0], temporal) and _same_tables(rope1.axes[1], h_rope)

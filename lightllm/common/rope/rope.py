@@ -96,7 +96,6 @@ class MultiAxisRope:
 
 
 _table_cache: Dict[Tuple[Any, ...], Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = {}
-_rope_cache: Dict[Tuple[Any, ...], Rope] = {}
 
 
 def get_rope(
@@ -133,16 +132,10 @@ def get_rope(
             default_mrope_section=default_mrope_section,
         )
 
-    table_key = (rope_cfg.table_key(), dtype, str(torch.device(device)))
-    rope_key = (rope_cls, table_key, rope_cfg.is_neox_style, rope_cfg.mrope_section, rope_cfg.mrope_interleaved)
-    if rope_key in _rope_cache:
-        return _rope_cache[rope_key]
-
-    if table_key not in _table_cache:
+    key = (rope_cfg.table_key(), dtype, str(torch.device(device)))
+    if key not in _table_cache:
         rope = rope_cls.build(rope_cfg, dtype=dtype, device=device)
-        _table_cache[table_key] = (rope.cos_cached, rope.sin_cached, rope._freqs_cis)
-    else:
-        cos, sin, freqs_cis = _table_cache[table_key]
-        rope = rope_cls(rope_cfg, cos, sin, freqs_cis=freqs_cis)
-    _rope_cache[rope_key] = rope
-    return rope
+        _table_cache[key] = (rope.cos_cached, rope.sin_cached, rope._freqs_cis)
+        return rope
+    cos, sin, freqs_cis = _table_cache[key]
+    return rope_cls(rope_cfg, cos, sin, freqs_cis=freqs_cis)

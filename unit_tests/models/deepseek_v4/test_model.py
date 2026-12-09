@@ -76,10 +76,10 @@ def test_rotary_cache_keeps_unscaled_swa_and_yarn_compression():
         compress_rope.freqs_cis[positions.cuda()],
         torch.complex(unscaled_compress.cos(), unscaled_compress.sin()).cuda(),
     )
-    assert model.layers_infer[2].rope is compress_rope
-    assert model.layers_infer[1].compressor.rope is compress_rope
-    assert model.layers_infer[1].index_infer.rope is compress_rope
-    assert model.layers_infer[1].index_infer.indexer_compressor.rope is compress_rope
+    assert model.layers_infer[2].rope.freqs_cis is compress_rope.freqs_cis
+    assert model.layers_infer[1].compressor.rope.freqs_cis is compress_rope.freqs_cis
+    assert model.layers_infer[1].index_infer.rope.freqs_cis is compress_rope.freqs_cis
+    assert model.layers_infer[1].index_infer.indexer_compressor.rope.freqs_cis is compress_rope.freqs_cis
     assert model.layers_infer[0].compressor.rope is None
     assert model.layers_infer[0].index_infer.rope is None
 
