@@ -216,6 +216,9 @@ class _DecodeTransModule:
         self.recv_task_group_queue = queue.Queue()
         self.waiting_dict_lock = threading.Lock()
         self.waiting_dict: Dict[str, PDChunckedTransTask] = {}
+        # Tasks that received WRITE REQUEST and are queued in request_page_task_queue
+        # waiting for a free dst_page_index (protected by self.waiting_dict_lock).
+        self._queued_page_tasks: Dict[str, PDChunckedTransTask] = {}
         self.request_page_task_queue = queue.Queue()
         self.ready_page_task_queue = queue.Queue()
         self.success_queue = queue.Queue()
@@ -269,6 +272,20 @@ class _DecodeTransModule:
             else:
                 assert False, f"recv error obj {obj}"
 
+    def _get_queued_page_tasks(self) -> Dict[str, PDChunckedTransTask]:
+        queued = getattr(self, "_queued_page_tasks", None)
+        if queued is None:
+            queued = {}
+            self._queued_page_tasks = queued
+        return queued
+
+    def _is_queued_task_cancelled_locked(self, key: str, trans_task: PDChunckedTransTask) -> bool:
+        if getattr(trans_task, "_queued_cancelled", False):
+            return True
+        if getattr(trans_task, "_queued_for_page", False):
+            return self._get_queued_page_tasks().get(key) is not trans_task
+        return False
+
     def _abort(self, request_id: int, error_info: str = "aborted req"):
         aborted_tasks = []
         with self.waiting_dict_lock:
@@ -277,6 +294,12 @@ class _DecodeTransModule:
                     # 对于 已经分配了page index 的任务，不能直接失败，需要两边走完正常流程再失败，不然可能
                     # 出现复杂的异步协同问题。
                     aborted_tasks.append(self.waiting_dict.pop(key))
+            queued_page_tasks = self._get_queued_page_tasks()
+            for key, trans_task in list(queued_page_tasks.items()):
+                if trans_task.request_id == request_id:
+                    popped = queued_page_tasks.pop(key)
+                    popped._queued_cancelled = True
+                    aborted_tasks.append(popped)
 
         for trans_task in aborted_tasks:
             trans_task.error_info = error_info
@@ -321,6 +344,132 @@ class _DecodeTransModule:
         # 送给本机 pd_report，由它按状态上的 pd_master_node_id 写到对应 Master 的 /pd_report。
         self.pd_report_push.send(message=up_status)
 
+    def _handle_peer_notify(self, notify_obj: PDChunckedTransTask) -> None:
+        # 请求有错误
+        if notify_obj.error_info is not None:
+            err_key = notify_obj.get_key()
+            peer_quiesced = bool(getattr(notify_obj, "peer_write_quiesced", False))
+            # 直接清理掉所有的相关请求。
+            with self.waiting_dict_lock:
+                local_trans_task = self.waiting_dict.get(err_key)
+                if local_trans_task is not None and getattr(local_trans_task, "_ready_send_in_progress", False):
+                    prev = getattr(local_trans_task, "_deferred_peer_error", None)
+                    prev_quiesced = prev[1] if prev is not None else False
+                    local_trans_task._deferred_peer_error = (
+                        notify_obj.error_info,
+                        prev_quiesced or peer_quiesced,
+                    )
+                    handled_task = local_trans_task
+                else:
+                    local_trans_task = self.waiting_dict.pop(err_key, None)
+                    if local_trans_task is None:
+                        local_trans_task = self._get_queued_page_tasks().pop(err_key, None)
+                        if local_trans_task is not None:
+                            local_trans_task._queued_cancelled = True
+                    handled_task = local_trans_task
+                    if local_trans_task is not None:
+                        local_trans_task.error_info = notify_obj.error_info
+                        if peer_quiesced:
+                            local_trans_task.peer_write_quiesced = True
+                        # Publish quarantine atomically with removal from waiting_dict so a
+                        # subsequent late DONE/error notify cannot race ahead of fail_loop.
+                        self._quarantine_or_recycle_page(local_trans_task)
+                        self.failed_queue.put(local_trans_task)
+
+            if handled_task is None and peer_quiesced:
+                if self._release_quarantined_page_for_key(err_key):
+                    logger.info(
+                        "released quarantined dst_page after peer_write_quiesced error notify: "
+                        f"{notify_obj.to_str()}"
+                    )
+
+            # For two-sided matched transports (NCCL), coordinate peer communicator reset
+            # on Decode when Prefill reports an abort/unmatched-READY error.
+            peer_name = (
+                handled_task.prefill_agent_name
+                if handled_task is not None and handled_task.prefill_agent_name
+                else notify_obj.prefill_agent_name
+            )
+            self._reset_matched_peer_if_needed(
+                peer_name, f"prefill error notify req={notify_obj.request_id}"
+            )
+
+            self._abort(
+                request_id=notify_obj.request_id,
+                error_info=notify_obj.error_info,
+            )
+            return
+
+        # 到了请求页面的阶段
+        remote_trans_task = notify_obj
+        if remote_trans_task.write_stage == "request":
+            req_key = remote_trans_task.get_key()
+            with self.waiting_dict_lock:
+                local_trans_task = self.waiting_dict.pop(req_key, None)
+                if local_trans_task is not None:
+                    local_trans_task.shared_time_out_mark.update()
+                    local_trans_task.prefill_agent_name = remote_trans_task.prefill_agent_name
+                    local_trans_task.prefill_agent_metadata = remote_trans_task.prefill_agent_metadata
+                    local_trans_task.prefill_num_pages = remote_trans_task.prefill_num_pages
+                    local_trans_task.prefill_page_reg_desc = remote_trans_task.prefill_page_reg_desc
+                    local_trans_task._queued_for_page = True
+                    local_trans_task._queued_cancelled = False
+                    self._get_queued_page_tasks()[req_key] = local_trans_task
+                    self.request_page_task_queue.put(local_trans_task)
+            if local_trans_task is not None:
+                if self.args.pd_detail_log:
+                    logger.debug(f"recv WRITE request from prefill: {remote_trans_task.to_str()}")
+            else:
+                # This does not necessarily mean the WRITE protocol state is corrupted.
+                # A common benign case is: decode has already received an abort for this
+                # request and removed its waiting task, while prefill's NIXL WRITE request
+                # notify arrives later. Keep the original cleanup/error path so true
+                # missing-task bugs are still visible, but make the log explicit enough
+                # to avoid misclassifying abort-after-cleanup as a transfer failure.
+                logger.warning(
+                    "can not find waiting WRITE task for request notify, "
+                    "possibly because request was already aborted and cleaned on decode side: "
+                    f"{remote_trans_task.to_str()}"
+                )
+                # 发一个error信息回去给 prefill 节点，让其可以知道这边有问题了，它可以选择其他清理掉请求。
+                remote_trans_task.error_info = "can not find waiting WRITE task for request notify"
+                self.transporter.send_error_info_to_prefill_node(trans_task=remote_trans_task)
+
+            return
+
+        # prefill 写完数据到了 done 阶段
+        if remote_trans_task.write_stage == "done":
+            done_key = remote_trans_task.get_key()
+            with self.waiting_dict_lock:
+                local_trans_task = self.waiting_dict.pop(done_key, None)
+            if local_trans_task is not None:
+                local_trans_task._write_done_received = True
+                local_trans_task.shared_time_out_mark.update()
+                local_trans_task.first_gen_token_id = remote_trans_task.first_gen_token_id
+                local_trans_task.first_gen_token_logprob = remote_trans_task.first_gen_token_logprob
+                self.ready_page_task_queue.put(local_trans_task)
+                if self.args.pd_detail_log:
+                    logger.debug(f"recv WRITE done from prefill: {remote_trans_task.to_str()}")
+            elif self._release_quarantined_page_for_key(done_key):
+                logger.info(
+                    "released quarantined dst_page after late WRITE done notify: "
+                    f"{remote_trans_task.to_str()}"
+                )
+            else:
+                # Same race as the WRITE request stage: decode may have cleaned the
+                # waiting task because the request was aborted, then a late done notify
+                # arrives from prefill. Preserve the original error path, but make the
+                # diagnostic tell future readers this can be abort-related noise.
+                logger.warning(
+                    "can not find waiting WRITE task for done notify, "
+                    "possibly because request was already aborted and cleaned on decode side: "
+                    f"{remote_trans_task.to_str()}"
+                )
+                # 发一个error信息回去给 prefill 节点，让其可以知道这边有问题了，它可以选择其他清理掉请求。
+                remote_trans_task.error_info = "can not find waiting WRITE task for done notify"
+                self.transporter.send_error_info_to_prefill_node(trans_task=remote_trans_task)
+            return
+
     @log_exception
     def accept_peer_task_loop(
         self,
@@ -350,109 +499,7 @@ class _DecodeTransModule:
                         if not isinstance(notify_obj, PDChunckedTransTask):
                             continue
 
-                        # 请求有错误
-                        if notify_obj.error_info is not None:
-                            err_key = notify_obj.get_key()
-                            # 直接清理掉所有的相关请求。
-                            with self.waiting_dict_lock:
-                                local_trans_task = self.waiting_dict.pop(err_key, None)
-                                if local_trans_task is not None:
-                                    local_trans_task.error_info = notify_obj.error_info
-                                    if getattr(notify_obj, "peer_write_quiesced", False):
-                                        local_trans_task.peer_write_quiesced = True
-                                    # Publish quarantine atomically with removal from waiting_dict so a
-                                    # subsequent late DONE/error notify cannot race ahead of fail_loop.
-                                    self._quarantine_or_recycle_page(local_trans_task)
-                                    self.failed_queue.put(local_trans_task)
-
-                            if local_trans_task is None and getattr(notify_obj, "peer_write_quiesced", False):
-                                if self._release_quarantined_page_for_key(err_key):
-                                    logger.info(
-                                        "released quarantined dst_page after peer_write_quiesced error notify: "
-                                        f"{notify_obj.to_str()}"
-                                    )
-
-                            # For two-sided matched transports (NCCL), coordinate peer communicator reset
-                            # on Decode when Prefill reports an abort/unmatched-READY error.
-                            peer_name = (
-                                local_trans_task.prefill_agent_name
-                                if local_trans_task is not None and local_trans_task.prefill_agent_name
-                                else notify_obj.prefill_agent_name
-                            )
-                            self._reset_matched_peer_if_needed(
-                                peer_name, f"prefill error notify req={notify_obj.request_id}"
-                            )
-
-                            self._abort(
-                                request_id=notify_obj.request_id,
-                                error_info=notify_obj.error_info,
-                            )
-                            continue
-
-                        # 到了请求页面的阶段
-                        remote_trans_task = notify_obj
-                        if remote_trans_task.write_stage == "request":
-                            with self.waiting_dict_lock:
-                                local_trans_task = self.waiting_dict.pop(remote_trans_task.get_key(), None)
-                            if local_trans_task is not None:
-                                local_trans_task.shared_time_out_mark.update()
-                                local_trans_task.prefill_agent_name = remote_trans_task.prefill_agent_name
-                                local_trans_task.prefill_agent_metadata = remote_trans_task.prefill_agent_metadata
-                                local_trans_task.prefill_num_pages = remote_trans_task.prefill_num_pages
-                                local_trans_task.prefill_page_reg_desc = remote_trans_task.prefill_page_reg_desc
-                                self.request_page_task_queue.put(local_trans_task)
-                                if self.args.pd_detail_log:
-                                    logger.debug(f"recv WRITE request from prefill: {remote_trans_task.to_str()}")
-                            else:
-                                # This does not necessarily mean the WRITE protocol state is corrupted.
-                                # A common benign case is: decode has already received an abort for this
-                                # request and removed its waiting task, while prefill's NIXL WRITE request
-                                # notify arrives later. Keep the original cleanup/error path so true
-                                # missing-task bugs are still visible, but make the log explicit enough
-                                # to avoid misclassifying abort-after-cleanup as a transfer failure.
-                                logger.warning(
-                                    "can not find waiting WRITE task for request notify, "
-                                    "possibly because request was already aborted and cleaned on decode side: "
-                                    f"{remote_trans_task.to_str()}"
-                                )
-                                # 发一个error信息回去给 prefill 节点，让其可以知道这边有问题了，它可以选择其他清理掉请求。
-                                remote_trans_task.error_info = "can not find waiting WRITE task for request notify"
-                                self.transporter.send_error_info_to_prefill_node(trans_task=remote_trans_task)
-
-                            continue
-
-                        # prefill 写完数据到了 done 阶段
-                        if remote_trans_task.write_stage == "done":
-                            done_key = remote_trans_task.get_key()
-                            with self.waiting_dict_lock:
-                                local_trans_task = self.waiting_dict.pop(done_key, None)
-                            if local_trans_task is not None:
-                                local_trans_task._write_done_received = True
-                                local_trans_task.shared_time_out_mark.update()
-                                local_trans_task.first_gen_token_id = remote_trans_task.first_gen_token_id
-                                local_trans_task.first_gen_token_logprob = remote_trans_task.first_gen_token_logprob
-                                self.ready_page_task_queue.put(local_trans_task)
-                                if self.args.pd_detail_log:
-                                    logger.debug(f"recv WRITE done from prefill: {remote_trans_task.to_str()}")
-                            elif self._release_quarantined_page_for_key(done_key):
-                                logger.info(
-                                    "released quarantined dst_page after late WRITE done notify: "
-                                    f"{remote_trans_task.to_str()}"
-                                )
-                            else:
-                                # Same race as the WRITE request stage: decode may have cleaned the
-                                # waiting task because the request was aborted, then a late done notify
-                                # arrives from prefill. Preserve the original error path, but make the
-                                # diagnostic tell future readers this can be abort-related noise.
-                                logger.warning(
-                                    "can not find waiting WRITE task for done notify, "
-                                    "possibly because request was already aborted and cleaned on decode side: "
-                                    f"{remote_trans_task.to_str()}"
-                                )
-                                # 发一个error信息回去给 prefill 节点，让其可以知道这边有问题了，它可以选择其他清理掉请求。
-                                remote_trans_task.error_info = "can not find waiting WRITE task for done notify"
-                                self.transporter.send_error_info_to_prefill_node(trans_task=remote_trans_task)
-                            continue
+                        self._handle_peer_notify(notify_obj)
 
             now_monotonic = time.monotonic()
             if now_monotonic >= next_timeout_check:
@@ -461,17 +508,25 @@ class _DecodeTransModule:
                 next_timeout_check = now_monotonic + timeout_check_interval
             if not notifies_dict:
                 poll_sleep = getattr(self, "_poll_active_sleep_sec", 0.0002)
-                time.sleep(poll_sleep if self.waiting_dict else 0.001)
+                time.sleep(poll_sleep if (self.waiting_dict or self._get_queued_page_tasks()) else 0.001)
 
     def _check_tasks_time_out(self):
         with self.waiting_dict_lock:
             timeout_tasks = []
             for key, trans_task in list(self.waiting_dict.items()):
+                if getattr(trans_task, "_ready_send_in_progress", False):
+                    continue
                 if trans_task.shared_time_out_mark.time_out(trans_task):
                     popped = self.waiting_dict.pop(key)
                     # Publish quarantine atomically with removal from waiting_dict so a late
                     # DONE notify arriving before fail_loop runs always finds and releases it.
                     self._quarantine_or_recycle_page(popped)
+                    timeout_tasks.append(popped)
+            queued_page_tasks = self._get_queued_page_tasks()
+            for key, trans_task in list(queued_page_tasks.items()):
+                if trans_task.shared_time_out_mark.time_out(trans_task):
+                    popped = queued_page_tasks.pop(key)
+                    popped._queued_cancelled = True
                     timeout_tasks.append(popped)
 
         reset_peers = set()
@@ -699,43 +754,96 @@ class _DecodeTransModule:
             logger.info(f"Released {len(released_pages)} quarantined decode page(s) after cooldown: {released_pages}")
         return released_pages
 
-    @log_exception
-    def request_page_loop(self):
-        torch.cuda.set_device(self.device_id)
-        while True:
-            dst_page_index = self.page_index_queue.get()
-            trans_task: PDChunckedTransTask = self.request_page_task_queue.get()
+    def _process_request_page_task(self, dst_page_index: int, trans_task: PDChunckedTransTask) -> bool:
+        key = trans_task.get_key()
+        acquire_err = None
+        removed_task = None
+        with self.waiting_dict_lock:
+            if self._is_queued_task_cancelled_locked(key, trans_task):
+                self.page_index_queue.put(dst_page_index)
+                return False
+            queued_page_tasks = self._get_queued_page_tasks()
+            if queued_page_tasks.get(key) is trans_task:
+                queued_page_tasks.pop(key, None)
+            trans_task._queued_for_page = False
             trans_task.dst_page_index = dst_page_index
             trans_task.start_trans_time = time.time()
             trans_task._ready_sent = False
             trans_task._write_done_received = False
-            key = trans_task.get_key()
+            trans_task._ready_send_in_progress = False
+            trans_task._deferred_peer_error = None
             try:
                 self._acquire_inbound_write_ref(key)
-                trans_task._ready_sent = True
-                with self.waiting_dict_lock:
-                    self.waiting_dict[key] = trans_task
-                self.transporter.send_write_ready_task_to_prefill_node(trans_task=trans_task)
             except BaseException as e:
-                with self.waiting_dict_lock:
-                    existing = self.waiting_dict.get(key)
-                    if existing is trans_task and existing.xfer_handle is None:
-                        removed_task = self.waiting_dict.pop(key, None)
-                        if removed_task is not None:
-                            self._quarantine_or_recycle_page(removed_task)
-                    elif existing is None and not trans_task._ready_sent:
-                        # Failed before inserting into waiting_dict or advertising READY (e.g. shutting down).
-                        self._quarantine_or_recycle_page(trans_task)
-                        removed_task = trans_task
-                    else:
-                        removed_task = None
-                logger.error(f"send write ready task to prefill node failed: {trans_task.to_str()}")
-                logger.exception(str(e))
-                if removed_task is not None:
-                    self.transporter.remove_remote_agent(peer_name=removed_task.prefill_agent_name)
-                    removed_task.error_info = f"send write ready task to prefill node failed: {str(e)}"
-                    self.failed_queue.put(removed_task)
-                continue
+                # Failed before inserting into waiting_dict or advertising READY (e.g. shutting down).
+                self._quarantine_or_recycle_page(trans_task)
+                removed_task = trans_task
+                acquire_err = e
+            else:
+                trans_task._ready_sent = True
+                trans_task._ready_send_in_progress = True
+                self.waiting_dict[key] = trans_task
+
+        if removed_task is not None:
+            logger.error(f"send write ready task to prefill node failed: {trans_task.to_str()}")
+            logger.exception(str(acquire_err))
+            self.transporter.remove_remote_agent(peer_name=removed_task.prefill_agent_name)
+            removed_task.error_info = f"send write ready task to prefill node failed: {str(acquire_err)}"
+            self.failed_queue.put(removed_task)
+            return False
+
+        try:
+            self.transporter.send_write_ready_task_to_prefill_node(trans_task=trans_task)
+        except BaseException as e:
+            with self.waiting_dict_lock:
+                trans_task._ready_send_in_progress = False
+                deferred_err = getattr(trans_task, "_deferred_peer_error", None)
+                trans_task._deferred_peer_error = None
+                existing = self.waiting_dict.get(key)
+                if existing is trans_task and (existing.xfer_handle is None or deferred_err is not None):
+                    removed_task = self.waiting_dict.pop(key, None)
+                    if removed_task is not None:
+                        if deferred_err is not None and deferred_err[1]:
+                            removed_task.peer_write_quiesced = True
+                        self._quarantine_or_recycle_page(removed_task)
+                else:
+                    removed_task = None
+            logger.error(f"send write ready task to prefill node failed: {trans_task.to_str()}")
+            logger.exception(str(e))
+            if removed_task is not None:
+                self.transporter.remove_remote_agent(peer_name=removed_task.prefill_agent_name)
+                removed_task.error_info = f"send write ready task to prefill node failed: {str(e)}"
+                self.failed_queue.put(removed_task)
+            return False
+
+        with self.waiting_dict_lock:
+            trans_task._ready_send_in_progress = False
+            deferred_err = getattr(trans_task, "_deferred_peer_error", None)
+            if deferred_err is not None:
+                trans_task._deferred_peer_error = None
+                existing = self.waiting_dict.get(key)
+                if existing is trans_task:
+                    deferred_task = self.waiting_dict.pop(key, None)
+                    if deferred_task is not None:
+                        deferred_task.error_info = deferred_err[0]
+                        if deferred_err[1]:
+                            deferred_task.peer_write_quiesced = True
+                        self._quarantine_or_recycle_page(deferred_task)
+                        self.failed_queue.put(deferred_task)
+                        return False
+        return True
+
+    @log_exception
+    def request_page_loop(self):
+        torch.cuda.set_device(self.device_id)
+        while True:
+            trans_task: PDChunckedTransTask = self.request_page_task_queue.get()
+            key = trans_task.get_key()
+            with self.waiting_dict_lock:
+                if self._is_queued_task_cancelled_locked(key, trans_task):
+                    continue
+            dst_page_index = self.page_index_queue.get()
+            self._process_request_page_task(dst_page_index=dst_page_index, trans_task=trans_task)
 
         return
 
