@@ -379,28 +379,59 @@ class DPChunkedPrefillBackend(ModeBackend):
         init_reqs_ms = 0.0
         pd_kv_wait_ms = 0.0
 
+        # Publish newly-completed big-page prefixes before broadcasting cross-DP epoch flags
+        # so peer DP ranks see advanced epochs immediately with zero extra collectives.
+        if getattr(self, "enable_prefill_progressive_radix_publish", False):
+            self._progressive_publish_ready_reqs()
+
+        cross_dp_shm = getattr(self, "_cross_dp_epoch_shm", None)
+        cross_dp_enabled = (
+            getattr(self, "enable_prefill_cross_dp_rematch", False)
+            and cross_dp_shm is not None
+            and getattr(self, "dp_kv_shared_module", None) is not None
+            and getattr(self, "dp_size_in_node", 1) > 1
+            and getattr(g_infer_context, "is_hybrid_att_model", False)
+            and g_infer_context.radix_cache is not None
+        )
+        if cross_dp_enabled and self.is_master_in_dp:
+            cross_dp_shm.arr[self.dp_rank_in_node, 0] = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
+            cross_dp_shm.arr[self.dp_rank_in_node, 1] = self._count_unstarted_cross_dp_candidates()
+
         buf = getattr(self, "_shm_node_io_buf", None)
         if buf is None:
             buf = np.zeros(2, dtype=np.int64)
             self._shm_node_io_buf = buf
 
         if self.is_master_in_node:
-            buf[0] = 1 if self.shm_reqs_io_buffer.is_ready() else 0
+            flags = 1 if self.shm_reqs_io_buffer.is_ready() else 0
+            if cross_dp_enabled:
+                epoch_sum = int(cross_dp_shm.arr[:, 0].sum())
+                unstarted_sum = int(cross_dp_shm.arr[:, 1].sum())
+                if epoch_sum > self._last_cross_dp_epoch_sum and unstarted_sum > 0:
+                    self._last_cross_dp_epoch_sum = epoch_sum
+                    flags |= 2
+            buf[0] = flags
             buf[1] = 1 if (self.is_pd_mode and self.shm_pd_trans_io_buffer.claim_ready()) else 0
 
-        # Fuse reqs_ready + pd_trans_ready into one lock-free single-node SHM broadcast.
+        # Fuse reqs_ready/cross_dp_rematch flags + pd_trans_ready into one lock-free single-node SHM broadcast.
         shm_io.broadcast_int64(buf, src=0, out=buf)
-        reqs_ready = bool(buf[0])
+        broadcast_flags = int(buf[0])
+        reqs_ready = bool(broadcast_flags & 1)
+        cross_dp_rematch = bool(broadcast_flags & 2) and cross_dp_enabled
         pd_trans_ready = bool(buf[1])
         node_bcast = getattr(self, "node_broadcast_tensor", None)
         if node_bcast is not None:
-            node_bcast.fill_(1 if (pd_trans_ready if self.is_pd_mode else reqs_ready) else 0)
+            node_bcast.fill_((1 if pd_trans_ready else 0) if self.is_pd_mode else broadcast_flags)
 
         if reqs_ready:
             t_init = time.perf_counter() if tl is not None else 0.0
             self._read_reqs_buffer_and_init_reqs()
             if tl is not None:
                 init_reqs_ms = (time.perf_counter() - t_init) * 1000.0
+
+        if cross_dp_rematch:
+            self._cross_dp_global_epoch += 1
+            self._run_cross_dp_rematch()
 
         if self.is_pd_mode and pd_trans_ready:
             t_pd = time.perf_counter() if tl is not None else 0.0

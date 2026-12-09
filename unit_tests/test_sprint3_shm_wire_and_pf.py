@@ -821,3 +821,53 @@ def test_verifier_wait_for_request_removal_handles_external_map_replacement():
         assert old_map._removal_waiters == {}
 
     asyncio.run(asyncio.wait_for(run(), timeout=3.0))
+
+
+def test_shm_node_io_preserves_progressive_publish_and_cross_dp_rematch(monkeypatch):
+    impl = _import_dp_impl()
+
+    class _FakeBroadcast:
+        def __init__(self):
+            self.calls = 0
+
+        def broadcast_int64(self, send, src=0, out=None):
+            self.calls += 1
+            if out is None:
+                return np.array(send, dtype=np.int64, copy=True)
+            out[:] = send
+            return out
+
+    monkeypatch.setattr(impl.g_infer_context, "is_hybrid_att_model", True, raising=False)
+    monkeypatch.setattr(impl.g_infer_context, "radix_cache", object(), raising=False)
+    monkeypatch.setattr(impl.g_infer_context, "radix_cache_insert_epoch", 3, raising=False)
+
+    events = []
+    backend = object.__new__(impl.DPChunkedPrefillBackend)
+    backend._shm_node_io = _FakeBroadcast()
+    backend.is_master_in_node = True
+    backend.is_master_in_dp = True
+    backend.is_pd_mode = True
+    backend.dp_size_in_node = 2
+    backend.dp_rank_in_node = 0
+    backend.dp_kv_shared_module = object()
+    backend.enable_prefill_progressive_radix_publish = True
+    backend.enable_prefill_cross_dp_rematch = True
+    backend._cross_dp_epoch_shm = SimpleNamespace(arr=np.zeros((2, 2), dtype=np.int64))
+    backend._last_cross_dp_epoch_sum = 0
+    backend._cross_dp_global_epoch = 0
+    backend.node_broadcast_tensor = torch.zeros(1, dtype=torch.int32)
+    backend.shm_reqs_io_buffer = SimpleNamespace(is_ready=lambda: True)
+    backend.shm_pd_trans_io_buffer = SimpleNamespace(claim_ready=lambda: True)
+    backend._progressive_publish_ready_reqs = lambda: events.append("progressive_publish")
+    backend._count_unstarted_cross_dp_candidates = lambda: 2
+    backend._read_reqs_buffer_and_init_reqs = lambda: events.append("init_reqs")
+    backend._run_cross_dp_rematch = lambda: events.append("cross_dp_rematch")
+    backend._read_pd_trans_io_buffer_and_update_req_status = lambda: events.append("pd_trans")
+
+    backend._try_read_new_reqs_normal()
+
+    assert events == ["progressive_publish", "init_reqs", "cross_dp_rematch", "pd_trans"]
+    assert backend._shm_node_io.calls == 1
+    assert backend._last_cross_dp_epoch_sum == 3
+    assert backend._cross_dp_global_epoch == 1
+    assert int(backend.node_broadcast_tensor.item()) == 1
