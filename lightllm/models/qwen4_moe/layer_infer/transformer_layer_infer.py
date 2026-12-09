@@ -173,6 +173,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         )
         output = self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device)
         backend.forward(
+            infer_state=infer_state,
             att_metadata=infer_state.att_metadata[backend.att_config],
             att_inputs=QSAAttInputs(
                 query=query,

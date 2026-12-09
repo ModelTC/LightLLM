@@ -69,7 +69,15 @@ class _QSABackend:
     def create_att_metadata(self, infer_state: "InferStateInfo") -> None:
         return None
 
-    def forward(self, att_metadata, att_inputs: QSAAttInputs, *, out, alloc_func=torch.empty):
+    def forward(
+        self,
+        infer_state: InferStateInfo,
+        att_metadata,
+        att_inputs: QSAAttInputs,
+        *,
+        out,
+        alloc_func=torch.empty,
+    ):
         result = att_inputs.execution.attend(
             control=att_inputs.control,
             query=att_inputs.query,

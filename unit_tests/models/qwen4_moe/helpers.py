@@ -236,8 +236,17 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     for layer, weight in enumerate(model.trans_layers_weight):
         load_checkpoint(weight, checkpoint(config, layer))
 
+    from lightllm.common.attention.manager import AttentionBackendManager
+    from lightllm.common.attention_state import AttentionStateManager
+
     req = ReqManager(model.max_req_num, 16)
+    att_state_manager = AttentionStateManager(request_capacity=model.max_req_num + 1)
+    attention_backends = AttentionBackendManager()
     model.bind_req_manager(req)
+    model.bind_att_manager(
+        att_state_manager=att_state_manager,
+        attention_backend_manager=attention_backends,
+    )
     model.prepare_attention_states()
     angle = torch.randn(16, 2, device="cuda")
     model._cos_cached, model._sin_cached = angle.cos().bfloat16(), angle.sin().bfloat16()
@@ -245,6 +254,10 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     if args.mtp_step:
         draft = make_model(config, args, model)
         draft.bind_req_manager(req)
+        draft.bind_att_manager(
+            att_state_manager=att_state_manager,
+            attention_backend_manager=attention_backends,
+        )
         draft.prepare_attention_states()
         draft._init_custom()
         source = {
@@ -273,11 +286,7 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     req.bind_hold_page(manager.full_att_allocator.hold_token_indices)
     # Use disjoint sixteen-token ranges so scratch prefills cannot overwrite cached requests.
     req.req_to_token_indexs[:4, :16] = torch.arange(64, device="cuda", dtype=torch.int32).view(4, 16)
-    from lightllm.common.attention.manager import AttentionBackendManager
-
-    attention_backends = AttentionBackendManager()
     for item in models:
-        item.attention_backend_manager = attention_backends
         item._init_engram()
         item._init_att_backend()
     attention_backends.finish_backend_registration()
