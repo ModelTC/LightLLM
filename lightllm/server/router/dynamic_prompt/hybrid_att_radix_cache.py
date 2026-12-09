@@ -95,8 +95,9 @@ class HybridAttPagedTreeNode:
         small_page_buffer_idx: Optional[int],
     ) -> "HybridAttPagedTreeNode":
         assert len(token_id_key) == self.hash_page_size == len(token_mem_index_value)
-        if token_id_key.untyped_storage().nbytes() > token_id_key.numel() * token_id_key.element_size():
-            token_id_key = token_id_key.clone()
+        # Always own an independent CPU copy of token_id_key so zero-copy SHM views passed
+        # to insert() can never alias reused prompt_ids shared memory after request teardown.
+        token_id_key = token_id_key.clone()
         if (
             token_mem_index_value.untyped_storage().nbytes()
             > token_mem_index_value.numel() * token_mem_index_value.element_size()
@@ -121,8 +122,9 @@ class HybridAttPagedTreeNode:
         self, token_id_key: torch.Tensor, token_mem_index_value: torch.Tensor, block_hash: int, big_page_buffer_idx: int
     ) -> "HybridAttPagedTreeNode":
         assert len(token_id_key) == self.hash_page_size * self.big_page_num == len(token_mem_index_value)
-        if token_id_key.untyped_storage().nbytes() > token_id_key.numel() * token_id_key.element_size():
-            token_id_key = token_id_key.clone()
+        # Always own an independent CPU copy of token_id_key so zero-copy SHM views passed
+        # to insert() can never alias reused prompt_ids shared memory after request teardown.
+        token_id_key = token_id_key.clone()
         if (
             token_mem_index_value.untyped_storage().nbytes()
             > token_mem_index_value.numel() * token_mem_index_value.element_size()
@@ -614,16 +616,91 @@ class HybridAttPagedRadixCache:
         if len(ans_node_list) == 0:
             return None, 0, None
 
-        if update_refs:
-            self._record_hot_hits(ans_node_list)
-
         ans_node = ans_node_list[-1]
-        if not return_mem_indexes:
-            return ans_node, ans_node.node_prefix_total_len, None
-        mem_value = torch.concat([e.token_mem_index_value for e in ans_node_list])
-        assert len(mem_value) == ans_node.node_prefix_total_len
+        try:
+            if update_refs:
+                self._record_hot_hits(ans_node_list)
+
+            if not return_mem_indexes:
+                return ans_node, ans_node.node_prefix_total_len, None
+            mem_value = torch.concat([e.token_mem_index_value for e in ans_node_list])
+            assert len(mem_value) == ans_node.node_prefix_total_len
+        except BaseException:
+            if update_refs:
+                self.dec_node_ref_counter(ans_node)
+            raise
 
         return ans_node, len(mem_value), mem_value
+
+    def probe_prefix_len_by_hashes(
+        self,
+        block_hashs: Optional[Sequence[int]],
+        mm_input_spans: Sequence[Tuple[int, int]] = (),
+        big_page_is_disable: bool = False,
+        can_alloc_token_num: Optional[int] = None,
+    ) -> int:
+        """Purely read-only radix prefix probe without key tensors, refcount, or LRU mutations.
+
+        Matches `_hybrid_match_radix_cache` usable-length semantics including multimodal span
+        clamping and small-page capacity fallback (subtracting unreferenced tokens along the
+        retained match path that materialization would pin before checking `> need_tokens`).
+        """
+        if not block_hashs:
+            return 0
+        node = self.root_node
+        idx = 0
+        n_hashes = len(block_hashs)
+        ans_node_list: List[HybridAttPagedTreeNode] = []
+        while idx < n_hashes:
+            if node.is_big_page_node() and (n_hashes - idx) >= self.big_page_num:
+                big_hash = block_hashs[idx + self.big_page_num - 1]
+                child = node.children.get(big_hash)
+                if child is not None:
+                    assert child.is_big_page_node()
+                    ans_node_list.append(child)
+                    node = child
+                    idx += self.big_page_num
+                    continue
+            child = node.children.get(block_hashs[idx])
+            if child is None:
+                break
+            ans_node_list.append(child)
+            node = child
+            idx += 1
+
+        if not ans_node_list:
+            return 0
+
+        ans_node_list = self._trim_unusable_match_tail(
+            ans_node_list,
+            mm_input_spans=mm_input_spans,
+            update_refs=False,
+        )
+        if not ans_node_list:
+            return 0
+
+        ans_node = ans_node_list[-1]
+        if ans_node.is_big_page_node() or big_page_is_disable:
+            return int(ans_node.node_prefix_total_len)
+
+        if can_alloc_token_num is not None:
+            shared_kv_len = ans_node.node_prefix_total_len
+            cur_big_page_tokens = (shared_kv_len // self.big_page_tokens) * self.big_page_tokens
+            need_tokens = shared_kv_len - cur_big_page_tokens
+            newly_pinned_tokens = sum(
+                len(n.token_mem_index_value) for n in ans_node_list if n.ref_counter == 0
+            )
+            effective_can_alloc = int(can_alloc_token_num) - newly_pinned_tokens
+            if effective_can_alloc <= need_tokens:
+                iter_node = ans_node
+                while iter_node is not self.root_node:
+                    node_end = iter_node.node_prefix_total_len
+                    outside_mm = clamp_mm_cache_len(node_end, mm_input_spans) == node_end
+                    if iter_node.is_big_page_node() and outside_mm:
+                        return int(node_end)
+                    iter_node = iter_node.parent
+                return 0
+        return int(ans_node.node_prefix_total_len)
 
     def _match_prefix_helper(
         self,

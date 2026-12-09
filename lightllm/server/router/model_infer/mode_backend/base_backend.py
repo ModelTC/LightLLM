@@ -12,7 +12,11 @@ from lightllm.utils.config_utils import is_hybrid_att_model
 from lightllm.utils.infer_utils import set_random_seed
 from lightllm.utils.log_utils import init_logger
 from lightllm.models import get_draft_model_class, get_model
-from lightllm.server.router.model_infer.infer_batch import InferReq, InferReqUpdatePack
+from lightllm.server.router.model_infer.infer_batch import (
+    InferReq,
+    InferReqUpdatePack,
+    get_req_hybrid_block_hashs,
+)
 from lightllm.server.router.model_infer.req_token_index import ReqTokenIndex
 from lightllm.server.router.token_load import TokenLoad
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
@@ -1802,7 +1806,7 @@ class ModeBackend:
             input_len = req_obj.shm_req.input_len
             if input_len < min_tokens or req_obj.cur_kv_len >= input_len:
                 continue
-            block_hashs = req_obj.shm_req.hybrid_token_hash_list.get_all()
+            block_hashs = get_req_hybrid_block_hashs(req_obj)
             if not block_hashs:
                 continue
             rem_tokens = input_len - req_obj.cur_kv_len
@@ -1844,7 +1848,7 @@ class ModeBackend:
         input_len = req_obj.shm_req.input_len
         if input_len < min_tokens or req_obj.cur_kv_len >= input_len:
             return False
-        block_hashs = req_obj.shm_req.hybrid_token_hash_list.get_all()
+        block_hashs = get_req_hybrid_block_hashs(req_obj)
         if not block_hashs:
             return False
         hash_page_size = self.args.linear_att_hash_page_size
