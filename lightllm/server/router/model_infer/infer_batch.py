@@ -203,7 +203,11 @@ class InferenceContext:
     def try_rematch_unstarted_req(self, req: "InferReq") -> bool:
         """Upgrade an unstarted request's radix match if a newly completed leader published a longer prefix."""
         epoch = getattr(self, "radix_cache_insert_epoch", 0)
-        if self.radix_cache is None or req.sampling_param.disable_prompt_cache:
+        if (
+            self.radix_cache is None
+            or req.sampling_param.disable_prompt_cache
+            or getattr(req, "skip_radix_cache", False)
+        ):
             req._radix_match_epoch = epoch
             return False
         upgraded = False
@@ -233,7 +237,7 @@ class InferenceContext:
     def free_a_req_mem(self, free_token_index: List, req: "InferReq"):
         if self.radix_cache is None:
             free_token_index.append(req.token_index.get_free_token_indexes(0, req.hold_kv_len))
-        elif CacheTier.GPU not in req.cache_tiers:
+        elif CacheTier.GPU not in req.cache_tiers or getattr(req, "skip_radix_cache", False):
             self._free_req_mem_without_radix_insert(free_token_index=free_token_index, req=req)
         else:
             if not self.is_hybrid_att_model:
@@ -457,7 +461,9 @@ class InferenceContext:
                 if alloc_token_num > can_alloc_token_num:
                     break
 
-                if g_infer_context.is_hybrid_att_model:
+                if getattr(req, "skip_radix_cache", False):
+                    req._init_without_prefix_cache()
+                elif g_infer_context.is_hybrid_att_model:
                     req._hybrid_match_radix_cache()
                 else:
                     req._match_radix_cache()
@@ -674,11 +680,14 @@ class InferReq:
             self.generator = torch.Generator(device="cuda")
             self.generator.manual_seed(self.sampling_param.shm_param.seed)
 
+        self.skip_radix_cache: bool = not init_prefix_cache
         if init_prefix_cache:
             if g_infer_context.is_hybrid_att_model:
                 self._hybrid_match_radix_cache()
             else:
                 self._match_radix_cache()
+        else:
+            self._init_without_prefix_cache()
         self._prefill_started: bool = False
         self._coalesce_start_time: Optional[float] = None
         self._radix_match_epoch: int = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
@@ -744,6 +753,17 @@ class InferReq:
             logger.exception("Failed to initialize output grammar asynchronously")
             self.output_constraint = ConstraintState(matcher=None, in_reasoning=False, error=str(exc))
         return True
+
+    def _init_without_prefix_cache(self):
+        """Initialize request KV/state invariants for full-prefix receive without radix matching."""
+        self.cur_kv_len = 0
+        self.hold_kv_len = 0
+        self.shared_kv_node = None
+        self.shm_req.prompt_cache_len = 0
+        self.shm_req.shm_cur_kv_len = 0
+        if g_infer_context.is_hybrid_att_model:
+            g_infer_context.att_state_manager.reset_bounded_att_state([self.req_idx])
+        return
 
     def _match_radix_cache(self):
         assert (

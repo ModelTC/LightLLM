@@ -117,6 +117,48 @@ def _should_prefer_deepep_overlap(args, ep_decode_use_v2: bool = False) -> bool:
     return True
 
 
+def _should_scope_deepgemm_overlap_sms(args) -> bool:
+    """Scope DeepGEMM SM reservation to the combine-overlap window instead of globally throttling serial ops."""
+    if getattr(args, "enable_prefill_microbatch_overlap", False) or getattr(
+        args, "enable_decode_microbatch_overlap", False
+    ):
+        return False
+    raw = os.getenv("LIGHTLLM_DEEPGEMM_SCOPE_OVERLAP_SMS", "").strip().upper()
+    if not raw:
+        return getattr(args, "run_mode", None) == "decode"
+    if raw in ("0", "FALSE", "OFF", "NO"):
+        return False
+    if raw in ("1", "TRUE", "ON", "YES"):
+        return True
+    raise ValueError(f"LIGHTLLM_DEEPGEMM_SCOPE_OVERLAP_SMS must be boolean (0/1/true/false), got {raw!r}")
+
+
+def _resolve_deep_gemm_sms_api():
+    """Return (get_num_sms, set_num_sms) from the active deep_gemm installation."""
+    get_num_sms = None
+    set_num_sms = None
+    try:
+        from deep_gemm.jit_kernels.utils import set_num_sms as _set_num_sms
+
+        set_num_sms = _set_num_sms
+        try:
+            from deep_gemm.jit_kernels.utils import get_num_sms as _get_num_sms
+
+            get_num_sms = _get_num_sms
+        except Exception:
+            pass
+    except Exception:
+        pass
+    if set_num_sms is None or get_num_sms is None:
+        import deep_gemm
+
+        if set_num_sms is None:
+            set_num_sms = getattr(deep_gemm, "set_num_sms", None)
+        if get_num_sms is None:
+            get_num_sms = getattr(deep_gemm, "get_num_sms", None)
+    return get_num_sms, set_num_sms
+
+
 def _clamp_even_deepep_sms(sms: int, device_sms: int) -> int:
     max_sms = device_sms - (device_sms % 2)
     if max_sms < 2:
@@ -325,7 +367,8 @@ class DistributeGroupManager:
             sorted(expert_quant_method_names),
         )
         theoretical_sms = self.ep_buffer.get_theoretical_num_sms(self.ll_num_experts, num_experts_per_tok)
-        self._set_num_sms_for_deep_gemm(theoretical_sms)
+        scope_overlap_only = _should_scope_deepgemm_overlap_sms(args)
+        self._set_num_sms_for_deep_gemm(theoretical_sms, scope_overlap_only=scope_overlap_only)
 
         # 串行路径会在通信后立即等待，不需要为并行计算预留大部分 SM。
         # DeepEP 要求 num_sms 为偶数，默认使用 60% 设备 SM，并允许通过
@@ -345,10 +388,11 @@ class DistributeGroupManager:
         else:
             self.ep_non_overlap_num_sms = non_overlap_num_sms
         logger.info(
-            "DeepEP SM allocation: overlap=%s, non_overlap=%s, device=%s",
+            "DeepEP SM allocation: overlap=%s, non_overlap=%s, device=%s, scoped_deepgemm_overlap=%s",
             self.ep_num_sms,
             self.ep_non_overlap_num_sms,
             device_sms,
+            getattr(self, "deepgemm_scoped_overlap_sms", False),
         )
 
     def set_ep_num_sms_for_non_overlap(self, num_sms: int) -> None:
@@ -358,17 +402,23 @@ class DistributeGroupManager:
         assert num_sms % 2 == 0
         self.ep_non_overlap_num_sms = num_sms
 
-    def _set_num_sms_for_deep_gemm(self, deepep_sms: int):
+    def _set_num_sms_for_deep_gemm(self, deepep_sms: int, *, scope_overlap_only: bool = False):
+        self.deepgemm_scoped_overlap_sms = False
         try:
-            try:
-                from deep_gemm.jit_kernels.utils import set_num_sms
-            except:
-                from deep_gemm import set_num_sms
+            get_num_sms, set_num_sms = _resolve_deep_gemm_sms_api()
+            if set_num_sms is None:
+                raise AttributeError("deep_gemm.set_num_sms is unavailable")
 
             device_sms = get_device_sm_count()
             deepep_sms = max(0, min(deepep_sms, max(device_sms - 2, 0)))
             self.ep_num_sms = deepep_sms
-            set_num_sms(max(device_sms - deepep_sms, 2))
+            if scope_overlap_only and get_num_sms is not None:
+                # Keep full device SMs globally for serial dense GEMMs, paged MQA indexer,
+                # lm_head, and drafter; reserve deepep_sms only inside combine-overlap scopes.
+                set_num_sms(device_sms)
+                self.deepgemm_scoped_overlap_sms = True
+            else:
+                set_num_sms(max(device_sms - deepep_sms, 2))
         except BaseException as e:
             logger.warning(f"set num sms for deep_gemm failed: {e}")
 

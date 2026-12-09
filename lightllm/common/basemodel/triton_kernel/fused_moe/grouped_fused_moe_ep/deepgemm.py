@@ -44,24 +44,66 @@ except Exception:
 # ==================== Prefill / Decode 公共接口 ====================
 
 
+def _get_deep_gemm_sms_api():
+    """Return (get_num_sms, set_num_sms) using the same fallback order as communication_op."""
+    if deep_gemm is None:
+        return None, None
+    get_num_sms = getattr(deep_gemm, "get_num_sms", None)
+    set_num_sms = getattr(deep_gemm, "set_num_sms", None)
+    if get_num_sms is None or set_num_sms is None:
+        try:
+            from deep_gemm.jit_kernels import utils as dg_utils
+
+            if get_num_sms is None:
+                get_num_sms = getattr(dg_utils, "get_num_sms", None)
+            if set_num_sms is None:
+                set_num_sms = getattr(dg_utils, "set_num_sms", None)
+        except Exception:
+            pass
+    return get_num_sms, set_num_sms
+
+
 @contextmanager
 def use_full_deepgemm_sms(device: torch.device, *, enabled: bool = True):
     """Scope the worker's DeepGEMM launch budget to a serial compute stage."""
-    if not enabled or not (hasattr(deep_gemm, "get_num_sms") and hasattr(deep_gemm, "set_num_sms")):
+    get_num_sms, set_num_sms = _get_deep_gemm_sms_api()
+    if not enabled or get_num_sms is None or set_num_sms is None:
         yield
         return
 
-    previous = deep_gemm.get_num_sms()
+    previous = get_num_sms()
     full = torch.cuda.get_device_properties(device).multi_processor_count
     if previous == full:
         yield
         return
 
-    deep_gemm.set_num_sms(full)
+    set_num_sms(full)
     try:
         yield
     finally:
-        deep_gemm.set_num_sms(previous)
+        set_num_sms(previous)
+
+
+@contextmanager
+def use_overlap_deepgemm_sms(device: torch.device, ep_overlap_sms: int, *, enabled: bool = True):
+    """Reserve DeepEP overlap SMs from DeepGEMM strictly for the combine-overlap window."""
+    get_num_sms, set_num_sms = _get_deep_gemm_sms_api()
+    if not enabled or ep_overlap_sms <= 0 or get_num_sms is None or set_num_sms is None:
+        yield
+        return
+
+    previous = get_num_sms()
+    full = torch.cuda.get_device_properties(device).multi_processor_count
+    target = max(full - ep_overlap_sms, 2)
+    if previous <= target:
+        yield
+        return
+
+    set_num_sms(target)
+    try:
+        yield
+    finally:
+        set_num_sms(previous)
 
 
 def get_mk_alignment_for_contiguous_layout() -> int:

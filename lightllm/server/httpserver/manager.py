@@ -1,3 +1,4 @@
+import os
 import sys
 import zmq
 import zmq.asyncio
@@ -12,6 +13,7 @@ import datetime
 import pickle
 import numpy as np
 from array import array
+from collections import OrderedDict
 from itertools import repeat
 from frozendict import frozendict
 
@@ -50,6 +52,14 @@ from lightllm.utils.error_utils import (
 from rpyc.utils.classic import obtain
 
 logger = init_logger(__name__)
+
+_GRAMMAR_OFFLOAD_THRESHOLD_BYTES = 1024 * 1024
+_GRAMMAR_DIGEST_CACHE_MAXSIZE = 512
+_MAX_ZMQ_DRAIN_MSGS = 32
+
+
+def _compute_grammar_digest(payload: bytes) -> bytes:
+    return hashlib.blake2b(payload, digest_size=16).digest()
 
 
 class HttpServerManager(HttpRlManagerHelper, object):
@@ -117,6 +127,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         self.tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
         self.output_grammar_compiler = create_output_grammar_compiler(args, self.tokenizer)
+        self._grammar_digest_cache: OrderedDict = OrderedDict()
+        self._ready_id_full_scan_interval = float(os.getenv("LIGHTLLM_HTTP_FULL_SCAN_INTERVAL_SEC", "0.2"))
 
         self.req_id_to_out_inf: Dict[int, ReqStatus] = {}  # value type (out_str, metadata, finished, event)
         self.forwarding_queue: AsyncQueue = None  # p d 分离模式使用的转发队列, 需要延迟初始化
@@ -148,6 +160,68 @@ class HttpServerManager(HttpRlManagerHelper, object):
         self.shm_max_total_token_num = SharedInt("shm_max_total_token_num")
         wait_httpserver_workers(worker_num=self.args.httpserver_workers or 1)
         return
+
+    async def _get_compiled_grammar_digest(
+        self, sampling_params: SamplingParams, compiled_grammar: bytes
+    ) -> bytes:
+        """Compute and cache 16-byte blake2b digest for compiled grammar without retaining large payloads."""
+        constraint_params = getattr(sampling_params, "constraint_out_params", None)
+        cache_key = None
+        if constraint_params is not None:
+            for kind, attr in (
+                ("grammar", "guided_grammar"),
+                ("regex", "regular_constraint"),
+                ("json", "guided_json"),
+            ):
+                constraint = getattr(constraint_params, attr, None)
+                if constraint is not None and getattr(constraint, "length", 0):
+                    cache_key = (
+                        kind,
+                        constraint.to_str(),
+                        len(compiled_grammar),
+                        compiled_grammar[:64],
+                        compiled_grammar[-64:],
+                    )
+                    break
+
+        cache = getattr(self, "_grammar_digest_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._grammar_digest_cache = cache
+
+        if cache_key is not None and cache_key in cache:
+            cache.move_to_end(cache_key)
+            return cache[cache_key]
+
+        if len(compiled_grammar) >= _GRAMMAR_OFFLOAD_THRESHOLD_BYTES:
+            digest = await asyncio.to_thread(_compute_grammar_digest, compiled_grammar)
+        else:
+            digest = _compute_grammar_digest(compiled_grammar)
+
+        if cache_key is not None:
+            cache[cache_key] = digest
+            cache.move_to_end(cache_key)
+            if len(cache) > _GRAMMAR_DIGEST_CACHE_MAXSIZE:
+                cache.popitem(last=False)
+        return digest
+
+    async def _release_unregistered_shm_reqs(
+        self,
+        alloced_req_indexes: List[int],
+        req_objs: List[Req],
+        grammar_write_task: Optional[asyncio.Task] = None,
+    ) -> None:
+        """Wait for any in-flight SHM grammar writer and return allocated slots before re-raising."""
+        while grammar_write_task is not None and not grammar_write_task.done():
+            try:
+                await asyncio.shield(grammar_write_task)
+            except BaseException:
+                if grammar_write_task.done():
+                    break
+        for obj in req_objs:
+            await self.shm_req_manager.async_put_back_req_obj(obj)
+        for req_index in alloced_req_indexes:
+            await self.shm_req_manager.async_release_req_index(req_index)
 
     def _log_stage_timing(self, group_request_id: int, start_time: float, stage: str, **kwargs):
         if self.args.detail_log:
@@ -471,6 +545,13 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 await self._register_running_request()
                 running_request_registered = True
 
+            # 在申请 SHM 请求槽前完成大语法摘要计算，避免占用槽位或阻塞事件循环。
+            compiled_grammar_digest = (
+                await self._get_compiled_grammar_digest(sampling_params, compiled_grammar)
+                if compiled_grammar is not None
+                else None
+            )
+
             # 申请资源并存储。高优先级请求仍以更短的间隔重试；资源等待上限
             # 完全由 PD Master 下发，与请求优先级无关。
             alloced_req_indexes = await self._alloc_shm_req_indexes(
@@ -479,19 +560,39 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 pd_node_resource_wait_timeout_seconds=sampling_params.pd_node_resource_wait_timeout_seconds,
             )
             req_objs: List[Req] = []
-            for i, req_index in enumerate(alloced_req_indexes):
-                req_obj = await self.shm_req_manager.async_get_req_obj_by_index(req_index)
-                req_obj.init(
-                    group_request_id + i,
-                    prompt_ids,
-                    sampling_params,
-                    self.tokenizer,
-                    chunked_prefill_size=self.args.chunked_prefill_size,
+            grammar_write_task: Optional[asyncio.Task] = None
+            try:
+                for i, req_index in enumerate(alloced_req_indexes):
+                    req_obj = await self.shm_req_manager.async_get_req_obj_by_index(req_index)
+                    req_objs.append(req_obj)
+                    req_obj.init(
+                        group_request_id + i,
+                        prompt_ids,
+                        sampling_params,
+                        self.tokenizer,
+                        chunked_prefill_size=self.args.chunked_prefill_size,
+                    )
+                    # None 表示没有输出约束；有约束时需在转发 Router 前发布编译结果，供推理进程加载。
+                    if compiled_grammar is not None:
+                        if len(compiled_grammar) >= _GRAMMAR_OFFLOAD_THRESHOLD_BYTES:
+                            grammar_write_task = asyncio.create_task(
+                                asyncio.to_thread(
+                                    req_obj.set_compiled_grammar,
+                                    compiled_grammar,
+                                    compiled_grammar_digest,
+                                )
+                            )
+                            await asyncio.shield(grammar_write_task)
+                            grammar_write_task = None
+                        else:
+                            req_obj.set_compiled_grammar(compiled_grammar, compiled_grammar_digest)
+            except BaseException:
+                await self._release_unregistered_shm_reqs(
+                    alloced_req_indexes=alloced_req_indexes,
+                    req_objs=req_objs,
+                    grammar_write_task=grammar_write_task,
                 )
-                # None 表示没有输出约束；有约束时需在转发 Router 前发布编译结果，供推理进程加载。
-                if compiled_grammar is not None:
-                    req_obj.set_compiled_grammar(compiled_grammar)
-                req_objs.append(req_obj)
+                raise
             self._log_stage_timing(
                 group_request_id,
                 start_time,
@@ -676,6 +777,9 @@ class HttpServerManager(HttpRlManagerHelper, object):
             if self.pd_mode.is_D() and prompt.ndim == 1 and prompt.dtype == np.int64:
                 return prompt
             raise InvalidRequestError("PD Decode prompt arrays must be one-dimensional int64 arrays.")
+
+        if isinstance(prompt, array) and prompt.typecode == "q" and self.pd_mode.is_D():
+            return np.frombuffer(prompt, dtype=np.int64)
 
         # 这里的校验对多模态不是很充分, to do
         if all(map(isinstance, prompt, repeat(int))):
@@ -1057,6 +1161,105 @@ class HttpServerManager(HttpRlManagerHelper, object):
                     logger.debug(f"httpserver_left_reqs count={left_count} releasable={releasable_count}")
         return
 
+    async def _drain_group_req_tokens(self, group_req_id_: int) -> bool:
+        """Drain ready tokens for one request group. Returns True if paced stop_sequences still has queued tokens."""
+        req_status = self.req_id_to_out_inf.get(group_req_id_, None)
+        if req_status is None:
+            return False
+
+        token_list = []
+        needs_paced_followup = False
+        for req in req_status.group_req_objs.shm_req_objs:
+            req_id = req.request_id
+            stop_seqs = getattr(req.sample_params, "stop_sequences", None)
+            has_stop_seqs = getattr(stop_seqs, "size", 0) > 0
+            if req.out_tokens_queue.is_full() or not has_stop_seqs:
+                read_token_count = LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
+            else:
+                read_token_count = 1
+
+            for _ in range(read_token_count):
+                if not req.out_tokens_queue.is_empty():
+                    text, src_index, special, count_output_tokens = req.out_tokens_queue.peek()
+                    token_logprob = float(req.shm_logprobs.arr["logprob"][src_index])
+                    req.cumlogprob += token_logprob
+                    metadata = {
+                        "id": int(req.shm_prompt_ids.arr[src_index]),
+                        "logprob": token_logprob,
+                        "cumlogprob": float(req.cumlogprob) / count_output_tokens,
+                        "special": special,
+                        "count_output_tokens": count_output_tokens,
+                        "prompt_cache_len": req.prompt_cache_len,
+                        "cpu_prompt_cache_len": req.cpu_prompt_cache_len,
+                        "disk_prompt_cache_len": req.disk_prompt_cache_len,
+                        "mtp_accepted_token_num": req.mtp_accepted_token_num,
+                        "mtp_verify_token_num": req.mtp_verify_token_num,
+                        "mtp_verify_step_num": req.mtp_verify_step_num,
+                    }
+                    metadata["logprobs"] = req.get_output_logprobs_metadata(src_index, self.tokenizer)
+                    if self.args.use_reward_model:
+                        metadata["score"] = float(req.reward_score)
+
+                    if req.finish_token_index != src_index:
+                        finish_status = FinishStatus(FinishStatus.NO_FINISH)
+                    else:
+                        finish_status = FinishStatus(req.finish_status.status)
+
+                        await req.merge_final_token_metadata(
+                            metadata,
+                            self.tokenizer,
+                            enable_return_routed_experts=self.args.enable_return_routed_experts,
+                        )
+
+                        # mark_simulated_finished 追加的 EOS 只负责唤醒 Detoken/HTTP wait。
+                        # 对外将它转换成无 token 的 finish marker，VERL 会按 id=None
+                        # 跳过 token/logprob，同时仍可读取 finish status 和路由信息。
+                        if finish_status.status == FinishStatus.FINISHED_ABORTED:
+                            text = ""
+                            metadata["id"] = None
+                            metadata["logprob"] = None
+                            metadata["logprobs"] = {}
+
+                    if (
+                        req.sample_params.output_top_logprobs > 0
+                        and not finish_status.is_error_finished()
+                        and not finish_status.is_finished_pd_decode_capacity()
+                    ):
+                        token_ids, logprobs = req.output_topk_logprobs_row(
+                            output_index=count_output_tokens - 1
+                        )
+                        metadata["output_top_logprobs"] = [
+                            (int(token_id), float(score))
+                            for token_id, score in zip(token_ids, logprobs)
+                            if token_id >= 0
+                        ]
+
+                    req.out_tokens_queue.pop_no_ret()
+                    token_list.append((req_id, text, metadata, finish_status))
+                else:
+                    break
+
+            if has_stop_seqs and not req.out_tokens_queue.is_empty():
+                needs_paced_followup = True
+
+        if token_list:
+            async with req_status.lock:
+                req_status.out_token_info_list.extend(token_list)
+                req_status.event.set()
+        return needs_paced_followup
+
+    def _collect_ready_group_req_ids(self, msg, ready_ids: set) -> bool:
+        """Merge a ZMQ wakeup payload into ready_ids. Returns True if a full scan is required."""
+        if msg is None:
+            return True
+        if isinstance(msg, (tuple, list, set, frozenset)):
+            active = self.req_id_to_out_inf
+            for gid in msg:
+                if gid in active:
+                    ready_ids.add(gid)
+            return False
+        return True
+
     async def handle_loop(self):
         self.recycle_event = asyncio.Event()
         asyncio.create_task(self.recycle_resource_loop())
@@ -1076,93 +1279,55 @@ class HttpServerManager(HttpRlManagerHelper, object):
             else:
                 asyncio.create_task(pd_handle_loop(self))
 
+        last_full_scan_ts = time.monotonic()
+        full_scan_interval = getattr(self, "_ready_id_full_scan_interval", 0.2)
+
         while True:
+            full_scan = False
+            ready_ids = set()
             try:
-                await asyncio.wait_for(self.zmq_recv_socket.recv_pyobj(), timeout=0.05)
+                msg = await asyncio.wait_for(self.zmq_recv_socket.recv_pyobj(), timeout=0.05)
             except asyncio.TimeoutError:
-                pass
+                full_scan = True
+            else:
+                full_scan = self._collect_ready_group_req_ids(msg, ready_ids)
+                if not full_scan:
+                    for _ in range(_MAX_ZMQ_DRAIN_MSGS - 1):
+                        try:
+                            extra = await self.zmq_recv_socket.recv_pyobj(zmq.NOBLOCK)
+                        except zmq.Again:
+                            break
+                        if self._collect_ready_group_req_ids(extra, ready_ids):
+                            full_scan = True
+                            break
+
+            now = time.monotonic()
+            if not full_scan and (now - last_full_scan_ts) >= full_scan_interval:
+                full_scan = True
 
             try:
-                for group_req_id_ in list(self.req_id_to_out_inf.keys()):
-                    req_status = self.req_id_to_out_inf.get(group_req_id_, None)
-                    if req_status is None:
-                        continue
+                if full_scan:
+                    target_ids = list(self.req_id_to_out_inf.keys())
+                    last_full_scan_ts = now
+                else:
+                    target_ids = list(ready_ids)
 
-                    token_list = []
-                    for req in req_status.group_req_objs.shm_req_objs:
-                        req_id = req.request_id
-                        stop_seqs = getattr(req.sample_params, "stop_sequences", None)
-                        has_stop_seqs = getattr(stop_seqs, "size", 0) > 0
-                        if req.out_tokens_queue.is_full() or not has_stop_seqs:
-                            read_token_count = LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
-                        else:
-                            read_token_count = 1
+                paced_stop_ids = []
+                for group_req_id_ in target_ids:
+                    if await self._drain_group_req_tokens(group_req_id_):
+                        paced_stop_ids.append(group_req_id_)
 
-                        for _ in range(read_token_count):
-                            if not req.out_tokens_queue.is_empty():
-                                text, src_index, special, count_output_tokens = req.out_tokens_queue.peek()
-                                token_logprob = float(req.shm_logprobs.arr["logprob"][src_index])
-                                req.cumlogprob += token_logprob
-                                metadata = {
-                                    "id": int(req.shm_prompt_ids.arr[src_index]),
-                                    "logprob": token_logprob,
-                                    "cumlogprob": float(req.cumlogprob) / count_output_tokens,
-                                    "special": special,
-                                    "count_output_tokens": count_output_tokens,
-                                    "prompt_cache_len": req.prompt_cache_len,
-                                    "cpu_prompt_cache_len": req.cpu_prompt_cache_len,
-                                    "disk_prompt_cache_len": req.disk_prompt_cache_len,
-                                    "mtp_accepted_token_num": req.mtp_accepted_token_num,
-                                    "mtp_verify_token_num": req.mtp_verify_token_num,
-                                    "mtp_verify_step_num": req.mtp_verify_step_num,
-                                }
-                                metadata["logprobs"] = req.get_output_logprobs_metadata(src_index, self.tokenizer)
-                                if self.args.use_reward_model:
-                                    metadata["score"] = float(req.reward_score)
-
-                                if req.finish_token_index != src_index:
-                                    finish_status = FinishStatus(FinishStatus.NO_FINISH)
-                                else:
-                                    finish_status = FinishStatus(req.finish_status.status)
-
-                                    await req.merge_final_token_metadata(
-                                        metadata,
-                                        self.tokenizer,
-                                        enable_return_routed_experts=self.args.enable_return_routed_experts,
-                                    )
-
-                                    # mark_simulated_finished 追加的 EOS 只负责唤醒 Detoken/HTTP wait。
-                                    # 对外将它转换成无 token 的 finish marker，VERL 会按 id=None
-                                    # 跳过 token/logprob，同时仍可读取 finish status 和路由信息。
-                                    if finish_status.status == FinishStatus.FINISHED_ABORTED:
-                                        text = ""
-                                        metadata["id"] = None
-                                        metadata["logprob"] = None
-                                        metadata["logprobs"] = {}
-
-                                if (
-                                    req.sample_params.output_top_logprobs > 0
-                                    and not finish_status.is_error_finished()
-                                    and not finish_status.is_finished_pd_decode_capacity()
-                                ):
-                                    token_ids, logprobs = req.output_topk_logprobs_row(
-                                        output_index=count_output_tokens - 1
-                                    )
-                                    metadata["output_top_logprobs"] = [
-                                        (int(token_id), float(score))
-                                        for token_id, score in zip(token_ids, logprobs)
-                                        if token_id >= 0
-                                    ]
-
-                                req.out_tokens_queue.pop_no_ret()
-                                token_list.append((req_id, text, metadata, finish_status))
-                            else:
-                                break
-
-                    if token_list:
-                        async with req_status.lock:
-                            req_status.out_token_info_list.extend(token_list)
-                            req_status.event.set()
+                # Give waiting consumer coroutines an event-loop turn between paced stop-sequence reads
+                # so stop-match abort can fire before subsequent queued tokens are popped.
+                remaining_turns = LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
+                while paced_stop_ids and remaining_turns > 0:
+                    remaining_turns -= 1
+                    await asyncio.sleep(0)
+                    next_paced = []
+                    for group_req_id_ in paced_stop_ids:
+                        if await self._drain_group_req_tokens(group_req_id_):
+                            next_paced.append(group_req_id_)
+                    paced_stop_ids = next_paced
             except BaseException as e:
                 logger.exception(str(e))
                 raise e

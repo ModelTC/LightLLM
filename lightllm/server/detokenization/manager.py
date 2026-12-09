@@ -101,6 +101,8 @@ class DeTokenizationManager:
         decode_start = time.perf_counter()
         total_decoded_tokens = 0
         queue_depth = 0
+        ready_group_req_ids = set()
+        stop_seq_group_wakeups: Dict[int, int] = {}
         for decode_req in self.req_id_to_out.values():
             decoded_count = 0
             if decode_req.need_detoken():
@@ -125,19 +127,28 @@ class DeTokenizationManager:
                 if decoded_count >= max_tokens_per_req:
                     break
 
-            if decoded_count > 1:
-                stop_seqs = getattr(decode_req.req.sample_params, "stop_sequences", None)
-                if getattr(stop_seqs, "size", 0) > 0:
-                    max_stop_seq_wakeups = max(max_stop_seq_wakeups, decoded_count)
+            if decoded_count > 0:
+                group_req_id = int(decode_req.req.group_req_id)
+                ready_group_req_ids.add(group_req_id)
+                if decoded_count > 1:
+                    stop_seqs = getattr(decode_req.req.sample_params, "stop_sequences", None)
+                    if getattr(stop_seqs, "size", 0) > 0:
+                        prev_wakeups = stop_seq_group_wakeups.get(group_req_id, 1)
+                        if decoded_count > prev_wakeups:
+                            stop_seq_group_wakeups[group_req_id] = decoded_count
+                        max_stop_seq_wakeups = max(max_stop_seq_wakeups, decoded_count)
 
             if decode_req.need_detoken():
                 if not decode_req.out_queue_is_full():
                     exist_need_detoken = True
 
-        # 通知 httpserver 进程
+        # 通知 httpserver 进程：仅携带本批产生新 token 的 group_req_id，避免 O(N) 全表扫描。
         if exist_decode:
-            for _ in range(max_stop_seq_wakeups):
-                self.pub_to_httpserver.send_pyobj(None, protocol=pickle.HIGHEST_PROTOCOL)
+            self.pub_to_httpserver.send_pyobj(tuple(ready_group_req_ids), protocol=pickle.HIGHEST_PROTOCOL)
+            for step in range(2, max_stop_seq_wakeups + 1):
+                followup_ids = tuple(gid for gid, count in stop_seq_group_wakeups.items() if count >= step)
+                if followup_ids:
+                    self.pub_to_httpserver.send_pyobj(followup_ids, protocol=pickle.HIGHEST_PROTOCOL)
         self._last_decode_ms = (time.perf_counter() - decode_start) * 1000.0
         self._last_decoded_tokens = total_decoded_tokens
         self._last_queue_depth = queue_depth

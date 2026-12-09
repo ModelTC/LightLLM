@@ -18,6 +18,7 @@ from .deepgemm import (
     get_mk_alignment_for_contiguous_layout,
     set_mk_alignment_for_contiguous_layout,
     use_full_deepgemm_sms,
+    use_overlap_deepgemm_sms,
 )
 from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
 from .humming import get_ep_expert_alignment
@@ -43,5 +44,6 @@ __all__ = [
     "quantize_fused_experts_input",
     "set_mk_alignment_for_contiguous_layout",
     "use_full_deepgemm_sms",
+    "use_overlap_deepgemm_sms",
     "use_sm100_mega_moe",
 ]

@@ -24,6 +24,7 @@ from .deepgemm import (
     decode_masked_group_gemm,
     get_mk_alignment_for_contiguous_layout,
     use_full_deepgemm_sms,
+    use_overlap_deepgemm_sms,
 )
 from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
 from .humming import get_ep_expert_alignment, make_humming_prefill_experts
@@ -316,11 +317,12 @@ def _combine_with_optional_shared_expert(
 
         previous_event = ElasticBuffer.capture()
         allocate_on_comm_stream = True
+    ep_sms = get_ep_num_sms(overlap_with_compute=overlap)
     combined_x, _, event = buffer.combine(
         expert_output,
         handle,
         topk_weights=None,
-        num_sms=get_ep_num_sms(overlap_with_compute=overlap),
+        num_sms=ep_sms,
         previous_event=previous_event,
         async_with_compute_stream=overlap,
         allocate_on_comm_stream=allocate_on_comm_stream,
@@ -330,7 +332,8 @@ def _combine_with_optional_shared_expert(
         # 引用归零时分配器才会等这条流上已经排队的 kernel 结束。
         combined_x.record_stream(torch.cuda.current_stream())
     if overlap:
-        shared = shared_expert_func()
+        with use_overlap_deepgemm_sms(expert_output.device, ep_sms, enabled=True):
+            shared = shared_expert_func()
         event.current_stream_wait()
         combined_x.add_(shared)
     return combined_x

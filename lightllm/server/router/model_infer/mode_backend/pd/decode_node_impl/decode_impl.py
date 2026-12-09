@@ -8,6 +8,7 @@ from lightllm.server.router.model_infer.mode_backend.chunked_prefill.impl import
 from typing import List, Tuple
 from lightllm.server.router.model_infer.infer_batch import g_infer_context, InferReq
 from lightllm.server.core.objs import FinishStatus
+from lightllm.server.core.objs.req import should_skip_decode_hybrid_prefix_cache
 from lightllm.utils.dist_utils import get_global_rank
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.device_utils import kv_trans_use_p2p
@@ -38,7 +39,11 @@ class PDDecodeNode(ChunkedPrefillBackend):
             dp_rank_in_node = self.dp_rank_in_node
             reqs = [req for req in reqs if req[3] == dp_rank_in_node]
 
-        uninit_reqs = g_infer_context.add_reqs(reqs, init_prefix_cache=True)
+        init_prefix_cache = not should_skip_decode_hybrid_prefix_cache(
+            self.args,
+            g_infer_context.is_hybrid_att_model,
+        )
+        uninit_reqs = g_infer_context.add_reqs(reqs, init_prefix_cache=init_prefix_cache)
         # 匹配radix cache，并更新一些资源的管理。
         req_ids = [e[0] for e in reqs]
         if self.args.enable_cpu_cache:

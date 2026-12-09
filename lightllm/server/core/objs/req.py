@@ -2,6 +2,8 @@ import os
 import math
 import ctypes
 import asyncio
+import hashlib
+from contextlib import contextmanager
 import numpy as np
 import time
 from .sampling_params import SamplingParams
@@ -12,13 +14,25 @@ from lightllm.server.httpserver.req_id_generator_server import convert_sub_id_to
 from lightllm.utils.envs_utils import get_env_start_args, cpu_cache_need_store_bounded_state
 from lightllm.utils.config_utils import is_hybrid_att_model
 from lightllm.utils.kv_cache_utils import compute_token_list_hash
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.shm_utils import create_or_link_shm
 from .logprob_utils import logprob_info
 from .token_metadata import ReqFinalTokenMetadata
 
 logger = init_logger(__name__)
+
+
+def should_skip_decode_hybrid_prefix_cache(args, is_hybrid: bool) -> bool:
+    """Return True when hybrid PD Decode should bypass GPU radix hashing/matching and receive full prefix."""
+    if getattr(args, "run_mode", None) != "decode" or not is_hybrid or getattr(args, "enable_cpu_cache", False):
+        return False
+    return os.getenv("LIGHTLLM_DECODE_SKIP_HYBRID_PREFIX_CACHE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 class FinishStatus(ctypes.Structure):
@@ -152,6 +166,9 @@ class Req(ctypes.Structure):
         ("token_hash_page_len_list", TokenPageLenList),
         # 用于保存查找匹配到的可以被复用的cpu cache 页面信息。
         ("cpu_cache_match_page_indexes", CpuCachePageList),
+        # HTTP 侧发布编译后语法时写入的摘要描述符，推理侧命中缓存时无需打开或拷贝共享内存。
+        ("compiled_grammar_byte_len", ctypes.c_int64),
+        ("compiled_grammar_digest", ctypes.c_ubyte * 16),
     ]
 
     def get_str(self):
@@ -209,13 +226,19 @@ class Req(ctypes.Structure):
         self.mtp_verify_token_num = 0
         self.mtp_verify_step_num = 0
         self._mtp_step = get_env_start_args().mtp_step
+        self.compiled_grammar_byte_len = 0
+        ctypes.memset(self.compiled_grammar_digest, 0, 16)
 
         self.post_init()
 
         args = get_env_start_args()
         is_hybrid = is_hybrid_att_model(args.model_dir)
         if is_hybrid:
-            self._fill_hybrid_token_hash()
+            if should_skip_decode_hybrid_prefix_cache(args, is_hybrid):
+                self.hybrid_token_hash_list = TokenHashList()
+                self.hybrid_token_hash_list.clear()
+            else:
+                self._fill_hybrid_token_hash()
         if args.enable_cpu_cache:
             if is_hybrid and cpu_cache_need_store_bounded_state(args):
                 cpu_cache_hash_list, cpu_cache_page_len_list = self._calcu_hybrid_cpu_cache_page_len_list()
@@ -285,28 +308,73 @@ class Req(ctypes.Structure):
         self.hybrid_token_hash_list.fill(hash_values)
         return
 
-    def set_compiled_grammar(self, payload: bytes) -> None:
+    def set_compiled_grammar(self, payload: bytes, digest: Optional[bytes] = None) -> None:
         """在请求转发 Router 前，将 HTTP 侧编译好的语法写入当前请求槽的共享内存。"""
         if not payload:
+            self.compiled_grammar_byte_len = 0
+            ctypes.memset(self.compiled_grammar_digest, 0, 16)
             return
+        payload_len = len(payload)
+        if digest is None:
+            digest = hashlib.blake2b(payload, digest_size=16).digest()
+        elif len(digest) != 16:
+            raise ValueError(f"compiled grammar digest must be 16 bytes, got {len(digest)}")
         # 共享内存按请求槽复用，只在旧请求释放该槽后重建。
-        # 按编译结果的实际长度创建内存块，读取侧直接使用块长度，无需在 Req 中另存长度字段。
-        shm = create_or_link_shm(f"shm_grammar_{self.index_in_shm_mem}", len(payload), force_mode="create")
+        # 通过 numpy.copyto 写入共享内存可释放 GIL，避免 100-300MB 语法拷贝阻塞事件循环。
+        shm = create_or_link_shm(f"shm_grammar_{self.index_in_shm_mem}", payload_len, force_mode="create")
+        dst = None
+        src = None
         try:
-            shm.buf[: len(payload)] = payload
+            dst = np.frombuffer(shm.buf, dtype=np.uint8, count=payload_len)
+            src = np.frombuffer(payload, dtype=np.uint8, count=payload_len)
+            np.copyto(dst, src)
         finally:
+            del dst, src
+            shm.close()
+        # 共享内存写入完成后再发布描述符，确保推理侧看到有效长度时数据已就绪。
+        ctypes.memmove(self.compiled_grammar_digest, digest, 16)
+        self.compiled_grammar_byte_len = payload_len
+
+    def get_compiled_grammar_key(self) -> Optional[Tuple[int, bytes]]:
+        """返回已发布编译语法的 (byte_len, blake2b-128) 描述符；无约束或未发布时返回 None。"""
+        if not self.sample_params.constraint_out_params.has_grammar_constraint():
+            return None
+        byte_len = int(self.compiled_grammar_byte_len)
+        if byte_len <= 0:
+            return None
+        return (byte_len, bytes(self.compiled_grammar_digest))
+
+    @contextmanager
+    def open_compiled_grammar_buffer(self):
+        """以零拷贝 memoryview 视图打开当前请求槽的编译语法共享内存。"""
+        if not self.sample_params.constraint_out_params.has_grammar_constraint():
+            yield None
+            return
+        expected_len = int(self.compiled_grammar_byte_len)
+        shm = create_or_link_shm(f"shm_grammar_{self.index_in_shm_mem}", -1, force_mode="link")
+        mv = None
+        try:
+            if expected_len > 0:
+                if len(shm.buf) < expected_len:
+                    raise ValueError(
+                        f"Compiled grammar shm_grammar_{self.index_in_shm_mem} length {len(shm.buf)} "
+                        f"< expected {expected_len}"
+                    )
+                mv = memoryview(shm.buf)[:expected_len]
+            else:
+                mv = memoryview(shm.buf)
+            yield mv
+        finally:
+            if mv is not None:
+                mv.release()
             shm.close()
 
     def get_compiled_grammar(self) -> Optional[bytes]:
         # 无语法约束的请求（包括仅有思考预算）跳过读取，避免误读旧请求留下的语法。
-        if not self.sample_params.constraint_out_params.has_grammar_constraint():
-            return None
-        # 只连接写入侧已发布的内存块，读取整个块即可取得完整编译结果。
-        shm = create_or_link_shm(f"shm_grammar_{self.index_in_shm_mem}", -1, force_mode="link")
-        try:
-            return bytes(shm.buf)
-        finally:
-            shm.close()
+        with self.open_compiled_grammar_buffer() as mv:
+            if mv is None:
+                return None
+            return bytes(mv)
 
     def create_prompt_ids_shm_array(self):
         name = f"shm_prompts_{self.index_in_shm_mem}"
