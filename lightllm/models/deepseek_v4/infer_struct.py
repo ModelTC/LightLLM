@@ -116,16 +116,15 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         pos = self.position_ids
         tables = []
         if sliding_rope is not None:
-            tables.extend((sliding_rope.cos_cached, sliding_rope.sin_cached))
+            tables += [sliding_rope.cos_cached, sliding_rope.sin_cached]
         if compress_rope is not None:
-            tables.extend((compress_rope.cos_cached, compress_rope.sin_cached))
-        gathered = gather_rope_tables(pos, tuple(tables)) if tables else ()
-        idx = 0
-        if sliding_rope is not None:
-            self.position_cos_sliding, self.position_sin_sliding = gathered[idx], gathered[idx + 1]
-            idx += 2
-        if compress_rope is not None:
-            self.position_cos_compress, self.position_sin_compress = gathered[idx], gathered[idx + 1]
+            tables += [compress_rope.cos_cached, compress_rope.sin_cached]
+        if tables:
+            gathered = iter(gather_rope_tables(pos, tuple(tables)))
+            if sliding_rope is not None:
+                self.position_cos_sliding, self.position_sin_sliding = next(gathered), next(gathered)
+            if compress_rope is not None:
+                self.position_cos_compress, self.position_sin_compress = next(gathered), next(gathered)
         # Per-token request id (decode: one token per req; prefill: ragged -> repeat by q-len).
         # Layer-independent; the swa kernel + build_metadata's c4/c128 readers all reuse it.
         if self.is_prefill:

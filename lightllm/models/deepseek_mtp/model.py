@@ -24,7 +24,7 @@ class Deepseek3MTPModel(Deepseek2TpPartModel):
         return
 
     def _init_custom(self):
-        # Skip the target's model-wide setup (e.g. the DeepEP group); RoPE is shared via _init_rope.
+        # Skip the target's model-wide setup (e.g. the DeepEP group).
         return
 
     def _init_weights(self, start_layer_index=None):

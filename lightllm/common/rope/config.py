@@ -39,15 +39,18 @@ class RopeConfig:
         if config.get("use_dynamic_ntk", False) and config.get("use_logn_attn", False):
             scaling_type = "ntk_alpha_set"
         else:
-            scaling_type = params.get("rope_type", params.get("type", "default"))
+            scaling_type = params.get("rope_type") or params.get("type") or "default"
             if scaling_type == "su":
                 scaling_type = "longrope"
             elif scaling_type == "mrope":
                 scaling_type = "default"
 
-        base = float(params.get("rope_theta", config.get("rope_theta", config.get("rotary_emb_base", 10000.0))))
+        base = float(params.get("rope_theta") or config.get("rope_theta") or config.get("rotary_emb_base") or 10000.0)
 
-        partial = float(params.get("partial_rotary_factor", config.get("partial_rotary_factor", 1.0)))
+        raw_partial = params.get("partial_rotary_factor")
+        if raw_partial is None:
+            raw_partial = config.get("partial_rotary_factor")
+        partial = float(1.0 if raw_partial is None else raw_partial)
         rotary_dim = head_dim if scaling_type == "proportional" else int(partial * head_dim)
         default_factor = 8.0 if scaling_type == "llama3" else 1.0
         raw_factor = params.get("factor")

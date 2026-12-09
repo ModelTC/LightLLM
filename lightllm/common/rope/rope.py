@@ -99,38 +99,33 @@ _table_cache: Dict[Tuple[Any, ...], Tuple[torch.Tensor, torch.Tensor, Optional[t
 
 
 def get_rope(
-    config: Union[RopeConfig, Mapping[str, Any]],
+    config: Mapping[str, Any],
     *,
+    head_dim: int,
+    max_position: int,
     dtype: torch.dtype,
     device: Union[str, torch.device] = "cuda",
     rope_cls: Type[Rope] = Rope,
-    head_dim: Optional[int] = None,
-    max_position: Optional[int] = None,
     layer_type: Optional[str] = None,
     ntk_alpha: Optional[float] = None,
     is_neox_style: bool = True,
     mrope_interleaved: Optional[bool] = None,
     default_mrope_section: Optional[Tuple[int, ...]] = None,
 ) -> Rope:
-    if isinstance(config, RopeConfig):
-        rope_cfg = config
-    else:
-        if head_dim is None or max_position is None:
-            raise ValueError("head_dim and max_position are required when building from an HF config dict")
-        if ntk_alpha is None:
-            from lightllm.utils.envs_utils import get_rope_ntk_alpha
+    if ntk_alpha is None:
+        from lightllm.utils.envs_utils import get_rope_ntk_alpha
 
-            ntk_alpha = get_rope_ntk_alpha()
-        rope_cfg = RopeConfig.from_hf_config(
-            config,
-            head_dim=head_dim,
-            max_position=max_position,
-            layer_type=layer_type,
-            ntk_alpha=ntk_alpha,
-            is_neox_style=is_neox_style,
-            mrope_interleaved=mrope_interleaved,
-            default_mrope_section=default_mrope_section,
-        )
+        ntk_alpha = get_rope_ntk_alpha()
+    rope_cfg = RopeConfig.from_hf_config(
+        config,
+        head_dim=head_dim,
+        max_position=max_position,
+        layer_type=layer_type,
+        ntk_alpha=ntk_alpha,
+        is_neox_style=is_neox_style,
+        mrope_interleaved=mrope_interleaved,
+        default_mrope_section=default_mrope_section,
+    )
 
     key = (rope_cfg.table_key(), dtype, str(torch.device(device)))
     if key not in _table_cache:
