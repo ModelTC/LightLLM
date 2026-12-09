@@ -99,9 +99,11 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             microbatch_index=infer_state.microbatch_index,
         )
         if not prefill and out is None:
-            z = inputs.z
+            config = backend.att_config
             out = self.alloc_tensor(
-                (z.shape[0], self.tp_linear_num_v_heads, self.linear_head_v_dim), dtype=z.dtype, device=z.device
+                (inputs.z.shape[0], config.num_v_heads, config.v_head_dim),
+                dtype=inputs.z.dtype,
+                device=inputs.z.device,
             )
         return backend.forward(
             infer_state,
@@ -264,12 +266,17 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         pre_capture_graph = infer_state.prefill_cuda_graph_get_current_capture_graph()
         pre_capture_graph.__exit__(None, None, None)
 
-        # _gdn_prefill_kernel returns the pre-projection value stream. Its
-        # logical size is num_tokens * local value heads * value head dim.
-        # We avoid a dry-run because FlashQLA may do host-side syncs while
-        # preparing varlen chunk metadata, which is illegal during capture.
+        # Prefill GDN 的输出是 [tokens, num_v_heads, v_head_dim]。
+        # 不先空跑 kernel：FlashQLA 准备 varlen 元数据时会在 host 上同步，capture 期间不能这样做。
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase="prefill",
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
+        config = backend.att_config
         num_tokens = mixed_qkvzba.shape[0]
-        o_shape = (num_tokens, self.tp_linear_num_v_heads, self.linear_head_v_dim)
+        o_shape = (num_tokens, config.num_v_heads, config.v_head_dim)
         o_dtype = mixed_qkvzba.dtype
         o_device = mixed_qkvzba.device
 
@@ -285,10 +292,12 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             self._gdn_attention(inputs, new_infer_state, prefill=True, out=_o)
 
         infer_state.prefill_cuda_graph_add_cpu_runnning_func(func=gdn_prefill_func, after_graph=pre_capture_graph)
-        # The gate is a slice of the captured projection, which replays refill.
-        z = mixed_qkvzba[:, 2 * self.tp_linear_key_dim + self.tp_linear_num_v_heads * self.linear_head_v_dim :]
-        z = z[:, : self.tp_linear_num_v_heads * self.linear_head_v_dim]
-        return o, z.view(-1, self.tp_linear_num_v_heads, self.linear_head_v_dim)
+        # 前一段 graph 回放会写进这块投影。z 跟在 q、k、v 后面。
+        key_dim = config.num_k_heads * config.k_head_dim
+        value_dim = config.num_v_heads * config.v_head_dim
+        z_start = 2 * key_dim + value_dim
+        z = mixed_qkvzba[:, z_start : z_start + value_dim]
+        return o, z.view(-1, config.num_v_heads, config.v_head_dim)
 
     def context_attention_forward(
         self,
