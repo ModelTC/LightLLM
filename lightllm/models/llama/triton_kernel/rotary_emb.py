@@ -52,7 +52,8 @@ def _rotary_kernel(
         + dim_range1[None, None, :] * stride_qd
     )
 
-    off_dimcos_sin = cur_seq_range[:, None, None] * stride_cosbs + dim_range0[None, None, :] * stride_cosd
+    off_dimcos = cur_seq_range[:, None, None] * stride_cosbs + dim_range0[None, None, :] * stride_cosd
+    off_dimsin = cur_seq_range[:, None, None] * stride_sinbs + dim_range0[None, None, :] * stride_sind
 
     q0 = tl.load(
         Q + off_q0,
@@ -65,8 +66,8 @@ def _rotary_kernel(
         other=0.0,
     )
 
-    cos = tl.load(Cos + off_dimcos_sin, mask=cos_sin_mask, other=0.0)
-    sin = tl.load(Sin + off_dimcos_sin, mask=cos_sin_mask, other=0.0)
+    cos = tl.load(Cos + off_dimcos, mask=cos_sin_mask, other=0.0)
+    sin = tl.load(Sin + off_dimsin, mask=cos_sin_mask, other=0.0)
 
     out0 = q0 * cos - q1 * sin
     out1 = q0 * sin + q1 * cos
@@ -87,8 +88,6 @@ def _rotary_kernel(
             + dim_range1[None, None, :] * stride_kd
         )
 
-        off_dimcos_sin = cur_seq_range[:, None, None] * stride_cosbs + dim_range0[None, None, :] * stride_cosd
-
         k0 = tl.load(
             K + off_k0,
             mask=k_mask,
@@ -99,8 +98,8 @@ def _rotary_kernel(
             mask=k_mask,
             other=0.0,
         )
-        cos = tl.load(Cos + off_dimcos_sin, mask=cos_sin_mask, other=0.0)
-        sin = tl.load(Sin + off_dimcos_sin, mask=cos_sin_mask, other=0.0)
+        cos = tl.load(Cos + off_dimcos, mask=cos_sin_mask, other=0.0)
+        sin = tl.load(Sin + off_dimsin, mask=cos_sin_mask, other=0.0)
 
         out_k0 = k0 * cos - k1 * sin
         out_k1 = k0 * sin + k1 * cos

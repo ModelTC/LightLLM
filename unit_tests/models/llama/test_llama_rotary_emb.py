@@ -52,6 +52,7 @@ def _assert_result(storage, before, result, expected, rotary_dim, strided):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("strided_sin", [False, True], ids=["contiguous_sin", "strided_sin"])
 @pytest.mark.parametrize(
     "head_dim,partial_rotary_factor",
     [
@@ -66,7 +67,9 @@ def _assert_result(storage, before, result, expected, rotary_dim, strided):
     "tokens,q_heads,k_heads,strided",
     [(1, 32, 8, False), (17, 5, 3, True), (17, 5, None, True)],
 )
-def test_rotary_matches_reference(dtype, head_dim, partial_rotary_factor, tokens, q_heads, k_heads, strided):
+def test_rotary_matches_reference(
+    dtype, strided_sin, head_dim, partial_rotary_factor, tokens, q_heads, k_heads, strided
+):
     torch.manual_seed(42)
     rotary_dim = int(head_dim * partial_rotary_factor)
     q_storage, q = _make_input(tokens, q_heads, head_dim, dtype, strided)
@@ -75,6 +78,12 @@ def test_rotary_matches_reference(dtype, head_dim, partial_rotary_factor, tokens
     # Keep caches at their exact logical width so padded lanes need a load mask.
     angles = torch.randn(tokens, rotary_dim // 2, device="cuda", dtype=torch.float32)
     cos, sin = angles.cos().to(dtype), angles.sin().to(dtype)
+    if strided_sin:
+        # Keep cos contiguous while giving sin independent sequence and dimension strides.
+        sin_storage = torch.full((tokens, rotary_dim), float("nan"), device="cuda", dtype=dtype)
+        sin_storage[:, ::2] = sin
+        sin = sin_storage[:, ::2]
+        assert cos.is_contiguous() and sin.stride() != cos.stride()
     q_expected = _reference(q, cos, sin, rotary_dim)
 
     k = None
