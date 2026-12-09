@@ -21,6 +21,48 @@ from lightllm.utils.process_check import start_parent_check_thread
 logger = init_logger(__name__)
 app = FastAPI()
 
+_CONFIG_SERVER_HEALTH_PATHS = frozenset({"/liveness", "/readiness", "/health", "/healthz"})
+_MAX_TCP_STORE_WORLD_SIZE = 4096
+
+
+class _ConfigServerAuthMiddleware:
+    """Enforce PD control-plane auth across all non-health config_server routes."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if scope_type == "http" and path in _CONFIG_SERVER_HEALTH_PATHS:
+            await self.app(scope, receive, send)
+            return
+        if is_pd_control_authorized(scope.get("headers")):
+            await self.app(scope, receive, send)
+            return
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 1008, "reason": "Unauthorized"})
+            return
+        body = b'{"error":"Unauthorized"}'
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"www-authenticate", b"Bearer"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(_ConfigServerAuthMiddleware)
+
 registered_pd_master_objs: Dict[str, PD_Master_Obj] = {}
 registered_visual_server_objs: Dict[str, VIT_Obj] = {}
 registered_pd_master_obj_lock = Lock()
@@ -196,6 +238,16 @@ async def http_start_tcp_store_server(
     global global_store_port_to_process
     global global_store_port_to_client_states
     global global_store_port_lock
+
+    if not (1 <= tcp_store_port <= 65535):
+        return JSONResponse({"error": f"Invalid tcp_store_port: {tcp_store_port}"}, status_code=400)
+    if not (1 <= world_size <= _MAX_TCP_STORE_WORLD_SIZE):
+        return JSONResponse(
+            {"error": f"Invalid world_size: {world_size} (must be 1..{_MAX_TCP_STORE_WORLD_SIZE})"},
+            status_code=400,
+        )
+    if not (0 <= rank_id < world_size):
+        return JSONResponse({"error": f"Invalid rank_id: {rank_id} for world_size={world_size}"}, status_code=400)
 
     args = get_env_start_args()
 

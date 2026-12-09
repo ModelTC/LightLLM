@@ -18,6 +18,7 @@ from lightllm.utils.net_utils import get_hostname_ip, format_host_port
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 from lightllm.utils.pd_wire_codec import (
+    _HMAC_HEADER_LEN,
     get_pd_control_auth_headers,
     pd_wire_dumps,
     pd_wire_loads,
@@ -116,7 +117,7 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                 uri,
                 # Compression runs on the event loop and stalls heartbeats for large prompts.
                 compression=None,
-                max_size=get_lightllm_websocket_max_message_size(),
+                max_size=get_lightllm_websocket_max_message_size() + _HMAC_HEADER_LEN,
                 write_limit=PD_WEBSOCKET_WRITE_LIMIT,
                 max_queue=(2048 * 1024, 2048 * 1023),  # 关键修改
                 # 下方应用层心跳已负责存活检测，禁用协议层 keepalive，避免繁忙连接被误断。

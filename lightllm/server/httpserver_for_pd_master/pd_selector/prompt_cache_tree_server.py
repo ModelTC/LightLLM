@@ -256,7 +256,9 @@ class PromptCacheTreeState(rpyc.Service):
     @rpyc.exposed
     def invalidate_owner(self, prefill_node) -> bool:
         prefill_node = _unwrap_primitive(prefill_node)
-        return bool(self.prompt_cache_tree.invalidate_owner(prefill_node))
+        changed = bool(self.prompt_cache_tree.invalidate_owner(prefill_node))
+        self._maybe_schedule_drain()
+        return changed
 
 
 def _create_cycle_free_threaded_server(service, **kwargs):

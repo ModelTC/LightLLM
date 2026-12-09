@@ -1225,8 +1225,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             try:
                 for obj in objs:
                     if obj[0] == ObjType.TOKEN_PACKS:
-                        token_list, node_load_info = obj[1], obj[2]
-                        self.pd_manager.update_node_load_info(node_load_info)
+                        token_list = obj[1]
 
                         if len(token_list) <= 1:
                             for sub_req_id, text, metadata, finish_status in token_list:

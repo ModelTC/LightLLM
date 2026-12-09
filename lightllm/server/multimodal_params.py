@@ -130,7 +130,12 @@ class AudioItem:
                 logger.warning(f"audio length is too short, pad to {MIN_AUDIO_LEN}")
 
             self.audio_length = int(audio_values.shape[0])
-            self._preload_data = audio_values.tobytes()
+            pcm_bytes = audio_values.tobytes()
+            if byte_budget is not None:
+                pcm_delta = len(pcm_bytes) - len(audio_data)
+                if pcm_delta > 0:
+                    byte_budget.consume(pcm_delta)
+            self._preload_data = pcm_bytes
             return
 
         except ClientDisconnected as e:

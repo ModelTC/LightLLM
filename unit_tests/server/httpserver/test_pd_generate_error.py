@@ -322,7 +322,7 @@ def test_pd_master_first_token_dedup_preserves_terminal_status(terminal_status, 
                     agent_name="decode-agent",
                     agent_metadata=b"meta",
                     num_pages=1,
-                    page_reg_desc=b"desc",
+                    page_reg_desc=pickle.dumps({"memory": b"desc", "pd_page_kind_payload_bytes": {"kv": 16}}),
                     request_id=123,
                     ready_kv_len=0,
                 )

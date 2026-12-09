@@ -120,7 +120,8 @@ class ProxyVisualManager(VisualManager):
             return self.id_to_rpyc_conn[id]
 
     def run_task(self, conn: rpyc.Connection, images: List[ImageItem]):
-        event = threading.Event()
+        from lightllm.utils.pd_wire_codec import pd_wire_dumps
+
         # 避免修改原始的 image 对象，主要是为了避免在后续的流程中出现问题，因为后续的流程可能会对 image 对象进行访问，
         # 尤其是一些 cache 的逻辑，如果直接修改了原始的 image 对象，可能会导致一些不可预期的问题。
         images = copy.deepcopy(images)
@@ -130,8 +131,10 @@ class ProxyVisualManager(VisualManager):
         if self.args.detail_log:
             start = time.time()
             logger.info(f"Start to remote infer images {[image.md5 for image in images]}")
-        conn.root.remote_infer_images(images, event)
-        event.wait(timeout=600)
+        payload = pd_wire_dumps(images)
+        fut = rpyc.async_(conn.root.remote_infer_images)(payload)
+        fut.wait(timeout=600)
+        _ = fut.value
         if self.args.detail_log:
             logger.info(
                 f"Remote infer images done for images {[image.md5 for image in images]}"
@@ -171,9 +174,9 @@ class ProxyVisualManager(VisualManager):
                             if node_id not in self.id_to_rpyc_conn:
 
                                 def _connect():
-                                    from .objs import rpyc_config
+                                    from .objs import connect_visual_rpyc
 
-                                    conn = rpyc.connect(vit_obj.host_ip, vit_obj.port, config=rpyc_config)
+                                    conn = connect_visual_rpyc(vit_obj.host_ip, vit_obj.port, self.args)
                                     conn._channel.stream.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                                     serve_interval = max(
                                         0.001, float(os.getenv("LIGHTLLM_VISUAL_BG_SERVE_INTERVAL", "0.05"))

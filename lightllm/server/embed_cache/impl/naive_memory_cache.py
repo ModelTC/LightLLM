@@ -82,7 +82,11 @@ class InMemoryCache:
                             f"{self.args.config_server_host}:{get_shm_port_args().config_server_port}"
                         )
                         url = f"http://{config_server_ip_port}/allocate_global_unique_multimodal_id_range"
-                        response = requests.get(url)
+                        from lightllm.utils.pd_wire_codec import get_pd_control_auth_headers
+
+                        auth_headers = get_pd_control_auth_headers(self.args)
+                        req_kwargs = {"headers": auth_headers} if auth_headers else {}
+                        response = requests.get(url, **req_kwargs)
                         if response.status_code == 200:
                             id_range = response.json()
                             logger.info(f"get new multimodal id range {id_range}")

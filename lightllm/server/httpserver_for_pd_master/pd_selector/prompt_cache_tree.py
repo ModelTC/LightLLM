@@ -10,15 +10,23 @@ from typing import Dict, Optional, Sequence, Tuple, Union
 
 from sortedcontainers import SortedDict
 
+try:
+    import xxhash as _xxhash
+
+    _xxh3_64_digest = _xxhash.xxh3_64_digest
+except ImportError:
+    _xxh3_64_digest = None
+
 _BLOCK_HASH_BYTES = 8
 _BLOCK_UNPACK_FMT_PREFIX = "<"
 
 
 def sample_prompt_key(prompt: str, sample_stride: int) -> bytes:
-    """Hash each ``sample_stride``-character block of ``prompt`` into an 8-byte BLAKE2b digest.
+    """Hash each ``sample_stride``-character block of ``prompt`` into an 8-byte digest.
 
-    Returns packed 8-byte digests (``len == ceil(len(prompt) / sample_stride) * 8``) so
-    fixed template headers or sparse periodic characters can never false-match distinct prompts.
+    Uses ``xxhash.xxh3_64_digest`` when installed (~4x faster on 512K-char prompts),
+    falling back to 64-bit BLAKE2b. Returns packed 8-byte digests so fixed template headers
+    or sparse periodic characters can never false-match distinct prompts.
     """
     if sample_stride < 1:
         raise ValueError(f"sample_stride must be >= 1, got {sample_stride}")
@@ -26,6 +34,15 @@ def sample_prompt_key(prompt: str, sample_stride: int) -> bytes:
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
     if not prompt:
         return b""
+    xxh3 = _xxh3_64_digest
+    if xxh3 is not None:
+        if prompt.isascii():
+            raw = memoryview(prompt.encode("ascii"))
+            return b"".join(xxh3(raw[i : i + sample_stride]) for i in range(0, len(raw), sample_stride))
+        return b"".join(
+            xxh3(prompt[i : i + sample_stride].encode("utf-8", "surrogatepass"))
+            for i in range(0, len(prompt), sample_stride)
+        )
     blake2b = hashlib.blake2b
     if prompt.isascii():
         raw = memoryview(prompt.encode("ascii"))
@@ -215,12 +232,12 @@ class PromptCacheTree:
                 self.root = _PromptCacheNode()
                 self._node_count = 0
                 self._pending_evict_target = None
-                self._leaf_lru.clear()
-                self._owner_to_bit.clear()
-                self._bit_to_owner.clear()
+                self._leaf_lru = SortedDict()
+                self._owner_to_bit = {}
+                self._bit_to_owner = []
                 self._stale_owner_mask = 0
-                self._node_inflight.clear()
-                self._active_reserve_tokens.clear()
+                self._node_inflight = {}
+                self._active_reserve_tokens = set()
                 self._detached_dispose_stack.append(old_root)
                 return True
             return True
@@ -811,17 +828,24 @@ class PromptCacheTree:
             return removed
 
     def _drain_detached_roots_locked(self, max_nodes: Optional[int]) -> int:
+        """Incrementally break parent/children cycles on detached roots with strict O(max_nodes) work."""
         stack = self._detached_dispose_stack
         if not stack:
             return 0
         disposed = 0
         while stack and (max_nodes is None or disposed < max_nodes):
-            cur = stack.pop()
-            if cur.children:
-                stack.extend(cur.children.values())
-                cur.children.clear()
-            cur.parent = None
-            disposed += 1
+            cur = stack[-1]
+            children = cur.children
+            if children:
+                _, child = children.popitem()
+                child.parent = None
+                if child.children:
+                    stack.append(child)
+                disposed += 1
+            else:
+                stack.pop()
+                cur.parent = None
+                disposed += 1
         return disposed
 
     def has_pending_eviction(self) -> bool:

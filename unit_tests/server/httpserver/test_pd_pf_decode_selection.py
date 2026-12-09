@@ -101,7 +101,16 @@ def _make_nodes(mgr: HttpServerManagerForPDMaster, group_id: int, prompt_len: in
         sent["d"].append(msg)
         if msg[0] == ObjType.REQ:
             status = mgr.req_id_to_out_inf[group_id]
-            info = PDDecodeNodeInfo(2, 1, "decode", b"meta", 1, b"pages", group_id, 0)
+            info = PDDecodeNodeInfo(
+                2,
+                1,
+                "decode",
+                b"meta",
+                1,
+                pickle.dumps({"memory": b"pages", "pd_page_kind_payload_bytes": {"kv": 16}}),
+                group_id,
+                0,
+            )
             await mgr.update_req_status(PDUpKVStatus(group_id, 1, pickle.dumps(info)))
             status.out_token_info_list.extend(
                 [

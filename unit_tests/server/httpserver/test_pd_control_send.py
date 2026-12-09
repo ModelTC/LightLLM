@@ -73,7 +73,7 @@ def test_direct_requests_handshake_and_abort_preserve_int64_ids():
             agent_name="decode-agent",
             agent_metadata=b"meta",
             num_pages=1,
-            page_reg_desc=b"desc",
+            page_reg_desc=pickle.dumps({"memory": b"desc", "pd_page_kind_payload_bytes": {"kv": 16}}),
             request_id=123,
             ready_kv_len=len(ids) - 1,
         )

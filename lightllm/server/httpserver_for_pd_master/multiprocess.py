@@ -120,13 +120,19 @@ def _resolve_haproxy_health_api_key(args: StartArgs) -> str | None:
         resolved = os.getenv("LIGHTLLM_API_KEY", "").strip()
     if not resolved:
         return None
-    if any(ch in resolved for ch in ("\r", "\n", "\x00")):
-        raise ValueError("api_key must not contain control characters")
+    if any(ord(ch) < 32 or ord(ch) > 126 for ch in resolved):
+        raise ValueError("api_key must contain only printable ASCII characters for HAProxy config")
     return resolved
 
 
 def _escape_haproxy_quoted(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("#", "\\#")
+    """Escape a string for use inside HAProxy double-quoted string literals."""
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("#", "\\#")
+
+
+def _escape_haproxy_log_format(value: str) -> str:
+    """Escape a string for use inside HAProxy double-quoted log-format arguments (e.g. http-check send)."""
+    return _escape_haproxy_quoted(value).replace("%", "%%")
 
 
 def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state_path: Path) -> str:
@@ -222,15 +228,16 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
             else f"    default-server check inter {interval} fall 1 rise 1"
         )
         if health_api_key is not None:
-            escaped_key = _escape_haproxy_quoted(health_api_key)
+            escaped_acl_key = _escape_haproxy_quoted(health_api_key)
+            escaped_hdr_key = _escape_haproxy_log_format(health_api_key)
             check_lines = [
                 "    option httpchk",
-                f'    http-check send meth GET uri /{name} hdr Authorization "Bearer {escaped_key}"',
+                f'    http-check send meth GET uri /{name} hdr Authorization "Bearer {escaped_hdr_key}"',
                 "    http-check expect status 200",
             ]
             auth_guard_lines = [
-                f'    acl _health_auth_bearer req.hdr(Authorization) -m str "Bearer {escaped_key}"',
-                f'    acl _health_auth_xapikey req.hdr(X-Api-Key) -m str "{escaped_key}"',
+                f'    acl _health_auth_bearer req.hdr(Authorization) -m str "Bearer {escaped_acl_key}"',
+                f'    acl _health_auth_xapikey req.hdr(X-Api-Key) -m str "{escaped_acl_key}"',
                 (
                     "    http-request return status 401 content-type application/json "
                     f"hdr WWW-Authenticate Bearer string '{unauth_health_json}' "

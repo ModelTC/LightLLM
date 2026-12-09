@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import ipaddress
 import os
+import re
 import socket
 import time
 import base64
@@ -83,25 +84,22 @@ def get_lightllm_multimodal_max_concurrent_fetches() -> int:
     return val
 
 
+_URL_SCHEME_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
+
+
 def sanitize_fetch_error_message(exc: Exception) -> str:
-    """Format a fetch/decode exception without leaking signed URLs, query credentials, or raw payload bytes."""
+    """Format a fetch/decode exception without leaking URLs, userinfo, query credentials, or raw third-party text."""
     if isinstance(exc, httpx.HTTPStatusError):
         status_code = getattr(getattr(exc, "response", None), "status_code", "unknown")
         return f"HTTPStatusError: HTTP {status_code}"
     if isinstance(exc, httpx.HTTPError):
         return type(exc).__name__
+    if not isinstance(exc, ValueError):
+        return type(exc).__name__
     msg = str(exc)
     if not msg:
         return type(exc).__name__
-    # Strip any accidental query string fragments from embedded URLs.
-    if "://" in msg and "?" in msg:
-        parts = []
-        for token in msg.split():
-            if "://" in token and "?" in token:
-                parts.append(token.split("?", 1)[0] + "?<redacted>")
-            else:
-                parts.append(token)
-        msg = " ".join(parts)
+    msg = _URL_SCHEME_RE.sub("<redacted-url>", msg)
     return f"{type(exc).__name__}: {msg}"
 
 

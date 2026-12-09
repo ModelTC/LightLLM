@@ -4,24 +4,24 @@ from __future__ import annotations
 
 import array as _array_mod
 import ctypes
+import functools
 import hashlib
 import hmac
 import io
-import math
 import os
 import pickle
 from typing import Any, Dict, Optional, Set, Tuple
 
 import numpy as np
 
-from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.envs_utils import get_env_start_args, get_lightllm_websocket_max_message_size
 
 _HMAC_MAGIC = b"LPD1"
 _HMAC_LEN = 32
 _HMAC_HEADER_LEN = len(_HMAC_MAGIC) + _HMAC_LEN
 
-_DEFAULT_PD_WIRE_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB
 _MAX_NUMPY_NDIM = 8
+_DEFAULT_MAX_ALLOC_CALLS = 65536
 
 _ALLOWED_ARRAY_TYPECODES = frozenset({"b", "B", "h", "H", "i", "I", "l", "L", "q", "Q", "f", "d"})
 _ALLOWED_BUILTINS = frozenset({"set", "frozenset", "slice", "complex"})
@@ -43,7 +43,33 @@ def get_pd_wire_max_bytes() -> int:
                 return val
         except ValueError:
             pass
-    return _DEFAULT_PD_WIRE_MAX_BYTES
+    return get_lightllm_websocket_max_message_size()
+
+
+class _DecodeBudget:
+    """Per-frame cumulative decoded byte and allocation-call budget."""
+
+    __slots__ = ("max_bytes", "used_bytes", "max_allocs", "alloc_count")
+
+    def __init__(self, max_bytes: int, max_allocs: int = _DEFAULT_MAX_ALLOC_CALLS) -> None:
+        self.max_bytes = max_bytes
+        self.used_bytes = 0
+        self.max_allocs = max_allocs
+        self.alloc_count = 0
+
+    def charge(self, nbytes: int) -> None:
+        self.alloc_count += 1
+        if self.alloc_count > self.max_allocs:
+            raise pickle.UnpicklingError(
+                f"PD wire payload allocation count exceeds limit ({self.max_allocs})"
+            )
+        if nbytes < 0:
+            raise pickle.UnpicklingError("Negative allocation size in PD wire payload")
+        self.used_bytes += nbytes
+        if self.used_bytes > self.max_bytes:
+            raise pickle.UnpicklingError(
+                f"Cumulative decoded allocation ({self.used_bytes} bytes) exceeds PD wire limit ({self.max_bytes} bytes)"
+            )
 
 
 def _get_allowed_ctypes_classes() -> Tuple[type, ...]:
@@ -75,47 +101,49 @@ def _validate_shape_and_bytes(shape: Any, itemsize: int, max_bytes: int) -> int:
     return total_elems * itemsize
 
 
-def _safe_bytes_ctor(*args: Any) -> bytes:
-    max_bytes = get_pd_wire_max_bytes()
+def _safe_bytes_ctor(budget: _DecodeBudget, *args: Any) -> bytes:
     if len(args) == 0:
+        budget.charge(0)
         return b""
     if len(args) == 1:
         arg = args[0]
         if isinstance(arg, int):
-            if arg < 0 or arg > max_bytes:
-                raise pickle.UnpicklingError(f"bytes allocation ({arg}) exceeds PD wire byte budget ({max_bytes})")
+            if arg < 0 or arg > budget.max_bytes:
+                raise pickle.UnpicklingError(
+                    f"bytes allocation ({arg}) exceeds PD wire byte budget ({budget.max_bytes})"
+                )
+            budget.charge(arg)
             return bytes(arg)
         if isinstance(arg, (bytes, bytearray, memoryview)):
-            if len(arg) > max_bytes:
-                raise pickle.UnpicklingError("bytes payload exceeds PD wire byte budget")
+            budget.charge(len(arg))
             return bytes(arg)
         if isinstance(arg, (list, tuple)):
-            if len(arg) > max_bytes:
-                raise pickle.UnpicklingError("bytes sequence exceeds PD wire byte budget")
+            budget.charge(len(arg))
             return bytes(arg)
         raise pickle.UnpicklingError(f"Disallowed bytes constructor arg type: {type(arg).__name__}")
     if len(args) in (2, 3) and isinstance(args[0], str):
-        if len(args[0]) > max_bytes:
+        if len(args[0]) > budget.max_bytes:
             raise pickle.UnpicklingError("bytes string arg exceeds PD wire byte budget")
         out = bytes(*args)
-        if len(out) > max_bytes:
-            raise pickle.UnpicklingError("encoded bytes exceed PD wire byte budget")
+        budget.charge(len(out))
         return out
     raise pickle.UnpicklingError("Disallowed bytes constructor signature in PD wire payload")
 
 
-def _safe_ctypes_unpickle(typ: Any, state: Any) -> Any:
+def _safe_ctypes_unpickle(budget: _DecodeBudget, typ: Any, state: Any) -> Any:
     allowed = _get_allowed_ctypes_classes()
     if typ not in allowed or not issubclass(typ, ctypes.Structure):
         raise pickle.UnpicklingError(f"Disallowed ctypes target in PD wire payload: {typ!r}")
+    struct_size = ctypes.sizeof(typ)
     if (
         not isinstance(state, tuple)
         or len(state) != 2
         or not isinstance(state[0], dict)
         or not isinstance(state[1], (bytes, bytearray))
-        or len(state[1]) != ctypes.sizeof(typ)
+        or len(state[1]) != struct_size
     ):
         raise pickle.UnpicklingError("Malformed ctypes state in PD wire payload")
+    budget.charge(struct_size)
     import _ctypes
 
     obj = _ctypes._unpickle(typ, state)
@@ -134,29 +162,29 @@ def _safe_ctypes_unpickle(typ: Any, state: Any) -> Any:
     return obj
 
 
-def _safe_array_ctor(typecode: str, initializer: Any = b"") -> Any:
+def _safe_array_ctor(budget: _DecodeBudget, typecode: str, initializer: Any = b"") -> Any:
     if not isinstance(typecode, str) or typecode not in _ALLOWED_ARRAY_TYPECODES:
         raise pickle.UnpicklingError(f"Disallowed array typecode in PD wire payload: {typecode!r}")
-    max_bytes = get_pd_wire_max_bytes()
     itemsize = _array_mod.array(typecode).itemsize
     if isinstance(initializer, (bytes, bytearray, memoryview)):
-        if len(initializer) > max_bytes:
-            raise pickle.UnpicklingError("Array initializer exceeds PD wire byte budget")
+        budget.charge(len(initializer))
         return _array_mod.array(typecode, initializer)
     if isinstance(initializer, (list, tuple)):
-        if len(initializer) * itemsize > max_bytes:
-            raise pickle.UnpicklingError("Array initializer exceeds PD wire byte budget")
+        budget.charge(len(initializer) * itemsize)
         return _array_mod.array(typecode, initializer)
     raise pickle.UnpicklingError(f"Disallowed array initializer type in PD wire payload: {type(initializer).__name__}")
 
 
-def _safe_array_reconstructor(arraytype: Any, typecode: str, mformat_code: int, items: bytes) -> Any:
-    if arraytype not in (_array_mod.array, _safe_array_ctor):
+def _safe_array_reconstructor(
+    budget: _DecodeBudget, array_ctor_marker: Any, arraytype: Any, typecode: str, mformat_code: int, items: bytes
+) -> Any:
+    if arraytype not in (_array_mod.array, array_ctor_marker):
         raise pickle.UnpicklingError(f"Disallowed array type in PD wire payload: {arraytype!r}")
     if not isinstance(typecode, str) or typecode not in _ALLOWED_ARRAY_TYPECODES:
         raise pickle.UnpicklingError(f"Disallowed array typecode in PD wire payload: {typecode!r}")
-    if not isinstance(items, (bytes, bytearray)) or len(items) > get_pd_wire_max_bytes():
-        raise pickle.UnpicklingError("Array payload exceeds PD wire byte budget")
+    if not isinstance(items, (bytes, bytearray)):
+        raise pickle.UnpicklingError("Malformed array payload in PD wire payload")
+    budget.charge(len(items))
     return _array_mod._array_reconstructor(_array_mod.array, typecode, mformat_code, items)
 
 
@@ -168,6 +196,7 @@ def _safe_numpy_dtype(*args: Any, **kwargs: Any) -> np.dtype:
 
 
 def _safe_numpy_ndarray_ctor(
+    budget: _DecodeBudget,
     shape: Any,
     dtype: Any = float,
     buffer: Any = None,
@@ -178,40 +207,46 @@ def _safe_numpy_ndarray_ctor(
     dt = np.dtype(dtype)
     if dt.hasobject or dt.kind == "O":
         raise pickle.UnpicklingError(f"Disallowed numpy object dtype in PD wire payload: {dt!r}")
-    _validate_shape_and_bytes(shape, dt.itemsize, get_pd_wire_max_bytes())
+    nbytes = _validate_shape_and_bytes(shape, dt.itemsize, budget.max_bytes)
+    budget.charge(nbytes)
     return np.ndarray(shape, dtype=dt, buffer=buffer, offset=offset, strides=strides, order=order)
 
 
-def _safe_numpy_reconstruct(subtype: Any, shape: Any, dtype: Any) -> np.ndarray:
-    if subtype not in (np.ndarray, _safe_numpy_ndarray_ctor):
+def _safe_numpy_reconstruct(
+    budget: _DecodeBudget, ndarray_ctor_marker: Any, subtype: Any, shape: Any, dtype: Any
+) -> np.ndarray:
+    if subtype not in (np.ndarray, ndarray_ctor_marker):
         raise pickle.UnpicklingError(f"Disallowed numpy subtype in PD wire payload: {subtype!r}")
     dt = np.dtype(dtype)
     if dt.hasobject or dt.kind == "O":
         raise pickle.UnpicklingError(f"Disallowed numpy object dtype in PD wire payload: {dt!r}")
-    _validate_shape_and_bytes(shape, dt.itemsize, get_pd_wire_max_bytes())
+    nbytes = _validate_shape_and_bytes(shape, dt.itemsize, budget.max_bytes)
+    budget.charge(nbytes)
     return np.ndarray.__new__(np.ndarray, shape, dt)
 
 
-def _safe_numpy_scalar(dtype: Any, raw: Any) -> Any:
+def _safe_numpy_scalar(budget: _DecodeBudget, dtype: Any, raw: Any) -> Any:
     dt = np.dtype(dtype)
     if dt.hasobject or dt.kind == "O":
         raise pickle.UnpicklingError(f"Disallowed numpy object scalar dtype in PD wire payload: {dt!r}")
     if not isinstance(raw, (bytes, bytearray)) or len(raw) != dt.itemsize:
         raise pickle.UnpicklingError("Malformed numpy scalar payload in PD wire payload")
+    budget.charge(dt.itemsize)
     return np.frombuffer(raw, dtype=dt, count=1)[0]
 
 
-def _safe_numpy_frombuffer(buf: Any, dtype: Any, shape: Any, order: Any) -> np.ndarray:
+def _safe_numpy_frombuffer(budget: _DecodeBudget, buf: Any, dtype: Any, shape: Any, order: Any) -> np.ndarray:
     dt = np.dtype(dtype)
     if dt.hasobject or dt.kind == "O":
         raise pickle.UnpicklingError(f"Disallowed numpy object dtype in PD wire payload: {dt!r}")
     if not isinstance(buf, (bytes, bytearray, memoryview)):
         raise pickle.UnpicklingError(f"Disallowed numpy buffer type in PD wire payload: {type(buf).__name__}")
-    expected_bytes = _validate_shape_and_bytes(shape, dt.itemsize, get_pd_wire_max_bytes())
+    expected_bytes = _validate_shape_and_bytes(shape, dt.itemsize, budget.max_bytes)
     if len(buf) != expected_bytes:
         raise pickle.UnpicklingError(
             f"Numpy buffer length {len(buf)} does not match shape {shape!r} ({expected_bytes} bytes)"
         )
+    budget.charge(expected_bytes)
     return np.frombuffer(buf, dtype=dt).reshape(shape, order=order).copy()
 
 
@@ -256,6 +291,7 @@ def _validate_nested_transport_blob(
     *,
     field_name: str,
     allow_nccl_agent: bool,
+    allow_opaque_raw: bool,
     max_bytes: int,
 ) -> None:
     if not isinstance(blob, bytes):
@@ -265,15 +301,22 @@ def _validate_nested_transport_blob(
     if not blob:
         return
 
+    # Binary pickle protocol 2..5 streams always begin with 0x80 <proto>; reject malformed frames strictly.
+    looks_binary_pickle = len(blob) >= 2 and blob[0] == 0x80 and 2 <= blob[1] <= 5
+
     try:
         decoded = _RestrictedTransportMetaUnpickler(
             io.BytesIO(blob), allow_nccl_agent=allow_nccl_agent
         ).load()
     except _DisallowedNestedPickleError:
         raise
-    except Exception:
-        # Not a valid pickle stream (e.g., raw opaque NIXL C++ metadata bytes or test placeholder):
-        # Python's pickle.loads fails at the exact same opcode before invoking any global/callable.
+    except Exception as exc:
+        if not allow_opaque_raw or looks_binary_pickle:
+            raise pickle.UnpicklingError(
+                f"Malformed pickled payload in PDDecodeNodeInfo.{field_name}: {type(exc).__name__}"
+            ) from exc
+        # Opaque NIXL C++ binary agent_metadata is not a pickle stream; Python's pickle.loads
+        # fails at the exact same opcode before invoking any global/callable.
         return
 
     if allow_nccl_agent:
@@ -312,12 +355,14 @@ def _validate_decode_node_info(info: Any) -> None:
         info.agent_metadata,
         field_name="agent_metadata",
         allow_nccl_agent=True,
+        allow_opaque_raw=True,
         max_bytes=max_bytes,
     )
     _validate_nested_transport_blob(
         info.page_reg_desc,
         field_name="page_reg_desc",
         allow_nccl_agent=False,
+        allow_opaque_raw=False,
         max_bytes=max_bytes,
     )
 
@@ -340,24 +385,7 @@ def _validate_nested_pd_objects(obj: Any, *, depth: int = 0) -> None:
             if len(trans_params) > max_bytes:
                 raise pickle.UnpicklingError("PDUpKVStatus.pd_kv_trans_params exceeds byte limit")
             if trans_params:
-                try:
-                    inner = _RestrictedPDUnpickler(io.BytesIO(trans_params)).load()
-                except _DisallowedNestedPickleError:
-                    raise
-                except pickle.UnpicklingError as exc:
-                    if "Disallowed" in str(exc) or "Persistent IDs" in str(exc) or "exceeds" in str(exc):
-                        raise
-                    return
-                except Exception:
-                    return
-                if (
-                    type(inner).__module__ != "lightllm.server.pd_io_struct"
-                    or type(inner).__name__ != "PDDecodeNodeInfo"
-                ):
-                    raise pickle.UnpicklingError(
-                        f"Unexpected pickled type in PDUpKVStatus.pd_kv_trans_params: {type(inner).__name__}"
-                    )
-                _validate_decode_node_info(inner)
+                pd_wire_loads_decode_node_info(trans_params)
             return
     if isinstance(obj, (tuple, list)):
         for item in obj:
@@ -368,7 +396,7 @@ def _validate_nested_pd_objects(obj: Any, *, depth: int = 0) -> None:
 
 
 class _RestrictedPDUnpickler(pickle.Unpickler):
-    """Strict allowlisted unpickler permitting only PD control/data value types."""
+    """Strict allowlisted unpickler permitting only PD control/data value types with cumulative byte budget."""
 
     _DIRECT_ALLOWLIST: dict[Tuple[str, str], Tuple[str, str]] = {
         ("lightllm.server.pd_io_struct", "ObjType"): ("lightllm.server.pd_io_struct", "ObjType"),
@@ -406,32 +434,45 @@ class _RestrictedPDUnpickler(pickle.Unpickler):
         ),
     }
 
+    def __init__(self, file_obj: io.BytesIO, *, max_bytes: Optional[int] = None) -> None:
+        super().__init__(file_obj)
+        budget = _DecodeBudget(get_pd_wire_max_bytes() if max_bytes is None else max_bytes)
+        self._budget = budget
+        self._bytes_ctor = functools.partial(_safe_bytes_ctor, budget)
+        self._ctypes_unpickle = functools.partial(_safe_ctypes_unpickle, budget)
+        self._array_ctor = functools.partial(_safe_array_ctor, budget)
+        self._array_reconstructor = functools.partial(_safe_array_reconstructor, budget, self._array_ctor)
+        self._ndarray_ctor = functools.partial(_safe_numpy_ndarray_ctor, budget)
+        self._numpy_reconstruct = functools.partial(_safe_numpy_reconstruct, budget, self._ndarray_ctor)
+        self._numpy_scalar = functools.partial(_safe_numpy_scalar, budget)
+        self._numpy_frombuffer = functools.partial(_safe_numpy_frombuffer, budget)
+
     def persistent_load(self, pid: Any) -> Any:
         raise pickle.UnpicklingError("Persistent IDs are disallowed in PD wire payload")
 
     def find_class(self, module: str, name: str) -> Any:
         if module == "_ctypes" and name == "_unpickle":
-            return _safe_ctypes_unpickle
+            return self._ctypes_unpickle
         if module == "array":
             if name == "_array_reconstructor":
-                return _safe_array_reconstructor
+                return self._array_reconstructor
             if name == "array":
-                return _safe_array_ctor
+                return self._array_ctor
         if module == "numpy":
             if name == "ndarray":
-                return _safe_numpy_ndarray_ctor
+                return self._ndarray_ctor
             if name == "dtype":
                 return _safe_numpy_dtype
         if module in ("numpy._core.multiarray", "numpy.core.multiarray"):
             if name == "_reconstruct":
-                return _safe_numpy_reconstruct
+                return self._numpy_reconstruct
             if name == "scalar":
-                return _safe_numpy_scalar
+                return self._numpy_scalar
         if module in ("numpy._core.numeric", "numpy.core.numeric") and name == "_frombuffer":
-            return _safe_numpy_frombuffer
+            return self._numpy_frombuffer
         if module == "builtins":
             if name == "bytes":
-                return _safe_bytes_ctor
+                return self._bytes_ctor
             if name in _ALLOWED_BUILTINS:
                 import builtins
 
@@ -515,6 +556,10 @@ def _extract_header_tokens(headers: Any) -> Tuple[Optional[str], Optional[str], 
     return bearer_tok, x_api_key_tok, x_pd_secret_tok
 
 
+def _safe_token_equal(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def is_pd_control_authorized(headers: Any, args: Any = None, *, secret: Optional[str] = None) -> bool:
     """Authorize an internal PD control-plane request/WebSocket before admission.
 
@@ -526,9 +571,9 @@ def is_pd_control_authorized(headers: Any, args: Any = None, *, secret: Optional
     dedicated = _resolve_dedicated_wire_secret(secret)
     bearer_tok, x_api_key_tok, x_pd_secret_tok = _extract_header_tokens(headers)
     if dedicated is not None:
-        if x_pd_secret_tok is not None and hmac.compare_digest(x_pd_secret_tok, dedicated):
+        if x_pd_secret_tok is not None and _safe_token_equal(x_pd_secret_tok, dedicated):
             return True
-        if bearer_tok is not None and hmac.compare_digest(bearer_tok, dedicated):
+        if bearer_tok is not None and _safe_token_equal(bearer_tok, dedicated):
             return True
         return False
 
@@ -536,7 +581,7 @@ def is_pd_control_authorized(headers: Any, args: Any = None, *, secret: Optional
     if api_key is None:
         return True
     for candidate in (x_pd_secret_tok, bearer_tok, x_api_key_tok):
-        if candidate is not None and hmac.compare_digest(candidate, api_key):
+        if candidate is not None and _safe_token_equal(candidate, api_key):
             return True
     return False
 
@@ -549,6 +594,9 @@ def resolve_pd_wire_secret(secret: Optional[str] = None) -> Optional[bytes]:
 def pd_wire_dumps(obj: Any, *, secret: Optional[str] = None) -> bytes:
     """Serialize a PD wire message, signing with HMAC-SHA256 when a shared secret is active."""
     payload = pickle.dumps(obj)
+    max_bytes = get_pd_wire_max_bytes()
+    if len(payload) > max_bytes:
+        raise ValueError(f"PD wire payload size ({len(payload)} bytes) exceeds limit ({max_bytes} bytes)")
     key = resolve_pd_wire_secret(secret)
     if key is None:
         return payload
@@ -588,7 +636,7 @@ def pd_wire_loads(
     if len(payload) > max_bytes:
         raise pickle.UnpicklingError(f"PD wire payload exceeds size limit ({max_bytes} bytes)")
 
-    obj = _RestrictedPDUnpickler(io.BytesIO(payload)).load()
+    obj = _RestrictedPDUnpickler(io.BytesIO(payload), max_bytes=max_bytes).load()
     if allowed_obj_types is not None:
         if not (isinstance(obj, tuple) and obj and obj[0] in allowed_obj_types):
             raise pickle.UnpicklingError("Unexpected message type on PD wire channel")
@@ -606,7 +654,7 @@ def pd_wire_loads_decode_node_info(data: bytes) -> Any:
     max_bytes = get_pd_wire_max_bytes()
     if len(raw) > max_bytes:
         raise pickle.UnpicklingError(f"PDDecodeNodeInfo payload exceeds size limit ({max_bytes} bytes)")
-    obj = _RestrictedPDUnpickler(io.BytesIO(raw)).load()
+    obj = _RestrictedPDUnpickler(io.BytesIO(raw), max_bytes=max_bytes).load()
     if not isinstance(obj, PDDecodeNodeInfo):
         raise pickle.UnpicklingError(f"Expected PDDecodeNodeInfo, got {type(obj).__name__}")
     _validate_decode_node_info(obj)

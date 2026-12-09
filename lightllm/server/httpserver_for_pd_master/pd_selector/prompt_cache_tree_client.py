@@ -51,27 +51,60 @@ class LocalPromptCacheTreeClient:
             max_node_count=config.max_node_count,
             evict_node_batch=config.evict_node_batch,
         )
+        self._drain_scheduled = False
+
+    def _schedule_drain(self) -> None:
+        if not self.prompt_cache_tree.has_pending_eviction():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            while self.prompt_cache_tree.has_pending_eviction():
+                self.prompt_cache_tree.drain_eviction(max_nodes=256)
+            return
+        if self._drain_scheduled:
+            return
+        self._drain_scheduled = True
+
+        def _drain_step() -> None:
+            self._drain_scheduled = False
+            if self.prompt_cache_tree.has_pending_eviction():
+                self.prompt_cache_tree.drain_eviction(max_nodes=256)
+                if self.prompt_cache_tree.has_pending_eviction():
+                    self._schedule_drain()
+
+        loop.call_soon(_drain_step)
 
     async def prefix_match_sampled(self, key: str, input_char_count: int, sample_stride: int) -> PromptCacheMatchResult:
         return self.prompt_cache_tree.prefix_match_sampled(key, input_char_count, sample_stride)
 
     async def insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
         self.prompt_cache_tree.insert_sampled(key, prefill_node, sample_stride)
+        self._schedule_drain()
 
     async def insert_sampled_checked(self, key: str, prefill_node: str, sample_stride: int) -> bool:
         self.prompt_cache_tree.insert_sampled(key, prefill_node, sample_stride)
+        self._schedule_drain()
         return True
 
     async def reserve_sampled(self, key: str, prefill_node: str, sample_stride: int, ttl_s: float) -> float:
-        return self.prompt_cache_tree.reserve_sampled(key, prefill_node, sample_stride, ttl_s)
+        tok = self.prompt_cache_tree.reserve_sampled(key, prefill_node, sample_stride, ttl_s)
+        self._schedule_drain()
+        return tok
 
     async def cancel_inflight_sampled(
         self, key, prefill_node: str, sample_stride: int, reserve_ts: float
     ) -> int:
         return self.prompt_cache_tree.cancel_inflight_sampled(key, prefill_node, sample_stride, reserve_ts)
 
+    def invalidate_owner_sync(self, prefill_node: str) -> bool:
+        changed = self.prompt_cache_tree.invalidate_owner(prefill_node)
+        if changed:
+            self._schedule_drain()
+        return changed
+
     async def invalidate_owner(self, prefill_node: str) -> bool:
-        return self.prompt_cache_tree.invalidate_owner(prefill_node)
+        return self.invalidate_owner_sync(prefill_node)
 
 
 class RemotePromptCacheTreeClient:

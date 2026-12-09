@@ -454,7 +454,7 @@ def test_real_haproxy_with_api_key_and_protected_health_keeps_workers_up(tmp_pat
     from lightllm.server.httpserver_for_pd_master import multiprocess
 
     haproxy_binary = get_test_haproxy_binary()
-    api_key = "haproxy-protected-health-key"
+    api_key = 'sample%key$HOME"\'\\#protected'
     monkeypatch.setenv("LIGHTLLM_REQUIRE_AUTH_FOR_HEALTH", "1")
 
     worker_servers = []

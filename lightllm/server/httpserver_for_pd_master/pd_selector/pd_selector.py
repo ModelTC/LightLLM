@@ -232,7 +232,12 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
     async def prefetch_prompt_cache(self, prompt: Union[str, List[int]], *, sampled_key: Optional[bytes] = None):
         """Run the read-only prompt cache lookup outside selection_lock to prevent FIFO convoys."""
         if isinstance(prompt, str) and len(prompt) > 1:
-            key = sampled_key if sampled_key is not None else self.policy.compute_sampled_key(prompt)
+            if sampled_key is not None:
+                key = sampled_key
+            elif len(prompt) >= 262_144:
+                key = await asyncio.to_thread(self.policy.compute_sampled_key, prompt)
+            else:
+                key = self.policy.compute_sampled_key(prompt)
             match, rpc_ms = await self.policy.prefetch_cache_match(prompt, sampled_key=key)
             return match, rpc_ms, key
         return None
@@ -358,7 +363,11 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
         if not callable(invalidate_fn):
             return
         # LocalPromptCacheTreeClient owns the underlying PromptCacheTree directly: invalidate synchronously
-        # so sync callers (e.g. PDManager.remove_pd outside an event loop) also clear stale bits immediately.
+        # and schedule incremental draining so sync callers also reclaim detached roots cleanly.
+        sync_invalidate = getattr(tree, "invalidate_owner_sync", None)
+        if callable(sync_invalidate):
+            sync_invalidate(prefill_node)
+            return
         local_tree = getattr(tree, "prompt_cache_tree", None)
         if local_tree is not None and hasattr(local_tree, "invalidate_owner"):
             local_tree.invalidate_owner(prefill_node)

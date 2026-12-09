@@ -520,7 +520,9 @@ def test_p0_sec_04_pd_wire_codec_blocks_rce_and_supports_hmac_and_valid_objects(
 
     # Valid PD wire objects round-trip cleanly.
     mp = _import_multimodal_params()
-    dinfo = PDDecodeNodeInfo(1, 2, "agent", b"meta", 4, b"desc", 99, 0)
+    dinfo = PDDecodeNodeInfo(
+        1, 2, "agent", b"meta", 4, pickle.dumps({"memory": b"desc", "pd_page_kind_payload_bytes": {"kv": 16}}), 99, 0
+    )
     valid_msgs = [
         (ObjType.HEARTBEAT, {"total_token_usage_rate": 0.4, "connection_key": "10.0.0.1:80/dp0"}),
         (ObjType.REQ, (array("q", [1, 2, 3]), SamplingParams(), mp.MultimodalParams())),
@@ -1400,3 +1402,341 @@ def test_astra_r2_6_local_inflight_tree_reclaims_detached_generations_when_idle(
             assert policy._local_inflight_tree._detached_dispose_stack == []
 
     asyncio.run(run_churn())
+
+
+# =====================================================================
+# Verifier-2 Review Regression Tests (#1 - #12)
+# =====================================================================
+
+
+def test_v2_1_config_server_all_state_changing_routes_require_auth_and_validate_bounds(monkeypatch):
+    from starlette.testclient import TestClient
+    import lightllm.utils.process_check as process_check
+
+    monkeypatch.setattr(process_check, "start_parent_check_thread", lambda: None)
+    from lightllm.server.config_server import api_http as cfg_api
+
+    monkeypatch.setenv("LIGHTLLM_PD_WIRE_SECRET", "cfg-all-routes-secret")
+    client = TestClient(cfg_api.app)
+
+    # Health probes remain open; all state-changing routes require auth.
+    assert client.get("/liveness").status_code == 200
+    assert client.get("/health").status_code == 200
+    assert client.get("/allocate_global_unique_id_range").status_code == 401
+    assert client.get("/allocate_global_unique_multimodal_id_range").status_code == 401
+    assert client.get("/start_tcp_store_server?tcp_store_port=29500&rank_id=0&world_size=1").status_code == 401
+
+    headers = {"X-PD-Wire-Secret": "cfg-all-routes-secret"}
+    assert client.get("/allocate_global_unique_id_range", headers=headers).status_code == 200
+    assert client.get("/allocate_global_unique_multimodal_id_range", headers=headers).status_code == 200
+    # Invalid bounds return 400.
+    assert (
+        client.get("/start_tcp_store_server?tcp_store_port=0&rank_id=0&world_size=1", headers=headers).status_code
+        == 400
+    )
+    assert (
+        client.get("/start_tcp_store_server?tcp_store_port=29500&rank_id=0&world_size=999999", headers=headers).status_code
+        == 400
+    )
+    assert (
+        client.get("/start_tcp_store_server?tcp_store_port=29500&rank_id=2&world_size=2", headers=headers).status_code
+        == 400
+    )
+
+
+def test_v2_2_visual_rpyc_hardened_config_and_authenticated_handshake(monkeypatch):
+    import rpyc
+    from rpyc.utils.server import ThreadedServer
+    from lightllm.server.visualserver import objs as vis_objs
+
+    assert vis_objs.rpyc_config["allow_pickle"] is False
+    assert vis_objs.rpyc_config["allow_all_attrs"] is False
+    assert vis_objs.rpyc_config["allow_public_attrs"] is False
+    assert vis_objs.rpyc_config["allow_setattr"] is False
+    assert vis_objs.rpyc_config["allow_delattr"] is False
+
+    args = StartArgs(host="10.0.0.1", internal_bind_host="127.0.0.2")
+    monkeypatch.delenv("LIGHTLLM_VISUAL_RPYC_HOST", raising=False)
+    assert vis_objs.resolve_visual_rpyc_bind_host(args) == "127.0.0.2"
+
+    monkeypatch.setenv("LIGHTLLM_PD_WIRE_SECRET", "visual-rpyc-secret")
+
+    class _PingService(rpyc.Service):
+        non_exposed_secret = "do-not-expose"
+
+        def exposed_ping(self, val: bytes) -> bytes:
+            return val + b":ok"
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    free_port = sock.getsockname()[1]
+    sock.close()
+
+    server = ThreadedServer(
+        _PingService(),
+        hostname="127.0.0.1",
+        port=free_port,
+        protocol_config=vis_objs.rpyc_config,
+        authenticator=vis_objs.make_visual_rpyc_authenticator(args),
+    )
+    thread = threading.Thread(target=server.start, daemon=True)
+    thread.start()
+    time.sleep(0.1)
+    try:
+        # 1) Authenticated client succeeds on exposed_* and cannot access non-exposed attributes.
+        conn = vis_objs.connect_visual_rpyc("127.0.0.1", free_port, args)
+        try:
+            assert conn.root.ping(b"hello") == b"hello:ok"
+            with pytest.raises(AttributeError):
+                _ = conn.root.non_exposed_secret
+        finally:
+            conn.close()
+
+        # 2) Unauthenticated or wrong-secret client is rejected before RPyC protocol starts.
+        monkeypatch.setenv("LIGHTLLM_PD_WIRE_SECRET", "wrong-secret")
+        with pytest.raises(Exception):
+            bad_conn = vis_objs.connect_visual_rpyc("127.0.0.1", free_port, args)
+            try:
+                bad_conn.root.ping(b"fail")
+            finally:
+                bad_conn.close()
+    finally:
+        server.close()
+
+
+def test_v2_3_pd_wire_max_bytes_matches_ws_limit_and_rejects_oversized_send(monkeypatch):
+    from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
+    from lightllm.utils.pd_wire_codec import get_pd_wire_max_bytes
+
+    monkeypatch.delenv("LIGHTLLM_PD_WIRE_MAX_BYTES", raising=False)
+    assert get_pd_wire_max_bytes() == get_lightllm_websocket_max_message_size()
+
+    monkeypatch.setenv("LIGHTLLM_PD_WIRE_MAX_BYTES", "128")
+    with pytest.raises(ValueError, match="exceeds limit"):
+        pd_wire_dumps(b"a" * 256)
+
+
+def test_v2_4_pd_register_rejects_non_tuple_envelope_before_enqueue(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+    from lightllm.server import api_http, api_http_pd
+
+    queued = []
+
+    async def _put(obj):
+        queued.append(obj)
+
+    d0 = PD_Client_Obj(node_id=1, client_ip_port="10.0.0.10:8121", mode="decode", start_args={"dp": 8, "nnodes": 1})
+    mgr_stub = SimpleNamespace(
+        register_pd=AsyncMock(return_value=d0),
+        remove_pd=AsyncMock(),
+        put_to_handle_queue=_put,
+        pd_manager=SimpleNamespace(update_node_load_info=Mock()),
+    )
+    monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(httpserver_manager=mgr_stub, pd_heartbeat_lag=None))
+    monkeypatch.delenv("LIGHTLLM_PD_WIRE_SECRET", raising=False)
+    monkeypatch.delenv("LIGHTLLM_API_KEY", raising=False)
+
+    # A list envelope [ObjType.TOKEN_PACKS, ...] must be rejected and NEVER enqueued.
+    list_frame = pd_wire_dumps([ObjType.TOKEN_PACKS, [], {"connection_key": "spoof", "total_token_usage_rate": 0.99}])
+    ws = SimpleNamespace(
+        accept=AsyncMock(),
+        close=AsyncMock(),
+        client=("10.0.0.10", 50005),
+        receive_text=AsyncMock(return_value=json.dumps({"node_id": 1, "mode": "decode"})),
+        receive_bytes=AsyncMock(side_effect=[list_frame, WebSocketDisconnect()]),
+    )
+    d0.sub_connections["c0"] = ws
+    asyncio.run(api_http_pd.register_and_keep_alive(ws))
+    assert queued == []
+    mgr_stub.pd_manager.update_node_load_info.assert_not_called()
+
+
+def test_v2_5_haproxy_escaping_handles_percent_and_dollar_in_api_key(monkeypatch):
+    monkeypatch.setenv("LIGHTLLM_REQUIRE_AUTH_FOR_HEALTH", "1")
+    args = StartArgs(run_mode="pd_master", host="127.0.0.1", port=8000, httpserver_workers=2, api_key="sample%key$HOME")
+    cfg = multiprocess._build_haproxy_config(args, [18001, 18002], Path("/tmp/test-v2-5.state"))
+    assert 'hdr Authorization "Bearer sample%%key\\$HOME"' in cfg
+    assert 'acl _health_auth_bearer req.hdr(Authorization) -m str "Bearer sample%key\\$HOME"' in cfg
+
+    # Non-ASCII api_key is rejected explicitly for HAProxy config.
+    bad_args = StartArgs(run_mode="pd_master", host="127.0.0.1", port=8000, httpserver_workers=2, api_key="密钥")
+    with pytest.raises(ValueError, match="printable ASCII"):
+        multiprocess._build_haproxy_config(bad_args, [18001, 18002], Path("/tmp/test-v2-5-bad.state"))
+
+
+def test_v2_6_local_client_and_server_state_drain_detached_trees_on_invalidate():
+    # 1) LocalPromptCacheTreeClient drains detached roots incrementally without follow-up requests.
+    local_client = LocalPromptCacheTreeClient(CacheAwareConfig(sample_stride=512))
+
+    async def run_local():
+        for i in range(4):
+            key = sample_prompt_key(f"local_{i}_" + ("x" * 4096), 512)
+            await local_client.insert_sampled(key, "P_ONLY", 512)
+            assert local_client.prompt_cache_tree._node_count > 0
+            assert await local_client.invalidate_owner("P_ONLY") is True
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not local_client.prompt_cache_tree.has_pending_eviction()
+            assert local_client.prompt_cache_tree._detached_dispose_stack == []
+
+    asyncio.run(run_local())
+
+    # 2) PromptCacheTreeState.invalidate_owner schedules background drain on the server.
+    state = PromptCacheTreeState(start_drain_thread=True)
+    try:
+        for i in range(5):
+            state.insert_sampled(sample_prompt_key(f"srv_{i}_" + ("y" * 2048), 512), "P_ONLY", 512)
+        assert state.invalidate_owner("P_ONLY") is True
+        deadline = time.monotonic() + 3.0
+        while state.prompt_cache_tree.has_pending_eviction() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not state.prompt_cache_tree.has_pending_eviction()
+        assert state.prompt_cache_tree._detached_dispose_stack == []
+    finally:
+        state.close()
+
+
+def test_v2_7_cumulative_decode_budget_and_strict_nested_page_reg_desc(monkeypatch):
+    # Cumulative allocation budget stops many small allocations inside one frame.
+    monkeypatch.setenv("LIGHTLLM_PD_WIRE_MAX_BYTES", "1024")
+
+    class _SmallBytes:
+        def __reduce__(self):
+            return (bytes, (300,))
+
+    # 5 * 300 = 1500 > 1024 cumulative budget, even though each individual call is <= 1024 and serialized frame is tiny.
+    payload = pickle.dumps([_SmallBytes() for _ in range(5)])
+    assert len(payload) < 256
+    with pytest.raises(pickle.UnpicklingError, match="Cumulative decoded allocation"):
+        pd_wire_loads(payload)
+
+    # Non-pickle / malformed page_reg_desc and PDUpKVStatus.pd_kv_trans_params are strictly rejected.
+    monkeypatch.delenv("LIGHTLLM_PD_WIRE_MAX_BYTES", raising=False)
+    bad_page = PDDecodeNodeInfo(1, 2, "a", b"NIXL\x00ok", 1, b"not-a-pickle", 1, 0)
+    with pytest.raises(pickle.UnpicklingError):
+        pd_wire_loads_decode_node_info(pickle.dumps(bad_page))
+
+    bad_upkv = PDUpKVStatus(1, 2, b"not-a-pickle")
+    with pytest.raises(pickle.UnpicklingError):
+        pd_wire_loads(pd_wire_dumps((ObjType.PD_UPLOAD_KV_STATUS, bad_upkv)))
+
+    # Malformed binary pickle (0x80 0x04 ...) in agent_metadata is also rejected.
+    bad_agent_proto4 = PDDecodeNodeInfo(
+        1, 2, "a", b"\x80\x04truncated", 1, pickle.dumps({"memory": b"m"}), 1, 0
+    )
+    with pytest.raises(pickle.UnpicklingError):
+        pd_wire_loads_decode_node_info(pickle.dumps(bad_agent_proto4))
+
+
+def test_v2_8_audio_preload_charges_decoded_pcm_bytes_against_request_budget(monkeypatch):
+    import base64
+    mp = _import_multimodal_params()
+    monkeypatch.setattr(
+        mp,
+        "get_env_start_args",
+        lambda: SimpleNamespace(cache_capacity=8, disable_vision=False, disable_audio=False),
+    )
+    # Tiny compressed payload (16 bytes) expands to 40,000 float32 samples = 160,000 bytes PCM.
+    monkeypatch.setattr(mp.librosa, "load", lambda *a, **kw: (np.zeros(40_000, dtype=np.float32), 16000), raising=False)
+    monkeypatch.setenv("LIGHTLLM_MULTIMODAL_REQUEST_MAX_BYTES", "50000")
+
+    b64_tiny = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    params = mp.MultimodalParams(audios=[{"type": "base64", "data": b64_tiny}])
+    with pytest.raises(ValueError, match="exceeds request limit"):
+        asyncio.run(params.verify_and_preload(request=None))
+
+
+def test_v2_9_non_ascii_credential_headers_return_401_and_1008_not_500(monkeypatch):
+    from lightllm.server import api_http
+
+    monkeypatch.setattr(api_http.g_objs, "args", StartArgs(api_key="ascii-secret-key", run_mode="normal"))
+    monkeypatch.delenv("LIGHTLLM_PD_WIRE_SECRET", raising=False)
+
+    async def dummy_app(scope, receive, send):
+        raise AssertionError("Downstream app must not be reached on invalid non-ASCII auth")
+
+    mw = api_http._ApiKeyAuthMiddleware(dummy_app)
+
+    async def run_cases():
+        # 1) Non-ASCII raw bytes in HTTP Authorization header -> 401 (never TypeError 500).
+        http_msgs = []
+        http_scope = {
+            "type": "http",
+            "path": "/get_model_name",
+            "headers": [(b"authorization", b"Bearer \xe9\xf1\xfc")],
+        }
+        await mw(http_scope, AsyncMock(), lambda m: asyncio.sleep(0, result=http_msgs.append(m)))
+        assert http_msgs[0]["type"] == "http.response.start"
+        assert http_msgs[0]["status"] == 401
+
+        # 2) Non-ASCII raw bytes in WebSocket Authorization header -> close code 1008.
+        ws_msgs = []
+        ws_scope = {
+            "type": "websocket",
+            "path": "/pd_register",
+            "headers": [(b"authorization", b"Bearer \xe9\xf1\xfc")],
+        }
+        await mw(ws_scope, AsyncMock(), lambda m: asyncio.sleep(0, result=ws_msgs.append(m)))
+        assert ws_msgs == [{"type": "websocket.close", "code": 1008, "reason": "Unauthorized"}]
+
+    asyncio.run(run_cases())
+
+
+def test_v2_11_wide_trie_drain_strictly_bounded_per_step():
+    # Create a wide trie with 200 direct children under root (1 block each).
+    tree = PromptCacheTree(sample_stride=512, max_node_count=10_000, evict_node_batch=100, max_evict_per_insert=64)
+    for i in range(200):
+        tree.insert_sampled(sample_prompt_key(f"wide_child_{i:04d}", 512), "P_ONLY", 512)
+    assert tree._node_count == 200
+    assert tree.invalidate_owner("P_ONLY") is True
+    assert tree._node_count == 0
+    # First drain step with max_nodes=16 must dispose strictly <= 16 nodes, leaving the rest for later ticks.
+    step1 = tree.drain_eviction(max_nodes=16)
+    assert step1 == 16
+    assert tree.has_pending_eviction() is True
+    total = step1
+    while tree.has_pending_eviction():
+        step = tree.drain_eviction(max_nodes=32)
+        assert 1 <= step <= 32
+        total += step
+    assert total == 201  # 200 children + old root
+
+
+def test_v2_12_sanitize_strips_userinfo_and_close_on_exit_isolates_aclose_errors():
+    from lightllm.server.api_stream_obj import close_on_exit
+
+    # 1) URL with userinfo/path secrets and third-party OSError raw messages are stripped.
+    err_url = ValueError("failed loading https://user:topsecret@host.internal/tok/123?sig=abc")
+    sanitized = multimodal_utils.sanitize_fetch_error_message(err_url)
+    assert "topsecret" not in sanitized
+    assert "sig=abc" not in sanitized
+    assert "<redacted-url>" in sanitized
+
+    raw_third_party = OSError("secret internal path /etc/shadow or token=xyz")
+    assert multimodal_utils.sanitize_fetch_error_message(raw_third_party) == "OSError"
+
+    # 2) close_on_exit still closes inner generator even if outer.aclose() raises.
+    inner_closed = []
+
+    class _FailingOuter:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return b"chunk1"
+
+        async def aclose(self):
+            raise RuntimeError("outer close boom")
+
+    class _TrackedInner:
+        async def aclose(self):
+            inner_closed.append(True)
+
+    async def run_close():
+        gen = close_on_exit(_FailingOuter(), _TrackedInner())
+        assert await gen.__anext__() == b"chunk1"
+        with pytest.raises(RuntimeError, match="outer close boom"):
+            await gen.aclose()
+
+    asyncio.run(run_close())
+    assert inner_closed == [True]

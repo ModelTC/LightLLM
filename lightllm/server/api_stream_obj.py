@@ -32,13 +32,20 @@ async def aclose_if_possible(iterator) -> None:
 
 
 async def close_on_exit(outer, *inners):
-    """Yield from ``outer`` and deterministically close ``outer`` and any owned ``inners`` on exit."""
+    """Yield from ``outer`` and deterministically close ``outer`` and all owned ``inners`` on exit."""
     try:
         async for item in outer:
             yield item
     finally:
+        first_exc = None
         for gen in (outer, *inners):
-            await aclose_if_possible(gen)
+            try:
+                await aclose_if_possible(gen)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
 
 class CustomStreamingResponse(StreamingResponse):

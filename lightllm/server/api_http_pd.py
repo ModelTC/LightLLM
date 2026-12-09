@@ -15,7 +15,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from lightllm.server.pd_io_struct import ObjType
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.pd_wire_codec import is_pd_control_authorized, pd_wire_loads
+from lightllm.utils.pd_wire_codec import _HMAC_HEADER_LEN, is_pd_control_authorized, pd_wire_loads
 from lightllm.utils.websocket_utils import set_pd_websocket_write_buffer
 
 logger = init_logger(__name__)
@@ -35,7 +35,7 @@ async def register_and_keep_alive(websocket: WebSocket):
 
     await websocket.accept()
     set_pd_websocket_write_buffer(websocket=websocket)
-    websocket._receive_bytes_max_size = get_lightllm_websocket_max_message_size()
+    websocket._receive_bytes_max_size = get_lightllm_websocket_max_message_size() + _HMAC_HEADER_LEN
     client_ip, client_port = websocket.client
     logger.info(f"Client connected from IP: {client_ip}, Port: {client_port}")
     regist_json = json.loads(await websocket.receive_text())
@@ -63,7 +63,9 @@ async def register_and_keep_alive(websocket: WebSocket):
                 with fail_after(_PD_READ_TIMEOUT):
                     data = await websocket.receive_bytes()
             obj = pd_wire_loads(data)
-            if isinstance(obj, tuple) and obj and obj[0] == ObjType.HEARTBEAT:
+            if not isinstance(obj, tuple) or not obj:
+                raise ValueError(f"Malformed non-tuple PD wire envelope: {type(obj).__name__}")
+            if obj[0] == ObjType.HEARTBEAT:
                 if len(obj) >= 2 and obj[1] is not None:
                     g_objs.httpserver_manager.pd_manager.update_node_load_info(
                         obj[1],
@@ -71,15 +73,23 @@ async def register_and_keep_alive(websocket: WebSocket):
                         websocket=websocket,
                     )
                 continue
-            if isinstance(obj, tuple) and len(obj) >= 3 and obj[0] == ObjType.TOKEN_PACKS and obj[2] is not None:
-                pd_manager = getattr(g_objs.httpserver_manager, "pd_manager", None)
-                if pd_manager is not None:
-                    pd_manager.update_node_load_info(
-                        obj[2],
-                        expected_pd_client=pd_client,
-                        websocket=websocket,
-                    )
-                    obj = (obj[0], obj[1], None)
+            if obj[0] == ObjType.TOKEN_PACKS:
+                if len(obj) < 3:
+                    raise ValueError("Malformed TOKEN_PACKS frame")
+                if obj[2] is not None:
+                    pd_manager = getattr(g_objs.httpserver_manager, "pd_manager", None)
+                    if pd_manager is not None:
+                        pd_manager.update_node_load_info(
+                            obj[2],
+                            expected_pd_client=pd_client,
+                            websocket=websocket,
+                        )
+                        obj = (obj[0], obj[1], None)
+                    elif isinstance(obj[2], dict):
+                        reported_key = obj[2].get("connection_key")
+                        expected_key = getattr(pd_client, "connection_key", None)
+                        if expected_key is not None and reported_key is not None and reported_key != expected_key:
+                            obj = (obj[0], obj[1], None)
             await g_objs.httpserver_manager.put_to_handle_queue(obj)
 
     except TimeoutError:
@@ -110,7 +120,7 @@ async def receive_pd_report(websocket: WebSocket):
 
     await websocket.accept()
     set_pd_websocket_write_buffer(websocket=websocket)
-    websocket._receive_bytes_max_size = get_lightllm_websocket_max_message_size()
+    websocket._receive_bytes_max_size = get_lightllm_websocket_max_message_size() + _HMAC_HEADER_LEN
     client_ip, client_port = websocket.client
     logger.info(f"pd_report Client connected from IP: {client_ip}, Port: {client_port}")
     try:

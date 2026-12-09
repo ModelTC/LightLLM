@@ -215,7 +215,7 @@ def _is_request_authorized(headers, expected_key: str) -> bool:
     provided = _extract_provided_api_key_from_headers(headers)
     if not provided:
         return False
-    return hmac.compare_digest(provided, expected_key)
+    return hmac.compare_digest(provided.encode("utf-8"), expected_key.encode("utf-8"))
 
 
 def _require_auth_for_health() -> bool:
