@@ -7,7 +7,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
-from lightllm.common.basemodel.attention.qsa.fa3 import QSAExecutionState, qsa_fa3_attention
+from lightllm.common.attention.backends.qsa.qsa_fp8kv.utils import qsa_fp8_fa3_attention
+from lightllm.common.attention.backends.qsa.qsa_noquant.utils import qsa_fa3_attention
 from lightllm.models.qwen4_moe.layer_infer.indexer import Qwen4QSAIndexer
 from lightllm.utils.device_utils import is_hopper
 from lightllm.utils.sgl_utils import flash_attn_with_kvcache
@@ -35,10 +36,29 @@ def test_qsa_fa3_graph_matches_sdpa_with_changed_selection(dtype, fp8):
         key, value = key.view(torch.uint8), value.view(torch.uint8)
     lengths = torch.tensor([0, 73, width], dtype=torch.int32, device="cuda")
     pages = torch.randint(slots, (3, width), dtype=torch.int32, device="cuda")
-    qsa_fa3_attention(query, key, value, pages, lengths, kv_descales)
+
+    def attend():
+        if fp8:
+            return qsa_fp8_fa3_attention(
+                query=query,
+                key=key,
+                value=value,
+                page_table=pages,
+                cache_seqlens=lengths,
+                kv_descales=kv_descales,
+            )
+        return qsa_fa3_attention(
+            query=query,
+            key=key,
+            value=value,
+            page_table=pages,
+            cache_seqlens=lengths,
+        )
+
+    attend()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = qsa_fa3_attention(query, key, value, pages, lengths, kv_descales)
+        actual = attend()
     lengths.copy_(torch.tensor([2048, 0, 17], dtype=torch.int32, device="cuda"))
     pages.random_(slots)
     pages.masked_fill_(torch.arange(width, device="cuda") >= lengths[:, None], -1)
@@ -78,21 +98,50 @@ def check_tp_selection(rank, world, rendezvous):
         cache = torch.randn(8192, 128, dtype=torch.bfloat16, device="cuda")
         pages = torch.randperm(8192, device="cuda").reshape(4, -1)
         table = (pages[:, :, None] * 4 + torch.arange(4, device="cuda")).reshape(4, -1).int()
-        view = QSAExecutionState(cache, cache.new_empty(0), 4)
         for tokens in (4 * world, 4 * world + 1):
             query = torch.randn(tokens, 4, 128, dtype=cache.dtype, device="cuda")
             batch = SimpleNamespace(
-                query_rows=(torch.arange(tokens, device="cuda") // 4 % 4).int(),
-                visible_lengths=torch.full((tokens,), table.shape[1], device="cuda", dtype=torch.int32),
-                slot_table=table,
+                q_req_idx=(torch.arange(tokens, device="cuda") // 4 % 4).int(),
+                q_kv_seq_len=torch.full((tokens,), table.shape[1], device="cuda", dtype=torch.int32),
+                req_to_token_indexs=table,
             )
-            view.select(indexer, query, batch, True, None, world, rank, dist.group.WORLD)
+            indexer.select_sharded(
+                query=query,
+                cache=cache,
+                batch=batch,
+                decode=True,
+                max_visible_length=None,
+                pool_slot_stride=4,
+                tp_world_size=world,
+                tp_rank=rank,
+                dist_group=dist.group.WORLD,
+            )
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                actual = view.select(indexer, query, batch, True, None, world, rank, dist.group.WORLD)
-            batch.visible_lengths.copy_((torch.arange(tokens, device="cuda") * 137 + 19) % table.shape[1])
-            batch.query_rows.add_(1).remainder_(4)
-            expected = view.select(indexer, query, batch, True, None, 1, 0, None)
+                actual = indexer.select_sharded(
+                    query=query,
+                    cache=cache,
+                    batch=batch,
+                    decode=True,
+                    max_visible_length=None,
+                    pool_slot_stride=4,
+                    tp_world_size=world,
+                    tp_rank=rank,
+                    dist_group=dist.group.WORLD,
+                )
+            batch.q_kv_seq_len.copy_((torch.arange(tokens, device="cuda") * 137 + 19) % table.shape[1])
+            batch.q_req_idx.add_(1).remainder_(4)
+            expected = indexer.select_sharded(
+                query=query,
+                cache=cache,
+                batch=batch,
+                decode=True,
+                max_visible_length=None,
+                pool_slot_stride=4,
+                tp_world_size=1,
+                tp_rank=0,
+                dist_group=None,
+            )
             graph.replay()
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
             graph.reset()

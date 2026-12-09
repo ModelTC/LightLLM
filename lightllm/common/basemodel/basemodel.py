@@ -340,14 +340,6 @@ class TpPartBaseModel:
 
     def _init_att_backend(self):
         """Register this role's layer backends in the shared AttentionBackendManager."""
-        role = self.att_state_role
-        recurrent_count = sum(
-            getattr(state, "mtp_state_index", None) is not None
-            and state.get_state_type().startswith(("gdn", "kda"))
-            for state in self.att_state_manager.get_bounded_attention_states(role)
-        )
-        if recurrent_count > 1:
-            raise ValueError(f"expected at most one recurrent state for {role}, got {recurrent_count}")
         self.attention_backend_manager.register_backends(self)
 
     def _align_decode_batch_size(self, batch_size: int) -> int:

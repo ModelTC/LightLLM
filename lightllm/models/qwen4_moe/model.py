@@ -133,6 +133,11 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
         )
         return states
 
+    def bind_shared_workspace(self) -> None:
+        super().bind_shared_workspace()
+        for layer in self.layers_infer:
+            layer.bind_qsa_execution(model=self)
+
     def _init_engram(self):
         self.engram_hasher = self.engram_prefetch = None
         layers = [weight for weight in self.trans_layers_weight if weight.ngram_embedding is not None]

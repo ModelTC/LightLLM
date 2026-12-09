@@ -1,9 +1,7 @@
 import torch
 
 from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.attention.backends.qsa.config import QSAAttConfig, QSAAttInputs
-from lightllm.common.attention.backends.qsa.execute import QSAAttControl
-from lightllm.common.attention.backends.qsa.fa3 import qsa_execution_state
+from lightllm.common.attention.backends.qsa import qsa_att_config, qsa_att_inputs
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import grouped_gemma_rmsnorm
@@ -11,7 +9,7 @@ from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import Qwen35TransformerLayerInfer
 from ..triton_kernel.hyper_connection import inject_and_norm, project_and_mix
 from ..triton_kernel.ple import add_ple_convolution_, ple_gate
-from .indexer import Qwen4QSAIndexer
+from .indexer import Qwen4QSAIndexer, qsa_execution_state
 
 
 class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
@@ -25,9 +23,19 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
     def attention_config(self, model) -> LayerAttentionConfig:
         if self.is_linear_attention_layer:
             return super().attention_config(model)
-        self.qsa_execution = qsa_execution_state(model=model, layer_num=self.layer_num_)
-        config = QSAAttConfig()
+        config = qsa_att_config(
+            num_heads=self.tp_q_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            llm_kv_type=model.args.llm_kv_type,
+        )
         return LayerAttentionConfig(prefill=config, decode=config)
+
+    def bind_qsa_execution(self, model) -> None:
+        """cache 分配之后，取出这一层的 pooled indexer key 和 FP8 scale。"""
+        if self.is_linear_attention_layer:
+            return
+        self.qsa_execution = qsa_execution_state(model=model, layer_num=self.layer_num_)
 
     def _reduce_linear_output(self, output, infer_state):
         return self._tpsp_reduce(output, infer_state)
@@ -154,16 +162,6 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             infer_state.att_state_role, "gqa", self.layer_num_, FullAttentionState
         )
         key, value = cache.get_layer_view(self.layer_num_)
-        batch = infer_state.qsa_batch
-        index_query, raw_keys = self.indexer.project(hidden, batch.cos, batch.sin, layer_weight)
-        control = QSAAttControl(
-            logical_layer_id=self.layer_num_,
-            indexer=self.indexer,
-            index_query=index_query,
-            raw_keys=raw_keys,
-            key_norm_weight=layer_weight.indexer_k_norm.weight,
-        )
-        query = query.view(-1, self.tp_q_head_num_, self.head_dim_)
         phase = "prefill" if infer_state.is_prefill else "decode"
         backend = infer_state.attention_backend_manager.get_backend(
             model_role=infer_state.att_state_role,
@@ -171,21 +169,33 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             logical_layer_id=self.layer_num_,
             microbatch_index=infer_state.microbatch_index,
         )
+        att_metadata = infer_state.att_metadata[backend.att_config]
+        batch = att_metadata.batch
+        index_query, raw_keys = self.indexer.project(hidden, batch.position_cos, batch.position_sin, layer_weight)
+        page_table = self.indexer.select_cache_slots(
+            index_query=index_query,
+            raw_keys=raw_keys,
+            key_norm_weight=layer_weight.indexer_k_norm.weight,
+            pooled_keys=self.qsa_execution.pooled_keys,
+            indexer_tail=self.qsa_execution.indexer_tail,
+            batch=batch,
+            pool_slot_stride=self.qsa_execution.pool_slot_stride,
+            decode=not infer_state.is_prefill,
+            max_kv_seq_len=getattr(att_metadata, "max_kv_seq_len", None),
+            infer_state=infer_state,
+        )
+        query = query.view(-1, self.tp_q_head_num_, self.head_dim_)
         output = self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device)
         backend.forward(
             infer_state=infer_state,
-            att_metadata=infer_state.att_metadata[backend.att_config],
-            att_inputs=QSAAttInputs(
-                query=query,
-                key=key,
-                value=value,
-                execution=self.qsa_execution,
-                control=control,
-                batch=infer_state.qsa_batch,
-                max_visible_length=None if not infer_state.is_prefill else infer_state.max_kv_seq_len,
-                tp_world_size=self.tp_world_size_,
-                tp_rank=self.tp_rank_,
-                dist_group=infer_state.dist_group,
+            att_metadata=att_metadata,
+            att_inputs=qsa_att_inputs(
+                q=query,
+                k_cache=key,
+                v_cache=value,
+                page_table=page_table,
+                b_att_seq_len=batch.b_att_seq_len,
+                kv_descales=self.qsa_execution.kv_descales,
             ),
             out=output,
         )

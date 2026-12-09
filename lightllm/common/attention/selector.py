@@ -68,8 +68,12 @@ from .backends.kda.native.triton_prefill import KDAPrefillBackend
 from .backends.kda.native.triton_decode import TritonKDADecodeBackend
 from .backends.kda.replay.triton_decode import ReplayKDADecodeBackend
 from .backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
-from .backends.qsa.config import QSAAttConfig
-from .backends.qsa.fa3 import QSADecodeBackend, QSAPrefillBackend
+from .backends.qsa.qsa_noquant import QSAAttConfig
+from .backends.qsa.qsa_noquant.fa3_decode import FA3QSADecodeBackend
+from .backends.qsa.qsa_noquant.fa3_prefill import FA3QSAPrefillBackend
+from .backends.qsa.qsa_fp8kv import FP8QSAAttConfig
+from .backends.qsa.qsa_fp8kv.fa3_decode import FP8FA3QSADecodeBackend
+from .backends.qsa.qsa_fp8kv.fa3_prefill import FP8FA3QSAPrefillBackend
 
 logger = init_logger(__name__)
 
@@ -271,11 +275,21 @@ _REGISTRY: dict[type, Family] = {
         prefill_auto_priority=("flashkda", "triton"),
         decode_auto_priority=("triton",),
     ),
+    # 未量化和 FP8 的命令行都是 qsa.prefill / qsa.decode。
     QSAAttConfig: Family(
         "qsa",
         {
-            "prefill": {"fa3": (QSAPrefillBackend,)},
-            "decode": {"fa3": (QSADecodeBackend,)},
+            "prefill": {"fa3": (FA3QSAPrefillBackend,)},
+            "decode": {"fa3": (FA3QSADecodeBackend,)},
+        },
+        prefill_auto_priority=("fa3",),
+        decode_auto_priority=("fa3",),
+    ),
+    FP8QSAAttConfig: Family(
+        "qsa",
+        {
+            "prefill": {"fa3": (FP8FA3QSAPrefillBackend,)},
+            "decode": {"fa3": (FP8FA3QSADecodeBackend,)},
         },
         prefill_auto_priority=("fa3",),
         decode_auto_priority=("fa3",),

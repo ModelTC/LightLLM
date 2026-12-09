@@ -3,10 +3,8 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.common.attention.backends.qsa.execute import QSABatch
-from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.models.qwen3_5.infer_struct import Qwen35InferStateInfo
-from .triton_kernel.input_metadata import build_qwen4_decode_metadata, build_qwen4_prefill_metadata, combine_mrope
+from .triton_kernel.input_metadata import build_qwen4_decode_metadata, build_qwen4_prefill_metadata
 
 
 @dataclass(frozen=True)
@@ -37,14 +35,6 @@ class PackedBatchMetadata:
             *build_qwen4_prefill_metadata(requests, lengths, query_lengths, token_count, hold_request, segment_capacity)
         )
 
-    def copy_from(self, other: "PackedBatchMetadata"):
-        self.b1_cu_q_seq_len.copy_(other.b1_cu_q_seq_len, non_blocking=True)
-        self.active_rows.copy_(other.active_rows, non_blocking=True)
-        self.key_lengths.copy_(other.key_lengths, non_blocking=True)
-        self.query_rows.copy_(other.query_rows, non_blocking=True)
-        self.visible_lengths.copy_(other.visible_lengths, non_blocking=True)
-        self.token_mask.copy_(other.token_mask, non_blocking=True)
-
 
 class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
     def init_some_extra_state(self, model):
@@ -55,15 +45,10 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
         self.qsa_batch = None
         self.qwen4_moe_segment_capacity = model.max_req_num + 1 if self.is_prefill else None
         self.qwen4_moe_speculative = not self.is_prefill and model.args.mtp_step > 0
-        self._decode_metadata_in_graph = not self.is_prefill and self.graph_mode is not GraphMode.EAGER
-        if not self._decode_metadata_in_graph:
-            self._prepare_qwen_state(model)
+        self._prepare_qwen_state(model)
 
     def prepare_decode(self):
         model = self._qwen4_moe_model()
-        if self._decode_metadata_in_graph:
-            # 图捕获把这些 kernel 录进去；回放时写回同一块 metadata，attention 读 infer_state.qsa_batch。
-            self._prepare_qwen_state(model)
         if model.engram_prefetch is not None:
             rows = self.engram_embedding_row_ids
             layers = self.engram_layer_indices
@@ -82,15 +67,15 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
             segment_capacity=self.qwen4_moe_segment_capacity,
             decode=not self.is_prefill,
         )
-        cos, sin = combine_mrope(self.position_cos, self.position_sin, config["rope_scaling"]["mrope_section"])
-        self.qsa_batch = QSABatch.from_metadata(
-            self.qwen4_moe_metadata,
-            self.req_manager.req_to_token_indexs,
-            self.mem_index,
-            cos,
-            sin,
-            ratio,
-            config["indexer_budget"],
+        from lightllm.common.attention.backends.qsa.utils import build_qsa_batch, publish_qsa_batch
+
+        publish_qsa_batch(
+            infer_state=self,
+            batch=build_qsa_batch(
+                infer_state=self,
+                compress_ratio=ratio,
+                token_budget=config["indexer_budget"],
+            ),
         )
 
         self.qwen4_moe_ple_histories = {}
@@ -109,23 +94,27 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
             self.qwen4_moe_ple_histories = self.qwen4_moe_ple_state.gather_histories(
                 metadata, reset_empty_prefix=self.is_prefill
             )
+        self._share_cuda_graph_tensors()
 
-    def _copy_qwen_state(self, new_state):
-        self.qwen4_moe_metadata.copy_from(new_state.qwen4_moe_metadata)
-        old, new = self.qsa_batch, new_state.qsa_batch
-        old.cos.copy_(new.cos, non_blocking=True)
-        old.sin.copy_(new.sin, non_blocking=True)
-        old.cache_seqlens.copy_(new.cache_seqlens, non_blocking=True)
-        if self.engram_embedding_row_ids is not None:
-            self.engram_embedding_row_ids.copy_(new_state.engram_embedding_row_ids, non_blocking=True)
-        for layer, conv_input_history in self.qwen4_moe_ple_histories.items():
-            conv_input_history.copy_(new_state.qwen4_moe_ple_histories[layer], non_blocking=True)
+    def _share_cuda_graph_tensors(self) -> None:
+        """把这一步的张量挂到 infer state 上，供基类拷进已捕获的 buffer。
 
-    def copy_for_cuda_graph(self, new_infer_state):
-        super().copy_for_cuda_graph(new_infer_state)
-        if not self._decode_metadata_in_graph:
-            self._copy_qwen_state(new_infer_state)
-
-    def copy_for_prefill_cuda_graph(self, new_infer_state):
-        super().copy_for_prefill_cuda_graph(new_infer_state)
-        self._copy_qwen_state(new_infer_state)
+        metadata 和 QSABatch 持有同一块存储。回放时基类按张量字段 copy_，图里的 kernel 读到新数据。
+        """
+        metadata = self.qwen4_moe_metadata
+        self.qwen4_packed_b1_cu_q_seq_len = metadata.b1_cu_q_seq_len
+        self.qwen4_active_rows = metadata.active_rows
+        self.qwen4_key_lengths = metadata.key_lengths
+        self.qwen4_query_rows = metadata.query_rows
+        self.qwen4_visible_lengths = metadata.visible_lengths
+        self.qwen4_token_mask = metadata.token_mask
+        batch = self.qsa_batch
+        self.qwen4_qsa_position_cos = batch.position_cos
+        self.qwen4_qsa_position_sin = batch.position_sin
+        self.qwen4_qsa_b_att_seq_len = batch.b_att_seq_len
+        histories = self.qwen4_moe_ple_histories
+        if not histories:
+            self.qwen4_ple_history = None
+            return
+        self.qwen4_ple_history = torch.stack(tuple(histories.values()))
+        self.qwen4_moe_ple_histories = {layer: self.qwen4_ple_history[index] for index, layer in enumerate(histories)}

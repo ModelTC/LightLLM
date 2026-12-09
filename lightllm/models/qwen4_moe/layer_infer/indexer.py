@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from functools import lru_cache
 from inspect import signature
 from typing import Optional
@@ -5,7 +6,13 @@ from typing import Optional
 import torch
 import triton
 
-from lightllm.common.attention.kernels.qsa.indexer import qsa_compute_scores, qsa_expand_indices, qsa_rotate_query
+from lightllm.common.attention.kernels.qsa.compress import pool_with_ring
+from lightllm.common.attention.kernels.qsa.indexer import (
+    QSA_QUERY_TILE,
+    qsa_compute_scores,
+    qsa_expand_indices,
+    qsa_rotate_query,
+)
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import grouped_gemma_rmsnorm
 
 
@@ -51,50 +58,199 @@ class Qwen4QSAIndexer:
         max_visible_length: Optional[int] = None,
         physical_stride: int = 1,
     ) -> torch.Tensor:
+        return select_qsa_pages(
+            query=query,
+            cache=cache,
+            requests=requests,
+            visible_lengths=visible_lengths,
+            indices=indices,
+            token_budget=self.token_budget,
+            compress_ratio=self.compress_ratio,
+            query_chunk_size=query_chunk_size,
+            max_visible_length=max_visible_length,
+            physical_stride=physical_stride,
+        )
+
+    @torch.no_grad()
+    def select_cache_slots(
+        self,
+        *,
+        index_query: torch.Tensor,
+        raw_keys: torch.Tensor,
+        key_norm_weight: torch.Tensor,
+        pooled_keys: torch.Tensor,
+        indexer_tail: torch.Tensor,
+        batch,
+        pool_slot_stride: int,
+        decode: bool,
+        max_kv_seq_len: Optional[int],
+        infer_state,
+    ) -> torch.Tensor:
+        """池化 indexer key，选出这一层每个 query 要看的 cache 槽。"""
+        pool_with_ring(
+            raw_keys=raw_keys,
+            indexer_tail=indexer_tail,
+            batch=batch,
+            pooled_keys=pooled_keys,
+            pool_slot_stride=pool_slot_stride,
+            key_norm_weight=key_norm_weight,
+            compress_ratio=self.compress_ratio,
+            eps=self.eps,
+        )
+        tp_world_size, tp_rank = _tp_shard(infer_state)
+        return self.select_sharded(
+            query=index_query,
+            cache=pooled_keys,
+            batch=batch,
+            decode=decode,
+            max_visible_length=max_kv_seq_len,
+            pool_slot_stride=pool_slot_stride,
+            tp_world_size=tp_world_size,
+            tp_rank=tp_rank,
+            dist_group=infer_state.dist_group,
+        )
+
+    @torch.no_grad()
+    def select_sharded(
+        self,
+        *,
+        query: torch.Tensor,
+        cache: torch.Tensor,
+        batch,
+        decode: bool,
+        max_visible_length: Optional[int],
+        pool_slot_stride: int,
+        tp_world_size: int,
+        tp_rank: int,
+        dist_group,
+    ) -> torch.Tensor:
+        """按 TP 切分 query 后选页，再收齐每个 rank 的结果。"""
+        from lightllm.distributed import all_gather_into_tensor
+
         tokens = query.shape[0]
-        width = self.token_budget + self.compress_ratio - 1
-        output = torch.empty((tokens, width), dtype=torch.int32, device=query.device)
-        blocks = min(indices.shape[1], cache.shape[0] * physical_stride) // self.compress_ratio
-        if max_visible_length is not None:
-            visible_blocks = max_visible_length // self.compress_ratio
-            # A prompt shorter than one pool rounds to zero score blocks.
-            blocks = min(blocks, triton.next_power_of_2(visible_blocks))
-        block_budget = self.token_budget // self.compress_ratio
-        topk = min(blocks, block_budget)
-        # The graph-safe DSA path specializes in selecting 512 pooled keys.
-        flashinfer_topk = _load_flashinfer_topk() if topk == 512 else None
-        max_score_elements = 16 * 1024 * 1024
-        query_chunk_size = min(query_chunk_size, max(1, max_score_elements // max(blocks, 1)))
-        score_buffer = torch.empty((min(tokens, query_chunk_size), blocks), dtype=torch.float32, device=query.device)
-        for first in range(0, tokens, query_chunk_size):
-            count = min(query_chunk_size, tokens - first)
-            scores = score_buffer[:count]
-            qsa_compute_scores(
-                query,
-                cache,
-                requests,
-                visible_lengths,
-                indices,
+        sharded = tp_world_size > 1 and tokens > 0 and tokens % (QSA_QUERY_TILE * tp_world_size) == 0
+        rows = tokens // tp_world_size if sharded else tokens
+        first = tp_rank * rows if sharded else 0
+        selected = self.select(
+            query=query[first : first + rows],
+            cache=cache,
+            requests=batch.q_req_idx[first : first + rows],
+            visible_lengths=batch.q_kv_seq_len[first : first + rows],
+            indices=batch.req_to_token_indexs,
+            query_chunk_size=max(64, rows) if decode else 1024,
+            max_visible_length=max_visible_length,
+            physical_stride=pool_slot_stride,
+        )
+        if not sharded:
+            return selected
+        gathered = torch.empty((tokens, selected.shape[1]), dtype=selected.dtype, device=selected.device)
+        all_gather_into_tensor(output_=gathered, input_=selected, group=dist_group)
+        return gathered
+
+
+def select_qsa_pages(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    requests: torch.Tensor,
+    visible_lengths: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    token_budget: int,
+    compress_ratio: int,
+    query_chunk_size: int = 64,
+    max_visible_length: Optional[int] = None,
+    physical_stride: int = 1,
+) -> torch.Tensor:
+    """按预算选出每个 query 要看的原始 token 下标。"""
+    tokens = query.shape[0]
+    width = token_budget + compress_ratio - 1
+    output = torch.empty((tokens, width), dtype=torch.int32, device=query.device)
+    blocks = min(indices.shape[1], cache.shape[0] * physical_stride) // compress_ratio
+    if max_visible_length is not None:
+        visible_blocks = max_visible_length // compress_ratio
+        # 比一个 pool 还短的 prompt 会把 score block 数收成 0。
+        blocks = min(blocks, triton.next_power_of_2(visible_blocks))
+    block_budget = token_budget // compress_ratio
+    topk = min(blocks, block_budget)
+    # graph-safe 的 DSA 路径只实现选出 512 个 pooled key。
+    flashinfer_topk = _load_flashinfer_topk() if topk == 512 else None
+    max_score_elements = 16 * 1024 * 1024
+    query_chunk_size = min(query_chunk_size, max(1, max_score_elements // max(blocks, 1)))
+    score_buffer = torch.empty((min(tokens, query_chunk_size), blocks), dtype=torch.float32, device=query.device)
+    for first in range(0, tokens, query_chunk_size):
+        count = min(query_chunk_size, tokens - first)
+        scores = score_buffer[:count]
+        qsa_compute_scores(
+            query,
+            cache,
+            requests,
+            visible_lengths,
+            indices,
+            scores,
+            first,
+            compress_ratio,
+            physical_stride,
+            min_visible_pools=block_budget if flashinfer_topk is not None else 0,
+        )
+        if flashinfer_topk is not None:
+            block_lengths = visible_lengths[first : first + count] // compress_ratio
+            selected = flashinfer_topk(
                 scores,
-                first,
-                self.compress_ratio,
-                physical_stride,
-                min_visible_pools=block_budget if flashinfer_topk is not None else 0,
+                torch.zeros_like(block_lengths),
+                block_lengths,
+                topk,
+                deterministic=True,
+                tie_break=1,
+                dsa_graph_safe=True,
             )
-            if flashinfer_topk is not None:
-                block_lengths = visible_lengths[first : first + count] // self.compress_ratio
-                selected = flashinfer_topk(
-                    scores,
-                    torch.zeros_like(block_lengths),
-                    block_lengths,
-                    topk,
-                    deterministic=True,
-                    tie_break=1,
-                    dsa_graph_safe=True,
-                )
-            else:
-                selected = torch.topk(scores, topk, dim=-1, sorted=False).indices
-            qsa_expand_indices(
-                selected, requests, visible_lengths, indices, output, first, block_budget, self.compress_ratio
+        else:
+            selected = torch.topk(scores, topk, dim=-1, sorted=False).indices
+        qsa_expand_indices(selected, requests, visible_lengths, indices, output, first, block_budget, compress_ratio)
+    return output
+
+
+@dataclass
+class QSAExecutionState:
+    """一层的 pooled indexer key，以及可选的 FP8 KV scale。"""
+
+    pooled_keys: torch.Tensor
+    indexer_tail: torch.Tensor
+    pool_slot_stride: int
+    kv_descales: torch.Tensor | None = None
+
+
+def qsa_execution_state(model, layer_num: int) -> QSAExecutionState:
+    """cache 分配之后，取出这一层的 pooled indexer key 和可选的 FP8 KV scale。"""
+    from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
+    from lightllm.common.attention_state.full_att.qsa import FP8QSAFullAttentionState, QSAFullAttentionState
+
+    manager = model.att_state_manager
+    role = model.att_state_role
+    tail = None
+    for state in manager.get_bounded_attention_states(role):
+        if isinstance(state, QSACompressorState) and layer_num in state.config.logical_layer_ids:
+            tail = state.get_layer_view(layer_num)
+    for state in manager.get_full_attention_states(role):
+        if not isinstance(state, (QSAFullAttentionState, FP8QSAFullAttentionState)):
+            continue
+        if any(layer_num in group for group in state.config.logical_layer_groups):
+            return QSAExecutionState(
+                pooled_keys=state.indexer_view(layer_num),
+                indexer_tail=tail,
+                pool_slot_stride=state.pool_slot_stride,
+                kv_descales=state.get_kv_descales(layer_num) if isinstance(state, FP8QSAFullAttentionState) else None,
             )
-        return output
+    raise RuntimeError(f"Qwen4 layer {layer_num} has no QSA cache")
+
+
+def _tp_shard(infer_state) -> tuple[int, int]:
+    """选页切分用的 TP 大小和序号，与 all_gather 用的是同一个 dist_group。"""
+    import torch.distributed as dist
+
+    from lightllm.distributed.communication_op import CustomProcessGroup, _is_single_group
+
+    group = infer_state.dist_group
+    if group is None or _is_single_group(group=group):
+        return 1, 0
+    device_group = group.device_group if isinstance(group, CustomProcessGroup) else group
+    return dist.get_world_size(group=device_group), dist.get_rank(group=device_group)

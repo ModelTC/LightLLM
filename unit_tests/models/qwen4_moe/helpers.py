@@ -288,6 +288,7 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     req.req_to_token_indexs[:4, :16] = torch.arange(64, device="cuda", dtype=torch.int32).view(4, 16)
     for item in models:
         item._init_engram()
+        item.bind_shared_workspace()
         item._init_att_backend()
     attention_backends.finish_backend_registration()
     attention_backends.init_shared_workspace()
