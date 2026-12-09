@@ -192,10 +192,10 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
         if is_str_prompt and len(request_text) > 1:
             if prefetched_cache is not None:
                 cache_match, cache_rpc_ms = prefetched_cache
-                cache_worker = self._resolve_cache_worker(workers, cache_match)
             else:
                 cache_match, cache_rpc_ms = await self.prefetch_cache_match(request_text)
-                cache_worker = self._resolve_cache_worker(workers, cache_match)
+            cache_match = self._merge_local_inflight_match(workers, request_text, cache_match)
+            cache_worker = self._resolve_cache_worker(workers, cache_match)
             if cache_match.input_char_count > 0:
                 match_rate = cache_match.matched_char_count / cache_match.input_char_count
 

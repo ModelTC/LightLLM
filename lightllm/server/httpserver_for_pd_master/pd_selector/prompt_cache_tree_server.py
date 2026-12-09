@@ -1,8 +1,10 @@
 """Process-owned prompt cache tree and its RPyC service."""
 
 import gc
+import math
 import os
 import threading
+import weakref
 
 import rpyc
 from rpyc.utils.classic import obtain
@@ -12,8 +14,16 @@ from lightllm.utils.net_utils import get_pd_master_unix_socket_address
 from .cache_aware import build_cache_aware_config_from_env
 from .prompt_cache_tree import PromptCacheTree
 
-DEFAULT_MAX_EVICT_PER_INSERT = 256
+DEFAULT_MAX_EVICT_PER_INSERT = 64
+DEFAULT_DRAIN_SLICE = 64
+DEFAULT_DRAIN_INTERVAL_MS = 2.0
 logger = init_logger(__name__)
+
+_PRIMITIVE_TYPES = (str, int, float, bool, type(None))
+
+
+def _unwrap_primitive(val):
+    return val if type(val) in _PRIMITIVE_TYPES else obtain(val)
 
 
 def _resolve_max_evict_per_insert() -> int:
@@ -26,12 +36,67 @@ def _resolve_max_evict_per_insert() -> int:
     return value
 
 
+def _resolve_drain_slice() -> int:
+    raw = os.getenv("LIGHTLLM_PD_CACHE_TREE_DRAIN_SLICE", "").strip()
+    if not raw:
+        return DEFAULT_DRAIN_SLICE
+    value = int(raw)
+    if value < 1:
+        raise ValueError(f"LIGHTLLM_PD_CACHE_TREE_DRAIN_SLICE must be >= 1, got {raw!r}")
+    return value
+
+
+def _resolve_drain_interval_seconds() -> float:
+    raw = os.getenv("LIGHTLLM_PD_CACHE_TREE_DRAIN_INTERVAL_MS", "").strip()
+    if not raw:
+        return DEFAULT_DRAIN_INTERVAL_MS / 1000.0
+    value = float(raw)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"LIGHTLLM_PD_CACHE_TREE_DRAIN_INTERVAL_MS must be finite and >= 0, got {raw!r}")
+    return value / 1000.0
+
+
+def _background_drain_worker(
+    tree_ref: weakref.ReferenceType,
+    stop_event: threading.Event,
+    evict_event: threading.Event,
+    drain_slice: int,
+    drain_interval_s: float,
+) -> None:
+    """Standalone daemon drain loop holding only a weakref so PromptCacheTreeState can be GC'd."""
+    while not stop_event.is_set():
+        evict_event.wait(timeout=0.5)
+        evict_event.clear()
+        while not stop_event.is_set():
+            tree = tree_ref()
+            if tree is None:
+                return
+            if not tree.has_pending_eviction():
+                tree = None
+                break
+            removed = tree.drain_eviction(max_nodes=drain_slice)
+            over_emergency = tree.max_node_count > 0 and tree._node_count > int(tree.max_node_count * 1.1)
+            still_pending = tree.has_pending_eviction()
+            tree = None
+            if removed == 0 or not still_pending:
+                break
+            sleep_s = min(drain_interval_s, 0.0002) if over_emergency else drain_interval_s
+            if sleep_s > 0.0:
+                stop_event.wait(timeout=sleep_s)
+
+
+def _stop_drain_thread(stop_event: threading.Event, evict_event: threading.Event, thread: threading.Thread) -> None:
+    stop_event.set()
+    evict_event.set()
+    if thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=2.0)
+
+
 @rpyc.service
 class PromptCacheTreeState(rpyc.Service):
     """RPyC service owning the shared prompt cache tree."""
 
-    def __init__(self):
-        self.lock = threading.Lock()
+    def __init__(self, *, start_drain_thread: bool = True):
         self.config = build_cache_aware_config_from_env()
         self.prompt_cache_tree = PromptCacheTree(
             sample_stride=self.config.sample_stride,
@@ -39,37 +104,81 @@ class PromptCacheTreeState(rpyc.Service):
             evict_node_batch=self.config.evict_node_batch,
             max_evict_per_insert=_resolve_max_evict_per_insert(),
         )
+        # Share the tree's single RLock directly instead of nesting two locks per RPC.
+        self.lock = self.prompt_cache_tree._lock
+        self._drain_slice = _resolve_drain_slice()
+        self._drain_interval_s = _resolve_drain_interval_seconds()
+        self._stop_event = threading.Event()
+        self._evict_event = threading.Event()
+        self._drain_thread: threading.Thread | None = None
+        self._finalizer = None
+        if start_drain_thread:
+            tree_ref = weakref.ref(self.prompt_cache_tree)
+            self._drain_thread = threading.Thread(
+                target=_background_drain_worker,
+                args=(tree_ref, self._stop_event, self._evict_event, self._drain_slice, self._drain_interval_s),
+                name="prompt_cache_tree_evict_drain",
+                daemon=True,
+            )
+            self._drain_thread.start()
+            self._finalizer = weakref.finalize(
+                self,
+                _stop_drain_thread,
+                self._stop_event,
+                self._evict_event,
+                self._drain_thread,
+            )
+
+    def _maybe_schedule_drain(self) -> None:
+        if self.prompt_cache_tree.has_pending_eviction():
+            self._evict_event.set()
+
+    def close(self) -> None:
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
+        if self._drain_thread is not None:
+            _stop_drain_thread(self._stop_event, self._evict_event, self._drain_thread)
 
     @rpyc.exposed
     def prefix_match_sampled(self, key, input_char_count, sample_stride):
-        key, input_char_count, sample_stride = obtain((key, input_char_count, sample_stride))
-        with self.lock:
-            result = self.prompt_cache_tree.prefix_match_sampled(key, input_char_count, sample_stride)
-            # 仅返回基础类型组成的 tuple，使 RPyC 通过 brine 按值传输，避免返回 dataclass Netref。
-            return (
-                result.prefill_node,
-                result.matched_char_count,
-                result.input_char_count,
-                result.last_insert_time,
-            )
+        key = _unwrap_primitive(key)
+        input_char_count = _unwrap_primitive(input_char_count)
+        sample_stride = _unwrap_primitive(sample_stride)
+        result = self.prompt_cache_tree.prefix_match_sampled(key, input_char_count, sample_stride)
+        # Return a plain tuple of primitives so RPyC brines by value with zero Netref round-trips.
+        return (
+            result.prefill_node,
+            result.matched_char_count,
+            result.input_char_count,
+            result.last_insert_time,
+        )
 
     @rpyc.exposed
     def insert_sampled(self, key, prefill_node, sample_stride) -> None:
-        key, prefill_node, sample_stride = obtain((key, prefill_node, sample_stride))
-        with self.lock:
-            self.prompt_cache_tree.insert_sampled(key, prefill_node, sample_stride)
+        key = _unwrap_primitive(key)
+        prefill_node = _unwrap_primitive(prefill_node)
+        sample_stride = _unwrap_primitive(sample_stride)
+        self.prompt_cache_tree.insert_sampled(key, prefill_node, sample_stride)
+        self._maybe_schedule_drain()
 
     @rpyc.exposed
     def reserve_sampled(self, key, prefill_node, sample_stride, ttl_s) -> float:
-        key, prefill_node, sample_stride, ttl_s = obtain((key, prefill_node, sample_stride, ttl_s))
-        with self.lock:
-            return float(self.prompt_cache_tree.reserve_sampled(key, prefill_node, sample_stride, ttl_s))
+        key = _unwrap_primitive(key)
+        prefill_node = _unwrap_primitive(prefill_node)
+        sample_stride = _unwrap_primitive(sample_stride)
+        ttl_s = _unwrap_primitive(ttl_s)
+        token = float(self.prompt_cache_tree.reserve_sampled(key, prefill_node, sample_stride, ttl_s))
+        self._maybe_schedule_drain()
+        return token
 
     @rpyc.exposed
     def cancel_inflight_sampled(self, key, prefill_node, sample_stride, reserve_ts) -> int:
-        key, prefill_node, sample_stride, reserve_ts = obtain((key, prefill_node, sample_stride, reserve_ts))
-        with self.lock:
-            return int(self.prompt_cache_tree.cancel_inflight_sampled(key, prefill_node, sample_stride, reserve_ts))
+        key = _unwrap_primitive(key)
+        prefill_node = _unwrap_primitive(prefill_node)
+        sample_stride = _unwrap_primitive(sample_stride)
+        reserve_ts = _unwrap_primitive(reserve_ts)
+        return int(self.prompt_cache_tree.cancel_inflight_sampled(key, prefill_node, sample_stride, reserve_ts))
 
 
 def start_prompt_cache_tree_server(args, pipe_writer):
@@ -96,4 +205,7 @@ def start_prompt_cache_tree_server(args, pipe_writer):
         protocol_config={"allow_pickle": True},
     )
     pipe_writer.send("init ok")
-    server.start()
+    try:
+        server.start()
+    finally:
+        state.close()

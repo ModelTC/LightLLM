@@ -1,6 +1,7 @@
 import sys
 import os
 import asyncio
+import inspect
 import uvloop
 import time
 import datetime
@@ -43,6 +44,17 @@ from .pd_selector import PDSelectionExtraInfo, create_selector
 logger = init_logger(__name__)
 
 
+def _consume_background_task_exception(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except Exception:
+        return
+    if exc is not None:
+        logger.debug("Background prompt cache reserve task failed: %s: %s", type(exc).__name__, exc)
+
+
 class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirstManagerHelper, object):
     def __init__(
         self,
@@ -77,13 +89,16 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         self.disable_pd_cache_high_priority = args.disable_pd_cache_high_priority
         self.enable_pd_cache_inflight_reserve = os.getenv("LIGHTLLM_PD_CACHE_INFLIGHT_RESERVE", "0").strip() == "1"
         self.pd_cache_inflight_min_chars = max(
-            1, int(os.getenv("LIGHTLLM_PD_CACHE_INFLIGHT_MIN_CHARS", "65536") or "65536")
+            1, int(os.getenv("LIGHTLLM_PD_CACHE_INFLIGHT_MIN_CHARS", "16384") or "16384")
         )
         self.pd_cache_inflight_ttl_s = max(
             1.0, float(os.getenv("LIGHTLLM_PD_CACHE_INFLIGHT_TTL_S", "45.0") or "45.0")
         )
         self.pd_cache_inflight_max_hit_rate = min(
             1.0, max(0.0, float(os.getenv("LIGHTLLM_PD_CACHE_INFLIGHT_MAX_HIT_RATE", "0.85") or "0.85"))
+        )
+        self.enable_pd_master_pretokenize_to_prefill = (
+            os.getenv("LIGHTLLM_PD_MASTER_PRETOKENIZE_TO_PREFILL", "1").strip() != "0"
         )
 
         self.tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
@@ -136,30 +151,54 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             pass
         return
 
-    def tokens(self, prompt, multimodal_params, sampling_params: SamplingParams, kwargs=None):
-        kwargs = {"add_special_tokens": sampling_params.add_special_tokens, **(kwargs or {})}
-        prompt_ids = self.tokenizer.encode(prompt, None, **kwargs)
+    def _encode_prompt_with_ids(self, prompt, multimodal_params, sampling_params: SamplingParams, kwargs=None):
+        """Tokenize once on PD Master and return (total_token_num, pretokenized_ids_or_None).
+
+        Preserves compatibility with tests/callers that monkeypatch ``self.tokens`` directly.
+        For pure-text requests (no images/audios), returns the ``list[int]`` token IDs so the
+        first PD segment can send pretokenized IDs to Prefill and skip double BPE tokenization.
+        """
+        if "tokens" in self.__dict__:
+            return self.tokens(prompt, multimodal_params, sampling_params, kwargs=kwargs), None
+        encode_kwargs = {"add_special_tokens": sampling_params.add_special_tokens, **(kwargs or {})}
+        prompt_ids = self.tokenizer.encode(prompt, None, **encode_kwargs)
         image_tokens = 0
         audio_tokens = 0
         audio_count = 0
-        for img in multimodal_params.images:
-            self.tokenizer.init_imageitem_extral_params(img, multimodal_params, sampling_params)
-            token_num = self.tokenizer.get_image_token_length(img)
-            if token_num > self.args.max_image_token_count:
-                err_msg = (
-                    f"the image token count {token_num} > max_image_token_count {self.args.max_image_token_count}. "
-                    f"You can increase this limit by setting --max_image_token_count to a larger value when starting "
-                    f"LightLLM. Warning: increasing this limit raises runtime OOM risk."
-                )
-                logger.warning(err_msg)
-                raise ValueError(err_msg)
-            image_tokens += token_num
-        for audio in multimodal_params.audios:
-            audio_count += 1
-            self.tokenizer.init_audioitem_extral_params(audio, multimodal_params, sampling_params)
-            audio_tokens += self.tokenizer.get_audio_token_length(audio)
+        has_mm = False
+        if multimodal_params is not None:
+            for img in multimodal_params.images:
+                has_mm = True
+                self.tokenizer.init_imageitem_extral_params(img, multimodal_params, sampling_params)
+                token_num = self.tokenizer.get_image_token_length(img)
+                if token_num > self.args.max_image_token_count:
+                    err_msg = (
+                        f"the image token count {token_num} > max_image_token_count {self.args.max_image_token_count}. "
+                        f"You can increase this limit by setting --max_image_token_count to a larger value when starting "
+                        f"LightLLM. Warning: increasing this limit raises runtime OOM risk."
+                    )
+                    logger.warning(err_msg)
+                    raise ValueError(err_msg)
+                image_tokens += token_num
+            for audio in multimodal_params.audios:
+                has_mm = True
+                audio_count += 1
+                self.tokenizer.init_audioitem_extral_params(audio, multimodal_params, sampling_params)
+                audio_tokens += self.tokenizer.get_audio_token_length(audio)
         # Image boundaries are already in prompt_ids; expansion only inserts image tokens.
-        return len(prompt_ids) + image_tokens + audio_tokens + audio_count
+        total_tokens = len(prompt_ids) + image_tokens + audio_tokens + audio_count
+        max_prompt_chars = getattr(self, "max_req_total_len", 0) * 8
+        if (
+            getattr(self, "enable_pd_master_pretokenize_to_prefill", True)
+            and not has_mm
+            and isinstance(prompt_ids, list)
+            and (max_prompt_chars <= 0 or len(prompt) <= max_prompt_chars)
+        ):
+            return total_tokens, prompt_ids
+        return total_tokens, None
+
+    def tokens(self, prompt, multimodal_params, sampling_params: SamplingParams, kwargs=None):
+        return self._encode_prompt_with_ids(prompt, multimodal_params, sampling_params, kwargs=kwargs)[0]
 
     async def select_p_d_node(
         self,
@@ -246,8 +285,10 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         start_time = time.time()
         await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
-        # sampling_params 的参数进行修正。
-        input_token_num = await asyncio.to_thread(self.tokens, prompt, multimodal_params, sampling_params)
+        # sampling_params 的参数进行修正。同时复用本次分词结果，避免 Prefill 侧重复 BPE 分词。
+        input_token_num, pretokenized_prompt_ids = await asyncio.to_thread(
+            self._encode_prompt_with_ids, prompt, multimodal_params, sampling_params
+        )
         # Length validation only checks emptiness and len(); no token list is needed.
         fake_prompt_ids = range(input_token_num)
         from lightllm.server.httpserver.manager import HttpServerManager
@@ -281,6 +322,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     start_time,
                     origin_group_request_id + choice_index,
                     input_token_num,
+                    pretokenized_prompt_ids=pretokenized_prompt_ids,
                 )
             )
 
@@ -304,6 +346,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         start_time: float,
         origin_request_id: int,
         input_token_num: int,
+        pretokenized_prompt_ids: Optional[List[int]] = None,
     ):
         """处理节点繁忙错误；配置正数探测周期时重新选择 P/D 节点并重试。"""
         retry_start_time = time.monotonic()
@@ -319,6 +362,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     start_time,
                     origin_request_id,
                     input_token_num,
+                    pretokenized_prompt_ids=pretokenized_prompt_ids,
                 )
                 async with aclosing(generator):
                     async for result in generator:
@@ -358,6 +402,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         start_time: float,
         origin_request_id: int,
         input_token_num: int,
+        pretokenized_prompt_ids: Optional[List[int]] = None,
     ):
         """执行一次完整的单 choice 生成尝试。
 
@@ -371,7 +416,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         pending_prefill_load_chars = None
         pending_prefill_is_long = False
         active_decode_load_tokens = None
-        inflight_reserve_token = None
+        local_inflight_reserve_token = None
+        inflight_reserve_task: Optional[asyncio.Task] = None
+        inflight_committed = False
         track_decode_load = getattr(self.pd_manager.selector, "tracks_decode_load", lambda: False)()
         self.active_req_ids.add(origin_request_id)
 
@@ -382,7 +429,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             # 该锁只约束本 worker 的首次选点和预占，不覆盖后续网络转发与推理。
             select_t0 = time.perf_counter()
             prefetch_fn = getattr(self.pd_manager.selector, "prefetch_prompt_cache", None)
-            prefetched_cache = await prefetch_fn(prompt) if callable(prefetch_fn) else None
+            prefetched_cache = await prefetch_fn(prompt) if inspect.iscoroutinefunction(prefetch_fn) else None
+            should_reserve_inflight = False
             async with self.pd_manager.selector.selection_lock:
                 if track_decode_load:
                     p_node, d_node, selection_extra_info = await self.select_p_d_node(
@@ -436,16 +484,33 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         p_node=p_node, chars=pending_prefill_load_chars, req_num=1
                     )
 
-            if (
-                getattr(self, "enable_pd_cache_inflight_reserve", False)
-                and not isinstance(prompt, list)
-                and len(prompt) >= getattr(self, "pd_cache_inflight_min_chars", 65536)
-                and selection_extra_info.estimated_cache_hit_rate
-                < getattr(self, "pd_cache_inflight_max_hit_rate", 0.85)
-            ):
-                inflight_reserve_token = await self.pd_manager.selector.reserve_prompt_cache(
-                    prompt, p_node, ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0)
+                should_reserve_inflight = (
+                    getattr(self, "enable_pd_cache_inflight_reserve", False)
+                    and not isinstance(prompt, list)
+                    and len(prompt) >= getattr(self, "pd_cache_inflight_min_chars", 16384)
+                    and selection_extra_info.estimated_cache_hit_rate
+                    < getattr(self, "pd_cache_inflight_max_hit_rate", 0.85)
                 )
+                if should_reserve_inflight:
+                    # Record synchronously inside selection_lock in the worker-local fast table so
+                    # concurrent same-worker requests coalesce immediately with zero race window.
+                    reserve_local_fn = getattr(self.pd_manager.selector, "reserve_local_inflight_cache", None)
+                    if callable(reserve_local_fn):
+                        local_tok = reserve_local_fn(
+                            prompt, p_node, ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0)
+                        )
+                        if isinstance(local_tok, float) and local_tok < 0.0:
+                            local_inflight_reserve_token = local_tok
+
+            if should_reserve_inflight:
+                # Propagate the speculative reservation to the shared prompt cache tree off the
+                # select_ms / prefill-dispatch critical path.
+                inflight_reserve_task = asyncio.create_task(
+                    self.pd_manager.selector.reserve_prompt_cache(
+                        prompt, p_node, ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0)
+                    )
+                )
+                inflight_reserve_task.add_done_callback(_consume_background_task_exception)
 
             select_ms = (time.perf_counter() - select_t0) * 1000.0
             cache_rpc_ms = float(getattr(selection_extra_info, "cache_rpc_ms", 0.0) or 0.0)
@@ -522,11 +587,31 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     sampling_params.constraint_out_params.pd_previous_output_len = max(
                         0, block_token_num - input_token_num
                     )
+                dispatch_prompt: Union[str, List[int]] = block_prompt
+                if (
+                    segment_index == 0
+                    and pretokenized_prompt_ids is not None
+                    and getattr(self, "enable_pd_master_pretokenize_to_prefill", True)
+                    and (
+                        multimodal_params is None
+                        or (not multimodal_params.images and not multimodal_params.audios)
+                    )
+                ):
+                    # Only forward pretokenized IDs to non-multimodal Prefill nodes running the
+                    # same model_dir/tokenizer so multimodal tokenizers (e.g. Gemma3/InternVL)
+                    # and mismatched tokenizer revisions always receive raw text.
+                    p_start_args = getattr(p_node, "start_args", None) or {}
+                    master_model_dir = getattr(getattr(self, "args", None), "model_dir", None)
+                    p_model_dir = p_start_args.get("model_dir")
+                    if not p_start_args.get("enable_multimodal", False) and (
+                        not p_model_dir or not master_model_dir or p_model_dir == master_model_dir
+                    ):
+                        dispatch_prompt = pretokenized_prompt_ids
                 results_generator = self._wait_to_token_package(
                     p_node,
                     d_node,
                     start_time,
-                    block_prompt,
+                    dispatch_prompt,
                     sampling_params,
                     multimodal_params,
                     request,
@@ -535,6 +620,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     cache_rpc_ms=cache_rpc_ms,
                     inflight_reserved=int(pending_prefill_load_chars or 0),
                 )
+                # Drop local reference to the large ID list once handed to segment 0.
+                dispatch_prompt = None
+                pretokenized_prompt_ids = None
                 raw_finish_status = FinishStatus()
                 async for sub_req_id, request_output, metadata, raw_finish_status in results_generator:
                     # 应用侧匹配到 stop 后，stop_request 会移除该子请求 ID。
@@ -581,7 +669,14 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             # 被后续请求误判为可复用的 P 缓存。首个返回 token 可能来自
                             # Decode，不能仅根据 node_mode 判断 P 是否完成推理。
                             await self.pd_manager.selector.insert_prompt_cache(prompt, p_node)
-                            inflight_reserve_token = None
+                            inflight_committed = True
+                            if local_inflight_reserve_token is not None:
+                                cancel_local_fn = getattr(
+                                    self.pd_manager.selector, "cancel_local_inflight_cache", None
+                                )
+                                if callable(cancel_local_fn):
+                                    cancel_local_fn(prompt, p_node, reserve_token=local_inflight_reserve_token)
+                                local_inflight_reserve_token = None
                     metadata["prompt_cache_len"] = origin_prompt_cache_len or 0
                     yield origin_request_id, request_output, metadata, raw_finish_status
 
@@ -613,12 +708,54 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 if was_long_prefill:
                     p_node.dispatched_long_req_num = max(0, p_node.dispatched_long_req_num - 1)
                 await self.pd_node_stats.sub_dispatched_info(p_node=p_node, chars=dispatched_prompt_chars, req_num=1)
-            if p_node is not None and inflight_reserve_token is not None and not isinstance(prompt, list):
-                token_to_cancel = inflight_reserve_token
-                inflight_reserve_token = None
-                await self.pd_manager.selector.cancel_inflight_prompt_cache(
-                    prompt, p_node, reserve_token=token_to_cancel
-                )
+            if p_node is not None and local_inflight_reserve_token is not None and not isinstance(prompt, list):
+                cancel_local_fn = getattr(self.pd_manager.selector, "cancel_local_inflight_cache", None)
+                if callable(cancel_local_fn):
+                    cancel_local_fn(prompt, p_node, reserve_token=local_inflight_reserve_token)
+                local_inflight_reserve_token = None
+            if p_node is not None and inflight_reserve_task is not None and not isinstance(prompt, list):
+                reserve_task = inflight_reserve_task
+                inflight_reserve_task = None
+                if not inflight_committed:
+                    token_to_cancel = None
+                    timed_out = False
+                    try:
+                        token_to_cancel = await asyncio.wait_for(asyncio.shield(reserve_task), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        timed_out = True
+                    except Exception:
+                        token_to_cancel = None
+                    if token_to_cancel is not None:
+                        try:
+                            await self.pd_manager.selector.cancel_inflight_prompt_cache(
+                                prompt, p_node, reserve_token=token_to_cancel
+                            )
+                        except Exception:
+                            pass
+                    elif timed_out and not reserve_task.done():
+                        # Schedule late cancellation if the remote reserve completes after timeout.
+                        def _cancel_late_reserve(
+                            done_task: asyncio.Task,
+                            _prompt=prompt,
+                            _p_node=p_node,
+                        ) -> None:
+                            if done_task.cancelled():
+                                return
+                            try:
+                                late_token = done_task.result()
+                            except Exception:
+                                return
+                            if late_token is not None:
+                                cancel_task = asyncio.create_task(
+                                    self.pd_manager.selector.cancel_inflight_prompt_cache(
+                                        _prompt, _p_node, reserve_token=late_token
+                                    )
+                                )
+                                cancel_task.add_done_callback(_consume_background_task_exception)
+
+                        reserve_task.add_done_callback(_cancel_late_reserve)
+                elif not reserve_task.done():
+                    await asyncio.sleep(0)
             if d_node is not None and active_decode_load_tokens is not None:
                 dispatched_decode_tokens = active_decode_load_tokens
                 active_decode_load_tokens = None
@@ -746,7 +883,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         finish_reason: str,
     ) -> Optional[dict]:
         slow_ttft_ms = float(os.getenv("LIGHTLLM_PD_MASTER_SLOW_TTFT_MS", "3000.0"))
-        slow_t1_to_t2_ms = float(os.getenv("LIGHTLLM_PD_MASTER_SLOW_T1_TO_T2_MS", "150.0"))
+        slow_t1_to_t2_ms = float(os.getenv("LIGHTLLM_PD_MASTER_SLOW_T1_TO_T2_MS", "500.0"))
         slow_tpot_ms = float(os.getenv("LIGHTLLM_PD_MASTER_SLOW_TPOT_MS", "30.0"))
         default_sample_every = 1 if getattr(getattr(self, "args", None), "detail_log", False) else 200
         sample_every = int(os.getenv("LIGHTLLM_PD_MASTER_TRACE_SAMPLE_EVERY", str(default_sample_every)))
@@ -788,7 +925,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         p_node: PD_Client_Obj,
         d_node: PD_Client_Obj,
         start_time: float,
-        prompt: str,
+        prompt: Union[str, List[int]],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,

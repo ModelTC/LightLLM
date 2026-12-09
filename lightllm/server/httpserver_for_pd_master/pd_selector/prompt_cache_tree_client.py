@@ -276,7 +276,8 @@ class RemotePromptCacheTreeClient:
         with self.lock:
             try:
                 self._ensure_connected_locked()
-                result = obtain(self._prefix_match_rpc(key, input_char_count, sample_stride))
+                raw = self._prefix_match_rpc(key, input_char_count, sample_stride)
+                result = raw if type(raw) is tuple else obtain(raw)
             except Exception:
                 self._reset_connection_locked()
                 raise
@@ -303,7 +304,8 @@ class RemotePromptCacheTreeClient:
                 self._ensure_write_connected_locked()
                 if self._reserve_rpc is None:
                     return None
-                return obtain(self._reserve_rpc(key, prefill_node, sample_stride, ttl_s))
+                raw = self._reserve_rpc(key, prefill_node, sample_stride, ttl_s)
+                return raw if type(raw) in (float, int, type(None)) else obtain(raw)
             except Exception:
                 self._reset_write_connection_locked()
                 raise
@@ -314,7 +316,8 @@ class RemotePromptCacheTreeClient:
                 self._ensure_write_connected_locked()
                 if self._cancel_rpc is None:
                     return 0
-                return int(obtain(self._cancel_rpc(key, prefill_node, sample_stride, reserve_ts)))
+                raw = self._cancel_rpc(key, prefill_node, sample_stride, reserve_ts)
+                return int(raw if type(raw) is int else obtain(raw))
             except Exception:
                 self._reset_write_connection_locked()
                 raise

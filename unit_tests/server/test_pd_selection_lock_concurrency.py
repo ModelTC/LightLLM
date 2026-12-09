@@ -147,7 +147,7 @@ class TestPDSelectionLockConcurrency(unittest.TestCase):
         self.assertAlmostEqual(extra.estimated_cache_hit_rate, 1.0)
 
     def test_default_max_evict_per_insert_bounded(self):
-        self.assertEqual(DEFAULT_MAX_EVICT_PER_INSERT, 256)
+        self.assertEqual(DEFAULT_MAX_EVICT_PER_INSERT, 64)
 
     def test_remote_cache_tree_client_reads_do_not_block_behind_writes(self):
         import threading

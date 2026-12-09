@@ -230,7 +230,7 @@ def test_manager_inflight_reserve_lifecycle_commit_abort_and_filters():
         mgr.abort = AsyncMock()
         mgr.remove_req = AsyncMock()
 
-        async def _fake_stream(*_args):
+        async def _fake_stream(*_args, **_kwargs):
             if fail_before_first_token:
                 raise RuntimeError("prefill failed before first token")
             yield (

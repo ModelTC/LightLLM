@@ -101,6 +101,18 @@ class PDSelector:
         """取消未提交的在途前缀预占；非 cache-aware 策略无需处理。"""
         return
 
+    def reserve_local_inflight_cache(
+        self, prompt: str, p_node: PD_Client_Obj, ttl_s: float = 45.0
+    ) -> Optional[float]:
+        """Synchronously record an in-flight prefix reservation in this worker's local fast table."""
+        return None
+
+    def cancel_local_inflight_cache(
+        self, prompt: str, p_node: PD_Client_Obj, reserve_token: Optional[float]
+    ) -> None:
+        """Synchronously clear a worker-local in-flight prefix reservation."""
+        return
+
 class RandomSelector(PDSelector):
     """随机选择器"""
 
@@ -308,3 +320,17 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
         await tree.cancel_inflight_sampled(
             prompt[::sample_stride], p_node.connection_key, sample_stride, reserve_token
         )
+
+    def reserve_local_inflight_cache(
+        self, prompt: str, p_node: PD_Client_Obj, ttl_s: float = 45.0
+    ) -> Optional[float]:
+        if not isinstance(prompt, str) or len(prompt) <= 1:
+            return None
+        return self.policy.reserve_local_inflight(prompt, p_node.connection_key, ttl_s)
+
+    def cancel_local_inflight_cache(
+        self, prompt: str, p_node: PD_Client_Obj, reserve_token: Optional[float]
+    ) -> None:
+        if reserve_token is None or not isinstance(prompt, str) or len(prompt) <= 1:
+            return
+        self.policy.cancel_local_inflight(prompt, p_node.connection_key, reserve_token)

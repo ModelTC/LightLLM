@@ -84,15 +84,30 @@ class PDNodeStatsState(rpyc.Service):
 
 
 def start_pd_node_stats_server(args, pipe_writer):
+    import os
     from lightllm.utils.graceful_utils import graceful_registry
     from lightllm.utils.process_check import start_parent_check_thread
     from lightllm.utils.envs_utils import get_unique_server_name
+    from lightllm.utils.log_utils import init_logger
     from rpyc.utils.server import ThreadedServer
     import setproctitle
+    from .pd_node_stats_client import ShmPDNodeStats, _use_shm_pd_node_stats
 
+    logger = init_logger(__name__)
     start_parent_check_thread()
     graceful_registry("start_pd_node_stats_server")
     setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::pd_node_stats_server")
+    if _use_shm_pd_node_stats():
+        try:
+            shm_stats = ShmPDNodeStats(create=True)
+            shm_stats.close()
+            logger.info("Initialized POSIX shared-memory PD node statistics segment")
+        except Exception as exc:
+            logger.warning(
+                "Failed to pre-create shared-memory PD node statistics (%s: %s); workers will fall back to RPyC",
+                type(exc).__name__,
+                exc,
+            )
     server = ThreadedServer(
         PDNodeStatsState(),
         socket_path=get_pd_master_unix_socket_address("pd_node_stats"),

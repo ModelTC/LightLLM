@@ -29,7 +29,7 @@ from lightllm.server.pd_io_struct import PD_Client_Obj
 from lightllm.utils.log_utils import init_logger
 
 from .pd_selector import PDSelectionExtraInfo
-from .prompt_cache_tree import PromptCacheMatchResult
+from .prompt_cache_tree import PromptCacheMatchResult, PromptCacheTree
 
 
 logger = init_logger(__name__)
@@ -155,6 +155,57 @@ class CacheAwarePolicy:
         self.config = config
         self.prompt_cache_tree = prompt_cache_tree
         self.balance_rel_threshold_controller = BalanceRelThresholdController()
+        # Fast worker-local speculative reservation table updated synchronously inside
+        # selection_lock so concurrent requests on the same worker coalesce immediately
+        # while the remote reserve_sampled RPC completes asynchronously off select_ms.
+        self._local_inflight_tree = PromptCacheTree(
+            sample_stride=config.sample_stride,
+            max_node_count=32_768,
+            evict_node_batch=4_096,
+            max_evict_per_insert=64,
+        )
+
+    def reserve_local_inflight(self, request_text: str, prefill_node: str, ttl_s: float) -> float:
+        stride = self.config.sample_stride
+        return self._local_inflight_tree.reserve_sampled(
+            request_text[::stride], prefill_node, stride, ttl_s
+        )
+
+    def cancel_local_inflight(self, request_text: str, prefill_node: str, reserve_token: Optional[float]) -> None:
+        if reserve_token is None or self._local_inflight_tree._node_count <= 0:
+            return
+        stride = self.config.sample_stride
+        self._local_inflight_tree.cancel_inflight_sampled(
+            request_text[::stride],
+            prefill_node,
+            stride,
+            reserve_token,
+            prune_empty_leaves=True,
+        )
+
+    def _merge_local_inflight_match(
+        self,
+        workers: List[PD_Client_Obj],
+        request_text: str,
+        cache_match: PromptCacheMatchResult,
+    ) -> PromptCacheMatchResult:
+        if self._local_inflight_tree._node_count <= 0:
+            return cache_match
+        stride = self.config.sample_stride
+        local_match = self._local_inflight_tree.prefix_match_sampled(
+            request_text[::stride], len(request_text), stride
+        )
+        if local_match.prefill_node is None:
+            return cache_match
+        # Resolve both candidates against live workers so a stale local reservation on a
+        # disconnected node can never shadow a usable shared hit on a live worker.
+        local_worker = self._resolve_cache_worker(workers, local_match)
+        if local_worker is None:
+            return cache_match
+        shared_worker = self._resolve_cache_worker(workers, cache_match)
+        if shared_worker is None or local_match.matched_char_count > cache_match.matched_char_count:
+            return local_match
+        return cache_match
 
     async def select_worker(
         self,
@@ -194,10 +245,10 @@ class CacheAwarePolicy:
             }
         if prefetched_cache is not None:
             cache_match, cache_rpc_ms = prefetched_cache
-            cache_worker = self._resolve_cache_worker(workers, cache_match)
         else:
             cache_match, cache_rpc_ms = await self.prefetch_cache_match(request_text)
-            cache_worker = self._resolve_cache_worker(workers, cache_match)
+        cache_match = self._merge_local_inflight_match(workers, request_text, cache_match)
+        cache_worker = self._resolve_cache_worker(workers, cache_match)
 
         if self.config.uncached_cost_routing:
             match_rate = (
