@@ -235,18 +235,36 @@ class InferenceContext:
         req._radix_match_epoch = epoch
         return upgraded
 
-    def _is_req_l2_eligible(self, req: "InferReq") -> bool:
+    def _get_req_l2_spill_bounds(self, req: "InferReq") -> Tuple[bool, Optional[int]]:
+        """Return ``(l2_eligible, l2_max_prefix_len)`` for HostPrefixL2 spilling.
+
+        For pure-text requests ``>= min_tokens``, returns ``(True, None)``.
+        For multimodal requests, validates the earliest image/audio token start (failing closed
+        to ``(False, 0)`` if metadata is incomplete) and allows ONLY strictly pre-media pure-text
+        big pages ``[0, page_end)`` with ``page_end <= earliest_media_start`` when that pre-media
+        prefix meets ``min_tokens`` and ``big_page_tokens``.
+        """
         backend = getattr(self, "backend", None)
         host_l2 = getattr(backend, "host_prefix_l2", None) if backend is not None else None
         if host_l2 is None:
-            return False
+            return False, None
         if req.shm_req.input_len < host_l2.config.min_tokens:
-            return False
+            return False, None
         if CacheTier.GPU not in getattr(req, "cache_tiers", (CacheTier.GPU,)) or getattr(req, "skip_radix_cache", False):
-            return False
-        if req.sampling_param.disable_prompt_cache or host_l2._is_multimodal_req(req):
-            return False
-        return True
+            return False, None
+        if req.sampling_param.disable_prompt_cache:
+            return False, None
+        pre_media_limit = host_l2.get_pre_media_text_limit(req)
+        if pre_media_limit is None:
+            return True, None
+        aligned_limit = (pre_media_limit // host_l2.big_page_tokens) * host_l2.big_page_tokens
+        if aligned_limit < host_l2.config.min_tokens or aligned_limit < host_l2.big_page_tokens:
+            return False, 0
+        return True, aligned_limit
+
+    def _is_req_l2_eligible(self, req: "InferReq") -> bool:
+        eligible, _ = InferenceContext._get_req_l2_spill_bounds(self, req)
+        return eligible
 
     def progressive_publish_hybrid_prefix(self, req: "InferReq", publish_interval_tokens: int = 16384) -> int:
         """Progressively publish completed big-page prefixes of an in-flight hybrid prefill request.
@@ -324,13 +342,15 @@ class InferenceContext:
         key = torch.tensor(input_token_ids[0:publish_len], dtype=torch.int64, device="cpu")
         value = req.token_index.get_cpu_token_indexes(0, publish_len)
         state_idxs = [None for _ in range(cur_page_num)]
+        l2_eligible, l2_max_prefix_len = self._get_req_l2_spill_bounds(req)
         prefix_len, new_shared_node = self.radix_cache.insert(
             key,
             value,
             block_hashs=block_hashs,
             block_state_idxs=state_idxs,
             len_to_big_page_id=sub_big_pages,
-            l2_eligible=self._is_req_l2_eligible(req),
+            l2_eligible=l2_eligible,
+            l2_max_prefix_len=l2_max_prefix_len,
         )
         assert prefix_len == shared_kv_len, (
             f"progressive_publish_hybrid_prefix expected prefix_len={shared_kv_len}, got {prefix_len}"
@@ -439,13 +459,15 @@ class InferenceContext:
             state_idxs = [None for _ in range(page_num)]
             state_idxs[-1] = req.tail_small_page_buffer_id
             req.tail_small_page_buffer_id = None
+            l2_eligible, l2_max_prefix_len = self._get_req_l2_spill_bounds(req)
             prefix_len, _ = self.radix_cache.insert(
                 key,
                 value,
                 block_hashs=block_hashs,
                 block_state_idxs=state_idxs,
                 len_to_big_page_id=req.hybrid_len_to_big_page_id,
-                l2_eligible=self._is_req_l2_eligible(req),
+                l2_eligible=l2_eligible,
+                l2_max_prefix_len=l2_max_prefix_len,
             )
             self.radix_cache_insert_epoch = getattr(self, "radix_cache_insert_epoch", 0) + 1
             old_prefix_len = 0 if req.shared_kv_node is None else req.shared_kv_node.node_prefix_total_len
@@ -468,13 +490,15 @@ class InferenceContext:
             assert tail_big_page_token_num % hash_page_size == 0
             block_hashs = req.shm_req.hybrid_token_hash_list.get_all()[:cur_page_num]
             state_idxs = [None for _ in range(cur_page_num)]
+            l2_eligible, l2_max_prefix_len = self._get_req_l2_spill_bounds(req)
             prefix_len, _ = self.radix_cache.insert(
                 key,
                 value,
                 block_hashs=block_hashs,
                 block_state_idxs=state_idxs,
                 len_to_big_page_id=req.hybrid_len_to_big_page_id,
-                l2_eligible=self._is_req_l2_eligible(req),
+                l2_eligible=l2_eligible,
+                l2_max_prefix_len=l2_max_prefix_len,
             )
             self.radix_cache_insert_epoch = getattr(self, "radix_cache_insert_epoch", 0) + 1
             old_prefix_len = 0 if req.shared_kv_node is None else req.shared_kv_node.node_prefix_total_len

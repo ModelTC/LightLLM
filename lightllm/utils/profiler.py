@@ -376,6 +376,7 @@ class PrefillTimeLog:
         self._pending_rematch_hits = 0
         self._pending_rematch_saved_toks = 0
         self._last_radix_evicted_total: Optional[int] = None
+        self._last_l2_totals: Optional[dict[str, int]] = None
         self.slow_gap_ms = float(os.getenv("LIGHTLLM_PREFILL_SLOW_GAP_MS", "50.0"))
         self.slow_gpu_ms = float(os.getenv("LIGHTLLM_PREFILL_SLOW_GPU_MS", "500.0"))
         self._cur_wall_start: Optional[float] = None
@@ -507,6 +508,7 @@ class PrefillTimeLog:
         radix_free_toks: Optional[int] = None,
         radix_cached_toks: Optional[int] = None,
         radix_evicted_total: Optional[int] = None,
+        l2_stats: Optional[dict[str, int]] = None,
     ) -> Optional[dict[str, Any]]:
         now = time.perf_counter()
         with self._lock:
@@ -561,6 +563,25 @@ class PrefillTimeLog:
                     radix_evicted_delta = max(0, cur_evicted - self._last_radix_evicted_total)
                 self._last_radix_evicted_total = cur_evicted
 
+            l2_sample: Optional[dict[str, int]] = None
+            if l2_stats is not None:
+                cur_totals = {
+                    "l2_spills": int(l2_stats.get("l2_spills_total", 0)),
+                    "l2_spills_dropped": int(l2_stats.get("l2_spills_dropped_total", 0)),
+                    "l2_restores": int(l2_stats.get("l2_restores_total", 0)),
+                    "l2_restored_toks": int(l2_stats.get("l2_restored_toks_total", 0)),
+                }
+                if self._last_l2_totals is None:
+                    l2_deltas = dict(cur_totals)
+                else:
+                    l2_deltas = {k: max(0, cur_totals[k] - self._last_l2_totals[k]) for k in cur_totals}
+                self._last_l2_totals = cur_totals
+                l2_sample = {
+                    **l2_deltas,
+                    "l2_pages_used": int(l2_stats.get("l2_pages_used", 0)),
+                    "l2_waiters": int(l2_stats.get("l2_waiters", 0)),
+                }
+
             if self.rank != 0:
                 return None
 
@@ -602,6 +623,7 @@ class PrefillTimeLog:
                 "dp_gathered": dp_gathered,
                 "reqs": int(requests),
                 "skip_decoder": 1.0 if skip_decoder else 0.0,
+                "l2": l2_sample,
             }
             for k in self.PHASE_KEYS:
                 sample[k] = phases.get(k, 0.0)
@@ -688,6 +710,14 @@ class PrefillTimeLog:
                 "rematch_hits": int(sum(r["rematch_hits"] for r in self.samples)),
                 "rematch_saved_toks": int(sum(r["rematch_saved_toks"] for r in self.samples)),
             }
+            l2_rows = [r["l2"] for r in self.samples if r.get("l2") is not None]
+            if l2_rows:
+                report["l2_spills"] = int(sum(row["l2_spills"] for row in l2_rows))
+                report["l2_spills_dropped"] = int(sum(row["l2_spills_dropped"] for row in l2_rows))
+                report["l2_restores"] = int(sum(row["l2_restores"] for row in l2_rows))
+                report["l2_restored_toks"] = int(sum(row["l2_restored_toks"] for row in l2_rows))
+                report["l2_pages_used"] = int(l2_rows[-1]["l2_pages_used"])
+                report["l2_waiters"] = int(l2_rows[-1]["l2_waiters"])
             for k in self.PHASE_KEYS:
                 report[k] = round(sum(r[k] for r in self.samples) / n, 2)
                 report[f"{k}_max"] = round(max(r[k] for r in self.samples), 2)
