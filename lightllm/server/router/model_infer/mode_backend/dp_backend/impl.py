@@ -799,26 +799,35 @@ class DPChunkedPrefillBackend(ModeBackend):
                 if timelog is not None:
                     timelog.add_cpu_phase("init_reqs_ms", (time.perf_counter() - t_phase) * 1000.0)
 
-                encoder_only_prefill = False
                 yoco_phase_batcher = getattr(self, "yoco_phase_batcher", None)
+                yoco_phase_select_fn = None
+                pack_finals_on_decoder = False
                 if yoco_phase_batcher is not None:
                     from lightllm.distributed import dist_group_manager
 
-                    local_stats = yoco_phase_batcher.summarize_local_ready_reqs(
-                        g_infer_context.requests_mapping,
-                        g_infer_context.infer_req_ids,
-                        no_decode=self.classed_req_no_decode,
-                        strict_prefill=self.classed_req_strict_prefill,
-                        batch_max_tokens=getattr(self, "batch_max_tokens", None),
-                    )
-                    t_yoco = time.perf_counter() if prefill_tl is not None else 0.0
-                    encoder_only_prefill = yoco_phase_batcher.select_encoder_only_weighted(
-                        local_stats=local_stats,
-                        dp_control_group=dist_group_manager.dp_control_group,
-                        is_master_in_dp=self.is_master_in_dp,
-                    )
-                    if prefill_tl is not None:
-                        prefill_tl.record_phase("dp_barrier_ms", (time.perf_counter() - t_yoco) * 1000.0)
+                    pack_finals_on_decoder = bool(getattr(yoco_phase_batcher, "pack_finals_on_decoder", False))
+
+                    def _select_yoco_phase(post_ready_reqs, deferred_ids):
+                        local_stats = yoco_phase_batcher.summarize_local_ready_reqs(
+                            None,
+                            (),
+                            no_decode=self.classed_req_no_decode,
+                            strict_prefill=self.classed_req_strict_prefill,
+                            batch_max_tokens=getattr(self, "batch_max_tokens", None),
+                            ready_reqs=post_ready_reqs,
+                            deferred_req_ids=deferred_ids,
+                        )
+                        t_yoco = time.perf_counter() if prefill_tl is not None else 0.0
+                        enc_only = yoco_phase_batcher.select_encoder_only_weighted(
+                            local_stats=local_stats,
+                            dp_control_group=dist_group_manager.dp_control_group,
+                            is_master_in_dp=self.is_master_in_dp,
+                        )
+                        if prefill_tl is not None:
+                            prefill_tl.record_phase("dp_barrier_ms", (time.perf_counter() - t_yoco) * 1000.0)
+                        return enc_only
+
+                    yoco_phase_select_fn = _select_yoco_phase
 
                 if timelog is not None:
                     t_phase = time.perf_counter()
@@ -827,7 +836,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                     strict_prefill=self.classed_req_strict_prefill,
                     recover_paused=self.control_state_machine.try_recover_paused_reqs(),
                     leased_req_indices=leased_req_indices,
-                    encoder_only_prefill=encoder_only_prefill,
+                    yoco_phase_select_fn=yoco_phase_select_fn,
+                    pack_finals_on_decoder=pack_finals_on_decoder,
                 )
 
                 is_dynamic_queue = self.queue_dspark_target and getattr(
@@ -1059,6 +1069,9 @@ class DPChunkedPrefillBackend(ModeBackend):
             model_output = self._forward_prefill_with_fused_decoder_vote(
                 model_input, prefetched_global_has_decoder
             )
+            # Capture step-local skip_decoder BEFORE overlap handoff so the successor
+            # thread's forward cannot overwrite _last_prefill_skip_decoder before tl.finish().
+            step_skip_decoder = bool(getattr(self.model, "_last_prefill_skip_decoder", False))
             if tl is not None:
                 tl.mark("forward_end", ctx=timelog_ctx)
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
@@ -1112,7 +1125,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             if tl is not None:
                 tl.finish(
                     requests=run_reqs_num,
-                    skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
+                    skip_decoder=step_skip_decoder,
                     ctx=timelog_ctx,
                     **self._read_prefill_radix_stats(),
                 )
@@ -1136,7 +1149,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             if tl is not None:
                 tl.finish(
                     requests=0,
-                    skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
+                    skip_decoder=step_skip_decoder,
                     ctx=timelog_ctx,
                     **self._read_prefill_radix_stats(),
                 )
@@ -1349,6 +1362,9 @@ class DPChunkedPrefillBackend(ModeBackend):
             model_output: ModelOutput = self._forward_prefill_with_fused_decoder_vote(
                 model_input, prefetched_global_has_decoder
             )
+            # Capture step-local skip_decoder BEFORE overlap handoff so the successor
+            # thread's forward cannot overwrite _last_prefill_skip_decoder before tl.finish().
+            step_skip_decoder = bool(getattr(self.model, "_last_prefill_skip_decoder", False))
             if tl is not None:
                 tl.mark("forward_end", ctx=timelog_ctx)
             b_has_out_cpu = model_input.b_prefill_has_output_cpu
@@ -1416,7 +1432,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             if tl is not None:
                 tl.finish(
                     requests=req_num,
-                    skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
+                    skip_decoder=step_skip_decoder,
                     ctx=timelog_ctx,
                     **self._read_prefill_radix_stats(),
                 )
@@ -1443,7 +1459,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                 sync_event.synchronize()
                 tl.finish(
                     requests=0,
-                    skip_decoder=bool(getattr(self.model, "_last_prefill_skip_decoder", False)),
+                    skip_decoder=step_skip_decoder,
                     ctx=timelog_ctx,
                 )
             event_pack.notify_pre_post_handle()

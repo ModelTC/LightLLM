@@ -124,6 +124,7 @@ class HRRNPrefillStrategy(PrefillQueueStrategy):
         self.base_credit_tokens = _read_nonneg_float_env("LIGHTLLM_HRRN_BASE_CREDIT_TOKENS", 0.0)
         self.next_max_wait_priority_tokens = 0
         self._promoted_max_wait_this_step = False
+        self._last_promoted_req_id = None
 
     def _sync_tp_now(self, now: float) -> float:
         return _sync_tp_scheduling_now(self.backend, now)
@@ -132,6 +133,7 @@ class HRRNPrefillStrategy(PrefillQueueStrategy):
         high_priority_reqs = [req for req in prefill_reqs if infer_priority(req) < 0]
         normal_reqs = [req for req in prefill_reqs if infer_priority(req) >= 0]
         self._promoted_max_wait_this_step = False
+        self._last_promoted_req_id = None
         if not normal_reqs:
             return high_priority_reqs
         processed_prefill_tokens = self.backend.processed_prefill_tokens
@@ -187,6 +189,7 @@ class HRRNPrefillStrategy(PrefillQueueStrategy):
                 _, _, _, index = overdue
                 if index > 0:
                     normal_reqs.insert(0, normal_reqs.pop(index))
+                self._last_promoted_req_id = normal_reqs[0].req_id
                 batch_max = (
                     getattr(self.backend, "batch_max_tokens", None)
                     or getattr(self.backend.args, "batch_max_tokens", None)
@@ -243,6 +246,7 @@ class HRRNResumePrefillStrategy(HRRNPrefillStrategy):
             interval = 4 * self.backend.batch_max_tokens
             if processed - last_progress_tokens >= interval:
                 ordered.insert(first_normal, ordered.pop(index))
+                self._last_promoted_req_id = ordered[first_normal].req_id
                 # 本次调整顺序后就进入冷却，不等待请求实际执行；没有合格候选时不更新门槛。
                 self.next_resume_priority_tokens = processed + interval
         return ordered
@@ -313,6 +317,7 @@ class SLASRPTPrefillStrategy(PrefillQueueStrategy):
         # charged once the promoted req actually makes progress (not skipped by YoCo/coalesce).
         self._pending_hard_deadline_req_id = None
         self._pending_hard_deadline_kv_len = -1
+        self._last_promoted_req_id = None
 
     def _sync_tp_now(self, now: float) -> float:
         """Ensure TP peers inside the same DP replica observe an identical scheduling timestamp."""
@@ -346,6 +351,7 @@ class SLASRPTPrefillStrategy(PrefillQueueStrategy):
         return self.long_budget_s, self.long_guard_s, self.long_urgent_slack_s
 
     def reorder_prefill(self, prefill_reqs: List["InferReq"], *, now_s: float | None = None) -> List["InferReq"]:
+        self._last_promoted_req_id = None
         high_priority_reqs = [req for req in prefill_reqs if infer_priority(req) < 0]
         normal_reqs = [req for req in prefill_reqs if infer_priority(req) >= 0]
         if not normal_reqs:
@@ -414,6 +420,7 @@ class SLASRPTPrefillStrategy(PrefillQueueStrategy):
                 pass
             self._pending_hard_deadline_req_id = promoted_req.req_id
             self._pending_hard_deadline_kv_len = promoted_req.cur_kv_len
+            self._last_promoted_req_id = promoted_req.req_id
 
         high_priority_reqs.extend(ordered_normal)
         return high_priority_reqs

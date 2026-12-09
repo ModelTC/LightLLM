@@ -1860,6 +1860,8 @@ class ModeBackend:
         recover_paused: bool = False,
         leased_req_indices: frozenset[int] = frozenset(),
         encoder_only_prefill: bool = False,
+        yoco_phase_select_fn=None,
+        pack_finals_on_decoder: bool = False,
     ) -> Tuple[List[InferReq], List[InferReq], int]:
         """按队列策略选择本轮可执行的请求，并为其分配 KV cache。
 
@@ -1903,6 +1905,9 @@ class ModeBackend:
         if len(req_ids) == 0:
             if host_l2 is not None and host_l2.is_cp_mode:
                 host_l2.maybe_start_restores([], g_infer_context, leased_req_indices=leased_req_indices)
+            if yoco_phase_select_fn is not None:
+                # Empty DP/CP replicas must still participate in the single lockstep phase vote.
+                yoco_phase_select_fn([], frozenset())
             self._assert_cp_batch_lockstep([], 0)
             return [], [], 0
 
@@ -1927,6 +1932,78 @@ class ModeBackend:
         inflight_leader_index = self._build_inflight_leader_index(ready_reqs)
         need_sched_now = inflight_leader_index is not None or (host_l2 is not None and host_l2.has_waiting_reqs())
         coalesce_now = self._sync_tp_monotonic_now() if need_sched_now else 0.0
+
+        # Authoritative single-pass deferral evaluation BEFORE the YoCo phase vote so:
+        # 1) coalescing deadlines start/expire and non-CP L2 waits expire on every tick (even during
+        #    continuous encoder-only streaks),
+        # 2) deferred followers / L2-restore waiters never poison final wait/urgency timers,
+        # 3) all CP peers evaluate deferral identically before any phase vote or packing.
+        deferred_req_ids: set[int] = set()
+        if host_l2 is not None or inflight_leader_index is not None:
+            for req_obj in ready_reqs:
+                if (
+                    req_obj.filter_mark
+                    or req_obj.wait_pause
+                    or req_obj.paused
+                    or req_obj.infer_aborted
+                    or req_obj.finish_status.is_finished()
+                    or self._is_decode_req(req_obj, no_decode=no_decode, strict_prefill=strict_prefill)
+                    or req_obj.is_slave_req()
+                    or (self.args.run_mode == "prefill" and req_obj.cur_kv_len == req_obj.shm_req.input_len)
+                ):
+                    continue
+                if host_l2 is not None and host_l2.is_req_waiting_restore(req_obj.req_id, coalesce_now):
+                    deferred_req_ids.add(req_obj.req_id)
+                    continue
+                if self._should_defer_coalesced_follower(req_obj, inflight_leader_index, coalesce_now):
+                    deferred_req_ids.add(req_obj.req_id)
+                    coalesce_deferred += 1
+                    start_t = getattr(req_obj, "_coalesce_start_time", None)
+                    if start_t is not None:
+                        wait_ms = max(0.0, (coalesce_now - start_t) * 1000.0)
+                        if wait_ms > coalesce_wait_ms_max:
+                            coalesce_wait_ms_max = wait_ms
+
+        yoco_vote_ms = 0.0
+        if yoco_phase_select_fn is not None:
+            t_yoco0 = time.perf_counter() if tl is not None else 0.0
+            encoder_only_prefill = bool(yoco_phase_select_fn(ready_reqs, deferred_req_ids))
+            if tl is not None:
+                yoco_vote_ms = (time.perf_counter() - t_yoco0) * 1000.0
+
+        packed_final_ids: set[int] = set()
+        if pack_finals_on_decoder and not encoder_only_prefill and no_decode and not self.disable_chunked_prefill:
+            promoted_req_id = getattr(self.prefill_queue_strategy, "_last_promoted_req_id", None)
+            leading_reqs = []
+            packed_final_reqs = []
+            trailing_reqs = []
+            for req_obj in ready_reqs:
+                if (
+                    req_obj.filter_mark
+                    or req_obj.wait_pause
+                    or req_obj.paused
+                    or req_obj.infer_aborted
+                    or req_obj.finish_status.is_finished()
+                    or self._is_decode_req(req_obj, no_decode=no_decode, strict_prefill=strict_prefill)
+                    or req_obj.is_slave_req()
+                    or (self.args.run_mode == "prefill" and req_obj.cur_kv_len == req_obj.shm_req.input_len)
+                ):
+                    leading_reqs.append(req_obj)
+                    continue
+                prio = getattr(getattr(req_obj.shm_req, "sample_params", None), "infer_high_priority", 0)
+                if prio < 0 or (promoted_req_id is not None and req_obj.req_id == promoted_req_id):
+                    leading_reqs.append(req_obj)
+                    continue
+                if (
+                    req_obj.req_id not in deferred_req_ids
+                    and req_obj.get_chuncked_input_token_len() >= req_obj.get_cur_total_len()
+                ):
+                    packed_final_reqs.append(req_obj)
+                    packed_final_ids.add(req_obj.req_id)
+                else:
+                    trailing_reqs.append(req_obj)
+            if packed_final_reqs:
+                ready_reqs = leading_reqs + packed_final_reqs + trailing_reqs
 
         wait_pause_reqs = []
         paused_reqs = []
@@ -2028,16 +2105,7 @@ class ModeBackend:
                 if encoder_only_prefill and req_obj.get_chuncked_input_token_len() >= req_obj.get_cur_total_len():
                     continue
 
-                if host_l2 is not None and host_l2.is_req_waiting_restore(req_obj.req_id, coalesce_now):
-                    continue
-
-                if self._should_defer_coalesced_follower(req_obj, inflight_leader_index, coalesce_now):
-                    coalesce_deferred += 1
-                    start_t = getattr(req_obj, "_coalesce_start_time", None)
-                    if start_t is not None:
-                        wait_ms = max(0.0, (coalesce_now - start_t) * 1000.0)
-                        if wait_ms > coalesce_wait_ms_max:
-                            coalesce_wait_ms_max = wait_ms
+                if req_obj.req_id in deferred_req_ids:
                     continue
 
                 if adaptive_planner is not None:
@@ -2055,6 +2123,12 @@ class ModeBackend:
                     )
                     if plan is not None:
                         chunk_end, token_num, alloc_token_num, step_cost = plan
+                        if (
+                            req_obj.req_id in packed_final_ids
+                            and chunk_end is not None
+                            and chunk_end < req_obj.get_cur_total_len()
+                        ):
+                            continue
                         req_obj.alloc_kv_mem(alloc_token_num)
                         if chunk_end is not None:
                             req_obj.prefill_chunk_end = chunk_end
@@ -2080,6 +2154,10 @@ class ModeBackend:
                     continue
                 chunk_end = None
                 if token_num > remaining:
+                    if req_obj.req_id in packed_final_ids:
+                        # Packed Decoder pass admits whole finals only so a final chunk is not
+                        # partially split into an intermediate chunk; keep scanning for smaller finals.
+                        continue
                     can_partial_first = (
                         no_decode
                         and not self.disable_chunked_prefill
@@ -2174,7 +2252,7 @@ class ModeBackend:
 
         self._copy_req_token_indexes_to_gpu(prefill_reqs + decode_reqs)
         if tl is not None:
-            prep_ms = max(0.0, (time.perf_counter() - t_prep0) * 1000.0 - rematch_ms)
+            prep_ms = max(0.0, (time.perf_counter() - t_prep0) * 1000.0 - rematch_ms - yoco_vote_ms)
             tl.record_phase("prepare_ms", prep_ms)
             if coalesce_deferred > 0:
                 tl.record_s1(

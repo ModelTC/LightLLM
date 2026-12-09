@@ -16,6 +16,7 @@ from lightllm.server.router.model_infer.mode_backend.yoco_phase_batcher import (
     YOCO_PHASE_MAX_FINAL_WAIT_MS_ENV,
     YOCO_PHASE_MIN_ENCODER_RANKS_ENV,
     YOCO_PHASE_MIN_INTER_FILL_RATIO_ENV,
+    YOCO_PHASE_PACK_FINALS_ON_DECODER_ENV,
     YoCoPhaseBatcher,
     create_yoco_phase_batcher,
 )
@@ -87,7 +88,9 @@ class TestYoCoPhaseBatching(unittest.TestCase):
                 YOCO_PHASE_MIN_ENCODER_RANKS_ENV,
                 YOCO_PHASE_MAX_FINAL_WAIT_MS_ENV,
                 YOCO_PHASE_MIN_INTER_FILL_RATIO_ENV,
+                YOCO_PHASE_PACK_FINALS_ON_DECODER_ENV,
                 "LIGHTLLM_YOCO_SKIP_INTERMEDIATE_DECODER",
+                "LIGHTLLM_PREFILL_CONT_PARTIAL_MIN_TOKENS",
             )
         }
         for k in self._orig_env:
@@ -434,6 +437,358 @@ class TestYoCoPhaseBatching(unittest.TestCase):
                 for r in range(8)
             ]
         self.assertEqual(decisions2, [False] * 8)
+
+    def test_yoco_deferred_coalesce_l2_and_rematch_authoritative_before_vote(self):
+        # F2: Deferral (coalesce + L2) and rematch run BEFORE the YoCo phase vote on every tick,
+        # so deferred finals do not poison final wait timers, while their own wait deadlines still
+        # start and expire during continuous Encoder-Only streaks.
+        inter_req = _FakeReq(1, input_len=32768, cur_kv_len=0)
+        coal_final = _FakeReq(2, input_len=4096, cur_kv_len=0)
+        l2_final = _FakeReq(3, input_len=4096, cur_kv_len=0)
+        rematch_req = _FakeReq(4, input_len=24576, cur_kv_len=0)  # becomes final after rematch (20480 -> 24576)
+
+        now_box = [100.0]
+
+        class _FakeL2:
+            is_cp_mode = False
+
+            def __init__(self):
+                self.waiting = {3: 100.0}
+
+            def poll_transfers(self, _ctx):
+                return 0
+
+            def maybe_start_restores(self, *_a, **_kw):
+                return 0
+
+            def has_waiting_reqs(self):
+                return bool(self.waiting)
+
+            def is_req_waiting_restore(self, req_id, now):
+                started = self.waiting.get(req_id)
+                if started is None:
+                    return False
+                if now - started >= 2.0:
+                    del self.waiting[req_id]
+                    return False
+                return True
+
+        def fake_should_defer(req_obj, leader_index, now):
+            if req_obj.req_id != 2:
+                return False
+            start_t = getattr(req_obj, "_coalesce_start_time", None)
+            if start_t is None:
+                req_obj._coalesce_start_time = now
+                return True
+            return (now - start_t) < 5.0
+
+        backend = ModeBackend.__new__(ModeBackend)
+        backend.args = SimpleNamespace(
+            enable_cpu_cache=False,
+            page_size=256,
+            chunked_prefill_size=8192,
+            run_mode="prefill",
+            enable_prefill_decode_mixed=False,
+        )
+        backend.support_overlap = False
+        backend.disable_chunked_prefill = False
+        backend.batch_max_tokens = 8192
+        backend.is_master_in_dp = True
+        backend.host_prefix_l2 = _FakeL2()
+        backend._timer_merge_radix_tree = lambda: None
+        backend._filter_not_ready_reqs = lambda req_ids: [inter_req, coal_final, l2_final, rematch_req]
+        backend._progressive_publish_ready_reqs = lambda *_a, **_kw: None
+        rematch_enabled = [False]
+
+        def fake_rematch(ready_reqs, _leased):
+            if rematch_enabled[0]:
+                rematch_req.cur_kv_len = 20480  # remaining 4096 <= 8192 -> now a final!
+            return 0.0
+
+        backend._rematch_unstarted_prefill_reqs = fake_rematch
+        backend.prefill_queue_strategy = SimpleNamespace(reorder=lambda reqs, **_kw: list(reqs))
+        backend._build_inflight_leader_index = lambda _reqs: {"active": True}
+        backend._sync_tp_monotonic_now = lambda: now_box[0]
+        backend._should_defer_coalesced_follower = fake_should_defer
+        backend._copy_req_token_indexes_to_gpu = lambda *_a, **_kw: None
+
+        fake_ctx = SimpleNamespace(
+            infer_req_ids=[1, 2, 3, 4],
+            get_can_alloc_token_num=lambda: 1_000_000,
+            cache_placement_controller=SimpleNamespace(set_req_cache_way=lambda _r: None),
+            filter_reqs=lambda **_kw: None,
+            pause_reqs=lambda *_a, **_kw: None,
+            recover_paused_reqs=lambda *_a, **_kw: None,
+        )
+
+        batcher = YoCoPhaseBatcher(
+            dp_size=8,
+            max_encoder_streak=5,
+            min_encoder_ranks=7,
+            batch_max_tokens=8192,
+            max_final_wait_ms=800.0,
+        )
+        observed = []
+
+        def vote_fn(post_ready_reqs, deferred_ids):
+            stats = batcher.summarize_local_ready_reqs(
+                None,
+                (),
+                no_decode=True,
+                strict_prefill=False,
+                batch_max_tokens=8192,
+                now_s=now_box[0],
+                ready_reqs=post_ready_reqs,
+                deferred_req_ids=deferred_ids,
+            )
+            observed.append((set(deferred_ids), stats))
+            return True  # keep forcing Encoder-Only to verify timeouts still advance!
+
+        with patch.object(base_backend_module, "g_infer_context", fake_ctx):
+            # Tick 1 (t=100.0): both coal_final (2) and l2_final (3) are deferred -> has_final=False!
+            p1, _, _ = backend._get_classed_reqs(
+                req_ids=[1, 2, 3, 4], no_decode=True, yoco_phase_select_fn=vote_fn
+            )
+            self.assertEqual([r.req_id for r in p1], [1])
+            self.assertEqual(observed[-1][0], {2, 3})
+            self.assertFalse(observed[-1][1].has_final)
+            self.assertEqual(getattr(coal_final, "_coalesce_start_time", None), 100.0)
+
+            # Tick 2 (t=102.5): L2 timeout (2.0s) expired during Encoder-Only streak -> req 3 becomes visible final!
+            now_box[0] = 102.5
+            backend._get_classed_reqs(req_ids=[1, 2, 3, 4], no_decode=True, yoco_phase_select_fn=vote_fn)
+            self.assertEqual(observed[-1][0], {2})
+            self.assertTrue(observed[-1][1].has_final)
+            self.assertEqual(observed[-1][1].final_runnable_toks, 4096)
+
+            # Tick 3 (t=105.5): coalesce timeout (5.0s) expired AND rematch turns req 4 into a final!
+            now_box[0] = 105.5
+            rematch_enabled[0] = True
+            backend._get_classed_reqs(req_ids=[1, 2, 3, 4], no_decode=True, yoco_phase_select_fn=vote_fn)
+            self.assertEqual(observed[-1][0], set())
+            self.assertTrue(observed[-1][1].has_final)
+            # 3 finals (2, 3, 4) x 4096 capped at batch_max_tokens=8192
+            self.assertEqual(observed[-1][1].final_runnable_toks, 8192)
+
+    def test_yoco_empty_replica_joins_lockstep_phase_vote(self):
+        # F3: Empty DP/CP replica (len(req_ids) == 0) must still invoke yoco_phase_select_fn once.
+        backend = ModeBackend.__new__(ModeBackend)
+        backend.args = SimpleNamespace(enable_cpu_cache=False, run_mode="prefill")
+        backend.host_prefix_l2 = None
+        backend._timer_merge_radix_tree = lambda: None
+        backend._assert_cp_batch_lockstep = lambda *_a, **_kw: None
+        fake_ctx = SimpleNamespace(infer_req_ids=[])
+        calls = []
+
+        with patch.object(base_backend_module, "g_infer_context", fake_ctx):
+            res = backend._get_classed_reqs(
+                req_ids=[],
+                no_decode=True,
+                yoco_phase_select_fn=lambda reqs, defs: (calls.append((list(reqs), set(defs))) or False),
+            )
+        self.assertEqual(res, ([], [], 0))
+        self.assertEqual(calls, [([], set())])
+
+    def test_yoco_pack_finals_on_decoder_respects_hrrn_promotion_and_whole_final_admission(self):
+        # F4 + F5: pack_finals_on_decoder defaults OFF; when opted in:
+        # 1) Packs multiple ready finals ahead of ordinary intermediates on Decoder rounds.
+        # 2) Keeps infer_priority < 0 and HRRN-promoted overdue continuation ahead of ordinary packed finals.
+        # 3) Never partially splits a packed final continuation when cont_partial_min_tokens is set;
+        #    scans past an oversized final to pack a smaller whole final instead.
+        os.environ[YOCO_PHASE_BATCHING_ENV] = "1"
+        os.environ["LIGHTLLM_YOCO_SKIP_INTERMEDIATE_DECODER"] = "1"
+        batcher_default = create_yoco_phase_batcher(self._make_backend_stub())
+        self.assertIsNotNone(batcher_default)
+        self.assertFalse(batcher_default.pack_finals_on_decoder)
+
+        os.environ[YOCO_PHASE_PACK_FINALS_ON_DECODER_ENV] = "1"
+        batcher_optin = create_yoco_phase_batcher(self._make_backend_stub())
+        self.assertTrue(batcher_optin.pack_finals_on_decoder)
+
+        os.environ["LIGHTLLM_PREFILL_CONT_PARTIAL_MIN_TOKENS"] = "4096"
+
+        def _make_backend(reqs, promoted_id=None):
+            b = ModeBackend.__new__(ModeBackend)
+            b.args = SimpleNamespace(
+                enable_cpu_cache=False,
+                page_size=256,
+                chunked_prefill_size=8192,
+                run_mode="prefill",
+                enable_prefill_decode_mixed=False,
+            )
+            b.support_overlap = False
+            b.disable_chunked_prefill = False
+            b.batch_max_tokens = 8192
+            b.is_master_in_dp = True
+            b.host_prefix_l2 = None
+            b._timer_merge_radix_tree = lambda: None
+            b._filter_not_ready_reqs = lambda _ids: list(reqs)
+            b._progressive_publish_ready_reqs = lambda *_a, **_kw: None
+            b._rematch_unstarted_prefill_reqs = lambda *_a, **_kw: 0.0
+            b.prefill_queue_strategy = SimpleNamespace(
+                reorder=lambda r, **_kw: list(r),
+                _last_promoted_req_id=promoted_id,
+            )
+            b._build_inflight_leader_index = lambda _r: None
+            b._copy_req_token_indexes_to_gpu = lambda *_a, **_kw: None
+            return b
+
+        fake_ctx = SimpleNamespace(
+            infer_req_ids=[1, 2, 3, 4],
+            get_can_alloc_token_num=lambda: 1_000_000,
+            cache_placement_controller=SimpleNamespace(set_req_cache_way=lambda _r: None),
+            filter_reqs=lambda **_kw: None,
+            pause_reqs=lambda *_a, **_kw: None,
+            recover_paused_reqs=lambda *_a, **_kw: None,
+        )
+
+        # Case A (whole-final packing + F5 no partial split of oversized final):
+        # Queue order from HRRN: inter(8192), final_a(4096), final_big_cont(6144, cur_kv=8192), final_small(3000).
+        inter = _FakeReq(1, input_len=32768, cur_kv_len=0)
+        final_a = _FakeReq(2, input_len=4096, cur_kv_len=0)
+        final_big_cont = _FakeReq(3, input_len=8192 + 6144, cur_kv_len=8192)
+        final_small = _FakeReq(4, input_len=3000, cur_kv_len=0)
+        b_pack = _make_backend([inter, final_a, final_big_cont, final_small], promoted_id=None)
+        with patch.object(base_backend_module, "g_infer_context", fake_ctx):
+            # Decoder round with pack_finals_on_decoder=True:
+            # Packs final_a (4096), skips splitting final_big_cont (6144 > 4096 rem), packs final_small (3000) -> 7096,
+            # and fills remaining 1096 with partial first chunk of inter (1024 aligned? fit_prefill_chunk returns 1096)!
+            prefill_reqs, _, toks = b_pack._get_classed_reqs(
+                req_ids=[1, 2, 3, 4],
+                no_decode=True,
+                yoco_phase_select_fn=lambda _r, _d: False,
+                pack_finals_on_decoder=True,
+            )
+        self.assertEqual([r.req_id for r in prefill_reqs[:2]], [2, 4])
+        self.assertNotIn(3, [r.req_id for r in prefill_reqs])  # whole-final guard prevented partial split of req 3!
+        self.assertIsNone(final_big_cont.prefill_chunk_end)
+        self.assertEqual(toks, 8192)
+
+        # Case B (F4 HRRN starvation protection):
+        # Promoted overdue continuation (req 10, 8192 tok) stays ahead of ordinary packed finals (req 11, 12)!
+        promoted_inter = _FakeReq(10, input_len=65536, cur_kv_len=8192)
+        f1 = _FakeReq(11, input_len=2048, cur_kv_len=0)
+        f2 = _FakeReq(12, input_len=2048, cur_kv_len=0)
+        b_prom = _make_backend([promoted_inter, f1, f2], promoted_id=10)
+        with patch.object(base_backend_module, "g_infer_context", fake_ctx):
+            prefill_prom, _, toks_prom = b_prom._get_classed_reqs(
+                req_ids=[10, 11, 12],
+                no_decode=True,
+                yoco_phase_select_fn=lambda _r, _d: False,
+                pack_finals_on_decoder=True,
+            )
+        self.assertEqual([r.req_id for r in prefill_prom], [10])
+        self.assertEqual(toks_prom, 8192)
+
+    def test_yoco_decision_reason_counters_and_work_ratio_arm(self):
+        # F7: verify decision_counts record exact veto gate for 0.89 vs 0.80 work ratio.
+        b89 = YoCoPhaseBatcher(dp_size=8, max_encoder_streak=5, min_encoder_ranks=7, enc_vs_dec_work_ratio=0.89)
+        self.assertFalse(
+            b89.decide_from_global_stats(
+                global_inter_toks=7 * 8192,
+                global_final_toks=8192,
+                global_inter_ranks=7,
+                global_final_ranks=1,
+                max_final_wait_ms=100.0,
+                global_combined_toks=8 * 8192,
+            )
+        )
+        self.assertEqual(b89.last_decision_reason, "work_ratio")
+        self.assertEqual(b89.decision_counts.get("work_ratio"), 1)
+
+        b80 = YoCoPhaseBatcher(dp_size=8, max_encoder_streak=5, min_encoder_ranks=6, enc_vs_dec_work_ratio=0.80)
+        # 7/8 = 0.875 >= 0.80 -> encoder_only
+        self.assertTrue(
+            b80.decide_from_global_stats(
+                global_inter_toks=7 * 8192,
+                global_final_toks=8192,
+                global_inter_ranks=7,
+                global_final_ranks=1,
+                max_final_wait_ms=100.0,
+                global_combined_toks=8 * 8192,
+            )
+        )
+        self.assertEqual(b80.last_decision_reason, "encoder_only")
+        # 6/8 = 0.750 < 0.80 -> work_ratio veto (rejects throughput-negative 6/8)
+        self.assertFalse(
+            b80.decide_from_global_stats(
+                global_inter_toks=6 * 8192,
+                global_final_toks=2 * 8192,
+                global_inter_ranks=6,
+                global_final_ranks=2,
+                max_final_wait_ms=100.0,
+                global_combined_toks=8 * 8192,
+            )
+        )
+        self.assertEqual(b80.last_decision_reason, "work_ratio")
+
+    def test_overlap_prefill_skip_decoder_captured_before_handoff(self):
+        # F1: Under overlap, successor forward overwriting model._last_prefill_skip_decoder after
+        # notify_forward_and_wait_post_handle() must NOT corrupt the current step's tl.finish() label.
+        from contextlib import nullcontext
+        from lightllm.server.router.model_infer.mode_backend.dp_backend import impl as dp_impl
+
+        for method_name in ("prefill_normal", "prefill_mtp"):
+            for req_count in (1, 0):
+                for initial_skip in (True, False):
+                    backend = dp_impl.DPChunkedPrefillBackend.__new__(dp_impl.DPChunkedPrefillBackend)
+                    backend.disable_chunked_prefill = False
+                    backend.extra_post_req_handle_func = None
+                    backend.pd_prefill_chunked_handle_func = None
+                    backend.model = SimpleNamespace(_last_prefill_skip_decoder=initial_skip)
+                    recorded = []
+                    backend.prefill_timelog = SimpleNamespace(
+                        record_phase=lambda *_a, **_kw: None,
+                        mark=lambda *_a, **_kw: None,
+                        finish=lambda **kw: recorded.append(kw["skip_decoder"]),
+                    )
+                    backend._forward_prefill_with_fused_decoder_vote = lambda _mi, _pf: SimpleNamespace(
+                        logits=SimpleNamespace(device="cpu"),
+                        prompt_logics=None,
+                    )
+                    backend._capture_prompt_logprobs_if_needed = lambda *_a, **_kw: None
+                    backend._sample_and_scatter_token = lambda **_kw: (
+                        SimpleNamespace(shape=(req_count,)),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    backend._sync_prefill_cp_replica_writes = lambda _dev: None
+                    backend._pre_post_handle = lambda *_a, **_kw: []
+                    backend._post_handle = lambda **_kw: None
+                    backend.spec_engine = SimpleNamespace(fill_draft_model_kv_state=lambda **_kw: None)
+
+                    def _flip_on_handoff():
+                        # Simulate successor overlap thread immediately running forward and flipping the bit.
+                        backend.model._last_prefill_skip_decoder = not initial_skip
+
+                    event_pack = SimpleNamespace(
+                        notify_post_handle_and_wait_pre_post_handle=lambda: None,
+                        notify_forward_and_wait_post_handle=_flip_on_handoff,
+                        notify_pre_post_handle=lambda: None,
+                    )
+                    fake_mi = SimpleNamespace(
+                        b_req_idx=SimpleNamespace(device="cpu"),
+                        b_mtp_index=None,
+                        b_prefill_has_output_cpu=[False] * req_count,
+                    )
+                    fake_event = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
+                    fake_ctx = SimpleNamespace(
+                        get_overlap_stream=lambda: None,
+                        save_hybrid_state_to_cache=lambda **_kw: None,
+                    )
+                    with patch.object(dp_impl, "prepare_prefill_inputs", return_value=(fake_mi, [object()] * req_count)), \
+                        patch.object(dp_impl, "g_infer_context", fake_ctx), \
+                        patch.object(dp_impl.torch.cuda, "stream", return_value=nullcontext()), \
+                        patch.object(dp_impl.torch.cuda, "Event", return_value=fake_event), \
+                        patch.object(dp_impl.DPChunkedPrefillBackend, "_read_prefill_radix_stats", return_value={}):
+                        getattr(backend, method_name)(event_pack=event_pack, prefill_reqs=[], timelog_ctx=object())
+                    self.assertEqual(
+                        recorded,
+                        [initial_skip],
+                        f"{method_name} req_count={req_count} initial_skip={initial_skip} corrupted by overlap handoff",
+                    )
 
 
 if __name__ == "__main__":

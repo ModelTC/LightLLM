@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 import time
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -43,6 +43,7 @@ YOCO_PHASE_MAX_FINAL_WAIT_MS_ENV = "LIGHTLLM_YOCO_PB_MAX_FINAL_WAIT_MS"
 YOCO_PHASE_MIN_INTER_FILL_RATIO_ENV = "LIGHTLLM_YOCO_PB_MIN_INTER_FILL_RATIO"
 YOCO_PHASE_TTFT_SLACK_FLUSH_MS_ENV = "LIGHTLLM_YOCO_PB_TTFT_SLACK_FLUSH_MS"
 YOCO_PHASE_ENC_VS_DEC_WORK_RATIO_ENV = "LIGHTLLM_YOCO_PB_ENC_VS_DEC_WORK_RATIO"
+YOCO_PHASE_PACK_FINALS_ON_DECODER_ENV = "LIGHTLLM_YOCO_PB_PACK_FINALS_ON_DECODER"
 
 # Default SLA_v2 TTFT budgets (seconds) by prompt length bucket for arrival-based slack flushing.
 _SLA_SHORT_MAX_TOKENS = 32_768
@@ -113,6 +114,7 @@ class YoCoPhaseBatcher:
         min_inter_fill_ratio: float = 0.75,
         ttft_slack_flush_ms: float = 1500.0,
         enc_vs_dec_work_ratio: float = 0.89,
+        pack_finals_on_decoder: bool = False,
     ) -> None:
         if dp_size <= 1:
             raise ValueError(f"YoCoPhaseBatcher requires dp_size > 1, got {dp_size}")
@@ -139,7 +141,10 @@ class YoCoPhaseBatcher:
         self.min_inter_fill_ratio = float(min_inter_fill_ratio)
         self.ttft_slack_flush_ms = float(ttft_slack_flush_ms)
         self.enc_vs_dec_work_ratio = float(enc_vs_dec_work_ratio)
+        self.pack_finals_on_decoder = bool(pack_finals_on_decoder)
         self.encoder_streak = 0
+        self.last_decision_reason: str = ""
+        self.decision_counts: Dict[str, int] = {}
         self._shm_collective: Optional[Any] = None
         self._sync_tensor = torch.zeros(2, dtype=torch.int32, device="cpu")
         self._sync_np = np.zeros(2, dtype=np.int64)
@@ -195,15 +200,22 @@ class YoCoPhaseBatcher:
 
     def summarize_local_ready_reqs(
         self,
-        requests_mapping: Dict[int, Any],
+        requests_mapping: Optional[Dict[int, Any]],
         infer_req_ids: Sequence[int],
         *,
         no_decode: bool,
         strict_prefill: bool,
         batch_max_tokens: Optional[int] = None,
         now_s: Optional[float] = None,
+        ready_reqs: Optional[Sequence[Any]] = None,
+        deferred_req_ids: AbstractSet[int] = frozenset(),
     ) -> LocalYoCoPhaseStats:
-        """Read-only scan computing per-rank runnable intermediate/final tokens & oldest final wait."""
+        """Read-only scan computing per-rank runnable intermediate/final tokens & oldest final wait.
+
+        When ``ready_reqs`` is provided (post-poll, post-rematch, post-grammar-filter),
+        scans those request objects directly and skips any ID in ``deferred_req_ids`` so
+        coalesced followers or L2-restore waiters cannot poison final wait/urgency timers.
+        """
         cap = self.batch_max_tokens if batch_max_tokens is None else max(1, int(batch_max_tokens))
         now = time.monotonic() if now_s is None else float(now_s)
         inter_toks = 0
@@ -215,9 +227,17 @@ class YoCoPhaseBatcher:
         min_final_slack_ms: Optional[float] = None
         active_final_ids: set[int] = set()
 
-        for req_id in infer_req_ids:
-            req_obj = requests_mapping.get(req_id)
+        if ready_reqs is not None:
+            candidates = ready_reqs
+        else:
+            mapping = requests_mapping or {}
+            candidates = [mapping.get(req_id) for req_id in infer_req_ids]
+
+        for req_obj in candidates:
             if req_obj is None:
+                continue
+            req_id = req_obj.req_id
+            if req_id in deferred_req_ids:
                 continue
             if (
                 req_obj.filter_mark
@@ -295,6 +315,11 @@ class YoCoPhaseBatcher:
             min_final_slack_ms=min_final_slack_ms,
         )
 
+    def _record_decision(self, reason: str, encoder_only: bool) -> bool:
+        self.last_decision_reason = reason
+        self.decision_counts[reason] = self.decision_counts.get(reason, 0) + 1
+        return encoder_only
+
     def decide_from_global_stats(
         self,
         *,
@@ -309,19 +334,19 @@ class YoCoPhaseBatcher:
         """Deterministic work-weighted + TTFT-slack decision (identical across all EP/DP ranks)."""
         if global_inter_ranks <= 0 or global_inter_toks <= 0:
             self.encoder_streak = 0
-            return False
+            return self._record_decision("no_inter", False)
         if global_final_ranks <= 0 or global_final_toks <= 0:
             # No final chunks exist anywhere -> natural Encoder-Only without consuming streak.
             self.encoder_streak = 0
-            return True
+            return self._record_decision("no_final", True)
         if has_urgent_final:
             # Arrival-based TTFT slack deadline: flush salvageable urgent finals immediately.
             self.encoder_streak = 0
-            return False
+            return self._record_decision("urgent_final", False)
         if self.max_final_wait_ms > 0.0 and max_final_wait_ms >= self.max_final_wait_ms:
             # Anti-starvation deadline: flush oldest final chunk immediately.
             self.encoder_streak = 0
-            return False
+            return self._record_decision("max_final_wait", False)
         min_required_inter_toks = int(self.min_inter_fill_ratio * self.dp_size * self.batch_max_tokens)
         combined_work = (
             min(self.dp_size * self.batch_max_tokens, global_inter_toks + global_final_toks)
@@ -333,16 +358,20 @@ class YoCoPhaseBatcher:
             or combined_work <= 0
             or float(global_inter_toks) >= self.enc_vs_dec_work_ratio * float(combined_work)
         )
-        if (
-            self.encoder_streak < self.max_encoder_streak
-            and global_inter_ranks >= self.min_encoder_ranks
-            and global_inter_toks >= min_required_inter_toks
-            and meets_work_ratio
-        ):
-            self.encoder_streak += 1
-            return True
-        self.encoder_streak = 0
-        return False
+        if self.encoder_streak >= self.max_encoder_streak:
+            self.encoder_streak = 0
+            return self._record_decision("max_streak", False)
+        if global_inter_ranks < self.min_encoder_ranks:
+            self.encoder_streak = 0
+            return self._record_decision("min_ranks", False)
+        if global_inter_toks < min_required_inter_toks:
+            self.encoder_streak = 0
+            return self._record_decision("min_fill", False)
+        if not meets_work_ratio:
+            self.encoder_streak = 0
+            return self._record_decision("work_ratio", False)
+        self.encoder_streak += 1
+        return self._record_decision("encoder_only", True)
 
     def select_encoder_only_weighted(
         self,
@@ -513,6 +542,7 @@ def create_yoco_phase_batcher(backend: Any) -> Optional[YoCoPhaseBatcher]:
     min_inter_fill_ratio = _read_nonneg_float_env(YOCO_PHASE_MIN_INTER_FILL_RATIO_ENV, 0.75)
     ttft_slack_flush_ms = _read_nonneg_float_env(YOCO_PHASE_TTFT_SLACK_FLUSH_MS_ENV, 1500.0)
     enc_vs_dec_work_ratio = _read_nonneg_float_env(YOCO_PHASE_ENC_VS_DEC_WORK_RATIO_ENV, 0.89)
+    pack_finals_on_decoder = _read_bool_env(YOCO_PHASE_PACK_FINALS_ON_DECODER_ENV, False)
     batch_max_tokens = int(getattr(backend, "batch_max_tokens", 8192) or 8192)
     batcher = YoCoPhaseBatcher(
         dp_size=dp_size,
@@ -523,11 +553,12 @@ def create_yoco_phase_batcher(backend: Any) -> Optional[YoCoPhaseBatcher]:
         min_inter_fill_ratio=min_inter_fill_ratio,
         ttft_slack_flush_ms=ttft_slack_flush_ms,
         enc_vs_dec_work_ratio=enc_vs_dec_work_ratio,
+        pack_finals_on_decoder=pack_finals_on_decoder,
     )
     logger.info(
         "Enabled YoCo phase batching (dp_size=%d, max_encoder_streak=%d, min_encoder_ranks=%d, "
         "batch_max_tokens=%d, max_final_wait_ms=%.1f, min_inter_fill_ratio=%.2f, "
-        "ttft_slack_flush_ms=%.1f, enc_vs_dec_work_ratio=%.2f)",
+        "ttft_slack_flush_ms=%.1f, enc_vs_dec_work_ratio=%.2f, pack_finals_on_decoder=%s)",
         dp_size,
         max_streak,
         min_ranks,
@@ -536,5 +567,6 @@ def create_yoco_phase_batcher(backend: Any) -> Optional[YoCoPhaseBatcher]:
         min_inter_fill_ratio,
         ttft_slack_flush_ms,
         enc_vs_dec_work_ratio,
+        pack_finals_on_decoder,
     )
     return batcher
