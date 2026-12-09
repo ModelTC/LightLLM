@@ -305,6 +305,59 @@ class TestPrefillTimeLogAndAdaptiveChunk(unittest.TestCase):
         self.assertEqual(tok_num, 256)
         self.assertEqual(chunk_end, 900_256)
 
+    def test_prefill_timelog_emits_l2_deltas_and_gauges(self):
+        tl = PrefillTimeLog(every=1, rank=0, dp_size=4)
+        with patch("lightllm.utils.profiler.logger.info") as mock_info:
+            ctx1 = tl.begin(local_tokens=4096)
+            report1 = tl.finish(
+                requests=2,
+                skip_decoder=False,
+                ctx=ctx1,
+                l2_stats={
+                    "l2_spills_total": 5,
+                    "l2_spills_dropped_total": 1,
+                    "l2_restores_total": 2,
+                    "l2_restored_toks_total": 32768,
+                    "l2_pages_used": 100,
+                    "l2_waiters": 3,
+                },
+            )
+            self.assertEqual(mock_info.call_count, 1)
+            self.assertEqual(report1["l2_spills"], 5)
+            self.assertEqual(report1["l2_spills_dropped"], 1)
+            self.assertEqual(report1["l2_restores"], 2)
+            self.assertEqual(report1["l2_restored_toks"], 32768)
+            self.assertEqual(report1["l2_pages_used"], 100)
+            self.assertEqual(report1["l2_waiters"], 3)
+
+            # Second window reports strict per-window deltas and latest gauges.
+            ctx2 = tl.begin(local_tokens=2048)
+            report2 = tl.finish(
+                requests=1,
+                skip_decoder=False,
+                ctx=ctx2,
+                l2_stats={
+                    "l2_spills_total": 8,
+                    "l2_spills_dropped_total": 1,
+                    "l2_restores_total": 5,
+                    "l2_restored_toks_total": 49152,
+                    "l2_pages_used": 103,
+                    "l2_waiters": 0,
+                },
+            )
+            self.assertEqual(mock_info.call_count, 2)
+            self.assertEqual(report2["l2_spills"], 3)
+            self.assertEqual(report2["l2_spills_dropped"], 0)
+            self.assertEqual(report2["l2_restores"], 3)
+            self.assertEqual(report2["l2_restored_toks"], 16384)
+            self.assertEqual(report2["l2_pages_used"], 103)
+            self.assertEqual(report2["l2_waiters"], 0)
+
+            # Without l2_stats, no L2 fields are emitted.
+            ctx3 = tl.begin(local_tokens=1024)
+            report3 = tl.finish(requests=1, skip_decoder=False, ctx=ctx3, l2_stats=None)
+            self.assertNotIn("l2_spills", report3)
+
 
 if __name__ == "__main__":
     unittest.main()

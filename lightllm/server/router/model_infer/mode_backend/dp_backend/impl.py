@@ -1008,9 +1008,8 @@ class DPChunkedPrefillBackend(ModeBackend):
             self.logger.exception(str(e))
             raise e
 
-    @staticmethod
-    def _read_prefill_radix_stats() -> dict:
-        """Pure-CPU O(1) radix/allocator snapshot for PrefillTimeLog (zero GPU syncs)."""
+    def _read_prefill_radix_stats(self) -> dict:
+        """Pure-CPU O(1) radix/allocator/L2 snapshot for PrefillTimeLog (zero GPU syncs)."""
         radix_free_toks = None
         radix_cached_toks = None
         radix_evicted_total = None
@@ -1028,10 +1027,17 @@ class DPChunkedPrefillBackend(ModeBackend):
             evicted = getattr(radix_cache, "evicted_tokens_total", None)
             if evicted is not None:
                 radix_evicted_total = int(evicted)
+        l2_stats = None
+        host_l2 = getattr(self, "host_prefix_l2", None)
+        if host_l2 is not None:
+            get_snap = getattr(host_l2, "get_telemetry_snapshot", None)
+            if callable(get_snap):
+                l2_stats = get_snap()
         return {
             "radix_free_toks": radix_free_toks,
             "radix_cached_toks": radix_cached_toks,
             "radix_evicted_total": radix_evicted_total,
+            "l2_stats": l2_stats,
         }
 
     def _forward_prefill_with_fused_decoder_vote(

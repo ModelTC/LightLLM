@@ -349,12 +349,18 @@ class HostPrefixL2Config:
     max_spills_per_step: int = 1
     max_restores_per_step: int = 1
     max_spill_scan_per_step: int = 32
+    copy_workers: int = 0  # 0 => auto min(4, max(1, ring_slots))
+    hot_evict_max_fraction: float = 0.25
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.spill_start_free_frac <= 1.0:
             raise ValueError("spill_start_free_frac must be in [0, 1]")
         if min(self.max_spills_per_step, self.max_restores_per_step, self.max_spill_scan_per_step) < 1:
             raise ValueError("L2 per-step limits must be positive")
+        if self.copy_workers < 0:
+            raise ValueError(f"copy_workers must be >= 0, got {self.copy_workers}")
+        if not 0.0 <= self.hot_evict_max_fraction <= 1.0:
+            raise ValueError(f"hot_evict_max_fraction must be in [0, 1], got {self.hot_evict_max_fraction}")
 
     @classmethod
     def from_env(cls) -> "HostPrefixL2Config":
@@ -392,6 +398,10 @@ class HostPrefixL2Config:
         max_spills_per_step = int(os.getenv("LIGHTLLM_HOST_PREFIX_L2_MAX_SPILLS_PER_STEP", "1") or "1")
         max_restores_per_step = int(os.getenv("LIGHTLLM_HOST_PREFIX_L2_MAX_RESTORES_PER_STEP", "1") or "1")
         max_spill_scan_per_step = int(os.getenv("LIGHTLLM_HOST_PREFIX_L2_MAX_SPILL_SCAN_PER_STEP", "32") or "32")
+        copy_workers = int(os.getenv("LIGHTLLM_HOST_PREFIX_L2_COPY_WORKERS", "0") or "0")
+        hot_evict_max_fraction = float(
+            os.getenv("LIGHTLLM_HOST_PREFIX_L2_HOT_EVICT_MAX_FRACTION", "0.25") or "0.25"
+        )
         return cls(
             enabled=enabled,
             min_tokens=min_tokens,
@@ -409,6 +419,8 @@ class HostPrefixL2Config:
             max_spills_per_step=max_spills_per_step,
             max_restores_per_step=max_restores_per_step,
             max_spill_scan_per_step=max_spill_scan_per_step,
+            copy_workers=copy_workers,
+            hot_evict_max_fraction=hot_evict_max_fraction,
         )
 
 
@@ -576,6 +588,8 @@ class _SlabSlotMeta:
     generation: int = 0
     ready: bool = False
     pin_count: int = 0
+    restore_hits: int = 0
+    is_hot: bool = False
 
 
 class HostPrefixL2Store:
@@ -632,11 +646,22 @@ class HostPrefixL2Store:
         )
         # LRU index mapping (page_hash, prefix_end_tokens) -> slot_id (owned by leader only).
         self._index: "collections.OrderedDict[Tuple[int, int], int]" = collections.OrderedDict()
+        # Two-tier hit-protected LRU: newly spilled pages enter _cold_lru; pages that serve at
+        # least one actual L2 restore hit promote into _hot_lru (capped at hot_evict_max_fraction
+        # of num_pages) so 1-turn cold floods evict cold entries before reused prefixes.
+        self._cold_lru: "collections.OrderedDict[Tuple[int, int], int]" = collections.OrderedDict()
+        self._hot_lru: "collections.OrderedDict[Tuple[int, int], int]" = collections.OrderedDict()
+        hot_frac = max(0.0, min(0.75, float(config.hot_evict_max_fraction)))
+        self._hot_max_pages: int = int(self.num_pages * hot_frac) if (hot_frac > 0.0 and self.num_pages >= 8) else 0
         self._lock = threading.Lock()
         self._ready_count = 0
 
     def has_ready_entries(self) -> bool:
         return self._ready_count > 0
+
+    @property
+    def ready_page_count(self) -> int:
+        return self._ready_count
 
     def acquire_ring_slot(self) -> Optional[int]:
         with self._lock:
@@ -679,7 +704,10 @@ class HostPrefixL2Store:
             meta.generation = self.generation
             meta.ready = False
             meta.pin_count += 1
+            meta.restore_hits = 0
+            meta.is_hot = False
             self._index[key] = slot_id
+            self._cold_lru[key] = slot_id
             return slot_id, meta.generation
 
     def finish_write_slot(self, slot_id: int, generation: int, success: bool) -> None:
@@ -692,14 +720,22 @@ class HostPrefixL2Store:
                 meta.ready = True
                 if meta.key is not None and self._index.get(meta.key) == slot_id:
                     self._index.move_to_end(meta.key)
+                    if meta.is_hot:
+                        self._hot_lru.move_to_end(meta.key)
+                    elif meta.key in self._cold_lru:
+                        self._cold_lru.move_to_end(meta.key)
             else:
                 # Failed or flushed while writing: unlink and return to free list when unpinned.
                 if meta.key is not None and self._index.get(meta.key) == slot_id:
                     del self._index[meta.key]
+                    self._cold_lru.pop(meta.key, None)
+                    self._hot_lru.pop(meta.key, None)
                 if meta.ready:
                     self._ready_count = max(0, self._ready_count - 1)
                 meta.key = None
                 meta.ready = False
+                meta.restore_hits = 0
+                meta.is_hot = False
                 if meta.pin_count == 0:
                     self._free_slab_slots.append(slot_id)
 
@@ -719,8 +755,28 @@ class HostPrefixL2Store:
                 if not meta.ready or meta.generation != gen:
                     break
                 meta.pin_count += 1
+                meta.restore_hits += 1
                 self._index.move_to_end(key)
+                if self._hot_max_pages <= 0 and key in self._cold_lru:
+                    self._cold_lru.move_to_end(key)
                 pinned.append((key, slot_id, gen))
+            if self._hot_max_pages > 0 and pinned:
+                # Promote deepest pages first so shallow/root ancestor pages sit at the MRU end
+                # of _hot_lru and are never demoted ahead of their own dependent tail pages.
+                for key, slot_id, _ in reversed(pinned):
+                    meta = self._slots[slot_id]
+                    if meta.is_hot:
+                        self._hot_lru.move_to_end(key)
+                    else:
+                        self._cold_lru.pop(key, None)
+                        meta.is_hot = True
+                        self._hot_lru[key] = slot_id
+                while len(self._hot_lru) > self._hot_max_pages:
+                    old_key, old_slot_id = self._hot_lru.popitem(last=False)
+                    old_meta = self._slots[old_slot_id]
+                    old_meta.is_hot = False
+                    if self._index.get(old_key) == old_slot_id:
+                        self._cold_lru[old_key] = old_slot_id
         return pinned
 
     def unpin_read_slot(self, slot_id: int) -> None:
@@ -738,25 +794,34 @@ class HostPrefixL2Store:
                 meta = self._slots[slot_id]
                 meta.key = None
                 meta.ready = False
+                meta.restore_hits = 0
+                meta.is_hot = False
                 if meta.pin_count == 0:
                     self._free_slab_slots.append(slot_id)
             self._index.clear()
+            self._cold_lru.clear()
+            self._hot_lru.clear()
             self._ready_count = 0
             return self.generation
 
     def _alloc_or_evict_slab_slot_locked(self) -> Optional[int]:
         if self._free_slab_slots:
             return self._free_slab_slots.popleft()
-        # Scan LRU from oldest for the first unpinned victim.
-        for key, slot_id in self._index.items():
-            meta = self._slots[slot_id]
-            if meta.pin_count == 0:
-                del self._index[key]
-                meta.key = None
-                if meta.ready:
-                    self._ready_count = max(0, self._ready_count - 1)
-                meta.ready = False
-                return slot_id
+        # Evict oldest unpinned cold entry first, preserving restore-hit hot prefixes under
+        # 1-turn cold floods; fall back to oldest unpinned hot entry if all cold entries are pinned.
+        for tier_lru in (self._cold_lru, self._hot_lru):
+            for key, slot_id in tier_lru.items():
+                meta = self._slots[slot_id]
+                if meta.pin_count == 0:
+                    del tier_lru[key]
+                    self._index.pop(key, None)
+                    meta.key = None
+                    if meta.ready:
+                        self._ready_count = max(0, self._ready_count - 1)
+                    meta.ready = False
+                    meta.restore_hits = 0
+                    meta.is_hot = False
+                    return slot_id
         return None
 
 
@@ -910,7 +975,12 @@ class HostPrefixL2Manager:
 
         self._d2h_stream = torch.cuda.Stream() if (self.use_cuda and self._is_cp_leader) else None
         self._h2d_stream = torch.cuda.Stream() if self.use_cuda else None
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="host_prefix_l2")
+        self._copy_workers = (
+            int(self.config.copy_workers)
+            if int(self.config.copy_workers) > 0
+            else min(4, max(1, int(self.store.ring_slots)))
+        )
+        self._executor = ThreadPoolExecutor(max_workers=self._copy_workers, thread_name_prefix="host_prefix_l2")
         # Share radix_cache._l2_flush_lock so public flush_cache() (deque clear + callback +
         # radix eviction) is strictly serialized with scheduler L2 polls and spills.
         self._op_lock = getattr(self.radix_cache, "_l2_flush_lock", None) or threading.RLock()
@@ -938,8 +1008,8 @@ class HostPrefixL2Manager:
 
         logger.info(
             "HostPrefixL2Manager initialized: cp=%d/%d pages=%d page_bytes=%d (%.2f MiB/page, %.2f GiB %s slab) "
-            "ring_slots=%d min_tokens=%d spill_start_free_frac=%.2f max_spills_per_step=%d "
-            "max_restores_per_step=%d advise_hugepage=%s",
+            "ring_slots=%d copy_workers=%d min_tokens=%d spill_start_free_frac=%.2f max_spills_per_step=%d "
+            "max_restores_per_step=%d hot_evict_max_frac=%.2f advise_hugepage=%s",
             self._cp_rank,
             self._cp_size,
             self.store.num_pages,
@@ -948,12 +1018,25 @@ class HostPrefixL2Manager:
             (self.store.num_pages * self.layout.page_bytes) / (1024**3),
             "shared" if self._is_cp_mode else "private",
             self.store.ring_slots,
+            self._copy_workers,
             self.config.min_tokens,
             self.config.spill_start_free_frac,
             self.config.max_spills_per_step,
             self.config.max_restores_per_step,
+            self.config.hot_evict_max_fraction,
             self.config.advise_hugepage,
         )
+
+    def get_telemetry_snapshot(self) -> Dict[str, int]:
+        """Return an O(1) pure-CPU telemetry snapshot (zero GPU syncs) for PrefillTimeLog."""
+        return {
+            "l2_spills_total": int(self.spills_completed),
+            "l2_spills_dropped_total": int(self.spills_dropped),
+            "l2_restores_total": int(self.restores_completed),
+            "l2_restored_toks_total": int(self.restored_tokens_total),
+            "l2_pages_used": int(self.store.ready_page_count),
+            "l2_waiters": int(len(self._waiting_req_ids)),
+        }
 
     @property
     def is_cp_mode(self) -> bool:
@@ -1434,15 +1517,18 @@ class HostPrefixL2Manager:
             count = len(ready_reqs)
             max_total_scan = min(count, 512)
             # Split probe budget cleanly:
-            # 1) Head pass probes up to max_probes//2 eligible requests at the front of ready_reqs
-            #    so immediate next-to-run hits start L2 restore before GPU recompute steals them.
+            # 1) Head pass scans forward from index 0 (in priority order) until up to max_probes//2
+            #    ELIGIBLE requests have been probed, skipping ineligible short/started requests so
+            #    short prompts at the head of CacheSRPT/HRRN never starve L2 probing of the next
+            #    eligible >=min_tokens request.
             # 2) Rotating pass starts at _restore_scan_offset and advances the cursor ONLY across
             #    rotating indices actually examined before stopping on max_probes, ensuring tail
             #    requests in large queues (e.g. >32 eligible misses at head) are always reached.
-            head_limit = min(count, max_probes // 2)
             head_probe_budget = max_probes // 2
             head_scanned: Set[int] = set()
-            for idx in range(head_limit):
+            for idx in range(max_total_scan):
+                if probes >= head_probe_budget:
+                    break
                 head_scanned.add(idx)
                 req = ready_reqs[idx]
                 if req.shm_req.input_len < min_tokens:
@@ -1459,8 +1545,6 @@ class HostPrefixL2Manager:
                 probes += 1
                 if self._try_start_restore_for_req(req, g_infer_context, allow_launch):
                     started += 1
-                if probes >= head_probe_budget:
-                    break
 
             offset = self._restore_scan_offset % count
             last_rot_idx = offset
@@ -1507,6 +1591,57 @@ class HostPrefixL2Manager:
             return bool(getattr(mm, "images", None) or getattr(mm, "audios", None))
         return False
 
+    @staticmethod
+    def get_pre_media_text_limit(req) -> Optional[int]:
+        """Return the exclusive token index before the earliest validated image/audio token, or None for pure text.
+
+        Returns ``None`` when the request carries no multimodal inputs at all.
+        When multimodal inputs are present, validates every span in ``mm_input_spans`` and every
+        image/audio entry in ``multimodal_params`` (required because ``mm_input_spans`` is empty
+        when ``disable_chunked_mm_input`` is False). Fails closed to ``0`` if any media item lacks
+        a valid integer ``start_idx`` within ``[0, input_len]``.
+        """
+        spans = getattr(req, "mm_input_spans", None)
+        mm = getattr(req, "multimodal_params", None)
+        has_spans = bool(spans)
+        if isinstance(mm, dict):
+            images = mm.get("images") or ()
+            audios = mm.get("audios") or ()
+        elif mm is not None:
+            images = getattr(mm, "images", None) or ()
+            audios = getattr(mm, "audios", None) or ()
+        else:
+            images = ()
+            audios = ()
+        if not has_spans and not images and not audios:
+            return None
+
+        input_len = int(getattr(getattr(req, "shm_req", None), "input_len", 0) or 0)
+        if input_len <= 0:
+            return 0
+        earliest: Optional[int] = None
+
+        if has_spans:
+            for span in spans:
+                if not isinstance(span, (tuple, list)) or len(span) < 2:
+                    return 0
+                start = span[0]
+                if isinstance(start, bool) or not isinstance(start, int) or start < 0 or start > input_len:
+                    return 0
+                earliest = start if earliest is None else min(earliest, start)
+
+        for media_list in (images, audios):
+            for item in media_list:
+                if isinstance(item, dict):
+                    start = item.get("start_idx")
+                else:
+                    start = getattr(item, "start_idx", None)
+                if isinstance(start, bool) or not isinstance(start, int) or start < 0 or start > input_len:
+                    return 0
+                earliest = start if earliest is None else min(earliest, start)
+
+        return 0 if earliest is None else earliest
+
     def _is_restore_eligible(self, req, leased_req_indices) -> bool:
         if (
             getattr(req, "_prefill_started", False)
@@ -1521,9 +1656,13 @@ class HostPrefixL2Manager:
             or getattr(req, "skip_radix_cache", False)
             or not req.cpu_cache_load_task_status.is_not_started()
             or not req.cpu_cache_offload_task_status.is_not_started()
-            or self._is_multimodal_req(req)
         ):
             return False
+        pre_media_limit = self.get_pre_media_text_limit(req)
+        if pre_media_limit is not None:
+            aligned_limit = (pre_media_limit // self.big_page_tokens) * self.big_page_tokens
+            if aligned_limit < self.config.min_tokens or aligned_limit < self.big_page_tokens:
+                return False
         # Accept cold requests, clean big-page HBM hits, and (in single-DP mode) clean unstarted
         # copied-tail HBM hits where ``infer_batch._hybrid_match_radix_cache`` backed
         # ``shared_kv_node`` up to the big-page ancestor (or None) while holding ``[base_len, cur_kv_len)``
@@ -1553,7 +1692,11 @@ class HostPrefixL2Manager:
         req_kv_len = int(req.cur_kv_len)
         start_len = 0 if req.shared_kv_node is None else int(req.shared_kv_node.node_prefix_total_len)
         hybrid_cache_len = req.hybrid_cache_len or 0
-        max_len = min(req.shm_req.input_len - 1, hybrid_cache_len) // self.big_page_tokens * self.big_page_tokens
+        raw_cap = min(req.shm_req.input_len - 1, hybrid_cache_len)
+        pre_media_limit = self.get_pre_media_text_limit(req)
+        if pre_media_limit is not None:
+            raw_cap = min(raw_cap, pre_media_limit)
+        max_len = (raw_cap // self.big_page_tokens) * self.big_page_tokens
         if max_len <= start_len or (max_len - req_kv_len) < self.config.min_restore_tokens:
             return False
 
@@ -2359,12 +2502,17 @@ class HostPrefixL2Manager:
             1 for tx in self._inflight_restores if not tx.aborted for p in tx.pages if p.stage == "queued"
         )
         # Bounded launches per step to avoid monopolizing staging slots.
+        # Allow a larger O(1) skip budget for dead/already-in-L2 ancestor pages so deep prefixes
+        # (e.g. 37 already-resident pages on a 300K prompt) do not starve new tail pages.
         launches = 0
+        work_checked = 0
         scan_budget = min(self.config.max_spill_scan_per_step, len(queue))
-        for _ in range(scan_budget):
+        skip_budget = min(max(self.config.max_spill_scan_per_step * 8, 256), len(queue))
+        for _ in range(skip_budget):
             if (
                 not queue
                 or launches >= self.config.max_spills_per_step
+                or work_checked >= scan_budget
                 or self.store.free_ring_slot_count <= reserved_restore_slots
             ):
                 break
@@ -2378,10 +2526,12 @@ class HostPrefixL2Manager:
                 or not node.is_big_page_node()
                 or node.big_page_buffer_idx is None
             ):
+                work_checked += 1
                 continue
             key = (int(node.page_hash), int(node.node_prefix_total_len))
             if self.store.contains_key(key):
                 continue
+            work_checked += 1
 
             # Must-Fix #4 + #9: enforce exact union spill-pin cap across shared & disjoint paths + headroom.
             newly_pinned, union_spill_pinned = self._compute_spill_pinned_union_tokens(node)
@@ -3304,7 +3454,11 @@ class HostPrefixL2Manager:
 
                 start_len = req.cur_kv_len
                 hybrid_cache_len = req.hybrid_cache_len or 0
-                max_len = min(req.shm_req.input_len - 1, hybrid_cache_len) // self.big_page_tokens * self.big_page_tokens
+                raw_cap = min(req.shm_req.input_len - 1, hybrid_cache_len)
+                pre_media_limit = self.get_pre_media_text_limit(req)
+                if pre_media_limit is not None:
+                    raw_cap = min(raw_cap, pre_media_limit)
+                max_len = (raw_cap // self.big_page_tokens) * self.big_page_tokens
                 if max_len <= start_len:
                     continue
                 all_hashes = req.shm_req.hybrid_token_hash_list.get_all()
@@ -3436,10 +3590,12 @@ class HostPrefixL2Manager:
         if req is not None and big_alloc is not None and take_pages > 0 and self._is_restore_eligible(req, leased_req_indices):
             if req.cur_kv_len == start_len:
                 end_len = start_len + take_pages * self.big_page_tokens
+                pre_media_limit = self.get_pre_media_text_limit(req)
                 all_hashes = req.shm_req.hybrid_token_hash_list.get_all()
                 base_node = req.shared_kv_node if req.shared_kv_node is not None else self.radix_cache.root_node
                 if (
                     req.shm_req.input_len > end_len
+                    and (pre_media_limit is None or end_len <= pre_media_limit)
                     and base_node.node_prefix_total_len == start_len
                     and page_specs[0][0] not in base_node.children
                     and len(all_hashes) >= (end_len // self.hash_page_size)

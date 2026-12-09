@@ -4712,3 +4712,380 @@ def test_l2_pre_loop_timeout_rematch_updates_budget_and_encoder_only_prefill(mon
         assert h.att_mgr.bounded_att_big_page_allocator.free_count == 16
     finally:
         h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_two_tier_hot_eviction_protects_reused_prefix_and_ancestors():
+    """Hit-protected 2-tier LRU preserves restored prefixes under cold floods and demotes tails before roots."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=12,  # hot_max_pages = int(12 * 0.25) = 3
+        ring_slots=4,
+        max_pages_per_restore=4,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=512 * 16,
+        spill_headroom_tokens=0,
+        restore_headroom_tokens=0,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+        max_spills_per_step=4,
+        hot_evict_max_fraction=0.25,
+    )
+    h = _make_harness(device="cuda", token_capacity=16384, big_page_capacity=32, config=cfg)
+    try:
+        # Spill 3-page prefix A, evict from HBM, restore A -> promotes A0, A1, A2 into hot tier.
+        rec_a = _insert_filled_pages(h, num_big_pages=3, seed=9801, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+        req_a = _FakeReq(
+            req_id=9801,
+            token_ids=rec_a.token_ids + [1],
+            block_hashs=rec_a.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {req_a.req_id: req_a}
+        assert h.l2.maybe_start_restores([req_a], h.ctx) == 1
+        assert _poll_until_idle(h.l2, h.ctx) == 3 * h.big_page_tokens
+        if req_a.shared_kv_node is not None:
+            h.radix.dec_node_ref_counter(req_a.shared_kv_node)
+            req_a.shared_kv_node = None
+        h.radix.clear_tree_nodes()
+
+        a_keys = [
+            (rec_a.hashes[(p + 1) * h.big_page_num - 1], (p + 1) * h.big_page_tokens) for p in range(3)
+        ]
+        assert all(h.l2.store.contains_key(k) for k in a_keys)
+
+        # Flood with 12 one-turn cold pages (3x4): hot prefix A MUST survive completely!
+        for seed in (9802, 9803, 9804):
+            _insert_filled_pages(h, num_big_pages=4, seed=seed, l2_eligible=True, fragmented=False)
+            _poll_until_idle(h.l2, h.ctx)
+            h.radix.clear_tree_nodes()
+        assert all(h.l2.store.contains_key(k) for k in a_keys)
+
+        # Promote a 2-page prefix E into hot tier (cap=3): A's tail A2 demotes BEFORE root A0!
+        rec_e = _insert_filled_pages(h, num_big_pages=2, seed=9805, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+        req_e = _FakeReq(
+            req_id=9805,
+            token_ids=rec_e.token_ids + [1],
+            block_hashs=rec_e.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {req_e.req_id: req_e}
+        assert h.l2.maybe_start_restores([req_e], h.ctx) == 1
+        assert _poll_until_idle(h.l2, h.ctx) == 2 * h.big_page_tokens
+        if req_e.shared_kv_node is not None:
+            h.radix.dec_node_ref_counter(req_e.shared_kv_node)
+            req_e.shared_kv_node = None
+        h.radix.clear_tree_nodes()
+
+        assert a_keys[0] in h.l2.store._hot_lru
+        assert a_keys[2] not in h.l2.store._hot_lru
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_pre_media_pure_text_prefix_spill_and_restore_fail_closed():
+    """Multimodal requests spill/restore ONLY strictly pre-media pure-text pages and fail closed on invalid metadata."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=16,
+        ring_slots=4,
+        max_pages_per_restore=4,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=512 * 16,
+        spill_headroom_tokens=0,
+        restore_headroom_tokens=0,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+        max_spills_per_step=4,
+    )
+    h = _make_harness(device="cuda", token_capacity=16384, big_page_capacity=32, config=cfg)
+    try:
+        # 4 big pages (2048 tokens); image starts at token 1152 (inside page 2: [1024, 1536)).
+        # mm_input_spans is empty (production disable_chunked_mm_input=False case!).
+        mm_start = 2 * h.big_page_tokens + 128
+        rec = _insert_filled_pages(h, num_big_pages=4, seed=9811, l2_eligible=False, fragmented=False)
+        h.radix.clear_tree_nodes()
+
+        mm_req_good = _FakeReq(
+            req_id=9811,
+            token_ids=rec.token_ids + [1],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+            mm_input_spans=(),
+            multimodal_params=SimpleNamespace(images=[{"start_idx": mm_start}], audios=[]),
+        )
+        mm_req_bad = _FakeReq(
+            req_id=9812,
+            token_ids=rec.token_ids + [1],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+            mm_input_spans=(),
+            multimodal_params=SimpleNamespace(images=[object()], audios=[]),
+        )
+        assert h.l2.get_pre_media_text_limit(mm_req_good) == mm_start
+        assert h.l2.get_pre_media_text_limit(mm_req_bad) == 0
+
+        ctx = h.ctx
+        ctx._is_req_l2_eligible = InferenceContext._is_req_l2_eligible.__get__(ctx, InferenceContext)
+        assert ctx._is_req_l2_eligible(mm_req_good) is True
+        assert ctx._is_req_l2_eligible(mm_req_bad) is False
+
+        big_slots = list(h.att_mgr.bounded_att_big_page_allocator.alloc(4))
+        kv_slots = h.att_mgr.full_att_allocator.alloc(4 * h.big_page_tokens)
+        len_to_big = SortedDict({(p_idx + 1) * h.big_page_tokens: slot for p_idx, slot in enumerate(big_slots)})
+        h.radix.insert(
+            torch.tensor(rec.token_ids, dtype=torch.int64, device="cpu"),
+            kv_slots,
+            block_hashs=rec.hashes,
+            block_state_idxs=[None] * len(rec.hashes),
+            len_to_big_page_id=len_to_big,
+            l2_eligible=True,
+            l2_max_prefix_len=mm_start,
+        )
+        _poll_until_idle(h.l2, h.ctx)
+        assert h.l2.spills_completed == 2
+        keys = [(rec.hashes[(p + 1) * h.big_page_num - 1], (p + 1) * h.big_page_tokens) for p in range(4)]
+        assert h.l2.store.contains_key(keys[0]) and h.l2.store.contains_key(keys[1])
+        assert not h.l2.store.contains_key(keys[2]) and not h.l2.store.contains_key(keys[3])
+
+        # Spill all 4 pages via text-only req, then confirm mm_req_good STILL restores ONLY pages 0..1 (< mm_start).
+        h.radix.clear_tree_nodes()
+        _insert_filled_pages(h, num_big_pages=4, seed=9811, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        assert all(h.l2.store.contains_key(k) for k in keys)
+        h.radix.clear_tree_nodes()
+
+        h.ctx.requests_mapping = {mm_req_good.req_id: mm_req_good, mm_req_bad.req_id: mm_req_bad}
+        assert h.l2.maybe_start_restores([mm_req_bad], h.ctx) == 0
+        assert h.l2.maybe_start_restores([mm_req_good], h.ctx) == 1
+        restored = _poll_until_idle(h.l2, h.ctx)
+        assert restored == 2 * h.big_page_tokens
+        if mm_req_good.shared_kv_node is not None:
+            h.radix.dec_node_ref_counter(mm_req_good.shared_kv_node)
+            mm_req_good.shared_kv_node = None
+        h.radix.clear_tree_nodes()
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_post_reorder_priority_eligible_head_scan_and_spill_skip_budget(monkeypatch):
+    """Post-reorder L2 probe sees scheduler-promoted warm req; head scan skips <min_tokens; spill skips resident pages."""
+    import lightllm.server.router.model_infer.mode_backend.base_backend as bb_mod
+    from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
+
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=64,
+        ring_slots=4,
+        max_pages_per_restore=4,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=512 * 32,
+        spill_headroom_tokens=0,
+        restore_headroom_tokens=0,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+        max_spills_per_step=1,
+        max_spill_scan_per_step=8,
+    )
+    h = _make_harness(device="cuda", token_capacity=16384, big_page_capacity=32, config=cfg)
+    try:
+        rec = _insert_filled_pages(h, num_big_pages=2, seed=9821, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+
+        # 20 short <min_tokens reqs + 40 cold reqs + 1 warm L2-hit req at the very end; reorder promotes warm_req!
+        short_reqs = [
+            _FakeReq(
+                req_id=9830 + i,
+                token_ids=[i] * 256,
+                block_hashs=[i, i + 1],
+                hash_page_size=h.hash_page_size,
+                big_page_num=h.big_page_num,
+                radix_cache=h.radix,
+            )
+            for i in range(20)
+        ]
+        cold_reqs = [
+            _FakeReq(
+                req_id=9860 + i,
+                token_ids=[50000 + i] * 1280,
+                block_hashs=[900000 + i * 16 + j for j in range(10)],
+                hash_page_size=h.hash_page_size,
+                big_page_num=h.big_page_num,
+                radix_cache=h.radix,
+            )
+            for i in range(40)
+        ]
+        warm_req = _FakeReq(
+            req_id=9999,
+            token_ids=rec.token_ids + [1],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        all_reqs = short_reqs + cold_reqs + [warm_req]
+        for r in all_reqs:
+            r.prefill_need_token_num = lambda is_chuncked_prefill=True, _r=r: (_r.shm_req.input_len, _r.shm_req.input_len)
+            r.get_chuncked_input_token_len = lambda _r=r: min(_r.shm_req.input_len, _r.cur_kv_len + 512)
+            r.fit_prefill_chunk = lambda q_lim, can_alloc, _r=r: (_r.cur_kv_len + min(q_lim, _r.shm_req.input_len - _r.cur_kv_len), min(q_lim, _r.shm_req.input_len - _r.cur_kv_len), min(q_lim, _r.shm_req.input_len - _r.cur_kv_len))
+            r.get_used_tokens = lambda _r=r: _r.cur_kv_len
+            r.is_uninitialized = lambda: False
+            r.need_kv_trans_for_decode_node = lambda: False
+            r.has_prompt_cache_need_load = lambda: False
+        ctx = h.ctx
+        ctx.requests_mapping = {r.req_id: r for r in all_reqs}
+        ctx.cache_placement_controller = SimpleNamespace(set_req_cache_way=lambda rs: None)
+        ctx.filter_reqs = lambda finished_reqs=None: None
+        ctx.pause_reqs = lambda rs, is_master_in_dp: None
+        ctx.recover_paused_reqs = lambda rs, is_master_in_dp: None
+        ctx.get_can_alloc_token_num = lambda: 16384
+        monkeypatch.setattr(bb_mod, "g_infer_context", ctx)
+
+        backend = object.__new__(ModeBackend)
+        backend.args = SimpleNamespace(
+            run_mode="prefill",
+            enable_cpu_cache=False,
+            page_size=128,
+            chunked_prefill_size=512,
+            batch_max_tokens=512,
+            linear_att_hash_page_size=h.hash_page_size,
+            linear_att_page_block_num=h.big_page_num,
+            enable_prefill_decode_mixed=False,
+        )
+        backend.is_master_in_dp = True
+        backend.support_overlap = False
+        backend.disable_chunked_prefill = False
+        backend.enable_prefill_decode_mixed = False
+        backend.batch_max_tokens = 512
+        backend.enable_prefill_inflight_coalesce = False
+        backend.enable_prefill_progressive_radix_publish = False
+        backend.prefill_timelog = None
+        backend.host_prefix_l2 = h.l2
+        backend.radix_cache = h.radix
+        backend._enable_radix_tree_timer_merge = False
+        backend._radix_tree_merge_counter = 0
+        backend._radix_tree_merge_update_delta = 100
+        # Reorder puts 20 short reqs first, then promoted warm_req, then 40 cold reqs.
+        backend.prefill_queue_strategy = SimpleNamespace(
+            use_adaptive_chunk_budget=False,
+            reorder=lambda rs, **kw: short_reqs + [warm_req] + cold_reqs,
+        )
+        backend._report_prefill_first_last_chunk = lambda req_obj: None
+        backend._copy_req_token_indexes_to_gpu = lambda rs: None
+        backend._sync_tp_monotonic_now = lambda: time.monotonic()
+
+        # First tick MUST start L2 restore for warm_req despite 20 short reqs ahead and 40 cold reqs originally ahead!
+        backend._get_classed_reqs(req_ids=[r.req_id for r in all_reqs], no_decode=True)
+        assert h.l2.is_req_waiting_restore_readonly(warm_req.req_id) is True
+        assert _poll_until_idle(h.l2, h.ctx) == 2 * h.big_page_tokens
+        if warm_req.shared_kv_node is not None:
+            h.radix.dec_node_ref_counter(warm_req.shared_kv_node)
+            warm_req.shared_kv_node = None
+        h.radix.clear_tree_nodes()
+
+        # Verify spill scan skips 40 already-in-L2 entries (exceeding max_spill_scan_per_step=8) and spills new page!
+        rec_existing = _insert_filled_pages(h, num_big_pages=2, seed=9822, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        existing_node = rec_existing.leaf
+        assert existing_node.is_big_page_node()
+        rec_new = _insert_filled_pages(h, num_big_pages=1, seed=9823, l2_eligible=True, fragmented=False)
+        h.radix._l2_spill_candidates.extendleft([existing_node] * 40)
+        h.l2.poll_transfers(h.ctx)
+        assert len(h.l2._inflight_spills) == 1
+        _poll_until_idle(h.l2, h.ctx)
+        new_key = (rec_new.hashes[h.big_page_num - 1], h.big_page_tokens)
+        assert h.l2.store.contains_key(new_key)
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_multiworker_out_of_order_abort_and_flush_ownership():
+    """Multi-worker copy_workers=4 preserves exact slab pin, ring slot, KV, and big-page ownership across abort/flush."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=16,
+        ring_slots=4,
+        copy_workers=4,
+        max_pages_per_restore=4,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=512 * 16,
+        spill_headroom_tokens=0,
+        restore_headroom_tokens=0,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+        max_spills_per_step=4,
+        max_restores_per_step=2,
+    )
+    h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
+    try:
+        assert h.l2._copy_workers == 4
+        rec1 = _insert_filled_pages(h, num_big_pages=4, seed=9851, l2_eligible=True, fragmented=False)
+        rec2 = _insert_filled_pages(h, num_big_pages=4, seed=9852, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        assert h.l2.spills_completed == 8
+        h.radix.clear_tree_nodes()
+
+        req1 = _FakeReq(
+            req_id=9851,
+            token_ids=rec1.token_ids + [1],
+            block_hashs=rec1.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        req2 = _FakeReq(
+            req_id=9852,
+            token_ids=rec2.token_ids + [1],
+            block_hashs=rec2.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {req1.req_id: req1, req2.req_id: req2}
+        assert h.l2.maybe_start_restores([req1, req2], h.ctx) == 2
+
+        # Abort req1 mid-flight and flush cache while multi-worker copies are in flight!
+        req1.infer_aborted = True
+        h.l2.on_flush_cache()
+        _poll_until_idle(h.l2, h.ctx)
+        for r in (req1, req2):
+            if r.shared_kv_node is not None:
+                h.radix.dec_node_ref_counter(r.shared_kv_node)
+                r.shared_kv_node = None
+        h.radix.clear_tree_nodes()
+
+        # Verify ZERO leaks across every ownership domain.
+        assert h.l2.store.free_ring_slot_count == 4
+        assert all(m.pin_count == 0 for m in h.l2.store._slots)
+        assert len(h.l2._inflight_restores) == 0 and len(h.l2._inflight_spills) == 0
+        assert len(h.l2._waiting_req_ids) == 0
+        assert h.att_mgr.full_att_allocator.can_use_mem_size == 8192
+        assert h.att_mgr.bounded_att_big_page_allocator.free_count == 16
+        snap = h.l2.get_telemetry_snapshot()
+        assert snap["l2_pages_used"] == 0 and snap["l2_waiters"] == 0 and snap["l2_spills_total"] == 8
+    finally:
+        h.l2.close()

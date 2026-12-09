@@ -635,3 +635,131 @@ def test_layer2b_coalesce_defers_follower_respects_invariants_and_completes_on_r
     )
     assert [r.req_id for r in prefill_reqs6] == [6]
     assert follower3.cur_kv_len == 65024
+
+
+def test_coalesce_unstarted_burst_defers_timer_uses_queue_pos_and_renews_on_progress(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(
+        "lightllm.server.router.model_infer.mode_backend.base_backend.time.monotonic",
+        lambda: now[0],
+    )
+    radix = _FakeHybridRadixCache()
+    shared_hashes = [8000 + i for i in range(128)]  # 64K shared prefix
+    blocker_hashes = [12000 + i for i in range(16)]  # 8K blocker
+
+    # Leader has LARGER req_id (20 > 10) but scheduler promotes it to queue_pos=0 ahead of follower (10).
+    blocker = _FakeHybridReq(req_id=1, input_len=8192, block_hashs=blocker_hashes, cur_kv_len=0)
+    leader = _FakeHybridReq(req_id=20, input_len=65536, block_hashs=shared_hashes, cur_kv_len=0)
+    follower = _FakeHybridReq(req_id=10, input_len=65536, block_hashs=shared_hashes, cur_kv_len=0)
+    follower_hard = _FakeHybridReq(req_id=11, input_len=65536, block_hashs=shared_hashes, cur_kv_len=0)
+
+    backend = _make_fake_backend(
+        monkeypatch, [blocker, leader, follower, follower_hard], radix, enable_coalesce=True, max_wait_s=10.0
+    )
+    backend.prefill_coalesce_hard_max_wait_s = 25.0
+    backend.batch_max_tokens = 8192  # Blocker fills entire budget while queued!
+    backend.prefill_queue_strategy = SimpleNamespace(
+        use_adaptive_chunk_budget=False,
+        reorder=lambda rs, **kw: sorted(rs, key=lambda r: {1: 0, 20: 1, 10: 2, 11: 3}[r.req_id]),
+    )
+    monkeypatch.setattr(g_infer_context, "get_can_alloc_token_num", lambda: 1_000_000)
+    monkeypatch.setattr(g_infer_context, "filter_reqs", MagicMock())
+    monkeypatch.setattr(g_infer_context, "pause_reqs", MagicMock())
+    monkeypatch.setattr(g_infer_context, "recover_paused_reqs", MagicMock())
+
+    # Ticks 0..80s: blocker consumes the 8K budget; leader stays unstarted, so followers MUST NOT burn max_wait_s.
+    for t in (1000.0, 1030.0, 1080.0):
+        now[0] = t
+        prefill_reqs, _, _ = backend._get_classed_reqs(
+            req_ids=[1, 10, 11, 20], no_decode=True, strict_prefill=True, leased_req_indices=set()
+        )
+        assert [r.req_id for r in prefill_reqs] == [1]
+        assert leader._prefill_started is False
+        assert follower._coalesce_start_time is None
+        assert follower_hard._coalesce_start_time is None
+
+    # t=1100s: blocker gone, budget=16384 -> leader (queue_pos=0, req_id=20) admitted, followers defer & start timer now!
+    backend.batch_max_tokens = 16384
+    now[0] = 1100.0
+    prefill_reqs, _, _ = backend._get_classed_reqs(
+        req_ids=[10, 11, 20], no_decode=True, strict_prefill=True, leased_req_indices=set()
+    )
+    assert [r.req_id for r in prefill_reqs] == [20]
+    assert leader._prefill_started is True
+    assert follower._prefill_started is False
+    assert follower._coalesce_start_time == 1100.0
+    assert follower_hard._coalesce_start_time == 1100.0
+
+    # t=1109s: leader advances and publishes 16K -> rematch upgrades followers, renewing stall timer!
+    leader.cur_kv_len = 24576
+    radix.prefix_len_by_first_hash[8000] = 16384
+    g_infer_context.radix_cache_insert_epoch += 1
+    now[0] = 1109.0
+    prefill_reqs, _, _ = backend._get_classed_reqs(
+        req_ids=[10, 11, 20], no_decode=True, strict_prefill=True, leased_req_indices=set()
+    )
+    assert [r.req_id for r in prefill_reqs] == [20]
+    assert follower.cur_kv_len == 16384
+    assert follower._coalesce_start_time == 1109.0
+
+    # t=1118s (< 1109 + 10s, < 1100 + 25s): still coalesced!
+    now[0] = 1118.0
+    prefill_reqs, _, _ = backend._get_classed_reqs(
+        req_ids=[10, 11, 20], no_decode=True, strict_prefill=True, leased_req_indices=set()
+    )
+    assert [r.req_id for r in prefill_reqs] == [20]
+
+    # t=1119.5s: no further rematch progress (>10s stall) -> follower unblocks & latches expired leader!
+    now[0] = 1119.5
+    prefill_reqs, _, _ = backend._get_classed_reqs(
+        req_ids=[10, 20], no_decode=True, strict_prefill=True, leased_req_indices=set()
+    )
+    assert {r.req_id for r in prefill_reqs} == {20, 10}
+    assert follower._coalesce_expired_leader_id == 20
+
+    # Continuous rematch progress on follower_hard still obeys hard_max_wait_s=25s at t=1125.5!
+    leader.cur_kv_len = 49152
+    radix.prefix_len_by_first_hash[8000] = 32768
+    g_infer_context.radix_cache_insert_epoch += 1
+    now[0] = 1125.5
+    prefill_reqs, _, _ = backend._get_classed_reqs(
+        req_ids=[11, 20], no_decode=True, strict_prefill=True, leased_req_indices=set()
+    )
+    assert {r.req_id for r in prefill_reqs} == {20, 11}
+    assert follower_hard._coalesce_expired_leader_id == 20
+
+
+def test_partial_first_min_tokens_guard_prevents_tiny_tail_latching_started(monkeypatch):
+    radix = _FakeHybridRadixCache()
+    short_req = _FakeHybridReq(req_id=1, input_len=8192, block_hashs=[100 + i for i in range(16)], cur_kv_len=0)
+    long_req = _FakeHybridReq(req_id=2, input_len=65536, block_hashs=[200 + i for i in range(128)], cur_kv_len=0)
+    long_req.fit_prefill_chunk = lambda rem, can_alloc: (
+        long_req.cur_kv_len + min(rem, long_req.shm_req.input_len - long_req.cur_kv_len),
+        min(rem, long_req.shm_req.input_len - long_req.cur_kv_len),
+        min(rem, long_req.shm_req.input_len - long_req.cur_kv_len),
+    )
+
+    backend = _make_fake_backend(monkeypatch, [short_req, long_req], radix, enable_coalesce=True, max_wait_s=15.0)
+    backend.prefill_partial_first_min_tokens = 2048
+    monkeypatch.setattr(g_infer_context, "get_can_alloc_token_num", lambda: 1_000_000)
+    monkeypatch.setattr(g_infer_context, "filter_reqs", MagicMock())
+    monkeypatch.setattr(g_infer_context, "pause_reqs", MagicMock())
+    monkeypatch.setattr(g_infer_context, "recover_paused_reqs", MagicMock())
+
+    # Only 512 tokens left after short_req (< 2048): long_req MUST NOT start a tiny 512-tok chunk.
+    backend.batch_max_tokens = 8192 + 512
+    prefill_reqs, _, _ = backend._get_classed_reqs(
+        req_ids=[1, 2], no_decode=True, strict_prefill=True, leased_req_indices=set()
+    )
+    assert [r.req_id for r in prefill_reqs] == [1]
+    assert long_req._prefill_started is False
+
+    # With >= 2048 tokens remaining, long_req IS admitted cleanly.
+    short_req2 = _FakeHybridReq(req_id=0, input_len=8192, block_hashs=[300 + i for i in range(16)], cur_kv_len=0)
+    g_infer_context.requests_mapping[0] = short_req2
+    backend.batch_max_tokens = 8192 + 2048
+    prefill_reqs2, _, _ = backend._get_classed_reqs(
+        req_ids=[0, 2], no_decode=True, strict_prefill=True, leased_req_indices=set()
+    )
+    assert {r.req_id for r in prefill_reqs2} == {0, 2}
+    assert long_req._prefill_started is True

@@ -108,6 +108,26 @@ class ModeBackend:
         self.prefill_coalesce_max_wait_s: float = max(
             0.0, float(os.getenv("LIGHTLLM_PREFILL_COALESCE_MAX_WAIT_S", "15.0") or "15.0")
         )
+        raw_coal_hard = os.getenv("LIGHTLLM_PREFILL_COALESCE_HARD_MAX_WAIT_S", "").strip()
+        if raw_coal_hard:
+            hard_val = float(raw_coal_hard)
+            if hard_val < 0.0:
+                raise ValueError(f"LIGHTLLM_PREFILL_COALESCE_HARD_MAX_WAIT_S must be >= 0, got {raw_coal_hard!r}")
+            self.prefill_coalesce_hard_max_wait_s: float = hard_val
+        else:
+            self.prefill_coalesce_hard_max_wait_s: float = (
+                max(self.prefill_coalesce_max_wait_s * 6.0, 90.0) if self.prefill_coalesce_max_wait_s > 0.0 else 0.0
+            )
+        raw_partial_first_min = os.getenv("LIGHTLLM_PREFILL_PARTIAL_FIRST_MIN_TOKENS", "").strip()
+        if raw_partial_first_min:
+            pf_min = int(raw_partial_first_min)
+            if pf_min < 0:
+                raise ValueError(
+                    f"LIGHTLLM_PREFILL_PARTIAL_FIRST_MIN_TOKENS must be >= 0, got {raw_partial_first_min!r}"
+                )
+            self.prefill_partial_first_min_tokens: Optional[int] = pf_min
+        else:
+            self.prefill_partial_first_min_tokens: Optional[int] = None
         self.enable_prefill_progressive_radix_publish: bool = (
             os.getenv("LIGHTLLM_PREFILL_PROGRESSIVE_RADIX_PUBLISH", "0").strip() == "1"
         )
@@ -1748,7 +1768,13 @@ class ModeBackend:
         return 0.0
 
     def _build_inflight_leader_index(self, ready_reqs: List[InferReq]):
-        """Layer 2B: index active in-flight prefill leaders on this DP rank using existing hybrid block hashes."""
+        """Layer 2B: index active in-flight prefill leaders on this DP rank using existing hybrid block hashes.
+
+        Ranks candidates by ``(0 if started else 1, queue_pos)`` in the already-reordered
+        ``ready_reqs`` list so unstarted leaders always match scheduler dispatch priority
+        (preventing priority inversion when CacheSRPT/HRRN promotes an overdue request whose
+        ``req_id`` is larger than a later-arriving duplicate).
+        """
         if (
             not getattr(self, "enable_prefill_inflight_coalesce", False)
             or not getattr(g_infer_context, "is_hybrid_att_model", False)
@@ -1757,8 +1783,10 @@ class ModeBackend:
             return None
         min_tokens = getattr(self, "prefill_coalesce_min_tokens", 4096)
         hash_page_size = self.args.linear_att_hash_page_size
+        host_l2 = getattr(self, "host_prefix_l2", None)
         leader_index = {}
-        for req_obj in ready_reqs:
+        for queue_pos, req_obj in enumerate(ready_reqs):
+            req_obj._coalesce_queue_pos = queue_pos
             if (
                 req_obj.filter_mark
                 or req_obj.infer_aborted
@@ -1766,6 +1794,9 @@ class ModeBackend:
                 or req_obj.wait_pause
                 or req_obj.paused
                 or req_obj.is_slave_req()
+                or getattr(getattr(req_obj, "sampling_param", None), "disable_prompt_cache", False)
+                or getattr(req_obj, "skip_radix_cache", False)
+                or (host_l2 is not None and host_l2.is_req_waiting_restore_readonly(req_obj.req_id))
             ):
                 continue
             input_len = req_obj.shm_req.input_len
@@ -1776,7 +1807,7 @@ class ModeBackend:
                 continue
             rem_tokens = input_len - req_obj.cur_kv_len
             started = getattr(req_obj, "_prefill_started", False)
-            cand_rank = (0 if started else 1, rem_tokens, req_obj.req_id)
+            cand_rank = (0 if started else 1, queue_pos)
             n_blks = len(block_hashs)
             for blk_idx in self._COALESCE_BLOCK_LADDER:
                 if blk_idx >= n_blks:
@@ -1786,12 +1817,28 @@ class ModeBackend:
                 key = (blk_idx, block_hashs[blk_idx])
                 prev = leader_index.get(key)
                 if prev is None or cand_rank < prev[0]:
-                    leader_index[key] = (cand_rank, req_obj, rem_tokens, started)
+                    leader_index[key] = (cand_rank, req_obj, rem_tokens, started, queue_pos)
         return leader_index if leader_index else None
 
     def _should_defer_coalesced_follower(self, req_obj: InferReq, leader_index, now: float) -> bool:
-        """Return True iff deferring an unstarted follower behind an active leader strictly improves TTFT safely."""
-        if leader_index is None or getattr(req_obj, "_prefill_started", False):
+        """Return True iff deferring an unstarted follower behind an active leader strictly improves TTFT safely.
+
+        Timer invariants:
+        - While the chosen leader is still unstarted (queued behind shorter requests), defer the
+          follower WITHOUT burning its coalesce stall timer; the stall timer starts only once the
+          leader is admitted (either already started or admitted in the current scheduling pass).
+        - Once waiting behind a started leader, renew the stall timer (``max_wait_s``) only when
+          the follower's own usable cached prefix advances (``cur_kv_len > _coalesce_last_kv_len``),
+          subject to a hard absolute cap (``prefill_coalesce_hard_max_wait_s``) and latched expiry
+          per leader so a stalled leader can never starve or recapture a timed-out follower.
+        """
+        req_obj._coalesce_pending_leader_id = None
+        if (
+            leader_index is None
+            or getattr(req_obj, "_prefill_started", False)
+            or getattr(getattr(req_obj, "sampling_param", None), "disable_prompt_cache", False)
+            or getattr(req_obj, "skip_radix_cache", False)
+        ):
             return False
         min_tokens = getattr(self, "prefill_coalesce_min_tokens", 4096)
         input_len = req_obj.shm_req.input_len
@@ -1802,8 +1849,11 @@ class ModeBackend:
             return False
         hash_page_size = self.args.linear_att_hash_page_size
         follower_unc = input_len - req_obj.cur_kv_len
+        follower_pos = getattr(req_obj, "_coalesce_queue_pos", None)
+        expired_leader_id = getattr(req_obj, "_coalesce_expired_leader_id", None)
         n_blks = len(block_hashs)
-        matched_leader = False
+        matched_leader_req = None
+        matched_leader_started = False
         progressive_publish = getattr(self, "enable_prefill_progressive_radix_publish", False)
         big_page_num = getattr(self.args, "linear_att_page_block_num", 16)
         big_page_tokens = hash_page_size * big_page_num
@@ -1818,8 +1868,12 @@ class ModeBackend:
             entry = leader_index.get((blk_idx, block_hashs[blk_idx]))
             if entry is None:
                 continue
-            _, leader_req, leader_rem, leader_started = entry
-            if leader_req.req_id == req_obj.req_id:
+            if len(entry) >= 5:
+                _, leader_req, leader_rem, leader_started, leader_pos = entry
+            else:
+                _, leader_req, leader_rem, leader_started = entry
+                leader_pos = None
+            if leader_req.req_id == req_obj.req_id or leader_req.req_id == expired_leader_id:
                 continue
             if progressive_publish and not getattr(leader_req, "_progressive_publish_blocked", False):
                 # Align shared publishable boundary with infer_batch.progressive_publish_hybrid_prefix's
@@ -1841,22 +1895,57 @@ class ModeBackend:
                 leader_wait = leader_rem
             if leader_started:
                 if leader_wait < follower_unc:
-                    matched_leader = True
+                    matched_leader_req = leader_req
+                    matched_leader_started = True
                     break
             else:
-                if leader_req.req_id < req_obj.req_id and leader_wait <= follower_unc:
-                    matched_leader = True
+                ahead = (
+                    (leader_pos < follower_pos)
+                    if (leader_pos is not None and follower_pos is not None)
+                    else (leader_req.req_id < req_obj.req_id)
+                )
+                if ahead and leader_wait <= follower_unc:
+                    matched_leader_req = leader_req
+                    matched_leader_started = False
                     break
-        if not matched_leader:
+        if matched_leader_req is None:
             return False
         max_wait_s = getattr(self, "prefill_coalesce_max_wait_s", 15.0)
         if max_wait_s <= 0.0:
             return False
+        if not matched_leader_started:
+            # Leader is still queued behind other work: defer follower without burning max_wait_s.
+            # If the leader is admitted later in this same tick, the admission loop stamps _coalesce_start_time.
+            req_obj._coalesce_pending_leader_id = matched_leader_req.req_id
+            return True
+        hard_max_wait_s = getattr(self, "prefill_coalesce_hard_max_wait_s", None)
+        if hard_max_wait_s is None:
+            hard_max_wait_s = max(max_wait_s * 6.0, 90.0)
         start_t = getattr(req_obj, "_coalesce_start_time", None)
+        first_t = getattr(req_obj, "_coalesce_first_start_time", None)
+        last_kv = getattr(req_obj, "_coalesce_last_kv_len", None)
         if start_t is None:
             req_obj._coalesce_start_time = now
+            if first_t is None:
+                req_obj._coalesce_first_start_time = now
+            req_obj._coalesce_last_kv_len = req_obj.cur_kv_len
             return True
-        return (now - start_t) < max_wait_s
+        if first_t is None:
+            req_obj._coalesce_first_start_time = start_t
+            first_t = start_t
+        if last_kv is not None and req_obj.cur_kv_len > last_kv:
+            # Follower's usable cached prefix strictly advanced via rematch: renew stall timer.
+            req_obj._coalesce_start_time = now
+            req_obj._coalesce_last_kv_len = req_obj.cur_kv_len
+            start_t = now
+        elif last_kv is None:
+            req_obj._coalesce_last_kv_len = req_obj.cur_kv_len
+        stall_ok = (now - start_t) < max_wait_s
+        hard_ok = hard_max_wait_s <= 0.0 or (now - first_t) < hard_max_wait_s
+        if stall_ok and hard_ok:
+            return True
+        req_obj._coalesce_expired_leader_id = matched_leader_req.req_id
+        return False
 
     def _get_classed_reqs(
         self,
@@ -1924,14 +2013,8 @@ class ModeBackend:
         t_prep0 = time.perf_counter() if tl is not None else 0.0
         self._progressive_publish_ready_reqs(ready_reqs, leased_req_indices=leased_req_indices)
         rematch_ms = self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
-        if host_l2 is not None:
-            started_l2 = host_l2.maybe_start_restores(ready_reqs, g_infer_context, leased_req_indices=leased_req_indices)
-            if not host_l2.is_cp_mode and started_l2 > 0:
-                committed_now = host_l2.poll_transfers(g_infer_context)
-                if committed_now > 0 or host_l2.consume_rematch_needed():
-                    rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
-            elif not host_l2.is_cp_mode and host_l2.consume_rematch_needed():
-                rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
+        if host_l2 is not None and not host_l2.is_cp_mode and host_l2.consume_rematch_needed():
+            rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
         if host_l2 is not None and not host_l2.is_cp_mode and host_l2.has_waiting_reqs():
             # Expire timed-out single-DP L2 waiters and salvage any progressively committed prefix
             # BEFORE queue reordering, KV budget snapshotting, and encoder_only_prefill filtering.
@@ -1957,6 +2040,17 @@ class ModeBackend:
             no_decode=no_decode,
             strict_prefill=strict_prefill,
         )
+        # Probe HostPrefixL2 in dispatch-priority order (AFTER reorder, BEFORE leader election,
+        # YoCo phase vote, and KV budget snapshot) so newly-arrived high-priority requests promoted
+        # from the tail of a deep queue are probed for L2 hits before starting cold prefill.
+        if host_l2 is not None:
+            started_l2 = host_l2.maybe_start_restores(ready_reqs, g_infer_context, leased_req_indices=leased_req_indices)
+            if not host_l2.is_cp_mode and started_l2 > 0:
+                committed_now = host_l2.poll_transfers(g_infer_context)
+                if committed_now > 0 or host_l2.consume_rematch_needed():
+                    rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
+            elif not host_l2.is_cp_mode and host_l2.consume_rematch_needed():
+                rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
         inflight_leader_index = self._build_inflight_leader_index(ready_reqs)
         need_sched_now = inflight_leader_index is not None or (host_l2 is not None and host_l2.has_waiting_reqs())
         coalesce_now = self._sync_tp_monotonic_now() if need_sched_now else 0.0
@@ -2070,6 +2164,7 @@ class ModeBackend:
         pause_max_req_num = 2
         wait_pause_count = 0
         prefill_tokens = 0
+        admitted_prefill_ids: set[int] = set()
         skipped_packed_finals: List[InferReq] = []
         partial_first_chunk_scheduled = False
         partial_cont_chunk_scheduled = False
@@ -2077,6 +2172,23 @@ class ModeBackend:
         cont_partial_min_tokens = int(raw_cont_min) if raw_cont_min and raw_cont_min.strip() else 0
         if cont_partial_min_tokens < 0:
             raise ValueError(f"LIGHTLLM_PREFILL_CONT_PARTIAL_MIN_TOKENS must be >= 0, got {raw_cont_min!r}")
+        partial_first_min_cfg = getattr(self, "prefill_partial_first_min_tokens", None)
+        if partial_first_min_cfg is None:
+            raw_pf_min = os.getenv("LIGHTLLM_PREFILL_PARTIAL_FIRST_MIN_TOKENS", "").strip()
+            if raw_pf_min:
+                partial_first_min_tokens = int(raw_pf_min)
+                if partial_first_min_tokens < 0:
+                    raise ValueError(
+                        f"LIGHTLLM_PREFILL_PARTIAL_FIRST_MIN_TOKENS must be >= 0, got {raw_pf_min!r}"
+                    )
+            elif getattr(self, "enable_prefill_inflight_coalesce", False) or host_l2 is not None:
+                # Guard unstarted long prompts from tiny sliver starts (e.g. 256-1024 tokens) that
+                # prematurely latch _prefill_started=True and permanently block rematch / L2 restore.
+                partial_first_min_tokens = 2048
+            else:
+                partial_first_min_tokens = 0
+        else:
+            partial_first_min_tokens = int(partial_first_min_cfg)
         adaptive_planner = (
             getattr(self.prefill_queue_strategy, "chunk_planner", None)
             if (
@@ -2160,6 +2272,17 @@ class ModeBackend:
                     continue
 
                 if req_obj.req_id in deferred_req_ids:
+                    pending_lid = getattr(req_obj, "_coalesce_pending_leader_id", None)
+                    if (
+                        pending_lid is not None
+                        and pending_lid in admitted_prefill_ids
+                        and getattr(req_obj, "_coalesce_start_time", None) is None
+                    ):
+                        req_obj._coalesce_start_time = coalesce_now
+                        if getattr(req_obj, "_coalesce_first_start_time", None) is None:
+                            req_obj._coalesce_first_start_time = coalesce_now
+                        req_obj._coalesce_last_kv_len = req_obj.cur_kv_len
+                        req_obj._coalesce_pending_leader_id = None
                     continue
 
                 if adaptive_planner is not None:
@@ -2184,12 +2307,21 @@ class ModeBackend:
                         ):
                             skipped_packed_finals.append(req_obj)
                             continue
+                        if (
+                            partial_first_min_tokens > 0
+                            and len(prefill_reqs) > 0
+                            and req_obj.cur_kv_len == 0
+                            and req_obj.shm_req.input_len > self.args.chunked_prefill_size
+                            and token_num < min(partial_first_min_tokens, self.args.chunked_prefill_size)
+                        ):
+                            continue
                         req_obj.alloc_kv_mem(alloc_token_num)
                         if chunk_end is not None:
                             req_obj.prefill_chunk_end = chunk_end
                         prefill_tokens += token_num
                         remaining_compute_budget = max(0.0, remaining_compute_budget - step_cost)
                         req_obj._prefill_started = True
+                        admitted_prefill_ids.add(req_obj.req_id)
                         prefill_reqs.append(req_obj)
                         can_alloc_token_num -= alloc_token_num
                         self._report_prefill_first_last_chunk(req_obj=req_obj)
@@ -2214,10 +2346,16 @@ class ModeBackend:
                         # partially split into an intermediate chunk; keep scanning for smaller finals.
                         skipped_packed_finals.append(req_obj)
                         continue
+                    min_partial_first = max(
+                        self.args.page_size,
+                        min(partial_first_min_tokens, self.args.chunked_prefill_size)
+                        if partial_first_min_tokens > 0
+                        else self.args.page_size,
+                    )
                     can_partial_first = (
                         no_decode
                         and not self.disable_chunked_prefill
-                        and remaining >= self.args.page_size
+                        and remaining >= min_partial_first
                         and req_obj.cur_kv_len == 0
                         and not partial_first_chunk_scheduled
                         and req_obj.shm_req.input_len > self.args.chunked_prefill_size
@@ -2246,6 +2384,7 @@ class ModeBackend:
                             partial_cont_chunk_scheduled = True
                     prefill_tokens += token_num
                     req_obj._prefill_started = True
+                    admitted_prefill_ids.add(req_obj.req_id)
                     prefill_reqs.append(req_obj)
                     can_alloc_token_num -= alloc_token_num
                     # 已经选进本轮 prefill，后面一定会执行。最后一段在这里上报。

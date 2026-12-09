@@ -392,6 +392,7 @@ class HybridAttPagedRadixCache:
         block_state_idxs: Optional[List[int]] = None,
         len_to_big_page_id: Optional[SortedDict] = None,
         l2_eligible: bool = False,
+        l2_max_prefix_len: Optional[int] = None,
     ) -> Tuple[int, Optional[HybridAttPagedTreeNode]]:
         assert key is not None
         if value is None:
@@ -430,7 +431,14 @@ class HybridAttPagedRadixCache:
             ), "the last block_state_idx must not be None, for compatibility with non-paged radix cache"
 
         ans = self._insert_helper(
-            self.root_node, key, value, block_hashs, block_state_idxs, len_to_big_page_id, l2_eligible=l2_eligible
+            self.root_node,
+            key,
+            value,
+            block_hashs,
+            block_state_idxs,
+            len_to_big_page_id,
+            l2_eligible=l2_eligible,
+            l2_max_prefix_len=l2_max_prefix_len,
         )
         assert len(len_to_big_page_id) == 0
         return ans
@@ -444,6 +452,7 @@ class HybridAttPagedRadixCache:
         block_state_idxs: List[int],
         len_to_big_page_id: SortedDict,
         l2_eligible: bool = False,
+        l2_max_prefix_len: Optional[int] = None,
     ) -> Tuple[int, Optional[HybridAttPagedTreeNode]]:
         self._discard_node(node)
         node.update_time()
@@ -468,7 +477,7 @@ class HybridAttPagedRadixCache:
                         # 因为节点已经存在，所以无法插入，但是要释放对应的buffer_id 节点
                         self._release_pages("big", [new_big_page_buffer_id])
 
-                    if l2_eligible:
+                    if l2_eligible and (l2_max_prefix_len is None or child.node_prefix_total_len <= l2_max_prefix_len):
                         self.enqueue_l2_spill_candidate(child)
 
                     # 已经存在了
@@ -480,6 +489,7 @@ class HybridAttPagedRadixCache:
                         block_state_idxs[self.big_page_num :],
                         len_to_big_page_id,
                         l2_eligible=l2_eligible,
+                        l2_max_prefix_len=l2_max_prefix_len,
                     )
                     return self.big_page_tokens + sub_prefix_len, ans_node
                 else:
@@ -497,7 +507,9 @@ class HybridAttPagedRadixCache:
                         new_big_page_buffer_id,
                     )
                     self.tree_total_tokens_num.arr[0] += self.big_page_tokens
-                    if l2_eligible:
+                    if l2_eligible and (
+                        l2_max_prefix_len is None or new_child.node_prefix_total_len <= l2_max_prefix_len
+                    ):
                         self.enqueue_l2_spill_candidate(new_child)
                     assert new_child.is_big_page_node()
                     assert new_child.page_num == self.big_page_num
@@ -509,6 +521,7 @@ class HybridAttPagedRadixCache:
                         block_state_idxs[self.big_page_num :],
                         len_to_big_page_id,
                         l2_eligible=l2_eligible,
+                        l2_max_prefix_len=l2_max_prefix_len,
                     )
                     return 0, ans_node
             else:
