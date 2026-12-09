@@ -818,6 +818,7 @@ class DPChunkedPrefillBackend(ModeBackend):
 
             staged_allocs: List = []
             transfer_tasks: List = []
+            prepared_batches = None
             stage_error: Optional[Exception] = None
             try:
                 transfer_tasks = dp_mod.build_accepted_kv_trans_tasks(
@@ -831,6 +832,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                 ]
                 if participating_reqs:
                     self._copy_req_token_indexes_to_gpu(participating_reqs)
+                if transfer_tasks and hasattr(dp_mod, "prepare_kv_trans_batches"):
+                    prepared_batches = dp_mod.prepare_kv_trans_batches(transfer_tasks)
             except Exception as exc:
                 stage_error = exc
 
@@ -855,7 +858,18 @@ class DPChunkedPrefillBackend(ModeBackend):
                 if (transfer_tasks and getattr(self, "prefill_timelog", None) is not None)
                 else 0.0
             )
-            dp_mod.kv_trans(trans_tasks=transfer_tasks)
+            kv_trans_committed = False
+            try:
+                import inspect
+
+                if prepared_batches is not None and "prepared_batches" in inspect.signature(dp_mod.kv_trans).parameters:
+                    dp_mod.kv_trans(trans_tasks=transfer_tasks, prepared_batches=prepared_batches)
+                else:
+                    dp_mod.kv_trans(trans_tasks=transfer_tasks)
+                kv_trans_committed = True
+            finally:
+                if not kv_trans_committed and staged_allocs:
+                    dp_mod.rollback_staged_kv_trans_allocs(staged_allocs)
             if transfer_tasks and getattr(self, "prefill_timelog", None) is not None:
                 self.prefill_timelog.record_kv_trans((time.perf_counter() - kv_trans_t0) * 1000.0)
         finally:
@@ -874,6 +888,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         other_dp_reqs = [req for req in reqs if req[3] != dp_rank_in_node]
 
         dp_mod = getattr(self, "dp_kv_shared_module", None)
+        max_chunk = int(getattr(dp_mod, "max_req_num", 0) or 0) if dp_mod is not None else 0
         can_two_phase = (
             getattr(g_infer_context, "is_hybrid_att_model", False)
             and getattr(g_infer_context, "radix_cache", None) is not None
@@ -883,10 +898,23 @@ class DPChunkedPrefillBackend(ModeBackend):
             and getattr(dp_mod, "shared_probe_status", None) is not None
             and getattr(dp_mod, "shared_phase2_status", None) is not None
             and getattr(dp_mod, "shared_phase2_accept", None) is not None
-            and len(reqs) <= getattr(dp_mod, "max_req_num", 0)
+            and max_chunk > 0
         )
         if can_two_phase:
-            self._run_two_phase_cross_dp_kv_fetch(reqs=reqs, current_dp_reqs=current_dp_reqs)
+            admitted_local_ids: List[int] = []
+            try:
+                for start in range(0, len(reqs), max_chunk):
+                    chunk = reqs[start : start + max_chunk]
+                    chunk_local = [r for r in chunk if r[3] == dp_rank_in_node]
+                    self._run_two_phase_cross_dp_kv_fetch(reqs=chunk, current_dp_reqs=chunk_local)
+                    admitted_local_ids.extend(e[0] for e in chunk_local)
+            except BaseException:
+                if admitted_local_ids:
+                    g_infer_context._filter(
+                        finished_request_ids=admitted_local_ids,
+                        modify_shm_finish_state=False,
+                    )
+                raise
             req_ids = [e[0] for e in current_dp_reqs]
             if self.args.enable_cpu_cache:
                 self._load_cpu_cache_to_reqs(req_ids=req_ids)

@@ -413,7 +413,8 @@ class DPKVSharedMoudle:
                 g_infer_context.att_state_manager.full_att_allocator.free(full_mem_indexes)
             if dst_big_page_ids:
                 allocator = self.backend.model.att_state_manager.bounded_att_big_page_allocator
-                allocator.free(list(dst_big_page_ids))
+                free_front = getattr(allocator, "free_front", allocator.free)
+                free_front(list(dst_big_page_ids))
 
     def fill_reqs_info(self, reqs: List[InferReq]) -> None:
         """发布每个请求的 KV 长度、请求槽位及完整有序大页列表到节点共享 CPU 内存。
@@ -467,7 +468,18 @@ class DPKVSharedMoudle:
             # 当前请求是本 dp_rank 负责的
             is_local_dp_request = req_dp_rank == self.dp_rank_in_node
             if is_local_dp_request:
-                if getattr(getattr(self.backend, "args", None), "enable_return_routed_experts", False):
+                backend_args = getattr(self.backend, "args", None)
+                if getattr(backend_args, "enable_return_routed_experts", False) or getattr(
+                    backend_args, "enable_prompt_logprobs", False
+                ):
+                    continue
+                from lightllm.common.basemodel.logprobs_manager import PromptLogprobsCaptureManager
+
+                try:
+                    prompt_logprobs_mgr = PromptLogprobsCaptureManager.get_instance()
+                except KeyError:
+                    prompt_logprobs_mgr = PromptLogprobsCaptureManager._instance
+                if prompt_logprobs_mgr is not None and prompt_logprobs_mgr.is_buffer_initialized():
                     continue
                 shm_req = getattr(req, "shm_req", None)
                 elig_fn = getattr(g_infer_context, "is_shm_req_cross_dp_fetch_eligible", None)
@@ -520,11 +532,16 @@ class DPKVSharedMoudle:
 
         return trans_tasks
 
-    def kv_trans(self, trans_tasks: List["TransTask"]) -> None:
-        target = self.backend.model.att_state_manager
+    def prepare_kv_trans_batches(
+        self,
+        trans_tasks: List["TransTask"],
+    ) -> List[Tuple[int, List["TransTask"], torch.Tensor, torch.Tensor]]:
+        """Group and materialize source/destination index tensors before the pre-copy collective."""
         tasks_by_dp = defaultdict(list)
         for task in trans_tasks:
             tasks_by_dp[task.src_dp_rank].append(task)
+        prepared: List[Tuple[int, List["TransTask"], torch.Tensor, torch.Tensor]] = []
+        use_cuda = torch.cuda.is_available()
         for src_dp_rank, tasks in tasks_by_dp.items():
             # 单个 tensor 的 cat 仍会拷贝。源索引已在 CUDA；目标索引保持 allocator 的 int32，kernel 读取时再扩成 int64。
             if len(tasks) == 1:
@@ -533,19 +550,38 @@ class DPKVSharedMoudle:
             else:
                 src_token_indices = torch.cat([task.src_token_indices for task in tasks])
                 dst_token_indices = torch.cat([task.dst_token_indices for task in tasks])
-            dst_token_indices = dst_token_indices.to(device="cuda", non_blocking=True)
-            target.get_dp_shared_operator().copy_from_dp(
-                remote_att_manager=self.backend.dp_att_state_managers[src_dp_rank],
-                src_token_indices=src_token_indices,
-                dst_token_indices=dst_token_indices,
-                src_big_page_ids=[page for task in tasks for page in task.src_big_page_ids],
-                dst_big_page_ids=[page for task in tasks for page in task.dst_big_page_ids],
-                src_req_indices=[task.src_req_idx for task in tasks],
-                dst_req_indices=[task.dst_req.req_idx for task in tasks],
-            )
+            if use_cuda:
+                dst_token_indices = dst_token_indices.to(device="cuda", non_blocking=True)
+            prepared.append((src_dp_rank, tasks, src_token_indices, dst_token_indices))
+        return prepared
+
+    def kv_trans(
+        self,
+        trans_tasks: List["TransTask"],
+        prepared_batches: Optional[List[Tuple[int, List["TransTask"], torch.Tensor, torch.Tensor]]] = None,
+    ) -> None:
+        target = self.backend.model.att_state_manager
+        if prepared_batches is None:
+            prepared_batches = self.prepare_kv_trans_batches(trans_tasks)
+        copy_exc: Optional[BaseException] = None
+        try:
+            for src_dp_rank, tasks, src_token_indices, dst_token_indices in prepared_batches:
+                target.get_dp_shared_operator().copy_from_dp(
+                    remote_att_manager=self.backend.dp_att_state_managers[src_dp_rank],
+                    src_token_indices=src_token_indices,
+                    dst_token_indices=dst_token_indices,
+                    src_big_page_ids=[page for task in tasks for page in task.src_big_page_ids],
+                    dst_big_page_ids=[page for task in tasks for page in task.dst_big_page_ids],
+                    src_req_indices=[task.src_req_idx for task in tasks],
+                    dst_req_indices=[task.dst_req.req_idx for task in tasks],
+                )
+        except BaseException as exc:
+            copy_exc = exc
         # Source requests may be released on other ranks immediately afterwards.
-        # All ranks participate, including those without a local transfer task.
+        # All ranks participate even if local copy_from_dp raised, preventing collective hang.
         dist.barrier(group=self.backend.node_nccl_group)
+        if copy_exc is not None:
+            raise copy_exc
 
         for task in trans_tasks:
             req = task.dst_req

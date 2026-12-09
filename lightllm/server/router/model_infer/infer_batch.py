@@ -257,6 +257,16 @@ class InferenceContext:
         args = getattr(self, "args", None) or getattr(getattr(self, "backend", None), "args", None)
         if getattr(args, "enable_return_routed_experts", False):
             return False
+        if getattr(args, "enable_prompt_logprobs", False):
+            return False
+        from lightllm.common.basemodel.logprobs_manager import PromptLogprobsCaptureManager
+
+        try:
+            prompt_logprobs_mgr = PromptLogprobsCaptureManager.get_instance()
+        except KeyError:
+            prompt_logprobs_mgr = PromptLogprobsCaptureManager._instance
+        if prompt_logprobs_mgr is not None and prompt_logprobs_mgr.is_buffer_initialized():
+            return False
         sample_params = shm_req.sample_params
         if sample_params.disable_prompt_cache:
             return False
@@ -1170,32 +1180,34 @@ class InferReq:
                     assert self.tail_small_page_buffer_id is None
                     if share_node.is_big_page_node():
                         # 大页匹配
-                        self.shared_kv_node = share_node
-                        pending_share_node = None
                         ready_cache_len = share_node.node_prefix_total_len
                         self.token_index.reset()
                         self.token_index.append_token_indexes(value_tensor[:ready_cache_len])
-                        self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                        if is_local_dp_owner and record_prompt_cache_len:
-                            self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                         assert self.tail_small_page_buffer_id is None
                         # 恢复 hybrid checkpoint
                         self._restore_attention_page(share_node, "big")
+                        self.shared_kv_node = share_node
+                        pending_share_node = None
+                        self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
+                        self.hold_kv_len = self.cur_kv_len
+                        if is_local_dp_owner and record_prompt_cache_len:
+                            self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                     else:
                         # 小页匹配
                         if big_page_is_disable:
                             # 如果 大页本质是被禁用的，可以直接使用小页的匹配结果
-                            self.shared_kv_node = share_node
-                            pending_share_node = None
                             ready_cache_len = share_node.node_prefix_total_len
                             self.token_index.reset()
                             self.token_index.append_token_indexes(value_tensor[:ready_cache_len])
-                            self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                            if is_local_dp_owner and record_prompt_cache_len:
-                                self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                             assert self.tail_small_page_buffer_id is None
                             # 恢复 hybrid checkpoint
                             self._restore_attention_page(share_node, "small")
+                            self.shared_kv_node = share_node
+                            pending_share_node = None
+                            self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
+                            self.hold_kv_len = self.cur_kv_len
+                            if is_local_dp_owner and record_prompt_cache_len:
+                                self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                         else:
                             # 如果 大页本质是被启用的，则需要使用小页的匹配结果, 将小页的kv 复制到的新申请的kv位置，同时释放
                             # 对应的小页对应的节点，递归找到对应最近的大叶节点进行返回,然后赋值到req.shared_node 对象上
@@ -1247,25 +1259,26 @@ class InferReq:
                                 if share_node is not None:
                                     assert share_node.is_big_page_node()
                                     # 大页匹配
-                                    self.shared_kv_node = share_node
-                                    pending_share_node = None
                                     ready_cache_len = share_node.node_prefix_total_len
                                     self.token_index.reset()
                                     self.token_index.append_token_indexes(value_tensor[0:ready_cache_len])
-                                    self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                                    if is_local_dp_owner and record_prompt_cache_len:
-                                        self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                                     assert self.tail_small_page_buffer_id is None
                                     # 恢复 hybrid checkpoint
                                     self._restore_attention_page(share_node, "big")
+                                    self.shared_kv_node = share_node
+                                    pending_share_node = None
+                                    self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
+                                    self.hold_kv_len = self.cur_kv_len
+                                    if is_local_dp_owner and record_prompt_cache_len:
+                                        self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                 except BaseException:
                     if pending_tail_mems is not None:
                         g_infer_context.att_state_manager.full_att_allocator.free(pending_tail_mems)
-                        self.token_index.reset()
-                        self.cur_kv_len = 0
-                        self.hold_kv_len = 0
                     if pending_share_node is not None:
                         g_infer_context.radix_cache.dec_node_ref_counter(pending_share_node)
+                    self.token_index.reset()
+                    self.cur_kv_len = 0
+                    self.hold_kv_len = 0
                     raise
 
         if is_local_dp_owner:

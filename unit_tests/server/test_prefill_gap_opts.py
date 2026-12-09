@@ -1244,3 +1244,339 @@ def test_token_hash_list_bounds_check_astra_r6():
     hl.size = cap + 1
     with pytest.raises(ValueError, match="exceeds capacity"):
         hl.get_all()
+
+
+def test_big_page_restore_failure_with_real_page_cache_index_no_negative_dim_v2_issue1(monkeypatch):
+    from sortedcontainers import SortedDict
+    from lightllm.server.router.model_infer.req_token_index import PinMemPageCacheReqTokenIndex
+
+    radix, big_alloc, small_alloc, full_alloc = _make_hybrid_radix_cache(
+        monkeypatch, hash_page_size=4, big_page_num=2, total_tokens=64
+    )
+    hashes = [201, 202]
+    radix.insert(
+        torch.arange(8, dtype=torch.int64),
+        torch.arange(8, dtype=torch.int64),
+        block_hashs=hashes,
+        block_state_idxs=[None, None],
+        len_to_big_page_id=SortedDict({8: big_alloc.alloc(1)[0]}),
+    )
+    big_node = radix.root_node.children[202]
+    assert big_node.ref_counter == 0
+
+    req = object.__new__(infer_batch.InferReq)
+    req.args = SimpleNamespace(
+        linear_att_hash_page_size=4,
+        linear_att_page_block_num=2,
+        max_req_total_len=64,
+        page_size=4,
+    )
+    req.req_idx = 0
+    req.dp_rank_in_node = 0
+    req.cur_kv_len = 0
+    req.hold_kv_len = 0
+    req.shared_kv_node = None
+    req.tail_small_page_buffer_id = None
+    req.hybrid_len_to_big_page_id = {}
+    req.mm_input_spans = ()
+    req.sampling_param = SimpleNamespace(
+        disable_prompt_cache=False, shm_param=SimpleNamespace(disable_prompt_cache=False)
+    )
+    thl = TokenHashList()
+    thl.fill(hashes)
+    req.shm_req = SimpleNamespace(
+        hybrid_token_hash_list=thl,
+        shm_prompt_ids=SimpleNamespace(arr=np.arange(16, dtype=np.int64)),
+        input_len=16,
+        shm_cur_kv_len=0,
+        prompt_cache_len=0,
+    )
+    req._hybrid_block_hashs_cache = None
+    req._hybrid_block_hashs_size = -1
+    req.get_cur_total_len = lambda: 16
+    req.req_manager = SimpleNamespace(
+        req_to_token_indexs=torch.zeros((2, 64), dtype=torch.int32),
+        page_size=4,
+    )
+    req.token_index = PinMemPageCacheReqTokenIndex(req, index_stream=None)
+    if not torch.cuda.is_available():
+        orig_empty = torch.empty
+        monkeypatch.setattr(
+            torch,
+            "empty",
+            lambda *a, pin_memory=False, **kw: orig_empty(*a, pin_memory=False, **kw),
+        )
+    req._restore_attention_page = lambda node, kind: (_ for _ in ()).throw(RuntimeError("big restore boom"))
+
+    ctx = infer_batch.InferenceContext()
+    ctx.backend = None
+    ctx.is_hybrid_att_model = True
+    ctx.radix_cache = radix
+    ctx.att_state_manager = radix.att_state_manager
+
+    with patch.object(infer_batch, "g_infer_context", ctx):
+        with pytest.raises(RuntimeError, match="big restore boom"):
+            req._hybrid_match_radix_cache()
+        # Simulate InferReq.__init__ cleanup calling _free_req_mem_without_radix_insert:
+        # must NOT raise negative-dimension error and radix refcount must already be 0!
+        free_list = []
+        ctx._free_req_mem_without_radix_insert(free_token_index=free_list, req=req)
+
+    assert big_node.ref_counter == 0
+    assert req.shared_kv_node is None
+    assert req.cur_kv_len == 0
+    assert req.hold_kv_len == 0
+    assert req.token_index.token_index_len == 0
+    assert len(free_list) == 1 and free_list[0].numel() == 0
+
+
+def test_cross_dp_eligibility_blocks_server_wide_prompt_logprobs_v2_issue2():
+    from lightllm.common.basemodel.logprobs_manager import PromptLogprobsCaptureManager
+
+    ordinary_shm = SimpleNamespace(
+        sample_params=SimpleNamespace(disable_prompt_cache=False, prompt_logprobs=-1, return_routed_experts=False)
+    )
+    ctx_flag = infer_batch.InferenceContext()
+    ctx_flag.args = SimpleNamespace(enable_return_routed_experts=False, enable_prompt_logprobs=True)
+    assert ctx_flag.is_shm_req_cross_dp_fetch_eligible(ordinary_shm) is False
+
+    ctx_mgr = infer_batch.InferenceContext()
+    ctx_mgr.args = SimpleNamespace(enable_return_routed_experts=False, enable_prompt_logprobs=False)
+    fake_mgr = SimpleNamespace(is_buffer_initialized=lambda: True)
+    with patch.object(PromptLogprobsCaptureManager, "get_instance", return_value=fake_mgr):
+        assert ctx_mgr.is_shm_req_cross_dp_fetch_eligible(ordinary_shm) is False
+
+        # Fallback build_shared_kv_trans_tasks also skips ordinary requests when capture buffer is active.
+        harness = _make_shared_dp_harness(num_ranks=2, dp_size=2, big_page_tokens=0, max_big_pages=0)
+        harness["shared_req_infos"].arr[0, 0] = [0, 0]
+        harness["shared_req_infos"].arr[0, 1] = [16, 10]
+        backend = SimpleNamespace(
+            args=SimpleNamespace(enable_return_routed_experts=False, enable_prompt_logprobs=False),
+            is_hybrid_att_model=True,
+            is_master_in_dp=True,
+            _shm_dp_kv_trans=SimpleNamespace(barrier=lambda: None),
+            dp_req_to_token_indices={1: torch.arange(32 * 32, dtype=torch.int32).view(32, 32)},
+        )
+        dp_mod = _make_dp_mod(harness, backend, dp_rank=0, dp_size=2, node_world_size=2, big_page_tokens=0)
+        dp_mod.shared_req_big_page_ids = None
+        ctx_mgr.get_can_alloc_token_num = lambda: 64
+        req = SimpleNamespace(
+            req_id=911,
+            cur_kv_len=0,
+            hold_kv_len=0,
+            shm_req=ordinary_shm,
+            get_cur_total_len=lambda: 32,
+            kv_cache_alloc_need=lambda target: target,
+            alloc_kv_mem=lambda n: torch.arange(n, dtype=torch.int32),
+        )
+        with patch.object(dp_shared_kv_trans, "g_infer_context", ctx_mgr):
+            assert dp_mod.build_shared_kv_trans_tasks([req], [0]) == []
+
+
+def test_two_phase_prepare_and_copy_failure_rollback_and_lockstep_v2_issue3():
+    # Part A: Failure in prepare_kv_trans_batches on owner rank 0 coordinates rollback across both ranks before NCCL barrier.
+    harness = _make_shared_dp_harness(num_ranks=2, dp_size=2, big_page_tokens=8, max_big_pages=4)
+    errors = []
+    nccl_calls = []
+    freed_tokens = {0: [], 1: []}
+    big_allocs = {0: StatePageAllocator(4), 1: StatePageAllocator(4)}
+    reqs = [(921, 0, None, 0)]
+    tls = threading.local()
+
+    class _DispatchCtx:
+        def __getattr__(self, name):
+            return getattr(tls.ctx, name)
+
+    owner_holder = {}
+    with patch.object(dp_impl, "g_infer_context", _DispatchCtx()), patch.object(
+        dp_shared_kv_trans, "g_infer_context", _DispatchCtx()
+    ), patch("torch.distributed.barrier", side_effect=lambda **kw: nccl_calls.append(1)):
+        def _worker(rank: int):
+            try:
+                backend = dp_impl.DPChunkedPrefillBackend.__new__(dp_impl.DPChunkedPrefillBackend)
+                backend.args = SimpleNamespace(enable_dp_prompt_cache_fetch=True, enable_cpu_cache=False, page_size=4)
+                backend.dp_rank_in_node = rank
+                backend.rank_in_node = rank
+                backend.is_master_in_dp = True
+                backend.is_hybrid_att_model = True
+                backend.support_overlap = False
+                backend.node_nccl_group = "nccl"
+                backend.prefill_timelog = None
+                backend.logger = MagicMock()
+                backend._copy_req_token_indexes_to_gpu = lambda rs: None
+                backend.dp_req_to_token_indices = {
+                    0: torch.zeros((4, 32), dtype=torch.int32),
+                    1: torch.arange(4 * 32, dtype=torch.int32).view(4, 32),
+                }
+                backend.model = SimpleNamespace(
+                    att_state_manager=SimpleNamespace(bounded_att_big_page_allocator=big_allocs[rank])
+                )
+                dp_mod = _make_dp_mod(harness, backend, dp_rank=rank, dp_size=2, node_world_size=2, big_page_tokens=8)
+                if rank == 0:
+                    dp_mod.prepare_kv_trans_batches = lambda tasks: (_ for _ in ()).throw(RuntimeError("prep boom"))
+                backend.dp_kv_shared_module = dp_mod
+
+                def _make_req(r_id, cur_len):
+                    ti = SimpleNamespace(token_index_len=cur_len, gpu_index_submitted_len=cur_len)
+                    r = SimpleNamespace(
+                        req_id=r_id,
+                        req_idx=rank,
+                        cur_kv_len=cur_len,
+                        hold_kv_len=cur_len,
+                        shared_kv_node=None,
+                        hybrid_len_to_big_page_id={8: 2, 16: 3} if cur_len == 16 else {},
+                        shm_req=SimpleNamespace(shm_cur_kv_len=cur_len),
+                        token_index=ti,
+                        get_cur_total_len=lambda: 32,
+                        kv_cache_alloc_need=lambda target: target - cur_len,
+                    )
+
+                    def _alloc(n):
+                        ti.token_index_len += n
+                        r.hold_kv_len += n
+                        return torch.arange(200, 200 + n, dtype=torch.int32)
+
+                    r.alloc_kv_mem = _alloc
+                    if rank == 0:
+                        owner_holder[0] = r
+                    return r
+
+                tls.ctx = SimpleNamespace(
+                    is_hybrid_att_model=True,
+                    radix_cache=object(),
+                    shm_req_manager=object(),
+                    req_manager=SimpleNamespace(req_list=SimpleNamespace(can_alloc_size=4)),
+                    att_state_manager=SimpleNamespace(
+                        bounded_att_big_page_allocator=big_allocs[rank],
+                        full_att_allocator=SimpleNamespace(free=lambda t: freed_tokens[rank].extend(t.tolist())),
+                    ),
+                    get_can_alloc_token_num=lambda: 64,
+                    is_shm_req_cross_dp_fetch_eligible=lambda shm_req: True,
+                    probe_hybrid_prefix_len_fast=lambda shm_idx, mm: (16 if rank == 1 else 0, True),
+                    add_reqs=lambda rs, init_prefix_cache=True: [_make_req(r[0], 16 if rank == 1 else 0) for r in rs],
+                    _filter=lambda finished_request_ids, modify_shm_finish_state=True: None,
+                )
+                backend._init_reqs(reqs)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t0 = threading.Thread(target=_worker, args=(0,))
+        t1 = threading.Thread(target=_worker, args=(1,))
+        t0.start()
+        t1.start()
+        t0.join(timeout=5)
+        t1.join(timeout=5)
+
+    assert not errors
+    assert nccl_calls == []
+    assert owner_holder[0].hold_kv_len == 0
+    assert freed_tokens[0] == list(range(200, 216))
+    assert big_allocs[0].free_count == 4
+
+    # Part B: Failure in copy_from_dp still enters post-copy dist.barrier so peers never hang, and re-raises.
+    barrier_calls = []
+    fake_op = SimpleNamespace(copy_from_dp=lambda **kw: (_ for _ in ()).throw(RuntimeError("copy_from_dp boom")))
+    backend_b = SimpleNamespace(
+        is_master_in_dp=True,
+        node_nccl_group="nccl",
+        dp_att_state_managers={1: object()},
+        model=SimpleNamespace(att_state_manager=SimpleNamespace(get_dp_shared_operator=lambda: fake_op)),
+    )
+    dp_mod_b = _make_dp_mod(harness, backend_b, dp_rank=0, dp_size=2, node_world_size=2, big_page_tokens=8)
+    task = dp_shared_kv_trans.TransTask(
+        dst_req=SimpleNamespace(req_idx=0, cur_kv_len=0, hold_kv_len=16, hybrid_len_to_big_page_id={}),
+        src_dp_rank=1,
+        src_req_idx=1,
+        src_token_indices=torch.arange(16, dtype=torch.int32),
+        dst_token_indices=torch.arange(16, dtype=torch.int32),
+        src_big_page_ids=[2, 3],
+        dst_big_page_ids=[0, 1],
+    )
+    with patch("torch.distributed.barrier", side_effect=lambda group=None: barrier_calls.append(group)):
+        with pytest.raises(RuntimeError, match="copy_from_dp boom"):
+            dp_mod_b.kv_trans([task], prepared_batches=[(1, [task], task.src_token_indices, task.dst_token_indices)])
+    assert barrier_calls == ["nccl"]
+    assert task.dst_req.cur_kv_len == 0
+    assert task.dst_req.hybrid_len_to_big_page_id == {}
+
+
+def test_asymmetric_rollback_preserves_state_page_allocator_order_v2_issue4():
+    shard0_alloc = StatePageAllocator(6)
+    shard1_alloc = StatePageAllocator(6)
+
+    # Shard 0 allocated [0, 1] before shard 1 failed (shard 1 never allocated).
+    s0_pages = shard0_alloc.alloc(2)
+    assert s0_pages == [0, 1]
+
+    harness = _make_shared_dp_harness(num_ranks=2, dp_size=2, big_page_tokens=8, max_big_pages=4)
+    backend = SimpleNamespace(
+        model=SimpleNamespace(att_state_manager=SimpleNamespace(bounded_att_big_page_allocator=shard0_alloc))
+    )
+    dp_mod = _make_dp_mod(harness, backend, dp_rank=0, dp_size=2, node_world_size=2, big_page_tokens=8)
+    req = SimpleNamespace(hold_kv_len=16, token_index=SimpleNamespace(token_index_len=16, gpu_index_submitted_len=16))
+    dp_mod.rollback_staged_kv_trans_allocs([(req, 0, None, s0_pages)])
+
+    # Next allocation on BOTH shards must return identical page IDs [0, 1] without queue rotation!
+    assert shard0_alloc.alloc(2) == [0, 1]
+    assert shard1_alloc.alloc(2) == [0, 1]
+
+
+def test_init_reqs_chunks_batches_exceeding_max_req_num_v2_issue5():
+    # max_req_num = 2, batch has 3 requests (max_req_num + 1): must chunk in lockstep without overflowing SHM.
+    harness = _make_shared_dp_harness(num_ranks=2, dp_size=2, max_req_num=2, big_page_tokens=8, max_big_pages=4)
+    reqs = [(1001, 0, None, 0), (1002, 1, None, 1), (1003, 2, None, 0)]
+    admitted = {0: [], 1: []}
+    errors = []
+    tls = threading.local()
+
+    class _DispatchCtx:
+        def __getattr__(self, name):
+            return getattr(tls.ctx, name)
+
+    with patch.object(dp_impl, "g_infer_context", _DispatchCtx()), patch.object(
+        dp_shared_kv_trans, "g_infer_context", _DispatchCtx()
+    ):
+        def _worker(rank: int):
+            try:
+                backend = dp_impl.DPChunkedPrefillBackend.__new__(dp_impl.DPChunkedPrefillBackend)
+                backend.args = SimpleNamespace(enable_dp_prompt_cache_fetch=True, enable_cpu_cache=False, page_size=4)
+                backend.dp_rank_in_node = rank
+                backend.rank_in_node = rank
+                backend.is_master_in_dp = True
+                backend.is_hybrid_att_model = True
+                backend.support_overlap = False
+                backend.node_nccl_group = "nccl"
+                backend.prefill_timelog = None
+                backend.logger = MagicMock()
+                dp_mod = _make_dp_mod(
+                    harness, backend, dp_rank=rank, dp_size=2, node_world_size=2, max_req_num=2, big_page_tokens=8
+                )
+                backend.dp_kv_shared_module = dp_mod
+                tls.ctx = SimpleNamespace(
+                    is_hybrid_att_model=True,
+                    radix_cache=object(),
+                    shm_req_manager=object(),
+                    req_manager=SimpleNamespace(req_list=SimpleNamespace(can_alloc_size=8)),
+                    att_state_manager=SimpleNamespace(bounded_att_big_page_allocator=StatePageAllocator(8)),
+                    get_can_alloc_token_num=lambda: 64,
+                    is_shm_req_cross_dp_fetch_eligible=lambda shm_req: True,
+                    probe_hybrid_prefix_len_fast=lambda shm_idx, mm: (0, True),
+                    add_reqs=lambda rs, init_prefix_cache=True: [
+                        (admitted[rank].append(r[0]), SimpleNamespace(req_id=r[0], cur_kv_len=0, shm_req=object()))[1]
+                        for r in rs
+                    ],
+                )
+                ret = backend._init_reqs(reqs)
+                assert ret == [r[0] for r in reqs if r[3] == rank]
+            except BaseException as exc:
+                errors.append(exc)
+
+        t0 = threading.Thread(target=_worker, args=(0,))
+        t1 = threading.Thread(target=_worker, args=(1,))
+        t0.start()
+        t1.start()
+        t0.join(timeout=5)
+        t1.join(timeout=5)
+
+    assert not errors
+    assert admitted == {0: [1001, 1003], 1: [1002]}

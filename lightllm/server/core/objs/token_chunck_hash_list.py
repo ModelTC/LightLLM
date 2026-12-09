@@ -57,7 +57,7 @@ class TokenHashList(ctypes.Structure):
         if size > max_size:
             raise ValueError(f"TokenHashList size {size} exceeds capacity {max_size}")
         raw = ctypes.string_at(ctypes.addressof(self.items), size * 16)
-        u64s = struct.unpack(f"<{size * 2}Q", raw)
+        u64s = struct.unpack(f"={size * 2}Q", raw)
         return [(h << 64) | lo for lo, h in zip(u64s[0::2], u64s[1::2])]
 
 
