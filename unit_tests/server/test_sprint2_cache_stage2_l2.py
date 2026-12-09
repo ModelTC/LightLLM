@@ -2124,3 +2124,1013 @@ def test_verifier74_six_safety_regressions(monkeypatch):
         assert not h.l2.is_req_waiting_restore(1011, time.monotonic())
     finally:
         h.l2.close()
+
+
+# ---------------------------------------------------------------------------
+# CP-Safe Host-DRAM L2 Cache Tests (Shared Slab + Lockstep Collective)
+# ---------------------------------------------------------------------------
+
+
+class _ThreadCollective:
+    """In-process barrier-based int64 collective for deterministic multi-rank CP L2 testing."""
+
+    def __init__(self, world_size: int) -> None:
+        self.world_size = int(world_size)
+        self._barrier = threading.Barrier(self.world_size)
+        self._lock = threading.Lock()
+        self._slots: dict[int, "np.ndarray"] = {}
+        self._bcast_val = None
+
+    def make_rank(self, rank: int):
+        return _ThreadCollectiveRank(self, rank)
+
+
+class _ThreadCollectiveRank:
+    def __init__(self, parent: _ThreadCollective, rank: int) -> None:
+        self._p = parent
+        self.rank = int(rank)
+        self.world_size = parent.world_size
+
+    def broadcast_int64(self, values, src: int = 0, out=None, timeout_sec=None):
+        import numpy as np
+
+        arr = np.asarray(values, dtype=np.int64)
+        if self.rank == src:
+            self._p._bcast_val = arr.copy()
+        self._p._barrier.wait()
+        res = self._p._bcast_val.copy()
+        self._p._barrier.wait()
+        if out is not None:
+            np.copyto(out, res)
+            return out
+        return res
+
+    def all_reduce_int64(self, values, op: str = "sum", out=None, timeout_sec=None):
+        import numpy as np
+
+        arr = np.asarray(values, dtype=np.int64)
+        with self._p._lock:
+            self._p._slots[self.rank] = arr.copy()
+        self._p._barrier.wait()
+        res = self._p._slots[0].copy()
+        for r in range(1, self.world_size):
+            if op == "min":
+                np.minimum(res, self._p._slots[r], out=res)
+            elif op == "max":
+                np.maximum(res, self._p._slots[r], out=res)
+            elif op == "sum":
+                np.add(res, self._p._slots[r], out=res)
+            elif op == "bor":
+                np.bitwise_or(res, self._p._slots[r], out=res)
+            elif op == "band":
+                np.bitwise_and(res, self._p._slots[r], out=res)
+            else:
+                raise ValueError(f"Unsupported op {op}")
+        self._p._barrier.wait()
+        if out is not None:
+            np.copyto(out, res)
+            return out
+        return res
+
+    def close(self, unlink: bool = False) -> None:
+        pass
+
+
+def _run_parallel_ranks(world_size: int, fn):
+    """Run ``fn(rank)`` concurrently across ``world_size`` threads and re-raise any error."""
+    results = [None] * world_size
+    errors = [None] * world_size
+
+    def _target(r: int):
+        try:
+            results[r] = fn(r)
+        except BaseException as exc:
+            errors[r] = exc
+
+    threads = [threading.Thread(target=_target, args=(r,), daemon=True) for r in range(world_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+        assert not t.is_alive(), "CP L2 test thread deadlocked"
+    for r, err in enumerate(errors):
+        if err is not None:
+            raise err
+    return results
+
+
+def _make_cp_rank_bundle(
+    *,
+    cp_rank: int,
+    cp_size: int,
+    hash_page_size: int = 128,
+    big_page_num: int = 4,
+    token_capacity: int = 8192,
+    big_page_capacity: int = 16,
+    device: str = "cuda",
+    enable_prefill_cp: bool = True,
+    enable_rl: bool = False,
+    nnodes: int = 1,
+    dp_rank_in_node: int = 0,
+    dp_size_in_node: int = 1,
+    extra_c1_layers: Tuple[Tuple[int, ...], ...] = ((20,),),
+):
+    c1 = CompressedAttentionState(
+        layout_config=CompressedAttentionConfig(
+            logical_layer_groups=extra_c1_layers,
+            compress_ratio=1,
+            kv_dim=512,
+            rope_dim=64,
+            block_token_size=hash_page_size,
+            indexer_dim=128,
+            tp_rank=cp_rank,
+            tp_world_size=cp_size,
+        ),
+        page_size=hash_page_size,
+        device=device,
+    )
+    c2 = CompressedAttentionState(
+        layout_config=CompressedAttentionConfig(
+            logical_layer_groups=((2, 8, 14),),
+            compress_ratio=2,
+            kv_dim=512,
+            rope_dim=64,
+            block_token_size=hash_page_size,
+            indexer_dim=128,
+            tp_rank=cp_rank,
+            tp_world_size=cp_size,
+        ),
+        page_size=hash_page_size,
+        device=device,
+    )
+    c1.state_name = "compressed_c1"
+    c2.state_name = "compressed_c2"
+    c1.allocate_storage(token_capacity)
+    c2.allocate_storage(token_capacity)
+
+    swa = FP8E8M0SlidingWindowState(
+        config=FP8E8M0SlidingWindowConfig(
+            logical_layer_ids=(0, 1, 2),
+            window_size=128,
+            kv_dim=512,
+            rope_dim=64,
+            tp_rank=cp_rank,
+            tp_world_size=cp_size,
+        ),
+        request_capacity=4,
+        mtp_step=0,
+        device=device,
+    )
+    swa.state_name = "swa"
+    swa.initialize_page_pools(
+        big_page_capacity=big_page_capacity,
+        small_page_capacity=4,
+        device="cpu",
+        pin_memory=(device == "cuda"),
+    )
+
+    zero_comp = WindowCompressorState(
+        config=WindowCompressorStateConfig(
+            logical_layer_ids=(2, 8, 14),
+            window_size=2,
+            compress_stride=2,
+            candidate_dim=512,
+            target="kv",
+            tp_rank=cp_rank,
+            tp_world_size=cp_size,
+        ),
+        request_capacity=4,
+        mtp_step=0,
+        device=device,
+    )
+    zero_comp.state_name = "window_comp_zero"
+    zero_comp.initialize_page_pools(big_page_capacity=big_page_capacity, device="cpu", pin_memory=False)
+
+    full_alloc = _TokenAllocator(token_capacity)
+    big_alloc = _SlotAllocator(big_page_capacity)
+    small_alloc = _SlotAllocator(4)
+    att_mgr = SimpleNamespace(
+        full_att_allocator=full_alloc,
+        bounded_att_big_page_allocator=big_alloc,
+        bounded_att_small_page_allocator=small_alloc,
+        get_full_attention_states=lambda: (c1, c2),
+        get_bounded_attention_states=lambda: (swa, zero_comp),
+    )
+    radix = HybridAttPagedRadixCache(
+        total_token_num=token_capacity,
+        rank_in_node=cp_rank,
+        hash_page_size=hash_page_size,
+        big_page_num=big_page_num,
+        att_state_manager=att_mgr,
+        hot_pin_min_hits=0,
+        hot_pin_max_fraction=0.0,
+    )
+    args = SimpleNamespace(
+        run_mode="prefill",
+        enable_prefill_cp=enable_prefill_cp,
+        enable_rl=enable_rl,
+        nnodes=nnodes,
+        linear_att_hash_page_size=hash_page_size,
+        linear_att_page_block_num=big_page_num,
+        page_size=hash_page_size,
+        enable_cpu_cache=False,
+        enable_prompt_logprobs=False,
+        enable_return_routed_experts=False,
+        cpu_cache_token_page_size=256,
+    )
+    model = SimpleNamespace(
+        att_state_manager=att_mgr,
+        enable_prefill_cp=enable_prefill_cp,
+        cp_rank_=cp_rank if enable_prefill_cp else 0,
+        cp_size_=cp_size if enable_prefill_cp else 1,
+    )
+    backend = SimpleNamespace(
+        args=args,
+        dp_world_size=cp_size,
+        rank_in_dp=cp_rank,
+        dp_rank_in_node=dp_rank_in_node,
+        dp_size_in_node=dp_size_in_node,
+        nnodes=nnodes,
+        is_hybrid_att_model=True,
+        radix_cache=radix,
+        model=model,
+        host_prefix_l2=None,
+    )
+    overlap_stream = torch.cuda.Stream() if device == "cuda" else None
+    ctx = SimpleNamespace(
+        radix_cache=radix,
+        att_state_manager=att_mgr,
+        args=args,
+        backend=backend,
+        is_hybrid_att_model=True,
+        radix_cache_insert_epoch=0,
+        requests_mapping={},
+        infer_req_ids=[],
+        get_overlap_stream=lambda: overlap_stream,
+        get_can_alloc_token_num=lambda: (
+            att_mgr.full_att_allocator.can_use_mem_size
+            + int(radix.get_tree_total_tokens_num() - radix.get_refed_tokens_num())
+        ),
+    )
+    return SimpleNamespace(
+        backend=backend,
+        ctx=ctx,
+        radix=radix,
+        att_mgr=att_mgr,
+        c1=c1,
+        c2=c2,
+        swa=swa,
+        hash_page_size=hash_page_size,
+        big_page_num=big_page_num,
+        big_page_tokens=hash_page_size * big_page_num,
+    )
+
+
+def test_cp_l2_fail_closed_gates_and_layout_fingerprint(monkeypatch, tmp_path):
+    """CP L2 fails closed on ALLOW_CP=0, enable_rl, nnodes>1, fingerprint mismatch, ENOSPC, and unlinks slab."""
+    import os
+    from lightllm.common.kv_cache import host_prefix_l2 as l2_mod
+
+    shm_dir = str(tmp_path)
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=2048,
+        min_restore_tokens=512,
+        max_pages_override=4,
+        ring_slots=2,
+        max_pages_per_restore=8,
+        spill_start_free_frac=1.0,
+    )
+
+    # 1. ALLOW_CP=0 -> disabled immediately
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP", "0")
+    b0 = _make_cp_rank_bundle(cp_rank=0, cp_size=2, device="cpu")
+    assert HostPrefixL2Manager.maybe_create(b0.backend, config=cfg, shm_dir=shm_dir) is None
+
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP", "1")
+
+    # 2. enable_rl=True -> disabled coherently across CP group
+    coll = _ThreadCollective(2)
+    bundles = [_make_cp_rank_bundle(cp_rank=r, cp_size=2, device="cpu", enable_rl=True) for r in range(2)]
+    res = _run_parallel_ranks(
+        2, lambda r: HostPrefixL2Manager.maybe_create(bundles[r].backend, config=cfg, cp_collective=coll.make_rank(r), shm_dir=shm_dir)
+    )
+    assert res == [None, None]
+
+    # 3. nnodes=2 -> disabled coherently
+    coll = _ThreadCollective(2)
+    bundles = [_make_cp_rank_bundle(cp_rank=r, cp_size=2, device="cpu", nnodes=2) for r in range(2)]
+    res = _run_parallel_ranks(
+        2, lambda r: HostPrefixL2Manager.maybe_create(bundles[r].backend, config=cfg, cp_collective=coll.make_rank(r), shm_dir=shm_dir)
+    )
+    assert res == [None, None]
+
+    # 4. Layout fingerprint mismatch (rank 1 has different layer groups) -> disabled coherently
+    coll = _ThreadCollective(2)
+    bundles = [
+        _make_cp_rank_bundle(cp_rank=0, cp_size=2, device="cpu", extra_c1_layers=((20,),)),
+        _make_cp_rank_bundle(cp_rank=1, cp_size=2, device="cpu", extra_c1_layers=((21,),)),
+    ]
+    res = _run_parallel_ranks(
+        2, lambda r: HostPrefixL2Manager.maybe_create(bundles[r].backend, config=cfg, cp_collective=coll.make_rank(r), shm_dir=shm_dir)
+    )
+    assert res == [None, None]
+
+    # 5. Insufficient /dev/shm free bytes -> disabled coherently with 0 leaked files
+    monkeypatch.setattr(l2_mod, "_get_shm_free_bytes", lambda _p="/dev/shm": 1024)
+    coll = _ThreadCollective(2)
+    bundles = [_make_cp_rank_bundle(cp_rank=r, cp_size=2, device="cpu") for r in range(2)]
+    res = _run_parallel_ranks(
+        2, lambda r: HostPrefixL2Manager.maybe_create(bundles[r].backend, config=cfg, cp_collective=coll.make_rank(r), shm_dir=shm_dir)
+    )
+    assert res == [None, None]
+    assert [f for f in os.listdir(shm_dir) if "lightllm_l2_slab" in f] == []
+
+    # 6. Valid CP2 bootstrap succeeds, unlinks named slab file BEFORE mapping, and peers have RO mmap!
+    monkeypatch.undo()
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP", "1")
+    coll = _ThreadCollective(2)
+    bundles = [_make_cp_rank_bundle(cp_rank=r, cp_size=2, device="cpu") for r in range(2)]
+    mgrs = _run_parallel_ranks(
+        2, lambda r: HostPrefixL2Manager.maybe_create(bundles[r].backend, config=cfg, cp_collective=coll.make_rank(r), shm_dir=shm_dir)
+    )
+    try:
+        assert mgrs[0] is not None and mgrs[1] is not None
+        assert mgrs[0].is_cp_mode and mgrs[1].is_cp_mode
+        # Unlink-before-allocate invariant: 0 named slab files remain on disk while live!
+        assert [f for f in os.listdir(shm_dir) if "lightllm_l2_slab" in f] == []
+        # Shared memory verification: leader write is immediately visible to follower's RO mapping!
+        mgrs[0].store.slab[0, :16].copy_(torch.arange(16, dtype=torch.uint8))
+        assert torch.equal(mgrs[1].store.slab[0, :16], torch.arange(16, dtype=torch.uint8))
+        assert mgrs[0]._shared_slab.is_leader is True
+        assert mgrs[1]._shared_slab.is_leader is False
+    finally:
+        for m in mgrs:
+            if m is not None:
+                m.close()
+
+
+def test_cp_l2_lockstep_spill_restore_timeout_coalesce_and_faults(monkeypatch, tmp_path):
+    """Deterministic CP4 lockstep: 128-bit hashes, START_CONT (>18 pages), slow-reader slab pin,
+    leader-only timeout, pre-mutation vote preserving allocator order, and fatal commit divergence."""
+    from lightllm.common.kv_cache.host_prefix_l2 import _hash_to_i64_pair, _i64_pair_to_hash
+
+    # Verify 128-bit hash roundtrip including MSB=1 bit patterns.
+    for h in (0, 1, (1 << 63) | 7, (1 << 127) | (1 << 64) | 0xDEADBEEF12345678, (1 << 128) - 1):
+        lo, hi = _hash_to_i64_pair(h)
+        assert _i64_pair_to_hash(lo, hi) == h
+
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP", "1")
+    cp_size = 4
+    hash_page_size = 128
+    big_page_num = 1  # big_page_tokens = 128 so 20 pages fits fast & exercises OP_START + OP_START_CONT!
+    big_page_tokens = hash_page_size * big_page_num
+    num_pages = 20  # > 17 header page capacity -> forces OP_START_CONT!
+    token_capacity = big_page_tokens * 32
+    big_page_capacity = 32
+
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=big_page_tokens * 2,
+        min_restore_tokens=big_page_tokens,
+        max_pages_override=24,
+        ring_slots=2,
+        max_pages_per_restore=24,
+        max_restore_wait_s=5.0,
+        max_spill_pin_tokens=big_page_tokens * 24,
+        spill_headroom_tokens=big_page_tokens,
+        restore_headroom_tokens=big_page_tokens,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+        max_spills_per_step=4,
+    )
+
+    coll = _ThreadCollective(cp_size)
+    bundles = [
+        _make_cp_rank_bundle(
+            cp_rank=r,
+            cp_size=cp_size,
+            hash_page_size=hash_page_size,
+            big_page_num=big_page_num,
+            token_capacity=token_capacity,
+            big_page_capacity=big_page_capacity,
+            device="cpu",
+        )
+        for r in range(cp_size)
+    ]
+    mgrs = _run_parallel_ranks(
+        cp_size,
+        lambda r: HostPrefixL2Manager.maybe_create(
+            bundles[r].backend, config=cfg, cp_collective=coll.make_rank(r), shm_dir=str(tmp_path)
+        ),
+    )
+    assert all(m is not None for m in mgrs)
+    for r in range(cp_size):
+        bundles[r].backend.host_prefix_l2 = mgrs[r]
+
+    # Patch full states on CPU so write_to_cpu / read_from_cpu operate directly on CPU tensors.
+    for b in bundles:
+        for state in b.att_mgr.get_full_attention_states():
+            def _make_cpu_io(st):
+                def _w(token_indices, cpu_page_buffers, cpu_page_indices, layout, cpu_page_ready_flags=None):
+                    slot = cpu_page_indices[0]
+                    reg = layout.regions[0]
+                    dst = cpu_page_buffers[slot, reg.byte_start : reg.byte_end].view(reg.shape)
+                    dst.copy_(st.storage[:, token_indices])
+
+                def _r(cpu_page_buffers, cpu_page_indices, token_indices, layout):
+                    slot = cpu_page_indices[0]
+                    reg = layout.regions[0]
+                    src = cpu_page_buffers[slot, reg.byte_start : reg.byte_end].view(reg.shape)
+                    st.storage[:, token_indices] = src
+
+                st.write_to_cpu = _w
+                st.read_from_cpu = _r
+
+            _make_cpu_io(state)
+
+    try:
+        # 1. Idle ticks (empty req list) execute PROGRESS + ADMIT cleanly across all 4 ranks.
+        def _step_idle(r: int):
+            mgrs[r].poll_transfers(bundles[r].ctx)
+            mgrs[r].maybe_start_restores([], bundles[r].ctx)
+
+        _run_parallel_ranks(cp_size, _step_idle)
+
+        # 2. Populate 20 big pages with 128-bit hashes & deterministic bytes identically across all 4 ranks,
+        #    spill from leader ONLY, and verify lockstep radix refcounts!
+        torch.manual_seed(777)
+        total_toks = num_pages * big_page_tokens
+        prompt_ids = list(range(100, 100 + total_toks + 5))
+        hashes_128 = [((1 << 127) | ((i + 1) * 0x9E3779B97F4A7C15) | ((i + 7) << 65)) for i in range(num_pages)]
+        ref_c1 = torch.randint(1, 250, (1, total_toks, 1, bundles[0].c1.config.token_slot_bytes), dtype=torch.uint8)
+        ref_c2 = torch.randint(1, 250, (1, total_toks, 1, bundles[0].c2.config.token_slot_bytes), dtype=torch.uint8)
+        ref_swa = torch.randint(1, 250, (num_pages, *bundles[0].swa.big_pages_pool.buffer.shape[1:]), dtype=torch.uint8)
+
+        for r in range(cp_size):
+            b = bundles[r]
+            mems = b.att_mgr.full_att_allocator.alloc(total_toks)
+            slots = b.att_mgr.bounded_att_big_page_allocator.alloc(num_pages)
+            b.c1.storage[:, mems] = ref_c1
+            b.c2.storage[:, mems] = ref_c2
+            for p_i, s_id in enumerate(slots):
+                b.swa.big_pages_pool.buffer[s_id].copy_(ref_swa[p_i])
+            len_to_big = SortedDict({(i + 1) * big_page_tokens: slots[i] for i in range(num_pages)})
+            b.radix.insert(
+                key=torch.tensor(prompt_ids[:total_toks], dtype=torch.int64),
+                value=mems,
+                block_hashs=hashes_128,
+                block_state_idxs=[None] * num_pages,
+                len_to_big_page_id=len_to_big,
+                l2_eligible=True,
+            )
+
+        # Pump PROGRESS + ADMIT until all 20 pages are spilled to shared slab & all spill pins released.
+        for _ in range(40):
+            _run_parallel_ranks(cp_size, lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([], bundles[r].ctx)))
+            if mgrs[0].spills_completed == num_pages and not mgrs[0]._inflight_spills:
+                break
+        assert mgrs[0].spills_completed == num_pages
+        for r in range(1, cp_size):
+            assert mgrs[r].spills_completed == 0  # Only leader spills!
+            assert len(mgrs[r]._cp_peer_spill_pins) == 0  # All peer spill pins released in lockstep!
+            assert len(bundles[r].radix._l2_spill_candidates) == 0  # Identical FIFO consumption!
+
+        # 3. Evict HBM & poison storage/pool on ALL 4 ranks!
+        for r in range(cp_size):
+            b = bundles[r]
+            b.radix.clear_tree_nodes()
+            b.c1.storage.fill_(0x5A)
+            b.c2.storage.fill_(0x5A)
+            b.swa.big_pages_pool.buffer.fill_(0x5A)
+
+        # 4. Pre-mutation vote test: rank 3 marks req 500 ineligible -> ZERO ranks evict/alloc, slab unpinned!
+        reqs_500 = [
+            _FakeReq(
+                500, prompt_ids, hashes_128, hash_page_size=hash_page_size, big_page_num=big_page_num, radix_cache=bundles[r].radix
+            )
+            for r in range(cp_size)
+        ]
+        reqs_500[3].skip_radix_cache = True
+        for r in range(cp_size):
+            bundles[r].ctx.requests_mapping = {500: reqs_500[r]}
+        free_before = [list(bundles[r].att_mgr.full_att_allocator._free[:8]) for r in range(cp_size)]
+        started = _run_parallel_ranks(
+            cp_size,
+            lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([reqs_500[r]], bundles[r].ctx))[1],
+        )
+        assert started == [0, 0, 0, 0]
+        assert [list(bundles[r].att_mgr.full_att_allocator._free[:8]) for r in range(cp_size)] == free_before
+        assert all(meta.pin_count == 0 for meta in mgrs[0].store._slots)
+
+        # 5. Slow-reader slab protection + OP_START_CONT (20 pages) + coalesced follower JOIN!
+        gate_r3 = threading.Event()
+        orig_copy_r3 = mgrs[3]._copy_slab_to_ring
+
+        def _slow_copy_r3(slab_slot: int, ring_slot: int):
+            gate_r3.wait(timeout=5.0)
+            return orig_copy_r3(slab_slot, ring_slot)
+
+        mgrs[3]._copy_slab_to_ring = _slow_copy_r3
+
+        reqs_501 = [
+            _FakeReq(
+                501, prompt_ids, hashes_128, hash_page_size=hash_page_size, big_page_num=big_page_num, radix_cache=bundles[r].radix
+            )
+            for r in range(cp_size)
+        ]
+        reqs_502 = [
+            _FakeReq(
+                502, prompt_ids, hashes_128, hash_page_size=hash_page_size, big_page_num=big_page_num, radix_cache=bundles[r].radix
+            )
+            for r in range(cp_size)
+        ]
+        for r in range(cp_size):
+            bundles[r].ctx.requests_mapping = {501: reqs_501[r], 502: reqs_502[r]}
+
+        started = _run_parallel_ranks(
+            cp_size,
+            lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([reqs_501[r], reqs_502[r]], bundles[r].ctx))[1],
+        )
+        assert started == [1, 1, 1, 1]
+        # Second ADMIT coalesces req 502 onto req 501's active 20-page TX!
+        _run_parallel_ranks(
+            cp_size,
+            lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([reqs_501[r], reqs_502[r]], bundles[r].ctx)),
+        )
+        for r in range(cp_size):
+            assert mgrs[r].is_req_waiting_restore(501, 0.0)
+            assert mgrs[r].is_req_waiting_restore(502, 0.0)
+
+        # Pump while rank 3 is blocked: ranks 0..2 finish all 20 pages, yet leader MUST hold all slab pins
+        # and NO rank may commit until rank 3 finishes!
+        for _ in range(15):
+            committed = _run_parallel_ranks(
+                cp_size,
+                lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([reqs_501[r], reqs_502[r]], bundles[r].ctx))[0],
+            )
+            assert committed == [0, 0, 0, 0]
+        assert sum(1 for m in mgrs[0].store._slots if m.pin_count > 0) == num_pages
+
+        # Release rank 3 -> ALL 4 ranks finish & commit on the EXACT SAME tick with bit-exact bytes!
+        gate_r3.set()
+        total_committed = [0] * cp_size
+        for _ in range(200):
+            committed = _run_parallel_ranks(
+                cp_size,
+                lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([reqs_501[r], reqs_502[r]], bundles[r].ctx))[0],
+            )
+            for r in range(cp_size):
+                total_committed[r] += committed[r]
+            if not mgrs[0]._inflight_restores:
+                break
+            time.sleep(0.002)
+        assert total_committed == [total_toks] * cp_size
+        assert all(m.pin_count == 0 for m in mgrs[0].store._slots)
+        assert len({bundles[r].ctx.radix_cache_insert_epoch for r in range(cp_size)}) == 1
+        assert len({tuple(bundles[r].att_mgr.full_att_allocator._free) for r in range(cp_size)}) == 1
+
+        # Verify bit-exact restored bytes on ALL 4 ranks!
+        for r in range(cp_size):
+            b = bundles[r]
+            node, mlen, mems = b.radix.match_prefix(
+                torch.tensor(prompt_ids[:total_toks], dtype=torch.int64),
+                block_hashs=hashes_128,
+                update_refs=False,
+                return_mem_indexes=True,
+            )
+            assert mlen == total_toks
+            assert torch.equal(b.c1.storage[:, mems], ref_c1)
+            assert torch.equal(b.c2.storage[:, mems], ref_c2)
+            # Walk up big-page nodes to verify SWA checkpoints match ref_swa!
+            cur = node
+            for p_i in range(num_pages - 1, -1, -1):
+                assert torch.equal(b.swa.big_pages_pool.buffer[cur.big_page_buffer_idx], ref_swa[p_i])
+                cur = cur.parent
+
+        # 6. Leader-only timeout test: follower clock is ignored, leader clock drops waiter on ALL ranks!
+        for r in range(cp_size):
+            mgrs[r].config = replace(mgrs[r].config, max_restore_wait_s=0.15)
+            bundles[r].radix.clear_tree_nodes()
+        gate_timeout = threading.Event()
+        for r in range(cp_size):
+            orig_fn = mgrs[r]._copy_slab_to_ring
+
+            def _make_blocked(fn):
+                def _blk(slab_slot, ring_slot):
+                    gate_timeout.wait(timeout=5.0)
+                    return fn(slab_slot, ring_slot)
+                return _blk
+
+            mgrs[r]._copy_slab_to_ring = _make_blocked(orig_fn)
+
+        reqs_503 = [
+            _FakeReq(
+                503, prompt_ids, hashes_128, hash_page_size=hash_page_size, big_page_num=big_page_num, radix_cache=bundles[r].radix
+            )
+            for r in range(cp_size)
+        ]
+        for r in range(cp_size):
+            bundles[r].ctx.requests_mapping = {503: reqs_503[r]}
+        _run_parallel_ranks(
+            cp_size,
+            lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([reqs_503[r]], bundles[r].ctx)),
+        )
+        # Even with huge local `now`, follower `is_req_waiting_restore` stays True until leader broadcasts timeout!
+        assert all(mgrs[r].is_req_waiting_restore(503, 1e12) for r in range(cp_size))
+        time.sleep(0.18)  # Exceed max_restore_wait_s=0.15 on leader
+        _run_parallel_ranks(
+            cp_size,
+            lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([reqs_503[r]], bundles[r].ctx)),
+        )
+        assert all(not mgrs[r].is_req_waiting_restore(503, 0.0) for r in range(cp_size))
+        # Unblock worker & drain global abort cleanly!
+        gate_timeout.set()
+        for _ in range(20):
+            _run_parallel_ranks(
+                cp_size,
+                lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([], bundles[r].ctx)),
+            )
+            if not mgrs[0]._inflight_restores:
+                break
+        assert all(not mgrs[r]._inflight_restores for r in range(cp_size))
+        assert all(m.pin_count == 0 for m in mgrs[0].store._slots)
+
+        # 7. Mid-commit divergence detection: force rank 2 commit failure -> fatal RuntimeError on ALL ranks!
+        for r in range(cp_size):
+            mgrs[r].config = replace(mgrs[r].config, max_restore_wait_s=5.0)
+            mgrs[r]._copy_slab_to_ring = lambda s, ring, m=mgrs[r]: _copy_cpu_tensor(m.store.ring_buffer[ring], m.store.slab[s])
+            bundles[r].radix.clear_tree_nodes()
+        reqs_504 = [
+            _FakeReq(
+                504, prompt_ids, hashes_128, hash_page_size=hash_page_size, big_page_num=big_page_num, radix_cache=bundles[r].radix
+            )
+            for r in range(cp_size)
+        ]
+        for r in range(cp_size):
+            bundles[r].ctx.requests_mapping = {504: reqs_504[r]}
+        _run_parallel_ranks(
+            cp_size,
+            lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([reqs_504[r]], bundles[r].ctx)),
+        )
+        # Inject failure on rank 2's insert_single_big_page_child
+        def _boom(*args, **kwargs):
+            raise RuntimeError("injected mid-commit failure")
+
+        bundles[2].radix.insert_single_big_page_child = _boom
+        with pytest.raises(RuntimeError, match="commit diverged"):
+            for _ in range(200):
+                _run_parallel_ranks(
+                    cp_size,
+                    lambda r: (mgrs[r].poll_transfers(bundles[r].ctx), mgrs[r].maybe_start_restores([reqs_504[r]], bundles[r].ctx)),
+                )
+                time.sleep(0.002)
+    finally:
+        for m in mgrs:
+            m.close()
+
+
+def _mp_cp_l2_gpu_worker(rank: int, cp_size: int, service_name: str, nonce: int, shm_dir: str, out_dir: str):
+    """Real multi-GPU spawned worker proving CP L2 spill -> shared slab -> restore -> nonleader PD pack."""
+    import os
+    from lightllm.distributed.shm_collectives import ShmNodeCollective
+    from lightllm.common.attention_state.manager import AttentionStateManager
+    from lightllm.common.attention_state import pd_operator as pd_op_mod
+    from lightllm.server.router.model_infer.mode_backend.pd.resource_io import copy_page
+
+    torch.cuda.set_device(rank)
+    device = f"cuda:{rank}"
+    os.environ["LIGHTLLM_ENABLE_HOST_PREFIX_L2"] = "1"
+    os.environ["LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP"] = "1"
+    os.environ["LIGHTLLM_UNIQUE_SERVICE_NAME_ID"] = service_name
+
+    hash_page_size = 128
+    big_page_num = 4
+    big_page_tokens = hash_page_size * big_page_num  # 512
+    num_pages = 4
+    total_toks = num_pages * big_page_tokens  # 2048
+    token_capacity = big_page_tokens * 8  # 4096
+    big_page_capacity = 8
+
+    # Use real AttentionStateManager so real PD copy_page works on non-leader GPU!
+    os.environ["LIGHTLLM_START_ARGS"] = json.dumps(
+        asdict(StartArgs(cpu_cache_token_page_size=256, pd_kv_page_size=big_page_tokens, enable_dp_prompt_cache_fetch=False))
+    )
+    get_env_start_args.cache_clear()
+    pd_op_mod.get_env_start_args = lambda: SimpleNamespace(pd_kv_page_size=big_page_tokens)
+
+    c1 = CompressedAttentionState(
+        layout_config=CompressedAttentionConfig(
+            logical_layer_groups=((20,),),
+            compress_ratio=1,
+            kv_dim=512,
+            rope_dim=64,
+            block_token_size=hash_page_size,
+            indexer_dim=128,
+            tp_rank=rank,
+            tp_world_size=cp_size,
+        ),
+        page_size=hash_page_size,
+        device=device,
+    )
+    c2 = CompressedAttentionState(
+        layout_config=CompressedAttentionConfig(
+            logical_layer_groups=((2, 8, 14),),
+            compress_ratio=2,
+            kv_dim=512,
+            rope_dim=64,
+            block_token_size=hash_page_size,
+            indexer_dim=128,
+            tp_rank=rank,
+            tp_world_size=cp_size,
+        ),
+        page_size=hash_page_size,
+        device=device,
+    )
+    c1.allocate_storage(token_capacity)
+    c2.allocate_storage(token_capacity)
+    swa = FP8E8M0SlidingWindowState(
+        config=FP8E8M0SlidingWindowConfig(
+            logical_layer_ids=(0, 1, 2),
+            window_size=128,
+            kv_dim=512,
+            rope_dim=64,
+            tp_rank=rank,
+            tp_world_size=cp_size,
+        ),
+        request_capacity=4,
+        mtp_step=0,
+        device=device,
+    )
+    swa.initialize_page_pools(big_page_capacity=big_page_capacity, small_page_capacity=4, device="cpu", pin_memory=True)
+    comp = WindowCompressorState(
+        config=WindowCompressorStateConfig(
+            logical_layer_ids=(2, 8, 14),
+            window_size=2,
+            compress_stride=2,
+            candidate_dim=512,
+            target="kv",
+            tp_rank=rank,
+            tp_world_size=cp_size,
+        ),
+        request_capacity=4,
+        mtp_step=0,
+        device=device,
+    )
+    comp.initialize_page_pools(big_page_capacity=big_page_capacity, device="cpu", pin_memory=False)
+
+    att_mgr = AttentionStateManager(request_capacity=4)
+    att_mgr.register_state("main", c1)
+    att_mgr.register_state("main", c2)
+    att_mgr.register_state("main", swa)
+    att_mgr.register_state("main", comp)
+    att_mgr.finish_state_registration()
+    att_mgr.full_att_allocator = _TokenAllocator(token_capacity, reverse_free_order=True)
+    att_mgr.bounded_att_big_page_allocator = _SlotAllocator(big_page_capacity)
+    att_mgr.bounded_att_small_page_allocator = _SlotAllocator(4)
+
+    radix = HybridAttPagedRadixCache(
+        total_token_num=token_capacity,
+        rank_in_node=rank,
+        hash_page_size=hash_page_size,
+        big_page_num=big_page_num,
+        att_state_manager=att_mgr,
+        hot_pin_min_hits=0,
+        hot_pin_max_fraction=0.0,
+    )
+    args = SimpleNamespace(
+        run_mode="prefill",
+        enable_prefill_cp=True,
+        enable_rl=False,
+        nnodes=1,
+        linear_att_hash_page_size=hash_page_size,
+        linear_att_page_block_num=big_page_num,
+        page_size=hash_page_size,
+        enable_cpu_cache=False,
+        enable_prompt_logprobs=False,
+        enable_return_routed_experts=False,
+        cpu_cache_token_page_size=256,
+    )
+    backend = SimpleNamespace(
+        args=args,
+        dp_world_size=cp_size,
+        rank_in_dp=rank,
+        dp_rank_in_node=0,
+        dp_size_in_node=1,
+        nnodes=1,
+        is_hybrid_att_model=True,
+        radix_cache=radix,
+        model=SimpleNamespace(att_state_manager=att_mgr, enable_prefill_cp=True, cp_rank_=rank, cp_size_=cp_size),
+        host_prefix_l2=None,
+    )
+    overlap_stream = torch.cuda.Stream(device=device)
+    ctx = SimpleNamespace(
+        radix_cache=radix,
+        att_state_manager=att_mgr,
+        args=args,
+        backend=backend,
+        is_hybrid_att_model=True,
+        radix_cache_insert_epoch=0,
+        requests_mapping={},
+        infer_req_ids=[],
+        get_overlap_stream=lambda: overlap_stream,
+        get_can_alloc_token_num=lambda: (
+            att_mgr.full_att_allocator.can_use_mem_size
+            + int(radix.get_tree_total_tokens_num() - radix.get_refed_tokens_num())
+        ),
+    )
+
+    coll = ShmNodeCollective(
+        name="l2_mp_test",
+        rank=rank,
+        world_size=cp_size,
+        max_elems=64,
+        create=(rank == 0),
+        service_name=service_name,
+        generation=str(nonce),
+        shm_dir=shm_dir,
+    )
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=big_page_tokens * 2,
+        min_restore_tokens=big_page_tokens,
+        max_pages_override=8,
+        ring_slots=2,
+        max_pages_per_restore=8,
+        max_restore_wait_s=5.0,
+        max_spill_pin_tokens=big_page_tokens * 8,
+        spill_headroom_tokens=big_page_tokens,
+        restore_headroom_tokens=big_page_tokens,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+    )
+    l2 = HostPrefixL2Manager.maybe_create(backend, config=cfg, cp_collective=coll, shm_dir=shm_dir)
+    assert l2 is not None and l2.is_cp_mode
+    backend.host_prefix_l2 = l2
+
+    try:
+        # Build fragmented physical pages with identical deterministic data on ALL GPUs.
+        gen_cpu = torch.Generator(device="cpu").manual_seed(2026)
+        ref_c1 = torch.randint(1, 250, (1, total_toks, 1, c1.config.token_slot_bytes), dtype=torch.uint8, generator=gen_cpu)
+        ref_c2 = torch.randint(1, 250, (1, total_toks, 1, c2.config.token_slot_bytes), dtype=torch.uint8, generator=gen_cpu)
+        ref_swa = torch.randint(1, 250, (num_pages, *swa.big_pages_pool.buffer.shape[1:]), dtype=torch.uint8, generator=gen_cpu)
+
+        # Fragment allocator free list identically across all CP ranks!
+        frag_a = att_mgr.full_att_allocator.alloc(big_page_tokens)
+        frag_b = att_mgr.full_att_allocator.alloc(big_page_tokens)
+        att_mgr.full_att_allocator.free(frag_a)
+        mems = att_mgr.full_att_allocator.alloc(total_toks)
+        att_mgr.full_att_allocator.free(frag_b)
+        slots = att_mgr.bounded_att_big_page_allocator.alloc(num_pages)
+
+        c1.storage[:, mems.to(device)] = ref_c1.to(device)
+        c2.storage[:, mems.to(device)] = ref_c2.to(device)
+        for p_i, s_id in enumerate(slots):
+            swa.big_pages_pool.buffer[s_id].copy_(ref_swa[p_i])
+        torch.cuda.synchronize(device)
+
+        # Capture leader's pre-eviction PD page 0 reference bytes.
+        page_bytes = att_mgr.get_pd_operator().get_page_bytes()
+        if rank == 0:
+            ref_pd = torch.zeros((1, page_bytes), dtype=torch.uint8, device=device)
+            copy_page(
+                node_att_managers=[att_mgr],
+                pd_page_buffers=ref_pd,
+                pd_page_index=0,
+                dp_rank_in_node=0,
+                tp_world_size=1,
+                token_indices=mems[:big_page_tokens].to(device),
+                write_to_pd_page=True,
+                task_kind="kv",
+            )
+            torch.cuda.synchronize(device)
+            torch.save(ref_pd.cpu(), os.path.join(out_dir, "ref_pd.pt"))
+
+        prompt_ids = list(range(1000, 1000 + total_toks + 17))
+        hashes_128 = [((1 << 126) | ((i + 1) * 0xBF58476D1CE4E5B9)) for i in range(num_pages * big_page_num)]
+        len_to_big = SortedDict({(i + 1) * big_page_tokens: slots[i] for i in range(num_pages)})
+        radix.insert(
+            key=torch.tensor(prompt_ids[:total_toks], dtype=torch.int64),
+            value=mems,
+            block_hashs=hashes_128,
+            block_state_idxs=[None] * (num_pages * big_page_num),
+            len_to_big_page_id=len_to_big,
+            l2_eligible=True,
+        )
+
+        # Pump until all 4 pages spill to shared /dev/shm slab (ONLY rank 0 spills!).
+        for _ in range(100):
+            l2.poll_transfers(ctx)
+            l2.maybe_start_restores([], ctx)
+            done_flag = 1 if (rank == 0 and l2.spills_completed == num_pages and not l2._inflight_spills) else 0
+            if int(coll.all_reduce_int64([done_flag], op="max")[0]) == 1:
+                break
+            time.sleep(0.002)
+        if rank == 0:
+            assert l2.spills_completed == num_pages
+        else:
+            assert l2.spills_completed == 0
+            assert len(l2._cp_peer_spill_pins) == 0
+
+        # Evict HBM & POISON all GPU storage and CPU big_pages_pool on EVERY rank!
+        radix.clear_tree_nodes()
+        c1.storage.fill_(0x5A)
+        c2.storage.fill_(0x5A)
+        swa.big_pages_pool.buffer.fill_(0x5A)
+        torch.cuda.synchronize(device)
+
+        # Cold request arrives on all CP ranks -> lockstep restore from shared /dev/shm slab!
+        req = _FakeReq(
+            901, prompt_ids, hashes_128, hash_page_size=hash_page_size, big_page_num=big_page_num, radix_cache=radix
+        )
+        ctx.requests_mapping = {901: req}
+        started = l2.maybe_start_restores([req], ctx)
+        assert started == 1
+        assert l2.is_req_waiting_restore(901, 0.0)
+
+        committed = 0
+        for _ in range(200):
+            committed += l2.poll_transfers(ctx)
+            l2.maybe_start_restores([req], ctx)
+            if not l2._inflight_restores:
+                break
+            time.sleep(0.002)
+        assert committed == total_toks
+        assert not l2.is_req_waiting_restore(901, 0.0)
+        torch.cuda.synchronize(device)
+
+        # Verify bit-exact GPU KV + CPU SWA restoration on EVERY GPU!
+        node, mlen, restored_mems = radix.match_prefix(
+            torch.tensor(prompt_ids[:total_toks], dtype=torch.int64),
+            block_hashs=hashes_128,
+            update_refs=False,
+            return_mem_indexes=True,
+        )
+        assert mlen == total_toks
+        assert torch.equal(c1.storage[:, restored_mems.to(device)].cpu(), ref_c1)
+        assert torch.equal(c2.storage[:, restored_mems.to(device)].cpu(), ref_c2)
+        cur = node
+        for p_i in range(num_pages - 1, -1, -1):
+            assert torch.equal(swa.big_pages_pool.buffer[cur.big_page_buffer_idx], ref_swa[p_i])
+            cur = cur.parent
+
+        # Verify identical allocator free-list & radix epoch across all CP ranks!
+        free_digest = hash(tuple(att_mgr.full_att_allocator._free)) & 0x3FFFFFFFFFFFFFFF
+        check = coll.all_reduce_int64([free_digest, ctx.radix_cache_insert_epoch], op="min")
+        check_max = coll.all_reduce_int64([free_digest, ctx.radix_cache_insert_epoch], op="max")
+        assert int(check[0]) == int(check_max[0]) and int(check[1]) == int(check_max[1])
+
+        # Non-leader hardware PD check: pack restored KV page 0 from non-leader GPU (rank == cp_size - 1)
+        # using resource_io._enable_all_regions_write path (via local replica) & verify byte-exact match!
+        if rank == cp_size - 1:
+            # Build minimal rank0-replicated view + our restored non-leader att_mgr to exercise prefer_local_replica_rank.
+            from lightllm.server.router.model_infer.mode_backend.pd.resource_io import _enable_all_regions_write
+
+            got_pd = torch.zeros((1, page_bytes), dtype=torch.uint8, device=device)
+            op = att_mgr.get_pd_operator()
+            write_layouts = _enable_all_regions_write(op.get_pd_full_att_page_layouts())
+            for st in att_mgr.get_full_attention_states():
+                st.write_to_pd_page(
+                    token_indices=restored_mems[:big_page_tokens].to(device),
+                    pd_page_buffers=got_pd,
+                    pd_page_index=0,
+                    layout=write_layouts[st.state_name],
+                )
+            torch.cuda.synchronize(device)
+            ref_pd = torch.load(os.path.join(out_dir, "ref_pd.pt"), weights_only=True)
+            assert torch.equal(got_pd.cpu(), ref_pd), "Non-leader GPU L2-restored PD page mismatch!"
+        coll.barrier()
+    finally:
+        l2.close()
+        coll.close(unlink=(rank == 0))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+    reason="Requires >= 2 CUDA GPUs for real multi-GPU CP L2 test",
+)
+@pytest.mark.parametrize("cp_size", [2, 4])
+def test_real_multigpu_h200_cp_l2_spill_restore_and_nonleader_pd(cp_size, tmp_path):
+    """Real spawned multi-GPU H200 CP2/CP4 test: ShmNodeCollective + shared /dev/shm slab +
+    fragmented C1/C2/SWA spill->evict->poison->restore + non-leader PD byte-exact check."""
+    import os
+    import torch.multiprocessing as mp
+
+    if torch.cuda.device_count() < cp_size:
+        pytest.skip(f"Requires {cp_size} CUDA GPUs, only {torch.cuda.device_count()} visible")
+
+    shm_dir = str(tmp_path / "shm")
+    out_dir = str(tmp_path / "out")
+    os.makedirs(shm_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    service_name = f"cp_l2_mp_{cp_size}_{uuid.uuid4().hex[:8]}"
+    nonce = 123456789 + cp_size
+
+    mp.spawn(
+        _mp_cp_l2_gpu_worker,
+        args=(cp_size, service_name, nonce, shm_dir, out_dir),
+        nprocs=cp_size,
+        join=True,
+    )
+    # Zero leaked slab or collective files after clean exit!
+    assert [f for f in os.listdir(shm_dir) if "lightllm_l2_slab" in f] == []

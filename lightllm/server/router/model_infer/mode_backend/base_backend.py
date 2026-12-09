@@ -271,7 +271,6 @@ class ModeBackend:
         )
         from lightllm.common.kv_cache.host_prefix_l2 import HostPrefixL2Manager
 
-        self.host_prefix_l2 = HostPrefixL2Manager.maybe_create(self)
         # 初始化 dp 模式使用的通信 tensor, 对于非dp模式，不会使用到
         if self.dp_size > 1:
             self.dp_control_tensor = torch.zeros(4, dtype=torch.int32, device="cpu", requires_grad=False)
@@ -281,6 +280,8 @@ class ModeBackend:
         self.node_broadcast_tensor = torch.zeros(1, dtype=torch.int32, device="cpu", requires_grad=False)
         self.node_gloo_group = create_new_group_for_current_node("gloo")
         self.node_nccl_group = create_new_group_for_current_node("nccl")
+
+        self.host_prefix_l2 = HostPrefixL2Manager.maybe_create(self)
 
         prefill_timelog_every = int(os.getenv("LIGHTLLM_P_PREFILL_TIMELOG_EVERY", "0"))
         if prefill_timelog_every > 0 and self.run_mode in ("prefill", "normal"):
@@ -1344,6 +1345,8 @@ class ModeBackend:
             req_ids = g_infer_context.infer_req_ids
 
         if len(req_ids) == 0:
+            if host_l2 is not None and host_l2.is_cp_mode:
+                host_l2.maybe_start_restores([], g_infer_context, leased_req_indices=leased_req_indices)
             return [], [], 0
 
         ready_reqs = self._filter_not_ready_reqs(req_ids)
@@ -1353,7 +1356,8 @@ class ModeBackend:
         self._progressive_publish_ready_reqs(ready_reqs, leased_req_indices=leased_req_indices)
         rematch_ms = self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
         if host_l2 is not None:
-            if host_l2.maybe_start_restores(ready_reqs, g_infer_context, leased_req_indices=leased_req_indices) > 0:
+            started_l2 = host_l2.maybe_start_restores(ready_reqs, g_infer_context, leased_req_indices=leased_req_indices)
+            if not host_l2.is_cp_mode and started_l2 > 0:
                 if host_l2.poll_transfers(g_infer_context) > 0:
                     rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
         coalesce_deferred = 0

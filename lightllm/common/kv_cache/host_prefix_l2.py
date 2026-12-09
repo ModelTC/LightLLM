@@ -25,12 +25,19 @@ import collections
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass, replace
+import hashlib
 from math import prod
+import mmap
 import os
+import secrets
+import struct
 import threading
 import time
-from typing import Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+import warnings
+import weakref
 
+import numpy as np
 import torch
 
 from lightllm.common.attention_state.types import StateTransferLayout
@@ -39,6 +46,251 @@ from lightllm.utils.log_utils import init_logger
 logger = init_logger(__name__)
 
 _MADV_HUGEPAGE = 14
+
+# CP-safe lockstep collective frame protocol (fixed int64[64] payload).
+_CP_FRAME_LEN = 64
+_CP_HEADER_LEN = 8
+_CP_PAYLOAD_LEN = _CP_FRAME_LEN - _CP_HEADER_LEN  # 56 int64s
+_CP_PROTO_VERSION = 1
+_CP_PHASE_PROGRESS = 1
+_CP_PHASE_ADMIT = 2
+
+_OP_END = 0
+_OP_SPILL_RELEASE = 1
+_OP_SPILL_SCAN = 2
+_OP_DROP_WAITER = 3
+_OP_JOIN = 4
+_OP_START = 5
+_OP_START_CONT = 6
+
+
+def _hash_to_i64_pair(h: int) -> Tuple[int, int]:
+    """Encode an arbitrary 128-bit page hash into two signed int64 bit-patterns."""
+    lo = ctypes.c_int64(int(h) & 0xFFFFFFFFFFFFFFFF).value
+    hi = ctypes.c_int64((int(h) >> 64) & 0xFFFFFFFFFFFFFFFF).value
+    return lo, hi
+
+
+def _i64_pair_to_hash(lo: int, hi: int) -> int:
+    """Decode two signed int64 bit-patterns back into a 128-bit unsigned int hash."""
+    return (int(lo) & 0xFFFFFFFFFFFFFFFF) | ((int(hi) & 0xFFFFFFFFFFFFFFFF) << 64)
+
+
+def _get_shm_free_bytes(path: str = "/dev/shm") -> Optional[int]:
+    try:
+        st = os.statvfs(path)
+        return int(st.f_bavail) * int(st.f_frsize)
+    except OSError:
+        return None
+
+
+def _resolve_l2_shm_dir() -> str:
+    shm_dir = os.getenv("LIGHTLLM_HOST_PREFIX_L2_SHM_DIR", "/dev/shm").strip() or "/dev/shm"
+    if os.path.isdir(shm_dir) and os.access(shm_dir, os.W_OK):
+        return shm_dir
+    return "/tmp"
+
+
+def _finalize_shared_slab(res: Dict[str, Any]) -> None:
+    mm = res.get("mm")
+    res["mm"] = None
+    if mm is not None:
+        try:
+            mm.close()
+        except Exception:
+            pass
+    fd = res.get("fd")
+    res["fd"] = None
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+class _SharedShmSlab:
+    """Single shared Host-DRAM slab per CP group (RW on leader, RO on followers).
+
+    Uses an unlink-before-allocate handshake:
+    1. Leader creates an exclusive zero-length file in ``shm_dir`` and broadcasts ``(st_dev, st_ino)``.
+    2. Followers open ``O_RDONLY`` and verify ``(st_dev, st_ino)``.
+    3. After all peers confirm open, leader unlinks the named path BEFORE sizing/mapping so even
+       ``SIGKILL`` leaks 0 bytes in ``/dev/shm``.
+    4. Leader sizes the unlinked fd (lazy ``ftruncate`` by default, optional ``posix_fallocate``),
+       then all ranks ``mmap`` (RW on leader, RO on peers) and vote on success.
+    """
+
+    def __init__(
+        self,
+        *,
+        fd: int,
+        mm: mmap.mmap,
+        tensor: torch.Tensor,
+        num_pages: int,
+        page_bytes: int,
+        is_leader: bool,
+    ) -> None:
+        self._res: Dict[str, Any] = {"fd": fd, "mm": mm}
+        self._finalizer = weakref.finalize(self, _finalize_shared_slab, self._res)
+        self.tensor: Optional[torch.Tensor] = tensor
+        self.num_pages = int(num_pages)
+        self.page_bytes = int(page_bytes)
+        self.is_leader = bool(is_leader)
+
+    def close(self) -> None:
+        # Release tensor buffer view before closing mmap to avoid BufferError.
+        self.tensor = None
+        if self._finalizer.alive:
+            self._finalizer()
+
+    @classmethod
+    def create_collective(
+        cls,
+        *,
+        cp_collective,
+        cp_rank: int,
+        dp_rank_in_node: int,
+        dp_size_in_node: int,
+        num_pages: int,
+        page_bytes: int,
+        config: "HostPrefixL2Config",
+        service_name: str,
+        nonce: int,
+        shm_dir: Optional[str] = None,
+    ) -> Optional["_SharedShmSlab"]:
+        is_leader = int(cp_rank) == 0
+        total_bytes = int(num_pages) * int(page_bytes)
+        resolved_dir = shm_dir or _resolve_l2_shm_dir()
+        safe_service = service_name.replace("/", "_")
+        path = os.path.join(resolved_dir, f"{safe_service}_lightllm_l2_slab_dp{dp_rank_in_node}_{nonce}")
+
+        fd: Optional[int] = None
+        mm: Optional[mmap.mmap] = None
+        create_meta = np.zeros(3, dtype=np.int64)
+        if is_leader:
+            headroom = 0 if config.max_pages_override > 0 else 4 * 1024 * 1024 * 1024
+            required_node_bytes = max(1, int(dp_size_in_node)) * total_bytes + headroom
+            free_bytes = _get_shm_free_bytes(resolved_dir)
+            if free_bytes is not None and free_bytes < required_node_bytes:
+                logger.warning(
+                    "HostPrefixL2 CP shared slab skipped: %s free %.2f GiB < required %.2f GiB "
+                    "(dp_size_in_node=%d, slab=%.2f GiB, headroom=%.2f GiB)",
+                    resolved_dir,
+                    free_bytes / (1024**3),
+                    required_node_bytes / (1024**3),
+                    dp_size_in_node,
+                    total_bytes / (1024**3),
+                    headroom / (1024**3),
+                )
+            else:
+                try:
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                    st = os.fstat(fd)
+                    create_meta[0] = 1
+                    create_meta[1] = int(st.st_dev)
+                    create_meta[2] = int(st.st_ino)
+                except OSError as exc:
+                    logger.warning("HostPrefixL2 CP shared slab create failed (%s): %s", path, exc)
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        fd = None
+
+        cp_collective.broadcast_int64(create_meta, src=0, out=create_meta)
+        if int(create_meta[0]) != 1:
+            return None
+
+        local_open_ok = 1 if is_leader else 0
+        if not is_leader:
+            try:
+                fd = os.open(path, os.O_RDONLY)
+                st = os.fstat(fd)
+                if int(st.st_dev) == int(create_meta[1]) and int(st.st_ino) == int(create_meta[2]):
+                    local_open_ok = 1
+                else:
+                    logger.warning("HostPrefixL2 CP shared slab inode mismatch on rank %d", cp_rank)
+            except OSError as exc:
+                logger.warning("HostPrefixL2 CP shared slab peer open failed (%s): %s", path, exc)
+
+        open_ok = int(cp_collective.all_reduce_int64([local_open_ok], op="min")[0])
+        # Unlink the zero-length rendezvous path immediately BEFORE sizing/allocating bytes.
+        if is_leader:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("HostPrefixL2 CP shared slab unlink warning (%s): %s", path, exc)
+
+        if open_ok != 1:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return None
+
+        size_ok = np.zeros(1, dtype=np.int64)
+        if is_leader and fd is not None:
+            try:
+                os.ftruncate(fd, total_bytes)
+                if os.getenv("LIGHTLLM_HOST_PREFIX_L2_PREALLOC", "0").strip() == "1" and hasattr(
+                    os, "posix_fallocate"
+                ):
+                    os.posix_fallocate(fd, 0, total_bytes)
+                size_ok[0] = 1
+            except OSError as exc:
+                logger.warning(
+                    "HostPrefixL2 CP shared slab sizing failed (%.2f GiB): %s", total_bytes / (1024**3), exc
+                )
+        cp_collective.broadcast_int64(size_ok, src=0, out=size_ok)
+        if int(size_ok[0]) != 1:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return None
+
+        local_map_ok = 0
+        tensor: Optional[torch.Tensor] = None
+        try:
+            prot = (mmap.PROT_READ | mmap.PROT_WRITE) if is_leader else mmap.PROT_READ
+            mm = mmap.mmap(fd, total_bytes, flags=mmap.MAP_SHARED, prot=prot)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                tensor = torch.frombuffer(mm, dtype=torch.uint8).view(num_pages, page_bytes)
+            if is_leader and config.advise_hugepage:
+                _try_advise_hugepage(tensor)
+            local_map_ok = 1
+        except Exception as exc:
+            logger.warning("HostPrefixL2 CP shared slab mmap failed on rank %d: %s", cp_rank, exc)
+
+        map_ok = int(cp_collective.all_reduce_int64([local_map_ok], op="min")[0])
+        if map_ok != 1 or tensor is None or mm is None or fd is None:
+            tensor = None
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return None
+
+        return cls(
+            fd=fd,
+            mm=mm,
+            tensor=tensor,
+            num_pages=num_pages,
+            page_bytes=page_bytes,
+            is_leader=is_leader,
+        )
 
 
 def _copy_cpu_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
@@ -172,7 +424,13 @@ class HostPrefixL2Layout:
     bounded_specs: Tuple[BoundedRegionSpec, ...]
 
     @classmethod
-    def build(cls, att_state_manager, page_tokens: int) -> "HostPrefixL2Layout":
+    def build(
+        cls,
+        att_state_manager,
+        page_tokens: int,
+        *,
+        allow_non_leader_write: bool = False,
+    ) -> "HostPrefixL2Layout":
         if page_tokens <= 0:
             raise ValueError(f"page_tokens must be > 0, got {page_tokens}")
 
@@ -190,7 +448,7 @@ class HostPrefixL2Layout:
             if not regions:
                 continue
             for region in regions:
-                if not region.write_enabled:
+                if not region.write_enabled and not allow_non_leader_write:
                     raise ValueError(
                         f"HostPrefixL2 requires write_enabled=True on state {getattr(state, 'state_name', type(state).__name__)} (TP>1 unsupported)"
                     )
@@ -223,7 +481,7 @@ class HostPrefixL2Layout:
                     f"HostPrefixL2 unsupported multi-region bounded state {getattr(state, 'state_name', type(state).__name__)}"
                 )
             region = regions[0]
-            if not region.write_enabled:
+            if not region.write_enabled and not allow_non_leader_write:
                 raise ValueError(
                     f"HostPrefixL2 requires write_enabled=True on bounded state {getattr(state, 'state_name', type(state).__name__)}"
                 )
@@ -268,6 +526,40 @@ class HostPrefixL2Layout:
             bounded_specs=tuple(bounded_specs),
         )
 
+    def fingerprint(self) -> int:
+        """Return a deterministic signed int64 digest of ordered state/region geometry.
+
+        Intentionally omits per-rank ``write_enabled`` because leader ranks are validated to
+        cover every byte region with ``write_enabled=True`` while CP followers have
+        ``write_enabled=False`` on replicated KV/SWA states.
+        """
+        h = hashlib.blake2b(digest_size=8)
+        h.update(f"v1|pt={self.page_tokens}|pb={self.page_bytes}|".encode("utf-8"))
+        for state, layout in self.full_layouts:
+            state_type = state.get_state_type() if hasattr(state, "get_state_type") else type(state).__name__
+            cfg = getattr(state, "config", None)
+            layers = getattr(cfg, "logical_layer_groups", getattr(cfg, "logical_layer_ids", ()))
+            h.update(
+                f"F|{type(state).__name__}|{layout.state_name}|{state_type}|{layers}|"
+                f"{layout.tokens_per_page}|{layout.byte_start}|{layout.byte_end}|".encode("utf-8")
+            )
+            for r in layout.regions:
+                h.update(
+                    f"R|{r.field}|{r.byte_start}|{r.byte_end}|{r.dtype}|{r.axes}|{r.shape}|{r.axis_mappings}|".encode(
+                        "utf-8"
+                    )
+                )
+        for spec in self.bounded_specs:
+            state = spec.state
+            state_type = state.get_state_type() if hasattr(state, "get_state_type") else type(state).__name__
+            cfg = getattr(state, "config", None)
+            layers = getattr(cfg, "logical_layer_ids", ())
+            h.update(
+                f"B|{type(state).__name__}|{spec.state_name}|{state_type}|{layers}|"
+                f"{spec.byte_start}|{spec.byte_end}|{spec.shape}|{spec.dtype}|".encode("utf-8")
+            )
+        return struct.unpack("<q", h.digest())[0]
+
 
 @dataclass
 class _SlabSlotMeta:
@@ -281,11 +573,23 @@ class _SlabSlotMeta:
 class HostPrefixL2Store:
     """In-process unpinned host slab + bounded pinned DMA staging ring with pin-safe LRU eviction."""
 
-    def __init__(self, layout: HostPrefixL2Layout, config: HostPrefixL2Config, *, use_cuda_pin: bool) -> None:
+    def __init__(
+        self,
+        layout: HostPrefixL2Layout,
+        config: HostPrefixL2Config,
+        *,
+        use_cuda_pin: bool,
+        shared_slab: Optional[_SharedShmSlab] = None,
+        is_leader: bool = True,
+    ) -> None:
         self.layout = layout
         self.config = config
         self.page_bytes = layout.page_bytes
-        if config.max_pages_override > 0:
+        self.is_leader = bool(is_leader)
+        if shared_slab is not None:
+            num_pages = shared_slab.num_pages
+            assert shared_slab.page_bytes == self.page_bytes
+        elif config.max_pages_override > 0:
             num_pages = config.max_pages_override
         else:
             num_pages = config.budget_bytes // self.page_bytes
@@ -297,21 +601,28 @@ class HostPrefixL2Store:
         self.ring_slots = config.ring_slots
         self.generation: int = 1
 
-        # Unpinned bulk slab: avoids bulk cudaHostRegister; relies on Linux demand paging.
-        self.slab = torch.empty((self.num_pages, self.page_bytes), dtype=torch.uint8, pin_memory=False)
-        if config.advise_hugepage:
-            _try_advise_hugepage(self.slab)
+        # Unpinned bulk slab: shared across CP group when provided, else anonymous per-rank.
+        if shared_slab is not None:
+            self.slab = shared_slab.tensor
+        else:
+            self.slab = torch.empty((self.num_pages, self.page_bytes), dtype=torch.uint8, pin_memory=False)
+            if config.advise_hugepage:
+                _try_advise_hugepage(self.slab)
 
-        # Tiny pre-pinned staging ring reused across spills and restores.
+        # Tiny pre-pinned staging ring reused across spills and restores (per-rank local).
         self.ring_buffer = torch.empty(
             (self.ring_slots, self.page_bytes), dtype=torch.uint8, pin_memory=bool(use_cuda_pin)
         )
         self._free_ring_slots: collections.deque[int] = collections.deque(range(self.ring_slots))
         self._ring_in_use: Set[int] = set()
 
-        self._slots: List[_SlabSlotMeta] = [_SlabSlotMeta(slot_id=i) for i in range(self.num_pages)]
-        self._free_slab_slots: collections.deque[int] = collections.deque(range(self.num_pages))
-        # LRU index mapping (page_hash, prefix_end_tokens) -> slot_id (only ready or writing entries).
+        self._slots: List[_SlabSlotMeta] = (
+            [_SlabSlotMeta(slot_id=i) for i in range(self.num_pages)] if self.is_leader else []
+        )
+        self._free_slab_slots: collections.deque[int] = (
+            collections.deque(range(self.num_pages)) if self.is_leader else collections.deque()
+        )
+        # LRU index mapping (page_hash, prefix_end_tokens) -> slot_id (owned by leader only).
         self._index: "collections.OrderedDict[Tuple[int, int], int]" = collections.OrderedDict()
         self._lock = threading.Lock()
         self._ready_count = 0
@@ -454,6 +765,13 @@ class _InflightSpill:
     hbm_ref_released: bool = False
     failed: bool = False
     cuda_submitted: bool = False
+    txid: int = 0
+
+
+@dataclass
+class _CpPeerSpillPin:
+    txid: int
+    node: object
 
 
 @dataclass
@@ -483,16 +801,44 @@ class _InflightRestore:
     token_ids: torch.Tensor  # [start_len:target_end] int64 CPU (owned immutable copy)
     pages: List[_RestorePageState]
     aborted: bool = False
+    txid: int = 0
+    local_failed: bool = False
 
 
 class HostPrefixL2Manager:
-    """In-process Host-DRAM L2 manager wired into ModeBackend's serialized scheduler phase."""
+    """In-process Host-DRAM L2 manager wired into ModeBackend's serialized scheduler phase.
 
-    def __init__(self, backend, config: Optional[HostPrefixL2Config] = None) -> None:
+    Supports both single-rank DP (``dp_world_size == 1``) and opt-in DeepSeek-V4.1 Prefill CP
+    (``dp_world_size > 1`` with ``LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP=1``), sharing one Host-DRAM
+    slab per CP group with leader-only spilling and lockstep CP-group collective agreement.
+    """
+
+    def __init__(
+        self,
+        backend,
+        config: Optional[HostPrefixL2Config] = None,
+        *,
+        cp_collective=None,
+        owns_cp_collective: bool = False,
+        shared_slab: Optional[_SharedShmSlab] = None,
+        cp_rank: int = 0,
+        cp_size: int = 1,
+        layout: Optional[HostPrefixL2Layout] = None,
+    ) -> None:
         self.backend = backend
         self.config = config or HostPrefixL2Config.from_env()
         self.radix_cache = backend.radix_cache
         self.att_state_manager = backend.model.att_state_manager
+        self._cp_size = max(1, int(cp_size))
+        self._cp_rank = int(cp_rank) if self._cp_size > 1 else 0
+        self._is_cp_mode = self._cp_size > 1
+        self._is_cp_leader = self._cp_rank == 0
+        self._cp_collective = cp_collective if self._is_cp_mode else None
+        self._owns_cp_collective = bool(owns_cp_collective) if self._is_cp_mode else False
+        self._shared_slab: Optional[_SharedShmSlab] = shared_slab if self._is_cp_mode else None
+        if self._is_cp_mode and (self._cp_collective is None or self._shared_slab is None):
+            raise ValueError("HostPrefixL2 CP mode requires both cp_collective and shared_slab")
+
         self.hash_page_size = int(backend.args.linear_att_hash_page_size)
         self.big_page_num = int(backend.args.linear_att_page_block_num)
         self.big_page_tokens = self.hash_page_size * self.big_page_num
@@ -530,14 +876,28 @@ class HostPrefixL2Manager:
             getattr(s, "device", torch.device("cpu")).type == "cuda"
             for s in self.att_state_manager.get_full_attention_states()
         )
-        self.layout = HostPrefixL2Layout.build(self.att_state_manager, page_tokens=self.big_page_tokens)
-        self.store = HostPrefixL2Store(self.layout, self.config, use_cuda_pin=self.use_cuda)
+        self.layout = (
+            layout
+            if layout is not None
+            else HostPrefixL2Layout.build(
+                self.att_state_manager,
+                page_tokens=self.big_page_tokens,
+                allow_non_leader_write=(self._is_cp_mode and not self._is_cp_leader),
+            )
+        )
+        self.store = HostPrefixL2Store(
+            self.layout,
+            self.config,
+            use_cuda_pin=self.use_cuda,
+            shared_slab=self._shared_slab,
+            is_leader=self._is_cp_leader,
+        )
         if self.use_cuda:
             index_shape = (self.store.ring_slots, self.big_page_tokens)
             self._ring_idx_cpu = torch.empty(index_shape, device="cpu", dtype=torch.int64, pin_memory=True)
             self._ring_idx_gpu = torch.empty(index_shape, device="cuda", dtype=torch.int64)
 
-        self._d2h_stream = torch.cuda.Stream() if self.use_cuda else None
+        self._d2h_stream = torch.cuda.Stream() if (self.use_cuda and self._is_cp_leader) else None
         self._h2d_stream = torch.cuda.Stream() if self.use_cuda else None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="host_prefix_l2")
         # Share radix_cache._l2_flush_lock so public flush_cache() (deque clear + callback +
@@ -545,11 +905,15 @@ class HostPrefixL2Manager:
         self._op_lock = getattr(self.radix_cache, "_l2_flush_lock", None) or threading.RLock()
 
         self._inflight_spills: List[_InflightSpill] = []
+        self._cp_peer_spill_pins: Dict[int, _CpPeerSpillPin] = {}
         self._inflight_restores: List[_InflightRestore] = []
         self._waiting_req_ids: Dict[int, _InflightRestore] = {}
         self._restore_scan_offset = 0
         self._timed_out_req_targets: Dict[int, int] = {}
         self._closed: bool = False
+        self._cp_tick: int = 0
+        self._next_txid: int = 1
+        self._cp_frame_buf = np.zeros(_CP_FRAME_LEN, dtype=np.int64) if self._is_cp_mode else None
 
         # Metrics counters (read-only telemetry).
         self.spills_completed: int = 0
@@ -561,13 +925,16 @@ class HostPrefixL2Manager:
         self.radix_cache.register_flush_callback(self.on_flush_cache)
 
         logger.info(
-            "HostPrefixL2Manager initialized: pages=%d page_bytes=%d (%.2f MiB/page, %.2f GiB slab) "
+            "HostPrefixL2Manager initialized: cp=%d/%d pages=%d page_bytes=%d (%.2f MiB/page, %.2f GiB %s slab) "
             "ring_slots=%d min_tokens=%d spill_start_free_frac=%.2f max_spills_per_step=%d "
             "max_restores_per_step=%d advise_hugepage=%s",
+            self._cp_rank,
+            self._cp_size,
             self.store.num_pages,
             self.layout.page_bytes,
             self.layout.page_bytes / (1024 * 1024),
             (self.store.num_pages * self.layout.page_bytes) / (1024**3),
+            "shared" if self._is_cp_mode else "private",
             self.store.ring_slots,
             self.config.min_tokens,
             self.config.spill_start_free_frac,
@@ -576,41 +943,25 @@ class HostPrefixL2Manager:
             self.config.advise_hugepage,
         )
 
+    @property
+    def is_cp_mode(self) -> bool:
+        return self._is_cp_mode
+
     @classmethod
-    def maybe_create(cls, backend, config: Optional[HostPrefixL2Config] = None) -> Optional["HostPrefixL2Manager"]:
-        cfg = config or HostPrefixL2Config.from_env()
-        if not cfg.enabled:
-            return None
-        args = backend.args
+    def _check_common_eligibility(cls, backend, args) -> Tuple[bool, int, str]:
         if getattr(args, "run_mode", "") not in ("prefill", "normal"):
-            logger.info("HostPrefixL2 disabled: unsupported run_mode=%r", getattr(args, "run_mode", None))
-            return None
-        if getattr(backend, "dp_world_size", 1) != 1:
-            allow_cp = os.getenv("LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP", "0").strip() == "1"
-            logger.warning(
-                "HostPrefixL2 disabled: requires dp_world_size == 1 (got %s%s; "
-                "multi-rank TP/CP needs cross-rank restore agreement and non-rank-0 write support)",
-                getattr(backend, "dp_world_size", None),
-                ", LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP=1 ignored fail-closed" if allow_cp else "",
-            )
-            return None
+            return False, 0, f"unsupported run_mode={getattr(args, 'run_mode', None)!r}"
         if not getattr(backend, "is_hybrid_att_model", False) or backend.radix_cache is None:
-            logger.info("HostPrefixL2 disabled: requires HybridAttPagedRadixCache")
-            return None
+            return False, 0, "requires HybridAttPagedRadixCache"
         if getattr(args, "enable_cpu_cache", False):
-            logger.warning("HostPrefixL2 disabled: incompatible with --enable_cpu_cache")
-            return None
+            return False, 0, "incompatible with --enable_cpu_cache"
         if getattr(args, "enable_prompt_logprobs", False) or getattr(args, "enable_return_routed_experts", False):
-            logger.warning(
-                "HostPrefixL2 disabled: capture-enabled deployment (prompt_logprobs/routed_experts) unsupported in v1"
-            )
-            return None
+            return False, 0, "capture-enabled deployment (prompt_logprobs/routed_experts) unsupported in v1"
         att_mgr = getattr(getattr(backend, "model", None), "att_state_manager", None)
         big_alloc = getattr(att_mgr, "bounded_att_big_page_allocator", None) if att_mgr is not None else None
         big_cap = getattr(big_alloc, "capacity", getattr(big_alloc, "size", 0)) if big_alloc is not None else 0
         if big_alloc is None or int(big_cap) <= 0:
-            logger.info("HostPrefixL2 disabled: bounded_att_big_page_allocator unavailable or zero capacity")
-            return None
+            return False, 0, "bounded_att_big_page_allocator unavailable or zero capacity"
         big_page_tokens = int(getattr(args, "linear_att_hash_page_size", 0) or 0) * int(
             getattr(args, "linear_att_page_block_num", 0) or 0
         )
@@ -621,13 +972,243 @@ class HostPrefixL2Manager:
             or (max_req_total_len > 0 and big_page_tokens > max_req_total_len)
             or (total_token_num > 0 and big_page_tokens > total_token_num)
         ):
-            logger.warning(
-                "HostPrefixL2 disabled: big_page_tokens=%d incompatible with max_req_total_len=%d / total_token_num=%d "
-                "(set --linear_att_page_block_num e.g. 16 to enable big pages)",
-                big_page_tokens,
-                max_req_total_len,
-                total_token_num,
+            return (
+                False,
+                0,
+                f"big_page_tokens={big_page_tokens} incompatible with max_req_total_len={max_req_total_len} / "
+                f"total_token_num={total_token_num}",
             )
+        return True, big_page_tokens, ""
+
+    @classmethod
+    def _maybe_create_cp(
+        cls,
+        backend,
+        cfg: HostPrefixL2Config,
+        *,
+        cp_collective=None,
+        shm_dir: Optional[str] = None,
+    ) -> Optional["HostPrefixL2Manager"]:
+        import torch.distributed as dist
+
+        from lightllm.distributed.shm_collectives import ShmNodeCollective, is_shm_node_collectives_enabled
+        from lightllm.models.deepseek_v41.prefill_cp import is_deepseek_v41_prefill_cp_enabled
+
+        args = backend.args
+        dp_world_size = int(getattr(backend, "dp_world_size", 1))
+        rank_in_dp = int(getattr(backend, "rank_in_dp", 0))
+        dp_rank_in_node = int(getattr(backend, "dp_rank_in_node", 0))
+        dp_size_in_node = int(getattr(backend, "dp_size_in_node", 1))
+        nnodes = int(getattr(backend, "nnodes", getattr(args, "nnodes", 1)) or 1)
+        allow_cp = os.getenv("LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP", "0").strip() == "1"
+        if not allow_cp:
+            logger.warning(
+                "HostPrefixL2 disabled: requires dp_world_size == 1 (got %s; "
+                "set LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP=1 for DeepSeek-V4.1 Prefill CP)",
+                dp_world_size,
+            )
+            return None
+
+        local_ok = True
+        reason = ""
+        ok_common, big_page_tokens, common_reason = cls._check_common_eligibility(backend, args)
+        if not ok_common:
+            local_ok = False
+            reason = common_reason
+        elif nnodes != 1:
+            local_ok = False
+            reason = f"CP L2 requires nnodes == 1 (got {nnodes})"
+        elif getattr(args, "enable_rl", False):
+            local_ok = False
+            reason = "CP L2 disabled when --enable_rl is active (async RPyC flush_cache unsupported in v1)"
+        elif not is_deepseek_v41_prefill_cp_enabled(args, dp_world_size=dp_world_size):
+            local_ok = False
+            reason = "CP L2 requires DeepSeek-V4.1 --enable_prefill_cp in prefill mode"
+        else:
+            model = getattr(backend, "model", None)
+            if (
+                model is None
+                or not getattr(model, "enable_prefill_cp", False)
+                or int(getattr(model, "cp_size_", 1)) != dp_world_size
+                or int(getattr(model, "cp_rank_", -1)) != rank_in_dp
+            ):
+                local_ok = False
+                reason = (
+                    f"model CP geometry mismatch (enable_prefill_cp={getattr(model, 'enable_prefill_cp', None)}, "
+                    f"cp_rank={getattr(model, 'cp_rank_', None)}/{rank_in_dp}, "
+                    f"cp_size={getattr(model, 'cp_size_', None)}/{dp_world_size})"
+                )
+
+        if not local_ok:
+            logger.warning("HostPrefixL2 CP disabled locally on rank_in_dp=%d: %s", rank_in_dp, reason)
+
+        owns_coll = False
+        coll = cp_collective
+        nonce = 0
+        service_name = os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "").strip() or f"l2cp_{os.getpid()}"
+
+        if coll is None:
+            node_gloo = getattr(backend, "node_gloo_group", None)
+            if node_gloo is None or not is_shm_node_collectives_enabled():
+                logger.warning(
+                    "HostPrefixL2 CP disabled: requires node_gloo_group and ShmNodeCollective support"
+                )
+                return None
+            vote = torch.tensor([1 if local_ok else 0], dtype=torch.int64, device="cpu")
+            dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=node_gloo)
+            if int(vote.item()) != 1:
+                return None
+            nonce_t = torch.tensor([secrets.randbits(62) + 1], dtype=torch.int64, device="cpu")
+            dist.broadcast(nonce_t, src=0, group=node_gloo)
+            nonce = int(nonce_t.item())
+            coll_ok = 0
+            try:
+                coll = ShmNodeCollective(
+                    name=f"l2_dp{dp_rank_in_node}",
+                    rank=rank_in_dp,
+                    world_size=dp_world_size,
+                    max_elems=_CP_FRAME_LEN,
+                    create=(rank_in_dp == 0),
+                    attach_timeout_sec=120.0,
+                    default_timeout_sec=300.0,
+                    service_name=service_name,
+                    generation=str(nonce),
+                    shm_dir=shm_dir,
+                )
+                owns_coll = True
+                coll_ok = 1
+            except Exception as exc:
+                logger.warning("HostPrefixL2 CP ShmNodeCollective bootstrap failed: %s", exc)
+            coll_vote = torch.tensor([coll_ok], dtype=torch.int64, device="cpu")
+            dist.all_reduce(coll_vote, op=dist.ReduceOp.MIN, group=node_gloo)
+            if int(coll_vote.item()) != 1:
+                if coll is not None and owns_coll:
+                    try:
+                        coll.close(unlink=(rank_in_dp == 0))
+                    except Exception:
+                        pass
+                return None
+        else:
+            ok_vote = int(coll.all_reduce_int64([1 if local_ok else 0], op="min")[0])
+            if ok_vote != 1:
+                return None
+            nonce_arr = np.array([secrets.randbits(62) + 1 if rank_in_dp == 0 else 0], dtype=np.int64)
+            coll.broadcast_int64(nonce_arr, src=0, out=nonce_arr)
+            nonce = int(nonce_arr[0])
+
+        shared_slab: Optional[_SharedShmSlab] = None
+        manager: Optional["HostPrefixL2Manager"] = None
+        try:
+            # 1. Build layout locally and verify exact ordered fingerprint match across all CP ranks.
+            layout = None
+            local_fp = 0
+            local_layout_ok = 0
+            try:
+                layout = HostPrefixL2Layout.build(
+                    backend.model.att_state_manager,
+                    page_tokens=big_page_tokens,
+                    allow_non_leader_write=(rank_in_dp > 0),
+                )
+                local_fp = layout.fingerprint()
+                local_layout_ok = 1
+            except Exception as exc:
+                logger.warning("HostPrefixL2 CP layout build failed on rank_in_dp=%d: %s", rank_in_dp, exc)
+
+            fp_min = coll.all_reduce_int64([local_layout_ok, local_fp], op="min")
+            fp_max = coll.all_reduce_int64([local_layout_ok, local_fp], op="max")
+            if int(fp_min[0]) != 1 or int(fp_min[1]) != int(fp_max[1]) or layout is None:
+                logger.warning(
+                    "HostPrefixL2 CP disabled: layout fingerprint mismatch or build failure across CP group"
+                )
+                return None
+
+            # 2. Compute slab page count and run unlink-before-allocate shared /dev/shm handshake.
+            if cfg.max_pages_override > 0:
+                num_pages = cfg.max_pages_override
+            else:
+                num_pages = cfg.budget_bytes // layout.page_bytes
+            num_pages_ok = int(coll.all_reduce_int64([1 if num_pages > 0 else 0], op="min")[0])
+            if num_pages_ok != 1:
+                logger.warning(
+                    "HostPrefixL2 CP disabled: single page (%dB) exceeds budget_bytes (%dB)",
+                    layout.page_bytes,
+                    cfg.budget_bytes,
+                )
+                return None
+
+            shared_slab = _SharedShmSlab.create_collective(
+                cp_collective=coll,
+                cp_rank=rank_in_dp,
+                dp_rank_in_node=dp_rank_in_node,
+                dp_size_in_node=dp_size_in_node,
+                num_pages=num_pages,
+                page_bytes=layout.page_bytes,
+                config=cfg,
+                service_name=service_name,
+                nonce=nonce,
+                shm_dir=shm_dir,
+            )
+            if shared_slab is None:
+                return None
+
+            # 3. Instantiate manager coherently across all CP ranks.
+            local_init_ok = 0
+            try:
+                manager = cls(
+                    backend,
+                    config=cfg,
+                    cp_collective=coll,
+                    owns_cp_collective=owns_coll,
+                    shared_slab=shared_slab,
+                    cp_rank=rank_in_dp,
+                    cp_size=dp_world_size,
+                    layout=layout,
+                )
+                local_init_ok = 1
+            except Exception as exc:
+                logger.warning("HostPrefixL2 CP manager init failed on rank_in_dp=%d: %s", rank_in_dp, exc)
+
+            init_ok = int(coll.all_reduce_int64([local_init_ok], op="min")[0])
+            if init_ok != 1:
+                if manager is not None:
+                    manager.close()
+                    manager = None
+                    shared_slab = None
+                    coll = None
+                return None
+
+            return manager
+        finally:
+            if manager is None:
+                if shared_slab is not None:
+                    try:
+                        shared_slab.close()
+                    except Exception:
+                        pass
+                if coll is not None and owns_coll:
+                    try:
+                        coll.close(unlink=(rank_in_dp == 0))
+                    except Exception:
+                        pass
+
+    @classmethod
+    def maybe_create(
+        cls,
+        backend,
+        config: Optional[HostPrefixL2Config] = None,
+        *,
+        cp_collective=None,
+        shm_dir: Optional[str] = None,
+    ) -> Optional["HostPrefixL2Manager"]:
+        cfg = config or HostPrefixL2Config.from_env()
+        if not cfg.enabled:
+            return None
+        if int(getattr(backend, "dp_world_size", 1)) != 1:
+            return cls._maybe_create_cp(backend, cfg, cp_collective=cp_collective, shm_dir=shm_dir)
+        args = backend.args
+        ok_common, _big_page_tokens, reason = cls._check_common_eligibility(backend, args)
+        if not ok_common:
+            logger.warning("HostPrefixL2 disabled: %s", reason)
             return None
         try:
             return cls(backend, config=cfg)
@@ -646,6 +1227,17 @@ class HostPrefixL2Manager:
                 queued._l2_pending = False
             self.on_flush_cache()
         self._executor.shutdown(wait=True)
+        # Drop slab tensor references before closing the shared mmap to avoid BufferError.
+        if self._shared_slab is not None:
+            self.store.slab = None
+            self._shared_slab.close()
+            self._shared_slab = None
+        if self._cp_collective is not None and self._owns_cp_collective:
+            try:
+                self._cp_collective.close(unlink=self._is_cp_leader)
+            except Exception:
+                pass
+            self._cp_collective = None
 
     def on_flush_cache(self) -> None:
         """Invalidate L2 index and drain/release all in-flight transfers safely."""
@@ -672,13 +1264,17 @@ class HostPrefixL2Manager:
                     except Exception:
                         pass
                     sp.cpu_future = None
-                if sp.slab_slot >= 0:
+                if sp.slab_slot >= 0 and self._is_cp_leader:
                     self.store.finish_write_slot(sp.slab_slot, sp.generation, success=False)
                     sp.slab_slot = -1
                 if sp.ring_slot >= 0:
                     self.store.release_ring_slot(sp.ring_slot)
                     sp.ring_slot = -1
                 self._inflight_spills.pop(0)
+
+            while self._cp_peer_spill_pins:
+                _txid, pin = self._cp_peer_spill_pins.popitem()
+                self.radix_cache.dec_node_ref_counter(pin.node)
 
             # Drain and free all detached restore resources.
             while self._inflight_restores:
@@ -702,6 +1298,10 @@ class HostPrefixL2Manager:
             tx = self._waiting_req_ids.get(req_id)
             if tx is None:
                 return False
+            if self._is_cp_mode:
+                # In CP mode, timeouts are decided solely by leader in ADMIT so wait membership
+                # is 100% identical across all CP ranks (no local wall-clock divergence).
+                return True
             started_at = tx.waiter_started_at.get(req_id, now)
             if (now - started_at) >= self.config.max_restore_wait_s:
                 # Persist timeout per request & target so contention cannot restart/re-join indefinitely.
@@ -726,6 +1326,8 @@ class HostPrefixL2Manager:
             if self._closed:
                 return 0
             self._prune_timed_out_reqs(g_infer_context)
+            if self._is_cp_mode:
+                return self._poll_transfers_cp(g_infer_context)
             committed_tokens = 0
             # 1. Advance foreground restores first (priority over speculative spills).
             committed_tokens += self._poll_restores(g_infer_context)
@@ -752,6 +1354,11 @@ class HostPrefixL2Manager:
 
     def maybe_start_restores(self, ready_reqs: list, g_infer_context, leased_req_indices=frozenset()) -> int:
         """Length-gated (>=32K) O(pages) L2 probe & detached restore kickoff for eligible unstarted reqs."""
+        if self._is_cp_mode:
+            with self._op_lock:
+                if self._closed:
+                    return 0
+                return self._maybe_start_restores_cp(ready_reqs, g_infer_context, leased_req_indices)
         if (not self.store.has_ready_entries() and not self._inflight_restores) or not ready_reqs:
             return 0
         with self._op_lock:
@@ -1400,7 +2007,8 @@ class HostPrefixL2Manager:
                 self.store.release_ring_slot(page.ring_slot)
                 page.ring_slot = None
             if page.slab_slot >= 0:
-                self.store.unpin_read_slot(page.slab_slot)
+                if self._is_cp_leader:
+                    self.store.unpin_read_slot(page.slab_slot)
                 page.slab_slot = -1
             page.stage = "aborted"
         self._free_detached_restore_resources(tx)
@@ -1649,3 +2257,1109 @@ class HostPrefixL2Manager:
                     self.store.finish_write_slot(slab_slot, gen, success=False)
                     self.store.release_ring_slot(ring_slot)
                     self.spills_dropped += 1
+
+    # ------------------------------------------------------------------
+    # CP-Safe Lockstep Collective Protocol (Phase 1 PROGRESS + Phase 2 ADMIT)
+    # ------------------------------------------------------------------
+
+    def _alloc_txid(self) -> int:
+        txid = self._next_txid
+        self._next_txid += 1
+        return txid
+
+    def _cp_bcast_frame(
+        self,
+        *,
+        phase: int,
+        opcode: int,
+        txid: int = 0,
+        chunk_idx: int = 0,
+        count: int = 0,
+        payload: Sequence[int] = (),
+    ) -> np.ndarray:
+        frame = self._cp_frame_buf
+        assert frame is not None and self._cp_collective is not None
+        if self._is_cp_leader:
+            frame.fill(0)
+            frame[0] = _CP_PROTO_VERSION
+            frame[1] = self._cp_tick
+            frame[2] = phase
+            frame[3] = self.store.generation
+            frame[4] = opcode
+            frame[5] = txid
+            frame[6] = chunk_idx
+            frame[7] = count
+            if payload:
+                n = len(payload)
+                if n > _CP_PAYLOAD_LEN:
+                    raise ValueError(f"CP L2 frame payload overflow: {n} > {_CP_PAYLOAD_LEN}")
+                frame[_CP_HEADER_LEN : _CP_HEADER_LEN + n] = payload
+        self._cp_collective.broadcast_int64(frame, src=0, out=frame)
+        if int(frame[0]) != _CP_PROTO_VERSION or int(frame[1]) != self._cp_tick or int(frame[2]) != phase:
+            raise RuntimeError(
+                f"CP L2 frame protocol mismatch on rank {self._cp_rank}: "
+                f"got (v={int(frame[0])}, tick={int(frame[1])}, phase={int(frame[2])}), "
+                f"expected (v={_CP_PROTO_VERSION}, tick={self._cp_tick}, phase={phase})"
+            )
+        return frame
+
+    def _advance_restore_pipelines_cp(self) -> None:
+        for tx in self._inflight_restores:
+            if tx.aborted or tx.local_failed:
+                continue
+            for page in tx.pages:
+                if page.stage == "queued":
+                    ring_slot = self.store.acquire_ring_slot()
+                    if ring_slot is None:
+                        return
+                    try:
+                        fut = self._executor.submit(self._copy_slab_to_ring, page.slab_slot, ring_slot)
+                    except Exception as exc:
+                        self.store.release_ring_slot(ring_slot)
+                        logger.warning("HostPrefixL2 CP restore CPU submit failed on rank %d: %s", self._cp_rank, exc)
+                        tx.local_failed = True
+                        break
+                    page.ring_slot = ring_slot
+                    page.cpu_future = fut
+                    page.stage = "cpu_copy"
+
+    def _poll_aborted_restore_local_cp(self, tx: _InflightRestore) -> bool:
+        """Non-blockingly drain local futures/events/ring slots for an aborted CP restore.
+
+        Does NOT free detached KV/big-page slots or unpin slab slots; those are released in
+        lockstep only once ALL CP ranks report globally DRAINED.
+        Returns True if this rank is fully drained.
+        """
+        still_busy = False
+        for page in tx.pages:
+            if page.stage in ("done", "aborted"):
+                continue
+            if page.stage == "queued":
+                page.stage = "aborted"
+            elif page.stage == "cpu_copy":
+                if page.cpu_future is not None and not page.cpu_future.done():
+                    still_busy = True
+                    continue
+                if page.cpu_future is not None:
+                    try:
+                        page.cpu_future.result()
+                    except Exception:
+                        pass
+                    page.cpu_future = None
+                if page.ring_slot is not None:
+                    self.store.release_ring_slot(page.ring_slot)
+                    page.ring_slot = None
+                page.stage = "aborted"
+            elif page.stage == "h2d_copy":
+                if page.h2d_event is not None:
+                    if not page.h2d_event.query():
+                        still_busy = True
+                        continue
+                    page.h2d_event = None
+                    page.cuda_submitted = False
+                elif page.cuda_submitted and self.use_cuda and self._h2d_stream is not None:
+                    if not self._h2d_stream.query():
+                        still_busy = True
+                        continue
+                    page.cuda_submitted = False
+                if page.ring_slot is not None:
+                    self.store.release_ring_slot(page.ring_slot)
+                    page.ring_slot = None
+                page.stage = "aborted"
+        return not still_busy
+
+    def _advance_local_restores_cp(self, g_infer_context) -> None:
+        if not self._inflight_restores:
+            return
+        overlap_stream = g_infer_context.get_overlap_stream() if self.use_cuda else None
+        for tx in self._inflight_restores:
+            if tx.aborted:
+                self._poll_aborted_restore_local_cp(tx)
+                continue
+            if tx.local_failed:
+                # Drain any already-submitted pages locally while waiting for global abort vote.
+                self._poll_aborted_restore_local_cp(tx)
+                continue
+            for page in tx.pages:
+                if page.stage == "done":
+                    continue
+                if page.stage == "cpu_copy":
+                    if page.cpu_future is not None and page.cpu_future.done():
+                        try:
+                            page.cpu_future.result()
+                        except Exception as exc:
+                            logger.warning("HostPrefixL2 CP restore CPU copy failed on rank %d: %s", self._cp_rank, exc)
+                            page.cpu_future = None
+                            if page.ring_slot is not None:
+                                self.store.release_ring_slot(page.ring_slot)
+                                page.ring_slot = None
+                            page.stage = "aborted"
+                            tx.local_failed = True
+                            break
+                        page.cpu_future = None
+                        # NOTE: In CP mode, slab_slot remains pinned on leader until the entire
+                        # transaction is globally committed or globally drained across all ranks!
+                        if not self._submit_restore_page_h2d(page, overlap_stream):
+                            tx.local_failed = True
+                            break
+                elif page.stage == "h2d_copy":
+                    if page.h2d_event is None or page.h2d_event.query():
+                        if (
+                            page.h2d_event is None
+                            and page.cuda_submitted
+                            and self.use_cuda
+                            and self._h2d_stream is not None
+                        ):
+                            if not self._h2d_stream.query():
+                                continue
+                        page.cuda_submitted = False
+                        try:
+                            if page.ring_slot is not None:
+                                self._copy_ring_bounded_to_pool(page.ring_slot, page.big_page_slot)
+                        except Exception as exc:
+                            logger.warning(
+                                "HostPrefixL2 CP restore bounded copy failed on rank %d: %s", self._cp_rank, exc
+                            )
+                            if page.ring_slot is not None:
+                                self.store.release_ring_slot(page.ring_slot)
+                                page.ring_slot = None
+                            page.h2d_event = None
+                            page.stage = "aborted"
+                            tx.local_failed = True
+                            break
+                        if page.ring_slot is not None:
+                            self.store.release_ring_slot(page.ring_slot)
+                            page.ring_slot = None
+                        page.h2d_event = None
+                        page.stage = "done"
+        self._advance_restore_pipelines_cp()
+
+    def _has_active_waiter_readonly(self, tx: _InflightRestore, g_infer_context) -> bool:
+        req_map = g_infer_context.requests_mapping
+        for rid in tx.waiter_req_ids:
+            req_obj = req_map.get(rid)
+            target_end = tx.waiter_target_end.get(rid, tx.target_end)
+            if not (
+                req_obj is None
+                or req_obj.filter_mark
+                or req_obj.infer_aborted
+                or req_obj.finish_status.is_finished()
+                or getattr(req_obj, "_prefill_started", False)
+                or req_obj.cur_kv_len >= target_end
+            ):
+                return True
+        return False
+
+    def _unpin_tx_slab_slots_leader(self, tx: _InflightRestore) -> None:
+        if not self._is_cp_leader:
+            for p in tx.pages:
+                p.slab_slot = -1
+            return
+        for p in tx.pages:
+            if p.slab_slot >= 0:
+                self.store.unpin_read_slot(p.slab_slot)
+                p.slab_slot = -1
+
+    def _commit_restore_tx_cp(self, tx: _InflightRestore, g_infer_context) -> Tuple[int, int, int]:
+        """Commit a globally-ready CP restore and return ``(ok, added_tokens, dup_digest)``."""
+        added_tokens = 0
+        dup_digest = 0
+        ok = 0
+        try:
+            cur_node = tx.ancestor_node if tx.ancestor_node is not None else self.radix_cache.root_node
+            if cur_node.node_prefix_total_len != tx.start_len:
+                self._free_detached_restore_resources(tx)
+                return 0, 0, 0
+
+            if self.use_cuda and self._h2d_stream is not None:
+                cur_stream = torch.cuda.current_stream()
+                cur_stream.wait_stream(self._h2d_stream)
+                overlap_stream = g_infer_context.get_overlap_stream()
+                if overlap_stream is not None and overlap_stream != cur_stream:
+                    overlap_stream.wait_stream(self._h2d_stream)
+
+            for idx, page in enumerate(tx.pages):
+                p_start = idx * self.big_page_tokens
+                p_end = p_start + self.big_page_tokens
+                page_key = tx.token_ids[p_start:p_end]
+                page_mems = page.kv_mems_cpu
+                page_slot = page.big_page_slot
+                is_dup, child_node = self.radix_cache.insert_single_big_page_child(
+                    parent_node=cur_node,
+                    token_id_key=page_key,
+                    token_mem_index_value=page_mems,
+                    page_hash=page.key[0],
+                    big_page_buffer_idx=page_slot,
+                )
+                page.kv_mems_cpu = None
+                page.big_page_slot = -1
+                if is_dup:
+                    dup_digest = ((dup_digest * 131) + idx + 1) & 0x3FFFFFFFFFFFFFFF
+                    self.att_state_manager.full_att_allocator.free(page_mems)
+                    self.att_state_manager.bounded_att_big_page_allocator.free([page_slot])
+                else:
+                    added_tokens += self.big_page_tokens
+                cur_node = child_node
+
+            g_infer_context.radix_cache_insert_epoch = getattr(g_infer_context, "radix_cache_insert_epoch", 0) + 1
+            self.restores_completed += 1
+            self.restored_tokens_total += added_tokens
+            ok = 1
+            return ok, added_tokens, dup_digest
+        except Exception as exc:
+            logger.warning("HostPrefixL2 CP restore commit failed on rank %d: %s", self._cp_rank, exc)
+            self._suppress_waiters_after_failure(tx)
+            self._free_detached_restore_resources(tx)
+            return 0, added_tokens, dup_digest
+        finally:
+            if tx.ancestor_node is not None:
+                self.radix_cache.dec_node_ref_counter(tx.ancestor_node)
+                tx.ancestor_node = None
+
+    def _is_tx_locally_drained_cp(self, tx: _InflightRestore) -> bool:
+        for p in tx.pages:
+            if p.cpu_future is not None and not p.cpu_future.done():
+                return False
+            if p.h2d_event is not None and not p.h2d_event.query():
+                return False
+            if p.cuda_submitted and p.h2d_event is None and self.use_cuda and self._h2d_stream is not None:
+                if not self._h2d_stream.query():
+                    return False
+            if p.ring_slot is not None:
+                return False
+        return True
+
+    def _poll_transfers_cp(self, g_infer_context) -> int:
+        """Phase 1 (PROGRESS): lockstep restore progress/commit/abort + spill ref release & scan."""
+        assert self._cp_collective is not None
+        self._cp_tick += 1
+        committed_tokens = 0
+
+        # 1. Advance local restore pipelines (non-blocking, no tree/slab-pin mutation).
+        self._advance_local_restores_cp(g_infer_context)
+
+        # 2. Agree on restore TX status across the CP group (exact same TX list order on all ranks).
+        if self._inflight_restores:
+            num_txs = len(self._inflight_restores)
+            global_masks: List[int] = []
+            for base in range(0, num_txs, _CP_FRAME_LEN):
+                chunk = self._inflight_restores[base : base + _CP_FRAME_LEN]
+                local_vec = np.zeros(len(chunk), dtype=np.int64)
+                for i, tx in enumerate(chunk):
+                    mask = 0
+                    if tx.local_failed:
+                        mask |= 1
+                    if not all(p.stage == "done" for p in tx.pages):
+                        mask |= 2
+                    if not self._is_tx_locally_drained_cp(tx):
+                        mask |= 4
+                    if self._is_cp_leader:
+                        if not tx.aborted and not self._has_active_waiter_readonly(tx, g_infer_context):
+                            mask |= 8
+                        if tx.generation != self.store.generation:
+                            mask |= 16
+                    local_vec[i] = mask
+                reduced = self._cp_collective.all_reduce_int64(local_vec, op="bor")
+                global_masks.extend(int(x) for x in reduced.tolist())
+
+            remaining: List[_InflightRestore] = []
+            for tx, gmask in zip(self._inflight_restores, global_masks):
+                if tx.aborted:
+                    if (gmask & 4) == 0:
+                        # ALL CP ranks are drained: free detached resources & unpin slab slots in lockstep.
+                        self._free_detached_restore_resources(tx)
+                        if tx.ancestor_node is not None:
+                            self.radix_cache.dec_node_ref_counter(tx.ancestor_node)
+                            tx.ancestor_node = None
+                        self._unpin_tx_slab_slots_leader(tx)
+                    else:
+                        remaining.append(tx)
+                    continue
+
+                if (gmask & (1 | 8 | 16)) != 0:
+                    if (gmask & 1) != 0:
+                        self._suppress_waiters_after_failure(tx)
+                    tx.aborted = True
+                    for rid in list(tx.waiter_req_ids):
+                        self._waiting_req_ids.pop(rid, None)
+                    tx.waiter_req_ids.clear()
+                    tx.waiter_started_at.clear()
+                    tx.waiter_target_end.clear()
+                    self._poll_aborted_restore_local_cp(tx)
+                    # Wait for next tick's global DRAINED confirmation before unpinning slab slots.
+                    remaining.append(tx)
+                    continue
+
+                if (gmask & 2) == 0:
+                    # ALL CP ranks finished H2D + bounded copy with zero failures -> commit in lockstep!
+                    c_ok, added, dup_digest = self._commit_restore_tx_cp(tx, g_infer_context)
+                    verify = self._cp_collective.all_reduce_int64(
+                        [c_ok, added, dup_digest, -added, -dup_digest], op="min"
+                    )
+                    if (
+                        int(verify[0]) != 1
+                        or int(verify[1]) != -int(verify[3])
+                        or int(verify[2]) != -int(verify[4])
+                    ):
+                        raise RuntimeError(
+                            f"HostPrefixL2 CP restore commit diverged on rank {self._cp_rank} "
+                            f"(txid={tx.txid}, local=({c_ok}, {added}, {dup_digest}), "
+                            f"reduced={verify.tolist()})"
+                        )
+                    self._unpin_tx_slab_slots_leader(tx)
+                    for rid in list(tx.waiter_req_ids):
+                        self._waiting_req_ids.pop(rid, None)
+                    tx.waiter_req_ids.clear()
+                    tx.waiter_started_at.clear()
+                    tx.waiter_target_end.clear()
+                    committed_tokens += added
+                else:
+                    remaining.append(tx)
+
+            self._inflight_restores = remaining
+            if self._inflight_restores:
+                self._advance_restore_pipelines_cp()
+
+        # 3. Spill progress & launch lockstep sync (leader decides, peers mirror radix refcounts).
+        self._sync_spills_cp(g_infer_context)
+        return committed_tokens
+
+    def _leader_prepare_spill_progress_cp(
+        self, g_infer_context
+    ) -> Tuple[List[int], List[_InflightSpill], int, List[Tuple[int, _InflightSpill]]]:
+        """Leader advances local spill futures/events and computes lockstep release & scan decisions."""
+        release_txids: List[int] = []
+        ready_for_cpu_submit: List[_InflightSpill] = []
+        still_inflight: List[_InflightSpill] = []
+
+        for sp in self._inflight_spills:
+            if not sp.hbm_ref_released:
+                if sp.d2h_event is not None:
+                    if not sp.d2h_event.query():
+                        still_inflight.append(sp)
+                        continue
+                    sp.d2h_event = None
+                    sp.cuda_submitted = False
+                elif sp.cuda_submitted and self.use_cuda and self._d2h_stream is not None:
+                    if not self._d2h_stream.query():
+                        still_inflight.append(sp)
+                        continue
+                    sp.cuda_submitted = False
+                if not sp.failed:
+                    try:
+                        for spec in self.layout.bounded_specs:
+                            src = spec.state.big_pages_pool.buffer[sp.node.big_page_buffer_idx]
+                            dst = (
+                                self.store.ring_buffer[sp.ring_slot, spec.byte_start : spec.byte_end]
+                                .view(spec.dtype)
+                                .view(spec.shape)
+                            )
+                            _copy_cpu_tensor(dst, src)
+                    except Exception as exc:
+                        logger.warning("HostPrefixL2 CP spill bounded copy failed: %s", exc)
+                        sp.failed = True
+                release_txids.append(sp.txid)
+                ready_for_cpu_submit.append(sp)
+                still_inflight.append(sp)
+            else:
+                if sp.cpu_future is not None and not sp.cpu_future.done():
+                    still_inflight.append(sp)
+                    continue
+                ok = False
+                if not sp.failed and sp.cpu_future is not None:
+                    try:
+                        sp.cpu_future.result()
+                        ok = True
+                    except Exception as exc:
+                        logger.warning("HostPrefixL2 CP spill CPU copy failed: %s", exc)
+                        ok = False
+                    sp.cpu_future = None
+                self.store.finish_write_slot(sp.slab_slot, sp.generation, success=ok)
+                self.store.release_ring_slot(sp.ring_slot)
+                if ok and sp.generation == self.store.generation:
+                    self.spills_completed += 1
+                else:
+                    self.spills_dropped += 1
+
+        self._inflight_spills = still_inflight
+
+        # Plan new spill launches (only when no active restores and HBM free <= spill_start_free_frac).
+        popped_count = 0
+        launched: List[Tuple[int, _InflightSpill]] = []
+        queue = getattr(self.radix_cache, "_l2_spill_candidates", None)
+        if not self._inflight_restores and queue:
+            free_frac = min(
+                self.att_state_manager.full_att_allocator.can_use_mem_size / self._kv_capacity,
+                self.att_state_manager.bounded_att_big_page_allocator.free_count / self._big_capacity,
+            )
+            if free_frac <= self.config.spill_start_free_frac and self.store.free_ring_slot_count > 0:
+                max_launches_per_frame = min(self.config.max_spills_per_step, (_CP_PAYLOAD_LEN - 1) // 5)
+                for _ in range(self.config.max_spill_scan_per_step):
+                    if not queue or len(launched) >= max_launches_per_frame or not self.store.free_ring_slot_count:
+                        break
+                    pop_offset = popped_count
+                    node = queue.popleft()
+                    popped_count += 1
+                    if node is not None:
+                        node._l2_pending = False
+                    if (
+                        node is None
+                        or node is self.radix_cache.root_node
+                        or node.parent is None
+                        or not node.is_big_page_node()
+                        or node.big_page_buffer_idx is None
+                    ):
+                        continue
+                    key = (int(node.page_hash), int(node.node_prefix_total_len))
+                    if self.store.contains_key(key):
+                        continue
+                    newly_pinned, union_spill_pinned = self._compute_spill_pinned_union_tokens(node)
+                    can_alloc = int(g_infer_context.get_can_alloc_token_num())
+                    if (
+                        union_spill_pinned > self.config.max_spill_pin_tokens
+                        or (can_alloc - newly_pinned) < self.config.spill_headroom_tokens
+                    ):
+                        self.spills_dropped += 1
+                        continue
+                    ring_slot = self.store.acquire_ring_slot()
+                    if ring_slot is None:
+                        self.spills_dropped += 1
+                        break
+                    reserved = self.store.reserve_write_slot(key)
+                    if reserved is None:
+                        self.store.release_ring_slot(ring_slot)
+                        self.spills_dropped += 1
+                        continue
+                    slab_slot, gen = reserved
+                    sp = _InflightSpill(
+                        node=node,
+                        key=key,
+                        slab_slot=slab_slot,
+                        ring_slot=ring_slot,
+                        generation=gen,
+                        d2h_event=None,
+                        newly_pinned_tokens=newly_pinned,
+                        txid=self._alloc_txid(),
+                    )
+                    launched.append((pop_offset, sp))
+
+        return release_txids, ready_for_cpu_submit, popped_count, launched
+
+    def _leader_finish_spill_actions_cp(
+        self,
+        ready_for_cpu_submit: List[_InflightSpill],
+        launched: List[Tuple[int, _InflightSpill]],
+        g_infer_context,
+    ) -> None:
+        # 1. Release HBM refs on leader & submit ring->slab copies for completed D2H spills.
+        if ready_for_cpu_submit:
+            finished_failed_txids: Set[int] = set()
+            for sp in ready_for_cpu_submit:
+                self.radix_cache.dec_node_ref_counter(sp.node)
+                sp.hbm_ref_released = True
+                if sp.failed or sp.generation != self.store.generation:
+                    self.store.finish_write_slot(sp.slab_slot, sp.generation, success=False)
+                    self.store.release_ring_slot(sp.ring_slot)
+                    self.spills_dropped += 1
+                    finished_failed_txids.add(sp.txid)
+                    continue
+                try:
+                    sp.cpu_future = self._executor.submit(self._copy_ring_to_slab, sp.ring_slot, sp.slab_slot)
+                except Exception as exc:
+                    logger.warning("HostPrefixL2 CP spill CPU submit failed: %s", exc)
+                    sp.failed = True
+                    self.store.finish_write_slot(sp.slab_slot, sp.generation, success=False)
+                    self.store.release_ring_slot(sp.ring_slot)
+                    self.spills_dropped += 1
+                    finished_failed_txids.add(sp.txid)
+            if finished_failed_txids:
+                self._inflight_spills = [s for s in self._inflight_spills if s.txid not in finished_failed_txids]
+
+        # 2. Pin newly launched spills on leader & submit GPU D2H.
+        if launched:
+            overlap_stream = g_infer_context.get_overlap_stream() if self.use_cuda else None
+            for _pop_offset, sp in launched:
+                self.radix_cache.add_node_ref_counter(sp.node)
+                self._inflight_spills.append(sp)
+                try:
+                    if self.use_cuda and self._d2h_stream is not None:
+                        cur_stream = torch.cuda.current_stream()
+                        with torch.cuda.stream(self._d2h_stream):
+                            self._d2h_stream.wait_stream(cur_stream)
+                            if overlap_stream is not None and overlap_stream != cur_stream:
+                                self._d2h_stream.wait_stream(overlap_stream)
+                            sp.cuda_submitted = True
+                            tok_idx = self._stage_indices(sp.ring_slot, sp.node.token_mem_index_value)
+                            for state, layout in self.layout.full_layouts:
+                                state.write_to_cpu(
+                                    token_indices=tok_idx,
+                                    cpu_page_buffers=self.store.ring_buffer,
+                                    cpu_page_indices=[sp.ring_slot],
+                                    layout=layout,
+                                )
+                            d2h_event = torch.cuda.Event()
+                            d2h_event.record(self._d2h_stream)
+                            sp.d2h_event = d2h_event
+                    else:
+                        for state, layout in self.layout.full_layouts:
+                            state.write_to_cpu(
+                                token_indices=sp.node.token_mem_index_value,
+                                cpu_page_buffers=self.store.ring_buffer,
+                                cpu_page_indices=[sp.ring_slot],
+                                layout=layout,
+                            )
+                except Exception as exc:
+                    # Keep sp in _inflight_spills with sp.failed=True so the NEXT PROGRESS tick
+                    # releases HBM ref in lockstep across ALL CP ranks via _OP_SPILL_RELEASE!
+                    logger.warning("HostPrefixL2 CP spill D2H submit failed: %s", exc)
+                    sp.failed = True
+                    if sp.cuda_submitted and self._d2h_stream is not None:
+                        try:
+                            d2h_event = torch.cuda.Event()
+                            d2h_event.record(self._d2h_stream)
+                            sp.d2h_event = d2h_event
+                        except Exception:
+                            sp.d2h_event = None
+
+    def _sync_spills_cp(self, g_infer_context) -> None:
+        if self._is_cp_leader:
+            release_txids, ready_for_cpu_submit, popped_count, launched = self._leader_prepare_spill_progress_cp(
+                g_infer_context
+            )
+            for base in range(0, len(release_txids), _CP_PAYLOAD_LEN):
+                chunk = release_txids[base : base + _CP_PAYLOAD_LEN]
+                self._cp_bcast_frame(
+                    phase=_CP_PHASE_PROGRESS,
+                    opcode=_OP_SPILL_RELEASE,
+                    count=len(chunk),
+                    payload=chunk,
+                )
+            if popped_count > 0:
+                payload = [popped_count]
+                for pop_offset, sp in launched:
+                    h_lo, h_hi = _hash_to_i64_pair(sp.key[0])
+                    payload.extend([pop_offset, sp.txid, h_lo, h_hi, sp.key[1]])
+                self._cp_bcast_frame(
+                    phase=_CP_PHASE_PROGRESS,
+                    opcode=_OP_SPILL_SCAN,
+                    count=len(launched),
+                    payload=payload,
+                )
+            self._cp_bcast_frame(phase=_CP_PHASE_PROGRESS, opcode=_OP_END)
+            self._leader_finish_spill_actions_cp(ready_for_cpu_submit, launched, g_infer_context)
+            return
+
+        # Followers replay leader's exact spill refcount releases & FIFO pops/pins.
+        queue = getattr(self.radix_cache, "_l2_spill_candidates", None)
+        while True:
+            frame = self._cp_bcast_frame(phase=_CP_PHASE_PROGRESS, opcode=_OP_END)
+            op = int(frame[4])
+            count = int(frame[7])
+            if op == _OP_END:
+                break
+            if op == _OP_SPILL_RELEASE:
+                for i in range(count):
+                    txid = int(frame[_CP_HEADER_LEN + i])
+                    pin = self._cp_peer_spill_pins.pop(txid, None)
+                    if pin is None:
+                        raise RuntimeError(
+                            f"HostPrefixL2 CP follower rank {self._cp_rank} missing spill pin txid={txid}"
+                        )
+                    self.radix_cache.dec_node_ref_counter(pin.node)
+            elif op == _OP_SPILL_SCAN:
+                popped_count = int(frame[_CP_HEADER_LEN])
+                if queue is None or len(queue) < popped_count:
+                    raise RuntimeError(
+                        f"HostPrefixL2 CP follower rank {self._cp_rank} spill FIFO underflow "
+                        f"(need {popped_count}, have {0 if queue is None else len(queue)})"
+                    )
+                popped_nodes = []
+                for _ in range(popped_count):
+                    node = queue.popleft()
+                    if node is not None:
+                        node._l2_pending = False
+                    popped_nodes.append(node)
+                for i in range(count):
+                    off = _CP_HEADER_LEN + 1 + i * 5
+                    pop_idx = int(frame[off])
+                    txid = int(frame[off + 1])
+                    h_val = _i64_pair_to_hash(int(frame[off + 2]), int(frame[off + 3]))
+                    prefix_len = int(frame[off + 4])
+                    node = popped_nodes[pop_idx] if 0 <= pop_idx < len(popped_nodes) else None
+                    if (
+                        node is None
+                        or node is self.radix_cache.root_node
+                        or node.parent is None
+                        or not node.is_big_page_node()
+                        or int(node.page_hash) != h_val
+                        or int(node.node_prefix_total_len) != prefix_len
+                    ):
+                        raise RuntimeError(
+                            f"HostPrefixL2 CP follower rank {self._cp_rank} spill candidate diverged "
+                            f"(txid={txid}, expected prefix_len={prefix_len})"
+                        )
+                    self.radix_cache.add_node_ref_counter(node)
+                    self._cp_peer_spill_pins[txid] = _CpPeerSpillPin(txid=txid, node=node)
+            else:
+                raise RuntimeError(f"HostPrefixL2 CP unexpected PROGRESS opcode {op}")
+
+    def _leader_plan_admit_cp(
+        self, ready_reqs: list, g_infer_context, leased_req_indices
+    ) -> Tuple[List[Tuple[int, int, int]], List[Tuple[int, int, int]], List[Tuple[int, int, int, int, List[Tuple[int, int, int]]]]]:
+        """Leader evaluates timeouts, dead waiters, coalescing joins, and new restore proposals."""
+        now = time.monotonic()
+        drops: List[Tuple[int, int, int]] = []  # (req_id, target_end, is_timeout)
+        req_map = g_infer_context.requests_mapping
+
+        for rid, tx in list(self._waiting_req_ids.items()):
+            target_end = tx.waiter_target_end.get(rid, tx.target_end)
+            started_at = tx.waiter_started_at.get(rid, now)
+            req_obj = req_map.get(rid)
+            if (now - started_at) >= self.config.max_restore_wait_s:
+                drops.append((rid, target_end, 1))
+            elif (
+                req_obj is None
+                or req_obj.filter_mark
+                or req_obj.infer_aborted
+                or req_obj.finish_status.is_finished()
+                or getattr(req_obj, "_prefill_started", False)
+                or req_obj.cur_kv_len >= target_end
+            ):
+                drops.append((rid, target_end, 0))
+
+        dropped_rids = {d[0] for d in drops}
+        dropped_timeout_targets: Dict[int, int] = dict(self._timed_out_req_targets)
+        for rid, target_end, is_timeout in drops:
+            if is_timeout:
+                dropped_timeout_targets[rid] = max(dropped_timeout_targets.get(rid, 0), target_end)
+
+        joins: List[Tuple[int, int, int]] = []  # (txid, req_id, waiter_target)
+        starts: List[Tuple[int, int, int, int, List[Tuple[int, int, int]]]] = []
+        # Each start: (txid, req_id, start_len, generation, [(page_hash, prefix_end, slab_slot), ...])
+
+        if (self.store.has_ready_entries() or self._inflight_restores) and ready_reqs:
+            min_tokens = self.config.min_tokens
+            probes = 0
+            max_probes = 32
+            count = len(ready_reqs)
+            max_total_scan = min(count, 512)
+            offset = self._restore_scan_offset % count
+            last_idx = offset
+            joined_rids: Set[int] = set()
+            for step in range(max_total_scan):
+                idx = (offset + step) % count
+                last_idx = (idx + 1) % count
+                req = ready_reqs[idx]
+                if req.shm_req.input_len < min_tokens:
+                    continue
+                if (req.req_id in self._waiting_req_ids and req.req_id not in dropped_rids) or req.req_id in joined_rids:
+                    continue
+                if not self._is_restore_eligible(req, leased_req_indices):
+                    continue
+                allow_launch = (
+                    len(starts) < self.config.max_restores_per_step
+                    and (len(self._inflight_restores) + len(starts)) < self.store.ring_slots
+                )
+                if not allow_launch and not self._inflight_restores:
+                    break
+                probes += 1
+
+                start_len = req.cur_kv_len
+                hybrid_cache_len = req.hybrid_cache_len or 0
+                max_len = min(req.shm_req.input_len - 1, hybrid_cache_len) // self.big_page_tokens * self.big_page_tokens
+                if max_len <= start_len:
+                    continue
+                all_hashes = req.shm_req.hybrid_token_hash_list.get_all()
+                max_len = min(max_len, (len(all_hashes) // self.big_page_num) * self.big_page_tokens)
+                if max_len <= start_len:
+                    continue
+                timed_out_target = dropped_timeout_targets.get(req.req_id, 0)
+                if timed_out_target >= max_len:
+                    continue
+
+                probe_keys: List[Tuple[int, int]] = []
+                for page_end in range(start_len + self.big_page_tokens, max_len + 1, self.big_page_tokens):
+                    blk_idx = page_end // self.hash_page_size - 1
+                    probe_keys.append((int(all_hashes[blk_idx]), page_end))
+                    if len(probe_keys) >= self.config.max_pages_per_restore:
+                        break
+                if not probe_keys:
+                    continue
+                base_node = req.shared_kv_node if req.shared_kv_node is not None else self.radix_cache.root_node
+                if probe_keys[0][0] in base_node.children:
+                    continue
+
+                # Coalesce onto an active restore if shared missing prefix qualifies.
+                first_key = probe_keys[0]
+                coalesced = False
+                for existing_tx in self._inflight_restores:
+                    if (
+                        not existing_tx.aborted
+                        and existing_tx.generation == self.store.generation
+                        and first_key in existing_tx.restoring_keys
+                    ):
+                        off = next((i for i, p in enumerate(existing_tx.pages) if p.key == first_key), None)
+                        if off is None:
+                            continue
+                        shared_pages = 0
+                        while (
+                            shared_pages < len(probe_keys)
+                            and (off + shared_pages) < len(existing_tx.pages)
+                            and probe_keys[shared_pages] == existing_tx.pages[off + shared_pages].key
+                        ):
+                            shared_pages += 1
+                        shared_tokens = shared_pages * self.big_page_tokens
+                        if shared_tokens < self.config.min_restore_tokens:
+                            continue
+                        if shared_pages < len(probe_keys) and (shared_pages * 2) < len(existing_tx.pages):
+                            continue
+                        waiter_target = start_len + shared_tokens
+                        if timed_out_target >= waiter_target:
+                            coalesced = True
+                            break
+                        joins.append((existing_tx.txid, req.req_id, waiter_target))
+                        joined_rids.add(req.req_id)
+                        coalesced = True
+                        break
+                if coalesced:
+                    if probes >= max_probes:
+                        break
+                    continue
+
+                if allow_launch:
+                    pinned = self.store.lookup_and_pin_prefix(probe_keys)
+                    if pinned:
+                        can_alloc = max(
+                            0, int(g_infer_context.get_can_alloc_token_num()) - self.config.restore_headroom_tokens
+                        )
+                        take_pages = min(len(pinned), can_alloc // self.big_page_tokens)
+                        prospective_target = start_len + take_pages * self.big_page_tokens
+                        if (
+                            take_pages > 0
+                            and take_pages * self.big_page_tokens >= self.config.min_restore_tokens
+                            and timed_out_target < prospective_target
+                        ):
+                            for _, slot_id, _ in pinned[take_pages:]:
+                                self.store.unpin_read_slot(slot_id)
+                            pinned = pinned[:take_pages]
+                            gen = pinned[0][2]
+                            page_specs = [(k[0], k[1], slot_id) for k, slot_id, _ in pinned]
+                            starts.append((self._alloc_txid(), req.req_id, start_len, gen, page_specs))
+                            joined_rids.add(req.req_id)
+                        else:
+                            for _, slot_id, _ in pinned:
+                                self.store.unpin_read_slot(slot_id)
+
+                if probes >= max_probes:
+                    break
+            self._restore_scan_offset = last_idx
+
+        return drops, joins, starts
+
+    def _apply_cp_drop_waiter(self, req_id: int, target_end: int, is_timeout: bool) -> None:
+        if is_timeout:
+            prev = self._timed_out_req_targets.get(req_id, 0)
+            self._timed_out_req_targets[req_id] = max(prev, target_end)
+        tx = self._waiting_req_ids.pop(req_id, None)
+        if tx is not None:
+            tx.waiter_req_ids.discard(req_id)
+            tx.waiter_started_at.pop(req_id, None)
+            tx.waiter_target_end.pop(req_id, None)
+
+    def _apply_cp_join(self, txid: int, req_id: int, waiter_target: int, now: float) -> None:
+        tx = next((t for t in self._inflight_restores if t.txid == txid), None)
+        if tx is None:
+            raise RuntimeError(f"HostPrefixL2 CP rank {self._cp_rank} missing restore txid={txid} for JOIN")
+        tx.waiter_req_ids.add(req_id)
+        tx.waiter_started_at[req_id] = now
+        tx.waiter_target_end[req_id] = waiter_target
+        self._waiting_req_ids[req_id] = tx
+
+    def _execute_cp_start_proposal(
+        self,
+        *,
+        txid: int,
+        req_id: int,
+        start_len: int,
+        generation: int,
+        page_specs: List[Tuple[int, int, int]],
+        g_infer_context,
+        leased_req_indices,
+        now: float,
+    ) -> bool:
+        """Execute a lockstep pre-mutation vote -> eviction -> pre-alloc vote -> alloc for CP START."""
+        assert self._cp_collective is not None
+        big_alloc = self.att_state_manager.bounded_att_big_page_allocator
+        take_pages = len(page_specs)
+
+        # 1. Pre-mutation local validation (ZERO tree or allocator mutation yet).
+        req = g_infer_context.requests_mapping.get(req_id)
+        max_pages_local = 0
+        if req is not None and big_alloc is not None and take_pages > 0 and self._is_restore_eligible(req, leased_req_indices):
+            if req.cur_kv_len == start_len:
+                end_len = start_len + take_pages * self.big_page_tokens
+                all_hashes = req.shm_req.hybrid_token_hash_list.get_all()
+                base_node = req.shared_kv_node if req.shared_kv_node is not None else self.radix_cache.root_node
+                if (
+                    req.shm_req.input_len > end_len
+                    and base_node.node_prefix_total_len == start_len
+                    and page_specs[0][0] not in base_node.children
+                    and len(all_hashes) >= (end_len // self.hash_page_size)
+                ):
+                    hashes_match = True
+                    for page_hash, prefix_end, _slot in page_specs:
+                        blk_idx = prefix_end // self.hash_page_size - 1
+                        if int(all_hashes[blk_idx]) != page_hash:
+                            hashes_match = False
+                            break
+                    if hashes_match:
+                        can_alloc = max(
+                            0, int(g_infer_context.get_can_alloc_token_num()) - self.config.restore_headroom_tokens
+                        )
+                        max_pages_local = min(take_pages, can_alloc // self.big_page_tokens)
+
+        agreed_cap = int(self._cp_collective.all_reduce_int64([max_pages_local], op="min")[0])
+        if agreed_cap <= 0 or agreed_cap * self.big_page_tokens < self.config.min_restore_tokens:
+            # Nobody mutated anything -> leader unpins all slab slots cleanly.
+            if self._is_cp_leader:
+                for _, _, slot_id in page_specs:
+                    self.store.unpin_read_slot(slot_id)
+            return False
+
+        # 2. Deterministic lockstep eviction on ALL CP ranks for agreed_cap pages.
+        self.radix_cache.free_radix_cache_to_get_enough_token(agreed_cap * self.big_page_tokens)
+        if big_alloc.free_count < agreed_cap:
+            self.radix_cache.free_radix_cache_for_big_pages(agreed_cap)
+        avail_kv_pages = int(self.att_state_manager.full_att_allocator.can_use_mem_size) // self.big_page_tokens
+        avail_local = min(agreed_cap, avail_kv_pages, int(big_alloc.free_count))
+
+        # 3. Pre-alloc vote BEFORE calling alloc() so free-list order can NEVER diverge on partial alloc!
+        agreed_pages = int(self._cp_collective.all_reduce_int64([avail_local], op="min")[0])
+        if agreed_pages <= 0 or agreed_pages * self.big_page_tokens < self.config.min_restore_tokens:
+            if self._is_cp_leader:
+                for _, _, slot_id in page_specs:
+                    self.store.unpin_read_slot(slot_id)
+            return False
+
+        if self._is_cp_leader:
+            for _, _, slot_id in page_specs[agreed_pages:]:
+                self.store.unpin_read_slot(slot_id)
+        active_specs = page_specs[:agreed_pages]
+
+        # 4. Lockstep allocation + ancestor pin + post-alloc agreement verification.
+        local_alloc_ok = 0
+        kv_alloc = None
+        big_slots = None
+        ancestor_node = None
+        try:
+            target_end = start_len + agreed_pages * self.big_page_tokens
+            need_kv_tokens = agreed_pages * self.big_page_tokens
+            kv_alloc = self.att_state_manager.full_att_allocator.alloc(need_kv_tokens)
+            big_slots = big_alloc.alloc(agreed_pages) if kv_alloc is not None else None
+            if kv_alloc is not None and big_slots is not None:
+                ancestor_node = req.shared_kv_node
+                if ancestor_node is not None:
+                    self.radix_cache.add_node_ref_counter(ancestor_node)
+                token_ids = torch.tensor(
+                    req.shm_req.shm_prompt_ids.arr[start_len:target_end], dtype=torch.int64, device="cpu"
+                )
+                pages: List[_RestorePageState] = []
+                for idx, ((page_hash, prefix_end, slot_id), big_slot) in enumerate(zip(active_specs, big_slots)):
+                    p_start = idx * self.big_page_tokens
+                    p_end = p_start + self.big_page_tokens
+                    pages.append(
+                        _RestorePageState(
+                            key=(page_hash, prefix_end),
+                            prefix_end=prefix_end,
+                            slab_slot=slot_id,
+                            kv_mems_cpu=kv_alloc[p_start:p_end].clone(),
+                            big_page_slot=int(big_slot),
+                        )
+                    )
+                tx = _InflightRestore(
+                    waiter_req_ids={req.req_id},
+                    waiter_started_at={req.req_id: now},
+                    waiter_target_end={req.req_id: target_end},
+                    restoring_keys=frozenset(p.key for p in pages),
+                    generation=generation,
+                    start_len=start_len,
+                    target_end=target_end,
+                    ancestor_node=ancestor_node,
+                    token_ids=token_ids,
+                    pages=pages,
+                    txid=txid,
+                )
+                self._inflight_restores.append(tx)
+                self._waiting_req_ids[req.req_id] = tx
+                local_alloc_ok = 1
+        except Exception as exc:
+            logger.warning("HostPrefixL2 CP alloc failed on rank %d (txid=%d): %s", self._cp_rank, txid, exc)
+
+        alloc_ok = int(self._cp_collective.all_reduce_int64([local_alloc_ok], op="min")[0])
+        if alloc_ok != 1:
+            raise RuntimeError(
+                f"HostPrefixL2 CP post-eviction allocation diverged on rank {self._cp_rank} "
+                f"(txid={txid}, local_alloc_ok={local_alloc_ok})"
+            )
+        return True
+
+    def _maybe_start_restores_cp(self, ready_reqs: list, g_infer_context, leased_req_indices) -> int:
+        """Phase 2 (ADMIT): unconditional lockstep timeouts, waiter drops, joins, and restore launches."""
+        assert self._cp_collective is not None
+        now = time.monotonic()
+        started = 0
+
+        if self._is_cp_leader:
+            drops, joins, starts = self._leader_plan_admit_cp(ready_reqs, g_infer_context, leased_req_indices)
+
+            # 1. Broadcast waiter drops / timeouts (up to 18 per frame: 3 int64s each).
+            max_drops = _CP_PAYLOAD_LEN // 3
+            for base in range(0, len(drops), max_drops):
+                chunk = drops[base : base + max_drops]
+                payload: List[int] = []
+                for rid, target_end, is_timeout in chunk:
+                    payload.extend([rid, target_end, is_timeout])
+                self._cp_bcast_frame(
+                    phase=_CP_PHASE_ADMIT,
+                    opcode=_OP_DROP_WAITER,
+                    count=len(chunk),
+                    payload=payload,
+                )
+                for rid, target_end, is_timeout in chunk:
+                    self._apply_cp_drop_waiter(rid, target_end, bool(is_timeout))
+
+            # 2. Broadcast coalescing joins (up to 18 per frame: 3 int64s each).
+            max_joins = _CP_PAYLOAD_LEN // 3
+            for base in range(0, len(joins), max_joins):
+                chunk = joins[base : base + max_joins]
+                payload = []
+                for txid, rid, waiter_target in chunk:
+                    payload.extend([txid, rid, waiter_target])
+                self._cp_bcast_frame(
+                    phase=_CP_PHASE_ADMIT,
+                    opcode=_OP_JOIN,
+                    count=len(chunk),
+                    payload=payload,
+                )
+                for txid, rid, waiter_target in chunk:
+                    self._apply_cp_join(txid, rid, waiter_target, now)
+
+            # 3. Broadcast new restore proposals (header + continuation frames) & execute lockstep vote.
+            first_cap = (_CP_PAYLOAD_LEN - 4) // 3  # 17 pages in header frame
+            cont_cap = _CP_PAYLOAD_LEN // 3  # 18 pages per continuation frame
+            for txid, req_id, start_len, gen, page_specs in starts:
+                total_pages = len(page_specs)
+                head_specs = page_specs[:first_cap]
+                payload = [req_id, start_len, total_pages, gen]
+                for page_hash, _prefix_end, slot_id in head_specs:
+                    h_lo, h_hi = _hash_to_i64_pair(page_hash)
+                    payload.extend([h_lo, h_hi, slot_id])
+                self._cp_bcast_frame(
+                    phase=_CP_PHASE_ADMIT,
+                    opcode=_OP_START,
+                    txid=txid,
+                    chunk_idx=0,
+                    count=len(head_specs),
+                    payload=payload,
+                )
+                chunk_idx = 1
+                pos = len(head_specs)
+                while pos < total_pages:
+                    sub = page_specs[pos : pos + cont_cap]
+                    cpay: List[int] = []
+                    for page_hash, _prefix_end, slot_id in sub:
+                        h_lo, h_hi = _hash_to_i64_pair(page_hash)
+                        cpay.extend([h_lo, h_hi, slot_id])
+                    self._cp_bcast_frame(
+                        phase=_CP_PHASE_ADMIT,
+                        opcode=_OP_START_CONT,
+                        txid=txid,
+                        chunk_idx=chunk_idx,
+                        count=len(sub),
+                        payload=cpay,
+                    )
+                    pos += len(sub)
+                    chunk_idx += 1
+
+                if self._execute_cp_start_proposal(
+                    txid=txid,
+                    req_id=req_id,
+                    start_len=start_len,
+                    generation=gen,
+                    page_specs=page_specs,
+                    g_infer_context=g_infer_context,
+                    leased_req_indices=leased_req_indices,
+                    now=now,
+                ):
+                    started += 1
+
+            self._cp_bcast_frame(phase=_CP_PHASE_ADMIT, opcode=_OP_END)
+            if started > 0:
+                self._advance_restore_pipelines_cp()
+            return started
+
+        # Followers receive and execute leader's ADMIT frames in exact order.
+        while True:
+            frame = self._cp_bcast_frame(phase=_CP_PHASE_ADMIT, opcode=_OP_END)
+            op = int(frame[4])
+            count = int(frame[7])
+            if op == _OP_END:
+                break
+            if op == _OP_DROP_WAITER:
+                for i in range(count):
+                    off = _CP_HEADER_LEN + i * 3
+                    self._apply_cp_drop_waiter(int(frame[off]), int(frame[off + 1]), bool(frame[off + 2]))
+            elif op == _OP_JOIN:
+                for i in range(count):
+                    off = _CP_HEADER_LEN + i * 3
+                    self._apply_cp_join(int(frame[off]), int(frame[off + 1]), int(frame[off + 2]), now)
+            elif op == _OP_START:
+                txid = int(frame[5])
+                req_id = int(frame[_CP_HEADER_LEN])
+                start_len = int(frame[_CP_HEADER_LEN + 1])
+                total_pages = int(frame[_CP_HEADER_LEN + 2])
+                gen = int(frame[_CP_HEADER_LEN + 3])
+                page_specs: List[Tuple[int, int, int]] = []
+                for i in range(count):
+                    off = _CP_HEADER_LEN + 4 + i * 3
+                    h_val = _i64_pair_to_hash(int(frame[off]), int(frame[off + 1]))
+                    slot_id = int(frame[off + 2])
+                    prefix_end = start_len + (len(page_specs) + 1) * self.big_page_tokens
+                    page_specs.append((h_val, prefix_end, slot_id))
+                expected_chunk = 1
+                while len(page_specs) < total_pages:
+                    cframe = self._cp_bcast_frame(phase=_CP_PHASE_ADMIT, opcode=_OP_END)
+                    if (
+                        int(cframe[4]) != _OP_START_CONT
+                        or int(cframe[5]) != txid
+                        or int(cframe[6]) != expected_chunk
+                    ):
+                        raise RuntimeError(
+                            f"HostPrefixL2 CP follower rank {self._cp_rank} expected START_CONT "
+                            f"(txid={txid}, chunk={expected_chunk})"
+                        )
+                    ccount = int(cframe[7])
+                    for i in range(ccount):
+                        off = _CP_HEADER_LEN + i * 3
+                        h_val = _i64_pair_to_hash(int(cframe[off]), int(cframe[off + 1]))
+                        slot_id = int(cframe[off + 2])
+                        prefix_end = start_len + (len(page_specs) + 1) * self.big_page_tokens
+                        page_specs.append((h_val, prefix_end, slot_id))
+                    expected_chunk += 1
+                if self._execute_cp_start_proposal(
+                    txid=txid,
+                    req_id=req_id,
+                    start_len=start_len,
+                    generation=gen,
+                    page_specs=page_specs,
+                    g_infer_context=g_infer_context,
+                    leased_req_indices=leased_req_indices,
+                    now=now,
+                ):
+                    started += 1
+            else:
+                raise RuntimeError(f"HostPrefixL2 CP unexpected ADMIT opcode {op}")
+
+        if started > 0:
+            self._advance_restore_pipelines_cp()
+        return started
