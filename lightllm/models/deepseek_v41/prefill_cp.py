@@ -43,7 +43,15 @@ def is_prefill_cp_requested(args=None) -> bool:
 
 def is_deepseek_v41_prefill_cp_enabled(args=None, dp_world_size: Optional[int] = None) -> bool:
     """Return True when DeepSeek-V4.1 prefill CP is active on this process."""
+    if args is None:
+        try:
+            args = get_env_start_args()
+        except Exception:
+            args = None
     if not is_prefill_cp_requested(args):
+        return False
+    run_mode = getattr(args, "run_mode", None) if args is not None else None
+    if run_mode is not None and run_mode != "prefill":
         return False
     if dp_world_size is None:
         try:

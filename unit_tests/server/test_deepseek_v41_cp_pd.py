@@ -501,3 +501,32 @@ def test_resource_io_rejects_mismatched_peer_wire_offsets():
         )
     }
     assert not _is_rank0_replicated_write_layout([r0, swapped_peer])
+
+
+def test_prefill_trans_local_replica_rank_gated_on_cp_enabled():
+    """P1 regression: CP-OFF TP8 must return None (preserve legacy rank-0 transfer; no stale peer KV)."""
+    from lightllm.server.router.model_infer.mode_backend.pd.prefill_node_impl.prefill_trans_process import (
+        _PrefillTransModule,
+    )
+
+    proc = _PrefillTransModule.__new__(_PrefillTransModule)
+    proc.dp_world_size = 8
+    proc.device_id = 5
+
+    # CP OFF (legacy TP8): must always return None
+    proc.args = SimpleNamespace(enable_prefill_cp=False, run_mode="prefill")
+    assert proc._get_local_replica_rank(0) is None
+
+    # CP ON (CP8): returns local replica rank within owning group
+    proc.args = SimpleNamespace(enable_prefill_cp=True, run_mode="prefill")
+    assert proc._get_local_replica_rank(0) == 5
+
+    # DP2xCP4: group 0 -> devices 0..3, group 1 -> devices 4..7
+    proc.dp_world_size = 4
+    proc.device_id = 6
+    assert proc._get_local_replica_rank(1) == 2
+    assert proc._get_local_replica_rank(0) is None
+
+    # CP ON but non-prefill run_mode: disabled
+    proc.args = SimpleNamespace(enable_prefill_cp=True, run_mode="decode")
+    assert proc._get_local_replica_rank(1) is None

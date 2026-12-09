@@ -199,10 +199,12 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         self.cp_rank_ = self.tp_rank_ if self.enable_prefill_cp else 0
         self.cp_size_ = self.tp_world_size_ if self.enable_prefill_cp else 1
         if cp_requested:
-            if self.is_mtp_draft_model:
-                raise ValueError("DeepSeek-V4.1 prefill CP does not support MTP draft models")
             if getattr(self.args, "run_mode", None) != "prefill":
                 raise ValueError("DeepSeek-V4.1 --enable_prefill_cp requires --run_mode prefill")
+            if not self.is_mtp_draft_model and self.tp_world_size_ <= 1:
+                raise ValueError(
+                    "DeepSeek-V4.1 --enable_prefill_cp requires tp > dp (cp_size = tp // dp > 1)"
+                )
         if self.enable_prefill_cp:
             if not self.args.enable_ep_moe:
                 raise ValueError("DeepSeek-V4.1 prefill CP requires --enable_ep_moe")

@@ -214,8 +214,122 @@ def test_verify_params_guards():
         _run_verify(enable_ep_moe=False)
     with pytest.raises(ValueError, match="return_all_prompt_logics"):
         _run_verify(return_all_prompt_logics=True)
-    with pytest.raises(ValueError, match="MTP draft"):
-        _run_verify(is_mtp_draft_model=True)
+    with pytest.raises(ValueError, match="requires tp > dp"):
+        _run_verify(tp_world_size=1)
+    # DSpark draft model runs normal TP on globally gathered spec_hidden with CP disabled.
+    draft = _run_verify(is_mtp_draft_model=True, tp_world_size=8, tp_rank=3)
+    assert draft.enable_prefill_cp is False
+    assert draft.cp_rank_ == 0
+    assert draft.cp_size_ == 1
+
+
+def test_dspark_draft_keeps_normal_tp_under_prefill_cp(monkeypatch):
+    """P0 regression: --mtp_mode dspark + --enable_prefill_cp must not crash or disable TP in DSpark draft."""
+    from lightllm.models.deepseek_v41.layer_infer.transformer_layer_infer import DeepseekV41TransformerLayerInfer
+    from lightllm.models.deepseek_v41.layer_weights.transformer_layer_weight import DeepseekV41TransformerLayerWeight
+    from lightllm.models.deepseek_v41_dspark.layer_infer.transformer_layer_infer import (
+        DeepseekV41DSparkTransformerLayerInfer,
+    )
+    from lightllm.models.deepseek_v41_dspark.model import DeepseekV41DSparkModel
+    from lightllm.models.deepseek_v41 import prefill_cp as cp_mod
+
+    monkeypatch.setenv("LIGHTLLM_ENABLE_PREFILL_CP", "1")
+    fake_args = SimpleNamespace(
+        enable_prefill_cp=True,
+        run_mode="prefill",
+        enable_ep_moe=True,
+        enable_dp_prefill_balance=False,
+        enable_tpsp_mix_mode=False,
+        enable_prefill_microbatch_overlap=False,
+        enable_decode_microbatch_overlap=False,
+        enable_prefill_cudagraph=False,
+        mtp_mode="dspark",
+        mtp_step=3,
+    )
+    monkeypatch.setattr(cp_mod, "get_env_start_args", lambda: fake_args)
+
+    # 1. DeepseekV41DSparkModel._verify_params() succeeds and disables CP on the draft model.
+    draft_model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
+    draft_model.args = fake_args
+    draft_model.load_way = "HF"
+    draft_model.tp_rank_ = 3
+    draft_model.tp_world_size_ = 8
+    draft_model.return_all_prompt_logics = False
+    draft_model.enable_tpsp_mix_mode = False
+    draft_model.config = {
+        "num_attention_heads": 64,
+        "o_groups": 8,
+        "index_n_heads": 32,
+        "candidate_block_size": 8,
+        "dspark_block_size": 4,
+        "draft_layer_start_id": 40,
+    }
+    draft_model._verify_params()
+    assert draft_model.is_mtp_draft_model is True
+    assert draft_model.enable_prefill_cp is False
+    assert draft_model.cp_rank_ == 0
+    assert draft_model.cp_size_ == 1
+
+    # 2. DeepseekV41DSparkTransformerLayerInfer keeps normal tp_world_size_ (NOT 1).
+    dspark_layer = DeepseekV41DSparkTransformerLayerInfer.__new__(DeepseekV41DSparkTransformerLayerInfer)
+    dspark_layer.tp_world_size_ = 8
+    dspark_layer.network_config_ = {"draft_layer_start_id": 40}
+    assert dspark_layer._get_attn_tp_world_size() == 8
+
+    # 3. Base DeepseekV41TransformerLayerInfer also guards draft_layer_start_id while main model uses CP=1.
+    v41_draft_layer = DeepseekV41TransformerLayerInfer.__new__(DeepseekV41TransformerLayerInfer)
+    v41_draft_layer.tp_world_size_ = 8
+    v41_draft_layer.network_config_ = {"draft_layer_start_id": 40}
+    assert v41_draft_layer._get_attn_tp_world_size() == 8
+
+    v41_main_layer = DeepseekV41TransformerLayerInfer.__new__(DeepseekV41TransformerLayerInfer)
+    v41_main_layer.tp_world_size_ = 8
+    v41_main_layer.network_config_ = {}
+    assert v41_main_layer._get_attn_tp_world_size() == 1
+
+    # 4. DeepseekV41TransformerLayerWeight guards draft_layer_start_id too.
+    v41_draft_w = DeepseekV41TransformerLayerWeight.__new__(DeepseekV41TransformerLayerWeight)
+    v41_draft_w.tp_rank_ = 3
+    v41_draft_w.tp_world_size_ = 8
+    v41_draft_w.network_config_ = {"draft_layer_start_id": 40}
+    assert v41_draft_w._get_attn_tp_params() == (3, 8)
+
+    v41_main_w = DeepseekV41TransformerLayerWeight.__new__(DeepseekV41TransformerLayerWeight)
+    v41_main_w.tp_rank_ = 3
+    v41_main_w.tp_world_size_ = 8
+    v41_main_w.network_config_ = {}
+    assert v41_main_w._get_attn_tp_params() == (0, 1)
+
+
+def test_engram_shm_free_bytes_zero_raises_enospc(monkeypatch):
+    """P2 regression: free_bytes == 0 must raise ENOSPC (only statvfs OSError returns None)."""
+    import errno
+    import os
+    from lightllm.models.deepseek_v41 import engram as engram_mod
+
+    # statvfs OSError -> None
+    def _raise_oserror(_path):
+        raise OSError(errno.ENOENT, "missing")
+
+    monkeypatch.setattr(os, "statvfs", _raise_oserror)
+    assert engram_mod._get_shm_free_bytes("/dev/shm") is None
+
+    # free_bytes == 0 -> _create_weight raises ENOSPC before creating shm
+    monkeypatch.setattr(engram_mod, "_get_shm_free_bytes", lambda _path="/dev/shm": 0)
+    monkeypatch.setattr(engram_mod, "get_dp_size", lambda: 1)
+    monkeypatch.setattr(engram_mod, "get_service_shm_name", lambda name: f"test_zero_free_{name}")
+    monkeypatch.setattr(engram_mod, "_is_engram_numa_local_shm_enabled", lambda: False)
+
+    w = engram_mod.EngramEmbeddingWeight.__new__(engram_mod.EngramEmbeddingWeight)
+    w.weight_prefix = "engram_test_zero"
+    w.tp_rank_ = 0
+    w.tp_world_size_ = 1
+    w._force_shared_shm = True
+    w._shard_row_capacity = 64
+    w.embedding_dim = 128
+    with pytest.raises(OSError) as exc_info:
+        w._create_weight()
+    assert exc_info.value.errno == errno.ENOSPC
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for V4.1 Triton kernels")

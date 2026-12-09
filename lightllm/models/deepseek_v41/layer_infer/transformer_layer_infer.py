@@ -30,6 +30,8 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         )
 
     def _get_attn_tp_world_size(self) -> int:
+        if "draft_layer_start_id" in self.network_config_:
+            return self.tp_world_size_
         if is_deepseek_v41_prefill_cp_enabled(dp_world_size=self.tp_world_size_):
             return 1
         return self.tp_world_size_

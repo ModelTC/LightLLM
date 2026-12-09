@@ -181,12 +181,12 @@ def _probe_mbind_supported(numa_node: int) -> bool:
         probe.close()
 
 
-def _get_shm_free_bytes(path: str = "/dev/shm") -> int:
+def _get_shm_free_bytes(path: str = "/dev/shm") -> int | None:
     try:
         st = os.statvfs(path)
         return int(st.f_bavail) * int(st.f_frsize)
     except OSError:
-        return 0
+        return None
 
 
 def _build_compressed_token_id_map(tokenizer):
@@ -526,11 +526,11 @@ class EngramEmbeddingWeight(BaseWeightTpl):
             remaining_replicas = max(1, (2 if len(online_nodes) == 2 else 1) - existing_socket_replicas)
             required_bytes = max(min_free_bytes, remaining_replicas * (table_bytes + 2))
             free_bytes = _get_shm_free_bytes("/dev/shm")
-            if free_bytes < required_bytes:
+            if free_bytes is None or free_bytes < required_bytes:
                 logger.warning(
                     "Engram NUMA-local shm skipped for %s: /dev/shm free %.1f GiB < %.1f GiB required",
                     base_name,
-                    free_bytes / (1024 ** 3),
+                    (free_bytes or 0) / (1024 ** 3),
                     required_bytes / (1024 ** 3),
                 )
                 return base_name, None
@@ -564,7 +564,7 @@ class EngramEmbeddingWeight(BaseWeightTpl):
                 target_exists = os.path.exists(f"/dev/shm/{phys_target}")
                 if not target_exists:
                     free_bytes = _get_shm_free_bytes("/dev/shm")
-                    if free_bytes > 0 and free_bytes < table_bytes + 2:
+                    if free_bytes is not None and free_bytes < table_bytes + 2:
                         import errno
 
                         raise OSError(

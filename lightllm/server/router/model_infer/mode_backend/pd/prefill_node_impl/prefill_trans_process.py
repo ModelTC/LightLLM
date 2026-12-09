@@ -192,7 +192,9 @@ class _PrefillTransModule:
         return
 
     def _get_local_replica_rank(self, dp_rank_in_node: int) -> Optional[int]:
-        if self.dp_world_size <= 1:
+        from lightllm.models.deepseek_v41.prefill_cp import is_deepseek_v41_prefill_cp_enabled
+
+        if not is_deepseek_v41_prefill_cp_enabled(self.args, dp_world_size=self.dp_world_size):
             return None
         group_start = dp_rank_in_node * self.dp_world_size
         if group_start <= self.device_id < group_start + self.dp_world_size:

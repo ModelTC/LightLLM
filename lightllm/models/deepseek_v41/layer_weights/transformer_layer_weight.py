@@ -10,6 +10,8 @@ from ..prefill_cp import get_effective_attn_tp, is_deepseek_v41_prefill_cp_enabl
 
 class DeepseekV41TransformerLayerWeight(DeepseekV4TransformerLayerWeight):
     def _get_attn_tp_params(self):
+        if "draft_layer_start_id" in self.network_config_:
+            return self.tp_rank_, self.tp_world_size_
         return get_effective_attn_tp(tp_rank=self.tp_rank_, tp_world_size=self.tp_world_size_)
 
     def _parse_config(self):
