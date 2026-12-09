@@ -29,6 +29,11 @@ def test_should_scope_deepgemm_overlap_sms_policy(monkeypatch):
         enable_prefill_microbatch_overlap=False,
         enable_decode_microbatch_overlap=False,
     )
+    normal_args = SimpleNamespace(
+        run_mode="normal",
+        enable_prefill_microbatch_overlap=False,
+        enable_decode_microbatch_overlap=False,
+    )
     overlap_decode_args = SimpleNamespace(
         run_mode="decode",
         enable_prefill_microbatch_overlap=False,
@@ -42,14 +47,17 @@ def test_should_scope_deepgemm_overlap_sms_policy(monkeypatch):
 
     monkeypatch.delenv("LIGHTLLM_DEEPGEMM_SCOPE_OVERLAP_SMS", raising=False)
     assert _should_scope_deepgemm_overlap_sms(decode_args) is True
-    assert _should_scope_deepgemm_overlap_sms(prefill_args) is False
+    assert _should_scope_deepgemm_overlap_sms(prefill_args) is True
+    assert _should_scope_deepgemm_overlap_sms(normal_args) is False
     assert _should_scope_deepgemm_overlap_sms(overlap_decode_args) is False
     assert _should_scope_deepgemm_overlap_sms(overlap_prefill_args) is False
 
     monkeypatch.setenv("LIGHTLLM_DEEPGEMM_SCOPE_OVERLAP_SMS", "0")
     assert _should_scope_deepgemm_overlap_sms(decode_args) is False
+    assert _should_scope_deepgemm_overlap_sms(prefill_args) is False
 
     monkeypatch.setenv("LIGHTLLM_DEEPGEMM_SCOPE_OVERLAP_SMS", "1")
+    assert _should_scope_deepgemm_overlap_sms(normal_args) is True
     assert _should_scope_deepgemm_overlap_sms(prefill_args) is True
     # Microbatch overlap must still stay globally reserved even if env=1.
     assert _should_scope_deepgemm_overlap_sms(overlap_decode_args) is False

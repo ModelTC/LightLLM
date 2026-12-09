@@ -1,7 +1,10 @@
 from copy import copy
 import dataclasses
+import os
 
 import torch
+import triton
+import triton.language as tl
 
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.triton_kernel.build_c4_indexer_page_table import build_c4_indexer_page_table
@@ -9,6 +12,244 @@ from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import build_sw
 from .triton_kernel.attention import bound_swa_replay, build_decoder_lengths, build_decoder_tail_rows
 
 INDEXER_PREFILL_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
+INDEXER_DECODE_LOGITS_BUDGET_BYTES = 256 * 1024 * 1024
+
+
+def _decode_indexer_group_next_n_enabled() -> bool:
+    raw = os.getenv("LIGHTLLM_DECODE_INDEXER_GROUP_NEXT_N", "1").strip().upper()
+    if raw in ("0", "FALSE", "OFF", "NO"):
+        return False
+    if raw in ("1", "2", "TRUE", "ON", "YES", ""):
+        return True
+    raise ValueError(f"LIGHTLLM_DECODE_INDEXER_GROUP_NEXT_N must be boolean or 2, got {raw!r}")
+
+
+def _resolve_decode_indexer_rows_per_chunk(num_rows: int, capacity: int, next_n: int) -> int:
+    num_rows = max(1, int(num_rows))
+    raw = os.getenv("LIGHTLLM_DECODE_INDEXER_ROWS_PER_CHUNK", "").strip()
+    if raw:
+        val = int(raw)
+        if val <= 0:
+            return num_rows
+        return min(num_rows, val)
+    aligned_capacity = ((max(1, int(capacity)) + 255) // 256) * 256
+    budget_rows = max(1, INDEXER_DECODE_LOGITS_BUDGET_BYTES // (aligned_capacity * 4 * max(1, int(next_n))))
+    return min(num_rows, budget_rows)
+
+
+@triton.jit
+def _pack_decode_next2_groups_kernel(
+    req_idx_ptr,
+    valid_len_ptr,
+    group_req_idx_ptr,
+    group_max_len_ptr,
+    group_context_lens_ptr,
+    gather_indices_ptr,
+    grouped_valid_len_ptr,
+    row_to_grouped_slot_ptr,
+    row_to_global_group_ptr,
+    num_rows,
+    rows_per_chunk,
+    hold_req_id,
+):
+    chunk_id = tl.program_id(0)
+    start = chunk_id * rows_per_chunk
+    chunk_len = tl.minimum(rows_per_chunk, num_rows - start)
+    if chunk_len <= 0:
+        return
+    last_group = chunk_len - 1
+    unused_slot = 2 * chunk_len - 1
+
+    r = 0
+    g = 0
+    while r < chunk_len:
+        req0 = tl.load(req_idx_ptr + start + r)
+        if req0 == hold_req_id:
+            tl.store(row_to_grouped_slot_ptr + start + r, unused_slot)
+            tl.store(row_to_global_group_ptr + start + r, start + last_group)
+            r += 1
+        else:
+            len0 = tl.load(valid_len_ptr + start + r)
+            paired = False
+            len1 = 0
+            if r + 1 < chunk_len:
+                req1 = tl.load(req_idx_ptr + start + r + 1)
+                if req1 == req0:
+                    paired = True
+                    len1 = tl.load(valid_len_ptr + start + r + 1)
+            if paired:
+                max_len = tl.maximum(len0, len1)
+                ctx_len = tl.maximum(max_len, 1)
+                tl.store(group_req_idx_ptr + start + g, req0)
+                tl.store(group_max_len_ptr + start + g, max_len)
+                tl.store(group_context_lens_ptr + (start + g) * 2, ctx_len)
+                tl.store(group_context_lens_ptr + (start + g) * 2 + 1, ctx_len)
+                tl.store(gather_indices_ptr + (start + g) * 2, r)
+                tl.store(gather_indices_ptr + (start + g) * 2 + 1, r + 1)
+                tl.store(grouped_valid_len_ptr + (start + g) * 2, len0)
+                tl.store(grouped_valid_len_ptr + (start + g) * 2 + 1, len1)
+                tl.store(row_to_grouped_slot_ptr + start + r, 2 * g)
+                tl.store(row_to_grouped_slot_ptr + start + r + 1, 2 * g + 1)
+                tl.store(row_to_global_group_ptr + start + r, start + g)
+                tl.store(row_to_global_group_ptr + start + r + 1, start + g)
+                r += 2
+                g += 1
+            else:
+                ctx_len = tl.maximum(len0, 1)
+                tl.store(group_req_idx_ptr + start + g, req0)
+                tl.store(group_max_len_ptr + start + g, len0)
+                tl.store(group_context_lens_ptr + (start + g) * 2, ctx_len)
+                tl.store(group_context_lens_ptr + (start + g) * 2 + 1, ctx_len)
+                tl.store(gather_indices_ptr + (start + g) * 2, r)
+                tl.store(gather_indices_ptr + (start + g) * 2 + 1, r)
+                tl.store(grouped_valid_len_ptr + (start + g) * 2, len0)
+                tl.store(grouped_valid_len_ptr + (start + g) * 2 + 1, 0)
+                tl.store(row_to_grouped_slot_ptr + start + r, 2 * g)
+                tl.store(row_to_global_group_ptr + start + r, start + g)
+                r += 1
+                g += 1
+
+    while g < chunk_len:
+        tl.store(group_req_idx_ptr + start + g, hold_req_id)
+        tl.store(group_max_len_ptr + start + g, 0)
+        # Clamp scheduler context length >= 1 (matching next_n=1) so DeepGEMM's
+        # SM90 paged MQA scheduler never hits an all-zero prefix sum or zero-page task.
+        # Page 0 is always populated with sentinel 0 by build_c4_indexer_page_table,
+        # and grouped_valid_len remains 0 so downstream top-k ignores unused slots.
+        tl.store(group_context_lens_ptr + (start + g) * 2, 1)
+        tl.store(group_context_lens_ptr + (start + g) * 2 + 1, 1)
+        tl.store(gather_indices_ptr + (start + g) * 2, 0)
+        tl.store(gather_indices_ptr + (start + g) * 2 + 1, 0)
+        tl.store(grouped_valid_len_ptr + (start + g) * 2, 0)
+        tl.store(grouped_valid_len_ptr + (start + g) * 2 + 1, 0)
+        g += 1
+
+
+@torch.no_grad()
+def pack_decode_next2_groups(
+    req_idx: torch.Tensor,
+    valid_lengths: torch.Tensor,
+    rows_per_chunk: int,
+    hold_req_id: int,
+):
+    """Pack adjacent decode MTP rows of the same request into static-shape next_n=2 groups per chunk.
+
+    Every chunk of length C produces C group slots (unused tail groups have context_lens=[0, 0]
+    so DeepGEMM skips them with zero KV reads) and 2*C grouped output slots. Fully CUDA-graph safe.
+    """
+    num_rows = int(req_idx.numel())
+    device = req_idx.device
+    group_req_idx = torch.empty((num_rows,), dtype=req_idx.dtype, device=device)
+    group_max_len = torch.empty((num_rows,), dtype=torch.int32, device=device)
+    group_context_lens = torch.empty((num_rows, 2), dtype=torch.int32, device=device)
+    gather_indices = torch.empty((2 * num_rows,), dtype=torch.int64, device=device)
+    grouped_valid_lengths = torch.empty((2 * num_rows,), dtype=torch.int32, device=device)
+    row_to_grouped_slot = torch.empty((num_rows,), dtype=torch.int64, device=device)
+    row_to_global_group = torch.empty((num_rows,), dtype=torch.int32, device=device)
+    if num_rows == 0:
+        return (
+            group_req_idx,
+            group_max_len,
+            group_context_lens,
+            gather_indices,
+            grouped_valid_lengths,
+            row_to_grouped_slot,
+            row_to_global_group,
+        )
+    if not req_idx.is_cuda:
+        req_list = req_idx.tolist()
+        len_list = valid_lengths.tolist()
+        for start in range(0, num_rows, rows_per_chunk):
+            chunk_len = min(rows_per_chunk, num_rows - start)
+            last_group = chunk_len - 1
+            unused_slot = 2 * chunk_len - 1
+            r = 0
+            g = 0
+            while r < chunk_len:
+                req0 = req_list[start + r]
+                if req0 == hold_req_id:
+                    row_to_grouped_slot[start + r] = unused_slot
+                    row_to_global_group[start + r] = start + last_group
+                    r += 1
+                    continue
+                len0 = len_list[start + r]
+                if r + 1 < chunk_len and req_list[start + r + 1] == req0:
+                    len1 = len_list[start + r + 1]
+                    max_len = max(len0, len1)
+                    ctx_len = max(max_len, 1)
+                    group_req_idx[start + g] = req0
+                    group_max_len[start + g] = max_len
+                    group_context_lens[start + g, 0] = ctx_len
+                    group_context_lens[start + g, 1] = ctx_len
+                    gather_indices[2 * (start + g)] = r
+                    gather_indices[2 * (start + g) + 1] = r + 1
+                    grouped_valid_lengths[2 * (start + g)] = len0
+                    grouped_valid_lengths[2 * (start + g) + 1] = len1
+                    row_to_grouped_slot[start + r] = 2 * g
+                    row_to_grouped_slot[start + r + 1] = 2 * g + 1
+                    row_to_global_group[start + r] = start + g
+                    row_to_global_group[start + r + 1] = start + g
+                    r += 2
+                    g += 1
+                else:
+                    ctx_len = max(len0, 1)
+                    group_req_idx[start + g] = req0
+                    group_max_len[start + g] = len0
+                    group_context_lens[start + g, 0] = ctx_len
+                    group_context_lens[start + g, 1] = ctx_len
+                    gather_indices[2 * (start + g)] = r
+                    gather_indices[2 * (start + g) + 1] = r
+                    grouped_valid_lengths[2 * (start + g)] = len0
+                    grouped_valid_lengths[2 * (start + g) + 1] = 0
+                    row_to_grouped_slot[start + r] = 2 * g
+                    row_to_global_group[start + r] = start + g
+                    r += 1
+                    g += 1
+            while g < chunk_len:
+                group_req_idx[start + g] = hold_req_id
+                group_max_len[start + g] = 0
+                group_context_lens[start + g, 0] = 1
+                group_context_lens[start + g, 1] = 1
+                gather_indices[2 * (start + g)] = 0
+                gather_indices[2 * (start + g) + 1] = 0
+                grouped_valid_lengths[2 * (start + g)] = 0
+                grouped_valid_lengths[2 * (start + g) + 1] = 0
+                g += 1
+        return (
+            group_req_idx,
+            group_max_len,
+            group_context_lens,
+            gather_indices,
+            grouped_valid_lengths,
+            row_to_grouped_slot,
+            row_to_global_group,
+        )
+
+    num_chunks = triton.cdiv(num_rows, rows_per_chunk)
+    _pack_decode_next2_groups_kernel[(num_chunks,)](
+        req_idx,
+        valid_lengths,
+        group_req_idx,
+        group_max_len,
+        group_context_lens,
+        gather_indices,
+        grouped_valid_lengths,
+        row_to_grouped_slot,
+        row_to_global_group,
+        num_rows,
+        rows_per_chunk,
+        int(hold_req_id),
+        num_warps=1,
+    )
+    return (
+        group_req_idx,
+        group_max_len,
+        group_context_lens,
+        gather_indices,
+        grouped_valid_lengths,
+        row_to_grouped_slot,
+        row_to_global_group,
+    )
 
 
 def _slice_v41_sparse_selection(selection, rows):
@@ -28,6 +269,12 @@ class PagedIndexerMetadata:
     rows_per_chunk: int
     schedulers: tuple[torch.Tensor, ...]
     page_rows: torch.Tensor | None
+    request_pages: bool = False
+    next_n: int = 1
+    gather_indices: torch.Tensor | None = None
+    grouped_valid_lengths: torch.Tensor | None = None
+    row_to_grouped_slot: torch.Tensor | None = None
+    grouped_page_rows: tuple[torch.Tensor, ...] = ()
 
 
 class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
@@ -40,6 +287,9 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
     decoder_token_indices: object | None = None
     decoder_active_req_indices: torch.Tensor | None = None
     decoder_active_cu_q_lens: torch.Tensor | None = None
+    indexer_b_req_idx: torch.Tensor | None = None
+    indexer_b_seq_len: torch.Tensor | None = None
+    indexer_token_to_batch_idx: torch.Tensor | None = None
 
     def __init__(self):
         super().__init__()
@@ -55,6 +305,9 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         self.decoder_token_indices = None
         self.decoder_active_req_indices = None
         self.decoder_active_cu_q_lens = None
+        self.indexer_b_req_idx = None
+        self.indexer_b_seq_len = None
+        self.indexer_token_to_batch_idx = None
 
     def init_some_extra_state(self, model):
         self.indexer_metadata = None
@@ -67,6 +320,9 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         self.decoder_token_indices = None
         self.decoder_active_req_indices = None
         self.decoder_active_cu_q_lens = None
+        self.indexer_b_req_idx = None
+        self.indexer_b_seq_len = None
+        self.indexer_token_to_batch_idx = None
 
     def init_dummy_decoder_state(self):
         """Build a 1-row HOLD decoder state so empty DP/EP ranks join collectives safely."""
@@ -113,6 +369,9 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         state.c4_indexer_metadata = None
         state.decoder_active_req_indices = None
         state.decoder_active_cu_q_lens = None
+        state.indexer_b_req_idx = None
+        state.indexer_b_seq_len = None
+        state.indexer_token_to_batch_idx = None
         state.v41_sparse_selection = _slice_v41_sparse_selection(self.v41_sparse_selection, rows)
         if self.candidate_block_indices is not None:
             state.candidate_block_indices = self.candidate_block_indices[rows]
@@ -138,9 +397,16 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         state = copy(self)
         state.decoder_active_req_indices = None
         state.decoder_active_cu_q_lens = None
+        state.indexer_b_req_idx = None
+        state.indexer_b_seq_len = None
+        state.indexer_token_to_batch_idx = None
         if self.max_q_seq_len <= window and not has_skipped_reqs:
             rows = slice(None)
         else:
+            if has_skipped_reqs and not any(has_output_cpu):
+                self.decoder_is_dummy = True
+                self.init_dummy_decoder_state()
+                return self.decoder_token_indices
             has_output_mask = (
                 torch.tensor(has_output_cpu, dtype=torch.bool, device=self.b_q_seq_len.device)
                 if has_skipped_reqs
@@ -188,6 +454,28 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             "_dsv4_token_to_batch_idx",
         ):
             setattr(state, name, getattr(self, name)[rows])
+        if has_skipped_reqs and state.decoder_active_req_indices is not None:
+            # Build compact active-request indexer metadata so L20..36 do not size
+            # capacity or gather_indexer_k to skipped long intermediate requests.
+            active_indices = state.decoder_active_req_indices
+            state.indexer_b_req_idx = self.b_req_idx.index_select(0, active_indices)
+            state.indexer_b_seq_len = self.b_seq_len.index_select(0, active_indices)
+            active_map = torch.zeros(
+                (self.b_seq_len.numel(),),
+                dtype=state._dsv4_token_to_batch_idx.dtype,
+                device=active_indices.device,
+            )
+            active_map[active_indices] = torch.arange(
+                active_indices.numel(),
+                dtype=active_map.dtype,
+                device=active_indices.device,
+            )
+            state.indexer_token_to_batch_idx = active_map[state._dsv4_token_to_batch_idx.long()]
+            active_max_kv, active_total_tokens = torch.stack(
+                (state.indexer_b_seq_len.max().to(torch.int64), state.indexer_b_seq_len.sum().to(torch.int64))
+            ).tolist()
+            state.max_kv_seq_len = int(active_max_kv)
+            state.total_token_num = int(active_total_tokens)
         if self.dsv4_swa_runtime_write_slots is not None:
             state.dsv4_swa_runtime_write_slots = self.dsv4_swa_runtime_write_slots[rows]
         state.max_q_seq_len = min(self.max_q_seq_len, window)
@@ -256,38 +544,103 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         if (
             self.indexer_metadata is not None
             and self.indexer_metadata.compress_ratio == ratio
-            and (self.indexer_metadata.page_rows is not None) == request_pages
+            and self.indexer_metadata.request_pages == request_pages
         ):
             return self.indexer_metadata
         import deep_gemm
 
         hold_req_id = self.req_manager.HOLD_REQUEST_ID
+        num_rows = int(self.position_ids.numel())
         valid_lengths = ((self.position_ids + 1) // ratio).to(torch.int32)
         valid_lengths.masked_fill_(self.dsv4_sparse_req_idx == hold_req_id, 0)
-        context_lengths = valid_lengths.clamp_min(1).view(-1, 1)
-        page_table = build_c4_indexer_page_table(
-            self.b_req_idx if request_pages else self.dsv4_sparse_req_idx,
-            self.b_seq_len // ratio if request_pages else valid_lengths,
-            capacity,
-            self.req_manager.req_to_token_indexs,
-            hold_req_id,
-            compress_ratio=ratio,
-        )
         page_size = config.block_token_size // ratio
-        rows_per_chunk = max(1, self.position_ids.numel())
+        use_decode_next2 = (
+            not self.is_prefill
+            and not request_pages
+            and num_rows >= 2
+            and _decode_indexer_group_next_n_enabled()
+        )
+        next_n = 2 if use_decode_next2 else 1
+
         if self.is_prefill:
             # DeepGEMM rounds the logits width to a multiple of 256.
             aligned_capacity = ((capacity + 255) // 256) * 256
             rows_per_chunk = max(1, INDEXER_PREFILL_LOGITS_BUDGET_BYTES // (aligned_capacity * 4))
-        schedulers = ()
-        if not request_pages:
+        else:
+            rows_per_chunk = _resolve_decode_indexer_rows_per_chunk(num_rows, capacity, next_n)
+
+        gather_indices = None
+        grouped_valid_lengths = None
+        row_to_grouped_slot = None
+        grouped_page_rows = ()
+        if use_decode_next2:
+            (
+                group_req_idx,
+                group_max_len,
+                context_lengths,
+                gather_indices,
+                grouped_valid_lengths,
+                row_to_grouped_slot,
+                page_rows,
+            ) = pack_decode_next2_groups(
+                self.dsv4_sparse_req_idx,
+                valid_lengths,
+                rows_per_chunk,
+                hold_req_id,
+            )
+            page_table = build_c4_indexer_page_table(
+                group_req_idx,
+                group_max_len,
+                capacity,
+                self.req_manager.req_to_token_indexs,
+                hold_req_id,
+                compress_ratio=ratio,
+                zero_inactive=False,
+            )
             num_sms = deep_gemm.get_num_sms()
             schedulers = tuple(
                 deep_gemm.get_paged_mqa_logits_metadata(
                     context_lengths[start : start + rows_per_chunk], page_size, num_sms
                 )
-                for start in range(0, self.position_ids.numel(), rows_per_chunk)
+                for start in range(0, num_rows, rows_per_chunk)
             )
+            grouped_page_rows = tuple(
+                torch.arange(
+                    min(rows_per_chunk, num_rows - start),
+                    dtype=torch.int32,
+                    device=self.position_ids.device,
+                ).repeat_interleave(2)
+                for start in range(0, num_rows, rows_per_chunk)
+            )
+        else:
+            context_lengths = valid_lengths.clamp_min(1).view(-1, 1)
+            req_idx_for_pages = self.indexer_b_req_idx if self.indexer_b_req_idx is not None else self.b_req_idx
+            seq_len_for_pages = self.indexer_b_seq_len if self.indexer_b_seq_len is not None else self.b_seq_len
+            token_to_batch = (
+                self.indexer_token_to_batch_idx
+                if self.indexer_token_to_batch_idx is not None
+                else self._dsv4_token_to_batch_idx
+            )
+            page_table = build_c4_indexer_page_table(
+                req_idx_for_pages if request_pages else self.dsv4_sparse_req_idx,
+                seq_len_for_pages // ratio if request_pages else valid_lengths,
+                capacity,
+                self.req_manager.req_to_token_indexs,
+                hold_req_id,
+                compress_ratio=ratio,
+                zero_inactive=self.is_prefill,
+            )
+            schedulers = ()
+            if not request_pages:
+                num_sms = deep_gemm.get_num_sms()
+                schedulers = tuple(
+                    deep_gemm.get_paged_mqa_logits_metadata(
+                        context_lengths[start : start + rows_per_chunk], page_size, num_sms
+                    )
+                    for start in range(0, num_rows, rows_per_chunk)
+                )
+            page_rows = token_to_batch if request_pages else None
+
         self.indexer_metadata = PagedIndexerMetadata(
             compress_ratio=ratio,
             row_page_table=page_table,
@@ -295,6 +648,12 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             context_lengths=context_lengths,
             rows_per_chunk=rows_per_chunk,
             schedulers=schedulers,
-            page_rows=self._dsv4_token_to_batch_idx if request_pages else None,
+            page_rows=page_rows,
+            request_pages=request_pages,
+            next_n=next_n,
+            gather_indices=gather_indices,
+            grouped_valid_lengths=grouped_valid_lengths,
+            row_to_grouped_slot=row_to_grouped_slot,
+            grouped_page_rows=grouped_page_rows,
         )
         return self.indexer_metadata

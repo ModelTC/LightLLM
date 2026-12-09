@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bisect
+import math
 import os
 from collections import deque
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
@@ -106,6 +107,96 @@ class _ForwardSlopeEstimator:
         return self._median(self._graph_medians)
 
 
+class _ForwardAffineEstimator:
+    """Robust online affine estimator for residual target latency above the seq_len=2 baseline.
+
+    Fits ``target_ms(B) - C_2(B) ~= A_0 + s * B`` with ``A_0 >= 0, s >= 0`` on matched
+    replay buckets ``B``. Uses per-bucket rolling medians to reject single-step spikes and a
+    Theil-Sen median-of-pairwise-slopes fit when buckets span at least ``min_bucket_span``.
+    With a single bucket (or narrow span), attributes the residual to ``A_0`` (``s = 0.0``)
+    so fixed context-length overhead never inflates the marginal per-row slope.
+    """
+
+    def __init__(self, window_size: int = 512, min_samples: int = 10, min_bucket_span: int = 16) -> None:
+        self._window_size = int(window_size)
+        self._min_samples = int(min_samples)
+        self._min_bucket_span = int(min_bucket_span)
+        self._window: deque[Tuple[int, float]] = deque()
+        self._samples_by_graph: Dict[int, SortedList] = {}
+        self._cached_params: Optional[Tuple[float, float]] = None
+
+    @staticmethod
+    def _median(sorted_values: SortedList) -> float:
+        size = len(sorted_values)
+        mid = size // 2
+        if size % 2 == 0:
+            return 0.5 * (float(sorted_values[mid - 1]) + float(sorted_values[mid]))
+        return float(sorted_values[mid])
+
+    def _update_graph(self, graph_size: int, value: float, insert: bool) -> None:
+        samples = self._samples_by_graph.get(graph_size)
+        if samples is None:
+            if not insert:
+                return
+            samples = SortedList()
+            self._samples_by_graph[graph_size] = samples
+        if insert:
+            samples.add(value)
+        else:
+            samples.remove(value)
+            if len(samples) == 0:
+                self._samples_by_graph.pop(graph_size, None)
+
+    def update(self, graph_size: int, residual_ms: float) -> None:
+        graph_size = int(graph_size)
+        value = float(residual_ms)
+        if len(self._window) == self._window_size:
+            old_graph, old_value = self._window.popleft()
+            self._update_graph(old_graph, old_value, insert=False)
+        self._window.append((graph_size, value))
+        self._update_graph(graph_size, value, insert=True)
+        self._cached_params = None
+
+    def get(self) -> Tuple[float, float]:
+        if self._cached_params is not None:
+            return self._cached_params
+        points = [
+            (graph_size, self._median(samples))
+            for graph_size, samples in sorted(self._samples_by_graph.items())
+            if len(samples) >= self._min_samples
+        ]
+        if not points:
+            self._cached_params = (0.0, 0.0)
+            return self._cached_params
+        if len(points) == 1:
+            self._cached_params = (max(0.0, float(points[0][1])), 0.0)
+            return self._cached_params
+
+        slopes: List[float] = []
+        for i in range(len(points)):
+            b_i, m_i = points[i]
+            for j in range(i + 1, len(points)):
+                b_j, m_j = points[j]
+                if b_j - b_i >= self._min_bucket_span:
+                    slopes.append((m_j - m_i) / float(b_j - b_i))
+
+        if not slopes:
+            a0 = max(0.0, float(np.median([m for _, m in points])))
+            self._cached_params = (a0, 0.0)
+            return self._cached_params
+
+        slope = max(0.0, float(np.median(slopes)))
+        raw_a0 = float(np.median([m - slope * b for b, m in points]))
+        if raw_a0 < 0.0:
+            a0 = 0.0
+            ratios = [m / float(b) for b, m in points if b > 0]
+            slope = max(0.0, float(np.median(ratios))) if ratios else 0.0
+        else:
+            a0 = raw_a0
+        self._cached_params = (a0, slope)
+        return self._cached_params
+
+
 def _select_best_throughput_index(expected: Sequence[float], times: Sequence[float]) -> int:
     best_throughput = 0.0
     best_idx = 0
@@ -152,9 +243,45 @@ class DSparkPlanner(BaseMtpPlanner):
             self.dp_sync_algorithm = "disable"
 
         self.enable_adaptive_cost = os.getenv("LIGHTLLM_DSPARK_ADAPTIVE_COST", "0") == "1"
+        self.enable_affine_cost = os.getenv("LIGHTLLM_DSPARK_AFFINE_COST", "0") == "1"
+        self.enable_dp_max_free_fill = os.getenv("LIGHTLLM_DSPARK_DP_MAX_FREE_FILL", "0") == "1"
         self._forward_slope_estimator = _ForwardSlopeEstimator()
+        self._forward_affine_estimator = _ForwardAffineEstimator()
         self._overhead_by_req_num: Dict[int, _SlidingMedianEstimator] = {}
         self._overhead_fallback = _SlidingMedianEstimator()
+        self._validate_dp_sync_config()
+
+    def _validate_dp_sync_config(self) -> None:
+        """Ensure all DP ranks agree on planner sync / free-fill / target-queue flags to prevent collective mismatch."""
+        group = self._get_dp_control_group()
+        if group is None or not dist.is_initialized() or not isinstance(group, dist.ProcessGroup):
+            return
+        algo_code = {"disable": 0, "simple": 1, "complex": 2}.get(self.dp_sync_algorithm, 0)
+        free_fill_flag = 1 if self.enable_dp_max_free_fill else 0
+        queue_flag = (
+            1
+            if (
+                bool(getattr(self.backend, "queue_dspark_target", False))
+                or os.getenv("LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET") == "1"
+            )
+            else 0
+        )
+        mode_code = (algo_code * 2 + free_fill_flag) * 2 + queue_flag
+        bounds = torch.tensor([-mode_code, mode_code], dtype=torch.int32, device="cpu")
+        dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=group)
+        if int(-bounds[0].item()) != int(bounds[1].item()):
+            raise ValueError(
+                "Inconsistent DSpark DP planner flags across ranks "
+                f"(dp_sync_algorithm={self.dp_sync_algorithm!r}, "
+                f"enable_dp_max_free_fill={self.enable_dp_max_free_fill}, "
+                f"queue_dspark_target={bool(queue_flag)}); "
+                "all DP ranks must use identical LIGHTLLM_DSPARK_DP_SYNC_ALGO, "
+                "LIGHTLLM_DSPARK_DP_MAX_FREE_FILL, and LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET settings."
+            )
+
+    @property
+    def needs_runtime_timing(self) -> bool:
+        return bool(getattr(self, "enable_adaptive_cost", False) or getattr(self, "enable_affine_cost", False))
 
     def _resolve_dp_size(self) -> int:
         dp_size = getattr(self.backend, "dp_size", None)
@@ -178,6 +305,23 @@ class DSparkPlanner(BaseMtpPlanner):
             and len(self.target_infer_costs.infer_cost_ms_table) > 0
         )
 
+    def _should_dp_max_free_fill(self) -> bool:
+        return (
+            bool(getattr(self, "enable_dp_max_free_fill", False))
+            and self.dp_sync_algorithm == "disable"
+            and self._get_dp_control_group() is not None
+        )
+
+    def _snap_to_graph_bucket(self, batch_size: int) -> int:
+        batch_size = int(batch_size)
+        table = self.target_infer_costs.infer_cost_ms_table
+        if len(table) > 0:
+            max_graph = int(table.peekitem(-1)[0])
+            if batch_size <= max_graph:
+                idx = table.bisect_left(batch_size)
+                return int(table.peekitem(idx)[0])
+        return batch_size
+
     def _get_max_graph_batch_size(self) -> Optional[int]:
         target_graph = getattr(getattr(self.backend, "model", None), "graph", None)
         if target_graph is None or len(self.target_infer_costs.infer_cost_ms_table) == 0:
@@ -185,7 +329,7 @@ class DSparkPlanner(BaseMtpPlanner):
         return int(self.target_infer_costs.infer_cost_ms_table.peekitem(-1)[0])
 
     def _get_overhead_ms(self, req_num: int) -> float:
-        if not self.enable_adaptive_cost:
+        if not self.needs_runtime_timing:
             return 0.0
         key = max(1, int(req_num))
         est = self._overhead_by_req_num.get(key)
@@ -202,20 +346,17 @@ class DSparkPlanner(BaseMtpPlanner):
     def _estimate_target_cost_ms(self, batch_size: int) -> float:
         batch_size = int(batch_size)
         baseline_ms = self.target_infer_costs.estimate(batch_size)
+        if getattr(self, "enable_affine_cost", False):
+            a0, slope_ms = self._forward_affine_estimator.get()
+            if a0 <= 0.0 and slope_ms <= 0.0:
+                return baseline_ms
+            graph_size = self._snap_to_graph_bucket(batch_size)
+            return baseline_ms + a0 + slope_ms * graph_size
         slope_ms = self._get_forward_slope_ms()
         if slope_ms <= 0.0:
             return baseline_ms
         # Snap to the graph bucket that actually executes this batch_size.
-        table = self.target_infer_costs.infer_cost_ms_table
-        if len(table) > 0:
-            max_graph = int(table.peekitem(-1)[0])
-            if batch_size <= max_graph:
-                idx = table.bisect_left(batch_size)
-                graph_size = int(table.peekitem(idx)[0])
-            else:
-                graph_size = batch_size
-        else:
-            graph_size = batch_size
+        graph_size = self._snap_to_graph_bucket(batch_size)
         return baseline_ms + slope_ms * graph_size
 
     def _estimate_round_cost_ms(self, req_num: int, verify_batch_size: int) -> float:
@@ -236,23 +377,40 @@ class DSparkPlanner(BaseMtpPlanner):
         verify_batch_size: int,
         target_ms: float,
         overhead_ms: Optional[float] = None,
+        replay_bucket: Optional[int] = None,
+        live_rows: Optional[int] = None,
+        planned_q: Optional[int] = None,
+        used_cudagraph: bool = True,
     ) -> None:
-        """Update rolling-median context-length slope and fixed step overhead estimators."""
-        if not self.enable_adaptive_cost or verify_batch_size <= 0:
+        """Update rolling-median runtime latency and fixed step overhead estimators."""
+        del live_rows, planned_q
+        effective_rows = int(replay_bucket) if (replay_bucket is not None and replay_bucket > 0) else int(verify_batch_size)
+        if not self.needs_runtime_timing or effective_rows <= 0:
             return
         table = self.target_infer_costs.infer_cost_ms_table
-        if len(table) == 0:
-            return
-        max_graph = int(table.peekitem(-1)[0])
-        if verify_batch_size <= max_graph:
-            idx = table.bisect_left(verify_batch_size)
-            graph_size, baseline_ms = table.peekitem(idx)
-            graph_size = int(graph_size)
-            # Ignore tiny batches (e.g. C=1 prompts) where constant KV-read latency
-            # divided by a small graph_size produces an artificially steep slope.
-            if graph_size >= 16 and target_ms > 0.0:
-                self._forward_slope_estimator.update(graph_size, (float(target_ms) - float(baseline_ms)) / graph_size)
-        if overhead_ms is not None and overhead_ms >= 0.0:
+        if used_cudagraph and len(table) > 0:
+            max_graph = int(table.peekitem(-1)[0])
+            graph_size: Optional[int] = None
+            baseline_ms = 0.0
+            if replay_bucket is not None:
+                # Explicit replay_bucket must match a recorded graph bucket directly;
+                # never misattribute an unmatched bucket to a larger bucket's baseline.
+                if effective_rows in table:
+                    graph_size = effective_rows
+                    baseline_ms = float(table[effective_rows])
+            elif effective_rows <= max_graph:
+                idx = table.bisect_left(effective_rows)
+                raw_graph_size, raw_baseline_ms = table.peekitem(idx)
+                graph_size = int(raw_graph_size)
+                baseline_ms = float(raw_baseline_ms)
+            # Ignore tiny batches (e.g. C=1 prompts) and non-finite timings.
+            if graph_size is not None and graph_size >= 16 and math.isfinite(target_ms) and target_ms > 0.0:
+                residual_ms = float(target_ms) - baseline_ms
+                if getattr(self, "enable_affine_cost", False):
+                    self._forward_affine_estimator.update(graph_size, residual_ms)
+                if getattr(self, "enable_adaptive_cost", False):
+                    self._forward_slope_estimator.update(graph_size, residual_ms / graph_size)
+        if overhead_ms is not None and math.isfinite(overhead_ms) and overhead_ms >= 0.0 and req_num > 0:
             key = max(1, int(req_num))
             est = self._overhead_by_req_num.get(key)
             if est is None:
@@ -323,6 +481,19 @@ class DSparkPlanner(BaseMtpPlanner):
             max_graph = self._get_max_graph_batch_size()
             if max_graph is not None and req_num > 0 and req_num <= max_graph < dynamic_batch_size:
                 dynamic_batch_size = max_graph
+
+        if self._should_dp_max_free_fill():
+            local_bucket = self._snap_to_graph_bucket(dynamic_batch_size) if req_num > 0 else 0
+            q_max = self._dp_sync_max_free_fill(
+                group=self._get_dp_control_group(),
+                local_bucket=local_bucket,
+            )
+            if req_num > 0 and q_max > dynamic_batch_size:
+                fill_cap = full_batch_size
+                max_graph = self._get_max_graph_batch_size()
+                if max_graph is not None and req_num <= max_graph < fill_cap:
+                    fill_cap = max_graph
+                dynamic_batch_size = min(max(int(q_max), int(dynamic_batch_size), req_num), fill_cap)
 
         return SpecDecodePlan(
             origin_batch_size=full_batch_size,
@@ -426,6 +597,13 @@ class DSparkPlanner(BaseMtpPlanner):
         if req_num <= 0:
             return 0
         return min(max(int(target_q), req_num), int(origin_batch_size))
+
+    @staticmethod
+    def _dp_sync_max_free_fill(*, group, local_bucket: int) -> int:
+        """Return Q_max = max_r bucket(q_r) across DP ranks so lighter ranks fill spare capacity."""
+        q_max = torch.tensor([int(local_bucket)], dtype=torch.int32, device="cpu")
+        dist.all_reduce(q_max, op=dist.ReduceOp.MAX, group=group)
+        return int(q_max[0].item())
 
     @staticmethod
     def _dp_sync_simple(

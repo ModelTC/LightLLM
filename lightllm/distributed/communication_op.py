@@ -125,7 +125,7 @@ def _should_scope_deepgemm_overlap_sms(args) -> bool:
         return False
     raw = os.getenv("LIGHTLLM_DEEPGEMM_SCOPE_OVERLAP_SMS", "").strip().upper()
     if not raw:
-        return getattr(args, "run_mode", None) == "decode"
+        return getattr(args, "run_mode", None) in ("decode", "prefill")
     if raw in ("0", "FALSE", "OFF", "NO"):
         return False
     if raw in ("1", "TRUE", "ON", "YES"):
@@ -168,6 +168,41 @@ def _clamp_even_deepep_sms(sms: int, device_sms: int) -> int:
     return max(2, sms)
 
 
+def _resolve_deepep_combine_num_sms(default_sms: int, device_sms: int, args) -> int:
+    """Resolve the DeepEP SM budget used by combine when overlapped with the shared expert."""
+    if default_sms <= 0:
+        return 0
+    max_overlap_sms = max(device_sms - 2, 0)
+    if getattr(args, "enable_prefill_microbatch_overlap", False) or getattr(
+        args, "enable_decode_microbatch_overlap", False
+    ):
+        return max(0, min(default_sms, max_overlap_sms))
+    run_mode = getattr(args, "run_mode", None)
+    if run_mode == "decode":
+        override_raw = os.getenv("LIGHTLLM_DEEPEP_DECODE_COMBINE_NUM_SMS", "").strip()
+        if override_raw:
+            sms = int(override_raw)
+            if sms <= 0:
+                raise ValueError(
+                    f"LIGHTLLM_DEEPEP_DECODE_COMBINE_NUM_SMS must be a positive integer, got {override_raw!r}"
+                )
+        else:
+            sms = 48
+        return _clamp_even_deepep_sms(sms, max_overlap_sms) if max_overlap_sms >= 2 else max_overlap_sms
+    if run_mode == "prefill":
+        override_raw = os.getenv("LIGHTLLM_DEEPEP_PREFILL_COMBINE_NUM_SMS", "").strip()
+        if override_raw:
+            sms = int(override_raw)
+            if sms <= 0:
+                raise ValueError(
+                    f"LIGHTLLM_DEEPEP_PREFILL_COMBINE_NUM_SMS must be a positive integer, got {override_raw!r}"
+                )
+        else:
+            sms = 24
+        return _clamp_even_deepep_sms(sms, max_overlap_sms) if max_overlap_sms >= 2 else max_overlap_sms
+    return max(0, min(default_sms, max_overlap_sms))
+
+
 def _resolve_deepep_prefill_num_sms(
     default_sms: int, device_sms: int, non_overlap_prefill: bool, decode_v2: bool = False
 ) -> int:
@@ -201,6 +236,7 @@ class DistributeGroupManager:
         self.ep_buffer = None
         self.ep_mega_moe_buffer = None
         self.ep_num_sms = None
+        self.ep_combine_num_sms = None
         self.ep_non_overlap_num_sms = None
 
     def __len__(self):
@@ -275,6 +311,7 @@ class DistributeGroupManager:
             self.ep_buffer = None
             self.ep_mega_moe_buffer = None
             self.ep_num_sms = None
+            self.ep_combine_num_sms = None
             self.ep_non_overlap_num_sms = None
             return
         assert HAS_DEEPEP, "deep_ep is required for expert parallelism"
@@ -374,6 +411,11 @@ class DistributeGroupManager:
         # DeepEP 要求 num_sms 为偶数，默认使用 60% 设备 SM，并允许通过
         # LIGHTLLM_DEEPEP_{PREFILL,DECODE}_NUM_SMS 显式覆盖。
         device_sms = get_device_sm_count()
+        self.ep_combine_num_sms = _resolve_deepep_combine_num_sms(
+            self.ep_num_sms or 0,
+            device_sms,
+            args,
+        )
         default_non_overlap_sms = int(device_sms * 0.6) // 2 * 2
         non_overlap_prefill = args.run_mode == "prefill" and not args.enable_prefill_microbatch_overlap
         decode_v2 = args.run_mode == "decode"
@@ -388,8 +430,9 @@ class DistributeGroupManager:
         else:
             self.ep_non_overlap_num_sms = non_overlap_num_sms
         logger.info(
-            "DeepEP SM allocation: overlap=%s, non_overlap=%s, device=%s, scoped_deepgemm_overlap=%s",
+            "DeepEP SM allocation: overlap=%s, combine=%s, non_overlap=%s, device=%s, scoped_deepgemm_overlap=%s",
             self.ep_num_sms,
+            self.ep_combine_num_sms,
             self.ep_non_overlap_num_sms,
             device_sms,
             getattr(self, "deepgemm_scoped_overlap_sms", False),

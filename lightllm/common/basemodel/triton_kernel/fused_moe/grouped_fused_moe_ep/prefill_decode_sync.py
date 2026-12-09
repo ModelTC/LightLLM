@@ -1,3 +1,4 @@
+import os
 import torch
 import triton
 from typing import Any, Callable, Optional
@@ -31,6 +32,25 @@ from .humming import get_ep_expert_alignment, make_humming_prefill_experts
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.ep_balance import PrefillEPBalanceCounters
 from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
 from lightllm.common.quantization.w8a8 import STEP927_POW2_B128_MOE_QUANT_METHOD
+
+
+def _decode_deepep_zero_padding() -> bool:
+    """Return whether decode DeepEP dispatch should zero inter-expert alignment gaps."""
+    raw = os.getenv("LIGHTLLM_DEEPEP_DECODE_ZERO_PADDING", "0").strip().upper()
+    if raw in ("0", "FALSE", "OFF", "NO", ""):
+        return False
+    if raw in ("1", "TRUE", "ON", "YES"):
+        return True
+    raise ValueError(f"LIGHTLLM_DEEPEP_DECODE_ZERO_PADDING must be boolean (0/1/true/false), got {raw!r}")
+
+
+def _get_combine_ep_num_sms(overlap_with_compute: bool) -> int:
+    """Return the DeepEP SM budget for combine, honoring configured decode/prefill combine SMs."""
+    if overlap_with_compute:
+        combine_sms = getattr(dist_group_manager, "ep_combine_num_sms", None)
+        if combine_sms is not None and combine_sms > 0:
+            return int(combine_sms)
+    return get_ep_num_sms(overlap_with_compute=overlap_with_compute)
 
 
 def fused_experts(
@@ -256,7 +276,7 @@ def fused_experts_impl(
         do_cpu_sync=False,
         do_handle_copy=False,
         do_expand=True,
-        do_zero_padding=True,
+        do_zero_padding=_decode_deepep_zero_padding(),
         use_tma_aligned_col_major_sf=True,
     )
     del qinput_tensor, input_scale
@@ -317,7 +337,7 @@ def _combine_with_optional_shared_expert(
 
         previous_event = ElasticBuffer.capture()
         allocate_on_comm_stream = True
-    ep_sms = get_ep_num_sms(overlap_with_compute=overlap)
+    ep_sms = _get_combine_ep_num_sms(overlap_with_compute=overlap)
     combined_x, _, event = buffer.combine(
         expert_output,
         handle,

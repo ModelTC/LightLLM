@@ -80,6 +80,12 @@ class QueuedDSparkTarget:
     selected_row_mask_cpu: Optional[AsyncPinnedCpuTensor] = None
     run_reqs: Optional[List[InferReq]] = None
     planner_timing_events: Optional[Tuple[torch.cuda.Event, torch.cuda.Event, torch.cuda.Event]] = None
+    executed_batch_size: Optional[int] = None
+    planned_q: Optional[int] = None
+    replay_bucket: Optional[int] = None
+    used_cudagraph: Optional[bool] = None
+    executed_req_num: Optional[int] = None
+    live_rows: Optional[int] = None
 
 
 class DPChunkedPrefillBackend(ModeBackend):
@@ -906,6 +912,29 @@ class DPChunkedPrefillBackend(ModeBackend):
             event_pack.notify_pre_post_handle()
         return
 
+    def _resolve_replay_bucket(
+        self, executed_rows: int, max_kv_seq_len: Optional[int] = None
+    ) -> Tuple[int, bool]:
+        """Match BaseModel's decode padding + CUDA graph eligibility gate (basemodel.py:776-788)."""
+        rows = max(1, int(executed_rows))
+        model = getattr(self, "model", None)
+        align_fn = getattr(model, "_align_decode_batch_size", None)
+        aligned = int(align_fn(rows)) if callable(align_fn) else rows
+        graph = getattr(model, "graph", None)
+        if graph is None:
+            return aligned, False
+        can_run_fn = getattr(graph, "can_run", None)
+        if callable(can_run_fn):
+            infer_max_kv = max(2, int(max_kv_seq_len)) if max_kv_seq_len is not None else 2
+            if not can_run_fn(aligned, infer_max_kv):
+                return aligned, False
+        find_fn = getattr(graph, "find_closest_graph_batch_size", None)
+        if callable(find_fn):
+            bucket = find_fn(aligned)
+            if bucket is not None:
+                return int(bucket), True
+        return aligned, False
+
     def _plan_next_dspark_kv(
         self, decode_reqs: List[InferReq], planned_rows: Optional[int] = None
     ) -> tuple[Optional[List[int]], Optional[str]]:
@@ -1021,7 +1050,11 @@ class DPChunkedPrefillBackend(ModeBackend):
         elif (
             timelog is None
             and isinstance(getattr(self.spec_engine, "planner", None), DSparkPlanner)
-            and self.spec_engine.planner.enable_adaptive_cost
+            and getattr(
+                self.spec_engine.planner,
+                "needs_runtime_timing",
+                self.spec_engine.planner.enable_adaptive_cost,
+            )
             and self.control_state_machine.step_count % 8 == 0
         ):
             p_round_start = torch.cuda.Event(enable_timing=True)
@@ -1030,6 +1063,11 @@ class DPChunkedPrefillBackend(ModeBackend):
             p_round_start.record()
             p_target_start.record()
             planner_timing_events = (p_round_start, p_target_start, p_target_end)
+        executed_batch_size = int(next_input.batch_size)
+        planned_q = int(next_spec_plan.dynamic_batch_size) if next_spec_plan is not None else executed_batch_size
+        replay_bucket, used_cudagraph = self._resolve_replay_bucket(
+            executed_batch_size, getattr(next_input, "max_kv_seq_len", None)
+        )
         profiler = getattr(self, "profiler", None)
         with profiler.phase("dspark.target_verify_queued") if profiler is not None else nullcontext():
             output = self.model.forward(next_input)
@@ -1046,10 +1084,33 @@ class DPChunkedPrefillBackend(ModeBackend):
             spec_plan=next_spec_plan,
             selected_row_mask_cpu=selected_row_mask_cpu,
             planner_timing_events=planner_timing_events,
+            executed_batch_size=executed_batch_size,
+            planned_q=planned_q,
+            replay_bucket=replay_bucket,
+            used_cudagraph=used_cudagraph,
+            executed_req_num=len(next_reqs),
         )
 
     def _compact_queued_dspark_target(self, queued: QueuedDSparkTarget) -> List[InferReq]:
         """Discard parked or aborted requests before sampling the queued output."""
+        if queued.executed_batch_size is None:
+            queued.executed_batch_size = int(queued.model_input.batch_size)
+        if queued.executed_req_num is None:
+            queued.executed_req_num = len(queued.requests)
+        if queued.planned_q is None:
+            queued.planned_q = (
+                int(queued.spec_plan.dynamic_batch_size)
+                if queued.spec_plan is not None
+                else int(queued.executed_batch_size)
+            )
+        if queued.replay_bucket is None or queued.used_cudagraph is None:
+            bucket, used_cg = self._resolve_replay_bucket(
+                queued.executed_batch_size, getattr(queued.model_input, "max_kv_seq_len", None)
+            )
+            if queued.replay_bucket is None:
+                queued.replay_bucket = bucket
+            if queued.used_cudagraph is None:
+                queued.used_cudagraph = used_cg
         timelog = getattr(self, "decode_timelog", None)
         t_start = time.perf_counter() if timelog is not None else 0.0
         wait_ms = 0.0
@@ -1083,6 +1144,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                 for req in queued.run_reqs
             ]
         if len(live_requests) == len(queued.requests):
+            queued.live_rows = int(queued.model_input.batch_size)
             if timelog is not None:
                 timelog.add_cpu_phase("prepare_ms", max(0.0, (time.perf_counter() - t_start) * 1000.0 - wait_ms))
             return queued.requests
@@ -1093,6 +1155,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             ).cuda(non_blocking=True)
             next_input = queued.model_input
             next_input.batch_size = len(rows)
+            queued.live_rows = len(rows)
             for field in (
                 "b_req_idx",
                 "b_seq_len",
@@ -1175,7 +1238,9 @@ class DPChunkedPrefillBackend(ModeBackend):
             Tuple[torch.cuda.Event, torch.cuda.Event, torch.cuda.Event, torch.cuda.Event]
         ] = None
         planner = getattr(spec_engine, "planner", None)
-        is_dspark_planner = isinstance(planner, DSparkPlanner) and planner.enable_adaptive_cost
+        is_dspark_planner = isinstance(planner, DSparkPlanner) and getattr(
+            planner, "needs_runtime_timing", planner.enable_adaptive_cost
+        )
         record_planner_timing = (
             is_dspark_planner
             and timelog is None
@@ -1248,6 +1313,30 @@ class DPChunkedPrefillBackend(ModeBackend):
                     timelog.add_cpu_phase("kv_wait_ms", (time.perf_counter() - t_wait) * 1000.0)
                 selected_rows = async_selected_row_mask_cpu.tensor.tolist()
                 run_reqs = [req for req, selected in zip(run_reqs, selected_rows) if selected]
+
+        live_rows = int(model_input.batch_size)
+        executed_rows = (
+            int(queued_target.executed_batch_size)
+            if (queued_target is not None and queued_target.executed_batch_size is not None)
+            else live_rows
+        )
+        planned_q = (
+            int(queued_target.planned_q)
+            if (queued_target is not None and queued_target.planned_q is not None)
+            else int(spec_plan.dynamic_batch_size)
+        )
+        if queued_target is not None and queued_target.replay_bucket is not None:
+            replay_bucket = int(queued_target.replay_bucket)
+            used_cudagraph = True if queued_target.used_cudagraph is None else bool(queued_target.used_cudagraph)
+        else:
+            replay_bucket, used_cudagraph = self._resolve_replay_bucket(
+                executed_rows, getattr(model_input, "max_kv_seq_len", None)
+            )
+        executed_req_num = (
+            int(queued_target.executed_req_num)
+            if (queued_target is not None and queued_target.executed_req_num is not None)
+            else req_num
+        )
 
         # 第二阶段: The queued path already waited for publication at the start of this round.
         if not getattr(self, "queue_dspark_target", False):
@@ -1390,7 +1479,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         if timelog is not None:
             timelog.add_cpu_phase("kv_wait_ms", (time.perf_counter() - t_sync) * 1000.0)
 
-        if is_dspark_planner and req_num > 0:
+        if is_dspark_planner and executed_rows > 0:
             try:
                 if timelog is not None and timelog.active and "target_start" in timelog.events and "target_end" in timelog.events:
                     target_ms = timelog.events["target_start"].elapsed_time(timelog.events["target_end"])
@@ -1401,24 +1490,37 @@ class DPChunkedPrefillBackend(ModeBackend):
                     )
                     spec_engine.planner.update_runtime(
                         req_num=req_num,
-                        verify_batch_size=model_input.batch_size,
+                        verify_batch_size=executed_rows,
                         target_ms=target_ms,
-                        overhead_ms=max(0.0, round_ms - target_ms - draft_ms),
+                        overhead_ms=max(0.0, round_ms - target_ms - draft_ms) if req_num > 0 else None,
+                        replay_bucket=replay_bucket,
+                        live_rows=live_rows,
+                        planned_q=planned_q,
+                        used_cudagraph=used_cudagraph,
                     )
                 elif planner_target_events is not None:
                     p_round_start, p_target_start, p_target_end, p_round_end = planner_target_events
                     target_ms = p_target_start.elapsed_time(p_target_end)
                     round_ms = p_round_start.elapsed_time(p_round_end)
-                    draft_est_ms = spec_engine.planner._get_draft_cost_ms(
-                        req_num=req_num,
-                        verify_batch_size=model_input.batch_size,
-                        draft_step=spec_plan.draft_step,
+                    # KV commit and draft run on post-compaction surviving requests (req_num / live_rows).
+                    draft_est_ms = (
+                        spec_engine.planner._get_draft_cost_ms(
+                            req_num=req_num,
+                            verify_batch_size=live_rows,
+                            draft_step=spec_plan.draft_step,
+                        )
+                        if req_num > 0
+                        else 0.0
                     )
                     spec_engine.planner.update_runtime(
                         req_num=req_num,
-                        verify_batch_size=model_input.batch_size,
+                        verify_batch_size=executed_rows,
                         target_ms=target_ms,
-                        overhead_ms=max(0.0, round_ms - target_ms - draft_est_ms),
+                        overhead_ms=max(0.0, round_ms - target_ms - draft_est_ms) if req_num > 0 else None,
+                        replay_bucket=replay_bucket,
+                        live_rows=live_rows,
+                        planned_q=planned_q,
+                        used_cudagraph=used_cudagraph,
                     )
             except RuntimeError as exc:
                 if "Both events must be completed before calculating elapsed time" not in str(exc):
@@ -1462,12 +1564,26 @@ class DPChunkedPrefillBackend(ModeBackend):
         if timelog is not None:
             t_ipc = time.perf_counter()
         event_pack.notify_pre_post_handle()
+        timelog_sampled = timelog is not None and timelog.active
+        accepted_tokens = sum(mtp_accept_len_cpu.tolist()) if (req_num and timelog_sampled) else 0
+        committed_tokens = accepted_tokens if (timelog_sampled or req_num == 0) else None
+        self._last_decode_telemetry = {
+            "planned_q": planned_q,
+            "executed_rows": executed_rows,
+            "replay_bucket": replay_bucket,
+            "used_cudagraph": used_cudagraph,
+            "live_rows": live_rows,
+            "hold_rows": max(0, replay_bucket - live_rows),
+            "executed_reqs": executed_req_num,
+            "live_reqs": req_num,
+            "committed_tokens": committed_tokens,
+        }
         if timelog is not None:
             timelog.add_cpu_phase("ipc_send_ms", (time.perf_counter() - t_ipc) * 1000.0)
             timelog.finish(
                 requests=req_num,
-                verify_rows=model_input.batch_size,
-                accepted_tokens=sum(mtp_accept_len_cpu.tolist()) if (req_num and timelog.active) else 0,
+                verify_rows=executed_rows,
+                accepted_tokens=accepted_tokens,
                 free_kv_tokens=g_infer_context.get_can_alloc_token_num(),
             )
         if previous_timing_events is not None:

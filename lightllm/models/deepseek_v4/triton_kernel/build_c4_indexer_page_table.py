@@ -17,12 +17,20 @@ def _build_c4_indexer_page_table_kernel(
     PAGE_SIZE: tl.constexpr,
     BLOCK_PAGES: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
+    ZERO_INACTIVE: tl.constexpr,
 ):
-    page_idx = tl.program_id(0) * BLOCK_PAGES + tl.arange(0, BLOCK_PAGES)
+    page_block_id = tl.program_id(0)
+    page_idx = page_block_id * BLOCK_PAGES + tl.arange(0, BLOCK_PAGES)
     row = tl.program_id(1) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
     row_mask = row < token_num
     req_idx = tl.load(token_req_idx + row, row_mask, other=hold_req_id).to(tl.int64)
     c4_len = tl.load(c4_lengths + row, row_mask, other=0).to(tl.int64)
+    if not ZERO_INACTIVE:
+        if page_block_id > 0:
+            active_len = tl.where(row_mask & (req_idx != hold_req_id), c4_len, 0)
+            block_page_start = page_block_id.to(tl.int64) * (BLOCK_PAGES * PAGE_SIZE)
+            if block_page_start >= tl.max(active_len, axis=0):
+                return
     page_start = page_idx * PAGE_SIZE
     in_table = row_mask[:, None] & (page_idx[None, :] < page_cap)
     active = in_table & (req_idx[:, None] != hold_req_id) & (page_start[None, :] < c4_len[:, None])
@@ -35,10 +43,14 @@ def _build_c4_indexer_page_table_kernel(
     ).to(tl.int64)
     compressed_kv_slot = mem_index // COMPRESS_RATIO
     physical_page_idx = compressed_kv_slot // PAGE_SIZE
+    if ZERO_INACTIVE:
+        store_mask = in_table
+    else:
+        store_mask = active | (in_table & (page_idx[None, :] == 0))
     tl.store(
         page_table + row[:, None] * page_cap + page_idx[None, :],
         tl.where(active, physical_page_idx, 0).to(tl.int32),
-        in_table,
+        store_mask,
     )
 
 
@@ -51,6 +63,7 @@ def build_c4_indexer_page_table(
     hold_req_id: int,
     out: torch.Tensor = None,
     compress_ratio: int = 4,
+    zero_inactive: bool = True,
 ):
     """Build DeepGEMM's query-row page table directly from the request token mapping.
 
@@ -84,6 +97,7 @@ def build_c4_indexer_page_table(
         PAGE_SIZE=page_size,
         BLOCK_PAGES=block_pages,
         BLOCK_ROWS=block_rows,
+        ZERO_INACTIVE=bool(zero_inactive),
         num_warps=4,
     )
     return out

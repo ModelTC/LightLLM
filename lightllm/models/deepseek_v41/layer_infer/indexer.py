@@ -103,15 +103,21 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             self.layer_idx_, capacity, request_pages=infer_state.is_prefill and (dense or sparse)
         )
         if dense and not sparse:
-            key_lengths = (infer_state.b_seq_len // ratio).to(torch.int32)
-            key_lengths.masked_fill_(infer_state.b_req_idx == infer_state.req_manager.HOLD_REQUEST_ID, 0)
+            indexer_b_req_idx = getattr(infer_state, "indexer_b_req_idx", None)
+            if indexer_b_req_idx is None:
+                indexer_b_req_idx = infer_state.b_req_idx
+            indexer_b_seq_len = getattr(infer_state, "indexer_b_seq_len", None)
+            if indexer_b_seq_len is None:
+                indexer_b_seq_len = infer_state.b_seq_len
+            key_lengths = (indexer_b_seq_len // ratio).to(torch.int32)
+            key_lengths.masked_fill_(indexer_b_req_idx == infer_state.req_manager.HOLD_REQUEST_ID, 0)
             offsets = key_lengths.cumsum(0, dtype=torch.int32) - key_lengths
             starts = offsets[meta.page_rows.long()]
             ends = starts + meta.valid_lengths
             keys = gather_indexer_k(
                 packed,
                 ratio,
-                infer_state.b_req_idx,
+                indexer_b_req_idx,
                 key_lengths,
                 offsets,
                 infer_state.req_manager.req_to_token_indexs,
@@ -124,6 +130,7 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             )
         for start in range(0, x.shape[0], meta.rows_per_chunk):
             rows = slice(start, min(start + meta.rows_per_chunk, x.shape[0]))
+            chunk_idx = start // meta.rows_per_chunk
             valid = meta.valid_lengths[rows]
             page_rows = meta.page_rows[rows] if meta.page_rows is not None else None
             pages = meta.row_page_table if page_rows is not None else meta.row_page_table[rows]
@@ -142,6 +149,56 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
                     clean_logits=False,
                     max_seqlen_k=capacity,
                 )[:, :capacity]
+            elif getattr(meta, "next_n", 1) == 2:
+                chunk_len = rows.stop - rows.start
+                gather_idx = meta.gather_indices[2 * rows.start : 2 * rows.stop]
+                grouped_q = query[rows].index_select(0, gather_idx).view(
+                    chunk_len, 2, self.index_n_heads, self.index_head_dim
+                )
+                grouped_w = weights[rows].index_select(0, gather_idx)
+                chunk_pages = meta.row_page_table[rows]
+                logits = deep_gemm.fp8_paged_mqa_logits(
+                    grouped_q,
+                    cache,
+                    grouped_w,
+                    meta.context_lengths[rows],
+                    chunk_pages,
+                    meta.schedulers[chunk_idx],
+                    capacity,
+                    False,
+                )[:, :capacity]
+                grouped_valid = meta.grouped_valid_lengths[2 * rows.start : 2 * rows.stop]
+                grouped_page_rows = meta.grouped_page_rows[chunk_idx]
+                row_to_slot = meta.row_to_grouped_slot[rows]
+                if build:
+                    grouped_candidates = torch.empty(
+                        (2 * chunk_len, infer_state.candidate_block_indices.shape[1]),
+                        dtype=torch.int32,
+                        device=x.device,
+                    )
+                    select_indexer_candidates(logits, grouped_valid, grouped_candidates)
+                    infer_state.candidate_block_indices[rows].copy_(grouped_candidates.index_select(0, row_to_slot))
+                grouped_slots = self.alloc_tensor((2 * chunk_len, self.index_topk), dtype=torch.int32, device=x.device)
+                grouped_lengths = torch.empty((2 * chunk_len,), dtype=torch.int32, device=x.device)
+                if self.index_topk != 512:
+                    row_pages = chunk_pages[grouped_page_rows.long()]
+                    select_indexer_topk_slots(
+                        logits, grouped_valid, row_pages, grouped_slots, grouped_lengths, 64, None, None
+                    )
+                else:
+                    select_paged_topk(
+                        logits,
+                        grouped_valid,
+                        chunk_pages,
+                        grouped_slots,
+                        grouped_lengths,
+                        None,
+                        page_rows=grouped_page_rows,
+                    )
+                slots[rows].copy_(grouped_slots.index_select(0, row_to_slot))
+                lengths[rows].copy_(grouped_lengths.index_select(0, row_to_slot))
+                del logits, grouped_q, grouped_w, grouped_slots, grouped_lengths
+                continue
             else:
                 logits = deep_gemm.fp8_paged_mqa_logits(
                     query[rows].unsqueeze(1),
@@ -149,7 +206,7 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
                     weights[rows],
                     meta.context_lengths[rows],
                     pages,
-                    meta.schedulers[start // meta.rows_per_chunk],
+                    meta.schedulers[chunk_idx],
                     capacity,
                     False,
                 )[:, :capacity]
@@ -160,4 +217,5 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
                 select_indexer_topk_slots(logits, valid, row_pages, slots[rows], lengths[rows], 64, None, None)
             else:
                 select_paged_topk(logits, valid, pages, slots[rows], lengths[rows], candidates, page_rows=page_rows)
+            del logits
         return slots.unsqueeze(1), lengths
