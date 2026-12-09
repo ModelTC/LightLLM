@@ -457,6 +457,237 @@ def test_slasrpt_and_dp2cp4_shm_tp_sched_lifecycle(tmp_path, monkeypatch):
             c.close(unlink=c._is_creator)
 
 
+def test_hrrn_decode_only_empty_normal_reqs_skips_tp_sync(monkeypatch):
+    """HRRN must not run a synchronous TP collective on decode-only or high-priority-only steps."""
+    monkeypatch.setenv("LIGHTLLM_HRRN_MAX_WAIT_S", "6")
+    backend = _make_stub_backend(0, 8, None)
+    sync_calls = []
+
+    def _boom_sync(now: float) -> float:
+        sync_calls.append(now)
+        raise AssertionError("Decode-only HRRN reorder must not invoke _sync_tp_now")
+
+    strat = HRRNResumePrefillStrategy(backend)
+    strat._sync_tp_now = _boom_sync
+
+    # 1) Empty prefill_reqs (decode-only iteration) -> zero sync calls.
+    assert strat.reorder_prefill([]) == []
+    assert sync_calls == []
+
+    # 2) Only high-priority prefill requests (normal_reqs empty) -> zero sync calls.
+    hp_req = _make_hrrn_req(10, 4096)
+    hp_req.shm_req.sample_params.infer_high_priority = -1
+    assert strat.reorder_prefill([hp_req]) == [hp_req]
+    assert sync_calls == []
+
+
+def test_single_dp_tp_sched_shm_coherent_vote_and_cleanup(tmp_path, monkeypatch):
+    """_init_single_dp_tp_sched_shm shares (generation, shm_dir), rolls back on partial failure, and cleans up."""
+    monkeypatch.setenv(LIGHTLLM_SHM_NODE_COLLECTIVES_ENV, "1")
+    svc = f"cp8coh_{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", svc)
+
+    class _FakeDistGroup:
+        def __init__(self, world_size: int):
+            self.world_size = world_size
+            self.barrier = threading.Barrier(world_size)
+            self.lock = threading.Lock()
+            self.reduce_vals: list[int] = []
+            self.bcast_val = None
+
+        def is_available(self) -> bool:
+            return True
+
+        def is_initialized(self) -> bool:
+            return True
+
+        class ReduceOp:
+            MIN = "min"
+
+        def all_reduce(self, tensor, op=None, group=None):
+            with self.lock:
+                self.reduce_vals.append(int(tensor.item()))
+            self.barrier.wait(timeout=10.0)
+            res = min(self.reduce_vals)
+            self.barrier.wait(timeout=10.0)
+            with self.lock:
+                self.reduce_vals.clear()
+            self.barrier.wait(timeout=10.0)
+            tensor.fill_(res)
+
+        def broadcast_object_list(self, obj_list, src=0, group=None):
+            if obj_list[0] is not None:
+                self.bcast_val = obj_list[0]
+            self.barrier.wait(timeout=10.0)
+            obj_list[0] = self.bcast_val
+            self.barrier.wait(timeout=10.0)
+            self.bcast_val = None
+            self.barrier.wait(timeout=10.0)
+
+    def _run_scenario(fail_rank: int | None):
+        fake_dist = _FakeDistGroup(4)
+        backends = []
+        for r in range(4):
+            b = _make_stub_backend(r, 4, None, dp_rank_in_node=0)
+            b.dp_size_in_node = 1
+            b.global_rank = r
+            b.tp_sched_gloo_group = object()
+            b.node_gloo_group = None
+            backends.append(b)
+
+        orig_create = create_service_shm_collective
+        seen_shm_dirs = [None] * 4
+        errors = []
+
+        def _wrapped_create(*args, **kwargs):
+            rank = kwargs["rank"]
+            seen_shm_dirs[rank] = kwargs.get("shm_dir")
+            if fail_rank is not None and rank == fail_rank:
+                raise OSError(f"injected shm failure on rank {rank}")
+            return orig_create(*args, **kwargs)
+
+        def _worker(r: int):
+            try:
+                backends[r]._init_single_dp_tp_sched_shm()
+            except BaseException as exc:
+                errors.append(exc)
+
+        with (
+            patch("lightllm.server.router.model_infer.mode_backend.base_backend.dist", fake_dist),
+            patch("lightllm.distributed.shm_collectives._resolve_shm_dir", return_value=str(tmp_path)),
+            patch("lightllm.distributed.shm_collectives.create_service_shm_collective", side_effect=_wrapped_create),
+        ):
+            threads = [threading.Thread(target=_worker, args=(r,)) for r in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+
+        assert not errors, errors
+        return backends, seen_shm_dirs
+
+    # 1) Happy path: all 4 ranks attach with rank-0's shm_dir and close_shm_collectives unlinks backing file.
+    backends, shm_dirs = _run_scenario(fail_rank=None)
+    assert shm_dirs == [str(tmp_path)] * 4
+    assert all(b._shm_tp_sched is not None for b in backends)
+    backing_path = backends[0]._shm_tp_sched._path
+    assert os.path.exists(backing_path)
+    for b in backends:
+        b.close_shm_collectives()
+        assert b._shm_tp_sched is None
+    assert not os.path.exists(backing_path)
+
+    # 2) Non-zero rank attach failure: rank 0 rolls back + unlinks and ALL ranks fall back coherently.
+    backends_fail2, _ = _run_scenario(fail_rank=2)
+    assert all(b._shm_tp_sched is None for b in backends_fail2)
+    assert [f for f in os.listdir(tmp_path) if svc in f] == []
+
+    # 3) Rank-0 create failure: peers skip attach immediately (no 120s timeout) and ALL ranks stay None.
+    backends_fail0, shm_dirs_fail0 = _run_scenario(fail_rank=0)
+    assert all(b._shm_tp_sched is None for b in backends_fail0)
+    assert shm_dirs_fail0[1:] == [None, None, None]
+
+
+def test_async_grammar_single_rank_failure_propagates_uniformly(tmp_path):
+    """If one rank's async grammar init fails, all TP/CP ranks must observe constraint.error uniformly."""
+    from lightllm.server.router.model_infer.structured_output.state import ConstraintState
+
+    colls = _make_shm_group(tmp_path, "grammar_err_cp4", world_size=4)
+    try:
+        results = [None] * 4
+        errors = []
+
+        class _ErrGrammarReq:
+            def __init__(self, req_id: int, rank: int):
+                self.req_id = req_id
+                self._grammar_sync_pending = True
+                self.output_constraint = (
+                    ConstraintState(matcher=None, in_reasoning=False, error="rank3 xgrammar decode failure")
+                    if rank == 3
+                    else (None if rank == 2 else ConstraintState(matcher=object(), in_reasoning=False, error=None))
+                )
+
+            def is_output_constraint_ready(self) -> bool:
+                return True
+
+        tls = threading.local()
+
+        class _ThreadLocalCtx:
+            @property
+            def requests_mapping(self):
+                return tls.requests_mapping
+
+        def _run(r: int):
+            try:
+                b = _make_stub_backend(r, 4, colls[r])
+                req = _ErrGrammarReq(88, r)
+                tls.requests_mapping = {88: req}
+                ready = b._filter_not_ready_reqs([88])
+                results[r] = (
+                    [x.req_id for x in ready],
+                    req._grammar_sync_pending,
+                    req.output_constraint is not None and req.output_constraint.error is not None,
+                    req.output_constraint.matcher is None if req.output_constraint is not None else None,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch("lightllm.server.router.model_infer.mode_backend.base_backend.g_infer_context", _ThreadLocalCtx()):
+            threads = [threading.Thread(target=_run, args=(r,)) for r in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+
+        assert not errors, errors
+        assert results == [([88], False, True, True)] * 4, results
+    finally:
+        for c in colls:
+            c.close(unlink=c._is_creator)
+
+
+def test_cp_lockstep_guard_env_flag_and_final_chunk_signature(tmp_path, monkeypatch):
+    """LIGHTLLM_PREFILL_CP_LOCKSTEP_GUARD=0 disables guard; swapped per-req final-chunk bit is caught."""
+    # 1) Env var toggle check.
+    monkeypatch.setenv("LIGHTLLM_PREFILL_CP_LOCKSTEP_GUARD", "0")
+    b_off = _make_stub_backend(0, 4, None)
+    assert b_off._is_prefill_cp_lockstep_guard_enabled() is False
+
+    monkeypatch.setenv("LIGHTLLM_PREFILL_CP_LOCKSTEP_GUARD", "1")
+    b_on = _make_stub_backend(0, 4, None)
+    assert b_on._is_prefill_cp_lockstep_guard_enabled() is True
+
+    # 2) Swapped per-request final-chunk layout with identical req_ids, cur_kv_len, chunk_end=None,
+    #    num_reqs=2, prefill_tokens=8192, and batch-level has_decoder=1 must still trip the guard!
+    colls = _make_shm_group(tmp_path, "cp_guard_finalbit", world_size=4)
+    try:
+        caught = [None] * 4
+
+        def _run(r: int):
+            b = _make_stub_backend(r, 4, colls[r])
+            if r in (0, 3):
+                r1 = _make_hrrn_req(10, 4096, cur_kv_len=0, chunk_size=4096)  # is_final=1
+                r2 = _make_hrrn_req(20, 8192, cur_kv_len=0, chunk_size=4096)  # is_final=0
+            else:
+                r1 = _make_hrrn_req(10, 8192, cur_kv_len=0, chunk_size=4096)  # is_final=0
+                r2 = _make_hrrn_req(20, 4096, cur_kv_len=0, chunk_size=4096)  # is_final=1
+            try:
+                b._assert_cp_batch_lockstep([r1, r2], 8192)
+            except RuntimeError as exc:
+                caught[r] = str(exc)
+
+        threads = [threading.Thread(target=_run, args=(r,)) for r in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        assert all(msg is not None and "scheduling divergence detected before forward" in msg for msg in caught), caught
+    finally:
+        for c in colls:
+            c.close(unlink=c._is_creator)
+
+
 def _cp4_cuda_multimodal_and_tail_worker(rank: int, world_size: int, port: int, result_queue):
     """4-GPU H200 NCCL worker validating multimodal_emb + CP4 T_global=32768/65536 + sparse tail + M2 SWA."""
     from lightllm.common.basemodel.triton_kernel.multimodal_emb import multimodal_emb

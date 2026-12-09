@@ -131,12 +131,14 @@ class HRRNPrefillStrategy(PrefillQueueStrategy):
     def reorder_prefill(self, prefill_reqs: List["InferReq"]) -> List["InferReq"]:
         high_priority_reqs = [req for req in prefill_reqs if infer_priority(req) < 0]
         normal_reqs = [req for req in prefill_reqs if infer_priority(req) >= 0]
+        self._promoted_max_wait_this_step = False
+        if not normal_reqs:
+            return high_priority_reqs
         processed_prefill_tokens = self.backend.processed_prefill_tokens
         max_wait_s = self.max_wait_s
         base_credit_tokens = self.base_credit_tokens
         now = self._sync_tp_now(time.monotonic()) if max_wait_s > 0.0 else 0.0
         single_node = int(getattr(self.backend, "nnodes", 1) or 1) == 1
-        self._promoted_max_wait_this_step = False
 
         def hrrn_key(req: "InferReq"):
             # 首次参与 HRRN 普通请求排序时记录 aging 起点，后续轮次保留该快照。

@@ -1,7 +1,8 @@
+import atexit
 import os
+import weakref
 import numpy as np
 import torch
-import os
 import time
 import threading
 import torch.distributed as dist
@@ -827,9 +828,33 @@ class ModeBackend:
         self.multi_level_cache_module.load_cpu_cache_to_reqs(reqs=req_objs)
         return
 
+    def close_shm_collectives(self) -> None:
+        """Close and unlink any attached single-DP SHM scheduling collective."""
+        coll = getattr(self, "_shm_tp_sched", None)
+        if coll is not None:
+            try:
+                coll.close(unlink=coll._is_creator)
+            except Exception:
+                pass
+            self._shm_tp_sched = None
+
+    def _register_tp_sched_shm_cleanup(self) -> None:
+        if getattr(self, "_tp_sched_atexit_registered", False):
+            return
+        self._tp_sched_atexit_registered = True
+        self_ref = weakref.ref(self)
+
+        def _cleanup_on_exit() -> None:
+            backend = self_ref()
+            if backend is not None:
+                backend.close_shm_collectives()
+
+        atexit.register(_cleanup_on_exit)
+
     def _init_single_dp_tp_sched_shm(self) -> None:
         """Create lock-free single-node SHM collective for single-DP TP/CP>1 scheduling sync."""
         from lightllm.distributed.shm_collectives import (
+            _resolve_shm_dir,
             create_service_shm_collective,
             is_shm_node_collectives_enabled,
         )
@@ -844,23 +869,80 @@ class ModeBackend:
         dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=sync_group)
         if not bool(flag.item()):
             return
-        nonce_box: List[Optional[str]] = [
-            f"{os.getpid()}_{time.monotonic_ns()}" if self.rank_in_dp == 0 else None
-        ]
-        dist.broadcast_object_list(nonce_box, src=self.global_rank - self.rank_in_dp, group=sync_group)
-        generation = nonce_box[0]
-        if not generation:
+
+        src_rank = self.global_rank - self.rank_in_dp
+        coll = None
+        meta_box: List[Optional[Tuple[str, str]]] = [None]
+        if self.rank_in_dp == 0:
+            generation = f"{os.getpid()}_{time.monotonic_ns()}"
+            shm_dir = _resolve_shm_dir()
+            try:
+                coll = create_service_shm_collective(
+                    name=f"tp_sched_dp{self.dp_rank_in_node}",
+                    rank=0,
+                    world_size=self.dp_world_size,
+                    nnodes=self.nnodes,
+                    dp_size_in_node=self.dp_size_in_node,
+                    max_elems=32,
+                    generation=generation,
+                    shm_dir=shm_dir,
+                    require_dp=False,
+                )
+            except Exception:
+                log = getattr(self, "logger", None)
+                if log is not None:
+                    log.warning(
+                        "Rank %d failed to create single-DP SHM tp_sched collective; falling back to Gloo",
+                        self.global_rank,
+                        exc_info=True,
+                    )
+                coll = None
+            if coll is not None:
+                meta_box[0] = (generation, shm_dir)
+
+        dist.broadcast_object_list(meta_box, src=src_rank, group=sync_group)
+        meta = meta_box[0]
+        if meta is None:
+            self._shm_tp_sched = None
             return
-        self._shm_tp_sched = create_service_shm_collective(
-            name=f"tp_sched_dp{self.dp_rank_in_node}",
-            rank=self.rank_in_dp,
-            world_size=self.dp_world_size,
-            nnodes=self.nnodes,
-            dp_size_in_node=self.dp_size_in_node,
-            max_elems=32,
-            generation=str(generation),
-            require_dp=False,
-        )
+
+        generation, shm_dir = meta
+        if self.rank_in_dp != 0:
+            try:
+                coll = create_service_shm_collective(
+                    name=f"tp_sched_dp{self.dp_rank_in_node}",
+                    rank=self.rank_in_dp,
+                    world_size=self.dp_world_size,
+                    nnodes=self.nnodes,
+                    dp_size_in_node=self.dp_size_in_node,
+                    max_elems=32,
+                    generation=str(generation),
+                    shm_dir=str(shm_dir),
+                    require_dp=False,
+                )
+            except Exception:
+                log = getattr(self, "logger", None)
+                if log is not None:
+                    log.warning(
+                        "Rank %d failed to attach single-DP SHM tp_sched collective; falling back to Gloo",
+                        self.global_rank,
+                        exc_info=True,
+                    )
+                coll = None
+
+        ok_flag = torch.tensor([1 if coll is not None else 0], dtype=torch.int32, device="cpu")
+        dist.all_reduce(ok_flag, op=dist.ReduceOp.MIN, group=sync_group)
+        if not bool(ok_flag.item()):
+            if coll is not None:
+                try:
+                    coll.close(unlink=coll._is_creator)
+                except Exception:
+                    pass
+            self._shm_tp_sched = None
+            return
+
+        self._shm_tp_sched = coll
+        self._register_tp_sched_shm_cleanup()
 
     def _get_tp_sched_fallback_group(self):
         tp_gloo = getattr(self, "tp_sched_gloo_group", None)
@@ -928,27 +1010,35 @@ class ModeBackend:
         cached = getattr(self, "_cp_lockstep_guard_enabled", None)
         if cached is not None:
             return cached
-        dp_world_size = int(getattr(self, "dp_world_size", 1) or 1)
-        if dp_world_size <= 1:
+        raw_env = os.getenv("LIGHTLLM_PREFILL_CP_LOCKSTEP_GUARD", "1").strip().lower()
+        if raw_env in ("0", "false", "no", "off"):
             enabled = False
         else:
-            from lightllm.models.deepseek_v41.prefill_cp import is_deepseek_v41_prefill_cp_enabled
+            dp_world_size = int(getattr(self, "dp_world_size", 1) or 1)
+            if dp_world_size <= 1:
+                enabled = False
+            else:
+                from lightllm.models.deepseek_v41.prefill_cp import is_deepseek_v41_prefill_cp_enabled
 
-            enabled = bool(
-                is_deepseek_v41_prefill_cp_enabled(getattr(self, "args", None), dp_world_size=dp_world_size)
-            )
+                enabled = bool(
+                    is_deepseek_v41_prefill_cp_enabled(getattr(self, "args", None), dp_world_size=dp_world_size)
+                )
         self._cp_lockstep_guard_enabled = enabled
         return enabled
 
     @staticmethod
-    def _compute_cp_batch_signature(prefill_reqs: List[InferReq]) -> int:
+    def _compute_cp_batch_signature(prefill_reqs: List[InferReq], *, disable_chunked_prefill: bool = False) -> int:
         """Compute a deterministic 62-bit rolling signature of the selected prefill batch."""
         mask = (1 << 62) - 1
         sig = 1469598103934665603 & mask
         for req in prefill_reqs:
             chunk_end = getattr(req, "prefill_chunk_end", None)
             chunk_val = -1 if chunk_end is None else int(chunk_end)
-            for field in (int(req.req_id), int(req.cur_kv_len), chunk_val):
+            if disable_chunked_prefill:
+                is_final = 1
+            else:
+                is_final = int(req.get_chuncked_input_token_len() >= req.get_cur_total_len())
+            for field in (int(req.req_id), int(req.cur_kv_len), chunk_val, is_final):
                 sig = ((sig * 1099511628211) ^ (field & mask)) & mask
         return sig
 
@@ -963,6 +1053,7 @@ class ModeBackend:
 
         num_reqs = len(prefill_reqs)
         tokens = int(prefill_tokens)
+        disable_chunked = bool(getattr(self, "disable_chunked_prefill", False))
         if hasattr(self, "_compute_local_prefill_has_decoder"):
             has_decoder = 1 if self._compute_local_prefill_has_decoder(prefill_reqs) else 0
         else:
@@ -970,12 +1061,12 @@ class ModeBackend:
                 1
                 if prefill_reqs
                 and (
-                    getattr(self, "disable_chunked_prefill", False)
+                    disable_chunked
                     or any(req.get_chuncked_input_token_len() >= req.get_cur_total_len() for req in prefill_reqs)
                 )
                 else 0
             )
-        sig = self._compute_cp_batch_signature(prefill_reqs)
+        sig = self._compute_cp_batch_signature(prefill_reqs, disable_chunked_prefill=disable_chunked)
         vec = (num_reqs, -num_reqs, tokens, -tokens, has_decoder, -has_decoder, sig, -sig)
 
         if shm_tp is not None:
@@ -1019,10 +1110,35 @@ class ModeBackend:
         if dp_world_size > 1:
             sync_reqs = [req for req in reqs if getattr(req, "_grammar_sync_pending", False)]
             if sync_reqs:
-                local_ready = [1 if req.is_output_constraint_ready() else 0 for req in sync_reqs]
-                agreed_ready = self._sync_tp_all_reduce_min_int64(local_ready)
-                for req, is_ready in zip(sync_reqs, agreed_ready):
-                    if is_ready:
+                # Pack (ready_flag, healthy_flag) per request so ONE MIN all-reduce agrees on both:
+                # - all_ready = (agreed[2*i] == 1)
+                # - any_error = (agreed[2*i + 1] == 0)
+                local_flags: List[int] = []
+                for req in sync_reqs:
+                    is_ready = req.is_output_constraint_ready()
+                    constraint = getattr(req, "output_constraint", None) if is_ready else None
+                    has_error = is_ready and constraint is not None and getattr(constraint, "error", None) is not None
+                    local_flags.append(1 if is_ready else 0)
+                    local_flags.append(0 if has_error else 1)
+                agreed_flags = self._sync_tp_all_reduce_min_int64(local_flags)
+                for idx, req in enumerate(sync_reqs):
+                    all_ready = bool(agreed_flags[2 * idx])
+                    any_error = not bool(agreed_flags[2 * idx + 1])
+                    if all_ready:
+                        if any_error:
+                            constraint = getattr(req, "output_constraint", None)
+                            peer_err = "Peer rank failed to initialize output grammar asynchronously"
+                            if constraint is None:
+                                from lightllm.server.router.model_infer.structured_output.state import ConstraintState
+
+                                req.output_constraint = ConstraintState(
+                                    matcher=None,
+                                    in_reasoning=False,
+                                    error=peer_err,
+                                )
+                            elif getattr(constraint, "error", None) is None:
+                                constraint.matcher = None
+                                constraint.error = peer_err
                         req._grammar_sync_pending = False
         ready_reqs = []
         for req in reqs:
