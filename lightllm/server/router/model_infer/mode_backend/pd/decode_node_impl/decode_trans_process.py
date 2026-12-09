@@ -271,6 +271,10 @@ class _DecodeTransModule:
         self,
     ):
         torch.cuda.set_device(self.device_id)
+        timeout_check_interval = max(
+            0.0, float(os.getenv("LIGHTLLM_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC", "0.5"))
+        )
+        next_timeout_check = 0.0
         while True:
             # notify update
             try:
@@ -369,7 +373,10 @@ class _DecodeTransModule:
                                 self.transporter.send_error_info_to_prefill_node(trans_task=remote_trans_task)
                             continue
 
-            self._check_tasks_time_out()
+            now_monotonic = time.monotonic()
+            if now_monotonic >= next_timeout_check:
+                self._check_tasks_time_out()
+                next_timeout_check = now_monotonic + timeout_check_interval
             if not notifies_dict:
                 poll_sleep = getattr(self, "_poll_active_sleep_sec", 0.0002)
                 time.sleep(poll_sleep if self.waiting_dict else 0.001)

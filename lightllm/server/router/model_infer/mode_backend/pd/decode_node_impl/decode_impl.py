@@ -297,11 +297,26 @@ class PDDecodeNode(ChunkedPrefillBackend):
     ):
         # 确定传输设备
         if req_obj.pd_trans_device_id == -1:
-            if not hasattr(self, "pd_iter_device_id"):
-                self.pd_iter_device_id = 0
-            req_obj.pd_trans_device_id = self.pd_iter_device_id
-            # only self.is_master_in_dp will be used.
-            self.pd_iter_device_id = (self.pd_iter_device_id + 1) % self.node_world_size
+            dp_world_size = getattr(self, "dp_world_size", self.node_world_size)
+            group_base = (self.dp_rank_in_node * dp_world_size) % self.node_world_size
+            local_only = os.getenv("LIGHTLLM_PD_DECODE_LOCAL_TRANS_DEVICE", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            if local_only and 0 < dp_world_size < self.node_world_size:
+                if not hasattr(self, "pd_iter_local_offset"):
+                    self.pd_iter_local_offset = 0
+                req_obj.pd_trans_device_id = (group_base + self.pd_iter_local_offset) % self.node_world_size
+                self.pd_iter_local_offset = (self.pd_iter_local_offset + 1) % dp_world_size
+            else:
+                if not hasattr(self, "pd_iter_device_id"):
+                    # Offset initial cursor by local DP rank so all DP ranks do not lockstep onto GPU 0.
+                    self.pd_iter_device_id = group_base
+                req_obj.pd_trans_device_id = self.pd_iter_device_id
+                # only self.is_master_in_dp will be used.
+                self.pd_iter_device_id = (self.pd_iter_device_id + 1) % self.node_world_size
 
         if page_kind == "kv":
             req_idx = None

@@ -1608,8 +1608,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             timing_events["round_start"].record()
             timing_events["target_start"].record()
         elif (
-            timelog is None
-            and isinstance(getattr(self.spec_engine, "planner", None), DSparkPlanner)
+            isinstance(getattr(self.spec_engine, "planner", None), DSparkPlanner)
             and getattr(
                 self.spec_engine.planner,
                 "needs_runtime_timing",
@@ -1801,16 +1800,17 @@ class DPChunkedPrefillBackend(ModeBackend):
         is_dspark_planner = isinstance(planner, DSparkPlanner) and getattr(
             planner, "needs_runtime_timing", planner.enable_adaptive_cost
         )
+        timelog_active = timelog is not None and timelog.active
         record_planner_timing = (
             is_dspark_planner
-            and timelog is None
+            and not timelog_active
             and queued_target is None
             and (self.control_state_machine.step_count % 8 == 0)
         )
         profiler = getattr(self, "profiler", None)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
             if queued_target is None:
-                if timelog is not None:
+                if timelog_active:
                     timelog.mark("round_start")
                 elif record_planner_timing:
                     p_round_start = torch.cuda.Event(enable_timing=True)
@@ -1830,13 +1830,13 @@ class DPChunkedPrefillBackend(ModeBackend):
                         req_num=req_num,
                         plan=spec_plan,
                     )
-                    if timelog is not None:
+                    if timelog_active:
                         timelog.mark("target_start")
                     elif planner_target_events is not None:
                         planner_target_events[1].record()
                     with profiler.phase("dspark.target_verify") if profiler is not None else nullcontext():
                         model_output = self.model.forward(model_input)
-                    if timelog is not None:
+                    if timelog_active:
                         timelog.mark("target_end")
                     elif planner_target_events is not None:
                         planner_target_events[2].record()
@@ -1990,7 +1990,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                     next_token_ranks=next_token_ranks,
                 )
 
-            if timelog is not None:
+            if timelog_active:
                 timelog.mark("round_end")
             elif planner_target_events is not None:
                 planner_target_events[3].record()
