@@ -14,11 +14,54 @@ from lightllm.server.embed_cache.utils import MULTIMODAL_TOKEN_ID_START
 from ..pd_io_struct import PD_Master_Obj
 from .nccl_tcp_store import start_tcp_store_server
 from lightllm.utils.envs_utils import get_env_start_args, get_unique_server_name
+from lightllm.utils.pd_wire_codec import is_pd_control_authorized, pd_wire_dumps, pd_wire_loads
 from lightllm.utils.process_check import start_parent_check_thread
 
 
 logger = init_logger(__name__)
 app = FastAPI()
+
+_CONFIG_SERVER_HEALTH_PATHS = frozenset({"/liveness", "/readiness", "/health", "/healthz"})
+_MAX_TCP_STORE_WORLD_SIZE = 4096
+
+
+class _ConfigServerAuthMiddleware:
+    """Enforce PD control-plane auth across all non-health config_server routes."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if scope_type == "http" and path in _CONFIG_SERVER_HEALTH_PATHS:
+            await self.app(scope, receive, send)
+            return
+        if is_pd_control_authorized(scope.get("headers")):
+            await self.app(scope, receive, send)
+            return
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 1008, "reason": "Unauthorized"})
+            return
+        body = b'{"error":"Unauthorized"}'
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"www-authenticate", b"Bearer"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(_ConfigServerAuthMiddleware)
 
 registered_pd_master_objs: Dict[str, PD_Master_Obj] = {}
 registered_visual_server_objs: Dict[str, VIT_Obj] = {}
@@ -54,10 +97,16 @@ async def healthcheck(request: Request):
 
 @app.websocket("/pd_master_register")
 async def websocket_endpoint(websocket: WebSocket):
+    if not is_pd_control_authorized(getattr(websocket, "headers", None)):
+        await websocket.close(code=1008, reason="Unauthorized")
+        return
     await websocket.accept()
     client_ip, client_port = websocket.client
     logger.info(f"ws connected from IP: {client_ip}, Port: {client_port}")
-    registered_pd_master_obj: PD_Master_Obj = pickle.loads(await websocket.receive_bytes())
+    registered_pd_master_obj: PD_Master_Obj = pd_wire_loads(await websocket.receive_bytes())
+    if not isinstance(registered_pd_master_obj, PD_Master_Obj):
+        await websocket.close(code=1008, reason="Invalid registration object")
+        return
     logger.info(f"received registered_pd_master_obj {registered_pd_master_obj}")
     with registered_pd_master_obj_lock:
         registered_pd_master_objs[registered_pd_master_obj.node_id] = registered_pd_master_obj
@@ -72,16 +121,23 @@ async def websocket_endpoint(websocket: WebSocket):
     finally:
         logger.error(f"registered_pd_master_obj {registered_pd_master_obj} removed")
         with registered_pd_master_obj_lock:
-            registered_pd_master_objs.pop(registered_pd_master_obj.node_id, None)
+            if registered_pd_master_objs.get(registered_pd_master_obj.node_id) is registered_pd_master_obj:
+                registered_pd_master_objs.pop(registered_pd_master_obj.node_id, None)
     return
 
 
 @app.websocket("/visual_register")
 async def visual_websocket_endpoint(websocket: WebSocket):
+    if not is_pd_control_authorized(getattr(websocket, "headers", None)):
+        await websocket.close(code=1008, reason="Unauthorized")
+        return
     await websocket.accept()
     client_ip, client_port = websocket.client
     logger.info(f"ws connected from IP: {client_ip}, Port: {client_port}")
-    registered_visual_server_obj: VIT_Obj = pickle.loads(await websocket.receive_bytes())
+    registered_visual_server_obj: VIT_Obj = pd_wire_loads(await websocket.receive_bytes())
+    if not isinstance(registered_visual_server_obj, VIT_Obj):
+        await websocket.close(code=1008, reason="Invalid visual registration object")
+        return
     logger.info(f"received registered_visual_server_obj {registered_visual_server_obj}")
     with registered_visual_server_obj_lock:
         registered_visual_server_objs[registered_visual_server_obj.node_id] = registered_visual_server_obj
@@ -96,22 +152,27 @@ async def visual_websocket_endpoint(websocket: WebSocket):
     finally:
         logger.error(f"registered_visual_server_obj {registered_visual_server_obj} removed")
         with registered_visual_server_obj_lock:
-            registered_visual_server_objs.pop(registered_visual_server_obj.node_id, None)
+            if registered_visual_server_objs.get(registered_visual_server_obj.node_id) is registered_visual_server_obj:
+                registered_visual_server_objs.pop(registered_visual_server_obj.node_id, None)
     return
 
 
 @app.get("/registered_objects")
-async def get_registered_objects():
+async def get_registered_objects(request: Request):
+    if not is_pd_control_authorized(request.headers):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
     with registered_pd_master_obj_lock:
-        serialized_data = pickle.dumps(registered_pd_master_objs)
+        serialized_data = pd_wire_dumps(registered_pd_master_objs)
         base64_encoded = base64.b64encode(serialized_data).decode("utf-8")
         return {"data": base64_encoded}
 
 
 @app.get("/registered_visual_objects")
-async def get_vit_registered_objects():
+async def get_vit_registered_objects(request: Request):
+    if not is_pd_control_authorized(request.headers):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
     with registered_visual_server_obj_lock:
-        serialized_data = pickle.dumps(registered_visual_server_objs)
+        serialized_data = pd_wire_dumps(registered_visual_server_objs)
         base64_encoded = base64.b64encode(serialized_data).decode("utf-8")
         return {"data": base64_encoded}
 
@@ -179,6 +240,16 @@ async def http_start_tcp_store_server(
     global global_store_port_to_process
     global global_store_port_to_client_states
     global global_store_port_lock
+
+    if not (1 <= tcp_store_port <= 65535):
+        return JSONResponse({"error": f"Invalid tcp_store_port: {tcp_store_port}"}, status_code=400)
+    if not (1 <= world_size <= _MAX_TCP_STORE_WORLD_SIZE):
+        return JSONResponse(
+            {"error": f"Invalid world_size: {world_size} (must be 1..{_MAX_TCP_STORE_WORLD_SIZE})"},
+            status_code=400,
+        )
+    if not (0 <= rank_id < world_size):
+        return JSONResponse({"error": f"Invalid rank_id: {rank_id} for world_size={world_size}"}, status_code=400)
 
     args = get_env_start_args()
 

@@ -1,6 +1,7 @@
 import numpy as np
 import os
 import ctypes
+import struct
 from typing import List
 from lightllm.utils.log_utils import init_logger
 
@@ -49,13 +50,15 @@ class TokenHashList(ctypes.Structure):
         self.size = 0
 
     def get_all(self):
-        if self.size == 0:
+        size = int(self.size)
+        if size <= 0:
             return []
-        items_array = np.array(self.items[0 : self.size * 2], dtype=np.uint64)
-        low = items_array[0::2]
-        high = items_array[1::2]
-        result = (high.astype(object) << 64) | low.astype(object)
-        return result.tolist()
+        max_size = len(self.items) // 2
+        if size > max_size:
+            raise ValueError(f"TokenHashList size {size} exceeds capacity {max_size}")
+        raw = ctypes.string_at(ctypes.addressof(self.items), size * 16)
+        u64s = struct.unpack(f"={size * 2}Q", raw)
+        return [(h << 64) | lo for lo, h in zip(u64s[0::2], u64s[1::2])]
 
 
 class CpuCachePageList(ctypes.Structure):

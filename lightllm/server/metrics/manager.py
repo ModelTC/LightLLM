@@ -1,4 +1,5 @@
 import asyncio
+import os
 import rpyc
 import time
 import threading
@@ -12,7 +13,7 @@ from lightllm.server.core.objs import StartArgs
 from rpyc import SocketStream
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.graceful_utils import graceful_registry
-from lightllm.utils.envs_utils import get_unique_server_name
+from lightllm.utils.envs_utils import get_env_start_args, get_unique_server_name
 from lightllm.utils.process_check import start_parent_check_thread
 from lightllm.utils.shm_port_args import get_shm_port_args
 
@@ -78,13 +79,29 @@ class MetricServer(rpyc.Service):
                 time_counter += self.interval
 
 
+def _resolve_metric_server_host(args: StartArgs = None) -> str:
+    env_host = os.getenv("LIGHTLLM_METRIC_SERVER_HOST", "").strip()
+    if env_host:
+        return env_host
+    if args is None:
+        try:
+            args = get_env_start_args()
+        except Exception:
+            args = None
+    internal_host = getattr(args, "internal_bind_host", None) if args is not None else None
+    if isinstance(internal_host, str) and internal_host.strip():
+        return internal_host.strip()
+    return "127.0.0.1"
+
+
 class MetricClient(threading.Thread):
     QUEUE_FULL_WARN_INTERVAL_S = 60.0
 
-    def __init__(self, port):
+    def __init__(self, port, host: str = None, args: StartArgs = None):
         super().__init__()
         self.port = port
-        self.conn = rpyc.connect("localhost", self.port)
+        self.host = host.strip() if isinstance(host, str) and host.strip() else _resolve_metric_server_host(args)
+        self.conn = rpyc.connect(self.host, self.port)
 
         def async_wrap(f):
             f = rpyc.async_(f)
@@ -175,6 +192,7 @@ def start_metric_manager(args: StartArgs, pipe_writer):
 
     from rpyc.utils.server import ThreadedServer
 
-    t = ThreadedServer(service, port=get_shm_port_args().metric_port)
+    metric_host = _resolve_metric_server_host(args)
+    t = ThreadedServer(service, hostname=metric_host, port=get_shm_port_args().metric_port)
     pipe_writer.send("init ok")
     t.start()

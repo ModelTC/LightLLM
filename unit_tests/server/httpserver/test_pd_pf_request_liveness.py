@@ -113,7 +113,16 @@ class _Session:
         message = self._record("d", payload)
         if message[0] == ObjType.REQ:
             ready_kv_len = 0 if self.manager.args.pd_prefill_first else 1
-            info = PDDecodeNodeInfo(2, 1, "decode", b"metadata", 1, b"pages", GROUP_ID, ready_kv_len)
+            info = PDDecodeNodeInfo(
+                2,
+                1,
+                "decode",
+                b"metadata",
+                1,
+                pickle.dumps({"memory": b"pages", "pd_page_kind_payload_bytes": {"kv": 16}}),
+                GROUP_ID,
+                ready_kv_len,
+            )
             if not self.hold_handshake:
                 await self.manager.update_req_status(PDUpKVStatus(GROUP_ID, 1, pickle.dumps(info)))
             self.status.out_token_info_list.extend(self.tokens)

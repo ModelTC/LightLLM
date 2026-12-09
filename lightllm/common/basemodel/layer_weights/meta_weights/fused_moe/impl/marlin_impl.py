@@ -38,8 +38,15 @@ class FuseMoeMarlin(FuseMoeTriton):
         limit: Optional[float] = None,
         clamp_up_add_one: bool = True,
         shared_expert_func=None,
+        *,
+        shared_expert_dispatch_func=None,
+        shared_expert_combine_func=None,
     ):
-        assert shared_expert_func is None, "FuseMoeMarlin does not support shared expert overlap"
+        assert (
+            shared_expert_func is None
+            and shared_expert_dispatch_func is None
+            and shared_expert_combine_func is None
+        ), "FuseMoeMarlin does not support shared expert overlap"
         if alpha is not None or limit is not None:
             raise NotImplementedError("FuseMoeMarlin does not support clamped SwiGLU")
 

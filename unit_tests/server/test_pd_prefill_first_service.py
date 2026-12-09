@@ -316,7 +316,7 @@ class PrefillFirstPeers:
             agent_name=f"decode-{master_id}-{group_request_id}",
             agent_metadata=b"meta",
             num_pages=1,
-            page_reg_desc=b"pages",
+            page_reg_desc=pickle.dumps({"memory": b"pages", "pd_page_kind_payload_bytes": {"kv": 16}}),
             request_id=group_request_id,
             ready_kv_len=segment.ready_kv_len,
         )

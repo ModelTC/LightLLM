@@ -851,8 +851,10 @@ class TpPartBaseModel:
 
         else:
             g_cache_manager.cache_env_in()
-            output_tensors: List[torch.Tensor] = prefill_func(input_tensors, infer_state)
-            g_cache_manager.cache_env_out()
+            try:
+                output_tensors: List[torch.Tensor] = prefill_func(input_tensors, infer_state)
+            finally:
+                g_cache_manager.cache_env_out()
 
         input_embs = output_tensors[0]
 
@@ -1226,68 +1228,68 @@ class TpPartBaseModel:
     @torch.no_grad()
     @post_empty_cache
     def _autotune_warmup(self):
-        Autotuner.start_autotune_warmup(AutotuneKernelType.GENERAL)
-        torch.distributed.barrier()
-
         layer_num_bak = self.layers_num
-        self.layers_num = self.autotune_layers()
-        for input_len in tqdm(self.autotune_lengths(), desc="warming up"):
+        with Autotuner.autotune_warmup(AutotuneKernelType.GENERAL):
+            torch.distributed.barrier()
+            self.layers_num = self.autotune_layers()
             try:
-                rand_gen = torch.Generator(device="cuda")
-                rand_gen.manual_seed(input_len)
-                dummy_input_ids = torch.randint(
-                    0, 10000, (input_len,), dtype=torch.int64, device="cuda", generator=rand_gen
-                )
-                b_req_idx = torch.tensor([self.req_manager.alloc()], dtype=torch.int32, device="cuda")
-                page_size = self.att_state_manager.full_att_allocator.page_size
-                alloc_token_num = triton.cdiv(len(dummy_input_ids), page_size) * page_size
-                mem_indexes = self.att_state_manager.full_att_allocator.alloc(alloc_token_num).cuda()
-                self.req_manager.req_to_token_indexs[b_req_idx[0], : len(mem_indexes)] = mem_indexes
-                b_seq_len = torch.ones(1, dtype=torch.int32, device="cuda")
-                b_seq_len[:] = input_len
-                b_ready_cache_len = torch.zeros(1, dtype=torch.int32, device="cuda")
-                b_prefill_start_loc = torch.zeros(1, dtype=torch.int32, device="cuda")
-                total_token_num = input_len
-                b_mtp_index = torch.zeros(1, dtype=torch.int32, device="cuda")
-                b_is_decode_req = torch.zeros(1, dtype=torch.bool, device="cuda")
-                model_input = ModelInput(
-                    batch_size=1,
-                    total_token_num=total_token_num,
-                    max_q_seq_len=input_len,
-                    max_kv_seq_len=input_len,
-                    max_cache_len=0,
-                    input_ids=dummy_input_ids,
-                    b_req_idx=b_req_idx,
-                    b_seq_len=b_seq_len,
-                    b_mtp_index=b_mtp_index,
-                    b_is_decode_req=b_is_decode_req,
-                    is_prefill=True,
-                    b_ready_cache_len=b_ready_cache_len,
-                    b_prefill_start_loc=b_prefill_start_loc,
-                    b_prefill_has_output_cpu=[
-                        False,
-                    ],
-                    multimodal_params=[{"images": [], "audios": []}],
-                    **self._gen_special_model_input(total_token_num),
-                )
-                model_output = self.forward(
-                    model_input,
-                )
-                del model_output
-                self.req_manager.free_all()
-                self.att_state_manager.full_att_allocator.free_all()
-                gc.collect()
-                torch.cuda.empty_cache()
-            except Exception as e:
-                logger.warning(f"autotune warmup for length {input_len} failed: {str(e)}")
-                logger.exception(str(e))
-                self.req_manager.free_all()
-                self.att_state_manager.full_att_allocator.free_all()
-                gc.collect()
-                torch.cuda.empty_cache()
-        self.layers_num = layer_num_bak
-        torch.distributed.barrier()
-        Autotuner.end_autotune_warmup()
+                for input_len in tqdm(self.autotune_lengths(), desc="warming up"):
+                    try:
+                        rand_gen = torch.Generator(device="cuda")
+                        rand_gen.manual_seed(input_len)
+                        dummy_input_ids = torch.randint(
+                            0, 10000, (input_len,), dtype=torch.int64, device="cuda", generator=rand_gen
+                        )
+                        b_req_idx = torch.tensor([self.req_manager.alloc()], dtype=torch.int32, device="cuda")
+                        page_size = self.att_state_manager.full_att_allocator.page_size
+                        alloc_token_num = triton.cdiv(len(dummy_input_ids), page_size) * page_size
+                        mem_indexes = self.att_state_manager.full_att_allocator.alloc(alloc_token_num).cuda()
+                        self.req_manager.req_to_token_indexs[b_req_idx[0], : len(mem_indexes)] = mem_indexes
+                        b_seq_len = torch.ones(1, dtype=torch.int32, device="cuda")
+                        b_seq_len[:] = input_len
+                        b_ready_cache_len = torch.zeros(1, dtype=torch.int32, device="cuda")
+                        b_prefill_start_loc = torch.zeros(1, dtype=torch.int32, device="cuda")
+                        total_token_num = input_len
+                        b_mtp_index = torch.zeros(1, dtype=torch.int32, device="cuda")
+                        b_is_decode_req = torch.zeros(1, dtype=torch.bool, device="cuda")
+                        model_input = ModelInput(
+                            batch_size=1,
+                            total_token_num=total_token_num,
+                            max_q_seq_len=input_len,
+                            max_kv_seq_len=input_len,
+                            max_cache_len=0,
+                            input_ids=dummy_input_ids,
+                            b_req_idx=b_req_idx,
+                            b_seq_len=b_seq_len,
+                            b_mtp_index=b_mtp_index,
+                            b_is_decode_req=b_is_decode_req,
+                            is_prefill=True,
+                            b_ready_cache_len=b_ready_cache_len,
+                            b_prefill_start_loc=b_prefill_start_loc,
+                            b_prefill_has_output_cpu=[
+                                False,
+                            ],
+                            multimodal_params=[{"images": [], "audios": []}],
+                            **self._gen_special_model_input(total_token_num),
+                        )
+                        model_output = self.forward(
+                            model_input,
+                        )
+                        del model_output
+                        self.req_manager.free_all()
+                        self.att_state_manager.full_att_allocator.free_all()
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                    except Exception as e:
+                        logger.warning(f"autotune warmup for length {input_len} failed: {str(e)}")
+                        logger.exception(str(e))
+                        self.req_manager.free_all()
+                        self.att_state_manager.full_att_allocator.free_all()
+                        gc.collect()
+                        torch.cuda.empty_cache()
+            finally:
+                self.layers_num = layer_num_bak
+            torch.distributed.barrier()
 
     @final
     @torch.no_grad()

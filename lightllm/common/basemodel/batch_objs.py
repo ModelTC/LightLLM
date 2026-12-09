@@ -59,6 +59,9 @@ class ModelInput:
     # Precomputed CPU full-sequence (max, sum) over finishing prefill requests to avoid GPU->CPU syncs.
     prefill_active_max_kv_seq_len: Optional[int] = None
     prefill_active_total_token_num: Optional[int] = None
+    # Precomputed CPU flags indicating whether all request q_lens are divisible by DeepGEMM BLOCK_Q=4.
+    prefill_q_len_mod4_aligned: Optional[bool] = None
+    prefill_active_q_len_mod4_aligned: Optional[bool] = None
 
     def to_cuda(self):
         self.check_input()

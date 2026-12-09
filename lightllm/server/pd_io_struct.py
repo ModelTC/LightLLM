@@ -1,4 +1,5 @@
 import enum
+import os
 import random
 import time
 import copy
@@ -12,6 +13,51 @@ from lightllm.server.httpserver.req_id_generator_server import convert_sub_id_to
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
+
+DEFAULT_PD_PREFILL_TRANSFER_TIMEOUT_SECS = 66
+DEFAULT_PD_DECODE_TRANSFER_TIMEOUT_SECS = 100
+DEFAULT_PD_DECODE_TRANSFER_TIMEOUT_MARGIN_SECS = 34
+PD_PREFILL_TRANSFER_TIMEOUT_SECS_ENV = "LIGHTLLM_PD_PREFILL_TRANSFER_TIMEOUT_SECS"
+PD_DECODE_TRANSFER_TIMEOUT_SECS_ENV = "LIGHTLLM_PD_DECODE_TRANSFER_TIMEOUT_SECS"
+
+
+def _parse_positive_int_env(env_name: str, default: int) -> int:
+    raw = os.getenv(env_name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{env_name} must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{env_name} must be a positive integer, got {raw!r}")
+    return value
+
+
+def get_pd_transfer_timeout_secs(is_prefill: bool = False) -> int:
+    """Resolve active RDMA transfer timeout in seconds with Decode > Prefill margin.
+
+    Prefill defaults to 66s (`LIGHTLLM_PD_PREFILL_TRANSFER_TIMEOUT_SECS`).
+    Decode defaults to `max(100, prefill_timeout + 34)` (`LIGHTLLM_PD_DECODE_TRANSFER_TIMEOUT_SECS`)
+    so Prefill times out and cancels in-flight unilateral NIXL RDMA WRITEs before Decode times out.
+    """
+    prefill_timeout = _parse_positive_int_env(
+        PD_PREFILL_TRANSFER_TIMEOUT_SECS_ENV,
+        DEFAULT_PD_PREFILL_TRANSFER_TIMEOUT_SECS,
+    )
+    if is_prefill:
+        return prefill_timeout
+    default_decode = max(
+        DEFAULT_PD_DECODE_TRANSFER_TIMEOUT_SECS,
+        prefill_timeout + DEFAULT_PD_DECODE_TRANSFER_TIMEOUT_MARGIN_SECS,
+    )
+    decode_timeout = _parse_positive_int_env(PD_DECODE_TRANSFER_TIMEOUT_SECS_ENV, default_decode)
+    if decode_timeout <= prefill_timeout:
+        raise ValueError(
+            f"{PD_DECODE_TRANSFER_TIMEOUT_SECS_ENV} ({decode_timeout}s) must exceed "
+            f"{PD_PREFILL_TRANSFER_TIMEOUT_SECS_ENV} ({prefill_timeout}s) so Prefill times out before Decode"
+        )
+    return decode_timeout
 
 
 # 节点的行为
@@ -212,6 +258,9 @@ class PDAgentMetadata:
     num_pages: int
     page_reg_desc: Optional[bytes] = None
     page_xfer_handles: Optional[Dict[str, int]] = None
+    inflight_xfers: int = 0
+    stale: bool = False
+    native_removed: bool = False
 
 
 @dataclass(eq=False)
@@ -256,6 +305,8 @@ class PDChunckedTransTask:
 
     error_info: Optional[str] = None
     transfer_time_out_secs: int = 66
+    # Set by Prefill when it guarantees no RDMA WRITE will target dst_page_index (never submitted or handle released).
+    peer_write_quiesced: bool = False
     # kv: 通过 mem_indexes 传输 [start_kv_index, end_kv_index) 的 token KV。
     # att_state: 混合注意力模型的请求运行态 buffer（如 linear attention 的 conv/SSM 状态）。
     # start_kv_index == end_kv_index 标记 prefill 状态对应的 token 位置，mem_indexes 为空。

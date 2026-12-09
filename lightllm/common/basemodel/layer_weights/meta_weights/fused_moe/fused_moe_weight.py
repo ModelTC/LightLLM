@@ -362,6 +362,9 @@ class FusedMoeWeight(BaseWeightTpl):
         clamp_up_add_one: bool = True,
         shared_expert_func=None,
         logical_topk_ids: Optional[torch.Tensor] = None,
+        *,
+        shared_expert_dispatch_func=None,
+        shared_expert_combine_func=None,
     ) -> torch.Tensor:
         """执行外部已经选好的 top-k。"""
         assert is_prefill is not None, "is_prefill must be explicitly specified for fused MoE execution"
@@ -374,6 +377,10 @@ class FusedMoeWeight(BaseWeightTpl):
             is_prefill=is_prefill,
         )
         # The shared-expert callback is only implemented on the DeepGEMM path.
+        split_kwargs = {}
+        if shared_expert_dispatch_func is not None or shared_expert_combine_func is not None:
+            split_kwargs["shared_expert_dispatch_func"] = shared_expert_dispatch_func
+            split_kwargs["shared_expert_combine_func"] = shared_expert_combine_func
         return self.fuse_moe_impl._fused_experts(
             input_tensor=input_tensor,
             w13=self.w13,
@@ -385,6 +392,7 @@ class FusedMoeWeight(BaseWeightTpl):
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
             shared_expert_func=shared_expert_func,
+            **split_kwargs,
         )
 
     def select_experts_and_quant_input(

@@ -5,7 +5,11 @@ from typing import List
 from lightllm.distributed.communication_op import broadcast
 from lightllm.server.core.objs import FinishStatus
 from lightllm.server.router.model_infer.infer_batch import InferReq
-from lightllm.server.pd_io_struct import PDAbortReq, PDChunckedTransTask
+from lightllm.server.pd_io_struct import (
+    PDAbortReq,
+    PDChunckedTransTask,
+    get_pd_transfer_timeout_secs,
+)
 from lightllm.utils.device_utils import kv_trans_use_p2p
 from lightllm.utils.dist_utils import create_new_group_for_current_dp
 from lightllm.utils.envs_utils import get_env_start_args
@@ -86,8 +90,21 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                 if req_obj.pd_task_num == (req_obj.pd_task_failed_num + req_obj.pd_task_success_num):
                     ans_list.append(req_obj)
             else:
-                if req_obj.infer_aborted or pd_transfer_failed:
-                    if req_obj.pd_task_num == (req_obj.pd_task_failed_num + req_obj.pd_task_success_num):
+                infer_aborted = getattr(req_obj, "infer_aborted", False)
+                wait_pause = getattr(req_obj, "wait_pause", False)
+                if infer_aborted or pd_transfer_failed or wait_pause:
+                    # Do not release or pause a request while PD RDMA transfer tasks are in flight,
+                    # or while a dispatched overlap forward still has a pending _post_handle that will
+                    # submit its PD tasks. Relying on an explicit pending-post-handle counter avoids
+                    # livelocking prefix-hit requests with wait_pause=True before their first forward.
+                    has_inflight_pd = req_obj.pd_task_num != (req_obj.pd_task_failed_num + req_obj.pd_task_success_num)
+                    has_pending_overlap_post_handle = (
+                        wait_pause
+                        and not infer_aborted
+                        and not pd_transfer_failed
+                        and getattr(req_obj, "pd_pending_post_handle_count", 0) > 0
+                    )
+                    if not has_inflight_pd and not has_pending_overlap_post_handle:
                         ans_list.append(req_obj)
                     else:
                         continue
@@ -135,9 +152,9 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
     ) -> None:
         """老路径边算边传，把已经算完的页交给 kv move。"""
         assert req_obj.cur_kv_len <= req_obj.shm_req.input_len
-        if req_obj.infer_aborted:
+        if getattr(req_obj, "infer_aborted", False):
             return
-        if req_obj.pd_task_failed_num > 0:
+        if getattr(req_obj, "pd_task_failed_num", 0) > 0:
             # 在 overlap 模式下，前一块失败可能在最后一块 _pre_post_handle 之后、_post_handle 发布首 token
             # 之前到达。先锁定 FINISHED_ERROR（按实际已发布输出长度 shm_cur_output_len 写模拟结束），
             # 使 InferReqUpdatePack.handle 跳过正常首 token 发布，避免向客户端吐出成功首 token。
@@ -306,6 +323,7 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
             decode_page_reg_desc=pd_decode_node_info.page_reg_desc,
             first_gen_token_id=None,
             first_gen_token_logprob=None,
+            transfer_time_out_secs=get_pd_transfer_timeout_secs(is_prefill=True),
             page_kind=page_kind,
             req_idx=req_idx,
         )

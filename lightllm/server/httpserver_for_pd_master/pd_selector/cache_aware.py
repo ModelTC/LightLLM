@@ -19,17 +19,19 @@ PD Master 的 cache-aware prefill 选点策略。
 
 from __future__ import annotations
 
+import asyncio
+
 import os
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
 
 from lightllm.server.pd_io_struct import PD_Client_Obj
 from lightllm.utils.log_utils import init_logger
 
 from .pd_selector import PDSelectionExtraInfo
-from .prompt_cache_tree import PromptCacheMatchResult, PromptCacheTree
+from .prompt_cache_tree import PromptCacheMatchResult, PromptCacheTree, sample_prompt_key
 
 
 logger = init_logger(__name__)
@@ -64,6 +66,11 @@ class CacheAwareConfig:
     # hit when match_rate > cache_threshold OR estimated matched tokens >= min_matched_tokens
     # (0 disables the absolute token floor; recovers e.g. 45K shared prefixes on 200K prompts).
     min_matched_tokens: int = 0
+    # Additive prompt-char load difference floor (LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD):
+    # a warm P-node is only overridden when BOTH relative load exceeds balance_rel_threshold
+    # AND (cache_projected_load - cold_projected_load) > balance_abs_threshold. In legacy mode
+    # (uncached_cost_routing=False), idle-node-first precedence still runs before this check.
+    balance_abs_threshold: int = field(default=0, kw_only=True)
 
 
 def build_cache_aware_config_from_env() -> CacheAwareConfig:
@@ -92,6 +99,15 @@ def build_cache_aware_config_from_env() -> CacheAwareConfig:
                 f"LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS must be >= 0, got {min_matched_raw!r}"
             )
         kwargs["min_matched_tokens"] = min_matched_tokens
+
+    abs_threshold_raw = os.getenv("LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD", "").strip()
+    if abs_threshold_raw:
+        abs_threshold = int(abs_threshold_raw)
+        if abs_threshold < 0:
+            raise ValueError(
+                f"LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD must be >= 0, got {abs_threshold_raw!r}"
+            )
+        kwargs["balance_abs_threshold"] = abs_threshold
 
     uncached_cost = os.getenv("LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST") == "1"
     if not uncached_cost:
@@ -184,24 +200,65 @@ class CacheAwarePolicy:
             evict_node_batch=4_096,
             max_evict_per_insert=64,
         )
+        self._local_drain_scheduled = False
 
-    def reserve_local_inflight(self, request_text: str, prefill_node: str, ttl_s: float) -> float:
+    def _schedule_local_inflight_drain(self) -> None:
+        if not self._local_inflight_tree.has_pending_eviction():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            while self._local_inflight_tree.has_pending_eviction():
+                self._local_inflight_tree.drain_eviction(max_nodes=256)
+            return
+        if self._local_drain_scheduled:
+            return
+        self._local_drain_scheduled = True
+
+        def _drain_step() -> None:
+            self._local_drain_scheduled = False
+            if self._local_inflight_tree.has_pending_eviction():
+                self._local_inflight_tree.drain_eviction(max_nodes=256)
+                if self._local_inflight_tree.has_pending_eviction():
+                    self._schedule_local_inflight_drain()
+
+        loop.call_soon(_drain_step)
+
+    def compute_sampled_key(self, request_text: str) -> bytes:
+        return sample_prompt_key(request_text, self.config.sample_stride)
+
+    def reserve_local_inflight(
+        self, request_text: str, prefill_node: str, ttl_s: float, *, sampled_key: Optional[bytes] = None
+    ) -> float:
         stride = self.config.sample_stride
-        return self._local_inflight_tree.reserve_sampled(
-            request_text[::stride], prefill_node, stride, ttl_s
-        )
+        key = sampled_key if sampled_key is not None else sample_prompt_key(request_text, stride)
+        return self._local_inflight_tree.reserve_sampled(key, prefill_node, stride, ttl_s)
 
-    def cancel_local_inflight(self, request_text: str, prefill_node: str, reserve_token: Optional[float]) -> None:
+    def cancel_local_inflight(
+        self,
+        request_text: str,
+        prefill_node: str,
+        reserve_token: Optional[float],
+        *,
+        sampled_key: Optional[bytes] = None,
+    ) -> None:
         if reserve_token is None or self._local_inflight_tree._node_count <= 0:
             return
         stride = self.config.sample_stride
+        key = sampled_key if sampled_key is not None else sample_prompt_key(request_text, stride)
         self._local_inflight_tree.cancel_inflight_sampled(
-            request_text[::stride],
+            key,
             prefill_node,
             stride,
             reserve_token,
             prune_empty_leaves=True,
         )
+
+    def invalidate_local_owner(self, prefill_node: str) -> bool:
+        invalidated = self._local_inflight_tree.invalidate_owner(prefill_node)
+        if invalidated and self._local_inflight_tree.has_pending_eviction():
+            self._schedule_local_inflight_drain()
+        return invalidated
 
     def _merge_local_inflight_match(
         self,
@@ -210,13 +267,13 @@ class CacheAwarePolicy:
         cache_match: PromptCacheMatchResult,
         loads=None,
         input_token_num: Optional[int] = None,
+        sampled_key: Optional[bytes] = None,
     ) -> PromptCacheMatchResult:
         if self._local_inflight_tree._node_count <= 0:
             return cache_match
         stride = self.config.sample_stride
-        local_match = self._local_inflight_tree.prefix_match_sampled(
-            request_text[::stride], len(request_text), stride
-        )
+        key = sampled_key if sampled_key is not None else sample_prompt_key(request_text, stride)
+        local_match = self._local_inflight_tree.prefix_match_sampled(key, len(request_text), stride)
         if local_match.prefill_node is None:
             return cache_match
         # Resolve both candidates against live workers so a stale local reservation on a
@@ -246,10 +303,7 @@ class CacheAwarePolicy:
 
         Args:
             workers: 当前可用的 prefill worker 列表。
-            request_text: 原始 prompt 文本，长度必须大于 1。
-
-        Raises:
-            ValueError: request_text 长度不大于 1 时抛出。
+            request_text: 原始 prompt 文本（长度 <= 1 时作为 cache miss 正常路由）。
 
         决策顺序：
           1) workers 为空 -> 返回 None；
@@ -264,20 +318,37 @@ class CacheAwarePolicy:
         """
         if not workers:
             return None, PDSelectionExtraInfo()
-        if len(request_text) <= 1:
-            raise ValueError(f"request_text length must be > 1, got {len(request_text)}")
 
         if loads is None:
             loads = {
                 worker.connection_key: (worker.dispatched_req_num, worker.dispatched_prompt_chars) for worker in workers
             }
-        if prefetched_cache is not None:
-            cache_match, cache_rpc_ms = prefetched_cache
+        if len(request_text) <= 1:
+            cache_match = PromptCacheMatchResult(
+                prefill_node=None,
+                matched_char_count=0,
+                input_char_count=len(request_text),
+                last_insert_time=None,
+            )
+            cache_rpc_ms = 0.0
         else:
-            cache_match, cache_rpc_ms = await self.prefetch_cache_match(request_text)
-        cache_match = self._merge_local_inflight_match(
-            workers, request_text, cache_match, loads=loads, input_token_num=input_token_num
-        )
+            sampled_key = None
+            if prefetched_cache is not None:
+                if len(prefetched_cache) == 3:
+                    cache_match, cache_rpc_ms, sampled_key = prefetched_cache
+                else:
+                    cache_match, cache_rpc_ms = prefetched_cache
+            else:
+                sampled_key = self.compute_sampled_key(request_text)
+                cache_match, cache_rpc_ms = await self.prefetch_cache_match(request_text, sampled_key=sampled_key)
+            cache_match = self._merge_local_inflight_match(
+                workers,
+                request_text,
+                cache_match,
+                loads=loads,
+                input_token_num=input_token_num,
+                sampled_key=sampled_key,
+            )
         cache_worker, matched_chars, matched_insert_time = self._resolve_best_cache_candidate(
             workers, cache_match, loads=loads, request_load=len(request_text), input_token_num=input_token_num
         )
@@ -428,13 +499,17 @@ class CacheAwarePolicy:
         self.balance_rel_threshold_controller.append(cache_hit_rate)
         self.balance_rel_threshold_controller.update_config(self.config)
 
-    async def prefetch_cache_match(self, request_text: str) -> tuple[PromptCacheMatchResult, float]:
+    async def prefetch_cache_match(
+        self, request_text: str, *, sampled_key: Optional[bytes] = None
+    ) -> tuple[PromptCacheMatchResult, float]:
         """Execute the read-only prompt cache prefix match RPC outside selection_lock."""
         t_rpc0 = time.perf_counter()
+        stride = self.config.sample_stride
+        key = sampled_key if sampled_key is not None else sample_prompt_key(request_text, stride)
         result = await self.prompt_cache_tree.prefix_match_sampled(
-            request_text[:: self.config.sample_stride],
+            key,
             len(request_text),
-            self.config.sample_stride,
+            stride,
         )
         cache_rpc_ms = (time.perf_counter() - t_rpc0) * 1000.0
         return result, cache_rpc_ms
@@ -482,7 +557,10 @@ class CacheAwarePolicy:
         cache_worker_is_overloaded = False
         if cache_worker is not None:
             cache_projected_load = loads[cache_worker.connection_key][1] + request_load
-            cache_worker_is_overloaded = cache_projected_load > least_projected_load * self.config.balance_rel_threshold
+            abs_threshold = self.config.balance_abs_threshold
+            cache_worker_is_overloaded = cache_projected_load > least_projected_load * self.config.balance_rel_threshold and (
+                abs_threshold <= 0 or (cache_projected_load - least_projected_load) > abs_threshold
+            )
 
         if cache_worker is None or cache_worker_is_overloaded:
             selected_worker = least_loaded_worker
@@ -514,6 +592,10 @@ class CacheAwarePolicy:
         uncached_request_load = max(1, int(request_load * (1.0 - clamped_hit)))
         cold_projected_load = loads[cold_worker.connection_key][1] + request_load
         cache_projected_load = loads[cache_worker.connection_key][1] + uncached_request_load
-        if cache_projected_load <= cold_projected_load * self.config.balance_rel_threshold:
+        abs_threshold = self.config.balance_abs_threshold
+        cache_worker_is_overloaded = cache_projected_load > cold_projected_load * self.config.balance_rel_threshold and (
+            abs_threshold <= 0 or (cache_projected_load - cold_projected_load) > abs_threshold
+        )
+        if not cache_worker_is_overloaded:
             return cache_worker
         return cold_worker

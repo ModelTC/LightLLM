@@ -18,7 +18,7 @@
 
 namespace {
 constexpr int kMaxExperts = 512;
-constexpr int kWarps = 4;
+constexpr int kSmallBatchMaxTokens = 512;
 constexpr unsigned kMask = 0xffffffffu;
 
 __device__ __forceinline__ float score(float x) {
@@ -34,45 +34,66 @@ template <int kItemsPerLane>
 __device__ __forceinline__ void select_dense_topk(
     const float* __restrict__ row, const float* __restrict__ active_bias, int lane, int num_experts, int topk,
     int (&selected)[8], float (&selected_score)[8]) {
+  float local_score[kItemsPerLane];
   float local_choice[kItemsPerLane];
+  uint32_t active_mask = 0u;
   #pragma unroll
   for (int j = 0; j < kItemsPerLane; ++j) {
     const int id = lane + j * 32;
-    local_choice[j] = (id < num_experts) ? (score(row[id]) + active_bias[id]) : -INFINITY;
+    if (id < num_experts) {
+      const float s = score(row[id]);
+      const float c = s + active_bias[id];
+      local_score[j] = s;
+      local_choice[j] = isnan(c) ? -INFINITY : c;
+      active_mask |= (1u << j);
+    } else {
+      local_score[j] = 0.f;
+      local_choice[j] = -INFINITY;
+    }
   }
   #pragma unroll
   for (int k = 0; k < 8; ++k) {
     if (k >= topk) break;
     float best = -INFINITY;
+    float best_score = 0.f;
     int best_id = num_experts;
     #pragma unroll
     for (int j = 0; j < kItemsPerLane; ++j) {
-      const int id = lane + j * 32;
-      if (id < num_experts) {
-        bool used = false;
-        #pragma unroll
-        for (int prev = 0; prev < 8; ++prev) used |= prev < k && selected[prev] == id;
-        if (!used && better(local_choice[j], id, best, best_id)) {
-          best = local_choice[j];
+      if (active_mask & (1u << j)) {
+        const int id = lane + j * 32;
+        const float c = local_choice[j];
+        if (better(c, id, best, best_id)) {
+          best = c;
+          best_score = local_score[j];
           best_id = id;
         }
       }
     }
+    #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
       const float other = __shfl_down_sync(kMask, best, offset);
+      const float other_score = __shfl_down_sync(kMask, best_score, offset);
       const int other_id = __shfl_down_sync(kMask, best_id, offset);
       if (lane + offset < 32 && better(other, other_id, best, best_id)) {
         best = other;
+        best_score = other_score;
         best_id = other_id;
       }
     }
-    best_id = __shfl_sync(kMask, best_id, 0);
-    selected[k] = best_id;
-    selected_score[k] = score(row[best_id]);
+    if (lane == 0) {
+      selected[k] = best_id;
+      selected_score[k] = best_score;
+    }
+    if (k + 1 < topk) {
+      best_id = __shfl_sync(kMask, best_id, 0);
+      if (best_id < num_experts && (best_id & 31) == lane) {
+        active_mask &= ~(1u << (best_id >> 5));
+      }
+    }
   }
 }
 
-template <bool IsHash, bool HasVisionBias, int kItemsPerLane>
+template <bool IsHash, bool HasVisionBias, int kItemsPerLane, int kWarps>
 __global__ void moe_topk_eplb_kernel(
     const float* __restrict__ logits, const float* __restrict__ bias,
     const float* __restrict__ bias_vl, const int64_t* __restrict__ input_ids,
@@ -83,7 +104,7 @@ __global__ void moe_topk_eplb_kernel(
     int64_t sample_index, int64_t image_token_start, int tokens, int num_experts, int topk,
     int map_slots, int counter_experts, bool record_load, float routed_scaling_factor) {
   const int lane = threadIdx.x & 31;
-  const int token = blockIdx.x * kWarps + threadIdx.x / 32;
+  const int token = kWarps == 1 ? static_cast<int>(blockIdx.x) : (static_cast<int>(blockIdx.x) * kWarps + (threadIdx.x >> 5));
   if (token >= tokens) return;
 
   const int64_t out_offset = static_cast<int64_t>(token) * topk;
@@ -155,10 +176,13 @@ __global__ void moe_topk_eplb_kernel(
       if (k >= topk) break;
       const int id = selected[k];
       uint32_t replica = 0;
-      if (tokens > 1) {
-        const uint32_t token_hash = static_cast<uint32_t>(token) * 2654435769u;
-        const uint32_t expert_hash = static_cast<uint32_t>(id) * 2246822519u;
-        replica = (token_hash + expert_hash) % static_cast<uint32_t>(replica_count[id]);
+      if (tokens > 1 && map_slots > 1) {
+        const uint32_t rc = static_cast<uint32_t>(replica_count[id]);
+        if (rc > 1u) {
+          const uint32_t token_hash = static_cast<uint32_t>(token) * 2654435769u;
+          const uint32_t expert_hash = static_cast<uint32_t>(id) * 2246822519u;
+          replica = (token_hash + expert_hash) % rc;
+        }
       }
       weights[out_offset + k] = selected_score[k] * routed_scaling_factor / denom;
       physical_ids[out_offset + k] = logical_to_physical[static_cast<int64_t>(id) * map_slots + replica];
@@ -182,13 +206,25 @@ void launch(const torch::Tensor& logits, const float* bias_ptr, const float* bia
   const int tokens = logits.size(0);
   const int num_experts = logits.size(1);
   const int topk = weights.size(1);
-  moe_topk_eplb_kernel<IsHash, HasVisionBias, kItemsPerLane>
-      <<< (tokens + kWarps - 1) / kWarps, kWarps * 32, 0, at::cuda::getCurrentCUDAStream() >>>(
-          logits.data_ptr<float>(), bias_ptr, bias_vl_ptr, input_ids_ptr, tid2eid_ptr, valid_rows_ptr,
-          weights.data_ptr<float>(), physical_ids.data_ptr<int64_t>(), logical_ids_ptr,
-          logical_to_physical.data_ptr<int32_t>(), replica_count.data_ptr<int32_t>(),
-          counter.data_ptr<int64_t>(), sample_index, image_token_start, tokens, num_experts, topk,
-          logical_to_physical.size(1), counter.size(1), record_load, routed_scaling_factor);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  if (tokens <= kSmallBatchMaxTokens) {
+    moe_topk_eplb_kernel<IsHash, HasVisionBias, kItemsPerLane, 1>
+        <<< tokens, 32, 0, stream >>>(
+            logits.data_ptr<float>(), bias_ptr, bias_vl_ptr, input_ids_ptr, tid2eid_ptr, valid_rows_ptr,
+            weights.data_ptr<float>(), physical_ids.data_ptr<int64_t>(), logical_ids_ptr,
+            logical_to_physical.data_ptr<int32_t>(), replica_count.data_ptr<int32_t>(),
+            counter.data_ptr<int64_t>(), sample_index, image_token_start, tokens, num_experts, topk,
+            logical_to_physical.size(1), counter.size(1), record_load, routed_scaling_factor);
+  } else {
+    constexpr int kLargeWarps = 4;
+    moe_topk_eplb_kernel<IsHash, HasVisionBias, kItemsPerLane, kLargeWarps>
+        <<< (tokens + kLargeWarps - 1) / kLargeWarps, kLargeWarps * 32, 0, stream >>>(
+            logits.data_ptr<float>(), bias_ptr, bias_vl_ptr, input_ids_ptr, tid2eid_ptr, valid_rows_ptr,
+            weights.data_ptr<float>(), physical_ids.data_ptr<int64_t>(), logical_ids_ptr,
+            logical_to_physical.data_ptr<int32_t>(), replica_count.data_ptr<int32_t>(),
+            counter.data_ptr<int64_t>(), sample_index, image_token_start, tokens, num_experts, topk,
+            logical_to_physical.size(1), counter.size(1), record_load, routed_scaling_factor);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

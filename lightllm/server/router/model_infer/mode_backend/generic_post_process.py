@@ -50,7 +50,7 @@ def sample(
         skip_top_p,
         exist_req_use_random_seed,
         has_output_constraints,
-    ) = _get_post_sample_tensors(reqs, sampling_params_manager, has_output)
+    ) = _get_post_sample_tensors(reqs, sampling_params_manager, has_output, has_mtp_index=b_mtp_index is not None)
     eos_ids = g_pin_mem_manager.gen_from_list(key="eos_ids", data=eos_id, dtype=torch.int32).cuda(non_blocking=True)
 
     # 这里需要区分历史token的频率惩罚类的系数的生效模式，目前支持两种在线统计方式:
@@ -105,12 +105,11 @@ def sample(
     # penalty must not turn a masked -inf into NaN or re-enable a forbidden EOS.
     if has_output_constraints:
         # 在当前采样流上异步传输掩码，后续 kernel 按流顺序读取 GPU 数据。
-        apply_constraint_mask(
+        _apply_output_constraint_mask_compacted(
             logits=logits,
+            reqs=reqs,
             b_req_idx=b_req_idx,
-            req_to_bitmask=sampling_params_manager.req_to_bitmask.cuda(non_blocking=True),
-            req_to_bitmask_enabled=sampling_params_manager.req_to_bitmask_enabled.cuda(non_blocking=True),
-            vocab_size=sampling_params_manager.vocab_size,
+            sampling_params_manager=sampling_params_manager,
             b_mtp_index=b_mtp_index,
         )
     if is_all_greedy:
@@ -343,7 +342,7 @@ def _random_sample(probs: torch.Tensor, reqs: List[InferReq], exist_req_use_rand
     return probs.div(q[:, : probs.size(1)] if noise_like is not None else q).argmax(dim=-1).view(-1)
 
 
-def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_output=None):
+def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_output=None, has_mtp_index: bool = False):
     """Collect per-logit sampling parameters and fill each request's masks once."""
     req_idxes: List[int] = []
     temperatures: List[float] = []
@@ -371,11 +370,19 @@ def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_
     cu_invalid_token_num = [0]
     invalid_token_num_start = 0
 
+    prev_req = None
+    mtp_step = 0
     for i, req_obj in enumerate(reqs):
+        if has_mtp_index:
+            if req_obj is prev_req:
+                mtp_step += 1
+            else:
+                prev_req = req_obj
+                mtp_step = 0
         sample_param = req_obj.sampling_param
         shm_param = sample_param.shm_param
         exponential_decay_length_penalty = shm_param.exponential_decay_length_penalty.to_tuple()
-        out_token_len = req_obj.get_cur_total_len() - req_obj.shm_req.input_len
+        out_token_len = req_obj.get_cur_total_len() - req_obj.shm_req.input_len + mtp_step
         length_penalty_param.append(max(out_token_len - exponential_decay_length_penalty[0], 0))
         mask_eos_reqs.append(out_token_len < shm_param.min_new_tokens - 1)
 
@@ -444,6 +451,174 @@ def _group_contiguous_requests(reqs: List[InferReq], has_output=None) -> List[Li
         else:
             groups.append([row])
     return groups
+
+
+_MAX_COMPACT_BITMASK_STAGING_SLOTS = 8
+
+
+class _CompactBitmaskStagingSlot:
+    """Event-gated pinned staging slot protecting async H2D mask copies from CPU overwrite."""
+
+    __slots__ = ("event", "bitmask", "req_idx", "enabled")
+
+    def __init__(self, use_cuda_event: bool):
+        self.event = torch.cuda.Event() if use_cuda_event else None
+        # Flat 1D pinned storage so views of any (num_active, width, words) remain C-contiguous.
+        self.bitmask: Optional[torch.Tensor] = None
+        self.req_idx: Optional[torch.Tensor] = None
+        self.enabled: Optional[torch.Tensor] = None
+
+    def is_ready(self) -> bool:
+        return self.event is None or self.event.query()
+
+    def ensure_capacity(
+        self,
+        *,
+        num_active: int,
+        width: int,
+        words: int,
+        num_rows: int,
+        bitmask_dtype: torch.dtype,
+        pin_memory: bool,
+    ) -> None:
+        needed_elems = max(1, num_active * width * words)
+        if self.bitmask is None or self.bitmask.numel() < needed_elems or self.bitmask.dtype != bitmask_dtype:
+            self.bitmask = torch.empty(
+                (needed_elems,),
+                dtype=bitmask_dtype,
+                device="cpu",
+                pin_memory=pin_memory,
+            )
+        if self.req_idx is None or self.req_idx.shape[0] < num_rows:
+            self.req_idx = torch.empty((max(1, num_rows),), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
+        if self.enabled is None or self.enabled.shape[0] < num_active + 1:
+            self.enabled = torch.empty(
+                (max(1, num_active + 1),), dtype=torch.bool, device="cpu", pin_memory=pin_memory
+            )
+
+
+def _acquire_compact_bitmask_slot(
+    sampling_params_manager, *, use_cuda_event: bool
+) -> Optional[_CompactBitmaskStagingSlot]:
+    """Acquire a ready pinned staging slot up to the bounded pool cap, or None on burst overflow."""
+    pool: Optional[List[_CompactBitmaskStagingSlot]] = getattr(
+        sampling_params_manager, "_compact_bitmask_staging_pool", None
+    )
+    if pool is None:
+        pool = []
+        try:
+            setattr(sampling_params_manager, "_compact_bitmask_staging_pool", pool)
+        except (AttributeError, TypeError):
+            return None
+    for idx, slot in enumerate(pool):
+        if slot.is_ready():
+            # Move reused slot to tail so pool stays ordered oldest-to-newest.
+            pool.append(pool.pop(idx))
+            return slot
+    if len(pool) >= _MAX_COMPACT_BITMASK_STAGING_SLOTS:
+        return None
+    slot = _CompactBitmaskStagingSlot(use_cuda_event=use_cuda_event)
+    pool.append(slot)
+    return slot
+
+
+def _apply_output_constraint_mask_compacted(
+    *,
+    logits: torch.Tensor,
+    reqs: List[InferReq],
+    b_req_idx: torch.Tensor,
+    sampling_params_manager,
+    b_mtp_index: Optional[torch.Tensor],
+) -> None:
+    """Transfer only active constrained rows when sparser than half the full bitmask table."""
+    full_bitmask = sampling_params_manager.req_to_bitmask
+    full_enabled = sampling_params_manager.req_to_bitmask_enabled
+    vocab_size = sampling_params_manager.vocab_size
+    num_rows = len(reqs)
+    if num_rows == 0 or logits.shape[0] == 0:
+        return
+
+    cap, full_width, words = full_bitmask.shape
+    width = 1 if b_mtp_index is None else full_width
+    enabled_list = full_enabled.tolist()
+
+    active_req_indices: List[int] = []
+    req_idx_to_compact = {}
+    for req_obj in reqs:
+        ridx = req_obj.req_idx
+        if ridx not in req_idx_to_compact:
+            if enabled_list[ridx]:
+                req_idx_to_compact[ridx] = len(active_req_indices)
+                active_req_indices.append(ridx)
+            else:
+                req_idx_to_compact[ridx] = -1
+
+    num_active = len(active_req_indices)
+    if num_active == 0:
+        if logits.shape[1] > vocab_size:
+            logits[:, vocab_size:] = float("-inf")
+        return
+
+    if num_active * width * 2 > cap * full_width:
+        apply_constraint_mask(
+            logits=logits,
+            b_req_idx=b_req_idx,
+            req_to_bitmask=full_bitmask.cuda(non_blocking=True),
+            req_to_bitmask_enabled=full_enabled.cuda(non_blocking=True),
+            vocab_size=vocab_size,
+            b_mtp_index=b_mtp_index,
+        )
+        return
+
+    use_cuda = logits.is_cuda
+    src_bitmask = full_bitmask[:, :1, :] if width == 1 and full_width > 1 else full_bitmask
+    active_idx_tensor = torch.tensor(active_req_indices, dtype=torch.long)
+    compact_req_idx_vals = [
+        req_idx_to_compact[req_obj.req_idx] if req_idx_to_compact[req_obj.req_idx] >= 0 else num_active
+        for req_obj in reqs
+    ]
+
+    slot = _acquire_compact_bitmask_slot(sampling_params_manager, use_cuda_event=use_cuda)
+    if slot is not None:
+        slot.ensure_capacity(
+            num_active=num_active,
+            width=width,
+            words=words,
+            num_rows=num_rows,
+            bitmask_dtype=full_bitmask.dtype,
+            pin_memory=use_cuda,
+        )
+        compact_bitmask_cpu = slot.bitmask[: num_active * width * words].view(num_active, width, words)
+        torch.index_select(src_bitmask, 0, active_idx_tensor, out=compact_bitmask_cpu)
+        compact_req_idx_cpu = slot.req_idx[:num_rows]
+        compact_req_idx_cpu.copy_(torch.tensor(compact_req_idx_vals, dtype=torch.int32))
+        compact_enabled_cpu = slot.enabled[: num_active + 1]
+        compact_enabled_cpu[:num_active].fill_(True)
+        compact_enabled_cpu[num_active] = False
+
+        compact_req_idx_gpu = compact_req_idx_cpu.cuda(non_blocking=True)
+        compact_bitmask_gpu = compact_bitmask_cpu.cuda(non_blocking=True)
+        compact_enabled_gpu = compact_enabled_cpu.cuda(non_blocking=True)
+        if slot.event is not None:
+            slot.event.record()
+    else:
+        # Pool cap reached during an extreme burst: use ephemeral non-pinned buffers so
+        # H2D finishes host-side reads before return without retaining extra pinned memory.
+        compact_bitmask_cpu = torch.index_select(src_bitmask, 0, active_idx_tensor).contiguous()
+        compact_req_idx_cpu = torch.tensor(compact_req_idx_vals, dtype=torch.int32)
+        compact_enabled_cpu = torch.tensor([True] * num_active + [False], dtype=torch.bool)
+        compact_req_idx_gpu = compact_req_idx_cpu.cuda(non_blocking=True)
+        compact_bitmask_gpu = compact_bitmask_cpu.cuda(non_blocking=True)
+        compact_enabled_gpu = compact_enabled_cpu.cuda(non_blocking=True)
+
+    apply_constraint_mask(
+        logits=logits,
+        b_req_idx=compact_req_idx_gpu,
+        req_to_bitmask=compact_bitmask_gpu,
+        req_to_bitmask_enabled=compact_enabled_gpu,
+        vocab_size=vocab_size,
+        b_mtp_index=b_mtp_index,
+    )
 
 
 def _prepare_output_constraint_mask(request_group, sampling_params_manager) -> bool:

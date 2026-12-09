@@ -9,7 +9,6 @@ from array import array
 import asyncio
 import math
 import os
-import pickle
 from typing import TYPE_CHECKING, List, Union
 
 from fastapi import Request
@@ -18,6 +17,7 @@ from lightllm.server.core.objs import FinishStatus, SamplingParams
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PDUpKVStatus, PD_Client_Obj
 from lightllm.utils.error_utils import ClientDisconnected, RequestStopped, ServerBusyError
+from lightllm.utils.pd_wire_codec import pd_wire_dumps, pd_wire_loads_decode_node_info
 
 DEFAULT_PD_PREFILL_PROMPT_IDS_TIMEOUT_SECS = 60.0
 PD_PREFILL_PROMPT_IDS_TIMEOUT_SECS_ENV = "LIGHTLLM_PD_PREFILL_PROMPT_IDS_TIMEOUT_SECS"
@@ -75,7 +75,7 @@ class HttpPdNormalManagerHelper:
             else bool((getattr(p_node, "start_args", None) or {}).get("pd_prefill_accepts_int64_array", False))
         )
         wire_prompt = array("q", prompt) if (isinstance(prompt, list) and p_accepts_int64_array) else prompt
-        prefill_payload = pickle.dumps((ObjType.REQ, (wire_prompt, sampling_params, multimodal_params)))
+        prefill_payload = pd_wire_dumps((ObjType.REQ, (wire_prompt, sampling_params, multimodal_params)))
         self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
         try:
             await p_websocket.send_bytes(prefill_payload)
@@ -104,7 +104,7 @@ class HttpPdNormalManagerHelper:
             prompt_ids_len = len(prompt_ids)
 
             sampling_params.max_new_tokens = old_max_new_tokens
-            decode_payload = pickle.dumps((ObjType.REQ, (prompt_ids, sampling_params, MultimodalParams())))
+            decode_payload = pd_wire_dumps((ObjType.REQ, (prompt_ids, sampling_params, MultimodalParams())))
             self._reject_oversized_control_message(payload=decode_payload, group_request_id=group_request_id)
             try:
                 await d_websocket.send_bytes(decode_payload)
@@ -148,9 +148,9 @@ class HttpPdNormalManagerHelper:
             # 将 decode 节点上报的当前请求使用的decode节点的信息下发给 p 节点，这样 p 节点才知道将 kv 传输给那个 d 节点。
             upkv_status: PDUpKVStatus = up_status_event.upkv_status
             pd_kv_trans_params: bytes = upkv_status.pd_kv_trans_params
-            decode_node_info: PDDecodeNodeInfo = pickle.loads(pd_kv_trans_params)
+            decode_node_info: PDDecodeNodeInfo = pd_wire_loads_decode_node_info(pd_kv_trans_params)
             await p_websocket.send_bytes(
-                pickle.dumps((ObjType.PD_REQ_DECODE_NODE_INFO, group_request_id, decode_node_info))
+                pd_wire_dumps((ObjType.PD_REQ_DECODE_NODE_INFO, group_request_id, decode_node_info))
             )
 
             first_token_gen = False
@@ -230,7 +230,7 @@ class HttpPdNormalManagerHelper:
             timeout = PEER_ABORT_SEND_TIMEOUT_SECS
         from lightllm.server.httpserver_for_pd_master.manager import logger
 
-        payload = pickle.dumps((ObjType.ABORT, group_request_id))
+        payload = pd_wire_dumps((ObjType.ABORT, group_request_id))
         try:
             await asyncio.wait_for(websocket.send_bytes(payload), timeout=timeout)
         except Exception as exc:

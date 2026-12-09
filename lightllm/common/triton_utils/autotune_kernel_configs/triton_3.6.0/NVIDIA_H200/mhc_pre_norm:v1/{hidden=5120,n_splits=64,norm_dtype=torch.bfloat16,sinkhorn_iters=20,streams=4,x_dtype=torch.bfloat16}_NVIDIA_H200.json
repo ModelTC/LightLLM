@@ -1,0 +1,14 @@
+{
+  "1": {
+    "num_warps": 16,
+    "unroll_sinkhorn": true
+  },
+  "64": {
+    "num_warps": 8,
+    "unroll_sinkhorn": false
+  },
+  "128": {
+    "num_warps": 8,
+    "unroll_sinkhorn": false
+  }
+}

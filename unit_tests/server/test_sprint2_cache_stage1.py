@@ -24,6 +24,7 @@ from lightllm.server.httpserver_for_pd_master.pd_selector.pd_selector import (
 from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import (
     PromptCacheMatchResult,
     PromptCacheTree,
+    sample_prompt_key,
 )
 from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree_client import (
     RemotePromptCacheTreeClient,
@@ -111,17 +112,26 @@ def test_multi_owner_preserves_prior_owners_and_picks_least_loaded_within_95pct(
         assert cand_map2["P3"] == (397, 2000.0)
         assert cand_map2["P0"][1] is None  # Co-owner does not inherit P3's freshness!
 
-        # Policy picks least-loaded owner among {P0, P1, P3}: P3 & P0 are busy, P1 is idle -> P1!
+        # Policy picks least-loaded owner among {P0, P1, P3}: insert block-hashed prompts matching policy.select_worker.
+        raw_prompt = "".join(ch + "xxx" for ch in key_p0)
+        raw_p1 = "".join(ch + "xxx" for ch in key_p1)
+        tree_bh = PromptCacheTree(sample_stride=4, max_node_count=100_000, evict_node_batch=1000)
+        now[0] = 1000.0
+        tree_bh.insert_sampled(sample_prompt_key(raw_prompt, 4), "P0", sample_stride=4)
+        now[0] = 1500.0
+        tree_bh.insert_sampled(sample_prompt_key(raw_p1, 4), "P1", sample_stride=4)
+        now[0] = 2000.0
+        tree_bh.insert_sampled(sample_prompt_key(raw_prompt, 4), "P3", sample_stride=4)
+
         cfg = CacheAwareConfig(sample_stride=4, cache_threshold=0.05, uncached_cost_routing=True)
-        policy = CacheAwarePolicy(_AsyncLocalTree(tree), cfg)
+        policy = CacheAwarePolicy(_AsyncLocalTree(tree_bh), cfg)
         w0 = _worker("P0", chars=500_000, reqs=5)
         w1 = _worker("P1", chars=0, reqs=0)
         w3 = _worker("P3", chars=400_000, reqs=4)
         w_cold = _worker("P9", chars=0, reqs=0)
-        raw_prompt = "".join(ch + "xxx" for ch in key_p0)
         sel, extra = asyncio.run(policy.select_worker([w0, w1, w3, w_cold], raw_prompt))
         assert sel is w1
-        assert extra.estimated_cache_hit_rate == pytest.approx(381 / len(raw_prompt))
+        assert extra.estimated_cache_hit_rate == pytest.approx(384 / len(raw_prompt))
         # P3 later overwrote node 96's timestamp at t=2000.0, so P1 reports unknown freshness (None) rather than inheriting P3's timestamp.
         assert extra.cache_last_insert_time is None
 
@@ -129,7 +139,7 @@ def test_multi_owner_preserves_prior_owners_and_picks_least_loaded_within_95pct(
         w0_warm = _worker("P0", chars=100, reqs=1)
         sel2, extra2 = asyncio.run(policy.select_worker([w0_warm, w_cold], raw_prompt))
         assert sel2 is w0_warm
-        assert extra2.estimated_cache_hit_rate == pytest.approx(397 / len(raw_prompt))
+        assert extra2.estimated_cache_hit_rate == pytest.approx(400 / len(raw_prompt))
         assert extra2.cache_last_insert_time is None  # No fabricated freshness from P3!
 
 
@@ -152,7 +162,7 @@ def test_min_matched_tokens_recovers_long_shared_prefix_and_fallback_metadata_ma
     # 200K-token / 600K-char prompt with 45K-token / 135K-char shared prefix (22.5% < 25% threshold!)
     prefix = "A" * 135_000
     prompt = prefix + ("B" * 465_000)
-    tree.insert_sampled(prefix[:: cfg.sample_stride], "P0", cfg.sample_stride)
+    tree.insert_sampled(sample_prompt_key(prefix, cfg.sample_stride), "P0", cfg.sample_stride)
 
     w0 = _worker("P0", chars=10_000, reqs=1)
     w1 = _worker("P1", chars=0, reqs=0)

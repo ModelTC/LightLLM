@@ -19,7 +19,7 @@ DEFAULT_DRAIN_SLICE = 64
 DEFAULT_DRAIN_INTERVAL_MS = 2.0
 logger = init_logger(__name__)
 
-_PRIMITIVE_TYPES = (str, int, float, bool, type(None))
+_PRIMITIVE_TYPES = (str, bytes, int, float, bool, type(None))
 
 
 def _unwrap_primitive(val):
@@ -133,6 +133,17 @@ class PromptCacheTreeState(rpyc.Service):
         if self.prompt_cache_tree.has_pending_eviction():
             self._evict_event.set()
 
+    def on_disconnect(self, conn) -> None:
+        # RPyC Connection._HANDLERS holds bound methods referencing conn, creating a reference
+        # cycle that leaks when cyclic GC is disabled. Clear dict contents without deleting
+        # the attribute so RPyC's own Connection._cleanup() remains safe.
+        if conn is None:
+            return
+        for attr in ("_HANDLERS", "_request_callbacks", "_local_objects", "_proxy_cache"):
+            obj = getattr(conn, attr, None)
+            if isinstance(obj, dict):
+                obj.clear()
+
     def close(self) -> None:
         if self._finalizer is not None:
             self._finalizer.detach()
@@ -170,6 +181,53 @@ class PromptCacheTreeState(rpyc.Service):
         )
 
     @rpyc.exposed
+    def prefix_match_sampled_batch(self, items):
+        """Batch multiple prefix_match_sampled queries in a single RPyC round-trip.
+
+        Unwraps arguments outside the tree lock and lets each tree lookup acquire
+        its own lock so large batches cannot starve concurrent writers or evictions.
+        Per-item validation errors degrade to a miss tuple without breaking peer hits.
+        """
+        if type(items) is not tuple and type(items) is not list:
+            items = obtain(items)
+        unwrapped = []
+        for item in items:
+            try:
+                key, input_char_count, sample_stride = item
+                unwrapped.append(
+                    (
+                        _unwrap_primitive(key),
+                        _unwrap_primitive(input_char_count),
+                        _unwrap_primitive(sample_stride),
+                    )
+                )
+            except (ValueError, TypeError):
+                unwrapped.append(None)
+        tree = self.prompt_cache_tree
+        results = []
+        for entry in unwrapped:
+            if entry is None:
+                results.append((None, 0, 0, None, ()))
+                continue
+            key, input_char_count, sample_stride = entry
+            try:
+                result = tree.prefix_match_sampled(key, input_char_count, sample_stride)
+            except (ValueError, TypeError, AssertionError):
+                safe_chars = input_char_count if isinstance(input_char_count, int) and input_char_count >= 0 else 0
+                results.append((None, 0, safe_chars, None, ()))
+                continue
+            results.append(
+                (
+                    result.prefill_node,
+                    result.matched_char_count,
+                    result.input_char_count,
+                    result.last_insert_time,
+                    result.candidate_matches,
+                )
+            )
+        return tuple(results)
+
+    @rpyc.exposed
     def insert_sampled(self, key, prefill_node, sample_stride) -> None:
         key = _unwrap_primitive(key)
         prefill_node = _unwrap_primitive(prefill_node)
@@ -195,12 +253,43 @@ class PromptCacheTreeState(rpyc.Service):
         reserve_ts = _unwrap_primitive(reserve_ts)
         return int(self.prompt_cache_tree.cancel_inflight_sampled(key, prefill_node, sample_stride, reserve_ts))
 
+    @rpyc.exposed
+    def invalidate_owner(self, prefill_node) -> bool:
+        prefill_node = _unwrap_primitive(prefill_node)
+        changed = bool(self.prompt_cache_tree.invalidate_owner(prefill_node))
+        self._maybe_schedule_drain()
+        return changed
+
+
+def _create_cycle_free_threaded_server(service, **kwargs):
+    from rpyc.utils.server import ThreadedServer
+
+    class _CycleFreeThreadedServer(ThreadedServer):
+        """ThreadedServer that breaks RPyC Connection cycles and reclaims Gen-0 frames on disconnect."""
+
+        def _handle_connection(self, conn):
+            try:
+                super()._handle_connection(conn)
+            finally:
+                handlers = getattr(conn, "_HANDLERS", None)
+                if isinstance(handlers, dict):
+                    handlers.clear()
+                conn = None
+
+        def _authenticate_and_serve_client(self, sock):
+            try:
+                super()._authenticate_and_serve_client(sock)
+            finally:
+                # Reclaim only Gen-0 disconnect traceback frame cycles (<0.1ms) without scanning Gen-2 trie nodes.
+                gc.collect(0)
+
+    return _CycleFreeThreadedServer(service, **kwargs)
+
 
 def start_prompt_cache_tree_server(args, pipe_writer):
     from lightllm.utils.graceful_utils import graceful_registry
     from lightllm.utils.process_check import start_parent_check_thread
     from lightllm.utils.envs_utils import get_unique_server_name
-    from rpyc.utils.server import ThreadedServer
     import setproctitle
 
     start_parent_check_thread()
@@ -214,7 +303,7 @@ def start_prompt_cache_tree_server(args, pipe_writer):
         gc.collect()
         gc.disable()
         logger.info("Disabled cyclic GC in prompt_cache_tree_server to avoid Gen-2 stop-the-world stalls")
-    server = ThreadedServer(
+    server = _create_cycle_free_threaded_server(
         state,
         socket_path=get_pd_master_unix_socket_address("prompt_cache_tree"),
         protocol_config={"allow_pickle": True},

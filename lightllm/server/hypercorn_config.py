@@ -2,7 +2,7 @@
 
 import os
 
-from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
+from lightllm.utils.pd_wire_codec import get_pd_wire_max_frame_bytes
 
 keep_alive_timeout = max(
     1,
@@ -13,5 +13,5 @@ keep_alive_timeout = max(
         )
     ),
 )
-websocket_max_message_size = get_lightllm_websocket_max_message_size()
+websocket_max_message_size = get_pd_wire_max_frame_bytes()
 accesslog = None

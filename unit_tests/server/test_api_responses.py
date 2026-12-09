@@ -346,6 +346,30 @@ def test_streamed_reasoning_emits_content_part_added_and_done():
     assert events[6]["part"] == {"type": "reasoning_text", "text": "step 1"}
 
 
+def test_stream_pre_first_chunk_error_emits_no_created_event():
+    from lightllm.utils.error_utils import InvalidRequestError
+
+    async def failing_upstream():
+        if False:
+            yield b""
+        raise InvalidRequestError("prompt too long")
+
+    emitted = []
+
+    async def collect():
+        async for ev in _openai_sse_to_responses_events(failing_upstream(), {"input": "hi"}):
+            emitted.append(ev)
+
+    with pytest.raises(InvalidRequestError, match="prompt too long"):
+        asyncio.run(collect())
+    assert emitted == []
+
+
+def test_stream_empty_upstream_still_emits_created_and_completed():
+    events = _collect_events()
+    assert [e["type"] for e in events] == ["response.created", "response.in_progress", "response.completed"]
+
+
 def test_streamed_reasoning_summary_emits_summary_part_events():
     async def collect():
         return [

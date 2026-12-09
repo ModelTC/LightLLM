@@ -33,6 +33,21 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def get_req_hybrid_block_hashs(req_obj: Any) -> List[int]:
+    """Return cached hybrid block hashes for real InferReq objects, with duck-typed fallback for mocks."""
+    getter = getattr(req_obj, "get_hybrid_block_hashs", None)
+    if callable(getter):
+        return getter()
+    return req_obj.shm_req.hybrid_token_hash_list.get_all()
+
+
+def get_yoco_decoder_tail_window() -> int:
+    """Return the minimum final-chunk token count required to populate YoCo decoder SWA without replay."""
+    backend = getattr(g_infer_context, "backend", None)
+    model = getattr(backend, "model", None) if backend is not None else None
+    return max(0, int(getattr(model, "yoco_decoder_tail_window", 0) or 0))
+
+
 @dataclass
 class InferenceContext:
     backend: Optional["ModeBackend"] = None
@@ -114,23 +129,58 @@ class InferenceContext:
         return self.overlap_stream
 
     def add_reqs(self, requests: List[Tuple[int, int, Any, int]], init_prefix_cache: bool = True) -> List["InferReq"]:
-        req_objs = []
-        request_ids = []
-        for r in requests:
-            r_id, r_index, multimodal_params, dp_rank_in_node = r
-            assert r_id not in self.requests_mapping.keys()
-            r_obj = InferReq(
-                req_id=r_id,
-                req_idx=self.req_manager.alloc(),
-                shm_index=r_index,
-                dp_rank_in_node=dp_rank_in_node,
-                multimodal_params=multimodal_params,
-                vocab_size=self.vocab_size,
-                init_prefix_cache=init_prefix_cache,
-            )
-            self.requests_mapping[r_id] = r_obj
-            request_ids.append(r_id)
-            req_objs.append(r_obj)
+        req_objs: List["InferReq"] = []
+        request_ids: List[int] = []
+        try:
+            for r in requests:
+                r_id, r_index, multimodal_params, dp_rank_in_node = r
+                assert r_id not in self.requests_mapping.keys()
+                req_idx = self.req_manager.alloc()
+                if req_idx is None:
+                    raise RuntimeError(f"req_manager exhausted while admitting req_id={r_id}")
+                try:
+                    r_obj = InferReq(
+                        req_id=r_id,
+                        req_idx=req_idx,
+                        shm_index=r_index,
+                        dp_rank_in_node=dp_rank_in_node,
+                        multimodal_params=multimodal_params,
+                        vocab_size=self.vocab_size,
+                        init_prefix_cache=init_prefix_cache,
+                    )
+                except BaseException:
+                    self.req_manager.free([req_idx])
+                    raise
+                self.requests_mapping[r_id] = r_obj
+                request_ids.append(r_id)
+                req_objs.append(r_obj)
+        except BaseException:
+            # Roll back any earlier requests admitted in this batch so partial failure
+            # neither leaks req_idx / KV / radix / SHM slots nor leaves unreachable
+            # entries in requests_mapping (without marking SHM finish_status).
+            free_token_index: List = []
+            free_req_idxs: List[int] = []
+            for r_id, r_obj in zip(request_ids, req_objs):
+                self.requests_mapping.pop(r_id, None)
+                try:
+                    self._free_req_mem_without_radix_insert(free_token_index=free_token_index, req=r_obj)
+                except Exception as cleanup_exc:
+                    logger.warning("Cleanup failed while rolling back admitted req_id=%s: %r", r_id, cleanup_exc)
+                free_req_idxs.append(r_obj.req_idx)
+                if getattr(r_obj, "shm_req", None) is not None:
+                    try:
+                        self.shm_req_manager.put_back_req_obj(r_obj.shm_req)
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            "SHM put_back failed while rolling back admitted req_id=%s: %r", r_id, cleanup_exc
+                        )
+                    r_obj.shm_req = None
+            non_empty = [t for t in free_token_index if t.numel() > 0]
+            if non_empty and getattr(self, "att_state_manager", None) is not None:
+                self.att_state_manager.full_att_allocator.free(torch.cat(non_empty))
+            if free_req_idxs:
+                self.req_manager.free(free_req_idxs)
+            raise
 
         self.infer_req_ids.extend(request_ids)
 
@@ -161,11 +211,36 @@ class InferenceContext:
             return 0
         hash_page_size = self.args.linear_att_hash_page_size
         block_hashs = shm_req.hybrid_token_hash_list.get_all()
-        match_tokens = min(len(block_hashs) * hash_page_size, total_len - 1)
+        yoco_tail_window = get_yoco_decoder_tail_window()
+        max_match_cap = max(0, total_len - yoco_tail_window) if yoco_tail_window > 0 else (total_len - 1)
+        match_tokens = min(len(block_hashs) * hash_page_size, max_match_cap)
         match_tokens = max(0, match_tokens) // hash_page_size * hash_page_size
         block_hashs = block_hashs[: match_tokens // hash_page_size]
-        if match_tokens <= 1:
+        if match_tokens <= 1 or not block_hashs:
             return 0
+        probe_fn = getattr(cache, "probe_prefix_len_by_hashes", None)
+        if callable(probe_fn):
+            big_page_token_num = hash_page_size * self.args.linear_att_page_block_num
+            max_req_total_len = getattr(self.args, "max_req_total_len", None)
+            big_page_is_disable = max_req_total_len is not None and big_page_token_num > max_req_total_len
+            can_alloc_fn = getattr(self, "get_can_alloc_token_num", None)
+            can_alloc = (
+                can_alloc_fn()
+                if (
+                    getattr(self, "att_state_manager", None) is not None
+                    and callable(can_alloc_fn)
+                    and not big_page_is_disable
+                )
+                else None
+            )
+            return int(
+                probe_fn(
+                    block_hashs=block_hashs,
+                    mm_input_spans=image_block_spans,
+                    big_page_is_disable=big_page_is_disable,
+                    can_alloc_token_num=can_alloc,
+                )
+            )
         key = torch.as_tensor(shm_req.shm_prompt_ids.arr[:match_tokens], dtype=torch.int64, device="cpu")
         while block_hashs:
             node, matched_len, _ = cache.match_prefix(
@@ -185,6 +260,89 @@ class InferenceContext:
             else:
                 return int(matched_len)
         return 0
+
+    def is_shm_req_cross_dp_fetch_eligible(self, shm_req) -> bool:
+        """Exclude requests whose per-token captures or cache flags cannot be skipped via KV transfer."""
+        args = getattr(self, "args", None) or getattr(getattr(self, "backend", None), "args", None)
+        if getattr(args, "enable_return_routed_experts", False):
+            return False
+        if getattr(args, "enable_prompt_logprobs", False):
+            return False
+        from lightllm.common.basemodel.logprobs_manager import PromptLogprobsCaptureManager
+
+        try:
+            prompt_logprobs_mgr = PromptLogprobsCaptureManager.get_instance()
+        except KeyError:
+            prompt_logprobs_mgr = PromptLogprobsCaptureManager._instance
+        if prompt_logprobs_mgr is not None and prompt_logprobs_mgr.is_buffer_initialized():
+            return False
+        sample_params = shm_req.sample_params
+        if sample_params.disable_prompt_cache:
+            return False
+        if getattr(sample_params, "prompt_logprobs", -1) >= 0:
+            return False
+        if getattr(sample_params, "return_routed_experts", False):
+            return False
+        return True
+
+    def probe_hybrid_prefix_len_fast(self, shm_index: int, multimodal_params: Any) -> Tuple[int, bool]:
+        """Zero-alloc read-only foreign request probe for two-phase cross-DP KV fetch.
+
+        Returns ``(probed_usable_len, fetch_eligible)``. Pure-text requests never open or mmap
+        ``shm_prompt_ids`` or ``shm_logprobs``.
+        """
+        cache = self.radix_cache
+        if cache is None:
+            return 0, False
+        shm_req = self.shm_req_manager.get_req_obj_by_index(shm_index)
+        try:
+            if not self.is_shm_req_cross_dp_fetch_eligible(shm_req):
+                return 0, False
+            total_len = int(shm_req.input_len)
+            hash_page_size = self.args.linear_att_hash_page_size
+            hash_size = int(shm_req.hybrid_token_hash_list.size)
+            yoco_tail_window = get_yoco_decoder_tail_window()
+            max_match_cap = max(0, total_len - yoco_tail_window) if yoco_tail_window > 0 else (total_len - 1)
+            match_tokens = min(hash_size * hash_page_size, max_match_cap)
+            match_tokens = max(0, match_tokens) // hash_page_size * hash_page_size
+            if match_tokens <= 1:
+                return 0, True
+
+            mm_input_spans: Sequence[Tuple[int, int]] = ()
+            if self.args.disable_chunked_mm_input and multimodal_params is not None:
+                mm_dict = multimodal_params.to_dict() if hasattr(multimodal_params, "to_dict") else multimodal_params
+                if mm_dict and (mm_dict.get("images") or mm_dict.get("audios")):
+                    shm_req.link_prompt_ids_shm_array()
+                    mm_input_spans = get_mm_input_spans(shm_req.shm_prompt_ids.arr[:total_len], mm_dict)
+
+            match_block_num = match_tokens // hash_page_size
+            block_hashs = shm_req.hybrid_token_hash_list.get_all()[:match_block_num]
+            if not block_hashs:
+                return 0, True
+            big_page_token_num = hash_page_size * self.args.linear_att_page_block_num
+            max_req_total_len = getattr(self.args, "max_req_total_len", None)
+            big_page_is_disable = max_req_total_len is not None and big_page_token_num > max_req_total_len
+            can_alloc_fn = getattr(self, "get_can_alloc_token_num", None)
+            can_alloc = (
+                can_alloc_fn()
+                if (
+                    getattr(self, "att_state_manager", None) is not None
+                    and callable(can_alloc_fn)
+                    and not big_page_is_disable
+                )
+                else None
+            )
+            probed = int(
+                cache.probe_prefix_len_by_hashes(
+                    block_hashs=block_hashs,
+                    mm_input_spans=mm_input_spans,
+                    big_page_is_disable=big_page_is_disable,
+                    can_alloc_token_num=can_alloc,
+                )
+            )
+            return probed, True
+        finally:
+            self.shm_req_manager.put_back_req_obj(shm_req)
 
     def release_unstarted_prefix_cache(self, req: "InferReq") -> None:
         """Release initial radix-cache state of an unstarted request before upgrading to a longer prefix."""
@@ -320,7 +478,7 @@ class InferenceContext:
                 return 0
 
         cur_page_num = publish_len // hash_page_size
-        all_block_hashs = req.shm_req.hybrid_token_hash_list.get_all()
+        all_block_hashs = get_req_hybrid_block_hashs(req)
         if len(all_block_hashs) < cur_page_num:
             return 0
         block_hashs = all_block_hashs[:cur_page_num]
@@ -339,7 +497,7 @@ class InferenceContext:
             sub_big_pages[page_end] = req.hybrid_len_to_big_page_id.pop(page_end)
 
         input_token_ids = req.get_input_token_ids()
-        key = torch.tensor(input_token_ids[0:publish_len], dtype=torch.int64, device="cpu")
+        key = torch.as_tensor(input_token_ids[0:publish_len], dtype=torch.int64, device="cpu")
         value = req.token_index.get_cpu_token_indexes(0, publish_len)
         state_idxs = [None for _ in range(cur_page_num)]
         l2_eligible, l2_max_prefix_len = self._get_req_l2_spill_bounds(req)
@@ -453,9 +611,9 @@ class InferenceContext:
             free_token_index.append(req.token_index.get_free_token_indexes(req.hybrid_cache_len, req.hold_kv_len))
             req.cur_kv_len = req.hybrid_cache_len
             input_token_ids = req.get_input_token_ids()
-            key = torch.tensor(input_token_ids[0 : req.cur_kv_len], dtype=torch.int64, device="cpu")
+            key = torch.as_tensor(input_token_ids[0 : req.cur_kv_len], dtype=torch.int64, device="cpu")
             value = req.token_index.get_cpu_token_indexes(0, req.cur_kv_len)
-            block_hashs = req.shm_req.hybrid_token_hash_list.get_all()[:page_num]
+            block_hashs = get_req_hybrid_block_hashs(req)[:page_num]
             state_idxs = [None for _ in range(page_num)]
             state_idxs[-1] = req.tail_small_page_buffer_id
             req.tail_small_page_buffer_id = None
@@ -484,11 +642,11 @@ class InferenceContext:
 
             assert req.tail_small_page_buffer_id is None
             input_token_ids = req.get_input_token_ids()
-            key = torch.tensor(input_token_ids[0 : req.cur_kv_len], dtype=torch.int64, device="cpu")
+            key = torch.as_tensor(input_token_ids[0 : req.cur_kv_len], dtype=torch.int64, device="cpu")
             value = req.token_index.get_cpu_token_indexes(0, req.cur_kv_len)
             cur_page_num = tail_big_page_token_num // hash_page_size
             assert tail_big_page_token_num % hash_page_size == 0
-            block_hashs = req.shm_req.hybrid_token_hash_list.get_all()[:cur_page_num]
+            block_hashs = get_req_hybrid_block_hashs(req)[:cur_page_num]
             state_idxs = [None for _ in range(cur_page_num)]
             l2_eligible, l2_max_prefix_len = self._get_req_l2_spill_bounds(req)
             prefix_len, _ = self.radix_cache.insert(
@@ -576,6 +734,9 @@ class InferenceContext:
         if pause_reqs:
             free_token_index = []
             for req in pause_reqs:
+                # Never free physical KV pages while PD RDMA transfer tasks are still in flight.
+                if req.pd_task_num > (req.pd_task_failed_num + req.pd_task_success_num):
+                    continue
                 if self.args.diverse_mode:
                     # 发生暂停的时候，需要清除 diverse 模式下的主从关系
                     req.clear_master_slave_state()
@@ -779,6 +940,7 @@ class InferReq:
         self.pd_task_success_num: int = 0
         self.pd_task_failed_num: int = 0
         self.pd_trans_device_id: int = -1
+        self.pd_pending_post_handle_count: int = 0
         self.prefill_chunk_end: Optional[int] = None
         self.pd_resume_processed_tokens: Optional[int] = None
 
@@ -813,22 +975,45 @@ class InferReq:
             self.get_chuncked_input_token_len = self.get_chuncked_input_token_len_for_hybrid_att
             self.get_chuncked_input_token_ids = self.get_chuncked_input_token_ids_for_hybrid_att
 
-        self._init_all_state()
-        self.token_index = create_req_token_index(self, index_stream=torch.cuda.current_stream())
+        self.shm_req = None
+        self.shared_kv_node = None
+        self.token_index = None
+        self._cached_hybrid_block_hashs: Optional[List[int]] = None
+        self._cached_hybrid_block_hashs_size: int = -1
+        try:
+            self._init_all_state()
+            self.token_index = create_req_token_index(self, index_stream=torch.cuda.current_stream())
 
-        self.generator = None
-        if self.sampling_param.shm_param.seed != -1:
-            self.generator = torch.Generator(device="cuda")
-            self.generator.manual_seed(self.sampling_param.shm_param.seed)
+            self.generator = None
+            if self.sampling_param.shm_param.seed != -1:
+                self.generator = torch.Generator(device="cuda")
+                self.generator.manual_seed(self.sampling_param.shm_param.seed)
 
-        self.skip_radix_cache: bool = not init_prefix_cache
-        if init_prefix_cache:
-            if g_infer_context.is_hybrid_att_model:
-                self._hybrid_match_radix_cache()
+            self.skip_radix_cache: bool = not init_prefix_cache
+            if init_prefix_cache:
+                if g_infer_context.is_hybrid_att_model:
+                    self._hybrid_match_radix_cache()
+                else:
+                    self._match_radix_cache()
             else:
-                self._match_radix_cache()
-        else:
-            self._init_without_prefix_cache()
+                self._init_without_prefix_cache()
+        except BaseException:
+            if self.token_index is not None:
+                try:
+                    free_token_index: List = []
+                    g_infer_context._free_req_mem_without_radix_insert(free_token_index=free_token_index, req=self)
+                    non_empty = [t for t in free_token_index if t.numel() > 0]
+                    if non_empty:
+                        g_infer_context.att_state_manager.full_att_allocator.free(torch.cat(non_empty))
+                except Exception as cleanup_exc:
+                    logger.warning("Cleanup failed in InferReq.__init__ for req_id=%s: %r", req_id, cleanup_exc)
+            if self.shm_req is not None:
+                try:
+                    g_infer_context.shm_req_manager.put_back_req_obj(self.shm_req)
+                except Exception as cleanup_exc:
+                    logger.warning("SHM put_back failed in InferReq.__init__ for req_id=%s: %r", req_id, cleanup_exc)
+                self.shm_req = None
+            raise
         self._prefill_started: bool = False
         self._coalesce_start_time: Optional[float] = None
         self._radix_match_epoch: int = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
@@ -887,7 +1072,17 @@ class InferReq:
         # 申请 hybrid attention 模型使用的缓存资源
         if g_infer_context.is_hybrid_att_model:
             block_num = self.shm_req.hybrid_token_hash_list.size
-            self.hybrid_cache_len = block_num * self.args.linear_att_hash_page_size
+            hash_page_size = self.args.linear_att_hash_page_size
+            raw_hybrid_cache_len = block_num * hash_page_size
+            yoco_tail_window = get_yoco_decoder_tail_window()
+            if yoco_tail_window > 0:
+                # Clamp hybrid_cache_len so local checkpointing, radix matching, and Host L2 restore
+                # all stop >= yoco_tail_window tokens before prompt end (preserving full decoder SWA).
+                max_cache_len = max(0, self.shm_req.input_len - yoco_tail_window)
+                max_cache_len = (max_cache_len // hash_page_size) * hash_page_size
+                self.hybrid_cache_len = min(raw_hybrid_cache_len, max_cache_len)
+            else:
+                self.hybrid_cache_len = raw_hybrid_cache_len
             self.hybrid_len_to_big_page_id = SortedDict()
 
         return
@@ -965,19 +1160,34 @@ class InferReq:
             page_slot_ids=[slot],
         )
 
+    def get_hybrid_block_hashs(self) -> List[int]:
+        """Return immutable hybrid block hashes cached on this InferReq (O(1) on repeat calls)."""
+        hash_list = self.shm_req.hybrid_token_hash_list
+        cur_size = int(getattr(hash_list, "size", -1))
+        cached = getattr(self, "_cached_hybrid_block_hashs", None)
+        if cached is not None and (cur_size < 0 or getattr(self, "_cached_hybrid_block_hashs_size", -1) == cur_size):
+            return cached
+        hashes = hash_list.get_all()
+        self._cached_hybrid_block_hashs = hashes
+        self._cached_hybrid_block_hashs_size = cur_size if cur_size >= 0 else len(hashes)
+        return hashes
+
     def _hybrid_match_radix_cache(self, record_prompt_cache_len: bool = True):
         assert (
             g_infer_context.is_hybrid_att_model is True
         ), "current _hybrid_match_radix_cache only supports hybrid attention models, to do..."
         enable_prompt_cache = (not self.sampling_param.disable_prompt_cache) and g_infer_context.radix_cache is not None
-        block_hashs = self.shm_req.hybrid_token_hash_list.get_all()
+        block_hashs = self.get_hybrid_block_hashs()
         hash_page_size = self.args.linear_att_hash_page_size
-        match_tokens = min(len(block_hashs) * hash_page_size, self.get_cur_total_len() - 1)
+        yoco_tail_window = get_yoco_decoder_tail_window()
+        total_len = self.get_cur_total_len()
+        max_match_cap = max(0, total_len - yoco_tail_window) if yoco_tail_window > 0 else (total_len - 1)
+        match_tokens = min(len(block_hashs) * hash_page_size, max_match_cap)
         match_tokens = max(0, match_tokens)
         match_tokens = (match_tokens // hash_page_size) * hash_page_size
         match_block_num = match_tokens // hash_page_size
-        block_hashs = block_hashs[:match_block_num]
         assert len(block_hashs) == self.shm_req.hybrid_token_hash_list.size
+        block_hashs = block_hashs[:match_block_num]
         big_page_token_num = hash_page_size * self.args.linear_att_page_block_num
         big_page_is_disable = big_page_token_num > self.args.max_req_total_len
         is_local_dp_owner = (
@@ -986,91 +1196,118 @@ class InferReq:
         )
         if enable_prompt_cache and match_tokens > 1 and len(block_hashs) > 0 and self.cur_kv_len == 0:
             input_token_ids = self.shm_req.shm_prompt_ids.arr[0 : self.get_cur_total_len()]
-            key = torch.tensor(input_token_ids[0:match_tokens], dtype=torch.int64, device="cpu")
+            key = torch.as_tensor(input_token_ids[0:match_tokens], dtype=torch.int64, device="cpu")
             assert len(key) == len(block_hashs) * hash_page_size
             share_node, kv_len, value_tensor = g_infer_context.radix_cache.match_prefix(
                 key, block_hashs=block_hashs, update_refs=True, mm_input_spans=self.mm_input_spans
             )
             if share_node is not None:
-                assert self.tail_small_page_buffer_id is None
-                if share_node.is_big_page_node():
-                    # 大页匹配
-                    self.shared_kv_node = share_node
-                    ready_cache_len = share_node.node_prefix_total_len
-                    self.token_index.reset()
-                    self.token_index.append_token_indexes(value_tensor[:ready_cache_len])
-                    self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                    if is_local_dp_owner and record_prompt_cache_len:
-                        self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
+                pending_share_node = share_node
+                pending_tail_mems = None
+                try:
                     assert self.tail_small_page_buffer_id is None
-                    # 恢复 hybrid checkpoint
-                    self._restore_attention_page(share_node, "big")
-                else:
-                    # 小页匹配
-                    if big_page_is_disable:
-                        # 如果 大页本质是被禁用的，可以直接使用小页的匹配结果
-                        self.shared_kv_node = share_node
+                    if share_node.is_big_page_node():
+                        # 大页匹配
                         ready_cache_len = share_node.node_prefix_total_len
                         self.token_index.reset()
                         self.token_index.append_token_indexes(value_tensor[:ready_cache_len])
-                        self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                        if is_local_dp_owner and record_prompt_cache_len:
-                            self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                         assert self.tail_small_page_buffer_id is None
                         # 恢复 hybrid checkpoint
-                        self._restore_attention_page(share_node, "small")
+                        self._restore_attention_page(share_node, "big")
+                        self.shared_kv_node = share_node
+                        pending_share_node = None
+                        self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
+                        self.hold_kv_len = self.cur_kv_len
+                        if is_local_dp_owner and record_prompt_cache_len:
+                            self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                     else:
-                        # 如果 大页本质是被启用的，则需要使用小页的匹配结果, 将小页的kv 复制到的新申请的kv位置，同时释放
-                        # 对应的小页对应的节点，递归找到对应最近的大叶节点进行返回,然后赋值到req.shared_node 对象上
-                        shared_kv_len = share_node.node_prefix_total_len
-                        cur_big_page_tokens = (shared_kv_len // big_page_token_num) * big_page_token_num
-                        need_tokens = shared_kv_len - cur_big_page_tokens
-                        radix_cache = g_infer_context.radix_cache
-                        if g_infer_context.get_can_alloc_token_num() > need_tokens:
-                            # 有充足的token 容量时
-                            assert need_tokens % self.args.page_size == 0
-                            radix_cache.free_radix_cache_to_get_enough_token(need_token_num=need_tokens)
-                            tail_mems = g_infer_context.att_state_manager.full_att_allocator.alloc(need_tokens)
+                        # 小页匹配
+                        if big_page_is_disable:
+                            # 如果 大页本质是被禁用的，可以直接使用小页的匹配结果
+                            ready_cache_len = share_node.node_prefix_total_len
                             self.token_index.reset()
-                            self.token_index.append_token_indexes(value_tensor[0:cur_big_page_tokens])
-                            self.token_index.append_token_indexes(tail_mems)
-
-                            # 将 对应的 value_tensors 中的 kv 数据 拷贝到 tail_mems 中对应的数据去
-                            g_infer_context.att_state_manager.copy_full_att_tokens(
-                                value_tensor[cur_big_page_tokens:shared_kv_len].to(device="cuda", non_blocking=True),
-                                tail_mems.to(device="cuda", non_blocking=True),
-                            )
-                            # 尾部 KV 换到新 mem 后，同步拷贝已捕获的 top-k prompt logprobs。
-                            self.prompt_selected_logprobs.copy_capture_slots_if_needed(
-                                source_indexes=value_tensor[cur_big_page_tokens:shared_kv_len],
-                                destination_indexes=tail_mems,
-                            )
-
+                            self.token_index.append_token_indexes(value_tensor[:ready_cache_len])
+                            assert self.tail_small_page_buffer_id is None
+                            # 恢复 hybrid checkpoint
                             self._restore_attention_page(share_node, "small")
-
-                            big_page_shared_node = radix_cache.deref_to_first_big_page_node(node=share_node)
-                            self.shared_kv_node = big_page_shared_node
-                            self.cur_kv_len = int(shared_kv_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
+                            self.shared_kv_node = share_node
+                            pending_share_node = None
+                            self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
+                            self.hold_kv_len = self.cur_kv_len
                             if is_local_dp_owner and record_prompt_cache_len:
                                 self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                         else:
-                            # 没有充足的token 容量时， 直接找到最接近的大页，进行大页恢复
-                            share_node = radix_cache.deref_to_first_big_page_node(
-                                node=share_node, mm_input_spans=self.mm_input_spans
-                            )
-                            if share_node is not None:
-                                assert share_node.is_big_page_node()
-                                # 大页匹配
-                                self.shared_kv_node = share_node
-                                ready_cache_len = share_node.node_prefix_total_len
+                            # 如果 大页本质是被启用的，则需要使用小页的匹配结果, 将小页的kv 复制到的新申请的kv位置，同时释放
+                            # 对应的小页对应的节点，递归找到对应最近的大叶节点进行返回,然后赋值到req.shared_node 对象上
+                            shared_kv_len = share_node.node_prefix_total_len
+                            cur_big_page_tokens = (shared_kv_len // big_page_token_num) * big_page_token_num
+                            need_tokens = shared_kv_len - cur_big_page_tokens
+                            radix_cache = g_infer_context.radix_cache
+                            if g_infer_context.get_can_alloc_token_num() > need_tokens:
+                                # 有充足的token 容量时
+                                assert need_tokens % self.args.page_size == 0
+                                radix_cache.free_radix_cache_to_get_enough_token(need_token_num=need_tokens)
+                                tail_mems = g_infer_context.att_state_manager.full_att_allocator.alloc(need_tokens)
+                                if tail_mems is None:
+                                    raise RuntimeError(
+                                        f"full_att_allocator exhausted during small-page tail copy (need={need_tokens})"
+                                    )
+                                pending_tail_mems = tail_mems
                                 self.token_index.reset()
-                                self.token_index.append_token_indexes(value_tensor[0:ready_cache_len])
-                                self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
+                                self.token_index.append_token_indexes(value_tensor[0:cur_big_page_tokens])
+                                self.token_index.append_token_indexes(tail_mems)
+
+                                # 将 对应的 value_tensors 中的 kv 数据 拷贝到 tail_mems 中对应的数据去
+                                g_infer_context.att_state_manager.copy_full_att_tokens(
+                                    value_tensor[cur_big_page_tokens:shared_kv_len].to(device="cuda", non_blocking=True),
+                                    tail_mems.to(device="cuda", non_blocking=True),
+                                )
+                                # 尾部 KV 换到新 mem 后，同步拷贝已捕获的 top-k prompt logprobs。
+                                self.prompt_selected_logprobs.copy_capture_slots_if_needed(
+                                    source_indexes=value_tensor[cur_big_page_tokens:shared_kv_len],
+                                    destination_indexes=tail_mems,
+                                )
+
+                                self._restore_attention_page(share_node, "small")
+
+                                big_page_shared_node = radix_cache.deref_to_first_big_page_node(node=share_node)
+                                pending_share_node = None
+                                self.shared_kv_node = big_page_shared_node
+                                self.cur_kv_len = int(shared_kv_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
+                                self.hold_kv_len = self.cur_kv_len
+                                pending_tail_mems = None
                                 if is_local_dp_owner and record_prompt_cache_len:
                                     self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
-                                assert self.tail_small_page_buffer_id is None
-                                # 恢复 hybrid checkpoint
-                                self._restore_attention_page(share_node, "big")
+                            else:
+                                # 没有充足的token 容量时， 直接找到最接近的大页，进行大页恢复
+                                share_node = radix_cache.deref_to_first_big_page_node(
+                                    node=share_node, mm_input_spans=self.mm_input_spans
+                                )
+                                pending_share_node = share_node
+                                if share_node is not None:
+                                    assert share_node.is_big_page_node()
+                                    # 大页匹配
+                                    ready_cache_len = share_node.node_prefix_total_len
+                                    self.token_index.reset()
+                                    self.token_index.append_token_indexes(value_tensor[0:ready_cache_len])
+                                    assert self.tail_small_page_buffer_id is None
+                                    # 恢复 hybrid checkpoint
+                                    self._restore_attention_page(share_node, "big")
+                                    self.shared_kv_node = share_node
+                                    pending_share_node = None
+                                    self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
+                                    self.hold_kv_len = self.cur_kv_len
+                                    if is_local_dp_owner and record_prompt_cache_len:
+                                        self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
+                except BaseException:
+                    if pending_tail_mems is not None:
+                        g_infer_context.att_state_manager.full_att_allocator.free(pending_tail_mems)
+                    if pending_share_node is not None:
+                        g_infer_context.radix_cache.dec_node_ref_counter(pending_share_node)
+                    self.token_index.reset()
+                    self.cur_kv_len = 0
+                    self.hold_kv_len = 0
+                    raise
 
         if is_local_dp_owner:
             self.shm_req.shm_cur_kv_len = self.cur_kv_len
@@ -1136,11 +1373,10 @@ class InferReq:
             return ()
         # The first forward will record its own tokens even when the cached prefix is empty.
         self.token_lookback_taken = True
-        cached_prefix_len = self.cur_kv_len
-        if not cached_prefix_len:
+        if not self.cur_kv_len:
             return ()
-        start = max(0, cached_prefix_len - depth)
-        token_ids = self.get_input_token_ids()[start:cached_prefix_len].tolist()
+        start = max(0, self.cur_kv_len - depth)
+        token_ids = self.get_input_token_ids()[start : self.cur_kv_len].tolist()
         return [(self.req_idx, position, token_id) for position, token_id in enumerate(token_ids, start)]
 
     def get_prefill_input_start(self, end):
@@ -1153,6 +1389,21 @@ class InferReq:
             start = clamp_mm_cache_len(max(0, start - window), self.mm_input_spans)
         return start
 
+    def _adjust_yoco_chunk_end(self, chunked_start: int, end: int, total_end: int) -> int:
+        """Keep YoCo non-final chunks at least yoco_decoder_tail_window tokens before prompt end.
+
+        This avoids leaving a final chunk shorter than the 128-token decoder SWA window, so both
+        encoder SWA and decoder SWA stay exact without replaying cached tokens through encoder layers.
+        """
+        yoco_tail_window = get_yoco_decoder_tail_window()
+        if yoco_tail_window > 0 and end < total_end and (total_end - end) < yoco_tail_window:
+            clamped = total_end - yoco_tail_window
+            if clamped > chunked_start:
+                clamped = adjust_mm_chunk_end(chunked_start, clamped, self.mm_input_spans)
+                if chunked_start < clamped < end:
+                    return clamped
+        return end
+
     def get_chuncked_input_token_ids(self):
         return self.shm_req.shm_prompt_ids.arr[: self.get_chuncked_input_token_len()]
 
@@ -1160,28 +1411,40 @@ class InferReq:
         return self.shm_req.shm_prompt_ids.arr[: self.get_chuncked_input_token_len_for_hybrid_att()]
 
     def get_chuncked_input_token_len(self, chunk_size: Optional[int] = None):
-        if self.prefill_chunk_end is not None:
-            return self.prefill_chunk_end
-        chunk_size = self.args.chunked_prefill_size if chunk_size is None else chunk_size
         chunked_start = self.cur_kv_len
-        chunked_end = min(self.get_cur_total_len(), chunked_start + chunk_size)
-        return adjust_mm_chunk_end(chunked_start, chunked_end, self.mm_input_spans)
+        total_end = self.get_cur_total_len()
+        if self.prefill_chunk_end is not None:
+            return self._adjust_yoco_chunk_end(chunked_start, self.prefill_chunk_end, total_end)
+        chunk_size = self.args.chunked_prefill_size if chunk_size is None else chunk_size
+        chunked_end = min(total_end, chunked_start + chunk_size)
+        end = adjust_mm_chunk_end(chunked_start, chunked_end, self.mm_input_spans)
+        return self._adjust_yoco_chunk_end(chunked_start, end, total_end)
 
     def get_chuncked_input_token_len_for_hybrid_att(self, chunk_size: Optional[int] = None):
+        chunked_start = self.cur_kv_len
+        total_end = self.get_cur_total_len()
         if self.prefill_chunk_end is not None:
-            return self.prefill_chunk_end
+            return self._adjust_yoco_chunk_end(chunked_start, self.prefill_chunk_end, total_end)
         chunk_size = self.args.chunked_prefill_size if chunk_size is None else chunk_size
         big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
-        chunked_start = self.cur_kv_len
         chunked_end = chunked_start + chunk_size
         big_page_end = ((chunked_start // big_page_token_num) + 1) * big_page_token_num
-        total_end = self.get_cur_total_len()
-        end = min(total_end, chunked_end, big_page_end)
-        if chunked_start < self.hybrid_cache_len < end and not any(
-            start < self.hybrid_cache_len < stop for start, stop in self.mm_input_spans
+        yoco_tail_window = get_yoco_decoder_tail_window()
+        tail_cutoff = total_end - yoco_tail_window if yoco_tail_window > 0 else total_end
+        if yoco_tail_window > 0 and big_page_end > tail_cutoff:
+            # Never split inside the final decoder SWA tail for a big-page boundary beyond hybrid_cache_len.
+            end = min(total_end, chunked_end)
+        else:
+            end = min(total_end, chunked_end, big_page_end)
+        if (
+            self.hybrid_cache_len is not None
+            and chunked_start < self.hybrid_cache_len < end
+            and not (yoco_tail_window > 0 and self.hybrid_cache_len > tail_cutoff)
+            and not any(start < self.hybrid_cache_len < stop for start, stop in self.mm_input_spans)
         ):
             end = self.hybrid_cache_len
-        return adjust_mm_chunk_end(chunked_start, end, self.mm_input_spans)
+        end = adjust_mm_chunk_end(chunked_start, end, self.mm_input_spans)
+        return self._adjust_yoco_chunk_end(chunked_start, end, total_end)
 
     def set_next_gen_token_id(self, next_token_id: int, logprob: float, output_len: int, rank: int = -1):
         index = self.shm_req.input_len + output_len
@@ -1272,6 +1535,17 @@ class InferReq:
 
     def fit_prefill_chunk(self, token_budget: int, kv_budget: int) -> Optional[Tuple[int, int, int]]:
         end = self.get_chuncked_input_token_len(chunk_size=min(token_budget, self.args.chunked_prefill_size))
+        total_end = self.get_cur_total_len()
+        yoco_tail_window = get_yoco_decoder_tail_window()
+        if (
+            yoco_tail_window > 0
+            and self.args.chunked_prefill_size >= yoco_tail_window
+            and end < total_end
+            and (total_end - end) < yoco_tail_window
+        ):
+            # Refuse to split inside the final decoder SWA tail; wait for a step with enough budget
+            # to process the full <= 128-token tail atomically.
+            return None
         tokens = end - self.get_prefill_input_start(end)
         if end <= self.cur_kv_len or tokens > token_budget:
             return None
@@ -1307,7 +1581,17 @@ class InferReq:
             g_infer_context.radix_cache.free_radix_cache_to_get_enough_token(alloc_token_num)
 
         mem_indexes = g_infer_context.att_state_manager.full_att_allocator.alloc(alloc_token_num)
-        self.token_index.append_token_indexes(mem_indexes)
+        if mem_indexes is None:
+            raise RuntimeError(f"full_att_allocator exhausted in alloc_kv_mem (need={alloc_token_num})")
+        prev_len = self.token_index.token_index_len
+        prev_sub = self.token_index.gpu_index_submitted_len
+        try:
+            self.token_index.append_token_indexes(mem_indexes)
+        except BaseException:
+            self.token_index.token_index_len = prev_len
+            self.token_index.gpu_index_submitted_len = prev_sub
+            g_infer_context.att_state_manager.full_att_allocator.free(mem_indexes)
+            raise
         self.hold_kv_len += alloc_token_num
         return mem_indexes
 
@@ -1337,11 +1621,20 @@ class InferReqUpdatePack:
         # pd_prefill_chunked_handle_func 主要是为了处理 pd prefill 模式下
         # 分块 prefill 后，形成对应的pd 分块传输处理。
         if pd_prefill_chunked_handle_func is not None:
-            pd_prefill_chunked_handle_func(self.req_obj, next_token_id, next_token_logprob, self.output_len)
+            try:
+                pd_prefill_chunked_handle_func(self.req_obj, next_token_id, next_token_logprob, self.output_len)
+            finally:
+                pending_post = getattr(self.req_obj, "pd_pending_post_handle_count", 0)
+                if pending_post > 0:
+                    self.req_obj.pd_pending_post_handle_count = pending_post - 1
             if self.req_obj.finish_status.is_error_finished():
                 # PD transfer failure already latched FINISHED_ERROR and wrote the terminal EOS slot;
                 # skip writing the sampled token so detokenizer never observes an overwritten EOS slot.
                 return
+        else:
+            pending_post = getattr(self.req_obj, "pd_pending_post_handle_count", 0)
+            if pending_post > 0:
+                self.req_obj.pd_pending_post_handle_count = pending_post - 1
 
         if self.output_len <= 0:
             return
