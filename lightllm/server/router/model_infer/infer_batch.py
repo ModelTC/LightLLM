@@ -819,12 +819,22 @@ class InferReq:
         self.sampling_param: InferSamplingParams = InferSamplingParams(self.shm_req, self.vocab_size)
         self.output_constraint: Optional[ConstraintState] = None
         self._output_constraint_future = None
+        self._grammar_sync_pending = False
         state_factory = g_infer_context.output_constraint_state_factory
         # 只为归属当前 DP 组的生成请求创建约束状态；跨 DP 缓存共享的临时请求保持 None。
         if state_factory is not None and self.dp_rank_in_node == g_infer_context.backend.dp_rank_in_node:
             self.output_constraint, self._output_constraint_future = state_factory.submit_create_state(
                 self.shm_req, self.sampling_param
             )
+            dp_world_size = int(getattr(g_infer_context.backend, "dp_world_size", 1) or 1)
+            if (
+                dp_world_size > 1
+                and getattr(state_factory, "_async_init_enabled", False)
+                and self.sampling_param.shm_param.constraint_out_params.has_grammar_constraint()
+            ):
+                # Require lockstep readiness agreement across all TP/CP ranks in this DP replica
+                # even when one rank hits the local digest LRU cache while a peer deserializes async.
+                self._grammar_sync_pending = True
 
         # 更新 pd 分离模式下， prefill 节点需要开始传输的起始位置
         if self.sampling_param.pd_decode_node is not None:

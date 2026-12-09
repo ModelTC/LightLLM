@@ -35,7 +35,11 @@ from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 from lightllm.utils.dist_utils import get_global_rank, get_global_world_size, get_dp_size
 from lightllm.utils.dist_utils import get_dp_world_size, get_global_dp_rank, get_current_rank_in_dp
 from lightllm.utils.dist_utils import get_current_device_id, get_current_rank_in_node, get_node_world_size
-from lightllm.utils.dist_utils import get_dp_rank_in_node, create_new_group_for_current_node
+from lightllm.utils.dist_utils import (
+    get_dp_rank_in_node,
+    create_new_group_for_current_dp,
+    create_new_group_for_current_node,
+)
 from lightllm.utils.envs_utils import (
     get_env_start_args,
     enable_radix_tree_timer_merge,
@@ -120,6 +124,10 @@ class ModeBackend:
         self._cross_dp_global_epoch: int = 0
         self._cross_dp_scan_cursor: int = 0
         self.host_prefix_l2 = None
+        self.tp_sched_gloo_group = None
+        self._shm_tp_sched = None
+        self._shm_tp_sched_ts_buf = np.zeros(1, dtype=np.int64)
+        self._shm_tp_sched_cp_guard_buf = np.zeros(8, dtype=np.int64)
         pass
 
     def init_model(self, kvargs):
@@ -280,6 +288,9 @@ class ModeBackend:
         self.node_broadcast_tensor = torch.zeros(1, dtype=torch.int32, device="cpu", requires_grad=False)
         self.node_gloo_group = create_new_group_for_current_node("gloo")
         self.node_nccl_group = create_new_group_for_current_node("nccl")
+        self.tp_sched_gloo_group = create_new_group_for_current_dp("gloo") if self.dp_world_size > 1 else None
+        if self.dp_world_size > 1 and self.dp_size_in_node == 1 and self.nnodes == 1:
+            self._init_single_dp_tp_sched_shm()
 
         self.host_prefix_l2 = HostPrefixL2Manager.maybe_create(self)
 
@@ -766,6 +777,8 @@ class ModeBackend:
         pd_task_failed_num = getattr(req, "pd_task_failed_num", 0)
         if pd_task_num > 0 and not (req.pd_task_success_num == pd_task_num and pd_task_failed_num == 0):
             return
+        if getattr(req, "_grammar_sync_pending", False):
+            return
         if hasattr(req, "is_output_constraint_ready") and not req.is_output_constraint_ready():
             return
         first_gen_token_id, first_gen_token_logprob = pending_first
@@ -814,6 +827,186 @@ class ModeBackend:
         self.multi_level_cache_module.load_cpu_cache_to_reqs(reqs=req_objs)
         return
 
+    def _init_single_dp_tp_sched_shm(self) -> None:
+        """Create lock-free single-node SHM collective for single-DP TP/CP>1 scheduling sync."""
+        from lightllm.distributed.shm_collectives import (
+            create_service_shm_collective,
+            is_shm_node_collectives_enabled,
+        )
+
+        if self._shm_tp_sched is not None or self.dp_world_size <= 1 or self.nnodes != 1:
+            return
+        sync_group = self.tp_sched_gloo_group or self.node_gloo_group
+        if sync_group is None or not dist.is_available() or not dist.is_initialized():
+            return
+        local_enabled = is_shm_node_collectives_enabled() and bool(os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID"))
+        flag = torch.tensor([1 if local_enabled else 0], dtype=torch.int32, device="cpu")
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=sync_group)
+        if not bool(flag.item()):
+            return
+        nonce_box: List[Optional[str]] = [
+            f"{os.getpid()}_{time.monotonic_ns()}" if self.rank_in_dp == 0 else None
+        ]
+        dist.broadcast_object_list(nonce_box, src=self.global_rank - self.rank_in_dp, group=sync_group)
+        generation = nonce_box[0]
+        if not generation:
+            return
+        self._shm_tp_sched = create_service_shm_collective(
+            name=f"tp_sched_dp{self.dp_rank_in_node}",
+            rank=self.rank_in_dp,
+            world_size=self.dp_world_size,
+            nnodes=self.nnodes,
+            dp_size_in_node=self.dp_size_in_node,
+            max_elems=32,
+            generation=str(generation),
+            require_dp=False,
+        )
+
+    def _get_tp_sched_fallback_group(self):
+        tp_gloo = getattr(self, "tp_sched_gloo_group", None)
+        if tp_gloo is not None:
+            return tp_gloo
+        if not dist.is_available() or not dist.is_initialized():
+            return None
+        if len(dist_group_manager) > 0:
+            default_group = dist_group_manager.get_default_group()
+            dev_group = getattr(default_group, "device_group", None)
+            if dev_group is not None:
+                return dev_group
+        return getattr(dist_group_manager, "dp_control_group", None)
+
+    def _sync_tp_monotonic_now(self, now: Optional[float] = None) -> float:
+        """Return a monotonic timestamp identical across all TP/CP ranks in this DP replica."""
+        local_now = time.monotonic() if now is None else float(now)
+        dp_world_size = int(getattr(self, "dp_world_size", 1) or 1)
+        if dp_world_size <= 1:
+            return local_now
+        shm_tp = getattr(self, "_shm_tp_sched", None)
+        if shm_tp is not None:
+            buf = getattr(self, "_shm_tp_sched_ts_buf", None)
+            if buf is None:
+                buf = np.zeros(1, dtype=np.int64)
+                self._shm_tp_sched_ts_buf = buf
+            buf.view(np.float64)[0] = local_now
+            shm_tp.broadcast_int64(buf, src=0, out=buf)
+            return float(buf.view(np.float64)[0])
+        sync_group = self._get_tp_sched_fallback_group()
+        if sync_group is None:
+            return local_now
+        backend_name = dist.get_backend(sync_group)
+        device = "cuda" if backend_name == "nccl" and torch.cuda.is_available() else "cpu"
+        ts = torch.tensor([local_now], dtype=torch.float64, device=device)
+        dist.all_reduce(ts, op=dist.ReduceOp.MAX, group=sync_group)
+        return float(ts.item())
+
+    def _sync_tp_all_reduce_min_int64(self, values: List[int]) -> List[int]:
+        """Element-wise MIN across all TP/CP ranks in this DP replica."""
+        if not values:
+            return []
+        dp_world_size = int(getattr(self, "dp_world_size", 1) or 1)
+        if dp_world_size <= 1:
+            return [int(v) for v in values]
+        shm_tp = getattr(self, "_shm_tp_sched", None)
+        if shm_tp is not None:
+            max_elems = max(1, int(shm_tp.max_elems))
+            arr = np.asarray(values, dtype=np.int64)
+            out = np.empty_like(arr)
+            for start in range(0, arr.shape[0], max_elems):
+                end = min(start + max_elems, arr.shape[0])
+                shm_tp.all_reduce_int64(arr[start:end], op="min", out=out[start:end])
+            return [int(v) for v in out.tolist()]
+        sync_group = self._get_tp_sched_fallback_group()
+        if sync_group is None:
+            return [int(v) for v in values]
+        backend_name = dist.get_backend(sync_group)
+        device = "cuda" if backend_name == "nccl" and torch.cuda.is_available() else "cpu"
+        tensor = torch.tensor(values, dtype=torch.int64, device=device)
+        dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=sync_group)
+        return [int(v) for v in tensor.tolist()]
+
+    def _is_prefill_cp_lockstep_guard_enabled(self) -> bool:
+        cached = getattr(self, "_cp_lockstep_guard_enabled", None)
+        if cached is not None:
+            return cached
+        dp_world_size = int(getattr(self, "dp_world_size", 1) or 1)
+        if dp_world_size <= 1:
+            enabled = False
+        else:
+            from lightllm.models.deepseek_v41.prefill_cp import is_deepseek_v41_prefill_cp_enabled
+
+            enabled = bool(
+                is_deepseek_v41_prefill_cp_enabled(getattr(self, "args", None), dp_world_size=dp_world_size)
+            )
+        self._cp_lockstep_guard_enabled = enabled
+        return enabled
+
+    @staticmethod
+    def _compute_cp_batch_signature(prefill_reqs: List[InferReq]) -> int:
+        """Compute a deterministic 62-bit rolling signature of the selected prefill batch."""
+        mask = (1 << 62) - 1
+        sig = 1469598103934665603 & mask
+        for req in prefill_reqs:
+            chunk_end = getattr(req, "prefill_chunk_end", None)
+            chunk_val = -1 if chunk_end is None else int(chunk_end)
+            for field in (int(req.req_id), int(req.cur_kv_len), chunk_val):
+                sig = ((sig * 1099511628211) ^ (field & mask)) & mask
+        return sig
+
+    def _assert_cp_batch_lockstep(self, prefill_reqs: List[InferReq], prefill_tokens: int) -> None:
+        """Fail fast on CPU if CP ranks within a DP replica ever diverge on batch selection."""
+        if not self._is_prefill_cp_lockstep_guard_enabled():
+            return
+        shm_tp = getattr(self, "_shm_tp_sched", None)
+        tp_gloo = getattr(self, "tp_sched_gloo_group", None)
+        if shm_tp is None and tp_gloo is None:
+            return
+
+        num_reqs = len(prefill_reqs)
+        tokens = int(prefill_tokens)
+        if hasattr(self, "_compute_local_prefill_has_decoder"):
+            has_decoder = 1 if self._compute_local_prefill_has_decoder(prefill_reqs) else 0
+        else:
+            has_decoder = (
+                1
+                if prefill_reqs
+                and (
+                    getattr(self, "disable_chunked_prefill", False)
+                    or any(req.get_chuncked_input_token_len() >= req.get_cur_total_len() for req in prefill_reqs)
+                )
+                else 0
+            )
+        sig = self._compute_cp_batch_signature(prefill_reqs)
+        vec = (num_reqs, -num_reqs, tokens, -tokens, has_decoder, -has_decoder, sig, -sig)
+
+        if shm_tp is not None:
+            buf = getattr(self, "_shm_tp_sched_cp_guard_buf", None)
+            if buf is None:
+                buf = np.zeros(8, dtype=np.int64)
+                self._shm_tp_sched_cp_guard_buf = buf
+            buf[:] = vec
+            shm_tp.all_reduce_int64(buf, op="max", out=buf)
+            reduced = buf.tolist()
+        else:
+            tensor = torch.tensor(vec, dtype=torch.int64, device="cpu")
+            dist.all_reduce(tensor, op=dist.ReduceOp.MAX, group=tp_gloo)
+            reduced = tensor.tolist()
+
+        if (
+            reduced[0] != -reduced[1]
+            or reduced[2] != -reduced[3]
+            or reduced[4] != -reduced[5]
+            or reduced[6] != -reduced[7]
+        ):
+            req_ids = [int(r.req_id) for r in prefill_reqs]
+            raise RuntimeError(
+                "Prefill CP intra-DP scheduling divergence detected before forward "
+                f"(dp_rank={getattr(self, 'dp_rank_in_node', 0)}, "
+                f"cp_rank={getattr(self, 'rank_in_dp', 0)}/{getattr(self, 'dp_world_size', 1)}): "
+                f"local=(reqs={num_reqs}, tokens={tokens}, has_decoder={has_decoder}, sig={sig}, req_ids={req_ids}), "
+                f"group_range=(reqs=[{-reduced[1]},{reduced[0]}], tokens=[{-reduced[3]},{reduced[2]}], "
+                f"has_decoder=[{-reduced[5]},{reduced[4]}], sig=[{-reduced[7]},{reduced[6]}])"
+            )
+
     def _filter_not_ready_reqs(self, req_ids: List[int]) -> List[InferReq]:
         """
         将错误请求从 req_ids 中过滤出来, 然后让 _get_classed_reqs 进行处理。 该函数
@@ -822,9 +1015,18 @@ class ModeBackend:
         """
         reqs = [g_infer_context.requests_mapping[request_id] for request_id in req_ids]
         is_pd_decode = getattr(self, "is_pd_decode_mode", False)
+        dp_world_size = int(getattr(self, "dp_world_size", 1) or 1)
+        if dp_world_size > 1:
+            sync_reqs = [req for req in reqs if getattr(req, "_grammar_sync_pending", False)]
+            if sync_reqs:
+                local_ready = [1 if req.is_output_constraint_ready() else 0 for req in sync_reqs]
+                agreed_ready = self._sync_tp_all_reduce_min_int64(local_ready)
+                for req, is_ready in zip(sync_reqs, agreed_ready):
+                    if is_ready:
+                        req._grammar_sync_pending = False
         ready_reqs = []
         for req in reqs:
-            if not req.is_output_constraint_ready():
+            if getattr(req, "_grammar_sync_pending", False) or not req.is_output_constraint_ready():
                 continue
             if is_pd_decode and getattr(req, "_pending_first_gen_token", None) is not None:
                 ModeBackend._maybe_publish_pending_first_gen_token(self, req)
@@ -1347,6 +1549,7 @@ class ModeBackend:
         if len(req_ids) == 0:
             if host_l2 is not None and host_l2.is_cp_mode:
                 host_l2.maybe_start_restores([], g_infer_context, leased_req_indices=leased_req_indices)
+            self._assert_cp_batch_lockstep([], 0)
             return [], [], 0
 
         ready_reqs = self._filter_not_ready_reqs(req_ids)
@@ -1369,7 +1572,7 @@ class ModeBackend:
         )
         inflight_leader_index = self._build_inflight_leader_index(ready_reqs)
         need_sched_now = inflight_leader_index is not None or (host_l2 is not None and host_l2.has_waiting_reqs())
-        coalesce_now = time.monotonic() if need_sched_now else 0.0
+        coalesce_now = self._sync_tp_monotonic_now() if need_sched_now else 0.0
 
         wait_pause_reqs = []
         paused_reqs = []
@@ -1624,6 +1827,7 @@ class ModeBackend:
                     coalesce_deferred=coalesce_deferred,
                     coalesce_wait_ms_max=coalesce_wait_ms_max,
                 )
+        self._assert_cp_batch_lockstep(prefill_reqs, prefill_tokens)
         return prefill_reqs, decode_reqs, prefill_tokens
 
     def _report_prefill_first_last_chunk(self, req_obj: InferReq) -> None:

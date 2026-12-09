@@ -680,12 +680,13 @@ def create_service_shm_collective(
     service_name: Optional[str] = None,
     generation: Optional[str] = None,
     shm_dir: Optional[str] = None,
+    require_dp: bool = True,
 ) -> Optional[ShmNodeCollective]:
     """Create a service-scoped single-node SHM collective, or return None to fall back to Gloo.
 
     Active ONLY when:
     - ``LIGHTLLM_SHM_NODE_COLLECTIVES`` is enabled (default ON on x86_64)
-    - ``nnodes == 1`` and ``dp_size_in_node > 1`` and ``world_size > 1``
+    - ``nnodes == 1`` and ``world_size > 1`` (and ``dp_size_in_node > 1`` when ``require_dp=True``)
     - ``LIGHTLLM_UNIQUE_SERVICE_NAME_ID`` (or explicit ``service_name``) is set
 
     Backing files are named ``{service_name}_lightllm_shm_coll_{name}[_{generation}]`` so
@@ -694,7 +695,7 @@ def create_service_shm_collective(
     """
     if not is_shm_node_collectives_enabled():
         return None
-    if int(nnodes) != 1 or int(dp_size_in_node) <= 1 or int(world_size) <= 1:
+    if int(nnodes) != 1 or int(world_size) <= 1 or (require_dp and int(dp_size_in_node) <= 1):
         return None
     resolved_service_name = (
         service_name if service_name is not None else os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID")

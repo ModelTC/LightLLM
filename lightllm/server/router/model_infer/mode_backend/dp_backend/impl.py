@@ -263,6 +263,24 @@ class DPChunkedPrefillBackend(ModeBackend):
                 planner = getattr(getattr(self, "spec_engine", None), "planner", None)
                 if isinstance(planner, DSparkPlanner):
                     dspark_plan = _make("dspark_plan", max_elems=8)
+
+                tp_sched = None
+                dp_world_size = int(getattr(self, "dp_world_size", 1) or 1)
+                if dp_world_size > 1:
+                    rank_in_dp = int(getattr(self, "rank_in_dp", rank % dp_world_size))
+                    dp_rank_in_node = int(getattr(self, "dp_rank_in_node", rank // dp_world_size))
+                    tp_sched = create_service_shm_collective(
+                        name=f"tp_sched_dp{dp_rank_in_node}",
+                        rank=rank_in_dp,
+                        world_size=dp_world_size,
+                        nnodes=nnodes,
+                        dp_size_in_node=dp_size_in_node,
+                        max_elems=32,
+                        generation=generation,
+                        require_dp=False,
+                    )
+                    if tp_sched is not None:
+                        created.append(tp_sched)
             except BaseException:
                 for coll in created:
                     try:
@@ -277,6 +295,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             self._shm_yoco_phase = yoco_phase
             self._shm_decoder_sync = decoder_sync
             self._shm_dspark_plan = dspark_plan
+            self._shm_tp_sched = tp_sched
 
             if yoco_batcher is not None and yoco_phase is not None:
                 yoco_batcher._shm_collective = yoco_phase
@@ -355,6 +374,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             "_shm_dp_control",
             "_shm_decoder_sync",
             "_shm_dspark_plan",
+            "_shm_tp_sched",
         ):
             coll = getattr(self, attr, None)
             if coll is not None:

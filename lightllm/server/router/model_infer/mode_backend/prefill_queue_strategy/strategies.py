@@ -38,6 +38,42 @@ def infer_priority(req: "InferReq") -> int:
     return req.shm_req.sample_params.infer_high_priority
 
 
+def _sync_tp_scheduling_now(backend, now: float) -> float:
+    """Ensure TP/CP peers inside the same DP replica observe an identical scheduling timestamp."""
+    dp_world_size = int(getattr(backend, "dp_world_size", 1) or 1)
+    if dp_world_size <= 1:
+        return now
+    backend_sync = getattr(backend, "_sync_tp_monotonic_now", None)
+    if callable(backend_sync) and (
+        getattr(backend, "_shm_tp_sched", None) is not None
+        or getattr(backend, "tp_sched_gloo_group", None) is not None
+    ):
+        return float(backend_sync(now))
+    try:
+        import torch
+        import torch.distributed as dist
+
+        if not dist.is_initialized():
+            return now
+        from lightllm.distributed.communication_op import dist_group_manager
+
+        sync_group = None
+        if len(dist_group_manager) > 0:
+            default_group = dist_group_manager.get_default_group()
+            sync_group = getattr(default_group, "device_group", None)
+        if sync_group is None:
+            sync_group = getattr(dist_group_manager, "dp_control_group", None)
+        if sync_group is None:
+            return now
+        backend_name = dist.get_backend(sync_group)
+        device = "cuda" if backend_name == "nccl" and torch.cuda.is_available() else "cpu"
+        ts = torch.tensor([now], dtype=torch.float64, device=device)
+        dist.all_reduce(ts, op=dist.ReduceOp.MAX, group=sync_group)
+        return float(ts.item())
+    except Exception:
+        return now
+
+
 class FCFSStrategy(PrefillQueueStrategy):
     """按 prefill 推理优先级排队；优先级相同时保持 FCFS 顺序。"""
 
@@ -89,13 +125,17 @@ class HRRNPrefillStrategy(PrefillQueueStrategy):
         self.next_max_wait_priority_tokens = 0
         self._promoted_max_wait_this_step = False
 
+    def _sync_tp_now(self, now: float) -> float:
+        return _sync_tp_scheduling_now(self.backend, now)
+
     def reorder_prefill(self, prefill_reqs: List["InferReq"]) -> List["InferReq"]:
         high_priority_reqs = [req for req in prefill_reqs if infer_priority(req) < 0]
         normal_reqs = [req for req in prefill_reqs if infer_priority(req) >= 0]
         processed_prefill_tokens = self.backend.processed_prefill_tokens
         max_wait_s = self.max_wait_s
         base_credit_tokens = self.base_credit_tokens
-        now = time.monotonic() if max_wait_s > 0.0 else 0.0
+        now = self._sync_tp_now(time.monotonic()) if max_wait_s > 0.0 else 0.0
+        single_node = int(getattr(self.backend, "nnodes", 1) or 1) == 1
         self._promoted_max_wait_this_step = False
 
         def hrrn_key(req: "InferReq"):
@@ -103,7 +143,11 @@ class HRRNPrefillStrategy(PrefillQueueStrategy):
             if not hasattr(req, "arrival_processed_prefill_tokens"):
                 req.arrival_processed_prefill_tokens = processed_prefill_tokens
             if max_wait_s > 0.0 and not hasattr(req, "arrival_monotonic_time"):
-                req.arrival_monotonic_time = now
+                shared_ts = getattr(req.shm_req, "router_arrival_time", 0.0) if single_node else 0.0
+                if shared_ts and float(shared_ts) > 0.0:
+                    req.arrival_monotonic_time = float(shared_ts)
+                else:
+                    req.arrival_monotonic_time = now
             # 首次排序时按模型实际计算起点估算成本，计入短续段需要重算的缓存窗口。
             # 后续 chunked prefill 不再改变该请求的服务成本。
             if not hasattr(req, "uncached_prefill_tokens"):
@@ -270,32 +314,7 @@ class SLASRPTPrefillStrategy(PrefillQueueStrategy):
 
     def _sync_tp_now(self, now: float) -> float:
         """Ensure TP peers inside the same DP replica observe an identical scheduling timestamp."""
-        dp_world_size = int(getattr(self.backend, "dp_world_size", 1) or 1)
-        if dp_world_size <= 1:
-            return now
-        try:
-            import torch
-            import torch.distributed as dist
-
-            if not dist.is_initialized():
-                return now
-            from lightllm.distributed.communication_op import dist_group_manager
-
-            sync_group = None
-            if len(dist_group_manager) > 0:
-                default_group = dist_group_manager.get_default_group()
-                sync_group = getattr(default_group, "device_group", None)
-            if sync_group is None:
-                sync_group = getattr(dist_group_manager, "dp_control_group", None)
-            if sync_group is None:
-                return now
-            backend_name = dist.get_backend(sync_group)
-            device = "cuda" if backend_name == "nccl" and torch.cuda.is_available() else "cpu"
-            ts = torch.tensor([now], dtype=torch.float64, device=device)
-            dist.all_reduce(ts, op=dist.ReduceOp.MAX, group=sync_group)
-            return float(ts.item())
-        except Exception:
-            return now
+        return _sync_tp_scheduling_now(self.backend, now)
 
     @staticmethod
     def _get_arrival_monotonic_time(req: "InferReq", now: float) -> float:

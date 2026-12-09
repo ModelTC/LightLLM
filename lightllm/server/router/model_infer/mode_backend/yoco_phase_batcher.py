@@ -173,6 +173,8 @@ class YoCoPhaseBatcher:
                 or req_obj.is_slave_req()
             ):
                 continue
+            if getattr(req_obj, "_grammar_sync_pending", False):
+                continue
             if hasattr(req_obj, "is_output_constraint_ready") and not req_obj.is_output_constraint_ready():
                 continue
             if req_obj.shm_req.input_len <= req_obj.cur_kv_len:
@@ -225,6 +227,8 @@ class YoCoPhaseBatcher:
                 or req_obj.paused
                 or req_obj.is_slave_req()
             ):
+                continue
+            if getattr(req_obj, "_grammar_sync_pending", False):
                 continue
             if hasattr(req_obj, "is_output_constraint_ready") and not req_obj.is_output_constraint_ready():
                 continue
