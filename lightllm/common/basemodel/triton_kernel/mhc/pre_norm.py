@@ -26,6 +26,15 @@ from .post import _hc_post_values, hc_post
 LIGHTLLM_DISABLE_DEEPGEMM_MHC = os.getenv("LIGHTLLM_DISABLE_DEEPGEMM_MHC", "False").upper() in ["ON", "TRUE", "1"]
 
 
+def _is_fused_shifted_prefill_mhc_enabled() -> bool:
+    raw = os.getenv("LIGHTLLM_MHC_FUSED_SHIFTED_PREFILL", "1").strip().upper()
+    if raw in ("0", "FALSE", "OFF", "NO"):
+        return False
+    if raw in ("1", "TRUE", "ON", "YES", ""):
+        return True
+    raise ValueError(f"LIGHTLLM_MHC_FUSED_SHIFTED_PREFILL must be boolean, got {raw!r}")
+
+
 @triton.jit
 def _hc_mix_weights(
     gemm_partial,  # 输入 [P, T, M]，fp32；投影的 split-K 部分和。
@@ -478,77 +487,236 @@ def hc_pre_norm(
     )
 
 
-@triton.jit
-def _hc_shifted_pre_norm_only_kernel(
-    x,  # 输入 [T, S * H]，bf16；逻辑形状 [T, S, H]。
-    previous_pre,  # 输入 [T, S]，fp32。
-    norm_weight,  # 输入 [H]，子层 RMSNorm 权重。
-    output,  # 输出 [T, H]，bf16。
-    hidden: tl.constexpr,
-    x_stride_m: tl.constexpr,
-    pre_stride_m: tl.constexpr,
-    out_stride_m: tl.constexpr,
+@triton.jit(do_not_specialize=["N_SPLITS", "gemm_stride_s", "sqrsum_stride_s"])
+def _hc_sinkhorn_only_kernel(
+    gemm_partial,
+    sqrsum_partial,
+    scale,
+    base,
+    post,
+    residual_mix,
+    next_pre,
+    gemm_stride_s,
+    gemm_stride_m: tl.constexpr,
+    sqrsum_stride_s,
+    sqrsum_stride_m: tl.constexpr,
+    FLATTENED_HIDDEN: tl.constexpr,
+    RMS_EPS: tl.constexpr,
     STREAMS: tl.constexpr,
+    HC_EPS: tl.constexpr,
+    POST_MULTIPLIER: tl.constexpr,
+    SINKHORN_ITERS: tl.constexpr,
+    N_SPLITS,
+    BLOCK_SPLITS: tl.constexpr,
+):
+    """Compute shifted mHC mixing weights and Sinkhorn without re-reading the residual streams."""
+    token = tl.program_id(0).to(tl.int64)
+    pre_values, post_values, matrix = _hc_mix_weights(
+        gemm_partial,
+        sqrsum_partial,
+        scale,
+        base,
+        token,
+        gemm_stride_s,
+        gemm_stride_m,
+        sqrsum_stride_s,
+        sqrsum_stride_m,
+        FLATTENED_HIDDEN,
+        RMS_EPS,
+        STREAMS,
+        HC_EPS,
+        POST_MULTIPLIER,
+        SINKHORN_ITERS,
+        N_SPLITS,
+        BLOCK_SPLITS,
+        True,
+    )
+    stream_offsets = tl.arange(0, STREAMS)
+    tl.store(post + token * STREAMS + stream_offsets, post_values)
+    tl.store(next_pre + token * STREAMS + stream_offsets, pre_values)
+    tl.store(
+        residual_mix + token * STREAMS * STREAMS + tl.arange(0, STREAMS * STREAMS),
+        tl.reshape(matrix, (STREAMS * STREAMS,)),
+    )
+
+
+@triton.jit
+def _hc_post_shifted_pre_norm_4stream_kernel(
+    layer_output,
+    residual,
+    residual_mix,
+    post_mix,
+    previous_pre,
+    norm_weight,
+    updated,
+    output,
+    layer_stride_m: tl.constexpr,
+    residual_stride_m: tl.constexpr,
+    mix_stride_m: tl.constexpr,
+    post_stride_m: tl.constexpr,
+    pre_stride_m: tl.constexpr,
+    updated_stride_m: tl.constexpr,
+    out_stride_m: tl.constexpr,
+    HIDDEN: tl.constexpr,
     NORM_EPS: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    """Mix residual streams using previous_pre and apply RMSNorm without next-layer projection."""
+    """Fuse 4-stream post-update with shifted pre-mix and RMSNorm for large prefill batches.
+
+    In V4.1 shifted mixing, layer_input depends only on updated streams and previous_pre,
+    avoiding a redundant 335.5 MB (T=8192, H=5120) HBM read of updated during _finish_pre_norm.
+    """
     token = tl.program_id(0).to(tl.int64)
-    pre_values = tl.load(previous_pre + token * pre_stride_m + tl.arange(0, STREAMS))
-    hidden_offsets = tl.arange(0, BLOCK_H)
-    hidden_mask = hidden_offsets < hidden
-    accumulator = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    for stream in tl.static_range(STREAMS):
-        residual = tl.load(
-            x + token * x_stride_m + stream * hidden + hidden_offsets,
-            mask=hidden_mask,
-            other=0.0,
-        ).to(tl.float32)
-        pre_value = tl.sum(tl.where(tl.arange(0, STREAMS) == stream, pre_values, 0.0), axis=0)
-        accumulator += residual * pre_value
+    pre_base = previous_pre + token * pre_stride_m
+    p0 = tl.load(pre_base + 0)
+    p1 = tl.load(pre_base + 1)
+    p2 = tl.load(pre_base + 2)
+    p3 = tl.load(pre_base + 3)
 
-    # Preserve the checkpoint's bf16 rounding between stream mixing and RMSNorm.
-    rounded = accumulator.to(tl.bfloat16).to(tl.float32)
-    variance = tl.sum(rounded * rounded, axis=0) / hidden
-    inv_rms = tl.rsqrt(variance + NORM_EPS)
-    weight = tl.load(norm_weight + hidden_offsets, mask=hidden_mask, other=0.0)
-    tl.store(
-        output + token * out_stride_m + hidden_offsets,
-        rounded * inv_rms * weight,
-        mask=hidden_mask,
-    )
+    mix_base = residual_mix + token * mix_stride_m
+    post_base = post_mix + token * post_stride_m
+    pm0 = tl.load(post_base + 0)
+    pm1 = tl.load(post_base + 1)
+    pm2 = tl.load(post_base + 2)
+    pm3 = tl.load(post_base + 3)
+    m00 = tl.load(mix_base + 0)
+    m01 = tl.load(mix_base + 1)
+    m02 = tl.load(mix_base + 2)
+    m03 = tl.load(mix_base + 3)
+    m10 = tl.load(mix_base + 4)
+    m11 = tl.load(mix_base + 5)
+    m12 = tl.load(mix_base + 6)
+    m13 = tl.load(mix_base + 7)
+    m20 = tl.load(mix_base + 8)
+    m21 = tl.load(mix_base + 9)
+    m22 = tl.load(mix_base + 10)
+    m23 = tl.load(mix_base + 11)
+    m30 = tl.load(mix_base + 12)
+    m31 = tl.load(mix_base + 13)
+    m32 = tl.load(mix_base + 14)
+    m33 = tl.load(mix_base + 15)
+
+    var_sum = 0.0
+    for start in tl.static_range(0, HIDDEN, BLOCK_H):
+        cols = start + tl.arange(0, BLOCK_H)
+        mask = cols < HIDDEN
+        lv = tl.load(layer_output + token * layer_stride_m + cols, mask, 0.0).to(tl.float32)
+        rb = residual + token * residual_stride_m + cols
+        r0 = tl.load(rb, mask, 0.0).to(tl.float32)
+        r1 = tl.load(rb + HIDDEN, mask, 0.0).to(tl.float32)
+        r2 = tl.load(rb + 2 * HIDDEN, mask, 0.0).to(tl.float32)
+        r3 = tl.load(rb + 3 * HIDDEN, mask, 0.0).to(tl.float32)
+
+        a0 = (lv * pm0 + r0 * m00 + r1 * m10 + r2 * m20 + r3 * m30).to(tl.bfloat16)
+        a1 = (lv * pm1 + r0 * m01 + r1 * m11 + r2 * m21 + r3 * m31).to(tl.bfloat16)
+        a2 = (lv * pm2 + r0 * m02 + r1 * m12 + r2 * m22 + r3 * m32).to(tl.bfloat16)
+        a3 = (lv * pm3 + r0 * m03 + r1 * m13 + r2 * m23 + r3 * m33).to(tl.bfloat16)
+
+        ub = updated + token * updated_stride_m + cols
+        tl.store(ub, a0, mask)
+        tl.store(ub + HIDDEN, a1, mask)
+        tl.store(ub + 2 * HIDDEN, a2, mask)
+        tl.store(ub + 3 * HIDDEN, a3, mask)
+
+        # Match _hc_pre_norm_kernel's sequential stream-order FMA accumulation so
+        # bf16 rounding before RMSNorm stays within <=1 ULP even near zero.
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        acc += a0.to(tl.float32) * p0
+        acc += a1.to(tl.float32) * p1
+        acc += a2.to(tl.float32) * p2
+        acc += a3.to(tl.float32) * p3
+        mixed = acc.to(tl.bfloat16)
+        tl.store(output + token * out_stride_m + cols, mixed, mask)
+        mf = mixed.to(tl.float32)
+        var_sum += tl.sum(tl.where(mask, mf * mf, 0.0), axis=0)
+
+    inv_rms = tl.rsqrt(var_sum / HIDDEN + NORM_EPS)
+    for start in tl.static_range(0, HIDDEN, BLOCK_H):
+        cols = start + tl.arange(0, BLOCK_H)
+        mask = cols < HIDDEN
+        mf = tl.load(output + token * out_stride_m + cols, mask, 0.0).to(tl.float32)
+        w = tl.load(norm_weight + cols, mask, 0.0)
+        tl.store(output + token * out_stride_m + cols, mf * inv_rms * w, mask)
 
 
-def shifted_hc_pre_norm_only(
-    x: torch.Tensor,
+def _hc_post_shifted_pre_norm_prefill(
+    layer_output: torch.Tensor,
+    residual: torch.Tensor,
+    residual_mix: torch.Tensor,
+    post_mix: torch.Tensor,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
     norm_weight: torch.Tensor,
     streams: int,
+    rms_eps: float,
     norm_eps: float,
-    *,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    post_multiplier: float,
     previous_pre: torch.Tensor,
-) -> torch.Tensor:
-    """Mix streams with previous_pre and apply RMSNorm, skipping unused next-layer mix weights."""
-    assert streams == 4, "the fused mHC kernel is specialized for four streams"
-    tokens, flattened_hidden = x.shape
-    hidden = flattened_hidden // streams
-    layer_input = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    tokens, hidden = layer_output.shape
+    updated = torch.empty((tokens, streams * hidden), dtype=layer_output.dtype, device=layer_output.device)
+    layer_input = torch.empty((tokens, hidden), dtype=layer_output.dtype, device=layer_output.device)
     if tokens == 0:
-        return layer_input
-    _hc_shifted_pre_norm_only_kernel[(tokens,)](
-        x,
+        return (
+            layer_input,
+            updated,
+            torch.empty((0, streams, streams), dtype=torch.float32, device=layer_output.device),
+            torch.empty((0, streams), dtype=torch.float32, device=layer_output.device),
+            torch.empty_like(previous_pre),
+        )
+    block_h = min(4096, triton.next_power_of_2(hidden))
+    _hc_post_shifted_pre_norm_4stream_kernel[(tokens,)](
+        layer_output,
+        residual,
+        residual_mix,
+        post_mix,
         previous_pre,
         norm_weight,
+        updated,
         layer_input,
-        hidden=hidden,
-        x_stride_m=x.stride(0),
+        layer_stride_m=layer_output.stride(0),
+        residual_stride_m=residual.stride(0),
+        mix_stride_m=residual_mix.stride(0),
+        post_stride_m=post_mix.stride(0),
         pre_stride_m=previous_pre.stride(0),
+        updated_stride_m=updated.stride(0),
         out_stride_m=layer_input.stride(0),
-        STREAMS=streams,
+        HIDDEN=hidden,
         NORM_EPS=norm_eps,
-        BLOCK_H=triton.next_power_of_2(hidden),
+        BLOCK_H=block_h,
         num_warps=4,
     )
-    return layer_input
+    gemm_partial, sqrsum_partial = _project_pre_norm_inputs(updated, fn, streams)
+    n_splits = gemm_partial.shape[0]
+    next_post = torch.empty((tokens, streams), dtype=torch.float32, device=layer_output.device)
+    next_residual_mix = torch.empty((tokens, streams, streams), dtype=torch.float32, device=layer_output.device)
+    next_pre = torch.empty_like(previous_pre)
+    _hc_sinkhorn_only_kernel[(tokens,)](
+        gemm_partial,
+        sqrsum_partial,
+        scale,
+        base,
+        next_post,
+        next_residual_mix,
+        next_pre,
+        gemm_stride_s=gemm_partial.stride(0),
+        gemm_stride_m=gemm_partial.stride(1),
+        sqrsum_stride_s=sqrsum_partial.stride(0),
+        sqrsum_stride_m=sqrsum_partial.stride(1),
+        FLATTENED_HIDDEN=streams * hidden,
+        RMS_EPS=rms_eps,
+        STREAMS=streams,
+        HC_EPS=hc_eps,
+        POST_MULTIPLIER=post_multiplier,
+        SINKHORN_ITERS=sinkhorn_iters,
+        N_SPLITS=n_splits,
+        BLOCK_SPLITS=triton.next_power_of_2(n_splits),
+        num_warps=1,
+    )
+    return layer_input, updated, next_residual_mix, next_post, next_pre
 
 
 def shifted_hc_pre_norm(
@@ -620,11 +788,35 @@ def hc_post_pre_norm(
     """
     tokens = layer_output.shape[0]
     assert streams == 4
-    # Shifted mixing saves a launch at small batches; from 16 rows the
-    # separate DeepGEMM projection is faster on Hopper.
-    fused_token_limit = 8 if previous_pre is not None else 16
+    # Tuned H200 mhc_post_pre_norm_decode beats separate hc_post + DeepGEMM up to 16 rows
+    # (0.0113ms vs 0.0145ms at T=16); large prefill batches (>=2048) fuse post + shifted norm.
+    fused_token_limit = 16
     if tokens <= fused_token_limit and not LIGHTLLM_DISABLE_DEEPGEMM_MHC:
         return _hc_post_pre_norm_decode(
+            layer_output,
+            residual,
+            residual_mix,
+            post_mix,
+            fn,
+            scale,
+            base,
+            norm_weight,
+            streams,
+            rms_eps,
+            norm_eps,
+            hc_eps,
+            sinkhorn_iters,
+            post_multiplier,
+            previous_pre=previous_pre,
+        )
+    if (
+        previous_pre is not None
+        and tokens >= 2048
+        and layer_output.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and _is_fused_shifted_prefill_mhc_enabled()
+    ):
+        return _hc_post_shifted_pre_norm_prefill(
             layer_output,
             residual,
             residual_mix,

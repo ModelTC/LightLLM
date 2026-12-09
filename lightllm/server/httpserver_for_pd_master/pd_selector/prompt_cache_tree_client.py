@@ -1,8 +1,12 @@
 """Worker-side access to the local or shared prompt cache tree."""
 
 import asyncio
+from collections import deque
+import os
 import threading
 import time
+from typing import Optional
+import weakref
 
 from rpyc.utils.classic import obtain
 from rpyc.utils.factory import unix_connect
@@ -16,7 +20,26 @@ from .prompt_cache_tree import PromptCacheMatchResult, PromptCacheTree
 RPC_TIMEOUT_SECONDS = 5
 RECONNECT_COOLDOWN_SECONDS = 1.0
 ERROR_LOG_INTERVAL_SECONDS = 30.0
+DEFAULT_READ_BATCH_SIZE = 64
 logger = init_logger(__name__)
+
+
+def _resolve_read_batch_size() -> int:
+    raw = os.getenv("LIGHTLLM_PD_CACHE_TREE_READ_BATCH_SIZE", "").strip()
+    if not raw:
+        return DEFAULT_READ_BATCH_SIZE
+    value = int(raw)
+    if value < 1:
+        raise ValueError(f"LIGHTLLM_PD_CACHE_TREE_READ_BATCH_SIZE must be >= 1, got {raw!r}")
+    return value
+
+
+class _ReadBatchState:
+    __slots__ = ("pending", "flusher_task")
+
+    def __init__(self) -> None:
+        self.pending: deque[tuple[tuple[str, int, int], asyncio.Future]] = deque()
+        self.flusher_task: Optional[asyncio.Task] = None
 
 
 class LocalPromptCacheTreeClient:
@@ -60,7 +83,12 @@ class RemotePromptCacheTreeClient:
         self.async_lock = asyncio.Lock()
         self.connection = None
         self._prefix_match_rpc = None
+        self._prefix_match_batch_rpc = None
         self._next_reconnect_time = 0.0
+        self._read_batch_size = _resolve_read_batch_size()
+        self._read_batch_states: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _ReadBatchState] = (
+            weakref.WeakKeyDictionary()
+        )
         # Dedicated write channel (insert_sampled, reserve_sampled, cancel_inflight_sampled),
         # lazily connected on first write.
         self._write_lock = threading.Lock()
@@ -87,6 +115,7 @@ class RemotePromptCacheTreeClient:
             prefix_match_rpc = getattr(conn.root, "prefix_match_sampled_multi", None)
             if prefix_match_rpc is None:
                 prefix_match_rpc = conn.root.prefix_match_sampled
+            prefix_match_batch_rpc = getattr(conn.root, "prefix_match_sampled_batch", None)
         except Exception:
             if conn is not None:
                 try:
@@ -97,6 +126,7 @@ class RemotePromptCacheTreeClient:
             raise
         self.connection = conn
         self._prefix_match_rpc = prefix_match_rpc
+        self._prefix_match_batch_rpc = prefix_match_batch_rpc
         self._next_reconnect_time = 0.0
 
     def _connect_write_locked(self) -> None:
@@ -146,6 +176,7 @@ class RemotePromptCacheTreeClient:
         conn = self.connection
         self.connection = None
         self._prefix_match_rpc = None
+        self._prefix_match_batch_rpc = None
         if conn is not None:
             try:
                 conn.close()
@@ -190,14 +221,126 @@ class RemotePromptCacheTreeClient:
             input_char_count=input_char_count,
             last_insert_time=None,
         )
-        return await self._run_rpc(
-            "prefix_match_sampled",
-            self._prefix_match_sampled,
-            fallback,
-            key,
-            input_char_count,
-            sample_stride,
-        )
+        # Preserve direct single-call path when batching is disabled, a test monkeypatches
+        # _prefix_match_sampled, or the connected server lacks prefix_match_sampled_batch.
+        if (
+            self._read_batch_size <= 1
+            or "_prefix_match_sampled" in self.__dict__
+            or (self.connection is not None and self._prefix_match_batch_rpc is None)
+        ):
+            return await self._run_rpc(
+                "prefix_match_sampled",
+                self._prefix_match_sampled,
+                fallback,
+                key,
+                input_char_count,
+                sample_stride,
+            )
+        loop = asyncio.get_running_loop()
+        state = self._read_batch_states.get(loop)
+        if state is None:
+            state = _ReadBatchState()
+            self._read_batch_states[loop] = state
+        fut: asyncio.Future[PromptCacheMatchResult] = loop.create_future()
+        state.pending.append(((key, input_char_count, sample_stride), fut))
+        if state.flusher_task is None:
+            self._spawn_read_batch_flusher(loop, state)
+        return await fut
+
+    def _spawn_read_batch_flusher(self, loop: asyncio.AbstractEventLoop, state: _ReadBatchState) -> None:
+        task = loop.create_task(self._flush_read_batch_loop(loop, state))
+        state.flusher_task = task
+        task.add_done_callback(lambda t: self._on_read_batch_flusher_done(t, state))
+
+    @staticmethod
+    def _on_read_batch_flusher_done(task: asyncio.Task, state: _ReadBatchState) -> None:
+        # Only clean up if this task still owns state.flusher_task (i.e., cancelled before
+        # entering its try/finally). Never touch a queue already handed off to a new flusher.
+        if state.flusher_task is not task:
+            return
+        state.flusher_task = None
+        if not task.cancelled():
+            try:
+                exc = task.exception()
+            except asyncio.CancelledError:
+                exc = None
+            if exc is None:
+                return
+        while state.pending:
+            _, fut = state.pending.popleft()
+            if not fut.done():
+                fut.cancel()
+
+    async def _flush_read_batch_loop(self, loop: asyncio.AbstractEventLoop, state: _ReadBatchState) -> None:
+        max_batch = self._read_batch_size
+        batch_items: list[tuple[str, int, int]] = []
+        batch_futs: list[asyncio.Future[PromptCacheMatchResult]] = []
+        cancelled = False
+        try:
+            while state.pending:
+                # Drain up to max_batch active waiters accumulated while any previous RPC ran.
+                batch_items = []
+                batch_futs = []
+                while state.pending and len(batch_items) < max_batch:
+                    item, fut = state.pending.popleft()
+                    if not fut.cancelled():
+                        batch_items.append(item)
+                        batch_futs.append(fut)
+                if not batch_items:
+                    continue
+                try:
+                    async with self.async_lock:
+                        try:
+                            results = await asyncio.to_thread(self._prefix_match_sampled_batch, batch_items)
+                        except Exception:
+                            with self.lock:
+                                self._reset_connection_locked()
+                            raise
+                except asyncio.CancelledError:
+                    cancelled = True
+                    for fut in batch_futs:
+                        if not fut.done():
+                            fut.cancel()
+                    while state.pending:
+                        _, fut = state.pending.popleft()
+                        if not fut.done():
+                            fut.cancel()
+                    raise
+                except Exception as exc:
+                    self._log_rpc_error_rate_limited("prefix_match_sampled", exc)
+                    for (_, input_char_count, _), fut in zip(batch_items, batch_futs):
+                        if not fut.done():
+                            fut.set_result(
+                                PromptCacheMatchResult(
+                                    prefill_node=None,
+                                    matched_char_count=0,
+                                    input_char_count=input_char_count,
+                                    last_insert_time=None,
+                                )
+                            )
+                else:
+                    for fut, res in zip(batch_futs, results):
+                        if not fut.done():
+                            fut.set_result(res)
+                finally:
+                    batch_items = []
+                    batch_futs = []
+        except asyncio.CancelledError:
+            cancelled = True
+            for fut in batch_futs:
+                if not fut.done():
+                    fut.cancel()
+            while state.pending:
+                _, fut = state.pending.popleft()
+                if not fut.done():
+                    fut.cancel()
+            raise
+        finally:
+            current_task = asyncio.current_task(loop)
+            if state.flusher_task is current_task:
+                state.flusher_task = None
+                if not cancelled and state.pending and not loop.is_closed():
+                    self._spawn_read_batch_flusher(loop, state)
 
     async def insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
         await self._run_write_rpc(
@@ -290,15 +433,8 @@ class RemotePromptCacheTreeClient:
             self._log_rpc_error_rate_limited(op_name, exc)
             return fallback
 
-    def _prefix_match_sampled(self, key: str, input_char_count: int, sample_stride: int) -> PromptCacheMatchResult:
-        with self.lock:
-            try:
-                self._ensure_connected_locked()
-                raw = self._prefix_match_rpc(key, input_char_count, sample_stride)
-                result = raw if type(raw) is tuple else obtain(raw)
-            except Exception:
-                self._reset_connection_locked()
-                raise
+    @staticmethod
+    def _decode_prefix_match_tuple(result) -> PromptCacheMatchResult:
         if len(result) >= 5:
             prefill_node, matched_char_count, input_char_count, last_insert_time, candidate_matches = result[:5]
             return PromptCacheMatchResult(
@@ -315,6 +451,65 @@ class RemotePromptCacheTreeClient:
             input_char_count=input_char_count,
             last_insert_time=last_insert_time,
         )
+
+    def _prefix_match_sampled(self, key: str, input_char_count: int, sample_stride: int) -> PromptCacheMatchResult:
+        with self.lock:
+            try:
+                self._ensure_connected_locked()
+                raw = self._prefix_match_rpc(key, input_char_count, sample_stride)
+                result = raw if type(raw) is tuple else obtain(raw)
+            except Exception:
+                self._reset_connection_locked()
+                raise
+        return self._decode_prefix_match_tuple(result)
+
+    def _prefix_match_sampled_batch(
+        self, items: list[tuple[str, int, int]]
+    ) -> list[PromptCacheMatchResult]:
+        if len(items) == 1:
+            return [self._prefix_match_sampled(*items[0])]
+        legacy_results: Optional[list[PromptCacheMatchResult]] = None
+        legacy_error: Optional[Exception] = None
+        with self.lock:
+            try:
+                self._ensure_connected_locked()
+                if self._prefix_match_batch_rpc is not None:
+                    raw = self._prefix_match_batch_rpc(tuple(items))
+                    raw_results = raw if type(raw) is tuple else obtain(raw)
+                    if len(raw_results) != len(items):
+                        raise RuntimeError(
+                            f"prefix_match_sampled_batch cardinality mismatch: expected {len(items)}, got {len(raw_results)}"
+                        )
+                else:
+                    # Connected to a legacy server without batch RPC: deliver already-succeeded
+                    # hits independently if a later item fails on the socket.
+                    legacy_results = []
+                    for idx, (k, n, s) in enumerate(items):
+                        try:
+                            res = self._prefix_match_rpc(k, n, s)
+                            tup = res if type(res) is tuple else obtain(res)
+                            legacy_results.append(self._decode_prefix_match_tuple(tup))
+                        except Exception as exc:
+                            self._reset_connection_locked()
+                            legacy_error = exc
+                            for _, rem_chars, _ in items[idx:]:
+                                legacy_results.append(
+                                    PromptCacheMatchResult(
+                                        prefill_node=None,
+                                        matched_char_count=0,
+                                        input_char_count=rem_chars,
+                                        last_insert_time=None,
+                                    )
+                                )
+                            break
+            except Exception:
+                self._reset_connection_locked()
+                raise
+        if legacy_results is not None:
+            if legacy_error is not None:
+                self._log_rpc_error_rate_limited("prefix_match_sampled", legacy_error)
+            return legacy_results
+        return [self._decode_prefix_match_tuple(res) for res in raw_results]
 
     def _insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
         with self._write_lock:

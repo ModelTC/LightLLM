@@ -170,6 +170,53 @@ class PromptCacheTreeState(rpyc.Service):
         )
 
     @rpyc.exposed
+    def prefix_match_sampled_batch(self, items):
+        """Batch multiple prefix_match_sampled queries in a single RPyC round-trip.
+
+        Unwraps arguments outside the tree lock and lets each tree lookup acquire
+        its own lock so large batches cannot starve concurrent writers or evictions.
+        Per-item validation errors degrade to a miss tuple without breaking peer hits.
+        """
+        if type(items) is not tuple and type(items) is not list:
+            items = obtain(items)
+        unwrapped = []
+        for item in items:
+            try:
+                key, input_char_count, sample_stride = item
+                unwrapped.append(
+                    (
+                        _unwrap_primitive(key),
+                        _unwrap_primitive(input_char_count),
+                        _unwrap_primitive(sample_stride),
+                    )
+                )
+            except (ValueError, TypeError):
+                unwrapped.append(None)
+        tree = self.prompt_cache_tree
+        results = []
+        for entry in unwrapped:
+            if entry is None:
+                results.append((None, 0, 0, None, ()))
+                continue
+            key, input_char_count, sample_stride = entry
+            try:
+                result = tree.prefix_match_sampled(key, input_char_count, sample_stride)
+            except (ValueError, TypeError, AssertionError):
+                safe_chars = input_char_count if isinstance(input_char_count, int) and input_char_count >= 0 else 0
+                results.append((None, 0, safe_chars, None, ()))
+                continue
+            results.append(
+                (
+                    result.prefill_node,
+                    result.matched_char_count,
+                    result.input_char_count,
+                    result.last_insert_time,
+                    result.candidate_matches,
+                )
+            )
+        return tuple(results)
+
+    @rpyc.exposed
     def insert_sampled(self, key, prefill_node, sample_stride) -> None:
         key = _unwrap_primitive(key)
         prefill_node = _unwrap_primitive(prefill_node)

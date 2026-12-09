@@ -5,7 +5,6 @@ from lightllm.common.basemodel.triton_kernel.mhc import (
     hc_post,
     hc_post_pre_norm,
     shifted_hc_pre_norm,
-    shifted_hc_pre_norm_only,
 )
 from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
 from lightllm.common.quantization.w8a8 import FP8w8a8B128TritonQuantizationMethod
@@ -32,6 +31,18 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             network_config["engram_layer_ids"].index(layer_num)
             if layer_num in network_config["engram_layer_ids"]
             else None
+        )
+        next_layer = layer_num + 1
+        engram_layers = set(network_config.get("engram_layer_ids") or ())
+        dspark_target_layers = set(network_config.get("dspark_target_layer_ids") or ())
+        # Defer FFN hc_post into the next layer's _hc_attn_in when the next layer does not
+        # inspect materialized streams (Engram, YoCo decoder boundary, DSpark hidden collector,
+        # or final post-layer head; is_last_layer is checked dynamically in _hc_ffn_out so
+        # DSpark draft subclasses that recompute is_last_layer after super().__init__ stay safe).
+        self._can_defer_ffn_post = (
+            next_layer not in engram_layers
+            and next_layer != self.decoder_start_layer
+            and next_layer not in dspark_target_layers
         )
 
     def _get_attn_tp_world_size(self) -> int:
@@ -108,7 +119,27 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         return q
 
     def _hc_attn_in(self, input_embdings, infer_state, layer_weight):
-        if isinstance(input_embdings, tuple):
+        if isinstance(input_embdings, tuple) and len(input_embdings) == 5:
+            layer_out, prev_residual, prev_res_mix, prev_post_mix, pre_mix = input_embdings
+            if self.engram_layer_index is None:
+                return hc_post_pre_norm(
+                    layer_out,
+                    prev_residual,
+                    prev_res_mix,
+                    prev_post_mix,
+                    layer_weight.hc_attn_fn_.weight,
+                    layer_weight.hc_attn_scale_.weight,
+                    layer_weight.hc_attn_base_.weight,
+                    layer_weight.attn_norm_.weight,
+                    self.hc_mult,
+                    self.eps_,
+                    self.eps_,
+                    self.hc_eps,
+                    self.sinkhorn_iters,
+                    previous_pre=pre_mix,
+                )
+            streams = hc_post(layer_out, prev_residual, prev_res_mix, prev_post_mix, streams=self.hc_mult)
+        elif isinstance(input_embdings, tuple):
             streams, pre_mix = input_embdings
         else:
             streams = input_embdings
@@ -126,22 +157,6 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
                 text_token_mask=infer_state.input_ids < self.vocab_size if self.has_vision else None,
                 sort_rows=bool(infer_state.is_prefill),
             ).flatten(1)
-        if (
-            infer_state.is_prefill
-            and getattr(self, "layer_num_", None) == getattr(self, "decoder_start_layer", -1)
-            and getattr(infer_state, "skip_decoder", False)
-            and not getattr(infer_state, "return_all_prompt_logics", False)
-        ):
-            # Decoder-start skip branch only consumes normalized x for _write_global_kv,
-            # then exits before attention; skip unused next-layer mix projection and Sinkhorn.
-            x = shifted_hc_pre_norm_only(
-                streams,
-                layer_weight.attn_norm_.weight,
-                self.hc_mult,
-                self.eps_,
-                previous_pre=pre_mix,
-            )
-            return x, streams, None, None, None
         x, res_mix, post_mix, attn_pre = shifted_hc_pre_norm(
             streams,
             layer_weight.hc_attn_fn_.weight,
@@ -177,6 +192,8 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         return x, streams, res_mix, post_mix, ffn_pre
 
     def _hc_ffn_out(self, x, residual, res_mix, post_mix, ffn_pre):
+        if not self.is_last_layer and getattr(self, "_can_defer_ffn_post", False):
+            return (x, residual, res_mix, post_mix, ffn_pre)
         streams = hc_post(x, residual, res_mix, post_mix, streams=self.hc_mult)
         return streams, ffn_pre
 

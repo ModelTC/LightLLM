@@ -110,7 +110,11 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             and max(1, infer_state.total_token_num // ratio) * (self.index_head_dim + 4) <= 256 * 1024 * 1024
         )
         meta = infer_state.get_indexer_metadata(
-            self.layer_idx_, capacity, request_pages=infer_state.is_prefill and (dense or sparse)
+            self.layer_idx_,
+            capacity,
+            request_pages=infer_state.is_prefill and (dense or sparse),
+            dense_mqa=bool(dense and not sparse),
+            index_n_heads=self.index_n_heads,
         )
         if dense and not sparse:
             indexer_b_req_idx = getattr(infer_state, "indexer_b_req_idx", None)
