@@ -166,133 +166,139 @@ class _SharedShmSlab:
 
         fd: Optional[int] = None
         mm: Optional[mmap.mmap] = None
-        create_meta = np.zeros(3, dtype=np.int64)
-        if is_leader:
-            headroom = 0 if config.max_pages_override > 0 else 4 * 1024 * 1024 * 1024
-            required_node_bytes = max(1, int(dp_size_in_node)) * total_bytes + headroom
-            free_bytes = _get_shm_free_bytes(resolved_dir)
-            if free_bytes is not None and free_bytes < required_node_bytes:
-                logger.warning(
-                    "HostPrefixL2 CP shared slab skipped: %s free %.2f GiB < required %.2f GiB "
-                    "(dp_size_in_node=%d, slab=%.2f GiB, headroom=%.2f GiB)",
-                    resolved_dir,
-                    free_bytes / (1024**3),
-                    required_node_bytes / (1024**3),
-                    dp_size_in_node,
-                    total_bytes / (1024**3),
-                    headroom / (1024**3),
-                )
-            else:
-                try:
-                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-                    st = os.fstat(fd)
-                    create_meta[0] = 1
-                    create_meta[1] = int(st.st_dev)
-                    create_meta[2] = int(st.st_ino)
-                except OSError as exc:
-                    logger.warning("HostPrefixL2 CP shared slab create failed (%s): %s", path, exc)
-                    if fd is not None:
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
-                        fd = None
-
-        cp_collective.broadcast_int64(create_meta, src=0, out=create_meta)
-        if int(create_meta[0]) != 1:
-            return None
-
-        local_open_ok = 1 if is_leader else 0
-        if not is_leader:
-            try:
-                fd = os.open(path, os.O_RDONLY)
-                st = os.fstat(fd)
-                if int(st.st_dev) == int(create_meta[1]) and int(st.st_ino) == int(create_meta[2]):
-                    local_open_ok = 1
-                else:
-                    logger.warning("HostPrefixL2 CP shared slab inode mismatch on rank %d", cp_rank)
-            except OSError as exc:
-                logger.warning("HostPrefixL2 CP shared slab peer open failed (%s): %s", path, exc)
-
-        open_ok = int(cp_collective.all_reduce_int64([local_open_ok], op="min")[0])
-        # Unlink the zero-length rendezvous path immediately BEFORE sizing/allocating bytes.
-        unlink_ok = True
-        if is_leader:
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                unlink_ok = False
-                logger.warning("HostPrefixL2 CP shared slab unlink failed (%s): %s", path, exc)
-
-        if open_ok != 1:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            return None
-
-        size_ok = np.zeros(1, dtype=np.int64)
-        if is_leader and fd is not None and unlink_ok:
-            try:
-                os.ftruncate(fd, total_bytes)
-                if os.getenv("LIGHTLLM_HOST_PREFIX_L2_PREALLOC", "0").strip() == "1" and hasattr(
-                    os, "posix_fallocate"
-                ):
-                    os.posix_fallocate(fd, 0, total_bytes)
-                size_ok[0] = 1
-            except OSError as exc:
-                logger.warning(
-                    "HostPrefixL2 CP shared slab sizing failed (%.2f GiB): %s", total_bytes / (1024**3), exc
-                )
-        cp_collective.broadcast_int64(size_ok, src=0, out=size_ok)
-        if int(size_ok[0]) != 1:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            return None
-
-        local_map_ok = 0
         tensor: Optional[torch.Tensor] = None
+        slab: Optional["_SharedShmSlab"] = None
+        create_meta = np.zeros(3, dtype=np.int64)
+        created_file = False
+        unlinked = False
         try:
-            prot = (mmap.PROT_READ | mmap.PROT_WRITE) if is_leader else mmap.PROT_READ
-            mm = mmap.mmap(fd, total_bytes, flags=mmap.MAP_SHARED, prot=prot)
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                tensor = torch.frombuffer(mm, dtype=torch.uint8).view(num_pages, page_bytes)
-            if is_leader and config.advise_hugepage:
-                _try_advise_hugepage(tensor)
-            local_map_ok = 1
-        except Exception as exc:
-            logger.warning("HostPrefixL2 CP shared slab mmap failed on rank %d: %s", cp_rank, exc)
+            if is_leader:
+                headroom = 0 if config.max_pages_override > 0 else 4 * 1024 * 1024 * 1024
+                required_node_bytes = max(1, int(dp_size_in_node)) * total_bytes + headroom
+                free_bytes = _get_shm_free_bytes(resolved_dir)
+                if free_bytes is not None and free_bytes < required_node_bytes:
+                    logger.warning(
+                        "HostPrefixL2 CP shared slab skipped: %s free %.2f GiB < required %.2f GiB "
+                        "(dp_size_in_node=%d, slab=%.2f GiB, headroom=%.2f GiB)",
+                        resolved_dir,
+                        free_bytes / (1024**3),
+                        required_node_bytes / (1024**3),
+                        dp_size_in_node,
+                        total_bytes / (1024**3),
+                        headroom / (1024**3),
+                    )
+                else:
+                    try:
+                        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                        created_file = True
+                        st = os.fstat(fd)
+                        create_meta[0] = 1
+                        create_meta[1] = int(st.st_dev)
+                        create_meta[2] = int(st.st_ino)
+                    except OSError as exc:
+                        logger.warning("HostPrefixL2 CP shared slab create failed (%s): %s", path, exc)
+                        if fd is not None:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                            fd = None
 
-        map_ok = int(cp_collective.all_reduce_int64([local_map_ok], op="min")[0])
-        if map_ok != 1 or tensor is None or mm is None or fd is None:
-            tensor = None
-            if mm is not None:
-                try:
-                    mm.close()
-                except Exception:
-                    pass
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            return None
+            cp_collective.broadcast_int64(create_meta, src=0, out=create_meta)
+            if int(create_meta[0]) != 1:
+                return None
 
-        return cls(
-            fd=fd,
-            mm=mm,
-            tensor=tensor,
-            num_pages=num_pages,
-            page_bytes=page_bytes,
-            is_leader=is_leader,
-        )
+            local_open_ok = 1 if is_leader else 0
+            if not is_leader:
+                try:
+                    fd = os.open(path, os.O_RDONLY)
+                    st = os.fstat(fd)
+                    if int(st.st_dev) == int(create_meta[1]) and int(st.st_ino) == int(create_meta[2]):
+                        local_open_ok = 1
+                    else:
+                        logger.warning("HostPrefixL2 CP shared slab inode mismatch on rank %d", cp_rank)
+                except OSError as exc:
+                    logger.warning("HostPrefixL2 CP shared slab peer open failed (%s): %s", path, exc)
+
+            open_ok = int(cp_collective.all_reduce_int64([local_open_ok], op="min")[0])
+            # Unlink the zero-length rendezvous path immediately BEFORE sizing/allocating bytes.
+            unlink_ok = True
+            if is_leader:
+                try:
+                    os.unlink(path)
+                    unlinked = True
+                except FileNotFoundError:
+                    unlinked = True
+                except OSError as exc:
+                    unlink_ok = False
+                    logger.warning("HostPrefixL2 CP shared slab unlink failed (%s): %s", path, exc)
+
+            if open_ok != 1:
+                return None
+
+            size_ok = np.zeros(1, dtype=np.int64)
+            if is_leader and fd is not None and unlink_ok:
+                try:
+                    os.ftruncate(fd, total_bytes)
+                    if os.getenv("LIGHTLLM_HOST_PREFIX_L2_PREALLOC", "0").strip() == "1" and hasattr(
+                        os, "posix_fallocate"
+                    ):
+                        os.posix_fallocate(fd, 0, total_bytes)
+                    size_ok[0] = 1
+                except OSError as exc:
+                    logger.warning(
+                        "HostPrefixL2 CP shared slab sizing failed (%.2f GiB): %s", total_bytes / (1024**3), exc
+                    )
+            cp_collective.broadcast_int64(size_ok, src=0, out=size_ok)
+            if int(size_ok[0]) != 1:
+                return None
+
+            local_map_ok = 0
+            try:
+                prot = (mmap.PROT_READ | mmap.PROT_WRITE) if is_leader else mmap.PROT_READ
+                mm = mmap.mmap(fd, total_bytes, flags=mmap.MAP_SHARED, prot=prot)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    tensor = torch.frombuffer(mm, dtype=torch.uint8).view(num_pages, page_bytes)
+                if is_leader and config.advise_hugepage:
+                    _try_advise_hugepage(tensor)
+                local_map_ok = 1
+            except Exception as exc:
+                logger.warning("HostPrefixL2 CP shared slab mmap failed on rank %d: %s", cp_rank, exc)
+
+            map_ok = int(cp_collective.all_reduce_int64([local_map_ok], op="min")[0])
+            if map_ok != 1 or tensor is None or mm is None or fd is None:
+                return None
+
+            slab = cls(
+                fd=fd,
+                mm=mm,
+                tensor=tensor,
+                num_pages=num_pages,
+                page_bytes=page_bytes,
+                is_leader=is_leader,
+            )
+            return slab
+        finally:
+            if slab is None:
+                tensor = None
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+                    mm = None
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    fd = None
+                if is_leader and created_file and not unlinked:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
 
 
 def _copy_cpu_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
@@ -1237,7 +1243,10 @@ class HostPrefixL2Manager:
             while self.radix_cache._l2_spill_candidates:
                 queued = self.radix_cache._l2_spill_candidates.popleft()
                 queued._l2_pending = False
-            self.on_flush_cache()
+            try:
+                self.on_flush_cache()
+            except Exception as exc:
+                logger.warning("HostPrefixL2 close flush failed: %s", exc)
         self._executor.shutdown(wait=True)
         # Drop slab tensor references before closing the shared mmap to avoid BufferError.
         if self._shared_slab is not None:
@@ -2348,6 +2357,37 @@ class HostPrefixL2Manager:
                     page.cpu_future = fut
                     page.stage = "cpu_copy"
 
+    def _try_sync_cuda_after_query_error(self, event, stream, context: str) -> bool:
+        """Attempt to confirm CUDA transfer completion after a ``.query()`` exception.
+
+        Returns True only if ``event.synchronize()`` or ``stream.synchronize()`` succeeds.
+        Returns False when completion cannot be proven so callers fail closed without
+        clearing handles or releasing ring slots / HBM refs prematurely.
+        """
+        if event is not None and hasattr(event, "synchronize"):
+            try:
+                event.synchronize()
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "HostPrefixL2 CP %s event.synchronize failed on rank %d: %s",
+                    context,
+                    self._cp_rank,
+                    exc,
+                )
+        if self.use_cuda and stream is not None and hasattr(stream, "synchronize"):
+            try:
+                stream.synchronize()
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "HostPrefixL2 CP %s stream.synchronize failed on rank %d: %s",
+                    context,
+                    self._cp_rank,
+                    exc,
+                )
+        return False
+
     def _poll_aborted_restore_local_cp(self, tx: _InflightRestore) -> bool:
         """Non-blockingly drain local futures/events/ring slots for an aborted CP restore.
 
@@ -2378,10 +2418,13 @@ class HostPrefixL2Manager:
             elif page.stage == "h2d_copy":
                 if page.h2d_event is not None:
                     try:
-                        done = page.h2d_event.query()
+                        done = bool(page.h2d_event.query())
                     except Exception as exc:
                         logger.warning("HostPrefixL2 CP abort h2d_event.query failed on rank %d: %s", self._cp_rank, exc)
-                        done = True
+                        tx.local_failed = True
+                        done = self._try_sync_cuda_after_query_error(
+                            page.h2d_event, self._h2d_stream, "abort h2d"
+                        )
                     if not done:
                         still_busy = True
                         continue
@@ -2389,10 +2432,11 @@ class HostPrefixL2Manager:
                     page.cuda_submitted = False
                 elif page.cuda_submitted and self.use_cuda and self._h2d_stream is not None:
                     try:
-                        done = self._h2d_stream.query()
+                        done = bool(self._h2d_stream.query())
                     except Exception as exc:
                         logger.warning("HostPrefixL2 CP abort h2d_stream.query failed on rank %d: %s", self._cp_rank, exc)
-                        done = True
+                        tx.local_failed = True
+                        done = self._try_sync_cuda_after_query_error(None, self._h2d_stream, "abort h2d")
                     if not done:
                         still_busy = True
                         continue
@@ -2448,13 +2492,16 @@ class HostPrefixL2Manager:
                             h2d_done = True
                     except Exception as exc:
                         logger.warning("HostPrefixL2 CP restore H2D query failed on rank %d: %s", self._cp_rank, exc)
-                        page.h2d_event = None
-                        page.cuda_submitted = False
-                        if page.ring_slot is not None:
-                            self.store.release_ring_slot(page.ring_slot)
-                            page.ring_slot = None
-                        page.stage = "aborted"
                         tx.local_failed = True
+                        if self._try_sync_cuda_after_query_error(
+                            page.h2d_event, self._h2d_stream, "restore h2d"
+                        ):
+                            page.h2d_event = None
+                            page.cuda_submitted = False
+                            if page.ring_slot is not None:
+                                self.store.release_ring_slot(page.ring_slot)
+                                page.ring_slot = None
+                            page.stage = "aborted"
                         break
                     if h2d_done:
                         page.cuda_submitted = False
@@ -2573,15 +2620,16 @@ class HostPrefixL2Manager:
                         return False
                 except Exception as exc:
                     logger.warning("HostPrefixL2 CP drain h2d_event.query failed on rank %d: %s", self._cp_rank, exc)
-                    p.h2d_event = None
-                    p.cuda_submitted = False
+                    tx.local_failed = True
+                    return False
             if p.cuda_submitted and p.h2d_event is None and self.use_cuda and self._h2d_stream is not None:
                 try:
                     if not self._h2d_stream.query():
                         return False
                 except Exception as exc:
                     logger.warning("HostPrefixL2 CP drain h2d_stream.query failed on rank %d: %s", self._cp_rank, exc)
-                    p.cuda_submitted = False
+                    tx.local_failed = True
+                    return False
             if p.ring_slot is not None:
                 return False
         return True
@@ -2608,7 +2656,7 @@ class HostPrefixL2Manager:
                         mask |= 1
                     if not all(p.stage == "done" for p in tx.pages):
                         mask |= 2
-                    if not self._is_tx_locally_drained_cp(tx):
+                    if not tx.aborted or not self._is_tx_locally_drained_cp(tx):
                         mask |= 4
                     if self._is_cp_leader:
                         if not tx.aborted and not self._has_active_waiter_readonly(tx, g_infer_context):
@@ -2620,7 +2668,7 @@ class HostPrefixL2Manager:
                 global_masks.extend(int(x) for x in reduced.tolist())
 
             remaining: List[_InflightRestore] = []
-            for tx, gmask in zip(self._inflight_restores, global_masks):
+            for tx_idx, (tx, gmask) in enumerate(zip(self._inflight_restores, global_masks)):
                 if tx.aborted:
                     if (gmask & 4) == 0:
                         # ALL CP ranks are drained: free detached resources & unpin slab slots in lockstep.
@@ -2649,27 +2697,32 @@ class HostPrefixL2Manager:
 
                 if (gmask & 2) == 0:
                     # ALL CP ranks finished H2D + bounded copy with zero failures -> commit in lockstep!
-                    c_ok, added, dup_digest = self._commit_restore_tx_cp(tx, g_infer_context)
-                    verify = self._cp_collective.all_reduce_int64(
-                        [c_ok, added, dup_digest, -added, -dup_digest], op="min"
-                    )
-                    if (
-                        int(verify[0]) != 1
-                        or int(verify[1]) != -int(verify[3])
-                        or int(verify[2]) != -int(verify[4])
-                    ):
-                        raise RuntimeError(
-                            f"HostPrefixL2 CP restore commit diverged on rank {self._cp_rank} "
-                            f"(txid={tx.txid}, local=({c_ok}, {added}, {dup_digest}), "
-                            f"reduced={verify.tolist()})"
+                    try:
+                        c_ok, added, dup_digest = self._commit_restore_tx_cp(tx, g_infer_context)
+                        verify = self._cp_collective.all_reduce_int64(
+                            [c_ok, added, dup_digest, -added, -dup_digest], op="min"
                         )
-                    self._unpin_tx_slab_slots_leader(tx)
-                    for rid in list(tx.waiter_req_ids):
-                        self._waiting_req_ids.pop(rid, None)
-                    tx.waiter_req_ids.clear()
-                    tx.waiter_started_at.clear()
-                    tx.waiter_target_end.clear()
-                    committed_tokens += added
+                        if (
+                            int(verify[0]) != 1
+                            or int(verify[1]) != -int(verify[3])
+                            or int(verify[2]) != -int(verify[4])
+                        ):
+                            raise RuntimeError(
+                                f"HostPrefixL2 CP restore commit diverged on rank {self._cp_rank} "
+                                f"(txid={tx.txid}, local=({c_ok}, {added}, {dup_digest}), "
+                                f"reduced={verify.tolist()})"
+                            )
+                        committed_tokens += added
+                    except Exception:
+                        self._inflight_restores = remaining + self._inflight_restores[tx_idx + 1 :]
+                        raise
+                    finally:
+                        self._unpin_tx_slab_slots_leader(tx)
+                        for rid in list(tx.waiter_req_ids):
+                            self._waiting_req_ids.pop(rid, None)
+                        tx.waiter_req_ids.clear()
+                        tx.waiter_started_at.clear()
+                        tx.waiter_target_end.clear()
                 else:
                     remaining.append(tx)
 
@@ -2697,7 +2750,9 @@ class HostPrefixL2Manager:
                     except Exception as exc:
                         logger.warning("HostPrefixL2 CP spill d2h_event.query failed: %s", exc)
                         sp.failed = True
-                        d2h_done = True
+                        d2h_done = self._try_sync_cuda_after_query_error(
+                            sp.d2h_event, self._d2h_stream, "spill d2h"
+                        )
                     if not d2h_done:
                         still_inflight.append(sp)
                         continue
@@ -2709,7 +2764,7 @@ class HostPrefixL2Manager:
                     except Exception as exc:
                         logger.warning("HostPrefixL2 CP spill d2h_stream.query failed: %s", exc)
                         sp.failed = True
-                        d2h_done = True
+                        d2h_done = self._try_sync_cuda_after_query_error(None, self._d2h_stream, "spill d2h")
                     if not d2h_done:
                         still_inflight.append(sp)
                         continue
@@ -2899,6 +2954,7 @@ class HostPrefixL2Manager:
             release_txids, ready_for_cpu_submit, popped_count, launched = self._leader_prepare_spill_progress_cp(
                 g_infer_context
             )
+            had_spill_ops = bool(release_txids) or popped_count > 0
             for base in range(0, len(release_txids), _CP_PAYLOAD_LEN):
                 chunk = release_txids[base : base + _CP_PAYLOAD_LEN]
                 self._cp_bcast_frame(
@@ -2919,62 +2975,89 @@ class HostPrefixL2Manager:
                     payload=payload,
                 )
             self._cp_bcast_frame(phase=_CP_PHASE_PROGRESS, opcode=_OP_END)
+            if had_spill_ops:
+                replay_ok = int(self._cp_collective.all_reduce_int64([1], op="min")[0])
+                if replay_ok != 1:
+                    for _pop_offset, sp in launched:
+                        self.store.finish_write_slot(sp.slab_slot, sp.generation, success=False)
+                        self.store.release_ring_slot(sp.ring_slot)
+                    raise RuntimeError(
+                        f"HostPrefixL2 CP spill replay diverged across CP group on rank {self._cp_rank}"
+                    )
             self._leader_finish_spill_actions_cp(ready_for_cpu_submit, launched, g_infer_context)
             return
 
         # Followers replay leader's exact spill refcount releases & FIFO pops/pins.
+        # Drain through _OP_END and confirm replay_ok collectively when spill ops occurred so all
+        # CP ranks fail coherently without stranding the leader in ADMIT.
         queue = getattr(self.radix_cache, "_l2_spill_candidates", None)
+        had_spill_ops = False
+        replay_err: Optional[Exception] = None
         while True:
             frame = self._cp_bcast_frame(phase=_CP_PHASE_PROGRESS, opcode=_OP_END)
             op = int(frame[4])
             count = int(frame[7])
             if op == _OP_END:
                 break
-            if op == _OP_SPILL_RELEASE:
-                for i in range(count):
-                    txid = int(frame[_CP_HEADER_LEN + i])
-                    pin = self._cp_peer_spill_pins.pop(txid, None)
-                    if pin is None:
+            had_spill_ops = True
+            if replay_err is not None:
+                continue
+            try:
+                if op == _OP_SPILL_RELEASE:
+                    for i in range(count):
+                        txid = int(frame[_CP_HEADER_LEN + i])
+                        pin = self._cp_peer_spill_pins.pop(txid, None)
+                        if pin is None:
+                            raise RuntimeError(
+                                f"HostPrefixL2 CP follower rank {self._cp_rank} missing spill pin txid={txid}"
+                            )
+                        self.radix_cache.dec_node_ref_counter(pin.node)
+                elif op == _OP_SPILL_SCAN:
+                    popped_count = int(frame[_CP_HEADER_LEN])
+                    if queue is None or len(queue) < popped_count:
                         raise RuntimeError(
-                            f"HostPrefixL2 CP follower rank {self._cp_rank} missing spill pin txid={txid}"
+                            f"HostPrefixL2 CP follower rank {self._cp_rank} spill FIFO underflow "
+                            f"(need {popped_count}, have {0 if queue is None else len(queue)})"
                         )
-                    self.radix_cache.dec_node_ref_counter(pin.node)
-            elif op == _OP_SPILL_SCAN:
-                popped_count = int(frame[_CP_HEADER_LEN])
-                if queue is None or len(queue) < popped_count:
-                    raise RuntimeError(
-                        f"HostPrefixL2 CP follower rank {self._cp_rank} spill FIFO underflow "
-                        f"(need {popped_count}, have {0 if queue is None else len(queue)})"
-                    )
-                popped_nodes = []
-                for _ in range(popped_count):
-                    node = queue.popleft()
-                    if node is not None:
-                        node._l2_pending = False
-                    popped_nodes.append(node)
-                for i in range(count):
-                    off = _CP_HEADER_LEN + 1 + i * 5
-                    pop_idx = int(frame[off])
-                    txid = int(frame[off + 1])
-                    h_val = _i64_pair_to_hash(int(frame[off + 2]), int(frame[off + 3]))
-                    prefix_len = int(frame[off + 4])
-                    node = popped_nodes[pop_idx] if 0 <= pop_idx < len(popped_nodes) else None
-                    if (
-                        node is None
-                        or node is self.radix_cache.root_node
-                        or node.parent is None
-                        or not node.is_big_page_node()
-                        or int(node.page_hash) != h_val
-                        or int(node.node_prefix_total_len) != prefix_len
-                    ):
-                        raise RuntimeError(
-                            f"HostPrefixL2 CP follower rank {self._cp_rank} spill candidate diverged "
-                            f"(txid={txid}, expected prefix_len={prefix_len})"
-                        )
-                    self.radix_cache.add_node_ref_counter(node)
-                    self._cp_peer_spill_pins[txid] = _CpPeerSpillPin(txid=txid, node=node)
-            else:
-                raise RuntimeError(f"HostPrefixL2 CP unexpected PROGRESS opcode {op}")
+                    popped_nodes = []
+                    for _ in range(popped_count):
+                        node = queue.popleft()
+                        if node is not None:
+                            node._l2_pending = False
+                        popped_nodes.append(node)
+                    for i in range(count):
+                        off = _CP_HEADER_LEN + 1 + i * 5
+                        pop_idx = int(frame[off])
+                        txid = int(frame[off + 1])
+                        h_val = _i64_pair_to_hash(int(frame[off + 2]), int(frame[off + 3]))
+                        prefix_len = int(frame[off + 4])
+                        node = popped_nodes[pop_idx] if 0 <= pop_idx < len(popped_nodes) else None
+                        if (
+                            node is None
+                            or node is self.radix_cache.root_node
+                            or node.parent is None
+                            or not node.is_big_page_node()
+                            or int(node.page_hash) != h_val
+                            or int(node.node_prefix_total_len) != prefix_len
+                        ):
+                            raise RuntimeError(
+                                f"HostPrefixL2 CP follower rank {self._cp_rank} spill candidate diverged "
+                                f"(txid={txid}, expected prefix_len={prefix_len})"
+                            )
+                        self.radix_cache.add_node_ref_counter(node)
+                        self._cp_peer_spill_pins[txid] = _CpPeerSpillPin(txid=txid, node=node)
+                else:
+                    raise RuntimeError(f"HostPrefixL2 CP unexpected PROGRESS opcode {op}")
+            except Exception as exc:
+                replay_err = exc
+        if had_spill_ops:
+            replay_ok = int(self._cp_collective.all_reduce_int64([1 if replay_err is None else 0], op="min")[0])
+            if replay_ok != 1:
+                if replay_err is not None:
+                    raise replay_err
+                raise RuntimeError(
+                    f"HostPrefixL2 CP spill replay diverged across CP group on rank {self._cp_rank}"
+                )
 
     def _leader_plan_admit_cp(
         self, ready_reqs: list, g_infer_context, leased_req_indices
@@ -3200,14 +3283,35 @@ class HostPrefixL2Manager:
             return False
 
         # 2. Deterministic lockstep eviction on ALL CP ranks for agreed_cap pages.
-        self.radix_cache.free_radix_cache_to_get_enough_token(agreed_cap * self.big_page_tokens)
-        if big_alloc.free_count < agreed_cap:
-            self.radix_cache.free_radix_cache_for_big_pages(agreed_cap)
-        avail_kv_pages = int(self.att_state_manager.full_att_allocator.can_use_mem_size) // self.big_page_tokens
-        avail_local = min(agreed_cap, avail_kv_pages, int(big_alloc.free_count))
+        # Catch local eviction exceptions so every rank still enters the second all_reduce_int64
+        # and fails coherently across the CP group without a 300s hang or silent tree divergence.
+        evict_ok = 1
+        evict_exc: Optional[Exception] = None
+        try:
+            self.radix_cache.free_radix_cache_to_get_enough_token(agreed_cap * self.big_page_tokens)
+            if big_alloc.free_count < agreed_cap:
+                self.radix_cache.free_radix_cache_for_big_pages(agreed_cap)
+            avail_kv_pages = int(self.att_state_manager.full_att_allocator.can_use_mem_size) // self.big_page_tokens
+            avail_local = min(agreed_cap, avail_kv_pages, int(big_alloc.free_count))
+        except Exception as exc:
+            logger.warning(
+                "HostPrefixL2 CP eviction failed on rank %d (txid=%d): %s", self._cp_rank, txid, exc
+            )
+            avail_local = 0
+            evict_ok = 0
+            evict_exc = exc
 
         # 3. Pre-alloc vote BEFORE calling alloc() so free-list order can NEVER diverge on partial alloc!
-        agreed_pages = int(self._cp_collective.all_reduce_int64([avail_local], op="min")[0])
+        vote = self._cp_collective.all_reduce_int64([avail_local, evict_ok], op="min")
+        agreed_pages = int(vote[0])
+        if int(vote[1]) != 1:
+            if self._is_cp_leader:
+                for _, _, slot_id in page_specs:
+                    self.store.unpin_read_slot(slot_id)
+            raise RuntimeError(
+                f"HostPrefixL2 CP eviction diverged on rank {self._cp_rank} "
+                f"(txid={txid}, local_evict_ok={evict_ok})"
+            ) from evict_exc
         if agreed_pages <= 0 or agreed_pages * self.big_page_tokens < self.config.min_restore_tokens:
             if self._is_cp_leader:
                 for _, _, slot_id in page_specs:

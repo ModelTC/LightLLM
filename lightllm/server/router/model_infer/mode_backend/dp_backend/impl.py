@@ -417,6 +417,13 @@ class DPChunkedPrefillBackend(ModeBackend):
 
     def close_shm_collectives(self) -> None:
         """Close all attached SHM collectives and restore planner methods (rank 0 unlinks its own inode)."""
+        host_l2 = getattr(self, "host_prefix_l2", None)
+        if host_l2 is not None:
+            try:
+                host_l2.close()
+            except Exception:
+                pass
+            self.host_prefix_l2 = None
         planner = getattr(getattr(self, "spec_engine", None), "planner", None)
         if planner is not None and hasattr(planner, "_orig_shm_dp_sync_methods"):
             orig_max_fill, orig_simple = planner._orig_shm_dp_sync_methods
@@ -441,7 +448,10 @@ class DPChunkedPrefillBackend(ModeBackend):
         ):
             coll = getattr(self, attr, None)
             if coll is not None:
-                coll.close(unlink=coll._is_creator)
+                try:
+                    coll.close(unlink=coll._is_creator)
+                except Exception:
+                    pass
                 setattr(self, attr, None)
         yoco_batcher = getattr(self, "yoco_phase_batcher", None)
         if yoco_batcher is not None:

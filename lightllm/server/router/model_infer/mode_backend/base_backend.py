@@ -866,7 +866,14 @@ class ModeBackend:
         all_reduce(sync_buf, group=dist_group_manager.get_default_group(), async_op=False)
 
     def close_shm_collectives(self) -> None:
-        """Close and unlink any attached single-DP SHM scheduling collective."""
+        """Close and unlink any attached single-DP SHM scheduling collective and HostPrefixL2."""
+        host_l2 = getattr(self, "host_prefix_l2", None)
+        if host_l2 is not None:
+            try:
+                host_l2.close()
+            except Exception:
+                pass
+            self.host_prefix_l2 = None
         coll = getattr(self, "_shm_tp_sched", None)
         if coll is not None:
             try:

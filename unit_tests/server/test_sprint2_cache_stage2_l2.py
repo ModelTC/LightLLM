@@ -2985,10 +2985,13 @@ def test_cp_l2_verifier108_seven_regressions(monkeypatch, tmp_path):
             assert not mgrs[r]._waiting_req_ids
         assert all(m.pin_count == 0 for m in mgrs[0].store._slots)
 
-        # 6. CUDA .query() exception on h2d_event (rank 1) & d2h_event (rank 0) still reaches collective!
+        # 6. CUDA .query() exception on h2d_event (rank 1) & d2h_event (rank 0) with confirmable sync still reaches collective!
         class _BoomEvent:
             def query(self):
                 raise RuntimeError("injected CUDA event query error")
+
+            def synchronize(self):
+                return None
 
         # (6a) Restore h2d_event.query() throws on rank 1 -> both ranks reach collective & abort cleanly!
         for r in range(2):
@@ -3461,3 +3464,685 @@ def test_real_multigpu_h200_cp_l2_spill_restore_and_nonleader_pd(cp_size, tmp_pa
     )
     # Zero leaked slab or collective files after clean exit!
     assert [f for f in os.listdir(shm_dir) if "lightllm_l2_slab" in f] == []
+
+
+def test_cp_l2_p1_cuda_query_errors_fail_closed(monkeypatch, tmp_path):
+    """P1 hardening: CUDA .query() errors never falsely advance to stage='done' or release
+    ring slots / HBM refs without confirmed completion, and non-aborted txs skip drain check."""
+    from lightllm.common.kv_cache.host_prefix_l2 import (
+        _CpPeerSpillPin,
+        _InflightRestore,
+        _InflightSpill,
+        _RestorePageState,
+    )
+
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP", "1")
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=256,
+        min_restore_tokens=128,
+        max_pages_override=8,
+        ring_slots=2,
+        max_pages_per_restore=8,
+        max_spill_pin_tokens=256,
+        spill_headroom_tokens=128,
+        restore_headroom_tokens=128,
+        spill_start_free_frac=1.0,
+    )
+    coll = _ThreadCollective(2)
+    bundles = [
+        _make_cp_rank_bundle(
+            cp_rank=r, cp_size=2, hash_page_size=128, big_page_num=1, token_capacity=1024, big_page_capacity=8, device="cpu"
+        )
+        for r in range(2)
+    ]
+    mgrs = _run_parallel_ranks(
+        2,
+        lambda r: HostPrefixL2Manager.maybe_create(
+            bundles[r].backend, config=cfg, cp_collective=coll.make_rank(r), shm_dir=str(tmp_path)
+        ),
+    )
+    assert all(m is not None for m in mgrs)
+    for b in bundles:
+        for st in b.att_mgr.get_full_attention_states():
+            st.write_to_cpu = lambda *a, **kw: None
+            st.read_from_cpu = lambda *a, **kw: None
+
+    try:
+        slot0, gen0 = mgrs[0].store.reserve_write_slot((8101, 128))
+        mgrs[0].store.finish_write_slot(slot0, gen0, success=True)
+        prompt_ids = list(range(1, 300))
+        reqs = [
+            _FakeReq(801, prompt_ids, [8101], hash_page_size=128, big_page_num=1, radix_cache=bundles[r].radix)
+            for r in range(2)
+        ]
+        for r in range(2):
+            bundles[r].ctx.requests_mapping = {801: reqs[r]}
+
+        # (1a) Non-aborted restore: _is_tx_locally_drained_cp is skipped; if called directly on a
+        # failing event it sets local_failed=True, returns False, and never clears handles/advances to done.
+        class _PendingThenBoomEvent:
+            def __init__(self) -> None:
+                self.query_calls = 0
+
+            def query(self):
+                self.query_calls += 1
+                if self.query_calls == 1:
+                    return False
+                raise RuntimeError("injected query error after pending")
+
+            def synchronize(self):
+                raise RuntimeError("injected sync error")
+
+        ev_1a = _PendingThenBoomEvent()
+        for r in range(2):
+            mems = bundles[r].att_mgr.full_att_allocator.alloc(128)
+            bslots = bundles[r].att_mgr.bounded_att_big_page_allocator.alloc(1)
+            rslot = mgrs[r].store.acquire_ring_slot()
+            p = _RestorePageState(
+                key=(8101, 128),
+                prefix_end=128,
+                slab_slot=slot0,
+                kv_mems_cpu=mems,
+                big_page_slot=bslots[0],
+                ring_slot=rslot if r == 1 else None,
+                h2d_event=ev_1a if r == 1 else None,
+                cuda_submitted=(r == 1),
+                stage="h2d_copy" if r == 1 else "done",
+            )
+            if r == 0:
+                mgrs[0].store.release_ring_slot(rslot)
+                mgrs[0].store._slots[slot0].pin_count += 1
+            tx = _InflightRestore(
+                waiter_req_ids={801},
+                waiter_started_at={801: time.monotonic()},
+                waiter_target_end={801: 128},
+                restoring_keys=frozenset({(8101, 128)}),
+                generation=mgrs[0].store.generation,
+                start_len=0,
+                target_end=128,
+                ancestor_node=None,
+                token_ids=torch.arange(128, dtype=torch.int64),
+                pages=[p],
+                txid=1101,
+            )
+            mgrs[r]._inflight_restores.append(tx)
+            mgrs[r]._waiting_req_ids[801] = tx
+
+        committed = _run_parallel_ranks(2, lambda r: mgrs[r].poll_transfers(bundles[r].ctx))
+        assert committed == [0, 0]
+        # _is_tx_locally_drained_cp was skipped for non-aborted tx -> query() called exactly once!
+        assert ev_1a.query_calls == 1
+        tx1 = mgrs[1]._inflight_restores[0]
+        assert tx1.local_failed is False and tx1.aborted is False
+        assert tx1.pages[0].h2d_event is ev_1a and tx1.pages[0].cuda_submitted is True
+        assert tx1.pages[0].stage == "h2d_copy"
+
+        # Direct call to _is_tx_locally_drained_cp on query error marks local_failed and preserves handles.
+        assert mgrs[1]._is_tx_locally_drained_cp(tx1) is False
+        assert tx1.local_failed is True
+        assert tx1.pages[0].h2d_event is ev_1a and tx1.pages[0].cuda_submitted is True
+
+        # Next tick must abort (never falsely commit or release unproven ring/HBM/slab pins).
+        committed = _run_parallel_ranks(2, lambda r: mgrs[r].poll_transfers(bundles[r].ctx))
+        assert committed == [0, 0]
+        assert all(m._inflight_restores[0].aborted for m in mgrs)
+        assert all(bundles[r].radix.get_tree_total_tokens_num() == 0 for r in range(2))
+        assert tx1.pages[0].stage != "done"
+        assert tx1.pages[0].h2d_event is ev_1a
+        assert tx1.pages[0].ring_slot is not None
+        assert mgrs[1].store.free_ring_slot_count == 1
+        assert mgrs[0].store._slots[slot0].pin_count == 1
+
+        # Tick 2 while sync still fails: still fail-closed (no ring/HBM/slab UAF).
+        _run_parallel_ranks(2, lambda r: mgrs[r].poll_transfers(bundles[r].ctx))
+        assert len(mgrs[0]._inflight_restores) == 1 and len(mgrs[1]._inflight_restores) == 1
+        assert tx1.pages[0].ring_slot is not None
+        assert mgrs[1].store.free_ring_slot_count == 1
+        assert mgrs[0].store._slots[slot0].pin_count == 1
+
+        # Once synchronize() succeeds (CUDA completion confirmed), abort drains & frees all resources cleanly.
+        ev_1a.synchronize = lambda: None
+        _run_parallel_ranks(2, lambda r: mgrs[r].poll_transfers(bundles[r].ctx))
+        for r in range(2):
+            assert not mgrs[r]._inflight_restores
+            assert bundles[r].att_mgr.full_att_allocator.can_use_mem_size == 1024
+            assert bundles[r].att_mgr.bounded_att_big_page_allocator.free_count == 8
+            assert mgrs[r].store.free_ring_slot_count == 2
+        assert mgrs[0].store._slots[slot0].pin_count == 0
+
+        # (1b) Restore _advance_local_restores_cp query()+sync() failure fails closed on first tick.
+        class _StickyBoomEvent:
+            def __init__(self) -> None:
+                self.allow_sync = False
+
+            def query(self):
+                raise RuntimeError("injected sticky CUDA query error")
+
+            def synchronize(self):
+                if not self.allow_sync:
+                    raise RuntimeError("injected sticky CUDA sync error")
+
+        ev_1b = _StickyBoomEvent()
+        for r in range(2):
+            mems = bundles[r].att_mgr.full_att_allocator.alloc(128)
+            bslots = bundles[r].att_mgr.bounded_att_big_page_allocator.alloc(1)
+            rslot = mgrs[r].store.acquire_ring_slot()
+            p = _RestorePageState(
+                key=(8101, 128),
+                prefix_end=128,
+                slab_slot=slot0,
+                kv_mems_cpu=mems,
+                big_page_slot=bslots[0],
+                ring_slot=rslot if r == 1 else None,
+                h2d_event=ev_1b if r == 1 else None,
+                cuda_submitted=(r == 1),
+                stage="h2d_copy" if r == 1 else "done",
+            )
+            if r == 0:
+                mgrs[0].store.release_ring_slot(rslot)
+                mgrs[0].store._slots[slot0].pin_count += 1
+            tx = _InflightRestore(
+                waiter_req_ids={801},
+                waiter_started_at={801: time.monotonic()},
+                waiter_target_end={801: 128},
+                restoring_keys=frozenset({(8101, 128)}),
+                generation=mgrs[0].store.generation,
+                start_len=0,
+                target_end=128,
+                ancestor_node=None,
+                token_ids=torch.arange(128, dtype=torch.int64),
+                pages=[p],
+                txid=1102,
+            )
+            mgrs[r]._inflight_restores.append(tx)
+            mgrs[r]._waiting_req_ids[801] = tx
+
+        _run_parallel_ranks(2, lambda r: mgrs[r].poll_transfers(bundles[r].ctx))
+        tx1b = mgrs[1]._inflight_restores[0]
+        assert tx1b.local_failed is True and tx1b.aborted is True
+        assert tx1b.pages[0].stage == "h2d_copy"
+        assert tx1b.pages[0].h2d_event is ev_1b and tx1b.pages[0].ring_slot is not None
+        assert mgrs[1].store.free_ring_slot_count == 1
+        assert mgrs[0].store._slots[slot0].pin_count == 1
+        ev_1b.allow_sync = True
+        _run_parallel_ranks(2, lambda r: mgrs[r].poll_transfers(bundles[r].ctx))
+        assert all(not m._inflight_restores for m in mgrs)
+        assert all(m.store.free_ring_slot_count == 2 for m in mgrs)
+        assert mgrs[0].store._slots[slot0].pin_count == 0
+
+        # (1c) Spill d2h_event query()+sync() failure keeps HBM ref & ring slot held while still
+        # completing _sync_spills_cp collective across ranks.
+        ev_spill = _StickyBoomEvent()
+        for r in range(2):
+            b = bundles[r]
+            mems = b.att_mgr.full_att_allocator.alloc(128)
+            bslots = b.att_mgr.bounded_att_big_page_allocator.alloc(1)
+            b.radix.insert(
+                key=torch.arange(128, dtype=torch.int64),
+                value=mems,
+                block_hashs=[8201],
+                block_state_idxs=[None],
+                len_to_big_page_id=SortedDict({128: bslots[0]}),
+                l2_eligible=False,
+            )
+            node = b.radix.root_node.children[8201]
+            b.radix.add_node_ref_counter(node)
+            if r == 0:
+                rslot = mgrs[0].store.acquire_ring_slot()
+                sslot, sgen = mgrs[0].store.reserve_write_slot((8201, 128))
+                mgrs[0]._inflight_spills.append(
+                    _InflightSpill(
+                        node=node,
+                        key=(8201, 128),
+                        slab_slot=sslot,
+                        ring_slot=rslot,
+                        generation=sgen,
+                        d2h_event=ev_spill,
+                        cuda_submitted=True,
+                        txid=1201,
+                    )
+                )
+            else:
+                mgrs[1]._cp_peer_spill_pins[1201] = _CpPeerSpillPin(txid=1201, node=node)
+
+        _run_parallel_ranks(2, lambda r: mgrs[r].poll_transfers(bundles[r].ctx))
+        assert len(mgrs[0]._inflight_spills) == 1
+        assert mgrs[0]._inflight_spills[0].failed is True
+        assert mgrs[0]._inflight_spills[0].d2h_event is ev_spill
+        assert bundles[0].radix.root_node.children[8201].ref_counter == 1
+        assert bundles[1].radix.root_node.children[8201].ref_counter == 1
+        assert 1201 in mgrs[1]._cp_peer_spill_pins
+        assert mgrs[0].store.free_ring_slot_count == 1
+        assert mgrs[0].store.lookup_and_pin_prefix([(8201, 128)]) == []
+
+        # Once sync succeeds, lockstep release drops spill cleanly without publishing to L2.
+        ev_spill.allow_sync = True
+        _run_parallel_ranks(2, lambda r: mgrs[r].poll_transfers(bundles[r].ctx))
+        assert not mgrs[0]._inflight_spills
+        assert not mgrs[1]._cp_peer_spill_pins
+        assert bundles[0].radix.root_node.children[8201].ref_counter == 0
+        assert bundles[1].radix.root_node.children[8201].ref_counter == 0
+        assert mgrs[0].store.free_ring_slot_count == 2
+        assert not mgrs[0].store.contains_key((8201, 128))
+    finally:
+        for m in mgrs:
+            m.close()
+
+
+def test_cp_l2_p1_admit_eviction_exception_and_mid_commit_unpin(monkeypatch, tmp_path):
+    """P1 hardening: rank-local eviction exception between ADMIT votes fails closed without peer hang,
+    follower spill replay drains through _OP_END before raising, and mid-commit divergence unpins leader
+    slab slots and clears waiter/inflight state."""
+    from lightllm.common.kv_cache.host_prefix_l2 import _InflightSpill
+
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP", "1")
+    cp_size = 4
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=256,
+        min_restore_tokens=128,
+        max_pages_override=8,
+        ring_slots=2,
+        max_pages_per_restore=8,
+        max_spill_pin_tokens=256,
+        spill_headroom_tokens=128,
+        restore_headroom_tokens=128,
+        spill_start_free_frac=1.0,
+    )
+    coll = _ThreadCollective(cp_size)
+    bundles = [
+        _make_cp_rank_bundle(
+            cp_rank=r,
+            cp_size=cp_size,
+            hash_page_size=128,
+            big_page_num=1,
+            token_capacity=1024,
+            big_page_capacity=8,
+            device="cpu",
+        )
+        for r in range(cp_size)
+    ]
+    mgrs = _run_parallel_ranks(
+        cp_size,
+        lambda r: HostPrefixL2Manager.maybe_create(
+            bundles[r].backend, config=cfg, cp_collective=coll.make_rank(r), shm_dir=str(tmp_path)
+        ),
+    )
+    assert all(m is not None for m in mgrs)
+    for b in bundles:
+        for st in b.att_mgr.get_full_attention_states():
+            st.write_to_cpu = lambda *a, **kw: None
+            st.read_from_cpu = lambda *a, **kw: None
+
+    try:
+        slot0, gen0 = mgrs[0].store.reserve_write_slot((9101, 128))
+        mgrs[0].store.finish_write_slot(slot0, gen0, success=True)
+        slot1, gen1 = mgrs[0].store.reserve_write_slot((9102, 256))
+        mgrs[0].store.finish_write_slot(slot1, gen1, success=True)
+
+        prompt_ids = list(range(1, 400))
+        hashes = [9101, 9102]
+        reqs = [
+            _FakeReq(901, prompt_ids, hashes, hash_page_size=128, big_page_num=1, radix_cache=bundles[r].radix)
+            for r in range(cp_size)
+        ]
+        for r in range(cp_size):
+            bundles[r].ctx.requests_mapping = {901: reqs[r]}
+
+        # (2a) Rank 2 raises MemoryError in free_radix_cache_to_get_enough_token between the two ADMIT
+        # all_reduce_int64 calls -> all 4 CP ranks reach the second vote, raise RuntimeError coherently
+        # with zero hang or silent tree divergence, and leader unpins all slab slots cleanly.
+        orig_evict_r2 = bundles[2].radix.free_radix_cache_to_get_enough_token
+
+        def _oom_evict(_tokens):
+            raise MemoryError("injected eviction MemoryError on rank 2")
+
+        bundles[2].radix.free_radix_cache_to_get_enough_token = _oom_evict
+        evict_errs = [None] * cp_size
+
+        def _try_admit_evict(r: int):
+            try:
+                mgrs[r].maybe_start_restores([reqs[r]], bundles[r].ctx)
+            except BaseException as exc:
+                evict_errs[r] = exc
+
+        threads = [threading.Thread(target=_try_admit_evict, args=(r,), daemon=True) for r in range(cp_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive(), "CP rank deadlocked on eviction exception between ADMIT votes"
+        bundles[2].radix.free_radix_cache_to_get_enough_token = orig_evict_r2
+
+        assert all(isinstance(e, RuntimeError) and "eviction diverged" in str(e) for e in evict_errs), evict_errs
+        assert isinstance(evict_errs[2].__cause__, MemoryError)
+        assert all(m.pin_count == 0 for m in mgrs[0].store._slots)
+        for r in range(cp_size):
+            assert not mgrs[r]._inflight_restores
+            assert not mgrs[r]._waiting_req_ids
+            assert bundles[r].att_mgr.full_att_allocator.can_use_mem_size == 1024
+            assert bundles[r].att_mgr.bounded_att_big_page_allocator.free_count == 8
+
+        # (2b) Mid-commit failure on page 1 of rank 2 raises commit diverged on all ranks AND cleanly
+        # unpins leader slab slots, clears waiters, and removes the failed tx from _inflight_restores.
+        started = _run_parallel_ranks(cp_size, lambda r: mgrs[r].maybe_start_restores([reqs[r]], bundles[r].ctx))
+        assert started == [1, 1, 1, 1]
+        assert sum(m.pin_count for m in mgrs[0].store._slots) == 2
+
+        orig_insert_r2 = bundles[2].radix.insert_single_big_page_child
+        insert_calls_r2 = [0]
+
+        def _fail_second_page(*args, **kwargs):
+            insert_calls_r2[0] += 1
+            if insert_calls_r2[0] == 2:
+                raise RuntimeError("injected mid-commit failure on page 2")
+            return orig_insert_r2(*args, **kwargs)
+
+        bundles[2].radix.insert_single_big_page_child = _fail_second_page
+        rank_errors = [None] * cp_size
+        for _ in range(100):
+            step_errs = [None] * cp_size
+
+            def _step(r: int):
+                try:
+                    mgrs[r].poll_transfers(bundles[r].ctx)
+                except BaseException as exc:
+                    step_errs[r] = exc
+
+            threads = [threading.Thread(target=_step, args=(r,), daemon=True) for r in range(cp_size)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+                assert not t.is_alive(), "CP rank deadlocked during mid-commit failure"
+            if any(e is not None for e in step_errs):
+                rank_errors = step_errs
+                break
+            time.sleep(0.002)
+
+        bundles[2].radix.insert_single_big_page_child = orig_insert_r2
+        assert all(isinstance(e, RuntimeError) and "commit diverged" in str(e) for e in rank_errors), rank_errors
+        # Leader slab pins are cleanly released in finally, and waiters / _inflight_restores have no zombies.
+        assert all(m.pin_count == 0 for m in mgrs[0].store._slots)
+        for r in range(cp_size):
+            assert not mgrs[r]._waiting_req_ids
+            assert not mgrs[r]._inflight_restores
+        # Rank 2 inserted page 0 (128 tokens, 1 big page) and freed page 1 cleanly (zero allocator leak).
+        assert bundles[2].att_mgr.full_att_allocator.can_use_mem_size == 1024 - 128
+        assert bundles[2].att_mgr.bounded_att_big_page_allocator.free_count == 8 - 1
+
+        # (2c) Follower spill replay error drains through _OP_END and propagates via collective
+        # replay_ok vote so leader and all peers fail coherently without stranding leader in ADMIT.
+        for r in range(cp_size):
+            bundles[r].radix.clear_tree_nodes()
+        b0 = bundles[0]
+        mems0 = b0.att_mgr.full_att_allocator.alloc(128)
+        bslot0 = b0.att_mgr.bounded_att_big_page_allocator.alloc(1)
+        b0.radix.insert(
+            key=torch.arange(128, dtype=torch.int64),
+            value=mems0,
+            block_hashs=[9301],
+            block_state_idxs=[None],
+            len_to_big_page_id=SortedDict({128: bslot0[0]}),
+            l2_eligible=False,
+        )
+        node0 = b0.radix.root_node.children[9301]
+        b0.radix.add_node_ref_counter(node0)
+        rslot = mgrs[0].store.acquire_ring_slot()
+        sslot, sgen = mgrs[0].store.reserve_write_slot((9301, 128))
+        mgrs[0]._inflight_spills.append(
+            _InflightSpill(
+                node=node0,
+                key=(9301, 128),
+                slab_slot=sslot,
+                ring_slot=rslot,
+                generation=sgen,
+                d2h_event=None,
+                txid=4444,
+            )
+        )
+        # Deliberately omit _cp_peer_spill_pins[4444] on rank 2 ONLY while ranks 1 and 3 are healthy:
+        # all 4 CP ranks (including leader and healthy followers) must fail coherently without hanging.
+        for r in (1, 3):
+            br = bundles[r]
+            mr = br.att_mgr.full_att_allocator.alloc(128)
+            bsr = br.att_mgr.bounded_att_big_page_allocator.alloc(1)
+            br.radix.insert(
+                key=torch.arange(128, dtype=torch.int64),
+                value=mr,
+                block_hashs=[9301],
+                block_state_idxs=[None],
+                len_to_big_page_id=SortedDict({128: bsr[0]}),
+                l2_eligible=False,
+            )
+            nr = br.radix.root_node.children[9301]
+            br.radix.add_node_ref_counter(nr)
+            from lightllm.common.kv_cache.host_prefix_l2 import _CpPeerSpillPin
+
+            mgrs[r]._cp_peer_spill_pins[4444] = _CpPeerSpillPin(txid=4444, node=nr)
+        spill_errs = [None] * cp_size
+
+        def _poll_spill(r: int):
+            try:
+                mgrs[r].poll_transfers(bundles[r].ctx)
+            except BaseException as exc:
+                spill_errs[r] = exc
+
+        threads = [threading.Thread(target=_poll_spill, args=(r,), daemon=True) for r in range(cp_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive(), "CP leader/peers deadlocked on follower spill replay error"
+        assert isinstance(spill_errs[0], RuntimeError) and "spill replay diverged" in str(spill_errs[0])
+        assert isinstance(spill_errs[1], RuntimeError) and "spill replay diverged" in str(spill_errs[1])
+        assert isinstance(spill_errs[2], RuntimeError) and "missing spill pin" in str(spill_errs[2])
+        assert isinstance(spill_errs[3], RuntimeError) and "spill replay diverged" in str(spill_errs[3])
+    finally:
+        for m in mgrs:
+            m.close()
+
+
+def test_cp_l2_p2_close_shm_collectives_and_slab_fd_cleanup(monkeypatch, tmp_path):
+    """P2 hardening: ModeBackend/DPChunkedPrefillBackend.close_shm_collectives() closes host_prefix_l2
+    idempotently, and _SharedShmSlab.create_collective closes raw fd/mmap on timeout/exception before
+    finalizer installation."""
+    import errno
+    import os
+    from lightllm.common.kv_cache.host_prefix_l2 import _SharedShmSlab
+    from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
+    from lightllm.server.router.model_infer.mode_backend.dp_backend.impl import DPChunkedPrefillBackend
+
+    # (3a) close_shm_collectives() on ModeBackend and DPChunkedPrefillBackend closes host_prefix_l2 idempotently
+    # and still closes remaining SHM collectives even if host_prefix_l2.close() raises.
+    class _SpyL2:
+        def __init__(self, fail: bool = False) -> None:
+            self.calls = 0
+            self.fail = fail
+
+        def close(self) -> None:
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("injected l2 close error")
+
+    class _SpyColl:
+        def __init__(self, fail: bool = False) -> None:
+            self._is_creator = True
+            self.closed = 0
+            self.fail = fail
+
+        def close(self, unlink: bool = False) -> None:
+            self.closed += 1
+            if self.fail:
+                raise RuntimeError("injected collective close error")
+
+    base_b = object.__new__(ModeBackend)
+    spy_l2_base = _SpyL2()
+    spy_tp_base = _SpyColl()
+    base_b.host_prefix_l2 = spy_l2_base
+    base_b._shm_tp_sched = spy_tp_base
+    base_b.close_shm_collectives()
+    base_b.close_shm_collectives()
+    assert spy_l2_base.calls == 1
+    assert base_b.host_prefix_l2 is None
+    assert spy_tp_base.closed == 1
+
+    dp_b = object.__new__(DPChunkedPrefillBackend)
+    spy_l2_dp = _SpyL2(fail=True)
+    spy_io_dp = _SpyColl(fail=True)
+    spy_tp_dp = _SpyColl()
+    dp_b.host_prefix_l2 = spy_l2_dp
+    dp_b._shm_node_io = spy_io_dp
+    dp_b._shm_tp_sched = spy_tp_dp
+    dp_b._shm_collectives_initialized = True
+    dp_b.close_shm_collectives()
+    dp_b.close_shm_collectives()
+    assert spy_l2_dp.calls == 1
+    assert dp_b.host_prefix_l2 is None
+    assert spy_io_dp.closed == 1 and dp_b._shm_node_io is None
+    assert spy_tp_dp.closed == 1 and dp_b._shm_tp_sched is None
+    assert dp_b._shm_collectives_initialized is False
+
+    # (3b) _SharedShmSlab.create_collective closes raw fd & mmap on collective timeout before finalizer install.
+    cfg = HostPrefixL2Config(enabled=True, max_pages_override=2, advise_hugepage=False)
+    orig_open = os.open
+
+    # Case i: timeout on the final all_reduce_int64 (after open + unlink + ftruncate + mmap).
+    opened_fds_final: list[int] = []
+
+    def _track_open_final(path, flags, *args, **kwargs):
+        fd = orig_open(path, flags, *args, **kwargs)
+        if "lightllm_l2_slab" in str(path):
+            opened_fds_final.append(fd)
+        return fd
+
+    class _TimeoutFinalAllReduce:
+        def __init__(self, inner):
+            self._inner = inner
+            self._ar_calls = 0
+
+        def broadcast_int64(self, values, src=0, out=None, timeout_sec=None):
+            return self._inner.broadcast_int64(values, src=src, out=out, timeout_sec=timeout_sec)
+
+        def all_reduce_int64(self, values, op="sum", out=None, timeout_sec=None):
+            self._ar_calls += 1
+            if self._ar_calls == 2:
+                raise TimeoutError("injected timeout on final map_ok all_reduce_int64")
+            return self._inner.all_reduce_int64(values, op=op, out=out, timeout_sec=timeout_sec)
+
+    monkeypatch.setattr(os, "open", _track_open_final)
+    coll = _ThreadCollective(2)
+    errs = [None, None]
+
+    def _run_create_final(r: int):
+        try:
+            _SharedShmSlab.create_collective(
+                cp_collective=_TimeoutFinalAllReduce(coll.make_rank(r)),
+                cp_rank=r,
+                dp_rank_in_node=0,
+                dp_size_in_node=1,
+                num_pages=2,
+                page_bytes=4096,
+                config=cfg,
+                service_name="test_fd_final",
+                nonce=777001,
+                shm_dir=str(tmp_path),
+            )
+        except BaseException as exc:
+            errs[r] = exc
+
+    threads = [threading.Thread(target=_run_create_final, args=(r,), daemon=True) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+    monkeypatch.setattr(os, "open", orig_open)
+
+    assert all(isinstance(e, TimeoutError) for e in errs)
+    assert len(opened_fds_final) == 2
+    for fd in opened_fds_final:
+        with pytest.raises(OSError) as exc_info:
+            os.fstat(fd)
+        assert exc_info.value.errno == errno.EBADF
+    assert [f for f in os.listdir(tmp_path) if "lightllm_l2_slab" in f] == []
+
+    # Case ii: timeout on initial broadcast_int64 after leader os.open -> closes fd AND unlinks rendezvous path.
+    opened_fds_early: list[int] = []
+
+    def _track_open_early(path, flags, *args, **kwargs):
+        fd = orig_open(path, flags, *args, **kwargs)
+        if "lightllm_l2_slab" in str(path):
+            opened_fds_early.append(fd)
+        return fd
+
+    class _TimeoutEarlyBroadcast:
+        def broadcast_int64(self, values, src=0, out=None, timeout_sec=None):
+            raise TimeoutError("injected timeout on create_meta broadcast_int64")
+
+        def all_reduce_int64(self, values, op="sum", out=None, timeout_sec=None):
+            raise AssertionError("should not reach all_reduce_int64")
+
+    monkeypatch.setattr(os, "open", _track_open_early)
+    with pytest.raises(TimeoutError):
+        _SharedShmSlab.create_collective(
+            cp_collective=_TimeoutEarlyBroadcast(),
+            cp_rank=0,
+            dp_rank_in_node=0,
+            dp_size_in_node=1,
+            num_pages=2,
+            page_bytes=4096,
+            config=cfg,
+            service_name="test_fd_early",
+            nonce=777002,
+            shm_dir=str(tmp_path),
+        )
+    monkeypatch.setattr(os, "open", orig_open)
+    assert len(opened_fds_early) == 1
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(opened_fds_early[0])
+    assert exc_info.value.errno == errno.EBADF
+    assert [f for f in os.listdir(tmp_path) if "lightllm_l2_slab" in f] == []
+
+    # Case iii: os.fstat raises right after leader os.open -> closes fd AND unlinks rendezvous path.
+    opened_fds_fstat: list[int] = []
+    orig_fstat = os.fstat
+
+    def _track_open_fstat(path, flags, *args, **kwargs):
+        fd = orig_open(path, flags, *args, **kwargs)
+        if "lightllm_l2_slab" in str(path):
+            opened_fds_fstat.append(fd)
+        return fd
+
+    def _boom_fstat(fd):
+        if fd in opened_fds_fstat:
+            raise OSError(errno.EIO, "injected fstat error")
+        return orig_fstat(fd)
+
+    monkeypatch.setattr(os, "open", _track_open_fstat)
+    monkeypatch.setattr(os, "fstat", _boom_fstat)
+    coll_fstat = _ThreadCollective(2)
+    res_fstat = _run_parallel_ranks(
+        2,
+        lambda r: _SharedShmSlab.create_collective(
+            cp_collective=coll_fstat.make_rank(r),
+            cp_rank=r,
+            dp_rank_in_node=0,
+            dp_size_in_node=1,
+            num_pages=2,
+            page_bytes=4096,
+            config=cfg,
+            service_name="test_fd_fstat",
+            nonce=777003,
+            shm_dir=str(tmp_path),
+        ),
+    )
+    monkeypatch.setattr(os, "open", orig_open)
+    monkeypatch.setattr(os, "fstat", orig_fstat)
+    assert res_fstat == [None, None]
+    assert len(opened_fds_fstat) == 1
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(opened_fds_fstat[0])
+    assert exc_info.value.errno == errno.EBADF
+    assert [f for f in os.listdir(tmp_path) if "lightllm_l2_slab" in f] == []
