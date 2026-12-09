@@ -1,0 +1,212 @@
+from dataclasses import replace
+import json
+
+import pytest
+import torch
+
+from lightllm.common.attention_state import AttentionStateManager
+from lightllm.common.attention_state.bounded_att.ple import PLEState, PLEStateConfig
+from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
+from lightllm.common.attention_state.full_att.qsa import FP8QSAFullAttentionState, QSAFullAttentionState
+from lightllm.common.attention_state.types import StateTransferLayout
+from lightllm.models.qwen4_moe.infer_struct import PackedBatchMetadata
+from lightllm.models.qwen4_moe.model import Qwen4MoeTpPartModel
+from lightllm.utils.envs_utils import get_env_start_args
+
+from .helpers import qwen4_config, write_kv_calibration
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+
+
+def transfer_page(state, regions, page_tokens, device):
+    layout = StateTransferLayout(
+        state.state_name,
+        page_tokens,
+        16,
+        16 + regions[-1].byte_end,
+        tuple(replace(region, byte_start=region.byte_start + 16, byte_end=region.byte_end + 16) for region in regions),
+    )
+    pages = torch.full((2, layout.byte_end + 16), 91, dtype=torch.uint8, device=device, pin_memory=device == "cpu")
+    return pages, layout
+
+
+@pytest.mark.parametrize(
+    ("kv_type", "state_cls", "storage_dtype", "state_type"),
+    [
+        ("None", QSAFullAttentionState, torch.bfloat16, "qsa_gqa_bf16_h2_d16_c4"),
+        ("fp8kv_spt", FP8QSAFullAttentionState, torch.uint8, "qsa_gqa_fp8_static_per_tensor_h2_d16_c4"),
+    ],
+)
+def test_qsa_kv_and_compact_pool_transfer(
+    config, runtime_start_args, tmp_path, kv_type, state_cls, storage_dtype, state_type
+):
+    args = get_env_start_args()
+    args.data_type, args.page_size, args.llm_kv_type = "bfloat16", 4, kv_type
+    args.cpu_cache_token_page_size = args.pd_kv_page_size = 8
+    fp8 = kv_type == "fp8kv_spt"
+    k_scale, v_scale = 0.0625, 0.125
+    if fp8:
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        args.model_dir = str(tmp_path)
+        args.kv_quant_calibration_config_path = write_kv_calibration(tmp_path, config, [[k_scale, v_scale]])
+
+    def allocate():
+        (state,) = Qwen4MoeTpPartModel.create_full_att_states(config, args, (0, 1))
+        manager = AttentionStateManager(request_capacity=1)
+        manager.register_state("main", state)
+        manager.finish_state_registration()
+        manager.load_full_att_calibration(args)
+        state.device = torch.device("cuda")
+        state.allocate_storage(16)
+        return state
+
+    def bytes_at(state):
+        return tuple(t.view(torch.uint8) for t in (state.k_storage, state.v_storage, state.indexer.k_storage))
+
+    source, target = allocate(), allocate()
+    assert type(source) is state_cls
+    assert source.get_state_type() == state_type
+    src = torch.arange(0, 8, device="cuda", dtype=torch.int32)
+    dst = torch.arange(8, 16, device="cuda", dtype=torch.int32)
+    kv = torch.randn(8, 4, config["head_dim"], device="cuda", dtype=torch.bfloat16)
+    source.write_full_att_kv(1, src, kv)
+    pooled = source.indexer_view(1)
+    assert pooled.shape == (5, 16) and pooled.dtype == torch.bfloat16
+    pooled.normal_()
+    key, value = source.get_layer_view(1)
+    assert key.dtype == value.dtype == storage_dtype
+    expected_key, expected_value = kv.chunk(2, dim=1)
+    if fp8:
+        key, value = key.view(torch.float8_e4m3fn), value.view(torch.float8_e4m3fn)
+        expected_key = (expected_key.float() / k_scale).to(key.dtype)
+        expected_value = (expected_value.float() / v_scale).to(value.dtype)
+    torch.testing.assert_close(key[:8].float(), expected_key.float(), atol=0, rtol=0)
+    torch.testing.assert_close(value[:8].float(), expected_value.float(), atol=0, rtol=0)
+    expected = tuple(t[:, src] for t in bytes_at(source))
+
+    target.copy_tokens_from_dp(src, dst, source)
+    for actual, wanted in zip(bytes_at(target), expected):
+        torch.testing.assert_close(actual[:, dst], wanted)
+    for device, regions in (("cpu", source.get_cpu_transfer_regions()), ("cuda", source.get_pd_transfer_regions())):
+        pages, layout = transfer_page(source, regions, 8, device)
+        for actual in bytes_at(target):
+            actual.fill_(173)
+        if device == "cpu":
+            source.write_to_cpu(src, pages, [1], layout)
+            target.read_from_cpu(pages, [1], dst, layout)
+        else:
+            source.write_to_pd_page(src, pages, 1, layout)
+            target.read_from_pd_page(pages, dst, 1, layout)
+        torch.cuda.synchronize()
+        for actual, wanted in zip(bytes_at(target), expected):
+            torch.testing.assert_close(actual[:, dst], wanted)
+            assert (actual[:, :8] == 173).all()
+        assert (pages[0] == 91).all() and (pages[:, :16] == 91).all()
+
+
+@pytest.mark.parametrize("length", [3, 13])
+def test_qsa_tail_restores_across_different_mtp_window_sizes(length, runtime_start_args):
+    get_env_start_args().cpu_cache_token_page_size = 512
+    source = QSACompressorState((1,), 16, 4, 4, torch.bfloat16, 4, 3, 0, 1, "cuda")
+    target = QSACompressorState((1,), 16, 4, 4, torch.bfloat16, 4, 1, 0, 1, "cuda")
+    source.buffer.normal_()
+    pages, layout = transfer_page(source, source.get_pd_transfer_regions(), None, "cuda")
+    source.write_to_pd_page(1, pages, 1, length, layout)
+    target.read_from_pd_page(pages, 2, 1, length, layout)
+    for position in range(length - 4, length):
+        actual = target.buffer[:, 2, position % 5]
+        expected = source.buffer[:, 1, position % 7] if position >= 0 else torch.zeros_like(actual)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert not source.get_cpu_transfer_regions()
+
+
+def test_ple_prefix_and_pd_dp_restore_convolution_history():
+    config = PLEStateConfig((0, 2), 6, 8, torch.bfloat16)
+    source, target = [PLEState(config, 4, mtp_step=step, device="cuda") for step in (1, 2)]
+    for state in (source, target):
+        state.initialize_page_pools(3, device="cuda", pin_memory=False)
+    source.conv_input_history[:, 1].normal_()
+    target.mtp_state_index.fill_(2)
+    history_len = config.conv_history_len
+
+    def check(dest_req):
+        torch.testing.assert_close(
+            target.conv_input_history[:, dest_req, :history_len], source.conv_input_history[:, 1, :history_len]
+        )
+        assert target.mtp_state_index[dest_req].item() == 0
+
+    source.save_bounded_att_runtime_to_pages([1], [8], "big", [0])
+    pages, layout = transfer_page(source, source.get_cpu_transfer_regions(), None, "cpu")
+    source.write_state_pages_to_cpu("big", [0], pages, [1], layout)
+    target.read_state_pages_from_cpu(pages, [1], [1], layout)
+    target.restore_bounded_att_runtime_from_pages([0], [8], "big", [1])
+    check(0)
+    target.reset_bounded_att_state([0])
+    target.copy_big_pages_from_dp([0], [2], source)
+    target.restore_bounded_att_runtime_from_pages([0], [8], "big", [2])
+    check(0)
+    target.copy_runtime_state_from_dp([1], [2], source)
+    check(2)
+    pages, layout = transfer_page(source, source.get_pd_transfer_regions(), None, "cuda")
+    source.write_to_pd_page(1, pages, 1, 8, layout)
+    target.read_from_pd_page(pages, 1, 1, 8, layout)
+    check(1)
+
+
+def test_ple_prefill_updates_only_active_histories():
+    state = PLEState(PLEStateConfig((0, 2), 3, 128, torch.bfloat16), 5, device="cuda")
+    state.conv_input_history.normal_()
+    expected_conv = state.conv_input_history.clone()
+
+    requests = torch.tensor([2, 0, 1, 4], device="cuda", dtype=torch.int32)
+    lengths = torch.tensor([7, 4, 1, 1], device="cuda", dtype=torch.int32)
+    query_lengths = torch.tensor([1, 4, 1, 1], device="cuda", dtype=torch.int32)
+    meta = PackedBatchMetadata.prepare(requests, lengths, query_lengths, 7, 4, segment_capacity=6)
+    inputs = torch.randn(7, 128, device="cuda", dtype=torch.bfloat16)
+    conv_input_history = state.gather_histories(meta, reset_empty_prefix=True)[2]
+    state.update_history(2, meta, conv_input_history, inputs, speculative=False)
+
+    expected_conv[1, 2] = torch.cat((expected_conv[1, 2, 1:], inputs[:1]))
+    expected_conv[1, 0] = inputs[2:5]
+    expected_conv[1, 1, :-1].zero_()
+    expected_conv[1, 1, -1] = inputs[5]
+    torch.testing.assert_close(state.conv_input_history, expected_conv, atol=0, rtol=0)
+
+
+def test_ple_graph_stages_then_commits_only_accepted_tokens():
+    dtype = torch.bfloat16
+    state = PLEState(PLEStateConfig((0,), 3, 8, dtype), 4, mtp_step=2, device="cuda")
+    request_conv_history = state.get_layer_view(0)[:, :3]
+    request_conv_history.normal_()
+    before_conv = request_conv_history.clone()
+
+    def tensor(values):
+        return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+    requests = tensor([2, 2, 2, 0, 0, 3])
+    counts = tensor([3, 2, 1])
+    meta = PackedBatchMetadata.prepare(requests, tensor([7, 8, 9, 11, 12, 1]), None, 6, 3, decode=True)
+    inputs = torch.randn(6, 8, device="cuda", dtype=dtype)
+
+    def stage():
+        conv_input_history = state.gather_histories(meta)[0]
+        state.update_history(0, meta, conv_input_history, inputs, speculative=True)
+
+    stage()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        stage()
+    request_conv_history.copy_(before_conv)
+    request_ids, accepted_steps = tensor([2, 0, 3]), tensor([2, 1, 1])
+    window_req2, window_req0 = before_conv[2], before_conv[0]
+    for _ in range(2):
+        inputs.add_(0.125)
+        graph.replay()
+        state.commit_bounded_att_state(request_ids, accepted_steps, counts)
+        window_req2 = torch.cat((window_req2[-1:], inputs[:2]))
+        window_req0 = torch.cat((window_req0[-2:], inputs[3:4]))
+        histories = state.gather_histories(meta)[0]
+        torch.testing.assert_close(histories[2], window_req2)
+        torch.testing.assert_close(histories[4], window_req0)
+    torch.testing.assert_close(request_conv_history[1::2], before_conv[1::2])
+    graph.reset()

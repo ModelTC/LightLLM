@@ -57,6 +57,7 @@ class StartArgs:
                 "deepseekv31",
                 "deepseekv32",
                 "deepseekv4",
+                "deepseekv41",
                 "glm47",
                 "kimi_k2",
                 "qwen3_coder",
@@ -167,6 +168,7 @@ class StartArgs:
     enable_monitor_auth: bool = field(default=False)
     disable_cudagraph: bool = field(default=False)
     enable_prefill_cudagraph: bool = field(default=False)
+    enable_prefill_overlap: bool = field(default=False)
     prefill_cudagraph_max_handle_token: int = field(default=8192)
     graph_max_batch_size: int = field(default=256)
     graph_split_batch_size: int = field(default=32)
@@ -249,6 +251,7 @@ class StartArgs:
     enable_rl: bool = field(default=False)
     enable_torch_memory_saver: bool = field(default=False)
     enable_weight_cpu_backup: bool = field(default=False)
+    offload_ngram_embedding: bool = field(default=False)
     hardware_platform: str = field(default="cuda", metadata={"choices": ["cuda", "musa"]})
     enable_torch_fallback: bool = field(default=False)
     enable_triton_fallback: bool = field(default=False)

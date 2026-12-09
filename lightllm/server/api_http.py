@@ -37,6 +37,8 @@ from typing import AsyncGenerator, Union
 from typing import Callable
 from lightllm.server import TokenLoad
 from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response, JSONResponse
 from lightllm.server.core.objs.sampling_params import SamplingParams
 from lightllm.server.core.objs import StartArgs
@@ -157,6 +159,15 @@ class _AccessLogMiddleware:
 
 
 app.add_middleware(_AccessLogMiddleware)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    if request.scope.get("endpoint") is not chat_completions:
+        return await request_validation_exception_handler(request, exc)
+    errors = exc.errors()
+    message = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in errors)
+    return create_error_response(HTTPStatus.BAD_REQUEST, message)
 
 
 @app.exception_handler(ServerBusyError)
@@ -391,10 +402,16 @@ async def compat_generate(request: Request) -> Response:
 
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def chat_completions(request: ChatCompletionRequest, raw_request: Request) -> Response:
-    if get_env_start_args().run_mode in ["prefill", "decode"]:
+    args = get_env_start_args()
+    if args.run_mode in ["prefill", "decode"]:
         return create_error_response(
             HTTPStatus.EXPECTATION_FAILED, "service in pd mode dont recv reqs from http interface"
         )
+
+    if not request.messages:
+        return create_error_response(HTTPStatus.BAD_REQUEST, "messages must be a non-empty list", param="messages")
+    if "model" not in request.model_fields_set:
+        request.model = args.model_name
 
     try:
         resp = await chat_completions_impl(request, raw_request)
@@ -456,6 +473,8 @@ async def anthropic_count_tokens(raw_request: Request) -> Response:
 
     try:
         return await anthropic_count_tokens_impl(raw_request)
+    except ValueError as e:
+        return _anthropic_error_response(HTTPStatus.BAD_REQUEST, str(e))
     except ClientDisconnected as e:
         logger.warning(str(e))
         return Response(status_code=499)

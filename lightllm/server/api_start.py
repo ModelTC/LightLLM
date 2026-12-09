@@ -491,7 +491,7 @@ def _launch_subprocesses(args: StartArgs):
         start_args=[(args,)],
     )
 
-    if args.run_mode == "decode":
+    if args.run_mode in ("prefill", "decode"):
         from .pd_report.manager import start_pd_report_process
 
         process_manager.start_submodule_processes(
@@ -802,6 +802,10 @@ def _validate_and_normalize_ssm_config(args: StartArgs):
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",
+        "qwen4_moe",
+        "qwen4_exp",
+        "qwen4_moe_text",
+        "qwen4_exp_text",
         "sensenova_loop",
     )
     if is_gdn_or_kda:

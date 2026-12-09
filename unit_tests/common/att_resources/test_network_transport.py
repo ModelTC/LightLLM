@@ -111,7 +111,7 @@ def _task(peer: PDAgentMetadata, kind: str):
         decode_dp_index=0,
         src_device_id=0,
         dst_device_id=1,
-        mem_indexes=[3, 0, 7, 1, 9] if kind == "kv" else [],
+        mem_indexes=np.array([3, 0, 7, 1, 9] if kind == "kv" else [], dtype=np.int32),
         prefill_agent_name=None,
         prefill_agent_metadata=None,
         prefill_num_pages=None,

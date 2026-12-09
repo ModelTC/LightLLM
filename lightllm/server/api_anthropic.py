@@ -1334,8 +1334,8 @@ async def anthropic_count_tokens_impl(raw_request: Request) -> Response:
     chat_dict, _ = await asyncio.to_thread(_anthropic_to_chat_request, raw_body)
     chat_request = ChatCompletionRequest(**chat_dict)
 
-    prompt = await build_prompt(chat_request, _select_chat_template_tools(chat_request))
     multimodal_params = _build_multimodal_params(chat_request)
+    prompt = await build_prompt(chat_request, _select_chat_template_tools(chat_request))
     await multimodal_params.verify_and_preload(raw_request)
 
     sampling_params = SamplingParams()

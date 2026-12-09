@@ -1,4 +1,4 @@
-"""固定窗口、固定产出步长的 attention 压缩器候选/gate 运行态。"""
+"""固定窗口和产出步长的 attention 压缩历史。"""
 
 from __future__ import annotations
 
@@ -23,11 +23,11 @@ from .window_compressor_transfer import copy_compressor_window
 
 @dataclass(frozen=True)
 class WindowCompressorStateConfig:
-    """按固定窗口和产出步长保存候选向量及 gate，供模型的压缩或池化算子使用。
+    """按固定窗口和产出步长保存模型压缩算子的输入历史。
 
     这里只描述运行态的存储和历史保留方式，具体聚合、归一化及量化由模型算子完成。
     window_size / compress_stride 分别表示窗口覆盖的原始 token 数和相邻产出的间隔：
-    - GLM K-pool：W4/S4，每四个 key/gate 形成一组，无跨组重叠历史。
+    - GLM K-pool 和 QSA 使用 W4/S4，每四个 token 形成一组。
     - V4 C4：W8/S4，每四步产出一次，下一组仍需保留四个 token 的历史。
     - V4 C128：W128/S128，每 128 步产出一次，无跨组重叠历史。
     MTP 的额外候选槽位由 State.mtp_step 扩展，不计入窗口或产出步长。
@@ -43,21 +43,17 @@ class WindowCompressorStateConfig:
     # 等于 window_size 时无重叠，小于时保留 window_size - compress_stride 个历史位置。
     # 大小页快照在该步长的边界保存；PD 可在任意前缀终点传输完整逻辑窗口。
     compress_stride: int
-    # 每个原始 token 保存的候选向量宽度；gate 具有相同形状和存储精度。
-    # K-pool 中等于 indexer key 的 head_dim；V4 W8/S4 为前后半窗口分别保存候选，
-    # 使用 2 * 输出向量维度。因此它不一定等于最终压缩条目的维度，也不包含 gate 的宽度。
-    candidate_dim: int
-    # 候选数据的用途，仅用于区分规范 State 成员名，不选择聚合算法或改变存储和恢复行为。
-    # kv 表示 attention KV 候选；indexer 表示索引 key 候选及其 gate，不代表整个 indexer。
+    # 单个 token 在窗口中保存的状态维度，对应 buffer 的最后一维。
+    state_dim: int
+    # 有 gate 的模型指定 gate 在记录中的起始列，供 HOLD 和请求重置初始化。
+    gate_offset: int | None = None
+    # 历史记录的用途用于生成 State 成员名。
     target: Literal["kv", "indexer"] = "kv"
-    # 候选与 gate 使用相同精度，沿最后一轴拼接为 candidate|gate，共用一个 Tensor。
-    # 此精度描述压缩器输入历史，不是产出 KV / indexer key 的量化编码；
-    # GLM K-pool 随模型精度配置（通常 BF16），V4 的 KV/indexer 压缩器当前使用 FP32。
-    # 当前接口不支持候选与 gate 使用不同 dtype。
+    # 输入历史整行共享一种精度。
     dtype: torch.dtype = torch.float32
     # 所属模型 TP 组内的 rank；运行态完整复制，仅 rank 0 向共享外部页写出。
     tp_rank: int = 0
-    # 保存相同运行态副本的 TP rank 数，不用于切分 candidate_dim 或窗口长度。
+    # 保存相同运行态副本的 TP rank 数。
     tp_world_size: int = 1
 
     @property
@@ -66,14 +62,14 @@ class WindowCompressorStateConfig:
         return self.window_size - self.compress_stride
 
     def __post_init__(self) -> None:
-        assert self.window_size >= self.compress_stride > 0 and self.candidate_dim > 0
+        assert self.window_size >= self.compress_stride > 0 and self.state_dim > 0
         assert self.logical_layer_ids and len(set(self.logical_layer_ids)) == len(self.logical_layer_ids)
         assert self.target in ("kv", "indexer") and self.dtype in (torch.float32, torch.float16, torch.bfloat16)
         assert 0 <= self.tp_rank < self.tp_world_size
 
 
 class WindowCompressorState(BoundedAttentionState):
-    """只保存窗口候选/gate，不保存压缩后的 KV 或 SWA。
+    """保存模型压缩算子的短历史窗口。
 
     大小页在产出步长的边界保存重叠历史，PD 则保存完整窗口以支持任意前缀长度。
     无重叠的窗口在组边界不需要快照，因此不创建大小页池，也不占 CPU 联合页字节。
@@ -100,13 +96,13 @@ class WindowCompressorState(BoundedAttentionState):
                 len(config.logical_layer_ids),
                 request_capacity,
                 config.window_size + mtp_step,
-                2 * config.candidate_dim,
+                config.state_dim,
             ),
             dtype=config.dtype,
             device=device,
         )
-        # HOLD 不得成为有效候选；正常请求在 reset 时初始化候选及 gate。
-        self.buffer[:, request_capacity - 1, :, config.candidate_dim :].fill_(float("-inf"))
+        if config.gate_offset is not None:
+            self.buffer[:, request_capacity - 1, :, config.gate_offset :].fill_(float("-inf"))
         self.big_pages_pool: WindowPagesPool | None = None
         self.small_pages_pool: WindowPagesPool | None = None
 
@@ -127,7 +123,7 @@ class WindowCompressorState(BoundedAttentionState):
         """只为跨步重叠历史创建快照池；无重叠时保持 None。"""
         if not self.config.overlap_tokens:
             return
-        shape = (len(self.config.logical_layer_ids), self.config.overlap_tokens, 2 * self.config.candidate_dim)
+        shape = (len(self.config.logical_layer_ids), self.config.overlap_tokens, self.config.state_dim)
         self.big_pages_pool = (
             WindowPagesPool(
                 size=big_page_capacity,
@@ -159,13 +155,16 @@ class WindowCompressorState(BoundedAttentionState):
         return logical_layer_id in self._logical_to_storage_layer
 
     def get_layer_view(self, logical_layer_id: int) -> torch.Tensor:
-        """返回该层 [request, window+MTP, candidate|gate] 的计算视图。"""
+        """返回该层 [request, window+MTP, state_dim] 的计算视图。"""
         return self.buffer[self._logical_to_storage_layer[logical_layer_id]]
 
     def reset_bounded_att_state(self, req_indices: list[int]) -> None:
+        gate_offset = self.config.gate_offset
         for req_idx in req_indices:
-            self.buffer[:, req_idx].zero_()
-            self.buffer[:, req_idx, :, self.config.candidate_dim :].fill_(float("-inf"))
+            history = self.buffer[:, req_idx]
+            history.zero_()
+            if gate_offset is not None:
+                history[..., gate_offset:].fill_(float("-inf"))
 
     def save_bounded_att_runtime_to_pages(
         self,
@@ -386,7 +385,7 @@ class WindowCompressorState(BoundedAttentionState):
         window = self.config.window_size if runtime else self.config.overlap_tokens
         if not window:
             return ()
-        shape = (len(self.config.logical_layer_ids), window, 2 * self.config.candidate_dim)
+        shape = (len(self.config.logical_layer_ids), window, self.config.state_dim)
         return (
             TransferRegion(
                 field="compressor",

@@ -13,6 +13,7 @@ def init_tokenizer(args, loaded_tokenizer):
     global tokenizer
 
     tokenizer = loaded_tokenizer
+    tokenizer_supports_force_thinking.cache_clear()
     chat_path = args.chat_template
     if chat_path is not None:
         with open(chat_path, "r", encoding="utf-8") as f:
@@ -79,22 +80,32 @@ def tokenizer_supports_force_thinking() -> bool:
     return False
 
 
+def _tool_arguments_for_template(arguments) -> dict:
+    if isinstance(arguments, str):
+        if not arguments:
+            return {}
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError):
+            logger.warning("Invalid tool call JSON (%d chars), using empty arguments.", len(arguments))
+            return {}
+    if isinstance(arguments, dict):
+        return arguments
+    if arguments is not None:
+        logger.warning("Expected a tool argument object, got %s. Using empty arguments.", type(arguments).__name__)
+    return {}
+
+
 def _normalize_tool_call_arguments(messages: list) -> None:
-    # Convert tool_calls function.arguments from JSON string to dict for Jinja template compatibility
-    # Qwen35's chat template expects arguments to be a dict (uses |items filter)
-    # but OpenAI format sends arguments as a JSON string
-    for msg in messages:
-        tool_calls = msg.get("tool_calls")
-        if tool_calls and isinstance(tool_calls, list):
-            for tool_call in tool_calls:
-                func = tool_call.get("function")
-                if func and isinstance(func, dict):
-                    args = func.get("arguments")
-                    if isinstance(args, str) and args:
-                        try:
-                            func["arguments"] = json.loads(args)
-                        except (json.JSONDecodeError, TypeError):
-                            pass
+    for message in messages:
+        if message["role"] != "assistant" or "tool_calls" not in message:
+            continue
+        if not message["tool_calls"]:
+            del message["tool_calls"]
+            continue
+        for call in message["tool_calls"]:
+            function = call["function"]
+            function["arguments"] = _tool_arguments_for_template(function.get("arguments"))
 
 
 def _alias_reasoning_to_reasoning_content(messages: list) -> None:
@@ -132,7 +143,7 @@ def _normalize_multimodal_content_types(messages: list) -> None:
                 part["type"] = "audio"
 
 
-async def build_prompt(request, tools) -> str:
+async def build_prompt(request, tools) -> str | list[int]:
     # pydantic格式转成dict， 否则，当根据tokenizer_config.json拼template时，Jinja判断无法识别
     messages = [m.model_dump(by_alias=True, exclude_none=True) for m in request.messages]
     _normalize_tool_call_arguments(messages)

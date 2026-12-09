@@ -61,7 +61,7 @@ def post_key(layer_output, residual_mix, post_mix, streams):
         "hidden": layer_output.shape[1],
         "streams": streams,
         "x_dtype": str(layer_output.dtype),
-        "residual_mix_dtype": str(residual_mix.dtype),
+        "residual_mix_dtype": None if residual_mix is None else str(residual_mix.dtype),
         "post_mix_dtype": str(post_mix.dtype),
     }
 

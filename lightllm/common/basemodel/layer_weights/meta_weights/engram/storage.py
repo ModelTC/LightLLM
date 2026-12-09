@@ -1,0 +1,52 @@
+import mmap
+from threading import Lock
+
+import numpy as np
+import torch
+from filelock import FileLock
+
+from lightllm.utils.cuda_host_memory import register_cpu_tensor_storage
+from lightllm.utils.shm_utils import create_or_link_shm
+
+
+class EngramHostStorage:
+    """Back all table tensors for a TP shard with a single host buffer."""
+
+    def __init__(
+        self,
+        rows: int,
+        tensor_layout: tuple[tuple[int, torch.dtype], ...],
+        load_flag_count: int,
+        shared_name: str | None,
+    ):
+        row_sizes = tuple(width * dtype.itemsize for width, dtype in tensor_layout)
+        size_bytes = rows * sum(row_sizes)
+        self.shared = shared_name is not None
+        self.buffer = self._allocate_buffer(size_bytes, load_flag_count, shared_name)
+
+        tensors = []
+        offset = 0
+        for (width, dtype), row_bytes in zip(tensor_layout, row_sizes):
+            end = offset + rows * row_bytes
+            tensors.append(self.buffer[offset:end].view(dtype).view(rows, width))
+            offset = end
+        self.tensors = tuple(tensors)
+
+    def _allocate_buffer(self, size_bytes: int, load_flag_count: int, shared_name: str | None) -> torch.Tensor:
+        if self.shared:
+            shm = create_or_link_shm(shared_name, size_bytes + load_flag_count)
+            mapping = shm._mmap
+            self.load_flags = np.ndarray((load_flag_count,), dtype=np.uint8, buffer=mapping, offset=size_bytes)
+            self.load_lock = FileLock(f"/tmp/{shm.name}.load.lock")
+        else:
+            self.load_lock = Lock()
+            self.load_flags = np.zeros(load_flag_count, dtype=np.uint8)
+            mapping = mmap.mmap(-1, size_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        mapping.madvise(mmap.MADV_HUGEPAGE)
+        buffer = torch.frombuffer(mapping, dtype=torch.uint8, count=size_bytes)
+        if self.shared:
+            buffer.untyped_storage()._shared_memory_owner = shm
+        return buffer
+
+    def register(self) -> None:
+        register_cpu_tensor_storage(self.buffer)
