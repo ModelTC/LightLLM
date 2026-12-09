@@ -55,7 +55,8 @@ class RopeConfig:
         partial = float(params.get("partial_rotary_factor", config.get("partial_rotary_factor", 1.0)))
         rotary_dim = head_dim if scaling_type == "proportional" else int(partial * head_dim)
         default_factor = 8.0 if scaling_type == "llama3" else 1.0
-        scaling_factor = float(params.get("factor", default_factor))
+        raw_factor = params.get("factor")
+        scaling_factor = float(default_factor if raw_factor is None else raw_factor)
 
         if scaling_type in ("default", "linear") and ntk_alpha > 1:
             base = base * (ntk_alpha ** (rotary_dim / (rotary_dim - 2)))
@@ -73,7 +74,7 @@ class RopeConfig:
                     scaling_params[k] = params[k]
             if original_max_pos is not None:
                 scaling_params["original_max_position_embeddings"] = int(original_max_pos)
-                if "factor" not in params and "max_position_embeddings" in config:
+                if raw_factor is None and "max_position_embeddings" in config:
                     scaling_factor = config["max_position_embeddings"] / int(original_max_pos)
         elif scaling_type == "llama3":
             for k in ("low_freq_factor", "high_freq_factor"):
@@ -87,6 +88,8 @@ class RopeConfig:
                     scaling_params[k] = params[k]
             if original_max_pos is not None:
                 scaling_params["original_max_position_embeddings"] = int(original_max_pos)
+                if raw_factor is None and "max_position_embeddings" in config:
+                    scaling_factor = config["max_position_embeddings"] / int(original_max_pos)
             if "max_position_embeddings" in config:
                 scaling_params["max_position_embeddings"] = int(config["max_position_embeddings"])
         elif scaling_type == "dynamic":

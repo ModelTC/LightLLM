@@ -210,8 +210,28 @@ HF_CASES = {
         },
         96,
     ),
+    "longrope_explicit_factor": (
+        {
+            "rope_theta": 10000.0,
+            "max_position_embeddings": 8192,
+            "original_max_position_embeddings": 4096,
+            "rope_scaling": {"type": "longrope", "factor": 8.0, "short_factor": PHI3_SHORT, "long_factor": PHI3_LONG},
+        },
+        96,
+    ),
     "proportional": (
         {"rope_parameters": {"rope_type": "proportional", "rope_theta": 1000000.0, "partial_rotary_factor": 0.25}},
+        512,
+    ),
+    "proportional_scaled": (
+        {
+            "rope_parameters": {
+                "rope_type": "proportional",
+                "rope_theta": 1000000.0,
+                "partial_rotary_factor": 0.25,
+                "factor": 8.0,
+            }
+        },
         512,
     ),
 }

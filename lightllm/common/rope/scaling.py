@@ -52,6 +52,8 @@ def _proportional(cfg: RopeConfig) -> Tuple[torch.Tensor, torch.Tensor]:
     nope_angles = head_dim // 2 - rope_angles
     if nope_angles > 0:
         inv_freq = torch.cat([inv_freq, torch.zeros(nope_angles, dtype=torch.float32)])
+    if cfg.scaling_factor != 1.0:
+        inv_freq = inv_freq / cfg.scaling_factor
     t = torch.arange(0, cfg.max_position, device="cpu", dtype=torch.float32)
     return _cos_sin(t, inv_freq)
 
@@ -144,11 +146,9 @@ def _longrope(cfg: RopeConfig) -> Tuple[torch.Tensor, torch.Tensor]:
     original = p.get("original_max_position_embeddings")
     if original is None:
         raise ValueError("longrope RoPE requires original_max_position_embeddings")
-    trained = p.get("max_position_embeddings", original)
-
     attention_factor = p.get("attention_factor")
     if attention_factor is None:
-        scale = trained / original
+        scale = cfg.scaling_factor
         attention_factor = 1.0 if scale <= 1.0 else math.sqrt(1 + math.log(scale) / math.log(original))
 
     raw_short = p.get("short_factor")
