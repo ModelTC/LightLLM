@@ -265,3 +265,177 @@ def test_http_grammar_digest_cache_and_cancellation_cleanup():
         assert events == ["writer_done", "put_back:req_a", "release:10", "release:11"]
 
     asyncio.run(run())
+
+
+def test_off_gil_tvm_ffi_bridge_skips_utf8_decode_and_cleans_up_handles():
+    import ctypes
+    from lightllm.server.router.model_infer.structured_output import state_factory as sf
+
+    events = []
+    fake_str_ptr = 0x11110000
+    fake_cg_ptr = 0x22220000
+    fake_err_ptr = 0x33330000
+    fake_tok_ptr = 0x44440000
+    fake_fn_ptr = 0x55550000
+
+    class _FakeCompiledGrammar:
+        @staticmethod
+        def deserialize_json(text, ti):
+            raise AssertionError("Python str deserialize_json must not be called on off-GIL path")
+
+        @classmethod
+        def _create_from_handle(cls, handle):
+            return ("wrapped_cg", handle)
+
+    fake_xgr = SimpleNamespace(CompiledGrammar=_FakeCompiledGrammar)
+
+    class _FakeTokHandle:
+        __tvm_ffi_type_info__ = SimpleNamespace(type_index=99)
+
+        def __chandle__(self):
+            return fake_tok_ptr
+
+    fake_tok_info = SimpleNamespace(_handle=_FakeTokHandle())
+    fake_deser_fn = SimpleNamespace(__chandle__=lambda: fake_fn_ptr)
+
+    class _FakeLib:
+        def __init__(self, fail_call=False):
+            self.fail_call = fail_call
+
+        def TVMFFIStringFromByteArray(self, ba_ptr, out_ptr):
+            ba = ctypes.cast(ba_ptr, ctypes.POINTER(sf._TVMFFIByteArray)).contents
+            out = ctypes.cast(out_ptr, ctypes.POINTER(sf._TVMFFIAny)).contents
+            events.append(("str_from_ba", ba.size))
+            out.type_index = 65
+            out.zero_padding = 0
+            out.value.v_ptr = fake_str_ptr
+            return 0
+
+        def TVMFFIFunctionCall(self, fn_handle, args, num_args, res_ptr):
+            events.append(("func_call", fn_handle, num_args, args[0].type_index, args[1].type_index, args[1].value.v_ptr))
+            if self.fail_call:
+                return -1
+            res = ctypes.cast(res_ptr, ctypes.POINTER(sf._TVMFFIAny)).contents
+            res.type_index = 101
+            res.zero_padding = 0
+            res.value.v_ptr = fake_cg_ptr
+            return 0
+
+        def TVMFFIObjectDecRef(self, ptr):
+            events.append(("decref", ptr))
+            return 0
+
+        def TVMFFIErrorMoveFromRaised(self, err_ptr_ref):
+            err_ptr = ctypes.cast(err_ptr_ref, ctypes.POINTER(ctypes.c_void_p))
+            err_ptr.contents.value = fake_err_ptr
+
+    def _fake_adopt(ptr, type_idx):
+        events.append(("adopt", ptr, type_idx))
+        if type_idx == sf._TVM_FFI_ERROR_TYPE_INDEX:
+            return SimpleNamespace(py_error=lambda: ValueError("invalid json grammar"))
+        return (ptr, type_idx)
+
+    # 1. Happy path: payload >= threshold uses off-GIL bridge, skips codecs.utf_8_decode, and decrefs temp string.
+    bridge_ok = sf._TvmFfiOffGilGrammarBridge(
+        lib=_FakeLib(fail_call=False),
+        adopt_fn=_fake_adopt,
+        deser_fn=fake_deser_fn,
+        compiled_grammar_cls=_FakeCompiledGrammar,
+        orig_deserialize_json=_FakeCompiledGrammar.deserialize_json,
+    )
+    factory = OutputConstraintStateFactory(tokenizer=None, vocab_size=32, eos_ids=[1])
+    factory.tokenizer_info = fake_tok_info
+    factory._off_gil_deser_threshold_bytes = 8
+
+    payload = memoryview(b'{"compiled":"ok"}')
+    try:
+        with (
+            patch.dict("sys.modules", {"xgrammar": fake_xgr}),
+            patch.object(sf, "_get_tvm_ffi_grammar_bridge", return_value=bridge_ok),
+            patch.object(sf.codecs, "utf_8_decode", side_effect=AssertionError("must not call utf_8_decode")),
+        ):
+            res = factory._deserialize(payload)
+    finally:
+        payload.release()
+
+    assert res == ("wrapped_cg", (fake_cg_ptr, 101))
+    assert events == [
+        ("str_from_ba", 17),
+        ("func_call", fake_fn_ptr, 2, 65, 99, fake_tok_ptr),
+        ("decref", fake_str_ptr),
+        ("adopt", fake_cg_ptr, 101),
+    ]
+
+    # 2. Error path: TVMFFIFunctionCall failure still decrefs temp string AND raises native py_error().
+    events.clear()
+    bridge_err = sf._TvmFfiOffGilGrammarBridge(
+        lib=_FakeLib(fail_call=True),
+        adopt_fn=_fake_adopt,
+        deser_fn=fake_deser_fn,
+        compiled_grammar_cls=_FakeCompiledGrammar,
+        orig_deserialize_json=_FakeCompiledGrammar.deserialize_json,
+    )
+    bad_payload = memoryview(b'{"broken":')
+    try:
+        with (
+            patch.dict("sys.modules", {"xgrammar": fake_xgr}),
+            patch.object(sf, "_get_tvm_ffi_grammar_bridge", return_value=bridge_err),
+        ):
+            with pytest.raises(ValueError, match="invalid json grammar"):
+                factory._deserialize(bad_payload)
+    finally:
+        bad_payload.release()
+
+    assert ("decref", fake_str_ptr) in events
+    assert ("adopt", fake_err_ptr, sf._TVM_FFI_ERROR_TYPE_INDEX) in events
+
+    # 3. Small payload (< threshold) falls back to standard UTF-8 decode path.
+    factory._off_gil_deser_threshold_bytes = 1024
+    fallback_xgr = SimpleNamespace(
+        CompiledGrammar=SimpleNamespace(deserialize_json=lambda text, _ti: f"fallback:{text}")
+    )
+    with (
+        patch.dict("sys.modules", {"xgrammar": fallback_xgr}),
+        patch.object(sf, "_get_tvm_ffi_grammar_bridge", return_value=bridge_ok),
+    ):
+        assert factory._deserialize(b'{"a":1}') == 'fallback:{"a":1}'
+
+    # 4. UTF-8 parity: malformed UTF-8 (0xff or truncated multi-byte) is rejected identically above threshold.
+    factory._off_gil_deser_threshold_bytes = 8
+    events.clear()
+    with (
+        patch.dict("sys.modules", {"xgrammar": fake_xgr}),
+        patch.object(sf, "_get_tvm_ffi_grammar_bridge", return_value=bridge_ok),
+    ):
+        with pytest.raises(UnicodeDecodeError):
+            factory._deserialize(b'{"a":"' + b"x" * 16 + b'\xff"}')
+        with pytest.raises(UnicodeDecodeError):
+            factory._deserialize(b'{"a":"' + b"x" * 16 + b'\xe4\xb8')
+        # Valid multi-byte UTF-8 across chunk boundary succeeds on off-GIL path.
+        events.clear()
+        res_utf8 = factory._deserialize(b'{"a":"\xe4\xb8\xad","b":"ok"}')
+        assert res_utf8 == ("wrapped_cg", (fake_cg_ptr, 101))
+        assert ("decref", fake_str_ptr) in events
+
+    # 5. Fault injection: if error adoption raises, err_ptr is still decref'd without leaking.
+    events.clear()
+
+    def _failing_adopt(ptr, type_idx):
+        events.append(("adopt_fail", ptr, type_idx))
+        raise RuntimeError("adopt boom")
+
+    bridge_adopt_err = sf._TvmFfiOffGilGrammarBridge(
+        lib=_FakeLib(fail_call=True),
+        adopt_fn=_failing_adopt,
+        deser_fn=fake_deser_fn,
+        compiled_grammar_cls=_FakeCompiledGrammar,
+        orig_deserialize_json=_FakeCompiledGrammar.deserialize_json,
+    )
+    with (
+        patch.dict("sys.modules", {"xgrammar": fake_xgr}),
+        patch.object(sf, "_get_tvm_ffi_grammar_bridge", return_value=bridge_adopt_err),
+    ):
+        with pytest.raises(RuntimeError, match="adopt boom"):
+            factory._deserialize(b'{"broken":"json"}')
+    assert ("decref", fake_str_ptr) in events
+    assert ("decref", fake_err_ptr) in events
