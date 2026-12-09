@@ -978,8 +978,8 @@ def _normalize_anthropic_response(
             usage_out = {}
             result["usage"] = usage_out
         usage_out["input_tokens"] = input_tokens
-        usage_out.setdefault("output_tokens", output_tokens)
-        usage_out.setdefault("cache_creation_input_tokens", 0)
+        usage_out["output_tokens"] = output_tokens
+        usage_out["cache_creation_input_tokens"] = 0
         usage_out["cache_read_input_tokens"] = cached_tokens
 
     return result

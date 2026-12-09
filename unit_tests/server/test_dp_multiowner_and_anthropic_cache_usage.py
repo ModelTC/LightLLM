@@ -408,6 +408,22 @@ class TestTokenPrefixCacheAndDpRouting(unittest.TestCase):
             self.assertEqual(owners, 1 << 1)
             self.assertEqual(matched, 768)
 
+    def test_min_qualifying_tokens_ieee754_rounding_boundary(self):
+        # 768 / 779 > 0.9858793324775352 is strictly True, while 779 * 0.9858793324775352 rounds to 768.0.
+        prompt = np.arange(1, 780, dtype=np.int64)  # 779 tokens -> 3 full blocks = 768 tokens
+        threshold = 0.9858793324775352
+        self.assertGreater(768 / 779, threshold)
+
+        q = _make_queues(4)
+        cfg = DpTieredCacheAwareConfig(cache_threshold=threshold, balance_rel_threshold=1.8, min_matched_tokens=0)
+        bal = DpTieredCacheAwareBalancer(4, q, run_mode="prefill", config=cfg)
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(prompt), dp_index=2)
+        q[2].extend([_make_req("bg", np.arange(90_000, 90_256, dtype=np.int64), dp=2)])
+
+        req = _make_req("ieee_boundary", prompt, input_len=779)
+        bal.assign_reqs_to_dp(None, [[req]])
+        self.assertEqual(req.sample_params.suggested_dp_index, 2)
+
 
 class TestAnthropicCacheReadInputTokens(unittest.TestCase):
     def test_extract_anthropic_usage_counts_edge_cases(self):
@@ -482,37 +498,80 @@ class TestAnthropicCacheReadInputTokens(unittest.TestCase):
         )
 
     def test_litellm_non_streaming_normalizes_cache_read_input_tokens(self):
+        from unittest.mock import patch
+
         try:
             import litellm  # noqa: F401
         except ImportError:
             self.skipTest("litellm not installed")
 
-        for cached in (0, 8_192, 10_000):
-            response = SimpleNamespace(
-                model_dump=lambda exclude_none=True, c=cached: {
-                    "id": "chatcmpl-test",
-                    "model": "test-model",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {"role": "assistant", "content": "ok"},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": 10_000,
-                        "completion_tokens": 25,
-                        "total_tokens": 10_025,
-                        "prompt_tokens_details": {"cached_tokens": c, "audio_tokens": 0},
-                    },
-                }
-            )
-            result = api_anthropic._chat_response_to_anthropic(response, {}, "test-model")
-            usage = result["usage"]
-            self.assertEqual(usage["cache_read_input_tokens"], cached)
-            self.assertEqual(usage["input_tokens"], 10_000 - cached)
-            self.assertEqual(usage["output_tokens"], 25)
-            self.assertEqual(usage["cache_creation_input_tokens"], 0)
+        with patch.object(
+            api_anthropic,
+            "_fallback_openai_to_anthropic",
+            side_effect=AssertionError("unexpected fallback"),
+        ):
+            for cached, completion_toks, expected_out in ((0, 25, 25), (8_192, 25, 25), (10_000, -1, 0)):
+                response = SimpleNamespace(
+                    model_dump=lambda exclude_none=True, c=cached, ct=completion_toks: {
+                        "id": "chatcmpl-test",
+                        "model": "test-model",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 10_000,
+                            "completion_tokens": ct,
+                            "total_tokens": 10_000 + max(0, ct),
+                            "prompt_tokens_details": {"cached_tokens": c, "audio_tokens": 0},
+                        },
+                    }
+                )
+                result = api_anthropic._chat_response_to_anthropic(response, {}, "test-model")
+                usage = result["usage"]
+                self.assertEqual(usage["cache_read_input_tokens"], cached)
+                self.assertEqual(usage["input_tokens"], 10_000 - cached)
+                self.assertEqual(usage["output_tokens"], expected_out)
+                self.assertEqual(usage["cache_creation_input_tokens"], 0)
+                self.assertEqual(
+                    usage["input_tokens"]
+                    + usage["cache_read_input_tokens"]
+                    + usage["cache_creation_input_tokens"],
+                    10_000,
+                )
+
+        # Direct _normalize_anthropic_response check: overwrites stale nonzero cache_creation_input_tokens
+        # and negative output_tokens so the Anthropic total-input invariant always holds.
+        normalized = api_anthropic._normalize_anthropic_response(
+            {
+                "id": "msg_1",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {
+                    "input_tokens": 9999,
+                    "output_tokens": -1,
+                    "cache_creation_input_tokens": 500,
+                    "cache_read_input_tokens": 0,
+                },
+            },
+            "test-model",
+            openai_usage={
+                "prompt_tokens": 10_000,
+                "completion_tokens": -1,
+                "prompt_tokens_details": {"cached_tokens": 4_000},
+            },
+        )
+        self.assertEqual(
+            normalized["usage"],
+            {
+                "input_tokens": 6_000,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 4_000,
+            },
+        )
 
     def test_streaming_reports_cache_read_input_tokens_in_message_start_and_delta(self):
         # Simulate chat_completions_impl mutating stream_prompt_usage before yielding the first chunk.

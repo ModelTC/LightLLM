@@ -93,10 +93,14 @@ def _effective_balance_rel_threshold(
 
 
 def _min_qualifying_tokens(prompt_tokens: int, cache_threshold: float, min_matched_tokens: int) -> int:
-    """Return the smallest matched token count that can qualify as a cache hit."""
+    """Return a safe lower bound on matched tokens that can qualify as a cache hit."""
     if prompt_tokens <= 0:
         return 1
-    ratio_floor = int(prompt_tokens * cache_threshold) + 1
+    # Use int(prompt_tokens * cache_threshold) rather than +1 so IEEE-754 rounding
+    # (where matched / prompt_tokens > cache_threshold yet prompt_tokens * cache_threshold
+    # rounds up to matched) never skips a strictly qualifying block; callers still enforce
+    # strict ``matched / prompt_tokens > cache_threshold``.
+    ratio_floor = max(1, int(prompt_tokens * cache_threshold))
     if min_matched_tokens > 0:
         return min(ratio_floor, min_matched_tokens)
     return ratio_floor
