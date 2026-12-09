@@ -744,6 +744,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         has_emitted_tool_calls: Dict[int, bool] = collections.defaultdict(bool)
         has_emitted_first_chunk: Dict[int, bool] = collections.defaultdict(bool)
         stream_tool_call_ids: Dict[Tuple[int, int], str] = {}
+        tool_call_has_args: Dict[Tuple[int, int], bool] = collections.defaultdict(bool)
         from .httpserver.req_id_generator_server import convert_sub_id_to_group_id
 
         prompt_tokens = 0
@@ -755,6 +756,86 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         starts_in_tool_calls = has_tools and isinstance(prompt, str) and prompt.endswith("<｜DSML｜ calls>\n")
         history_tool_calls_cnt = _get_history_tool_calls_cnt(request) if has_tools else 0
         model_name = request.model
+
+        def _iter_tool_call_chunks(
+            choice_idx: int, sub_id: int, call_item: ToolCallItem
+        ) -> List[Dict[str, Any]]:
+            has_emitted_tool_calls[sub_id] = True
+            stream_index = getattr(call_item, "tool_index", None)
+            id_key = (choice_idx, stream_index)
+            if call_item.name:
+                if id_key not in stream_tool_call_ids:
+                    stream_tool_call_ids[id_key] = _process_tool_call_id(
+                        tool_parser, call_item, history_tool_calls_cnt
+                    )
+                tool_call_id = stream_tool_call_ids[id_key]
+                function_name = call_item.name
+            else:
+                tool_call_id = stream_tool_call_ids.get(id_key)
+                function_name = None
+
+            is_tool_head = call_item.name is not None
+            emitted: List[Dict[str, Any]] = []
+            if is_tool_head and call_item.parameters:
+                head_tool_call = _make_tool_call_dict(
+                    tool_call_id=tool_call_id,
+                    index=stream_index,
+                    call_type="function",
+                    name=function_name,
+                    arguments="",
+                )
+                emitted.append(
+                    _build_chat_stream_chunk_dict(
+                        chat_completion_id=chat_completion_id,
+                        created_time=created_time,
+                        model=model_name,
+                        choice_index=choice_idx,
+                        delta={"tool_calls": [head_tool_call]},
+                        choice_nulls=_choice_nulls,
+                    )
+                )
+                for arg_delta in _split_tool_argument_delta(call_item.parameters):
+                    tool_call_has_args[id_key] = True
+                    arg_tool_call = _make_tool_call_dict(
+                        index=stream_index,
+                        arguments=arg_delta,
+                    )
+                    emitted.append(
+                        _build_chat_stream_chunk_dict(
+                            chat_completion_id=chat_completion_id,
+                            created_time=created_time,
+                            model=model_name,
+                            choice_index=choice_idx,
+                            delta={"tool_calls": [arg_tool_call]},
+                            choice_nulls=_choice_nulls,
+                        )
+                    )
+            else:
+                arg_val = (
+                    (call_item.parameters if call_item.parameters is not None else "")
+                    if is_tool_head
+                    else call_item.parameters
+                )
+                if arg_val:
+                    tool_call_has_args[id_key] = True
+                tool_call = _make_tool_call_dict(
+                    tool_call_id=tool_call_id if is_tool_head else None,
+                    index=stream_index,
+                    call_type="function" if is_tool_head else None,
+                    name=function_name,
+                    arguments=arg_val,
+                )
+                emitted.append(
+                    _build_chat_stream_chunk_dict(
+                        chat_completion_id=chat_completion_id,
+                        created_time=created_time,
+                        model=model_name,
+                        choice_index=choice_idx,
+                        delta={"tool_calls": [tool_call]},
+                        choice_nulls=_choice_nulls,
+                    )
+                )
+            return emitted
 
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id)
@@ -841,7 +922,6 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                 if calls:
                     fc_parser = parser_dict[choice_index]
                     for call_item in calls:
-                        has_emitted_tool_calls[sub_req_id] = True
                         if current_finish_reason == "stop":
                             det = fc_parser.detector
                             ti = call_item.tool_index
@@ -860,71 +940,8 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                                 remaining_call = expected_call.replace(actual_call, "", 1)
                                 call_item.parameters = remaining_call
 
-                        stream_index = getattr(call_item, "tool_index", None)
-                        id_key = (choice_index, stream_index)
-                        if call_item.name:
-                            if id_key not in stream_tool_call_ids:
-                                stream_tool_call_ids[id_key] = _process_tool_call_id(
-                                    tool_parser, call_item, history_tool_calls_cnt
-                                )
-                            tool_call_id = stream_tool_call_ids[id_key]
-                            function_name = call_item.name
-                        else:
-                            tool_call_id = stream_tool_call_ids.get(id_key)
-                            function_name = None
-
-                        is_tool_head = call_item.name is not None
-
-                        if is_tool_head and call_item.parameters:
-                            head_tool_call = _make_tool_call_dict(
-                                tool_call_id=tool_call_id,
-                                index=stream_index,
-                                call_type="function",
-                                name=function_name,
-                                arguments="",
-                            )
-                            yield _build_chat_stream_chunk_dict(
-                                chat_completion_id=chat_completion_id,
-                                created_time=created_time,
-                                model=model_name,
-                                choice_index=choice_index,
-                                delta={"tool_calls": [head_tool_call]},
-                                choice_nulls=_choice_nulls,
-                            )
-
-                            for arg_delta in _split_tool_argument_delta(call_item.parameters):
-                                arg_tool_call = _make_tool_call_dict(
-                                    index=stream_index,
-                                    arguments=arg_delta,
-                                )
-                                yield _build_chat_stream_chunk_dict(
-                                    chat_completion_id=chat_completion_id,
-                                    created_time=created_time,
-                                    model=model_name,
-                                    choice_index=choice_index,
-                                    delta={"tool_calls": [arg_tool_call]},
-                                    choice_nulls=_choice_nulls,
-                                )
-                        else:
-                            tool_call = _make_tool_call_dict(
-                                tool_call_id=tool_call_id if is_tool_head else None,
-                                index=stream_index,
-                                call_type="function" if is_tool_head else None,
-                                name=function_name,
-                                arguments=(
-                                    (call_item.parameters if call_item.parameters is not None else "")
-                                    if is_tool_head
-                                    else call_item.parameters
-                                ),
-                            )
-                            yield _build_chat_stream_chunk_dict(
-                                chat_completion_id=chat_completion_id,
-                                created_time=created_time,
-                                model=model_name,
-                                choice_index=choice_index,
-                                delta={"tool_calls": [tool_call]},
-                                choice_nulls=_choice_nulls,
-                            )
+                        for chunk_dict in _iter_tool_call_chunks(choice_index, sub_req_id, call_item):
+                            yield chunk_dict
             else:
                 if delta:
                     content_logprobs = logprob_buffer.content_logprobs() if logprob_buffer is not None else None
@@ -986,15 +1003,84 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                                 logprobs=flush_logprobs,
                             )
                         if flush_text:
-                            flush_logprobs = logprob_buffer.content_logprobs() if logprob_buffer is not None else None
+                            if has_tools and current_finish_reason == "stop" and choice_index in parser_dict:
+                                r_normal, r_calls = _process_tools_stream(
+                                    index=choice_index,
+                                    delta=flush_text,
+                                    parser_dict=parser_dict,
+                                    request=request,
+                                    token_id=None,
+                                    starts_in_tool_calls=starts_in_tool_calls,
+                                )
+                                if r_normal and (r_normal.strip() or not has_emitted_tool_calls[sub_req_id]):
+                                    flush_logprobs = (
+                                        logprob_buffer.content_logprobs() if logprob_buffer is not None else None
+                                    )
+                                    yield _build_chat_stream_chunk_dict(
+                                        chat_completion_id=chat_completion_id,
+                                        created_time=created_time,
+                                        model=model_name,
+                                        choice_index=choice_index,
+                                        delta={"content": r_normal},
+                                        choice_nulls=_choice_nulls,
+                                        logprobs=flush_logprobs,
+                                    )
+                                for call_item in r_calls:
+                                    for chunk_dict in _iter_tool_call_chunks(choice_index, sub_req_id, call_item):
+                                        yield chunk_dict
+                            else:
+                                flush_logprobs = (
+                                    logprob_buffer.content_logprobs() if logprob_buffer is not None else None
+                                )
+                                yield _build_chat_stream_chunk_dict(
+                                    chat_completion_id=chat_completion_id,
+                                    created_time=created_time,
+                                    model=model_name,
+                                    choice_index=choice_index,
+                                    delta={"content": flush_text},
+                                    choice_nulls=_choice_nulls,
+                                    logprobs=flush_logprobs,
+                                )
+                if has_tools and current_finish_reason == "stop":
+                    fc_parser = parser_dict.get(choice_index)
+                    if fc_parser is not None:
+                        fc_flush_normal, fc_flush_calls = fc_parser.flush()
+                        if fc_flush_normal and (
+                            fc_flush_normal.strip() or not has_emitted_tool_calls[sub_req_id]
+                        ):
+                            flush_logprobs = (
+                                logprob_buffer.content_logprobs() if logprob_buffer is not None else None
+                            )
                             yield _build_chat_stream_chunk_dict(
                                 chat_completion_id=chat_completion_id,
                                 created_time=created_time,
                                 model=model_name,
                                 choice_index=choice_index,
-                                delta={"content": flush_text},
+                                delta={"content": fc_flush_normal},
                                 choice_nulls=_choice_nulls,
                                 logprobs=flush_logprobs,
+                            )
+                        for call_item in fc_flush_calls:
+                            for chunk_dict in _iter_tool_call_chunks(choice_index, sub_req_id, call_item):
+                                yield chunk_dict
+                    # Defensive protocol invariant: on normal stop, never finish a streamed
+                    # tool call with empty arguments (invalid JSON for OpenAI / Responses).
+                    for c_idx, s_idx in list(stream_tool_call_ids.keys()):
+                        if c_idx == choice_index and not tool_call_has_args[(c_idx, s_idx)]:
+                            logger.warning(
+                                "Closing streamed tool call choice=%s index=%s with empty arguments as '{}'",
+                                c_idx,
+                                s_idx,
+                            )
+                            tool_call_has_args[(c_idx, s_idx)] = True
+                            fallback_tc = _make_tool_call_dict(index=s_idx, arguments="{}")
+                            yield _build_chat_stream_chunk_dict(
+                                chat_completion_id=chat_completion_id,
+                                created_time=created_time,
+                                model=model_name,
+                                choice_index=choice_index,
+                                delta={"tool_calls": [fallback_tc]},
+                                choice_nulls=_choice_nulls,
                             )
                 if has_emitted_tool_calls[sub_req_id] and current_finish_reason == "stop":
                     current_finish_reason = "tool_calls"
