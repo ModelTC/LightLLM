@@ -41,6 +41,15 @@ logger = init_logger(__name__)
 _MADV_HUGEPAGE = 14
 
 
+def _copy_cpu_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
+    if dst.device.type != "cpu" or src.device.type != "cpu" or dst.shape != src.shape or dst.dtype != src.dtype:
+        raise ValueError("L2 copy requires matching CPU tensor shapes and dtypes")
+    if dst.is_contiguous() and src.is_contiguous():
+        ctypes.memmove(dst.data_ptr(), src.data_ptr(), src.nbytes)
+    else:
+        dst.copy_(src)
+
+
 def _try_advise_hugepage(tensor: torch.Tensor) -> bool:
     """Best-effort madvise(MADV_HUGEPAGE) on large anonymous CPU slabs."""
     nbytes = tensor.numel() * tensor.element_size()
@@ -75,7 +84,17 @@ class HostPrefixL2Config:
     max_spill_pin_tokens: int = 262_144
     spill_headroom_tokens: int = 65_536
     restore_headroom_tokens: int = 16_384
-    advise_hugepage: bool = True
+    advise_hugepage: bool = False
+    spill_start_free_frac: float = 0.25
+    max_spills_per_step: int = 1
+    max_restores_per_step: int = 1
+    max_spill_scan_per_step: int = 32
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.spill_start_free_frac <= 1.0:
+            raise ValueError("spill_start_free_frac must be in [0, 1]")
+        if min(self.max_spills_per_step, self.max_restores_per_step, self.max_spill_scan_per_step) < 1:
+            raise ValueError("L2 per-step limits must be positive")
 
     @classmethod
     def from_env(cls) -> "HostPrefixL2Config":
@@ -106,7 +125,13 @@ class HostPrefixL2Config:
         restore_headroom_tokens = max(
             0, int(os.getenv("LIGHTLLM_HOST_PREFIX_L2_RESTORE_HEADROOM_TOKENS", "16384") or "16384")
         )
-        advise_hugepage = os.getenv("LIGHTLLM_HOST_PREFIX_L2_HUGEPAGE", "1").strip() != "0"
+        advise_hugepage = os.getenv("LIGHTLLM_HOST_PREFIX_L2_HUGEPAGE", "0").strip() == "1"
+        spill_start_free_frac = float(
+            os.getenv("LIGHTLLM_HOST_PREFIX_L2_SPILL_START_FREE_FRAC", "0.25") or "0.25"
+        )
+        max_spills_per_step = int(os.getenv("LIGHTLLM_HOST_PREFIX_L2_MAX_SPILLS_PER_STEP", "1") or "1")
+        max_restores_per_step = int(os.getenv("LIGHTLLM_HOST_PREFIX_L2_MAX_RESTORES_PER_STEP", "1") or "1")
+        max_spill_scan_per_step = int(os.getenv("LIGHTLLM_HOST_PREFIX_L2_MAX_SPILL_SCAN_PER_STEP", "32") or "32")
         return cls(
             enabled=enabled,
             min_tokens=min_tokens,
@@ -120,6 +145,10 @@ class HostPrefixL2Config:
             spill_headroom_tokens=spill_headroom_tokens,
             restore_headroom_tokens=restore_headroom_tokens,
             advise_hugepage=advise_hugepage,
+            spill_start_free_frac=spill_start_free_frac,
+            max_spills_per_step=max_spills_per_step,
+            max_restores_per_step=max_restores_per_step,
+            max_spill_scan_per_step=max_spill_scan_per_step,
         )
 
 
@@ -285,6 +314,10 @@ class HostPrefixL2Store:
         # LRU index mapping (page_hash, prefix_end_tokens) -> slot_id (only ready or writing entries).
         self._index: "collections.OrderedDict[Tuple[int, int], int]" = collections.OrderedDict()
         self._lock = threading.Lock()
+        self._ready_count = 0
+
+    def has_ready_entries(self) -> bool:
+        return self._ready_count > 0
 
     def acquire_ring_slot(self) -> Optional[int]:
         with self._lock:
@@ -335,6 +368,8 @@ class HostPrefixL2Store:
             meta = self._slots[slot_id]
             meta.pin_count = max(0, meta.pin_count - 1)
             if success and meta.generation == generation and generation == self.generation:
+                if not meta.ready:
+                    self._ready_count += 1
                 meta.ready = True
                 if meta.key is not None and self._index.get(meta.key) == slot_id:
                     self._index.move_to_end(meta.key)
@@ -342,6 +377,8 @@ class HostPrefixL2Store:
                 # Failed or flushed while writing: unlink and return to free list when unpinned.
                 if meta.key is not None and self._index.get(meta.key) == slot_id:
                     del self._index[meta.key]
+                if meta.ready:
+                    self._ready_count = max(0, self._ready_count - 1)
                 meta.key = None
                 meta.ready = False
                 if meta.pin_count == 0:
@@ -385,6 +422,7 @@ class HostPrefixL2Store:
                 if meta.pin_count == 0:
                     self._free_slab_slots.append(slot_id)
             self._index.clear()
+            self._ready_count = 0
             return self.generation
 
     def _alloc_or_evict_slab_slot_locked(self) -> Optional[int]:
@@ -396,6 +434,8 @@ class HostPrefixL2Store:
             if meta.pin_count == 0:
                 del self._index[key]
                 meta.key = None
+                if meta.ready:
+                    self._ready_count = max(0, self._ready_count - 1)
                 meta.ready = False
                 return slot_id
         return None
@@ -440,7 +480,7 @@ class _InflightRestore:
     start_len: int
     target_end: int
     ancestor_node: Optional[object]
-    token_ids: torch.Tensor  # [0:target_end] int64 CPU (owned immutable copy)
+    token_ids: torch.Tensor  # [start_len:target_end] int64 CPU (owned immutable copy)
     pages: List[_RestorePageState]
     aborted: bool = False
 
@@ -473,6 +513,10 @@ class HostPrefixL2Manager:
                 "big pages appear disabled (sentinel linear_att_page_block_num)"
             )
         total_token_num = int(getattr(self.radix_cache, "total_token_num", 0) or 0)
+        if total_token_num <= 0:
+            raise ValueError("HostPrefixL2 requires positive radix capacity")
+        self._kv_capacity = total_token_num
+        self._big_capacity = int(big_cap)
         if total_token_num > 0 and self.big_page_tokens > total_token_num:
             raise ValueError(
                 f"HostPrefixL2 big_page_tokens ({self.big_page_tokens}) exceeds radix total_token_num ({total_token_num})"
@@ -488,6 +532,10 @@ class HostPrefixL2Manager:
         )
         self.layout = HostPrefixL2Layout.build(self.att_state_manager, page_tokens=self.big_page_tokens)
         self.store = HostPrefixL2Store(self.layout, self.config, use_cuda_pin=self.use_cuda)
+        if self.use_cuda:
+            index_shape = (self.store.ring_slots, self.big_page_tokens)
+            self._ring_idx_cpu = torch.empty(index_shape, device="cpu", dtype=torch.int64, pin_memory=True)
+            self._ring_idx_gpu = torch.empty(index_shape, device="cuda", dtype=torch.int64)
 
         self._d2h_stream = torch.cuda.Stream() if self.use_cuda else None
         self._h2d_stream = torch.cuda.Stream() if self.use_cuda else None
@@ -499,6 +547,7 @@ class HostPrefixL2Manager:
         self._inflight_spills: List[_InflightSpill] = []
         self._inflight_restores: List[_InflightRestore] = []
         self._waiting_req_ids: Dict[int, _InflightRestore] = {}
+        self._restore_scan_offset = 0
         self._timed_out_req_targets: Dict[int, int] = {}
         self._closed: bool = False
 
@@ -513,13 +562,18 @@ class HostPrefixL2Manager:
 
         logger.info(
             "HostPrefixL2Manager initialized: pages=%d page_bytes=%d (%.2f MiB/page, %.2f GiB slab) "
-            "ring_slots=%d min_tokens=%d",
+            "ring_slots=%d min_tokens=%d spill_start_free_frac=%.2f max_spills_per_step=%d "
+            "max_restores_per_step=%d advise_hugepage=%s",
             self.store.num_pages,
             self.layout.page_bytes,
             self.layout.page_bytes / (1024 * 1024),
             (self.store.num_pages * self.layout.page_bytes) / (1024**3),
             self.store.ring_slots,
             self.config.min_tokens,
+            self.config.spill_start_free_frac,
+            self.config.max_spills_per_step,
+            self.config.max_restores_per_step,
+            self.config.advise_hugepage,
         )
 
     @classmethod
@@ -532,9 +586,12 @@ class HostPrefixL2Manager:
             logger.info("HostPrefixL2 disabled: unsupported run_mode=%r", getattr(args, "run_mode", None))
             return None
         if getattr(backend, "dp_world_size", 1) != 1:
+            allow_cp = os.getenv("LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP", "0").strip() == "1"
             logger.warning(
-                "HostPrefixL2 disabled: v1 requires dp_world_size == 1 (got %s)",
+                "HostPrefixL2 disabled: requires dp_world_size == 1 (got %s%s; "
+                "multi-rank TP/CP needs cross-rank restore agreement and non-rank-0 write support)",
                 getattr(backend, "dp_world_size", None),
+                ", LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP=1 ignored fail-closed" if allow_cp else "",
             )
             return None
         if not getattr(backend, "is_hybrid_att_model", False) or backend.radix_cache is None:
@@ -595,7 +652,10 @@ class HostPrefixL2Manager:
         with self._op_lock:
             self.store.invalidate_all()
             # Drain in-flight spills so no pinned radix refs remain before radix flush_cache runs.
-            for sp in list(self._inflight_spills):
+            # Pop each spill as it completes draining so a mid-flush exception on a later spill can
+            # never cause an earlier spill's slab/ring slots to be released twice on retry.
+            while self._inflight_spills:
+                sp = self._inflight_spills[0]
                 if sp.d2h_event is not None:
                     sp.d2h_event.synchronize()
                     sp.d2h_event = None
@@ -612,15 +672,20 @@ class HostPrefixL2Manager:
                     except Exception:
                         pass
                     sp.cpu_future = None
-                self.store.finish_write_slot(sp.slab_slot, sp.generation, success=False)
-                self.store.release_ring_slot(sp.ring_slot)
-            self._inflight_spills.clear()
+                if sp.slab_slot >= 0:
+                    self.store.finish_write_slot(sp.slab_slot, sp.generation, success=False)
+                    sp.slab_slot = -1
+                if sp.ring_slot >= 0:
+                    self.store.release_ring_slot(sp.ring_slot)
+                    sp.ring_slot = -1
+                self._inflight_spills.pop(0)
 
             # Drain and free all detached restore resources.
-            for tx in list(self._inflight_restores):
+            while self._inflight_restores:
+                tx = self._inflight_restores[0]
                 tx.aborted = True
                 self._drain_and_abort_restore(tx)
-            self._inflight_restores.clear()
+                self._inflight_restores.pop(0)
             self._waiting_req_ids.clear()
             self._timed_out_req_targets.clear()
 
@@ -687,12 +752,23 @@ class HostPrefixL2Manager:
 
     def maybe_start_restores(self, ready_reqs: list, g_infer_context, leased_req_indices=frozenset()) -> int:
         """Length-gated (>=32K) O(pages) L2 probe & detached restore kickoff for eligible unstarted reqs."""
+        if (not self.store.has_ready_entries() and not self._inflight_restores) or not ready_reqs:
+            return 0
         with self._op_lock:
             if self._closed:
                 return 0
             min_tokens = self.config.min_tokens
             started = 0
-            for req in ready_reqs:
+            probes = 0
+            max_probes = 32
+            count = len(ready_reqs)
+            max_total_scan = min(count, 512)
+            offset = self._restore_scan_offset % count
+            last_idx = offset
+            for step in range(max_total_scan):
+                idx = (offset + step) % count
+                last_idx = (idx + 1) % count
+                req = ready_reqs[idx]
                 # Fast length gate BEFORE any hash materialization, locks, or tree walks.
                 if req.shm_req.input_len < min_tokens:
                     continue
@@ -700,8 +776,17 @@ class HostPrefixL2Manager:
                     continue
                 if not self._is_restore_eligible(req, leased_req_indices):
                     continue
-                if self._try_start_restore_for_req(req, g_infer_context):
+                allow_launch = (
+                    started < self.config.max_restores_per_step and len(self._inflight_restores) < self.store.ring_slots
+                )
+                if not allow_launch and not self._inflight_restores:
+                    break
+                probes += 1
+                if self._try_start_restore_for_req(req, g_infer_context, allow_launch):
                     started += 1
+                if probes >= max_probes:
+                    break
+            self._restore_scan_offset = last_idx
             # Kick pipeline stages immediately so CPU copy starts without waiting another step.
             if started > 0:
                 self._advance_restore_pipelines()
@@ -750,7 +835,7 @@ class HostPrefixL2Manager:
             return False
         return True
 
-    def _try_start_restore_for_req(self, req, g_infer_context) -> bool:
+    def _try_start_restore_for_req(self, req, g_infer_context, allow_launch: bool = True) -> bool:
         start_len = req.cur_kv_len
         hybrid_cache_len = req.hybrid_cache_len or 0
         max_len = min(req.shm_req.input_len - 1, hybrid_cache_len) // self.big_page_tokens * self.big_page_tokens
@@ -823,6 +908,8 @@ class HostPrefixL2Manager:
                 self._waiting_req_ids[req.req_id] = existing_tx
                 return False
 
+        if not allow_launch:
+            return False
         big_alloc = self.att_state_manager.bounded_att_big_page_allocator
         if big_alloc is None:
             return False
@@ -886,7 +973,7 @@ class HostPrefixL2Manager:
                 ancestor_pinned = True
 
             # Own immutable copy of token_ids so request abort/slot reuse cannot corrupt tx.
-            token_ids = torch.tensor(req.shm_req.shm_prompt_ids.arr[0:target_end], dtype=torch.int64, device="cpu").clone()
+            token_ids = torch.tensor(req.shm_req.shm_prompt_ids.arr[start_len:target_end], dtype=torch.int64, device="cpu")
 
             pages: List[_RestorePageState] = []
             for idx, ((key, slot_id, _gen), big_slot) in enumerate(zip(pinned, big_slots)):
@@ -940,7 +1027,7 @@ class HostPrefixL2Manager:
     def _copy_slab_to_ring(self, slab_slot: int, ring_slot: int) -> None:
         # Worker thread touches ONLY our exclusively owned staging ring slot (never big_pages_pool,
         # which may still be read/written asynchronously by prior CUDA kernels until fenced!).
-        self.store.ring_buffer[ring_slot].copy_(self.store.slab[slab_slot])
+        _copy_cpu_tensor(self.store.ring_buffer[ring_slot], self.store.slab[slab_slot])
 
     def _copy_ring_bounded_to_pool(self, ring_slot: int, big_page_slot: int) -> None:
         # Called strictly on the scheduler thread AFTER _h2d_stream has fenced cur_stream & overlap_stream
@@ -948,7 +1035,7 @@ class HostPrefixL2Manager:
         src = self.store.ring_buffer[ring_slot]
         for spec in self.layout.bounded_specs:
             view = src[spec.byte_start : spec.byte_end].view(spec.dtype).view(spec.shape)
-            spec.state.big_pages_pool.buffer[big_page_slot].copy_(view)
+            _copy_cpu_tensor(spec.state.big_pages_pool.buffer[big_page_slot], view)
 
     def _suppress_waiters_after_failure(self, tx: _InflightRestore) -> None:
         """Suppress failed restore targets for all waiters so repeated errors never starve prefill."""
@@ -1039,7 +1126,9 @@ class HostPrefixL2Manager:
                     page.h2d_event = None
                     page.cuda_submitted = False
                 elif page.cuda_submitted and self.use_cuda and self._h2d_stream is not None:
-                    self._h2d_stream.synchronize()
+                    if not self._h2d_stream.query():
+                        still_busy = True
+                        continue
                     page.cuda_submitted = False
                 if page.ring_slot is not None:
                     self.store.release_ring_slot(page.ring_slot)
@@ -1095,7 +1184,8 @@ class HostPrefixL2Manager:
                 elif page.stage == "h2d_copy":
                     if page.h2d_event is None or page.h2d_event.query():
                         if page.h2d_event is None and page.cuda_submitted and self.use_cuda and self._h2d_stream is not None:
-                            self._h2d_stream.synchronize()
+                            if not self._h2d_stream.query():
+                                continue
                         page.cuda_submitted = False
                         try:
                             if page.ring_slot is not None:
@@ -1137,6 +1227,18 @@ class HostPrefixL2Manager:
             self._advance_restore_pipelines()
         return committed_tokens
 
+    def _stage_indices(self, slot: int, indices: torch.Tensor) -> torch.Tensor:
+        if indices.device.type != "cpu" or indices.shape != (self.big_page_tokens,):
+            raise ValueError("L2 transfer requires one full CPU index page")
+        pinned = self._ring_idx_cpu[slot]
+        if indices.dtype == pinned.dtype:
+            _copy_cpu_tensor(pinned, indices)
+        else:
+            pinned.copy_(indices)
+        device_indices = self._ring_idx_gpu[slot]
+        device_indices.copy_(pinned, non_blocking=True)
+        return device_indices
+
     def _submit_restore_page_h2d(self, page: _RestorePageState, overlap_stream) -> bool:
         if self.use_cuda and self._h2d_stream is not None:
             cur_stream = torch.cuda.current_stream()
@@ -1145,8 +1247,8 @@ class HostPrefixL2Manager:
                     self._h2d_stream.wait_stream(cur_stream)
                     if overlap_stream is not None and overlap_stream != cur_stream:
                         self._h2d_stream.wait_stream(overlap_stream)
-                    tok_idx = page.kv_mems_cpu.to(device="cuda", non_blocking=True)
                     page.cuda_submitted = True
+                    tok_idx = self._stage_indices(page.ring_slot, page.kv_mems_cpu)
                     for state, layout in self.layout.full_layouts:
                         state.read_from_cpu(
                             cpu_page_buffers=self.store.ring_buffer,
@@ -1162,20 +1264,15 @@ class HostPrefixL2Manager:
             except Exception as exc:
                 logger.warning("HostPrefixL2 restore H2D submit failed: %s", exc)
                 if page.cuda_submitted:
-                    # Record fence on partial GPU submission (falling back to stream sync if event.record fails!).
+                    # Keep ownership until the event or transfer stream reports completion.
                     try:
                         ev = torch.cuda.Event()
                         ev.record(self._h2d_stream)
                         page.h2d_event = ev
                         page.stage = "h2d_copy"
                     except Exception:
-                        self._h2d_stream.synchronize()
-                        page.cuda_submitted = False
                         page.h2d_event = None
-                        if page.ring_slot is not None:
-                            self.store.release_ring_slot(page.ring_slot)
-                            page.ring_slot = None
-                        page.stage = "aborted"
+                        page.stage = "h2d_copy"
                 else:
                     if page.ring_slot is not None:
                         self.store.release_ring_slot(page.ring_slot)
@@ -1228,7 +1325,7 @@ class HostPrefixL2Manager:
                     overlap_stream.wait_stream(self._h2d_stream)
 
             for idx, page in enumerate(tx.pages):
-                p_start = tx.start_len + idx * self.big_page_tokens
+                p_start = idx * self.big_page_tokens
                 p_end = p_start + self.big_page_tokens
                 page_key = tx.token_ids[p_start:p_end]
                 page_mems = page.kv_mems_cpu
@@ -1316,7 +1413,7 @@ class HostPrefixL2Manager:
     # ------------------------------------------------------------------
 
     def _copy_ring_to_slab(self, ring_slot: int, slab_slot: int) -> None:
-        self.store.slab[slab_slot].copy_(self.store.ring_buffer[ring_slot])
+        _copy_cpu_tensor(self.store.slab[slab_slot], self.store.ring_buffer[ring_slot])
 
     def _poll_spills(self) -> None:
         if not self._inflight_spills:
@@ -1331,7 +1428,9 @@ class HostPrefixL2Manager:
                     sp.d2h_event = None
                     sp.cuda_submitted = False
                 elif sp.cuda_submitted and self.use_cuda and self._d2h_stream is not None:
-                    self._d2h_stream.synchronize()
+                    if not self._d2h_stream.query():
+                        remaining.append(sp)
+                        continue
                     sp.cuda_submitted = False
                 if sp.failed:
                     self.radix_cache.dec_node_ref_counter(sp.node)
@@ -1351,7 +1450,7 @@ class HostPrefixL2Manager:
                             .view(spec.dtype)
                             .view(spec.shape)
                         )
-                        dst.copy_(src)
+                        _copy_cpu_tensor(dst, src)
                     bounded_ok = True
                 except Exception as exc:
                     logger.warning("HostPrefixL2 spill bounded copy failed: %s", exc)
@@ -1440,9 +1539,18 @@ class HostPrefixL2Manager:
         queue = getattr(self.radix_cache, "_l2_spill_candidates", None)
         if not queue:
             return
+        free_frac = min(
+            self.att_state_manager.full_att_allocator.can_use_mem_size / self._kv_capacity,
+            self.att_state_manager.bounded_att_big_page_allocator.free_count / self._big_capacity,
+        )
+        if free_frac > self.config.spill_start_free_frac:
+            return
         overlap_stream = g_infer_context.get_overlap_stream() if self.use_cuda else None
         # Bounded launches per step to avoid monopolizing staging slots.
-        while queue and self.store.free_ring_slot_count > 0:
+        launches = 0
+        for _ in range(self.config.max_spill_scan_per_step):
+            if not queue or launches >= self.config.max_spills_per_step or not self.store.free_ring_slot_count:
+                break
             node = queue.popleft()
             if node is not None:
                 node._l2_pending = False
@@ -1491,6 +1599,7 @@ class HostPrefixL2Manager:
                 newly_pinned_tokens=newly_pinned,
             )
             self._inflight_spills.append(sp)
+            launches += 1
 
             try:
                 if self.use_cuda and self._d2h_stream is not None:
@@ -1499,8 +1608,8 @@ class HostPrefixL2Manager:
                         self._d2h_stream.wait_stream(cur_stream)
                         if overlap_stream is not None and overlap_stream != cur_stream:
                             self._d2h_stream.wait_stream(overlap_stream)
-                        tok_idx = node.token_mem_index_value.to(device="cuda", non_blocking=True)
                         sp.cuda_submitted = True
+                        tok_idx = self._stage_indices(ring_slot, node.token_mem_index_value)
                         for state, layout in self.layout.full_layouts:
                             state.write_to_cpu(
                                 token_indices=tok_idx,
@@ -1524,16 +1633,15 @@ class HostPrefixL2Manager:
                 sp.failed = True
                 fenced_async = False
                 if sp.cuda_submitted and self._d2h_stream is not None:
-                    # Fence partial GPU submission (falling back to stream sync if event.record fails!).
+                    # Keep ownership until the event or transfer stream reports completion.
                     try:
                         d2h_event = torch.cuda.Event()
                         d2h_event.record(self._d2h_stream)
                         sp.d2h_event = d2h_event
                         fenced_async = True
                     except Exception:
-                        self._d2h_stream.synchronize()
-                        sp.cuda_submitted = False
                         sp.d2h_event = None
+                        fenced_async = True
                 if not fenced_async:
                     self._inflight_spills.pop()
                     self.radix_cache.dec_node_ref_counter(node)
@@ -1541,5 +1649,3 @@ class HostPrefixL2Manager:
                     self.store.finish_write_slot(slab_slot, gen, success=False)
                     self.store.release_ring_slot(ring_slot)
                     self.spills_dropped += 1
-            # At most 1 new spill launch per scheduler step so staging ring stays responsive for restores.
-            break

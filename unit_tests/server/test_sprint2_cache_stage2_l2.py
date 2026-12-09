@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import threading
 from types import SimpleNamespace
@@ -33,6 +33,7 @@ from lightllm.common.kv_cache.host_prefix_l2 import (
     HostPrefixL2Layout,
     HostPrefixL2Manager,
     HostPrefixL2Store,
+    _copy_cpu_tensor,
 )
 from lightllm.server.multi_level_kv_cache import CacheTier
 from lightllm.server.router.dynamic_prompt.hybrid_att_radix_cache import HybridAttPagedRadixCache
@@ -425,6 +426,7 @@ def _make_harness(
         spill_headroom_tokens=big_page_tokens,
         restore_headroom_tokens=big_page_tokens,
         advise_hugepage=False,
+        spill_start_free_frac=1.0,
     )
     l2 = HostPrefixL2Manager.maybe_create(backend, config=cfg)
     assert l2 is not None
@@ -545,7 +547,263 @@ def _insert_filled_pages(
 # ---------------------------------------------------------------------------
 
 
-def test_layout_build_and_fail_closed_guards():
+def test_l2_pressure_configuration(monkeypatch):
+    monkeypatch.setenv("LIGHTLLM_ENABLE_HOST_PREFIX_L2", "1")
+    for suffix in (
+        "HUGEPAGE",
+        "SPILL_START_FREE_FRAC",
+        "MAX_SPILLS_PER_STEP",
+        "MAX_RESTORES_PER_STEP",
+        "MAX_SPILL_SCAN_PER_STEP",
+    ):
+        monkeypatch.delenv(f"LIGHTLLM_HOST_PREFIX_L2_{suffix}", raising=False)
+    cfg = HostPrefixL2Config.from_env()
+    assert (cfg.advise_hugepage, cfg.spill_start_free_frac) == (False, 0.25)
+    assert (cfg.max_spills_per_step, cfg.max_restores_per_step, cfg.max_spill_scan_per_step) == (1, 1, 32)
+    # Empty strings fall back cleanly to defaults.
+    for suffix in ("SPILL_START_FREE_FRAC", "MAX_SPILLS_PER_STEP", "MAX_RESTORES_PER_STEP", "MAX_SPILL_SCAN_PER_STEP"):
+        monkeypatch.setenv(f"LIGHTLLM_HOST_PREFIX_L2_{suffix}", "")
+    cfg_empty = HostPrefixL2Config.from_env()
+    assert (cfg_empty.spill_start_free_frac, cfg_empty.max_spills_per_step, cfg_empty.max_restores_per_step) == (
+        0.25,
+        1,
+        1,
+    )
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_HUGEPAGE", "1")
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_MAX_SPILLS_PER_STEP", "3")
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_MAX_RESTORES_PER_STEP", "2")
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_MAX_SPILL_SCAN_PER_STEP", "16")
+    cfg = HostPrefixL2Config.from_env()
+    assert (cfg.advise_hugepage, cfg.max_spills_per_step, cfg.max_restores_per_step, cfg.max_spill_scan_per_step) == (
+        True,
+        3,
+        2,
+        16,
+    )
+    for invalid in ("nan", "-0.01", "1.01"):
+        monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_SPILL_START_FREE_FRAC", invalid)
+        with pytest.raises(ValueError, match="spill_start_free_frac"):
+            HostPrefixL2Config.from_env()
+
+
+def test_l2_copy_handles_overlap_strides_and_size_mismatch():
+    values = torch.arange(8)
+    _copy_cpu_tensor(values[1:], values[:-1])
+    assert values.tolist() == [0, 0, 1, 2, 3, 4, 5, 6]
+    _copy_cpu_tensor(values[::2], torch.tensor([4, 3, 2, 1]))
+    assert values.tolist() == [4, 0, 3, 2, 2, 4, 1, 6]
+    with pytest.raises(ValueError):
+        _copy_cpu_tensor(values[1:], values)
+
+
+def test_l2_ready_hint_tracks_pin_evict_flush_and_failed_write():
+    cfg = HostPrefixL2Config(max_pages_override=1)
+    store = HostPrefixL2Store(HostPrefixL2Layout(2, 16, (), ()), cfg, use_cuda_pin=False)
+    slot, gen = store.reserve_write_slot((1, 2))
+    assert not store.has_ready_entries()
+    store.finish_write_slot(slot, gen, True)
+    assert store.has_ready_entries()
+    assert store.lookup_and_pin_prefix([(1, 2)])
+    assert store.reserve_write_slot((2, 4)) is None
+    store.unpin_read_slot(slot)
+    slot, gen = store.reserve_write_slot((2, 4))
+    assert not store.has_ready_entries()
+    store.invalidate_all()
+    store.finish_write_slot(slot, gen, True)
+    assert not store.has_ready_entries()
+    slot, gen = store.reserve_write_slot((3, 6))
+    store.finish_write_slot(slot, gen, False)
+    assert not store.has_ready_entries()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA spill scheduling")
+@pytest.mark.parametrize("pressure", ["kv", "big"])
+def test_pressure_gate_stale_scan_and_slot_staging(pressure, monkeypatch):
+    h = _make_harness(device="cuda")
+    try:
+        h.l2.config = replace(h.l2.config, spill_start_free_frac=0.25)
+        _insert_filled_pages(h, num_big_pages=2, seed=718)
+        queue = h.radix._l2_spill_candidates
+        with monkeypatch.context() as patch:
+            patch.setattr(h.ctx, "get_overlap_stream", lambda: pytest.fail("idle poll touched CUDA"))
+            patch.setattr(h.l2.store, "_lock", None)
+            assert h.l2.poll_transfers(h.ctx) == 0
+            patch.setattr(h.l2, "_op_lock", None)
+            assert h.l2.maybe_start_restores([object()], h.ctx) == 0
+        assert len(queue) == 2 and all(node._l2_pending for node in queue)
+        if pressure == "kv":
+            h.att_mgr.full_att_allocator.alloc(10 * h.big_page_tokens)
+        else:
+            h.att_mgr.bounded_att_big_page_allocator.alloc(10)
+        queue.extendleft([None] * 32)
+        h.l2.poll_transfers(h.ctx)
+        assert len(queue) == 2 and not h.l2._inflight_spills
+        h.l2.poll_transfers(h.ctx)
+        assert len(queue) == len(h.l2._inflight_spills) == 1
+        assert h.l2._ring_idx_cpu.is_pinned()
+        _poll_until_idle(h.l2, h.ctx)
+        assert h.l2.spills_completed == 2
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA detached restores")
+def test_step_limits_for_independent_spills_and_restores():
+    h = _make_harness(device="cuda")
+    try:
+        h.l2.config = replace(h.l2.config, min_tokens=512, max_spills_per_step=2)
+        records = [_insert_filled_pages(h, num_big_pages=1, seed=seed) for seed in (101, 202, 303)]
+        h.l2.poll_transfers(h.ctx)
+        assert len(h.l2._inflight_spills) == 2 and len(h.radix._l2_spill_candidates) == 1
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+        requests = [
+            _FakeReq(index, rec.token_ids + [0], rec.hashes, hash_page_size=h.hash_page_size,
+                     big_page_num=h.big_page_num, radix_cache=h.radix)
+            for index, rec in enumerate(records, 1)
+        ]
+        h.ctx.requests_mapping = {req.req_id: req for req in requests}
+        assert h.l2.maybe_start_restores(requests, h.ctx) == 1
+        assert len(h.l2._inflight_restores) == 1
+        assert h.l2.maybe_start_restores(requests, h.ctx) == 1
+        assert _poll_until_idle(h.l2, h.ctx) == 2 * h.big_page_tokens
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA async index staging")
+def test_64k_index_upload_returns_while_overlap_stream_is_busy():
+    h = _make_harness(device="cuda", hash_page_size=128, big_page_num=64, token_capacity=8192, big_page_capacity=1)
+    try:
+        source = torch.arange(8192, dtype=torch.int64, device="cpu")
+        overlap = h.ctx.get_overlap_stream()
+        for slot, stream in enumerate((h.l2._h2d_stream, h.l2._d2h_stream)):
+            with torch.cuda.stream(stream):
+                h.l2._stage_indices(slot, source)
+            stream.synchronize()
+            with torch.cuda.stream(overlap):
+                torch.cuda._sleep(400_000_000)
+                pending = overlap.record_event()
+            with torch.cuda.stream(stream):
+                stream.wait_event(pending)
+                indices = h.l2._stage_indices(slot, source)
+            assert not pending.query()
+            assert indices.data_ptr() == h.l2._ring_idx_gpu[slot].data_ptr()
+            stream.synchronize()
+            assert torch.equal(indices.cpu(), source)
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_scheduler_latency_sub_half_ms_during_active_16mib_background_slab_memcpy():
+    """Prove scheduler-thread poll/probe stays <0.5ms while worker runs active 16 MiB slab memcpy."""
+    h = _make_harness(device="cuda")
+    stop_ev = threading.Event()
+    try:
+        # Allocate real 16 MiB (763B big-page scale) slab & staging tensors on CPU.
+        page_bytes = 16 * 1024 * 1024
+        big_src = torch.randint(0, 256, (page_bytes,), dtype=torch.uint8)
+        big_dst = torch.empty((page_bytes,), dtype=torch.uint8)
+
+        started_ev = threading.Event()
+        copies_done = [0]
+
+        def _active_slab_memcpy_worker() -> None:
+            started_ev.set()
+            while not stop_ev.is_set():
+                _copy_cpu_tensor(big_dst, big_src)
+                copies_done[0] += 1
+
+        # Attach a real inflight spill waiting on this background worker future so poll_transfers()
+        # exercises the active _poll_spills() path concurrently with 16 MiB memcpy!
+        ring_slot = h.l2.store.acquire_ring_slot()
+        assert ring_slot is not None
+        reserved = h.l2.store.reserve_write_slot((777777, h.big_page_tokens))
+        assert reserved is not None
+        slab_slot, gen = reserved
+        from lightllm.common.kv_cache.host_prefix_l2 import _InflightSpill
+
+        fut = h.l2._executor.submit(_active_slab_memcpy_worker)
+        assert started_ev.wait(timeout=2.0)
+        # Wait until at least 2 real 16 MiB copies have completed so we know memcpy is hot.
+        deadline = time.monotonic() + 2.0
+        while copies_done[0] < 2 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert copies_done[0] >= 2
+
+        sp = _InflightSpill(
+            node=h.radix.root_node,
+            key=(777777, h.big_page_tokens),
+            slab_slot=slab_slot,
+            ring_slot=ring_slot,
+            generation=gen,
+            d2h_event=None,
+            cpu_future=fut,
+            hbm_ref_released=True,
+        )
+        h.l2._inflight_spills.append(sp)
+
+        # Warm up 1 poll, then measure 20 consecutive scheduler polls while 16 MiB memcpy runs continuously.
+        h.l2.poll_transfers(h.ctx)
+        h.l2.maybe_start_restores([], h.ctx)
+        latencies_ms: List[float] = []
+        for _ in range(20):
+            t0 = time.perf_counter()
+            h.l2.poll_transfers(h.ctx)
+            h.l2.maybe_start_restores([], h.ctx)
+            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        stop_ev.set()
+        _poll_until_idle(h.l2, h.ctx)
+        assert torch.equal(big_dst, big_src)
+        assert max(latencies_ms) < 0.5, f"Scheduler poll latency exceeded 0.5ms during 16MiB memcpy: {latencies_ms}"
+    finally:
+        stop_ev.set()
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_short_requests_do_not_hide_long_request_from_l2_restore():
+    """A burst of >32 short (<min_tokens) requests must never mask an eligible >=min_tokens L2 hit."""
+    h = _make_harness(device="cuda")
+    try:
+        rec = _insert_filled_pages(h, num_big_pages=4, seed=719, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        assert h.l2.spills_completed == 4
+        h.radix.clear_tree_nodes()
+
+        short_reqs = [
+            _FakeReq(
+                req_id=2000 + i,
+                token_ids=[i] * (h.big_page_tokens + 1),
+                block_hashs=_make_hashes(2000 + i, h.big_page_num),
+                hash_page_size=h.hash_page_size,
+                big_page_num=h.big_page_num,
+                radix_cache=h.radix,
+            )
+            for i in range(50)
+        ]
+        long_req = _FakeReq(
+            req_id=3000,
+            token_ids=rec.token_ids + [99],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        all_reqs = short_reqs + [long_req]
+        h.ctx.requests_mapping = {r.req_id: r for r in all_reqs}
+
+        assert h.l2.maybe_start_restores(all_reqs, h.ctx) == 1
+        assert h.l2.is_req_waiting_restore(3000, time.monotonic())
+        assert _poll_until_idle(h.l2, h.ctx) == 4 * h.big_page_tokens
+        h.radix.clear_tree_nodes()
+    finally:
+        h.l2.close()
+
+
+def test_layout_build_and_fail_closed_guards(monkeypatch):
     h = _make_harness(device="cpu", include_nonzero_compressor=True)
     try:
         # Layout succeeded with C1 + C2 + SWA + zero-byte WindowCompressor + nonzero WindowCompressor
@@ -562,6 +820,7 @@ def test_layout_build_and_fail_closed_guards():
         assert HostPrefixL2Manager.maybe_create(h.backend, config=cfg_on) is None
         h.backend.args.run_mode = "prefill"
         # TP > 1 (dp_world_size > 1) unsupported in v1
+        monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_ALLOW_CP", "1")
         h.backend.dp_world_size = 2
         assert HostPrefixL2Manager.maybe_create(h.backend, config=cfg_on) is None
         h.backend.dp_world_size = 1
@@ -824,6 +1083,7 @@ def test_ring_saturation_pinned_slab_protection_and_concurrent_dedup():
         spill_headroom_tokens=512,
         restore_headroom_tokens=512,
         advise_hugepage=False,
+        spill_start_free_frac=1.0,
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -920,6 +1180,7 @@ def test_spill_headroom_drop_abort_drain_and_flush_cache():
         spill_headroom_tokens=4096,  # High headroom to trigger drop when memory is tight!
         restore_headroom_tokens=512,
         advise_hugepage=False,
+        spill_start_free_frac=1.0,
     )
     h = _make_harness(device="cuda", token_capacity=6144, big_page_capacity=12, config=cfg)
     try:
@@ -1120,6 +1381,7 @@ def test_l2_eligibility_gate_and_restore_timeout_fallback():
         spill_headroom_tokens=512,
         restore_headroom_tokens=512,
         advise_hugepage=False,
+        spill_start_free_frac=1.0,
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -1221,6 +1483,7 @@ def test_codex_warm_full_hbm_eviction_and_l2_refill_after_lru_evict():
         spill_headroom_tokens=0,
         restore_headroom_tokens=0,
         advise_hugepage=False,
+        spill_start_free_frac=1.0,
     )
     # Exact 8-page HBM (4096 tokens, 8 big slots) so 2x4-page prefixes fill HBM 100% (0 free KV & 0 free big slots)!
     h = _make_harness(device="cuda", token_capacity=4096, big_page_capacity=8, config=cfg)
@@ -1315,6 +1578,7 @@ def test_codex_error_unwinding_mid_commit_and_global_spill_pin_cap(monkeypatch):
         spill_headroom_tokens=512,
         restore_headroom_tokens=512,
         advise_hugepage=False,
+        spill_start_free_frac=1.0,
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -1376,6 +1640,7 @@ def test_codex_error_unwinding_mid_commit_and_global_spill_pin_cap(monkeypatch):
             spill_headroom_tokens=512,
             restore_headroom_tokens=512,
             advise_hugepage=False,
+            spill_start_free_frac=1.0,
         )
         rec_ok = _insert_filled_pages(h, num_big_pages=4, seed=905, l2_eligible=True, fragmented=False)
         _poll_until_idle(h.l2, h.ctx)
@@ -1535,6 +1800,7 @@ def test_codex_reaudit_five_p1_regressions(monkeypatch):
         spill_headroom_tokens=0,
         restore_headroom_tokens=0,
         advise_hugepage=False,
+        spill_start_free_frac=1.0,
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -1578,6 +1844,7 @@ def test_codex_reaudit_five_p1_regressions(monkeypatch):
             spill_headroom_tokens=0,
             restore_headroom_tokens=0,
             advise_hugepage=False,
+            spill_start_free_frac=1.0,
         )
         rec = _insert_filled_pages(h, num_big_pages=4, seed=963, l2_eligible=True, fragmented=False)
         _poll_until_idle(h.l2, h.ctx)
@@ -1721,10 +1988,11 @@ def test_verifier74_six_safety_regressions(monkeypatch):
         spill_headroom_tokens=0,
         restore_headroom_tokens=0,
         advise_hugepage=False,
+        spill_start_free_frac=1.0,
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
-        # #4: CUDA Event.record() raising during spill D2H falls back to stream.synchronize() with zero leaks!
+        # #4: CUDA Event.record() raising during spill D2H falls back to stream polling with zero leaks!
         rec_e = _insert_filled_pages(h, num_big_pages=1, seed=1001, l2_eligible=True, fragmented=False)
         orig_event_cls = torch.cuda.Event
 
@@ -1746,7 +2014,7 @@ def test_verifier74_six_safety_regressions(monkeypatch):
         assert h.l2.spills_completed == 4
         h.radix.clear_tree_nodes()
 
-        # #4 (restore): Event.record() raising during H2D falls back to stream.synchronize() with zero leaks!
+        # #4 (restore): Event.record() raising during H2D falls back to stream polling with zero leaks!
         req_ev = _FakeReq(
             req_id=1010,
             token_ids=rec.token_ids + [1],
