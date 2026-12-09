@@ -100,6 +100,7 @@ _STAT_GENERATION = 3
 _STAT_CAPACITY = 4
 _STAT_LEADER_PID = 5
 _STAT_BIG_PAGE_TOKENS = 6
+_STAT_INCARNATION = 7
 
 _SLOT_EMPTY = 0
 _SLOT_WRITING = 1
@@ -651,6 +652,29 @@ class NodeSharedL2StatusReader:
                 or self._pid_check_interval_s == 0.0
                 or (now - self._last_pid_check) >= self._pid_check_interval_s
             ):
+                # R2-06: re-stat beacon path on pid_check_interval_s so overlapping worker restarts
+                # or clean unlinks immediately switch to the new incarnation (or fail closed).
+                try:
+                    cur_st = os.stat(self._path)
+                    cur_inode: Optional[Tuple[int, int]] = (int(cur_st.st_dev), int(cur_st.st_ino))
+                except OSError:
+                    cur_inode = None
+                if cur_inode is None:
+                    self._detach_locked()
+                    return None
+                if self._inode is not None and cur_inode != self._inode:
+                    self._detach_locked()
+                    self._last_open_attempt = 0.0
+                    if not self._try_attach_locked(now):
+                        return None
+                    arr = self._arr
+                    if arr is None or int(arr[_STAT_MAGIC]) != _STATUS_BEACON_MAGIC or int(arr[_STAT_ACTIVE]) != 1:
+                        self._detach_locked()
+                        return None
+                    leader_pid = int(arr[_STAT_LEADER_PID])
+                    if leader_pid <= 0:
+                        self._detach_locked()
+                        return None
                 self._last_pid_val = leader_pid
                 self._last_pid_check = now
                 self._last_pid_alive = _is_pid_alive(leader_pid)
@@ -663,6 +687,7 @@ class NodeSharedL2StatusReader:
                 "generation": int(arr[_STAT_GENERATION]),
                 "capacity": int(arr[_STAT_CAPACITY]),
                 "big_page_tokens": int(arr[_STAT_BIG_PAGE_TOKENS]),
+                "incarnation": int(arr[_STAT_INCARNATION]),
             }
 
     def has_ready_pages(self) -> bool:
@@ -1263,22 +1288,24 @@ class _NodeSharedL2Index:
                 return False
             return int(self._slot_generation[s]) == int(self._header[_HDR_GENERATION])
 
-    def contains_or_touch_key_ex(self, key: Tuple[int, int]) -> Tuple[bool, bool]:
-        """Spill deduplication check returning ``(present, is_foreign)``.
+    def contains_or_touch_key_ex(self, key: Tuple[int, int]) -> Tuple[bool, bool, bool, int, int]:
+        """Spill deduplication check returning ``(present, is_foreign, is_ready, gen, evict_total)``.
 
-        If key is READY (touches recency) or WRITING by a live rank, returns ``(True, is_foreign)``
-        and records separate foreign vs same-rank dedup telemetry.
+        If key is READY (touches recency) or WRITING by a live rank, returns ``(True, ...)``
+        with ``(gen, evict_total)`` sampled atomically under ``flock`` (R2-07) and records
+        separate foreign vs same-rank dedup telemetry.
         """
         if self._closed or self._header is None:
-            return False, False
+            return False, False, False, 0, 0
         h_lo, h_hi, pe = _key_to_u64_triple(key)
         with self._locked(mutating=True):
             s = self._ht_find_locked(h_lo, h_hi, pe)
             if s < 0:
-                return False, False
+                return False, False, False, 0, 0
             gen = int(self._header[_HDR_GENERATION])
             if int(self._slot_generation[s]) != gen:
-                return False, False
+                return False, False, False, 0, 0
+            evict_total = int(self._header[_HDR_EVICTIONS_TOTAL])
             st = int(self._slot_state[s])
             if st == _SLOT_READY:
                 owner = int(self._slot_owner_rank[s])
@@ -1289,33 +1316,32 @@ class _NodeSharedL2Index:
                     self._header[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL] += 1
                 else:
                     self._header[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL] += 1
-                return True, is_foreign
+                return True, is_foreign, True, gen, evict_total
             if st == _SLOT_WRITING:
                 writer = int(self._slot_writer_rank[s])
                 if self._reclaim_rank_if_dead_locked(writer):
-                    return False, False
+                    return False, False, False, 0, 0
                 is_foreign = writer >= 0 and writer != self.rank
                 self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
                 if is_foreign:
                     self._header[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL] += 1
                 else:
                     self._header[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL] += 1
-                return True, is_foreign
-            return False, False
+                return True, is_foreign, False, gen, evict_total
+            return False, False, False, 0, 0
 
     def contains_or_touch_key(self, key: Tuple[int, int]) -> bool:
-        present, _is_foreign = self.contains_or_touch_key_ex(key)
+        present, _is_foreign, _is_ready, _gen, _evict = self.contains_or_touch_key_ex(key)
         return present
 
-    def reserve_write_slot_ex(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool]:
+    def reserve_write_slot_info(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool, bool, bool, int]:
         """Atomically reserve & pin a slab slot for writing ``key``.
 
-        Returns ``(slot_id, generation, is_dedup)``.
-        When another rank already stored/is writing ``key``, returns ``(None, 0, True)``.
-        When all slots are pinned/writing by live ranks, returns ``(None, 0, False)``.
+        Returns ``(slot_id, generation, is_dedup, is_foreign, is_ready, evict_total)``
+        sampled under ``flock`` (R2-07).
         """
         if self._closed or self._header is None:
-            return None, 0, False
+            return None, 0, False, False, False, 0
         h_lo, h_hi, pe = _key_to_u64_triple(key)
         with self._locked(mutating=True):
             gen = int(self._header[_HDR_GENERATION])
@@ -1325,20 +1351,24 @@ class _NodeSharedL2Index:
                 if st == _SLOT_WRITING and self._reclaim_rank_if_dead_locked(int(self._slot_writer_rank[existing])):
                     existing = -1
                 else:
-                    owner = int(self._slot_owner_rank[existing])
-                    is_foreign = owner >= 0 and owner != self.rank
-                    if st == _SLOT_READY:
+                    evict_total = int(self._header[_HDR_EVICTIONS_TOTAL])
+                    is_ready = st == _SLOT_READY
+                    if is_ready:
+                        owner = int(self._slot_owner_rank[existing])
                         self._lru_move_to_tail_locked(existing)
+                    else:
+                        owner = int(self._slot_writer_rank[existing])
+                    is_foreign = owner >= 0 and owner != self.rank
                     self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
                     if is_foreign:
                         self._header[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL] += 1
                     else:
                         self._header[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL] += 1
-                    return None, 0, True
+                    return None, gen, True, is_foreign, is_ready, evict_total
 
             s = self._alloc_or_evict_slot_locked()
             if s < 0:
-                return None, 0, False
+                return None, 0, False, False, False, 0
 
             self._slot_hash_lo[s] = h_lo
             self._slot_hash_hi[s] = h_hi
@@ -1350,16 +1380,28 @@ class _NodeSharedL2Index:
             self._slot_writer_rank[s] = self.rank
             self._slot_owner_rank[s] = self.rank
             self._slot_restore_hits[s] = 0
+            # R2-02: insert into HT BEFORE incrementing self.rank's pin so any exception during
+            # HT insert cannot leave a leaked writer pin preserved across recovery.
+            self._ht_insert_slot_locked(s)
             self._slot_rank_pins[s, self.rank] = int(self._slot_rank_pins[s, self.rank]) + 1
             self._slot_pin_count[s] = int(self._slot_pin_count[s]) + 1
             self._rank_total_pins[self.rank] += 1
-            self._ht_insert_slot_locked(s)
             self._header[_HDR_WRITING_COUNT] += 1
-            return s, gen, False
+            return s, gen, False, False, False, int(self._header[_HDR_EVICTIONS_TOTAL])
 
-    def finish_write_slot(self, slot_id: int, generation: int, success: bool) -> None:
+    def reserve_write_slot_ex(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool]:
+        """Atomically reserve & pin a slab slot for writing ``key``.
+
+        Returns ``(slot_id, generation, is_dedup)``.
+        When another rank already stored/is writing ``key``, returns ``(None, 0, True)``.
+        When all slots are pinned/writing by live ranks, returns ``(None, 0, False)``.
+        """
+        slot_id, gen, is_dedup, _is_foreign, _is_ready, _evict = self.reserve_write_slot_info(key)
+        return slot_id, (gen if slot_id is not None else 0), is_dedup
+
+    def finish_write_slot(self, slot_id: int, generation: int, success: bool) -> Tuple[bool, int, int]:
         if self._closed or self._header is None:
-            return
+            return False, 0, 0
         s = int(slot_id)
         with self._locked(mutating=True):
             if int(self._slot_rank_pins[s, self.rank]) > 0:
@@ -1371,6 +1413,7 @@ class _NodeSharedL2Index:
             is_active_writer = (
                 int(self._slot_state[s]) == _SLOT_WRITING and int(self._slot_writer_rank[s]) == self.rank
             )
+            committed = False
             if success and is_active_writer and int(self._slot_generation[s]) == int(generation) and int(generation) == cur_gen:
                 self._header[_HDR_WRITING_COUNT] = max(0, int(self._header[_HDR_WRITING_COUNT]) - 1)
                 self._slot_writer_rank[s] = -1
@@ -1379,6 +1422,7 @@ class _NodeSharedL2Index:
                 self._lru_push_tail_locked(s, _TIER_COLD)
                 self._header[_HDR_SPILLS_COMPLETED_TOTAL] += 1
                 self._sync_status_beacon_locked()
+                committed = True
             else:
                 if is_active_writer:
                     self._ht_delete_slot_locked(s)
@@ -1389,6 +1433,7 @@ class _NodeSharedL2Index:
                     self._slot_version[s] += 1
                 if int(self._slot_state[s]) == _SLOT_EMPTY and int(self._slot_pin_count[s]) == 0:
                     self._free_push_locked(s)
+            return committed, cur_gen, int(self._header[_HDR_EVICTIONS_TOTAL])
 
     def lookup_and_pin_prefix_ex(
         self, keys: List[Tuple[int, int]]
@@ -1402,23 +1447,32 @@ class _NodeSharedL2Index:
         pinned: List[Tuple[Tuple[int, int], int, int, int]] = []
         with self._locked(mutating=True):
             gen = int(self._header[_HDR_GENERATION])
-            for key in keys:
-                h_lo, h_hi, pe = _key_to_u64_triple(key)
-                s = self._ht_find_locked(h_lo, h_hi, pe)
-                if s < 0:
-                    break
-                st = int(self._slot_state[s])
-                if st == _SLOT_WRITING:
-                    self._reclaim_rank_if_dead_locked(int(self._slot_writer_rank[s]))
-                    break
-                if st != _SLOT_READY or int(self._slot_generation[s]) != gen:
-                    break
-                if int(self._slot_rank_pins[s, self.rank]) >= 65535:
-                    break
-                self._slot_rank_pins[s, self.rank] = int(self._slot_rank_pins[s, self.rank]) + 1
-                self._slot_pin_count[s] = int(self._slot_pin_count[s]) + 1
-                self._rank_total_pins[self.rank] += 1
-                pinned.append((key, s, gen, int(self._slot_owner_rank[s])))
+            try:
+                for key in keys:
+                    h_lo, h_hi, pe = _key_to_u64_triple(key)
+                    s = self._ht_find_locked(h_lo, h_hi, pe)
+                    if s < 0:
+                        break
+                    st = int(self._slot_state[s])
+                    if st == _SLOT_WRITING:
+                        self._reclaim_rank_if_dead_locked(int(self._slot_writer_rank[s]))
+                        break
+                    if st != _SLOT_READY or int(self._slot_generation[s]) != gen:
+                        break
+                    if int(self._slot_rank_pins[s, self.rank]) >= 65535:
+                        break
+                    self._slot_rank_pins[s, self.rank] = int(self._slot_rank_pins[s, self.rank]) + 1
+                    self._slot_pin_count[s] = int(self._slot_pin_count[s]) + 1
+                    self._rank_total_pins[self.rank] += 1
+                    pinned.append((key, s, gen, int(self._slot_owner_rank[s])))
+            except BaseException:
+                # R2-02: roll back all pins acquired during this interrupted lookup before exiting _locked.
+                for _, ps, _, _ in pinned:
+                    if int(self._slot_rank_pins[ps, self.rank]) > 0:
+                        self._slot_rank_pins[ps, self.rank] = int(self._slot_rank_pins[ps, self.rank]) - 1
+                        self._slot_pin_count[ps] = max(0, int(self._slot_pin_count[ps]) - 1)
+                        self._rank_total_pins[self.rank] = max(0, int(self._rank_total_pins[self.rank]) - 1)
+                raise
         return pinned
 
     def lookup_and_pin_prefix(self, keys: List[Tuple[int, int]]) -> List[Tuple[Tuple[int, int], int, int]]:
@@ -1768,6 +1822,7 @@ class _NodeSharedShmBundle:
                     s_arr[_STAT_CAPACITY] = int(num_pages)
                     s_arr[_STAT_LEADER_PID] = int(os.getpid())
                     s_arr[_STAT_BIG_PAGE_TOKENS] = int(big_page_tokens)
+                    s_arr[_STAT_INCARNATION] = int(nonce)
                     del s_arr
                     size_ok[0] = 1
                     size_ok[1] = status_inode[0]
@@ -2357,27 +2412,36 @@ class HostPrefixL2Store:
             meta = self._slots[slot_id]
             return meta.generation == self._generation
 
-    def contains_or_touch_key_ex(self, key: Tuple[int, int]) -> Tuple[bool, bool]:
-        """Check if ``key`` is indexed returning ``(present, is_foreign)``; touches recency on READY in shared mode."""
+    def contains_or_touch_key_ex(self, key: Tuple[int, int]) -> Tuple[bool, bool, bool, int, int]:
+        """Check if ``key`` is indexed returning ``(present, is_foreign, is_ready, gen, evict_total)``."""
         if self._shared_index is not None:
             return self._shared_index.contains_or_touch_key_ex(key)
-        return self.contains_key(key), False
+        with self._lock:
+            slot_id = self._index.get(key)
+            if slot_id is None:
+                return False, False, False, 0, 0
+            meta = self._slots[slot_id]
+            if meta.generation != self._generation:
+                return False, False, False, 0, 0
+            return True, False, bool(meta.ready), self._generation, 0
 
     def contains_or_touch_key(self, key: Tuple[int, int]) -> bool:
         """Check if ``key`` is already indexed; in node-shared mode also touch recency on READY dedup hit."""
-        present, _is_foreign = self.contains_or_touch_key_ex(key)
+        present, _is_foreign, _is_ready, _gen, _evict = self.contains_or_touch_key_ex(key)
         return present
 
-    def reserve_write_slot_ex(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool]:
-        """Reserve & pin a slab slot for writing ``key``. Returns ``(slot_id, generation, is_dedup)``."""
+    def reserve_write_slot_info(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool, bool, bool, int]:
+        """Reserve & pin a slab slot returning ``(slot_id, gen, is_dedup, is_foreign, is_ready, evict_total)``."""
         if self._shared_index is not None:
-            return self._shared_index.reserve_write_slot_ex(key)
+            return self._shared_index.reserve_write_slot_info(key)
         with self._lock:
-            if key in self._index:
-                return None, 0, True
+            existing = self._index.get(key)
+            if existing is not None:
+                meta = self._slots[existing]
+                return None, self._generation, True, False, bool(meta.ready), 0
             slot_id = self._alloc_or_evict_slab_slot_locked()
             if slot_id is None:
-                return None, 0, False
+                return None, 0, False, False, False, 0
             meta = self._slots[slot_id]
             meta.key = key
             meta.generation = self._generation
@@ -2387,7 +2451,12 @@ class HostPrefixL2Store:
             meta.is_hot = False
             self._index[key] = slot_id
             self._cold_lru[key] = slot_id
-            return slot_id, meta.generation, False
+            return slot_id, meta.generation, False, False, False, 0
+
+    def reserve_write_slot_ex(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool]:
+        """Reserve & pin a slab slot for writing ``key``. Returns ``(slot_id, generation, is_dedup)``."""
+        slot_id, gen, is_dedup, _is_foreign, _is_ready, _evict = self.reserve_write_slot_info(key)
+        return slot_id, (gen if slot_id is not None else 0), is_dedup
 
     def reserve_write_slot(self, key: Tuple[int, int]) -> Optional[Tuple[int, int]]:
         """Reserve & pin a slab slot for writing ``key``. Returns ``(slot_id, generation)`` or None."""
@@ -2396,13 +2465,13 @@ class HostPrefixL2Store:
             return None
         return slot_id, gen
 
-    def finish_write_slot(self, slot_id: int, generation: int, success: bool) -> None:
+    def finish_write_slot(self, slot_id: int, generation: int, success: bool) -> Tuple[bool, int, int]:
         if self._shared_index is not None:
-            self._shared_index.finish_write_slot(slot_id, generation, success)
-            return
+            return self._shared_index.finish_write_slot(slot_id, generation, success)
         with self._lock:
             meta = self._slots[slot_id]
             meta.pin_count = max(0, meta.pin_count - 1)
+            committed = False
             if success and meta.generation == generation and generation == self._generation:
                 if not meta.ready:
                     self._ready_count += 1
@@ -2413,6 +2482,7 @@ class HostPrefixL2Store:
                         self._hot_lru.move_to_end(meta.key)
                     elif meta.key in self._cold_lru:
                         self._cold_lru.move_to_end(meta.key)
+                committed = True
             else:
                 # Failed or flushed while writing: unlink and return to free list when unpinned.
                 if meta.key is not None and self._index.get(meta.key) == slot_id:
@@ -2427,6 +2497,7 @@ class HostPrefixL2Store:
                 meta.is_hot = False
                 if meta.pin_count == 0:
                     self._free_slab_slots.append(slot_id)
+            return committed, self._generation, 0
 
     def lookup_and_pin_prefix_ex(
         self, keys: List[Tuple[int, int]]
@@ -3891,9 +3962,13 @@ class HostPrefixL2Manager:
             # F3: call fallible promote_prefix_keys BEFORE registering tx & transferring ownership,
             # so any exception unwinds locally in `finally` with zero double-free/UAF risk.
             self.store.promote_prefix_keys([p.key for p in pages], generation=tx.generation)
-            # Non-fallible registration & ownership transfer into tx.
+            # Non-fallible registration & ownership transfer into tx (R2-01 rollback on OOM).
             self._inflight_restores.append(tx)
-            self._waiting_req_ids[req.req_id] = tx
+            try:
+                self._waiting_req_ids[req.req_id] = tx
+            except BaseException:
+                self._inflight_restores.pop()
+                raise
             pinned = []
             kv_alloc = None
             big_slots = None
@@ -4270,6 +4345,7 @@ class HostPrefixL2Manager:
         published_any = False
         committed_cross_rank_pages = 0
         committed_same_rank_pages = 0
+        failed = False
         try:
             for idx in range(tx.published_count, end_idx):
                 page = tx.pages[idx]
@@ -4313,22 +4389,20 @@ class HostPrefixL2Manager:
                 tx.published_count = idx + 1
                 tx.published_end = int(child_node.node_prefix_total_len)
                 published_any = True
-            if added_tokens > 0:
-                self.restored_tokens_total += added_tokens
-            if committed_cross_rank_pages > 0 or committed_same_rank_pages > 0:
-                self.cross_rank_restore_hits += committed_cross_rank_pages
-                self.cross_rank_restored_tokens_total += committed_cross_rank_pages * self.big_page_tokens
-                self.store.record_committed_restore_hits(committed_cross_rank_pages, committed_same_rank_pages)
-            return added_tokens, published_any, False
         except Exception as exc:
             logger.warning("HostPrefixL2 restore commit failed mid-prefix: %s", exc)
-            if added_tokens > 0:
-                self.restored_tokens_total += added_tokens
-            if committed_cross_rank_pages > 0 or committed_same_rank_pages > 0:
-                self.cross_rank_restore_hits += committed_cross_rank_pages
-                self.cross_rank_restored_tokens_total += committed_cross_rank_pages * self.big_page_tokens
+            failed = True
+        # R2-09: update local counters once and keep shared telemetry best-effort outside radix-commit try/except.
+        if added_tokens > 0:
+            self.restored_tokens_total += added_tokens
+        if committed_cross_rank_pages > 0 or committed_same_rank_pages > 0:
+            self.cross_rank_restore_hits += committed_cross_rank_pages
+            self.cross_rank_restored_tokens_total += committed_cross_rank_pages * self.big_page_tokens
+            try:
                 self.store.record_committed_restore_hits(committed_cross_rank_pages, committed_same_rank_pages)
-            return added_tokens, published_any, True
+            except Exception as exc:
+                logger.warning("HostPrefixL2 committed restore telemetry update failed: %s", exc)
+        return added_tokens, published_any, failed
 
     def _commit_restore_tx(self, tx: _InflightRestore, g_infer_context) -> int:
         """Atomically commit detached restored big pages one page at a time into HybridAttPagedRadixCache."""
@@ -4466,12 +4540,14 @@ class HostPrefixL2Manager:
                         logger.warning("HostPrefixL2 spill CPU copy failed: %s", exc)
                         ok = False
                     sp.cpu_future = None
-                self.store.finish_write_slot(sp.slab_slot, sp.generation, success=ok)
+                committed, finish_gen, finish_evict = self.store.finish_write_slot(
+                    sp.slab_slot, sp.generation, success=ok
+                )
                 self.store.release_ring_slot(sp.ring_slot)
-                if ok and sp.generation == self.store.generation:
+                if committed:
                     self.spills_completed += 1
                     if self._is_node_shared:
-                        self._remember_spilled_key(sp.key)
+                        self._remember_spilled_key(sp.key, gen=finish_gen, evictions_total=finish_evict)
                 else:
                     self.spills_dropped += 1
         self._inflight_spills = remaining
@@ -4536,8 +4612,22 @@ class HostPrefixL2Manager:
             self._known_spilled_gen = cur_gen
             self._known_spilled_evictions = cur_evict
 
-    def _remember_spilled_key(self, key: Tuple[int, int]) -> None:
-        self._sync_known_spilled_cache()
+    def _remember_spilled_key(
+        self, key: Tuple[int, int], *, gen: Optional[int] = None, evictions_total: Optional[int] = None
+    ) -> None:
+        if gen is None or evictions_total is None:
+            self._sync_known_spilled_cache()
+        else:
+            if gen <= 0:
+                return
+            if gen < self._known_spilled_gen or (
+                gen == self._known_spilled_gen and evictions_total < self._known_spilled_evictions
+            ):
+                return
+            if gen != self._known_spilled_gen or evictions_total != self._known_spilled_evictions:
+                self._known_spilled_keys.clear()
+                self._known_spilled_gen = gen
+                self._known_spilled_evictions = evictions_total
         if len(self._known_spilled_keys) >= self._known_spilled_max_entries:
             self._known_spilled_keys.clear()
         self._known_spilled_keys.add(key)
@@ -4606,7 +4696,7 @@ class HostPrefixL2Manager:
             # F1: lock-free local filter BEFORE acquiring fcntl.flock!
             if self._is_node_shared and key in self._known_spilled_keys:
                 continue
-            present, is_foreign = self.store.contains_or_touch_key_ex(key)
+            present, is_foreign, is_ready, stamp_gen, stamp_evict = self.store.contains_or_touch_key_ex(key)
             if present:
                 if self._is_node_shared:
                     self.spill_dedup_skips += 1
@@ -4614,7 +4704,9 @@ class HostPrefixL2Manager:
                         self.spill_foreign_dedup_skips += 1
                     else:
                         self.spill_same_rank_dedup_skips += 1
-                    self._remember_spilled_key(key)
+                    # R2-07: memoize ONLY confirmed READY keys under the exact (gen, evict) sampled under flock.
+                    if is_ready:
+                        self._remember_spilled_key(key, gen=stamp_gen, evictions_total=stamp_evict)
                 continue
             work_checked += 1
 
@@ -4639,14 +4731,18 @@ class HostPrefixL2Manager:
             if ring_slot is None:
                 self.spills_dropped += 1
                 break
-            slab_slot, gen, is_dedup = self.store.reserve_write_slot_ex(key)
+            slab_slot, gen, is_dedup, is_foreign, is_ready, stamp_evict = self.store.reserve_write_slot_info(key)
             if slab_slot is None:
                 self.store.release_ring_slot(ring_slot)
                 if is_dedup:
                     if self._is_node_shared:
                         self.spill_dedup_skips += 1
-                        self.spill_foreign_dedup_skips += 1
-                        self._remember_spilled_key(key)
+                        if is_foreign:
+                            self.spill_foreign_dedup_skips += 1
+                        else:
+                            self.spill_same_rank_dedup_skips += 1
+                        if is_ready:
+                            self._remember_spilled_key(key, gen=gen, evictions_total=stamp_evict)
                 else:
                     self.spills_dropped += 1
                 continue
@@ -5220,12 +5316,14 @@ class HostPrefixL2Manager:
                         logger.warning("HostPrefixL2 CP spill CPU copy failed: %s", exc)
                         ok = False
                     sp.cpu_future = None
-                self.store.finish_write_slot(sp.slab_slot, sp.generation, success=ok)
+                committed, finish_gen, finish_evict = self.store.finish_write_slot(
+                    sp.slab_slot, sp.generation, success=ok
+                )
                 self.store.release_ring_slot(sp.ring_slot)
-                if ok and sp.generation == self.store.generation:
+                if committed:
                     self.spills_completed += 1
                     if self._is_node_shared:
-                        self._remember_spilled_key(sp.key)
+                        self._remember_spilled_key(sp.key, gen=finish_gen, evictions_total=finish_evict)
                 else:
                     self.spills_dropped += 1
 

@@ -1828,3 +1828,226 @@ def test_f1_f2_f3_f6_f9_lockfree_filter_progressive_o1_beacon_promote_fault_and_
         reader.close()
         for m in mgrs:
             m.close()
+
+
+def test_r2_02_interrupted_write_and_lookup_do_not_leak_pins(tmp_path):
+    """R2-02: exceptions mid-reserve_write_slot_ex or mid-lookup_and_pin_prefix_ex never leak self pins."""
+    shm_dir = str(tmp_path)
+    coll = _ThreadNodeCollective(2)
+    cfg = HostPrefixL2Config(enabled=True, node_shared=True, max_pages_override=2)
+    bundles = _run_threaded(
+        2,
+        lambda r: _NodeSharedShmBundle.create_collective(
+            node_collective=coll.make_rank(r),
+            dp_rank_in_node=r,
+            dp_size_in_node=2,
+            num_pages=2,
+            page_bytes=4096,
+            hot_max_pages=1,
+            layout_fp=0x2202,
+            config=cfg,
+            service_name="r2_02_test",
+            nonce=2202,
+            shm_dir=shm_dir,
+        ),
+    )
+    assert all(b is not None for b in bundles)
+    idx0 = bundles[0].index
+    try:
+        # 1) Inject failure inside _ht_insert_slot_locked during reserve_write_slot_ex.
+        orig_ht_insert = idx0._ht_insert_slot_locked
+
+        def _boom_ht_insert(slot_id):
+            raise RuntimeError("injected HT insert failure")
+
+        idx0._ht_insert_slot_locked = _boom_ht_insert
+        with pytest.raises(RuntimeError, match="injected HT insert failure"):
+            idx0.reserve_write_slot_ex((101, 512))
+        idx0._ht_insert_slot_locked = orig_ht_insert
+
+        # Recovery runs on next op: zero leaked pins and BOTH slots are reusable.
+        s0, g0, _ = idx0.reserve_write_slot_ex((201, 512))
+        assert s0 is not None
+        idx0.finish_write_slot(s0, g0, success=True)
+        s1, g1, _ = idx0.reserve_write_slot_ex((202, 1024))
+        assert s1 is not None and s1 != s0
+        idx0.finish_write_slot(s1, g1, success=True)
+        assert int(idx0._slot_pin_count.sum()) == 0
+        assert int(idx0._rank_total_pins[0]) == 0
+
+        # 2) Inject exception mid-loop during lookup_and_pin_prefix_ex after first key is pinned.
+        with pytest.raises((TypeError, ValueError)):
+            idx0.lookup_and_pin_prefix_ex([(201, 512), "malformed_key"])  # type: ignore[list-item]
+        assert int(idx0._slot_pin_count.sum()) == 0
+        assert int(idx0._rank_total_pins[0]) == 0
+
+        # Next op recovers cleanly and both slots remain usable.
+        s2, g2, _ = idx0.reserve_write_slot_ex((301, 512))
+        assert s2 is not None
+        idx0.finish_write_slot(s2, g2, success=True)
+        assert int(idx0._slot_pin_count.sum()) == 0
+    finally:
+        for b in bundles:
+            b.close()
+
+
+def test_r2_06_status_beacon_incarnation_and_restat_switch(tmp_path):
+    """R2-06: beacon exposes incarnation=nonce and reader re-stats to switch on overlapping restart."""
+    from lightllm.common.kv_cache.host_prefix_l2 import _NodeSharedShmBundle
+
+    class _SingleRankColl:
+        def broadcast_int64(self, arr, src=0, out=None):
+            return out if out is not None else arr
+
+        def all_reduce_int64(self, arr, op="min"):
+            return arr
+
+    shm_dir = str(tmp_path)
+    svc = "r2_06_restart_svc"
+    cfg = HostPrefixL2Config(enabled=True, node_shared=True, max_pages_override=2)
+    reader = NodeSharedL2StatusReader(service_name=svc, shm_dir=shm_dir, retry_interval_s=0.0, pid_check_interval_s=0.0)
+    b1 = _NodeSharedShmBundle.create_collective(
+        node_collective=_SingleRankColl(),
+        dp_rank_in_node=0,
+        dp_size_in_node=1,
+        num_pages=2,
+        page_bytes=4096,
+        hot_max_pages=1,
+        layout_fp=0x2206,
+        config=cfg,
+        service_name=svc,
+        nonce=11111,
+        shm_dir=shm_dir,
+        big_page_tokens=512,
+    )
+    assert b1 is not None
+    b2 = None
+    try:
+        st1 = reader.get_status()
+        assert st1 is not None
+        assert st1["incarnation"] == 11111
+        assert st1["generation"] == 1
+
+        # Overlapping restart under the same service_name replaces the beacon path with a new inode & nonce.
+        b2 = _NodeSharedShmBundle.create_collective(
+            node_collective=_SingleRankColl(),
+            dp_rank_in_node=0,
+            dp_size_in_node=1,
+            num_pages=2,
+            page_bytes=4096,
+            hot_max_pages=1,
+            layout_fp=0x2206,
+            config=cfg,
+            service_name=svc,
+            nonce=22222,
+            shm_dir=shm_dir,
+            big_page_tokens=512,
+        )
+        assert b2 is not None
+        st2 = reader.get_status()
+        assert st2 is not None
+        assert st2["incarnation"] == 22222
+        assert st2["generation"] == 1
+
+        # Closing b2 unlinks the beacon path -> reader immediately fails closed via re-stat.
+        b2.close()
+        b2 = None
+        assert reader.get_status() is None
+    finally:
+        reader.close()
+        if b2 is not None:
+            b2.close()
+        b1.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA for packed KV transfer")
+def test_r2_01_r2_07_r2_09_manager_edge_cases(tmp_path, monkeypatch):
+    """Verify R2-07 (WRITING not memoized in _known_spilled_keys), R2-09 (telemetry error safe), and R2-01 (OOM rollback)."""
+    shm_dir = str(tmp_path)
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "test_r2_manager_edges")
+    world_size = 2
+    coll = _ThreadNodeCollective(world_size)
+    bundles = [_build_hybrid_rank_bundle(dp_rank_in_node=r, dp_size_in_node=world_size) for r in range(world_size)]
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        node_shared=True,
+        node_shared_eager_spill=False,
+        max_pages_override=4,
+        min_tokens=512,
+        min_restore_tokens=512,
+        spill_start_free_frac=1.0,
+        ring_slots=2,
+        spill_headroom_tokens=0,
+        restore_headroom_tokens=0,
+    )
+    mgrs = _run_threaded(
+        world_size,
+        lambda r: HostPrefixL2Manager.maybe_create(
+            bundles[r].backend, config=cfg, node_collective=coll.make_rank(r), shm_dir=shm_dir
+        ),
+    )
+    for b, m in zip(bundles, mgrs):
+        b.backend.host_prefix_l2 = m
+
+    try:
+        bpt = bundles[0].big_page_tokens
+        tokens = [1200 + i for i in range(bpt * 2)]
+        _insert_prefix_pages(bundles[1], tokens, num_pages=1, seed_base=9000)
+        node1 = bundles[1].radix._l2_spill_candidates[0]
+        key_w = (int(node1.page_hash), int(node1.node_prefix_total_len))
+
+        # R2-07: Rank 0 holds key_w in WRITING -> Rank 1 dedup-skips WITHOUT memoizing key_w!
+        s_w, g_w, is_dedup_w = mgrs[0].store.reserve_write_slot_ex(key_w)
+        assert s_w is not None and not is_dedup_w
+        mgrs[1].launch_spills(bundles[1].ctx)
+        assert key_w not in mgrs[1]._known_spilled_keys, "WRITING key must not be memoized in _known_spilled_keys"
+
+        # Rank 0 aborts the write (no eviction/generation bump) -> Rank 1 re-enqueues and spills key_w cleanly!
+        mgrs[0].store.finish_write_slot(s_w, g_w, success=False)
+        bundles[1].radix.enqueue_l2_spill_candidate(node1)
+        _drain_l2_until(mgrs[1], bundles[1].ctx, lambda: mgrs[1].spills_completed == 1)
+        assert key_w in mgrs[1]._known_spilled_keys
+
+        # R2-01: OOM while registering into _waiting_req_ids rolls back _inflight_restores & all allocations.
+        class _BoomDict(dict):
+            def __setitem__(self, k, v):
+                raise MemoryError("injected waiting_req_ids OOM")
+
+        kv_before = bundles[0].full_alloc.can_use_mem_size
+        big_before = bundles[0].big_alloc.free_count
+        pins_before = int(mgrs[0]._node_shared_index._slot_pin_count.sum())
+        req_oom, _ = _make_req(req_id=301, tokens=tokens, hash_page_size=bundles[0].hash_page_size)
+        bundles[0].ctx.requests_mapping[301] = req_oom
+        orig_waiting = mgrs[0]._waiting_req_ids
+        mgrs[0]._waiting_req_ids = _BoomDict()
+        try:
+            started_oom = mgrs[0].maybe_start_restores([req_oom], bundles[0].ctx)
+        finally:
+            mgrs[0]._waiting_req_ids = orig_waiting
+        assert started_oom == 0
+        assert len(mgrs[0]._inflight_restores) == 0
+        assert bundles[0].full_alloc.can_use_mem_size == kv_before
+        assert bundles[0].big_alloc.free_count == big_before
+        assert int(mgrs[0]._node_shared_index._slot_pin_count.sum()) == pins_before
+
+        # R2-09: telemetry error inside record_committed_restore_hits must NOT double-count or fail commit.
+        req_r209, _ = _make_req(req_id=302, tokens=tokens, hash_page_size=bundles[0].hash_page_size)
+        bundles[0].ctx.requests_mapping[302] = req_r209
+        orig_rec = mgrs[0].store.record_committed_restore_hits
+
+        def _boom_rec(*args, **kwargs):
+            raise RuntimeError("injected telemetry failure")
+
+        mgrs[0].store.record_committed_restore_hits = _boom_rec
+        try:
+            assert mgrs[0].maybe_start_restores([req_r209], bundles[0].ctx) == 1
+            _drain_l2_until(mgrs[0], bundles[0].ctx, lambda: len(mgrs[0]._inflight_restores) == 0)
+        finally:
+            mgrs[0].store.record_committed_restore_hits = orig_rec
+
+        assert mgrs[0].restores_completed == 1
+        assert mgrs[0].cross_rank_restore_hits == 1
+        assert mgrs[0].cross_rank_restored_tokens_total == bpt
+    finally:
+        for m in mgrs:
+            m.close()
