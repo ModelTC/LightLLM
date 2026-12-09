@@ -53,7 +53,11 @@ def _rotary_kernel(
         + dim_range1[None, None, :] * stride_qd
     )
 
-    off_dimcos_sin = cur_seq_range[:, None, None] * stride_cosbs + dim_range0[None, None, :] * stride_cosd
+    off_dimcos = cur_seq_range[:, None, None] * stride_cosbs + dim_range0[None, None, :] * stride_cosd
+    off_dimsin = cur_seq_range[:, None, None] * stride_sinbs + dim_range0[None, None, :] * stride_sind
+
+
+
     cos_sin_mask = cur_seq_range[:, None, None] < max_total_len
     if NEED_DIM_MASK:
         cos_sin_mask = cos_sin_mask & (dim_range0[None, None, :] < rot_dim)
@@ -74,12 +78,12 @@ def _rotary_kernel(
     )
 
     cos = tl.load(
-        Cos + off_dimcos_sin,
+        Cos + off_dimcos,
         mask=cos_sin_mask,
         other=0.0,
     )
     sin = tl.load(
-        Sin + off_dimcos_sin,
+        Sin + off_dimsin,
         mask=cos_sin_mask,
         other=0.0,
     )
@@ -113,7 +117,8 @@ def _rotary_kernel(
         + dim_range1[None, None, :] * stride_kd
     )
 
-    off_dimcos_sin = cur_seq_range[:, None, None] * stride_cosbs + dim_range0[None, None, :] * stride_cosd
+    off_dimcos = cur_seq_range[:, None, None] * stride_cosbs + dim_range0[None, None, :] * stride_cosd
+    off_dimsin = cur_seq_range[:, None, None] * stride_sinbs + dim_range0[None, None, :] * stride_sind
 
     k0 = tl.load(
         K + off_k0,
@@ -130,12 +135,12 @@ def _rotary_kernel(
         other=0.0,
     )
     cos = tl.load(
-        Cos + off_dimcos_sin,
+        Cos + off_dimcos,
         mask=cos_sin_mask,
         other=0.0,
     )
     sin = tl.load(
-        Sin + off_dimcos_sin,
+        Sin + off_dimsin,
         mask=cos_sin_mask,
         other=0.0,
     )
