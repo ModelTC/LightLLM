@@ -41,7 +41,7 @@ from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
 from .humming import get_ep_expert_alignment, make_humming_prefill_experts
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.ep_balance import PrefillEPBalanceCounters
 from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
-from lightllm.common.quantization.w8a8 import STEP927_POW2_B128_MOE_QUANT_METHOD
+from lightllm.common.quantization.w8a8 import STEP927_POW2_B128_MOE_QUANT_METHODS
 
 
 logger = init_logger(__name__)
@@ -471,7 +471,7 @@ def fused_experts(
     humming_gemms = (w13.humming_gemm, w2.humming_gemm) if method_name in HUMMING_QUANT_METHODS else None
     use_ue8m0_scales = (
         method_name in GROUP32_EP_METHODS
-        or method_name == STEP927_POW2_B128_MOE_QUANT_METHOD
+        or method_name in STEP927_POW2_B128_MOE_QUANT_METHODS
         or get_env_use_ue8m0_scales()
     )
     call_fn = humming_prefill_experts if (humming_gemms is not None and is_prefill) else fused_experts_impl

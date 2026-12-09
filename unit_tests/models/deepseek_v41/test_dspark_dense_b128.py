@@ -193,5 +193,277 @@ class TestDsparkDenseB128Requant(unittest.TestCase):
             DeepseekV4DSparkModel._init_quant(model_fail)
 
 
+class TestDsparkMoeB128(unittest.TestCase):
+    def test_mxfp4_unpack_and_pow2_tile_b128_accuracy_and_validation(self):
+        from lightllm.common.quantization.w8a8 import _MXFP4_E2M1_LUT, _mxfp4_unpack_and_pow2_tile_b128_
+
+        torch.manual_seed(11)
+        experts, n, k = 2, 256, 256
+        raw_u8 = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8)
+        base_exp = torch.randint(120, 126, (experts, n // 128, 1, k // 128, 1), dtype=torch.int32)
+        delta_exp = torch.randint(-2, 1, (experts, n // 128, 128, k // 128, 4), dtype=torch.int32)
+        scale_u8 = (base_exp + delta_exp).reshape(experts, n, k // 32).to(torch.uint8)
+
+        lut = torch.tensor(_MXFP4_E2M1_LUT, dtype=torch.float32)
+        lo = (raw_u8 & 0x0F).to(torch.int64)
+        hi = ((raw_u8 >> 4) & 0x0F).to(torch.int64)
+        ref = (
+            torch.stack((lut[lo], lut[hi]), dim=-1).view(experts, n, k // 32, 32)
+            * torch.exp2(scale_u8.float() - 127.0).unsqueeze(-1)
+        ).view(experts, n, k)
+
+        fp8_w, tile_s = _mxfp4_unpack_and_pow2_tile_b128_(raw_u8, scale_u8)
+        self.assertEqual(fp8_w.dtype, torch.float8_e4m3fn)
+        self.assertEqual(tuple(fp8_w.shape), (experts, n, k))
+        self.assertEqual(tile_s.dtype, torch.float32)
+        self.assertEqual(tuple(tile_s.shape), (experts, n // 128, k // 128))
+        reconstructed = (
+            fp8_w.float().view(experts, n // 128, 128, k // 128, 128)
+            * tile_s.view(experts, n // 128, 1, k // 128, 1)
+        ).view(experts, n, k)
+        cos = torch.nn.functional.cosine_similarity(ref.flatten(), reconstructed.flatten(), dim=0).item()
+        self.assertGreater(cos, 0.9999)
+        self.assertTrue(torch.isfinite(reconstructed).all())
+
+        # Zero-tile safety: all-zero nibbles and zero exponent produce finite zero output.
+        z_w, z_s = _mxfp4_unpack_and_pow2_tile_b128_(
+            torch.zeros((1, 128, 64), dtype=torch.uint8),
+            torch.zeros((1, 128, 4), dtype=torch.uint8),
+        )
+        self.assertTrue(torch.isfinite(z_w.float()).all())
+        self.assertTrue(torch.isfinite(z_s).all())
+        self.assertEqual(z_w.float().abs().max().item(), 0.0)
+
+        # Wide intra-tile exponent spread (117 vs 127): E2M1 0.5 at exp=117 must NOT underflow to 0.
+        spread_w = torch.full((1, 128, 64), 0x77, dtype=torch.uint8)  # 6.0 in all nibbles
+        spread_w[0, 0, 0] = 0x11  # 0.5 in first two elements
+        spread_s = torch.full((1, 128, 4), 127, dtype=torch.uint8)
+        spread_s[0, 0, 0] = 117
+        sw_fp8, ss_fp32 = _mxfp4_unpack_and_pow2_tile_b128_(spread_w, spread_s)
+        val0 = (sw_fp8[0, 0, 0].float() * ss_fp32[0, 0, 0]).item()
+        self.assertAlmostEqual(val0, 2.0**-11, places=8)
+
+        # UE8M0 byte 255 (NaN) must be rejected loudly before tile reduction.
+        nan_s = torch.full((1, 128, 4), 127, dtype=torch.uint8)
+        nan_s[0, 0, 0] = 255
+        with self.assertRaisesRegex(ValueError, "255"):
+            _mxfp4_unpack_and_pow2_tile_b128_(torch.zeros((1, 128, 64), dtype=torch.uint8), nan_s)
+
+        # Validation guards.
+        with self.assertRaises(ValueError):
+            _mxfp4_unpack_and_pow2_tile_b128_(
+                torch.zeros((1, 128, 64), dtype=torch.float8_e4m3fn),
+                torch.zeros((1, 128, 4), dtype=torch.uint8),
+            )
+        with self.assertRaises(ValueError):
+            _mxfp4_unpack_and_pow2_tile_b128_(
+                torch.zeros((1, 160, 64), dtype=torch.uint8),
+                torch.zeros((1, 160, 4), dtype=torch.uint8),
+            )
+
+    def test_dspark_moe_b128_opt_in_gating_and_prefill_skip(self):
+        from lightllm.common.quantization.w8a8 import (
+            STEP927_MXFP4_POW2_B128_MOE_QUANT_METHOD,
+            STEP927_POW2_B128_MOE_QUANT_METHOD,
+        )
+
+        def _make_model(expert_dtype: str, run_mode: str, expert_block_size=None):
+            qcfg = {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [32, 32],
+                "scale_fmt": "ue8m0",
+                "expert_dtype": expert_dtype,
+            }
+            if expert_block_size is not None:
+                qcfg["expert_weight_block_size"] = list(expert_block_size)
+            cfg = {
+                "model_type": "deepseek_v41",
+                "n_layer": 3,
+                "draft_layer_start_id": 40,
+                "compress_ratios": [0] * 43,
+                "expert_dtype": expert_dtype,
+                "quantization_config": qcfg,
+            }
+            model = DeepseekV4DSparkModel.__new__(DeepseekV4DSparkModel)
+            model.config = cfg
+            model.quant_type = "none"
+            model.quant_cfg_path = None
+            model.expert_dtype = None
+            model.args = SimpleNamespace(
+                enable_ep_moe=True,
+                ep_moe_backend="deepep_v2_humming",
+                run_mode=run_mode,
+            )
+            return model
+
+        # Default OFF: keeps Humming MXFP4.
+        m_off = _make_model("fp4", "decode")
+        with (
+            patch.dict(os.environ, {"LIGHTLLM_DSPARK_MOE_B128": "0", "LIGHTLLM_DSPARK_DENSE_B128": "1"}),
+            patch("lightllm.common.quantization.is_sm100_gpu", return_value=False),
+            patch("lightllm.common.quantization.deepgemm.HAS_DEEPGEMM", True),
+            patch("lightllm.utils.device_utils.is_sm90_gpu", return_value=True),
+        ):
+            DeepseekV4DSparkModel._init_quant(m_off)
+        self.assertEqual(m_off.quant_cfg.get_quant_type(40, "fused_moe"), "mxfp4w4a8-moe-1x32-humming")
+
+        # Opt-in ON on SM90 decode: upgrades MXFP4 -> mxfp4w4a8-moe-1x32-pow2tile-b128.
+        m_dec = _make_model("fp4", "decode")
+        with (
+            patch.dict(os.environ, {"LIGHTLLM_DSPARK_MOE_B128": "1", "LIGHTLLM_DSPARK_DENSE_B128": "1"}),
+            patch("lightllm.common.quantization.is_sm100_gpu", return_value=False),
+            patch("lightllm.common.quantization.deepgemm.HAS_DEEPGEMM", True),
+            patch("lightllm.utils.device_utils.is_sm90_gpu", return_value=True),
+        ):
+            DeepseekV4DSparkModel._init_quant(m_dec)
+        self.assertEqual(m_dec.quant_cfg.get_quant_type(40, "fused_moe"), STEP927_MXFP4_POW2_B128_MOE_QUANT_METHOD)
+        self.assertEqual(m_dec.quant_cfg.get_quant_type(42, "fused_moe"), STEP927_MXFP4_POW2_B128_MOE_QUANT_METHOD)
+        self.assertEqual(m_dec.quant_cfg.get_quant_type(40, "wq_a"), "fp8w8a8-b128-deepgemm")
+
+        # Opt-in ON on SM90 decode with 1x32 FP8 experts: upgrades to fp8w8a8-moe-1x32-pow2tile-b128.
+        m_fp8 = _make_model("fp8", "decode", expert_block_size=[1, 32])
+        with (
+            patch.dict(os.environ, {"LIGHTLLM_DSPARK_MOE_B128": "1"}),
+            patch("lightllm.common.quantization.is_sm100_gpu", return_value=False),
+            patch("lightllm.common.quantization.deepgemm.HAS_DEEPGEMM", True),
+            patch("lightllm.utils.device_utils.is_sm90_gpu", return_value=True),
+        ):
+            DeepseekV4DSparkModel._init_quant(m_fp8)
+        self.assertEqual(m_fp8.quant_cfg.get_quant_type(40, "fused_moe"), STEP927_POW2_B128_MOE_QUANT_METHOD)
+
+        # Prefill mode skips upgrade (prefill only runs kv_commit, never draft MoE).
+        m_pre = _make_model("fp4", "prefill")
+        with (
+            patch.dict(os.environ, {"LIGHTLLM_DSPARK_MOE_B128": "1"}),
+            patch("lightllm.common.quantization.is_sm100_gpu", return_value=False),
+            patch("lightllm.common.quantization.deepgemm.HAS_DEEPGEMM", True),
+            patch("lightllm.utils.device_utils.is_sm90_gpu", return_value=True),
+        ):
+            DeepseekV4DSparkModel._init_quant(m_pre)
+        self.assertEqual(m_pre.quant_cfg.get_quant_type(40, "fused_moe"), "mxfp4w4a8-moe-1x32-humming")
+
+        # Non-SM90 skips upgrade.
+        m_non_sm90 = _make_model("fp4", "decode")
+        with (
+            patch.dict(os.environ, {"LIGHTLLM_DSPARK_MOE_B128": "1"}),
+            patch("lightllm.common.quantization.is_sm100_gpu", return_value=False),
+            patch("lightllm.common.quantization.deepgemm.HAS_DEEPGEMM", True),
+            patch("lightllm.utils.device_utils.is_sm90_gpu", return_value=False),
+        ):
+            DeepseekV4DSparkModel._init_quant(m_non_sm90)
+        self.assertEqual(m_non_sm90.quant_cfg.get_quant_type(40, "fused_moe"), "mxfp4w4a8-moe-1x32-humming")
+
+    def test_mxfp4_pow2tile_b128_load_finalize_and_decode_gemm_gpu(self):
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import deepgemm as dg_mod
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.common import (
+            check_ep_expert_dtype,
+        )
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.humming import (
+            get_ep_expert_alignment,
+        )
+        from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
+            per_token_group_quant_fp8,
+        )
+        from lightllm.common.quantization.w8a8 import (
+            _MXFP4_E2M1_LUT,
+            Step927Mxfp4Pow2TileB128MoEQuantizationMethod,
+        )
+
+        if not torch.cuda.is_available() or not dg_mod.HAS_DEEPGEMM or not dg_mod.is_sm90_gpu():
+            self.skipTest("Requires SM90 GPU with DeepGEMM")
+
+        torch.manual_seed(17)
+        device = torch.device("cuda", 0)
+        E, H, I = 4, 256, 128
+        qm = Step927Mxfp4Pow2TileB128MoEQuantizationMethod()
+        check_ep_expert_dtype(qm)
+        self.assertEqual(get_ep_expert_alignment(qm), 128)
+
+        w13, (w1, w3) = qm.create_moe_weight(out_dims=[I, I], in_dim=H, dtype=torch.bfloat16, device_id=0, num_experts=E)
+        w2, _ = qm.create_moe_weight(out_dims=[H], in_dim=I, dtype=torch.bfloat16, device_id=0, num_experts=E)
+        self.assertEqual(tuple(w13.weight.shape), (E, 2 * I, H // 2))
+        self.assertEqual(w13.weight.dtype, torch.uint8)
+
+        raw_w13 = torch.randint(0, 256, (E, 2 * I, H // 2), device=device, dtype=torch.uint8)
+        raw_s13 = torch.randint(122, 125, (E, 2 * I, H // 32), device=device, dtype=torch.uint8)
+        raw_w2 = torch.randint(0, 256, (E, H, I // 2), device=device, dtype=torch.uint8)
+        raw_s2 = torch.randint(122, 125, (E, H, I // 32), device=device, dtype=torch.uint8)
+
+        qm.load_weight(raw_w13, w13)
+        qm.load_weight_scale(raw_s13.view(torch.float8_e8m0fnu), w13)
+        qm.load_weight(raw_w2, w2)
+        qm.load_weight_scale(raw_s2.view(torch.float8_e8m0fnu), w2)
+
+        moe_weight = SimpleNamespace(
+            w13=w13,
+            w2=w2,
+            w1=w1,
+            w3=w3,
+            local_n_routed_experts=E,
+            _get_expert_weight_list=lambda wp: [wp.get_expert(i) for i in range(E)],
+        )
+        qm.finalize_moe_weight(moe_weight)
+        self.assertEqual(moe_weight.w13.weight.dtype, torch.float8_e4m3fn)
+        self.assertEqual(tuple(moe_weight.w13.weight.shape), (E, 2 * I, H))
+        self.assertEqual(tuple(moe_weight.w13.weight_scale.shape), (E, 2 * I // 128, H // 128))
+        self.assertEqual(moe_weight.w1.weight.dtype, torch.float8_e4m3fn)
+        self.assertEqual(moe_weight.w3.weight.dtype, torch.float8_e4m3fn)
+        self.assertTrue(all(all(wp.load_ok) for wp in moe_weight.w1_list + moe_weight.w3_list + moe_weight.w2_list))
+
+        # Verify decode_masked_group_gemm with align=64 matches exact FP32 MXFP4 reference.
+        lut = torch.tensor(_MXFP4_E2M1_LUT, device=device, dtype=torch.float32)
+
+        def _deq(raw, sc):
+            lo, hi = (raw & 0x0F).long(), ((raw >> 4) & 0x0F).long()
+            return (
+                torch.stack((lut[lo], lut[hi]), dim=-1).view(raw.shape[0], raw.shape[1], -1, 32)
+                * torch.exp2(sc.float() - 127.0).unsqueeze(-1)
+            ).view(raw.shape[0], raw.shape[1], raw.shape[2] * 2)
+
+        w13_ref, w2_ref = _deq(raw_w13, raw_s13), _deq(raw_w2, raw_s2)
+        counts = [16, 20, 12, 18]
+        align = 64
+        max_rows = E * align
+        x_bf16 = torch.randn((sum(counts), H), device=device, dtype=torch.bfloat16)
+        xq, xs = per_token_group_quant_fp8(x_bf16, 128, dtype=torch.float8_e4m3fn, use_ue8m0_scales=True)
+        recv_x = torch.zeros((max_rows, H), device=device, dtype=torch.float8_e4m3fn)
+        sf_buf = torch.ones((H // 128, max_rows), device=device, dtype=torch.float32)
+        recv_sf = sf_buf[:, :max_rows].T
+        ends, starts, cur, off = [], [], 0, 0
+        ref_rows = []
+        for e, c in enumerate(counts):
+            starts.append(cur)
+            ends.append(cur + c)
+            recv_x[cur : cur + c].copy_(xq[off : off + c])
+            recv_sf[cur : cur + c].copy_(xs[off : off + c].float())
+            xe = x_bf16[off : off + c].float()
+            h = xe @ w13_ref[e].T
+            gate, up = h[:, :I].clamp(max=10.0), h[:, I:].clamp(min=-10.0, max=10.0)
+            ref_rows.append((torch.nn.functional.silu(gate) * up) @ w2_ref[e].T)
+            cur += align
+            off += c
+        ref = torch.cat(ref_rows)
+        out = dg_mod.decode_masked_group_gemm(
+            recv_x=(recv_x, recv_sf),
+            expert_token_psum=torch.tensor(ends, device=device, dtype=torch.int32),
+            expert_alignment=align,
+            dtype=torch.bfloat16,
+            w1=moe_weight.w13.weight,
+            w1_scale=moe_weight.w13.weight_scale,
+            w2=moe_weight.w2.weight,
+            w2_scale=moe_weight.w2.weight_scale,
+            expected_m=16,
+            alpha=1.0,
+            limit=10.0,
+            clamp_up_add_one=False,
+            block_size_k=128,
+            use_ue8m0_scales=True,
+        )
+        got = torch.cat([out[starts[e] : starts[e] + counts[e]].float() for e in range(E)])
+        cos = torch.nn.functional.cosine_similarity(got.flatten(), ref.flatten(), dim=0).item()
+        self.assertGreater(cos, 0.998, f"unexpected MXFP4->B128 GEMM cosine drop: {cos}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -665,6 +665,28 @@ class FP8w8a8MoEB32TritonQuantizationMethod(BaseQuantizationMethod):
 
 
 STEP927_POW2_B128_MOE_QUANT_METHOD = "fp8w8a8-moe-1x32-pow2tile-b128"
+STEP927_MXFP4_POW2_B128_MOE_QUANT_METHOD = "mxfp4w4a8-moe-1x32-pow2tile-b128"
+STEP927_POW2_B128_MOE_QUANT_METHODS = frozenset(
+    (STEP927_POW2_B128_MOE_QUANT_METHOD, STEP927_MXFP4_POW2_B128_MOE_QUANT_METHOD)
+)
+_MXFP4_E2M1_LUT = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
 
 
 def use_pow2_b128_moe(run_mode: str, is_mtp_draft_model: bool = False) -> bool:
@@ -686,6 +708,8 @@ def _pow2_tile_b128_(weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.
             f"pow2 tile conversion needs [E,N,K] with N,K multiples of 128 and [E,N,K/32] scales, "
             f"got {tuple(weight.shape)} {tuple(weight_scale.shape)}"
         )
+    if bool((weight_scale == 255).any()):
+        raise ValueError("pow2 tile conversion does not support UE8M0 NaN scale byte (255)")
     scale = torch.empty((experts, n // 128, k // 128), dtype=torch.float32, device=weight.device)
     for e in range(experts):
         exponent = weight_scale[e].view(n // 128, 128, k // 128, 4).float()
@@ -716,6 +740,98 @@ class Step927Pow2TileB128MoEQuantizationMethod(FP8w8a8MoEB32TritonQuantizationMe
         )
         return weight_pack, self._split_weight_pack(weight_pack, out_dims, -2, out_dims, -2)
 
+    def _refresh_moe_weight_views(self, moe_weight):
+        for pack in (moe_weight.w13, moe_weight.w2):
+            pack.load_ok[:] = [True] * len(pack.load_ok)
+        inter = moe_weight.w13.weight.shape[1] // 2
+        w1, w3 = self._split_weight_pack(
+            moe_weight.w13,
+            [inter, inter],
+            -2,
+            [inter // self.block_size, inter // self.block_size],
+            -2,
+        )
+        w1.load_ok[:] = [True] * len(w1.load_ok)
+        w3.load_ok[:] = [True] * len(w3.load_ok)
+        moe_weight.w1, moe_weight.w3 = w1, w3
+        if hasattr(moe_weight, "_get_expert_weight_list"):
+            moe_weight.w1_list = moe_weight._get_expert_weight_list(w1)
+            moe_weight.w3_list = moe_weight._get_expert_weight_list(w3)
+            moe_weight.w2_list = moe_weight._get_expert_weight_list(moe_weight.w2)
+            for wp in moe_weight.w1_list + moe_weight.w3_list + moe_weight.w2_list:
+                wp.load_ok[:] = [True] * len(wp.load_ok)
+
     def finalize_moe_weight(self, moe_weight):
         for pack in (moe_weight.w13, moe_weight.w2):
             pack.weight_scale = _pow2_tile_b128_(pack.weight, pack.weight_scale)
+        self._refresh_moe_weight_views(moe_weight)
+
+
+@torch.no_grad()
+def _mxfp4_unpack_and_pow2_tile_b128_(weight: torch.Tensor, weight_scale: torch.Tensor):
+    """Unpack 1x32 UE8M0 MXFP4 expert weights to 128x128 pow2-scale FP8 DeepGEMM blocks.
+
+    Every 4-bit E2M1 value is exactly representable in FP8 E4M3. Selecting each
+    128x128 tile's power-of-two scale from the actual tile max magnitude / 448.0
+    uses the full E4M3 dynamic range (+6 bits of exponent headroom over max
+    source exponent), preventing underflow on wide intra-tile scale spreads.
+    """
+    if weight.ndim != 3 or weight.dtype != torch.uint8:
+        raise ValueError(
+            f"mxfp4 pow2 tile conversion needs 3D uint8 [E,N,K/2] weight, got {tuple(weight.shape)} {weight.dtype}"
+        )
+    experts, n, k_half = weight.shape
+    k = k_half * 2
+    if n % 128 or k % 128 or weight_scale.dtype != torch.uint8 or tuple(weight_scale.shape) != (experts, n, k // 32):
+        raise ValueError(
+            f"mxfp4 pow2 tile conversion needs [E,N,K/2] with N,K multiples of 128 and uint8 [E,N,K/32] scales, "
+            f"got {tuple(weight.shape)} {tuple(weight_scale.shape)} {weight_scale.dtype}"
+        )
+    if bool((weight_scale == 255).any()):
+        raise ValueError("mxfp4 pow2 tile conversion does not support UE8M0 NaN scale byte (255)")
+    fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)  # 448.0
+    lut = torch.tensor(_MXFP4_E2M1_LUT, dtype=torch.float32, device=weight.device)
+    fp8_weight = torch.empty((experts, n, k), dtype=torch.float8_e4m3fn, device=weight.device)
+    scale = torch.empty((experts, n // 128, k // 128), dtype=torch.float32, device=weight.device)
+    for e in range(experts):
+        raw = weight[e]
+        lo = (raw & 0x0F).to(torch.int64)
+        hi = ((raw >> 4) & 0x0F).to(torch.int64)
+        unpacked = torch.stack((lut[lo], lut[hi]), dim=-1).view(n // 128, 128, k // 128, 4, 32)
+        exponent = weight_scale[e].view(n // 128, 128, k // 128, 4).float()
+        # Dequantize in FP32 to find the true per-tile max magnitude, then pick the
+        # smallest power-of-two tile scale s = 2^tile_exp such that max_abs / s <= 448.0.
+        dequant = unpacked * torch.exp2(exponent - 127.0).unsqueeze(-1)
+        max_abs = dequant.abs().amax(dim=(1, 3, 4), keepdim=True)
+        nonzero = max_abs > 0
+        # For nonzero tiles, ceil(log2(max_abs / 448.0)) uses full E4M3 headroom (up to 448).
+        safe_ratio = torch.where(nonzero, max_abs / fp8_max, torch.ones_like(max_abs))
+        tile_exp = torch.ceil(torch.log2(safe_ratio)).clamp(min=-126.0, max=127.0)
+        tile_scale = torch.where(nonzero, torch.exp2(tile_exp), torch.ones_like(tile_exp))
+        # Scale in exponent space (exponent - 127 - tile_exp) to stay exact even for subnormal scales.
+        scaled = unpacked * torch.exp2(exponent - 127.0 - tile_exp.squeeze(-1)).unsqueeze(-1)
+        scaled = torch.where(nonzero, scaled.clamp(min=-fp8_max, max=fp8_max), torch.zeros_like(scaled))
+        fp8_weight[e].copy_(scaled.to(torch.float8_e4m3fn).view(n, k))
+        scale[e].copy_(tile_scale.view(n // 128, k // 128))
+    return fp8_weight, scale
+
+
+@QUANTMETHODS.register(STEP927_MXFP4_POW2_B128_MOE_QUANT_METHOD, platform="cuda")
+class Step927Mxfp4Pow2TileB128MoEQuantizationMethod(Step927Pow2TileB128MoEQuantizationMethod):
+    weight_dtype = torch.uint8
+    weight_pack_factor = 2
+
+    @property
+    def method_name(self):
+        return STEP927_MXFP4_POW2_B128_MOE_QUANT_METHOD
+
+    def load_weight(self, weight, weight_pack):
+        if weight.dtype not in (torch.int8, torch.uint8) or weight.shape != weight_pack.weight.shape:
+            raise ValueError("MXFP4 pow2tile-b128 experts require two serialized E2M1 values per byte")
+        weight_pack.weight.copy_(weight.view(torch.uint8))
+        weight_pack.load_ok[0] = True
+
+    def finalize_moe_weight(self, moe_weight):
+        for pack in (moe_weight.w13, moe_weight.w2):
+            pack.weight, pack.weight_scale = _mxfp4_unpack_and_pow2_tile_b128_(pack.weight, pack.weight_scale)
+        self._refresh_moe_weight_views(moe_weight)

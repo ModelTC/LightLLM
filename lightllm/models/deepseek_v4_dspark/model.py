@@ -93,6 +93,34 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
         expert_quant_type = self.quant_cfg.get_quant_type(draft_start - 1, "fused_moe")
         for layer_idx in range(draft_start, len(self.config["compress_ratios"])):
             self.quant_cfg.quant_cfg[layer_idx]["fused_moe"] = expert_quant_type
+        if os.getenv("LIGHTLLM_DSPARK_MOE_B128", "0") == "1":
+            run_mode = getattr(getattr(self, "args", None), "run_mode", "normal")
+            enable_ep_moe = bool(getattr(getattr(self, "args", None), "enable_ep_moe", False))
+            if run_mode != "prefill" and enable_ep_moe:
+                from lightllm.common.quantization.deepgemm import HAS_DEEPGEMM
+                from lightllm.common.quantization.humming import HUMMING_FP4_QUANT_METHOD, HUMMING_FP8_QUANT_METHOD
+                from lightllm.common.quantization.w8a8 import (
+                    FP8_MOE_B32_QUANT_METHOD,
+                    STEP927_MXFP4_POW2_B128_MOE_QUANT_METHOD,
+                    STEP927_POW2_B128_MOE_QUANT_METHOD,
+                )
+                from lightllm.utils.device_utils import is_sm90_gpu
+
+                if HAS_DEEPGEMM and is_sm90_gpu():
+                    upgraded = {
+                        HUMMING_FP4_QUANT_METHOD: STEP927_MXFP4_POW2_B128_MOE_QUANT_METHOD,
+                        HUMMING_FP8_QUANT_METHOD: STEP927_POW2_B128_MOE_QUANT_METHOD,
+                        FP8_MOE_B32_QUANT_METHOD: STEP927_POW2_B128_MOE_QUANT_METHOD,
+                    }.get(expert_quant_type)
+                    if upgraded is not None:
+                        expert_quant_type = upgraded
+                        for layer_idx in range(draft_start, len(self.config["compress_ratios"])):
+                            self.quant_cfg.quant_cfg[layer_idx]["fused_moe"] = expert_quant_type
+                        logger.info(
+                            "LIGHTLLM_DSPARK_MOE_B128=1: upgrading DSpark routed MoE weights "
+                            "to %s on load (SM90 DeepGEMM + adaptive align=64)",
+                            expert_quant_type,
+                        )
         if os.getenv("LIGHTLLM_DSPARK_DENSE_B128", "0") == "1":
             quant_config = self.config.get("quantization_config") or {}
             from lightllm.common.quantization.deepgemm import HAS_DEEPGEMM

@@ -9,7 +9,7 @@ from lightllm.utils.envs_utils import (
     get_deepep_num_max_dispatch_tokens_per_rank_decode,
 )
 from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
-from lightllm.common.quantization.w8a8 import STEP927_POW2_B128_MOE_QUANT_METHOD
+from lightllm.common.quantization.w8a8 import STEP927_POW2_B128_MOE_QUANT_METHODS
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import (
     GROUP32_EP_METHODS,
     fused_experts,
@@ -351,7 +351,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
         w2_weight, w2_scale = w2.weight, w2.weight_scale
         method_name = getattr(self.quant_method, "method_name", None)
         humming_gemms = (w13.humming_gemm, w2.humming_gemm) if method_name in HUMMING_QUANT_METHODS else None
-        use_ue8m0_scales = method_name in GROUP32_EP_METHODS or method_name == STEP927_POW2_B128_MOE_QUANT_METHOD
+        use_ue8m0_scales = method_name in GROUP32_EP_METHODS or method_name in STEP927_POW2_B128_MOE_QUANT_METHODS
         return decode_masked_group_gemm(
             recv_x=recv_x,
             expert_token_psum=ep_handle.psum_num_recv_tokens_per_expert,
@@ -476,7 +476,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
         w2_weight, w2_scale = w2.weight, w2.weight_scale
         method_name = getattr(self.quant_method, "method_name", None)
         humming_gemms = (w13.humming_gemm, w2.humming_gemm) if method_name in HUMMING_QUANT_METHODS else None
-        use_ue8m0_scales = method_name in GROUP32_EP_METHODS or method_name == STEP927_POW2_B128_MOE_QUANT_METHOD
+        use_ue8m0_scales = method_name in GROUP32_EP_METHODS or method_name in STEP927_POW2_B128_MOE_QUANT_METHODS
         assert recv_topk_idx is None
         all_tokens = sum(num_recv_tokens_per_expert_list)
         if all_tokens > 0:

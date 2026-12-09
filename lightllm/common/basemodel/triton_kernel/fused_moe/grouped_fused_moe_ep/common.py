@@ -3,7 +3,7 @@ from typing import Any
 
 from lightllm.distributed import dist_group_manager
 from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
-from lightllm.common.quantization.w8a8 import FP8_MOE_B32_QUANT_METHOD, STEP927_POW2_B128_MOE_QUANT_METHOD
+from lightllm.common.quantization.w8a8 import FP8_MOE_B32_QUANT_METHOD, STEP927_POW2_B128_MOE_QUANT_METHODS
 from lightllm.common.quantization.deepgemm import MXFP8_MOE_QUANT_METHOD
 from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
     per_token_group_quant_fp8,
@@ -20,8 +20,8 @@ SUPPORTED_EP_EXPERT_DTYPES = tuple(
         | {
             "fp8w8a8-b128-deepgemm",
             "fp4fp8-b32-deepgemm",
-            STEP927_POW2_B128_MOE_QUANT_METHOD,
         }
+        | STEP927_POW2_B128_MOE_QUANT_METHODS
     )
 )
 
@@ -72,7 +72,7 @@ def quantize_fused_experts_input(
     assert block_size_k in (32, 128), f"block_size_k must be 32 or 128, got {block_size_k}"
     use_ue8m0 = (
         group32
-        or method_name == STEP927_POW2_B128_MOE_QUANT_METHOD
+        or method_name in STEP927_POW2_B128_MOE_QUANT_METHODS
         or get_env_use_ue8m0_scales()
     )
     # DeepEP keeps FP32 scales; UE8M0 only rounds their values.
