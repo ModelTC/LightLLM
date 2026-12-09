@@ -1,7 +1,12 @@
 import torch
 
 from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
-from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, shifted_hc_pre_norm
+from lightllm.common.basemodel.triton_kernel.mhc import (
+    hc_post,
+    hc_post_pre_norm,
+    shifted_hc_pre_norm,
+    shifted_hc_pre_norm_only,
+)
 from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
 from lightllm.common.quantization.w8a8 import FP8w8a8B128TritonQuantizationMethod
 from .indexer import DeepseekV41IndexInfer
@@ -119,7 +124,24 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
                 infer_state.dist_group,
                 local_embedding=infer_state.take_engram_embedding() if infer_state.engram_prefetch is not None else None,
                 text_token_mask=infer_state.input_ids < self.vocab_size if self.has_vision else None,
+                sort_rows=bool(infer_state.is_prefill),
             ).flatten(1)
+        if (
+            infer_state.is_prefill
+            and getattr(self, "layer_num_", None) == getattr(self, "decoder_start_layer", -1)
+            and getattr(infer_state, "skip_decoder", False)
+            and not getattr(infer_state, "return_all_prompt_logics", False)
+        ):
+            # Decoder-start skip branch only consumes normalized x for _write_global_kv,
+            # then exits before attention; skip unused next-layer mix projection and Sinkhorn.
+            x = shifted_hc_pre_norm_only(
+                streams,
+                layer_weight.attn_norm_.weight,
+                self.hc_mult,
+                self.eps_,
+                previous_pre=pre_mix,
+            )
+            return x, streams, None, None, None
         x, res_mix, post_mix, attn_pre = shifted_hc_pre_norm(
             streams,
             layer_weight.hc_attn_fn_.weight,

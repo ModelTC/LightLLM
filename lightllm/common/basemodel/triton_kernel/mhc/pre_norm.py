@@ -186,7 +186,7 @@ def _compute_prenorm_splits(tokens: int, flattened_hidden: int, device: torch.de
     return max(1, min(sms // max(grid_size, 1), k_blocks // 4))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["TOKENS"])
 def _hc_post_prenorm_kernel(
     layer_output,
     residual,
@@ -196,7 +196,7 @@ def _hc_post_prenorm_kernel(
     updated_residual,
     gemm_partial,
     sqrsum_partial,
-    TOKENS: tl.constexpr,
+    TOKENS,
     HIDDEN: tl.constexpr,
     SPLIT_H: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -476,6 +476,79 @@ def hc_pre_norm(
         sinkhorn_iters,
         post_multiplier,
     )
+
+
+@triton.jit
+def _hc_shifted_pre_norm_only_kernel(
+    x,  # 输入 [T, S * H]，bf16；逻辑形状 [T, S, H]。
+    previous_pre,  # 输入 [T, S]，fp32。
+    norm_weight,  # 输入 [H]，子层 RMSNorm 权重。
+    output,  # 输出 [T, H]，bf16。
+    hidden: tl.constexpr,
+    x_stride_m: tl.constexpr,
+    pre_stride_m: tl.constexpr,
+    out_stride_m: tl.constexpr,
+    STREAMS: tl.constexpr,
+    NORM_EPS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Mix residual streams using previous_pre and apply RMSNorm without next-layer projection."""
+    token = tl.program_id(0).to(tl.int64)
+    pre_values = tl.load(previous_pre + token * pre_stride_m + tl.arange(0, STREAMS))
+    hidden_offsets = tl.arange(0, BLOCK_H)
+    hidden_mask = hidden_offsets < hidden
+    accumulator = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for stream in tl.static_range(STREAMS):
+        residual = tl.load(
+            x + token * x_stride_m + stream * hidden + hidden_offsets,
+            mask=hidden_mask,
+            other=0.0,
+        ).to(tl.float32)
+        pre_value = tl.sum(tl.where(tl.arange(0, STREAMS) == stream, pre_values, 0.0), axis=0)
+        accumulator += residual * pre_value
+
+    # Preserve the checkpoint's bf16 rounding between stream mixing and RMSNorm.
+    rounded = accumulator.to(tl.bfloat16).to(tl.float32)
+    variance = tl.sum(rounded * rounded, axis=0) / hidden
+    inv_rms = tl.rsqrt(variance + NORM_EPS)
+    weight = tl.load(norm_weight + hidden_offsets, mask=hidden_mask, other=0.0)
+    tl.store(
+        output + token * out_stride_m + hidden_offsets,
+        rounded * inv_rms * weight,
+        mask=hidden_mask,
+    )
+
+
+def shifted_hc_pre_norm_only(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    streams: int,
+    norm_eps: float,
+    *,
+    previous_pre: torch.Tensor,
+) -> torch.Tensor:
+    """Mix streams with previous_pre and apply RMSNorm, skipping unused next-layer mix weights."""
+    assert streams == 4, "the fused mHC kernel is specialized for four streams"
+    tokens, flattened_hidden = x.shape
+    hidden = flattened_hidden // streams
+    layer_input = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    if tokens == 0:
+        return layer_input
+    _hc_shifted_pre_norm_only_kernel[(tokens,)](
+        x,
+        previous_pre,
+        norm_weight,
+        layer_input,
+        hidden=hidden,
+        x_stride_m=x.stride(0),
+        pre_stride_m=previous_pre.stride(0),
+        out_stride_m=layer_input.stride(0),
+        STREAMS=streams,
+        NORM_EPS=norm_eps,
+        BLOCK_H=triton.next_power_of_2(hidden),
+        num_warps=4,
+    )
+    return layer_input
 
 
 def shifted_hc_pre_norm(

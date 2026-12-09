@@ -23,6 +23,9 @@ logger = init_logger(__name__)
 ENGRAM_PREFILL_CHUNK_ROWS = 2048
 ENGRAM_PREFILL_PREFETCH_MAX_ROWS = 16384
 ENGRAM_GATHER_MAX_CTAS = 16
+ENGRAM_GATHER_ROWS_PER_STEP = 8
+ENGRAM_GATHER_SORT_MIN_ROWS = 4096
+ENGRAM_GATHER_SORT_ENV = "LIGHTLLM_ENGRAM_GATHER_SORT"
 ENGRAM_NUMA_MIN_FREE_GIB = 420.0
 _MPOL_BIND = 2
 _SYS_MBIND_BY_ARCH = {"x86_64": 237, "aarch64": 235}
@@ -46,6 +49,18 @@ def get_engram_gather_max_ctas() -> int:
     if value < 0:
         raise ValueError(f"LIGHTLLM_ENGRAM_GATHER_MAX_CTAS must be >= 0, got {raw!r}")
     return value
+
+
+def _is_engram_gather_sort_enabled() -> bool:
+    raw = os.getenv(ENGRAM_GATHER_SORT_ENV)
+    if raw is None or raw.strip() == "":
+        return True
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{ENGRAM_GATHER_SORT_ENV} must be boolean (0/1/true/false), got {raw!r}")
 
 
 def _is_engram_numa_local_shm_enabled() -> bool:
@@ -444,31 +459,93 @@ def _lookup_fp8_embedding_shard_kernel(
     SHARD_ROW_END: tl.constexpr,
     EMBEDDING_DIM: tl.constexpr,
     BLOCK_EMBEDDING: tl.constexpr,
+    ROWS_PER_STEP: tl.constexpr = 8,
 ):
     pid = tl.program_id(0).to(tl.int64)
     num_pids = tl.num_programs(0).to(tl.int64)
     total_rows_i64 = tl.cast(total_rows, tl.int64)
-    embedding_column = tl.arange(0, BLOCK_EMBEDDING)
+    embedding_column = tl.arange(0, BLOCK_EMBEDDING)[None, :]
     valid_column = embedding_column < EMBEDDING_DIM
     scale_col = embedding_column // 32
     scale_stride: tl.constexpr = EMBEDDING_DIM // 32
-    for output_row in range(pid, total_rows_i64, num_pids):
-        embedding_row_id = tl.load(embedding_row_ids + output_row)
-        row_in_shard = (embedding_row_id >= SHARD_ROW_START) & (embedding_row_id < SHARD_ROW_END)
-        shard_row = embedding_row_id - SHARD_ROW_START
+    row_offsets = tl.arange(0, ROWS_PER_STEP).to(tl.int64)
+    step = num_pids * ROWS_PER_STEP
+    for base_row in range(pid * ROWS_PER_STEP, total_rows_i64, step):
+        output_row = base_row + row_offsets
+        valid_row = output_row < total_rows_i64
+        embedding_row_id = tl.load(embedding_row_ids + output_row, valid_row, 0).to(tl.int64)
+        row_in_shard = valid_row & (embedding_row_id >= SHARD_ROW_START) & (embedding_row_id < SHARD_ROW_END)
+        shard_row = tl.where(row_in_shard, embedding_row_id - SHARD_ROW_START, 0)
+        load_mask = row_in_shard[:, None] & valid_column
         fp8_value = tl.load(
-            fp8_weights + shard_row * EMBEDDING_DIM + embedding_column,
-            row_in_shard & valid_column,
+            fp8_weights + shard_row[:, None] * EMBEDDING_DIM + embedding_column,
+            load_mask,
             0.0,
         ).to(tl.float32)
         # Each E8M0 scale covers 32 consecutive embedding values.
         scale_exponent = tl.load(
-            e8m0_scale_exponents + shard_row * scale_stride + scale_col,
-            row_in_shard & valid_column,
+            e8m0_scale_exponents + shard_row[:, None] * scale_stride + scale_col,
+            load_mask,
             0,
         ).to(tl.uint32)
         scale = (scale_exponent << 23).to(tl.float32, bitcast=True)
-        tl.store(output_embeddings + output_row * EMBEDDING_DIM + embedding_column, fp8_value * scale, valid_column)
+        tl.store(
+            output_embeddings + output_row[:, None] * EMBEDDING_DIM + embedding_column,
+            fp8_value * scale,
+            valid_row[:, None] & valid_column,
+        )
+
+
+@triton.jit
+def _lookup_fp8_embedding_shard_sorted_kernel(
+    sorted_row_ids,
+    sorted_dst_indices,
+    fp8_weights,
+    e8m0_scale_exponents,
+    output_embeddings,
+    total_rows,
+    SHARD_ROW_START: tl.constexpr,
+    SHARD_ROW_END: tl.constexpr,
+    EMBEDDING_DIM: tl.constexpr,
+    BLOCK_EMBEDDING: tl.constexpr,
+    ROWS_PER_STEP: tl.constexpr = 8,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    num_pids = tl.num_programs(0).to(tl.int64)
+    total_rows_i64 = tl.cast(total_rows, tl.int64)
+    embedding_column = tl.arange(0, BLOCK_EMBEDDING)[None, :]
+    valid_column = embedding_column < EMBEDDING_DIM
+    scale_col = embedding_column // 32
+    scale_stride: tl.constexpr = EMBEDDING_DIM // 32
+    row_offsets = tl.arange(0, ROWS_PER_STEP).to(tl.int64)
+    # Contiguous chunks per CTA walk sorted host rows monotonically for TLB locality.
+    rows_per_cta = tl.cdiv(total_rows_i64, num_pids)
+    cta_start = pid * rows_per_cta
+    cta_end = tl.minimum(cta_start + rows_per_cta, total_rows_i64)
+    for base_row in range(cta_start, cta_end, ROWS_PER_STEP):
+        idx = base_row + row_offsets
+        valid_row = idx < cta_end
+        embedding_row_id = tl.load(sorted_row_ids + idx, valid_row, 0).to(tl.int64)
+        dst_row = tl.load(sorted_dst_indices + idx, valid_row, 0).to(tl.int64)
+        row_in_shard = valid_row & (embedding_row_id >= SHARD_ROW_START) & (embedding_row_id < SHARD_ROW_END)
+        shard_row = tl.where(row_in_shard, embedding_row_id - SHARD_ROW_START, 0)
+        load_mask = row_in_shard[:, None] & valid_column
+        fp8_value = tl.load(
+            fp8_weights + shard_row[:, None] * EMBEDDING_DIM + embedding_column,
+            load_mask,
+            0.0,
+        ).to(tl.float32)
+        scale_exponent = tl.load(
+            e8m0_scale_exponents + shard_row[:, None] * scale_stride + scale_col,
+            load_mask,
+            0,
+        ).to(tl.uint32)
+        scale = (scale_exponent << 23).to(tl.float32, bitcast=True)
+        tl.store(
+            output_embeddings + dst_row[:, None] * EMBEDDING_DIM + embedding_column,
+            fp8_value * scale,
+            valid_row[:, None] & valid_column,
+        )
 
 
 class EngramEmbeddingWeight(BaseWeightTpl):
@@ -644,7 +721,7 @@ class EngramEmbeddingWeight(BaseWeightTpl):
         register_cpu_tensor_storage(self._host_fp8_weights)
         return True
 
-    def gather_local(self, embedding_row_ids):
+    def gather_local(self, embedding_row_ids, *, sort_rows: bool = False):
         """Gather this TP shard's contributions as [tokens, n-gram heads, embedding dim]."""
         embedding_row_ids = embedding_row_ids.contiguous()
         embeddings = torch.empty(
@@ -654,18 +731,46 @@ class EngramEmbeddingWeight(BaseWeightTpl):
         if total_rows == 0:
             return embeddings
         max_ctas = get_engram_gather_max_ctas()
-        grid_ctas = min(total_rows, max_ctas) if max_ctas > 0 else total_rows
-        _lookup_fp8_embedding_shard_kernel[(grid_ctas,)](
-            embedding_row_ids,
-            self._host_fp8_weights,
-            self._host_e8m0_scales.view(torch.uint8),
-            embeddings,
-            total_rows,
-            self._shard_row_start,
-            self._shard_row_end,
-            self.embedding_dim,
-            triton.next_power_of_2(self.embedding_dim),
+        rows_per_step = ENGRAM_GATHER_ROWS_PER_STEP
+        num_steps = triton.cdiv(total_rows, rows_per_step)
+        grid_ctas = min(num_steps, max_ctas) if max_ctas > 0 else num_steps
+        use_sorted = (
+            sort_rows
+            and self.tp_world_size_ == 1
+            and total_rows >= ENGRAM_GATHER_SORT_MIN_ROWS
+            and _is_engram_gather_sort_enabled()
+            and not (embedding_row_ids.is_cuda and torch.cuda.is_current_stream_capturing())
         )
+        if use_sorted:
+            sorted_ids, sorted_dst_indices = torch.sort(embedding_row_ids.reshape(-1))
+            _lookup_fp8_embedding_shard_sorted_kernel[(grid_ctas,)](
+                sorted_ids,
+                sorted_dst_indices,
+                self._host_fp8_weights,
+                self._host_e8m0_scales.view(torch.uint8),
+                embeddings,
+                total_rows,
+                self._shard_row_start,
+                self._shard_row_end,
+                self.embedding_dim,
+                triton.next_power_of_2(self.embedding_dim),
+                rows_per_step,
+                num_warps=8,
+            )
+        else:
+            _lookup_fp8_embedding_shard_kernel[(grid_ctas,)](
+                embedding_row_ids,
+                self._host_fp8_weights,
+                self._host_e8m0_scales.view(torch.uint8),
+                embeddings,
+                total_rows,
+                self._shard_row_start,
+                self._shard_row_end,
+                self.embedding_dim,
+                triton.next_power_of_2(self.embedding_dim),
+                rows_per_step,
+                num_warps=8,
+            )
         return embeddings
 
     def reduce_embeddings(self, embeddings, tp_group):
@@ -674,8 +779,8 @@ class EngramEmbeddingWeight(BaseWeightTpl):
             all_reduce(embeddings, group=tp_group)
         return embeddings.flatten(1)
 
-    def lookup_rows(self, embedding_row_ids, tp_group):
-        return self.reduce_embeddings(self.gather_local(embedding_row_ids), tp_group)
+    def lookup_rows(self, embedding_row_ids, tp_group, *, sort_rows: bool = False):
+        return self.reduce_embeddings(self.gather_local(embedding_row_ids, sort_rows=sort_rows), tp_group)
 
 
 @triton.jit
@@ -736,10 +841,15 @@ def apply_engram_to_streams(
     tp_group,
     text_token_mask=None,
     local_embedding=None,
+    sort_rows: bool = False,
 ):
     """Look up n-gram embeddings and add a gated memory value to each residual stream."""
     embeddings = (
-        layer_weight.engram_embed_.lookup_rows(embedding_row_ids, tp_group)
+        (
+            layer_weight.engram_embed_.lookup_rows(embedding_row_ids, tp_group, sort_rows=True)
+            if sort_rows
+            else layer_weight.engram_embed_.lookup_rows(embedding_row_ids, tp_group)
+        )
         if local_embedding is None
         else layer_weight.engram_embed_.reduce_embeddings(local_embedding, tp_group)
     )
