@@ -55,12 +55,18 @@ def health_monitor(url, all_process_ids, headers=None):
 
         # 先kill父进程的子进程
         for pid in all_process_ids[1:]:
-            os.kill(pid, signal.SIGKILL)
-            logger.debug(f"Killing process with PID: {pid}")
+            try:
+                os.kill(pid, signal.SIGKILL)
+                logger.debug(f"Killing process with PID: {pid}")
+            except ProcessLookupError:
+                pass
 
         # 杀父进程
-        os.kill(all_process_ids[0], signal.SIGKILL)
-        logger.debug(f"Killing process with PID: {all_process_ids[0]}")
+        try:
+            os.kill(all_process_ids[0], signal.SIGKILL)
+            logger.debug(f"Killing process with PID: {all_process_ids[0]}")
+        except ProcessLookupError:
+            pass
 
         # 自 kill
         sys.exit(-1)

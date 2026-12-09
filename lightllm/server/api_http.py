@@ -728,9 +728,7 @@ async def tokens(request: Request):
 @app.get("/metrics")
 async def metrics() -> Response:
     data = await g_objs.metric_client.generate_latest()
-    response = Response(data)
-    response.mimetype = "text/plain"
-    return response
+    return Response(data, media_type="text/plain")
 
 
 # RL 控制面接口（abort / pause / flush / memory / weight update），见 api_http_rl.py

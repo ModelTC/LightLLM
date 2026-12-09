@@ -520,7 +520,7 @@ class _PrefillTransModule:
         with self.waiting_dict_lock:
             timeout_tasks = []
             for key, trans_task in list(self.waiting_dict.items()):
-                if trans_task.time_out():
+                if trans_task.xfer_handle is None and trans_task.time_out():
                     timeout_tasks.append(self.waiting_dict.pop(key))
 
         reset_peers = set()

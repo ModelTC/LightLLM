@@ -555,7 +555,9 @@ class _DecodeTransModule:
             logger.warning(f"Failed fencing unresponsive prefill peer {peer_name}: {e}")
             return False
 
-    def _quarantine_or_recycle_page(self, trans_task: PDChunckedTransTask) -> None:
+    def _quarantine_or_recycle_page(
+        self, trans_task: PDChunckedTransTask, had_local_xfer_handle: bool = False
+    ) -> None:
         page_index = trans_task.dst_page_index
         if page_index is None:
             return
@@ -566,6 +568,7 @@ class _DecodeTransModule:
         local_recv_running = self._is_xfer_handle_still_running(xfer_handle)
         nixl_exposed = (
             xfer_handle is None
+            and not had_local_xfer_handle
             and getattr(trans_task, "_ready_sent", False)
             and not getattr(trans_task, "_write_done_received", False)
             and not getattr(trans_task, "peer_write_quiesced", False)
@@ -810,12 +813,21 @@ class _DecodeTransModule:
         torch.cuda.set_device(self.device_id)
         while True:
             trans_task: PDChunckedTransTask = self.failed_queue.get()
+            had_xfer_handle = trans_task.xfer_handle is not None
 
-            # Quarantine exposed NIXL pages until a late WRITE done arrives or the safe cooldown elapses.
-            self._quarantine_or_recycle_page(trans_task)
+            # Release quiescent transfer handles before recycling pages so an in-flight handle
+            # never references a recycled page; if a local recv handle is still PROC, keep it
+            # alive for _quarantine_or_recycle_page to pin the page until completion.
+            if trans_task.xfer_handle is not None and not self._is_xfer_handle_still_running(trans_task.xfer_handle):
+                self.transporter.release_xfer_handle(trans_task.xfer_handle)
+                trans_task.xfer_handle = None
+
+            # Quarantine exposed NIXL pages or still-running local recv pages until safe cooldown/completion.
+            self._quarantine_or_recycle_page(trans_task, had_local_xfer_handle=had_xfer_handle)
 
             if trans_task.xfer_handle is not None:
                 self.transporter.release_xfer_handle(trans_task.xfer_handle)
+                trans_task.xfer_handle = None
 
             ret = trans_task.createRetObj()
             self.task_out_queue.put(ret)
@@ -824,7 +836,7 @@ class _DecodeTransModule:
 
             if trans_task.error_info is not None:
                 if trans_task.prefill_agent_name and (
-                    getattr(trans_task, "_ready_sent", False) or trans_task.xfer_handle is not None
+                    getattr(trans_task, "_ready_sent", False) or had_xfer_handle
                 ):
                     self._reset_matched_peer_if_needed(
                         trans_task.prefill_agent_name,

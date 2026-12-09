@@ -10,6 +10,8 @@ from contextlib import nullcontext
 import asyncio
 from typing import TYPE_CHECKING, Any, Optional
 
+import anyio
+
 from fastapi import Request
 
 from lightllm.server.core.objs import FinishStatus, SamplingParams
@@ -65,6 +67,7 @@ class HttpPdPrefillFirstManagerHelper:
         sampling_params.max_new_tokens = 1
         wait_decode_node_kv_ready_task: Optional[asyncio.Task] = None
         active_decode_load_tokens: Optional[int] = None
+        pending_add_d_task: Optional[asyncio.Task] = None
         selector = getattr(self.pd_manager, "selector", None)
         track_decode_load = getattr(selector, "tracks_decode_load", lambda: False)()
 
@@ -153,10 +156,19 @@ class HttpPdPrefillFirstManagerHelper:
                             if reported_prompt_len and reported_prompt_len > 0
                             else (len(prompt) if isinstance(prompt, list) else max(1, len(prompt) // 3)),
                         )
-                        await self.pd_node_stats.add_dispatched_info(
-                            p_node=d_node, chars=decode_load_tokens, req_num=1
+                        add_d_task = self._track_bg_task(
+                            self.pd_node_stats.add_dispatched_info(
+                                p_node=d_node, chars=decode_load_tokens, req_num=1
+                            )
                         )
-                        active_decode_load_tokens = decode_load_tokens
+                        try:
+                            with anyio.CancelScope(shield=True):
+                                await asyncio.shield(add_d_task)
+                            active_decode_load_tokens = decode_load_tokens
+                        except asyncio.CancelledError:
+                            pending_add_d_task = add_d_task
+                            active_decode_load_tokens = decode_load_tokens
+                            raise
                 prompt = None
 
                 decode_payload = pd_wire_dumps((ObjType.REQ, (reported.prompt_ids, sampling_params, MultimodalParams())))
@@ -280,17 +292,35 @@ class HttpPdPrefillFirstManagerHelper:
             await self.abort(group_request_id=group_request_id, p_node=p_node, d_node=req_status.d_node)
             return
         finally:
-            # 先停掉端点下发，再 abort，避免两条发送叠在同一条 prefill 连接上。
-            await close_wait_decode_node_kv_ready_task()
-            if req_status.d_node is not None and active_decode_load_tokens is not None:
-                dispatched_decode_tokens = active_decode_load_tokens
-                active_decode_load_tokens = None
-                await self.pd_node_stats.sub_dispatched_info(
-                    p_node=req_status.d_node, chars=dispatched_decode_tokens, req_num=1
-                )
-            # 生成器退出时请求还在就 abort。正常结束后多通知一次没有实质影响。
-            if group_request_id in self.req_id_to_out_inf:
-                await self.abort(group_request_id=group_request_id, p_node=p_node, d_node=req_status.d_node)
+            # Synchronously cancel background handshake and schedule one ordered tracked teardown
+            # coroutine before any cancellable await so direct Task.cancel() cannot drop
+            # ObjType.ABORT or interleave READY/ABORT writes on p_websocket.
+            if wait_decode_node_kv_ready_task is not None and not wait_decode_node_kv_ready_task.done():
+                wait_decode_node_kv_ready_task.cancel()
+            dispatched_decode_tokens = active_decode_load_tokens
+            active_decode_load_tokens = None
+            add_d_task_to_wait = pending_add_d_task
+            pending_add_d_task = None
+
+            async def _finalize_pf_stream() -> None:
+                # Join the READY handshake task before sending ABORT so two sends cannot overlap on p_websocket.
+                await close_wait_decode_node_kv_ready_task()
+                tokens_to_sub = dispatched_decode_tokens
+                if add_d_task_to_wait is not None:
+                    try:
+                        await add_d_task_to_wait
+                    except Exception:
+                        tokens_to_sub = None
+                if req_status.d_node is not None and tokens_to_sub is not None:
+                    await self.pd_node_stats.sub_dispatched_info(
+                        p_node=req_status.d_node, chars=tokens_to_sub, req_num=1
+                    )
+                if group_request_id in self.req_id_to_out_inf:
+                    await self.abort(group_request_id=group_request_id, p_node=p_node, d_node=req_status.d_node)
+
+            cleanup_task = self._track_bg_task(_finalize_pf_stream())
+            with anyio.CancelScope(shield=True):
+                await asyncio.shield(cleanup_task)
         return
 
     # 记下 prefill 上报的 prompt ids 并唤醒等待。Master 随后把请求下发给 decode。这里不结束请求。

@@ -127,13 +127,19 @@ class VisualManager:
     async def handle_group_indexes(self, group_req_indexes: GroupReqIndexes):
         images_need_infer = self.get_need_infer_images(group_req_indexes)
 
-        if len(images_need_infer) == 0:
-            self.send_to_next_module.send_pyobj(group_req_indexes, protocol=pickle.HIGHEST_PROTOCOL)
-            return
-        else:
-            await self.handle_images(images_need_infer)
-            self.send_to_next_module.send_pyobj(group_req_indexes, protocol=pickle.HIGHEST_PROTOCOL)
-            return
+        if len(images_need_infer) > 0:
+            try:
+                await self.handle_images(images_need_infer)
+                if not all(obtain(self.cache_client.root.get_items_embed([img.uuid for img in images_need_infer]))):
+                    raise RuntimeError("Visual inference worker failed to populate image embeddings")
+            except Exception as e:
+                logger.exception(str(e))
+                for shm_req_index in group_req_indexes.shm_req_indexes:
+                    shm_req = self.shm_req_manager.get_req_obj_by_index(shm_req_index)
+                    shm_req.is_aborted = True
+                    self.shm_req_manager.put_back_req_obj(shm_req)
+        self.send_to_next_module.send_pyobj(group_req_indexes, protocol=pickle.HIGHEST_PROTOCOL)
+        return
 
     async def handle_images(self, images_need_infer: List[ImageItem]):
         if not hasattr(self, "cur_dp_index"):
@@ -160,11 +166,11 @@ class VisualManager:
                 logger.exception(str(e))
                 raise e
 
-        # 等待推理通知已经 ok
+        # Wait for every submitted image event (not only the last one) so an out-of-order
+        # inference failure cannot release cache refs while an earlier image's store is still running.
         for dp_index in range(self.vit_dp):
-            _images = dp_to_handle_images[dp_index]
-            if _images:
-                await asyncio.to_thread(_images[-1][1].wait)
+            for _, event in dp_to_handle_images[dp_index]:
+                await asyncio.to_thread(event.wait)
         return
 
     async def infer_images(self, dp_index: int, images, events):

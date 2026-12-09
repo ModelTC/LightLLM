@@ -7,6 +7,7 @@ import time
 import datetime
 import ujson as json
 import pickle
+import anyio
 import httpx
 from contextlib import aclosing
 
@@ -789,14 +790,16 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             if isinstance(e, ClientDisconnected):
                 logger.warning(f"group_request_id: {origin_request_id} {e.reason}")
 
-            try:
-                await self.abort(block_group_request_id, p_node=p_node, d_node=d_node)
-            except:
-                await self.abort(block_group_request_id)
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.abort(block_group_request_id, p_node=p_node, d_node=d_node)
+                except:
+                    await self.abort(block_group_request_id)
             raise e
 
         finally:
             self.active_req_ids.discard(origin_request_id)
+            dispatched_prompt_chars = None
             if p_node is not None and pending_prefill_load_chars is not None:
                 dispatched_prompt_chars = pending_prefill_load_chars
                 was_long_prefill = pending_prefill_is_long
@@ -804,16 +807,10 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 pending_prefill_is_long = False
                 if was_long_prefill:
                     p_node.dispatched_long_req_num = max(0, p_node.dispatched_long_req_num - 1)
-                await self.pd_node_stats.sub_dispatched_info(p_node=p_node, chars=dispatched_prompt_chars, req_num=1)
-            pending_bg = [t for t in post_t1_tasks if not t.done()]
-            if pending_bg:
-                try:
-                    await asyncio.wait_for(
-                        asyncio.shield(asyncio.gather(*pending_bg, return_exceptions=True)),
-                        timeout=1.0,
-                    )
-                except asyncio.TimeoutError:
-                    pass
+            dispatched_decode_tokens = None
+            if d_node is not None and active_decode_load_tokens is not None:
+                dispatched_decode_tokens = active_decode_load_tokens
+                active_decode_load_tokens = None
             if p_node is not None and local_inflight_reserve_token is not None and not isinstance(prompt, list):
                 cancel_local_fn = getattr(self.pd_manager.selector, "cancel_local_inflight_cache", None)
                 if callable(cancel_local_fn):
@@ -827,66 +824,87 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     else:
                         cancel_local_fn(prompt, p_node, reserve_token=local_inflight_reserve_token)
                 local_inflight_reserve_token = None
+            reserve_task_to_clean = None
             if p_node is not None and inflight_reserve_task is not None and not isinstance(prompt, list):
-                reserve_task = inflight_reserve_task
+                reserve_task_to_clean = inflight_reserve_task
                 inflight_reserve_task = None
-                if not inflight_committed:
-                    token_to_cancel = None
-                    timed_out = False
-                    try:
-                        token_to_cancel = await asyncio.wait_for(asyncio.shield(reserve_task), timeout=1.0)
-                    except asyncio.TimeoutError:
-                        timed_out = True
-                    except Exception:
-                        token_to_cancel = None
-                    if token_to_cancel is not None:
-                        try:
-                            if cached_sampled_key is not None:
-                                await self.pd_manager.selector.cancel_inflight_prompt_cache(
-                                    prompt,
-                                    p_node,
-                                    reserve_token=token_to_cancel,
-                                    sampled_key=cached_sampled_key,
-                                )
-                            else:
-                                await self.pd_manager.selector.cancel_inflight_prompt_cache(
-                                    prompt, p_node, reserve_token=token_to_cancel
-                                )
-                        except Exception:
-                            pass
-                    elif timed_out and not reserve_task.done():
-                        # Schedule late cancellation if the remote reserve completes after timeout.
-                        def _cancel_late_reserve(
-                            done_task: asyncio.Task,
-                            _prompt=prompt,
-                            _p_node=p_node,
-                            _sampled_key=cached_sampled_key,
-                        ) -> None:
-                            if done_task.cancelled():
-                                return
-                            try:
-                                late_token = done_task.result()
-                            except Exception:
-                                return
-                            if late_token is not None:
-                                cancel_kwargs = {"sampled_key": _sampled_key} if _sampled_key is not None else {}
-                                cancel_task = asyncio.create_task(
-                                    self.pd_manager.selector.cancel_inflight_prompt_cache(
-                                        _prompt, _p_node, reserve_token=late_token, **cancel_kwargs
-                                    )
-                                )
-                                cancel_task.add_done_callback(_consume_background_task_exception)
+            pending_bg = [t for t in post_t1_tasks if not t.done()]
 
-                        reserve_task.add_done_callback(_cancel_late_reserve)
-                elif not reserve_task.done():
-                    await asyncio.sleep(0)
-            if d_node is not None and active_decode_load_tokens is not None:
-                dispatched_decode_tokens = active_decode_load_tokens
-                active_decode_load_tokens = None
-                await self.pd_node_stats.sub_dispatched_info(
-                    p_node=d_node, chars=dispatched_decode_tokens, req_num=1
-                )
-            await self.remove_req(block_group_request_id)
+            async def _finalize_generate() -> None:
+                if p_node is not None and dispatched_prompt_chars is not None:
+                    await self.pd_node_stats.sub_dispatched_info(
+                        p_node=p_node, chars=dispatched_prompt_chars, req_num=1
+                    )
+                if pending_bg:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(asyncio.gather(*pending_bg, return_exceptions=True)),
+                            timeout=1.0,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                if reserve_task_to_clean is not None:
+                    if not inflight_committed:
+                        token_to_cancel = None
+                        timed_out = False
+                        try:
+                            token_to_cancel = await asyncio.wait_for(
+                                asyncio.shield(reserve_task_to_clean), timeout=1.0
+                            )
+                        except asyncio.TimeoutError:
+                            timed_out = True
+                        except Exception:
+                            token_to_cancel = None
+                        if token_to_cancel is not None:
+                            try:
+                                if cached_sampled_key is not None:
+                                    await self.pd_manager.selector.cancel_inflight_prompt_cache(
+                                        prompt,
+                                        p_node,
+                                        reserve_token=token_to_cancel,
+                                        sampled_key=cached_sampled_key,
+                                    )
+                                else:
+                                    await self.pd_manager.selector.cancel_inflight_prompt_cache(
+                                        prompt, p_node, reserve_token=token_to_cancel
+                                    )
+                            except Exception:
+                                pass
+                        elif timed_out and not reserve_task_to_clean.done():
+                            # Schedule late cancellation if the remote reserve completes after timeout.
+                            def _cancel_late_reserve(
+                                done_task: asyncio.Task,
+                                _prompt=prompt,
+                                _p_node=p_node,
+                                _sampled_key=cached_sampled_key,
+                            ) -> None:
+                                if done_task.cancelled():
+                                    return
+                                try:
+                                    late_token = done_task.result()
+                                except Exception:
+                                    return
+                                if late_token is not None:
+                                    cancel_kwargs = {"sampled_key": _sampled_key} if _sampled_key is not None else {}
+                                    cancel_task = asyncio.create_task(
+                                        self.pd_manager.selector.cancel_inflight_prompt_cache(
+                                            _prompt, _p_node, reserve_token=late_token, **cancel_kwargs
+                                        )
+                                    )
+                                    cancel_task.add_done_callback(_consume_background_task_exception)
+
+                            reserve_task_to_clean.add_done_callback(_cancel_late_reserve)
+                    elif not reserve_task_to_clean.done():
+                        await asyncio.sleep(0)
+                if d_node is not None and dispatched_decode_tokens is not None:
+                    await self.pd_node_stats.sub_dispatched_info(
+                        p_node=d_node, chars=dispatched_decode_tokens, req_num=1
+                    )
+                await self.remove_req(block_group_request_id)
+
+            cleanup_task = self._track_bg_task(_finalize_generate())
+            with anyio.CancelScope(shield=True):
+                await asyncio.shield(cleanup_task)
         return
 
     async def _merge_choice_generators(self, generators):
@@ -1170,6 +1188,22 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         if origin_request_id not in self.active_req_ids:
             raise RequestStopped(origin_request_id)
 
+    def _track_bg_task(self, coro) -> asyncio.Task:
+        """Schedule a cleanup coroutine as an independent tracked Task immune to caller cancellation."""
+        task = asyncio.create_task(coro)
+        pending_tasks = getattr(self, "_pending_bg_tasks", None)
+        if pending_tasks is None:
+            pending_tasks = set()
+            self._pending_bg_tasks = pending_tasks
+        pending_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task) -> None:
+            pending_tasks.discard(done_task)
+            _consume_background_task_exception(done_task)
+
+        task.add_done_callback(_on_done)
+        return task
+
     async def abort(
         self, group_request_id, p_node: Optional[PD_Client_Obj] = None, d_node: Optional[PD_Client_Obj] = None
     ):
@@ -1184,13 +1218,19 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             for role, node in (("prefill", p_node), ("decode", d_node)):
                 if node is not None:
                     targets.extend((ws, role) for ws in node.sub_connections.values())
-        send_tasks = [
-            self._send_peer_abort_bounded(websocket, group_request_id=group_request_id, peer_role=role)
+        tasks = [
+            self._track_bg_task(
+                self._send_peer_abort_bounded(websocket, group_request_id=group_request_id, peer_role=role)
+            )
             for websocket, role in targets
             if websocket is not None
         ]
-        if send_tasks:
-            await asyncio.gather(*send_tasks, return_exceptions=True)
+        if tasks:
+            # Shield gather from both AnyIO CancelScope and direct Task.cancel() so
+            # every spawned ObjType.ABORT Task runs to completion on the event loop.
+            gather_fut = asyncio.gather(*tasks, return_exceptions=True)
+            with anyio.CancelScope(shield=True):
+                await asyncio.shield(gather_fut)
         return
 
     async def remove_req(self, group_request_id):

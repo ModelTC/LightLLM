@@ -1,6 +1,9 @@
 """Multimodal parameters for text generation."""
 import asyncio
+import errno
 import os
+import stat
+from pathlib import Path
 import librosa
 import base64
 import numpy as np
@@ -190,6 +193,117 @@ class AudioItem:
         return audio_array
 
 
+_DEFAULT_MAX_LOCAL_MEDIA_BYTES = 64 * 1024 * 1024
+
+
+def _get_max_local_media_bytes() -> int:
+    raw = os.getenv("LIGHTLLM_MAX_LOCAL_MEDIA_BYTES", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_LOCAL_MEDIA_BYTES
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(f"LIGHTLLM_MAX_LOCAL_MEDIA_BYTES must be > 0, got {raw!r}")
+    return val
+
+
+def resolve_allowed_local_media_path_with_root(raw_path: str) -> Tuple[Path, Path]:
+    """Validate and resolve a local media path and its pinned root under LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH."""
+    allowed_root = os.getenv("LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH", "").strip()
+    if not allowed_root:
+        raise ValueError(
+            "Local file:// image URLs are disabled (image input must be an HTTP(S) URL or a base64 image data URL); "
+            "set LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH to allow."
+        )
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        raise ValueError("Local file:// image path must be a non-empty string.")
+    try:
+        root_path = Path(allowed_root).resolve()
+        if not root_path.is_dir():
+            raise ValueError("LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH must be an existing directory.")
+        target_path = Path(raw_path).resolve()
+    except ValueError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Local file:// image path could not be resolved.") from exc
+    if not target_path.is_relative_to(root_path):
+        raise ValueError("Local file:// image path is outside LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH.")
+    return root_path, target_path
+
+
+def resolve_allowed_local_media_path(raw_path: str) -> Path:
+    """Validate and resolve a local media path under LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH."""
+    _, target_path = resolve_allowed_local_media_path_with_root(raw_path)
+    return target_path
+
+
+def _open_regular_file_under_root(root_path: Path, target_path: Path) -> int:
+    """Open target_path relative to a pinned root_path fd using O_NOFOLLOW at every component."""
+    try:
+        rel_parts = target_path.relative_to(root_path).parts
+    except ValueError as exc:
+        raise ValueError("Local file:// image path is outside LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH.") from exc
+    if not rel_parts:
+        raise ValueError("Local file:// image path must refer to a regular file.")
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    step_dir_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+    leaf_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+    cur_fd = os.open(str(root_path), dir_flags)
+    try:
+        for part in rel_parts[:-1]:
+            if part in ("", ".", ".."):
+                raise ValueError("Local file:// image path is outside LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH.")
+            next_fd = os.open(part, step_dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        leaf = rel_parts[-1]
+        if leaf in ("", ".", ".."):
+            raise ValueError("Local file:// image path is outside LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH.")
+        return os.open(leaf, leaf_flags, dir_fd=cur_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+            raise ValueError("Local file:// image path must refer to a regular file.") from exc
+        raise
+    finally:
+        os.close(cur_fd)
+
+
+def _read_local_image_file(
+    file_path: str,
+    max_bytes: Optional[int] = None,
+    *,
+    nofollow: bool = False,
+    allowed_root: Optional[str] = None,
+) -> bytes:
+    """Read a regular local image file up to the configured byte cap."""
+    limit = _get_max_local_media_bytes() if max_bytes is None else max_bytes
+    if limit <= 0:
+        raise ValueError(f"Local file:// image byte limit must be > 0, got {limit}.")
+    if allowed_root is not None:
+        fd = _open_regular_file_under_root(Path(allowed_root), Path(file_path))
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        if nofollow:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(file_path, flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR):
+                raise ValueError("Local file:// image path must refer to a regular file.") from exc
+            raise
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Local file:// image path must refer to a regular file.")
+        if st.st_size > limit:
+            raise ValueError(f"Local file:// image size {st.st_size} exceeds limit {limit} bytes.")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"Local file:// image exceeds limit {limit} bytes.")
+    return data
+
+
 class ImageItem:
     def __init__(self, **kwargs):
         self._type = kwargs["type"]
@@ -234,6 +348,19 @@ class ImageItem:
                 img_data = base64.b64decode(self._data)
                 if len(img_data) > max_bytes:
                     raise SafeMultimodalError(f"image payload exceeds max size limit ({max_bytes} bytes)")
+            elif self._type == "file":
+                try:
+                    resolved_root, resolved_path = resolve_allowed_local_media_path_with_root(self._data)
+                    max_bytes = min(get_lightllm_multimodal_max_bytes(), _get_max_local_media_bytes())
+                    img_data = await asyncio.to_thread(
+                        _read_local_image_file,
+                        str(resolved_path),
+                        max_bytes,
+                        nofollow=True,
+                        allowed_root=str(resolved_root),
+                    )
+                except ValueError as e:
+                    raise SafeMultimodalError(str(e)) from e
             elif self._type == "image_size":
                 # image_size 代表直接传入图片的 width，height，主要是用于一些场景
                 # 的 token 计数判断, 所以只需要图片长宽信息，不需要具体图片的内容信息

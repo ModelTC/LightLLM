@@ -50,7 +50,7 @@ def sample(
         skip_top_p,
         exist_req_use_random_seed,
         has_output_constraints,
-    ) = _get_post_sample_tensors(reqs, sampling_params_manager, has_output)
+    ) = _get_post_sample_tensors(reqs, sampling_params_manager, has_output, has_mtp_index=b_mtp_index is not None)
     eos_ids = g_pin_mem_manager.gen_from_list(key="eos_ids", data=eos_id, dtype=torch.int32).cuda(non_blocking=True)
 
     # 这里需要区分历史token的频率惩罚类的系数的生效模式，目前支持两种在线统计方式:
@@ -342,7 +342,7 @@ def _random_sample(probs: torch.Tensor, reqs: List[InferReq], exist_req_use_rand
     return probs.div(q[:, : probs.size(1)] if noise_like is not None else q).argmax(dim=-1).view(-1)
 
 
-def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_output=None):
+def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_output=None, has_mtp_index: bool = False):
     """Collect per-logit sampling parameters and fill each request's masks once."""
     req_idxes: List[int] = []
     temperatures: List[float] = []
@@ -370,11 +370,19 @@ def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_
     cu_invalid_token_num = [0]
     invalid_token_num_start = 0
 
+    prev_req = None
+    mtp_step = 0
     for i, req_obj in enumerate(reqs):
+        if has_mtp_index:
+            if req_obj is prev_req:
+                mtp_step += 1
+            else:
+                prev_req = req_obj
+                mtp_step = 0
         sample_param = req_obj.sampling_param
         shm_param = sample_param.shm_param
         exponential_decay_length_penalty = shm_param.exponential_decay_length_penalty.to_tuple()
-        out_token_len = req_obj.get_cur_total_len() - req_obj.shm_req.input_len
+        out_token_len = req_obj.get_cur_total_len() - req_obj.shm_req.input_len + mtp_step
         length_penalty_param.append(max(out_token_len - exponential_decay_length_penalty[0], 0))
         mask_eos_reqs.append(out_token_len < shm_param.min_new_tokens - 1)
 

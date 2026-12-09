@@ -605,6 +605,8 @@ class HybridAttPagedRadixCache:
             update_refs=update_refs,
         )
         if len(ans_node_list) == 0:
+            if update_refs and self.root_node.ref_counter > 1:
+                self.dec_node_ref_counter(self.root_node)
             return None, 0, None
 
         # 判定真正可以用的匹配节点。
@@ -614,6 +616,8 @@ class HybridAttPagedRadixCache:
             update_refs=update_refs,
         )
         if len(ans_node_list) == 0:
+            if update_refs and self.root_node.ref_counter > 1:
+                self.dec_node_ref_counter(self.root_node)
             return None, 0, None
 
         ans_node = ans_node_list[-1]
@@ -834,6 +838,8 @@ class HybridAttPagedRadixCache:
             iter_node = iter_node.parent
 
         if iter_node is self.root_node:
+            if self.root_node.ref_counter > 1:
+                self.dec_node_ref_counter(self.root_node)
             return None
         else:
             return iter_node

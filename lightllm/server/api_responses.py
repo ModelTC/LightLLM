@@ -386,9 +386,15 @@ async def _openai_sse_to_responses_events(
     ids = _new_ids()
     response = _response_envelope(body, ids["response"], int(time.time()))
     wants_summary = bool((body.get("reasoning") or {}).get("summary"))
+    response_started = False
 
-    yield event("response.created", {"response": response})
-    yield event("response.in_progress", {"response": response})
+    def start_response_events():
+        nonlocal response_started
+        if response_started:
+            return
+        response_started = True
+        yield event("response.created", {"response": response})
+        yield event("response.in_progress", {"response": response})
 
     output_index = -1
     current: Optional[tuple] = None
@@ -542,6 +548,9 @@ async def _openai_sse_to_responses_events(
                 failed_error = chunk["error"]
                 break
 
+            for e in start_response_events():
+                yield e
+
             if chunk.get("usage"):
                 usage = chunk["usage"]
             choices = chunk.get("choices") or []
@@ -637,11 +646,16 @@ async def _openai_sse_to_responses_events(
             break
 
     if failed_error is not None:
+        for e in start_response_events():
+            yield e
         response["status"] = "failed"
         error_code = "rate_limit_error" if is_rate_limit_error(failed_error) else "server_error"
         response["error"] = {"code": error_code, "message": failed_error.get("message", "generation failed")}
         yield event("response.failed", {"response": response})
         return
+
+    for e in start_response_events():
+        yield e
 
     for e in close_current():
         yield e

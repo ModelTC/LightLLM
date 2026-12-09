@@ -535,3 +535,105 @@ def test_pd_stream_validation_returns_bad_request(monkeypatch):
     response = TestClient(app).get("/")
     assert response.status_code == 400
     assert "invalid image tag num" in response.text
+
+
+def test_safe_stream_wrapper_formats_errors_as_sse_when_early_headers_enabled(monkeypatch):
+    from lightllm.server import api_openai
+    from lightllm.utils.error_utils import GenerationError, ServerBusyError
+
+    monkeypatch.setattr(api_openai, "get_env_start_args", lambda: SimpleNamespace(disable_delay_response_start=True))
+
+    async def collect_error(exc):
+        async def failing_gen():
+            if False:
+                yield ""
+            raise exc
+
+        return [chunk async for chunk in api_openai._safe_stream_wrapper(failing_gen())]
+
+    for exc, expected_type in [
+        (InvalidRequestError("bad req"), "invalid_request_error"),
+        (ValueError("bad val"), "invalid_request_error"),
+        (GenerationError("gen err"), "server_error"),
+        (ServerBusyError("busy"), "server_error"),
+    ]:
+        chunks = asyncio.run(collect_error(exc))
+        assert len(chunks) == 2
+        assert expected_type in chunks[0]
+        assert chunks[1] == "data: [DONE]\n\n"
+
+
+def test_build_multimodal_params_file_url_policy(monkeypatch, tmp_path):
+    from lightllm.server.api_models import ChatCompletionRequest
+    from lightllm.server.api_openai import _build_multimodal_params
+
+    img_file = tmp_path / "img.png"
+    img_file.write_bytes(b"pngbytes")
+    outside = tmp_path.parent / "outside.png"
+
+    req = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"file://{img_file}"}}]}],
+    )
+    monkeypatch.delenv("LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH", raising=False)
+    with pytest.raises(ValueError, match="disabled"):
+        _build_multimodal_params(req)
+
+    monkeypatch.setenv("LIGHTLLM_ALLOWED_LOCAL_MEDIA_PATH", str(tmp_path))
+    req_outside = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"file://{outside}"}}]}],
+    )
+    with pytest.raises(ValueError, match="outside"):
+        _build_multimodal_params(req_outside)
+
+    mm = _build_multimodal_params(req)
+    assert len(mm.images) == 1
+    assert mm.images[0]._type == "file"
+    assert mm.images[0]._data == str(img_file.resolve())
+
+
+def test_pd_master_abort_completes_under_cancelled_anyio_and_task_cancel():
+    import anyio
+    from types import SimpleNamespace
+    from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
+    from lightllm.server.pd_io_struct import ObjType
+    from lightllm.utils.pd_wire_codec import pd_wire_loads
+
+    sent = []
+
+    class _FakeWs:
+        def __init__(self, role):
+            self.role = role
+
+        async def send_bytes(self, data):
+            await asyncio.sleep(0.01)
+            sent.append((self.role, pd_wire_loads(data)))
+
+    mgr = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+    mgr.req_id_to_out_inf = {
+        777: SimpleNamespace(p_websocket=_FakeWs("prefill"), d_websocket=_FakeWs("decode")),
+        888: SimpleNamespace(p_websocket=_FakeWs("prefill"), d_websocket=_FakeWs("decode")),
+    }
+
+    async def run():
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await mgr.abort(777)
+
+        task = asyncio.create_task(mgr.abort(888))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        pending = list(getattr(mgr, "_pending_bg_tasks", ()))
+        if pending:
+            await asyncio.gather(*pending)
+
+    asyncio.run(run())
+    assert sent == [
+        ("prefill", (ObjType.ABORT, 777)),
+        ("decode", (ObjType.ABORT, 777)),
+        ("prefill", (ObjType.ABORT, 888)),
+        ("decode", (ObjType.ABORT, 888)),
+    ]

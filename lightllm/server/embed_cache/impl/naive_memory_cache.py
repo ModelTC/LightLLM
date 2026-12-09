@@ -104,7 +104,7 @@ class InMemoryCache:
         return
 
     def _try_free_one(self) -> bool:
-        if len(self._sorted_records) > 1 and self._sorted_records[0].ref <= 0:
+        if len(self._sorted_records) > 0 and self._sorted_records[0].ref <= 0:
             record: Record = self._sorted_records[0]
             if record.data:
                 free_shm(get_shm_name_data(record.id))
@@ -253,18 +253,26 @@ class InMemoryCache:
                 self._update_record_ref_by_id(id_, -1)
 
     def set_items_data(self, ids: list[int]) -> None:
-        for id_ in ids:
-            self._id_to_records[id_].data = True
+        with self.lock:
+            for id_ in ids:
+                rec = self._id_to_records.get(id_)
+                if rec is not None:
+                    rec.data = True
 
     def get_items_data(self, ids: list[int]) -> list[Optional[bool]]:
-        return [self._id_to_records.get(id_).data if id_ in self._id_to_records else False for id_ in ids]
+        with self.lock:
+            return [self._id_to_records[id_].data if id_ in self._id_to_records else False for id_ in ids]
 
     def set_items_embed(self, ids: list[int]) -> None:
-        for id_ in ids:
-            self._id_to_records[id_].embed = True
+        with self.lock:
+            for id_ in ids:
+                rec = self._id_to_records.get(id_)
+                if rec is not None:
+                    rec.embed = True
 
     def get_items_embed(self, ids: list[int]) -> list[Optional[bool]]:
-        return [self._id_to_records.get(id_).embed if id_ in self._id_to_records else False for id_ in ids]
+        with self.lock:
+            return [self._id_to_records[id_].embed if id_ in self._id_to_records else False for id_ in ids]
 
     def _set_prefill_node_random_token_id_range(self):
         """Assign a probabilistic virtual token-ID range to this Prefill node.

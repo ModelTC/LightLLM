@@ -175,3 +175,49 @@ def test_started_transfer_keeps_real_per_page_timeout(monkeypatch):
     assert module.failed_queue.get_nowait() is task
     assert task.error_info == "time out in accept_peer_task_loop"
     assert not module.waiting_dict
+
+
+def test_prefill_timeout_check_skips_active_writes_and_decode_releases_before_recycle(monkeypatch):
+    from lightllm.server.router.model_infer.mode_backend.pd.prefill_node_impl import prefill_trans_process
+
+    monkeypatch.setattr(prefill_trans_process.time, "time", lambda: 100.0)
+    pending = make_task(10, 0)
+    pending.create_time = 0.0
+    pending.xfer_handle = None
+
+    active = make_task(11, 0)
+    active.create_time = 0.0
+    active.xfer_handle = object()
+
+    p_module = prefill_trans_process._PrefillTransModule.__new__(prefill_trans_process._PrefillTransModule)
+    p_module.waiting_dict_lock = threading.Lock()
+    p_module.waiting_dict = {pending.get_key(): pending, active.get_key(): active}
+    p_module.failed_queue = queue.Queue()
+
+    p_module._check_tasks_time_out()
+    assert p_module.failed_queue.get_nowait() is pending
+    assert p_module.failed_queue.empty()
+    assert p_module.waiting_dict == {active.get_key(): active}
+
+    events = []
+    d_module = make_module()
+    d_module.args = SimpleNamespace(pd_node_id=2, pd_detail_log=False)
+    d_module.page_index_queue = SimpleNamespace(put=lambda idx: events.append(("recycle", idx)))
+    d_module.task_out_queue = queue.Queue()
+    d_module._abort = lambda **kwargs: None
+    d_module.transporter = SimpleNamespace(
+        release_xfer_handle=lambda h: events.append(("release", h)),
+        send_error_info_to_prefill_node=lambda trans_task: None,
+    )
+    failed = make_task(12, 0)
+    failed.dst_page_index = 3
+    failed.xfer_handle = "handle_12"
+    failed.error_info = "err"
+    d_module.failed_queue = _SequenceQueue(failed)
+    monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _device: None)
+
+    with pytest.raises(_StopLoop):
+        d_module.fail_loop()
+
+    assert events == [("release", "handle_12"), ("recycle", 3)]
+    assert failed.xfer_handle is None

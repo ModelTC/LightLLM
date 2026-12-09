@@ -31,7 +31,7 @@ from fastapi import BackgroundTasks, FastAPI, Request, WebSocket, WebSocketDisco
 from fastapi.responses import Response, JSONResponse
 from lightllm.server.core.objs import FinishStatus
 from lightllm.server.core.objs.sampling_params import SamplingParams, StopStrMatchMode
-from .multimodal_params import MultimodalParams
+from .multimodal_params import MultimodalParams, resolve_allowed_local_media_path
 from .httpserver.manager import HttpServerManager
 from .httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
 from .api_lightllm import lightllm_get_score
@@ -92,6 +92,15 @@ def _dumps_json_str(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False)
 
 
+def _has_stream_response_started(first_chunk_sent: bool) -> bool:
+    if first_chunk_sent:
+        return True
+    try:
+        return bool(get_env_start_args().disable_delay_response_start)
+    except KeyError:
+        return False
+
+
 async def _safe_stream_wrapper(stream_generator):
     """Convert generation errors to SSE events after the response has started."""
     first_chunk_sent = False
@@ -100,13 +109,13 @@ async def _safe_stream_wrapper(stream_generator):
             first_chunk_sent = True
             yield item
     except InvalidRequestError as e:
-        if not first_chunk_sent:
+        if not _has_stream_response_started(first_chunk_sent):
             raise
         error_data = json.dumps({"error": {"message": str(e), "type": "invalid_request_error"}}, ensure_ascii=False)
         yield f"data: {error_data}\n\n"
         yield "data: [DONE]\n\n"
     except ValueError as e:
-        if not first_chunk_sent:
+        if not _has_stream_response_started(first_chunk_sent):
             # Request setup is lazy for streaming responses, so validation
             # errors raised here bypass the endpoint's normal ValueError
             # handler. Convert them to the dedicated request-error type so
@@ -117,7 +126,7 @@ async def _safe_stream_wrapper(stream_generator):
         yield "data: [DONE]\n\n"
     except GenerationError as e:
         # Early-header mode starts the response before the first body chunk.
-        if not first_chunk_sent and not get_env_start_args().disable_delay_response_start:
+        if not _has_stream_response_started(first_chunk_sent):
             raise
         error_data = json.dumps(
             {"error": {"message": str(e), "type": "server_error", "code": "stream_error"}}, ensure_ascii=False
@@ -126,7 +135,7 @@ async def _safe_stream_wrapper(stream_generator):
         yield "data: [DONE]\n\n"
     except ServerBusyError as e:
         logger.debug("Server busy detail: %s", e.message)
-        if not first_chunk_sent:
+        if not _has_stream_response_started(first_chunk_sent):
             raise
         error_data = json.dumps(
             {"error": {"message": SERVER_BUSY_MESSAGE, "type": "server_error", "code": "stream_error"}},
@@ -225,20 +234,20 @@ async def _safe_structured_stream_wrapper(
             first_chunk_sent = True
             yield chunk
     except InvalidRequestError as e:
-        if not first_chunk_sent:
+        if not _has_stream_response_started(first_chunk_sent):
             raise
         yield {"error": {"message": str(e), "type": "invalid_request_error"}}
     except ValueError as e:
-        if not first_chunk_sent:
+        if not _has_stream_response_started(first_chunk_sent):
             raise InvalidRequestError(str(e)) from e
         yield {"error": {"message": str(e), "type": "invalid_request_error"}}
     except GenerationError as e:
-        if not first_chunk_sent and not get_env_start_args().disable_delay_response_start:
+        if not _has_stream_response_started(first_chunk_sent):
             raise
         yield {"error": {"message": str(e), "type": "server_error", "code": "stream_error"}}
     except ServerBusyError as e:
         logger.debug("Server busy detail: %s", e.message)
-        if not first_chunk_sent:
+        if not _has_stream_response_started(first_chunk_sent):
             raise
         yield {"error": {"message": SERVER_BUSY_MESSAGE, "type": "server_error", "code": "stream_error"}}
     except ClientDisconnected as e:
@@ -427,6 +436,9 @@ def _build_multimodal_params(request: ChatCompletionRequest) -> MultimodalParams
                             multimodal_params_dict["images"].append({"type": "base64", "data": data})
                         else:
                             raise ValueError("Unrecognized image input.")
+                    elif img.startswith("file://"):
+                        target_path = resolve_allowed_local_media_path(img[7:])
+                        multimodal_params_dict["images"].append({"type": "file", "data": str(target_path)})
                     else:
                         raise ValueError("Image input must be an HTTP(S) URL or a base64 image data URL.")
                 elif content.type == "audio_url" and content.audio_url is not None:
