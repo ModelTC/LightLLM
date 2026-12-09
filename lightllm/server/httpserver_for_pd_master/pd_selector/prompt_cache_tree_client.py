@@ -51,24 +51,60 @@ class LocalPromptCacheTreeClient:
             max_node_count=config.max_node_count,
             evict_node_batch=config.evict_node_batch,
         )
+        self._drain_scheduled = False
+
+    def _schedule_drain(self) -> None:
+        if not self.prompt_cache_tree.has_pending_eviction():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            while self.prompt_cache_tree.has_pending_eviction():
+                self.prompt_cache_tree.drain_eviction(max_nodes=256)
+            return
+        if self._drain_scheduled:
+            return
+        self._drain_scheduled = True
+
+        def _drain_step() -> None:
+            self._drain_scheduled = False
+            if self.prompt_cache_tree.has_pending_eviction():
+                self.prompt_cache_tree.drain_eviction(max_nodes=256)
+                if self.prompt_cache_tree.has_pending_eviction():
+                    self._schedule_drain()
+
+        loop.call_soon(_drain_step)
 
     async def prefix_match_sampled(self, key: str, input_char_count: int, sample_stride: int) -> PromptCacheMatchResult:
         return self.prompt_cache_tree.prefix_match_sampled(key, input_char_count, sample_stride)
 
     async def insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
         self.prompt_cache_tree.insert_sampled(key, prefill_node, sample_stride)
+        self._schedule_drain()
 
     async def insert_sampled_checked(self, key: str, prefill_node: str, sample_stride: int) -> bool:
         self.prompt_cache_tree.insert_sampled(key, prefill_node, sample_stride)
+        self._schedule_drain()
         return True
 
     async def reserve_sampled(self, key: str, prefill_node: str, sample_stride: int, ttl_s: float) -> float:
-        return self.prompt_cache_tree.reserve_sampled(key, prefill_node, sample_stride, ttl_s)
+        tok = self.prompt_cache_tree.reserve_sampled(key, prefill_node, sample_stride, ttl_s)
+        self._schedule_drain()
+        return tok
 
     async def cancel_inflight_sampled(
-        self, key: str, prefill_node: str, sample_stride: int, reserve_ts: float
+        self, key, prefill_node: str, sample_stride: int, reserve_ts: float
     ) -> int:
         return self.prompt_cache_tree.cancel_inflight_sampled(key, prefill_node, sample_stride, reserve_ts)
+
+    def invalidate_owner_sync(self, prefill_node: str) -> bool:
+        changed = self.prompt_cache_tree.invalidate_owner(prefill_node)
+        if changed:
+            self._schedule_drain()
+        return changed
+
+    async def invalidate_owner(self, prefill_node: str) -> bool:
+        return self.invalidate_owner_sync(prefill_node)
 
 
 class RemotePromptCacheTreeClient:
@@ -97,6 +133,7 @@ class RemotePromptCacheTreeClient:
         self._insert_rpc = None
         self._reserve_rpc = None
         self._cancel_rpc = None
+        self._invalidate_owner_rpc = None
         self._write_next_reconnect_time = 0.0
         self._last_error_log_time = 0.0
         self._suppressed_error_count = 0
@@ -142,6 +179,7 @@ class RemotePromptCacheTreeClient:
             insert_rpc = conn.root.insert_sampled
             reserve_rpc = getattr(conn.root, "reserve_sampled", None)
             cancel_rpc = getattr(conn.root, "cancel_inflight_sampled", None)
+            invalidate_owner_rpc = getattr(conn.root, "invalidate_owner", None)
         except Exception:
             if conn is not None:
                 try:
@@ -154,6 +192,7 @@ class RemotePromptCacheTreeClient:
         self._insert_rpc = insert_rpc
         self._reserve_rpc = reserve_rpc
         self._cancel_rpc = cancel_rpc
+        self._invalidate_owner_rpc = invalidate_owner_rpc
         self._write_next_reconnect_time = 0.0
 
     def _ensure_connected_locked(self) -> None:
@@ -189,6 +228,7 @@ class RemotePromptCacheTreeClient:
         self._insert_rpc = None
         self._reserve_rpc = None
         self._cancel_rpc = None
+        self._invalidate_owner_rpc = None
         if conn is not None:
             try:
                 conn.close()
@@ -378,7 +418,7 @@ class RemotePromptCacheTreeClient:
         )
 
     async def cancel_inflight_sampled(
-        self, key: str, prefill_node: str, sample_stride: int, reserve_ts: float
+        self, key, prefill_node: str, sample_stride: int, reserve_ts: float
     ) -> int:
         return await self._run_write_rpc(
             "cancel_inflight_sampled",
@@ -388,6 +428,16 @@ class RemotePromptCacheTreeClient:
             prefill_node,
             sample_stride,
             reserve_ts,
+        )
+
+    async def invalidate_owner(self, prefill_node: str) -> bool:
+        return bool(
+            await self._run_write_rpc(
+                "invalidate_owner",
+                self._invalidate_owner,
+                False,
+                prefill_node,
+            )
         )
 
     async def _run_rpc(self, op_name, operation, fallback, *args):
@@ -536,7 +586,7 @@ class RemotePromptCacheTreeClient:
                 self._reset_write_connection_locked()
                 raise
 
-    def _cancel_inflight_sampled(self, key: str, prefill_node: str, sample_stride: int, reserve_ts: float) -> int:
+    def _cancel_inflight_sampled(self, key, prefill_node: str, sample_stride: int, reserve_ts: float) -> int:
         with self._write_lock:
             try:
                 self._ensure_write_connected_locked()
@@ -544,6 +594,18 @@ class RemotePromptCacheTreeClient:
                     return 0
                 raw = self._cancel_rpc(key, prefill_node, sample_stride, reserve_ts)
                 return int(raw if type(raw) is int else obtain(raw))
+            except Exception:
+                self._reset_write_connection_locked()
+                raise
+
+    def _invalidate_owner(self, prefill_node: str) -> bool:
+        with self._write_lock:
+            try:
+                self._ensure_write_connected_locked()
+                if self._invalidate_owner_rpc is None:
+                    return False
+                raw = self._invalidate_owner_rpc(prefill_node)
+                return bool(raw if type(raw) is bool else obtain(raw))
             except Exception:
                 self._reset_write_connection_locked()
                 raise

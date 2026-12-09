@@ -287,6 +287,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     ):
         assert isinstance(prompt, str), "prompt must be str"
         start_time = time.time()
+        verify_limits = getattr(multimodal_params, "verify_resource_limits", None)
+        if callable(verify_limits):
+            verify_limits()
         await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
         # sampling_params 的参数进行修正。同时复用本次分词结果，避免 Prefill 侧重复 BPE 分词。
@@ -440,6 +443,11 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             select_t0 = time.perf_counter()
             prefetch_fn = getattr(self.pd_manager.selector, "prefetch_prompt_cache", None)
             prefetched_cache = await prefetch_fn(prompt) if inspect.iscoroutinefunction(prefetch_fn) else None
+            cached_sampled_key = (
+                prefetched_cache[2]
+                if isinstance(prefetched_cache, tuple) and len(prefetched_cache) == 3
+                else None
+            )
             should_reserve_inflight = False
             async with self.pd_manager.selector.selection_lock:
                 pass_input_token_num = track_decode_load or bool(
@@ -509,18 +517,32 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     # concurrent same-worker requests coalesce immediately with zero race window.
                     reserve_local_fn = getattr(self.pd_manager.selector, "reserve_local_inflight_cache", None)
                     if callable(reserve_local_fn):
-                        local_tok = reserve_local_fn(
-                            prompt, p_node, ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0)
-                        )
+                        if cached_sampled_key is not None:
+                            local_tok = reserve_local_fn(
+                                prompt,
+                                p_node,
+                                ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0),
+                                sampled_key=cached_sampled_key,
+                            )
+                        else:
+                            local_tok = reserve_local_fn(
+                                prompt, p_node, ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0)
+                            )
                         if isinstance(local_tok, float) and local_tok < 0.0:
                             local_inflight_reserve_token = local_tok
 
             if should_reserve_inflight:
                 # Propagate the speculative reservation to the shared prompt cache tree off the
                 # select_ms / prefill-dispatch critical path.
+                reserve_kwargs = (
+                    {"sampled_key": cached_sampled_key} if cached_sampled_key is not None else {}
+                )
                 inflight_reserve_task = asyncio.create_task(
                     self.pd_manager.selector.reserve_prompt_cache(
-                        prompt, p_node, ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0)
+                        prompt,
+                        p_node,
+                        ttl_s=getattr(self, "pd_cache_inflight_ttl_s", 45.0),
+                        **reserve_kwargs,
                     )
                 )
                 inflight_reserve_task.add_done_callback(_consume_background_task_exception)
@@ -664,81 +686,96 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 dispatch_prompt = None
                 pretokenized_prompt_ids = None
                 raw_finish_status = FinishStatus()
-                async for sub_req_id, request_output, metadata, raw_finish_status in results_generator:
-                    # 应用侧匹配到 stop 后，stop_request 会移除该子请求 ID。
-                    # 恢复生成时丢弃后续输出，abort 当前 P/D 分段并结束该子请求，避免容量不足时继续续跑；
-                    # 外层 finally 负责清理请求记录和节点负载，不影响其他子请求。
-                    if origin_request_id not in self.active_req_ids:
-                        await self.abort(block_group_request_id, p_node=p_node, d_node=d_node)
-                        # 关闭分段生成器，执行其 finally 中的总结日志和指标记录。
-                        await results_generator.aclose()
-                        return
-                    # PD 分离模式下 metadata 中的 token 序号可能不准确，按实际产出计数。
-                    assert sub_req_id == block_group_request_id
+                async with aclosing(results_generator):
+                    async for sub_req_id, request_output, metadata, raw_finish_status in results_generator:
+                        # 应用侧匹配到 stop 后，stop_request 会移除该子请求 ID。
+                        # 恢复生成时丢弃后续输出，abort 当前 P/D 分段并结束该子请求，避免容量不足时继续续跑；
+                        # 外层 finally 负责清理请求记录和节点负载，不影响其他子请求。
+                        if origin_request_id not in self.active_req_ids:
+                            await self.abort(block_group_request_id, p_node=p_node, d_node=d_node)
+                            return
+                        # PD 分离模式下 metadata 中的 token 序号可能不准确，按实际产出计数。
+                        assert sub_req_id == block_group_request_id
 
-                    # 收到当前分段的任意输出，说明该请求已经完成 P 节点的 prefill 派发阶段。
-                    # 先置空再异步扣减，不阻塞 token #1 的 yield（避免 TTFT p90/p99 抖动），
-                    # 同时保证 finally 不会重复释放。
-                    if pending_prefill_load_chars is not None:
-                        dispatched_prompt_chars = pending_prefill_load_chars
-                        was_long_prefill = pending_prefill_is_long
-                        pending_prefill_load_chars = None
-                        pending_prefill_is_long = False
-                        if was_long_prefill:
-                            p_node.dispatched_long_req_num = max(0, p_node.dispatched_long_req_num - 1)
-                        sub_task = asyncio.create_task(
-                            self.pd_node_stats.sub_dispatched_info(
-                                p_node=p_node, chars=dispatched_prompt_chars, req_num=1
+                        # 收到当前分段的任意输出，说明该请求已经完成 P 节点的 prefill 派发阶段。
+                        # 先置空再异步扣减，不阻塞 token #1 的 yield（避免 TTFT p90/p99 抖动），
+                        # 同时保证 finally 不会重复释放。
+                        if pending_prefill_load_chars is not None:
+                            dispatched_prompt_chars = pending_prefill_load_chars
+                            was_long_prefill = pending_prefill_is_long
+                            pending_prefill_load_chars = None
+                            pending_prefill_is_long = False
+                            if was_long_prefill:
+                                p_node.dispatched_long_req_num = max(0, p_node.dispatched_long_req_num - 1)
+                            sub_task = asyncio.create_task(
+                                self.pd_node_stats.sub_dispatched_info(
+                                    p_node=p_node, chars=dispatched_prompt_chars, req_num=1
+                                )
                             )
-                        )
-                        sub_task.add_done_callback(_consume_background_task_exception)
-                        post_t1_tasks.append(sub_task)
+                            sub_task.add_done_callback(_consume_background_task_exception)
+                            post_t1_tasks.append(sub_task)
 
-                    if raw_finish_status.is_finished_pd_decode_capacity():
-                        # 容量不足状态是 PD 内部分段边界：吞掉模拟结束 token，继续生成剩余 token。
-                        break
+                        if raw_finish_status.is_finished_pd_decode_capacity():
+                            # 容量不足状态是 PD 内部分段边界：吞掉模拟结束 token，继续生成剩余 token。
+                            break
 
-                    # 容量 marker 已在上方过滤，能走到这里的每个 token 都立即扣减全局剩余输出额度。
-                    remaining_max_new_tokens -= 1
-                    history_gen_token_strs.append(request_output)
-                    prompt_tokens = min(prompt_tokens, metadata["prompt_tokens"])
-                    metadata["prompt_tokens"] = prompt_tokens
-                    needs_prefill_first_token = metadata.pop("needs_prefill_first_token", True)
-                    if origin_prompt_cache_len is None:
-                        origin_prompt_cache_len = metadata.get("prompt_cache_len", 0)
-                        prompt_cache_hit_rate = origin_prompt_cache_len / max(prompt_tokens, 1)
-                        self.pd_manager.selector.record_prompt_cache_hit_rate(prompt_cache_hit_rate)
-                        if needs_prefill_first_token and not raw_finish_status.is_error_finished():
-                            # 只有内层确认所需的 Prefill 输出且请求成功后才记录缓存，避免
-                            # 尚未进入推理、已失败或 Decode 完整命中而跳过 Prefill 的请求
-                            # 被后续请求误判为可复用的 P 缓存。异步执行 insert_prompt_cache，
-                            # 将其移出 token #1 yield 关键路径以降低 TTFT p90/p99。
-                            local_tok_to_clear = local_inflight_reserve_token
-                            local_inflight_reserve_token = None
+                        # 容量 marker 已在上方过滤，能走到这里的每个 token 都立即扣减全局剩余输出额度。
+                        remaining_max_new_tokens -= 1
+                        history_gen_token_strs.append(request_output)
+                        prompt_tokens = min(prompt_tokens, metadata["prompt_tokens"])
+                        metadata["prompt_tokens"] = prompt_tokens
+                        needs_prefill_first_token = metadata.pop("needs_prefill_first_token", True)
+                        if origin_prompt_cache_len is None:
+                            origin_prompt_cache_len = metadata.get("prompt_cache_len", 0)
+                            prompt_cache_hit_rate = origin_prompt_cache_len / max(prompt_tokens, 1)
+                            self.pd_manager.selector.record_prompt_cache_hit_rate(prompt_cache_hit_rate)
+                            if needs_prefill_first_token and not raw_finish_status.is_error_finished():
+                                # 只有内层确认所需的 Prefill 输出且请求成功后才记录缓存，避免
+                                # 尚未进入推理、已失败或 Decode 完整命中而跳过 Prefill 的请求
+                                # 被后续请求误判为可复用的 P 缓存。异步执行 insert_prompt_cache，
+                                # 将其移出 token #1 yield 关键路径以降低 TTFT p90/p99。
+                                local_tok_to_clear = local_inflight_reserve_token
+                                local_inflight_reserve_token = None
 
-                            async def _commit_prompt_cache_async(
-                                _prompt=prompt,
-                                _p_node=p_node,
-                                _local_tok=local_tok_to_clear,
-                            ) -> None:
-                                nonlocal inflight_committed
-                                try:
-                                    insert_ok = await self.pd_manager.selector.insert_prompt_cache(_prompt, _p_node)
-                                    if insert_ok is not False:
-                                        inflight_committed = True
-                                finally:
-                                    if _local_tok is not None:
-                                        cancel_local_fn = getattr(
-                                            self.pd_manager.selector, "cancel_local_inflight_cache", None
-                                        )
-                                        if callable(cancel_local_fn):
-                                            cancel_local_fn(_prompt, _p_node, reserve_token=_local_tok)
+                                async def _commit_prompt_cache_async(
+                                    _prompt=prompt,
+                                    _p_node=p_node,
+                                    _local_tok=local_tok_to_clear,
+                                    _sampled_key=cached_sampled_key,
+                                ) -> None:
+                                    nonlocal inflight_committed
+                                    try:
+                                        if _sampled_key is not None:
+                                            insert_ok = await self.pd_manager.selector.insert_prompt_cache(
+                                                _prompt, _p_node, sampled_key=_sampled_key
+                                            )
+                                        else:
+                                            insert_ok = await self.pd_manager.selector.insert_prompt_cache(
+                                                _prompt, _p_node
+                                            )
+                                        if insert_ok is not False:
+                                            inflight_committed = True
+                                    finally:
+                                        if _local_tok is not None:
+                                            cancel_local_fn = getattr(
+                                                self.pd_manager.selector, "cancel_local_inflight_cache", None
+                                            )
+                                            if callable(cancel_local_fn):
+                                                if _sampled_key is not None:
+                                                    cancel_local_fn(
+                                                        _prompt,
+                                                        _p_node,
+                                                        reserve_token=_local_tok,
+                                                        sampled_key=_sampled_key,
+                                                    )
+                                                else:
+                                                    cancel_local_fn(_prompt, _p_node, reserve_token=_local_tok)
 
-                            insert_task = asyncio.create_task(_commit_prompt_cache_async())
-                            insert_task.add_done_callback(_consume_background_task_exception)
-                            post_t1_tasks.append(insert_task)
-                    metadata["prompt_cache_len"] = origin_prompt_cache_len or 0
-                    yield origin_request_id, request_output, metadata, raw_finish_status
+                                insert_task = asyncio.create_task(_commit_prompt_cache_async())
+                                insert_task.add_done_callback(_consume_background_task_exception)
+                                post_t1_tasks.append(insert_task)
+                        metadata["prompt_cache_len"] = origin_prompt_cache_len or 0
+                        yield origin_request_id, request_output, metadata, raw_finish_status
 
                 await self.remove_req(group_request_id=block_group_request_id)
                 segment_index += 1
@@ -780,7 +817,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             if p_node is not None and local_inflight_reserve_token is not None and not isinstance(prompt, list):
                 cancel_local_fn = getattr(self.pd_manager.selector, "cancel_local_inflight_cache", None)
                 if callable(cancel_local_fn):
-                    cancel_local_fn(prompt, p_node, reserve_token=local_inflight_reserve_token)
+                    if cached_sampled_key is not None:
+                        cancel_local_fn(
+                            prompt,
+                            p_node,
+                            reserve_token=local_inflight_reserve_token,
+                            sampled_key=cached_sampled_key,
+                        )
+                    else:
+                        cancel_local_fn(prompt, p_node, reserve_token=local_inflight_reserve_token)
                 local_inflight_reserve_token = None
             if p_node is not None and inflight_reserve_task is not None and not isinstance(prompt, list):
                 reserve_task = inflight_reserve_task
@@ -796,9 +841,17 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         token_to_cancel = None
                     if token_to_cancel is not None:
                         try:
-                            await self.pd_manager.selector.cancel_inflight_prompt_cache(
-                                prompt, p_node, reserve_token=token_to_cancel
-                            )
+                            if cached_sampled_key is not None:
+                                await self.pd_manager.selector.cancel_inflight_prompt_cache(
+                                    prompt,
+                                    p_node,
+                                    reserve_token=token_to_cancel,
+                                    sampled_key=cached_sampled_key,
+                                )
+                            else:
+                                await self.pd_manager.selector.cancel_inflight_prompt_cache(
+                                    prompt, p_node, reserve_token=token_to_cancel
+                                )
                         except Exception:
                             pass
                     elif timed_out and not reserve_task.done():
@@ -807,6 +860,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             done_task: asyncio.Task,
                             _prompt=prompt,
                             _p_node=p_node,
+                            _sampled_key=cached_sampled_key,
                         ) -> None:
                             if done_task.cancelled():
                                 return
@@ -815,9 +869,10 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             except Exception:
                                 return
                             if late_token is not None:
+                                cancel_kwargs = {"sampled_key": _sampled_key} if _sampled_key is not None else {}
                                 cancel_task = asyncio.create_task(
                                     self.pd_manager.selector.cancel_inflight_prompt_cache(
-                                        _prompt, _p_node, reserve_token=late_token
+                                        _prompt, _p_node, reserve_token=late_token, **cancel_kwargs
                                     )
                                 )
                                 cancel_task.add_done_callback(_consume_background_task_exception)
@@ -1038,33 +1093,34 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     request=request,
                     origin_request_id=origin_request_id,
                 )
-            async for sub_req_id, out_str, metadata, finish_status in token_stream:
-                if await request.is_disconnected():
-                    raise ClientDisconnected(
-                        group_request_id=group_request_id, reason="_wait_to_token_package check network disconnected"
-                    )
+            async with aclosing(token_stream):
+                async for sub_req_id, out_str, metadata, finish_status in token_stream:
+                    if await request.is_disconnected():
+                        raise ClientDisconnected(
+                            group_request_id=group_request_id, reason="_wait_to_token_package check network disconnected"
+                        )
 
-                prompt_tokens = metadata["prompt_tokens"]
-                out_token_counter += 1
-                prompt_cache_len = max(prompt_cache_len, metadata.get("prompt_cache_len", 0))
-                sub_req_id_to_mtp_accepted_token_num[sub_req_id] = metadata.get("mtp_accepted_token_num", 0)
-                sub_req_id_to_mtp_verify_step_num[sub_req_id] = metadata.get("mtp_verify_step_num", 0)
-                if is_first_token:
-                    first_token_cost_ms = (time.time() - start_time) * 1000
-                    first_token_perf_t = time.perf_counter()
-                    is_first_token = False
-                    self.first_time_costs.add(first_token_cost_ms)
-                elif t1_to_t2_ms is None and first_token_perf_t is not None:
-                    t1_to_t2_ms = (time.perf_counter() - first_token_perf_t) * 1000.0
+                    prompt_tokens = metadata["prompt_tokens"]
+                    out_token_counter += 1
+                    prompt_cache_len = max(prompt_cache_len, metadata.get("prompt_cache_len", 0))
+                    sub_req_id_to_mtp_accepted_token_num[sub_req_id] = metadata.get("mtp_accepted_token_num", 0)
+                    sub_req_id_to_mtp_verify_step_num[sub_req_id] = metadata.get("mtp_verify_step_num", 0)
+                    if is_first_token:
+                        first_token_cost_ms = (time.time() - start_time) * 1000
+                        first_token_perf_t = time.perf_counter()
+                        is_first_token = False
+                        self.first_time_costs.add(first_token_cost_ms)
+                    elif t1_to_t2_ms is None and first_token_perf_t is not None:
+                        t1_to_t2_ms = (time.perf_counter() - first_token_perf_t) * 1000.0
 
-                self.latest_success_infer_time = time.time()
-                yield sub_req_id, out_str, metadata, finish_status
-                if finish_status.is_finished():
-                    get_reason = getattr(finish_status, "get_finish_reason", None)
-                    last_finish_reason = str(get_reason() if callable(get_reason) else finish_status)
-                    unfinished_count -= 1
-                if unfinished_count == 0:
-                    break
+                    self.latest_success_infer_time = time.time()
+                    yield sub_req_id, out_str, metadata, finish_status
+                    if finish_status.is_finished():
+                        get_reason = getattr(finish_status, "get_finish_reason", None)
+                        last_finish_reason = str(get_reason() if callable(get_reason) else finish_status)
+                        unfinished_count -= 1
+                    if unfinished_count == 0:
+                        break
 
         finally:
             # 分段可能因 stop、容量切换或取消而提前关闭，已有输出也需要记录总结。
@@ -1152,6 +1208,31 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def put_to_handle_queue(self, obj):
         await self.infos_queues.put(obj)
 
+    async def put_to_handle_queue_with_sender(self, obj, sender_pd_client, sender_websocket):
+        if "put_to_handle_queue" in self.__dict__:
+            await self.put_to_handle_queue(obj)
+            return
+        await self.infos_queues.put(_SignedPDQueueEnvelope(obj, sender_pd_client, sender_websocket))
+
+    @staticmethod
+    def _sender_owns_req(req_status: "ReqStatus", sender_pd_client, sender_websocket) -> bool:
+        if sender_pd_client is None and sender_websocket is None:
+            return True
+        if sender_websocket is not None:
+            if sender_websocket is req_status.p_websocket or sender_websocket is req_status.d_websocket:
+                return True
+            if req_status.p_websocket is None and req_status.p_node is not None and sender_pd_client is req_status.p_node:
+                return True
+            if req_status.d_websocket is None and req_status.d_node is not None and sender_pd_client is req_status.d_node:
+                return True
+            if req_status.p_websocket is not None or req_status.d_websocket is not None:
+                return False
+        if sender_pd_client is not None:
+            if req_status.p_node is None and req_status.d_node is None:
+                return True
+            return sender_pd_client is req_status.p_node or sender_pd_client is req_status.d_node
+        return True
+
     async def handle_loop(self):
         self.infos_queues = AsyncQueue()
         asyncio.create_task(self.timer_log())
@@ -1167,16 +1248,31 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             objs = await self.infos_queues.wait_to_get_all_data()
 
             try:
-                for obj in objs:
+                for raw_item in objs:
+                    if isinstance(raw_item, _SignedPDQueueEnvelope):
+                        obj = raw_item.obj
+                        sender_pd_client = raw_item.sender_pd_client
+                        sender_websocket = raw_item.sender_websocket
+                    else:
+                        obj = raw_item
+                        sender_pd_client = None
+                        sender_websocket = None
+
                     if obj[0] == ObjType.TOKEN_PACKS:
-                        token_list, node_load_info = obj[1], obj[2]
-                        self.pd_manager.update_node_load_info(node_load_info)
+                        token_list = obj[1]
 
                         if len(token_list) <= 1:
                             for sub_req_id, text, metadata, finish_status in token_list:
                                 group_req_id = convert_sub_id_to_group_id(sub_req_id)
                                 req_status = self.req_id_to_out_inf.get(group_req_id)
                                 if req_status is not None:
+                                    if not self._sender_owns_req(req_status, sender_pd_client, sender_websocket):
+                                        logger.warning(
+                                            "Dropping TOKEN_PACKS for group_req_id=%s from non-owner peer %s",
+                                            group_req_id,
+                                            getattr(sender_pd_client, "connection_key", None),
+                                        )
+                                        continue
                                     async with req_status.lock:
                                         req_status.out_token_info_list.append(
                                             (sub_req_id, text, metadata, finish_status)
@@ -1194,15 +1290,43 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             for group_req_id, items in grouped_tokens.items():
                                 req_status = self.req_id_to_out_inf.get(group_req_id)
                                 if req_status is not None:
+                                    if not self._sender_owns_req(req_status, sender_pd_client, sender_websocket):
+                                        logger.warning(
+                                            "Dropping grouped TOKEN_PACKS for group_req_id=%s from non-owner peer %s",
+                                            group_req_id,
+                                            getattr(sender_pd_client, "connection_key", None),
+                                        )
+                                        continue
                                     async with req_status.lock:
                                         req_status.out_token_info_list.extend(items)
                                         req_status.event.set()
                     elif obj[0] == ObjType.PD_PF_PREFILL_PROMPT_IDS:
-                        self.record_pf_prefill_prompt_ids(reported=obj[1])
+                        reported = obj[1]
+                        if sender_pd_client is not None or sender_websocket is not None:
+                            req_status = getattr(self, "req_id_to_out_inf", {}).get(
+                                getattr(reported, "group_request_id", None)
+                            )
+                            if req_status is not None and not self._sender_owns_req(
+                                req_status, sender_pd_client, sender_websocket
+                            ):
+                                logger.warning(
+                                    "Dropping PD_PF_PREFILL_PROMPT_IDS for group_req_id=%s from non-owner peer %s",
+                                    getattr(reported, "group_request_id", None),
+                                    getattr(sender_pd_client, "connection_key", None),
+                                )
+                                continue
+                        self.record_pf_prefill_prompt_ids(reported=reported)
                     elif obj[0] == ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS:
                         _, group_req_id, prompt_ids = obj
                         try:
                             req_status: ReqStatus = self.req_id_to_out_inf[group_req_id]
+                            if not self._sender_owns_req(req_status, sender_pd_client, sender_websocket):
+                                logger.warning(
+                                    "Dropping PD_UPLOAD_PREFILL_PROMPT_IDS for group_req_id=%s from non-owner peer %s",
+                                    group_req_id,
+                                    getattr(sender_pd_client, "connection_key", None),
+                                )
+                                continue
                             async with req_status.lock:
                                 req_status.prefill_prompt_ids_event.prompt_ids = prompt_ids
                                 req_status.prefill_prompt_ids_event.set()
@@ -1220,11 +1344,30 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             logger.error(
                                 f"PD_UPLOAD_GENERATE_ERROR fail find req status for group_req_id: {group_req_id}"
                             )
+                        elif not self._sender_owns_req(req_status, sender_pd_client, sender_websocket):
+                            logger.warning(
+                                "Dropping PD_UPLOAD_GENERATE_ERROR for group_req_id=%s from non-owner peer %s",
+                                group_req_id,
+                                getattr(sender_pd_client, "connection_key", None),
+                            )
                         else:
                             await req_status.set_error(error_info)
                     elif obj[0] == ObjType.PD_UPLOAD_KV_STATUS:
                         # 注册连接上的 KV 握手，唤醒正在等端点信息的请求。
-                        await self.update_req_status(obj[1])
+                        upkv_status = obj[1]
+                        if sender_pd_client is not None or sender_websocket is not None:
+                            group_req_id = convert_sub_id_to_group_id(upkv_status.group_request_id)
+                            req_status = getattr(self, "req_id_to_out_inf", {}).get(group_req_id)
+                            if req_status is not None and not self._sender_owns_req(
+                                req_status, sender_pd_client, sender_websocket
+                            ):
+                                logger.warning(
+                                    "Dropping PD_UPLOAD_KV_STATUS for group_req_id=%s from non-owner peer %s",
+                                    group_req_id,
+                                    getattr(sender_pd_client, "connection_key", None),
+                                )
+                                continue
+                        await self.update_req_status(upkv_status)
                     elif obj[0] == ObjType.PD_UPLOAD_SERVER_BUSY:
                         _, group_req_id, error_info = obj
                         logger.warning(
@@ -1233,6 +1376,12 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         req_status = self.req_id_to_out_inf.get(group_req_id)
                         if req_status is None:
                             logger.error(f"PD_UPLOAD_SERVER_BUSY fail find req status for group_req_id: {group_req_id}")
+                        elif not self._sender_owns_req(req_status, sender_pd_client, sender_websocket):
+                            logger.warning(
+                                "Dropping PD_UPLOAD_SERVER_BUSY for group_req_id=%s from non-owner peer %s",
+                                group_req_id,
+                                getattr(sender_pd_client, "connection_key", None),
+                            )
                         else:
                             await req_status.set_error(error_info, is_server_busy=True)
                     else:
@@ -1240,6 +1389,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             except BaseException as e:
                 logger.exception(str(e))
         return
+
+
+class _SignedPDQueueEnvelope:
+    __slots__ = ("obj", "sender_pd_client", "sender_websocket")
+
+    def __init__(self, obj, sender_pd_client, sender_websocket) -> None:
+        self.obj = obj
+        self.sender_pd_client = sender_pd_client
+        self.sender_websocket = sender_websocket
 
 
 class ReqStatus:
@@ -1358,9 +1516,23 @@ class PDManager:
         if not pd_nodes:
             return True
 
+        api_key = getattr(self.args, "api_key", None)
+        if not (isinstance(api_key, str) and api_key.strip()):
+            api_key = os.getenv("LIGHTLLM_API_KEY", "").strip() or None
+        else:
+            api_key = api_key.strip()
+        health_headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+
         async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
             results = await asyncio.gather(
-                *(client.get(f"http://{node.client_ip_port}/health") for node in pd_nodes),
+                *(
+                    (
+                        client.get(f"http://{node.client_ip_port}/health", headers=health_headers)
+                        if health_headers
+                        else client.get(f"http://{node.client_ip_port}/health")
+                    )
+                    for node in pd_nodes
+                ),
                 return_exceptions=True,
             )
 
@@ -1411,6 +1583,14 @@ class PDManager:
                 self.decode_nodes.append(node)
             else:
                 assert False, f"mode must in ['prefill', 'decode'], but get {node.mode}"
+            pd_node_stats = getattr(self.selector, "pd_node_stats", None)
+            clear_usage_fn = getattr(pd_node_stats, "clear_node_usage_rate_sync", None)
+            if callable(clear_usage_fn):
+                clear_usage_fn(node.connection_key)
+            if node.mode == "prefill":
+                invalidate_fn = getattr(self.selector, "invalidate_prefill_node", None)
+                if callable(invalidate_fn):
+                    invalidate_fn(node.connection_key)
             self.selector.update_nodes(self.prefill_nodes, self.decode_nodes)
 
         node.sub_connections[connection_id] = websocket
@@ -1447,12 +1627,27 @@ class PDManager:
         self.prefill_nodes = [e for e in self.prefill_nodes if e.connection_key != pd_client.connection_key]
         self.decode_nodes = [e for e in self.decode_nodes if e.connection_key != pd_client.connection_key]
 
+        pd_node_stats = getattr(self.selector, "pd_node_stats", None)
+        clear_usage_fn = getattr(pd_node_stats, "clear_node_usage_rate_sync", None)
+        if callable(clear_usage_fn):
+            clear_usage_fn(pd_client.connection_key)
+        if pd_client.mode == "prefill":
+            invalidate_fn = getattr(self.selector, "invalidate_prefill_node", None)
+            if callable(invalidate_fn):
+                invalidate_fn(pd_client.connection_key)
+
         self.selector.update_nodes(self.prefill_nodes, self.decode_nodes)
 
         logger.info(f"mode: {pd_client.mode} url: {pd_client.client_ip_port} dp_index: {pd_client.dp_index} removed")
         return
 
-    def update_node_load_info(self, load_info: Optional[dict]):
+    def update_node_load_info(
+        self,
+        load_info: Optional[dict],
+        *,
+        expected_pd_client: Optional[PD_Client_Obj] = None,
+        websocket=None,
+    ):
         """更新节点负载信息
         load_info: 节点负载信息字典，内容格式如下，可以为 None
         {
@@ -1463,10 +1658,32 @@ class PDManager:
         try:
             if load_info is None:
                 return
-            connection_key = load_info["connection_key"]
-            total_token_usage_rate = load_info["total_token_usage_rate"]
-            pd_client = self.url_to_pd_nodes.get(connection_key)
+            total_token_usage_rate = float(load_info["total_token_usage_rate"])
+            if expected_pd_client is not None:
+                connection_key = expected_pd_client.connection_key
+                reported_key = load_info.get("connection_key")
+                if reported_key is not None and reported_key != connection_key:
+                    logger.warning(
+                        "Ignoring mismatched heartbeat connection_key=%r on registered socket for %s",
+                        reported_key,
+                        connection_key,
+                    )
+                    return
+                pd_client = self.url_to_pd_nodes.get(connection_key)
+                if pd_client is not expected_pd_client:
+                    return
+                if websocket is not None and websocket not in pd_client.sub_connections.values():
+                    return
+            else:
+                connection_key = load_info["connection_key"]
+                pd_client = self.url_to_pd_nodes.get(connection_key)
+                if pd_client is None:
+                    return
             pd_client.run_status.total_token_usage_rate = total_token_usage_rate
+            pd_node_stats = getattr(getattr(self, "selector", None), "pd_node_stats", None)
+            set_usage_fn = getattr(pd_node_stats, "set_node_usage_rate_sync", None)
+            if callable(set_usage_fn):
+                set_usage_fn(connection_key, total_token_usage_rate)
         except BaseException as e:
             logger.warning(f"udpate node load info failed, load_info: {load_info} error: {str(e)}")
         return

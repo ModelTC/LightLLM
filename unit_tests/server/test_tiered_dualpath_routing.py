@@ -20,6 +20,7 @@ from lightllm.server.httpserver_for_pd_master.pd_selector import (
     TieredDualPathSelector,
     create_selector,
 )
+from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import sample_prompt_key
 from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree_client import (
     LocalPromptCacheTreeClient,
 )
@@ -161,7 +162,7 @@ class TestTieredDualPathRouting(unittest.TestCase):
         policy = _local_tiered_policy()
         workers = [_pd_node(i, f"p{i}:8000") for i in range(4)]
         prompt = "A" * 200_000
-        asyncio.run(policy.prompt_cache_tree.insert_sampled(prompt[::512], workers[2].connection_key, 512))
+        asyncio.run(policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prompt, 512), workers[2].connection_key, 512))
 
         selected, extra = asyncio.run(policy.select_worker(workers, prompt, input_token_num=80_000))
         self.assertEqual(selected.connection_key, workers[2].connection_key)

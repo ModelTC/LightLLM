@@ -92,7 +92,10 @@ def test_kv_status_is_accepted_on_the_register_connection(monkeypatch):
     _, manager = _install(monkeypatch)
     manager.register_pd = AsyncMock()
     manager.put_to_handle_queue = AsyncMock()
-    status = PDUpKVStatus(8, 100, b"metadata")
+    from lightllm.server.pd_io_struct import PDDecodeNodeInfo
+
+    info = PDDecodeNodeInfo(2, 100, "decode", b"meta", 1, pickle.dumps({"memory": b"p"}), 8, 0)
+    status = PDUpKVStatus(8, 100, pickle.dumps(info))
     with TestClient(api_http.app) as client:
         with client.websocket_connect("/pd_register") as websocket:
             websocket.send_text(json.dumps({"node_id": 1, "mode": "decode"}))

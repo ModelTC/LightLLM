@@ -58,29 +58,31 @@ class VisualOnlyManager(rpyc.Service):
         t.start()
 
     async def register_to_config_server_loop(self, args: StartArgs):
-        if args.host in ["127.0.0.1", "localhost"]:
+        from .objs import resolve_visual_rpyc_endpoints
+
+        _, host_ip = resolve_visual_rpyc_endpoints(args)
+        if host_ip in ["127.0.0.1", "localhost", "::1"]:
             logger.error("remote visual server must specify host ip, can not be localhost or 127.0.0.1")
             # kill father process to trigger graceful exit, avoid orphan process
             os.kill(os.getppid(), signal.SIGTERM)
             sys.exit(-1)
 
-        if args.host in ["0.0.0.0"]:
-            host_ip = get_hostname_ip()
-        else:
-            host_ip = args.host
-
         ports = get_shm_port_args()
+        from lightllm.server.httpserver.pd_loop import _ws_auth_connect_kwargs
+        from lightllm.utils.pd_wire_codec import pd_wire_dumps, resolve_pd_control_auth_token
+
+        auth_kwargs = _ws_auth_connect_kwargs(resolve_pd_control_auth_token(args))
         while True:
             try:
                 uri = f"ws://{args.config_server_host}:{ports.config_server_port}/visual_register"
-                async with websockets.connect(uri, max_queue=(2048 * 1024, 2048 * 1023)) as websocket:
+                async with websockets.connect(uri, max_queue=(2048 * 1024, 2048 * 1023), **auth_kwargs) as websocket:
 
                     sock = websocket.transport.get_extra_info("socket")
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
                     vit_obj = VIT_Obj(node_id=args.visual_node_id, host_ip=host_ip, port=ports.visual_rpyc_port)
 
-                    await websocket.send(pickle.dumps(vit_obj))
+                    await websocket.send(pd_wire_dumps(vit_obj))
                     logger.info(f"Sent registration vit_obj: {vit_obj}")
 
                     while True:
@@ -134,9 +136,13 @@ class VisualOnlyManager(rpyc.Service):
     def clean_up(self):
         return
 
-    def exposed_remote_infer_images(self, images: List[ImageItem], ref_event: threading.Event):
+    def exposed_remote_infer_images(self, images_payload: bytes):
+        from lightllm.utils.pd_wire_codec import pd_wire_loads
+
+        images = pd_wire_loads(images_payload)
+        if not isinstance(images, list) or not all(isinstance(img, ImageItem) for img in images):
+            raise ValueError("remote_infer_images payload must be a list of ImageItem")
         try:
-            images = obtain(images)
             logger.info(f"Received infer_images request with {len(images)} images md5s: {[img.md5 for img in images]}")
             start = time.time()
             # 将 images 的内容写入到 shm 中，这里修改了原始的uuid，主要是在远端的vit
@@ -148,30 +154,28 @@ class VisualOnlyManager(rpyc.Service):
                 del image.data_bytes
 
             handle = asyncio.run_coroutine_threadsafe(self.handle_images(images_need_infer=images), loop=self.new_loop)
-
-            def _callback(fut):
-                if time.time() - start > 0.05:
-                    logger.info(
-                        f"Finished infer_images for images {[image.md5 for image in images]}"
-                        f" with latency {time.time() - start} seconds"
-                    )
-                ref_event.set()
-                # 清理资源
-                for image in images:
-                    free_shm(get_shm_name_data(image.uuid))
+            handle.result()
+            if time.time() - start > 0.05:
                 logger.info(
-                    f"Finished infer_images request for images {[image.md5 for image in images]}"
-                    f" and cleaned up shm resources"
+                    f"Finished infer_images for images {[image.md5 for image in images]}"
+                    f" with latency {time.time() - start} seconds"
                 )
-
-            handle.add_done_callback(_callback)
         except BaseException as e:
             logger.exception(str(e))
+            raise e
+        finally:
             # 清理资源
             for image in images:
-                free_shm(get_shm_name_data(image.uuid))
-            raise e
-        return
+                if image.uuid is not None:
+                    try:
+                        free_shm(get_shm_name_data(image.uuid))
+                    except Exception:
+                        pass
+            logger.info(
+                f"Finished infer_images request for images {[image.md5 for image in images]}"
+                f" and cleaned up shm resources"
+            )
+        return True
 
 
 def start_visual_process(args: StartArgs, pipe_writer):
@@ -197,9 +201,17 @@ def start_visual_process(args: StartArgs, pipe_writer):
             visualserver.register_to_config_server_loop(args=args), loop=visualserver.new_loop
         )
 
-        from .objs import rpyc_config
+        from .objs import make_visual_rpyc_authenticator, resolve_visual_rpyc_bind_host, rpyc_config
 
-        t = rpyc.ThreadedServer(visualserver, port=get_shm_port_args().visual_rpyc_port, protocol_config=rpyc_config)
+        bind_host = resolve_visual_rpyc_bind_host(args)
+        authenticator = make_visual_rpyc_authenticator(args)
+        t = rpyc.ThreadedServer(
+            visualserver,
+            hostname=bind_host,
+            port=get_shm_port_args().visual_rpyc_port,
+            protocol_config=rpyc_config,
+            authenticator=authenticator,
+        )
     except Exception as e:
         logger.exception(str(e))
         visualserver.clean_up()

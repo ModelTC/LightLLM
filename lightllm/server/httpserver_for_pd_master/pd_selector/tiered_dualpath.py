@@ -191,12 +191,22 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
         warm_owner_matches: dict[str, Tuple[int, Optional[float]]] = {}
         cache_rpc_ms = 0.0
         if is_str_prompt and len(request_text) > 1:
+            sampled_key = None
             if prefetched_cache is not None:
-                cache_match, cache_rpc_ms = prefetched_cache
+                if len(prefetched_cache) == 3:
+                    cache_match, cache_rpc_ms, sampled_key = prefetched_cache
+                else:
+                    cache_match, cache_rpc_ms = prefetched_cache
             else:
-                cache_match, cache_rpc_ms = await self.prefetch_cache_match(request_text)
+                sampled_key = self.compute_sampled_key(request_text)
+                cache_match, cache_rpc_ms = await self.prefetch_cache_match(request_text, sampled_key=sampled_key)
             cache_match = self._merge_local_inflight_match(
-                workers, request_text, cache_match, loads=loads, input_token_num=input_token_num
+                workers,
+                request_text,
+                cache_match,
+                loads=loads,
+                input_token_num=input_token_num,
+                sampled_key=sampled_key,
             )
             workers_by_key = {worker.connection_key: worker for worker in workers}
             epoch = getattr(cache_match, "prefill_node_epoch", None)

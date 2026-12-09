@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import random
 from dataclasses import dataclass
@@ -80,7 +81,9 @@ class DualPathDecodeBalancer:
         for node in decode_nodes:
             req_count = max(0, int(getattr(node, "dispatched_req_num", 0) or 0))
             active_kv = max(0, int(getattr(node, "dispatched_prompt_chars", 0) or 0))
-            usage_rate = max(0.0, float(getattr(node.run_status, "total_token_usage_rate", 0.0) or 0.0))
+            usage_rate = float(getattr(node.run_status, "total_token_usage_rate", 0.0) or 0.0)
+            if not math.isfinite(usage_rate) or usage_rate < 0.0:
+                usage_rate = 0.0
             kv_cap = self._estimate_node_kv_capacity(node)
             # Combine shared active dispatch tracking with worker-reported usage_rate
             # so residual KV / multi-master pressure is always respected.

@@ -19,12 +19,22 @@ logger = init_logger(__name__)
 consecutive_failures = 0
 
 
-def health_monitor(url, all_process_ids):
+def _resolve_health_monitor_headers(args=None) -> dict:
+    key = getattr(args, "api_key", None) if args is not None else None
+    if isinstance(key, str) and key.strip():
+        resolved = key.strip()
+    else:
+        resolved = os.getenv("LIGHTLLM_API_KEY", "").strip()
+    return {"Authorization": f"Bearer {resolved}"} if resolved else {}
+
+
+def health_monitor(url, all_process_ids, headers=None):
     global consecutive_failures
     try:
         all_processes_is_alive = all_is_alive(all_process_ids)
         if all_processes_is_alive:
-            response = requests.get(url, timeout=60)
+            req_kwargs = {"headers": headers} if headers else {}
+            response = requests.get(url, timeout=60, **req_kwargs)
             if response.status_code == 200:
                 logger.info("Health check passed")
                 consecutive_failures = 0
@@ -106,7 +116,8 @@ def start_health_check_process(args, pipe_writer):
     time.sleep(6)
     logger.info("Server has started, starting the health check process.")
 
+    headers = _resolve_health_monitor_headers(args)
     while True:
-        health_monitor(url, all_process_ids)
+        health_monitor(url, all_process_ids, headers=headers)
         time.sleep(interval_seconds)
     return

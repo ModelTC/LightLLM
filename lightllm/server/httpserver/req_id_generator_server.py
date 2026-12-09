@@ -85,9 +85,14 @@ class ConfigServerReqIDGeneratorState(rpyc.Service):
     def _request_id_range(self, required_range_size: int) -> None:
         while True:
             try:
+                from lightllm.utils.pd_wire_codec import get_pd_control_auth_headers
+
+                auth_headers = get_pd_control_auth_headers()
+                req_kwargs = {"headers": auth_headers} if auth_headers else {}
                 response = requests.get(
                     self.config_server_url,
                     timeout=CONFIG_SERVER_REQUEST_TIMEOUT_SECONDS,
+                    **req_kwargs,
                 )
                 if response.status_code != 200:
                     raise RuntimeError(f"Failed to fetch ID range from config server: {response.status_code}")

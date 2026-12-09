@@ -3,7 +3,6 @@ import collections
 import time
 import uvloop
 import requests
-import base64
 import os
 from io import BytesIO
 import pickle
@@ -55,7 +54,7 @@ from lightllm.utils.envs_utils import get_unique_server_name
 from dataclasses import dataclass
 
 from .api_errors import create_error_response
-from .api_stream_obj import CustomStreamingResponse
+from .api_stream_obj import CustomStreamingResponse, aclose_if_possible, close_on_exit
 from .api_models import (
     ChatCompletionRequest,
     CompletionRequest,
@@ -139,6 +138,8 @@ async def _safe_stream_wrapper(stream_generator):
         logger.warning(str(e))
         # Client is gone — there's no point yielding more SSE chunks. Stop quietly.
         return
+    finally:
+        await aclose_if_possible(stream_generator)
 
 
 def _serialize_sse_chunk(chunk, choice_nulls=(), response_nulls=(), logprobs: Optional[Any] = None):
@@ -243,15 +244,20 @@ async def _safe_structured_stream_wrapper(
     except ClientDisconnected as e:
         logger.warning(str(e))
         return
+    finally:
+        await aclose_if_possible(chunk_generator)
 
 
 async def _format_structured_chunks_as_sse(
     chunk_generator: AsyncGenerator[Dict[str, Any], None],
 ) -> AsyncGenerator[bytes, None]:
     """Serialize structured chunk dicts directly to UTF-8 SSE frames."""
-    async for chunk in chunk_generator:
-        yield b"data: " + _dumps_json_bytes(chunk) + b"\n\n"
-    yield b"data: [DONE]\n\n"
+    try:
+        async for chunk in chunk_generator:
+            yield b"data: " + _dumps_json_bytes(chunk) + b"\n\n"
+        yield b"data: [DONE]\n\n"
+    finally:
+        await aclose_if_possible(chunk_generator)
 
 
 def _process_tool_call_id(
@@ -421,17 +427,8 @@ def _build_multimodal_params(request: ChatCompletionRequest) -> MultimodalParams
                             multimodal_params_dict["images"].append({"type": "base64", "data": data})
                         else:
                             raise ValueError("Unrecognized image input.")
-                    elif img.startswith("file://"):
-                        # Local file path with file:// prefix
-                        file_path = img[7:]  # Remove "file://" prefix
-                        with open(file_path, "rb") as f:
-                            multimodal_params_dict["images"].append(
-                                {"type": "base64", "data": base64.b64encode(f.read()).decode("utf-8")}
-                            )
                     else:
-                        raise ValueError(
-                            "Unrecognized image input. Supports local path, http url, base64, and PIL.Image."
-                        )
+                        raise ValueError("Image input must be an HTTP(S) URL or a base64 image data URL.")
                 elif content.type == "audio_url" and content.audio_url is not None:
                     audio = content.audio_url.url
                     if audio.startswith("http://") or audio.startswith("https://"):
@@ -444,7 +441,7 @@ def _build_multimodal_params(request: ChatCompletionRequest) -> MultimodalParams
                         else:
                             raise ValueError("Unrecognized audio input.")
                     else:
-                        raise ValueError("Unrecognized audio input. Supports local path, http url, base64.")
+                        raise ValueError("Audio input must be an HTTP(S) URL or a base64 audio data URL.")
 
     return MultimodalParams(**multimodal_params_dict)
 
@@ -1131,7 +1128,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         }
 
     background_tasks = BackgroundTasks()
-    structured_stream = _safe_structured_stream_wrapper(stream_chunk_dicts())
+    structured_stream = _safe_structured_stream_wrapper(close_on_exit(stream_chunk_dicts(), results_generator))
     response = CustomStreamingResponse(
         _format_structured_chunks_as_sse(structured_stream),
         media_type="text/event-stream",
@@ -1361,7 +1358,9 @@ async def _handle_streaming_completion(
 
     background_tasks = BackgroundTasks()
     return CustomStreamingResponse(
-        _safe_stream_wrapper(stream_results()), media_type="text/event-stream", background=background_tasks
+        _safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
+        media_type="text/event-stream",
+        background=background_tasks,
     )
 
 

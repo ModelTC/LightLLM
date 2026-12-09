@@ -75,9 +75,10 @@ def test_heartbeat_wait_is_bounded(monkeypatch):
 
 def test_kv_status_on_pd_report_updates_the_request(monkeypatch):
     from fastapi import WebSocketDisconnect
-    from lightllm.server.pd_io_struct import ObjType, PDUpKVStatus
+    from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PDUpKVStatus
 
-    status = PDUpKVStatus(8, 100, b"metadata")
+    info = PDDecodeNodeInfo(2, 100, "decode", b"meta", 1, pickle.dumps({"memory": b"p"}), 8, 0)
+    status = PDUpKVStatus(8, 100, pickle.dumps(info))
     manager = _manager(monkeypatch)
     websocket = _websocket(
         receive_bytes=AsyncMock(
@@ -105,9 +106,10 @@ def test_generate_error_on_pd_report_enters_the_handle_queue(monkeypatch):
 
 def test_kv_status_is_forwarded_on_the_register_connection(monkeypatch):
     from fastapi import WebSocketDisconnect
-    from lightllm.server.pd_io_struct import ObjType, PDUpKVStatus
+    from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PDUpKVStatus
 
-    status = PDUpKVStatus(8, 100, b"metadata")
+    info = PDDecodeNodeInfo(2, 100, "decode", b"meta", 1, pickle.dumps({"memory": b"p"}), 8, 0)
+    status = PDUpKVStatus(8, 100, pickle.dumps(info))
     manager = _manager(monkeypatch)
     websocket = _websocket(
         receive_bytes=AsyncMock(

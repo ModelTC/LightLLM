@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import fcntl
 import hashlib
+import math
 import os
 import platform
 import struct
@@ -40,7 +41,7 @@ logger = init_logger(__name__)
 #   8..16:  int64  pending_chars (atomic)
 #   16..24: int64  pending_requests (atomic)
 #   24..28: uint32 key_len
-#   28..32: uint32 reserved
+#   28..32: uint32 usage_rate_encoded (bit 31 = valid, bits 0..30 = usage_rate * 1e6)
 #   32..256: bytes[224] key_bytes
 SHM_PD_NODE_STATS_NAME = "pd_node_stats"
 SHM_MAGIC = 0x4C50445354415431
@@ -53,7 +54,12 @@ SHM_SLOT_STATE_OFFSET = 0
 SHM_SLOT_CHARS_OFFSET = 8
 SHM_SLOT_REQS_OFFSET = 16
 SHM_SLOT_KEYLEN_OFFSET = 24
+SHM_SLOT_USAGE_OFFSET = 28
 SHM_SLOT_KEY_OFFSET = 32
+_SHM_USAGE_VALID_BIT = 0x80000000
+_SHM_USAGE_VALUE_MASK = 0x7FFFFFFF
+_SHM_USAGE_SCALE = 1_000_000.0
+_SHM_USAGE_MAX_RATE = 2000.0
 SHM_STATE_EMPTY = 0
 SHM_STATE_CLAIMING = 1
 SHM_STATE_READY = 2
@@ -81,6 +87,19 @@ def _encode_slot_key(connection_key: str) -> bytes:
         return raw
     # Preserve collision-resistant deterministic identity for unusually long keys.
     return b"\xff" + hashlib.blake2b(raw, digest_size=32).digest()
+
+
+def _encode_usage_rate(usage_rate: float) -> int:
+    try:
+        rate = float(usage_rate)
+    except (TypeError, ValueError):
+        rate = 0.0
+    if not math.isfinite(rate) or rate < 0.0:
+        rate = 0.0
+    elif rate > _SHM_USAGE_MAX_RATE:
+        rate = _SHM_USAGE_MAX_RATE
+    scaled = min(_SHM_USAGE_VALUE_MASK, int(round(rate * _SHM_USAGE_SCALE)))
+    return _SHM_USAGE_VALID_BIT | scaled
 
 
 def _atomic_add_clamped(view, delta: int) -> None:
@@ -121,8 +140,8 @@ class ShmPDNodeStats:
         self._local_lock = threading.Lock()
         self._exit_stack = contextlib.ExitStack()
         self._closed = False
-        # key -> (chars_offset, chars_atomic_view, reqs_atomic_view)
-        self._key_to_slot: dict[str, tuple[int, object, object]] = {}
+        # key -> (chars_offset, chars_atomic_view, reqs_atomic_view, usage_atomic_view)
+        self._key_to_slot: dict[str, tuple[int, object, object, object]] = {}
 
         def _init_shm(shm_obj) -> None:
             shm_obj.buf[: self._total_size] = b"\x00" * self._total_size
@@ -228,7 +247,7 @@ class ShmPDNodeStats:
         finally:
             os.close(fd)
 
-    def _get_or_create_slot(self, connection_key: str) -> tuple[int, object, object] | None:
+    def _get_or_create_slot(self, connection_key: str) -> tuple[int, object, object, object] | None:
         entry = self._key_to_slot.get(connection_key)
         if entry is not None:
             return entry
@@ -261,13 +280,17 @@ class ShmPDNodeStats:
             base = SHM_HEADER_SIZE + slot_idx * SHM_SLOT_SIZE
             chars_offset = base + SHM_SLOT_CHARS_OFFSET
             reqs_offset = base + SHM_SLOT_REQS_OFFSET
+            usage_offset = base + SHM_SLOT_USAGE_OFFSET
             chars_view = self._exit_stack.enter_context(
                 atomics.atomicview(buf[chars_offset : chars_offset + 8], atype=atomics.INT)
             )
             reqs_view = self._exit_stack.enter_context(
                 atomics.atomicview(buf[reqs_offset : reqs_offset + 8], atype=atomics.INT)
             )
-            entry = (chars_offset, chars_view, reqs_view)
+            usage_view = self._exit_stack.enter_context(
+                atomics.atomicview(buf[usage_offset : usage_offset + 4], atype=atomics.UINT)
+            )
+            entry = (chars_offset, chars_view, reqs_view, usage_view)
             self._key_to_slot[connection_key] = entry
             return entry
 
@@ -326,6 +349,26 @@ class ShmPDNodeStats:
         _atomic_add_clamped(entry[1], -chars_int)
         _atomic_add_clamped(entry[2], -reqs_int)
 
+    def set_node_usage_rate_sync(self, connection_key: str, usage_rate: float) -> None:
+        if self._closed:
+            return
+        entry = self._key_to_slot.get(connection_key)
+        if entry is None:
+            entry = self._get_or_create_slot(connection_key)
+            if entry is None:
+                return
+        entry[3].store(_encode_usage_rate(usage_rate))
+
+    def clear_node_usage_rate_sync(self, connection_key: str) -> None:
+        if self._closed:
+            return
+        entry = self._key_to_slot.get(connection_key)
+        if entry is None:
+            entry = self._get_or_create_slot(connection_key)
+            if entry is None:
+                return
+        entry[3].store(0)
+
     async def update_dispatched_info(self, p_nodes: list[PD_Client_Obj]) -> None:
         if not p_nodes or self._closed:
             return
@@ -339,7 +382,13 @@ class ShmPDNodeStats:
                     entry = self._get_or_create_slot(key)
                     if entry is None:
                         continue
-                node.dispatched_prompt_chars, node.dispatched_req_num = struct.unpack_from("<qq", buf, entry[0])
+                chars, reqs, _key_len, usage_raw = struct.unpack_from("<qqII", buf, entry[0])
+                node.dispatched_prompt_chars = chars
+                node.dispatched_req_num = reqs
+                if (usage_raw & _SHM_USAGE_VALID_BIT) != 0:
+                    run_status = getattr(node, "run_status", None)
+                    if run_status is not None:
+                        run_status.total_token_usage_rate = (usage_raw & _SHM_USAGE_VALUE_MASK) / _SHM_USAGE_SCALE
         else:
             for node in p_nodes:
                 key = node.connection_key
@@ -350,6 +399,11 @@ class ShmPDNodeStats:
                         continue
                 node.dispatched_prompt_chars = entry[1].load()
                 node.dispatched_req_num = entry[2].load()
+                usage_raw = entry[3].load()
+                if (usage_raw & _SHM_USAGE_VALID_BIT) != 0:
+                    run_status = getattr(node, "run_status", None)
+                    if run_status is not None:
+                        run_status.total_token_usage_rate = (usage_raw & _SHM_USAGE_VALUE_MASK) / _SHM_USAGE_SCALE
 
     async def add_dispatched_info(self, p_node: PD_Client_Obj, chars: int, req_num: int) -> None:
         self.add_dispatched_info_sync(p_node.connection_key, chars, req_num)

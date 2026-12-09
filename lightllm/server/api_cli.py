@@ -35,6 +35,18 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
+        "--internal_bind_host",
+        type=str,
+        default=None,
+        help="Optional bind host for internal worker ports and MetricServer (defaults to --host for workers, 127.0.0.1 for MetricServer).",
+    )
+    parser.add_argument(
+        "--api_key",
+        type=str,
+        default=None,
+        help="Optional Bearer API key required for inference/admin endpoints. When omitted, authentication is disabled.",
+    )
+    parser.add_argument(
         "--httpserver_workers",
         type=int,
         default=None,
