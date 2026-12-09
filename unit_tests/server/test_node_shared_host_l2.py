@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import gc
 import hashlib
 import json
+import mmap
 import multiprocessing as mp
 import os
 import signal
@@ -45,6 +47,7 @@ from lightllm.common.kv_cache.host_prefix_l2 import (
     _HDR_WRITING_COUNT,
     _NodeSharedL2Index,
     _NodeSharedShmBundle,
+    _compute_node_shared_meta_layout,
     is_node_shared_host_l2_enabled,
 )
 from lightllm.distributed.shm_collectives import ShmNodeCollective
@@ -542,6 +545,12 @@ def test_node_shared_env_config_and_helper(monkeypatch):
     assert is_node_shared_host_l2_enabled() is False
     assert HostPrefixL2Config.from_env().enabled is False
 
+    # Base enabled, NODE_SHARED="true" MUST stay False (strict == "1" parity with dp_balancer).
+    monkeypatch.setenv("LIGHTLLM_ENABLE_HOST_PREFIX_L2", "1")
+    monkeypatch.setenv(HOST_PREFIX_L2_NODE_SHARED_ENV, "true")
+    assert is_node_shared_host_l2_enabled() is False
+    assert HostPrefixL2Config.from_env().node_shared is False
+
     # Base enabled, NODE_SHARED=0 => default private mode.
     monkeypatch.setenv("LIGHTLLM_ENABLE_HOST_PREFIX_L2", "1")
     monkeypatch.setenv(HOST_PREFIX_L2_NODE_SHARED_ENV, "0")
@@ -967,9 +976,125 @@ def test_interrupted_tx_recovery_preserves_live_pins(tmp_path):
 
         idx0.unpin_read_slot(s0)
         assert int(idx0._header[_HDR_FREE_COUNT]) == 4
+
+        # Regression #3: mid-unregister_rank SIGKILL where rank_active[1] == 0 already, yet lingering
+        # slot_rank_pins[:, 1] > 0 AND tx_in_progress != 0 -> recovery MUST reclaim rank 1's lingering pins!
+        s2, g2, _ = idx0.reserve_write_slot_ex((21, 8192))
+        idx0.finish_write_slot(s2, g2, success=True)
+        s3, g3, _ = idx0.reserve_write_slot_ex((22, 8192))
+        idx0.finish_write_slot(s3, g3, success=True)
+        p0_live = idx0.lookup_and_pin_prefix([(21, 8192)])
+        p1_linger = idx1.lookup_and_pin_prefix([(22, 8192)])
+        assert len(p0_live) == 1 and len(p1_linger) == 1
+
+        idx0._rank_active[1] = 0
+        idx0._rank_pids[1] = 0
+        idx0._header[_HDR_TX_IN_PROGRESS] = 2
+
+        assert idx0.contains_key((21, 8192)) is False
+        assert int(idx0._header[_HDR_TX_IN_PROGRESS]) == 0
+        assert int(idx0._slot_pin_count[s2]) == 1
+        assert int(idx0._slot_in_free[s2]) == 0
+        assert int(idx0._slot_pin_count[s3]) == 0
+        assert int(idx0._slot_in_free[s3]) == 1
+        assert int(idx0._header[_HDR_FREE_COUNT]) == 3
+
+        idx0.unpin_read_slot(s2)
+        assert int(idx0._header[_HDR_FREE_COUNT]) == 4
     finally:
         for b in bundles:
             b.close()
+
+
+def test_failed_index_init_retains_caller_fd_and_concurrent_reads_vs_close(tmp_path):
+    """Regressions #1 and #2: failed __init__ never double-closes caller fd/mm; concurrent reads vs close are safe."""
+    # (1) Failed _NodeSharedL2Index.__init__ (mismatched layout_fp + undersized mmap) leaves caller fd/mm intact after GC.
+    _ht_cap, _offsets, meta_bytes = _compute_node_shared_meta_layout(num_pages=4, num_ranks=2)
+    path = os.path.join(str(tmp_path), "init_fail_meta")
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.unlink(path)
+    os.ftruncate(fd, meta_bytes)
+    mm = mmap.mmap(fd, meta_bytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    _NodeSharedL2Index.initialize_shm_buffer(
+        mm, num_pages=4, page_bytes=128, num_ranks=2, hot_max_pages=0, layout_fp=1111
+    )
+
+    with pytest.raises(ValueError, match="header validation failed"):
+        _NodeSharedL2Index(
+            meta_fd=fd,
+            meta_mm=mm,
+            rank=0,
+            num_ranks=2,
+            num_pages=4,
+            page_bytes=128,
+            hot_max_pages=0,
+            layout_fp=9999,  # intentional mismatch
+        )
+    gc.collect()
+    # Caller's fd and mm MUST still be open and valid (no finalizer closed them, no exported view BufferError).
+    assert os.fstat(fd).st_size == meta_bytes
+    assert not mm.closed
+    mm.close()
+    os.close(fd)
+
+    # (2) Concurrent header reads racing with close() must never raise TypeError or BufferError.
+    coll = _ThreadNodeCollective(2)
+    cfg = HostPrefixL2Config(enabled=True, node_shared=True, max_pages_override=4)
+    bundles = _run_threaded(
+        2,
+        lambda r: _NodeSharedShmBundle.create_collective(
+            node_collective=coll.make_rank(r),
+            dp_rank_in_node=r,
+            dp_size_in_node=2,
+            num_pages=4,
+            page_bytes=128,
+            hot_max_pages=0,
+            layout_fp=3333,
+            config=cfg,
+            service_name="close_race",
+            nonce=2222,
+            shm_dir=str(tmp_path),
+        ),
+    )
+    idx0 = bundles[0].index
+    s0, g0, _ = idx0.reserve_write_slot_ex((77, 8192))
+    idx0.finish_write_slot(s0, g0, success=True)
+
+    stop = threading.Event()
+    errors: List[BaseException] = []
+
+    def _reader():
+        try:
+            while not stop.is_set():
+                _ = idx0.generation
+                _ = idx0.has_ready_entries()
+                _ = idx0.ready_page_count
+                _ = idx0.get_shared_stats()
+                try:
+                    pinned = idx0.lookup_and_pin_prefix([(77, 8192)])
+                    for _, slot_id, _ in pinned:
+                        try:
+                            idx0.unpin_read_slot(slot_id)
+                        except RuntimeError:
+                            pass
+                except RuntimeError:
+                    # Expected once close() transitions index to closed state.
+                    pass
+        except BaseException as exc:
+            errors.append(exc)
+
+    readers = [threading.Thread(target=_reader) for _ in range(4)]
+    for t in readers:
+        t.start()
+    time.sleep(0.02)
+    bundles[0].close()
+    time.sleep(0.02)
+    stop.set()
+    for t in readers:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+    bundles[1].close()
+    assert errors == [], f"Unexpected race errors during close(): {errors}"
 
 
 # ---------------------------------------------------------------------------

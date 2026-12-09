@@ -111,9 +111,10 @@ def _read_bool_env(name: str, default: bool = False) -> bool:
 
 def is_node_shared_host_l2_enabled() -> bool:
     """Return True when both HostPrefixL2 and opt-in Node-Shared DP mode are enabled in env."""
-    if os.getenv("LIGHTLLM_ENABLE_HOST_PREFIX_L2", "0").strip() != "1":
-        return False
-    return _read_bool_env(HOST_PREFIX_L2_NODE_SHARED_ENV, False)
+    return (
+        os.getenv("LIGHTLLM_ENABLE_HOST_PREFIX_L2", "0").strip() == "1"
+        and os.getenv(HOST_PREFIX_L2_NODE_SHARED_ENV, "0").strip() == "1"
+    )
 
 
 def _align64(val: int) -> int:
@@ -533,8 +534,8 @@ class _NodeSharedL2Index:
         hot_max_pages: int,
         layout_fp: int,
     ) -> None:
-        self._res: Dict[str, Any] = {"fd": meta_fd, "mm": meta_mm}
-        self._finalizer = weakref.finalize(self, _finalize_shared_slab, self._res)
+        self._res: Dict[str, Any] = {}
+        self._finalizer: Optional[weakref.finalize] = None
         self._meta_fd: Optional[int] = meta_fd
         self._meta_mm: Optional[mmap.mmap] = meta_mm
         self.rank = int(rank)
@@ -545,30 +546,42 @@ class _NodeSharedL2Index:
         self.layout_fp = int(layout_fp)
         self._thread_lock = threading.Lock()
         self._closed = False
+        self._clear_views()
 
-        ht_cap, offsets, total_meta_bytes = _compute_node_shared_meta_layout(self.num_pages, self.num_ranks)
-        if len(meta_mm) < total_meta_bytes:
-            raise ValueError(f"Node-shared L2 meta mmap too small: {len(meta_mm)} < {total_meta_bytes}")
-        self._ht_cap = ht_cap
-        self._ht_mask = ht_cap - 1
+        try:
+            ht_cap, offsets, total_meta_bytes = _compute_node_shared_meta_layout(self.num_pages, self.num_ranks)
+            if len(meta_mm) < total_meta_bytes:
+                raise ValueError(f"Node-shared L2 meta mmap too small: {len(meta_mm)} < {total_meta_bytes}")
+            self._ht_cap = ht_cap
+            self._ht_mask = ht_cap - 1
 
-        self._bind_views(meta_mm, offsets)
+            self._bind_views(meta_mm, offsets)
 
-        if (
-            int(self._header[_HDR_MAGIC]) != _NODE_SHARED_MAGIC
-            or int(self._header[_HDR_VERSION]) != _NODE_SHARED_VERSION
-            or int(self._header[_HDR_NUM_PAGES]) != self.num_pages
-            or int(self._header[_HDR_PAGE_BYTES]) != self.page_bytes
-            or int(self._header[_HDR_HT_CAP]) != self._ht_cap
-            or int(self._header[_HDR_NUM_RANKS]) != self.num_ranks
-            or int(self._header[_HDR_LAYOUT_FP]) != self.layout_fp
-        ):
+            if (
+                int(self._header[_HDR_MAGIC]) != _NODE_SHARED_MAGIC
+                or int(self._header[_HDR_VERSION]) != _NODE_SHARED_VERSION
+                or int(self._header[_HDR_NUM_PAGES]) != self.num_pages
+                or int(self._header[_HDR_PAGE_BYTES]) != self.page_bytes
+                or int(self._header[_HDR_HT_CAP]) != self._ht_cap
+                or int(self._header[_HDR_NUM_RANKS]) != self.num_ranks
+                or int(self._header[_HDR_LAYOUT_FP]) != self.layout_fp
+            ):
+                raise ValueError("Node-shared L2 SHM metadata header validation failed")
+
+            with self._locked(mutating=True):
+                self._rank_pids[self.rank] = int(os.getpid())
+                self._rank_active[self.rank] = 1
+        except Exception:
+            # Release all views and relinquish fd/mm ownership so caller cleans them up once (no double-close).
             self._clear_views()
-            raise ValueError("Node-shared L2 SHM metadata header validation failed")
+            self._meta_mm = None
+            self._meta_fd = None
+            self._closed = True
+            raise
 
-        with self._locked(mutating=True):
-            self._rank_pids[self.rank] = int(os.getpid())
-            self._rank_active[self.rank] = 1
+        # Register finalizer ONLY after validation and PID registration succeed so ownership transfers atomically.
+        self._res = {"fd": meta_fd, "mm": meta_mm}
+        self._finalizer = weakref.finalize(self, _finalize_shared_slab, self._res)
 
     def _bind_views(self, mm: mmap.mmap, offsets: Dict[str, int]) -> None:
         n = self.num_pages
@@ -708,11 +721,14 @@ class _NodeSharedL2Index:
             "HostPrefixL2 node-shared index detected interrupted tx (owner=%d); resetting index safely",
             int(self._header[_HDR_TX_IN_PROGRESS]),
         )
-        # Reclaim any dead ranks' pins before rebuilding pin counts and free list.
+        # Reclaim any dead or inactive ranks' lingering pins before rebuilding pin counts and free list.
         for r in range(self.num_ranks):
             if r == self.rank:
                 continue
-            if int(self._rank_active[r]) != 0 and not _is_pid_alive(int(self._rank_pids[r])):
+            active = int(self._rank_active[r]) != 0
+            if (active and not _is_pid_alive(int(self._rank_pids[r]))) or (
+                not active and bool(np.any(self._slot_rank_pins[:, r] > 0))
+            ):
                 self._rank_active[r] = 0
                 self._rank_pids[r] = 0
                 self._rank_total_pins[r] = 0
@@ -865,9 +881,6 @@ class _NodeSharedL2Index:
         """Release all read pins and abort any WRITING slots owned by ``target_rank``."""
         if not (0 <= target_rank < self.num_ranks):
             return 0
-        self._rank_active[target_rank] = 0
-        self._rank_pids[target_rank] = 0
-        self._rank_total_pins[target_rank] = 0
         if count_as_dead:
             self._header[_HDR_DEAD_RANK_RECLAIMS_TOTAL] += 1
 
@@ -892,6 +905,10 @@ class _NodeSharedL2Index:
                 if int(self._slot_in_free[s]) == 0:
                     self._free_push_locked(s)
                     freed_slots += 1
+        # Mark rank inactive AFTER clearing pins/writes so mid-reclaim SIGKILL leaves it detectable as active or lingering.
+        self._rank_total_pins[target_rank] = 0
+        self._rank_active[target_rank] = 0
+        self._rank_pids[target_rank] = 0
         return freed_slots
 
     def _reclaim_rank_if_dead_locked(self, target_rank: int) -> bool:
@@ -1013,20 +1030,23 @@ class _NodeSharedL2Index:
 
     @property
     def generation(self) -> int:
-        if self._closed or self._header is None:
-            return 0
-        return int(self._header[_HDR_GENERATION])
+        with self._thread_lock:
+            if self._closed or self._header is None:
+                return 0
+            return int(self._header[_HDR_GENERATION])
 
     def has_ready_entries(self) -> bool:
-        if self._closed or self._header is None:
-            return False
-        return int(self._header[_HDR_READY_COUNT]) > 0
+        with self._thread_lock:
+            if self._closed or self._header is None:
+                return False
+            return int(self._header[_HDR_READY_COUNT]) > 0
 
     @property
     def ready_page_count(self) -> int:
-        if self._closed or self._header is None:
-            return 0
-        return int(self._header[_HDR_READY_COUNT])
+        with self._thread_lock:
+            if self._closed or self._header is None:
+                return 0
+            return int(self._header[_HDR_READY_COUNT])
 
     def contains_key(self, key: Tuple[int, int]) -> bool:
         if self._closed or self._header is None:
@@ -1140,10 +1160,11 @@ class _NodeSharedL2Index:
                     self._free_push_locked(s)
 
     def lookup_and_pin_prefix(self, keys: List[Tuple[int, int]]) -> List[Tuple[Tuple[int, int], int, int]]:
-        if not keys or self._closed or self._header is None:
+        if not keys:
             return []
-        if int(self._header[_HDR_READY_COUNT]) <= 0:
-            return []
+        with self._thread_lock:
+            if self._closed or self._header is None or int(self._header[_HDR_READY_COUNT]) <= 0:
+                return []
         pinned: List[Tuple[Tuple[int, int], int, int]] = []
         with self._locked(mutating=True):
             gen = int(self._header[_HDR_GENERATION])
@@ -1244,32 +1265,33 @@ class _NodeSharedL2Index:
             self._reclaim_rank_locked(self.rank, count_as_dead=False)
 
     def get_shared_stats(self) -> Dict[str, int]:
-        if self._closed or self._header is None:
+        with self._thread_lock:
+            if self._closed or self._header is None:
+                return {
+                    "num_pages": self.num_pages,
+                    "ready_count": 0,
+                    "writing_count": 0,
+                    "free_count": 0,
+                    "evictions_total": 0,
+                    "dedup_skips_total": 0,
+                    "cross_rank_restore_hits_total": 0,
+                    "same_rank_restore_hits_total": 0,
+                    "spills_completed_total": 0,
+                    "dead_rank_reclaims_total": 0,
+                }
+            hdr = self._header
             return {
                 "num_pages": self.num_pages,
-                "ready_count": 0,
-                "writing_count": 0,
-                "free_count": 0,
-                "evictions_total": 0,
-                "dedup_skips_total": 0,
-                "cross_rank_restore_hits_total": 0,
-                "same_rank_restore_hits_total": 0,
-                "spills_completed_total": 0,
-                "dead_rank_reclaims_total": 0,
+                "ready_count": int(hdr[_HDR_READY_COUNT]),
+                "writing_count": int(hdr[_HDR_WRITING_COUNT]),
+                "free_count": int(hdr[_HDR_FREE_COUNT]),
+                "evictions_total": int(hdr[_HDR_EVICTIONS_TOTAL]),
+                "dedup_skips_total": int(hdr[_HDR_DEDUP_SKIPS_TOTAL]),
+                "cross_rank_restore_hits_total": int(hdr[_HDR_CROSS_RANK_HITS_TOTAL]),
+                "same_rank_restore_hits_total": int(hdr[_HDR_SAME_RANK_HITS_TOTAL]),
+                "spills_completed_total": int(hdr[_HDR_SPILLS_COMPLETED_TOTAL]),
+                "dead_rank_reclaims_total": int(hdr[_HDR_DEAD_RANK_RECLAIMS_TOTAL]),
             }
-        hdr = self._header
-        return {
-            "num_pages": self.num_pages,
-            "ready_count": int(hdr[_HDR_READY_COUNT]),
-            "writing_count": int(hdr[_HDR_WRITING_COUNT]),
-            "free_count": int(hdr[_HDR_FREE_COUNT]),
-            "evictions_total": int(hdr[_HDR_EVICTIONS_TOTAL]),
-            "dedup_skips_total": int(hdr[_HDR_DEDUP_SKIPS_TOTAL]),
-            "cross_rank_restore_hits_total": int(hdr[_HDR_CROSS_RANK_HITS_TOTAL]),
-            "same_rank_restore_hits_total": int(hdr[_HDR_SAME_RANK_HITS_TOTAL]),
-            "spills_completed_total": int(hdr[_HDR_SPILLS_COMPLETED_TOTAL]),
-            "dead_rank_reclaims_total": int(hdr[_HDR_DEAD_RANK_RECLAIMS_TOTAL]),
-        }
 
     def close(self) -> None:
         if self._closed:
@@ -1282,12 +1304,13 @@ class _NodeSharedL2Index:
             if self._closed:
                 return
             self._closed = True
-            # Drop all NumPy buffer views BEFORE closing mmap to avoid BufferError.
+            # Drop all NumPy buffer views BEFORE closing mmap to avoid BufferError,
+            # and run finalizer inside _thread_lock so no unlocked header read can race with mm.close().
             self._clear_views()
             self._meta_mm = None
             self._meta_fd = None
-        if self._finalizer.alive:
-            self._finalizer()
+            if self._finalizer is not None and self._finalizer.alive:
+                self._finalizer()
 
 
 class _NodeSharedShmBundle:
@@ -1677,7 +1700,7 @@ class HostPrefixL2Config:
         hot_evict_max_fraction = float(
             os.getenv("LIGHTLLM_HOST_PREFIX_L2_HOT_EVICT_MAX_FRACTION", "0.25") or "0.25"
         )
-        node_shared = _read_bool_env(HOST_PREFIX_L2_NODE_SHARED_ENV, False)
+        node_shared = os.getenv(HOST_PREFIX_L2_NODE_SHARED_ENV, "0").strip() == "1"
         raw_node_budget = os.getenv(HOST_PREFIX_L2_NODE_BUDGET_GB_ENV, "").strip()
         if raw_node_budget:
             node_budget_gb = float(raw_node_budget)
