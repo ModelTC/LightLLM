@@ -1,3 +1,4 @@
+import inspect
 import os
 import torch
 import triton
@@ -78,6 +79,52 @@ def _get_prefill_async_max_chunk_rows(all_capacity_rows: int, alignment: int) ->
     return min(all_capacity_rows, psum_limit)
 
 
+def _callable_supports_psum_layout(fn: Any, op_name: str) -> bool:
+    """Return True iff the DeepGEMM grouped-GEMM callable accepts ``use_psum_layout``."""
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+        if "use_psum_layout" in params:
+            return True
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return False
+    except (TypeError, ValueError):
+        pass
+    doc = getattr(fn, "__doc__", None) or ""
+    if "use_psum_layout" in doc:
+        return True
+    candidates = [fn]
+    closure = getattr(fn, "__closure__", None) or ()
+    for cell in closure:
+        try:
+            candidates.append(cell.cell_contents)
+        except ValueError:
+            pass
+    ops_ns = getattr(getattr(torch, "ops", None), "deep_gemm", None)
+    if ops_ns is not None and hasattr(ops_ns, op_name):
+        candidates.append(getattr(ops_ns, op_name))
+    for cand in candidates:
+        schema = getattr(cand, "_schema", None)
+        if schema is None:
+            default_ov = getattr(cand, "default", None)
+            schema = getattr(default_ov, "_schema", None)
+        if schema is not None:
+            return "use_psum_layout" in str(schema)
+    return False
+
+
+def _deepgemm_supports_psum_layout() -> bool:
+    """Return True iff installed deep_gemm exposes a grouped FP8 NT contiguous op with psum layout."""
+    if not HAS_DEEPGEMM or deep_gemm is None:
+        return False
+    for name in ("m_grouped_gemm_fp8_fp8_bf16_nt_contiguous", "m_grouped_fp8_gemm_nt_contiguous"):
+        fn = getattr(deep_gemm, name, None)
+        if fn is not None:
+            return _callable_supports_psum_layout(fn, name)
+    return False
+
+
 def _can_use_prefill_async_dispatch(
     *,
     hidden_dtype: torch.dtype,
@@ -90,6 +137,9 @@ def _can_use_prefill_async_dispatch(
     alignment: int,
     previous_event: Optional[Any],
     humming_gemms: Any,
+    alpha: Optional[float] = None,
+    limit: Optional[float] = None,
+    clamp_up_add_one: bool = True,
 ) -> tuple[bool, str]:
     """Check rank-uniform eligibility for zero-sync prefill DeepEP dispatch.
 
@@ -112,13 +162,10 @@ def _can_use_prefill_async_dispatch(
         return False, "requires non-int32 FP8 block scales"
     if w1.shape[1] % (2 * block_size_k) != 0:
         return False, f"intermediate_size {w1.shape[1] // 2} not divisible by block_size_k={block_size_k}"
-    if not is_sm90_gpu() or not HAS_DEEPGEMM or deep_gemm is None:
-        return False, "requires SM90 GPU with deep_gemm"
-    if not (
-        hasattr(deep_gemm, "m_grouped_gemm_fp8_fp8_bf16_nt_contiguous")
-        or hasattr(deep_gemm, "m_grouped_fp8_gemm_nt_contiguous")
-    ):
-        return False, "deep_gemm missing grouped fp8 NT contiguous API"
+    if alpha is not None and clamp_up_add_one:
+        return False, "clamped activation with clamp_up_add_one=True uses sync path"
+    if not is_sm90_gpu() or not _deepgemm_supports_psum_layout():
+        return False, "requires SM90 GPU with deep_gemm psum layout support"
     if alignment != get_mk_alignment_for_contiguous_layout():
         return False, f"alignment {alignment} != DeepGEMM contiguous alignment"
     return True, ""
@@ -427,6 +474,9 @@ def fused_experts_impl(
                 alignment=alignment,
                 previous_event=previous_event,
                 humming_gemms=humming_gemms,
+                alpha=alpha,
+                limit=limit,
+                clamp_up_add_one=clamp_up_add_one,
             )
             if use_async_dispatch and not _PREFILL_ASYNC_DISPATCH_LOGGED:
                 _PREFILL_ASYNC_DISPATCH_LOGGED = True

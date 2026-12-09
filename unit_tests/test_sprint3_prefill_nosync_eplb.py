@@ -52,12 +52,7 @@ from lightllm.utils.device_utils import is_sm90_gpu
 HAS_SM90_DEEPGEMM = (
     torch.cuda.is_available()
     and is_sm90_gpu()
-    and dg_mod.HAS_DEEPGEMM
-    and dg_mod.deep_gemm is not None
-    and (
-        hasattr(dg_mod.deep_gemm, "m_grouped_gemm_fp8_fp8_bf16_nt_contiguous")
-        or hasattr(dg_mod.deep_gemm, "m_grouped_fp8_gemm_nt_contiguous")
-    )
+    and pds_mod._deepgemm_supports_psum_layout()
 )
 
 
@@ -1005,4 +1000,47 @@ def test_prefill_async_dispatch_env_and_eligibility_gates(monkeypatch):
         humming_gemms=None,
     )
     assert ok is False and "block_size_k" in reason
+
+    ok, reason = pds_mod._can_use_prefill_async_dispatch(
+        hidden_dtype=torch.bfloat16,
+        q_dtype=torch.float8_e4m3fn,
+        w1=w1,
+        w1_scale=w1s,
+        w2=w2,
+        w2_scale=w2s,
+        block_size_k=128,
+        alignment=128,
+        previous_event=None,
+        humming_gemms=None,
+        alpha=1.0,
+        limit=7.0,
+        clamp_up_add_one=True,
+    )
+    assert ok is False and "clamp_up_add_one" in reason
+
+    # Verify _callable_supports_psum_layout distinguishes psum-capable ops from legacy TorchBind ops.
+    def py_with_psum(a, b, d, grouped_layout, use_psum_layout=False):
+        return None
+
+    def py_without_psum(a, b, d, m_indices):
+        return None
+
+    fake_torchbind_no_psum = SimpleNamespace(default=SimpleNamespace(_schema="deep_gemm::m_grouped_fp8_gemm_nt_contiguous(Tensor a, Tensor b, Tensor d, Tensor m_indices) -> ()"))
+
+    def wrapped_no_psum(*args, **kwargs):
+        return fake_torchbind_no_psum(*args, **kwargs)
+
+    fake_torchbind_with_psum = SimpleNamespace(default=SimpleNamespace(_schema="deep_gemm::m_grouped_fp8_gemm_nt_contiguous(Tensor a, Tensor b, Tensor d, Tensor grouped_layout, bool use_psum_layout=False) -> ()"))
+
+    def wrapped_with_psum(*args, **kwargs):
+        return fake_torchbind_with_psum(*args, **kwargs)
+
+    class _FakePybindWithDoc:
+        __doc__ = "m_grouped_fp8_fp4_gemm_nt_contiguous(a, b, d, grouped_layout, use_psum_layout: bool = False) -> None"
+
+    assert pds_mod._callable_supports_psum_layout(py_with_psum, "m_grouped_fp8_gemm_nt_contiguous") is True
+    assert pds_mod._callable_supports_psum_layout(py_without_psum, "m_grouped_fp8_gemm_nt_contiguous") is False
+    assert pds_mod._callable_supports_psum_layout(wrapped_no_psum, "m_grouped_fp8_gemm_nt_contiguous") is False
+    assert pds_mod._callable_supports_psum_layout(wrapped_with_psum, "m_grouped_fp8_gemm_nt_contiguous") is True
+    assert pds_mod._callable_supports_psum_layout(_FakePybindWithDoc(), "m_grouped_fp8_gemm_nt_contiguous") is True
 
