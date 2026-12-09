@@ -87,13 +87,12 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(
         layer.layer_num_, layer.compress_ratio = layer_id, ratio
         layer.v_head_dim = config["head_dim"]
         layer.softmax_scale = layer.v_head_dim ** -0.5
+        layer.flashmla_q_head_num_ = ((config["num_attention_heads"] + 63) // 64) * 64
         model_instance.layers_infer.append(layer)
     model_instance._init_att_backend()
     model_instance.attention_backend_manager.finish_backend_registration()
 
     for layer in model_instance.layers_infer:
-        assert layer.swa_cache_config is swa.config
-        assert layer.compressed_cache_config is {0: None, 1: c1.config, 2: c2.config}[layer.compress_ratio]
         for phase in ("prefill", "decode"):
             backend = model_instance.attention_backend_manager.get_backend(
                 "main", phase, layer.layer_num_, microbatch_index=0

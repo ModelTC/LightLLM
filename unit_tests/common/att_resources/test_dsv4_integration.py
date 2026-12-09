@@ -314,9 +314,7 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
             tp_rank=model.tp_rank_,
             tp_world_size=model.tp_world_size_,
         )
-        assert model.swa_cache_config is state.config
         assert state.config.logical_layer_ids == tuple(layer.layer_num_ for layer in model.layers_infer)
         assert state.swa_buffer.is_cuda
         if model is not main:
             assert len(states) == 1
-            assert model.compressed_cache_configs == {}

@@ -63,7 +63,8 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.swiglu_limit = float(network_config["swiglu_limit"])
         self.softmax_scale = (self.qk_nope_head_dim + self.qk_rope_head_dim) ** (-0.5)
         self.tp_q_head_num_ = self.num_heads // self.tp_world_size_
-        self.flashmla_q_head_num_ = self.tp_q_head_num_
+        # 与 prefill Q 缓冲同一条 64 头分块规则，见 DeepseekV4Workspace.init_flashmla_prefill_q。
+        self.flashmla_q_head_num_ = ((self.tp_q_head_num_ + 63) // 64) * 64
         self.tp_groups = self.o_groups // self.tp_world_size_
         self.enable_ep_moe = get_env_start_args().enable_ep_moe
         self._init_compress_and_index()
@@ -557,10 +558,12 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         swa_packed, compressed_packed = infer_state.get_att_kv(self.layer_num_)
         compressed_cache = None
         if compressed_packed is not None:
-            compressed_cache = self.compressed_cache_config.get_attention_view(packed_kv=compressed_packed)
+            compressed_cache = infer_state.get_compressed_kv_state(self.layer_num_).config.get_attention_view(
+                packed_kv=compressed_packed
+            )
         return CxSWAAttInputs(
             q=q,
-            swa_cache=self.swa_cache_config.get_attention_view(packed_kv=swa_packed),
+            swa_cache=infer_state.swa_state.config.get_attention_view(packed_kv=swa_packed),
             swa_indices=meta["swa_indices"],
             swa_lengths=meta["swa_lengths"],
             compressed_cache=compressed_cache,

@@ -140,8 +140,8 @@ def _case(heads, ratio):
     layer.compress_ratio = ratio
     layer.softmax_scale = 512 ** -0.5
     layer.alloc_tensor = lambda shape, dtype=None, device=None, **_: torch.empty(shape, dtype=dtype, device=device)
-    layer.swa_cache_config = create_swa_config(model_config, (0, 1, 2))
-    layer.compressed_cache_config = config.create_compressed_config(compress_ratio=ratio) if ratio else None
+    swa_config = create_swa_config(model_config, (0, 1, 2))
+    compressed_config = config.create_compressed_config(compress_ratio=ratio) if ratio else None
     att_config = CxSWAAttConfig(
         num_heads=padded_heads,
         v_head_dim=512,
@@ -201,17 +201,31 @@ def _case(heads, ratio):
         decoded=decoded,
         extra_decoded=extra_decoded,
         params=params,
+        swa_config=swa_config,
+        compressed_config=compressed_config,
     )
 
 
 def _infer_state(case, phase, *, params=None, infer_state=None, graph_mode=GraphMode.EAGER):
     """An infer state whose attention state are freshly built for case's layer in phase, as each step builds them."""
-    infer_state = SimpleNamespace() if infer_state is None else infer_state
+    standalone = infer_state is None
+    infer_state = SimpleNamespace() if standalone else infer_state
     infer_state.graph_mode = graph_mode
     infer_state.microbatch_index = 0
     infer_state.attn_params = case.params if params is None else params
     infer_state.get_att_kv = lambda logical_layer_id: case.packed_kv
     infer_state.att_state_role = "main"
+    if standalone:
+        infer_state.swa_state = SimpleNamespace(config=case.swa_config)
+        infer_state.get_compressed_kv_state = lambda logical_layer_id: SimpleNamespace(config=case.compressed_config)
+    else:
+        infer_state.first_logical_layer_id = case.layer.layer_num_
+
+        def get_state(model_role, state_type_filter, logical_layer_id, state_class):
+            config = case.swa_config if state_type_filter.startswith("swa") else case.compressed_config
+            return SimpleNamespace(config=config)
+
+        infer_state.att_state_manager = SimpleNamespace(get_state=get_state)
     infer_state.attention_backend_manager = SimpleNamespace(
         get_backend=lambda role, phase, layer_id, microbatch_index=0: case.backends[phase]
     )

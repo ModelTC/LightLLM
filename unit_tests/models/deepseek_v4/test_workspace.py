@@ -64,7 +64,7 @@ def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, dra
     assert draft.swa_prefill_buffer is main.swa_prefill_buffer
     assert main.dsv4_workspace.flashmla_prefill_q is buffer
     # Two local heads pad to one 64-head FlashMLA tile.
-    assert draft.layers_infer[0].flashmla_q_head_num_ == 64
+    assert buffer.shape[1] == 64
     main.dsv4_workspace.flashmla_prefill_q[:, :2].fill_(4)
     graph.replay()
     torch.testing.assert_close(result[:, :2], torch.full_like(result[:, :2], 5), rtol=0, atol=0)
@@ -82,7 +82,7 @@ def test_workspace_covers_tp_padding_and_checks_q_capacity(batch_max_tokens, tp,
     )
     workspace = DeepseekV4Workspace(model)
     assert workspace.token_capacity == capacity
-    workspace.init_flashmla_prefill_q(2, 4, 512, torch.bfloat16)
+    workspace.init_flashmla_prefill_q(tp_q_head_num=2, head_dim=512, dtype=torch.bfloat16)
     workspace.init_c4_prefill_aux(model)
     q = workspace.get_flashmla_prefill_q(capacity)
     q_input = torch.ones((capacity, 2, 512), dtype=torch.bfloat16, device="cuda")

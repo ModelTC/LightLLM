@@ -209,36 +209,13 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         # TODO: 支持其他 kv type
         if args.llm_kv_type != "fp8kv_dsa":
             raise RuntimeError("DeepSeek-V4 requires llm_kv_type=fp8kv_dsa for packed FlashMLA sparse attention")
-        from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowState
-        from lightllm.common.attention_state.full_att.compressed_att import CompressedAttentionState
-
-        role = self.att_state_role
-        (swa_state,) = (
-            state
-            for state in self.att_state_manager.get_bounded_attention_states(role)
-            if isinstance(state, FP8E8M0SlidingWindowState)
-        )
-        self.swa_cache_config = swa_state.config
-        self.compressed_cache_configs = {
-            state.config.compress_ratio: state.config
-            for state in self.att_state_manager.get_full_attention_states(role)
-            if isinstance(state, CompressedAttentionState)
-        }
-        tp_q_head_num = self.config["num_attention_heads"] // self.tp_world_size_
-        # Sparse FlashMLA uses 64-head tiles; TP can leave fewer local Q heads.
-        padded_q_head_num = ((tp_q_head_num + 63) // 64) * 64
         if not self.is_mtp_draft_model:
             # Drafts share this buffer after the main model has captured its CUDA graphs.
             self.dsv4_workspace.init_flashmla_prefill_q(
-                tp_q_head_num=tp_q_head_num,
-                padded_q_head_num=padded_q_head_num,
+                tp_q_head_num=self.config["num_attention_heads"] // self.tp_world_size_,
                 head_dim=self.config["head_dim"],
                 dtype=self.data_type,
             )
-        for layer_infer in self.layers_infer:
-            layer_infer.flashmla_q_head_num_ = padded_q_head_num
-            layer_infer.swa_cache_config = self.swa_cache_config
-            layer_infer.compressed_cache_config = self.compressed_cache_configs.get(layer_infer.compress_ratio)
         super()._init_att_backend()
 
     def _init_custom(self):
