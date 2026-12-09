@@ -172,6 +172,9 @@ class FuseMoeBaseImpl(ABC):
         limit: Optional[float] = None,
         clamp_up_add_one: bool = True,
         shared_expert_func=None,
+        *,
+        shared_expert_dispatch_func=None,
+        shared_expert_combine_func=None,
     ) -> torch.Tensor:
         """根据准备完成的路由结果执行融合 MoE 计算。
 

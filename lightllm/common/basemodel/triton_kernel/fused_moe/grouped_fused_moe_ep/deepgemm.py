@@ -119,6 +119,31 @@ def set_mk_alignment_for_contiguous_layout(alignment: int) -> None:
     deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
 
 
+@contextmanager
+def use_deepgemm_mk_alignment(alignment: Optional[int]):
+    """Temporarily set DeepGEMM contiguous M-alignment and restore it on exit."""
+    if (
+        alignment is None
+        or not HAS_DEEPGEMM
+        or deep_gemm is None
+        or not hasattr(deep_gemm, "get_mk_alignment_for_contiguous_layout")
+        or not hasattr(deep_gemm, "set_mk_alignment_for_contiguous_layout")
+    ):
+        yield
+        return
+
+    previous = get_mk_alignment_for_contiguous_layout()
+    if previous == alignment:
+        yield
+        return
+
+    set_mk_alignment_for_contiguous_layout(alignment)
+    try:
+        yield
+    finally:
+        set_mk_alignment_for_contiguous_layout(previous)
+
+
 def deepgemm_grouped_fp8_nt_contiguous(
     input_tuple: Tuple[torch.Tensor, torch.Tensor],
     w_tuple: Tuple[torch.Tensor, torch.Tensor],
@@ -238,14 +263,15 @@ def decode_masked_group_gemm(
             recv_x, (w1, w1_scale), gemm_out_a, expert_token_psum, expert_alignment, expected_m=expected_m
         )
     else:
-        deepgemm_grouped_fp8_nt_contiguous(
-            recv_x,
-            (w1, w1_scale),
-            gemm_out_a,
-            expert_token_psum,
-            use_psum_layout=True,
-            expected_m_for_psum_layout=expected_m,
-        )
+        with use_deepgemm_mk_alignment(expert_alignment):
+            deepgemm_grouped_fp8_nt_contiguous(
+                recv_x,
+                (w1, w1_scale),
+                gemm_out_a,
+                expert_token_psum,
+                use_psum_layout=True,
+                expected_m_for_psum_layout=expected_m,
+            )
 
     qsilu_out = torch.empty((max_rows, intermediate_size), dtype=recv_x[0].dtype, device=recv_x[0].device)
     scale_storage = torch.empty(
@@ -301,14 +327,15 @@ def decode_masked_group_gemm(
             expected_m=expected_m,
         )
     else:
-        deepgemm_grouped_fp8_nt_contiguous(
-            (qsilu_out, qsilu_out_scale),
-            (w2, w2_scale),
-            gemm_out_b,
-            expert_token_psum,
-            use_psum_layout=True,
-            expected_m_for_psum_layout=expected_m,
-        )
+        with use_deepgemm_mk_alignment(expert_alignment):
+            deepgemm_grouped_fp8_nt_contiguous(
+                (qsilu_out, qsilu_out_scale),
+                (w2, w2_scale),
+                gemm_out_b,
+                expert_token_psum,
+                use_psum_layout=True,
+                expected_m_for_psum_layout=expected_m,
+            )
     return gemm_out_b
 
 

@@ -206,6 +206,9 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
         limit: Optional[float] = None,
         clamp_up_add_one: bool = True,
         shared_expert_func=None,
+        *,
+        shared_expert_dispatch_func=None,
+        shared_expert_combine_func=None,
     ):
         if is_prefill is False and not self._decode_eplb_enabled:
             w13 = self._primary_weight_pack(w13)
@@ -227,6 +230,8 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
             shared_expert_func=shared_expert_func,
+            shared_expert_dispatch_func=shared_expert_dispatch_func,
+            shared_expert_combine_func=shared_expert_combine_func,
             ep_balance_counters=self.ep_balance_counters,
         )
 
