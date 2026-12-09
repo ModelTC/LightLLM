@@ -48,7 +48,10 @@ def _resolve_prefill_indexer_rows_per_chunk(
     block_q = max(1, 128 // max(1, int(index_n_heads)))
     clamped_budget_bytes = min(max(1, int(budget_bytes)), INDEXER_PREFILL_LOGITS_MAX_WAVE_BUDGET_BYTES)
     max_cap_bytes = INDEXER_PREFILL_LOGITS_MAX_WAVE_BUDGET_BYTES
-    budget_rows = max(1, clamped_budget_bytes // (aligned_capacity * 4))
+    raw_max_rows = max_cap_bytes // (aligned_capacity * 4)
+    # Round down to a multiple of block_q so DeepGEMM row padding cannot exceed max_cap_bytes.
+    max_safe_rows = max(1, (raw_max_rows // block_q) * block_q) if raw_max_rows >= block_q else max(1, raw_max_rows)
+    budget_rows = min(max(1, clamped_budget_bytes // (aligned_capacity * 4)), max_safe_rows)
     if not wave_align or not _prefill_indexer_wave_align_enabled() or num_sms <= 0:
         return min(num_rows, budget_rows)
 
@@ -56,14 +59,11 @@ def _resolve_prefill_indexer_rows_per_chunk(
         aligned_rows = ((rows + block_q - 1) // block_q) * block_q
         return aligned_rows * aligned_capacity * 4
 
-    raw_max_rows = max_cap_bytes // (aligned_capacity * 4)
-    # Round down to a multiple of block_q so DeepGEMM row padding cannot exceed max_cap_bytes.
-    max_safe_rows = max(1, (raw_max_rows // block_q) * block_q) if raw_max_rows >= block_q else max(1, raw_max_rows)
-    if min(budget_rows, max_safe_rows) >= num_rows:
+    if budget_rows >= num_rows:
         return num_rows
 
     wave_rows = int(num_sms) * block_q
-    eff_budget = min(num_rows, max(min(budget_rows, max_safe_rows), min(wave_rows, max_safe_rows)))
+    eff_budget = min(num_rows, max(budget_rows, min(wave_rows, max_safe_rows)))
     while eff_budget > 1 and _aligned_logits_bytes(eff_budget) > max_cap_bytes:
         eff_budget -= 1
     if eff_budget >= num_rows:

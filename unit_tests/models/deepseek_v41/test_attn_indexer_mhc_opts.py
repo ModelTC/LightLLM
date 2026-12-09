@@ -108,11 +108,20 @@ def test_save_pending_kv_pair_early_exit_preserves_unfinished_pairs():
     assert torch.equal(pending[1, kv_dim:], logits[4])
 
 
+def _bf16_signed_order_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    au = a.view(torch.uint16).to(torch.int32)
+    bu = b.view(torch.uint16).to(torch.int32)
+    ao = torch.where((au & 0x8000) != 0, 0x8000 - (au & 0x7FFF), au + 0x8000)
+    bo = torch.where((bu & 0x8000) != 0, 0x8000 - (bu & 0x7FFF), bu + 0x8000)
+    return (ao - bo).abs()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("tokens", [2048, 4096, 8192])
 @pytest.mark.parametrize("hidden", [4096, 5120])
 def test_fused_shifted_prefill_mhc_matches_unfused(tokens, hidden, monkeypatch):
     device = torch.device("cuda")
+    torch.manual_seed(314159)
     streams = 4
     layer_out = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device)
     residual = torch.randn((tokens, streams * hidden), dtype=torch.bfloat16, device=device)
@@ -142,8 +151,11 @@ def test_fused_shifted_prefill_mhc_matches_unfused(tokens, hidden, monkeypatch):
     torch.testing.assert_close(fused[2], unfused[2], atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(fused[3], unfused[3], atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(fused[4], unfused[4], atol=1e-6, rtol=1e-6)
-    # Layer input matches within <= 1 ULP BF16 (reduction block order).
-    torch.testing.assert_close(fused[0], unfused[0], atol=1e-2, rtol=1e-2)
+    # Layer input must stay strictly within <= 1 BF16 ULP everywhere (including near zero).
+    ulps = _bf16_signed_order_ulp_diff(fused[0], unfused[0])
+    assert int(ulps.max().item()) <= 1
+    if hidden <= 4096:
+        assert int(ulps.max().item()) == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -315,6 +327,22 @@ def test_prefill_indexer_wave_align_hard_cap_heads_and_dense_flag(monkeypatch):
     aligned_oversized = ((rpc_oversized + block_q - 1) // block_q) * block_q
     assert aligned_oversized * aligned_cap * 4 <= INDEXER_PREFILL_LOGITS_MAX_WAVE_BUDGET_BYTES
     assert rpc_oversized <= 512
+
+    # wave_align=False must also apply block_q-rounded max_safe_rows so DeepGEMM row padding
+    # cannot push a 2 GiB budget over the ceiling (cap=983040 -> 546 raw rounds down to 544).
+    cap_pad_edge = 983040
+    aligned_pad_edge = ((cap_pad_edge + 255) // 256) * 256
+    rpc_unaligned = _resolve_prefill_indexer_rows_per_chunk(
+        8192,
+        cap_pad_edge,
+        132,
+        wave_align=False,
+        index_n_heads=32,
+        budget_bytes=INDEXER_PREFILL_LOGITS_MAX_WAVE_BUDGET_BYTES,
+    )
+    aligned_unaligned = ((rpc_unaligned + block_q - 1) // block_q) * block_q
+    assert rpc_unaligned == 544
+    assert aligned_unaligned * aligned_pad_edge * 4 <= INDEXER_PREFILL_LOGITS_MAX_WAVE_BUDGET_BYTES
 
     # Non-default index_n_heads=64 uses block_q=2 (wave_rows=264 on 132 SMs).
     cap_124k = 63488

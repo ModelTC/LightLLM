@@ -698,3 +698,69 @@ def test_remote_client_batch_backlog_larger_than_max_batch_with_cancellations(rp
         assert len(batch_sizes) >= 2
 
     asyncio.run(run())
+
+
+def test_remote_client_batch_isolates_malformed_item_and_releases_lock_per_item(rpc_tree_cluster):
+    state, clients = rpc_tree_cluster
+    client = clients[0]
+    p0 = "A" + ("k" * 2048)
+    p1 = "B" + ("k" * 2048)
+
+    async def run():
+        await client.insert_sampled(_key(p0), "prefill-0", SAMPLE_STRIDE)
+        await client.insert_sampled(_key(p1), "prefill-1", SAMPLE_STRIDE)
+        # Establish read connection first so we can verify it is NOT dropped on a malformed batch peer.
+        warm = await client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE)
+        assert warm.prefill_node == "prefill-0"
+        conn_before = client.connection
+        assert conn_before is not None
+
+        # Wrap tree._lock to verify prefix_match_sampled_batch never holds tree._lock across items
+        # (depth must be 0 when entering each tree.prefix_match_sampled call).
+        class TrackingLock:
+            def __init__(self, inner):
+                self._inner = inner
+                self.depth = 0
+
+            def __enter__(self):
+                self._inner.acquire()
+                self.depth += 1
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                self.depth -= 1
+                self._inner.release()
+
+        orig_lock = state.prompt_cache_tree._lock
+        tracking_lock = TrackingLock(orig_lock)
+        lock_acquires = {"count": 0}
+        orig_tree_match = state.prompt_cache_tree.prefix_match_sampled
+
+        def spy_match(key, input_char_count, sample_stride):
+            assert tracking_lock.depth == 0
+            lock_acquires["count"] += 1
+            return orig_tree_match(key, input_char_count, sample_stride)
+
+        state.prompt_cache_tree._lock = tracking_lock
+        state.prompt_cache_tree.prefix_match_sampled = spy_match
+        try:
+            r0, r_bad_stride, r_bad_key, r1 = await asyncio.gather(
+                client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE),
+                client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE + 1),  # mismatched stride -> AssertionError
+                client.prefix_match_sampled(None, len(p0), SAMPLE_STRIDE),  # bad key type -> TypeError
+                client.prefix_match_sampled(_key(p1), len(p1), SAMPLE_STRIDE),
+            )
+        finally:
+            state.prompt_cache_tree.prefix_match_sampled = orig_tree_match
+            state.prompt_cache_tree._lock = orig_lock
+
+        assert r0.prefill_node == "prefill-0"
+        assert r_bad_stride.prefill_node is None
+        assert r_bad_stride.input_char_count == len(p0)
+        assert r_bad_key.prefill_node is None
+        assert r_bad_key.input_char_count == len(p0)
+        assert r1.prefill_node == "prefill-1"
+        assert client.connection is conn_before
+        assert lock_acquires["count"] == 4
+
+    asyncio.run(run())

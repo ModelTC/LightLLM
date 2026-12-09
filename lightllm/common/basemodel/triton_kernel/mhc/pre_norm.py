@@ -618,12 +618,14 @@ def _hc_post_shifted_pre_norm_4stream_kernel(
         tl.store(ub + 2 * HIDDEN, a2, mask)
         tl.store(ub + 3 * HIDDEN, a3, mask)
 
-        mixed = (
-            a0.to(tl.float32) * p0
-            + a1.to(tl.float32) * p1
-            + a2.to(tl.float32) * p2
-            + a3.to(tl.float32) * p3
-        ).to(tl.bfloat16)
+        # Match _hc_pre_norm_kernel's sequential stream-order FMA accumulation so
+        # bf16 rounding before RMSNorm stays within <=1 ULP even near zero.
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        acc += a0.to(tl.float32) * p0
+        acc += a1.to(tl.float32) * p1
+        acc += a2.to(tl.float32) * p2
+        acc += a3.to(tl.float32) * p3
+        mixed = acc.to(tl.bfloat16)
         tl.store(output + token * out_stride_m + cols, mixed, mask)
         mf = mixed.to(tl.float32)
         var_sum += tl.sum(tl.where(mask, mf * mf, 0.0), axis=0)
