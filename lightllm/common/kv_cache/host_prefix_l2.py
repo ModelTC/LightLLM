@@ -216,13 +216,15 @@ class _SharedShmSlab:
 
         open_ok = int(cp_collective.all_reduce_int64([local_open_ok], op="min")[0])
         # Unlink the zero-length rendezvous path immediately BEFORE sizing/allocating bytes.
+        unlink_ok = True
         if is_leader:
             try:
                 os.unlink(path)
             except FileNotFoundError:
                 pass
             except OSError as exc:
-                logger.warning("HostPrefixL2 CP shared slab unlink warning (%s): %s", path, exc)
+                unlink_ok = False
+                logger.warning("HostPrefixL2 CP shared slab unlink failed (%s): %s", path, exc)
 
         if open_ok != 1:
             if fd is not None:
@@ -233,7 +235,7 @@ class _SharedShmSlab:
             return None
 
         size_ok = np.zeros(1, dtype=np.int64)
-        if is_leader and fd is not None:
+        if is_leader and fd is not None and unlink_ok:
             try:
                 os.ftruncate(fd, total_bytes)
                 if os.getenv("LIGHTLLM_HOST_PREFIX_L2_PREALLOC", "0").strip() == "1" and hasattr(
@@ -1045,7 +1047,7 @@ class HostPrefixL2Manager:
         owns_coll = False
         coll = cp_collective
         nonce = 0
-        service_name = os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "").strip() or f"l2cp_{os.getpid()}"
+        service_name = os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "").strip() or "l2cp"
 
         if coll is None:
             node_gloo = getattr(backend, "node_gloo_group", None)
@@ -1114,11 +1116,21 @@ class HostPrefixL2Manager:
             except Exception as exc:
                 logger.warning("HostPrefixL2 CP layout build failed on rank_in_dp=%d: %s", rank_in_dp, exc)
 
-            fp_min = coll.all_reduce_int64([local_layout_ok, local_fp], op="min")
-            fp_max = coll.all_reduce_int64([local_layout_ok, local_fp], op="max")
-            if int(fp_min[0]) != 1 or int(fp_min[1]) != int(fp_max[1]) or layout is None:
+            fp_min = coll.all_reduce_int64(
+                [local_layout_ok, local_fp, int(big_page_tokens), int(cfg.min_restore_tokens)], op="min"
+            )
+            fp_max = coll.all_reduce_int64(
+                [local_layout_ok, local_fp, int(big_page_tokens), int(cfg.min_restore_tokens)], op="max"
+            )
+            if (
+                int(fp_min[0]) != 1
+                or int(fp_min[1]) != int(fp_max[1])
+                or int(fp_min[2]) != int(fp_max[2])
+                or int(fp_min[3]) != int(fp_max[3])
+                or layout is None
+            ):
                 logger.warning(
-                    "HostPrefixL2 CP disabled: layout fingerprint mismatch or build failure across CP group"
+                    "HostPrefixL2 CP disabled: layout/config fingerprint mismatch or build failure across CP group"
                 )
                 return None
 
@@ -2104,13 +2116,17 @@ class HostPrefixL2Manager:
                     self.spills_dropped += 1
         self._inflight_spills = remaining
 
-    def _compute_spill_pinned_union_tokens(self, candidate_node) -> Tuple[int, int]:
+    def _compute_spill_pinned_union_tokens(
+        self, candidate_node, extra_pending_nodes: Sequence[object] = ()
+    ) -> Tuple[int, int]:
         """Return ``(newly_pinned_by_candidate, total_spill_exclusive_union_tokens)``.
 
         Counts the exact union of ancestor nodes across all active spills (whose HBM ref is
-        still held) plus ``candidate_node`` that are pinned *exclusively* by L2 spills (i.e.
+        still held), any ``extra_pending_nodes`` already staged in the same scan batch, plus
+        ``candidate_node`` that are pinned *exclusively* by L2 spills (i.e.
         ``cur.ref_counter == active_spill_ref_count``), preventing shared-ancestor undercounting
-        when an earlier parent spill finishes before a deeper child spill.
+        when an earlier parent spill finishes before a deeper child spill or when
+        ``max_spills_per_step > 1``.
         """
         root = self.radix_cache.root_node
         spill_refs: Dict[int, int] = {}
@@ -2126,11 +2142,20 @@ class HostPrefixL2Manager:
                 nodes_by_id[nid] = cur
                 cur = cur.parent
 
+        staged_ids: Set[int] = set()
+        for pending_node in extra_pending_nodes:
+            cur = pending_node
+            while cur is not None and cur is not root:
+                nid = id(cur)
+                staged_ids.add(nid)
+                nodes_by_id[nid] = cur
+                cur = cur.parent
+
         newly_pinned = 0
         cur = candidate_node
         while cur is not None and cur is not root:
             nid = id(cur)
-            if cur.ref_counter == 0:
+            if cur.ref_counter == 0 and nid not in staged_ids:
                 newly_pinned += cur.node_value_len
             nodes_by_id[nid] = cur
             cur = cur.parent
@@ -2138,7 +2163,7 @@ class HostPrefixL2Manager:
         union_tokens = 0
         for nid, node_obj in nodes_by_id.items():
             # A node is pinned exclusively by L2 spills iff its current ref_counter equals the
-            # number of active spills currently holding a ref on it (0 for candidate-only unref nodes).
+            # number of active spills currently holding a ref on it (0 for staged/candidate-only unref nodes).
             if node_obj.ref_counter == spill_refs.get(nid, 0):
                 union_tokens += node_obj.node_value_len
         return newly_pinned, union_tokens
@@ -2352,13 +2377,23 @@ class HostPrefixL2Manager:
                 page.stage = "aborted"
             elif page.stage == "h2d_copy":
                 if page.h2d_event is not None:
-                    if not page.h2d_event.query():
+                    try:
+                        done = page.h2d_event.query()
+                    except Exception as exc:
+                        logger.warning("HostPrefixL2 CP abort h2d_event.query failed on rank %d: %s", self._cp_rank, exc)
+                        done = True
+                    if not done:
                         still_busy = True
                         continue
                     page.h2d_event = None
                     page.cuda_submitted = False
                 elif page.cuda_submitted and self.use_cuda and self._h2d_stream is not None:
-                    if not self._h2d_stream.query():
+                    try:
+                        done = self._h2d_stream.query()
+                    except Exception as exc:
+                        logger.warning("HostPrefixL2 CP abort h2d_stream.query failed on rank %d: %s", self._cp_rank, exc)
+                        done = True
+                    if not done:
                         still_busy = True
                         continue
                     page.cuda_submitted = False
@@ -2403,15 +2438,25 @@ class HostPrefixL2Manager:
                             tx.local_failed = True
                             break
                 elif page.stage == "h2d_copy":
-                    if page.h2d_event is None or page.h2d_event.query():
-                        if (
-                            page.h2d_event is None
-                            and page.cuda_submitted
-                            and self.use_cuda
-                            and self._h2d_stream is not None
-                        ):
-                            if not self._h2d_stream.query():
-                                continue
+                    h2d_done = False
+                    try:
+                        if page.h2d_event is not None:
+                            h2d_done = bool(page.h2d_event.query())
+                        elif page.cuda_submitted and self.use_cuda and self._h2d_stream is not None:
+                            h2d_done = bool(self._h2d_stream.query())
+                        else:
+                            h2d_done = True
+                    except Exception as exc:
+                        logger.warning("HostPrefixL2 CP restore H2D query failed on rank %d: %s", self._cp_rank, exc)
+                        page.h2d_event = None
+                        page.cuda_submitted = False
+                        if page.ring_slot is not None:
+                            self.store.release_ring_slot(page.ring_slot)
+                            page.ring_slot = None
+                        page.stage = "aborted"
+                        tx.local_failed = True
+                        break
+                    if h2d_done:
                         page.cuda_submitted = False
                         try:
                             if page.ring_slot is not None:
@@ -2491,13 +2536,15 @@ class HostPrefixL2Manager:
                     page_hash=page.key[0],
                     big_page_buffer_idx=page_slot,
                 )
-                page.kv_mems_cpu = None
-                page.big_page_slot = -1
                 if is_dup:
                     dup_digest = ((dup_digest * 131) + idx + 1) & 0x3FFFFFFFFFFFFFFF
                     self.att_state_manager.full_att_allocator.free(page_mems)
+                    page.kv_mems_cpu = None
                     self.att_state_manager.bounded_att_big_page_allocator.free([page_slot])
+                    page.big_page_slot = -1
                 else:
+                    page.kv_mems_cpu = None
+                    page.big_page_slot = -1
                     added_tokens += self.big_page_tokens
                 cur_node = child_node
 
@@ -2520,11 +2567,21 @@ class HostPrefixL2Manager:
         for p in tx.pages:
             if p.cpu_future is not None and not p.cpu_future.done():
                 return False
-            if p.h2d_event is not None and not p.h2d_event.query():
-                return False
+            if p.h2d_event is not None:
+                try:
+                    if not p.h2d_event.query():
+                        return False
+                except Exception as exc:
+                    logger.warning("HostPrefixL2 CP drain h2d_event.query failed on rank %d: %s", self._cp_rank, exc)
+                    p.h2d_event = None
+                    p.cuda_submitted = False
             if p.cuda_submitted and p.h2d_event is None and self.use_cuda and self._h2d_stream is not None:
-                if not self._h2d_stream.query():
-                    return False
+                try:
+                    if not self._h2d_stream.query():
+                        return False
+                except Exception as exc:
+                    logger.warning("HostPrefixL2 CP drain h2d_stream.query failed on rank %d: %s", self._cp_rank, exc)
+                    p.cuda_submitted = False
             if p.ring_slot is not None:
                 return False
         return True
@@ -2635,13 +2692,25 @@ class HostPrefixL2Manager:
         for sp in self._inflight_spills:
             if not sp.hbm_ref_released:
                 if sp.d2h_event is not None:
-                    if not sp.d2h_event.query():
+                    try:
+                        d2h_done = bool(sp.d2h_event.query())
+                    except Exception as exc:
+                        logger.warning("HostPrefixL2 CP spill d2h_event.query failed: %s", exc)
+                        sp.failed = True
+                        d2h_done = True
+                    if not d2h_done:
                         still_inflight.append(sp)
                         continue
                     sp.d2h_event = None
                     sp.cuda_submitted = False
                 elif sp.cuda_submitted and self.use_cuda and self._d2h_stream is not None:
-                    if not self._d2h_stream.query():
+                    try:
+                        d2h_done = bool(self._d2h_stream.query())
+                    except Exception as exc:
+                        logger.warning("HostPrefixL2 CP spill d2h_stream.query failed: %s", exc)
+                        sp.failed = True
+                        d2h_done = True
+                    if not d2h_done:
                         still_inflight.append(sp)
                         continue
                     sp.cuda_submitted = False
@@ -2694,6 +2763,8 @@ class HostPrefixL2Manager:
             )
             if free_frac <= self.config.spill_start_free_frac and self.store.free_ring_slot_count > 0:
                 max_launches_per_frame = min(self.config.max_spills_per_step, (_CP_PAYLOAD_LEN - 1) // 5)
+                cumulative_newly_pinned = 0
+                can_alloc_base = int(g_infer_context.get_can_alloc_token_num())
                 for _ in range(self.config.max_spill_scan_per_step):
                     if not queue or len(launched) >= max_launches_per_frame or not self.store.free_ring_slot_count:
                         break
@@ -2713,11 +2784,12 @@ class HostPrefixL2Manager:
                     key = (int(node.page_hash), int(node.node_prefix_total_len))
                     if self.store.contains_key(key):
                         continue
-                    newly_pinned, union_spill_pinned = self._compute_spill_pinned_union_tokens(node)
-                    can_alloc = int(g_infer_context.get_can_alloc_token_num())
+                    newly_pinned, union_spill_pinned = self._compute_spill_pinned_union_tokens(
+                        node, extra_pending_nodes=[s.node for _, s in launched]
+                    )
                     if (
                         union_spill_pinned > self.config.max_spill_pin_tokens
-                        or (can_alloc - newly_pinned) < self.config.spill_headroom_tokens
+                        or (can_alloc_base - cumulative_newly_pinned - newly_pinned) < self.config.spill_headroom_tokens
                     ):
                         self.spills_dropped += 1
                         continue
@@ -2741,6 +2813,7 @@ class HostPrefixL2Manager:
                         newly_pinned_tokens=newly_pinned,
                         txid=self._alloc_txid(),
                     )
+                    cumulative_newly_pinned += newly_pinned
                     launched.append((pop_offset, sp))
 
         return release_txids, ready_for_cpu_submit, popped_count, launched
@@ -3151,6 +3224,8 @@ class HostPrefixL2Manager:
         kv_alloc = None
         big_slots = None
         ancestor_node = None
+        ancestor_pinned = False
+        tx: Optional[_InflightRestore] = None
         try:
             target_end = start_len + agreed_pages * self.big_page_tokens
             need_kv_tokens = agreed_pages * self.big_page_tokens
@@ -3160,6 +3235,7 @@ class HostPrefixL2Manager:
                 ancestor_node = req.shared_kv_node
                 if ancestor_node is not None:
                     self.radix_cache.add_node_ref_counter(ancestor_node)
+                    ancestor_pinned = True
                 token_ids = torch.tensor(
                     req.shm_req.shm_prompt_ids.arr[start_len:target_end], dtype=torch.int64, device="cpu"
                 )
@@ -3191,12 +3267,37 @@ class HostPrefixL2Manager:
                 )
                 self._inflight_restores.append(tx)
                 self._waiting_req_ids[req.req_id] = tx
+                # Ownership transferred cleanly to tx.
+                kv_alloc = None
+                big_slots = None
+                ancestor_pinned = False
                 local_alloc_ok = 1
         except Exception as exc:
             logger.warning("HostPrefixL2 CP alloc failed on rank %d (txid=%d): %s", self._cp_rank, txid, exc)
+        finally:
+            if local_alloc_ok == 0:
+                if ancestor_pinned and ancestor_node is not None:
+                    self.radix_cache.dec_node_ref_counter(ancestor_node)
+                if big_slots is not None:
+                    big_alloc.free(big_slots)
+                if kv_alloc is not None:
+                    self.att_state_manager.full_att_allocator.free(kv_alloc)
 
         alloc_ok = int(self._cp_collective.all_reduce_int64([local_alloc_ok], op="min")[0])
         if alloc_ok != 1:
+            # Clean up any locally registered tx & leader slab read pins before raising fatal error.
+            if tx is not None:
+                if tx in self._inflight_restores:
+                    self._inflight_restores.remove(tx)
+                if self._waiting_req_ids.get(req_id) is tx:
+                    self._waiting_req_ids.pop(req_id, None)
+                self._free_detached_restore_resources(tx)
+                if tx.ancestor_node is not None:
+                    self.radix_cache.dec_node_ref_counter(tx.ancestor_node)
+                    tx.ancestor_node = None
+            if self._is_cp_leader:
+                for _, _, slot_id in active_specs:
+                    self.store.unpin_read_slot(slot_id)
             raise RuntimeError(
                 f"HostPrefixL2 CP post-eviction allocation diverged on rank {self._cp_rank} "
                 f"(txid={txid}, local_alloc_ok={local_alloc_ok})"
