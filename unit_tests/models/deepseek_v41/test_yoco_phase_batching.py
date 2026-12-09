@@ -10,9 +10,12 @@ from unittest.mock import patch
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.server.router.model_infer.mode_backend import base_backend as base_backend_module
 from lightllm.server.router.model_infer.mode_backend.yoco_phase_batcher import (
+    LocalYoCoPhaseStats,
     YOCO_PHASE_BATCHING_ENV,
     YOCO_PHASE_MAX_ENCODER_STREAK_ENV,
+    YOCO_PHASE_MAX_FINAL_WAIT_MS_ENV,
     YOCO_PHASE_MIN_ENCODER_RANKS_ENV,
+    YOCO_PHASE_MIN_INTER_FILL_RATIO_ENV,
     YoCoPhaseBatcher,
     create_yoco_phase_batcher,
 )
@@ -82,6 +85,8 @@ class TestYoCoPhaseBatching(unittest.TestCase):
                 YOCO_PHASE_BATCHING_ENV,
                 YOCO_PHASE_MAX_ENCODER_STREAK_ENV,
                 YOCO_PHASE_MIN_ENCODER_RANKS_ENV,
+                YOCO_PHASE_MAX_FINAL_WAIT_MS_ENV,
+                YOCO_PHASE_MIN_INTER_FILL_RATIO_ENV,
                 "LIGHTLLM_YOCO_SKIP_INTERMEDIATE_DECODER",
             )
         }
@@ -266,6 +271,169 @@ class TestYoCoPhaseBatching(unittest.TestCase):
         self.assertIn(1, [r.req_id for r in prefill_dec])
         self.assertIn(2, [r.req_id for r in prefill_dec])
         self.assertGreaterEqual(toks_dec, 5500)
+
+    def test_weighted_stray_req_rejection_and_heavy_intermediate_skip(self):
+        b = YoCoPhaseBatcher(
+            dp_size=8,
+            max_encoder_streak=2,
+            min_encoder_ranks=8,
+            batch_max_tokens=8192,
+            max_final_wait_ms=400.0,
+            min_inter_fill_ratio=0.75,
+        )
+        # Invariant 1: 8 ranks each have a tiny stray 512-tok intermediate req (4096 / 65536 = 6.25% < 75%)
+        # alongside final work -> MUST reject Encoder-Only!
+        self.assertFalse(
+            b.decide_from_global_stats(
+                global_inter_toks=8 * 512,
+                global_final_toks=8 * 4096,
+                global_inter_ranks=8,
+                global_final_ranks=8,
+                max_final_wait_ms=10.0,
+            )
+        )
+        self.assertEqual(b.encoder_streak, 0)
+
+        # Invariant 2: heavy intermediate chunks (>=75% fill) & final wait within deadline -> picks Encoder-Only up to streak
+        self.assertTrue(
+            b.decide_from_global_stats(
+                global_inter_toks=8 * 8192,
+                global_final_toks=4096,
+                global_inter_ranks=8,
+                global_final_ranks=4,
+                max_final_wait_ms=120.0,
+            )
+        )
+        self.assertEqual(b.encoder_streak, 1)
+        self.assertTrue(
+            b.decide_from_global_stats(
+                global_inter_toks=8 * 7000,
+                global_final_toks=4096,
+                global_inter_ranks=8,
+                global_final_ranks=4,
+                max_final_wait_ms=250.0,
+            )
+        )
+        self.assertEqual(b.encoder_streak, 2)
+        # Streak exhausted -> guaranteed Decoder round
+        self.assertFalse(
+            b.decide_from_global_stats(
+                global_inter_toks=8 * 8192,
+                global_final_toks=4096,
+                global_inter_ranks=8,
+                global_final_ranks=4,
+                max_final_wait_ms=260.0,
+            )
+        )
+        self.assertEqual(b.encoder_streak, 0)
+
+    def test_weighted_final_chunk_deadline_anti_starvation_and_wait_tracking(self):
+        b = YoCoPhaseBatcher(
+            dp_size=8,
+            max_encoder_streak=2,
+            min_encoder_ranks=8,
+            batch_max_tokens=8192,
+            max_final_wait_ms=400.0,
+            min_inter_fill_ratio=0.75,
+        )
+        # Invariant 3: oldest final chunk wait >= 400ms forces Decoder round even at streak=0 & 100% inter fill!
+        self.assertFalse(
+            b.decide_from_global_stats(
+                global_inter_toks=8 * 8192,
+                global_final_toks=512,
+                global_inter_ranks=8,
+                global_final_ranks=1,
+                max_final_wait_ms=400.0,
+            )
+        )
+        self.assertEqual(b.encoder_streak, 0)
+
+        # Verify summarize_local_ready_reqs tracks oldest final wait across monotonic ticks and prunes gone reqs
+        reqs = {
+            1: _FakeReq(1, input_len=24576, cur_kv_len=0),  # intermediate 8192
+            2: _FakeReq(2, input_len=1024, cur_kv_len=0),  # final 1024
+        }
+        s0 = b.summarize_local_ready_reqs(reqs, [1, 2], no_decode=True, strict_prefill=False, now_s=100.0)
+        self.assertEqual(s0.inter_runnable_toks, 8192)
+        self.assertEqual(s0.final_runnable_toks, 1024)
+        self.assertAlmostEqual(s0.oldest_final_wait_ms, 0.0, places=3)
+
+        s1 = b.summarize_local_ready_reqs(reqs, [1, 2], no_decode=True, strict_prefill=False, now_s=100.45)
+        self.assertAlmostEqual(s1.oldest_final_wait_ms, 450.0, places=1)
+
+        # Req 2 finishes -> pruned cleanly
+        s2 = b.summarize_local_ready_reqs(reqs, [1], no_decode=True, strict_prefill=False, now_s=100.60)
+        self.assertEqual(s2.final_runnable_toks, 0)
+        self.assertEqual(s2.oldest_final_wait_ms, 0.0)
+        self.assertEqual(b._final_first_seen_ts, {})
+
+    def test_weighted_ep_lockstep_single_collective_identical_decision(self):
+        # Invariant 4: 8 DP ranks run select_encoder_only_weighted via 1 all_gather and get identical decisions
+        batchers = [
+            YoCoPhaseBatcher(
+                dp_size=8,
+                max_encoder_streak=1,
+                min_encoder_ranks=8,
+                batch_max_tokens=8192,
+                max_final_wait_ms=400.0,
+                min_inter_fill_ratio=0.75,
+            )
+            for _ in range(8)
+        ]
+        per_rank_stats = [
+            LocalYoCoPhaseStats(
+                inter_runnable_toks=8192,
+                final_runnable_toks=1024 if r == 3 else 0,
+                has_intermediate=True,
+                has_final=(r == 3),
+                oldest_final_wait_ms=150.0 if r == 3 else 0.0,
+            )
+            for r in range(8)
+        ]
+        all_gather_calls = 0
+
+        def _make_fake_all_gather(payload_rows):
+            def _fake_all_gather(out_list, local_t, group=None):
+                nonlocal all_gather_calls
+                all_gather_calls += 1
+                for buf, vals in zip(out_list, payload_rows):
+                    buf[0], buf[1], buf[2], buf[3] = vals
+
+            return _fake_all_gather
+
+        rows_ok = [
+            (s.inter_runnable_toks, s.final_runnable_toks, 1, int(round(s.oldest_final_wait_ms)))
+            for s in per_rank_stats
+        ]
+        with patch("torch.distributed.get_world_size", return_value=8), patch(
+            "torch.distributed.all_gather", side_effect=_make_fake_all_gather(rows_ok)
+        ):
+            decisions = [
+                batchers[r].select_encoder_only_weighted(
+                    local_stats=per_rank_stats[r],
+                    dp_control_group=object(),
+                    is_master_in_dp=True,
+                )
+                for r in range(8)
+            ]
+        self.assertEqual(all_gather_calls, 8)  # 1 collective per rank
+        self.assertEqual(decisions, [True] * 8)
+
+        # Now rank 3's final chunk crosses the 400ms deadline -> ALL 8 ranks lockstep-switch to False!
+        rows_expired = list(rows_ok)
+        rows_expired[3] = (8192, 1024, 1, 420)
+        with patch("torch.distributed.get_world_size", return_value=8), patch(
+            "torch.distributed.all_gather", side_effect=_make_fake_all_gather(rows_expired)
+        ):
+            decisions2 = [
+                batchers[r].select_encoder_only_weighted(
+                    local_stats=per_rank_stats[r],
+                    dp_control_group=object(),
+                    is_master_in_dp=True,
+                )
+                for r in range(8)
+            ]
+        self.assertEqual(decisions2, [False] * 8)
 
 
 if __name__ == "__main__":
