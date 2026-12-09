@@ -450,3 +450,106 @@ class AdaptiveSLASRPTPrefillStrategy(SLASRPTPrefillStrategy):
                 page_size=page_size,
             )
         return self._chunk_planner
+
+
+class CacheSRPTPrefillStrategy(PrefillQueueStrategy):
+    """Cache-preserving shortest-uncached-first prefill scheduler (opt-in via ``cache_srpt``).
+
+    Orders normal requests by shortest remaining uncached tokens first, breaking ties in favor
+    of requests with a longer already-cached prefix (``-cur_kv_len``) so warm multi-turn
+    requests execute while their HBM prefix is still resident instead of being displaced by
+    cold turn-0 prompts. Negative ``infer_high_priority`` requests remain strictly first.
+
+    A rate-limited anti-timeout guard (``LIGHTLLM_CACHE_SRPT_MAX_WAIT_S``, default 90.0s,
+    ``0`` to disable) promotes the oldest overdue request and charges cooldown only after
+    that request actually advances ``cur_kv_len`` (preventing PD WRITE-task timeout).
+    """
+
+    def __init__(self, backend):
+        super().__init__(backend)
+        self.max_wait_s = _read_nonneg_float_env("LIGHTLLM_CACHE_SRPT_MAX_WAIT_S", 90.0)
+        self.max_wait_interval_batches = _read_pos_float_env(
+            "LIGHTLLM_CACHE_SRPT_MAX_WAIT_INTERVAL_BATCHES", 2.0
+        )
+        self.next_max_wait_tokens = 0
+        self._pending_promoted_req_id = None
+        self._pending_promoted_kv_len = -1
+        self._last_promoted_req_id = None
+
+    def _sync_tp_now(self, now: float) -> float:
+        return _sync_tp_scheduling_now(self.backend, now)
+
+    @staticmethod
+    def _get_arrival_monotonic_time(req: "InferReq", now: float, single_node: bool) -> float:
+        if hasattr(req, "arrival_monotonic_time"):
+            return float(req.arrival_monotonic_time)
+        shared_ts = getattr(req.shm_req, "router_arrival_time", 0.0) if single_node else 0.0
+        if shared_ts and float(shared_ts) > 0.0:
+            req.arrival_monotonic_time = float(shared_ts)
+        else:
+            req.arrival_monotonic_time = now
+        return float(req.arrival_monotonic_time)
+
+    def reorder_prefill(self, prefill_reqs: List["InferReq"], *, now_s: float | None = None) -> List["InferReq"]:
+        self._last_promoted_req_id = None
+        high_priority_reqs = [req for req in prefill_reqs if infer_priority(req) < 0]
+        normal_reqs = [req for req in prefill_reqs if infer_priority(req) >= 0]
+        if not normal_reqs:
+            return high_priority_reqs
+
+        max_wait_s = self.max_wait_s
+        now = (
+            (self._sync_tp_now(time.monotonic()) if now_s is None else float(now_s))
+            if max_wait_s > 0.0
+            else 0.0
+        )
+        single_node = int(getattr(self.backend, "nnodes", 1) or 1) == 1
+        processed_prefill_tokens = getattr(self.backend, "processed_prefill_tokens", 0) or 0
+
+        if max_wait_s > 0.0 and self._pending_promoted_req_id is not None:
+            pending_req = next((r for r in normal_reqs if r.req_id == self._pending_promoted_req_id), None)
+            if pending_req is None or pending_req.cur_kv_len > self._pending_promoted_kv_len:
+                args = getattr(self.backend, "args", None)
+                batch_max = (
+                    getattr(self.backend, "batch_max_tokens", None)
+                    or getattr(args, "batch_max_tokens", None)
+                    or getattr(args, "chunked_prefill_size", None)
+                    or 8192
+                )
+                interval = max(1, int(round(self.max_wait_interval_batches * batch_max)))
+                self.next_max_wait_tokens = processed_prefill_tokens + interval
+                self._pending_promoted_req_id = None
+                self._pending_promoted_kv_len = -1
+
+        overdue_candidates = []
+        if max_wait_s > 0.0:
+            for req in normal_reqs:
+                arrival_t = self._get_arrival_monotonic_time(req, now, single_node)
+                if req.cur_kv_len < req.shm_req.input_len and (now - arrival_t) >= max_wait_s:
+                    overdue_candidates.append(
+                        (0 if req.pd_resume_processed_tokens is not None else 1, arrival_t, req.req_id, req)
+                    )
+
+        normal_reqs.sort(
+            key=lambda req: (
+                remaining_prefill_tokens(req),
+                -int(req.cur_kv_len),
+                req.req_id,
+            )
+        )
+
+        if overdue_candidates and (
+            self._pending_promoted_req_id is not None
+            or processed_prefill_tokens >= self.next_max_wait_tokens
+        ):
+            overdue_candidates.sort(key=lambda item: item[:3])
+            promoted_req = overdue_candidates[0][3]
+            idx = normal_reqs.index(promoted_req)
+            if idx > 0:
+                normal_reqs.insert(0, normal_reqs.pop(idx))
+            self._pending_promoted_req_id = promoted_req.req_id
+            self._pending_promoted_kv_len = promoted_req.cur_kv_len
+            self._last_promoted_req_id = promoted_req.req_id
+
+        high_priority_reqs.extend(normal_reqs)
+        return high_priority_reqs

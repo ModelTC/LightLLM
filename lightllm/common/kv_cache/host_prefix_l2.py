@@ -792,6 +792,7 @@ class _RestorePageState:
     ring_slot: Optional[int] = None
     cpu_future: Optional[Future] = None
     h2d_event: Optional[torch.cuda.Event] = None
+    done_event: Optional[torch.cuda.Event] = None
     stage: str = "queued"  # queued -> cpu_copy -> h2d_copy -> done | aborted
     cuda_submitted: bool = False
 
@@ -811,6 +812,8 @@ class _InflightRestore:
     aborted: bool = False
     txid: int = 0
     local_failed: bool = False
+    published_count: int = 0
+    published_end: int = 0
 
 
 class HostPrefixL2Manager:
@@ -918,6 +921,7 @@ class HostPrefixL2Manager:
         self._waiting_req_ids: Dict[int, _InflightRestore] = {}
         self._restore_scan_offset = 0
         self._timed_out_req_targets: Dict[int, int] = {}
+        self._rematch_needed: bool = False
         self._closed: bool = False
         self._cp_tick: int = 0
         self._next_txid: int = 1
@@ -1306,11 +1310,51 @@ class HostPrefixL2Manager:
             self._waiting_req_ids.clear()
             self._timed_out_req_targets.clear()
 
+    def _release_waiter_from_tx(self, tx: _InflightRestore, req_id: int) -> None:
+        tx.waiter_req_ids.discard(req_id)
+        tx.waiter_started_at.pop(req_id, None)
+        tx.waiter_target_end.pop(req_id, None)
+        if self._waiting_req_ids.get(req_id) is tx:
+            self._waiting_req_ids.pop(req_id, None)
+
     def has_waiting_reqs(self) -> bool:
         with self._op_lock:
             if self._closed:
                 return False
             return bool(self._waiting_req_ids)
+
+    def is_req_waiting_restore_readonly(self, req_id: int) -> bool:
+        with self._op_lock:
+            if self._closed:
+                return False
+            return req_id in self._waiting_req_ids
+
+    def consume_rematch_needed(self) -> bool:
+        with self._op_lock:
+            needed = self._rematch_needed
+            self._rematch_needed = False
+            return needed
+
+    def expire_timed_out_waiters(self, req_ids: Sequence[int], now: float) -> List[int]:
+        """Expire timed-out single-DP waiters before scheduling/budget snapshotting; returns expired req IDs."""
+        with self._op_lock:
+            if self._closed or self._is_cp_mode or not self._waiting_req_ids:
+                return []
+            expired: List[int] = []
+            for req_id in req_ids:
+                tx = self._waiting_req_ids.get(req_id)
+                if tx is None:
+                    continue
+                started_at = tx.waiter_started_at.get(req_id, now)
+                if (now - started_at) >= self.config.max_restore_wait_s:
+                    target_end = tx.waiter_target_end.get(req_id, tx.target_end)
+                    prev = self._timed_out_req_targets.get(req_id, 0)
+                    self._timed_out_req_targets[req_id] = max(prev, target_end)
+                    if tx.published_end > tx.start_len:
+                        self._rematch_needed = True
+                    self._release_waiter_from_tx(tx, req_id)
+                    expired.append(req_id)
+            return expired
 
     def is_req_waiting_restore(self, req_id: int, now: float) -> bool:
         with self._op_lock:
@@ -1329,10 +1373,9 @@ class HostPrefixL2Manager:
                 target_end = tx.waiter_target_end.get(req_id, tx.target_end)
                 prev = self._timed_out_req_targets.get(req_id, 0)
                 self._timed_out_req_targets[req_id] = max(prev, target_end)
-                self._waiting_req_ids.pop(req_id, None)
-                tx.waiter_req_ids.discard(req_id)
-                tx.waiter_started_at.pop(req_id, None)
-                tx.waiter_target_end.pop(req_id, None)
+                if tx.published_end > tx.start_len:
+                    self._rematch_needed = True
+                self._release_waiter_from_tx(tx, req_id)
                 return False
             return True
 
@@ -1354,9 +1397,8 @@ class HostPrefixL2Manager:
             committed_tokens += self._poll_restores(g_infer_context)
             # 2. Advance in-flight spills.
             self._poll_spills()
-            # 3. Launch new speculative spills only if no foreground restore needs staging slots.
-            if not self._inflight_restores:
-                self._maybe_launch_spills(g_infer_context)
+            # 3. Launch new speculative spills using only ring slots not needed by queued restore pages.
+            self._maybe_launch_spills(g_infer_context)
             return committed_tokens
 
     def _prune_timed_out_reqs(self, g_infer_context) -> None:
@@ -1391,11 +1433,47 @@ class HostPrefixL2Manager:
             max_probes = 32
             count = len(ready_reqs)
             max_total_scan = min(count, 512)
+            # Split probe budget cleanly:
+            # 1) Head pass probes up to max_probes//2 eligible requests at the front of ready_reqs
+            #    so immediate next-to-run hits start L2 restore before GPU recompute steals them.
+            # 2) Rotating pass starts at _restore_scan_offset and advances the cursor ONLY across
+            #    rotating indices actually examined before stopping on max_probes, ensuring tail
+            #    requests in large queues (e.g. >32 eligible misses at head) are always reached.
+            head_limit = min(count, max_probes // 2)
+            head_probe_budget = max_probes // 2
+            head_scanned: Set[int] = set()
+            for idx in range(head_limit):
+                head_scanned.add(idx)
+                req = ready_reqs[idx]
+                if req.shm_req.input_len < min_tokens:
+                    continue
+                if req.req_id in self._waiting_req_ids:
+                    continue
+                if not self._is_restore_eligible(req, leased_req_indices):
+                    continue
+                allow_launch = (
+                    started < self.config.max_restores_per_step and len(self._inflight_restores) < self.store.ring_slots
+                )
+                if not allow_launch and not self._inflight_restores:
+                    break
+                probes += 1
+                if self._try_start_restore_for_req(req, g_infer_context, allow_launch):
+                    started += 1
+                if probes >= head_probe_budget:
+                    break
+
             offset = self._restore_scan_offset % count
-            last_idx = offset
-            for step in range(max_total_scan):
+            last_rot_idx = offset
+            rot_scan_limit = max(0, max_total_scan - len(head_scanned))
+            rot_scanned = 0
+            for step in range(count):
+                if probes >= max_probes or rot_scanned >= rot_scan_limit:
+                    break
                 idx = (offset + step) % count
-                last_idx = (idx + 1) % count
+                last_rot_idx = (idx + 1) % count
+                if idx in head_scanned:
+                    continue
+                rot_scanned += 1
                 req = ready_reqs[idx]
                 # Fast length gate BEFORE any hash materialization, locks, or tree walks.
                 if req.shm_req.input_len < min_tokens:
@@ -1412,9 +1490,7 @@ class HostPrefixL2Manager:
                 probes += 1
                 if self._try_start_restore_for_req(req, g_infer_context, allow_launch):
                     started += 1
-                if probes >= max_probes:
-                    break
-            self._restore_scan_offset = last_idx
+            self._restore_scan_offset = last_rot_idx
             # Kick pipeline stages immediately so CPU copy starts without waiting another step.
             if started > 0:
                 self._advance_restore_pipelines()
@@ -1448,32 +1524,43 @@ class HostPrefixL2Manager:
             or self._is_multimodal_req(req)
         ):
             return False
-        # Must-Fix #1: accept ONLY cold request or clean big-page HBM hit (skip small-tail hits intact!).
+        # Accept cold requests, clean big-page HBM hits, and (in single-DP mode) clean unstarted
+        # copied-tail HBM hits where ``infer_batch._hybrid_match_radix_cache`` backed
+        # ``shared_kv_node`` up to the big-page ancestor (or None) while holding ``[base_len, cur_kv_len)``
+        # in private KV with ``tail_small_page_buffer_id is None``.
         if req.shared_kv_node is None:
-            if req.cur_kv_len != 0 or req.hold_kv_len != 0:
-                return False
+            if self._is_cp_mode:
+                if req.cur_kv_len != 0 or req.hold_kv_len != 0:
+                    return False
+            else:
+                if req.cur_kv_len != req.hold_kv_len or req.cur_kv_len < 0 or req.cur_kv_len >= self.big_page_tokens:
+                    return False
         else:
-            if (
-                not req.shared_kv_node.is_big_page_node()
-                or req.shared_kv_node.node_prefix_total_len != req.cur_kv_len
-                or req.cur_kv_len != req.hold_kv_len
-            ):
+            if not req.shared_kv_node.is_big_page_node() or req.cur_kv_len != req.hold_kv_len:
                 return False
+            base_len = int(req.shared_kv_node.node_prefix_total_len)
+            if self._is_cp_mode:
+                if base_len != req.cur_kv_len:
+                    return False
+            else:
+                if req.cur_kv_len < base_len or req.cur_kv_len >= base_len + self.big_page_tokens:
+                    return False
         if req.tail_small_page_buffer_id is not None or req.hybrid_len_to_big_page_id:
             return False
         return True
 
     def _try_start_restore_for_req(self, req, g_infer_context, allow_launch: bool = True) -> bool:
-        start_len = req.cur_kv_len
+        req_kv_len = int(req.cur_kv_len)
+        start_len = 0 if req.shared_kv_node is None else int(req.shared_kv_node.node_prefix_total_len)
         hybrid_cache_len = req.hybrid_cache_len or 0
         max_len = min(req.shm_req.input_len - 1, hybrid_cache_len) // self.big_page_tokens * self.big_page_tokens
-        if max_len <= start_len:
+        if max_len <= start_len or (max_len - req_kv_len) < self.config.min_restore_tokens:
             return False
 
         all_hashes = req.shm_req.hybrid_token_hash_list.get_all()
         max_pages_by_hash = (len(all_hashes) // self.big_page_num) * self.big_page_tokens
         max_len = min(max_len, max_pages_by_hash)
-        if max_len <= start_len:
+        if max_len <= start_len or (max_len - req_kv_len) < self.config.min_restore_tokens:
             return False
 
         # Do not restart or re-join an L2 restore for a request whose wait deadline already expired
@@ -1499,7 +1586,7 @@ class HostPrefixL2Manager:
             return False
 
         # Coalesce concurrent requests onto an in-flight restore ONLY for their actual contiguous
-        # shared missing prefix (avoiding stalling a divergent prompt behind an oversized leader tx).
+        # unpublished shared missing prefix (avoiding stalling a divergent prompt behind an oversized leader tx).
         first_key = probe_keys[0]
         now = time.monotonic()
         for existing_tx in self._inflight_restores:
@@ -1508,8 +1595,9 @@ class HostPrefixL2Manager:
                 and existing_tx.generation == self.store.generation
                 and first_key in existing_tx.restoring_keys
             ):
+                pub_cnt = existing_tx.published_count
                 offset = next(
-                    (i for i, p in enumerate(existing_tx.pages) if p.key == first_key),
+                    (i for i in range(pub_cnt, len(existing_tx.pages)) if existing_tx.pages[i].key == first_key),
                     None,
                 )
                 if offset is None:
@@ -1521,13 +1609,16 @@ class HostPrefixL2Manager:
                     and probe_keys[shared_pages] == existing_tx.pages[offset + shared_pages].key
                 ):
                     shared_pages += 1
-                shared_tokens = shared_pages * self.big_page_tokens
-                if shared_tokens < self.config.min_restore_tokens:
+                if shared_pages <= 0:
                     continue
-                # Avoid stalling a follower that diverges early behind a much longer leader restore.
-                if shared_pages < len(probe_keys) and (shared_pages * 2) < len(existing_tx.pages):
+                waiter_target = int(existing_tx.pages[offset + shared_pages - 1].prefix_end)
+                net_gain = waiter_target - req_kv_len
+                if net_gain < self.config.min_restore_tokens:
                     continue
-                waiter_target = start_len + shared_tokens
+                remaining_tx_pages = max(1, len(existing_tx.pages) - pub_cnt)
+                # Avoid stalling a follower that diverges early behind a much longer remaining leader restore.
+                if shared_pages < len(probe_keys) and (shared_pages * 2) < remaining_tx_pages:
+                    continue
                 if timed_out_target >= waiter_target:
                     return False
                 existing_tx.waiter_req_ids.add(req.req_id)
@@ -1558,11 +1649,11 @@ class HostPrefixL2Manager:
             max_by_kv = can_alloc // self.big_page_tokens
             take_pages = min(len(pinned), max_by_kv)
 
-            if take_pages * self.big_page_tokens < self.config.min_restore_tokens or take_pages <= 0:
+            prospective_target = start_len + take_pages * self.big_page_tokens
+            if take_pages <= 0 or (prospective_target - req_kv_len) < self.config.min_restore_tokens:
                 return False
 
             # Check whether this exact target range already timed out for this request.
-            prospective_target = start_len + take_pages * self.big_page_tokens
             if timed_out_target >= prospective_target:
                 return False
 
@@ -1574,7 +1665,8 @@ class HostPrefixL2Manager:
 
             avail_kv_pages = int(self.att_state_manager.full_att_allocator.can_use_mem_size) // self.big_page_tokens
             take_pages = min(take_pages, avail_kv_pages, int(big_alloc.free_count))
-            if take_pages * self.big_page_tokens < self.config.min_restore_tokens or take_pages <= 0:
+            target_end = start_len + take_pages * self.big_page_tokens
+            if take_pages <= 0 or (target_end - req_kv_len) < self.config.min_restore_tokens:
                 return False
 
             # Unpin excess pinned pages we won't restore.
@@ -1582,7 +1674,6 @@ class HostPrefixL2Manager:
                 self.store.unpin_read_slot(slot_id)
             pinned = pinned[:take_pages]
 
-            target_end = start_len + take_pages * self.big_page_tokens
             if timed_out_target >= target_end:
                 return False
 
@@ -1628,6 +1719,8 @@ class HostPrefixL2Manager:
                 ancestor_node=ancestor_node,
                 token_ids=token_ids,
                 pages=pages,
+                published_count=0,
+                published_end=start_len,
             )
             self._inflight_restores.append(tx)
             self._waiting_req_ids[req.req_id] = tx
@@ -1706,19 +1799,13 @@ class HostPrefixL2Manager:
                 or getattr(req_obj, "_prefill_started", False)
                 or req_obj.cur_kv_len >= target_end
             ):
-                tx.waiter_req_ids.discard(rid)
-                tx.waiter_started_at.pop(rid, None)
-                tx.waiter_target_end.pop(rid, None)
-                self._waiting_req_ids.pop(rid, None)
+                self._release_waiter_from_tx(tx, rid)
         return bool(tx.waiter_req_ids)
 
     def _poll_aborted_restore_async(self, tx: _InflightRestore) -> bool:
         """Advance an aborted restore non-blockingly; returns True once all pages are drained & freed."""
         for rid in list(tx.waiter_req_ids):
-            self._waiting_req_ids.pop(rid, None)
-        tx.waiter_req_ids.clear()
-        tx.waiter_started_at.clear()
-        tx.waiter_target_end.clear()
+            self._release_waiter_from_tx(tx, rid)
 
         still_busy = False
         for page in tx.pages:
@@ -1830,25 +1917,66 @@ class HostPrefixL2Manager:
                         if page.ring_slot is not None:
                             self.store.release_ring_slot(page.ring_slot)
                             page.ring_slot = None
+                        page.done_event = page.h2d_event
                         page.h2d_event = None
                         page.stage = "done"
 
+            published_any = False
+            released_any = False
+            added = 0
+            if not failed:
+                added, published_any, commit_failed = self._commit_restore_prefix(tx, g_infer_context)
+                committed_tokens += added
+                if published_any:
+                    for rid in list(tx.waiter_req_ids):
+                        if tx.waiter_target_end.get(rid, tx.target_end) <= tx.published_end:
+                            self._release_waiter_from_tx(tx, rid)
+                            released_any = True
+                if commit_failed:
+                    failed = True
+
             if failed:
+                if published_any or tx.published_end > tx.start_len:
+                    g_infer_context.radix_cache_insert_epoch = (
+                        getattr(g_infer_context, "radix_cache_insert_epoch", 0) + 1
+                    )
+                    self._rematch_needed = True
                 self._suppress_waiters_after_failure(tx)
                 tx.aborted = True
                 if not self._poll_aborted_restore_async(tx):
                     remaining.append(tx)
                 continue
 
-            if all(p.stage == "done" for p in tx.pages):
-                committed_tokens += self._commit_restore_tx(tx, g_infer_context)
+            if tx.published_count == len(tx.pages):
+                if tx.ancestor_node is not None:
+                    self.radix_cache.dec_node_ref_counter(tx.ancestor_node)
+                    tx.ancestor_node = None
+                self.restores_completed += 1
                 for rid in list(tx.waiter_req_ids):
-                    self._waiting_req_ids.pop(rid, None)
-                tx.waiter_req_ids.clear()
-                tx.waiter_started_at.clear()
-                tx.waiter_target_end.clear()
+                    self._release_waiter_from_tx(tx, rid)
+                    released_any = True
+                if added > 0 or published_any or released_any or tx.published_end > tx.start_len:
+                    g_infer_context.radix_cache_insert_epoch = (
+                        getattr(g_infer_context, "radix_cache_insert_epoch", 0) + 1
+                    )
+                    self._rematch_needed = True
             else:
-                remaining.append(tx)
+                if released_any:
+                    g_infer_context.radix_cache_insert_epoch = (
+                        getattr(g_infer_context, "radix_cache_insert_epoch", 0) + 1
+                    )
+                    self._rematch_needed = True
+                if not tx.waiter_req_ids:
+                    if tx.published_end > tx.start_len and not released_any:
+                        g_infer_context.radix_cache_insert_epoch = (
+                            getattr(g_infer_context, "radix_cache_insert_epoch", 0) + 1
+                        )
+                        self._rematch_needed = True
+                    tx.aborted = True
+                    if not self._poll_aborted_restore_async(tx):
+                        remaining.append(tx)
+                else:
+                    remaining.append(tx)
 
         self._inflight_restores = remaining
         if self._inflight_restores:
@@ -1932,27 +2060,48 @@ class HostPrefixL2Manager:
             page.stage = "done"
             return True
 
-    def _commit_restore_tx(self, tx: _InflightRestore, g_infer_context) -> int:
-        """Atomically commit detached restored big pages one page at a time into HybridAttPagedRadixCache."""
-        added_tokens = 0
-        try:
-            if tx.generation != self.store.generation:
-                self._free_detached_restore_resources(tx)
-                return 0
-            cur_node = tx.ancestor_node if tx.ancestor_node is not None else self.radix_cache.root_node
-            if cur_node.node_prefix_total_len != tx.start_len:
-                self._free_detached_restore_resources(tx)
-                return 0
+    def _commit_restore_prefix(self, tx: _InflightRestore, g_infer_context) -> Tuple[int, bool, bool]:
+        """Progressively commit contiguous leading ``done`` pages into HybridAttPagedRadixCache.
 
-            # Fence BOTH current_stream and overlap_stream on h2d_stream before radix publishes GPU mems.
-            if self.use_cuda and self._h2d_stream is not None:
-                cur_stream = torch.cuda.current_stream()
+        Preserves per-page allocation ownership and keeps ``tx.ancestor_node`` pinned to the
+        latest published canonical child so remaining in-flight pages can safely drain on error
+        or abort without freeing active H2D buffers or losing already-published prefix pages.
+        Returns ``(added_tokens, published_any, failed)``.
+        """
+        if tx.generation != self.store.generation:
+            return 0, False, True
+        end_idx = tx.published_count
+        while end_idx < len(tx.pages) and tx.pages[end_idx].stage == "done":
+            end_idx += 1
+        if end_idx == tx.published_count:
+            return 0, False, False
+
+        cur_node = tx.ancestor_node if tx.ancestor_node is not None else self.radix_cache.root_node
+        if cur_node.node_prefix_total_len != tx.published_end:
+            return 0, False, True
+
+        # Fence BOTH current_stream and overlap_stream on only the completed pages' H2D events
+        # (avoiding stalling compute behind later queued H2D pages on _h2d_stream); fall back to
+        # wait_stream if any ready page lacked a recorded event.
+        if self.use_cuda and self._h2d_stream is not None:
+            cur_stream = torch.cuda.current_stream()
+            overlap_stream = g_infer_context.get_overlap_stream()
+            ready_events = [tx.pages[i].done_event for i in range(tx.published_count, end_idx)]
+            if all(ev is not None for ev in ready_events):
+                for ev in ready_events:
+                    cur_stream.wait_event(ev)
+                    if overlap_stream is not None and overlap_stream != cur_stream:
+                        overlap_stream.wait_event(ev)
+            else:
                 cur_stream.wait_stream(self._h2d_stream)
-                overlap_stream = g_infer_context.get_overlap_stream()
                 if overlap_stream is not None and overlap_stream != cur_stream:
                     overlap_stream.wait_stream(self._h2d_stream)
 
-            for idx, page in enumerate(tx.pages):
+        added_tokens = 0
+        published_any = False
+        try:
+            for idx in range(tx.published_count, end_idx):
+                page = tx.pages[idx]
                 p_start = idx * self.big_page_tokens
                 p_end = p_start + self.big_page_tokens
                 page_key = tx.token_ids[p_start:p_end]
@@ -1965,33 +2114,52 @@ class HostPrefixL2Manager:
                     page_hash=page.key[0],
                     big_page_buffer_idx=page_slot,
                 )
-                # Explicit per-page ownership transfer: detach immediately once settled in tree or dup-freed.
-                page.kv_mems_cpu = None
-                page.big_page_slot = -1
+                # Explicit per-page ownership transfer: for duplicate pages, clear each handle ONLY
+                # after its corresponding free() succeeds so a mid-free exception never leaks capacity.
                 if is_dup:
-                    self.att_state_manager.full_att_allocator.free(page_mems)
-                    self.att_state_manager.bounded_att_big_page_allocator.free([page_slot])
+                    if page_mems is not None:
+                        self.att_state_manager.full_att_allocator.free(page_mems)
+                        page.kv_mems_cpu = None
+                    if page_slot >= 0:
+                        self.att_state_manager.bounded_att_big_page_allocator.free([page_slot])
+                        page.big_page_slot = -1
                 else:
+                    page.kv_mems_cpu = None
+                    page.big_page_slot = -1
                     added_tokens += self.big_page_tokens
+                page.done_event = None
+                # Pin the new canonical child BEFORE releasing the previous transaction anchor pin.
+                self.radix_cache.add_node_ref_counter(child_node)
+                if tx.ancestor_node is not None:
+                    self.radix_cache.dec_node_ref_counter(tx.ancestor_node)
+                tx.ancestor_node = child_node
                 cur_node = child_node
-
-            g_infer_context.radix_cache_insert_epoch = getattr(g_infer_context, "radix_cache_insert_epoch", 0) + 1
-            self.restores_completed += 1
-            self.restored_tokens_total += added_tokens
-            return added_tokens
+                tx.published_count = idx + 1
+                tx.published_end = int(child_node.node_prefix_total_len)
+                published_any = True
+            if added_tokens > 0:
+                self.restored_tokens_total += added_tokens
+            return added_tokens, published_any, False
         except Exception as exc:
             logger.warning("HostPrefixL2 restore commit failed mid-prefix: %s", exc)
-            self._suppress_waiters_after_failure(tx)
-            # Free ONLY remaining uncommitted detached pages; any earlier pages are already valid in tree.
-            self._free_detached_restore_resources(tx)
             if added_tokens > 0:
-                g_infer_context.radix_cache_insert_epoch = getattr(g_infer_context, "radix_cache_insert_epoch", 0) + 1
                 self.restored_tokens_total += added_tokens
-            return added_tokens
-        finally:
-            if tx.ancestor_node is not None:
-                self.radix_cache.dec_node_ref_counter(tx.ancestor_node)
-                tx.ancestor_node = None
+            return added_tokens, published_any, True
+
+    def _commit_restore_tx(self, tx: _InflightRestore, g_infer_context) -> int:
+        """Atomically commit detached restored big pages one page at a time into HybridAttPagedRadixCache."""
+        added_tokens, published_any, failed = self._commit_restore_prefix(tx, g_infer_context)
+        if failed:
+            self._suppress_waiters_after_failure(tx)
+            self._free_detached_restore_resources(tx)
+        if tx.ancestor_node is not None:
+            self.radix_cache.dec_node_ref_counter(tx.ancestor_node)
+            tx.ancestor_node = None
+        if published_any or added_tokens > 0:
+            g_infer_context.radix_cache_insert_epoch = getattr(g_infer_context, "radix_cache_insert_epoch", 0) + 1
+        if not failed and tx.published_count == len(tx.pages):
+            self.restores_completed += 1
+        return added_tokens
 
     def _free_detached_restore_resources(self, tx: _InflightRestore) -> None:
         # Free per-page without allocating torch.cat, clearing ownership fields only after each free succeeds.
@@ -2006,10 +2174,7 @@ class HostPrefixL2Manager:
 
     def _drain_and_abort_restore(self, tx: _InflightRestore) -> None:
         for rid in list(tx.waiter_req_ids):
-            self._waiting_req_ids.pop(rid, None)
-        tx.waiter_req_ids.clear()
-        tx.waiter_started_at.clear()
-        tx.waiter_target_end.clear()
+            self._release_waiter_from_tx(tx, rid)
         for page in tx.pages:
             if page.cpu_future is not None:
                 try:
@@ -2188,10 +2353,20 @@ class HostPrefixL2Manager:
         if free_frac > self.config.spill_start_free_frac:
             return
         overlap_stream = g_infer_context.get_overlap_stream() if self.use_cuda else None
+        # Reserve ring slots for any active restore with queued pages so foreground restores
+        # never starve, while allowing spills to use spare ring slots concurrently.
+        reserved_restore_slots = sum(
+            1 for tx in self._inflight_restores if not tx.aborted for p in tx.pages if p.stage == "queued"
+        )
         # Bounded launches per step to avoid monopolizing staging slots.
         launches = 0
-        for _ in range(self.config.max_spill_scan_per_step):
-            if not queue or launches >= self.config.max_spills_per_step or not self.store.free_ring_slot_count:
+        scan_budget = min(self.config.max_spill_scan_per_step, len(queue))
+        for _ in range(scan_budget):
+            if (
+                not queue
+                or launches >= self.config.max_spills_per_step
+                or self.store.free_ring_slot_count <= reserved_restore_slots
+            ):
                 break
             node = queue.popleft()
             if node is not None:
@@ -2211,10 +2386,17 @@ class HostPrefixL2Manager:
             # Must-Fix #4 + #9: enforce exact union spill-pin cap across shared & disjoint paths + headroom.
             newly_pinned, union_spill_pinned = self._compute_spill_pinned_union_tokens(node)
             can_alloc = int(g_infer_context.get_can_alloc_token_num())
-            if (
-                union_spill_pinned > self.config.max_spill_pin_tokens
-                or (can_alloc - newly_pinned) < self.config.spill_headroom_tokens
-            ):
+            if (can_alloc - newly_pinned) < self.config.spill_headroom_tokens:
+                self.spills_dropped += 1
+                continue
+            if union_spill_pinned > self.config.max_spill_pin_tokens:
+                has_active_spill_pins = any(not sp.hbm_ref_released for sp in self._inflight_spills)
+                if has_active_spill_pins and newly_pinned <= self.config.max_spill_pin_tokens:
+                    # Transient contention with another active spill's HBM ref: defer once to tail
+                    # instead of permanently discarding the page.
+                    node._l2_pending = True
+                    queue.append(node)
+                    continue
                 self.spills_dropped += 1
                 continue
 

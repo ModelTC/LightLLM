@@ -1708,6 +1708,7 @@ class ModeBackend:
         rematch_hits = 0
         rematch_saved_toks = 0
         cur_epoch = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
+        host_l2 = getattr(self, "host_prefix_l2", None)
         fenced_overlap = False
         for req_obj in ready_reqs:
             if (
@@ -1721,6 +1722,11 @@ class ModeBackend:
                 or req_obj.req_idx in leased_req_indices
                 or not req_obj.cpu_cache_load_task_status.is_not_started()
                 or not req_obj.cpu_cache_offload_task_status.is_not_started()
+                or (
+                    host_l2 is not None
+                    and not host_l2.is_cp_mode
+                    and host_l2.is_req_waiting_restore_readonly(req_obj.req_id)
+                )
             ):
                 continue
             if getattr(req_obj, "_radix_match_epoch", cur_epoch) == cur_epoch:
@@ -1921,8 +1927,29 @@ class ModeBackend:
         if host_l2 is not None:
             started_l2 = host_l2.maybe_start_restores(ready_reqs, g_infer_context, leased_req_indices=leased_req_indices)
             if not host_l2.is_cp_mode and started_l2 > 0:
-                if host_l2.poll_transfers(g_infer_context) > 0:
+                committed_now = host_l2.poll_transfers(g_infer_context)
+                if committed_now > 0 or host_l2.consume_rematch_needed():
                     rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
+            elif not host_l2.is_cp_mode and host_l2.consume_rematch_needed():
+                rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
+        if host_l2 is not None and not host_l2.is_cp_mode and host_l2.has_waiting_reqs():
+            # Expire timed-out single-DP L2 waiters and salvage any progressively committed prefix
+            # BEFORE queue reordering, KV budget snapshotting, and encoder_only_prefill filtering.
+            l2_expire_now = self._sync_tp_monotonic_now()
+            expired_l2_ids = host_l2.expire_timed_out_waiters([r.req_id for r in ready_reqs], l2_expire_now)
+            if expired_l2_ids:
+                expired_l2_set = set(expired_l2_ids)
+                fenced_expired_overlap = False
+                for req_obj in ready_reqs:
+                    if (
+                        req_obj.req_id in expired_l2_set
+                        and not getattr(req_obj, "_prefill_started", False)
+                        and req_obj.req_idx not in leased_req_indices
+                    ):
+                        if not fenced_expired_overlap and support_overlap and torch.cuda.is_available():
+                            torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
+                            fenced_expired_overlap = True
+                        g_infer_context.try_rematch_unstarted_req(req_obj)
         coalesce_deferred = 0
         coalesce_wait_ms_max = 0.0
         ready_reqs = self.prefill_queue_strategy.reorder(
