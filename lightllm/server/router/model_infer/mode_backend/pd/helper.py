@@ -1,10 +1,45 @@
 """PD 分离的 Prefill 先推理模式里，推理进程用的占页和传输。"""
 
+import os
 import pickle
 from typing import List, Tuple
 
 from lightllm.server.pd_io_struct import PDDecodeNodeInfo
 from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
+
+DEFAULT_PD_KV_WAIT_TIMEOUT_SECS = 180
+DEFAULT_PD_PREFILL_KV_WAIT_TIMEOUT_MARGIN_SECS = 2
+PD_KV_WAIT_TIMEOUT_SECS_ENV = "LIGHTLLM_PD_KV_WAIT_TIMEOUT_SECS"
+PD_PREFILL_KV_WAIT_TIMEOUT_SECS_ENV = "LIGHTLLM_PD_PREFILL_KV_WAIT_TIMEOUT_SECS"
+
+
+def _parse_positive_int_env(env_name: str, default: int) -> int:
+    raw = os.getenv(env_name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{env_name} must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{env_name} must be a positive integer, got {raw!r}")
+    return value
+
+
+def get_pd_kv_wait_timeout_secs(is_prefill: bool = False) -> int:
+    """Resolve PD KV transfer waiting timeout in seconds.
+
+    Decode defaults to 180s (`LIGHTLLM_PD_KV_WAIT_TIMEOUT_SECS`). Prefill defaults to
+    `decode_timeout + 2` (182s) unless explicitly overridden via
+    `LIGHTLLM_PD_PREFILL_KV_WAIT_TIMEOUT_SECS`, preserving the decode-expires-first invariant.
+    """
+    decode_timeout = _parse_positive_int_env(PD_KV_WAIT_TIMEOUT_SECS_ENV, DEFAULT_PD_KV_WAIT_TIMEOUT_SECS)
+    if not is_prefill:
+        return decode_timeout
+    return _parse_positive_int_env(
+        PD_PREFILL_KV_WAIT_TIMEOUT_SECS_ENV,
+        decode_timeout + DEFAULT_PD_PREFILL_KV_WAIT_TIMEOUT_MARGIN_SECS,
+    )
 
 
 def submit_prefill_first_tasks_if_ready(

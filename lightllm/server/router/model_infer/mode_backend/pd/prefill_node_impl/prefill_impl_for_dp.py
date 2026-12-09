@@ -38,6 +38,9 @@ class PDDPChunkedForPrefillNode(DPChunkedPrefillBackend):
         PDChunkedPrefillForPrefillNode.init_custom(self)
         return
 
+    def _mark_prefill_transfer_failed(self, req_obj: InferReq) -> None:
+        return PDChunkedPrefillForPrefillNode._mark_prefill_transfer_failed(self, req_obj)
+
     def _filter_not_ready_reqs(self, req_ids: List[int]) -> List[InferReq]:
         return PDChunkedPrefillForPrefillNode._filter_not_ready_reqs(self, req_ids)
 

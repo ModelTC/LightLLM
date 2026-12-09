@@ -332,12 +332,6 @@ def test_pd_master_first_token_dedup_preserves_terminal_status(terminal_status, 
                             {"count_output_tokens": 1, "node_mode": "decode"},
                             FinishStatus(FinishStatus.NO_FINISH),
                         ),
-                        (
-                            123,
-                            "terminal",
-                            {"count_output_tokens": output_index, "node_mode": "decode"},
-                            FinishStatus(terminal_status),
-                        ),
                     ]
                 )
                 status.event.set()
@@ -356,6 +350,18 @@ def test_pd_master_first_token_dedup_preserves_terminal_status(terminal_status, 
             first = await asyncio.wait_for(anext(stream), timeout=1)
             assert first[1] == "first"
             assert not first[3].is_finished()
+            # Enqueue the post-first-token Decode terminal status after "first" is yielded,
+            # matching pd_normal_master.py's post-first-token error/abort passthrough path.
+            status = manager.req_id_to_out_inf[123]
+            status.out_token_info_list.append(
+                (
+                    123,
+                    "terminal",
+                    {"count_output_tokens": output_index, "node_mode": "decode"},
+                    FinishStatus(terminal_status),
+                )
+            )
+            status.event.set()
             terminal = await asyncio.wait_for(anext(stream), timeout=1)
             assert terminal[1] == "terminal"
             assert terminal[3].status == terminal_status

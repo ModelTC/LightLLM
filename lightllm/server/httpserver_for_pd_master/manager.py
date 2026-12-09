@@ -84,6 +84,10 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             get_pd_node_continuation_resource_wait_timeout_seconds()
         )
         self.pd_node_busy_retry_timeout_seconds = get_pd_node_busy_retry_timeout_seconds()
+        from .pd_normal_master import get_pd_prefill_prompt_ids_timeout_secs
+
+        # Validate PD prefill prompt-ids timeout env configuration at startup.
+        self.pd_prefill_prompt_ids_timeout_seconds = get_pd_prefill_prompt_ids_timeout_secs()
         self.pd_cache_high_priority_max_age_seconds = get_pd_cache_high_priority_max_age_seconds()
         self.pd_cache_high_priority_min_prompt_tokens = get_pd_cache_high_priority_min_prompt_tokens()
         self.disable_pd_cache_high_priority = args.disable_pd_cache_high_priority
@@ -1086,22 +1090,24 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def abort(
         self, group_request_id, p_node: Optional[PD_Client_Obj] = None, d_node: Optional[PD_Client_Obj] = None
     ):
-        payload = pickle.dumps((ObjType.ABORT, group_request_id))
         try:
             req_status = self.req_id_to_out_inf.pop(group_request_id)
-            targets = [req_status.p_websocket, req_status.d_websocket]
+            targets = [
+                (req_status.p_websocket, "prefill"),
+                (req_status.d_websocket, "decode"),
+            ]
         except KeyError:
             targets = []
-            for node in (p_node, d_node):
+            for role, node in (("prefill", p_node), ("decode", d_node)):
                 if node is not None:
-                    targets.extend(node.sub_connections.values())
-        for websocket in targets:
-            if websocket is None:
-                continue
-            try:
-                await websocket.send_bytes(payload)
-            except:
-                pass
+                    targets.extend((ws, role) for ws in node.sub_connections.values())
+        send_tasks = [
+            self._send_peer_abort_bounded(websocket, group_request_id=group_request_id, peer_role=role)
+            for websocket, role in targets
+            if websocket is not None
+        ]
+        if send_tasks:
+            await asyncio.gather(*send_tasks, return_exceptions=True)
         return
 
     async def remove_req(self, group_request_id):

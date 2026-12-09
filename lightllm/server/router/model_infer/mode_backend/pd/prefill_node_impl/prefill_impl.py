@@ -3,14 +3,19 @@ import torch
 import torch.multiprocessing as mp
 from typing import List
 from lightllm.distributed.communication_op import broadcast
+from lightllm.server.core.objs import FinishStatus
 from lightllm.server.router.model_infer.infer_batch import InferReq
 from lightllm.server.pd_io_struct import PDAbortReq, PDChunckedTransTask
 from lightllm.utils.device_utils import kv_trans_use_p2p
 from lightllm.utils.dist_utils import create_new_group_for_current_dp
 from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.log_utils import init_logger
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.server.router.model_infer.mode_backend.chunked_prefill.impl import ChunkedPrefillBackend
+from ..helper import get_pd_kv_wait_timeout_secs
+
+logger = init_logger(__name__)
 
 
 class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
@@ -23,10 +28,27 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
 
     def init_custom(self):
         assert kv_trans_use_p2p()
+        # Validate PD KV timeout env configuration at startup rather than mid-request.
+        self._pd_kv_wait_timeout_secs = get_pd_kv_wait_timeout_secs(is_prefill=True)
         if self.dp_world_size > 1:
             self._pd_decode_kv_ready_tensor = torch.empty(1, dtype=torch.int32, device="cuda")
             self._pd_decode_kv_ready_group = create_new_group_for_current_dp("nccl")
         return
+
+    def _mark_prefill_transfer_failed(self, req_obj: InferReq) -> None:
+        if req_obj.infer_aborted or req_obj.finish_status.is_finished():
+            return
+        req_obj.finish_status.set_status(FinishStatus.FINISHED_ERROR)
+        if self.is_master_in_dp:
+            published_output_len = int(getattr(req_obj.shm_req, "shm_cur_output_len", req_obj.cur_output_len))
+            req_obj.shm_req.mark_simulated_finished(
+                FinishStatus.FINISHED_ERROR,
+                output_len=published_output_len,
+            )
+            logger.error(
+                f"req_id: {req_obj.req_id} forced to finished on prefill "
+                f"(reason={req_obj.finish_status.get_finish_reason()}), kv transfer error"
+            )
 
     def _filter_not_ready_reqs(self, req_ids: List[int]) -> List[InferReq]:
         """
@@ -39,17 +61,24 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
         ready_reqs = ModeBackend._filter_not_ready_reqs(self, req_ids)
         ans_list: List[InferReq] = []
         for req_obj in ready_reqs:
-            # P 节点的推理请求收到 abort 后，主动通知 KV 传输层停止该请求
-            # 尚未完成的传输任务，避免只能等待 D 节点上报错误或传输超时。
+            # P 节点的推理请求收到 abort 或已有 KV 传输任务失败后，主动通知 KV 传输层停止该请求
+            # 尚未完成的传输任务，避免继续计算剩余 chunk 或等待后续页超时。
+            pd_transfer_failed = req_obj.pd_task_failed_num > 0
             pd_abort_req_send_count = getattr(req_obj, "pd_abort_req_send_count", 0)
             if (
                 self.is_master_in_dp
-                and req_obj.infer_aborted
+                and (req_obj.infer_aborted or pd_transfer_failed)
                 and req_obj.pd_task_num != 0
                 and pd_abort_req_send_count < 6
             ):
                 self.info_queue.put(PDAbortReq(request_id=req_obj.req_id, device_id=req_obj.pd_trans_device_id))
                 req_obj.pd_abort_req_send_count = pd_abort_req_send_count + 1
+
+            # Publish FINISHED_ERROR immediately upon detecting transfer failure so Master can
+            # fail fast and abort Decode without waiting for sibling pages to drain, while still
+            # withholding req_obj from ans_list until all submitted tasks finish so KV/shm stay safe.
+            if pd_transfer_failed:
+                PDChunkedPrefillForPrefillNode._mark_prefill_transfer_failed(self, req_obj)
 
             prefill_finished = req_obj.shm_req.input_len <= req_obj.cur_kv_len
             if prefill_finished:
@@ -57,7 +86,7 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                 if req_obj.pd_task_num == (req_obj.pd_task_failed_num + req_obj.pd_task_success_num):
                     ans_list.append(req_obj)
             else:
-                if req_obj.infer_aborted:
+                if req_obj.infer_aborted or pd_transfer_failed:
                     if req_obj.pd_task_num == (req_obj.pd_task_failed_num + req_obj.pd_task_success_num):
                         ans_list.append(req_obj)
                     else:
@@ -106,6 +135,14 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
     ) -> None:
         """老路径边算边传，把已经算完的页交给 kv move。"""
         assert req_obj.cur_kv_len <= req_obj.shm_req.input_len
+        if req_obj.infer_aborted:
+            return
+        if req_obj.pd_task_failed_num > 0:
+            # 在 overlap 模式下，前一块失败可能在最后一块 _pre_post_handle 之后、_post_handle 发布首 token
+            # 之前到达。先锁定 FINISHED_ERROR（按实际已发布输出长度 shm_cur_output_len 写模拟结束），
+            # 使 InferReqUpdatePack.handle 跳过正常首 token 发布，避免向客户端吐出成功首 token。
+            PDChunkedPrefillForPrefillNode._mark_prefill_transfer_failed(self, req_obj)
+            return
         input_len = req_obj.shm_req.input_len
         page_size = self.args.pd_kv_page_size
         assert page_size % self.args.page_size == 0, "pd_kv_page_size must be divisible by page_size"
@@ -252,7 +289,7 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
             request_id=req_obj.req_id,
             start_kv_index=kv_start_index,
             end_kv_index=kv_end_index,
-            time_out_secs=182,
+            time_out_secs=get_pd_kv_wait_timeout_secs(is_prefill=True),
             pd_master_node_id=req_obj.sampling_param.pd_master_node_id,
             prefill_dp_index=self.dp_rank_in_node,
             decode_dp_index=None,
