@@ -473,6 +473,8 @@ async def anthropic_count_tokens(raw_request: Request) -> Response:
 
     try:
         return await anthropic_count_tokens_impl(raw_request)
+    except ValueError as e:
+        return _anthropic_error_response(HTTPStatus.BAD_REQUEST, str(e))
     except ClientDisconnected as e:
         logger.warning(str(e))
         return Response(status_code=499)
