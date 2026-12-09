@@ -5,9 +5,9 @@ from __future__ import annotations
 from lightllm.common.attention_state.full_att import FullAttentionState
 
 import torch
+import triton
 
 from lightllm.common.basemodel import TransformerLayerInferTpl
-from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.attention.backends.kda import KDAAttInputs, NativeKDAAttConfig, ReplayKDAAttConfig
 from lightllm.common.attention.backends.sparse_mla.nope import (
@@ -28,13 +28,13 @@ from lightllm.common.basemodel.triton_kernel.mhc import (
 )
 from lightllm.common.triton_utils.autotuner import Autotuner
 from lightllm.models.glm5_next.indexer import Glm5NextNsaInfer
+from lightllm.utils.config_utils import get_running_max_req_size_per_dp
+from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 
 
 class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
-    fp8_sparse_prefill_workspaces = None
-
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)
         self.eps_ = network_config["rms_norm_eps"]
@@ -77,6 +77,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
                 network_config=self.network_config_,
                 tp_world_size=self.tp_world_size_,
             )
+            self._ensure_fp8_sparse_prefill_workspaces()
 
     def attention_config(self, model) -> LayerAttentionConfig:
         if self.is_linear_attention_layer:
@@ -240,21 +241,17 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         q = layer_weight.q_b_proj_.mm(q).view(-1, self.tp_q_head_num_, self.qk_nope_head_dim)
         return q, self._normalize_sparse_kv(cache_kv, layer_weight)
 
-    def _sparse_backend(self, infer_state: InferStateInfo, phase: str):
-        """这一步 sparse 组的 backend。Prefill 的 query 行在它的 metadata 上。"""
-        return infer_state.attention_backend_manager.get_backend(
-            model_role=infer_state.att_state_role,
-            phase=phase,
-            logical_layer_id=self.layer_num_,
-            microbatch_index=infer_state.microbatch_index,
-        )
-
     def _context_attention_kernel(self, q, kv, infer_state, layer_weight, out=None):
         q_nope = self.alloc_tensor((q.shape[0], self.tp_q_head_num_, self.kv_lora_rank), dtype=q.dtype, device=q.device)
         # Write [tokens, heads, latent] directly for sparse prefill attention.
         layer_weight.k_b_proj_.bmm(q.transpose(0, 1), out=q_nope.transpose(0, 1))
         q = q_nope
-        backend = self._sparse_backend(infer_state=infer_state, phase="prefill")
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase="prefill",
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
         topk_cache_indices, topk_token_positions = self.indexer._get_indices(
             hidden_states=infer_state.get_topk_indices_params["hidden_states"],
             q_lora=infer_state.get_topk_indices_params["q_lora"],
@@ -275,11 +272,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             topk_cache_indices=topk_cache_indices,
             topk_token_positions=topk_token_positions,
             current_kv=kv,
-            fp8_workspace=(
-                self.fp8_sparse_prefill_workspaces[infer_state.microbatch_index]
-                if self.fp8_sparse_prefill_workspaces is not None
-                else None
-            ),
+            fp8_workspace=self.get_fp8_sparse_prefill_workspace(microbatch_index=infer_state.microbatch_index),
         )
         return backend.forward(
             infer_state,
@@ -344,7 +337,12 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         if self.is_linear_attention_layer:
             raise AssertionError("KDA uses its dedicated backend")
         q_nope = layer_weight.k_b_proj_.bmm(q.transpose(0, 1)).transpose(0, 1)
-        backend = self._sparse_backend(infer_state=infer_state, phase="decode")
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase="decode",
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
         topk_cache_indices, _ = self.indexer._get_indices(
             hidden_states=infer_state.get_topk_indices_params["hidden_states"],
             q_lora=infer_state.get_topk_indices_params["q_lora"],
@@ -572,3 +570,36 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         if not self.use_mhc:
             return super().token_forward(input_embeddings, infer_state, layer_weight)
         return self._forward_mhc(input_embeddings, infer_state, layer_weight, prefill=False)
+
+    def get_fp8_sparse_prefill_workspace(self, microbatch_index: int) -> dict[str, torch.Tensor] | None:
+        """这一路 microbatch 的 FP8 prefill gather buffer。bf16 没有这块 buffer。"""
+        if not hasattr(Glm5NextTransformerLayerInfer, "fp8_sparse_prefill_workspaces"):
+            return None
+        return Glm5NextTransformerLayerInfer.fp8_sparse_prefill_workspaces[microbatch_index]
+
+    def _ensure_fp8_sparse_prefill_workspaces(self) -> None:
+        """FP8 sparse prefill gathers keys into one buffer shared by every sparse layer."""
+        if hasattr(Glm5NextTransformerLayerInfer, "fp8_sparse_prefill_workspaces"):
+            return
+        args = get_env_start_args()
+        if args.llm_kv_type != "fp8kv_dsa" or not args.batch_max_tokens:
+            return
+        q_token_capacity = args.batch_max_tokens
+        # 每个 microbatch 的 BF16 gather buffer 最多 2 GiB（2097152 × 512 × 2 字节）。
+        # 页表宽度与 router 写入模型的 max_seq_length 相同。
+        request_len = args.max_req_total_len + 3 * args.mtp_step + 16
+        kv_token_capacity = min(2097152, get_running_max_req_size_per_dp(args) * request_len + q_token_capacity)
+        if args.run_mode == "decode":
+            kv_token_capacity = min(kv_token_capacity, q_token_capacity)
+        topk_size = triton.cdiv(int(self.network_config_["index_topk"]) + 3, 128) * 128
+        device = get_current_device_id()
+        cu_seqlens_q = torch.arange(q_token_capacity + 1, dtype=torch.int32, device=device)
+        Glm5NextTransformerLayerInfer.fp8_sparse_prefill_workspaces = [
+            {
+                "gathered_kv": torch.empty((kv_token_capacity, 1, 512), dtype=torch.bfloat16, device=device),
+                "chunk_topk_indices": torch.empty((q_token_capacity, topk_size), dtype=torch.int32, device=device),
+                "chunk_cache_seqlens": torch.empty((q_token_capacity,), dtype=torch.int32, device=device),
+                "cu_seqlens_q": cu_seqlens_q,
+            }
+            for _region in range(1 + int(args.enable_prefill_microbatch_overlap))
+        ]

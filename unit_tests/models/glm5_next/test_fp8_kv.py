@@ -28,10 +28,6 @@ from lightllm.common.attention.kernels.sparse_mla.pad_query_heads import (
 from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import (
     write_fp8_e8m0_packed_kv,
 )
-from lightllm.models.glm5_next import prefill_workspace
-from lightllm.models.glm5_next.prefill_workspace import (
-    reserve_fp8_sparse_prefill_workspaces,
-)
 from lightllm.common.attention.kernels.sparse_mla.fp8_group64_prefill import (
     _gather_prefill_kv_kernel,
 )
@@ -139,13 +135,35 @@ class _Fp8DecodeState:
         return _decode(self.owner, att_metadata, q, kv, params, direct_decode_topk_bound=self.bound)
 
 
+# 测试把这个上限改小，让 FA3 prefill 按块 gather。
+_KV_GATHER_CHUNK_TOKENS = 2097152
+
+
+def _fp8_prefill_workspaces(model):
+    q_token_capacity = model.batch_max_tokens
+    kv_token_capacity = min(_KV_GATHER_CHUNK_TOKENS, model.max_req_num * model.max_seq_length + q_token_capacity)
+    if model.args.run_mode == "decode":
+        kv_token_capacity = min(kv_token_capacity, q_token_capacity)
+    topk_size = triton.cdiv(model.config["index_topk"] + 3, 128) * 128
+    cu_seqlens_q = torch.arange(q_token_capacity + 1, dtype=torch.int32, device="cuda")
+    return [
+        {
+            "gathered_kv": torch.empty((kv_token_capacity, 1, 512), dtype=torch.bfloat16, device="cuda"),
+            "chunk_topk_indices": torch.empty((q_token_capacity, topk_size), dtype=torch.int32, device="cuda"),
+            "chunk_cache_seqlens": torch.empty((q_token_capacity,), dtype=torch.int32, device="cuda"),
+            "cu_seqlens_q": cu_seqlens_q,
+        }
+        for _region in range(1 + int(model.args.enable_prefill_microbatch_overlap))
+    ]
+
+
 class _Fp8SparseAttention:
     """GLM-5 sparse attention over the FP8 cache as a model runs it: FA3 chunked prefill over the
     workspace the model reserves, FlashMLA decode."""
 
     def __init__(self, model):
         self.model = model
-        self._prefill_workspaces = reserve_fp8_sparse_prefill_workspaces(model)
+        self._prefill_workspaces = _fp8_prefill_workspaces(model)
         config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), 1.0)
         self.prefill_backend = NopeFA3SparseMLAPrefillBackend(
             role="main", att_config=config, build_info=build_info(), microbatch_index=0
@@ -169,8 +187,8 @@ def _make_workspace_backend(batch_max_tokens, overlap=False):
         prefill_graph=None,
         config={"index_topk": 2048, "index_kpool": 4},
         max_req_num=1,
-        max_seq_length=prefill_workspace.KV_GATHER_CHUNK_SIZE,
-        graph_max_len_in_batch=prefill_workspace.KV_GATHER_CHUNK_SIZE,
+        max_seq_length=_KV_GATHER_CHUNK_TOKENS,
+        graph_max_len_in_batch=_KV_GATHER_CHUNK_TOKENS,
         att_state_role="unit_test",
         attention_backend_manager=AttentionBackendManager(),
         args=SimpleNamespace(enable_prefill_microbatch_overlap=overlap, run_mode="normal"),
@@ -504,7 +522,7 @@ def test_fp8_nope_decode_and_cuda_graph(num_heads):
 @pytest.mark.parametrize("num_heads", [8, 16, 64, 128])
 @pytest.mark.parametrize("chunk_size", [3, 7, 32768])
 def test_fp8_nope_batched_prefill_and_graph(monkeypatch, cached, num_heads, chunk_size):
-    monkeypatch.setattr(prefill_workspace, "KV_GATHER_CHUNK_SIZE", chunk_size)
+    monkeypatch.setattr("unit_tests.models.glm5_next.test_fp8_kv._KV_GATHER_CHUNK_TOKENS", chunk_size)
     torch.manual_seed(53)
     prefix = 4 if cached else 0
     case = _PrefillCase(
@@ -534,7 +552,7 @@ def test_fp8_nope_batched_prefill_and_graph(monkeypatch, cached, num_heads, chun
 def test_fp8_uncached_prefill_reuses_current_kv(monkeypatch, num_heads, chunk_size):
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
-    monkeypatch.setattr(prefill_workspace, "KV_GATHER_CHUNK_SIZE", chunk_size)
+    monkeypatch.setattr("unit_tests.models.glm5_next.test_fp8_kv._KV_GATHER_CHUNK_TOKENS", chunk_size)
     case = _PrefillCase([3, 3], [3, 3], num_heads, width=128)
     case.prefill_cache_kv = torch.randn(6, 1, 1536, device="cuda", dtype=torch.bfloat16)[..., :512]
     case.control["prefill_cache_kv"] = case.prefill_cache_kv
@@ -554,7 +572,7 @@ def test_fp8_uncached_prefill_reuses_current_kv(monkeypatch, num_heads, chunk_si
 @pytest.mark.parametrize("num_heads", [8, 16, 64, 128])
 @pytest.mark.parametrize("softmax_scale", [0.0625, 512 ** -0.5])
 def test_fp8_chunked_prefill_sparse_rows_and_graph(monkeypatch, num_heads, softmax_scale):
-    monkeypatch.setattr(prefill_workspace, "KV_GATHER_CHUNK_SIZE", 129)
+    monkeypatch.setattr("unit_tests.models.glm5_next.test_fp8_kv._KV_GATHER_CHUNK_TOKENS", 129)
     torch.manual_seed(53)
     case = _PrefillCase([1025], [9], num_heads, capacity=2048, softmax_scale=softmax_scale)
     lengths = torch.tensor([0, 1, 3, 127, 128, 511, 2048, 2049, 2051], device="cuda")

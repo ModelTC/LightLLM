@@ -5,7 +5,6 @@ import torch
 from lightllm.common.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.batch_objs import ModelInput
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
-from lightllm.models.glm5_next.prefill_workspace import prepare_sparse_prefill_workspaces
 from lightllm.models.glm5_next.layer_weights.transformer_layer_weight import Glm5NextTransformerLayerWeight
 from .layer_infer.post_layer_infer import Glm5NextMTPPostLayerInfer
 from .layer_infer.pre_layer_infer import Glm5NextMTPPreLayerInfer
@@ -178,16 +177,6 @@ class Glm5NextMTPModel(TpPartBaseModel):
         config.setdefault("mtp_checkpoint_layer_start", config["num_hidden_layers"])
         config.update(num_hidden_layers=1, n_layer=1, mhc=False)
         return config
-
-    def prepare_attention_states(self) -> None:
-        super().prepare_attention_states()
-        prepare_sparse_prefill_workspaces(self)
-
-    def bind_shared_workspace(self) -> None:
-        from lightllm.models.glm5_next.prefill_workspace import bind_sparse_prefill_workspaces
-
-        super().bind_shared_workspace()
-        bind_sparse_prefill_workspaces(self)
 
     def autotune_layers(self):
         return 1

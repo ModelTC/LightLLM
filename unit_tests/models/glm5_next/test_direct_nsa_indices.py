@@ -8,7 +8,6 @@ from lightllm.common.attention.backends.sparse_mla.nope.utils import build_prefi
 from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import write_fp8_e8m0_packed_kv
-from lightllm.models.glm5_next import prefill_workspace
 from unit_tests.models.glm5_next.test_fp8_kv import _Fp8SparseAttention
 from lightllm.models.glm5_next.triton_kernel.kpool import expand_topk, prefill_nsa_params
 
@@ -113,7 +112,7 @@ def test_query_rows_are_built_for_prefill_only():
     ],
 )
 def test_fp8_prefill_reads_request_table_without_ragged_buffer(monkeypatch, queries, heads, total_kv, chunk_size):
-    monkeypatch.setattr(prefill_workspace, "KV_GATHER_CHUNK_SIZE", chunk_size)
+    monkeypatch.setattr("unit_tests.models.glm5_next.test_fp8_kv._KV_GATHER_CHUNK_TOKENS", chunk_size)
 
     torch.manual_seed(1685)
     batch = min(queries, 2)

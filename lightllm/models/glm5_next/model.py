@@ -156,18 +156,6 @@ class Glm5NextTpPartModel(TpPartBaseModel):
         )
         return [state]
 
-    def prepare_attention_states(self) -> None:
-        from lightllm.models.glm5_next.prefill_workspace import prepare_sparse_prefill_workspaces
-
-        super().prepare_attention_states()
-        prepare_sparse_prefill_workspaces(self)
-
-    def bind_shared_workspace(self) -> None:
-        from lightllm.models.glm5_next.prefill_workspace import bind_sparse_prefill_workspaces
-
-        super().bind_shared_workspace()
-        bind_sparse_prefill_workspaces(self)
-
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json")) as f:
             self.config = self.normalize_model_config(json.load(f))
