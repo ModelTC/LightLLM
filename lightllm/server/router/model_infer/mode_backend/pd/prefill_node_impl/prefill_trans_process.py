@@ -308,11 +308,15 @@ class _PrefillTransModule:
                     logger.debug(f"send WRITE request to decode: {key}")
             except BaseException as e:
                 with self.waiting_dict_lock:
-                    removed_task = self.waiting_dict.pop(key, None)
+                    existing = self.waiting_dict.get(key)
+                    if existing is trans_task and existing.xfer_handle is None:
+                        removed_task = self.waiting_dict.pop(key, None)
+                    else:
+                        removed_task = None
                 logger.error(f"send WRITE request to decode failed: {trans_task.to_str()}")
                 logger.exception(str(e))
-                self.transporter.remove_remote_agent(peer_name=trans_task.decode_agent_name)
                 if removed_task is not None:
+                    self.transporter.remove_remote_agent(peer_name=removed_task.decode_agent_name)
                     removed_task.error_info = f"send WRITE request to decode failed: {str(e)}"
                     self.failed_queue.put(removed_task)
                 continue

@@ -26,6 +26,8 @@ class PDDecodeNode(ChunkedPrefillBackend):
 
     def init_custom(self):
         assert kv_trans_use_p2p()
+        # Validate PD KV timeout env configuration at startup rather than mid-request.
+        self._pd_kv_wait_timeout_secs = get_pd_kv_wait_timeout_secs(is_prefill=False)
 
         if int(os.getenv("LIGHTLLM_D_DECODE_TIMELOG_EVERY", "0")) > 0:
             self.pd_decode_handoff_timelog = PDDecodeHandoffTimeLog(rank=get_global_rank())

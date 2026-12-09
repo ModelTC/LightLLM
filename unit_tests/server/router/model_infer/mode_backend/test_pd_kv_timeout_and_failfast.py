@@ -193,16 +193,18 @@ def test_prefill_failfast_on_pd_transfer_failure(monkeypatch, backend_cls):
     backend.args = SimpleNamespace(enable_cpu_cache=False, pd_kv_page_size=8192, page_size=256)
     backend.info_queue = queue.Queue()
 
+    # Immediately upon detecting pd_task_failed_num > 0, Prefill publishes FINISHED_ERROR and
+    # forwards PDAbortReq while withholding req from ans_list until all sibling tasks drain.
     assert backend._filter_not_ready_reqs([request_id]) == []
     assert backend.info_queue.get_nowait() == PDAbortReq(request_id=request_id, device_id=5)
-    assert not req.finish_status.is_finished()
-    mark_sim.assert_not_called()
+    assert req.finish_status.is_finished_error()
+    mark_sim.assert_called_once_with(FinishStatus.FINISHED_ERROR, output_len=0)
 
     req.pd_task_failed_num = 2
     ready = backend._filter_not_ready_reqs([request_id])
     assert ready == [req]
     assert req.finish_status.is_finished_error()
-    mark_sim.assert_called_once_with(FinishStatus.FINISHED_ERROR, output_len=0)
+    mark_sim.assert_called_once()
 
 
 def test_prefill_overlap_final_chunk_suppresses_token_publication_after_transfer_failure(monkeypatch):
@@ -764,3 +766,85 @@ def test_fetch_pd_stream_error_between_helper_and_first_yield_and_post_first_tok
 
     asyncio.run(run_between_helper_and_first_yield())
     asyncio.run(run_error_after_first_token_aborts_peer())
+
+
+def test_prefill_trans_late_send_exception_does_not_pop_active_write(monkeypatch):
+    """Regression for #212 Item 1: READY -> active write submission -> late send exception must not pop or recycle."""
+    monkeypatch.setattr(prefill_trans_process.torch.cuda, "set_device", lambda _dev: None)
+    task = _make_trans_task(request_id=301)
+    task.src_page_index = 4
+
+    module = prefill_trans_process._PrefillTransModule.__new__(prefill_trans_process._PrefillTransModule)
+    module.device_id = 0
+    module.args = SimpleNamespace(pd_detail_log=False)
+    module.waiting_dict_lock = threading.Lock()
+    module.waiting_dict = {}
+    module.failed_queue = queue.Queue()
+    remove_agent = MagicMock()
+
+    def send_that_raises_after_active_write_started(t):
+        # Simulate Decode READY arriving and _submit_write_group assigning xfer_handle and reinserting key.
+        with module.waiting_dict_lock:
+            popped = module.waiting_dict.pop(t.get_key(), None)
+            assert popped is t
+            t.xfer_handle = object()
+            module.waiting_dict[t.get_key()] = t
+        raise RuntimeError("late post-send notification exception")
+
+    module.transporter = SimpleNamespace(
+        send_write_request_task_to_decode_node=send_that_raises_after_active_write_started,
+        remove_remote_agent=remove_agent,
+    )
+    sync_event = SimpleNamespace(synchronize=lambda: None)
+    module.ready_transfer_queue = _SequenceQueue((sync_event, task))
+
+    with pytest.raises(_StopLoop):
+        module.ready_transfer_loop()
+
+    # Active write must remain intact in waiting_dict with zero failed_queue entry and no remote-agent teardown.
+    assert module.waiting_dict.get(task.get_key()) is task
+    assert module.failed_queue.empty()
+    remove_agent.assert_not_called()
+
+
+def test_master_abort_uses_bounded_concurrent_sends_when_prefill_stalls(monkeypatch):
+    """Regression for #212 Item 3: stalled Prefill socket must not block abort() from reaching Decode."""
+    from lightllm.server.httpserver_for_pd_master import pd_normal_master
+
+    monkeypatch.setattr(pd_normal_master, "PEER_ABORT_SEND_TIMEOUT_SECS", 0.05)
+
+    async def run() -> None:
+        manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+
+        async def stalled_send(_payload):
+            await asyncio.sleep(10.0)
+
+        p_ws = SimpleNamespace(send_bytes=stalled_send)
+        d_ws = SimpleNamespace(send_bytes=AsyncMock())
+        req_status = ReqStatus(req_id=302, p_node=None, d_node=None, p_websocket=p_ws, d_websocket=d_ws)
+        manager.req_id_to_out_inf = {302: req_status}
+
+        await asyncio.wait_for(manager.abort(group_request_id=302), timeout=1.0)
+        assert 302 not in manager.req_id_to_out_inf
+        d_ws.send_bytes.assert_awaited_once()
+        assert pickle.loads(d_ws.send_bytes.call_args[0][0]) == (ObjType.ABORT, 302)
+
+    asyncio.run(run())
+
+
+def test_init_custom_validates_pd_kv_wait_timeout_env_at_startup(monkeypatch):
+    """Regression for #212 Item 4: invalid timeout env fails fast during init_custom."""
+    from lightllm.server.router.model_infer.mode_backend.pd.decode_node_impl import decode_impl
+
+    monkeypatch.setenv(PD_KV_WAIT_TIMEOUT_SECS_ENV, "not_an_int")
+    monkeypatch.setattr(decode_impl, "kv_trans_use_p2p", lambda: True)
+    monkeypatch.setattr(prefill_impl, "kv_trans_use_p2p", lambda: True)
+
+    dec_backend = PDDecodeNode.__new__(PDDecodeNode)
+    with pytest.raises(ValueError):
+        dec_backend.init_custom()
+
+    pref_backend = PDChunkedPrefillForPrefillNode.__new__(PDChunkedPrefillForPrefillNode)
+    pref_backend.dp_world_size = 1
+    with pytest.raises(ValueError):
+        pref_backend.init_custom()

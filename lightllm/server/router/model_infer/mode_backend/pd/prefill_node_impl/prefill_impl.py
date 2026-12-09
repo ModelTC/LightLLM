@@ -28,6 +28,8 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
 
     def init_custom(self):
         assert kv_trans_use_p2p()
+        # Validate PD KV timeout env configuration at startup rather than mid-request.
+        self._pd_kv_wait_timeout_secs = get_pd_kv_wait_timeout_secs(is_prefill=True)
         if self.dp_world_size > 1:
             self._pd_decode_kv_ready_tensor = torch.empty(1, dtype=torch.int32, device="cuda")
             self._pd_decode_kv_ready_group = create_new_group_for_current_dp("nccl")
@@ -72,18 +74,20 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                 self.info_queue.put(PDAbortReq(request_id=req_obj.req_id, device_id=req_obj.pd_trans_device_id))
                 req_obj.pd_abort_req_send_count = pd_abort_req_send_count + 1
 
+            # Publish FINISHED_ERROR immediately upon detecting transfer failure so Master can
+            # fail fast and abort Decode without waiting for sibling pages to drain, while still
+            # withholding req_obj from ans_list until all submitted tasks finish so KV/shm stay safe.
+            if pd_transfer_failed:
+                PDChunkedPrefillForPrefillNode._mark_prefill_transfer_failed(self, req_obj)
+
             prefill_finished = req_obj.shm_req.input_len <= req_obj.cur_kv_len
             if prefill_finished:
                 # 等待所有传输任务都已经完成。
                 if req_obj.pd_task_num == (req_obj.pd_task_failed_num + req_obj.pd_task_success_num):
-                    if pd_transfer_failed:
-                        PDChunkedPrefillForPrefillNode._mark_prefill_transfer_failed(self, req_obj)
                     ans_list.append(req_obj)
             else:
                 if req_obj.infer_aborted or pd_transfer_failed:
                     if req_obj.pd_task_num == (req_obj.pd_task_failed_num + req_obj.pd_task_success_num):
-                        if pd_transfer_failed:
-                            PDChunkedPrefillForPrefillNode._mark_prefill_transfer_failed(self, req_obj)
                         ans_list.append(req_obj)
                     else:
                         continue
