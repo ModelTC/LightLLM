@@ -25,7 +25,15 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
         return
 
     def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
-        super().init_rope(dtype, max_seq_length, device=device)
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.qk_rope_head_dim,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+            is_neox_style=False,
+        )
         self.indexer.init_rope(dtype, max_seq_length, device=device)
 
     def _get_qkv(

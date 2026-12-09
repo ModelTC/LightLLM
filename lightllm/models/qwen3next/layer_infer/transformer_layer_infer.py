@@ -9,6 +9,7 @@ from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.common.rope import get_rope
 from typing import Tuple
 from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
 from lightllm.distributed import all_reduce
@@ -40,7 +41,14 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
     def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
         if self.is_linear_attention_layer:
             return
-        super().init_rope(dtype, max_seq_length, device=device)
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+        )
 
     def _bind_func(self):
         super()._bind_func()
