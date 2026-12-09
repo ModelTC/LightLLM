@@ -99,6 +99,10 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
     post_layer_infer_class = DeepseekV41PostLayerInfer
     infer_state_class = DeepseekV41InferStateInfo
 
+    def autotune_layers(self):
+        # Engram, shared KV sources and decoder selection are absent from layer 0.
+        return self.layers_num
+
     @classmethod
     def normalize_model_config(cls, model_config):
         config = super().normalize_model_config(model_config)
@@ -289,11 +293,20 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         return local_has_decoder
 
     def _create_inferstate(self, model_input, microbatch_index=0):
+        from lightllm.common.triton_utils.autotuner import AutotuneKernelType, Autotuner
         from lightllm.utils.envs_utils import is_yoco_skip_intermediate_decoder_enabled
 
         infer_state = super()._create_inferstate(model_input, microbatch_index)
         if infer_state.is_prefill and not self.is_mtp_draft_model and is_yoco_skip_intermediate_decoder_enabled():
+            if Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL):
+                infer_state.yoco_decoder_tail_slice = False
+                infer_state.skip_decoder = False
+                infer_state.decoder_is_dummy = False
+                self._last_prefill_skip_decoder = False
+                return infer_state
             infer_state.prefill_tail_token_num = getattr(model_input, "prefill_tail_token_num", None)
+            infer_state.prefill_active_max_kv_seq_len = getattr(model_input, "prefill_active_max_kv_seq_len", None)
+            infer_state.prefill_active_total_token_num = getattr(model_input, "prefill_active_total_token_num", None)
             infer_state.b_prefill_has_output_cpu = model_input.b_prefill_has_output_cpu
             infer_state.yoco_decoder_tail_slice = not self.return_all_prompt_logics
             has_output = model_input.b_prefill_has_output_cpu

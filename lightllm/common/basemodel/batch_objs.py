@@ -56,6 +56,9 @@ class ModelInput:
     token_lookback: list[tuple[int, int, int]] = field(default_factory=list)
     # Packed row count when YoCo decoder tail-slicing keeps at most the SWA window per finishing request.
     prefill_tail_token_num: Optional[int] = None
+    # Precomputed CPU full-sequence (max, sum) over finishing prefill requests to avoid GPU->CPU syncs.
+    prefill_active_max_kv_seq_len: Optional[int] = None
+    prefill_active_total_token_num: Optional[int] = None
 
     def to_cuda(self):
         self.check_input()

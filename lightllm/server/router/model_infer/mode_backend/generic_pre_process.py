@@ -58,6 +58,12 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     max_kv_seq_len = max(b_seq_len, default=0)
     max_cache_len = max(b_ready_cache_len, default=0)
     max_q_seq_len = max(b_q_seq_len, default=0)
+    prefill_active_max_kv_seq_len = None
+    prefill_active_total_token_num = None
+    active_seq_lens = [seq_len for seq_len, has_out in zip(b_seq_len, b_prefill_has_output) if has_out]
+    if active_seq_lens:
+        prefill_active_max_kv_seq_len = max(active_seq_lens)
+        prefill_active_total_token_num = sum(active_seq_lens)
     prefill_tail_token_num = None
     backend = getattr(g_infer_context, "backend", None)
     model = getattr(backend, "model", None) if backend is not None else None
@@ -102,6 +108,8 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         b_prefill_has_output_cpu=b_prefill_has_output,
         multimodal_params=batch_multimodal_params,
         prefill_tail_token_num=prefill_tail_token_num,
+        prefill_active_max_kv_seq_len=prefill_active_max_kv_seq_len,
+        prefill_active_total_token_num=prefill_active_total_token_num,
     )
 
     return model_input, run_reqs

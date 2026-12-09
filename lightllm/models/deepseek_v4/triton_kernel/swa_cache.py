@@ -44,7 +44,7 @@ def get_swa_token_indices(swa_state, req_idx, position_ids, *, prefill_state=Non
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["batch_size"])
 def _prepare_swa_prefill_workspace_kernel(
     prefill_token_ranges,
     swa_prefill_workspace_offsets,

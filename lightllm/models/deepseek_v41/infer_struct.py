@@ -290,6 +290,8 @@ class PagedIndexerMetadata:
 
 class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
     prefill_tail_token_num: int | None = None
+    prefill_active_max_kv_seq_len: int | None = None
+    prefill_active_total_token_num: int | None = None
     b_prefill_has_output_cpu: list[bool] | None = None
     yoco_decoder_tail_slice: bool = False
     skip_decoder: bool = False
@@ -325,6 +327,8 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         self.engram_prefetch = None
         self.indexer_metadata: PagedIndexerMetadata | None = None
         self.prefill_tail_token_num = None
+        self.prefill_active_max_kv_seq_len = None
+        self.prefill_active_total_token_num = None
         self.b_prefill_has_output_cpu = None
         self.yoco_decoder_tail_slice = False
         self.skip_decoder = False
@@ -524,11 +528,16 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
                 self.decoder_is_dummy = True
                 self.init_dummy_decoder_state()
                 return self.decoder_token_indices
-            has_output_mask = (
-                torch.tensor(has_output_cpu, dtype=torch.bool, device=self.b_q_seq_len.device)
-                if has_skipped_reqs
-                else None
-            )
+            if has_skipped_reqs:
+                dev = self.b_q_seq_len.device
+                if dev.type == "cuda":
+                    has_output_mask = torch.tensor(has_output_cpu, dtype=torch.bool, pin_memory=True).to(
+                        device=dev, non_blocking=True
+                    )
+                else:
+                    has_output_mask = torch.tensor(has_output_cpu, dtype=torch.bool, device=dev)
+            else:
+                has_output_mask = None
             state.b_q_seq_len, state.b_ready_cache_len, state.b1_cu_q_seq_len = build_decoder_lengths(
                 self.b_q_seq_len, self.b_seq_len, window, has_output=has_output_mask
             )
@@ -548,11 +557,14 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
                 global_pos = self.cp_global_position_ids if self.cp_plan is not None else self.position_ids
                 rows = (global_pos >= state.b_ready_cache_len[batch]).nonzero(as_tuple=True)[0]
             if has_skipped_reqs:
-                active_indices = torch.tensor(
-                    [idx for idx, keep in enumerate(has_output_cpu) if keep],
-                    dtype=torch.long,
-                    device=self.b1_cu_q_seq_len.device,
-                )
+                active_ids_list = [idx for idx, keep in enumerate(has_output_cpu) if keep]
+                dev = self.b1_cu_q_seq_len.device
+                if dev.type == "cuda":
+                    active_indices = torch.tensor(active_ids_list, dtype=torch.long, pin_memory=True).to(
+                        device=dev, non_blocking=True
+                    )
+                else:
+                    active_indices = torch.tensor(active_ids_list, dtype=torch.long, device=dev)
                 state.decoder_active_req_indices = active_indices
                 state.decoder_active_cu_q_lens = torch.nn.functional.pad(
                     state.b1_cu_q_seq_len[1:].index_select(0, active_indices), (1, 0)
@@ -607,11 +619,18 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
                     device=active_indices.device,
                 )
                 state.indexer_token_to_batch_idx = active_map[state._dsv4_token_to_batch_idx.long()]
-                active_max_kv, active_total_tokens = torch.stack(
-                    (state.indexer_b_seq_len.max().to(torch.int64), state.indexer_b_seq_len.sum().to(torch.int64))
-                ).tolist()
-                state.max_kv_seq_len = int(active_max_kv)
-                state.total_token_num = int(active_total_tokens)
+                if (
+                    self.prefill_active_max_kv_seq_len is not None
+                    and self.prefill_active_total_token_num is not None
+                ):
+                    state.max_kv_seq_len = int(self.prefill_active_max_kv_seq_len)
+                    state.total_token_num = int(self.prefill_active_total_token_num)
+                else:
+                    active_max_kv, active_total_tokens = torch.stack(
+                        (state.indexer_b_seq_len.max().to(torch.int64), state.indexer_b_seq_len.sum().to(torch.int64))
+                    ).tolist()
+                    state.max_kv_seq_len = int(active_max_kv)
+                    state.total_token_num = int(active_total_tokens)
             state.max_q_seq_len = min(self.max_q_seq_len, window)
             if tail_cp_plan.parent_local_indices is not None:
                 state.v41_sparse_selection = None
@@ -653,11 +672,18 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
                 device=active_indices.device,
             )
             state.indexer_token_to_batch_idx = active_map[state._dsv4_token_to_batch_idx.long()]
-            active_max_kv, active_total_tokens = torch.stack(
-                (state.indexer_b_seq_len.max().to(torch.int64), state.indexer_b_seq_len.sum().to(torch.int64))
-            ).tolist()
-            state.max_kv_seq_len = int(active_max_kv)
-            state.total_token_num = int(active_total_tokens)
+            if (
+                self.prefill_active_max_kv_seq_len is not None
+                and self.prefill_active_total_token_num is not None
+            ):
+                state.max_kv_seq_len = int(self.prefill_active_max_kv_seq_len)
+                state.total_token_num = int(self.prefill_active_total_token_num)
+            else:
+                active_max_kv, active_total_tokens = torch.stack(
+                    (state.indexer_b_seq_len.max().to(torch.int64), state.indexer_b_seq_len.sum().to(torch.int64))
+                ).tolist()
+                state.max_kv_seq_len = int(active_max_kv)
+                state.total_token_num = int(active_total_tokens)
         if self.dsv4_swa_runtime_write_slots is not None:
             state.dsv4_swa_runtime_write_slots = self.dsv4_swa_runtime_write_slots[rows]
         state.max_q_seq_len = min(self.max_q_seq_len, window)
@@ -681,7 +707,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         stream = self.engram_stream
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            embedded = layer_weight.engram_embed_.gather_local(rows[:, index])
+            embedded = layer_weight.engram_embed_.gather_local(rows[:, index], sort_rows=bool(self.is_prefill))
             rows.record_stream(stream)
             ready = stream.record_event()
         self.engram_prefetch = embedded, ready

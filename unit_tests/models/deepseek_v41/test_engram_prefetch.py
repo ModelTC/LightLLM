@@ -94,8 +94,8 @@ def test_v41_model_context_forward_starts_first_engram_prefetch(monkeypatch):
 def test_hc_attn_in_consumes_prefetched_engram_in_prefill_and_decode(monkeypatch):
     seen = []
 
-    def fake_apply(streams, rows, lw, eps, group, local_embedding=None, text_token_mask=None):
-        seen.append(local_embedding)
+    def fake_apply(streams, rows, lw, eps, group, local_embedding=None, text_token_mask=None, sort_rows=False):
+        seen.append((local_embedding, sort_rows))
         return streams
 
     monkeypatch.setattr(
@@ -133,7 +133,7 @@ def test_hc_attn_in_consumes_prefetched_engram_in_prefill_and_decode(monkeypatch
     layer._hc_attn_in(streams, prefetched_state, lw)
 
     sync_state = SimpleNamespace(
-        is_prefill=True,
+        is_prefill=False,
         engram_embedding_row_ids=torch.zeros((3, 1, 2), dtype=torch.int64),
         dist_group=None,
         engram_prefetch=None,
@@ -141,4 +141,4 @@ def test_hc_attn_in_consumes_prefetched_engram_in_prefill_and_decode(monkeypatch
     )
     layer._hc_attn_in(streams, sync_state, lw)
 
-    assert seen == ["emb_tensor", None]
+    assert seen == [("emb_tensor", True), (None, False)]
