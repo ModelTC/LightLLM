@@ -557,10 +557,15 @@ class DPKVSharedMoudle:
                 dst_token_indices = tasks[0].dst_token_indices
             else:
                 total_src_tokens = sum(task.src_token_indices.numel() for task in tasks)
+                src_device = (
+                    torch.device("cuda", torch.cuda.current_device())
+                    if (use_cuda and tasks[0].src_token_indices.is_cuda)
+                    else tasks[0].src_token_indices.device
+                )
                 src_token_indices = torch.empty(
                     (total_src_tokens,),
                     dtype=tasks[0].src_token_indices.dtype,
-                    device=tasks[0].src_token_indices.device,
+                    device=src_device,
                 )
                 dst_token_indices = torch.cat([task.dst_token_indices for task in tasks])
             if use_cuda:
@@ -580,7 +585,14 @@ class DPKVSharedMoudle:
         try:
             for src_dp_rank, tasks, src_token_indices, dst_token_indices in prepared_batches:
                 if len(tasks) > 1:
-                    torch.cat([task.src_token_indices for task in tasks], out=src_token_indices)
+                    offset = 0
+                    for task in tasks:
+                        length = task.src_token_indices.numel()
+                        if length > 0:
+                            src_token_indices[offset : offset + length].copy_(
+                                task.src_token_indices, non_blocking=True
+                            )
+                            offset += length
                 target.get_dp_shared_operator().copy_from_dp(
                     remote_att_manager=self.backend.dp_att_state_managers[src_dp_rank],
                     src_token_indices=src_token_indices,

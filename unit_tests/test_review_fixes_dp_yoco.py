@@ -492,9 +492,9 @@ def test_cross_dp_two_phase_end_to_end_multi_task_updates_before_nccl_barrier(mo
     assert copied_on_rank0[0][0] == expected_r0 + expected_r1
 
 
-def test_cross_dp_kv_trans_post_barrier_cat_failure_still_hits_exit_barrier(monkeypatch):
-    """If torch.cat(..., out=...) raises inside kv_trans(), dist.barrier() still runs so peer ranks
-    never hang and the error propagates to trigger staged_allocs rollback.
+def test_cross_dp_kv_trans_post_barrier_copy_failure_still_hits_exit_barrier(monkeypatch):
+    """If populating src_token_indices via slice copy_ raises inside kv_trans(), dist.barrier()
+    still runs so peer ranks never hang and the error propagates to trigger staged_allocs rollback.
     """
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     barriers = []
@@ -516,14 +516,106 @@ def test_cross_dp_kv_trans_post_barrier_cat_failure_still_hits_exit_barrier(monk
     ]
     prepared = dp_mod.prepare_kv_trans_batches(tasks)
 
-    with patch("torch.cat", side_effect=RuntimeError("cat boom")), patch(
-        "torch.distributed.barrier", side_effect=lambda **kw: barriers.append(kw)
-    ):
-        with pytest.raises(RuntimeError, match="cat boom"):
-            dp_mod.kv_trans(trans_tasks=tasks, prepared_batches=prepared)
+    class _FailingSrcBuf:
+        def __getitem__(self, _idx):
+            raise RuntimeError("copy boom")
+
+    failing_prepared = [(prepared[0][0], prepared[0][1], _FailingSrcBuf(), prepared[0][3])]
+    with patch("torch.distributed.barrier", side_effect=lambda **kw: barriers.append(kw)):
+        with pytest.raises(RuntimeError, match="copy boom"):
+            dp_mod.kv_trans(trans_tasks=tasks, prepared_batches=failing_prepared)
 
     assert len(barriers) == 1
     assert req_a.cur_kv_len == 0 and req_b.cur_kv_len == 0
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires >= 2 CUDA GPUs")
+def test_cross_dp_multi_gpu_allocates_local_src_buffer_and_observes_post_prepare_remote_updates():
+    """Verify multi-GPU CUDA behavior: when task.src_token_indices lives on remote cuda:0 while
+    the current rank runs on local cuda:1, prepare_kv_trans_batches() allocates src_token_indices
+    on local cuda:1 (never remote cuda:0), and kv_trans() copies post-prepare updates from cuda:0
+    onto local cuda:1's current stream.
+    """
+    prev_dev = torch.cuda.current_device()
+    try:
+        # Remote peer DP rank owns cuda:0 table, initialized with stale -999 sentinels.
+        remote_table = torch.full((4, 16), -999, dtype=torch.int32, device="cuda:0")
+        torch.cuda.synchronize("cuda:0")
+
+        # Local owner DP rank runs on cuda:1.
+        torch.cuda.set_device(1)
+        copied = []
+
+        class _FakeOp:
+            def copy_from_dp(self, *, src_token_indices, dst_token_indices, **_kw):
+                assert src_token_indices.device == torch.device("cuda:1")
+                assert dst_token_indices.device == torch.device("cuda:1")
+                copied.append(
+                    (
+                        src_token_indices,
+                        src_token_indices.cpu().tolist(),
+                        dst_token_indices.cpu().tolist(),
+                    )
+                )
+
+        backend = SimpleNamespace(
+            is_master_in_dp=True,
+            node_nccl_group="nccl",
+            dp_att_state_managers={0: object()},
+            model=SimpleNamespace(att_state_manager=SimpleNamespace(get_dp_shared_operator=lambda: _FakeOp())),
+        )
+        dp_mod = DPKVSharedMoudle.__new__(DPKVSharedMoudle)
+        dp_mod.backend = backend
+        dp_mod.big_page_tokens = 0
+
+        req_a = SimpleNamespace(req_idx=1, cur_kv_len=0, hold_kv_len=4, shm_req=SimpleNamespace(shm_cur_kv_len=0))
+        req_b = SimpleNamespace(req_idx=2, cur_kv_len=0, hold_kv_len=6, shm_req=SimpleNamespace(shm_cur_kv_len=0))
+        tasks = [
+            TransTask(
+                dst_req=req_a,
+                src_dp_rank=0,
+                src_req_idx=0,
+                src_token_indices=remote_table[0, 0:4],
+                dst_token_indices=torch.tensor([10, 11, 12, 13], dtype=torch.int32),
+                src_big_page_ids=[],
+                dst_big_page_ids=[],
+            ),
+            TransTask(
+                dst_req=req_b,
+                src_dp_rank=0,
+                src_req_idx=2,
+                src_token_indices=remote_table[2, 2:8],
+                dst_token_indices=torch.tensor([20, 21, 22, 23, 24, 25], dtype=torch.int32),
+                src_big_page_ids=[],
+                dst_big_page_ids=[],
+            ),
+        ]
+
+        # Prepare on cuda:1 BEFORE barrier while cuda:0 still holds stale -999.
+        prepared = dp_mod.prepare_kv_trans_batches(tasks)
+        assert len(prepared) == 1
+        prealloc_src_buf = prepared[0][2]
+        assert prealloc_src_buf.device == torch.device("cuda:1")
+        assert prealloc_src_buf.shape == (10,)
+        assert prepared[0][3].device == torch.device("cuda:1")
+
+        # Simulate remote cuda:0 finishing H2D upload before dist.barrier().
+        remote_table[0, 0:4] = torch.tensor([701, 702, 703, 704], dtype=torch.int32, device="cuda:0")
+        remote_table[2, 2:8] = torch.tensor([801, 802, 803, 804, 805, 806], dtype=torch.int32, device="cuda:0")
+        torch.cuda.synchronize("cuda:0")
+
+        # Run kv_trans on cuda:1 after barrier.
+        with patch("torch.distributed.barrier"):
+            dp_mod.kv_trans(trans_tasks=tasks, prepared_batches=prepared)
+        torch.cuda.synchronize("cuda:1")
+
+        assert len(copied) == 1
+        assert copied[0][0] is prealloc_src_buf
+        assert copied[0][1] == [701, 702, 703, 704, 801, 802, 803, 804, 805, 806]
+        assert copied[0][2] == [10, 11, 12, 13, 20, 21, 22, 23, 24, 25]
+        assert req_a.cur_kv_len == 4 and req_b.cur_kv_len == 6
+    finally:
+        torch.cuda.set_device(prev_dev)
 
 
 # ============================================================================
