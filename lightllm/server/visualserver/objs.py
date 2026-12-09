@@ -43,17 +43,43 @@ def _recv_exact(sock: socket.socket, nbytes: int) -> bytes:
     return bytes(buf)
 
 
-def resolve_visual_rpyc_bind_host(args: Any = None) -> str:
+def _is_loopback_host(host: str) -> bool:
+    return host.strip().lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def resolve_visual_rpyc_endpoints(args: Any = None) -> tuple[str, str]:
+    """Resolve matching (bind_host, advertise_host) for VisualOnlyManager RPyC.
+
+    Ensures the listening interface and the VIT_Obj.host_ip advertised to config_server
+    remain consistent: explicit LIGHTLLM_VISUAL_RPYC_HOST wins, then an explicit
+    non-loopback --internal_bind_host (or loopback when not in remote visual_only mode),
+    falling back to args.host.
+    """
+    from lightllm.utils.net_utils import get_hostname_ip
+
     env_host = os.getenv("LIGHTLLM_VISUAL_RPYC_HOST", "").strip()
     if env_host:
-        return env_host
-    internal_host = getattr(args, "internal_bind_host", None) if args is not None else None
-    if isinstance(internal_host, str) and internal_host.strip():
-        return internal_host.strip()
-    host = getattr(args, "host", None) if args is not None else None
-    if isinstance(host, str) and host.strip():
-        return host.strip()
-    return "127.0.0.1"
+        bind_host = env_host
+    else:
+        run_mode = getattr(args, "run_mode", None) if args is not None else None
+        internal_host = getattr(args, "internal_bind_host", None) if args is not None else None
+        internal_host = internal_host.strip() if isinstance(internal_host, str) and internal_host.strip() else None
+        args_host = getattr(args, "host", None) if args is not None else None
+        args_host = args_host.strip() if isinstance(args_host, str) and args_host.strip() else None
+
+        if internal_host is not None and not (run_mode == "visual_only" and _is_loopback_host(internal_host)):
+            bind_host = internal_host
+        elif args_host is not None:
+            bind_host = args_host
+        else:
+            bind_host = "127.0.0.1"
+
+    advertise_host = get_hostname_ip() if bind_host in ("0.0.0.0", "::") else bind_host
+    return bind_host, advertise_host
+
+
+def resolve_visual_rpyc_bind_host(args: Any = None) -> str:
+    return resolve_visual_rpyc_endpoints(args)[0]
 
 
 def make_visual_rpyc_authenticator(args: Any = None):
@@ -79,7 +105,8 @@ def make_visual_rpyc_authenticator(args: Any = None):
             raise AuthenticationError(f"Visual RPyC authentication handshake failed: {type(exc).__name__}") from exc
         finally:
             sock.settimeout(prev_timeout)
-        return sock, token
+        # Never return raw token as RPyC credentials: ThreadedServer logs credentials!r at INFO.
+        return sock, "authenticated"
 
     return _authenticate
 

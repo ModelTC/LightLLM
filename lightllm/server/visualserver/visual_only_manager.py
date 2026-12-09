@@ -58,16 +58,14 @@ class VisualOnlyManager(rpyc.Service):
         t.start()
 
     async def register_to_config_server_loop(self, args: StartArgs):
-        if args.host in ["127.0.0.1", "localhost"]:
+        from .objs import resolve_visual_rpyc_endpoints
+
+        _, host_ip = resolve_visual_rpyc_endpoints(args)
+        if host_ip in ["127.0.0.1", "localhost", "::1"]:
             logger.error("remote visual server must specify host ip, can not be localhost or 127.0.0.1")
             # kill father process to trigger graceful exit, avoid orphan process
             os.kill(os.getppid(), signal.SIGTERM)
             sys.exit(-1)
-
-        if args.host in ["0.0.0.0"]:
-            host_ip = get_hostname_ip()
-        else:
-            host_ip = args.host
 
         ports = get_shm_port_args()
         from lightllm.server.httpserver.pd_loop import _ws_auth_connect_kwargs

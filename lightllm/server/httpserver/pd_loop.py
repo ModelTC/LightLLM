@@ -18,8 +18,9 @@ from lightllm.utils.net_utils import get_hostname_ip, format_host_port
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 from lightllm.utils.pd_wire_codec import (
-    _HMAC_HEADER_LEN,
+    PDWirePayloadTooLargeError,
     get_pd_control_auth_headers,
+    get_pd_wire_max_frame_bytes,
     pd_wire_dumps,
     pd_wire_loads,
     resolve_pd_control_auth_token,
@@ -117,7 +118,7 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                 uri,
                 # Compression runs on the event loop and stalls heartbeats for large prompts.
                 compression=None,
-                max_size=get_lightllm_websocket_max_message_size() + _HMAC_HEADER_LEN,
+                max_size=get_pd_wire_max_frame_bytes(),
                 write_limit=PD_WEBSOCKET_WRITE_LIMIT,
                 max_queue=(2048 * 1024, 2048 * 1023),  # 关键修改
                 # 下方应用层心跳已负责存活检测，禁用协议层 keepalive，避免繁忙连接被误断。
@@ -154,6 +155,19 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                     _up_tokens_to_pd_master(forwarding_queue, websocket, dp_index)
                 )
                 heartbeat_task = asyncio.create_task(_send_heartbeat_to_pd_master(websocket, dp_index=dp_index))
+
+                def _abort_ws_on_bg_failure(done_task: asyncio.Task) -> None:
+                    if done_task.cancelled():
+                        return
+                    exc = done_task.exception()
+                    if exc is not None:
+                        logger.error("PD background task failed; closing WebSocket to trigger reconnect: %s", exc)
+                        close_fn = getattr(websocket, "close", None)
+                        if callable(close_fn):
+                            asyncio.create_task(close_fn())
+
+                forwarding_tokens_task.add_done_callback(_abort_ws_on_bg_failure)
+                heartbeat_task.add_done_callback(_abort_ws_on_bg_failure)
 
                 group_req_id_to_event: Dict[int, asyncio.Event] = weakref.WeakValueDictionary()
                 decode_kv_ready_events: Dict[int, asyncio.Event] = weakref.WeakValueDictionary()
@@ -406,7 +420,15 @@ async def _up_tokens_to_pd_master(
 
 
 async def _send_token_packs(websocket: ClientConnection, handle_list: list, load_info: dict) -> None:
-    payload = pd_wire_dumps((ObjType.TOKEN_PACKS, handle_list, load_info))
+    try:
+        payload = pd_wire_dumps((ObjType.TOKEN_PACKS, handle_list, load_info))
+    except PDWirePayloadTooLargeError:
+        if len(handle_list) > 1:
+            midpoint = len(handle_list) // 2
+            await _send_token_packs(websocket=websocket, handle_list=handle_list[:midpoint], load_info=load_info)
+            await _send_token_packs(websocket=websocket, handle_list=handle_list[midpoint:], load_info=load_info)
+            return
+        raise
     if len(handle_list) > 1 and websocket_message_exceeds_limit(payload=payload):
         midpoint = len(handle_list) // 2
         await _send_token_packs(websocket=websocket, handle_list=handle_list[:midpoint], load_info=load_info)

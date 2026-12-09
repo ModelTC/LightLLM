@@ -1208,6 +1208,31 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def put_to_handle_queue(self, obj):
         await self.infos_queues.put(obj)
 
+    async def put_to_handle_queue_with_sender(self, obj, sender_pd_client, sender_websocket):
+        if "put_to_handle_queue" in self.__dict__:
+            await self.put_to_handle_queue(obj)
+            return
+        await self.infos_queues.put(_SignedPDQueueEnvelope(obj, sender_pd_client, sender_websocket))
+
+    @staticmethod
+    def _sender_owns_req(req_status: "ReqStatus", sender_pd_client, sender_websocket) -> bool:
+        if sender_pd_client is None and sender_websocket is None:
+            return True
+        if sender_websocket is not None:
+            if sender_websocket is req_status.p_websocket or sender_websocket is req_status.d_websocket:
+                return True
+            if req_status.p_websocket is None and req_status.p_node is not None and sender_pd_client is req_status.p_node:
+                return True
+            if req_status.d_websocket is None and req_status.d_node is not None and sender_pd_client is req_status.d_node:
+                return True
+            if req_status.p_websocket is not None or req_status.d_websocket is not None:
+                return False
+        if sender_pd_client is not None:
+            if req_status.p_node is None and req_status.d_node is None:
+                return True
+            return sender_pd_client is req_status.p_node or sender_pd_client is req_status.d_node
+        return True
+
     async def handle_loop(self):
         self.infos_queues = AsyncQueue()
         asyncio.create_task(self.timer_log())
@@ -1223,7 +1248,16 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             objs = await self.infos_queues.wait_to_get_all_data()
 
             try:
-                for obj in objs:
+                for raw_item in objs:
+                    if isinstance(raw_item, _SignedPDQueueEnvelope):
+                        obj = raw_item.obj
+                        sender_pd_client = raw_item.sender_pd_client
+                        sender_websocket = raw_item.sender_websocket
+                    else:
+                        obj = raw_item
+                        sender_pd_client = None
+                        sender_websocket = None
+
                     if obj[0] == ObjType.TOKEN_PACKS:
                         token_list = obj[1]
 
@@ -1232,6 +1266,13 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                                 group_req_id = convert_sub_id_to_group_id(sub_req_id)
                                 req_status = self.req_id_to_out_inf.get(group_req_id)
                                 if req_status is not None:
+                                    if not self._sender_owns_req(req_status, sender_pd_client, sender_websocket):
+                                        logger.warning(
+                                            "Dropping TOKEN_PACKS for group_req_id=%s from non-owner peer %s",
+                                            group_req_id,
+                                            getattr(sender_pd_client, "connection_key", None),
+                                        )
+                                        continue
                                     async with req_status.lock:
                                         req_status.out_token_info_list.append(
                                             (sub_req_id, text, metadata, finish_status)
@@ -1249,15 +1290,43 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             for group_req_id, items in grouped_tokens.items():
                                 req_status = self.req_id_to_out_inf.get(group_req_id)
                                 if req_status is not None:
+                                    if not self._sender_owns_req(req_status, sender_pd_client, sender_websocket):
+                                        logger.warning(
+                                            "Dropping grouped TOKEN_PACKS for group_req_id=%s from non-owner peer %s",
+                                            group_req_id,
+                                            getattr(sender_pd_client, "connection_key", None),
+                                        )
+                                        continue
                                     async with req_status.lock:
                                         req_status.out_token_info_list.extend(items)
                                         req_status.event.set()
                     elif obj[0] == ObjType.PD_PF_PREFILL_PROMPT_IDS:
-                        self.record_pf_prefill_prompt_ids(reported=obj[1])
+                        reported = obj[1]
+                        if sender_pd_client is not None or sender_websocket is not None:
+                            req_status = getattr(self, "req_id_to_out_inf", {}).get(
+                                getattr(reported, "group_request_id", None)
+                            )
+                            if req_status is not None and not self._sender_owns_req(
+                                req_status, sender_pd_client, sender_websocket
+                            ):
+                                logger.warning(
+                                    "Dropping PD_PF_PREFILL_PROMPT_IDS for group_req_id=%s from non-owner peer %s",
+                                    getattr(reported, "group_request_id", None),
+                                    getattr(sender_pd_client, "connection_key", None),
+                                )
+                                continue
+                        self.record_pf_prefill_prompt_ids(reported=reported)
                     elif obj[0] == ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS:
                         _, group_req_id, prompt_ids = obj
                         try:
                             req_status: ReqStatus = self.req_id_to_out_inf[group_req_id]
+                            if not self._sender_owns_req(req_status, sender_pd_client, sender_websocket):
+                                logger.warning(
+                                    "Dropping PD_UPLOAD_PREFILL_PROMPT_IDS for group_req_id=%s from non-owner peer %s",
+                                    group_req_id,
+                                    getattr(sender_pd_client, "connection_key", None),
+                                )
+                                continue
                             async with req_status.lock:
                                 req_status.prefill_prompt_ids_event.prompt_ids = prompt_ids
                                 req_status.prefill_prompt_ids_event.set()
@@ -1275,11 +1344,30 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             logger.error(
                                 f"PD_UPLOAD_GENERATE_ERROR fail find req status for group_req_id: {group_req_id}"
                             )
+                        elif not self._sender_owns_req(req_status, sender_pd_client, sender_websocket):
+                            logger.warning(
+                                "Dropping PD_UPLOAD_GENERATE_ERROR for group_req_id=%s from non-owner peer %s",
+                                group_req_id,
+                                getattr(sender_pd_client, "connection_key", None),
+                            )
                         else:
                             await req_status.set_error(error_info)
                     elif obj[0] == ObjType.PD_UPLOAD_KV_STATUS:
                         # 注册连接上的 KV 握手，唤醒正在等端点信息的请求。
-                        await self.update_req_status(obj[1])
+                        upkv_status = obj[1]
+                        if sender_pd_client is not None or sender_websocket is not None:
+                            group_req_id = convert_sub_id_to_group_id(upkv_status.group_request_id)
+                            req_status = getattr(self, "req_id_to_out_inf", {}).get(group_req_id)
+                            if req_status is not None and not self._sender_owns_req(
+                                req_status, sender_pd_client, sender_websocket
+                            ):
+                                logger.warning(
+                                    "Dropping PD_UPLOAD_KV_STATUS for group_req_id=%s from non-owner peer %s",
+                                    group_req_id,
+                                    getattr(sender_pd_client, "connection_key", None),
+                                )
+                                continue
+                        await self.update_req_status(upkv_status)
                     elif obj[0] == ObjType.PD_UPLOAD_SERVER_BUSY:
                         _, group_req_id, error_info = obj
                         logger.warning(
@@ -1288,6 +1376,12 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         req_status = self.req_id_to_out_inf.get(group_req_id)
                         if req_status is None:
                             logger.error(f"PD_UPLOAD_SERVER_BUSY fail find req status for group_req_id: {group_req_id}")
+                        elif not self._sender_owns_req(req_status, sender_pd_client, sender_websocket):
+                            logger.warning(
+                                "Dropping PD_UPLOAD_SERVER_BUSY for group_req_id=%s from non-owner peer %s",
+                                group_req_id,
+                                getattr(sender_pd_client, "connection_key", None),
+                            )
                         else:
                             await req_status.set_error(error_info, is_server_busy=True)
                     else:
@@ -1295,6 +1389,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             except BaseException as e:
                 logger.exception(str(e))
         return
+
+
+class _SignedPDQueueEnvelope:
+    __slots__ = ("obj", "sender_pd_client", "sender_websocket")
+
+    def __init__(self, obj, sender_pd_client, sender_websocket) -> None:
+        self.obj = obj
+        self.sender_pd_client = sender_pd_client
+        self.sender_websocket = sender_websocket
 
 
 class ReqStatus:

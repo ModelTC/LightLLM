@@ -34,6 +34,10 @@ class _DisallowedNestedPickleError(pickle.UnpicklingError):
     """Raised when a nested transport metadata blob attempts to reference a disallowed global/op."""
 
 
+class PDWirePayloadTooLargeError(ValueError):
+    """Raised when a serialized PD wire payload exceeds the configured wire byte limit."""
+
+
 def get_pd_wire_max_bytes() -> int:
     raw = os.getenv("LIGHTLLM_PD_WIRE_MAX_BYTES", "").strip()
     if raw:
@@ -44,6 +48,11 @@ def get_pd_wire_max_bytes() -> int:
         except ValueError:
             pass
     return get_lightllm_websocket_max_message_size()
+
+
+def get_pd_wire_max_frame_bytes() -> int:
+    """Maximum WebSocket binary frame size including the optional HMAC header."""
+    return get_pd_wire_max_bytes() + _HMAC_HEADER_LEN
 
 
 class _DecodeBudget:
@@ -158,7 +167,7 @@ def _safe_ctypes_unpickle(budget: _DecodeBudget, typ: Any, state: Any) -> Any:
                     f"Malformed SamplingParams.pd_kv_trans_params.data_len={data_len} (cap={cap})"
                 )
             if data_len > 0:
-                pd_wire_loads_decode_node_info(trans_obj.get())
+                _pd_wire_loads_decode_node_info_with_budget(trans_obj.get(), budget=budget)
     return obj
 
 
@@ -250,19 +259,37 @@ def _safe_numpy_frombuffer(budget: _DecodeBudget, buf: Any, dtype: Any, shape: A
     return np.frombuffer(buf, dtype=dt).reshape(shape, order=order).copy()
 
 
-def _is_safe_primitive_tree(obj: Any, *, depth: int = 0) -> bool:
-    if depth > 8:
-        return False
-    if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
-        return True
-    if isinstance(obj, dict):
-        return all(
-            isinstance(k, (str, int, bytes)) and _is_safe_primitive_tree(v, depth=depth + 1)
-            for k, v in obj.items()
-        )
-    if isinstance(obj, (list, tuple)):
-        return all(_is_safe_primitive_tree(v, depth=depth + 1) for v in obj)
-    return False
+_MAX_VALIDATION_VISITS = 65536
+
+
+def _is_safe_primitive_tree(obj: Any, *, max_depth: int = 8, max_visits: int = _MAX_VALIDATION_VISITS) -> bool:
+    stack = [(obj, 0)]
+    visited: set[int] = set()
+    visits = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            return False
+        if cur is None or isinstance(cur, (bool, int, float, str, bytes)):
+            continue
+        visits += 1
+        if visits > max_visits:
+            return False
+        obj_id = id(cur)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if not isinstance(k, (str, int, bytes)):
+                    return False
+                stack.append((v, depth + 1))
+        elif isinstance(cur, (list, tuple)):
+            for v in cur:
+                stack.append((v, depth + 1))
+        else:
+            return False
+    return True
 
 
 class _RestrictedTransportMetaUnpickler(pickle.Unpickler):
@@ -340,8 +367,8 @@ def _validate_nested_transport_blob(
             )
 
 
-def _validate_decode_node_info(info: Any) -> None:
-    max_bytes = get_pd_wire_max_bytes()
+def _validate_decode_node_info(info: Any, *, budget: Optional[_DecodeBudget] = None) -> None:
+    max_bytes = budget.max_bytes if budget is not None else get_pd_wire_max_bytes()
     if not (
         isinstance(info.decode_node_id, int)
         and isinstance(info.pd_master_node_id, int)
@@ -367,32 +394,46 @@ def _validate_decode_node_info(info: Any) -> None:
     )
 
 
-def _validate_nested_pd_objects(obj: Any, *, depth: int = 0) -> None:
-    if depth > 6 or obj is None or isinstance(obj, (bool, int, float, str, bytes)):
-        return
-    cls = type(obj)
-    mod_name = cls.__module__
-    cls_name = cls.__name__
-    if mod_name == "lightllm.server.pd_io_struct":
-        if cls_name == "PDDecodeNodeInfo":
-            _validate_decode_node_info(obj)
-            return
-        if cls_name == "PDUpKVStatus":
-            trans_params = getattr(obj, "pd_kv_trans_params", None)
-            if not isinstance(trans_params, bytes):
-                raise pickle.UnpicklingError("PDUpKVStatus.pd_kv_trans_params must be bytes")
-            max_bytes = get_pd_wire_max_bytes()
-            if len(trans_params) > max_bytes:
-                raise pickle.UnpicklingError("PDUpKVStatus.pd_kv_trans_params exceeds byte limit")
-            if trans_params:
-                pd_wire_loads_decode_node_info(trans_params)
-            return
-    if isinstance(obj, (tuple, list)):
-        for item in obj:
-            _validate_nested_pd_objects(item, depth=depth + 1)
-    elif isinstance(obj, dict):
-        for val in obj.values():
-            _validate_nested_pd_objects(val, depth=depth + 1)
+def _validate_nested_pd_objects(obj: Any, *, budget: Optional[_DecodeBudget] = None) -> None:
+    stack = [(obj, 0)]
+    visited: set[int] = set()
+    visits = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > 6 or cur is None or isinstance(cur, (bool, int, float, str, bytes)):
+            continue
+        visits += 1
+        if visits > _MAX_VALIDATION_VISITS:
+            raise pickle.UnpicklingError("PD wire object graph exceeds validation visit limit")
+        obj_id = id(cur)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+        cls = type(cur)
+        mod_name = cls.__module__
+        cls_name = cls.__name__
+        if mod_name == "lightllm.server.pd_io_struct":
+            if cls_name == "PDDecodeNodeInfo":
+                _validate_decode_node_info(cur, budget=budget)
+                continue
+            if cls_name == "PDUpKVStatus":
+                trans_params = getattr(cur, "pd_kv_trans_params", None)
+                if not isinstance(trans_params, bytes):
+                    raise pickle.UnpicklingError("PDUpKVStatus.pd_kv_trans_params must be bytes")
+                max_bytes = budget.max_bytes if budget is not None else get_pd_wire_max_bytes()
+                if len(trans_params) > max_bytes:
+                    raise pickle.UnpicklingError("PDUpKVStatus.pd_kv_trans_params exceeds byte limit")
+                if trans_params:
+                    _pd_wire_loads_decode_node_info_with_budget(trans_params, budget=budget)
+                continue
+        if isinstance(cur, (tuple, list)):
+            for item in cur:
+                if item is not None and not isinstance(item, (bool, int, float, str, bytes)):
+                    stack.append((item, depth + 1))
+        elif isinstance(cur, dict):
+            for val in cur.values():
+                if val is not None and not isinstance(val, (bool, int, float, str, bytes)):
+                    stack.append((val, depth + 1))
 
 
 class _RestrictedPDUnpickler(pickle.Unpickler):
@@ -434,9 +475,16 @@ class _RestrictedPDUnpickler(pickle.Unpickler):
         ),
     }
 
-    def __init__(self, file_obj: io.BytesIO, *, max_bytes: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        file_obj: io.BytesIO,
+        *,
+        max_bytes: Optional[int] = None,
+        budget: Optional[_DecodeBudget] = None,
+    ) -> None:
         super().__init__(file_obj)
-        budget = _DecodeBudget(get_pd_wire_max_bytes() if max_bytes is None else max_bytes)
+        if budget is None:
+            budget = _DecodeBudget(get_pd_wire_max_bytes() if max_bytes is None else max_bytes)
         self._budget = budget
         self._bytes_ctor = functools.partial(_safe_bytes_ctor, budget)
         self._ctypes_unpickle = functools.partial(_safe_ctypes_unpickle, budget)
@@ -596,7 +644,9 @@ def pd_wire_dumps(obj: Any, *, secret: Optional[str] = None) -> bytes:
     payload = pickle.dumps(obj)
     max_bytes = get_pd_wire_max_bytes()
     if len(payload) > max_bytes:
-        raise ValueError(f"PD wire payload size ({len(payload)} bytes) exceeds limit ({max_bytes} bytes)")
+        raise PDWirePayloadTooLargeError(
+            f"PD wire payload size ({len(payload)} bytes) exceeds limit ({max_bytes} bytes)"
+        )
     key = resolve_pd_wire_secret(secret)
     if key is None:
         return payload
@@ -636,26 +686,32 @@ def pd_wire_loads(
     if len(payload) > max_bytes:
         raise pickle.UnpicklingError(f"PD wire payload exceeds size limit ({max_bytes} bytes)")
 
-    obj = _RestrictedPDUnpickler(io.BytesIO(payload), max_bytes=max_bytes).load()
+    budget = _DecodeBudget(max_bytes)
+    obj = _RestrictedPDUnpickler(io.BytesIO(payload), budget=budget).load()
     if allowed_obj_types is not None:
         if not (isinstance(obj, tuple) and obj and obj[0] in allowed_obj_types):
             raise pickle.UnpicklingError("Unexpected message type on PD wire channel")
-    _validate_nested_pd_objects(obj)
+    _validate_nested_pd_objects(obj, budget=budget)
     return obj
 
 
-def pd_wire_loads_decode_node_info(data: bytes) -> Any:
-    """Safely deserialize PDDecodeNodeInfo bytes from internal KV transfer metadata."""
+def _pd_wire_loads_decode_node_info_with_budget(data: bytes, *, budget: Optional[_DecodeBudget] = None) -> Any:
     from lightllm.server.pd_io_struct import PDDecodeNodeInfo
 
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise pickle.UnpicklingError(f"PDDecodeNodeInfo payload must be bytes, got {type(data).__name__}")
     raw = bytes(data)
-    max_bytes = get_pd_wire_max_bytes()
-    if len(raw) > max_bytes:
-        raise pickle.UnpicklingError(f"PDDecodeNodeInfo payload exceeds size limit ({max_bytes} bytes)")
-    obj = _RestrictedPDUnpickler(io.BytesIO(raw), max_bytes=max_bytes).load()
+    active_budget = _DecodeBudget(get_pd_wire_max_bytes()) if budget is None else budget
+    if len(raw) > active_budget.max_bytes:
+        raise pickle.UnpicklingError(f"PDDecodeNodeInfo payload exceeds size limit ({active_budget.max_bytes} bytes)")
+    active_budget.charge(len(raw))
+    obj = _RestrictedPDUnpickler(io.BytesIO(raw), budget=active_budget).load()
     if not isinstance(obj, PDDecodeNodeInfo):
         raise pickle.UnpicklingError(f"Expected PDDecodeNodeInfo, got {type(obj).__name__}")
-    _validate_decode_node_info(obj)
+    _validate_decode_node_info(obj, budget=active_budget)
     return obj
+
+
+def pd_wire_loads_decode_node_info(data: bytes) -> Any:
+    """Safely deserialize PDDecodeNodeInfo bytes from internal KV transfer metadata."""
+    return _pd_wire_loads_decode_node_info_with_budget(data)

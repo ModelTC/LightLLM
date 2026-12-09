@@ -12,6 +12,7 @@ from fastapi import Request
 from lightllm.server.embed_cache.utils import read_shm, get_shm_name_data
 from lightllm.utils.error_utils import ClientDisconnected
 from lightllm.utils.multimodal_utils import (
+    SafeMultimodalError,
     fetch_resource,
     get_lightllm_multimodal_max_bytes,
     get_lightllm_multimodal_max_concurrent_fetches,
@@ -59,10 +60,13 @@ class _RequestByteBudget:
         self.limit_bytes = limit_bytes
         self.used_bytes = 0
 
+    def remaining(self) -> int:
+        return max(0, self.limit_bytes - self.used_bytes)
+
     def consume(self, nbytes: int) -> None:
         self.used_bytes += nbytes
         if self.used_bytes > self.limit_bytes:
-            raise ValueError(
+            raise SafeMultimodalError(
                 f"Total multimodal payload exceeds request limit ({self.limit_bytes} bytes)"
             )
 
@@ -101,25 +105,31 @@ class AudioItem:
             elif self._type == "base64":
                 max_bytes = get_lightllm_multimodal_max_bytes()
                 if isinstance(self._data, str) and len(self._data) > ((max_bytes + 2) // 3) * 4 + 16:
-                    raise ValueError(f"audio payload exceeds max size limit ({max_bytes} bytes)")
+                    raise SafeMultimodalError(f"audio payload exceeds max size limit ({max_bytes} bytes)")
                 audio_data = base64.b64decode(self._data)
                 if len(audio_data) > max_bytes:
-                    raise ValueError(f"audio payload exceeds max size limit ({max_bytes} bytes)")
+                    raise SafeMultimodalError(f"audio payload exceeds max size limit ({max_bytes} bytes)")
             else:
-                raise ValueError(f"cannot read audio which type is {self._type}!")
+                raise SafeMultimodalError(f"cannot read audio which type is {self._type}!")
 
             if byte_budget is not None:
                 byte_budget.consume(len(audio_data))
 
-            # Cap decoded audio length to prevent small compressed audio files from expanding unboundedly.
+            # Cap decoded audio length both by max duration and remaining request byte budget
+            # BEFORE decoding/copying float32 PCM bytes.
             max_audio_seconds = _get_max_audio_seconds()
+            decode_duration_cap = max_audio_seconds
+            if byte_budget is not None:
+                max_pcm_bytes = byte_budget.remaining() + len(audio_data)
+                budget_seconds = max_pcm_bytes / (16000.0 * 4.0)
+                decode_duration_cap = min(decode_duration_cap, budget_seconds)
             audio_values, _ = await asyncio.to_thread(
-                librosa.load, BytesIO(audio_data), sr=16000, duration=max_audio_seconds + 0.1
+                librosa.load, BytesIO(audio_data), sr=16000, duration=decode_duration_cap + 0.1
             )
             audio_values = np.asarray(audio_values, dtype=np.float32)
             max_audio_samples = int(max_audio_seconds * 16000)
             if audio_values.shape[0] > max_audio_samples:
-                raise ValueError(f"audio duration exceeds max limit ({max_audio_seconds:.1f}s)")
+                raise SafeMultimodalError(f"audio duration exceeds max limit ({max_audio_seconds:.1f}s)")
 
             from lightllm.models.whisper.defaults import MIN_AUDIO_LEN
 
@@ -129,13 +139,12 @@ class AudioItem:
                 )
                 logger.warning(f"audio length is too short, pad to {MIN_AUDIO_LEN}")
 
-            self.audio_length = int(audio_values.shape[0])
-            pcm_bytes = audio_values.tobytes()
             if byte_budget is not None:
-                pcm_delta = len(pcm_bytes) - len(audio_data)
+                pcm_delta = int(audio_values.nbytes) - len(audio_data)
                 if pcm_delta > 0:
                     byte_budget.consume(pcm_delta)
-            self._preload_data = pcm_bytes
+            self.audio_length = int(audio_values.shape[0])
+            self._preload_data = audio_values.tobytes()
             return
 
         except ClientDisconnected as e:
@@ -221,10 +230,10 @@ class ImageItem:
             elif self._type == "base64":
                 max_bytes = get_lightllm_multimodal_max_bytes()
                 if isinstance(self._data, str) and len(self._data) > ((max_bytes + 2) // 3) * 4 + 16:
-                    raise ValueError(f"image payload exceeds max size limit ({max_bytes} bytes)")
+                    raise SafeMultimodalError(f"image payload exceeds max size limit ({max_bytes} bytes)")
                 img_data = base64.b64decode(self._data)
                 if len(img_data) > max_bytes:
-                    raise ValueError(f"image payload exceeds max size limit ({max_bytes} bytes)")
+                    raise SafeMultimodalError(f"image payload exceeds max size limit ({max_bytes} bytes)")
             elif self._type == "image_size":
                 # image_size 代表直接传入图片的 width，height，主要是用于一些场景
                 # 的 token 计数判断, 所以只需要图片长宽信息，不需要具体图片的内容信息
@@ -241,7 +250,7 @@ class ImageItem:
                         )
                 return
             else:
-                raise ValueError(f"cannot read image which type is {self._type}!")
+                raise SafeMultimodalError(f"cannot read image which type is {self._type}!")
 
             if byte_budget is not None:
                 byte_budget.consume(len(img_data))
@@ -401,7 +410,9 @@ def _verify_image_bytes(img_data: bytes, max_decode_pixels: Optional[int] = None
     with Image.open(BytesIO(img_data)) as image:
         w, h = image.size
         if w * h > pixel_limit:
-            raise ValueError(f"image dimensions {w}x{h} ({w * h} pixels) exceed max decode limit ({pixel_limit})")
+            raise SafeMultimodalError(
+                f"image dimensions {w}x{h} ({w * h} pixels) exceed max decode limit ({pixel_limit})"
+            )
         image.load()
     return w, h
 

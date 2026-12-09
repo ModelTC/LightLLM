@@ -196,9 +196,10 @@ class PromptCacheTree:
         # only on nodes that are currently speculatively reserved (zero memory overhead on committed nodes).
         self._node_inflight: Dict[_PromptCacheNode, Dict[float, int]] = {}
         self._active_reserve_tokens: set[float] = set()
-        # O(1)-detached obsolete trie roots reclaimed incrementally in drain_eviction()
-        # so disconnecting the last owner never blocks the lock with a full tree traversal.
+        # O(1)-detached obsolete trie roots and old index containers reclaimed incrementally
+        # in drain_eviction() so disconnecting the last owner never blocks the lock.
         self._detached_dispose_stack: list[_PromptCacheNode] = []
+        self._detached_containers: list = []
 
     def _get_or_alloc_owner_idx(self, prefill_node: str) -> int:
         idx = self._owner_to_bit.get(prefill_node)
@@ -229,6 +230,8 @@ class PromptCacheTree:
             # via drain_eviction() so disconnect never blocks the tree lock on a full walk.
             if not self._owner_to_bit and self._node_count > 0:
                 old_root = self.root
+                old_lru = self._leaf_lru
+                old_inflight = self._node_inflight
                 self.root = _PromptCacheNode()
                 self._node_count = 0
                 self._pending_evict_target = None
@@ -238,6 +241,10 @@ class PromptCacheTree:
                 self._stale_owner_mask = 0
                 self._node_inflight = {}
                 self._active_reserve_tokens = set()
+                if old_lru:
+                    self._detached_containers.append(old_lru)
+                if old_inflight:
+                    self._detached_containers.append(old_inflight)
                 self._detached_dispose_stack.append(old_root)
                 return True
             return True
@@ -634,7 +641,8 @@ class PromptCacheTree:
                 owner_idx_mask = _OWNER_IDX_MASK
                 prev_node = None
                 prev_is_spec = False
-                prev_committed_mask = 0
+                prev_committed_state = -1
+                fast_run = False
                 for edge in tokens:
                     try:
                         node = node.children[edge]
@@ -642,11 +650,14 @@ class PromptCacheTree:
                         break
                     matched += 1
                     state = node.owner_state
-                    eff_mask = state >> owner_mask_shift
-                    if eff_mask == prev_committed_mask and eff_mask:
-                        prev_node = node
-                        prev_matched = matched
+                    if state == prev_committed_state:
                         continue
+                    if fast_run:
+                        prev_node = node.parent
+                        prev_matched = matched - 1
+                        fast_run = False
+                        prev_committed_state = -1
+                    eff_mask = state >> owner_mask_shift
                     if eff_mask != 0:
                         if eff_mask != prev_mask:
                             if prev_mask != 0:
@@ -662,7 +673,8 @@ class PromptCacheTree:
                         prev_node = node
                         prev_matched = matched
                         prev_is_spec = False
-                        prev_committed_mask = eff_mask
+                        prev_committed_state = state
+                        fast_run = True
                     elif state != 0:
                         ts = node.last_insert_time
                         if ts is None or ts >= 0.0:
@@ -681,7 +693,6 @@ class PromptCacheTree:
                             prev_node = node
                             prev_matched = matched
                             prev_is_spec = False
-                            prev_committed_mask = 0
                         elif -ts >= now:
                             eff_mask = 1 << ((state & owner_idx_mask) - 1)
                             if eff_mask != prev_mask:
@@ -698,7 +709,9 @@ class PromptCacheTree:
                             prev_node = node
                             prev_matched = matched
                             prev_is_spec = True
-                            prev_committed_mask = 0
+                if fast_run:
+                    prev_node = node
+                    prev_matched = matched
                 if prev_node is not None:
                     best_node = prev_node
                     best_matched = prev_matched
@@ -828,11 +841,17 @@ class PromptCacheTree:
             return removed
 
     def _drain_detached_roots_locked(self, max_nodes: Optional[int]) -> int:
-        """Incrementally break parent/children cycles on detached roots with strict O(max_nodes) work."""
-        stack = self._detached_dispose_stack
-        if not stack:
-            return 0
+        """Incrementally dispose detached index containers and break cycles with strict O(max_nodes) work."""
         disposed = 0
+        containers = self._detached_containers
+        while containers and (max_nodes is None or disposed < max_nodes):
+            cont = containers[-1]
+            if cont:
+                cont.popitem()
+                disposed += 1
+            else:
+                containers.pop()
+        stack = self._detached_dispose_stack
         while stack and (max_nodes is None or disposed < max_nodes):
             cur = stack[-1]
             children = cur.children
@@ -853,6 +872,7 @@ class PromptCacheTree:
             self._pending_evict_target is not None
             or self._node_count > self.max_node_count
             or bool(self._detached_dispose_stack)
+            or bool(self._detached_containers)
         )
 
     def drain_eviction(self, max_nodes: int = 64) -> int:

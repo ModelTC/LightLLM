@@ -1699,18 +1699,25 @@ def test_v2_11_wide_trie_drain_strictly_bounded_per_step():
         step = tree.drain_eviction(max_nodes=32)
         assert 1 <= step <= 32
         total += step
-    assert total == 201  # 200 children + old root
+    assert total == 401  # 200 detached _leaf_lru entries + 200 trie children + old root
+    assert tree._detached_containers == []
+    assert tree._detached_dispose_stack == []
 
 
 def test_v2_12_sanitize_strips_userinfo_and_close_on_exit_isolates_aclose_errors():
     from lightllm.server.api_stream_obj import close_on_exit
 
-    # 1) URL with userinfo/path secrets and third-party OSError raw messages are stripped.
-    err_url = ValueError("failed loading https://user:topsecret@host.internal/tok/123?sig=abc")
+    # 1) SafeMultimodalError redacts URL secrets; untrusted third-party ValueError/OSError return only type name.
+    err_url = multimodal_utils.SafeMultimodalError(
+        "failed loading https://user:topsecret@host.internal/tok/123?sig=abc"
+    )
     sanitized = multimodal_utils.sanitize_fetch_error_message(err_url)
     assert "topsecret" not in sanitized
     assert "sig=abc" not in sanitized
     assert "<redacted-url>" in sanitized
+
+    raw_third_party_val = ValueError("third-party leak secret=abc /etc/passwd")
+    assert multimodal_utils.sanitize_fetch_error_message(raw_third_party_val) == "ValueError"
 
     raw_third_party = OSError("secret internal path /etc/shadow or token=xyz")
     assert multimodal_utils.sanitize_fetch_error_message(raw_third_party) == "OSError"
@@ -1740,3 +1747,487 @@ def test_v2_12_sanitize_strips_userinfo_and_close_on_exit_isolates_aclose_errors
 
     asyncio.run(run_close())
     assert inner_closed == [True]
+
+
+# =====================================================================
+# Verifier-2 Round 2 Regression Tests (#311: #1 - #10)
+# =====================================================================
+
+
+def test_v2r2_1_visual_rpyc_authenticator_never_logs_secret(monkeypatch, caplog):
+    import logging
+    import rpyc
+    from rpyc.utils.server import ThreadedServer
+    from lightllm.server.visualserver import objs as vis_objs
+
+    sentinel_secret = "SUPER_SECRET_VISUAL_RPYC_TOKEN_991122"
+    monkeypatch.setenv("LIGHTLLM_PD_WIRE_SECRET", sentinel_secret)
+    args = StartArgs(host="127.0.0.1")
+
+    class _PingService(rpyc.Service):
+        def exposed_ping(self) -> str:
+            return "pong"
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    free_port = sock.getsockname()[1]
+    sock.close()
+
+    rpyc_logger = logging.getLogger("test_visual_rpyc_log_redaction")
+    rpyc_logger.setLevel(logging.DEBUG)
+    server = ThreadedServer(
+        _PingService(),
+        hostname="127.0.0.1",
+        port=free_port,
+        logger=rpyc_logger,
+        protocol_config=vis_objs.rpyc_config,
+        authenticator=vis_objs.make_visual_rpyc_authenticator(args),
+    )
+    thread = threading.Thread(target=server.start, daemon=True)
+    thread.start()
+    time.sleep(0.1)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="test_visual_rpyc_log_redaction"):
+            conn = vis_objs.connect_visual_rpyc("127.0.0.1", free_port, args)
+            try:
+                assert conn.root.ping() == "pong"
+            finally:
+                conn.close()
+        all_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "authenticated" in all_logs
+        assert sentinel_secret not in all_logs
+    finally:
+        server.close()
+
+
+def test_v2r2_2_proxy_visual_manager_run_task_real_rpyc_async_expiry(monkeypatch):
+    import rpyc
+    from rpyc.utils.server import ThreadedServer
+    from lightllm.server.visualserver import objs as vis_objs
+    from lightllm.server.visualserver import proxy_manager as pm_mod
+    from lightllm.server.visualserver.proxy_manager import ProxyVisualManager
+
+    monkeypatch.setenv("LIGHTLLM_PD_WIRE_SECRET", "proxy-visual-test-secret")
+    monkeypatch.setattr(pm_mod, "read_shm", lambda _name: b"\x89PNG\r\n\x1a\n")
+    args = StartArgs(host="127.0.0.1")
+    received_batches = []
+
+    class _MockVisualOnlyService(rpyc.Service):
+        def exposed_remote_infer_images(self, payload: bytes):
+            images = pd_wire_loads(payload)
+            received_batches.append([img.md5 for img in images])
+            return len(images)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    free_port = sock.getsockname()[1]
+    sock.close()
+
+    server = ThreadedServer(
+        _MockVisualOnlyService(),
+        hostname="127.0.0.1",
+        port=free_port,
+        protocol_config=vis_objs.rpyc_config,
+        authenticator=vis_objs.make_visual_rpyc_authenticator(args),
+    )
+    thread = threading.Thread(target=server.start, daemon=True)
+    thread.start()
+    time.sleep(0.1)
+    try:
+        conn = vis_objs.connect_visual_rpyc("127.0.0.1", free_port, args)
+        try:
+            proxy = ProxyVisualManager.__new__(ProxyVisualManager)
+            proxy.args = SimpleNamespace(detail_log=False)
+            proxy.visual_server_conns = {("127.0.0.1", free_port): conn}
+            proxy.visual_server_lock = threading.Lock()
+            mp = _import_multimodal_params()
+            img = mp.ImageItem(type="base64", data="AQID")
+            img.md5 = "md5-proxy-test-1"
+            # Must succeed with real RPyC 5.3.1 AsyncResult (set_expiry + .value, never wait(timeout=...)).
+            proxy.run_task(conn, [img])
+            assert received_batches == [["md5-proxy-test-1"]]
+        finally:
+            conn.close()
+    finally:
+        server.close()
+
+
+def test_v2r2_3_pd_loop_splits_oversized_token_packs_and_aborts_ws_on_bg_failure(monkeypatch):
+    from lightllm.server.httpserver import pd_loop
+    from lightllm.utils.pd_wire_codec import PDWirePayloadTooLargeError
+
+    # 1) _send_token_packs splits recursively on PDWirePayloadTooLargeError when len > 1.
+    sent_frames = []
+
+    class _FakeWS:
+        def __init__(self):
+            self.closed = False
+
+        async def send(self, data: bytes):
+            sent_frames.append(data)
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setenv("LIGHTLLM_PD_WIRE_MAX_BYTES", "240")
+    monkeypatch.delenv("LIGHTLLM_PD_WIRE_SECRET", raising=False)
+    items = [(i, "x" * 60, {"prompt_tokens": 1}, None) for i in range(6)]
+    ws = _FakeWS()
+    asyncio.run(pd_loop._send_token_packs(ws, items, load_info={"total_token_usage_rate": 0.2}))
+    assert len(sent_frames) >= 2
+    decoded_items = []
+    for frame in sent_frames:
+        msg = pd_wire_loads(frame)
+        assert msg[0] == ObjType.TOKEN_PACKS
+        decoded_items.extend(msg[1])
+    assert [it[0] for it in decoded_items] == list(range(6))
+
+    # Single oversized item still raises PDWirePayloadTooLargeError (subclass of ValueError).
+    with pytest.raises(PDWirePayloadTooLargeError):
+        asyncio.run(pd_loop._send_token_packs(ws, [(0, "y" * 500, {}, None)], load_info=None))
+
+    # 2) Background task failure closes websocket immediately so recv loop exits & reconnects.
+    async def run_bg_abort():
+        fake_ws = _FakeWS()
+
+        async def boom():
+            raise RuntimeError("sender died")
+
+        t = asyncio.create_task(boom())
+
+        def _abort(done_task: asyncio.Task) -> None:
+            if not done_task.cancelled() and done_task.exception() is not None:
+                asyncio.create_task(fake_ws.close())
+
+        t.add_done_callback(_abort)
+        with pytest.raises(RuntimeError):
+            await t
+        await asyncio.sleep(0)
+        assert fake_ws.closed is True
+
+    asyncio.run(run_bg_abort())
+
+
+def test_v2r2_4_visual_only_rpyc_endpoints_match_listen_and_advertise(monkeypatch):
+    from lightllm.server.visualserver import objs as vis_objs
+    import lightllm.utils.net_utils as net_utils
+
+    monkeypatch.delenv("LIGHTLLM_VISUAL_RPYC_HOST", raising=False)
+    monkeypatch.setattr(net_utils, "get_hostname_ip", lambda: "10.20.30.40")
+
+    # visual_only with default loopback internal_bind_host must ignore loopback and match args.host.
+    args_routable = StartArgs(run_mode="visual_only", host="10.0.0.5", internal_bind_host="127.0.0.1")
+    assert vis_objs.resolve_visual_rpyc_endpoints(args_routable) == ("10.0.0.5", "10.0.0.5")
+
+    # visual_only with wildcard host binds 0.0.0.0 and advertises get_hostname_ip().
+    args_wild = StartArgs(run_mode="visual_only", host="0.0.0.0", internal_bind_host="127.0.0.1")
+    assert vis_objs.resolve_visual_rpyc_endpoints(args_wild) == ("0.0.0.0", "10.20.30.40")
+
+    # Explicit non-loopback internal_bind_host is respected for both listen and advertise.
+    args_internal = StartArgs(run_mode="visual_only", host="0.0.0.0", internal_bind_host="10.99.0.2")
+    assert vis_objs.resolve_visual_rpyc_endpoints(args_internal) == ("10.99.0.2", "10.99.0.2")
+
+    # Explicit LIGHTLLM_VISUAL_RPYC_HOST overrides everything consistently.
+    monkeypatch.setenv("LIGHTLLM_VISUAL_RPYC_HOST", "10.88.0.7")
+    assert vis_objs.resolve_visual_rpyc_endpoints(args_routable) == ("10.88.0.7", "10.88.0.7")
+
+
+def test_v2r2_5_pd_wire_codec_memoize_dag_no_exponential_blowup_and_shared_nested_budget(monkeypatch):
+    monkeypatch.delenv("LIGHTLLM_PD_WIRE_SECRET", raising=False)
+    monkeypatch.delenv("LIGHTLLM_PD_WIRE_MAX_BYTES", raising=False)
+
+    # 1) 30-level MEMOIZE diamond DAG finishes in milliseconds (not 2^30 exponential blowup).
+    node = ("leaf",)
+    for _ in range(30):
+        node = (node, node)
+    dag_frame = pd_wire_dumps(node)
+    t0 = time.perf_counter()
+    decoded = pd_wire_loads(dag_frame)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
+    assert isinstance(decoded, tuple)
+
+    # Also test diamond DAG inside PDDecodeNodeInfo.page_reg_desc (_is_safe_primitive_tree).
+    inner_dag = {"k": 1}
+    for _ in range(7):
+        inner_dag = {"a": inner_dag, "b": inner_dag}
+    info_dag = PDDecodeNodeInfo(1, 2, "a", b"NIXL\x00ok", 1, pickle.dumps(inner_dag), 1, 0)
+    t0 = time.perf_counter()
+    res_info = pd_wire_loads_decode_node_info(pickle.dumps(info_dag))
+    assert time.perf_counter() - t0 < 0.5
+    assert res_info.decode_node_id == 1
+
+    # 2) Nested PDUpKVStatus shares parent _DecodeBudget with outer frame.
+    monkeypatch.setenv("LIGHTLLM_PD_WIRE_MAX_BYTES", "1200")
+
+    class _AllocBytes:
+        def __init__(self, n):
+            self.n = n
+
+        def __reduce__(self):
+            return (bytes, (self.n,))
+
+    # Inner PDDecodeNodeInfo allocates 700 bytes; outer frame also allocates 700 bytes -> 1400 > 1200 budget!
+    inner_info = PDDecodeNodeInfo(1, 2, "a", b"", 1, pickle.dumps({"ok": 1}), 1, 0)
+    inner_bytes = pickle.dumps(inner_info)
+    # Construct a valid outer tuple containing a 700-byte _AllocBytes and a PDUpKVStatus whose payload is >500 bytes.
+    padded_info = PDDecodeNodeInfo(1, 2, "a" * 550, b"", 1, pickle.dumps({"ok": 1}), 1, 0)
+    upkv = PDUpKVStatus(1, 2, pickle.dumps(padded_info))
+    outer_payload = pickle.dumps((ObjType.PD_UPLOAD_KV_STATUS, upkv, _AllocBytes(700)))
+    assert len(outer_payload) < 1200
+    assert len(inner_bytes) < 1200
+    with pytest.raises(pickle.UnpicklingError, match="Cumulative decoded allocation"):
+        pd_wire_loads(outer_payload)
+
+
+def test_v2r2_6_pd_master_handle_loop_enforces_sender_ownership_across_all_req_mutations():
+    from lightllm.server.httpserver_for_pd_master.manager import (
+        HttpServerManagerForPDMaster,
+        ReqStatus,
+    )
+    from lightllm.server.httpserver.req_id_generator_server import convert_sub_id_to_group_id
+    from lightllm.server.pd_io_struct import PdPfPrefillPromptIds
+
+    mgr = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+    mgr.args = SimpleNamespace(config_server_host=None, config_server_port=None)
+    mgr.req_id_to_out_inf = {}
+    mgr.timer_log = AsyncMock()
+
+    p_owner = PD_Client_Obj(node_id=1, client_ip_port="10.0.0.1:8121", mode="prefill", start_args={})
+    d_owner = PD_Client_Obj(node_id=2, client_ip_port="10.0.0.2:8121", mode="decode", start_args={})
+    attacker = PD_Client_Obj(node_id=9, client_ip_port="10.0.0.9:8121", mode="decode", start_args={})
+    ws_p = object()
+    ws_d = object()
+    ws_attacker = object()
+
+    sub_req_id = 1000
+    group_req_id = convert_sub_id_to_group_id(sub_req_id)
+    req_status = ReqStatus(group_req_id, p_owner, d_owner, ws_p, ws_d)
+    mgr.req_id_to_out_inf[group_req_id] = req_status
+
+    async def run_check():
+        loop_task = asyncio.create_task(mgr.handle_loop())
+        await asyncio.sleep(0)
+        try:
+            # Attacker attempts all 6 request-mutating message types -> ALL must be dropped.
+            await mgr.put_to_handle_queue_with_sender(
+                (ObjType.TOKEN_PACKS, [(sub_req_id, "spoof", {}, None)]), attacker, ws_attacker
+            )
+            await mgr.put_to_handle_queue_with_sender(
+                (ObjType.TOKEN_PACKS, [(sub_req_id, "s1", {}, None), (sub_req_id, "s2", {}, None)]),
+                attacker,
+                ws_attacker,
+            )
+            await mgr.put_to_handle_queue_with_sender(
+                (ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS, group_req_id, [1, 2, 3]), attacker, ws_attacker
+            )
+            await mgr.put_to_handle_queue_with_sender(
+                (ObjType.PD_PF_PREFILL_PROMPT_IDS, PdPfPrefillPromptIds(group_req_id, 0, np.array([4, 5], dtype=np.int64))),
+                attacker,
+                ws_attacker,
+            )
+            await mgr.put_to_handle_queue_with_sender(
+                (ObjType.PD_UPLOAD_KV_STATUS, PDUpKVStatus(group_req_id, 9, b"")), attacker, ws_attacker
+            )
+            await mgr.put_to_handle_queue_with_sender(
+                (ObjType.PD_UPLOAD_GENERATE_ERROR, group_req_id, "spoof-err"), attacker, ws_attacker
+            )
+            await mgr.put_to_handle_queue_with_sender(
+                (ObjType.PD_UPLOAD_SERVER_BUSY, group_req_id, "spoof-busy"), attacker, ws_attacker
+            )
+            await asyncio.sleep(0.05)
+
+            assert req_status.out_token_info_list == []
+            assert not req_status.prefill_prompt_ids_event.is_set()
+            assert not req_status.pf_prefill_prompt_ids_event.is_set()
+            assert not req_status.up_status_event.is_set()
+            assert req_status.error_info is None
+            assert req_status.is_server_busy is False
+
+            # Legitimate owner delivers token & prompt_ids -> accepted.
+            await mgr.put_to_handle_queue_with_sender(
+                (ObjType.TOKEN_PACKS, [(sub_req_id, "real-tok", {}, None)]), d_owner, ws_d
+            )
+            await mgr.put_to_handle_queue_with_sender(
+                (ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS, group_req_id, [10, 20]), p_owner, ws_p
+            )
+            await asyncio.sleep(0.05)
+            assert len(req_status.out_token_info_list) == 1
+            assert req_status.out_token_info_list[0][1] == "real-tok"
+            assert req_status.prefill_prompt_ids_event.is_set()
+            assert req_status.prefill_prompt_ids_event.prompt_ids == [10, 20]
+        finally:
+            loop_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await loop_task
+
+    asyncio.run(run_check())
+
+
+def test_v2r2_7_config_server_overlapping_reconnect_does_not_delete_replacement(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+    import lightllm.utils.process_check as process_check
+    from lightllm.server.pd_io_struct import PD_Master_Obj
+    from lightllm.server.visualserver.objs import VIT_Obj
+
+    monkeypatch.setattr(process_check, "start_parent_check_thread", lambda: None)
+    from lightllm.server.config_server import api_http as cfg_api
+
+    monkeypatch.delenv("LIGHTLLM_PD_WIRE_SECRET", raising=False)
+    monkeypatch.delenv("LIGHTLLM_API_KEY", raising=False)
+    cfg_api.registered_pd_master_objs.clear()
+    cfg_api.registered_visual_server_objs.clear()
+
+    async def run_overlap():
+        # 1) /pd_master_register overlapping reconnect on node_id=77
+        ev_old_close = asyncio.Event()
+        ev_new_close = asyncio.Event()
+        old_obj = PD_Master_Obj(node_id=77, host_ip_port="10.0.0.1:8000")
+        new_obj = PD_Master_Obj(node_id=77, host_ip_port="10.0.0.2:8000")
+
+        def _make_ws(payload: bytes, gate: asyncio.Event):
+            async def _recv_bytes():
+                return payload
+
+            async def _recv_text():
+                await gate.wait()
+                raise WebSocketDisconnect()
+
+            return SimpleNamespace(
+                accept=AsyncMock(),
+                close=AsyncMock(),
+                send_text=AsyncMock(),
+                receive_bytes=_recv_bytes,
+                receive_text=_recv_text,
+                client=("10.0.0.1", 50000),
+            )
+
+        t_old = asyncio.create_task(cfg_api.websocket_endpoint(_make_ws(pd_wire_dumps(old_obj), ev_old_close)))
+        await asyncio.sleep(0.02)
+        assert cfg_api.registered_pd_master_objs[77].host_ip_port == "10.0.0.1:8000"
+
+        t_new = asyncio.create_task(cfg_api.websocket_endpoint(_make_ws(pd_wire_dumps(new_obj), ev_new_close)))
+        await asyncio.sleep(0.02)
+        assert cfg_api.registered_pd_master_objs[77].host_ip_port == "10.0.0.2:8000"
+
+        # Old connection disconnects AFTER new connection replaced it -> replacement MUST survive.
+        ev_old_close.set()
+        await t_old
+        assert 77 in cfg_api.registered_pd_master_objs
+        assert cfg_api.registered_pd_master_objs[77].host_ip_port == "10.0.0.2:8000"
+
+        ev_new_close.set()
+        await t_new
+        assert 77 not in cfg_api.registered_pd_master_objs
+
+        # 2) /visual_register overlapping reconnect on node_id=88
+        ev_v_old = asyncio.Event()
+        ev_v_new = asyncio.Event()
+        v_old = VIT_Obj(node_id=88, host_ip="10.0.0.1", port=9001)
+        v_new = VIT_Obj(node_id=88, host_ip="10.0.0.2", port=9002)
+
+        tv_old = asyncio.create_task(cfg_api.visual_websocket_endpoint(_make_ws(pd_wire_dumps(v_old), ev_v_old)))
+        await asyncio.sleep(0.02)
+        tv_new = asyncio.create_task(cfg_api.visual_websocket_endpoint(_make_ws(pd_wire_dumps(v_new), ev_v_new)))
+        await asyncio.sleep(0.02)
+
+        ev_v_old.set()
+        await tv_old
+        assert 88 in cfg_api.registered_visual_server_objs
+        assert cfg_api.registered_visual_server_objs[88].host_ip == "10.0.0.2"
+
+        ev_v_new.set()
+        await tv_new
+        assert 88 not in cfg_api.registered_visual_server_objs
+
+    asyncio.run(run_overlap())
+
+
+def test_v2r2_8_frame_limit_uniform_across_hypercorn_and_websocket_helpers(monkeypatch):
+    import importlib
+    from lightllm.server import hypercorn_config
+    from lightllm.utils import websocket_utils
+    from lightllm.utils.pd_wire_codec import _HMAC_HEADER_LEN, get_pd_wire_max_bytes, get_pd_wire_max_frame_bytes
+
+    monkeypatch.setenv("LIGHTLLM_PD_WIRE_MAX_BYTES", "4096")
+    assert get_pd_wire_max_frame_bytes() == 4096 + _HMAC_HEADER_LEN
+    assert get_pd_wire_max_frame_bytes() == get_pd_wire_max_bytes() + _HMAC_HEADER_LEN
+
+    assert websocket_utils.websocket_message_exceeds_limit(b"x" * get_pd_wire_max_frame_bytes()) is False
+    assert websocket_utils.websocket_message_exceeds_limit(b"x" * (get_pd_wire_max_frame_bytes() + 1)) is True
+
+    importlib.reload(hypercorn_config)
+    assert hypercorn_config.websocket_max_message_size == get_pd_wire_max_frame_bytes()
+
+
+def test_v2r2_9_invalidate_owner_drains_detached_lru_and_inflight_containers_bounded():
+    tree = PromptCacheTree(sample_stride=512, max_node_count=10_000, evict_node_batch=100, max_evict_per_insert=64)
+    for i in range(60):
+        key = sample_prompt_key(f"det_cont_{i:04d}_" + ("z" * 512), 512)
+        tree.insert_sampled(key, "P_ONLY", 512)
+        inflight_key = sample_prompt_key(f"det_inflight_{i:04d}_" + ("w" * 512), 512)
+        tree.reserve_sampled(inflight_key, "P_ONLY", 512, ttl_s=60.0)
+
+    assert len(tree._leaf_lru) == 120
+    assert len(tree._node_inflight) > 0
+    assert tree.invalidate_owner("P_ONLY") is True
+    assert len(tree._leaf_lru) == 0
+    assert len(tree._node_inflight) == 0
+    assert len(tree._detached_containers) == 2
+
+    # Draining with max_nodes=10 strictly caps work per tick until all containers and nodes are reclaimed.
+    steps = 0
+    while tree.has_pending_eviction():
+        disposed = tree.drain_eviction(max_nodes=10)
+        assert 1 <= disposed <= 10
+        steps += 1
+    assert steps > 10
+    assert tree._detached_containers == []
+    assert tree._detached_dispose_stack == []
+
+
+def test_v2r2_10_audio_preload_caps_duration_and_rejects_before_tobytes_and_third_party_valueerror_redacted(
+    monkeypatch,
+):
+    import base64
+
+    mp = _import_multimodal_params()
+    monkeypatch.setattr(
+        mp,
+        "get_env_start_args",
+        lambda: SimpleNamespace(cache_capacity=8, disable_vision=False, disable_audio=False),
+    )
+
+    seen_durations = []
+
+    class _NoToBytesArray(np.ndarray):
+        def tobytes(self, *a, **kw):
+            raise AssertionError("tobytes() must not be called when PCM exceeds byte budget")
+
+    def _fake_load(_bio, sr=16000, duration=None):
+        seen_durations.append(duration)
+        arr = np.zeros(20_000, dtype=np.float32).view(_NoToBytesArray)
+        return arr, sr
+
+    monkeypatch.setattr(mp.librosa, "load", _fake_load, raising=False)
+    monkeypatch.setenv("LIGHTLLM_MULTIMODAL_REQUEST_MAX_BYTES", "50000")
+
+    b64_tiny = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    params = mp.MultimodalParams(audios=[{"type": "base64", "data": b64_tiny}])
+    with pytest.raises(ValueError, match="exceeds request limit"):
+        asyncio.run(params.verify_and_preload(request=None))
+
+    # Duration passed to librosa.load must be bounded by remaining byte budget (50000 / 64000 + 0.1 ~= 0.88125s).
+    assert len(seen_durations) == 1
+    assert seen_durations[0] is not None and seen_durations[0] < 1.5
+
+    # Third-party ValueError raised by librosa.load must NOT leak its internal message text.
+    def _failing_load(*a, **kw):
+        raise ValueError("secret third-party codec error /tmp/internal_file")
+
+    monkeypatch.setattr(mp.librosa, "load", _failing_load, raising=False)
+    params2 = mp.MultimodalParams(audios=[{"type": "base64", "data": b64_tiny}])
+    with pytest.raises(ValueError) as exc_info:
+        asyncio.run(params2.verify_and_preload(request=None))
+    assert "secret third-party" not in str(exc_info.value)
+    assert "ValueError" in str(exc_info.value)

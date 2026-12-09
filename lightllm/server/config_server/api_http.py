@@ -121,7 +121,8 @@ async def websocket_endpoint(websocket: WebSocket):
     finally:
         logger.error(f"registered_pd_master_obj {registered_pd_master_obj} removed")
         with registered_pd_master_obj_lock:
-            registered_pd_master_objs.pop(registered_pd_master_obj.node_id, None)
+            if registered_pd_master_objs.get(registered_pd_master_obj.node_id) is registered_pd_master_obj:
+                registered_pd_master_objs.pop(registered_pd_master_obj.node_id, None)
     return
 
 
@@ -151,7 +152,8 @@ async def visual_websocket_endpoint(websocket: WebSocket):
     finally:
         logger.error(f"registered_visual_server_obj {registered_visual_server_obj} removed")
         with registered_visual_server_obj_lock:
-            registered_visual_server_objs.pop(registered_visual_server_obj.node_id, None)
+            if registered_visual_server_objs.get(registered_visual_server_obj.node_id) is registered_visual_server_obj:
+                registered_visual_server_objs.pop(registered_visual_server_obj.node_id, None)
     return
 
 

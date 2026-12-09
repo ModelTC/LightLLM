@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 from starlette.websockets import WebSocket
 
-from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
+from lightllm.utils.pd_wire_codec import get_pd_wire_max_frame_bytes
 
 # One 12k control message is about 100 KiB. 256 KiB lets that send return
 # without waiting for the socket, and the 32 KiB gap keeps a full buffer from
@@ -14,7 +14,7 @@ PD_WEBSOCKET_WRITE_LIMIT = (256 * 1024, 256 * 1024 - 32 * 1024)
 
 
 def websocket_message_exceeds_limit(payload: bytes) -> bool:
-    return len(payload) > get_lightllm_websocket_max_message_size()
+    return len(payload) > get_pd_wire_max_frame_bytes()
 
 
 def set_pd_websocket_write_buffer(websocket: WebSocket) -> bool:

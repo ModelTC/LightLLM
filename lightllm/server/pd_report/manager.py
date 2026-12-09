@@ -27,7 +27,7 @@ from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size, g
 from lightllm.utils.graceful_utils import graceful_registry
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_pd_report_ipc_address
-from lightllm.utils.pd_wire_codec import _HMAC_HEADER_LEN, pd_wire_dumps
+from lightllm.utils.pd_wire_codec import get_pd_wire_max_frame_bytes, pd_wire_dumps
 from lightllm.utils.process_check import start_parent_check_thread
 from lightllm.utils.websocket_utils import PD_WEBSOCKET_WRITE_LIMIT
 
@@ -208,7 +208,7 @@ class PdReportManager:
                         compression=None,
                         ping_interval=60,
                         ping_timeout=60,
-                        max_size=get_lightllm_websocket_max_message_size() + _HMAC_HEADER_LEN,
+                        max_size=get_pd_wire_max_frame_bytes(),
                         write_limit=PD_WEBSOCKET_WRITE_LIMIT,
                         **auth_kwargs,
                     ) as websocket:

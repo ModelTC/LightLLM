@@ -15,7 +15,11 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from lightllm.server.pd_io_struct import ObjType
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.pd_wire_codec import _HMAC_HEADER_LEN, is_pd_control_authorized, pd_wire_loads
+from lightllm.utils.pd_wire_codec import (
+    get_pd_wire_max_frame_bytes,
+    is_pd_control_authorized,
+    pd_wire_loads,
+)
 from lightllm.utils.websocket_utils import set_pd_websocket_write_buffer
 
 logger = init_logger(__name__)
@@ -35,7 +39,7 @@ async def register_and_keep_alive(websocket: WebSocket):
 
     await websocket.accept()
     set_pd_websocket_write_buffer(websocket=websocket)
-    websocket._receive_bytes_max_size = get_lightllm_websocket_max_message_size() + _HMAC_HEADER_LEN
+    websocket._receive_bytes_max_size = get_pd_wire_max_frame_bytes()
     client_ip, client_port = websocket.client
     logger.info(f"Client connected from IP: {client_ip}, Port: {client_port}")
     regist_json = json.loads(await websocket.receive_text())
@@ -90,7 +94,11 @@ async def register_and_keep_alive(websocket: WebSocket):
                         expected_key = getattr(pd_client, "connection_key", None)
                         if expected_key is not None and reported_key is not None and reported_key != expected_key:
                             obj = (obj[0], obj[1], None)
-            await g_objs.httpserver_manager.put_to_handle_queue(obj)
+            put_with_sender = getattr(g_objs.httpserver_manager, "put_to_handle_queue_with_sender", None)
+            if callable(put_with_sender):
+                await put_with_sender(obj, pd_client, websocket)
+            else:
+                await g_objs.httpserver_manager.put_to_handle_queue(obj)
 
     except TimeoutError:
         logger.warning(f"client {regist_json} heartbeat timed out after {_PD_READ_TIMEOUT} seconds")
@@ -120,7 +128,7 @@ async def receive_pd_report(websocket: WebSocket):
 
     await websocket.accept()
     set_pd_websocket_write_buffer(websocket=websocket)
-    websocket._receive_bytes_max_size = get_lightllm_websocket_max_message_size() + _HMAC_HEADER_LEN
+    websocket._receive_bytes_max_size = get_pd_wire_max_frame_bytes()
     client_ip, client_port = websocket.client
     logger.info(f"pd_report Client connected from IP: {client_ip}, Port: {client_port}")
     try:

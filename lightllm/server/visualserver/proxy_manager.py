@@ -133,7 +133,7 @@ class ProxyVisualManager(VisualManager):
             logger.info(f"Start to remote infer images {[image.md5 for image in images]}")
         payload = pd_wire_dumps(images)
         fut = rpyc.async_(conn.root.remote_infer_images)(payload)
-        fut.wait(timeout=600)
+        fut.set_expiry(600)
         _ = fut.value
         if self.args.detail_log:
             logger.info(

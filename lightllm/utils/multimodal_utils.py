@@ -87,6 +87,10 @@ def get_lightllm_multimodal_max_concurrent_fetches() -> int:
 _URL_SCHEME_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
 
 
+class SafeMultimodalError(ValueError):
+    """App-authored validation/SSRF/limit error whose message is safe to return to API clients."""
+
+
 def sanitize_fetch_error_message(exc: Exception) -> str:
     """Format a fetch/decode exception without leaking URLs, userinfo, query credentials, or raw third-party text."""
     if isinstance(exc, httpx.HTTPStatusError):
@@ -94,13 +98,13 @@ def sanitize_fetch_error_message(exc: Exception) -> str:
         return f"HTTPStatusError: HTTP {status_code}"
     if isinstance(exc, httpx.HTTPError):
         return type(exc).__name__
-    if not isinstance(exc, ValueError):
+    if not isinstance(exc, SafeMultimodalError):
         return type(exc).__name__
     msg = str(exc)
     if not msg:
         return type(exc).__name__
     msg = _URL_SCHEME_RE.sub("<redacted-url>", msg)
-    return f"{type(exc).__name__}: {msg}"
+    return f"ValueError: {msg}"
 
 
 def get_lightllm_url_pool_max_bytes() -> int:
@@ -166,47 +170,47 @@ def _parse_ip_literal(hostname: str) -> Optional[ipaddress.IPv4Address | ipaddre
 
 def _validate_multimodal_url(url: str) -> Tuple[str, int]:
     if not isinstance(url, str) or not url.strip():
-        raise ValueError("Multimodal URL must be a non-empty string")
+        raise SafeMultimodalError("Multimodal URL must be a non-empty string")
     parsed = urlsplit(url.strip())
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
-        raise ValueError(f"Unsupported multimodal URL scheme {scheme!r}; only http and https are allowed")
+        raise SafeMultimodalError(f"Unsupported multimodal URL scheme {scheme!r}; only http and https are allowed")
     hostname = parsed.hostname
     if not hostname:
-        raise ValueError("Multimodal URL must contain a valid hostname")
+        raise SafeMultimodalError("Multimodal URL must contain a valid hostname")
     port = parsed.port or (443 if scheme == "https" else 80)
 
     if not allow_private_multimodal_urls():
         lower_host = hostname.lower().rstrip(".")
         if lower_host in _BLOCKED_HOSTNAMES or any(lower_host.endswith(suf) for suf in _BLOCKED_HOSTNAME_SUFFIXES):
-            raise ValueError("Multimodal URL targets a blocked private or internal host")
+            raise SafeMultimodalError("Multimodal URL targets a blocked private or internal host")
         ip_obj = _parse_ip_literal(lower_host)
         if ip_obj is not None and _is_blocked_ip(ip_obj):
-            raise ValueError("Multimodal URL targets a blocked private, loopback, or link-local IP address")
+            raise SafeMultimodalError("Multimodal URL targets a blocked private, loopback, or link-local IP address")
     return hostname, port
 
 
 async def _resolve_and_validate_connect_host(host: str, port: int) -> str:
     lower_host = host.strip().lower().rstrip(".")
     if lower_host in _BLOCKED_HOSTNAMES or any(lower_host.endswith(suf) for suf in _BLOCKED_HOSTNAME_SUFFIXES):
-        raise ValueError("Multimodal URL targets a blocked private or internal host")
+        raise SafeMultimodalError("Multimodal URL targets a blocked private or internal host")
 
     ip_literal = _parse_ip_literal(lower_host)
     if ip_literal is not None:
         if _is_blocked_ip(ip_literal):
-            raise ValueError("Multimodal URL targets a blocked private, loopback, or link-local IP address")
+            raise SafeMultimodalError("Multimodal URL targets a blocked private, loopback, or link-local IP address")
         return str(ip_literal)
 
     infos = await asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM)
     if not infos:
-        raise ValueError("Unable to resolve multimodal URL host")
+        raise SafeMultimodalError("Unable to resolve multimodal URL host")
 
     resolved_ips = []
     for _family, _type, _proto, _canonname, sockaddr in infos:
         ip_str = sockaddr[0]
         ip_obj = _parse_ip_literal(ip_str)
         if ip_obj is None or _is_blocked_ip(ip_obj):
-            raise ValueError("Multimodal URL resolved to a blocked private, loopback, or link-local IP address")
+            raise SafeMultimodalError("Multimodal URL resolved to a blocked private, loopback, or link-local IP address")
         resolved_ips.append(str(ip_obj))
     return resolved_ips[0]
 
@@ -404,7 +408,9 @@ async def _read_bounded_response(response, request: Request, max_bytes: int) -> 
                 content_length = None
             if content_length is not None and content_length > max_bytes:
                 await response.aclose()
-                raise ValueError(f"Multimodal resource Content-Length {content_length} exceeds limit of {max_bytes} bytes")
+                raise SafeMultimodalError(
+                    f"Multimodal resource Content-Length {content_length} exceeds limit of {max_bytes} bytes"
+                )
 
     content_encoding = (headers.get("content-encoding", "") if headers else "").strip().lower()
 
@@ -420,7 +426,7 @@ async def _read_bounded_response(response, request: Request, max_bytes: int) -> 
             is_deflate = True
         else:
             await response.aclose()
-            raise ValueError(f"Unsupported Content-Encoding {content_encoding!r} for multimodal resource")
+            raise SafeMultimodalError(f"Unsupported Content-Encoding {content_encoding!r} for multimodal resource")
 
         raw_total = 0
         out_total = 0
@@ -435,7 +441,7 @@ async def _read_bounded_response(response, request: Request, max_bytes: int) -> 
             raw_total += len(raw_chunk)
             if raw_total > max_bytes:
                 await response.aclose()
-                raise ValueError(f"Multimodal resource exceeds compressed size limit of {max_bytes} bytes")
+                raise SafeMultimodalError(f"Multimodal resource exceeds compressed size limit of {max_bytes} bytes")
 
             if decompressor is None:
                 out_chunks.append(raw_chunk)
@@ -451,12 +457,12 @@ async def _read_bounded_response(response, request: Request, max_bytes: int) -> 
                     decoded = decompressor.decompress(raw_chunk, remaining + 1)
                 else:
                     await response.aclose()
-                    raise ValueError("Failed to decompress multimodal resource")
+                    raise SafeMultimodalError("Failed to decompress multimodal resource")
             first_chunk = False
             out_total += len(decoded)
             if out_total > max_bytes or decompressor.unconsumed_tail:
                 await response.aclose()
-                raise ValueError(f"Multimodal resource exceeds decompressed size limit of {max_bytes} bytes")
+                raise SafeMultimodalError(f"Multimodal resource exceeds decompressed size limit of {max_bytes} bytes")
             if decoded:
                 out_chunks.append(decoded)
 
@@ -466,7 +472,7 @@ async def _read_bounded_response(response, request: Request, max_bytes: int) -> 
             out_total += len(tail)
             if out_total > max_bytes:
                 await response.aclose()
-                raise ValueError(f"Multimodal resource exceeds decompressed size limit of {max_bytes} bytes")
+                raise SafeMultimodalError(f"Multimodal resource exceeds decompressed size limit of {max_bytes} bytes")
             if tail:
                 out_chunks.append(tail)
         return b"".join(out_chunks)
@@ -481,7 +487,7 @@ async def _read_bounded_response(response, request: Request, max_bytes: int) -> 
         out_total += len(chunk)
         if out_total > max_bytes:
             await response.aclose()
-            raise ValueError(f"Multimodal resource exceeds size limit of {max_bytes} bytes")
+            raise SafeMultimodalError(f"Multimodal resource exceeds size limit of {max_bytes} bytes")
         out_chunks.append(chunk)
     return b"".join(out_chunks)
 
@@ -502,7 +508,7 @@ async def fetch_resource(
 
     if proxy is not None and not allow_private_multimodal_urls():
         if not allow_proxy_multimodal_urls():
-            raise ValueError(
+            raise SafeMultimodalError(
                 "Proxy multimodal URL fetching is disabled while private URL SSRF protection is active; "
                 "set LIGHTLLM_ALLOW_PROXY_MULTIMODAL_URLS=1 only when the proxy enforces destination egress filtering"
             )
@@ -524,7 +530,7 @@ async def fetch_resource(
                 status_code = getattr(response, "status_code", 200)
                 if isinstance(status_code, int) and 300 <= status_code < 400:
                     await response.aclose()
-                    raise ValueError(f"Multimodal URL redirect (HTTP {status_code}) is not permitted")
+                    raise SafeMultimodalError(f"Multimodal URL redirect (HTTP {status_code}) is not permitted")
                 content = await _read_bounded_response(response, request=request, max_bytes=max_bytes)
             break
         except ClientDisconnected:
