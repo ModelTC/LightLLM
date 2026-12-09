@@ -483,13 +483,12 @@ def chunked_expanded_moe_forward(
             chunk_sf = recv_x[1][chunk_start:chunk_end]
             if (
                 chunk_rows < all_tokens
-                and humming_gemms is None
-                and (not group32 or mxfp8_deepgemm)
+                and (humming_gemms is not None or not group32 or mxfp8_deepgemm)
                 and chunk_sf.stride(0) == 1
                 and chunk_sf.stride(1) != triton.cdiv(chunk_rows, 4) * 4
             ):
-                # DeepGEMM requires TMA-aligned column-major scale stride == align(chunk_rows, 4)
-                # for both FP8 B128 and SM100 MXFP8 grouped GEMM paths.
+                # DeepGEMM (FP8 B128 / SM100 MXFP8) and Humming require TMA-aligned
+                # column-major scale stride == align(chunk_rows, 4).
                 aligned_chunk_m = triton.cdiv(chunk_rows, 4) * 4
                 repacked = torch.empty((chunk_sf.shape[1], aligned_chunk_m), dtype=chunk_sf.dtype, device=chunk_sf.device)
                 repacked[:, :chunk_rows].copy_(chunk_sf.T)

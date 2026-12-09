@@ -141,6 +141,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
 
             group_score_topk_num = 2 if topk_group == 4 and num_expert_group == 8 and top_k == 8 else 1
             record_load = bool(eplb.recording and is_prefill is True)
+            need_logical_ids = bool(preserve_logical_ids or per_expert_scale is not None)
             topk_weights, topk_ids, logical_topk_ids = triton_grouped_topk_eplb(
                 gating_output=router_logits,
                 correction_bias=correction_bias,
@@ -155,7 +156,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
                 sample_index=eplb.next_sample_index() if record_load else 0,
                 record_load=record_load,
                 use_grouped_topk=use_grouped_topk,
-                return_logical_ids=preserve_logical_ids,
+                return_logical_ids=need_logical_ids,
                 group_score_used_topk_num=group_score_topk_num,
             )
             origin_topk_ids = logical_topk_ids if logical_topk_ids is not None else topk_ids
@@ -180,15 +181,68 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             topk_weights = topk_weights * per_expert_scale[origin_topk_ids.to(torch.long)].to(topk_weights.dtype)
         return topk_weights, topk_ids, origin_topk_ids
 
+    def _map_logical_to_physical_topk_ids(self, topk_ids: torch.Tensor, is_prefill: bool) -> torch.Tensor:
+        """Map logical expert IDs to physical execution IDs when EPLB is active for this phase.
+
+        Matches ``triton_grouped_topk_eplb`` replica selection and load recording semantics
+        without mutating the caller's ``topk_ids`` tensor.
+        """
+        eplb = self.eplb
+        if eplb is None or not (is_prefill is True or self._decode_eplb_enabled):
+            return topk_ids
+
+        logical_ids = topk_ids.to(dtype=torch.long)
+        num_tokens = logical_ids.shape[0]
+        if num_tokens == 0:
+            return topk_ids.clone()
+
+        num_logical = eplb.logical_to_physical_map.shape[0]
+        valid = (logical_ids >= 0) & (logical_ids < num_logical)
+        safe_logical = logical_ids.clamp(min=0, max=num_logical - 1)
+
+        if bool(eplb.recording and is_prefill is True):
+            sample_index = eplb.next_sample_index()
+            counter_num_experts = eplb.route_counter.shape[1]
+            flat_ids = logical_ids.reshape(-1)
+            counter_valid = (flat_ids >= 0) & (flat_ids < counter_num_experts)
+            eplb.route_counter[sample_index].scatter_add_(
+                0,
+                flat_ids.clamp(min=0, max=counter_num_experts - 1),
+                counter_valid.to(dtype=eplb.route_counter.dtype),
+            )
+
+        if num_tokens == 1:
+            replica_idx = torch.zeros_like(safe_logical)
+        else:
+            token_idx = torch.arange(num_tokens, device=logical_ids.device, dtype=torch.int64)[:, None]
+            replica_counts = eplb.logical_replica_count[safe_logical].to(dtype=torch.int64).clamp(min=1)
+            token_hash = (token_idx * 2654435769) & 0xFFFFFFFF
+            expert_hash = (safe_logical * 2246822519) & 0xFFFFFFFF
+            replica_idx = torch.remainder((token_hash + expert_hash) & 0xFFFFFFFF, replica_counts)
+
+        physical_ids = eplb.logical_to_physical_map[safe_logical, replica_idx]
+        physical_ids = torch.where(valid, physical_ids, torch.full_like(physical_ids, -1))
+        return physical_ids.to(dtype=topk_ids.dtype)
+
     def _prepare_expert_execution(
         self,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         is_prefill: bool,
         shared_expert_gate: Optional[torch.Tensor] = None,
+        topk_ids_are_physical: bool = True,
     ):
+        """Prepare execution IDs for DeepGEMM EP MoE.
+
+        Callers that already selected experts via ``_select_experts`` / ``deepseek_v4_eplb_topk``
+        pass ``topk_ids_are_physical=True`` (default) so IDs are not double-mapped. External
+        callers supplying unmapped logical IDs pass ``topk_ids_are_physical=False`` to apply
+        EPLB logical-to-physical mapping (and load recording when enabled).
+        """
         assert is_prefill is not None, "is_prefill must be explicitly specified for fused MoE execution"
         assert shared_expert_gate is None, "fused shared expert as MoE is not supported by DeepGEMM fused MoE"
+        if not topk_ids_are_physical:
+            topk_ids = self._map_logical_to_physical_topk_ids(topk_ids, is_prefill=is_prefill)
         return topk_weights, topk_ids
 
     # ==================== Prefill / Decode 公共接口 ====================

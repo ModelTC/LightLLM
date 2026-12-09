@@ -9,7 +9,10 @@ from lightllm.common.basemodel.layer_weights.meta_weights.mm_weight.mm_slicer im
     get_col_slice_mixin,
     SliceMixinTpl,
 )
-from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl import create_fuse_moe_impl
+from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl import (
+    FuseMoeDeepGEMM,
+    create_fuse_moe_impl,
+)
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.expert_parallel_state import (
     EPLBState,
     ExpertParallelState,
@@ -350,6 +353,58 @@ class FusedMoeWeight(BaseWeightTpl):
             clamp_up_add_one=clamp_up_add_one,
         )
 
+    def select_experts(
+        self,
+        input_tensor: torch.Tensor,
+        router_logits: torch.Tensor,
+        top_k: int,
+        renormalize: bool,
+        use_grouped_topk: bool,
+        topk_group: int,
+        num_expert_group: int,
+        is_prefill: bool,
+        infer_state=None,
+        shared_expert_gate: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Select experts via the backend's routing implementation (including EPLB mapping when active).
+
+        Returns ``(topk_weights, topk_ids, logical_topk_ids)`` where ``topk_ids`` are already
+        in the backend's physical execution ID space on EP+EPLB paths, and ``logical_topk_ids``
+        is preserved whenever MoE route capture is enabled.
+        """
+        assert is_prefill is not None, "is_prefill must be explicitly specified for fused MoE execution"
+        preserve_logical_ids = get_moe_capture_callback(infer_state, self.layer_num_) is not None
+        if isinstance(self.fuse_moe_impl, FuseMoeDeepGEMM):
+            topk_weights, topk_ids, origin_topk_ids = self.fuse_moe_impl._select_experts(
+                input_tensor=input_tensor,
+                router_logits=router_logits,
+                correction_bias=self.e_score_correction_bias,
+                top_k=top_k,
+                renormalize=renormalize,
+                use_grouped_topk=use_grouped_topk,
+                topk_group=topk_group,
+                num_expert_group=num_expert_group,
+                scoring_func=self.scoring_func,
+                per_expert_scale=self.per_expert_scale,
+                shared_expert_gate=shared_expert_gate,
+                is_prefill=is_prefill,
+                preserve_logical_ids=preserve_logical_ids,
+            )
+            return topk_weights, topk_ids, (origin_topk_ids if preserve_logical_ids else None)
+        topk_weights, topk_ids = self.fuse_moe_impl._select_experts(
+            input_tensor=input_tensor,
+            router_logits=router_logits,
+            correction_bias=self.e_score_correction_bias,
+            top_k=top_k,
+            renormalize=renormalize,
+            use_grouped_topk=use_grouped_topk,
+            topk_group=topk_group,
+            num_expert_group=num_expert_group,
+            scoring_func=self.scoring_func,
+            per_expert_scale=self.per_expert_scale,
+        )
+        return topk_weights, topk_ids, (topk_ids if preserve_logical_ids else None)
+
     def experts_with_topk(
         self,
         input_tensor: torch.Tensor,
@@ -365,16 +420,30 @@ class FusedMoeWeight(BaseWeightTpl):
         *,
         shared_expert_dispatch_func=None,
         shared_expert_combine_func=None,
+        topk_ids_are_physical: bool = True,
     ) -> torch.Tensor:
-        """执行外部已经选好的 top-k。"""
+        """执行外部已经选好的 top-k。
+
+        Contract:
+        - By default (``topk_ids_are_physical=True``), EP+EPLB callers are expected to pass
+          ``topk_ids`` already mapped to physical execution IDs (e.g. from ``select_experts()``
+          or ``deepseek_v4_eplb_topk``), plus ``logical_topk_ids`` when route capture is enabled.
+        - Callers passing unmapped logical IDs on an EP+EPLB path must pass
+          ``topk_ids_are_physical=False`` so logical-to-physical mapping (and EPLB load recording)
+          is applied without mutating ``topk_ids`` or double-mapping pre-mapped callers.
+        """
         assert is_prefill is not None, "is_prefill must be explicitly specified for fused MoE execution"
         moe_capture_callback = get_moe_capture_callback(infer_state, self.layer_num_)
         if moe_capture_callback is not None:
             moe_capture_callback(logical_topk_ids if logical_topk_ids is not None else topk_ids)
+        prepare_kwargs = {}
+        if not topk_ids_are_physical and isinstance(self.fuse_moe_impl, FuseMoeDeepGEMM):
+            prepare_kwargs["topk_ids_are_physical"] = False
         topk_weights, topk_ids = self.fuse_moe_impl._prepare_expert_execution(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             is_prefill=is_prefill,
+            **prepare_kwargs,
         )
         # The shared-expert callback is only implemented on the DeepGEMM path.
         split_kwargs = {}
