@@ -565,22 +565,33 @@ class PrefillTimeLog:
 
             l2_sample: Optional[dict[str, int]] = None
             if l2_stats is not None:
+                is_node_shared = bool(l2_stats.get("l2_node_shared", 0))
                 cur_totals = {
                     "l2_spills": int(l2_stats.get("l2_spills_total", 0)),
                     "l2_spills_dropped": int(l2_stats.get("l2_spills_dropped_total", 0)),
                     "l2_restores": int(l2_stats.get("l2_restores_total", 0)),
                     "l2_restored_toks": int(l2_stats.get("l2_restored_toks_total", 0)),
                 }
+                if is_node_shared:
+                    cur_totals["l2_dedup_skips"] = int(l2_stats.get("l2_shared_dedup_skips_total", l2_stats.get("l2_dedup_skips_total", 0)))
+                    cur_totals["l2_cross_rank_hits"] = int(
+                        l2_stats.get("l2_shared_cross_rank_restore_hits_total", l2_stats.get("l2_cross_rank_restore_hits_total", 0))
+                    )
+                    cur_totals["l2_shared_evictions"] = int(l2_stats.get("l2_shared_evictions_total", 0))
                 if self._last_l2_totals is None:
                     l2_deltas = dict(cur_totals)
                 else:
-                    l2_deltas = {k: max(0, cur_totals[k] - self._last_l2_totals[k]) for k in cur_totals}
+                    l2_deltas = {k: max(0, cur_totals[k] - self._last_l2_totals.get(k, 0)) for k in cur_totals}
                 self._last_l2_totals = cur_totals
                 l2_sample = {
                     **l2_deltas,
                     "l2_pages_used": int(l2_stats.get("l2_pages_used", 0)),
                     "l2_waiters": int(l2_stats.get("l2_waiters", 0)),
                 }
+                if is_node_shared:
+                    l2_sample["l2_node_shared"] = 1
+                    l2_sample["l2_shared_pages_used"] = int(l2_stats.get("l2_shared_pages_used", 0))
+                    l2_sample["l2_shared_pages_capacity"] = int(l2_stats.get("l2_shared_pages_capacity", 0))
 
             if self.rank != 0:
                 return None
@@ -718,6 +729,13 @@ class PrefillTimeLog:
                 report["l2_restored_toks"] = int(sum(row["l2_restored_toks"] for row in l2_rows))
                 report["l2_pages_used"] = int(l2_rows[-1]["l2_pages_used"])
                 report["l2_waiters"] = int(l2_rows[-1]["l2_waiters"])
+                if any(row.get("l2_node_shared", 0) for row in l2_rows):
+                    report["l2_node_shared"] = 1
+                    report["l2_dedup_skips"] = int(sum(row.get("l2_dedup_skips", 0) for row in l2_rows))
+                    report["l2_cross_rank_hits"] = int(sum(row.get("l2_cross_rank_hits", 0) for row in l2_rows))
+                    report["l2_shared_evictions"] = int(sum(row.get("l2_shared_evictions", 0) for row in l2_rows))
+                    report["l2_shared_pages_used"] = int(l2_rows[-1].get("l2_shared_pages_used", 0))
+                    report["l2_shared_pages_capacity"] = int(l2_rows[-1].get("l2_shared_pages_capacity", 0))
             for k in self.PHASE_KEYS:
                 report[k] = round(sum(r[k] for r in self.samples) / n, 2)
                 report[f"{k}_max"] = round(max(r[k] for r in self.samples), 2)

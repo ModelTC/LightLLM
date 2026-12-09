@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import collections
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, replace
+import fcntl
 import hashlib
 from math import prod
 import mmap
@@ -46,6 +48,120 @@ from lightllm.utils.log_utils import init_logger
 logger = init_logger(__name__)
 
 _MADV_HUGEPAGE = 14
+_U64_MASK = 0xFFFFFFFFFFFFFFFF
+
+HOST_PREFIX_L2_NODE_SHARED_ENV = "LIGHTLLM_HOST_PREFIX_L2_NODE_SHARED"
+HOST_PREFIX_L2_NODE_BUDGET_GB_ENV = "LIGHTLLM_HOST_PREFIX_L2_NODE_BUDGET_GB"
+HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV = "LIGHTLLM_HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL"
+
+# Node-shared inter-process SHM metadata layout constants.
+_NODE_SHARED_MAGIC = 0x4C4C4D4C32534831  # "LLML2SH1"
+_NODE_SHARED_VERSION = 1
+_NODE_SHARED_MAX_RANKS = 64
+_NODE_SHARED_EVICT_WINDOW = 16
+
+_HDR_MAGIC = 0
+_HDR_VERSION = 1
+_HDR_NUM_PAGES = 2
+_HDR_PAGE_BYTES = 3
+_HDR_HT_CAP = 4
+_HDR_NUM_RANKS = 5
+_HDR_HOT_MAX_PAGES = 6
+_HDR_LAYOUT_FP = 7
+_HDR_GENERATION = 8
+_HDR_READY_COUNT = 9
+_HDR_WRITING_COUNT = 10
+_HDR_FREE_HEAD = 11
+_HDR_FREE_COUNT = 12
+_HDR_COLD_HEAD = 13
+_HDR_COLD_TAIL = 14
+_HDR_COLD_COUNT = 15
+_HDR_HOT_HEAD = 16
+_HDR_HOT_TAIL = 17
+_HDR_HOT_COUNT = 18
+_HDR_TX_IN_PROGRESS = 19
+_HDR_EVICTIONS_TOTAL = 20
+_HDR_DEDUP_SKIPS_TOTAL = 21
+_HDR_CROSS_RANK_HITS_TOTAL = 22
+_HDR_SAME_RANK_HITS_TOTAL = 23
+_HDR_SPILLS_COMPLETED_TOTAL = 24
+_HDR_DEAD_RANK_RECLAIMS_TOTAL = 25
+_HDR_LEN = 64
+
+_SLOT_EMPTY = 0
+_SLOT_WRITING = 1
+_SLOT_READY = 2
+
+_TIER_NONE = 0
+_TIER_COLD = 1
+_TIER_HOT = 2
+
+
+def _read_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be boolean (0/1/true/false), got {raw!r}")
+
+
+def is_node_shared_host_l2_enabled() -> bool:
+    """Return True when both HostPrefixL2 and opt-in Node-Shared DP mode are enabled in env."""
+    if os.getenv("LIGHTLLM_ENABLE_HOST_PREFIX_L2", "0").strip() != "1":
+        return False
+    return _read_bool_env(HOST_PREFIX_L2_NODE_SHARED_ENV, False)
+
+
+def _align64(val: int) -> int:
+    return (int(val) + 63) & ~63
+
+
+def _key_to_u64_triple(key: Tuple[int, int]) -> Tuple[int, int, int]:
+    page_hash, prefix_end = key
+    h = int(page_hash)
+    return h & _U64_MASK, (h >> 64) & _U64_MASK, int(prefix_end) & _U64_MASK
+
+
+def _key_hash64(hash_lo: int, hash_hi: int, prefix_end: int) -> int:
+    x = (
+        int(hash_lo)
+        ^ ((int(hash_hi) * 0x9E3779B97F4A7C15) & _U64_MASK)
+        ^ ((int(prefix_end) * 0xBF58476D1CE4E5B9) & _U64_MASK)
+    ) & _U64_MASK
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _U64_MASK
+    return (x ^ (x >> 31)) & _U64_MASK
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    # Treat unreaped zombie/dead processes on Linux as dead for crash reclamation.
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="ascii", errors="ignore") as f:
+            stat_txt = f.read()
+        rparen = stat_txt.rfind(")")
+        if rparen >= 0 and rparen + 2 < len(stat_txt):
+            state_ch = stat_txt[rparen + 2]
+            if state_ch in ("Z", "X", "x"):
+                return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
 
 # CP-safe lockstep collective frame protocol (fixed int64[64] payload).
 _CP_FRAME_LEN = 64
@@ -301,6 +417,1150 @@ class _SharedShmSlab:
                         pass
 
 
+class _GlooNodeCollectiveAdapter:
+    """Init-only adapter over ``node_gloo_group`` matching ``ShmNodeCollective`` int64 ops."""
+
+    def __init__(self, group, *, node_rank: int, node_world_size: int) -> None:
+        import torch.distributed as dist
+
+        self._dist = dist
+        self._group = group
+        if hasattr(dist, "get_global_rank"):
+            self._root_global_rank = int(dist.get_global_rank(group, 0))
+        else:
+            self._root_global_rank = int(node_rank) * int(node_world_size)
+
+    def all_reduce_int64(self, values, op: str = "min", out: Optional[np.ndarray] = None) -> np.ndarray:
+        dist = self._dist
+        if op == "min":
+            red_op = dist.ReduceOp.MIN
+        elif op == "max":
+            red_op = dist.ReduceOp.MAX
+        elif op == "sum":
+            red_op = dist.ReduceOp.SUM
+        else:
+            raise ValueError(f"Unsupported Gloo node collective op: {op!r}")
+        arr = np.asarray(values, dtype=np.int64)
+        tensor = torch.tensor(arr, dtype=torch.int64, device="cpu")
+        dist.all_reduce(tensor, op=red_op, group=self._group)
+        res = tensor.numpy()
+        if out is not None:
+            np.copyto(out, res)
+            return out
+        return res.copy()
+
+    def broadcast_int64(self, values, src: int = 0, out: Optional[np.ndarray] = None) -> np.ndarray:
+        if int(src) != 0:
+            raise ValueError(f"_GlooNodeCollectiveAdapter only supports src=0, got {src}")
+        dist = self._dist
+        arr = np.asarray(values, dtype=np.int64)
+        tensor = torch.tensor(arr, dtype=torch.int64, device="cpu")
+        dist.broadcast(tensor, src=self._root_global_rank, group=self._group)
+        res = tensor.numpy()
+        if out is not None:
+            np.copyto(out, res)
+            return out
+        return res.copy()
+
+
+def _compute_node_shared_meta_layout(num_pages: int, num_ranks: int) -> Tuple[int, Dict[str, int], int]:
+    """Return ``(ht_cap, section_offsets, total_meta_bytes)`` for node-shared SHM metadata."""
+    n = int(num_pages)
+    r = int(num_ranks)
+    if n <= 0:
+        raise ValueError(f"num_pages must be > 0, got {n}")
+    if r <= 0 or r > _NODE_SHARED_MAX_RANKS:
+        raise ValueError(f"num_ranks must be in [1, {_NODE_SHARED_MAX_RANKS}], got {r}")
+    ht_cap = 1 << (max(16, n * 2) - 1).bit_length()
+    offsets: Dict[str, int] = {}
+    off = 0
+
+    def _alloc(name: str, nbytes: int) -> None:
+        nonlocal off
+        offsets[name] = off
+        off = _align64(off + nbytes)
+
+    _alloc("header", _HDR_LEN * 8)
+    _alloc("rank_pids", r * 8)
+    _alloc("rank_active", r * 8)
+    _alloc("rank_total_pins", r * 8)
+    _alloc("ht_slots", ht_cap * 4)
+    _alloc("slot_hash_lo", n * 8)
+    _alloc("slot_hash_hi", n * 8)
+    _alloc("slot_prefix_end", n * 8)
+    _alloc("slot_generation", n * 8)
+    _alloc("slot_version", n * 8)
+    _alloc("slot_state", n * 1)
+    _alloc("slot_tier", n * 1)
+    _alloc("slot_in_free", n * 1)
+    _alloc("slot_writer_rank", n * 2)
+    _alloc("slot_owner_rank", n * 2)
+    _alloc("slot_pin_count", n * 4)
+    _alloc("slot_restore_hits", n * 4)
+    _alloc("slot_lru_prev", n * 4)
+    _alloc("slot_lru_next", n * 4)
+    _alloc("slot_free_next", n * 4)
+    _alloc("slot_rank_pins", n * r * 2)
+    return ht_cap, offsets, off
+
+
+class _NodeSharedL2Index:
+    """Cross-process SHM metadata index + prefix-safe two-tier SLRU with flock & crash safety.
+
+    Synchronization & safety invariants:
+    - All metadata mutations and multi-field reads run under ``self._thread_lock`` followed by
+      ``fcntl.flock(meta_fd, LOCK_EX)`` (kernel-released automatically on process exit/SIGKILL).
+    - Every active pin (both readers AND the single writer of a ``WRITING`` slot) is accounted in
+      ``slot_rank_pins[slot_id, rank]`` AND ``slot_pin_count[slot_id]``, so
+      ``slot_pin_count[s] == sum(slot_rank_pins[s, :])`` holds unconditionally across all states.
+    - Open-addressed linear probing with Knuth backward-shift deletion eliminates tombstones.
+    - ``tx_in_progress`` detects mid-critical-section SIGKILL and triggers fail-closed index
+      recovery while keeping every live rank's pinned slots off the free list (zero UAF).
+    - Dead-rank reclamation checks PID liveness (including Linux zombie detection) and reclaims
+      stale read pins and abandoned ``WRITING`` slots automatically under capacity pressure or
+      key contention.
+    """
+
+    def __init__(
+        self,
+        *,
+        meta_fd: int,
+        meta_mm: mmap.mmap,
+        rank: int,
+        num_ranks: int,
+        num_pages: int,
+        page_bytes: int,
+        hot_max_pages: int,
+        layout_fp: int,
+    ) -> None:
+        self._res: Dict[str, Any] = {"fd": meta_fd, "mm": meta_mm}
+        self._finalizer = weakref.finalize(self, _finalize_shared_slab, self._res)
+        self._meta_fd: Optional[int] = meta_fd
+        self._meta_mm: Optional[mmap.mmap] = meta_mm
+        self.rank = int(rank)
+        self.num_ranks = int(num_ranks)
+        self.num_pages = int(num_pages)
+        self.page_bytes = int(page_bytes)
+        self.hot_max_pages = int(hot_max_pages)
+        self.layout_fp = int(layout_fp)
+        self._thread_lock = threading.Lock()
+        self._closed = False
+
+        ht_cap, offsets, total_meta_bytes = _compute_node_shared_meta_layout(self.num_pages, self.num_ranks)
+        if len(meta_mm) < total_meta_bytes:
+            raise ValueError(f"Node-shared L2 meta mmap too small: {len(meta_mm)} < {total_meta_bytes}")
+        self._ht_cap = ht_cap
+        self._ht_mask = ht_cap - 1
+
+        self._bind_views(meta_mm, offsets)
+
+        if (
+            int(self._header[_HDR_MAGIC]) != _NODE_SHARED_MAGIC
+            or int(self._header[_HDR_VERSION]) != _NODE_SHARED_VERSION
+            or int(self._header[_HDR_NUM_PAGES]) != self.num_pages
+            or int(self._header[_HDR_PAGE_BYTES]) != self.page_bytes
+            or int(self._header[_HDR_HT_CAP]) != self._ht_cap
+            or int(self._header[_HDR_NUM_RANKS]) != self.num_ranks
+            or int(self._header[_HDR_LAYOUT_FP]) != self.layout_fp
+        ):
+            self._clear_views()
+            raise ValueError("Node-shared L2 SHM metadata header validation failed")
+
+        with self._locked(mutating=True):
+            self._rank_pids[self.rank] = int(os.getpid())
+            self._rank_active[self.rank] = 1
+
+    def _bind_views(self, mm: mmap.mmap, offsets: Dict[str, int]) -> None:
+        n = self.num_pages
+        r = self.num_ranks
+        self._header = np.frombuffer(mm, dtype=np.int64, count=_HDR_LEN, offset=offsets["header"])
+        self._rank_pids = np.frombuffer(mm, dtype=np.int64, count=r, offset=offsets["rank_pids"])
+        self._rank_active = np.frombuffer(mm, dtype=np.int64, count=r, offset=offsets["rank_active"])
+        self._rank_total_pins = np.frombuffer(mm, dtype=np.int64, count=r, offset=offsets["rank_total_pins"])
+        self._ht_slots = np.frombuffer(mm, dtype=np.int32, count=self._ht_cap, offset=offsets["ht_slots"])
+        self._slot_hash_lo = np.frombuffer(mm, dtype=np.uint64, count=n, offset=offsets["slot_hash_lo"])
+        self._slot_hash_hi = np.frombuffer(mm, dtype=np.uint64, count=n, offset=offsets["slot_hash_hi"])
+        self._slot_prefix_end = np.frombuffer(mm, dtype=np.uint64, count=n, offset=offsets["slot_prefix_end"])
+        self._slot_generation = np.frombuffer(mm, dtype=np.uint64, count=n, offset=offsets["slot_generation"])
+        self._slot_version = np.frombuffer(mm, dtype=np.uint64, count=n, offset=offsets["slot_version"])
+        self._slot_state = np.frombuffer(mm, dtype=np.uint8, count=n, offset=offsets["slot_state"])
+        self._slot_tier = np.frombuffer(mm, dtype=np.uint8, count=n, offset=offsets["slot_tier"])
+        self._slot_in_free = np.frombuffer(mm, dtype=np.uint8, count=n, offset=offsets["slot_in_free"])
+        self._slot_writer_rank = np.frombuffer(mm, dtype=np.int16, count=n, offset=offsets["slot_writer_rank"])
+        self._slot_owner_rank = np.frombuffer(mm, dtype=np.int16, count=n, offset=offsets["slot_owner_rank"])
+        self._slot_pin_count = np.frombuffer(mm, dtype=np.uint32, count=n, offset=offsets["slot_pin_count"])
+        self._slot_restore_hits = np.frombuffer(mm, dtype=np.uint32, count=n, offset=offsets["slot_restore_hits"])
+        self._slot_lru_prev = np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_lru_prev"])
+        self._slot_lru_next = np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_lru_next"])
+        self._slot_free_next = np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_free_next"])
+        self._slot_rank_pins = np.frombuffer(
+            mm, dtype=np.uint16, count=n * r, offset=offsets["slot_rank_pins"]
+        ).reshape((n, r))
+
+    def _clear_views(self) -> None:
+        self._header = None
+        self._rank_pids = None
+        self._rank_active = None
+        self._rank_total_pins = None
+        self._ht_slots = None
+        self._slot_hash_lo = None
+        self._slot_hash_hi = None
+        self._slot_prefix_end = None
+        self._slot_generation = None
+        self._slot_version = None
+        self._slot_state = None
+        self._slot_tier = None
+        self._slot_in_free = None
+        self._slot_writer_rank = None
+        self._slot_owner_rank = None
+        self._slot_pin_count = None
+        self._slot_restore_hits = None
+        self._slot_lru_prev = None
+        self._slot_lru_next = None
+        self._slot_free_next = None
+        self._slot_rank_pins = None
+
+    @staticmethod
+    def initialize_shm_buffer(
+        mm: mmap.mmap,
+        *,
+        num_pages: int,
+        page_bytes: int,
+        num_ranks: int,
+        hot_max_pages: int,
+        layout_fp: int,
+    ) -> None:
+        ht_cap, offsets, _ = _compute_node_shared_meta_layout(num_pages, num_ranks)
+        n = int(num_pages)
+        r = int(num_ranks)
+        header = np.frombuffer(mm, dtype=np.int64, count=_HDR_LEN, offset=offsets["header"])
+        header.fill(0)
+        header[_HDR_MAGIC] = _NODE_SHARED_MAGIC
+        header[_HDR_VERSION] = _NODE_SHARED_VERSION
+        header[_HDR_NUM_PAGES] = n
+        header[_HDR_PAGE_BYTES] = int(page_bytes)
+        header[_HDR_HT_CAP] = ht_cap
+        header[_HDR_NUM_RANKS] = r
+        header[_HDR_HOT_MAX_PAGES] = int(hot_max_pages)
+        header[_HDR_LAYOUT_FP] = int(layout_fp)
+        header[_HDR_GENERATION] = 1
+        header[_HDR_FREE_HEAD] = 0 if n > 0 else -1
+        header[_HDR_FREE_COUNT] = n
+        header[_HDR_COLD_HEAD] = -1
+        header[_HDR_COLD_TAIL] = -1
+        header[_HDR_HOT_HEAD] = -1
+        header[_HDR_HOT_TAIL] = -1
+
+        np.frombuffer(mm, dtype=np.int64, count=r, offset=offsets["rank_pids"]).fill(0)
+        np.frombuffer(mm, dtype=np.int64, count=r, offset=offsets["rank_active"]).fill(0)
+        np.frombuffer(mm, dtype=np.int64, count=r, offset=offsets["rank_total_pins"]).fill(0)
+        np.frombuffer(mm, dtype=np.int32, count=ht_cap, offset=offsets["ht_slots"]).fill(-1)
+        np.frombuffer(mm, dtype=np.uint64, count=n, offset=offsets["slot_hash_lo"]).fill(0)
+        np.frombuffer(mm, dtype=np.uint64, count=n, offset=offsets["slot_hash_hi"]).fill(0)
+        np.frombuffer(mm, dtype=np.uint64, count=n, offset=offsets["slot_prefix_end"]).fill(0)
+        np.frombuffer(mm, dtype=np.uint64, count=n, offset=offsets["slot_generation"]).fill(0)
+        np.frombuffer(mm, dtype=np.uint64, count=n, offset=offsets["slot_version"]).fill(1)
+        np.frombuffer(mm, dtype=np.uint8, count=n, offset=offsets["slot_state"]).fill(_SLOT_EMPTY)
+        np.frombuffer(mm, dtype=np.uint8, count=n, offset=offsets["slot_tier"]).fill(_TIER_NONE)
+        np.frombuffer(mm, dtype=np.uint8, count=n, offset=offsets["slot_in_free"]).fill(1)
+        np.frombuffer(mm, dtype=np.int16, count=n, offset=offsets["slot_writer_rank"]).fill(-1)
+        np.frombuffer(mm, dtype=np.int16, count=n, offset=offsets["slot_owner_rank"]).fill(-1)
+        np.frombuffer(mm, dtype=np.uint32, count=n, offset=offsets["slot_pin_count"]).fill(0)
+        np.frombuffer(mm, dtype=np.uint32, count=n, offset=offsets["slot_restore_hits"]).fill(0)
+        np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_lru_prev"]).fill(-1)
+        np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_lru_next"]).fill(-1)
+        free_next = np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_free_next"])
+        if n > 1:
+            free_next[:-1] = np.arange(1, n, dtype=np.int32)
+        if n > 0:
+            free_next[-1] = -1
+        np.frombuffer(mm, dtype=np.uint16, count=n * r, offset=offsets["slot_rank_pins"]).fill(0)
+
+    @contextmanager
+    def _locked(self, *, mutating: bool = True):
+        with self._thread_lock:
+            if self._closed or self._meta_fd is None or self._header is None:
+                raise RuntimeError("NodeSharedL2Index is closed")
+            fcntl.flock(self._meta_fd, fcntl.LOCK_EX)
+            try:
+                if int(self._header[_HDR_TX_IN_PROGRESS]) != 0:
+                    self._recover_corrupted_tx_locked()
+                if mutating:
+                    self._header[_HDR_TX_IN_PROGRESS] = self.rank + 1
+                try:
+                    yield
+                except Exception:
+                    if mutating:
+                        try:
+                            self._recover_corrupted_tx_locked()
+                        except Exception:
+                            pass
+                    raise
+                finally:
+                    if mutating and self._header is not None:
+                        self._header[_HDR_TX_IN_PROGRESS] = 0
+            finally:
+                fcntl.flock(self._meta_fd, fcntl.LOCK_UN)
+
+    def _recover_corrupted_tx_locked(self) -> None:
+        """Fail-closed consistency recovery after an interrupted critical section (e.g. SIGKILL)."""
+        logger.warning(
+            "HostPrefixL2 node-shared index detected interrupted tx (owner=%d); resetting index safely",
+            int(self._header[_HDR_TX_IN_PROGRESS]),
+        )
+        # Reclaim any dead ranks' pins before rebuilding pin counts and free list.
+        for r in range(self.num_ranks):
+            if r == self.rank:
+                continue
+            if int(self._rank_active[r]) != 0 and not _is_pid_alive(int(self._rank_pids[r])):
+                self._rank_active[r] = 0
+                self._rank_pids[r] = 0
+                self._rank_total_pins[r] = 0
+                self._slot_rank_pins[:, r] = 0
+                self._header[_HDR_DEAD_RANK_RECLAIMS_TOTAL] += 1
+        # Recompute exact pin counts from live per-rank pin table.
+        self._slot_pin_count[:] = self._slot_rank_pins.sum(axis=1, dtype=np.uint32)
+        for r in range(self.num_ranks):
+            self._rank_total_pins[r] = int(self._slot_rank_pins[:, r].sum())
+        self._invalidate_all_locked(reclaim_dead=False)
+        self._header[_HDR_TX_IN_PROGRESS] = 0
+
+    def _free_push_locked(self, slot_id: int) -> None:
+        if int(self._slot_in_free[slot_id]) != 0:
+            return
+        self._slot_in_free[slot_id] = 1
+        self._slot_free_next[slot_id] = int(self._header[_HDR_FREE_HEAD])
+        self._header[_HDR_FREE_HEAD] = slot_id
+        self._header[_HDR_FREE_COUNT] += 1
+
+    def _free_pop_locked(self) -> int:
+        head = int(self._header[_HDR_FREE_HEAD])
+        if head < 0:
+            return -1
+        nxt = int(self._slot_free_next[head])
+        self._header[_HDR_FREE_HEAD] = nxt
+        self._header[_HDR_FREE_COUNT] = max(0, int(self._header[_HDR_FREE_COUNT]) - 1)
+        self._slot_free_next[head] = -1
+        self._slot_in_free[head] = 0
+        return head
+
+    def _tier_header_indices(self, tier: int) -> Tuple[int, int, int]:
+        if tier == _TIER_COLD:
+            return _HDR_COLD_HEAD, _HDR_COLD_TAIL, _HDR_COLD_COUNT
+        return _HDR_HOT_HEAD, _HDR_HOT_TAIL, _HDR_HOT_COUNT
+
+    def _lru_unlink_locked(self, slot_id: int) -> None:
+        tier = int(self._slot_tier[slot_id])
+        if tier == _TIER_NONE:
+            return
+        head_idx, tail_idx, count_idx = self._tier_header_indices(tier)
+        prev_s = int(self._slot_lru_prev[slot_id])
+        next_s = int(self._slot_lru_next[slot_id])
+        if prev_s >= 0:
+            self._slot_lru_next[prev_s] = next_s
+        else:
+            self._header[head_idx] = next_s
+        if next_s >= 0:
+            self._slot_lru_prev[next_s] = prev_s
+        else:
+            self._header[tail_idx] = prev_s
+        self._slot_lru_prev[slot_id] = -1
+        self._slot_lru_next[slot_id] = -1
+        self._slot_tier[slot_id] = _TIER_NONE
+        self._header[count_idx] = max(0, int(self._header[count_idx]) - 1)
+
+    def _lru_push_tail_locked(self, slot_id: int, tier: int) -> None:
+        if int(self._slot_tier[slot_id]) != _TIER_NONE:
+            self._lru_unlink_locked(slot_id)
+        head_idx, tail_idx, count_idx = self._tier_header_indices(tier)
+        tail_s = int(self._header[tail_idx])
+        self._slot_lru_prev[slot_id] = tail_s
+        self._slot_lru_next[slot_id] = -1
+        if tail_s >= 0:
+            self._slot_lru_next[tail_s] = slot_id
+        else:
+            self._header[head_idx] = slot_id
+        self._header[tail_idx] = slot_id
+        self._slot_tier[slot_id] = tier
+        self._header[count_idx] += 1
+
+    def _lru_move_to_tail_locked(self, slot_id: int) -> None:
+        tier = int(self._slot_tier[slot_id])
+        if tier == _TIER_NONE:
+            return
+        _, tail_idx, _ = self._tier_header_indices(tier)
+        if int(self._header[tail_idx]) == slot_id:
+            return
+        self._lru_unlink_locked(slot_id)
+        self._lru_push_tail_locked(slot_id, tier)
+
+    def _ht_find_locked(self, hash_lo: int, hash_hi: int, prefix_end: int) -> int:
+        mask = self._ht_mask
+        pos = _key_hash64(hash_lo, hash_hi, prefix_end) & mask
+        ht = self._ht_slots
+        lo_arr = self._slot_hash_lo
+        hi_arr = self._slot_hash_hi
+        pe_arr = self._slot_prefix_end
+        for _ in range(self._ht_cap):
+            s = int(ht[pos])
+            if s < 0:
+                return -1
+            if int(lo_arr[s]) == hash_lo and int(hi_arr[s]) == hash_hi and int(pe_arr[s]) == prefix_end:
+                return s
+            pos = (pos + 1) & mask
+        return -1
+
+    def _ht_insert_slot_locked(self, slot_id: int) -> None:
+        mask = self._ht_mask
+        pos = _key_hash64(
+            int(self._slot_hash_lo[slot_id]),
+            int(self._slot_hash_hi[slot_id]),
+            int(self._slot_prefix_end[slot_id]),
+        ) & mask
+        ht = self._ht_slots
+        for _ in range(self._ht_cap):
+            if int(ht[pos]) < 0:
+                ht[pos] = slot_id
+                return
+            pos = (pos + 1) & mask
+        raise RuntimeError("NodeSharedL2Index hash table full")
+
+    def _ht_delete_slot_locked(self, slot_id: int) -> bool:
+        mask = self._ht_mask
+        pos = _key_hash64(
+            int(self._slot_hash_lo[slot_id]),
+            int(self._slot_hash_hi[slot_id]),
+            int(self._slot_prefix_end[slot_id]),
+        ) & mask
+        ht = self._ht_slots
+        found = -1
+        for _ in range(self._ht_cap):
+            s = int(ht[pos])
+            if s < 0:
+                return False
+            if s == slot_id:
+                found = pos
+                break
+            pos = (pos + 1) & mask
+        if found < 0:
+            return False
+        # Knuth backward-shift deletion (zero tombstones).
+        cur = found
+        nxt = (cur + 1) & mask
+        lo_arr = self._slot_hash_lo
+        hi_arr = self._slot_hash_hi
+        pe_arr = self._slot_prefix_end
+        while True:
+            s = int(ht[nxt])
+            if s < 0:
+                ht[cur] = -1
+                return True
+            home = _key_hash64(int(lo_arr[s]), int(hi_arr[s]), int(pe_arr[s])) & mask
+            if ((cur - home) & mask) < ((nxt - home) & mask):
+                ht[cur] = s
+                cur = nxt
+            nxt = (nxt + 1) & mask
+
+    def _reclaim_rank_locked(self, target_rank: int, *, count_as_dead: bool) -> int:
+        """Release all read pins and abort any WRITING slots owned by ``target_rank``."""
+        if not (0 <= target_rank < self.num_ranks):
+            return 0
+        self._rank_active[target_rank] = 0
+        self._rank_pids[target_rank] = 0
+        self._rank_total_pins[target_rank] = 0
+        if count_as_dead:
+            self._header[_HDR_DEAD_RANK_RECLAIMS_TOTAL] += 1
+
+        affected = np.nonzero(
+            (self._slot_rank_pins[:, target_rank] > 0) | (self._slot_writer_rank == target_rank)
+        )[0]
+        freed_slots = 0
+        for s_raw in affected.tolist():
+            s = int(s_raw)
+            rpins = int(self._slot_rank_pins[s, target_rank])
+            if rpins > 0:
+                self._slot_rank_pins[s, target_rank] = 0
+                self._slot_pin_count[s] = max(0, int(self._slot_pin_count[s]) - rpins)
+            if int(self._slot_state[s]) == _SLOT_WRITING and int(self._slot_writer_rank[s]) == target_rank:
+                self._ht_delete_slot_locked(s)
+                self._header[_HDR_WRITING_COUNT] = max(0, int(self._header[_HDR_WRITING_COUNT]) - 1)
+                self._slot_writer_rank[s] = -1
+                self._slot_owner_rank[s] = -1
+                self._slot_state[s] = _SLOT_EMPTY
+                self._slot_version[s] += 1
+            if int(self._slot_state[s]) == _SLOT_EMPTY and int(self._slot_pin_count[s]) == 0:
+                if int(self._slot_in_free[s]) == 0:
+                    self._free_push_locked(s)
+                    freed_slots += 1
+        return freed_slots
+
+    def _reclaim_rank_if_dead_locked(self, target_rank: int) -> bool:
+        if target_rank < 0 or target_rank >= self.num_ranks or target_rank == self.rank:
+            return False
+        if int(self._rank_active[target_rank]) == 0:
+            # Inactive rank shouldn't hold pins/writes, but reclaim defensively if any lingered.
+            has_any = bool(
+                np.any(self._slot_rank_pins[:, target_rank] > 0) or np.any(self._slot_writer_rank == target_rank)
+            )
+            if has_any:
+                self._reclaim_rank_locked(target_rank, count_as_dead=True)
+                return True
+            return False
+        pid = int(self._rank_pids[target_rank])
+        if _is_pid_alive(pid):
+            return False
+        self._reclaim_rank_locked(target_rank, count_as_dead=True)
+        return True
+
+    def _reclaim_all_dead_ranks_locked(self) -> int:
+        reclaimed = 0
+        for r in range(self.num_ranks):
+            if self._reclaim_rank_if_dead_locked(r):
+                reclaimed += 1
+        return reclaimed
+
+    def _evict_from_tier_locked(self, tier: int, window: int = _NODE_SHARED_EVICT_WINDOW) -> int:
+        """Prefix-safe SLRU eviction: never evict pinned or WRITING slots; prefer deepest tail among oldest window."""
+        head_idx, _, _ = self._tier_header_indices(tier)
+        cur = int(self._header[head_idx])
+        best_slot = -1
+        best_prefix_end = -1
+        unpinned_seen = 0
+        while cur >= 0 and unpinned_seen < window:
+            nxt = int(self._slot_lru_next[cur])
+            if int(self._slot_state[cur]) == _SLOT_READY and int(self._slot_pin_count[cur]) == 0:
+                unpinned_seen += 1
+                pe = int(self._slot_prefix_end[cur])
+                if pe > best_prefix_end:
+                    best_prefix_end = pe
+                    best_slot = cur
+            cur = nxt
+        if best_slot < 0:
+            return -1
+        self._lru_unlink_locked(best_slot)
+        self._ht_delete_slot_locked(best_slot)
+        self._header[_HDR_READY_COUNT] = max(0, int(self._header[_HDR_READY_COUNT]) - 1)
+        self._header[_HDR_EVICTIONS_TOTAL] += 1
+        self._slot_state[best_slot] = _SLOT_EMPTY
+        self._slot_tier[best_slot] = _TIER_NONE
+        self._slot_owner_rank[best_slot] = -1
+        self._slot_writer_rank[best_slot] = -1
+        self._slot_restore_hits[best_slot] = 0
+        self._slot_version[best_slot] += 1
+        return best_slot
+
+    def _alloc_or_evict_slot_locked(self) -> int:
+        s = self._free_pop_locked()
+        if s >= 0:
+            return s
+        s = self._evict_from_tier_locked(_TIER_COLD)
+        if s >= 0:
+            return s
+        s = self._evict_from_tier_locked(_TIER_HOT)
+        if s >= 0:
+            return s
+        # Capacity exhausted by active pins/writes: check if any sibling rank crashed.
+        if self._reclaim_all_dead_ranks_locked() > 0:
+            s = self._free_pop_locked()
+            if s >= 0:
+                return s
+            s = self._evict_from_tier_locked(_TIER_COLD)
+            if s >= 0:
+                return s
+            s = self._evict_from_tier_locked(_TIER_HOT)
+            if s >= 0:
+                return s
+        return -1
+
+    def _invalidate_all_locked(self, *, reclaim_dead: bool = True) -> int:
+        if reclaim_dead:
+            self._reclaim_all_dead_ranks_locked()
+        gen = int(self._header[_HDR_GENERATION]) + 1
+        self._header[_HDR_GENERATION] = gen
+        self._ht_slots.fill(-1)
+        self._header[_HDR_READY_COUNT] = 0
+        self._header[_HDR_WRITING_COUNT] = 0
+        self._header[_HDR_COLD_HEAD] = -1
+        self._header[_HDR_COLD_TAIL] = -1
+        self._header[_HDR_COLD_COUNT] = 0
+        self._header[_HDR_HOT_HEAD] = -1
+        self._header[_HDR_HOT_TAIL] = -1
+        self._header[_HDR_HOT_COUNT] = 0
+        self._header[_HDR_FREE_HEAD] = -1
+        self._header[_HDR_FREE_COUNT] = 0
+
+        self._slot_state.fill(_SLOT_EMPTY)
+        self._slot_tier.fill(_TIER_NONE)
+        self._slot_writer_rank.fill(-1)
+        self._slot_owner_rank.fill(-1)
+        self._slot_restore_hits.fill(0)
+        self._slot_lru_prev.fill(-1)
+        self._slot_lru_next.fill(-1)
+        self._slot_free_next.fill(-1)
+        self._slot_in_free.fill(0)
+        self._slot_version[:] = self._slot_version + np.uint64(1)
+
+        unpinned = np.nonzero(self._slot_pin_count == 0)[0]
+        if unpinned.size > 0:
+            idxs = unpinned.astype(np.int32, copy=False)
+            self._slot_in_free[idxs] = 1
+            if idxs.size > 1:
+                self._slot_free_next[idxs[:-1]] = idxs[1:]
+            self._slot_free_next[idxs[-1]] = -1
+            self._header[_HDR_FREE_HEAD] = int(idxs[0])
+            self._header[_HDR_FREE_COUNT] = int(idxs.size)
+        return gen
+
+    @property
+    def generation(self) -> int:
+        if self._closed or self._header is None:
+            return 0
+        return int(self._header[_HDR_GENERATION])
+
+    def has_ready_entries(self) -> bool:
+        if self._closed or self._header is None:
+            return False
+        return int(self._header[_HDR_READY_COUNT]) > 0
+
+    @property
+    def ready_page_count(self) -> int:
+        if self._closed or self._header is None:
+            return 0
+        return int(self._header[_HDR_READY_COUNT])
+
+    def contains_key(self, key: Tuple[int, int]) -> bool:
+        if self._closed or self._header is None:
+            return False
+        h_lo, h_hi, pe = _key_to_u64_triple(key)
+        with self._locked(mutating=False):
+            s = self._ht_find_locked(h_lo, h_hi, pe)
+            if s < 0:
+                return False
+            return int(self._slot_generation[s]) == int(self._header[_HDR_GENERATION])
+
+    def contains_or_touch_key(self, key: Tuple[int, int]) -> bool:
+        """Spill deduplication check: if key is READY (touch recency) or WRITING by a live rank, return True."""
+        if self._closed or self._header is None:
+            return False
+        h_lo, h_hi, pe = _key_to_u64_triple(key)
+        with self._locked(mutating=True):
+            s = self._ht_find_locked(h_lo, h_hi, pe)
+            if s < 0:
+                return False
+            gen = int(self._header[_HDR_GENERATION])
+            if int(self._slot_generation[s]) != gen:
+                return False
+            st = int(self._slot_state[s])
+            if st == _SLOT_READY:
+                self._lru_move_to_tail_locked(s)
+                self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
+                return True
+            if st == _SLOT_WRITING:
+                writer = int(self._slot_writer_rank[s])
+                if self._reclaim_rank_if_dead_locked(writer):
+                    return False
+                self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
+                return True
+            return False
+
+    def reserve_write_slot_ex(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool]:
+        """Atomically reserve & pin a slab slot for writing ``key``.
+
+        Returns ``(slot_id, generation, is_dedup)``.
+        When another rank already stored/is writing ``key``, returns ``(None, 0, True)``.
+        When all slots are pinned/writing by live ranks, returns ``(None, 0, False)``.
+        """
+        if self._closed or self._header is None:
+            return None, 0, False
+        h_lo, h_hi, pe = _key_to_u64_triple(key)
+        with self._locked(mutating=True):
+            gen = int(self._header[_HDR_GENERATION])
+            existing = self._ht_find_locked(h_lo, h_hi, pe)
+            if existing >= 0 and int(self._slot_generation[existing]) == gen:
+                st = int(self._slot_state[existing])
+                if st == _SLOT_WRITING and self._reclaim_rank_if_dead_locked(int(self._slot_writer_rank[existing])):
+                    existing = -1
+                else:
+                    if st == _SLOT_READY:
+                        self._lru_move_to_tail_locked(existing)
+                    self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
+                    return None, 0, True
+
+            s = self._alloc_or_evict_slot_locked()
+            if s < 0:
+                return None, 0, False
+
+            self._slot_hash_lo[s] = h_lo
+            self._slot_hash_hi[s] = h_hi
+            self._slot_prefix_end[s] = pe
+            self._slot_generation[s] = gen
+            self._slot_version[s] += 1
+            self._slot_state[s] = _SLOT_WRITING
+            self._slot_tier[s] = _TIER_NONE
+            self._slot_writer_rank[s] = self.rank
+            self._slot_owner_rank[s] = self.rank
+            self._slot_restore_hits[s] = 0
+            self._slot_rank_pins[s, self.rank] = int(self._slot_rank_pins[s, self.rank]) + 1
+            self._slot_pin_count[s] = int(self._slot_pin_count[s]) + 1
+            self._rank_total_pins[self.rank] += 1
+            self._ht_insert_slot_locked(s)
+            self._header[_HDR_WRITING_COUNT] += 1
+            return s, gen, False
+
+    def finish_write_slot(self, slot_id: int, generation: int, success: bool) -> None:
+        if self._closed or self._header is None:
+            return
+        s = int(slot_id)
+        with self._locked(mutating=True):
+            if int(self._slot_rank_pins[s, self.rank]) > 0:
+                self._slot_rank_pins[s, self.rank] = int(self._slot_rank_pins[s, self.rank]) - 1
+                self._slot_pin_count[s] = max(0, int(self._slot_pin_count[s]) - 1)
+                self._rank_total_pins[self.rank] = max(0, int(self._rank_total_pins[self.rank]) - 1)
+
+            cur_gen = int(self._header[_HDR_GENERATION])
+            is_active_writer = (
+                int(self._slot_state[s]) == _SLOT_WRITING and int(self._slot_writer_rank[s]) == self.rank
+            )
+            if success and is_active_writer and int(self._slot_generation[s]) == int(generation) and int(generation) == cur_gen:
+                self._header[_HDR_WRITING_COUNT] = max(0, int(self._header[_HDR_WRITING_COUNT]) - 1)
+                self._slot_writer_rank[s] = -1
+                self._slot_state[s] = _SLOT_READY
+                self._header[_HDR_READY_COUNT] += 1
+                self._lru_push_tail_locked(s, _TIER_COLD)
+                self._header[_HDR_SPILLS_COMPLETED_TOTAL] += 1
+            else:
+                if is_active_writer:
+                    self._ht_delete_slot_locked(s)
+                    self._header[_HDR_WRITING_COUNT] = max(0, int(self._header[_HDR_WRITING_COUNT]) - 1)
+                    self._slot_writer_rank[s] = -1
+                    self._slot_owner_rank[s] = -1
+                    self._slot_state[s] = _SLOT_EMPTY
+                    self._slot_version[s] += 1
+                if int(self._slot_state[s]) == _SLOT_EMPTY and int(self._slot_pin_count[s]) == 0:
+                    self._free_push_locked(s)
+
+    def lookup_and_pin_prefix(self, keys: List[Tuple[int, int]]) -> List[Tuple[Tuple[int, int], int, int]]:
+        if not keys or self._closed or self._header is None:
+            return []
+        if int(self._header[_HDR_READY_COUNT]) <= 0:
+            return []
+        pinned: List[Tuple[Tuple[int, int], int, int]] = []
+        with self._locked(mutating=True):
+            gen = int(self._header[_HDR_GENERATION])
+            for key in keys:
+                h_lo, h_hi, pe = _key_to_u64_triple(key)
+                s = self._ht_find_locked(h_lo, h_hi, pe)
+                if s < 0:
+                    break
+                st = int(self._slot_state[s])
+                if st == _SLOT_WRITING:
+                    self._reclaim_rank_if_dead_locked(int(self._slot_writer_rank[s]))
+                    break
+                if st != _SLOT_READY or int(self._slot_generation[s]) != gen:
+                    break
+                if int(self._slot_rank_pins[s, self.rank]) >= 65535:
+                    break
+                self._slot_rank_pins[s, self.rank] = int(self._slot_rank_pins[s, self.rank]) + 1
+                self._slot_pin_count[s] = int(self._slot_pin_count[s]) + 1
+                self._rank_total_pins[self.rank] += 1
+                pinned.append((key, s, gen))
+        return pinned
+
+    def promote_prefix_keys(self, keys: List[Tuple[int, int]], generation: Optional[int] = None) -> Tuple[int, int]:
+        """Promote restored keys in two-tier SLRU (root-MRU order); return ``(cross_rank_hits, same_rank_hits)``."""
+        if not keys or self._closed or self._header is None:
+            return 0, 0
+        cross_hits = 0
+        same_hits = 0
+        with self._locked(mutating=True):
+            gen = int(self._header[_HDR_GENERATION])
+            if generation is not None and int(generation) != gen:
+                return 0, 0
+            valid: List[int] = []
+            for key in keys:
+                h_lo, h_hi, pe = _key_to_u64_triple(key)
+                s = self._ht_find_locked(h_lo, h_hi, pe)
+                if s < 0:
+                    continue
+                if int(self._slot_state[s]) != _SLOT_READY or int(self._slot_generation[s]) != gen:
+                    continue
+                self._slot_restore_hits[s] = int(self._slot_restore_hits[s]) + 1
+                owner = int(self._slot_owner_rank[s])
+                if owner >= 0 and owner != self.rank:
+                    cross_hits += 1
+                else:
+                    same_hits += 1
+                if self.hot_max_pages <= 0:
+                    self._lru_move_to_tail_locked(s)
+                valid.append(s)
+            if cross_hits > 0:
+                self._header[_HDR_CROSS_RANK_HITS_TOTAL] += cross_hits
+            if same_hits > 0:
+                self._header[_HDR_SAME_RANK_HITS_TOTAL] += same_hits
+            if self.hot_max_pages > 0 and valid:
+                # Promote deepest pages first so shallow/root ancestor pages sit at MRU tail of HOT.
+                for s in reversed(valid):
+                    if int(self._slot_tier[s]) == _TIER_HOT:
+                        self._lru_move_to_tail_locked(s)
+                    else:
+                        self._lru_unlink_locked(s)
+                        self._lru_push_tail_locked(s, _TIER_HOT)
+                while int(self._header[_HDR_HOT_COUNT]) > self.hot_max_pages:
+                    old_s = int(self._header[_HDR_HOT_HEAD])
+                    if old_s < 0:
+                        break
+                    self._lru_unlink_locked(old_s)
+                    self._lru_push_tail_locked(old_s, _TIER_COLD)
+        return cross_hits, same_hits
+
+    def unpin_read_slot(self, slot_id: int) -> None:
+        if self._closed or self._header is None:
+            return
+        s = int(slot_id)
+        with self._locked(mutating=True):
+            if int(self._slot_rank_pins[s, self.rank]) > 0:
+                self._slot_rank_pins[s, self.rank] = int(self._slot_rank_pins[s, self.rank]) - 1
+                self._slot_pin_count[s] = max(0, int(self._slot_pin_count[s]) - 1)
+                self._rank_total_pins[self.rank] = max(0, int(self._rank_total_pins[self.rank]) - 1)
+            if int(self._slot_state[s]) == _SLOT_EMPTY and int(self._slot_pin_count[s]) == 0:
+                self._free_push_locked(s)
+
+    def invalidate_all(self) -> int:
+        if self._closed or self._header is None:
+            return 0
+        with self._locked(mutating=True):
+            return self._invalidate_all_locked(reclaim_dead=True)
+
+    def reclaim_dead_ranks(self) -> int:
+        if self._closed or self._header is None:
+            return 0
+        with self._locked(mutating=True):
+            return self._reclaim_all_dead_ranks_locked()
+
+    def unregister_rank(self) -> None:
+        if self._closed or self._header is None:
+            return
+        with self._locked(mutating=True):
+            self._reclaim_rank_locked(self.rank, count_as_dead=False)
+
+    def get_shared_stats(self) -> Dict[str, int]:
+        if self._closed or self._header is None:
+            return {
+                "num_pages": self.num_pages,
+                "ready_count": 0,
+                "writing_count": 0,
+                "free_count": 0,
+                "evictions_total": 0,
+                "dedup_skips_total": 0,
+                "cross_rank_restore_hits_total": 0,
+                "same_rank_restore_hits_total": 0,
+                "spills_completed_total": 0,
+                "dead_rank_reclaims_total": 0,
+            }
+        hdr = self._header
+        return {
+            "num_pages": self.num_pages,
+            "ready_count": int(hdr[_HDR_READY_COUNT]),
+            "writing_count": int(hdr[_HDR_WRITING_COUNT]),
+            "free_count": int(hdr[_HDR_FREE_COUNT]),
+            "evictions_total": int(hdr[_HDR_EVICTIONS_TOTAL]),
+            "dedup_skips_total": int(hdr[_HDR_DEDUP_SKIPS_TOTAL]),
+            "cross_rank_restore_hits_total": int(hdr[_HDR_CROSS_RANK_HITS_TOTAL]),
+            "same_rank_restore_hits_total": int(hdr[_HDR_SAME_RANK_HITS_TOTAL]),
+            "spills_completed_total": int(hdr[_HDR_SPILLS_COMPLETED_TOTAL]),
+            "dead_rank_reclaims_total": int(hdr[_HDR_DEAD_RANK_RECLAIMS_TOTAL]),
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.unregister_rank()
+        except Exception:
+            pass
+        with self._thread_lock:
+            if self._closed:
+                return
+            self._closed = True
+            # Drop all NumPy buffer views BEFORE closing mmap to avoid BufferError.
+            self._clear_views()
+            self._meta_mm = None
+            self._meta_fd = None
+        if self._finalizer.alive:
+            self._finalizer()
+
+
+class _NodeSharedShmBundle:
+    """Pairs a single node-wide RW ``_SharedShmSlab`` with its ``_NodeSharedL2Index``.
+
+    Uses the same unlink-before-allocate handshake for both files so SIGKILL at any point
+    after rendezvous leaks 0 bytes in ``/dev/shm``.
+    """
+
+    def __init__(self, slab: _SharedShmSlab, index: _NodeSharedL2Index) -> None:
+        self.slab: Optional[_SharedShmSlab] = slab
+        self.index: Optional[_NodeSharedL2Index] = index
+
+    def close(self) -> None:
+        if self.slab is not None:
+            self.slab.close()
+            self.slab = None
+        if self.index is not None:
+            self.index.close()
+            self.index = None
+
+    @classmethod
+    def create_collective(
+        cls,
+        *,
+        node_collective,
+        dp_rank_in_node: int,
+        dp_size_in_node: int,
+        num_pages: int,
+        page_bytes: int,
+        hot_max_pages: int,
+        layout_fp: int,
+        config: "HostPrefixL2Config",
+        service_name: str,
+        nonce: int,
+        shm_dir: Optional[str] = None,
+    ) -> Optional["_NodeSharedShmBundle"]:
+        is_creator = int(dp_rank_in_node) == 0
+        slab_bytes = int(num_pages) * int(page_bytes)
+        _ht_cap, _offsets, meta_bytes = _compute_node_shared_meta_layout(num_pages, dp_size_in_node)
+        resolved_dir = shm_dir or _resolve_l2_shm_dir()
+        safe_service = service_name.replace("/", "_")
+        slab_path = os.path.join(resolved_dir, f"{safe_service}_lightllm_l2_nodeslab_{nonce}")
+        meta_path = os.path.join(resolved_dir, f"{safe_service}_lightllm_l2_nodemeta_{nonce}")
+
+        slab_fd: Optional[int] = None
+        meta_fd: Optional[int] = None
+        slab_mm: Optional[mmap.mmap] = None
+        meta_mm: Optional[mmap.mmap] = None
+        slab_tensor: Optional[torch.Tensor] = None
+        slab_obj: Optional[_SharedShmSlab] = None
+        index_obj: Optional[_NodeSharedL2Index] = None
+        bundle: Optional["_NodeSharedShmBundle"] = None
+        create_meta = np.zeros(5, dtype=np.int64)
+        created_slab = False
+        created_meta = False
+        unlinked_slab = False
+        unlinked_meta = False
+
+        try:
+            if is_creator:
+                headroom = 0 if config.max_pages_override > 0 else 4 * 1024 * 1024 * 1024
+                required_bytes = slab_bytes + meta_bytes + headroom
+                free_bytes = _get_shm_free_bytes(resolved_dir)
+                if free_bytes is not None and free_bytes < required_bytes:
+                    logger.warning(
+                        "HostPrefixL2 node-shared slab skipped: %s free %.2f GiB < required %.2f GiB "
+                        "(slab=%.2f GiB, meta=%.2f MiB, headroom=%.2f GiB)",
+                        resolved_dir,
+                        free_bytes / (1024**3),
+                        required_bytes / (1024**3),
+                        slab_bytes / (1024**3),
+                        meta_bytes / (1024 * 1024),
+                        headroom / (1024**3),
+                    )
+                else:
+                    try:
+                        slab_fd = os.open(slab_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                        created_slab = True
+                        meta_fd = os.open(meta_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                        created_meta = True
+                        st_s = os.fstat(slab_fd)
+                        st_m = os.fstat(meta_fd)
+                        create_meta[0] = 1
+                        create_meta[1] = int(st_s.st_dev)
+                        create_meta[2] = int(st_s.st_ino)
+                        create_meta[3] = int(st_m.st_dev)
+                        create_meta[4] = int(st_m.st_ino)
+                    except OSError as exc:
+                        logger.warning("HostPrefixL2 node-shared create failed (%s / %s): %s", slab_path, meta_path, exc)
+                        if meta_fd is not None:
+                            try:
+                                os.close(meta_fd)
+                            except OSError:
+                                pass
+                            meta_fd = None
+                        if slab_fd is not None:
+                            try:
+                                os.close(slab_fd)
+                            except OSError:
+                                pass
+                            slab_fd = None
+
+            node_collective.broadcast_int64(create_meta, src=0, out=create_meta)
+            if int(create_meta[0]) != 1:
+                return None
+
+            local_open_ok = 1 if is_creator else 0
+            if not is_creator:
+                try:
+                    slab_fd = os.open(slab_path, os.O_RDWR)
+                    meta_fd = os.open(meta_path, os.O_RDWR)
+                    st_s = os.fstat(slab_fd)
+                    st_m = os.fstat(meta_fd)
+                    if (
+                        int(st_s.st_dev) == int(create_meta[1])
+                        and int(st_s.st_ino) == int(create_meta[2])
+                        and int(st_m.st_dev) == int(create_meta[3])
+                        and int(st_m.st_ino) == int(create_meta[4])
+                    ):
+                        local_open_ok = 1
+                    else:
+                        logger.warning("HostPrefixL2 node-shared inode mismatch on dp_rank_in_node=%d", dp_rank_in_node)
+                except OSError as exc:
+                    logger.warning(
+                        "HostPrefixL2 node-shared peer open failed on dp_rank_in_node=%d: %s", dp_rank_in_node, exc
+                    )
+
+            open_ok = int(node_collective.all_reduce_int64([local_open_ok], op="min")[0])
+            # Unlink both zero-length rendezvous paths immediately BEFORE sizing/allocating bytes.
+            unlink_ok = True
+            if is_creator:
+                for p, is_slab in ((slab_path, True), (meta_path, False)):
+                    try:
+                        os.unlink(p)
+                        if is_slab:
+                            unlinked_slab = True
+                        else:
+                            unlinked_meta = True
+                    except FileNotFoundError:
+                        if is_slab:
+                            unlinked_slab = True
+                        else:
+                            unlinked_meta = True
+                    except OSError as exc:
+                        unlink_ok = False
+                        logger.warning("HostPrefixL2 node-shared unlink failed (%s): %s", p, exc)
+
+            if open_ok != 1:
+                return None
+
+            size_ok = np.zeros(1, dtype=np.int64)
+            if is_creator and slab_fd is not None and meta_fd is not None and unlink_ok:
+                try:
+                    os.ftruncate(slab_fd, slab_bytes)
+                    if os.getenv("LIGHTLLM_HOST_PREFIX_L2_PREALLOC", "0").strip() == "1" and hasattr(
+                        os, "posix_fallocate"
+                    ):
+                        os.posix_fallocate(slab_fd, 0, slab_bytes)
+                    os.ftruncate(meta_fd, meta_bytes)
+                    meta_mm = mmap.mmap(meta_fd, meta_bytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+                    _NodeSharedL2Index.initialize_shm_buffer(
+                        meta_mm,
+                        num_pages=num_pages,
+                        page_bytes=page_bytes,
+                        num_ranks=dp_size_in_node,
+                        hot_max_pages=hot_max_pages,
+                        layout_fp=layout_fp,
+                    )
+                    size_ok[0] = 1
+                except Exception as exc:
+                    logger.warning(
+                        "HostPrefixL2 node-shared sizing/init failed (slab=%.2f GiB, meta=%.2f MiB): %s",
+                        slab_bytes / (1024**3),
+                        meta_bytes / (1024 * 1024),
+                        exc,
+                    )
+            node_collective.broadcast_int64(size_ok, src=0, out=size_ok)
+            if int(size_ok[0]) != 1:
+                return None
+
+            local_map_ok = 0
+            try:
+                prot_rw = mmap.PROT_READ | mmap.PROT_WRITE
+                slab_mm = mmap.mmap(slab_fd, slab_bytes, flags=mmap.MAP_SHARED, prot=prot_rw)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    slab_tensor = torch.frombuffer(slab_mm, dtype=torch.uint8).view(num_pages, page_bytes)
+                if is_creator and config.advise_hugepage:
+                    _try_advise_hugepage(slab_tensor)
+                if meta_mm is None:
+                    meta_mm = mmap.mmap(meta_fd, meta_bytes, flags=mmap.MAP_SHARED, prot=prot_rw)
+                index_obj = _NodeSharedL2Index(
+                    meta_fd=meta_fd,
+                    meta_mm=meta_mm,
+                    rank=dp_rank_in_node,
+                    num_ranks=dp_size_in_node,
+                    num_pages=num_pages,
+                    page_bytes=page_bytes,
+                    hot_max_pages=hot_max_pages,
+                    layout_fp=layout_fp,
+                )
+                # Ownership of meta_fd & meta_mm transferred to index_obj.
+                meta_fd = None
+                meta_mm = None
+                slab_obj = _SharedShmSlab(
+                    fd=slab_fd,
+                    mm=slab_mm,
+                    tensor=slab_tensor,
+                    num_pages=num_pages,
+                    page_bytes=page_bytes,
+                    is_leader=True,
+                )
+                # Ownership of slab_fd, slab_mm, slab_tensor transferred to slab_obj.
+                slab_fd = None
+                slab_mm = None
+                slab_tensor = None
+                local_map_ok = 1
+            except Exception as exc:
+                logger.warning("HostPrefixL2 node-shared mmap/index init failed on dp_rank_in_node=%d: %s", dp_rank_in_node, exc)
+
+            map_ok = int(node_collective.all_reduce_int64([local_map_ok], op="min")[0])
+            if map_ok != 1 or slab_obj is None or index_obj is None:
+                return None
+
+            bundle = cls(slab=slab_obj, index=index_obj)
+            return bundle
+        finally:
+            if bundle is None:
+                if slab_obj is not None:
+                    try:
+                        slab_obj.close()
+                    except Exception:
+                        pass
+                if index_obj is not None:
+                    try:
+                        index_obj.close()
+                    except Exception:
+                        pass
+                slab_tensor = None
+                if slab_mm is not None:
+                    try:
+                        slab_mm.close()
+                    except Exception:
+                        pass
+                if meta_mm is not None:
+                    try:
+                        meta_mm.close()
+                    except Exception:
+                        pass
+                if slab_fd is not None:
+                    try:
+                        os.close(slab_fd)
+                    except OSError:
+                        pass
+                if meta_fd is not None:
+                    try:
+                        os.close(meta_fd)
+                    except OSError:
+                        pass
+                if is_creator:
+                    if created_slab and not unlinked_slab:
+                        try:
+                            os.unlink(slab_path)
+                        except OSError:
+                            pass
+                    if created_meta and not unlinked_meta:
+                        try:
+                            os.unlink(meta_path)
+                        except OSError:
+                            pass
+
+
 def _copy_cpu_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
     if dst.device.type != "cpu" or src.device.type != "cpu" or dst.shape != src.shape or dst.dtype != src.dtype:
         raise ValueError("L2 copy requires matching CPU tensor shapes and dtypes")
@@ -336,7 +1596,7 @@ class HostPrefixL2Config:
     enabled: bool = False
     min_tokens: int = 32768
     min_restore_tokens: int = 8192
-    budget_bytes: int = 64 * 1024 * 1024 * 1024  # 64 GiB per DP rank (512 GiB on DP8)
+    budget_bytes: int = 64 * 1024 * 1024 * 1024  # 64 GiB per DP rank (or total node budget when node_shared=True)
     max_pages_override: int = 0  # If > 0, overrides budget_bytes // page_bytes (useful in tests)
     ring_slots: int = 2
     max_pages_per_restore: int = 64
@@ -351,6 +1611,9 @@ class HostPrefixL2Config:
     max_spill_scan_per_step: int = 32
     copy_workers: int = 0  # 0 => auto min(4, max(1, ring_slots))
     hot_evict_max_fraction: float = 0.25
+    node_shared: bool = False
+    node_budget_bytes: int = 0  # If > 0, total node-wide shared slab bytes; 0 => falls back to budget_bytes
+    node_shared_eager_spill: Optional[bool] = None  # None => True when node_shared=True, else False
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.spill_start_free_frac <= 1.0:
@@ -361,6 +1624,18 @@ class HostPrefixL2Config:
             raise ValueError(f"copy_workers must be >= 0, got {self.copy_workers}")
         if not 0.0 <= self.hot_evict_max_fraction <= 1.0:
             raise ValueError(f"hot_evict_max_fraction must be in [0, 1], got {self.hot_evict_max_fraction}")
+        if self.node_budget_bytes < 0:
+            raise ValueError(f"node_budget_bytes must be >= 0, got {self.node_budget_bytes}")
+
+    @property
+    def effective_node_budget_bytes(self) -> int:
+        return self.node_budget_bytes if self.node_budget_bytes > 0 else self.budget_bytes
+
+    @property
+    def effective_node_shared_eager_spill(self) -> bool:
+        if self.node_shared_eager_spill is None:
+            return bool(self.node_shared)
+        return bool(self.node_shared_eager_spill)
 
     @classmethod
     def from_env(cls) -> "HostPrefixL2Config":
@@ -402,6 +1677,19 @@ class HostPrefixL2Config:
         hot_evict_max_fraction = float(
             os.getenv("LIGHTLLM_HOST_PREFIX_L2_HOT_EVICT_MAX_FRACTION", "0.25") or "0.25"
         )
+        node_shared = _read_bool_env(HOST_PREFIX_L2_NODE_SHARED_ENV, False)
+        raw_node_budget = os.getenv(HOST_PREFIX_L2_NODE_BUDGET_GB_ENV, "").strip()
+        if raw_node_budget:
+            node_budget_gb = float(raw_node_budget)
+            if node_budget_gb <= 0.0:
+                raise ValueError(f"{HOST_PREFIX_L2_NODE_BUDGET_GB_ENV} must be > 0, got {node_budget_gb}")
+            node_budget_bytes = int(node_budget_gb * 1024 * 1024 * 1024)
+        else:
+            node_budget_bytes = 0
+        raw_eager = os.getenv(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, "").strip()
+        node_shared_eager_spill = (
+            _read_bool_env(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, node_shared) if raw_eager else None
+        )
         return cls(
             enabled=enabled,
             min_tokens=min_tokens,
@@ -421,6 +1709,9 @@ class HostPrefixL2Config:
             max_spill_scan_per_step=max_spill_scan_per_step,
             copy_workers=copy_workers,
             hot_evict_max_fraction=hot_evict_max_fraction,
+            node_shared=node_shared,
+            node_budget_bytes=node_budget_bytes,
+            node_shared_eager_spill=node_shared_eager_spill,
         )
 
 
@@ -593,7 +1884,7 @@ class _SlabSlotMeta:
 
 
 class HostPrefixL2Store:
-    """In-process unpinned host slab + bounded pinned DMA staging ring with pin-safe LRU eviction."""
+    """In-process or node-shared unpinned host slab + bounded pinned DMA staging ring with pin-safe SLRU eviction."""
 
     def __init__(
         self,
@@ -603,14 +1894,22 @@ class HostPrefixL2Store:
         use_cuda_pin: bool,
         shared_slab: Optional[_SharedShmSlab] = None,
         is_leader: bool = True,
+        node_shared_index: Optional[_NodeSharedL2Index] = None,
     ) -> None:
         self.layout = layout
         self.config = config
         self.page_bytes = layout.page_bytes
         self.is_leader = bool(is_leader)
+        self._shared_index: Optional[_NodeSharedL2Index] = node_shared_index
+        self.is_node_shared: bool = node_shared_index is not None
+        if self.is_node_shared and shared_slab is None:
+            raise ValueError("HostPrefixL2Store node_shared_index requires shared_slab")
         if shared_slab is not None:
             num_pages = shared_slab.num_pages
             assert shared_slab.page_bytes == self.page_bytes
+            if node_shared_index is not None:
+                assert node_shared_index.num_pages == num_pages
+                assert node_shared_index.page_bytes == self.page_bytes
         elif config.max_pages_override > 0:
             num_pages = config.max_pages_override
         else:
@@ -621,9 +1920,9 @@ class HostPrefixL2Store:
                 )
         self.num_pages = num_pages
         self.ring_slots = config.ring_slots
-        self.generation: int = 1
+        self._generation: int = 1
 
-        # Unpinned bulk slab: shared across CP group when provided, else anonymous per-rank.
+        # Unpinned bulk slab: shared across CP or DP-node group when provided, else anonymous per-rank.
         if shared_slab is not None:
             self.slab = shared_slab.tensor
         else:
@@ -638,13 +1937,14 @@ class HostPrefixL2Store:
         self._free_ring_slots: collections.deque[int] = collections.deque(range(self.ring_slots))
         self._ring_in_use: Set[int] = set()
 
+        owns_local_index = self.is_leader and not self.is_node_shared
         self._slots: List[_SlabSlotMeta] = (
-            [_SlabSlotMeta(slot_id=i) for i in range(self.num_pages)] if self.is_leader else []
+            [_SlabSlotMeta(slot_id=i) for i in range(self.num_pages)] if owns_local_index else []
         )
         self._free_slab_slots: collections.deque[int] = (
-            collections.deque(range(self.num_pages)) if self.is_leader else collections.deque()
+            collections.deque(range(self.num_pages)) if owns_local_index else collections.deque()
         )
-        # LRU index mapping (page_hash, prefix_end_tokens) -> slot_id (owned by leader only).
+        # LRU index mapping (page_hash, prefix_end_tokens) -> slot_id (owned by leader only in private/CP mode).
         self._index: "collections.OrderedDict[Tuple[int, int], int]" = collections.OrderedDict()
         # Two-tier hit-protected LRU: newly spilled pages enter _cold_lru; pages that serve at
         # least one actual L2 restore hit promote into _hot_lru (capped at hot_evict_max_fraction
@@ -656,11 +1956,25 @@ class HostPrefixL2Store:
         self._lock = threading.Lock()
         self._ready_count = 0
 
+    @property
+    def generation(self) -> int:
+        if self._shared_index is not None:
+            return self._shared_index.generation
+        return self._generation
+
+    @generation.setter
+    def generation(self, value: int) -> None:
+        self._generation = int(value)
+
     def has_ready_entries(self) -> bool:
+        if self._shared_index is not None:
+            return self._shared_index.has_ready_entries()
         return self._ready_count > 0
 
     @property
     def ready_page_count(self) -> int:
+        if self._shared_index is not None:
+            return self._shared_index.ready_page_count
         return self._ready_count
 
     def acquire_ring_slot(self) -> Optional[int]:
@@ -684,37 +1998,57 @@ class HostPrefixL2Store:
             return len(self._free_ring_slots)
 
     def contains_key(self, key: Tuple[int, int]) -> bool:
+        if self._shared_index is not None:
+            return self._shared_index.contains_key(key)
         with self._lock:
             slot_id = self._index.get(key)
             if slot_id is None:
                 return False
             meta = self._slots[slot_id]
-            return meta.generation == self.generation
+            return meta.generation == self._generation
 
-    def reserve_write_slot(self, key: Tuple[int, int]) -> Optional[Tuple[int, int]]:
-        """Reserve & pin a slab slot for writing ``key``. Returns ``(slot_id, generation)`` or None."""
+    def contains_or_touch_key(self, key: Tuple[int, int]) -> bool:
+        """Check if ``key`` is already indexed; in node-shared mode also touch recency on READY dedup hit."""
+        if self._shared_index is not None:
+            return self._shared_index.contains_or_touch_key(key)
+        return self.contains_key(key)
+
+    def reserve_write_slot_ex(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool]:
+        """Reserve & pin a slab slot for writing ``key``. Returns ``(slot_id, generation, is_dedup)``."""
+        if self._shared_index is not None:
+            return self._shared_index.reserve_write_slot_ex(key)
         with self._lock:
             if key in self._index:
-                return None
+                return None, 0, True
             slot_id = self._alloc_or_evict_slab_slot_locked()
             if slot_id is None:
-                return None
+                return None, 0, False
             meta = self._slots[slot_id]
             meta.key = key
-            meta.generation = self.generation
+            meta.generation = self._generation
             meta.ready = False
             meta.pin_count += 1
             meta.restore_hits = 0
             meta.is_hot = False
             self._index[key] = slot_id
             self._cold_lru[key] = slot_id
-            return slot_id, meta.generation
+            return slot_id, meta.generation, False
+
+    def reserve_write_slot(self, key: Tuple[int, int]) -> Optional[Tuple[int, int]]:
+        """Reserve & pin a slab slot for writing ``key``. Returns ``(slot_id, generation)`` or None."""
+        slot_id, gen, _is_dedup = self.reserve_write_slot_ex(key)
+        if slot_id is None:
+            return None
+        return slot_id, gen
 
     def finish_write_slot(self, slot_id: int, generation: int, success: bool) -> None:
+        if self._shared_index is not None:
+            self._shared_index.finish_write_slot(slot_id, generation, success)
+            return
         with self._lock:
             meta = self._slots[slot_id]
             meta.pin_count = max(0, meta.pin_count - 1)
-            if success and meta.generation == generation and generation == self.generation:
+            if success and meta.generation == generation and generation == self._generation:
                 if not meta.ready:
                     self._ready_count += 1
                 meta.ready = True
@@ -746,9 +2080,11 @@ class HostPrefixL2Store:
         LRU/hot-tier promotion is deferred to ``promote_prefix_keys`` once a restore is admitted so
         rejected or truncated probes under KV pressure never displace genuinely restored hot prefixes.
         """
+        if self._shared_index is not None:
+            return self._shared_index.lookup_and_pin_prefix(keys)
         pinned: List[Tuple[Tuple[int, int], int, int]] = []
         with self._lock:
-            gen = self.generation
+            gen = self._generation
             for key in keys:
                 slot_id = self._index.get(key)
                 if slot_id is None:
@@ -760,14 +2096,21 @@ class HostPrefixL2Store:
                 pinned.append((key, slot_id, gen))
         return pinned
 
-    def promote_prefix_keys(self, keys: List[Tuple[int, int]], generation: Optional[int] = None) -> None:
-        """Promote actually admitted/restored prefix keys in LRU / two-tier SLRU (root-MRU order)."""
+    def promote_prefix_keys(
+        self, keys: List[Tuple[int, int]], generation: Optional[int] = None
+    ) -> Tuple[int, int]:
+        """Promote actually admitted/restored prefix keys in LRU / two-tier SLRU (root-MRU order).
+
+        Returns ``(cross_rank_hits, same_rank_hits)``.
+        """
+        if self._shared_index is not None:
+            return self._shared_index.promote_prefix_keys(keys, generation=generation)
         if not keys:
-            return
+            return 0, 0
         with self._lock:
-            gen = self.generation
+            gen = self._generation
             if generation is not None and generation != gen:
-                return
+                return 0, 0
             valid: List[Tuple[Tuple[int, int], int]] = []
             for key in keys:
                 slot_id = self._index.get(key)
@@ -798,8 +2141,12 @@ class HostPrefixL2Store:
                     old_meta.is_hot = False
                     if self._index.get(old_key) == old_slot_id:
                         self._cold_lru[old_key] = old_slot_id
+            return 0, len(valid)
 
     def unpin_read_slot(self, slot_id: int) -> None:
+        if self._shared_index is not None:
+            self._shared_index.unpin_read_slot(slot_id)
+            return
         with self._lock:
             meta = self._slots[slot_id]
             meta.pin_count = max(0, meta.pin_count - 1)
@@ -808,8 +2155,10 @@ class HostPrefixL2Store:
 
     def invalidate_all(self) -> int:
         """Bump generation and drop all indexed entries; pinned slots recycle once unpinned."""
+        if self._shared_index is not None:
+            return self._shared_index.invalidate_all()
         with self._lock:
-            self.generation += 1
+            self._generation += 1
             for key, slot_id in list(self._index.items()):
                 meta = self._slots[slot_id]
                 meta.key = None
@@ -822,7 +2171,28 @@ class HostPrefixL2Store:
             self._cold_lru.clear()
             self._hot_lru.clear()
             self._ready_count = 0
-            return self.generation
+            return self._generation
+
+    def reclaim_dead_ranks(self) -> int:
+        if self._shared_index is not None:
+            return self._shared_index.reclaim_dead_ranks()
+        return 0
+
+    def get_shared_stats(self) -> Dict[str, int]:
+        if self._shared_index is not None:
+            return self._shared_index.get_shared_stats()
+        return {
+            "num_pages": self.num_pages,
+            "ready_count": self._ready_count,
+            "writing_count": 0,
+            "free_count": len(self._free_slab_slots),
+            "evictions_total": 0,
+            "dedup_skips_total": 0,
+            "cross_rank_restore_hits_total": 0,
+            "same_rank_restore_hits_total": 0,
+            "spills_completed_total": 0,
+            "dead_rank_reclaims_total": 0,
+        }
 
     def _alloc_or_evict_slab_slot_locked(self) -> Optional[int]:
         if self._free_slab_slots:
@@ -917,6 +2287,7 @@ class HostPrefixL2Manager:
         cp_collective=None,
         owns_cp_collective: bool = False,
         shared_slab: Optional[_SharedShmSlab] = None,
+        node_shared_index: Optional[_NodeSharedL2Index] = None,
         cp_rank: int = 0,
         cp_size: int = 1,
         layout: Optional[HostPrefixL2Layout] = None,
@@ -931,9 +2302,17 @@ class HostPrefixL2Manager:
         self._is_cp_leader = self._cp_rank == 0
         self._cp_collective = cp_collective if self._is_cp_mode else None
         self._owns_cp_collective = bool(owns_cp_collective) if self._is_cp_mode else False
-        self._shared_slab: Optional[_SharedShmSlab] = shared_slab if self._is_cp_mode else None
+        self._node_shared_index: Optional[_NodeSharedL2Index] = (
+            node_shared_index if not self._is_cp_mode else None
+        )
+        self._is_node_shared = self._node_shared_index is not None
+        self._shared_slab: Optional[_SharedShmSlab] = (
+            shared_slab if (self._is_cp_mode or self._is_node_shared) else None
+        )
         if self._is_cp_mode and (self._cp_collective is None or self._shared_slab is None):
             raise ValueError("HostPrefixL2 CP mode requires both cp_collective and shared_slab")
+        if self._is_node_shared and self._shared_slab is None:
+            raise ValueError("HostPrefixL2 node-shared mode requires both shared_slab and node_shared_index")
 
         self.hash_page_size = int(backend.args.linear_att_hash_page_size)
         self.big_page_num = int(backend.args.linear_att_page_block_num)
@@ -987,6 +2366,7 @@ class HostPrefixL2Manager:
             use_cuda_pin=self.use_cuda,
             shared_slab=self._shared_slab,
             is_leader=self._is_cp_leader,
+            node_shared_index=self._node_shared_index,
         )
         if self.use_cuda:
             index_shape = (self.store.ring_slots, self.big_page_tokens)
@@ -1020,27 +2400,34 @@ class HostPrefixL2Manager:
         # Metrics counters (read-only telemetry).
         self.spills_completed: int = 0
         self.spills_dropped: int = 0
+        self.spill_dedup_skips: int = 0
         self.restores_completed: int = 0
         self.restored_tokens_total: int = 0
+        self.cross_rank_restore_hits: int = 0
 
         # Hook flush_cache on radix_cache so cache flushes invalidate host L2 immediately.
         self.radix_cache.register_flush_callback(self.on_flush_cache)
 
+        slab_kind = "node-shared" if self._is_node_shared else ("cp-shared" if self._is_cp_mode else "private")
         logger.info(
-            "HostPrefixL2Manager initialized: cp=%d/%d pages=%d page_bytes=%d (%.2f MiB/page, %.2f GiB %s slab) "
-            "ring_slots=%d copy_workers=%d min_tokens=%d spill_start_free_frac=%.2f max_spills_per_step=%d "
-            "max_restores_per_step=%d hot_evict_max_frac=%.2f advise_hugepage=%s",
+            "HostPrefixL2Manager initialized: cp=%d/%d node_shared=%s dp_rank_in_node=%d pages=%d page_bytes=%d "
+            "(%.2f MiB/page, %.2f GiB %s slab) ring_slots=%d copy_workers=%d min_tokens=%d "
+            "spill_start_free_frac=%.2f eager_spill=%s max_spills_per_step=%d max_restores_per_step=%d "
+            "hot_evict_max_frac=%.2f advise_hugepage=%s",
             self._cp_rank,
             self._cp_size,
+            self._is_node_shared,
+            int(getattr(backend, "dp_rank_in_node", 0)),
             self.store.num_pages,
             self.layout.page_bytes,
             self.layout.page_bytes / (1024 * 1024),
             (self.store.num_pages * self.layout.page_bytes) / (1024**3),
-            "shared" if self._is_cp_mode else "private",
+            slab_kind,
             self.store.ring_slots,
             self._copy_workers,
             self.config.min_tokens,
             self.config.spill_start_free_frac,
+            self.config.effective_node_shared_eager_spill if self._is_node_shared else False,
             self.config.max_spills_per_step,
             self.config.max_restores_per_step,
             self.config.hot_evict_max_fraction,
@@ -1049,18 +2436,41 @@ class HostPrefixL2Manager:
 
     def get_telemetry_snapshot(self) -> Dict[str, int]:
         """Return an O(1) pure-CPU telemetry snapshot (zero GPU syncs) for PrefillTimeLog."""
-        return {
+        snap = {
             "l2_spills_total": int(self.spills_completed),
             "l2_spills_dropped_total": int(self.spills_dropped),
             "l2_restores_total": int(self.restores_completed),
             "l2_restored_toks_total": int(self.restored_tokens_total),
             "l2_pages_used": int(self.store.ready_page_count),
             "l2_waiters": int(len(self._waiting_req_ids)),
+            "l2_node_shared": 1 if self._is_node_shared else 0,
+            "l2_dedup_skips_total": int(self.spill_dedup_skips),
+            "l2_cross_rank_restore_hits_total": int(self.cross_rank_restore_hits),
         }
+        if self._is_node_shared:
+            sh = self.store.get_shared_stats()
+            snap["l2_shared_pages_used"] = int(sh["ready_count"])
+            snap["l2_shared_pages_capacity"] = int(sh["num_pages"])
+            snap["l2_shared_evictions_total"] = int(sh["evictions_total"])
+            snap["l2_shared_dedup_skips_total"] = int(sh["dedup_skips_total"])
+            snap["l2_shared_cross_rank_restore_hits_total"] = int(sh["cross_rank_restore_hits_total"])
+            snap["l2_shared_dead_rank_reclaims_total"] = int(sh["dead_rank_reclaims_total"])
+        else:
+            snap["l2_shared_pages_used"] = 0
+            snap["l2_shared_pages_capacity"] = 0
+            snap["l2_shared_evictions_total"] = 0
+            snap["l2_shared_dedup_skips_total"] = 0
+            snap["l2_shared_cross_rank_restore_hits_total"] = 0
+            snap["l2_shared_dead_rank_reclaims_total"] = 0
+        return snap
 
     @property
     def is_cp_mode(self) -> bool:
         return self._is_cp_mode
+
+    @property
+    def is_node_shared(self) -> bool:
+        return self._is_node_shared
 
     @classmethod
     def _check_common_eligibility(cls, backend, args) -> Tuple[bool, int, str]:
@@ -1317,12 +2727,174 @@ class HostPrefixL2Manager:
                         pass
 
     @classmethod
+    def _maybe_create_node_shared(
+        cls,
+        backend,
+        cfg: HostPrefixL2Config,
+        *,
+        node_collective=None,
+        shm_dir: Optional[str] = None,
+    ) -> Optional["HostPrefixL2Manager"]:
+        args = backend.args
+        dp_rank_in_node = int(getattr(backend, "dp_rank_in_node", 0))
+        dp_size_in_node = int(getattr(backend, "dp_size_in_node", 1))
+        node_world_size = int(getattr(backend, "node_world_size", dp_size_in_node))
+        node_rank = int(getattr(backend, "node_rank", getattr(args, "node_rank", 0)) or 0)
+
+        coll = node_collective
+        if coll is None:
+            node_gloo = getattr(backend, "node_gloo_group", None)
+            if node_gloo is None:
+                logger.warning("HostPrefixL2 node-shared disabled: node_gloo_group unavailable")
+                return None
+            if node_world_size != dp_size_in_node:
+                logger.warning(
+                    "HostPrefixL2 node-shared disabled: node_world_size (%d) != dp_size_in_node (%d)",
+                    node_world_size,
+                    dp_size_in_node,
+                )
+                return None
+            coll = _GlooNodeCollectiveAdapter(node_gloo, node_rank=node_rank, node_world_size=node_world_size)
+
+        local_ok = True
+        reason = ""
+        ok_common, big_page_tokens, common_reason = cls._check_common_eligibility(backend, args)
+        if not ok_common:
+            local_ok = False
+            reason = common_reason
+        elif dp_size_in_node <= 1 or dp_size_in_node > _NODE_SHARED_MAX_RANKS:
+            local_ok = False
+            reason = f"unsupported dp_size_in_node={dp_size_in_node} (must be in [2, {_NODE_SHARED_MAX_RANKS}])"
+        elif not (0 <= dp_rank_in_node < dp_size_in_node):
+            local_ok = False
+            reason = f"invalid dp_rank_in_node={dp_rank_in_node} for dp_size_in_node={dp_size_in_node}"
+        if not local_ok:
+            logger.warning(
+                "HostPrefixL2 node-shared disabled locally on dp_rank_in_node=%d: %s", dp_rank_in_node, reason
+            )
+
+        ok_vote = int(coll.all_reduce_int64([1 if local_ok else 0], op="min")[0])
+        if ok_vote != 1:
+            return None
+
+        nonce_arr = np.array([secrets.randbits(62) + 1 if dp_rank_in_node == 0 else 0], dtype=np.int64)
+        coll.broadcast_int64(nonce_arr, src=0, out=nonce_arr)
+        nonce = int(nonce_arr[0])
+        service_name = os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "").strip() or "l2node"
+
+        bundle: Optional[_NodeSharedShmBundle] = None
+        manager: Optional["HostPrefixL2Manager"] = None
+        try:
+            # 1. Build layout locally and verify exact fingerprint & capacity agreement across all DP ranks.
+            layout = None
+            local_fp = 0
+            local_layout_ok = 0
+            num_pages = 0
+            hot_max_pages = 0
+            try:
+                layout = HostPrefixL2Layout.build(
+                    backend.model.att_state_manager,
+                    page_tokens=big_page_tokens,
+                    allow_non_leader_write=False,
+                )
+                local_fp = layout.fingerprint()
+                if cfg.max_pages_override > 0:
+                    num_pages = cfg.max_pages_override
+                else:
+                    num_pages = cfg.effective_node_budget_bytes // layout.page_bytes
+                hot_frac = max(0.0, min(0.75, float(cfg.hot_evict_max_fraction)))
+                hot_max_pages = int(num_pages * hot_frac) if (hot_frac > 0.0 and num_pages >= 8) else 0
+                if num_pages > 0:
+                    local_layout_ok = 1
+                else:
+                    logger.warning(
+                        "HostPrefixL2 node-shared disabled: single page (%dB) exceeds node budget (%dB)",
+                        layout.page_bytes,
+                        cfg.effective_node_budget_bytes,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "HostPrefixL2 node-shared layout build failed on dp_rank_in_node=%d: %s", dp_rank_in_node, exc
+                )
+
+            agree_vec = [
+                local_layout_ok,
+                local_fp,
+                int(big_page_tokens),
+                int(cfg.min_restore_tokens),
+                int(num_pages),
+                int(hot_max_pages),
+            ]
+            fp_min = coll.all_reduce_int64(agree_vec, op="min")
+            fp_max = coll.all_reduce_int64(agree_vec, op="max")
+            if (
+                int(fp_min[0]) != 1
+                or any(int(fp_min[i]) != int(fp_max[i]) for i in range(1, len(agree_vec)))
+                or layout is None
+                or num_pages <= 0
+            ):
+                logger.warning(
+                    "HostPrefixL2 node-shared disabled: layout/config mismatch or build failure across node DP ranks"
+                )
+                return None
+
+            # 2. Unlink-before-allocate single node-wide RW /dev/shm slab + shared metadata index.
+            bundle = _NodeSharedShmBundle.create_collective(
+                node_collective=coll,
+                dp_rank_in_node=dp_rank_in_node,
+                dp_size_in_node=dp_size_in_node,
+                num_pages=num_pages,
+                page_bytes=layout.page_bytes,
+                hot_max_pages=hot_max_pages,
+                layout_fp=local_fp,
+                config=cfg,
+                service_name=service_name,
+                nonce=nonce,
+                shm_dir=shm_dir,
+            )
+            if bundle is None:
+                return None
+
+            # 3. Instantiate manager coherently across all DP ranks (fail-closed if any rank fails).
+            local_init_ok = 0
+            try:
+                manager = cls(
+                    backend,
+                    config=cfg,
+                    shared_slab=bundle.slab,
+                    node_shared_index=bundle.index,
+                    layout=layout,
+                )
+                local_init_ok = 1
+            except Exception as exc:
+                logger.warning(
+                    "HostPrefixL2 node-shared manager init failed on dp_rank_in_node=%d: %s", dp_rank_in_node, exc
+                )
+
+            init_ok = int(coll.all_reduce_int64([local_init_ok], op="min")[0])
+            if init_ok != 1:
+                if manager is not None:
+                    manager.close()
+                    manager = None
+                    bundle = None
+                return None
+
+            return manager
+        finally:
+            if manager is None and bundle is not None:
+                try:
+                    bundle.close()
+                except Exception:
+                    pass
+
+    @classmethod
     def maybe_create(
         cls,
         backend,
         config: Optional[HostPrefixL2Config] = None,
         *,
         cp_collective=None,
+        node_collective=None,
         shm_dir: Optional[str] = None,
     ) -> Optional["HostPrefixL2Manager"]:
         cfg = config or HostPrefixL2Config.from_env()
@@ -1330,6 +2902,11 @@ class HostPrefixL2Manager:
             return None
         if int(getattr(backend, "dp_world_size", 1)) != 1:
             return cls._maybe_create_cp(backend, cfg, cp_collective=cp_collective, shm_dir=shm_dir)
+        dp_size_in_node = int(getattr(backend, "dp_size_in_node", 1))
+        if cfg.node_shared and dp_size_in_node > 1:
+            return cls._maybe_create_node_shared(
+                backend, cfg, node_collective=node_collective, shm_dir=shm_dir
+            )
         args = backend.args
         ok_common, _big_page_tokens, reason = cls._check_common_eligibility(backend, args)
         if not ok_common:
@@ -1351,15 +2928,23 @@ class HostPrefixL2Manager:
                 queued = self.radix_cache._l2_spill_candidates.popleft()
                 queued._l2_pending = False
             try:
-                self.on_flush_cache()
+                if self._is_node_shared:
+                    # Drain only this rank's transfers & pins without invalidating live sibling ranks' READY entries.
+                    self._drain_local_transfers()
+                else:
+                    self.on_flush_cache()
             except Exception as exc:
                 logger.warning("HostPrefixL2 close flush failed: %s", exc)
         self._executor.shutdown(wait=True)
-        # Drop slab tensor references before closing the shared mmap to avoid BufferError.
+        # Drop slab tensor & index views before closing shared mmaps to avoid BufferError.
         if self._shared_slab is not None:
             self.store.slab = None
             self._shared_slab.close()
             self._shared_slab = None
+        if self._node_shared_index is not None:
+            self.store._shared_index = None
+            self._node_shared_index.close()
+            self._node_shared_index = None
         if self._cp_collective is not None and self._owns_cp_collective:
             try:
                 self._cp_collective.close(unlink=self._is_cp_leader)
@@ -1367,51 +2952,55 @@ class HostPrefixL2Manager:
                 pass
             self._cp_collective = None
 
+    def _drain_local_transfers(self) -> None:
+        """Drain all in-flight local spills and restores (caller must hold ``self._op_lock``)."""
+        # Drain in-flight spills so no pinned radix refs remain before radix flush_cache runs.
+        # Pop each spill as it completes draining so a mid-flush exception on a later spill can
+        # never cause an earlier spill's slab/ring slots to be released twice on retry.
+        while self._inflight_spills:
+            sp = self._inflight_spills[0]
+            if sp.d2h_event is not None:
+                sp.d2h_event.synchronize()
+                sp.d2h_event = None
+                sp.cuda_submitted = False
+            elif sp.cuda_submitted and self.use_cuda and self._d2h_stream is not None:
+                self._d2h_stream.synchronize()
+                sp.cuda_submitted = False
+            if not sp.hbm_ref_released:
+                self.radix_cache.dec_node_ref_counter(sp.node)
+                sp.hbm_ref_released = True
+            if sp.cpu_future is not None:
+                try:
+                    sp.cpu_future.result()
+                except Exception:
+                    pass
+                sp.cpu_future = None
+            if sp.slab_slot >= 0 and self._is_cp_leader:
+                self.store.finish_write_slot(sp.slab_slot, sp.generation, success=False)
+                sp.slab_slot = -1
+            if sp.ring_slot >= 0:
+                self.store.release_ring_slot(sp.ring_slot)
+                sp.ring_slot = -1
+            self._inflight_spills.pop(0)
+
+        while self._cp_peer_spill_pins:
+            _txid, pin = self._cp_peer_spill_pins.popitem()
+            self.radix_cache.dec_node_ref_counter(pin.node)
+
+        # Drain and free all detached restore resources.
+        while self._inflight_restores:
+            tx = self._inflight_restores[0]
+            tx.aborted = True
+            self._drain_and_abort_restore(tx)
+            self._inflight_restores.pop(0)
+        self._waiting_req_ids.clear()
+        self._timed_out_req_targets.clear()
+
     def on_flush_cache(self) -> None:
         """Invalidate L2 index and drain/release all in-flight transfers safely."""
         with self._op_lock:
             self.store.invalidate_all()
-            # Drain in-flight spills so no pinned radix refs remain before radix flush_cache runs.
-            # Pop each spill as it completes draining so a mid-flush exception on a later spill can
-            # never cause an earlier spill's slab/ring slots to be released twice on retry.
-            while self._inflight_spills:
-                sp = self._inflight_spills[0]
-                if sp.d2h_event is not None:
-                    sp.d2h_event.synchronize()
-                    sp.d2h_event = None
-                    sp.cuda_submitted = False
-                elif sp.cuda_submitted and self.use_cuda and self._d2h_stream is not None:
-                    self._d2h_stream.synchronize()
-                    sp.cuda_submitted = False
-                if not sp.hbm_ref_released:
-                    self.radix_cache.dec_node_ref_counter(sp.node)
-                    sp.hbm_ref_released = True
-                if sp.cpu_future is not None:
-                    try:
-                        sp.cpu_future.result()
-                    except Exception:
-                        pass
-                    sp.cpu_future = None
-                if sp.slab_slot >= 0 and self._is_cp_leader:
-                    self.store.finish_write_slot(sp.slab_slot, sp.generation, success=False)
-                    sp.slab_slot = -1
-                if sp.ring_slot >= 0:
-                    self.store.release_ring_slot(sp.ring_slot)
-                    sp.ring_slot = -1
-                self._inflight_spills.pop(0)
-
-            while self._cp_peer_spill_pins:
-                _txid, pin = self._cp_peer_spill_pins.popitem()
-                self.radix_cache.dec_node_ref_counter(pin.node)
-
-            # Drain and free all detached restore resources.
-            while self._inflight_restores:
-                tx = self._inflight_restores[0]
-                tx.aborted = True
-                self._drain_and_abort_restore(tx)
-                self._inflight_restores.pop(0)
-            self._waiting_req_ids.clear()
-            self._timed_out_req_targets.clear()
+            self._drain_local_transfers()
 
     def _release_waiter_from_tx(self, tx: _InflightRestore, req_id: int) -> None:
         tx.waiter_req_ids.discard(req_id)
@@ -1896,7 +3485,9 @@ class HostPrefixL2Manager:
             )
             self._inflight_restores.append(tx)
             self._waiting_req_ids[req.req_id] = tx
-            self.store.promote_prefix_keys([p.key for p in pages], generation=tx.generation)
+            cross_hits, _same_hits = self.store.promote_prefix_keys([p.key for p in pages], generation=tx.generation)
+            if cross_hits > 0:
+                self.cross_rank_restore_hits += cross_hits
             # Ownership transferred cleanly to tx.
             pinned = []
             kv_alloc = None
@@ -2515,6 +4106,15 @@ class HostPrefixL2Manager:
                 union_tokens += node_obj.node_value_len
         return newly_pinned, union_tokens
 
+    def maybe_launch_eager_spills(self, g_infer_context) -> None:
+        """Proactively launch node-shared spills right after progressive publish (zero-op when disabled)."""
+        if not self._is_node_shared or not self.config.effective_node_shared_eager_spill:
+            return
+        with self._op_lock:
+            if self._closed or self._is_cp_mode:
+                return
+            self._maybe_launch_spills(g_infer_context)
+
     def _maybe_launch_spills(self, g_infer_context) -> None:
         queue = getattr(self.radix_cache, "_l2_spill_candidates", None)
         if not queue:
@@ -2523,8 +4123,14 @@ class HostPrefixL2Manager:
             self.att_state_manager.full_att_allocator.can_use_mem_size / self._kv_capacity,
             self.att_state_manager.bounded_att_big_page_allocator.free_count / self._big_capacity,
         )
+        eager_spill = self._is_node_shared and self.config.effective_node_shared_eager_spill
         if free_frac > self.config.spill_start_free_frac:
-            return
+            if not eager_spill:
+                return
+            # Under cold/lightly-loaded eager sharing (HBM not under eviction pressure), yield PCIe
+            # completely to active foreground restores so H2D restore latency never suffers.
+            if self._inflight_restores:
+                return
         overlap_stream = g_infer_context.get_overlap_stream() if self.use_cuda else None
         # Reserve ring slots for any active restore with queued pages so foreground restores
         # never starve, while allowing spills to use spare ring slots concurrently.
@@ -2559,7 +4165,9 @@ class HostPrefixL2Manager:
                 work_checked += 1
                 continue
             key = (int(node.page_hash), int(node.node_prefix_total_len))
-            if self.store.contains_key(key):
+            if self.store.contains_or_touch_key(key):
+                if self._is_node_shared:
+                    self.spill_dedup_skips += 1
                 continue
             work_checked += 1
 
@@ -2584,12 +4192,15 @@ class HostPrefixL2Manager:
             if ring_slot is None:
                 self.spills_dropped += 1
                 break
-            reserved = self.store.reserve_write_slot(key)
-            if reserved is None:
+            slab_slot, gen, is_dedup = self.store.reserve_write_slot_ex(key)
+            if slab_slot is None:
                 self.store.release_ring_slot(ring_slot)
-                self.spills_dropped += 1
+                if is_dedup:
+                    if self._is_node_shared:
+                        self.spill_dedup_skips += 1
+                else:
+                    self.spills_dropped += 1
                 continue
-            slab_slot, gen = reserved
 
             # Pin HBM node & register spill ownership BEFORE any fallible transfer submission!
             self.radix_cache.add_node_ref_counter(node)

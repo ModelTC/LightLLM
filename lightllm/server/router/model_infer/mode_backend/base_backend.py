@@ -2016,7 +2016,9 @@ class ModeBackend:
         support_overlap = self.support_overlap
         tl = getattr(self, "prefill_timelog", None)
         t_prep0 = time.perf_counter() if tl is not None else 0.0
-        self._progressive_publish_ready_reqs(ready_reqs, leased_req_indices=leased_req_indices)
+        published_toks = self._progressive_publish_ready_reqs(ready_reqs, leased_req_indices=leased_req_indices)
+        if published_toks > 0 and host_l2 is not None and getattr(host_l2, "is_node_shared", False):
+            host_l2.maybe_launch_eager_spills(g_infer_context)
         rematch_ms = self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
         if host_l2 is not None and not host_l2.is_cp_mode and host_l2.consume_rematch_needed():
             rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
