@@ -261,7 +261,7 @@ def test_run_cross_dp_rematch_shm_threaded_uneven_queues_and_zero_gloo(tmp_path,
     )
     monkeypatch.setattr(g_infer_context, "_filter", lambda **_k: None)
 
-    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(world_size)]
+    threads = [threading.Thread(target=_run_rank, args=(r,), daemon=True) for r in range(world_size)]
     all_joined = False
     try:
         for t in threads:
@@ -430,8 +430,9 @@ def test_dp_backend_ensure_and_close_shm_collectives_cross_dp_rematch(monkeypatc
 def test_cross_dp_rematch_mismatched_env_and_partial_shm_attach_fallback(monkeypatch):
     """P1 #1 & #2: mismatched enablement settles to False; partial SHM attach failure rolls back to Gloo."""
     import torch.distributed as dist
+    from lightllm.distributed import dist_group_manager
 
-    # Simulated 2-rank synchronous MIN/broadcast over a fake sync_group.
+    # Simulated 2-rank synchronous MIN/broadcast over a fake sync_group (bounded timeout).
     class _FakeSyncGroup:
         def __init__(self):
             self.bar = threading.Barrier(2)
@@ -439,18 +440,18 @@ def test_cross_dp_rematch_mismatched_env_and_partial_shm_attach_fallback(monkeyp
 
         def all_reduce_min(self, rank, tensor):
             self.vals[rank] = tensor.clone()
-            self.bar.wait()
+            self.bar.wait(timeout=10.0)
             res = torch.minimum(self.vals[0], self.vals[1])
-            self.bar.wait()
+            self.bar.wait(timeout=10.0)
             tensor.copy_(res)
 
         def broadcast_src0(self, rank, tensor):
             if rank == 0:
                 self.vals[0] = tensor.clone()
-            self.bar.wait()
+            self.bar.wait(timeout=10.0)
             if rank != 0:
                 tensor.copy_(self.vals[0])
-            self.bar.wait()
+            self.bar.wait(timeout=10.0)
 
     tl_rank = threading.local()
 
@@ -465,6 +466,7 @@ def test_cross_dp_rematch_mismatched_env_and_partial_shm_attach_fallback(monkeyp
         monkeypatch.setattr(dist, "is_initialized", lambda: True)
         monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: sg.all_reduce_min(tl_rank.r, t))
         monkeypatch.setattr(dist, "broadcast", lambda t, src=0, group=None: sg.broadcast_src0(tl_rank.r, t))
+        monkeypatch.setattr(dist_group_manager, "dp_control_group", sg)
 
         closed = {0: [], 1: []}
 
@@ -507,17 +509,16 @@ def test_cross_dp_rematch_mismatched_env_and_partial_shm_attach_fallback(monkeyp
                 b.spec_engine = None
                 b.logger = None
                 b.node_gloo_group = sg
-                with patch("lightllm.distributed.dist_group_manager.dp_control_group", sg):
-                    b._ensure_shm_collectives()
+                b._ensure_shm_collectives()
                 backends[r] = b
             except BaseException as exc:
                 errs.append((r, exc))
 
-        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(2)]
+        threads = [threading.Thread(target=_worker, args=(r,), daemon=True) for r in range(2)]
         for t in threads:
             t.start()
         for t in threads:
-            t.join(timeout=5.0)
+            t.join(timeout=10.0)
             assert not t.is_alive()
         assert errs == []
         return backends, closed
@@ -536,7 +537,7 @@ def test_cross_dp_rematch_mismatched_env_and_partial_shm_attach_fallback(monkeyp
 
 
 def test_cross_dp_rematch_error_coordination_probe_and_add_reqs(tmp_path, monkeypatch):
-    """P1 #3: single-rank probe or add_reqs failure aborts all ranks coherently with zero deadlock."""
+    """P1 #3 & verifier #144: single-rank probe or add_reqs failure logs warning, cleans partial regs, returns 0."""
     import torch.distributed as dist
 
     monkeypatch.setattr(dist, "barrier", lambda *_a, **_k: None)
@@ -567,6 +568,8 @@ def test_cross_dp_rematch_error_coordination_probe_and_add_reqs(tmp_path, monkey
         tl = threading.local()
         filtered_by_rank = {0: [], 1: []}
         build_tasks_called = []
+        warnings_by_rank = {0: [], 1: []}
+        results = {}
         errs = {}
 
         class _TLReqList:
@@ -599,8 +602,12 @@ def test_cross_dp_rematch_error_coordination_probe_and_add_reqs(tmp_path, monkey
         def _add_reqs(reqs, init_prefix_cache=True):
             rid = reqs[0][0]
             if fail_stage == "add_reqs" and tl.rank == 0 and rid == 202:
+                # Simulate add_reqs registering req 202 in requests_mapping BEFORE failing.
+                tl.req_map[rid] = SimpleNamespace(req_id=rid)
                 raise RuntimeError("rank0 add_reqs boom")
-            return [SimpleNamespace(req_id=rid)]
+            obj = SimpleNamespace(req_id=rid)
+            tl.req_map[rid] = obj
+            return [obj]
 
         monkeypatch.setattr(g_infer_context, "probe_hybrid_prefix_len", _probe)
         monkeypatch.setattr(g_infer_context, "add_reqs", _add_reqs)
@@ -627,6 +634,7 @@ def test_cross_dp_rematch_error_coordination_probe_and_add_reqs(tmp_path, monkey
             b._shm_cross_dp_rematch = colls[r]
             b._shm_dp_kv_trans = None
             b._cross_dp_global_epoch = 1
+            b.logger = SimpleNamespace(warning=lambda msg, *a: warnings_by_rank[r].append(msg % a if a else msg))
             b.args = SimpleNamespace(linear_att_hash_page_size=512, linear_att_page_block_num=16)
             b._collect_unstarted_cross_dp_candidates = lambda max_candidates=8, _r=r: (
                 [(201, 1, 1, 0), (202, 2, 1, 0)] if _r == 1 else []
@@ -641,11 +649,11 @@ def test_cross_dp_rematch_error_coordination_probe_and_add_reqs(tmp_path, monkey
                 kv_trans=lambda trans_tasks: None,
             )
             try:
-                b._run_cross_dp_rematch()
+                results[r] = b._run_cross_dp_rematch()
             except Exception as exc:
                 errs[r] = exc
 
-        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
+        threads = [threading.Thread(target=_worker, args=(r,), daemon=True) for r in range(world_size)]
         all_joined = False
         try:
             for t in threads:
@@ -659,12 +667,14 @@ def test_cross_dp_rematch_error_coordination_probe_and_add_reqs(tmp_path, monkey
                 for r in range(world_size - 1, -1, -1):
                     colls[r].close(unlink=(r == 0))
 
-        assert set(errs.keys()) == {0, 1}
-        assert f"rank0 {fail_stage} boom" in str(errs[0])
-        assert "Peer rank failed" in str(errs[1])
+        assert errs == {}
+        assert results == {0: 0, 1: 0}
+        assert len(warnings_by_rank[0]) == 1 and f"rank0 {fail_stage} boom" in warnings_by_rank[0][0]
+        assert len(warnings_by_rank[1]) == 1
         assert build_tasks_called == []
         if fail_stage == "add_reqs":
-            assert filtered_by_rank[0] == [([201], False)]
+            # Both previously added req 201 AND partially registered req 202 are freed cleanly.
+            assert filtered_by_rank[0] == [([201, 202], False)]
 
 
 def test_cross_dp_rematch_retries_after_temporary_zero_free_slots(monkeypatch):

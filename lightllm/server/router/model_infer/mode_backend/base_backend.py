@@ -1525,9 +1525,13 @@ class ModeBackend:
             )
 
         if any_probe_error:
-            if local_probe_error is not None:
-                raise local_probe_error
-            raise RuntimeError("Peer rank failed during cross-DP rematch probe")
+            _log = getattr(self, "logger", None)
+            if _log is not None:
+                _log.warning(
+                    "Skipping cross-DP rematch round after probe error (local_error=%r)",
+                    local_probe_error,
+                )
+            return 0
 
         # Select winning candidates where a peer DP rank has a strictly longer usable prefix
         # AND the destination DP rank has sufficient big-page checkpoint slots to receive them.
@@ -1574,8 +1578,12 @@ class ModeBackend:
         shm_vote = getattr(self, "_shm_dp_kv_trans", None) or (shm_rematch if use_shm else None)
         try:
             local_add_error: Optional[Exception] = None
+            cur_req_id = None
+            cur_owner_dp = None
             try:
                 for req_id, shm_index, owner_dp, _, best_src_dp in winners:
+                    cur_req_id = req_id
+                    cur_owner_dp = owner_dp
                     winner_owner_dps.append(owner_dp)
                     if owner_dp == self.dp_rank_in_node:
                         batch_reqs.append(g_infer_context.requests_mapping[req_id])
@@ -1588,6 +1596,13 @@ class ModeBackend:
                         batch_reqs.append(temp_reqs[0])
             except Exception as exc:
                 local_add_error = exc
+                if (
+                    cur_req_id is not None
+                    and cur_owner_dp != self.dp_rank_in_node
+                    and g_infer_context.requests_mapping.get(cur_req_id) is not None
+                    and cur_req_id not in temp_foreign_req_ids
+                ):
+                    temp_foreign_req_ids.append(cur_req_id)
 
             # Coordinate add_reqs health across all ranks before entering build_shared_kv_trans_tasks
             # so a single-rank allocation failure never strands peers inside the transfer barrier.
@@ -1610,9 +1625,13 @@ class ModeBackend:
                 any_add_error = bool(err_t.item())
 
             if any_add_error:
-                if local_add_error is not None:
-                    raise local_add_error
-                raise RuntimeError("Peer rank failed during cross-DP rematch foreign add_reqs")
+                _log = getattr(self, "logger", None)
+                if _log is not None:
+                    _log.warning(
+                        "Skipping cross-DP rematch round after foreign add_reqs error (local_error=%r)",
+                        local_add_error,
+                    )
+                return 0
 
             self.dp_kv_shared_module.fill_reqs_info(reqs=batch_reqs)
             transfer_tasks = self.dp_kv_shared_module.build_shared_kv_trans_tasks(

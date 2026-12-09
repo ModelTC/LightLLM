@@ -987,6 +987,5 @@ def test_verifier54_cross_dp_rematch_guards_big_page_capacity_and_cleans_up_part
         ),
     )
 
-    with pytest.raises(RuntimeError, match="boom on second foreign req"):
-        backend._run_cross_dp_rematch()
+    assert backend._run_cross_dp_rematch() == 0
     assert filtered_calls == [([101], False)]
