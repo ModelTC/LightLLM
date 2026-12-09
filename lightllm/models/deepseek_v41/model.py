@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from transformers import PreTrainedTokenizerFast
@@ -186,6 +187,9 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
     def _init_custom(self):
         self._init_to_get_rotary()
         self._decoder_sync_tensor = torch.zeros(1, dtype=torch.int32, device="cpu")
+        self._decoder_sync_np = np.zeros(1, dtype=np.int64)
+        self._shm_dp_control = None
+        self._prefetched_prefill_global_has_decoder = None
         self.prefill_decoder_window = 0 if self.is_mtp_draft_model else int(self.config["sliding_window"])
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
@@ -225,6 +229,15 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
 
     def _sync_prefill_has_decoder(self, local_has_decoder: bool) -> bool:
         if self.args.dp > 1 and self.args.enable_ep_moe:
+            shm_coll = getattr(self, "_shm_dp_control", None)
+            if shm_coll is not None:
+                buf = getattr(self, "_decoder_sync_np", None)
+                if buf is None:
+                    buf = np.zeros(1, dtype=np.int64)
+                    self._decoder_sync_np = buf
+                buf[0] = int(local_has_decoder)
+                shm_coll.all_reduce_int64(buf, op="max", out=buf)
+                return bool(buf[0])
             group = dist_group_manager.dp_control_group
             if group is None:
                 return True
@@ -247,7 +260,12 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             infer_state.yoco_decoder_tail_slice = not self.return_all_prompt_logics
             has_output = model_input.b_prefill_has_output_cpu
             local_has_decoder = self.return_all_prompt_logics or has_output is None or any(has_output)
-            global_has_decoder = self._sync_prefill_has_decoder(local_has_decoder)
+            prefetched = getattr(self, "_prefetched_prefill_global_has_decoder", None)
+            if prefetched is not None:
+                self._prefetched_prefill_global_has_decoder = None
+                global_has_decoder = bool(prefetched[1]) if isinstance(prefetched, tuple) else bool(prefetched)
+            else:
+                global_has_decoder = self._sync_prefill_has_decoder(local_has_decoder)
             infer_state.skip_decoder = not global_has_decoder
             infer_state.decoder_is_dummy = (not local_has_decoder) and global_has_decoder
             self._last_prefill_skip_decoder = bool(infer_state.skip_decoder)

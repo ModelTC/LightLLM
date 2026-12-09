@@ -26,6 +26,7 @@ import os
 import time
 from typing import Any, Dict, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -139,9 +140,13 @@ class YoCoPhaseBatcher:
         self.ttft_slack_flush_ms = float(ttft_slack_flush_ms)
         self.enc_vs_dec_work_ratio = float(enc_vs_dec_work_ratio)
         self.encoder_streak = 0
+        self._shm_collective: Optional[Any] = None
         self._sync_tensor = torch.zeros(2, dtype=torch.int32, device="cpu")
+        self._sync_np = np.zeros(2, dtype=np.int64)
         self._weighted_local = torch.zeros(4, dtype=torch.int64, device="cpu")
+        self._weighted_local_np = np.zeros(4, dtype=np.int64)
         self._weighted_gathered: Optional[list[torch.Tensor]] = None
+        self._weighted_gathered_np: Optional[np.ndarray] = None
         self._final_first_seen_ts: Dict[int, float] = {}
 
     @staticmethod
@@ -341,25 +346,25 @@ class YoCoPhaseBatcher:
         local_stats: LocalYoCoPhaseStats,
         dp_control_group: Any,
         is_master_in_dp: bool = True,
+        shm_collective: Any = None,
     ) -> bool:
         """Aggregate [inter_toks, final_toks, flags, oldest_final_wait_ms] in one lockstep collective."""
-        if dp_control_group is None:
+        shm = shm_collective if shm_collective is not None else getattr(self, "_shm_collective", None)
+        if shm is None and dp_control_group is None:
             return False
+
         if is_master_in_dp:
             flags = (_WEIGHTED_FLAG_HAS_INTER if local_stats.has_intermediate else 0) | (
                 _WEIGHTED_FLAG_URGENT_FINAL if local_stats.has_urgent_final else 0
             )
-            self._weighted_local[0] = int(local_stats.inter_runnable_toks)
-            self._weighted_local[1] = int(local_stats.final_runnable_toks)
-            self._weighted_local[2] = flags
-            self._weighted_local[3] = int(round(max(0.0, local_stats.oldest_final_wait_ms)))
+            local_i = int(local_stats.inter_runnable_toks)
+            local_f = int(local_stats.final_runnable_toks)
+            local_w = int(round(max(0.0, local_stats.oldest_final_wait_ms)))
         else:
-            self._weighted_local.zero_()
-
-        group_world = dist.get_world_size(group=dp_control_group)
-        if self._weighted_gathered is None or len(self._weighted_gathered) != group_world:
-            self._weighted_gathered = [torch.zeros(4, dtype=torch.int64, device="cpu") for _ in range(group_world)]
-        dist.all_gather(self._weighted_gathered, self._weighted_local, group=dp_control_group)
+            local_i = 0
+            local_f = 0
+            flags = 0
+            local_w = 0
 
         global_inter_toks = 0
         global_final_toks = 0
@@ -369,23 +374,61 @@ class YoCoPhaseBatcher:
         max_final_wait_ms = 0.0
         any_urgent_final = False
         cap = self.batch_max_tokens
-        for row in self._weighted_gathered:
-            i_toks = int(row[0].item())
-            f_toks = int(row[1].item())
-            flags = int(row[2].item())
-            f_wait = float(row[3].item())
-            i_act = bool(flags & _WEIGHTED_FLAG_HAS_INTER)
-            if flags & _WEIGHTED_FLAG_URGENT_FINAL:
-                any_urgent_final = True
-            global_inter_toks += i_toks
-            global_final_toks += f_toks
-            global_combined_toks += min(cap, i_toks + f_toks)
-            if i_act or i_toks > 0:
-                global_inter_ranks += 1
-            if f_toks > 0:
-                global_final_ranks += 1
-            if f_wait > max_final_wait_ms:
-                max_final_wait_ms = f_wait
+
+        if shm is not None:
+            local_np = self._weighted_local_np
+            local_np[0] = local_i
+            local_np[1] = local_f
+            local_np[2] = flags
+            local_np[3] = local_w
+            if self._weighted_gathered_np is None or self._weighted_gathered_np.shape != (shm.world_size, 4):
+                self._weighted_gathered_np = np.empty((shm.world_size, 4), dtype=np.int64)
+            gathered_np = shm.all_gather_int64(local_np, out=self._weighted_gathered_np)
+            for r in range(shm.world_size):
+                i_toks = int(gathered_np[r, 0])
+                f_toks = int(gathered_np[r, 1])
+                r_flags = int(gathered_np[r, 2])
+                f_wait = float(gathered_np[r, 3])
+                i_act = bool(r_flags & _WEIGHTED_FLAG_HAS_INTER)
+                if r_flags & _WEIGHTED_FLAG_URGENT_FINAL:
+                    any_urgent_final = True
+                global_inter_toks += i_toks
+                global_final_toks += f_toks
+                global_combined_toks += min(cap, i_toks + f_toks)
+                if i_act or i_toks > 0:
+                    global_inter_ranks += 1
+                if f_toks > 0:
+                    global_final_ranks += 1
+                if f_wait > max_final_wait_ms:
+                    max_final_wait_ms = f_wait
+        else:
+            self._weighted_local[0] = local_i
+            self._weighted_local[1] = local_f
+            self._weighted_local[2] = flags
+            self._weighted_local[3] = local_w
+
+            group_world = dist.get_world_size(group=dp_control_group)
+            if self._weighted_gathered is None or len(self._weighted_gathered) != group_world:
+                self._weighted_gathered = [torch.zeros(4, dtype=torch.int64, device="cpu") for _ in range(group_world)]
+            dist.all_gather(self._weighted_gathered, self._weighted_local, group=dp_control_group)
+
+            for row in self._weighted_gathered:
+                i_toks = int(row[0].item())
+                f_toks = int(row[1].item())
+                r_flags = int(row[2].item())
+                f_wait = float(row[3].item())
+                i_act = bool(r_flags & _WEIGHTED_FLAG_HAS_INTER)
+                if r_flags & _WEIGHTED_FLAG_URGENT_FINAL:
+                    any_urgent_final = True
+                global_inter_toks += i_toks
+                global_final_toks += f_toks
+                global_combined_toks += min(cap, i_toks + f_toks)
+                if i_act or i_toks > 0:
+                    global_inter_ranks += 1
+                if f_toks > 0:
+                    global_final_ranks += 1
+                if f_wait > max_final_wait_ms:
+                    max_final_wait_ms = f_wait
 
         return self.decide_from_global_stats(
             global_inter_toks=global_inter_toks,
@@ -418,7 +461,14 @@ class YoCoPhaseBatcher:
         local_has_final: bool,
         dp_control_group: Any,
         is_master_in_dp: bool = True,
+        shm_collective: Any = None,
     ) -> bool:
+        shm = shm_collective if shm_collective is not None else getattr(self, "_shm_collective", None)
+        if shm is not None:
+            self._sync_np[0] = int(local_has_intermediate and is_master_in_dp)
+            self._sync_np[1] = int(local_has_final and is_master_in_dp)
+            shm.all_reduce_int64(self._sync_np, op="sum", out=self._sync_np)
+            return self.decide_from_global_counts(int(self._sync_np[0]), int(self._sync_np[1]))
         if dp_control_group is None:
             return False
         self._sync_tensor[0] = int(local_has_intermediate and is_master_in_dp)

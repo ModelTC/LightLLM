@@ -84,7 +84,7 @@ class HttpPdPrefillFirstManagerHelper:
                 resource_budget_seconds = max(180, 2 * resource_wait_seconds + 15)
             prefill_compute_seconds = 180
             prefill_ready_timeout_seconds = resource_budget_seconds + prefill_compute_seconds
-            logger.info(
+            logger.debug(
                 f"prefill-first waiting pf-prefill-prompt-ids, group_request_id={group_request_id}, "
                 f"resource_wait_seconds={resource_wait_seconds}, resource_budget_seconds={resource_budget_seconds}, "
                 f"prefill_compute_seconds={prefill_compute_seconds}, timeout_seconds={prefill_ready_timeout_seconds}. "
@@ -157,7 +157,7 @@ class HttpPdPrefillFirstManagerHelper:
                         decode_handshake_timeout = 180
                     else:
                         decode_handshake_timeout = max(180, 2 * resource_wait_seconds + 15)
-                    logger.info(
+                    logger.debug(
                         f"prefill-first waiting upkv, group_request_id={group_request_id}, "
                         f"resource_wait_seconds={resource_wait_seconds}, timeout_seconds={decode_handshake_timeout}. "
                         f"negative resource_wait_seconds uses 180s; otherwise two resource-wait budgets "

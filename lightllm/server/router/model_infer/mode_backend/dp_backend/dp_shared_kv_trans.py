@@ -79,8 +79,12 @@ class DPKVSharedMoudle:
         """
         构建共享kv交换信息
         """
-        gloo_group = getattr(self.backend, "node_gloo_group", None)
-        dist.barrier(group=gloo_group if gloo_group is not None else self.backend.node_nccl_group)
+        shm_coll = getattr(self.backend, "_shm_dp_kv_trans", None)
+        if shm_coll is not None:
+            shm_coll.barrier()
+        else:
+            gloo_group = getattr(self.backend, "node_gloo_group", None)
+            dist.barrier(group=gloo_group if gloo_group is not None else self.backend.node_nccl_group)
 
         trans_tasks: List[TransTask] = []
         available_lens = self.shared_req_infos.arr[0 : len(reqs), :, self._KV_LEN_INDEX]

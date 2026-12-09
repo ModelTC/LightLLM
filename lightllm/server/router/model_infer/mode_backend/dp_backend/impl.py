@@ -1,11 +1,18 @@
+import bisect
 import copy
 import gc
 import os
+import threading
 from contextlib import nullcontext
 from dataclasses import dataclass
+import numpy as np
 import torch
 import time
 from typing import List, Optional, Tuple
+from lightllm.distributed.shm_collectives import (
+    create_service_shm_collective,
+    is_shm_node_collectives_enabled,
+)
 from lightllm.common.basemodel.triton_kernel.mtp_utils import gen_b_req_mtp_start_loc
 from lightllm.common.basemodel.triton_kernel.dynamic_mtp_utils import (
     prepare_dynamic_mtp_model_input,
@@ -127,7 +134,295 @@ class DPChunkedPrefillBackend(ModeBackend):
         self.queue_dspark_target = False
         self.queued_dspark_target: Optional[QueuedDSparkTarget] = None
         self.dspark_eos_ids: Optional[torch.Tensor] = None
+        self._shm_init_lock = threading.Lock()
+        self._shm_init_gate = threading.Event()
+        self._shm_init_gate.set()
+        self._shm_collectives_initialized = False
+        self._shm_node_io = None
+        self._shm_dp_kv_trans = None
+        self._shm_yoco_phase = None
+        self._shm_dp_control = None
+        self._shm_decoder_sync = None
+        self._shm_dspark_plan = None
+        self._shm_node_io_buf = np.zeros(2, dtype=np.int64)
+        self._shm_dp_control_buf = np.zeros(5, dtype=np.int64)
+        self._shm_kv_trans_vote_buf = np.zeros(1, dtype=np.int64)
+        self._last_prefill_global_has_decoder: Optional[bool] = None
         return
+
+    def init_model(self, kvargs):
+        """Validate SHM env upfront and initialize SHM collectives synchronously before infer loops run."""
+        # Validate LIGHTLLM_SHM_NODE_COLLECTIVES before spawning daemon threads.
+        is_shm_node_collectives_enabled()
+        self._shm_init_gate.clear()
+        try:
+            super().init_model(kvargs)
+            self._ensure_shm_collectives()
+        except BaseException:
+            self.inference_stopped.set()
+            raise
+        finally:
+            self._shm_init_gate.set()
+
+    def _ensure_shm_collectives(self) -> None:
+        """Lazily initialize single-node `/dev/shm` collectives once across both infer_loop threads."""
+        if getattr(self, "_shm_collectives_initialized", False):
+            return
+        lock = getattr(self, "_shm_init_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._shm_init_lock = lock
+        with lock:
+            if getattr(self, "_shm_collectives_initialized", False):
+                return
+            nnodes = int(getattr(self, "nnodes", 1))
+            dp_size_in_node = int(getattr(self, "dp_size_in_node", 1))
+            world_size = int(getattr(self, "node_world_size", 1))
+            rank = int(getattr(self, "rank_in_node", 0))
+            if nnodes != 1 or dp_size_in_node <= 1 or world_size <= 1:
+                self._shm_collectives_initialized = True
+                return
+
+            created = []
+            try:
+                def _make(name: str, max_elems: int):
+                    coll = create_service_shm_collective(
+                        name=name,
+                        rank=rank,
+                        world_size=world_size,
+                        nnodes=nnodes,
+                        dp_size_in_node=dp_size_in_node,
+                        max_elems=max_elems,
+                    )
+                    if coll is not None:
+                        created.append(coll)
+                    return coll
+
+                node_io = _make("node_io", max_elems=4)
+                if node_io is None:
+                    self._shm_collectives_initialized = True
+                    return
+
+                dp_control = _make("dp_control", max_elems=8)
+                dp_kv_trans = None
+                if getattr(getattr(self, "args", None), "enable_dp_prompt_cache_fetch", False):
+                    dp_kv_trans = _make("dp_kv_trans", max_elems=4)
+
+                yoco_phase = None
+                yoco_batcher = getattr(self, "yoco_phase_batcher", None)
+                if yoco_batcher is not None:
+                    yoco_phase = _make("yoco_phase", max_elems=8)
+
+                decoder_sync = None
+                model = getattr(self, "model", None)
+                if model is not None and getattr(self, "run_mode", None) in ("prefill", "normal"):
+                    decoder_sync = _make("decoder_sync", max_elems=4)
+
+                dspark_plan = None
+                planner = getattr(getattr(self, "spec_engine", None), "planner", None)
+                if isinstance(planner, DSparkPlanner):
+                    dspark_plan = _make("dspark_plan", max_elems=8)
+            except BaseException:
+                for coll in created:
+                    try:
+                        coll.close(unlink=coll._is_creator)
+                    except Exception:
+                        pass
+                raise
+
+            self._shm_node_io = node_io
+            self._shm_dp_control = dp_control
+            self._shm_dp_kv_trans = dp_kv_trans
+            self._shm_yoco_phase = yoco_phase
+            self._shm_decoder_sync = decoder_sync
+            self._shm_dspark_plan = dspark_plan
+
+            if yoco_batcher is not None and yoco_phase is not None:
+                yoco_batcher._shm_collective = yoco_phase
+            if model is not None and decoder_sync is not None:
+                model._shm_dp_control = decoder_sync
+            if isinstance(planner, DSparkPlanner) and dspark_plan is not None:
+                self._bind_dspark_planner_shm(planner, dspark_plan)
+
+            self._shm_collectives_initialized = True
+            if rank == 0:
+                active_names = [c.name for c in created]
+                logger = getattr(self, "logger", None)
+                if logger is not None:
+                    logger.info(
+                        "Enabled single-node ShmNodeCollective groups (world_size=%d, dp_size_in_node=%d, groups=%s)",
+                        world_size,
+                        dp_size_in_node,
+                        active_names,
+                    )
+
+    @staticmethod
+    def _bind_dspark_planner_shm(planner: DSparkPlanner, shm_coll) -> None:
+        """Route DSparkPlanner int32/int64 DP sync collectives through lock-free SHM."""
+        if not hasattr(planner, "_orig_shm_dp_sync_methods"):
+            planner._orig_shm_dp_sync_methods = (
+                planner.__dict__.get("_dp_sync_max_free_fill"),
+                planner.__dict__.get("_dp_sync_simple"),
+            )
+        max_fill_buf = np.zeros(1, dtype=np.int64)
+        simple_in = np.zeros(2, dtype=np.int64)
+        simple_out = np.empty((shm_coll.world_size, 2), dtype=np.int64)
+
+        def _shm_dp_sync_max_free_fill(*, group, local_bucket: int) -> int:
+            if group is None:
+                return int(local_bucket)
+            max_fill_buf[0] = int(local_bucket)
+            shm_coll.all_reduce_int64(max_fill_buf, op="max", out=max_fill_buf)
+            return int(max_fill_buf[0])
+
+        def _shm_dp_sync_simple(*, group, curve: List[int], local_best_q: int, req_num: int) -> int:
+            simple_in[0] = int(local_best_q)
+            simple_in[1] = int(req_num)
+            shm_coll.all_gather_int64(simple_in, out=simple_out)
+            choices = sorted(int(simple_out[r, 0]) for r in range(shm_coll.world_size))
+            max_num_seqs = max(int(simple_out[r, 1]) for r in range(shm_coll.world_size))
+            upper_median = choices[len(choices) // 2]
+            minimum_q = max(upper_median, max_num_seqs)
+            idx = bisect.bisect_left(curve, minimum_q)
+            if idx < len(curve):
+                return curve[idx]
+            return minimum_q
+
+        planner._dp_sync_max_free_fill = _shm_dp_sync_max_free_fill
+        planner._dp_sync_simple = _shm_dp_sync_simple
+
+    def close_shm_collectives(self) -> None:
+        """Close all attached SHM collectives and restore planner methods (rank 0 unlinks its own inode)."""
+        planner = getattr(getattr(self, "spec_engine", None), "planner", None)
+        if planner is not None and hasattr(planner, "_orig_shm_dp_sync_methods"):
+            orig_max_fill, orig_simple = planner._orig_shm_dp_sync_methods
+            if orig_max_fill is None:
+                planner.__dict__.pop("_dp_sync_max_free_fill", None)
+            else:
+                planner._dp_sync_max_free_fill = orig_max_fill
+            if orig_simple is None:
+                planner.__dict__.pop("_dp_sync_simple", None)
+            else:
+                planner._dp_sync_simple = orig_simple
+            delattr(planner, "_orig_shm_dp_sync_methods")
+        for attr in (
+            "_shm_node_io",
+            "_shm_dp_kv_trans",
+            "_shm_yoco_phase",
+            "_shm_dp_control",
+            "_shm_decoder_sync",
+            "_shm_dspark_plan",
+        ):
+            coll = getattr(self, attr, None)
+            if coll is not None:
+                coll.close(unlink=coll._is_creator)
+                setattr(self, attr, None)
+        yoco_batcher = getattr(self, "yoco_phase_batcher", None)
+        if yoco_batcher is not None:
+            yoco_batcher._shm_collective = None
+        model = getattr(self, "model", None)
+        if model is not None:
+            model._shm_dp_control = None
+            model._prefetched_prefill_global_has_decoder = None
+        self._shm_collectives_initialized = False
+
+    def _try_read_new_reqs_normal(self):
+        shm_io = getattr(self, "_shm_node_io", None)
+        if shm_io is None:
+            return super()._try_read_new_reqs_normal()
+
+        tl = getattr(self, "prefill_timelog", None)
+        t_start = time.perf_counter() if tl is not None else 0.0
+        init_reqs_ms = 0.0
+        pd_kv_wait_ms = 0.0
+
+        buf = getattr(self, "_shm_node_io_buf", None)
+        if buf is None:
+            buf = np.zeros(2, dtype=np.int64)
+            self._shm_node_io_buf = buf
+
+        if self.is_master_in_node:
+            buf[0] = 1 if self.shm_reqs_io_buffer.is_ready() else 0
+            buf[1] = 1 if (self.is_pd_mode and self.shm_pd_trans_io_buffer.claim_ready()) else 0
+
+        # Fuse reqs_ready + pd_trans_ready into one lock-free single-node SHM broadcast.
+        shm_io.broadcast_int64(buf, src=0, out=buf)
+        reqs_ready = bool(buf[0])
+        pd_trans_ready = bool(buf[1])
+        node_bcast = getattr(self, "node_broadcast_tensor", None)
+        if node_bcast is not None:
+            node_bcast.fill_(1 if (pd_trans_ready if self.is_pd_mode else reqs_ready) else 0)
+
+        if reqs_ready:
+            t_init = time.perf_counter() if tl is not None else 0.0
+            self._read_reqs_buffer_and_init_reqs()
+            if tl is not None:
+                init_reqs_ms = (time.perf_counter() - t_init) * 1000.0
+
+        if self.is_pd_mode and pd_trans_ready:
+            t_pd = time.perf_counter() if tl is not None else 0.0
+            self._read_pd_trans_io_buffer_and_update_req_status()
+            if tl is not None:
+                pd_kv_wait_ms = (time.perf_counter() - t_pd) * 1000.0
+
+        if tl is not None:
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            if init_reqs_ms > 0.0:
+                tl.record_phase("init_reqs_ms", init_reqs_ms)
+            if pd_kv_wait_ms > 0.0:
+                tl.record_phase("pd_kv_wait_ms", pd_kv_wait_ms)
+            router_wait_ms = max(0.0, total_ms - init_reqs_ms - pd_kv_wait_ms)
+            tl.record_phase("router_wait_ms", router_wait_ms)
+        return
+
+    def _compute_local_prefill_has_decoder(self, prefill_reqs: List[InferReq]) -> bool:
+        """Compute whether this rank's prefill batch needs decoder layers (matches generic_pre_process)."""
+        model = getattr(self, "model", None)
+        if model is not None and getattr(model, "return_all_prompt_logics", False):
+            return True
+        if not prefill_reqs:
+            return False
+        if getattr(self, "disable_chunked_prefill", False):
+            return True
+        for req in prefill_reqs:
+            if req.get_chuncked_input_token_len() >= req.get_cur_total_len():
+                return True
+        return False
+
+    def _dp_all_reduce_req_presence(
+        self, prefill_reqs: List[InferReq], decode_reqs: List[InferReq], allow_early_target: bool = False
+    ) -> tuple[bool, bool, bool]:
+        """All-reduce DP step control flags, fusing prefill local_has_decoder when SHM is active."""
+        shm_ctrl = getattr(self, "_shm_dp_control", None)
+        if shm_ctrl is None:
+            self._last_prefill_global_has_decoder = None
+            return super()._dp_all_reduce_req_presence(
+                prefill_reqs=prefill_reqs,
+                decode_reqs=decode_reqs,
+                allow_early_target=allow_early_target,
+            )
+
+        buf = getattr(self, "_shm_dp_control_buf", None)
+        if buf is None:
+            buf = np.zeros(5, dtype=np.int64)
+            self._shm_dp_control_buf = buf
+
+        local_has_decoder = self._compute_local_prefill_has_decoder(prefill_reqs)
+        buf[0] = 1 if prefill_reqs else 0
+        buf[1] = 1 if decode_reqs else 0
+        buf[2] = 1 if self.shutdown_requested.is_set() else 0
+        buf[3] = 0 if allow_early_target else 1
+        buf[4] = 1 if local_has_decoder else 0
+        shm_ctrl.all_reduce_int64(buf, op="max", out=buf)
+
+        dp_ctrl_tensor = getattr(self, "dp_control_tensor", None)
+        if dp_ctrl_tensor is not None:
+            dp_ctrl_tensor[0] = int(buf[0])
+            dp_ctrl_tensor[1] = int(buf[1])
+            dp_ctrl_tensor[2] = int(buf[2])
+            dp_ctrl_tensor[3] = int(buf[3])
+        self._last_prefill_global_has_decoder = bool(buf[4])
+        return bool(buf[0]), bool(buf[1]), not bool(buf[3])
 
     def init_spec_engine(self):
         engine_kwargs = dict(
@@ -209,17 +504,27 @@ class DPChunkedPrefillBackend(ModeBackend):
         )
         import torch.distributed as dist
 
-        gloo_group = getattr(self, "node_gloo_group", None)
-        if gloo_group is not None:
-            vote = getattr(self, "_dp_kv_trans_vote_tensor", None)
-            if vote is None:
-                vote = torch.zeros(1, dtype=torch.int32, device="cpu")
-                self._dp_kv_trans_vote_tensor = vote
-            vote[0] = 1 if transfer_tasks else 0
-            dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=gloo_group)
-            has_any_transfer = bool(vote.item())
+        shm_kv = getattr(self, "_shm_dp_kv_trans", None)
+        if shm_kv is not None:
+            vote_buf = getattr(self, "_shm_kv_trans_vote_buf", None)
+            if vote_buf is None:
+                vote_buf = np.zeros(1, dtype=np.int64)
+                self._shm_kv_trans_vote_buf = vote_buf
+            vote_buf[0] = 1 if transfer_tasks else 0
+            shm_kv.all_reduce_int64(vote_buf, op="max", out=vote_buf)
+            has_any_transfer = bool(vote_buf[0])
         else:
-            has_any_transfer = True
+            gloo_group = getattr(self, "node_gloo_group", None)
+            if gloo_group is not None:
+                vote = getattr(self, "_dp_kv_trans_vote_tensor", None)
+                if vote is None:
+                    vote = torch.zeros(1, dtype=torch.int32, device="cpu")
+                    self._dp_kv_trans_vote_tensor = vote
+                vote[0] = 1 if transfer_tasks else 0
+                dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=gloo_group)
+                has_any_transfer = bool(vote.item())
+            else:
+                has_any_transfer = True
 
         if has_any_transfer:
             # Publish GPU req-to-token indices on default stream and fence every peer GPU's
@@ -263,6 +568,12 @@ class DPChunkedPrefillBackend(ModeBackend):
 
     def infer_loop(self):
         torch.cuda.set_device(get_current_device_id())
+        init_gate = getattr(self, "_shm_init_gate", None)
+        if init_gate is not None:
+            init_gate.wait()
+        if self.inference_stopped.is_set():
+            return
+        self._ensure_shm_collectives()
         timelog = getattr(self, "decode_timelog", None)
         try:
             while True:
@@ -424,6 +735,24 @@ class DPChunkedPrefillBackend(ModeBackend):
                     g_infer_context.get_overlap_stream().wait_stream(torch.cuda.current_stream())
                     self.processed_prefill_tokens += prefill_tokens
                     prefill_timelog = getattr(self, "prefill_timelog", None)
+                    model = getattr(self, "model", None)
+                    fused_has_decoder = (
+                        self._last_prefill_global_has_decoder
+                        if (
+                            getattr(self, "_last_prefill_global_has_decoder", None) is not None
+                            and getattr(self, "dp_size", 1) > 1
+                            and getattr(getattr(self, "args", None), "enable_ep_moe", False)
+                            and not getattr(self, "enable_prefill_microbatch_overlap", False)
+                            and model is not None
+                        )
+                        else None
+                    )
+                    prefill_kwargs = {}
+                    if fused_has_decoder is not None:
+                        # Scoped strictly to model.forward() inside prefill_* (before
+                        # notify_forward_and_wait_post_handle) so the overlap thread
+                        # can never clear a successor batch's prefetched decoder vote.
+                        prefill_kwargs["prefetched_global_has_decoder"] = fused_has_decoder
                     if prefill_timelog is not None:
                         from lightllm.distributed import dist_group_manager
 
@@ -435,11 +764,13 @@ class DPChunkedPrefillBackend(ModeBackend):
                             event_pack=event_pack,
                             prefill_reqs=prefill_reqs,
                             timelog_ctx=timelog_ctx,
+                            **prefill_kwargs,
                         )
                     else:
                         self.prefill(
                             event_pack=event_pack,
                             prefill_reqs=prefill_reqs,
+                            **prefill_kwargs,
                         )
                     continue
                 elif run_way.is_decode():
@@ -516,11 +847,28 @@ class DPChunkedPrefillBackend(ModeBackend):
             "radix_evicted_total": radix_evicted_total,
         }
 
+    def _forward_prefill_with_fused_decoder_vote(
+        self,
+        model_input: ModelInput,
+        prefetched_global_has_decoder: Optional[bool],
+    ) -> ModelOutput:
+        """Run model.forward() with a token-stamped prefetched decoder vote, cleared before overlap handoff."""
+        if prefetched_global_has_decoder is None:
+            return self.model.forward(model_input)
+        stamped = (object(), bool(prefetched_global_has_decoder))
+        self.model._prefetched_prefill_global_has_decoder = stamped
+        try:
+            return self.model.forward(model_input)
+        finally:
+            if getattr(self.model, "_prefetched_prefill_global_has_decoder", None) is stamped:
+                self.model._prefetched_prefill_global_has_decoder = None
+
     def prefill_normal(
         self,
         event_pack: OverlapEventPack,
         prefill_reqs: List[InferReq],
         timelog_ctx=None,
+        prefetched_global_has_decoder: Optional[bool] = None,
     ):
         tl = self.prefill_timelog
         t_prep = time.perf_counter() if tl is not None else 0.0
@@ -532,7 +880,9 @@ class DPChunkedPrefillBackend(ModeBackend):
             if tl is not None:
                 tl.mark("round_start", ctx=timelog_ctx)
                 tl.mark("forward_start", ctx=timelog_ctx)
-            model_output = self.model.forward(model_input)
+            model_output = self._forward_prefill_with_fused_decoder_vote(
+                model_input, prefetched_global_has_decoder
+            )
             if tl is not None:
                 tl.mark("forward_end", ctx=timelog_ctx)
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
@@ -797,7 +1147,13 @@ class DPChunkedPrefillBackend(ModeBackend):
             event_pack.notify_pre_post_handle()
         return
 
-    def prefill_mtp(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq], timelog_ctx=None):
+    def prefill_mtp(
+        self,
+        event_pack: OverlapEventPack,
+        prefill_reqs: List[InferReq],
+        timelog_ctx=None,
+        prefetched_global_has_decoder: Optional[bool] = None,
+    ):
         tl = self.prefill_timelog
         # main model prefill
         t_prep = time.perf_counter() if tl is not None else 0.0
@@ -812,7 +1168,9 @@ class DPChunkedPrefillBackend(ModeBackend):
             if tl is not None:
                 tl.mark("round_start", ctx=timelog_ctx)
                 tl.mark("forward_start", ctx=timelog_ctx)
-            model_output: ModelOutput = self.model.forward(model_input)
+            model_output: ModelOutput = self._forward_prefill_with_fused_decoder_vote(
+                model_input, prefetched_global_has_decoder
+            )
             if tl is not None:
                 tl.mark("forward_end", ctx=timelog_ctx)
             b_has_out_cpu = model_input.b_prefill_has_output_cpu

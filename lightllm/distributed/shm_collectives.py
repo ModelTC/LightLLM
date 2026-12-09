@@ -25,11 +25,13 @@ Correctness & ABA Safety Proof
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import mmap
 import os
 import platform
 import time
+import weakref
 from typing import List, Optional, Sequence, Union
 
 import numpy as np
@@ -44,6 +46,25 @@ _CACHE_LINE_BYTES = 64
 _NUM_BANKS = 2
 _HEADER_BYTES = _CACHE_LINE_BYTES
 _SUPPORTED_OPS = ("sum", "max", "min", "band", "bor")
+LIGHTLLM_SHM_NODE_COLLECTIVES_ENV = "LIGHTLLM_SHM_NODE_COLLECTIVES"
+
+
+def _is_x86_64_supported() -> bool:
+    machine = platform.machine().lower()
+    return machine in ("x86_64", "amd64") or os.getenv("LIGHTLLM_SHM_COLLECTIVES_ALLOW_NON_X86", "0") == "1"
+
+
+def is_shm_node_collectives_enabled() -> bool:
+    """Return True when single-node `/dev/shm` collectives are enabled (default ON on x86_64)."""
+    raw = os.getenv(LIGHTLLM_SHM_NODE_COLLECTIVES_ENV)
+    if raw is None or raw.strip() == "":
+        return _is_x86_64_supported()
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return _is_x86_64_supported()
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{LIGHTLLM_SHM_NODE_COLLECTIVES_ENV} must be boolean (0/1/true/false), got {raw!r}")
 
 
 def _align_up(value: int, alignment: int = _CACHE_LINE_BYTES) -> int:
@@ -83,9 +104,12 @@ class ShmNodeCollective:
         default_timeout_sec: float = 300.0,
         spin_iters: int = 2000,
         shm_dir: Optional[str] = None,
+        service_name: Optional[str] = None,
     ) -> None:
         if not name or "/" in name:
             raise ValueError(f"Invalid collective name: {name!r}")
+        if service_name is not None and (not service_name or "/" in service_name):
+            raise ValueError(f"Invalid service_name: {service_name!r}")
         if world_size < 1:
             raise ValueError(f"world_size must be >= 1, got {world_size}")
         if not (0 <= rank < world_size):
@@ -101,6 +125,7 @@ class ShmNodeCollective:
             )
 
         self.name = name
+        self.service_name = service_name
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.max_elems = int(max_elems)
@@ -108,7 +133,10 @@ class ShmNodeCollective:
         self.spin_iters = max(1, int(spin_iters))
         self._is_creator = (self.rank == 0) if create is None else bool(create)
         self._shm_dir = shm_dir or _resolve_shm_dir()
-        self._path = os.path.join(self._shm_dir, f"lightllm_shm_coll_{name}")
+        filename = (
+            f"{service_name}_lightllm_shm_coll_{name}" if service_name is not None else f"lightllm_shm_coll_{name}"
+        )
+        self._path = os.path.join(self._shm_dir, filename)
         self._epoch = 0
         self._closed = False
         self._poisoned = False
@@ -587,3 +615,62 @@ class ShmNodeCollective:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close(unlink=self._is_creator)
+
+
+def _atexit_close_collective(ref: "weakref.ReferenceType[ShmNodeCollective]") -> None:
+    coll = ref()
+    if coll is None:
+        return
+    try:
+        coll.close(unlink=coll._is_creator)
+    except Exception:
+        pass
+
+
+def create_service_shm_collective(
+    name: str,
+    *,
+    rank: int,
+    world_size: int,
+    nnodes: int,
+    dp_size_in_node: int,
+    max_elems: int = 16,
+    attach_timeout_sec: float = 120.0,
+    default_timeout_sec: float = 300.0,
+    spin_iters: int = 2000,
+    service_name: Optional[str] = None,
+    shm_dir: Optional[str] = None,
+) -> Optional[ShmNodeCollective]:
+    """Create a service-scoped single-node SHM collective, or return None to fall back to Gloo.
+
+    Active ONLY when:
+    - ``LIGHTLLM_SHM_NODE_COLLECTIVES`` is enabled (default ON on x86_64)
+    - ``nnodes == 1`` and ``dp_size_in_node > 1`` and ``world_size > 1``
+    - ``LIGHTLLM_UNIQUE_SERVICE_NAME_ID`` (or explicit ``service_name``) is set
+
+    Backing files are named ``{service_name}_lightllm_shm_coll_{name}`` so LightLLM's
+    launcher ``ServiceShmCleanup`` automatically reclaims them even after SIGKILL/crash.
+    """
+    if not is_shm_node_collectives_enabled():
+        return None
+    if int(nnodes) != 1 or int(dp_size_in_node) <= 1 or int(world_size) <= 1:
+        return None
+    resolved_service_name = (
+        service_name if service_name is not None else os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID")
+    )
+    if not resolved_service_name:
+        return None
+    coll = ShmNodeCollective(
+        name=name,
+        rank=rank,
+        world_size=world_size,
+        max_elems=max_elems,
+        create=(int(rank) == 0),
+        attach_timeout_sec=attach_timeout_sec,
+        default_timeout_sec=default_timeout_sec,
+        spin_iters=spin_iters,
+        shm_dir=shm_dir,
+        service_name=resolved_service_name,
+    )
+    atexit.register(_atexit_close_collective, weakref.ref(coll))
+    return coll

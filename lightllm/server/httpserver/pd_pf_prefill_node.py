@@ -5,6 +5,7 @@
 
 import asyncio
 import pickle
+from typing import Dict, List
 
 from lightllm.server.core.objs import SamplingParams
 from lightllm.server.httpserver.manager import HttpServerManager
@@ -14,6 +15,103 @@ from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
+
+_REQUEST_REMOVAL_FALLBACK_TIMEOUT_SEC = 0.05
+
+
+class _ObservableReqDict(dict):
+    """``dict`` subclass that wakes per-request ``asyncio.Event`` waiters on key removal."""
+
+    def __init__(self, initial=()):
+        super().__init__(initial)
+        self._removal_waiters: Dict[int, List[asyncio.Event]] = {}
+
+    def register_removal_waiter(self, key: int) -> asyncio.Event:
+        ev = asyncio.Event()
+        if key not in self:
+            ev.set()
+            return ev
+        self._removal_waiters.setdefault(key, []).append(ev)
+        return ev
+
+    def unregister_removal_waiter(self, key: int, ev: asyncio.Event) -> None:
+        waiters = self._removal_waiters.get(key)
+        if not waiters:
+            return
+        try:
+            waiters.remove(ev)
+        except ValueError:
+            pass
+        if not waiters:
+            self._removal_waiters.pop(key, None)
+
+    def _notify_removed(self, key: int) -> None:
+        waiters = self._removal_waiters.pop(key, None)
+        if waiters:
+            for ev in waiters:
+                ev.set()
+
+    def pop(self, key, *args):
+        existed = key in self
+        val = super().pop(key, *args)
+        if existed:
+            self._notify_removed(key)
+        return val
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._notify_removed(key)
+
+    def popitem(self):
+        key, val = super().popitem()
+        self._notify_removed(key)
+        return key, val
+
+    def clear(self):
+        keys = list(self._removal_waiters.keys())
+        super().clear()
+        for key in keys:
+            self._notify_removed(key)
+
+
+def _ensure_observable_req_map(manager: HttpServerManager):
+    req_map = manager.req_id_to_out_inf
+    if isinstance(req_map, _ObservableReqDict):
+        return req_map
+    if type(req_map) is dict:
+        wrapped = _ObservableReqDict(req_map)
+        try:
+            manager.req_id_to_out_inf = wrapped
+            return wrapped
+        except Exception:
+            return req_map
+    return req_map
+
+
+async def _wait_for_request_removal(
+    manager: HttpServerManager,
+    group_request_id: int,
+    *,
+    poll_fallback_sec: float = _REQUEST_REMOVAL_FALLBACK_TIMEOUT_SEC,
+) -> None:
+    """Wait until ``group_request_id`` leaves ``manager.req_id_to_out_inf`` via zero-timer event wakeup."""
+    while group_request_id in manager.req_id_to_out_inf:
+        req_map = _ensure_observable_req_map(manager)
+        if not isinstance(req_map, _ObservableReqDict):
+            # Non-observable custom mapping: fall back cleanly to short sleep polling.
+            await asyncio.sleep(poll_fallback_sec)
+            continue
+
+        ev = req_map.register_removal_waiter(group_request_id)
+        try:
+            while group_request_id in req_map and manager.req_id_to_out_inf is req_map:
+                await ev.wait()
+                if group_request_id not in req_map or manager.req_id_to_out_inf is not req_map:
+                    break
+                # Key was removed and re-inserted before this coroutine resumed; re-arm waiter.
+                ev = req_map.register_removal_waiter(group_request_id)
+        finally:
+            req_map.unregister_removal_waiter(group_request_id, ev)
 
 
 async def run_pd_pf_prefill_request(
@@ -28,7 +126,7 @@ async def run_pd_pf_prefill_request(
     """在这条 master 连接上跑完一次 PD 分离的 Prefill 先推理模式，直到 KV 不再由本请求占着。"""
     group_request_id = sampling_params.group_request_id
     sampling_params.pd_prefill_first = True
-    logger.info(
+    logger.debug(
         f"prefill-first stage=start, group_request_id={group_request_id}, "
         f"max_new_tokens={sampling_params.max_new_tokens}. infer first, do not wait for decode"
     )
@@ -46,7 +144,7 @@ async def run_pd_pf_prefill_request(
         ):
             metadata["node_mode"] = manager.args.run_mode
             await forwarding_queue.put((sub_req_id, request_output, metadata, finish_status))
-        logger.info(
+        logger.debug(
             f"prefill-first stage=infer-finished, group_request_id={group_request_id}. kv still held by this request"
         )
 
@@ -57,7 +155,7 @@ async def run_pd_pf_prefill_request(
         else:
             decode_wait_seconds = max(180, 2 * resource_wait_seconds + 15)
         timeout_seconds = decode_wait_seconds + 30
-        logger.info(
+        logger.debug(
             f"prefill-first stage=wait-decode-kv-ready, group_request_id={group_request_id}, "
             f"resource_wait_seconds={resource_wait_seconds}, decode_wait_seconds={decode_wait_seconds}, "
             f"timeout_seconds={timeout_seconds}. "
@@ -66,7 +164,7 @@ async def run_pd_pf_prefill_request(
         )
         await asyncio.wait_for(decode_kv_ready_event.wait(), timeout=timeout_seconds)
         decode_node_info = decode_kv_ready_event.decode_node_info
-        logger.info(
+        logger.debug(
             f"prefill-first stage=decode-kv-ready, group_request_id={group_request_id}, "
             f"ready_kv_len={decode_node_info.ready_kv_len}. transfer starts at the unmatched span"
         )
@@ -77,9 +175,8 @@ async def run_pd_pf_prefill_request(
         # 和 master 的连接断开时，pd_loop 只 abort 当时还留在 generation_tasks 里的请求。
         # 传输未完成就从这里返回的话，请求仍在 req_id_to_out_inf 中，但已经不在那份名单里，
         # 这次断连不会给它发 abort，KV 会一直占到传输超时。
-        while group_request_id in manager.req_id_to_out_inf:
-            await asyncio.sleep(0.1)
-        logger.info(f"prefill-first stage=request-left, group_request_id={group_request_id}")
+        await _wait_for_request_removal(manager, group_request_id)
+        logger.debug(f"prefill-first stage=request-left, group_request_id={group_request_id}")
     except ServerBusyError as e:
         logger.warning(f"prefill-first request {group_request_id} rejected: {e.message}")
         try:
@@ -141,5 +238,5 @@ def write_prefill_first_decode_node_info(
     # TODO: 将 Decode 端点写入失败限制到当前请求。目前超出共享内存容量会触发连接级清理。
     # 默认 NCCL 的端点通常远小于 8 KiB。后端元数据较大或容量配置不足时才容易触发。
     shm_req.sample_params.pd_kv_trans_params.set(pickle.dumps(decode_node_info))
-    logger.info(f"prefill-first stage=wrote-decode-kv-ready, group_request_id={group_request_id}")
+    logger.debug(f"prefill-first stage=wrote-decode-kv-ready, group_request_id={group_request_id}")
     return True
