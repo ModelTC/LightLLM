@@ -1,8 +1,9 @@
 """按 AttConfig 和阶段选出 attention 实现。
 
-命令行写成 --att_backend FAMILY.PHASE=NAME，例如 gqa_noquant.prefill=fa3、gqa_fp8kv.prefill=fa3。
+命令行写成 --att_backend FAMILY.PHASE=NAME，例如 gqa.prefill=fa3。
 一个名字可以挂同一族的多个类，按登记顺序试，第一个构造函数接受这份配置的留下。
-未量化 GQA、分组 int8/int4、FP8 是不同的 AttConfig，家族名分别是 gqa_noquant、gqa_intxkv、gqa_fp8kv。
+未量化 GQA、分组 int8/int4、FP8 是不同的 AttConfig，家族名都是 gqa。
+写了某个实现名时，只在这份 AttConfig 登记过它才会构造；分组整数只有 triton。
 Native 与 Replay 的 GDN、KDA 也是不同的 AttConfig，各自有一份登记。
 """
 
@@ -79,8 +80,8 @@ AutoPriority = Union[tuple[str, ...], Callable[[Any], tuple[str, ...]]]
 class Family:
     """一种 AttConfig 登记的实现。"""
 
-    # --att_backend 里的家族名，例如 gqa_noquant.prefill=fa3 中的 gqa_noquant。
-    # 同一算法的多份配置可以共用这个名字，MLA 的 prefill 和 decode 都叫 mla。
+    # --att_backend 里的家族名，例如 gqa.prefill=fa3 中的 gqa。
+    # 同一算法的多份配置共用这个名字。未量化、intx、FP8 都叫 gqa；MLA 的 prefill 和 decode 都叫 mla。
     name: str
     # 阶段 → 实现名 → 实现类。一个名字下的类按顺序试。算子在这些类的函数里导入。
     backend_paths: dict[str, dict[str, tuple[type, ...]]]
@@ -92,8 +93,9 @@ class Family:
 
 
 _REGISTRY: dict[type, Family] = {
+    # 未量化、分组整数、FP8 的命令行都是 gqa.prefill / gqa.decode。
     GQAAttConfig: Family(
-        "gqa_noquant",
+        "gqa",
         {
             "prefill": {
                 "triton": (TritonGQAPrefillBackend,),
@@ -111,7 +113,7 @@ _REGISTRY: dict[type, Family] = {
         mtp_decode_auto_priority=("fa3", "flashinfer", "triton"),
     ),
     IntXKVAttConfig: Family(
-        "gqa_intxkv",
+        "gqa",
         {
             "prefill": {"triton": (TritonQuantGQAPrefillBackend,)},
             "decode": {"triton": (TritonQuantGQADecodeBackend,)},
@@ -120,7 +122,7 @@ _REGISTRY: dict[type, Family] = {
         decode_auto_priority=("triton",),
     ),
     FP8KVAttConfig: Family(
-        "gqa_fp8kv",
+        "gqa",
         {
             "prefill": {
                 "fa3": (FP8FA3GQAPrefillBackend,),

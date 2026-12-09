@@ -60,7 +60,7 @@ def record_runtime(monkeypatch, passing=None):
 
 def test_selector_builds_a_new_instance_on_every_call():
     args = SimpleNamespace(
-        att_backend={"gqa_noquant.prefill": "triton", "gqa_noquant.decode": "triton"},
+        att_backend={"gqa.prefill": "triton", "gqa.decode": "triton"},
         mtp_step=0,
         enable_ep_moe=False,
     )
@@ -493,8 +493,8 @@ def test_att_backend_names_each_family_and_phase():
     gdn = NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
     args = SimpleNamespace(
         att_backend={
-            "gqa_noquant.prefill": "flashinfer",
-            "gqa_noquant.decode": "fa3",
+            "gqa.prefill": "flashinfer",
+            "gqa.decode": "fa3",
             "gdn.prefill": "flashqla",
             "mla.prefill": "fa3",
         },
@@ -530,8 +530,8 @@ def test_att_backend_overrides_come_from_the_registry():
             selector.validate_backend_overrides(overrides)
         return str(error.value)
 
-    assert rejected({"gqa_noquant.decode": "flashqla"}) == (
-        "invalid attention backend 'flashqla' for gqa_noquant.decode; choose from auto, triton, fa3, flashinfer"
+    assert rejected({"gqa.decode": "flashqla"}) == (
+        "invalid attention backend 'flashqla' for gqa.decode; choose from auto, triton, fa3, flashinfer"
     )
     assert rejected({"gdn.prefill": "fa3"}) == (
         "invalid attention backend 'fa3' for gdn.prefill; choose from auto, flashqla, triton"
@@ -546,9 +546,24 @@ def test_att_backend_overrides_come_from_the_registry():
     assert message.startswith("unknown attention backend key 'gqa'; choose from ")
     assert set(message.split("choose from ", 1)[1].split(", ")) == {
         f"{family}.{phase}"
-        for family in ("gqa_noquant", "gqa_intxkv", "gqa_fp8kv", "mla", "sparse_mla", "cx_swa", "gdn", "kda")
+        for family in ("gqa", "mla", "sparse_mla", "cx_swa", "gdn", "kda")
         for phase in selector.PHASES
     }
+
+
+def test_gqa_configs_share_the_family_name():
+    configs = (
+        gqa(),
+        gqa(kv_quant="int8_group", kv_quant_group_size=32),
+        gqa(kv_quant="fp8_per_tensor"),
+    )
+    assert {selector._REGISTRY[type(config)].name for config in configs} == {"gqa"}
+    selector.validate_backend_overrides({"gqa.prefill": "fa3", "gqa.decode": "triton"})
+    intx = configs[1]
+    with pytest.raises(ValueError, match="not available"):
+        select_backend(intx, "prefill", "fa3", build_info=build_info(), microbatch_index=0)
+    selected = select_backend(intx, "prefill", "triton", build_info=build_info(), microbatch_index=0)
+    assert type(selected).__name__ == "TritonQuantGQAPrefillBackend"
 
 
 def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
@@ -558,22 +573,22 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
     args = parser.parse_args(
         [
             "--att_backend",
-            "gqa_noquant.prefill=fa3",
+            "gqa.prefill=fa3",
             "gdn.prefill=flashqla",
             "--att_backend",
             "kda.prefill=flashkda",
         ]
     )
     assert args.att_backend == {
-        "gqa_noquant.prefill": "fa3",
+        "gqa.prefill": "fa3",
         "gdn.prefill": "flashqla",
         "kda.prefill": "flashkda",
     }
     assert parser.parse_args([]).att_backend == {}
     for bad in (
-        ["gqa_noquant.prefill"],
-        ["gqa_noquant.prefill=flashqla"],
-        ["gqa_noquant.prefill=fa3", "gqa_noquant.prefill=triton"],
+        ["gqa.prefill"],
+        ["gqa.prefill=flashqla"],
+        ["gqa.prefill=fa3", "gqa.prefill=triton"],
     ):
         with pytest.raises(SystemExit):
             parser.parse_args(["--att_backend", *bad])

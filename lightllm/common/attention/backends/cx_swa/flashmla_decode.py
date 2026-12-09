@@ -12,6 +12,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
 )
 from . import CxSWAAttConfig, CxSWAAttInputs
+from .utils import write_flashmla_swa
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -49,7 +50,7 @@ class FlashMLACxSWADecodeBackend(DecodeAttentionBackend[CxSWAAttConfig, FlashMLA
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """把结果写入 out 并返回。形状 [rows, num_heads, v_head_dim]，由 FlashMLA 原地写入。"""
+        """把结果写入 out 并返回。形状 [rows, num_heads, v_head_dim]。"""
         import flash_mla
 
         att_config = self.att_config
@@ -59,24 +60,20 @@ class FlashMLACxSWADecodeBackend(DecodeAttentionBackend[CxSWAAttConfig, FlashMLA
         sched_meta = att_metadata.sched_meta
         if att_metadata.capture_sched_meta is not None and torch.cuda.is_current_stream_capturing():
             sched_meta = att_metadata.capture_sched_meta
-        flash_mla.flash_mla_with_kvcache(
+        write_flashmla_swa(
+            kernel=flash_mla.flash_mla_with_kvcache,
             q=att_inputs.q.unsqueeze(1),
             k_cache=att_inputs.swa_cache,
-            block_table=None,
-            cache_seqlens=None,
             head_dim_v=att_config.v_head_dim,
             tile_scheduler_metadata=sched_meta,
-            num_splits=None,
             softmax_scale=att_config.softmax_scale,
-            causal=False,
-            is_fp8_kvcache=True,
             indices=att_inputs.swa_indices,
             attn_sink=att_inputs.sink_logits,
             topk_length=att_inputs.swa_lengths,
             extra_k_cache=att_inputs.compressed_cache,
             extra_indices_in_kvcache=att_inputs.compressed_indices,
             extra_topk_length=att_inputs.compressed_lengths,
-            out=out.unsqueeze(1),
+            out=out,
         )
         return out
 

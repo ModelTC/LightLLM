@@ -227,7 +227,9 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
         FA3SparseMLADecodeBackend,
     )
     backends = {"prefill": prefill, "decode": decode}
-    state.attention_backend_manager = SimpleNamespace(get_backend=lambda role, phase, layer_id: backends[phase])
+    state.attention_backend_manager = SimpleNamespace(
+        get_backend=lambda role, phase, layer_id, microbatch_index=0: backends[phase]
+    )
     # The attention state the group's backends would build for this batch.
     indexer = torch.empty(0, dtype=torch.int32, device=lengths.device)
     prefill_att_state = FlashMLASparsePrefillMetadata(

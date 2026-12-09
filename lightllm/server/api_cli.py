@@ -524,7 +524,7 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default={},
         metavar="FAMILY.PHASE=BACKEND",
         help="""attention implementation per algorithm family and phase, for example
-                gqa_noquant.prefill=fa3 gqa_noquant.decode=flashinfer gdn.prefill=flashqla kda.prefill=flashkda.
+                gqa.prefill=fa3 gqa.decode=flashinfer gdn.prefill=flashqla kda.prefill=flashkda.
                 Families: gqa, mla, sparse_mla, cx_swa, gdn, kda; phases: prefill, decode. Entries that are
                 omitted use auto, which picks the best validated implementation for the GPU
                 (full attention prefill: fa3 > flashinfer > triton; decode: flashinfer > fa3 > triton,
@@ -1106,17 +1106,18 @@ def make_argument_parser() -> argparse.ArgumentParser:
 class _AttentionBackendOverrides(argparse.Action):
     """把重复出现的 --att_backend FAMILY.PHASE=NAME 收成字典，并对照登记表检查。
 
-    --att_backend gqa_noquant.prefill=fa3 gdn.prefill=flashqla
-        得到 {"gqa_noquant.prefill": "fa3", "gdn.prefill": "flashqla"}。
-        没写的项，例如 gqa_noquant.decode，之后按 auto 选。
-    --att_backend gqa_noquant.prefill=fa3 --att_backend kda.prefill=flashkda
+    --att_backend gqa.prefill=fa3 gdn.prefill=flashqla
+        得到 {"gqa.prefill": "fa3", "gdn.prefill": "flashqla"}。
+        没写的项，例如 gqa.decode，之后按 auto 选。
+        未量化、分组整数和 FP8 都读 gqa。分组整数只登记了 triton，写 fa3 会在加载时拒绝。
+    --att_backend gqa.prefill=fa3 --att_backend kda.prefill=flashkda
         两次参数接进同一个字典。
-    --att_backend gqa_noquant.prefill
+    --att_backend gqa.prefill
         没有等号，解析失败。
-    --att_backend gqa_noquant.prefill=fa3 --att_backend gqa_noquant.prefill=triton
+    --att_backend gqa.prefill=fa3 --att_backend gqa.prefill=triton
         同一个键写了两次，解析失败。
-    --att_backend gqa_noquant.prefill=flashqla
-        flashqla 不属于 gqa_noquant.prefill，解析失败。gqa_noquant.prefill 可以写 fa3、flashinfer、triton、auto。
+    --att_backend gqa.prefill=flashqla
+        flashqla 不属于 gqa.prefill，解析失败。gqa.prefill 可以写 fa3、flashinfer、triton、auto。
     """
 
     def __call__(self, parser, namespace, values, option_string=None):

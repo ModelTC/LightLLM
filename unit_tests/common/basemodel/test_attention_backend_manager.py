@@ -31,7 +31,7 @@ def attention_backends(prefill: str, decode: str | None = None, *, linear: str |
         for phase, implementations in family.backend_paths.items():
             offered.setdefault(f"{family.name}.{phase}", set()).update(implementations)
     names = {}
-    for family_name in ("gqa", "mla", "sparse_mla", "cx_swa"):
+    for family_name in {family.name for family in selector._REGISTRY.values()} - {"gdn", "kda"}:
         for phase, name in (("prefill", prefill), ("decode", decode_name)):
             key = f"{family_name}.{phase}"
             if name in offered.get(key, ()):
@@ -263,7 +263,7 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
 def test_layer_family_selects_its_command_line_argument():
     from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
 
-    model = fake_model(att_backend={"gqa_noquant.prefill": "fa3", "gdn.prefill": "flashqla"})
+    model = fake_model(att_backend={"gqa.prefill": "fa3", "gdn.prefill": "flashqla"})
 
     def chosen(phase, att_config):
         family = selector._REGISTRY[type(att_config)]

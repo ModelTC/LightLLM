@@ -51,15 +51,24 @@ def fa3_decode(kpool, causal=True):
         kpool=kpool,
         causal=causal,
     )
-    return FA3SparseMLADecodeBackend(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
+    # The reused slot map is max_decode_rows * max_seq_len. The length cases below exceed the default 8 * 512.
+    return FA3SparseMLADecodeBackend(
+        role="main",
+        att_config=config,
+        build_info=build_info(max_seq_len=16384, max_decode_rows=16),
+        microbatch_index=0,
+    )
 
 
 def make_batch(lengths, *, capacity=None, microbatch=0):
     cu = torch.arange(len(lengths) + 1, device=DEVICE, dtype=torch.int32)
+    width = max(lengths)
     return make_infer_state(
-        req_to_token_indexs=torch.zeros((len(lengths), 1), device=DEVICE, dtype=torch.int32),
+        pad_req_idx=-1,
+        req_to_token_indexs=torch.zeros((len(lengths), width), device=DEVICE, dtype=torch.int32),
         b_req_idx=torch.arange(len(lengths), device=DEVICE, dtype=torch.int32),
         b_seq_len=torch.tensor(lengths, device=DEVICE, dtype=torch.int32),
+        b_q_seq_len=torch.ones(len(lengths), device=DEVICE, dtype=torch.int32),
         batch_size=len(lengths),
         max_kv_seq_len=max(lengths),
         total_token_num=sum(lengths),

@@ -68,6 +68,13 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(
     model_instance = model.__new__(model)
     model_instance.config = config
     model_instance.tp_world_size_ = 1
+    model_instance.batch_max_tokens = 2048
+    model_instance.max_req_num = 8
+    model_instance.max_seq_length = 2048
+    model_instance.graph_max_batch_size = 4
+    model_instance.graph_max_len_in_batch = 2048
+    model_instance.is_mtp_draft_model = False
+    model_instance.mtp_manager = SimpleNamespace(get_decode_tokens_per_request=lambda is_draft: 1)
     model_instance.att_state_manager = manager
     model_instance.args = args
     model_instance.data_type = torch.bfloat16

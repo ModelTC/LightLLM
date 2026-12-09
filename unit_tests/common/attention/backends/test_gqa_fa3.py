@@ -496,10 +496,8 @@ class _Model:
     def __init__(self, args, page_size: int, rows_per_request: int) -> None:
         backends = {
             "att_backend": {
-                "gqa_noquant.prefill": "fa3",
-                "gqa_noquant.decode": "fa3",
-                "gqa_fp8kv.prefill": "fa3",
-                "gqa_fp8kv.decode": "fa3",
+                "gqa.prefill": "fa3",
+                "gqa.decode": "fa3",
             }
         }
         self.args = SimpleNamespace(

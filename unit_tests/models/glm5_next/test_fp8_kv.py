@@ -327,8 +327,8 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     model.args = SimpleNamespace(
         llm_kv_type=kv_type,
         att_backend={
-            "gqa_noquant.prefill": "fa3",
-            "gqa_noquant.decode": "triton",
+            "gqa.prefill": "fa3",
+            "gqa.decode": "triton",
             "sparse_mla.prefill": "fa3",
             "sparse_mla.decode": "triton",
         },

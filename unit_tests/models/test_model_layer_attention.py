@@ -31,7 +31,7 @@ def make_model(state, backend="fa3", draft=False):
         for phase, implementations in family.backend_paths.items():
             offered.setdefault(f"{family.name}.{phase}", set()).update(implementations)
     att_backend = {}
-    for family in ("gqa", "mla", "sparse_mla", "cx_swa"):
+    for family in {item.name for item in selector._REGISTRY.values()} - {"gdn", "kda"}:
         for phase in ("prefill", "decode"):
             key = f"{family}.{phase}"
             if backend in offered.get(key, ()):
@@ -104,13 +104,17 @@ def decode_inputs(monkeypatch, model, layer, weights):
     state = object()
     captured = []
 
-    def forward(infer_state, att_metadata, inputs, *, out, alloc_func):
+    def forward(infer_state, att_metadata, att_inputs, *, out, alloc_func):
         assert att_metadata is state
-        captured.append(inputs)
+        captured.append(att_inputs)
         return out
 
     monkeypatch.setattr(backend, "forward", forward)
-    monkeypatch.setattr(layer, "alloc_tensor", torch.empty)
+    monkeypatch.setattr(
+        layer,
+        "alloc_tensor",
+        lambda shape, dtype, device="cuda": torch.empty(shape, dtype=dtype, device=device),
+    )
     infer_state = SimpleNamespace(
         att_state_manager=model.att_state_manager,
         attention_backend_manager=model.attention_backend_manager,
@@ -126,14 +130,18 @@ def decode_inputs(monkeypatch, model, layer, weights):
     return inputs
 
 
-def test_bloom_layers_run_alibi_on_triton_whatever_the_command_line_asks(runtime_start_args, monkeypatch):
+def test_bloom_alibi_uses_triton_and_rejects_an_explicit_fa3_backend(runtime_start_args, monkeypatch):
     from lightllm.models.bloom.layer_infer.transformer_layer_infer import (
         BloomTransformerLayerInfer,
     )
 
-    layer = BloomTransformerLayerInfer(0, {"num_attention_heads": H, "n_embed": H * D, "layer_norm_epsilon": 1e-5})
-    model = make_model(FakeState(H))
+    network = {"num_attention_heads": H, "n_embed": H * D, "layer_norm_epsilon": 1e-5}
+    layer = BloomTransformerLayerInfer(0, network)
+    model = make_model(FakeState(H), backend="triton")
     bind_layers(model, layer)
+    rejected = make_model(FakeState(H), backend="fa3")
+    with pytest.raises(ValueError, match="does not support"):
+        bind_layers(rejected, BloomTransformerLayerInfer(0, network))
     assert att_configs(model, layer) == (config(num_kv_heads=H, has_alibi=True),) * 2
     assert type(layer_backend(model, layer, "decode")).__name__ == "TritonGQADecodeBackend"
     slopes = torch.ones(H)

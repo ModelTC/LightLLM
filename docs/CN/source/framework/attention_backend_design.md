@@ -160,8 +160,8 @@ backend.forward(infer_state, att_metadata, att_inputs, *, out, alloc_func=torch.
 
 ## 5. 选择实现
 
-- 实现名称与命令行一致：`--att_backend FAMILY.PHASE=BACKEND` 按算法族和阶段指定实现，例如 `gqa_noquant.prefill=fa3`、`gdn.prefill=flashqla`；算法族名来自注册表中的 `Family.name`（`gqa_noquant`、`gqa_intxkv`、`gqa_fp8kv`、`mla`、`sparse_mla`、`cx_swa`、`gdn`、`kda`），未指定的项为 `auto`。命令行解析时按注册表校验键和实现名。
-- 一个名称可以对应同一族的多个 backend，取第一个能用该 `AttConfig` 构造的 backend。未量化、分组整数和 FP8 是各自的 GQA 配置，分别走 `gqa_noquant`、`gqa_intxkv`、`gqa_fp8kv`。稀疏 MLA 可显式选择 `flashmla` 或 `fa3`，不支持该 cache 格式时直接报错；兼容名称 `flashmla_sparse` 和 `auto` 保留原有的按格式选择 FlashMLA/FA3 的行为；KDA 的 `flashkda` 与 `triton` 是各自的 prefill backend，选中 FlashKDA 之后每步都走 FlashKDA。
+- 实现名称与命令行一致：`--att_backend FAMILY.PHASE=BACKEND` 按算法族和阶段指定实现，例如 `gqa.prefill=fa3`、`gdn.prefill=flashqla`；算法族名来自注册表中的 `Family.name`（`gqa`、`mla`、`sparse_mla`、`cx_swa`、`gdn`、`kda`），未指定的项为 `auto`。命令行解析时按注册表校验键和实现名。
+- 一个名称可以对应同一族的多个 backend，取第一个能用该 `AttConfig` 构造的 backend。未量化、分组整数和 FP8 是各自的 GQA 配置，命令行都叫 `gqa`。分组整数只登记 `triton`，显式写 `fa3` 或 `flashinfer` 会在加载时拒绝。稀疏 MLA 可显式选择 `flashmla` 或 `fa3`，不支持该 cache 格式时直接报错；兼容名称 `flashmla_sparse` 和 `auto` 保留原有的按格式选择 FlashMLA/FA3 的行为；KDA 的 `flashkda` 与 `triton` 是各自的 prefill backend，选中 FlashKDA 之后每步都走 FlashKDA。
 - `--llm_kv_type` 决定 `AttConfig` 的 `kv_quant`，选择器只在接受该量化方式的实现中挑选。
 - `auto` 按优先级依次尝试：backend 能以该 `AttConfig` 构造（不抛出 `NotImplementedError`），且 `check_runtime_available` 通过。先构造再检查，因为检查要启动子进程。都不满足时退回 Triton（Triton 没有机器检查）。例如 Neo 的图像 span 不被 FlashInfer 支持，会被自动跳过。
 - 显式指定的实现同样做这次机器检查。实现不存在、配置不支持或机器检查失败时，在模型加载时抛出 `ValueError`。

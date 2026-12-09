@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-flash_mla = pytest.importorskip("flash_mla")
+pytest.importorskip("flash_mla")
 
 from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_state import (
     FP8E8M0SlidingWindowConfig,
@@ -239,11 +239,12 @@ def _infer_state(case, phase, *, params=None, infer_state=None, graph_mode=Graph
     """An infer state whose attention state are freshly built for case's layer in phase, as each step builds them."""
     infer_state = SimpleNamespace() if infer_state is None else infer_state
     infer_state.graph_mode = graph_mode
+    infer_state.microbatch_index = 0
     infer_state.attn_params = case.params if params is None else params
     infer_state.get_att_kv = lambda logical_layer_id: case.packed_kv
     infer_state.att_state_role = "main"
     infer_state.attention_backend_manager = SimpleNamespace(
-        get_backend=lambda role, phase, layer_id: case.backends[phase]
+        get_backend=lambda role, phase, layer_id, microbatch_index=0: case.backends[phase]
     )
     backend = case.backends[phase]
     infer_state.att_metadata = {backend.att_config: backend.create_att_metadata(infer_state)}
@@ -270,7 +271,7 @@ def _reference(q, decoded, extra_decoded, params, heads):
 @pytest.mark.parametrize("heads", [16, 64, 128])
 @pytest.mark.parametrize("ratio", [0, 4, 128])
 @pytest.mark.parametrize("provide_out", [False, True])
-def test_prefill_matches_reference_and_preserves_out(monkeypatch, heads, ratio, provide_out):
+def test_prefill_matches_reference_and_preserves_out(heads, ratio, provide_out):
     case = _case(heads, ratio)
     q, params = case.q, case.params
     allocations = []
@@ -281,14 +282,6 @@ def test_prefill_matches_reference_and_preserves_out(monkeypatch, heads, ratio, 
         return buffer
 
     case.layer.alloc_tensor = alloc_output
-
-    kernel = flash_mla.flash_mla_with_kvcache
-
-    def flashmla_with_out(**kwargs):
-        assert kwargs["out"] is not None
-        return kernel(**kwargs)
-
-    monkeypatch.setattr(flash_mla, "flash_mla_with_kvcache", flashmla_with_out)
     out = torch.full_like(q, float("nan")) if provide_out else None
     actual = case.layer._context_attention_kernel(
         q, None, None, _infer_state(case, "prefill"), case.layer_weight, out=out

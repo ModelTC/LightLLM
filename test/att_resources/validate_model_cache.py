@@ -310,8 +310,8 @@ def main():
         linear_att_page_block_num=1,
         linear_att_cache_size=16,
         att_backend={
-            "gqa_noquant.prefill": "fa3",
-            "gqa_noquant.decode": "fa3",
+            "gqa.prefill": "fa3",
+            "gqa.decode": "fa3",
             "mla.prefill": "fa3",
             "mla.decode": "fa3",
             "sparse_mla.prefill": "fa3",

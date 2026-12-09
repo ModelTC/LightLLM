@@ -266,16 +266,16 @@ def test_cli_accepts_family_phase_backends():
     args = make_argument_parser().parse_args(
         [
             "--att_backend",
-            "gqa_noquant.prefill=fa3",
+            "gqa.prefill=fa3",
             "gdn.prefill=flashqla",
-            "gqa_noquant.decode=flashinfer",
+            "gqa.decode=flashinfer",
             "gdn.decode=triton",
         ]
     )
 
     assert args.att_backend == {
-        "gqa_noquant.prefill": "fa3",
+        "gqa.prefill": "fa3",
         "gdn.prefill": "flashqla",
-        "gqa_noquant.decode": "flashinfer",
+        "gqa.decode": "flashinfer",
         "gdn.decode": "triton",
     }

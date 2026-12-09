@@ -111,8 +111,8 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
     monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", "0")
     args = SimpleNamespace(
         att_backend={
-            "gqa_fp8kv.prefill": backend_name,
-            "gqa_fp8kv.decode": backend_name,
+            "gqa.prefill": backend_name,
+            "gqa.decode": backend_name,
         },
         llm_kv_type=kv_type,
         mtp_step=0,
