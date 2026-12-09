@@ -198,7 +198,7 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache):
     weight, angles = torch.randn(512, dtype=torch.bfloat16, device="cuda"), torch.randn((2048, 32), device="cuda")
     freqs = torch.complex(angles.cos(), angles.sin())
     layer = DeepseekV4TransformerLayerInfer.__new__(DeepseekV4TransformerLayerInfer)
-    layer.layer_num_, layer.eps_, layer.freqs_cis = 2, 1e-6, freqs
+    layer.layer_num_, layer.eps_, layer.rope = 2, 1e-6, SimpleNamespace(freqs_cis=freqs)
     for start, end in ((0, 255), (255, 641), (641, 1100), (1100, 2048)):
         infer = make_infer(manager, window)
         positions = torch.arange(start, end, device="cuda", dtype=torch.int32)

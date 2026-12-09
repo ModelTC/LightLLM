@@ -63,8 +63,6 @@ def test_dspark_without_block_size_uses_mtp_step(model_class, mtp_step):
 )
 def test_parallel_block_decode_commits_target_hiddens_directly(model_class):
     model = model_class.__new__(model_class)
-    model._cos_cached = torch.arange(24).view(6, 4)
-    model._sin_cached = model._cos_cached + 100
     model.att_state_manager = object()
     model.is_mtp_draft_model = True
     model.mtp_previous_draft_models = []
@@ -110,8 +108,8 @@ def test_parallel_block_decode_commits_target_hiddens_directly(model_class):
     assert infer_state.att_state_manager is model.att_state_manager
     assert infer_state.is_draft_model
     assert infer_state.mem_index is mem_indexes
-    assert torch.equal(infer_state.position_cos, model._cos_cached[[2, 4]])
-    assert torch.equal(infer_state.position_sin, model._sin_cached[[2, 4]])
+    # The committed rows sit at the last position of each request.
+    assert torch.equal(infer_state.position_ids, torch.tensor([2, 4]))
 
 
 @pytest.mark.parametrize("model_class", [Qwen3DSparkModel, Qwen3_5DSparkModel])
@@ -336,14 +334,9 @@ def test_qwen35_dspark_adapter_preserves_custom_partial_rotary_layout():
     assert config["rope_scaling"] == config["rope_parameters"]
 
 
-def test_qwen3_parallel_block_draft_applies_partial_rotary_factor(monkeypatch):
-    rotary_factors = []
+def test_qwen3_parallel_block_draft_rotates_with_layer_rope(monkeypatch):
+    rope_calls = []
     monkeypatch.setattr(qwen3_dflash_layer_infer, "qk_rmsnorm_forward", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        qwen3_dflash_layer_infer,
-        "rotary_emb_fwd",
-        lambda *args, **kwargs: rotary_factors.append(kwargs["partial_rotary_factor"]),
-    )
 
     class Projection:
         def __init__(self, width):
@@ -364,9 +357,10 @@ def test_qwen3_parallel_block_draft_applies_partial_rotary_factor(monkeypatch):
     layer.tp_v_head_num_ = 1
     layer.head_dim_ = 8
     layer.eps_ = 1e-6
-    layer.partial_rotary_factor = 0.25
+    layer.rope = lambda positions, *tensors: rope_calls.append((positions, [t.shape for t in tensors]))
     layer._post_cache_kv = lambda *args, **kwargs: None
-    infer_state = SimpleNamespace(position_cos=object(), position_sin=object())
+    position_ids = torch.tensor([3, 4])
+    infer_state = SimpleNamespace(position_ids=position_ids)
     layer_weight = SimpleNamespace(
         q_proj=Projection(8),
         kv_proj=Projection(16),
@@ -377,7 +371,43 @@ def test_qwen3_parallel_block_draft_applies_partial_rotary_factor(monkeypatch):
     layer.context_forward(inputs, infer_state, layer_weight)
     layer._get_qkv(inputs, infer_state, layer_weight)
 
-    assert rotary_factors == [0.25, 0.25]
+    # Committing target hiddens rotates only K; the draft forward rotates Q and K.
+    assert rope_calls == [(position_ids, [(2, 1, 8)]), (position_ids, [(2, 1, 8), (2, 1, 8)])]
+
+
+@pytest.mark.parametrize("model_class", [Qwen3_5DFlashModel, Qwen3_5DSparkModel])
+def test_qwen35_parallel_block_draft_builds_its_own_partial_rope(model_class):
+    # The draft rotates its own rotary layout while the Qwen3.5 target uses MRoPE,
+    # so the draft must not reuse the target's tables.
+    from lightllm.common.rope import Rope
+
+    sentinel_main_rope = object()
+    model = model_class.__new__(model_class)
+    model.config = model_class.normalize_model_config(
+        {
+            "dflash_config": {"mask_token_id": 1},
+            "head_dim": 128,
+            "rope_parameters": {"rope_theta": 10_000_000, "rope_type": "default", "partial_rotary_factor": 0.5},
+        }
+    )
+    model.head_dim_ = 128
+    model.max_seq_length = 64
+    model.data_type = torch.float32
+    model.is_mtp_draft_model = True
+    model.main_model = SimpleNamespace(layers_infer=[SimpleNamespace(rope=sentinel_main_rope)])
+    layer = model_class.transformer_layer_infer_class.__new__(model_class.transformer_layer_infer_class)
+    layer.layer_num_ = 64
+    layer.network_config_ = model.config
+    layer.head_dim_ = 128
+    layer.rope = None
+    model.layers_infer = [layer]
+
+    model._init_rope(device="cpu")
+    rope = model.layers_infer[0].rope
+
+    assert rope is not sentinel_main_rope
+    assert type(rope) is Rope
+    assert rope.config.rotary_dim == 64 and rope.config.mrope_section is None
 
 
 def _cuda_empty(*size, **kwargs):

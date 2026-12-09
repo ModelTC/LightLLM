@@ -5,10 +5,10 @@ import triton
 import torch.distributed as dist
 from functools import partial
 from lightllm.models.llama.layer_weights.transformer_layer_weight import LlamaTransformerLayerWeight
-from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.common.basemodel import TransformerLayerInferTpl
+from lightllm.common.rope import get_rope
 from lightllm.distributed.communication_op import all_gather_into_tensor, reduce_scatter_tensor
 from lightllm.utils.log_utils import init_logger
 
@@ -16,8 +16,6 @@ logger = init_logger(__name__)
 
 
 class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
-    """ """
-
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)
         self.eps_ = network_config["rms_norm_eps"]
@@ -25,10 +23,25 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
         self.tp_k_head_num_ = max(network_config["num_key_value_heads"] // self.tp_world_size_, 1)
         self.tp_v_head_num_ = max(network_config["num_key_value_heads"] // self.tp_world_size_, 1)
         self.tp_o_head_num_ = self.tp_q_head_num_
-        self.head_dim_ = network_config["hidden_size"] // network_config["num_attention_heads"]
+        self.head_dim_ = network_config.get(
+            "head_dim", network_config["hidden_size"] // network_config["num_attention_heads"]
+        )
         self.embed_dim_ = network_config["hidden_size"]
         self._bind_func()
         return
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        cfg_types = self.network_config_.get("layer_types")
+        layer_type = cfg_types[self.layer_num_] if cfg_types and self.layer_num_ < len(cfg_types) else None
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+            layer_type=layer_type,
+        )
 
     def _bind_func(self):
         self._bind_norm()
@@ -104,11 +117,10 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
         q = layer_weight.q_proj.mm(input)
         cache_kv = layer_weight.kv_proj.mm(input).view(-1, (self.tp_k_head_num_ + self.tp_v_head_num_), self.head_dim_)
 
-        rotary_emb_fwd(
+        self.rope(
+            infer_state.position_ids,
             q.view(-1, self.tp_q_head_num_, self.head_dim_),
             cache_kv[:, 0 : self.tp_k_head_num_, :],
-            infer_state.position_cos,
-            infer_state.position_sin,
         )
 
         if infer_state.need_dp_prefill_balance:

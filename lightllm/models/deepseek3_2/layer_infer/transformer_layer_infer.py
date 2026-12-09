@@ -5,8 +5,8 @@ from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
 from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepseek2TransformerLayerInfer
 from lightllm.models.deepseek3_2.layer_weights.transformer_layer_weight import Deepseek3_2TransformerLayerWeight
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
-from lightllm.models.deepseek2.triton_kernel.rotary_emb import rotary_emb_fwd
 from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.common.rope import get_rope
 from lightllm.models.deepseek3_2.triton_kernel.act_quant import act_quant
 from lightllm.models.deepseek3_2.triton_kernel.destindex_copy_indexer_ks import destindex_copy_indexer_ks
 from lightllm.models.deepseek3_2.triton_kernel.extract_indexer_ks import extract_indexer_ks
@@ -23,6 +23,18 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             layer_idx=self.layer_num_, network_config=self.network_config_, tp_world_size=self.tp_world_size_
         )
         return
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.qk_rope_head_dim,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+            is_neox_style=False,
+        )
+        self.indexer.init_rope(dtype, max_seq_length, device=device)
 
     def _get_qkv(
         self,
@@ -56,11 +68,10 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             out=cache_kv[:, :, : self.kv_lora_rank],
         )
 
-        rotary_emb_fwd(
+        self.rope(
+            infer_state.position_ids,
             q_rope,
             cache_kv[:, :, self.kv_lora_rank :],
-            infer_state.position_cos,
-            infer_state.position_sin,
         )
         return q, cache_kv
 
@@ -180,6 +191,18 @@ class NsaInfer:
         self.index_n_heads_scale = (self.index_n_heads ** -0.5) * self.softmax_scale
         self.tp_world_size_ = tp_world_size
         self.tp_index_n_heads = self.index_n_heads // self.tp_world_size_
+        self.rope = None
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.qk_rope_head_dim,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+            is_neox_style=True,
+        )
 
     def _get_indices(
         self,
@@ -295,14 +318,10 @@ class NsaInfer:
 
         k = layer_weight.k_norm_(k, eps=self.eps)
 
-        # 为什么 indexer 和主模型用的q k 的 rotary的排布方式不一样，这不是脱裤子放屁麻。
-        from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
-
-        rotary_emb_fwd(
+        self.rope(
+            infer_state.position_ids,
             q[:, :, : self.qk_rope_head_dim],
             k[:, None, : self.qk_rope_head_dim],
-            infer_state.position_cos,
-            infer_state.position_sin,
         )
 
         q = self._rotate_activation(q)

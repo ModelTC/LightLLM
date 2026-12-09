@@ -11,8 +11,8 @@ from lightllm.models.gemma4.triton_kernel.context_attention_fwd_gemma4_mm import
     context_attention_fwd_gemma4_mm,
 )
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
+from lightllm.common.rope import get_rope
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
 
 
 class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
@@ -86,19 +86,17 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
         total_layers = network_config["num_hidden_layers"]
         self.is_kv_shared_ = kv_shared_count > 0 and layer_num >= total_layers - kv_shared_count
 
-        # Always 1.0: NoPE dims for full-attn layers are zero-padded into
-        # cos/sin (cos=1, sin=0 → identity), so the kernel walks the whole
-        # head_dim. Don't change to 0.25 — that double-counts with the table.
-        self.partial_rotary_factor_ = 1.0
-
         self.ple_static_buffer = None
 
-    def _rope_cos_sin(self, infer_state):
-        # Tables are built in the model dtype (Gemma4TpPartModel._init_to_get_rotary_gemma4),
-        # so they already match q/k dtype — no cast needed.
-        if self.is_sliding:
-            return infer_state.position_cos_sliding, infer_state.position_sin_sliding
-        return infer_state.position_cos_full, infer_state.position_sin_full
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=max(max_seq_length + 1024, 16384),
+            dtype=dtype,
+            device=device,
+            layer_type="sliding_attention" if self.is_sliding else "full_attention",
+        )
 
     def _get_qkv(self, input, infer_state: InferStateInfo, layer_weight: Gemma4TransformerLayerWeight) -> torch.Tensor:
         input = self._tpsp_allgather(input=input, infer_state=infer_state)
@@ -110,11 +108,9 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
         q = layer_weight.q_proj.mm(input).view(-1, q_heads, head_dim)
         q = layer_weight.q_norm_weight_(input=q, eps=self.eps_, alloc_func=self.alloc_tensor)
 
-        cos, sin = self._rope_cos_sin(infer_state)
-
         if self.is_kv_shared_:
             # K/V come from target layer's already-rotated, already-normed cache.
-            rotary_emb_fwd(q, None, cos, sin, partial_rotary_factor=self.partial_rotary_factor_)
+            self.rope(infer_state.position_ids, q)
             q = q * math.sqrt(head_dim)
             if infer_state.need_dp_prefill_balance:
                 q = infer_state._all_to_all_unbalance_get(data=q)
@@ -138,7 +134,7 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
             out=self.alloc_tensor(v.shape, dtype=v.dtype, device=v.device),
         )
 
-        rotary_emb_fwd(q, k, cos, sin, partial_rotary_factor=self.partial_rotary_factor_)
+        self.rope(infer_state.position_ids, q, k)
 
         # Gemma-4 uses scaling=1.0 in attention. The attention kernel hardcodes
         # sm_scale = 1/sqrt(head_dim); pre-scale Q by sqrt(head_dim) so the

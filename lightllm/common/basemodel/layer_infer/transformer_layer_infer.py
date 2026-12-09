@@ -8,4 +8,8 @@ class TransformerLayerInfer(BaseLayerInfer):
         super().__init__()
         self.layer_num_ = layer_num
         self.network_config_ = network_config
+        self.rope = None
         return
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        pass

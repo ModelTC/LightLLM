@@ -48,17 +48,7 @@ class DeepseekV4MTPModel(DeepseekV4TpPartModel):
         return config
 
     def _init_custom(self):
-        self._freqs_cis_sliding = self.main_model._freqs_cis_sliding
-        self._freqs_cis_compress = self.main_model._freqs_cis_compress
-        self._cos_cached_sliding = self.main_model._cos_cached_sliding
-        self._sin_cached_sliding = self.main_model._sin_cached_sliding
-        self._cos_cached_compress = self.main_model._cos_cached_compress
-        self._sin_cached_compress = self.main_model._sin_cached_compress
         self.dsv4_workspace = self.main_model.dsv4_workspace
-        for layer in self.layers_infer:
-            layer.freqs_cis = self._freqs_cis_compress if layer.compress_ratio else self._freqs_cis_sliding
-            layer.cos_compress_table = self._cos_cached_compress
-            layer.sin_compress_table = self._sin_cached_compress
         return
 
     def _init_weights(self, start_layer_index=None):

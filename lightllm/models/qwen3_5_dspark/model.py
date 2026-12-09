@@ -1,4 +1,3 @@
-from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.qwen3_dspark.model import Qwen3DSparkModel
 
 
@@ -25,7 +24,5 @@ class Qwen3_5DSparkModel(Qwen3DSparkModel):
         return config
 
     def _init_custom(self):
-        # Draft and target use different rotary shapes, so the draft owns its rotary cache.
-        LlamaTpPartModel._init_custom(self)
         self.block_size = self.config["block_size"]
         self.mask_token_id = self.config["mask_token_id"]

@@ -4,8 +4,11 @@
 from dataclasses import dataclass
 from typing import ClassVar
 
+import torch
+
 from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_state import FP8E8M0SlidingWindowConfig
 from lightllm.common.attention_state.full_att.compressed_att.compressed_att_state import CompressedAttentionConfig
+from lightllm.common.rope import get_rope
 
 
 @dataclass(frozen=True)
@@ -87,4 +90,39 @@ def create_attention_config(
         sliding_window=model_config["sliding_window"],
         tp_rank=tp_rank,
         tp_world_size=tp_world_size,
+    )
+
+
+def build_dsv4_sliding_rope(config: dict, max_seq_length: int, device: str = "cuda"):
+    max_position = max(max_seq_length, config["max_position_embeddings"])
+    return get_rope(
+        {"rope_theta": config["rope_theta"]},
+        head_dim=config["qk_rope_head_dim"],
+        max_position=max_position,
+        dtype=torch.complex64,
+        device=device,
+        ntk_alpha=1.0,
+        is_neox_style=False,
+    )
+
+
+def build_dsv4_compress_rope(config: dict, max_seq_length: int, device: str = "cuda"):
+    max_position = max(max_seq_length, config["max_position_embeddings"])
+    rs = config.get("rope_scaling") or {}
+    rope_type = rs.get("rope_type", rs.get("type", "default"))
+    orig_max = rs.get("original_max_position_embeddings", 0)
+    compress_cfg = {
+        "rope_theta": config["compress_rope_theta"],
+        "max_position_embeddings": config["max_position_embeddings"],
+    }
+    if rope_type == "yarn" and orig_max > 0:
+        compress_cfg["rope_scaling"] = dict(rs, attention_factor=1.0)
+    return get_rope(
+        compress_cfg,
+        head_dim=config["qk_rope_head_dim"],
+        max_position=max_position,
+        dtype=torch.complex64,
+        device=device,
+        ntk_alpha=1.0,
+        is_neox_style=False,
     )

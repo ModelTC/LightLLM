@@ -2,7 +2,6 @@ import torch
 
 from lightllm.common.basemodel.triton_kernel.norm.qk_norm import qk_rmsnorm_forward
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
 from lightllm.models.qwen3_dflash.infer_struct import Qwen3DFlashInferStateInfo
 from lightllm.models.qwen3_dflash.layer_weights.transformer_layer_weight import Qwen3DFlashTransformerLayerWeight
 
@@ -18,7 +17,6 @@ class Qwen3DFlashTransformerLayerInfer(LlamaTransformerLayerInfer):
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)
         self.head_dim_ = network_config["head_dim"]
-        self.partial_rotary_factor = network_config.get("partial_rotary_factor", 1.0)
 
     def context_forward(
         self,
@@ -34,13 +32,7 @@ class Qwen3DFlashTransformerLayerInfer(LlamaTransformerLayerInfer):
             self.eps_,
         )
         cache_kv = cache_kv.view(token_num, self.tp_k_head_num_ + self.tp_v_head_num_, self.head_dim_)
-        rotary_emb_fwd(
-            cache_kv[:, : self.tp_k_head_num_, :],
-            None,
-            infer_state.position_cos,
-            infer_state.position_sin,
-            partial_rotary_factor=self.partial_rotary_factor,
-        )
+        self.rope(infer_state.position_ids, cache_kv[:, : self.tp_k_head_num_, :])
         self._post_cache_kv(cache_kv, infer_state, layer_weight)
         return input_embdings
 
@@ -59,11 +51,9 @@ class Qwen3DFlashTransformerLayerInfer(LlamaTransformerLayerInfer):
             self.head_dim_,
         )
 
-        rotary_emb_fwd(
+        self.rope(
+            infer_state.position_ids,
             q.view(-1, self.tp_q_head_num_, self.head_dim_),
             cache_kv[:, : self.tp_k_head_num_, :],
-            infer_state.position_cos,
-            infer_state.position_sin,
-            partial_rotary_factor=self.partial_rotary_factor,
         )
         return q, cache_kv

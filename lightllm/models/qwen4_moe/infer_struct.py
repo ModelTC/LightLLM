@@ -6,7 +6,7 @@ import torch
 from lightllm.common.basemodel.attention.qsa.fa3 import QSABatch
 from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.models.qwen3_5.infer_struct import Qwen35InferStateInfo
-from .triton_kernel.input_metadata import build_qwen4_decode_metadata, build_qwen4_prefill_metadata, combine_mrope
+from .triton_kernel.input_metadata import build_qwen4_decode_metadata, build_qwen4_prefill_metadata
 
 
 @dataclass(frozen=True)
@@ -85,7 +85,8 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
             segment_capacity=self.qwen4_moe_segment_capacity,
             decode=not self.is_prefill,
         )
-        cos, sin = combine_mrope(self.position_cos, self.position_sin, config["rope_scaling"]["mrope_section"])
+        rope = next(layer.rope for layer in model.layers_infer if layer.rope is not None)
+        cos, sin = rope.gather_cos_sin(self.position_ids, repeat_half=True)
         self.qsa_batch = QSABatch.from_metadata(
             self.qwen4_moe_metadata,
             self.req_manager.req_to_token_indexs,

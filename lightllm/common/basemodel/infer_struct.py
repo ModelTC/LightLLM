@@ -301,16 +301,6 @@ class InferStateInfo:
             self._unbalance_position_ids = self.position_ids
             self._balance_position_ids = self._all_to_all_balance_get(self.position_ids, change_state=False)
 
-        if hasattr(self, "position_cos") and self.position_cos is not None:
-            # deepseekv2 mla 特殊模型需要保留原始的 position_cos, 用于减少通信量
-            self._unbalance_position_cos = self.position_cos
-            self._balance_position_cos = self._all_to_all_balance_get(self.position_cos, change_state=False)
-
-        if hasattr(self, "position_sin") and self.position_sin is not None:
-            # deepseekv2 mla 特殊模型需要保留原始的 position_sin, 用于减少通信量
-            self._unbalance_position_sin = self.position_sin
-            self._balance_position_sin = self._all_to_all_balance_get(self.position_sin, change_state=False)
-
         self._unbalance_input_ids = self.input_ids
         self._balance_input_ids = self._all_to_all_balance_get(input_ids, change_state=False)
 
@@ -320,20 +310,12 @@ class InferStateInfo:
         self.input_ids = self._unbalance_input_ids
         if hasattr(self, "position_ids"):
             self.position_ids = self._unbalance_position_ids
-        if hasattr(self, "position_cos"):
-            self.position_cos = self._unbalance_position_cos
-        if hasattr(self, "position_sin"):
-            self.position_sin = self._unbalance_position_sin
         return
 
     def __change_to_balance(self):
         self.input_ids = self._balance_input_ids
         if hasattr(self, "position_ids"):
             self.position_ids = self._balance_position_ids
-        if hasattr(self, "position_cos"):
-            self.position_cos = self._balance_position_cos
-        if hasattr(self, "position_sin"):
-            self.position_sin = self._balance_position_sin
         return
 
     def _all_to_all_balance_get(self, data: torch.Tensor, change_state: bool = True):

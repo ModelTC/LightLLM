@@ -9,10 +9,10 @@ from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.common.rope import get_rope
 from typing import Tuple
 from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
 from lightllm.distributed import all_reduce
-from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
 from lightllm.utils.envs_utils import get_env_start_args
 from functools import partial
 
@@ -21,7 +21,6 @@ logger = init_logger(__name__)
 
 class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
     def __init__(self, layer_num, network_config):
-        self.partial_rotary_factor = network_config.get("partial_rotary_factor", 1.0)
         self.n_routed_experts = network_config.get("num_experts", 0)
         self.is_moe = (
             network_config.get("num_experts", 0) > 0
@@ -38,6 +37,18 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         num_full_attention_layers = network_config["full_attention_interval"]
         self.is_linear_attention_layer = (layer_num + 1) % num_full_attention_layers != 0
         return
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        if self.is_linear_attention_layer:
+            return
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+        )
 
     def _bind_func(self):
         super()._bind_func()
@@ -153,12 +164,10 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             eps=self.eps_,
         )
         cache_kv = cache_kv.view(-1, (self.tp_k_head_num_ + self.tp_v_head_num_), self.head_dim_)
-        rotary_emb_fwd(
+        self.rope(
+            infer_state.position_ids,
             q.view(-1, self.tp_q_head_num_, self.head_dim_),
             cache_kv[:, : self.tp_k_head_num_, :],
-            infer_state.position_cos,
-            infer_state.position_sin,
-            partial_rotary_factor=self.partial_rotary_factor,
         )
         if infer_state.need_dp_prefill_balance:
             q = infer_state._all_to_all_unbalance_get(data=q)

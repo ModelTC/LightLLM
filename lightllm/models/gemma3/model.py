@@ -98,50 +98,8 @@ class Gemma3TpPartModel(LlamaTpPartModel):
         super().__init__(kvargs)
         return
 
-    def _init_to_get_rotary(self, default_base=10000.0):
-        partial_head_dim = int(self.config.get("partial_rotary_factor", 1) * self.head_dim_)
-        if self.config.get("rope_scaling", {}) is None:
-            rope_scaling_factor = 1.0
-        else:
-            rope_scaling_factor = self.config.get("rope_scaling", {}).get("factor", 1.0)
-
-        if "max_sequence_length" in self.config:
-            max_seq_len = self.config["max_sequence_length"]
-        else:
-            max_position_embeddings = self.config.get("max_position_embeddings", 16384)
-            max_seq_len = max_position_embeddings * rope_scaling_factor
-
-        inv_freq_local = 1.0 / (
-            10000.0 ** (torch.arange(0, partial_head_dim, 2, dtype=torch.int64).float().cuda() / partial_head_dim)
-        )
-        inv_freq_global = (
-            1.0
-            / (1000000.0 ** (torch.arange(0, partial_head_dim, 2, dtype=torch.int64).float().cuda() / partial_head_dim))
-            / rope_scaling_factor
-        )
-        # local default
-        # global linear
-        # print(inv_freq_local, inv_freq_global, partial_head_dim)
-        t = torch.arange(max(max_seq_len + 1024 * 128, self.max_seq_length), dtype=torch.float32).to(
-            inv_freq_local.device
-        )
-
-        freqs_global = torch.outer(t, inv_freq_global)
-        freqs_local = torch.outer(t, inv_freq_local)
-
-        self._cos_cached = torch.cos(freqs_global).to(torch.float32).cuda()
-        self._sin_cached = torch.sin(freqs_global).to(torch.float32).cuda()
-
-        self._cos_cached_global = torch.cos(freqs_global).to(torch.float32).cuda()
-        self._sin_cached_global = torch.sin(freqs_global).to(torch.float32).cuda()
-
-        self._cos_cached_local = torch.cos(freqs_local).to(torch.float32).cuda()
-        self._sin_cached_local = torch.sin(freqs_local).to(torch.float32).cuda()
-        return
-
     def _init_custom(self):
         self.head_dim_ = 256
-        self._init_to_get_rotary()
 
     @classmethod
     def create_full_att_states(

@@ -60,8 +60,6 @@ class Qwen3DFlash2Model(Qwen3DFlashModel):
         self.config["block_size"] = physical_block_size
 
     def _init_custom(self):
-        # The released Qwen3.8 drafter uses its own Qwen3 rotary layout.
-        LlamaTpPartModel._init_custom(self)
         self.block_size = int(self.config["block_size"])
         self.mask_token_id = int(self.config["mask_token_id"])
 

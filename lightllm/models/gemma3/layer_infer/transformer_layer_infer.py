@@ -3,8 +3,8 @@ import torch.nn as nn
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.models.gemma3.layer_weights.transformer_layer_weight import Gemma3TransformerLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
+from lightllm.common.rope import get_rope
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
 
 
 class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
@@ -18,6 +18,20 @@ class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.head_dim_ = 256
         self.sliding_window_pattern = 6
         return
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda"):
+        is_sliding = bool((self.layer_num_ + 1) % self.sliding_window_pattern)
+        config = self.network_config_
+        if is_sliding and "rope_local_base_freq" in config:
+            config = {"rope_theta": config["rope_local_base_freq"]}
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            config,
+            head_dim=self.head_dim_,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+        )
 
     def _get_qkv(
         self, input, infer_state: LlamaInferStateInfo, layer_weight: Gemma3TransformerLayerWeight
@@ -42,21 +56,11 @@ class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
             input=k.float(), eps=self.eps_, alloc_func=self.alloc_tensor
         ).to(cache_kv.dtype)
 
-        is_sliding = bool((self.layer_num_ + 1) % self.sliding_window_pattern)
-        if is_sliding:
-            rotary_emb_fwd(
-                q.view(-1, self.tp_q_head_num_, self.head_dim_),
-                cache_kv[:, 0 : self.tp_k_head_num_, :],
-                infer_state.position_cos_local.to(q.dtype),
-                infer_state.position_sin_local.to(q.dtype),
-            )
-        else:
-            rotary_emb_fwd(
-                q.view(-1, self.tp_q_head_num_, self.head_dim_),
-                cache_kv[:, 0 : self.tp_k_head_num_, :],
-                infer_state.position_cos_global.to(q.dtype),
-                infer_state.position_sin_global.to(q.dtype),
-            )
+        self.rope(
+            infer_state.position_ids,
+            q.view(-1, self.tp_q_head_num_, self.head_dim_),
+            cache_kv[:, 0 : self.tp_k_head_num_, :],
+        )
         if infer_state.need_dp_prefill_balance:
             q = infer_state._all_to_all_unbalance_get(data=q)
             cache_kv = infer_state._all_to_all_unbalance_get(data=cache_kv)

@@ -2,6 +2,7 @@ import torch
 import deep_gemm
 
 from lightllm.common.basemodel import BaseLayerInfer
+from ..config import build_dsv4_compress_rope
 from ..infer_struct import DeepseekV4InferStateInfo
 from ..triton_kernel.indexer_topk import indexer_topk
 from .compressor import CompressorInfer
@@ -18,6 +19,7 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
 
     def __init__(self, layer_idx: int, network_config: dict, tp_world_size: int):
         self.layer_idx_ = layer_idx
+        self.network_config_ = network_config
         ratios = network_config["compress_ratios"]
         # 额外的 MTP 执行层只使用 SWA，checkpoint 可只记录一个共享的 MTP 权重层。
         self.compress_ratio = ratios[layer_idx] if layer_idx < len(ratios) else 0
@@ -25,7 +27,7 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
         self.index_head_dim = network_config["index_head_dim"]
         self.index_n_heads = network_config["index_n_heads"]
         self.tp_world_size_ = tp_world_size
-        self.freqs_cis = None
+        self.rope = None
         self.indexer_weight_scale = self.index_head_dim ** -0.5 * self.index_n_heads ** -0.5
         # C4 layers compress and cache their own indexer keys.
         self.indexer_compressor = (
@@ -34,13 +36,16 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
             else None
         )
 
+    def init_rope(self, max_seq_length: int, device: str = "cuda"):
+        if self.compress_ratio == 4:
+            self.rope = build_dsv4_compress_rope(self.network_config_, max_seq_length, device=device)
+            self.indexer_compressor.init_rope(max_seq_length, device=device)
+
     def write_indexer_k(
         self,
         x,
         infer_state: DeepseekV4InferStateInfo,
         layer_weight,
-        cos_table,
-        sin_table,
         use_custom_tensor_manager=True,
         c4_aux_workspace=None,
     ):
@@ -54,8 +59,6 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
             x,
             infer_state,
             layer_weight,
-            cos_table,
-            sin_table,
             use_custom_tensor_manager=use_custom_tensor_manager,
             kv_score_out=kv_score_out,
             out_buffer=indexer_k_out,
@@ -143,7 +146,7 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
             idx_q,
             raw_w,
             self.indexer_weight_scale,
-            self.freqs_cis,
+            self.rope.freqs_cis,
             infer_state.position_ids,
             q_fp8=idx_q_fp8_out,
             weights_out=weights_out,

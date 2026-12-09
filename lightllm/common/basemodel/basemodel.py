@@ -116,6 +116,7 @@ class TpPartBaseModel:
             self._init_weights()
         self._init_infer_layer()
         self._init_some_value()
+        self._init_rope()
         self._init_custom()
         self.load_weights(self.weight_dict)
         # The backend calls each model's runtime stages after all weights are loaded.
@@ -399,6 +400,10 @@ class TpPartBaseModel:
                 self.prefill_graph.warmup_overlap(self)
             else:
                 self.prefill_graph.warmup(self)
+
+    def _init_rope(self, device: str = "cuda"):
+        for layer in self.layers_infer:
+            layer.init_rope(dtype=self.data_type, max_seq_length=self.max_seq_length, device=device)
 
     def _init_custom(self):
         pass

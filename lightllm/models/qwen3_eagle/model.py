@@ -42,10 +42,6 @@ class Qwen3EagleModel(LlamaTpPartModel):
         super()._verify_params()
         assert not self.enable_tpsp_mix_mode, "Qwen3 Eagle draft model does not support TP-SP"
 
-    def _init_custom(self):
-        self._cos_cached = self.main_model._cos_cached
-        self._sin_cached = self.main_model._sin_cached
-
     def _init_weights(self, start_layer_index=None):
         self.pre_post_weight = self.pre_and_post_weight_class(
             self.data_type, network_config=self.config, quant_cfg=self.quant_cfg
