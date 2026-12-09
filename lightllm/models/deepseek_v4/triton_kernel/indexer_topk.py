@@ -5,7 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
-from lightllm.utils.vllm_utils import vllm_ops
+from lightllm.utils.vllm_utils import top_k_per_row_decode
 from lightllm.utils.custom_kernel_utis import get_pdl_launch_kwargs
 
 
@@ -152,7 +152,7 @@ def indexer_topk(scores, valid_lengths, page_table, compressed_kv_indices, page_
             **get_pdl_launch_kwargs(scores.device),
         )
     elif scores.shape[1] > 2048 or topk != 512:
-        vllm_ops.top_k_per_row_decode(
+        top_k_per_row_decode(
             scores,
             1,
             valid_lengths,
