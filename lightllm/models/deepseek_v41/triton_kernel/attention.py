@@ -730,22 +730,23 @@ def _bound_swa_replay(
     tl.store(OUT_LENGTHS + row, length)
 
 
-def bound_swa_replay(state, *, rows=None, window: int | None = None):
+def bound_swa_replay(state, *, rows=None, window: int | None = None, starts: torch.Tensor | None = None):
     """Bound decoder SWA attention to rows written at/after each request's tail start."""
     indices, lengths = state.dsv4_swa_indices, state.dsv4_swa_lengths
     if window is None:
         window = state.swa_state.config.window_size
+    start_per_req = state.b_ready_cache_len if starts is None else starts
     row_count = state.position_ids.numel()
     if not indices.is_cuda:
         if rows is not None:
             indices, lengths = indices[rows], lengths[rows]
         out_indices = torch.full((row_count, indices.shape[1]), -1, dtype=indices.dtype, device=indices.device)
         out_lengths = torch.empty((row_count,), dtype=lengths.dtype, device=lengths.device)
-        starts = state.b_ready_cache_len[state._dsv4_token_to_batch_idx.long()]
+        starts_per_row = start_per_req[state._dsv4_token_to_batch_idx.long()]
         has_image = state.dsv4_image_left is not None
         for r in range(row_count):
             pos = int(state.position_ids[r].item())
-            start = int(starts[r].item())
+            start = int(starts_per_row[r].item())
             cur_len = int(lengths[r].item())
             shift = 0
             if has_image:
@@ -786,7 +787,7 @@ def bound_swa_replay(state, *, rows=None, window: int | None = None):
         source_rows,
         state.position_ids,
         state._dsv4_token_to_batch_idx,
-        state.b_ready_cache_len,
+        start_per_req,
         state.dsv4_image_left,
         state.dsv4_image_right,
         indices.stride(0),

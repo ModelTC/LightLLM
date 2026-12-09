@@ -2,7 +2,12 @@ import os
 import time
 import numpy as np
 import torch.multiprocessing as mp
-from lightllm.server.pd_io_struct import PDChunckedTransTask, PDChunckedTransTaskGroup, PDAbortReq
+from lightllm.server.pd_io_struct import (
+    PDAbortReq,
+    PDChunckedTransTask,
+    PDChunckedTransTaskGroup,
+    get_pd_transfer_timeout_secs,
+)
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.server.router.model_infer.mode_backend.chunked_prefill.impl import ChunkedPrefillBackend
 from typing import List, Tuple
@@ -346,6 +351,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
             decode_page_reg_desc=None,
             first_gen_token_id=None,
             first_gen_token_logprob=None,
+            transfer_time_out_secs=get_pd_transfer_timeout_secs(is_prefill=False),
             page_kind=page_kind,
             req_idx=req_idx,
         )

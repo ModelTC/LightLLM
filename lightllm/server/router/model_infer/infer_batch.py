@@ -723,6 +723,9 @@ class InferenceContext:
         if pause_reqs:
             free_token_index = []
             for req in pause_reqs:
+                # Never free physical KV pages while PD RDMA transfer tasks are still in flight.
+                if req.pd_task_num > (req.pd_task_failed_num + req.pd_task_success_num):
+                    continue
                 if self.args.diverse_mode:
                     # 发生暂停的时候，需要清除 diverse 模式下的主从关系
                     req.clear_master_slave_state()
@@ -1338,14 +1341,14 @@ class InferReq:
     def get_input_token_ids(self):
         return self.shm_req.shm_prompt_ids.arr[0 : self.get_cur_total_len()]
 
-    def take_token_lookback(self) -> Sequence[tuple[int, int, int]]:
+    def take_token_lookback(self, prefix_end: Optional[int] = None) -> Sequence[tuple[int, int, int]]:
         """Consume the cached prefix tail when preparing the first forward for this KV binding."""
         depth = g_infer_context.token_lookback_depth
         if not depth or self.token_lookback_taken:
             return ()
         # The first forward will record its own tokens even when the cached prefix is empty.
         self.token_lookback_taken = True
-        cached_prefix_len = self.cur_kv_len
+        cached_prefix_len = self.cur_kv_len if prefix_end is None else min(self.cur_kv_len, prefix_end)
         if not cached_prefix_len:
             return ()
         start = max(0, cached_prefix_len - depth)
@@ -1353,12 +1356,12 @@ class InferReq:
         return [(self.req_idx, position, token_id) for position, token_id in enumerate(token_ids, start)]
 
     def get_prefill_input_start(self, end):
-        """Replay a cached encoder window when this extend cannot fill the decoder tail."""
+        """Replay a cached encoder window when this final extend cannot fill the decoder tail."""
         backend = getattr(g_infer_context, "backend", None)
         model = getattr(backend, "model", None)
         window = getattr(model, "prefill_replay_window", 0)
         start = self.cur_kv_len
-        if window and end - start < window:
+        if window and end >= self.get_cur_total_len() and end - start < window:
             start = clamp_mm_cache_len(max(0, start - window), self.mm_input_spans)
         return start
 

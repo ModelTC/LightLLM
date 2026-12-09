@@ -74,15 +74,22 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         att_state = infer_state.prefill_att_state if infer_state.is_prefill else infer_state.decode_att_state
         swa, _ = att_state.backend.get_att_input_params(infer_state, self.layer_num_)
         cp_plan = getattr(infer_state, "cp_plan", None) if infer_state.is_prefill else None
+        is_encoder_layer = infer_state.is_prefill and self.layer_num_ < self.decoder_start_layer
         if cp_plan is not None:
             kv = cp_plan.gather_to_global(kv, infer_state.dist_group, alloc_func=self.alloc_tensor)
             position_ids = infer_state.cp_global_position_ids
             swa_write_slots = infer_state.cp_global_swa_write_slots
-            swa_runtime_write_slots = infer_state.cp_global_swa_runtime_write_slots
+            enc_slots = getattr(infer_state, "cp_global_encoder_swa_runtime_write_slots", None)
+            swa_runtime_write_slots = (
+                enc_slots if (is_encoder_layer and enc_slots is not None) else infer_state.cp_global_swa_runtime_write_slots
+            )
         else:
             position_ids = infer_state.position_ids
             swa_write_slots = infer_state.dsv4_swa_write_slots
-            swa_runtime_write_slots = infer_state.dsv4_swa_runtime_write_slots
+            enc_slots = getattr(infer_state, "dsv4_encoder_swa_runtime_write_slots", None)
+            swa_runtime_write_slots = (
+                enc_slots if (is_encoder_layer and enc_slots is not None) else infer_state.dsv4_swa_runtime_write_slots
+            )
         fused_kv_norm_rope_to_swa(
             kv=kv,
             kv_norm_weight=layer_weight.kv_norm_.weight,
@@ -295,10 +302,17 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             sparse_req_idx = infer_state.cp_global_dsv4_sparse_req_idx
             position_ids = infer_state.cp_global_position_ids
             mem_index = infer_state.cp_global_mem_index
+            replay_mask = getattr(infer_state, "cp_global_prefill_replay_mask", None)
         else:
             sparse_req_idx = infer_state.dsv4_sparse_req_idx
             position_ids = infer_state.position_ids
             mem_index = infer_state.mem_index
+            replay_mask = getattr(infer_state, "dsv4_prefill_replay_mask", None) if infer_state.is_prefill else None
+        if replay_mask is not None:
+            hold_req_id = infer_state.req_manager.HOLD_REQUEST_ID
+            hold_mem_slot = infer_state.req_manager.req_to_token_indexs[hold_req_id, 0].to(dtype=mem_index.dtype)
+            sparse_req_idx = torch.where(replay_mask, torch.full_like(sparse_req_idx, hold_req_id), sparse_req_idx)
+            mem_index = torch.where(replay_mask, hold_mem_slot, mem_index)
         if ratio == 2:
             kv_candidates, pooling_logits = projected.split(self.head_dim_, -1)
             latent = compress_and_normalize_kv_pairs(

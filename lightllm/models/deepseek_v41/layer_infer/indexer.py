@@ -98,17 +98,32 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         if indexer_b_req_idx is None:
             indexer_b_req_idx = infer_state.b_req_idx
         # DeepGEMM SM90 fp8_mqa_logits (compressed logits mode) lacks an upper-bound
-        # guard on per-row writes when a BLOCK_Q=4 tile spans multiple requests with
-        # different starts; under CP (where requests have fewer local rows per rank
-        # and pad rows share request 0), keep dense mode strictly for single-request
-        # batches and use paged MQA logits for multi-request batches.
-        cp_multi_req = getattr(infer_state, "cp_plan", None) is not None and indexer_b_req_idx.numel() > 1
+        # guard on per-row writes when a BLOCK_Q tile spans multiple requests with
+        # different starts. Check dense-prefill eligibility first so Decode (including
+        # CUDA graph capture) never evaluates alignment or touches GPU scalars.
+        block_q = max(1, 128 // max(1, int(self.index_n_heads)))
+        multi_req = indexer_b_req_idx.numel() > 1
         dense = (
             infer_state.is_prefill
             and infer_state.max_q_seq_len > 1
-            and not cp_multi_req
             and max(1, infer_state.total_token_num // ratio) * (self.index_head_dim + 4) <= 256 * 1024 * 1024
         )
+        if dense and multi_req:
+            if getattr(infer_state, "cp_plan", None) is not None:
+                dense = False
+            else:
+                aligned_hint = getattr(infer_state, "prefill_q_len_mod4_aligned", None)
+                if block_q == 4 and aligned_hint is not None:
+                    dense = bool(aligned_hint)
+                else:
+                    q_lens = getattr(infer_state, "b_q_seq_len", None)
+                    if q_lens is None or (q_lens.is_cuda and torch.cuda.is_current_stream_capturing()):
+                        dense = False
+                    else:
+                        active_indices = getattr(infer_state, "decoder_active_req_indices", None)
+                        if active_indices is not None:
+                            q_lens = q_lens.index_select(0, active_indices)
+                        dense = not bool(torch.any((q_lens % block_q) != 0).item())
         meta = infer_state.get_indexer_metadata(
             self.layer_idx_,
             capacity,
@@ -116,6 +131,21 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             dense_mqa=bool(dense and not sparse),
             index_n_heads=self.index_n_heads,
         )
+        # Ensure dense multi-request chunking starts each chunk on a BLOCK_Q boundary.
+        loop_rows_per_chunk = meta.rows_per_chunk
+        if dense and not sparse and multi_req and loop_rows_per_chunk < x.shape[0]:
+            if loop_rows_per_chunk < block_q:
+                dense = False
+                meta = infer_state.get_indexer_metadata(
+                    self.layer_idx_,
+                    capacity,
+                    request_pages=False,
+                    dense_mqa=False,
+                    index_n_heads=self.index_n_heads,
+                )
+                loop_rows_per_chunk = meta.rows_per_chunk
+            elif loop_rows_per_chunk % block_q != 0:
+                loop_rows_per_chunk = (loop_rows_per_chunk // block_q) * block_q
         if dense and not sparse:
             indexer_b_req_idx = getattr(infer_state, "indexer_b_req_idx", None)
             if indexer_b_req_idx is None:
@@ -142,9 +172,9 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             infer_state.candidate_block_indices = torch.empty(
                 (x.shape[0], min(self.candidate_topk_blocks, capacity // 8)), dtype=torch.int32, device=x.device
             )
-        for start in range(0, x.shape[0], meta.rows_per_chunk):
-            rows = slice(start, min(start + meta.rows_per_chunk, x.shape[0]))
-            chunk_idx = start // meta.rows_per_chunk
+        for start in range(0, x.shape[0], loop_rows_per_chunk):
+            rows = slice(start, min(start + loop_rows_per_chunk, x.shape[0]))
+            chunk_idx = start // loop_rows_per_chunk
             valid = meta.valid_lengths[rows]
             page_rows = meta.page_rows[rows] if meta.page_rows is not None else None
             pages = meta.row_page_table if page_rows is not None else meta.row_page_table[rows]

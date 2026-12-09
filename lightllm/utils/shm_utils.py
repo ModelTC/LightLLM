@@ -2,6 +2,10 @@ import contextlib
 import fcntl
 import os
 import threading
+try:
+    import _posixshmem
+except ImportError:
+    _posixshmem = None
 from multiprocessing import resource_tracker, shared_memory
 from threading import RLock
 from lightllm.utils.envs_utils import get_unique_server_name
@@ -182,3 +186,21 @@ def _smart_create_or_link_shm(name, expected_size, init_fn=None):
     shm = _force_create_shm(name=name, expected_size=expected_size)
     _run_init_fn(shm, init_fn)
     return shm
+
+
+def unlink_shm_if_exists(name: str) -> bool:
+    """Unlink a service-scoped POSIX shared memory segment if present without mmap overhead."""
+    phys_name = get_service_shm_name(name)
+    dev_shm_path = f"/dev/shm/{phys_name}"
+    if os.path.isdir("/dev/shm") and not os.path.exists(dev_shm_path):
+        return False
+    lock_name = f"/tmp/{phys_name}.lock"
+    with _flock_shm(lock_name, shared=False):
+        try:
+            if _posixshmem is not None:
+                _posixshmem.shm_unlink(f"/{phys_name}")
+            else:
+                os.unlink(dev_shm_path)
+            return True
+        except FileNotFoundError:
+            return False

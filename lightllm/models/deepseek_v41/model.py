@@ -230,12 +230,28 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         assert self.config["candidate_block_size"] == 8, "the V4.1 indexer selects blocks of eight keys"
 
     def _init_custom(self):
+        from lightllm.utils.envs_utils import (
+            is_yoco_encoder_only_swa_checkpoint_enabled,
+            is_yoco_skip_intermediate_decoder_enabled,
+        )
+
         self._init_to_get_rotary()
         self._decoder_sync_tensor = torch.zeros(1, dtype=torch.int32, device="cpu")
         self._decoder_sync_np = np.zeros(1, dtype=np.int64)
         self._shm_dp_control = None
         self._prefetched_prefill_global_has_decoder = None
         self.prefill_decoder_window = 0 if self.is_mtp_draft_model else int(self.config["sliding_window"])
+        self.prefill_replay_window = (
+            0
+            if (
+                self.is_mtp_draft_model
+                or getattr(self, "return_all_prompt_logics", False)
+                or not (
+                    is_yoco_skip_intermediate_decoder_enabled() or is_yoco_encoder_only_swa_checkpoint_enabled()
+                )
+            )
+            else int(self.config["sliding_window"])
+        )
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
         dist_group_manager.new_deepep_group(
@@ -304,6 +320,14 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         from lightllm.utils.envs_utils import is_yoco_skip_intermediate_decoder_enabled
 
         infer_state = super()._create_inferstate(model_input, microbatch_index)
+        if infer_state.is_prefill and not self.is_mtp_draft_model:
+            infer_state.b_prefill_orig_ready_cache_len_cpu = getattr(
+                model_input, "b_prefill_orig_ready_cache_len_cpu", None
+            )
+            infer_state.prefill_q_len_mod4_aligned = getattr(model_input, "prefill_q_len_mod4_aligned", None)
+            infer_state.prefill_active_q_len_mod4_aligned = getattr(
+                model_input, "prefill_active_q_len_mod4_aligned", None
+            )
         if infer_state.is_prefill and not self.is_mtp_draft_model and is_yoco_skip_intermediate_decoder_enabled():
             if Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL):
                 infer_state.yoco_decoder_tail_slice = False

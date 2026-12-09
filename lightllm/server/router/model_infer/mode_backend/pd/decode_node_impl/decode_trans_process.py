@@ -19,6 +19,7 @@ from lightllm.server.pd_io_struct import (
     PDAbortReq,
     PDDecodeNodeInfo,
     PDUpKVStatus,
+    get_pd_transfer_timeout_secs,
 )
 from lightllm.server.pd_report.ipc import ReportIpc
 from lightllm.utils.graceful_utils import graceful_registry
@@ -32,6 +33,7 @@ from lightllm.utils.process_check import install_fatal_thread_excepthook, start_
 
 logger = init_logger(__name__)
 DEFAULT_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC = 0.5
+DEFAULT_PD_DECODE_PAGE_QUARANTINE_COOLDOWN_MARGIN_SEC = 30.0
 
 
 def _parse_timeout_check_interval_sec() -> float:
@@ -47,6 +49,24 @@ def _parse_timeout_check_interval_sec() -> float:
     if not math.isfinite(value) or value < 0.0:
         raise ValueError(
             f"LIGHTLLM_PD_TRANS_TIMEOUT_CHECK_INTERVAL_SEC must be a finite non-negative float, got {raw!r}"
+        )
+    return value
+
+
+def _parse_page_quarantine_cooldown_sec() -> float:
+    raw = os.getenv("LIGHTLLM_PD_DECODE_PAGE_QUARANTINE_COOLDOWN_SEC", "").strip()
+    if not raw:
+        prefill_timeout = get_pd_transfer_timeout_secs(is_prefill=True)
+        return float(prefill_timeout) + DEFAULT_PD_DECODE_PAGE_QUARANTINE_COOLDOWN_MARGIN_SEC
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"LIGHTLLM_PD_DECODE_PAGE_QUARANTINE_COOLDOWN_SEC must be a finite positive float (> 0), got {raw!r}"
+        ) from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(
+            f"LIGHTLLM_PD_DECODE_PAGE_QUARANTINE_COOLDOWN_SEC must be a finite positive float (> 0), got {raw!r}"
         )
     return value
 
@@ -178,6 +198,19 @@ class _DecodeTransModule:
         )
         self._poll_active_sleep_sec = max(0.0, float(os.getenv("LIGHTLLM_PD_TRANS_POLL_INTERVAL_SEC", "0.0002")))
         self._timeout_check_interval_sec = _parse_timeout_check_interval_sec()
+        self._decode_transfer_timeout_secs = get_pd_transfer_timeout_secs(is_prefill=False)
+        self._page_quarantine_cooldown_sec = _parse_page_quarantine_cooldown_sec()
+        self._quarantine_require_ack = os.getenv("LIGHTLLM_PD_QUARANTINE_REQUIRE_ACK", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self._quarantine_lock = threading.Lock()
+        # dst_page_index -> (task_key, release_monotonic_deadline, optional_xfer_handle, prefill_agent_name)
+        self._quarantined_pages: Dict[int, tuple[str, float, object, Optional[str]]] = {}
+        # task_key -> dst_page_index (enables immediate page release when a late WRITE done/quiesced error arrives)
+        self._quarantined_keys: Dict[str, int] = {}
         self.recv_task_group_queue = queue.Queue()
         self.waiting_dict_lock = threading.Lock()
         self.waiting_dict: Dict[str, PDChunckedTransTask] = {}
@@ -317,17 +350,25 @@ class _DecodeTransModule:
 
                         # 请求有错误
                         if notify_obj.error_info is not None:
+                            err_key = notify_obj.get_key()
                             # 直接清理掉所有的相关请求。
                             with self.waiting_dict_lock:
-                                local_trans_task = self.waiting_dict.pop(notify_obj.get_key(), None)
+                                local_trans_task = self.waiting_dict.pop(err_key, None)
                                 if local_trans_task is not None:
                                     local_trans_task.error_info = notify_obj.error_info
-                                    # TODO: 这里设置 12 秒超时后会立即将任务放入 failed_queue，
-                                    # fail_loop 会直接归还任务占用的 page，因此该超时时间实际不会再被检查。
-                                    # 如果底层异步传输尚未结束，page 可能被新任务提前复用，导致脏数据。
-                                    # 后续需要在确认传输已经静默（DONE/ERR）后再回收 page。
-                                    local_trans_task.transfer_time_out_secs = 12
+                                    if getattr(notify_obj, "peer_write_quiesced", False):
+                                        local_trans_task.peer_write_quiesced = True
+                                    # Publish quarantine atomically with removal from waiting_dict so a
+                                    # subsequent late DONE/error notify cannot race ahead of fail_loop.
+                                    self._quarantine_or_recycle_page(local_trans_task)
                                     self.failed_queue.put(local_trans_task)
+
+                            if local_trans_task is None and getattr(notify_obj, "peer_write_quiesced", False):
+                                if self._release_quarantined_page_for_key(err_key):
+                                    logger.info(
+                                        "released quarantined dst_page after peer_write_quiesced error notify: "
+                                        f"{notify_obj.to_str()}"
+                                    )
 
                             self._abort(
                                 request_id=notify_obj.request_id,
@@ -369,15 +410,22 @@ class _DecodeTransModule:
 
                         # prefill 写完数据到了 done 阶段
                         if remote_trans_task.write_stage == "done":
+                            done_key = remote_trans_task.get_key()
                             with self.waiting_dict_lock:
-                                local_trans_task = self.waiting_dict.pop(remote_trans_task.get_key(), None)
+                                local_trans_task = self.waiting_dict.pop(done_key, None)
                             if local_trans_task is not None:
+                                local_trans_task._write_done_received = True
                                 local_trans_task.shared_time_out_mark.update()
                                 local_trans_task.first_gen_token_id = remote_trans_task.first_gen_token_id
                                 local_trans_task.first_gen_token_logprob = remote_trans_task.first_gen_token_logprob
                                 self.ready_page_task_queue.put(local_trans_task)
                                 if self.args.pd_detail_log:
                                     logger.debug(f"recv WRITE done from prefill: {remote_trans_task.to_str()}")
+                            elif self._release_quarantined_page_for_key(done_key):
+                                logger.info(
+                                    "released quarantined dst_page after late WRITE done notify: "
+                                    f"{remote_trans_task.to_str()}"
+                                )
                             else:
                                 # Same race as the WRITE request stage: decode may have cleaned the
                                 # waiting task because the request was aborted, then a late done notify
@@ -396,6 +444,7 @@ class _DecodeTransModule:
             now_monotonic = time.monotonic()
             if now_monotonic >= next_timeout_check:
                 self._check_tasks_time_out()
+                self._drain_quarantined_pages(now_monotonic)
                 next_timeout_check = now_monotonic + timeout_check_interval
             if not notifies_dict:
                 poll_sleep = getattr(self, "_poll_active_sleep_sec", 0.0002)
@@ -406,12 +455,163 @@ class _DecodeTransModule:
             timeout_tasks = []
             for key, trans_task in list(self.waiting_dict.items()):
                 if trans_task.shared_time_out_mark.time_out(trans_task):
-                    timeout_tasks.append(self.waiting_dict.pop(key))
+                    popped = self.waiting_dict.pop(key)
+                    # Publish quarantine atomically with removal from waiting_dict so a late
+                    # DONE notify arriving before fail_loop runs always finds and releases it.
+                    self._quarantine_or_recycle_page(popped)
+                    timeout_tasks.append(popped)
 
         for trans_task in timeout_tasks:
             trans_task.error_info = "time out in accept_peer_task_loop"
             self.failed_queue.put(trans_task)
         return
+
+    def _is_xfer_handle_still_running(self, xfer_handle) -> bool:
+        if xfer_handle is None:
+            return False
+        try:
+            if hasattr(xfer_handle, "check_status"):
+                return xfer_handle.check_status() == "PROC"
+            transporter = getattr(self, "transporter", None)
+            if transporter is not None and hasattr(transporter, "check_handle_status"):
+                return transporter.check_handle_status(xfer_handle) == "PROC"
+        except BaseException:
+            return False
+        return False
+
+    def _acquire_inbound_write_ref(self, task_key: str) -> None:
+        transporter = getattr(self, "transporter", None)
+        if transporter is not None and hasattr(transporter, "acquire_inbound_write_ref"):
+            transporter.acquire_inbound_write_ref(task_key)
+
+    def _release_inbound_write_ref(self, task_key: str) -> None:
+        transporter = getattr(self, "transporter", None)
+        if transporter is not None and hasattr(transporter, "release_inbound_write_ref"):
+            transporter.release_inbound_write_ref(task_key)
+
+    def _fence_unresponsive_peer(self, peer_name: Optional[str]) -> None:
+        if not peer_name:
+            return
+        transporter = getattr(self, "transporter", None)
+        if transporter is None:
+            return
+        try:
+            if hasattr(transporter, "fence_remote_agent"):
+                transporter.fence_remote_agent(peer_name)
+            elif hasattr(transporter, "remove_remote_agent"):
+                transporter.remove_remote_agent(peer_name)
+        except BaseException as e:
+            logger.warning(f"Failed fencing unresponsive prefill peer {peer_name}: {e}")
+
+    def _quarantine_or_recycle_page(self, trans_task: PDChunckedTransTask) -> None:
+        page_index = trans_task.dst_page_index
+        if page_index is None:
+            return
+        trans_task.dst_page_index = None
+        task_key = trans_task.get_key()
+        cooldown_sec = getattr(self, "_page_quarantine_cooldown_sec", 0.0)
+        xfer_handle = trans_task.xfer_handle
+        local_recv_running = self._is_xfer_handle_still_running(xfer_handle)
+        nixl_exposed = (
+            xfer_handle is None
+            and getattr(trans_task, "_ready_sent", False)
+            and not getattr(trans_task, "_write_done_received", False)
+            and not getattr(trans_task, "peer_write_quiesced", False)
+        )
+        needs_quarantine = local_recv_running or nixl_exposed
+        if not needs_quarantine:
+            self._release_inbound_write_ref(task_key)
+            self.page_index_queue.put(page_index)
+            return
+        release_at = time.monotonic() + max(cooldown_sec, 0.0)
+        quarantine_lock = getattr(self, "_quarantine_lock", None)
+        if quarantine_lock is None:
+            quarantine_lock = threading.Lock()
+            self._quarantine_lock = quarantine_lock
+        quarantined_pages = getattr(self, "_quarantined_pages", None)
+        if quarantined_pages is None:
+            quarantined_pages = {}
+            self._quarantined_pages = quarantined_pages
+        quarantined_keys = getattr(self, "_quarantined_keys", None)
+        if quarantined_keys is None:
+            quarantined_keys = {}
+            self._quarantined_keys = quarantined_keys
+        with quarantine_lock:
+            quarantined_pages[page_index] = (
+                task_key,
+                release_at,
+                xfer_handle if local_recv_running else None,
+                trans_task.prefill_agent_name,
+            )
+            quarantined_keys[task_key] = page_index
+        logger.warning(
+            f"Quarantined decode dst_page_index={page_index} for task={task_key} "
+            f"(local_recv_running={local_recv_running}, cooldown={cooldown_sec:.1f}s)"
+        )
+
+    def _release_quarantined_page_for_key(self, task_key: str) -> bool:
+        quarantine_lock = getattr(self, "_quarantine_lock", None)
+        if quarantine_lock is None:
+            return False
+        page_index = None
+        with quarantine_lock:
+            candidate_page = self._quarantined_keys.get(task_key)
+            if candidate_page is not None:
+                entry = self._quarantined_pages.get(candidate_page)
+                # For local NCCL receives, never recycle while the local recv stream is still running.
+                if entry is not None and entry[2] is not None and self._is_xfer_handle_still_running(entry[2]):
+                    return False
+                self._quarantined_keys.pop(task_key, None)
+                self._quarantined_pages.pop(candidate_page, None)
+                page_index = candidate_page
+        if page_index is not None:
+            self._release_inbound_write_ref(task_key)
+            self.page_index_queue.put(page_index)
+            return True
+        return False
+
+    def _drain_quarantined_pages(self, now_monotonic: Optional[float] = None) -> List[int]:
+        quarantine_lock = getattr(self, "_quarantine_lock", None)
+        if quarantine_lock is None:
+            return []
+        if now_monotonic is None:
+            now_monotonic = time.monotonic()
+        require_ack = getattr(self, "_quarantine_require_ack", False)
+        released_entries: List[tuple[int, str, Optional[str], bool]] = []
+        with quarantine_lock:
+            for page_index, entry in list(self._quarantined_pages.items()):
+                task_key, release_at, local_handle = entry[0], entry[1], entry[2]
+                peer_name = entry[3] if len(entry) > 3 else None
+                if local_handle is not None:
+                    # NCCL local receive handle: release only once local recv completes or errors.
+                    if self._is_xfer_handle_still_running(local_handle):
+                        continue
+                    needs_peer_fence = False
+                else:
+                    if require_ack or now_monotonic < release_at:
+                        continue
+                    needs_peer_fence = True
+                self._quarantined_pages.pop(page_index, None)
+                if self._quarantined_keys.get(task_key) == page_index:
+                    self._quarantined_keys.pop(task_key, None)
+                released_entries.append((page_index, task_key, peer_name, needs_peer_fence))
+
+        fenced_peers = set()
+        released_pages: List[int] = []
+        for page_index, task_key, peer_name, needs_peer_fence in released_entries:
+            if needs_peer_fence and peer_name and peer_name not in fenced_peers:
+                fenced_peers.add(peer_name)
+                logger.warning(
+                    f"Quarantine cooldown expired without DONE/quiescence ACK for peer={peer_name}; "
+                    f"fencing remote agent before recovering decode page(s)"
+                )
+                self._fence_unresponsive_peer(peer_name)
+            self._release_inbound_write_ref(task_key)
+            self.page_index_queue.put(page_index)
+            released_pages.append(page_index)
+        if released_pages:
+            logger.info(f"Released {len(released_pages)} quarantined decode page(s) after cooldown: {released_pages}")
+        return released_pages
 
     @log_exception
     def request_page_loop(self):
@@ -421,8 +621,12 @@ class _DecodeTransModule:
             trans_task: PDChunckedTransTask = self.request_page_task_queue.get()
             trans_task.dst_page_index = dst_page_index
             trans_task.start_trans_time = time.time()
+            trans_task._ready_sent = False
+            trans_task._write_done_received = False
             key = trans_task.get_key()
             try:
+                self._acquire_inbound_write_ref(key)
+                trans_task._ready_sent = True
                 with self.waiting_dict_lock:
                     self.waiting_dict[key] = trans_task
                 self.transporter.send_write_ready_task_to_prefill_node(trans_task=trans_task)
@@ -431,6 +635,12 @@ class _DecodeTransModule:
                     existing = self.waiting_dict.get(key)
                     if existing is trans_task and existing.xfer_handle is None:
                         removed_task = self.waiting_dict.pop(key, None)
+                        if removed_task is not None:
+                            self._quarantine_or_recycle_page(removed_task)
+                    elif existing is None and not trans_task._ready_sent:
+                        # Failed before inserting into waiting_dict or advertising READY (e.g. shutting down).
+                        self._quarantine_or_recycle_page(trans_task)
+                        removed_task = trans_task
                     else:
                         removed_task = None
                 logger.error(f"send write ready task to prefill node failed: {trans_task.to_str()}")
@@ -503,6 +713,7 @@ class _DecodeTransModule:
                 read_page_gpu_time_ms = copy_start_event.elapsed_time(copy_end_event)
 
             if trans_task.dst_page_index is not None:
+                self._release_inbound_write_ref(trans_task.get_key())
                 self.page_index_queue.put(trans_task.dst_page_index)
 
             if trans_task.xfer_handle is not None:
@@ -526,9 +737,8 @@ class _DecodeTransModule:
         while True:
             trans_task: PDChunckedTransTask = self.failed_queue.get()
 
-            # 回收页面
-            if trans_task.dst_page_index is not None:
-                self.page_index_queue.put(trans_task.dst_page_index)
+            # Quarantine exposed NIXL pages until a late WRITE done arrives or the safe cooldown elapses.
+            self._quarantine_or_recycle_page(trans_task)
 
             if trans_task.xfer_handle is not None:
                 self.transporter.release_xfer_handle(trans_task.xfer_handle)
