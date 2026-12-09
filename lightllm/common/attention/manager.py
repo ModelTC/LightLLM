@@ -87,8 +87,9 @@ class AttentionBackendManager:
     def register_backends(self, model: TpPartBaseModel) -> None:
         """Select the backends of the model's layers from their attention_config and register them.
 
-        Runs once per role after KV allocation and before warmup, so unsupported AttConfigs fail at
-        load time. A role without attention states (FFN-only drafts) registers no backends.
+        Runs once per role before KV capacity is profiled and before warmup, so unsupported
+        AttConfigs fail at load time. A role without attention states (FFN-only drafts) registers
+        no backends.
         """
         if self._backend_registration_finished:
             raise RuntimeError("attention backend registration is already finished")

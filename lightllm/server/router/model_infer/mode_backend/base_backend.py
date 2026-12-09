@@ -181,17 +181,19 @@ class ModeBackend:
             item.prepare_attention_states()
         manager: AttentionStateManager = self.model.att_state_manager
         assert all(item.att_state_manager is manager for item in models), "models must share one resource manager"
-        with self.model.torch_memory_saver.region(tag=MemoryTag.KV_CACHE):
-            manager.finish_state_registration()
-            manager.load_full_att_calibration(args=self.model.args)
-            manager.initialize_storage(
-                self.model.args, token_capacity=self.model.max_total_token_num, mem_fraction=self.model.mem_fraction
-            )
+        manager.finish_state_registration()
+        manager.load_full_att_calibration(args=self.model.args)
+        # 计算暂存和共享 workspace 先占上，例如 DeepSeek-V4 的 flashmla_prefill_q。
+        # max_total_token_num 为空时，后面按剩余显存估算的 KV 容量会把这块扣掉。
         for item in models:
             item._init_att_backend()
         # 全部角色登记后分配一次。warmup 和 CUDA graph 会记下这块地址。
         self.model.attention_backend_manager.finish_backend_registration()
         self.model.attention_backend_manager.init_shared_workspace()
+        with self.model.torch_memory_saver.region(tag=MemoryTag.KV_CACHE):
+            manager.initialize_storage(
+                self.model.args, token_capacity=self.model.max_total_token_num, mem_fraction=self.model.mem_fraction
+            )
         for item in models:
             item.bind_shared_workspace()
         for item in models:

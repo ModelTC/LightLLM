@@ -288,14 +288,14 @@ def test_backend_allocates_all_roles_before_warmup(
             main = models[0]
             main.att_state_manager.finish_state_registration()
             main.att_state_manager.load_full_att_calibration(args=args)
-            main.att_state_manager.initialize_storage(
-                args, token_capacity=main.max_total_token_num, mem_fraction=main.mem_fraction
-            )
             assert all(item.max_total_token_num is None for item in models)
             for item in models:
                 item._init_att_backend()
             models[0].attention_backend_manager.finish_backend_registration()
             models[0].attention_backend_manager.init_shared_workspace()
+            main.att_state_manager.initialize_storage(
+                args, token_capacity=main.max_total_token_num, mem_fraction=main.mem_fraction
+            )
             for item in models:
                 item.bind_shared_workspace()
             assert all(item.backends_bound for item in models)

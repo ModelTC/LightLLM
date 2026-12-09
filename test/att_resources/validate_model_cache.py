@@ -368,16 +368,16 @@ def main():
             item.prepare_attention_states()
         manager: AttentionStateManager = model.att_state_manager
         assert all(item.att_state_manager is manager for item in models), "models must share one resource manager"
-        with model.torch_memory_saver.region(tag=MemoryTag.KV_CACHE):
-            manager.finish_state_registration()
-            manager.load_full_att_calibration(args=model.args)
-            manager.initialize_storage(
-                model.args, token_capacity=model.max_total_token_num, mem_fraction=model.mem_fraction
-            )
+        manager.finish_state_registration()
+        manager.load_full_att_calibration(args=model.args)
         for item in models:
             item._init_att_backend()
         model.attention_backend_manager.finish_backend_registration()
         model.attention_backend_manager.init_shared_workspace()
+        with model.torch_memory_saver.region(tag=MemoryTag.KV_CACHE):
+            manager.initialize_storage(
+                model.args, token_capacity=model.max_total_token_num, mem_fraction=model.mem_fraction
+            )
         for item in models:
             item.bind_shared_workspace()
         for item in models:
