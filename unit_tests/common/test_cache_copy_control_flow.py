@@ -30,7 +30,7 @@ def test_cpu_cache_restore_allocates_before_read(optimize, prefix):
         {"read_req_from_cpu"},
         optimize,
     )
-    req = SimpleNamespace(cur_kv_len=prefix, hold_kv_len=prefix)
+    req = SimpleNamespace(req_idx=0, cur_kv_len=prefix, hold_kv_len=prefix)
     indices = list(range(prefix))
 
     def allocate(count):
@@ -45,7 +45,7 @@ def test_cpu_cache_restore_allocates_before_read(optimize, prefix):
     req.kv_cache_alloc_need = Mock(side_effect=lambda length: length - req.hold_kv_len)
     req.alloc_kv_mem = Mock(side_effect=allocate)
     req.token_index = SimpleNamespace(get_gpu_token_indexes=get_indices)
-    operator = SimpleNamespace(read_req=Mock(), get_page_layouts=lambda: [])
+    operator = SimpleNamespace(read_req=Mock(), get_page_layouts=lambda: [], need_stores_bounded_state=False)
     cache = cache_class()
     cache.backend = SimpleNamespace(
         model=SimpleNamespace(att_state_manager=SimpleNamespace(get_cpu_cache_operator=lambda: operator)),

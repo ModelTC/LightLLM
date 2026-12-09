@@ -119,9 +119,9 @@ class LayerAttention:
     """One layer's attention outside a model: backends selected by name as a model selects them, each
     preparing attention metadata from an InferStateInfo as its state group would."""
 
-    def __init__(self, prefill_config: Any, decode_config: Any, name: str) -> None:
+    def __init__(self, prefill_config: Any, decode_config: Any, name: str, **capacities) -> None:
         configs = {"prefill": prefill_config, "decode": decode_config}
-        info = build_info()
+        info = build_info(**capacities)
         self.backends = {
             phase: select_backend(
                 att_config=config,
@@ -133,13 +133,21 @@ class LayerAttention:
             for phase, config in configs.items()
         }
 
+        self.manager = AttentionBackendManager()
+        self.manager.group_backends["main"] = {
+            phase: {0: {backend.att_config: backend}} for phase, backend in self.backends.items()
+        }
+        self.manager.finish_backend_registration()
+        self.manager.init_shared_workspace()
+
     def backend_name(self, phase: str) -> str:
         return type(self.backends[phase]).__name__
 
     def create_att_metadata(self, infer_state) -> Any:
         """Build attention metadata from the microbatch's prepared inputs."""
         phase = "prefill" if infer_state.is_prefill else "decode"
-        return self.backends[phase].create_att_metadata(infer_state)
+        infer_state.attention_backend_manager = self.manager
+        return self.manager.create_att_metadata_by_group(infer_state)[self.backends[phase].att_config]
 
     def run(
         self,

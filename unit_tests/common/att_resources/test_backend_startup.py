@@ -137,7 +137,7 @@ def test_backend_allocates_all_roles_before_warmup(
         manager_creations.append(request_capacity)
         return manager
 
-    monkeypatch.setattr("lightllm.common.basemodel.basemodel.AttentionStateManager", create_empty_manager)
+    monkeypatch.setattr("lightllm.common.attention_state.AttentionStateManager", create_empty_manager)
 
     def create_req_manager(max_request_num: int, max_sequence_length: int):
         assert len(models) == 1 + draft_count
@@ -163,13 +163,7 @@ def test_backend_allocates_all_roles_before_warmup(
                             )
                             is state
                         )
-        model.attention_backend_manager = SimpleNamespace(
-            has_attention=lambda role: False,
-            requires_cpu_cache_sync=False,
-            finish_backend_registration=lambda: None,
-            init_shared_workspace=lambda: None,
-            group_backends={},
-        )
+        assert all(item.attention_backend_manager is model.attention_backend_manager for item in models)
         model.backends_bound = True
 
     def warmup(model: TpPartBaseModel):

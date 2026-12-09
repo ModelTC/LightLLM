@@ -89,11 +89,12 @@ def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
     model.att_state_manager = object()
     model.hidden_collector_prototype = FinalHiddenCollector()
     model.return_all_prompt_logics = False
-    # The step's layers only write the cache, so the runtime builds no attention state.
+    # The cache-only layer still uses the query-row metadata to write the indexer pools.
+    attention_config = object()
+    query_rows = object()
     model.attention_backend_manager = SimpleNamespace(
-        group_backends={},
-        has_attention=lambda role: False,
-        create_att_metadata_by_group=lambda infer_state: {},
+        create_att_metadata_by_group=lambda infer_state: {attention_config: SimpleNamespace(query_rows=query_rows)},
+        get_backend=lambda **kwargs: SimpleNamespace(att_config=attention_config),
     )
     model._select_mem_indexes = lambda model_input: torch.zeros_like(model_input.input_ids)
     batch = int(tokens > 0)
@@ -162,7 +163,7 @@ def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
         placeholder = model.post_infer._tpsp_allgather.call_args.kwargs["input"]
         assert placeholder.shape == (0, layer.embed_dim_)
         assert placeholder.untyped_storage().nbytes() == 0
-        layer.indexer.write_k_pools.assert_called_once()
+        assert layer.indexer.write_k_pools.call_args.kwargs["nsa_metadata"] is query_rows
     else:
         writer.assert_called_once()
         layer.context_attention_forward.assert_not_called()
@@ -268,6 +269,12 @@ def test_cache_only_matches_full_prefill_cache_writes(monkeypatch, kv_type, requ
         nsa_metadata=SimpleNamespace(q_kv_seq_len=lengths, q_req_idx=None),
         req_manager=SimpleNamespace(req_to_token_indexs=None),
     )
+    attention_config = object()
+    infer.microbatch_index = 0
+    infer.attention_backend_manager = SimpleNamespace(
+        get_backend=lambda **kwargs: SimpleNamespace(att_config=attention_config)
+    )
+    infer.att_metadata = {attention_config: SimpleNamespace(query_rows=infer.nsa_metadata)}
     # Top-k outputs are discarded here; run the normal projections and cache writers.
     monkeypatch.setattr(indexer_module, "expand_topk", Mock(return_value=(None, None)))
     hidden = torch.randn(tokens, 64, device="cuda", dtype=torch.bfloat16)

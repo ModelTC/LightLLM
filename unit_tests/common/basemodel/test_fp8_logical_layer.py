@@ -27,6 +27,7 @@ from unit_tests.common.att_resources.test_capacity import definition
 @pytest.mark.parametrize("logical_layer_id,storage_layer_index", [(3, 0), (7, 0), (8, 1), (11, 1)])
 def test_fp8_backend_selects_calibration_from_logical_layer(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
     backend_name: str,
     operation: str,
     role: str,
@@ -59,7 +60,10 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
         q_per_head_fp8_quant,
     )
 
+    calibration_path = None
     if backend_name == "fa3":
+        calibration_path = tmp_path / "scales.json"
+        calibration_path.write_text('{"q_calibration": {}}')
         state.q_scales[0].fill_(3)
         state.q_scales[1].fill_(7)
         expected_q_scale = 3 if storage_layer_index == 0 else 7
@@ -109,12 +113,17 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
     # The layer creates its attention as the model loads it: kv_quant and the static q scale come
     # from the State, and the layer's group then reads the step's attention state.
     monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", "0")
+    from lightllm.common.attention import selector
+
+    monkeypatch.setattr(selector, "runtime_is_available", lambda **kwargs: True)
     args = SimpleNamespace(
         att_backend={
             "gqa.prefill": backend_name,
             "gqa.decode": backend_name,
         },
         llm_kv_type=kv_type,
+        llm_kv_quant_group_size=8,
+        kv_quant_calibration_config_path=calibration_path,
         mtp_step=0,
         enable_ep_moe=False,
         page_size=1,
@@ -129,6 +138,7 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
         att_state_manager=manager,
         att_state_role=role,
         data_type=torch.bfloat16,
+        tp_world_size_=1,
         is_mtp_draft_model=False,
         max_seq_length=8,
         graph_max_batch_size=1,

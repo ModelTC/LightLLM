@@ -129,6 +129,7 @@ def test_decode_pads_only_once_after_selecting_execution_path(monkeypatch):
             return ModelOutput(logits=torch.ones((infer_state.b_req_idx.shape[0], 4)))
 
         model._create_inferstate = create_infer_state
+        model.attention_backend_manager = SimpleNamespace(create_att_metadata_by_group=lambda _: {})
         model._token_forward = lambda infer_state: execute("eager", infer_state)
 
         graph = None
@@ -182,11 +183,16 @@ def test_overlap_decode_initializes_attention_for_the_selected_execution_mode(le
         state.b_seq_len = model_input.b_seq_len
         state.microbatch_index = microbatch_index
         state.graph_mode = graph_mode
-        # A backend whose replay reuses graph-owned wrappers prepares none for replay steps.
-        decode_wrapper = None if graph_mode is GraphMode.REPLAY else object()
-        initializations.append((microbatch_index, graph_mode, decode_wrapper is not None))
-        state.att_metadata = {"group": SimpleNamespace(decode_wrapper=decode_wrapper)}
         return state
+
+    def create_overlap_metadata(infer_state, infer_state1):
+        metadata = []
+        for item in (infer_state, infer_state1):
+            # A backend whose replay reuses graph-owned wrappers prepares none for replay steps.
+            decode_wrapper = None if item.graph_mode is GraphMode.REPLAY else object()
+            initializations.append((item.microbatch_index, item.graph_mode, decode_wrapper is not None))
+            metadata.append({"group": SimpleNamespace(decode_wrapper=decode_wrapper)})
+        return metadata
 
     def outputs(state, state1):
         return tuple(ModelOutput(logits=torch.stack((s.b_req_idx, s.b_seq_len), dim=1)) for s in (state, state1))
@@ -210,6 +216,7 @@ def test_overlap_decode_initializes_attention_for_the_selected_execution_mode(le
         return outputs(state, infer_state1)
 
     model._create_inferstate = create_state
+    model.attention_backend_manager = SimpleNamespace(create_microbatch_overlap_att_metadata=create_overlap_metadata)
     model._overlap_tpsp_token_forward = forward
     model.graph = None
     if graph_mode is not None:
@@ -268,6 +275,10 @@ def test_mtp_decode_preserves_groups_and_real_rows(overlap, dynamic, graph_mode,
         return ModelOutput(logits=torch.stack((state.b_req_idx, state.b_seq_len), dim=1))
 
     model._create_inferstate = create_state
+    model.attention_backend_manager = SimpleNamespace(
+        create_att_metadata_by_group=lambda _: {},
+        create_microbatch_overlap_att_metadata=lambda **_: ({}, {}),
+    )
     model._token_forward = forward
     model._overlap_tpsp_token_forward = lambda state, infer_state1: (forward(state), forward(infer_state1))
     model.graph = None

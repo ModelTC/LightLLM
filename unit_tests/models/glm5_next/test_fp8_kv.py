@@ -325,14 +325,12 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", "0")
     model_class = Glm5NextMTPModel if draft else Glm5NextTpPartModel
     model = object.__new__(model_class)
-    # GLM-5 runs its sparse implementations whatever the command line names for full attention.
+    # Full-attention overrides do not change the sparse attention defaults.
     model.args = SimpleNamespace(
         llm_kv_type=kv_type,
         att_backend={
             "gqa.prefill": "fa3",
             "gqa.decode": "triton",
-            "sparse_mla.prefill": "fa3",
-            "sparse_mla.decode": "triton",
         },
         enable_prefill_microbatch_overlap=False,
         enable_decode_microbatch_overlap=False,
@@ -346,6 +344,7 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
         diverse_mode=False,
     )
     model.config = {"index_topk": 2048, "index_kpool": 4}
+    model.tp_world_size_ = 1
     model.data_type = torch.bfloat16
     model.graph_max_batch_size = 4
     model.graph_max_len_in_batch = model.max_seq_length = 128
@@ -373,7 +372,8 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     attention.register_backends(model)
     attention.finish_backend_registration()
     role = model.att_state_role
-    assert attention.get_backend(role, "decode", 0, microbatch_index=0).att_config.causal is False
+    decode = attention.get_backend(role, "decode", 0, microbatch_index=0)
+    assert decode.att_config.kv_cache_format == ("fp8_group64_e8m0" if kv_type == "fp8kv_dsa" else "bf16")
     for phase, name in zip(("prefill", "decode"), expected):
         (configs,) = attention.group_backends[role][phase].values()
         (group,) = configs.values()
@@ -1263,7 +1263,7 @@ def test_fp8_state_preserves_kv_and_indexer_across_cpu_and_pd(monkeypatch):
         create_packed_mla_state,
     )
 
-    args = SimpleNamespace(cpu_cache_token_page_size=4, pd_kv_page_size=4)
+    args = SimpleNamespace(cpu_cache_token_page_size=4, pd_kv_page_size=4, run_mode="normal")
     monkeypatch.setattr("lightllm.common.attention_state.manager.get_env_start_args", lambda: args)
     monkeypatch.setattr(
         "lightllm.common.attention_state.cpu_cache_operator.get_env_start_args",

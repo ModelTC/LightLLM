@@ -58,6 +58,7 @@ def make_batch(token_map, step, layout, *, capacity, microbatch, extra):
         req_to_token_indexs=token_map,
         b_req_idx=as_tensor(req_ids),
         b_seq_len=as_tensor(lengths),
+        b_q_seq_len=torch.ones_like(as_tensor(lengths)),
         batch_size=len(lengths),
         max_kv_seq_len=max(lengths),
         total_token_num=sum(lengths),
@@ -73,7 +74,9 @@ def make_batch(token_map, step, layout, *, capacity, microbatch, extra):
     # Speculative recurrent decode reads the acceptance index from this role's state.
     index = torch.arange(REQUESTS, device=device, dtype=torch.int32) % 2
     state.att_state_manager = SimpleNamespace(
-        get_bounded_attention_states=lambda role: (SimpleNamespace(mtp_state_index=index),)
+        get_bounded_attention_states=lambda role: (
+            SimpleNamespace(mtp_state_index=index, get_state_type=lambda: "gdn"),
+        )
     )
     return state
 
@@ -214,13 +217,13 @@ CASES = {
         fa3_gqa(1),
         ["one_row", "fixed_rows", "dynamic_rows"],
         no_extra,
-        {"max_seqlen_k"},
+        {"max_kv_seq_len"},
     ),
     "fa3_gqa_page16": (
         fa3_gqa(16),
         ["one_row", "fixed_rows", "dynamic_rows"],
         no_extra,
-        {"max_seqlen_k"},
+        {"max_kv_seq_len"},
     ),
     "triton_mla": (triton_mla, ["one_row"], no_extra, set()),
     "flashinfer_mla": (flashinfer_mla, ["one_row"], no_extra, set()),

@@ -18,6 +18,9 @@ from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import F
 from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
 
 
+from unit_tests.common.attention.backends.attention_runner import init_backend
+
+
 class FP8Attention:
     """One phase of FP8 GQA attention over given attention state; call run(q, k, v, kv_scales, alloc_func)."""
 
@@ -34,7 +37,7 @@ class FP8Attention:
             llm_kv_type=self.kv_type,
             has_q_scale=isinstance(kv_scales, FP8KVScales) and kv_scales.q_scale is not None,
         )
-        backend = self.backend(att_config)
+        backend = init_backend(self.backend, att_config)
         inputs = gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
         return backend.forward(InferStateInfo(), self.att_metadata, inputs, out=out, alloc_func=alloc_func)

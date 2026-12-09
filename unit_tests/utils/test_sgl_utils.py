@@ -153,6 +153,9 @@ def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, pa
         ),
         microbatch_index=0,
     )
+    infer_state.attention_backend_manager = SimpleNamespace(
+        alloc_reused_bytes=lambda *, nbytes: torch.empty(nbytes, dtype=torch.uint8)
+    )
     copy_calls = []
     monkeypatch.setattr(fa3_utils, "page_table_copy", lambda **kwargs: copy_calls.append(kwargs))
     att_metadata = backend.create_att_metadata(infer_state)

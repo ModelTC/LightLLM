@@ -124,7 +124,9 @@ def decode_batch(reqs, lengths, width, hold, req_to_mtp_state_index, *, dynamic,
     )
     if req_to_mtp_state_index is not None:
         state.att_state_manager = SimpleNamespace(
-            get_bounded_attention_states=lambda role: (SimpleNamespace(mtp_state_index=req_to_mtp_state_index),)
+            get_bounded_attention_states=lambda role: (
+                SimpleNamespace(mtp_state_index=req_to_mtp_state_index, get_state_type=lambda: "gdn"),
+            )
         )
     return state
 

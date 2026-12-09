@@ -306,7 +306,6 @@ class _Microbatch:
         state.b_seq_len = torch.tensor(lengths, device="cuda", dtype=torch.int32)
         state.max_kv_seq_len, state.total_token_num = max(lengths), sum(lengths)
         state.req_manager = SimpleNamespace(req_to_token_indexs=self.token_map)
-        self.runner.prepare_att_metadata(state)
         return state
 
     def forward(self, state):
@@ -335,21 +334,22 @@ def test_layer_group_replays_through_cuda_graph(start_args, overlap, page_size):
     graph = CudaGraph(2, 2, 2, max_batch_size=2, max_len_in_batch=512)
     mbs = [_Microbatch(runner, page_size, torch.bfloat16, seed) for seed in (2, 3)]
     if overlap:
-        graph.capture_decode(
-            lambda s0, s1: (mbs[0].forward(s0), mbs[1].forward(s1)),
-            mbs[0].state((33, 17), 0, capture=True),
-            mbs[1].state((5, 40), 1, capture=True),
-        )
+        capture0, capture1 = mbs[0].state((33, 17), 0, capture=True), mbs[1].state((5, 40), 1, capture=True)
+        runner.prepare_overlap_att_metadata(capture0, capture1)
+        graph.capture_decode(lambda s0, s1: (mbs[0].forward(s0), mbs[1].forward(s1)), capture0, capture1)
         # Microbatches replay with different lengths, so a shared wrapper or buffer would mix them up.
         for lengths0, lengths1 in [((129, 65), (2, 300)), ((300, 257), (64, 1))]:
-            out0, out1 = graph.replay(
-                mbs[0].state(lengths0, 0, replay=True),
-                mbs[1].state(lengths1, 1, replay=True),
-            )
+            replay0, replay1 = mbs[0].state(lengths0, 0, replay=True), mbs[1].state(lengths1, 1, replay=True)
+            runner.prepare_overlap_att_metadata(replay0, replay1)
+            out0, out1 = graph.replay(replay0, replay1)
             mbs[0].check(out0, lengths0)
             mbs[1].check(out1, lengths1)
     else:
         mb = mbs[0]
-        graph.capture_decode(mb.forward, mb.state((33, 17), 0, capture=True))
+        capture = mb.state((33, 17), 0, capture=True)
+        runner.prepare_att_metadata(capture)
+        graph.capture_decode(mb.forward, capture)
         for lengths in [(129, 65), (300, 257), (1, 2)]:
-            mb.check(graph.replay(mb.state(lengths, 0, replay=True)), lengths)
+            replay = mb.state(lengths, 0, replay=True)
+            runner.prepare_att_metadata(replay)
+            mb.check(graph.replay(replay), lengths)

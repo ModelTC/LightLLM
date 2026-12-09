@@ -560,7 +560,7 @@ def test_att_backend_overrides_come_from_the_registry():
     assert message.startswith("unknown attention backend key 'gqa'; choose from ")
     assert set(message.split("choose from ", 1)[1].split(", ")) == {
         f"{family}.{phase}"
-        for family in ("gqa", "mla", "sparse_mla", "cx_swa", "gdn", "kda")
+        for family in ("gqa", "mla", "sparse_mla", "cx_swa", "gdn", "kda", "qsa")
         for phase in selector.PHASES
     }
 

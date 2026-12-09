@@ -181,7 +181,7 @@ def test_gemma4_sliding_and_full_layers_share_one_triton_group(runtime_start_arg
         layer_types=["sliding_attention", "full_attention"],
     )
     # The cache stores 2 slots of 256 per token: both sliding KV heads, or the single 512-dim full KV head.
-    model = make_model(FakeState(2, 256))
+    model = make_model(FakeState(2, 256), backend="triton")
     sliding, full = (Gemma4TransformerLayerInfer(i, net) for i in range(2))
     bind_layers(model, sliding, full)
     window = dict(num_heads=4, head_dim=256, sliding_window=(47, 0))

@@ -18,7 +18,7 @@ from lightllm.common.attention.backends.sparse_mla.rope import (
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.triton_kernel.gen_decode_params import gen_decode_params
 from lightllm.common.basemodel.triton_kernel.gen_prefill_params import gen_prefill_params
-from unit_tests.common.attention.backends.attention_runner import LayerAttention
+from unit_tests.common.attention.backends.attention_runner import LayerAttention, init_backend
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required"),
@@ -44,7 +44,7 @@ def layer_attention(heads, kv_cache_format):
         kv_cache_format=kv_cache_format,
         topk=TOPK,
     )
-    return LayerAttention(config, config, "flashmla_sparse")
+    return LayerAttention(config, config, "flashmla_sparse", max_seq_len=MAX_LEN, graph_max_kv_seq_len=MAX_LEN)
 
 
 def gen(seed):
@@ -66,7 +66,6 @@ def make_infer(req_to_token, lengths, *, capture=False, replay=False, microbatch
     infer.max_q_seq_len = 1
     infer.req_manager = SimpleNamespace(req_to_token_indexs=req_to_token, HOLD_REQUEST_ID=len(lengths) + 1)
     infer.graph_mode = GraphMode.CAPTURE if capture else GraphMode.REPLAY if replay else GraphMode.EAGER
-    infer.cuda_graph_max_kv_seq_len = MAX_LEN if infer.graph_mode is not GraphMode.EAGER else None
     infer.microbatch_index = microbatch
     (
         infer.b_q_seq_len,
@@ -193,7 +192,9 @@ def test_bf16_flashmla_prefill_output_and_peak(heads, strided, legacy, monkeypat
     from lightllm.common.attention.backends.sparse_mla.rope import flashmla_prefill as flashmla
 
     if legacy:
-        monkeypatch.setattr(flashmla.RopeFlashMLASparsePrefillBackend, "_bf16_prefill_out_kernel", lambda: None)
+        monkeypatch.setattr(
+            flashmla.RopeFlashMLASparsePrefillBackend, "_bf16_prefill_out_kernel", staticmethod(lambda: None)
+        )
     elif heads == 64 and not strided and flashmla.RopeFlashMLASparsePrefillBackend._bf16_prefill_out_kernel() is None:
         pytest.skip("FlashMLA with out support is required")
     rows = 512
@@ -205,7 +206,7 @@ def test_bf16_flashmla_prefill_output_and_peak(heads, strided, legacy, monkeypat
     storage = torch.full((rows, heads + int(strided), RANK), torch.nan, dtype=query.dtype, device="cuda")
     out = storage[:, :heads]
     config = RopeSparseMLAAttConfig(heads, RANK, ROPE, SCALE, query.dtype, topk=TOPK)
-    backend = flashmla.RopeFlashMLASparsePrefillBackend(config)
+    backend = init_backend(flashmla.RopeFlashMLASparsePrefillBackend, config)
     indexer = torch.empty(0, dtype=torch.int32, device=query.device)
     state = flashmla.RopeFlashMLASparsePrefillMetadata(
         mem_index=None,
