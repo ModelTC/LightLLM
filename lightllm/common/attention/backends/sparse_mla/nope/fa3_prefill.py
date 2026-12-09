@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class FA3SparseMLAPrefillMetadata:
+class NopeFA3SparseMLAPrefillMetadata:
     """这一步的请求。请求 i 的 key 从 b1_cu_kv_seq_len[i] 开始，query 从 b1_cu_q_seq_len[i] 开始。"""
 
     # 请求编号到物理 token 槽的表。
@@ -37,12 +37,12 @@ class FA3SparseMLAPrefillMetadata:
     query_rows: PrefillQueryRows
 
 
-class FA3SparseMLAPrefillBackend(
-    PrefillAttentionBackend[NopeSparseMLAAttConfig, FA3SparseMLAPrefillMetadata, NopeSparseMLAPrefillAttInputs]
+class NopeFA3SparseMLAPrefillBackend(
+    PrefillAttentionBackend[NopeSparseMLAAttConfig, NopeFA3SparseMLAPrefillMetadata, NopeSparseMLAPrefillAttInputs]
 ):
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLAPrefillMetadata:
-        return FA3SparseMLAPrefillMetadata(
+    def create_att_metadata(self, infer_state: InferStateInfo) -> NopeFA3SparseMLAPrefillMetadata:
+        return NopeFA3SparseMLAPrefillMetadata(
             req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
             total_token_num=infer_state.total_token_num,
@@ -55,7 +55,7 @@ class FA3SparseMLAPrefillBackend(
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: FA3SparseMLAPrefillMetadata,
+        att_metadata: NopeFA3SparseMLAPrefillMetadata,
         att_inputs: NopeSparseMLAPrefillAttInputs,
         *,
         out: torch.Tensor,
@@ -209,7 +209,7 @@ class FA3SparseMLAPrefillBackend(
 
         cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
             SimpleNamespace(),
-            FA3SparseMLAPrefillMetadata(
+            NopeFA3SparseMLAPrefillMetadata(
                 req_to_token_indexs=torch.zeros(1, tokens, dtype=torch.int32, device="cuda"),
                 b_req_idx=torch.zeros(1, dtype=torch.int32, device="cuda"),
                 total_token_num=tokens,

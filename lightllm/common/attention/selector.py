@@ -43,14 +43,14 @@ from .backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
 from .backends.mla.triton_decode import TritonMLADecodeBackend
 from .backends.mla.triton_prefill import TritonMLAPrefillBackend
 from .backends.sparse_mla.nope import NopeSparseMLAAttConfig
-from .backends.sparse_mla.nope.fa3_decode import FA3SparseMLADecodeBackend as NopeFA3SparseDecodeBackend
-from .backends.sparse_mla.nope.fa3_prefill import FA3SparseMLAPrefillBackend as NopeFA3SparsePrefillBackend
-from .backends.sparse_mla.nope.flashmla_decode import FP8SparseMLADecodeBackend as NopeFP8SparseDecodeBackend
-from .backends.sparse_mla.nope.flashmla_prefill import FlashMLASparsePrefillBackend as NopeFlashMLASparsePrefillBackend
+from .backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
+from .backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
+from .backends.sparse_mla.nope.flashmla_decode import NopeFP8SparseMLADecodeBackend
+from .backends.sparse_mla.nope.flashmla_prefill import NopeFlashMLASparsePrefillBackend
 from .backends.sparse_mla.rope import RopeSparseMLAAttConfig
-from .backends.sparse_mla.rope.fa3_decode import FA3SparseMLADecodeBackend as RopeFA3SparseDecodeBackend
-from .backends.sparse_mla.rope.flashmla_decode import FP8SparseMLADecodeBackend as RopeFP8SparseDecodeBackend
-from .backends.sparse_mla.rope.flashmla_prefill import FlashMLASparsePrefillBackend as RopeFlashMLASparsePrefillBackend
+from .backends.sparse_mla.rope.fa3_decode import RopeFA3SparseMLADecodeBackend
+from .backends.sparse_mla.rope.flashmla_decode import RopeFP8SparseMLADecodeBackend
+from .backends.sparse_mla.rope.flashmla_prefill import RopeFlashMLASparsePrefillBackend
 from .backends.cx_swa import CxSWAAttConfig
 from .backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
 from .backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
@@ -174,9 +174,9 @@ _REGISTRY: dict[type, Family] = {
                 "flashmla_sparse": (RopeFlashMLASparsePrefillBackend,),
             },
             "decode": {
-                "flashmla": (RopeFP8SparseDecodeBackend,),
-                "fa3": (RopeFA3SparseDecodeBackend,),
-                "flashmla_sparse": (RopeFA3SparseDecodeBackend, RopeFP8SparseDecodeBackend),
+                "flashmla": (RopeFP8SparseMLADecodeBackend,),
+                "fa3": (RopeFA3SparseMLADecodeBackend,),
+                "flashmla_sparse": (RopeFA3SparseMLADecodeBackend, RopeFP8SparseMLADecodeBackend),
             },
         },
         # origin/main 只选 flashmla_sparse，所以这个名字排在最前。
@@ -188,13 +188,13 @@ _REGISTRY: dict[type, Family] = {
         {
             "prefill": {
                 "flashmla": (NopeFlashMLASparsePrefillBackend,),
-                "fa3": (NopeFA3SparsePrefillBackend,),
-                "flashmla_sparse": (NopeFlashMLASparsePrefillBackend, NopeFA3SparsePrefillBackend),
+                "fa3": (NopeFA3SparseMLAPrefillBackend,),
+                "flashmla_sparse": (NopeFlashMLASparsePrefillBackend, NopeFA3SparseMLAPrefillBackend),
             },
             "decode": {
-                "flashmla": (NopeFP8SparseDecodeBackend,),
-                "fa3": (NopeFA3SparseDecodeBackend,),
-                "flashmla_sparse": (NopeFA3SparseDecodeBackend, NopeFP8SparseDecodeBackend),
+                "flashmla": (NopeFP8SparseMLADecodeBackend,),
+                "fa3": (NopeFA3SparseMLADecodeBackend,),
+                "flashmla_sparse": (NopeFA3SparseMLADecodeBackend, NopeFP8SparseMLADecodeBackend),
             },
         },
         prefill_auto_priority=("flashmla_sparse", "flashmla", "fa3"),

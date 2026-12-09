@@ -15,7 +15,7 @@ from lightllm.common.attention.backends.gqa.gqa_noquant.triton_prefill import Tr
 from lightllm.common.attention.backends.mla import MLAPrefillAttConfig
 from lightllm.common.attention.backends.mla.triton_prefill import TritonMLAPrefillBackend
 from lightllm.common.attention.backends.sparse_mla.nope import NopeSparseMLAAttConfig
-from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import FA3SparseMLAPrefillBackend
+from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
 from unit_tests.common.attention.build_info import build_info
 
 
@@ -97,7 +97,7 @@ def test_infer_state_without_attention_builds_no_att_metadata():
             "b_seq_len",
         ),
         (
-            FA3SparseMLAPrefillBackend,
+            NopeFA3SparseMLAPrefillBackend,
             NopeSparseMLAAttConfig(8, 512, 0.125, torch.bfloat16, kv_cache_format="fp8_group64_e8m0"),
             "b_req_idx",
         ),

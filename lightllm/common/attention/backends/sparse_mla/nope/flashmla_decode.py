@@ -19,15 +19,15 @@ from . import NopeSparseMLAAttConfig, NopeSparseMLADecodeAttInputs
 
 
 @dataclass(frozen=True)
-class FP8SparseMLADecodeMetadata:
+class NopeFP8SparseMLADecodeMetadata:
     """这一步的 FlashMLA scheduler。"""
 
     # FlashMLA 的 tile scheduler metadata，这一步第一次 kernel 调用时填好。
     sched_meta: object
 
 
-class FP8SparseMLADecodeBackend(
-    DecodeAttentionBackend[NopeSparseMLAAttConfig, FP8SparseMLADecodeMetadata, NopeSparseMLADecodeAttInputs]
+class NopeFP8SparseMLADecodeBackend(
+    DecodeAttentionBackend[NopeSparseMLAAttConfig, NopeFP8SparseMLADecodeMetadata, NopeSparseMLADecodeAttInputs]
 ):
     """direct_decode_topk_bound 有值时，限制每一行 top-k 的有效项数。
 
@@ -54,7 +54,7 @@ class FP8SparseMLADecodeBackend(
         self._graph_sched_meta: dict[int, object] = {}
 
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> NopeFP8SparseMLADecodeMetadata:
         """CUDA graph 步按 batch 大小保留捕获的 scheduler metadata。"""
         import flash_mla
         from lightllm.common.basemodel.infer_struct import GraphMode
@@ -66,12 +66,12 @@ class FP8SparseMLADecodeBackend(
             sched_meta = self._graph_sched_meta[key]
         else:
             sched_meta = flash_mla.get_mla_metadata()[0]
-        return FP8SparseMLADecodeMetadata(sched_meta=sched_meta)
+        return NopeFP8SparseMLADecodeMetadata(sched_meta=sched_meta)
 
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: FP8SparseMLADecodeMetadata,
+        att_metadata: NopeFP8SparseMLADecodeMetadata,
         att_inputs: NopeSparseMLADecodeAttInputs,
         *,
         out: torch.Tensor,
@@ -165,7 +165,7 @@ class FP8SparseMLADecodeBackend(
         out = torch.empty_like(q_nope)
         result = backend.forward(
             SimpleNamespace(graph_mode=GraphMode.CAPTURE if direct else GraphMode.EAGER),
-            FP8SparseMLADecodeMetadata(sched_meta=flash_mla.get_mla_metadata()[0]),
+            NopeFP8SparseMLADecodeMetadata(sched_meta=flash_mla.get_mla_metadata()[0]),
             NopeSparseMLADecodeAttInputs(q_nope=q_nope, kv_cache=packed, topk_cache_indices=indices),
             out=out,
         )

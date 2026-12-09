@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.sparse_mla.nope.flashmla_decode import FP8SparseMLADecodeBackend
+from lightllm.common.attention.backends.sparse_mla.nope.flashmla_decode import NopeFP8SparseMLADecodeBackend
 from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import (
     write_fp8_e8m0_packed_kv,
 )
@@ -53,7 +53,7 @@ def make_backend():
     from unit_tests.models.glm5_next.test_fp8_kv import _att_config
 
     config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), SCALE)
-    return FP8SparseMLADecodeBackend(
+    return NopeFP8SparseMLADecodeBackend(
         role="main",
         att_config=config,
         build_info=build_info(max_seq_len=SLOTS, graph_max_kv_seq_len=SLOTS, max_decode_rows=8),

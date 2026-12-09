@@ -180,7 +180,7 @@ def check_decode_and_graph(attention, cache, reference_cache, heads):
 def test_bf16_fa3_decode_with_rope_matches_reference_and_cuda_graph_replay():
     pytest.importorskip("sgl_kernel.flash_attn")
     attention = layer_attention(16, "bf16")
-    assert attention.backend_name("decode") == "FA3SparseMLADecodeBackend"
+    assert attention.backend_name("decode") == "RopeFA3SparseMLADecodeBackend"
 
     kv = torch.randn(SLOTS, 1, RANK + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(0)) * 0.5
     check_decode_and_graph(attention, kv, kv[:, 0].float(), heads=16)
@@ -193,8 +193,8 @@ def test_bf16_flashmla_prefill_output_and_peak(heads, strided, legacy, monkeypat
     from lightllm.common.attention.backends.sparse_mla.rope import flashmla_prefill as flashmla
 
     if legacy:
-        monkeypatch.setattr(flashmla.FlashMLASparsePrefillBackend, "_bf16_prefill_out_kernel", lambda: None)
-    elif heads == 64 and not strided and flashmla.FlashMLASparsePrefillBackend._bf16_prefill_out_kernel() is None:
+        monkeypatch.setattr(flashmla.RopeFlashMLASparsePrefillBackend, "_bf16_prefill_out_kernel", lambda: None)
+    elif heads == 64 and not strided and flashmla.RopeFlashMLASparsePrefillBackend._bf16_prefill_out_kernel() is None:
         pytest.skip("FlashMLA with out support is required")
     rows = 512
     query = torch.randn(rows, heads, RANK + ROPE, dtype=torch.bfloat16, device="cuda", generator=gen(21))
@@ -205,9 +205,9 @@ def test_bf16_flashmla_prefill_output_and_peak(heads, strided, legacy, monkeypat
     storage = torch.full((rows, heads + int(strided), RANK), torch.nan, dtype=query.dtype, device="cuda")
     out = storage[:, :heads]
     config = RopeSparseMLAAttConfig(heads, RANK, ROPE, SCALE, query.dtype, topk=TOPK)
-    backend = flashmla.FlashMLASparsePrefillBackend(config)
+    backend = flashmla.RopeFlashMLASparsePrefillBackend(config)
     indexer = torch.empty(0, dtype=torch.int32, device=query.device)
-    state = flashmla.FlashMLASparsePrefillMetadata(
+    state = flashmla.RopeFlashMLASparsePrefillMetadata(
         mem_index=None,
         has_cached_prefix=False,
         ks=indexer,
@@ -260,7 +260,7 @@ def flashmla_api(request, monkeypatch):
 def test_fp8_ds_mla_flashmla_decode_matches_reference_and_cuda_graph_replay(flashmla_api):
     # FlashMLA's sparse FP8 decode runs 64-head tiles.
     attention = layer_attention(64, "fp8_ds_mla")
-    assert attention.backend_name("decode") == "FP8SparseMLADecodeBackend"
+    assert attention.backend_name("decode") == "RopeFP8SparseMLADecodeBackend"
 
     kv = torch.randn(SLOTS, 1, RANK + ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(0)) * 0.5
     packed = write_fp8_ds_mla(kv)

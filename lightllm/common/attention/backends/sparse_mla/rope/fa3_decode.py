@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class FA3SparseMLADecodeMetadata:
+class RopeFA3SparseMLADecodeMetadata:
     """这一步每个请求读到的选中槽，以及 indexer 坐标。"""
 
     # 每个请求读到的选中槽数，形状 [batch]。
@@ -41,8 +41,8 @@ class FA3SparseMLADecodeMetadata:
     ragged_mem_index: torch.Tensor
 
 
-class FA3SparseMLADecodeBackend(
-    DecodeAttentionBackend[RopeSparseMLAAttConfig, FA3SparseMLADecodeMetadata, RopeSparseMLADecodeAttInputs]
+class RopeFA3SparseMLADecodeBackend(
+    DecodeAttentionBackend[RopeSparseMLAAttConfig, RopeFA3SparseMLADecodeMetadata, RopeSparseMLADecodeAttInputs]
 ):
     """AttConfig.causal 是 kernel 的 mask 模式。一行 decode 不受它影响。"""
 
@@ -69,7 +69,7 @@ class FA3SparseMLADecodeBackend(
         return dsv32_ragged_reused_bytes(self)
 
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> RopeFA3SparseMLADecodeMetadata:
         """每个请求读到的槽数不超过 top-k，也不超过已经写入的长度。"""
         lengths = infer_state.b_seq_len
         topk = torch.full(
@@ -83,7 +83,7 @@ class FA3SparseMLADecodeBackend(
         padded[1:].copy_(cache_seqlens, non_blocking=True)
         cu_seqlens_k = padded.cumsum(dim=0, dtype=torch.int32)
         ks, ke, lengths, ragged_mem_index = build_dsv32_indexer_tensors(backend=self, infer_state=infer_state)
-        return FA3SparseMLADecodeMetadata(
+        return RopeFA3SparseMLADecodeMetadata(
             nsa_cache_seqlens=cache_seqlens,
             b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len,
             b1_cu_nsa_seq_len=cu_seqlens_k,
@@ -97,7 +97,7 @@ class FA3SparseMLADecodeBackend(
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: FA3SparseMLADecodeMetadata,
+        att_metadata: RopeFA3SparseMLADecodeMetadata,
         att_inputs: RopeSparseMLADecodeAttInputs,
         *,
         out: torch.Tensor,

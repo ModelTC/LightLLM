@@ -22,7 +22,7 @@ from .dsv32_indexer import build_dsv32_indexer_tensors
 
 
 @dataclass(frozen=True)
-class FlashMLASparsePrefillMetadata:
+class RopeFlashMLASparsePrefillMetadata:
     """这一步新 token 的槽，以及 indexer 坐标。"""
 
     # 这一步新 token 的 cache 槽。
@@ -39,13 +39,13 @@ class FlashMLASparsePrefillMetadata:
     ragged_mem_index: torch.Tensor
 
 
-class FlashMLASparsePrefillBackend(
-    PrefillAttentionBackend[RopeSparseMLAAttConfig, FlashMLASparsePrefillMetadata, RopeSparseMLAPrefillAttInputs]
+class RopeFlashMLASparsePrefillBackend(
+    PrefillAttentionBackend[RopeSparseMLAAttConfig, RopeFlashMLASparsePrefillMetadata, RopeSparseMLAPrefillAttInputs]
 ):
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> RopeFlashMLASparsePrefillMetadata:
         ks, ke, lengths, ragged_mem_index = build_dsv32_indexer_tensors(backend=self, infer_state=infer_state)
-        return FlashMLASparsePrefillMetadata(
+        return RopeFlashMLASparsePrefillMetadata(
             mem_index=infer_state.mem_index,
             has_cached_prefix=(infer_state.max_cache_len or 0) > 0,
             ks=ks,
@@ -57,7 +57,7 @@ class FlashMLASparsePrefillBackend(
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: FlashMLASparsePrefillMetadata,
+        att_metadata: RopeFlashMLASparsePrefillMetadata,
         att_inputs: RopeSparseMLAPrefillAttInputs,
         *,
         out: Optional[torch.Tensor] = None,
@@ -195,7 +195,7 @@ class FlashMLASparsePrefillBackend(
 
         result = cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
             SimpleNamespace(),
-            FlashMLASparsePrefillMetadata(
+            RopeFlashMLASparsePrefillMetadata(
                 mem_index=None,
                 has_cached_prefix=False,
                 ks=indexer,

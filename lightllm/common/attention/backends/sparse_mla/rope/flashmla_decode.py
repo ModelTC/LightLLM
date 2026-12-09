@@ -21,7 +21,7 @@ from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_byte
 
 
 @dataclass(frozen=True)
-class FP8SparseMLADecodeMetadata:
+class RopeFP8SparseMLADecodeMetadata:
     """这一步的 FlashMLA scheduler 和 indexer 坐标。"""
 
     # FlashMLA 的 tile scheduler metadata，这一步第一次 kernel 调用时填好。
@@ -36,8 +36,8 @@ class FP8SparseMLADecodeMetadata:
     ragged_mem_index: torch.Tensor
 
 
-class FP8SparseMLADecodeBackend(
-    DecodeAttentionBackend[RopeSparseMLAAttConfig, FP8SparseMLADecodeMetadata, RopeSparseMLADecodeAttInputs]
+class RopeFP8SparseMLADecodeBackend(
+    DecodeAttentionBackend[RopeSparseMLAAttConfig, RopeFP8SparseMLADecodeMetadata, RopeSparseMLADecodeAttInputs]
 ):
     """打包 fp8_ds_mla cache 上的稀疏 decode。每个请求一行 query。"""
 
@@ -65,7 +65,7 @@ class FP8SparseMLADecodeBackend(
         return dsv32_ragged_reused_bytes(self)
 
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FP8SparseMLADecodeMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> RopeFP8SparseMLADecodeMetadata:
         """CUDA graph 步按 batch 大小保留捕获的 scheduler metadata。"""
         import flash_mla
         from lightllm.common.basemodel.infer_struct import GraphMode
@@ -78,7 +78,7 @@ class FP8SparseMLADecodeBackend(
         else:
             sched_meta = flash_mla.get_mla_metadata()[0]
         ks, ke, lengths, ragged_mem_index = build_dsv32_indexer_tensors(backend=self, infer_state=infer_state)
-        return FP8SparseMLADecodeMetadata(
+        return RopeFP8SparseMLADecodeMetadata(
             sched_meta=sched_meta,
             ks=ks,
             ke=ke,
@@ -89,7 +89,7 @@ class FP8SparseMLADecodeBackend(
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: FP8SparseMLADecodeMetadata,
+        att_metadata: RopeFP8SparseMLADecodeMetadata,
         att_inputs: RopeSparseMLADecodeAttInputs,
         *,
         out: torch.Tensor,
@@ -177,7 +177,7 @@ class FP8SparseMLADecodeBackend(
         infer_state = SimpleNamespace(graph_mode=GraphMode.EAGER)
         result = backend.forward(
             infer_state,
-            FP8SparseMLADecodeMetadata(
+            RopeFP8SparseMLADecodeMetadata(
                 sched_meta=flash_mla.get_mla_metadata()[0],
                 ks=indexer,
                 ke=indexer,

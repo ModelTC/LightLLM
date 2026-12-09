@@ -9,15 +9,15 @@ import triton
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.attention.backends.sparse_mla.nope.flashmla_decode import (
-    FP8SparseMLADecodeBackend,
-    FP8SparseMLADecodeMetadata,
+    NopeFP8SparseMLADecodeBackend,
+    NopeFP8SparseMLADecodeMetadata,
 )
 from lightllm.common.attention.backends.sparse_mla.nope import (
     NopeSparseMLADecodeAttInputs,
     NopeSparseMLAAttConfig,
     NopeSparseMLAPrefillAttInputs,
 )
-from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import FA3SparseMLAPrefillBackend
+from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
 from lightllm.common.attention.kernels.sparse_mla.fp8_group64_decode import (
     can_use_fp8_sparse_direct_decode,
     fp8_sparse_direct_decode,
@@ -71,7 +71,7 @@ def _decode(infer_state, att_metadata, q, kv, params, direct_decode_topk_bound=2
     direct_decode_topk_bound overrides the bound the backend takes from the AttConfig (2051 for topk 2048, kpool 4).
     """
     q_nope, _q_rope = q
-    backend = FP8SparseMLADecodeBackend(
+    backend = NopeFP8SparseMLADecodeBackend(
         role="main",
         att_config=_att_config(q_nope, params["softmax_scale"]),
         build_info=build_info(),
@@ -99,7 +99,7 @@ class _Fp8PrefillState:
         self.workspace = workspace
 
     def prefill_att(self, q, kv, params):
-        backend = FA3SparseMLAPrefillBackend(
+        backend = NopeFA3SparseMLAPrefillBackend(
             role="main",
             att_config=_att_config(q, params["softmax_scale"]),
             build_info=build_info(),
@@ -135,7 +135,7 @@ class _Fp8DecodeState:
         return self.owner
 
     def decode_att(self, q, kv, params):
-        att_metadata = FP8SparseMLADecodeMetadata(sched_meta=self.sched_meta)
+        att_metadata = NopeFP8SparseMLADecodeMetadata(sched_meta=self.sched_meta)
         return _decode(self.owner, att_metadata, q, kv, params, direct_decode_topk_bound=self.bound)
 
 
@@ -147,10 +147,10 @@ class _Fp8SparseAttention:
         self.model = model
         self._prefill_workspaces = reserve_fp8_sparse_prefill_workspaces(model)
         config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), 1.0)
-        self.prefill_backend = FA3SparseMLAPrefillBackend(
+        self.prefill_backend = NopeFA3SparseMLAPrefillBackend(
             role="main", att_config=config, build_info=build_info(), microbatch_index=0
         )
-        self.decode_backend = FP8SparseMLADecodeBackend(
+        self.decode_backend = NopeFP8SparseMLADecodeBackend(
             role="main", att_config=config, build_info=build_info(), microbatch_index=0
         )
 
@@ -295,8 +295,8 @@ class _PrefillCase:
 @pytest.mark.parametrize(
     "kv_type, expected",
     [
-        ("None", ("FlashMLASparsePrefillBackend", "FA3SparseMLADecodeBackend")),
-        ("fp8kv_dsa", ("FA3SparseMLAPrefillBackend", "FP8SparseMLADecodeBackend")),
+        ("None", ("NopeFlashMLASparsePrefillBackend", "NopeFA3SparseMLADecodeBackend")),
+        ("fp8kv_dsa", ("NopeFA3SparseMLAPrefillBackend", "NopeFP8SparseMLADecodeBackend")),
     ],
 )
 def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_type, expected):
@@ -834,7 +834,7 @@ def test_fp8_sparse_direct_decode_factory_bound_guard():
             topk=index_topk,
             kpool=index_kpool,
         )
-        return FP8SparseMLADecodeBackend(
+        return NopeFP8SparseMLADecodeBackend(
             role="main", att_config=config, build_info=build_info(), microbatch_index=0
         ).direct_decode_topk_bound
 
@@ -960,7 +960,7 @@ def test_fp8_sparse_direct_decode_general_graph_factory_entry(monkeypatch, num_h
         "kv_lora_rank": 512,
     }
     assert (
-        FP8SparseMLADecodeBackend(
+        NopeFP8SparseMLADecodeBackend(
             role="main",
             att_config=_att_config(q, 0.0625),
             build_info=build_info(),
@@ -1320,7 +1320,7 @@ def test_fp8_state_preserves_kv_and_indexer_across_cpu_and_pd(monkeypatch):
 @pytest.mark.parametrize("prefill", [False, True])
 def test_indexer_metadata_is_built_with_the_step_attention(prefill):
     from lightllm.common.attention.backend import AttentionBuildInfo
-    from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import FA3SparseMLAPrefillBackend
+    from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
     from lightllm.common.attention.backends.sparse_mla.nope.utils import build_prefill_query_rows
 
     state = InferStateInfo()
@@ -1354,7 +1354,7 @@ def test_indexer_metadata_is_built_with_the_step_attention(prefill):
         dynamic_verify=False,
     )
     if prefill:
-        backend = FA3SparseMLAPrefillBackend(role="main", microbatch_index=0, att_config=config, build_info=info)
+        backend = NopeFA3SparseMLAPrefillBackend(role="main", microbatch_index=0, att_config=config, build_info=info)
         rows = backend.create_att_metadata(state).query_rows
         assert torch.equal(rows.q_req_idx, torch.tensor([1, 1, 1, 0, 0], device="cuda", dtype=torch.int32))
         assert rows.q_kv_start_loc.tolist() == [0, 0, 0, 3, 3]

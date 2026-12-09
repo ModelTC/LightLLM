@@ -219,8 +219,8 @@ def test_mla_layers_with_different_scales_form_separate_groups(backend):
 
 def test_sparse_mla_metadata_follow_the_layer_selection():
     from lightllm.common.attention.backends.sparse_mla.nope import NopeSparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.nope.fa3_decode import FA3SparseMLADecodeBackend
-    from lightllm.common.attention.backends.sparse_mla.nope.flashmla_decode import FP8SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.nope.flashmla_decode import NopeFP8SparseMLADecodeBackend
 
     def config(**fields):
         fields = {
@@ -232,7 +232,7 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
         return NopeSparseMLAAttConfig(dtype=torch.bfloat16, **fields)
 
     with pytest.raises(NotImplementedError, match="topk"):
-        FA3SparseMLADecodeBackend(
+        NopeFA3SparseMLADecodeBackend(
             role="main",
             att_config=config(),
             build_info=build_info(),
@@ -241,7 +241,7 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
     # 2048 pooled entries plus at most three kpool remainder entries bound the direct decode window.
     fp8 = dict(kv_cache_format="fp8_group64_e8m0", topk=2048)
     assert (
-        FP8SparseMLADecodeBackend(
+        NopeFP8SparseMLADecodeBackend(
             role="main",
             att_config=config(kpool=4, **fp8),
             build_info=build_info(),
@@ -250,7 +250,7 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
         == 2051
     )
     assert (
-        FP8SparseMLADecodeBackend(
+        NopeFP8SparseMLADecodeBackend(
             role="main",
             att_config=config(kpool=1, **fp8),
             build_info=build_info(),

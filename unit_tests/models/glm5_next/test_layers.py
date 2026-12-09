@@ -9,12 +9,12 @@ import torch.nn.functional as F
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.backends.sparse_mla.nope.fa3_decode import (
-    FA3SparseMLADecodeBackend,
-    FA3SparseMLADecodeMetadata,
+    NopeFA3SparseMLADecodeBackend,
+    NopeFA3SparseMLADecodeMetadata,
 )
 from lightllm.common.attention.backends.sparse_mla.nope.flashmla_prefill import (
-    FlashMLASparsePrefillBackend,
-    FlashMLASparsePrefillMetadata,
+    NopeFlashMLASparsePrefillBackend,
+    NopeFlashMLASparsePrefillMetadata,
 )
 from lightllm.common.quantization import Quantcfg
 from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import (
@@ -222,15 +222,15 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
     prefill = select_backend(spec.prefill, "prefill", "auto", build_info=build_info(), microbatch_index=0)
     decode = select_backend(spec.decode, "decode", "auto", build_info=build_info(), microbatch_index=0)
     assert (type(prefill), type(decode)) == (
-        FlashMLASparsePrefillBackend,
-        FA3SparseMLADecodeBackend,
+        NopeFlashMLASparsePrefillBackend,
+        NopeFA3SparseMLADecodeBackend,
     )
     backends = {"prefill": prefill, "decode": decode}
     state.attention_backend_manager = SimpleNamespace(get_backend=lambda *args, **kwargs: backends[kwargs["phase"]])
     # The attention state the group's backends would build for this batch.
     rows = SimpleNamespace(q_kv_seq_len=None, q_req_idx=None, q_kv_start_loc=None)
-    prefill_att_state = FlashMLASparsePrefillMetadata(query_rows=rows)
-    decode_att_state = FA3SparseMLADecodeMetadata(
+    prefill_att_state = NopeFlashMLASparsePrefillMetadata(query_rows=rows)
+    decode_att_state = NopeFA3SparseMLADecodeMetadata(
         nsa_cache_seqlens=lengths,
         b1_cu_q_seq_len=state.b1_cu_q_seq_len,
         b1_cu_nsa_seq_len=F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)),

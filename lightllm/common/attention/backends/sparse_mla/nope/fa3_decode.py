@@ -18,7 +18,7 @@ from . import NopeSparseMLAAttConfig, NopeSparseMLADecodeAttInputs
 
 
 @dataclass(frozen=True)
-class FA3SparseMLADecodeMetadata:
+class NopeFA3SparseMLADecodeMetadata:
     """这一步每个请求读到的选中槽。"""
 
     # 每个请求读到的选中槽数，形状 [batch]。
@@ -31,8 +31,8 @@ class FA3SparseMLADecodeMetadata:
     max_q_seq_len: int
 
 
-class FA3SparseMLADecodeBackend(
-    DecodeAttentionBackend[NopeSparseMLAAttConfig, FA3SparseMLADecodeMetadata, NopeSparseMLADecodeAttInputs]
+class NopeFA3SparseMLADecodeBackend(
+    DecodeAttentionBackend[NopeSparseMLAAttConfig, NopeFA3SparseMLADecodeMetadata, NopeSparseMLADecodeAttInputs]
 ):
     # --- 构造函数 ---
     def __init__(
@@ -50,7 +50,7 @@ class FA3SparseMLADecodeBackend(
         )
 
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:
+    def create_att_metadata(self, infer_state: InferStateInfo) -> NopeFA3SparseMLADecodeMetadata:
         """按 kpool 打分的 indexer 会在 top-k 宽度内选整池，再加上最新的不满一池。"""
         lengths, topk, kpool = (
             infer_state.b_seq_len,
@@ -65,7 +65,7 @@ class FA3SparseMLADecodeBackend(
         padded = torch.zeros(infer_state.batch_size + 1, dtype=torch.int32, device=lengths.device)
         padded[1:].copy_(cache_seqlens, non_blocking=True)
         cu_seqlens_k = padded.cumsum(dim=0, dtype=torch.int32)
-        return FA3SparseMLADecodeMetadata(
+        return NopeFA3SparseMLADecodeMetadata(
             nsa_cache_seqlens=cache_seqlens,
             b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len,
             b1_cu_nsa_seq_len=cu_seqlens_k,
@@ -75,7 +75,7 @@ class FA3SparseMLADecodeBackend(
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: FA3SparseMLADecodeMetadata,
+        att_metadata: NopeFA3SparseMLADecodeMetadata,
         att_inputs: NopeSparseMLADecodeAttInputs,
         *,
         out: torch.Tensor,

@@ -570,12 +570,12 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         NopeSparseMLAPrefillAttInputs,
     )
     from lightllm.common.attention.backends.sparse_mla.nope.fa3_decode import (
-        FA3SparseMLADecodeBackend,
-        FA3SparseMLADecodeMetadata,
+        NopeFA3SparseMLADecodeBackend,
+        NopeFA3SparseMLADecodeMetadata,
     )
     from lightllm.common.attention.backends.sparse_mla.nope.flashmla_prefill import (
-        FlashMLASparsePrefillBackend,
-        FlashMLASparsePrefillMetadata,
+        NopeFlashMLASparsePrefillBackend,
+        NopeFlashMLASparsePrefillMetadata,
     )
     from lightllm.common.attention.backends.sparse_mla.nope.utils import PrefillQueryRows
 
@@ -606,20 +606,20 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         dtype=torch.bfloat16,
         topk=indexes.shape[1],
     )
-    prefill_backend = FlashMLASparsePrefillBackend(
+    prefill_backend = NopeFlashMLASparsePrefillBackend(
         role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
     )
     rows = PrefillQueryRows(
         q_kv_seq_len=lengths,
         q_req_idx=torch.arange(lengths.shape[0], dtype=torch.int32, device="cuda"),
     )
-    prefill_args = FlashMLASparsePrefillMetadata(query_rows=rows)
+    prefill_args = NopeFlashMLASparsePrefillMetadata(query_rows=rows)
     prefill_inputs = NopeSparseMLAPrefillAttInputs(q=q, kv_cache=kv, topk_cache_indices=indexes)
-    decode_backend = FA3SparseMLADecodeBackend(
+    decode_backend = NopeFA3SparseMLADecodeBackend(
         role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
     )
     cu_seqlens_k = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
-    decode_args = FA3SparseMLADecodeMetadata(
+    decode_args = NopeFA3SparseMLADecodeMetadata(
         nsa_cache_seqlens=lengths,
         b1_cu_q_seq_len=torch.arange(10, dtype=torch.int32, device="cuda"),
         b1_cu_nsa_seq_len=cu_seqlens_k,

@@ -428,7 +428,7 @@ def test_shorter_replay_rewrites_the_graph_buffer_prefix():
 def test_fa3_decode_metadata_keeps_topk_seqlens_apart_from_indexer_lengths():
     from lightllm.common.attention.backend import AttentionBuildInfo
     from lightllm.common.attention.backends.sparse_mla.rope import RopeSparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.rope.fa3_decode import FA3SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.rope.fa3_decode import RopeFA3SparseMLADecodeBackend
 
     config = RopeSparseMLAAttConfig(
         num_heads=8,
@@ -439,7 +439,7 @@ def test_fa3_decode_metadata_keeps_topk_seqlens_apart_from_indexer_lengths():
         kv_cache_format="bf16",
         topk=2048,
     )
-    backend = FA3SparseMLADecodeBackend(
+    backend = RopeFA3SparseMLADecodeBackend(
         role="main",
         microbatch_index=0,
         att_config=config,
@@ -479,7 +479,7 @@ def test_fa3_decode_metadata_keeps_topk_seqlens_apart_from_indexer_lengths():
 def test_flashmla_prefill_metadata_carries_ks_ke():
     from lightllm.common.attention.backend import AttentionBuildInfo
     from lightllm.common.attention.backends.sparse_mla.rope import RopeSparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.rope.flashmla_prefill import FlashMLASparsePrefillBackend
+    from lightllm.common.attention.backends.sparse_mla.rope.flashmla_prefill import RopeFlashMLASparsePrefillBackend
 
     config = RopeSparseMLAAttConfig(
         num_heads=8,
@@ -490,7 +490,7 @@ def test_flashmla_prefill_metadata_carries_ks_ke():
         kv_cache_format="bf16",
         topk=16,
     )
-    backend = FlashMLASparsePrefillBackend(
+    backend = RopeFlashMLASparsePrefillBackend(
         role="main",
         microbatch_index=1,
         att_config=config,
@@ -530,7 +530,7 @@ def test_flashmla_prefill_metadata_carries_ks_ke():
 
 
 def test_cuda_graph_replay_copies_ks_into_the_captured_metadata():
-    from lightllm.common.attention.backends.sparse_mla.rope.fa3_decode import FA3SparseMLADecodeMetadata
+    from lightllm.common.attention.backends.sparse_mla.rope.fa3_decode import RopeFA3SparseMLADecodeMetadata
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
     case = dict(
@@ -550,7 +550,7 @@ def test_cuda_graph_replay_copies_ks_into_the_captured_metadata():
     captured_state.attention_backend_manager = workspace
     ks, ke, lengths, ragged = build_dsv32_indexer_tensors(backend=backend, infer_state=captured_state)
     config_key = ("sparse", 64)
-    captured = FA3SparseMLADecodeMetadata(
+    captured = RopeFA3SparseMLADecodeMetadata(
         nsa_cache_seqlens=torch.tensor([5, 6], device="cuda", dtype=torch.int32),
         b1_cu_q_seq_len=torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32),
         b1_cu_nsa_seq_len=torch.tensor([0, 5, 11], device="cuda", dtype=torch.int32),
@@ -567,7 +567,7 @@ def test_cuda_graph_replay_copies_ks_into_the_captured_metadata():
     replay_ks, replay_ke, replay_lengths, replay_ragged = build_dsv32_indexer_tensors(
         backend=backend, infer_state=replay_state
     )
-    replay = FA3SparseMLADecodeMetadata(
+    replay = RopeFA3SparseMLADecodeMetadata(
         nsa_cache_seqlens=torch.tensor([7, 8], device="cuda", dtype=torch.int32),
         b1_cu_q_seq_len=captured.b1_cu_q_seq_len.clone(),
         b1_cu_nsa_seq_len=torch.tensor([0, 7, 15], device="cuda", dtype=torch.int32),
@@ -593,7 +593,7 @@ def test_cuda_graph_replay_copies_ks_into_the_captured_metadata():
 def test_fp8_decode_metadata_carries_indexer_fields():
     from lightllm.common.attention.backend import AttentionBuildInfo
     from lightllm.common.attention.backends.sparse_mla.rope import RopeSparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.rope.flashmla_decode import FP8SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.rope.flashmla_decode import RopeFP8SparseMLADecodeBackend
     from lightllm.common.basemodel.infer_struct import GraphMode
 
     config = RopeSparseMLAAttConfig(
@@ -605,7 +605,7 @@ def test_fp8_decode_metadata_carries_indexer_fields():
         kv_cache_format="fp8_ds_mla",
         topk=16,
     )
-    backend = FP8SparseMLADecodeBackend(
+    backend = RopeFP8SparseMLADecodeBackend(
         role="main",
         microbatch_index=0,
         att_config=config,

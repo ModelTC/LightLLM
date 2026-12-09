@@ -421,17 +421,17 @@ def test_mla_phases_have_their_own_att_config_types():
 @pytest.mark.parametrize(
     "kv_cache_format, rope, expected",
     [
-        ("bf16", 64, ("FlashMLASparsePrefillBackend", "FA3SparseMLADecodeBackend")),
+        ("bf16", 64, ("RopeFlashMLASparsePrefillBackend", "RopeFA3SparseMLADecodeBackend")),
         (
             "fp8_ds_mla",
             64,
-            ("FlashMLASparsePrefillBackend", "FP8SparseMLADecodeBackend"),
+            ("RopeFlashMLASparsePrefillBackend", "RopeFP8SparseMLADecodeBackend"),
         ),
-        ("bf16", 0, ("FlashMLASparsePrefillBackend", "FA3SparseMLADecodeBackend")),
+        ("bf16", 0, ("NopeFlashMLASparsePrefillBackend", "NopeFA3SparseMLADecodeBackend")),
         (
             "fp8_group64_e8m0",
             0,
-            ("FA3SparseMLAPrefillBackend", "FP8SparseMLADecodeBackend"),
+            ("NopeFA3SparseMLAPrefillBackend", "NopeFP8SparseMLADecodeBackend"),
         ),
     ],
 )
@@ -482,7 +482,7 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
     assert sparse.mtp_decode_auto_priority is None
     # Explicit providers preserve the same choice when supported and never switch libraries.
     for phase, expected_name in zip(selector.PHASES, expected):
-        provider = "fa3" if expected_name.startswith("FA3") else "flashmla"
+        provider = "fa3" if "FA3" in expected_name else "flashmla"
         assert (
             type(select_backend(config, phase, provider, build_info=build_info(), microbatch_index=0)).__name__
             == expected_name

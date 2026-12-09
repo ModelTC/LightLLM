@@ -8,7 +8,7 @@ import torch
 
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from lightllm.common.attention.backends.sparse_mla.nope import NopeSparseMLAAttConfig
-from lightllm.common.attention.backends.sparse_mla.nope.fa3_decode import FA3SparseMLADecodeBackend
+from lightllm.common.attention.backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
 from lightllm.common.attention.backends.cx_swa import CxSWAAttConfig
 from lightllm.common.attention.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
@@ -50,7 +50,7 @@ def fa3_decode(kpool):
         kpool=kpool,
     )
     # The reused slot map is max_decode_rows * max_seq_len. The length cases below exceed the default 8 * 512.
-    return FA3SparseMLADecodeBackend(
+    return NopeFA3SparseMLADecodeBackend(
         role="main",
         att_config=config,
         build_info=build_info(max_seq_len=16384, max_decode_rows=16),

@@ -21,23 +21,23 @@ from .utils import PrefillQueryRows, build_prefill_query_rows
 
 
 @dataclass(frozen=True)
-class FlashMLASparsePrefillMetadata:
+class NopeFlashMLASparsePrefillMetadata:
     """这一步的 query 行布局。indexer 读它，kernel 只读调用方传入的槽。"""
 
     query_rows: PrefillQueryRows
 
 
-class FlashMLASparsePrefillBackend(
-    PrefillAttentionBackend[NopeSparseMLAAttConfig, FlashMLASparsePrefillMetadata, NopeSparseMLAPrefillAttInputs]
+class NopeFlashMLASparsePrefillBackend(
+    PrefillAttentionBackend[NopeSparseMLAAttConfig, NopeFlashMLASparsePrefillMetadata, NopeSparseMLAPrefillAttInputs]
 ):
     # --- 功能函数 ---
-    def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
-        return FlashMLASparsePrefillMetadata(query_rows=build_prefill_query_rows(infer_state))
+    def create_att_metadata(self, infer_state: InferStateInfo) -> NopeFlashMLASparsePrefillMetadata:
+        return NopeFlashMLASparsePrefillMetadata(query_rows=build_prefill_query_rows(infer_state))
 
     def forward(
         self,
         infer_state: InferStateInfo,
-        att_metadata: FlashMLASparsePrefillMetadata,
+        att_metadata: NopeFlashMLASparsePrefillMetadata,
         att_inputs: NopeSparseMLAPrefillAttInputs,
         *,
         out: Optional[torch.Tensor] = None,
@@ -116,7 +116,7 @@ class FlashMLASparsePrefillBackend(
 
         result = cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0).forward(
             SimpleNamespace(),
-            FlashMLASparsePrefillMetadata(
+            NopeFlashMLASparsePrefillMetadata(
                 query_rows=PrefillQueryRows(
                     q_kv_seq_len=torch.full((tokens,), tokens, dtype=torch.int32, device="cuda"),
                     q_req_idx=torch.zeros(tokens, dtype=torch.int32, device="cuda"),
