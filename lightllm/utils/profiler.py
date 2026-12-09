@@ -419,7 +419,12 @@ class PrefillTimeLog:
             self._pending_rematch_hits += int(rematch_hits)
             self._pending_rematch_saved_toks += int(rematch_saved_toks)
 
-    def begin(self, local_tokens: int, dp_control_group: Any = None) -> dict[str, Any]:
+    def begin(
+        self,
+        local_tokens: int,
+        dp_control_group: Any = None,
+        shm_collective: Any = None,
+    ) -> dict[str, Any]:
         dp_toks = [int(local_tokens)]
         dp_gathered = self.dp_size <= 1
         begin_barrier_ms = 0.0
@@ -428,24 +433,43 @@ class PrefillTimeLog:
             self._begin_calls += 1
         gather_stride = min(self.every, self.dp_gather_every)
         should_gather = (call_idx % gather_stride) == 0
-        if self.dp_size > 1 and dp_control_group is not None and should_gather:
-            import torch.distributed as dist
+        if self.dp_size > 1 and should_gather:
+            if shm_collective is not None:
+                import numpy as np
 
-            if dist.is_available() and dist.is_initialized():
                 t_b0 = time.perf_counter()
-                group_world = dist.get_world_size(group=dp_control_group)
-                local_t = getattr(self, "_gather_local", None)
-                gathered = getattr(self, "_gather_bufs", None)
-                if local_t is None or gathered is None or len(gathered) != group_world:
-                    local_t = torch.zeros(1, dtype=torch.int64, device="cpu")
-                    gathered = [torch.zeros(1, dtype=torch.int64, device="cpu") for _ in range(group_world)]
-                    self._gather_local = local_t
-                    self._gather_bufs = gathered
-                local_t[0] = int(local_tokens)
-                dist.all_gather(gathered, local_t, group=dp_control_group)
-                dp_toks = [int(t.item()) for t in gathered]
+                local_np = getattr(self, "_gather_local_np", None)
+                gathered_np = getattr(self, "_gather_buf_np", None)
+                world = int(shm_collective.world_size)
+                if local_np is None:
+                    local_np = np.zeros(1, dtype=np.int64)
+                    self._gather_local_np = local_np
+                if gathered_np is None or gathered_np.shape != (world, 1):
+                    gathered_np = np.empty((world, 1), dtype=np.int64)
+                    self._gather_buf_np = gathered_np
+                local_np[0] = int(local_tokens)
+                shm_collective.all_gather_int64(local_np, out=gathered_np)
+                dp_toks = [int(gathered_np[r, 0]) for r in range(world)]
                 dp_gathered = True
                 begin_barrier_ms = max(0.0, (time.perf_counter() - t_b0) * 1000.0)
+            elif dp_control_group is not None:
+                import torch.distributed as dist
+
+                if dist.is_available() and dist.is_initialized():
+                    t_b0 = time.perf_counter()
+                    group_world = dist.get_world_size(group=dp_control_group)
+                    local_t = getattr(self, "_gather_local", None)
+                    gathered = getattr(self, "_gather_bufs", None)
+                    if local_t is None or gathered is None or len(gathered) != group_world:
+                        local_t = torch.zeros(1, dtype=torch.int64, device="cpu")
+                        gathered = [torch.zeros(1, dtype=torch.int64, device="cpu") for _ in range(group_world)]
+                        self._gather_local = local_t
+                        self._gather_bufs = gathered
+                    local_t[0] = int(local_tokens)
+                    dist.all_gather(gathered, local_t, group=dp_control_group)
+                    dp_toks = [int(t.item()) for t in gathered]
+                    dp_gathered = True
+                    begin_barrier_ms = max(0.0, (time.perf_counter() - t_b0) * 1000.0)
         now = time.perf_counter()
         with self._lock:
             gap_ms = 0.0 if self._last_end is None else max(0.0, (now - self._last_end) * 1000.0)

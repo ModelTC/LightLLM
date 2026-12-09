@@ -656,8 +656,29 @@ def test_hybrid_fallback_distinguishes_kv_ownership_from_state_restore(hybrid_tr
     assert tree.get_refed_tokens_num() == expected
     tree.dec_node_ref_counter(node)
     assert tree.get_refed_tokens_num() == 0
+    assert tree.root_node.ref_counter == 1
     tree._evict(20, lambda *args: None)
     assert sorted(freed) == [6, 8]  # Invalid state slots have the same ownership and lifetime.
+
+
+def test_hybrid_match_miss_and_trim_empty_preserve_root_ref_counter(hybrid_tree):
+    tree, _ = hybrid_tree
+    tree.insert(
+        torch.arange(8),
+        block_hashs=[10, 11],
+        block_state_idxs=[None, None],
+        len_to_big_page_id=SortedDict({8: 1}),
+    )
+
+    miss_node, miss_len, _ = tree.match_prefix(torch.arange(4), block_hashs=[999], update_refs=True)
+    assert miss_node is None and miss_len == 0
+    assert tree.root_node.ref_counter == 1
+
+    trimmed_node, trimmed_len, _ = tree.match_prefix(
+        torch.arange(8), block_hashs=[10, 11], update_refs=True, mm_input_spans=[(0, 12)]
+    )
+    assert trimmed_node is None and trimmed_len == 0
+    assert tree.root_node.ref_counter == 1
 
 
 @pytest.mark.parametrize(

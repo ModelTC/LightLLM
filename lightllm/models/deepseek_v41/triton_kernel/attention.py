@@ -82,17 +82,17 @@ def _save_pending_kv_pair_kernel(
     # Only a request ending mid-pair needs to retain its final token for the next forward.
     next_request_id = tl.load(request_ids + token_row + 1, token_row + 1 < num_tokens, -1)
     save_pending_token = (request_id != HOLD_REQUEST_ID) & (next_request_id != request_id) & (position_id % 2 == 0)
+    if not save_pending_token:
+        return
     feature_indices = tl.arange(0, KV_DIM)
     request_pending_state = pending_pair_state + request_id * PENDING_STATE_ROW_STRIDE
     tl.store(
         request_pending_state + feature_indices,
         tl.load(kv + token_row * KV_ROW_STRIDE + feature_indices),
-        save_pending_token,
     )
     tl.store(
         request_pending_state + KV_DIM + feature_indices,
         tl.load(pooling_logits + token_row * POOLING_LOGITS_ROW_STRIDE + feature_indices),
-        save_pending_token,
     )
 
 

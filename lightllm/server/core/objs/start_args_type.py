@@ -13,6 +13,8 @@ class StartArgs:
     performance_mode: str = field(default=None, metadata={"choices": ["personal"]})
     host: str = field(default="127.0.0.1")
     port: int = field(default=8000)
+    internal_bind_host: Optional[str] = field(default=None)
+    api_key: Optional[str] = field(default=None, repr=False)
     httpserver_workers: int = field(default=1)
     disable_delay_response_start: bool = field(default=False)
     hypercorn_config: Optional[str] = field(default=None)

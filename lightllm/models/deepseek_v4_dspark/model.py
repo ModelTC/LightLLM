@@ -424,9 +424,13 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
             page_size = allocator.page_size
             mem_indexes = None
             req_index = None
+            gpu_dirty = False
+            gpu_drained = True
             try:
                 mem_indexes = allocator.alloc((input_len + page_size - 1) // page_size * page_size)
                 req_index = self.req_manager.alloc()
+                gpu_dirty = True
+                gpu_drained = False
                 self.req_manager.req_to_token_indexs[req_index, : len(mem_indexes)] = mem_indexes.cuda()
                 zeros = torch.zeros(1, dtype=torch.int32, device="cuda")
                 model_input = ModelInput(
@@ -453,13 +457,21 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
                 )
                 self._commit_kv(model_input)
                 torch.cuda.synchronize()
+                gpu_drained = True
                 del model_input
             finally:
-                # Draft shares target pools; release only this temporary request and its pages.
-                if req_index is not None:
-                    self.req_manager.free([req_index])
-                if mem_indexes is not None:
-                    allocator.free(mem_indexes)
+                # Drain any enqueued GPU writes (including req_to_token_indexs) before releasing slots.
+                if gpu_dirty and not gpu_drained:
+                    try:
+                        torch.cuda.synchronize()
+                        gpu_drained = True
+                    except Exception:
+                        gpu_drained = False
+                if gpu_drained:
+                    if req_index is not None:
+                        self.req_manager.free([req_index])
+                    if mem_indexes is not None:
+                        allocator.free(mem_indexes)
         torch.distributed.barrier()
         logger.info("Warmed DSpark prefill KV-only commits at lengths: %s", lengths)
 

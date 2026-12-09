@@ -305,18 +305,22 @@ def _init_nccl_env():
         ip_port = f"{args.config_server_host}:{ports.config_server_port}"
         params = f"tcp_store_port={ports.nccl_port}&&rank_id={rank_id}&&world_size={world_size}"
 
+        from lightllm.utils.pd_wire_codec import get_pd_control_auth_headers
+
+        auth_headers = get_pd_control_auth_headers(args)
+        req_kwargs = {"headers": auth_headers} if auth_headers else {}
         if rank_id == 0:
             # 当使用外部config server 启动的tcpStore来初始化nccl时，需要保证配置了config_server_host.
             # 同时也需要保证config_server_host和nccl_host是同一个ip, 这个时候 rank 0 推理进程会先调用
             # config server的http接口来启动tcp store server, 然后再调用nccl init方法来初始化nccl.
             assert args.config_server_host == args.nccl_host
             url = f"http://{ip_port}/start_tcp_store_server?{params}"
-            response = requests.get(url, timeout=60 * 3)
+            response = requests.get(url, timeout=60 * 3, **req_kwargs)
             assert response.status_code == 200, f"Failed to init config server nccl tcp store: {response.status_code}"
         else:
             assert args.config_server_host == args.nccl_host
             url = f"http://{ip_port}/start_tcp_store_server?{params}"
-            response = requests.get(url, timeout=60 * 3)
+            response = requests.get(url, timeout=60 * 3, **req_kwargs)
             assert response.status_code == 200, f"Failed to init config server nccl tcp store: {response.status_code}"
 
     return

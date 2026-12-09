@@ -1,6 +1,6 @@
 {
   "16": {
-    "num_warps": 1,
+    "num_warps": 8,
     "unroll_sinkhorn": true
   }
 }

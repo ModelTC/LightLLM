@@ -59,6 +59,92 @@ def _decode_deepep_zero_padding() -> bool:
     raise ValueError(f"LIGHTLLM_DEEPEP_DECODE_ZERO_PADDING must be boolean (0/1/true/false), got {raw!r}")
 
 
+def _decode_adaptive_moe_alignment_enabled() -> bool:
+    """Return whether SM90 B128 decode MoE adapts expert_alignment to 64 for small expected_m."""
+    raw = os.getenv("LIGHTLLM_DECODE_ADAPTIVE_MOE_ALIGNMENT", "1").strip().upper()
+    if raw in ("0", "FALSE", "OFF", "NO"):
+        return False
+    if raw in ("1", "TRUE", "ON", "YES", ""):
+        return True
+    raise ValueError(f"LIGHTLLM_DECODE_ADAPTIVE_MOE_ALIGNMENT must be boolean (0/1/true/false), got {raw!r}")
+
+
+def _decode_split_shared_expert_enabled() -> bool:
+    """Return whether decode overlaps shared-expert gate_up+silu with dispatch and down with combine."""
+    raw = os.getenv("LIGHTLLM_DECODE_SPLIT_SHARED_EXPERT", "1").strip().upper()
+    if raw in ("0", "FALSE", "OFF", "NO"):
+        return False
+    if raw in ("1", "TRUE", "ON", "YES", ""):
+        return True
+    raise ValueError(f"LIGHTLLM_DECODE_SPLIT_SHARED_EXPERT must be boolean (0/1/true/false), got {raw!r}")
+
+
+_DECODE_B128_ALIGN64_MAX_EXPECTED_M = 56
+
+
+def _resolve_decode_b128_expert_alignment(
+    *,
+    default_alignment: int,
+    expected_m: int,
+    block_size_k: int,
+    w1_scale: Optional[torch.Tensor],
+    humming_gemms: Any,
+    run_config: Optional[dict],
+) -> int:
+    """Select 64-row alignment for SM90 FP8 B128 decode when expected_m <= 56.
+
+    SM90 DeepGEMM psum-layout grouped GEMM uses BLOCK_M == expert_alignment.
+    At small/medium decode batch sizes (expected_m <= 56, e.g. M <= 448 on EP8
+    with 384 experts and topk=6), align=64 cuts wasted M-tile work and expanded
+    buffer traffic while preserving bit-exact output and remaining robust under
+    DP rank batch skew. For expected_m > 56, keep default_alignment (128).
+    """
+    if (
+        default_alignment != 128
+        or (run_config is not None and "expert_alignment" in run_config)
+        or humming_gemms is not None
+        or block_size_k != 128
+        or w1_scale is None
+        or w1_scale.dtype == torch.int32
+        or expected_m > _DECODE_B128_ALIGN64_MAX_EXPECTED_M
+        or not _decode_adaptive_moe_alignment_enabled()
+        or not is_sm90_gpu()
+        or not HAS_DEEPGEMM
+        or deep_gemm is None
+        or not hasattr(deep_gemm, "get_mk_alignment_for_contiguous_layout")
+        or not hasattr(deep_gemm, "set_mk_alignment_for_contiguous_layout")
+        or Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL)
+    ):
+        return default_alignment
+    return 64
+
+
+def _record_compute_stream(*values) -> None:
+    """Record the current compute stream on tensors allocated on the DeepEP comm stream."""
+    if not torch.cuda.is_available():
+        return
+    compute_stream = torch.cuda.current_stream()
+    pending = list(values)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, torch.Tensor):
+            if value.is_cuda:
+                value.record_stream(compute_stream)
+        elif isinstance(value, (tuple, list)):
+            pending.extend(value)
+
+
+def _get_dispatch_overlap_ep_num_sms() -> int:
+    """Return the DeepEP SM budget for decode dispatch overlapped with shared-expert gate_up."""
+    non_overlap_sms = get_ep_num_sms(overlap_with_compute=False)
+    combine_sms = getattr(dist_group_manager, "ep_combine_num_sms", None)
+    if combine_sms is not None and combine_sms > 0:
+        if non_overlap_sms > 0:
+            return min(int(non_overlap_sms), int(combine_sms))
+        return int(combine_sms)
+    return non_overlap_sms
+
+
 def _prefill_deepep_async_dispatch() -> bool:
     """Return whether prefill DeepEP dispatch should run with do_cpu_sync=False."""
     raw = os.getenv("LIGHTLLM_PREFILL_DEEPEP_ASYNC_DISPATCH", "0").strip().upper()
@@ -354,14 +440,30 @@ def fused_experts(
     clamp_up_add_one: bool = True,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
     ep_balance_counters: Optional[PrefillEPBalanceCounters] = None,
+    *,
+    shared_expert_dispatch_func: Optional[Callable[[], Any]] = None,
+    shared_expert_combine_func: Optional[Callable[[Any], torch.Tensor]] = None,
 ):
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
+    if (shared_expert_dispatch_func is None) != (shared_expert_combine_func is None):
+        raise ValueError(
+            "shared_expert_dispatch_func and shared_expert_combine_func must either both be provided or both be None"
+        )
+    effective_shared_expert_func = (
+        shared_expert_func
+        if shared_expert_func is not None
+        else (
+            (lambda: shared_expert_combine_func(shared_expert_dispatch_func()))
+            if shared_expert_dispatch_func is not None
+            else None
+        )
+    )
     check_ep_expert_dtype(quant_method)
     if use_sm100_mega_moe(quant_method):
         if limit is not None:
             raise NotImplementedError("FP4 Mega MoE does not support clamped SwiGLU")
         # Mega MoE has no split combine, so the shared expert cannot overlap it.
-        shared = shared_expert_func() if shared_expert_func is not None else None
+        shared = effective_shared_expert_func() if effective_shared_expert_func is not None else None
         routed = mega_moe_impl(hidden_states, w13, w2, topk_weights, topk_idx, quant_method)
         return routed if shared is None else routed + shared
 
@@ -393,6 +495,8 @@ def fused_experts(
         limit=limit,
         clamp_up_add_one=clamp_up_add_one,
         shared_expert_func=shared_expert_func,
+        shared_expert_dispatch_func=shared_expert_dispatch_func,
+        shared_expert_combine_func=shared_expert_combine_func,
         humming_gemms=humming_gemms,
         use_ue8m0_scales=use_ue8m0_scales,
         expert_alignment=get_ep_expert_alignment(quant_method),
@@ -425,6 +529,9 @@ def fused_experts_impl(
     expert_alignment: Optional[int] = None,
     run_config: Optional[dict] = None,
     ep_balance_counters: Optional[PrefillEPBalanceCounters] = None,
+    *,
+    shared_expert_dispatch_func: Optional[Callable[[], Any]] = None,
+    shared_expert_combine_func: Optional[Callable[[Any], torch.Tensor]] = None,
 ):
     # Check constraints.
     assert hidden_states.shape[1] == w1.shape[2] or humming_gemms is not None, "Hidden size mismatch"
@@ -433,6 +540,19 @@ def fused_experts_impl(
     assert w1.is_contiguous(), "Expert weights1 must be contiguous"
     assert w2.is_contiguous(), "Expert weights2 must be contiguous"
     assert hidden_states.dtype in [torch.float32, torch.float16, torch.bfloat16]
+    if (shared_expert_dispatch_func is None) != (shared_expert_combine_func is None):
+        raise ValueError(
+            "shared_expert_dispatch_func and shared_expert_combine_func must either both be provided or both be None"
+        )
+    effective_shared_expert_func = (
+        shared_expert_func
+        if shared_expert_func is not None
+        else (
+            (lambda: shared_expert_combine_func(shared_expert_dispatch_func()))
+            if shared_expert_dispatch_func is not None
+            else None
+        )
+    )
 
     # qaunt hidden_states
     assert use_fp8_w8a8 and use_fp8_all2all, "use_fp8_w8a8 and use_fp8_all2all must be True"
@@ -549,7 +669,7 @@ def fused_experts_impl(
                 handle,
                 previous_event=None,
                 allocate_on_comm_stream=False,
-                shared_expert_func=shared_expert_func,
+                shared_expert_func=effective_shared_expert_func,
             )
 
         allocate_on_comm_stream = previous_event is not None
@@ -631,32 +751,92 @@ def fused_experts_impl(
             handle,
             previous_event,
             allocate_on_comm_stream,
-            shared_expert_func,
+            effective_shared_expert_func,
         )
         return combined_x
 
     qinput_tensor, input_scale = per_token_group_quant_fp8(
         hidden_states, block_size_k, dtype=q_dtype, use_ue8m0_scales=effective_ue8m0
     )
-    recv_x, _, recv_topk_weights, ep_handle, _ = buffer.dispatch(
-        (qinput_tensor, input_scale),
-        topk_idx=topk_idx,
-        topk_weights=topk_weights,
-        num_experts=num_experts,
-        num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_decode(),
-        expert_alignment=alignment,
-        num_sms=get_ep_num_sms(overlap_with_compute=False),
-        async_with_compute_stream=False,
-        allocate_on_comm_stream=False,
-        do_cpu_sync=False,
-        do_handle_copy=False,
-        do_expand=True,
-        do_zero_padding=_decode_deepep_zero_padding(),
-        use_tma_aligned_col_major_sf=True,
-    )
-    del qinput_tensor, input_scale
-
     expected_m = triton.cdiv(hidden_states.shape[0] * buffer.num_ranks * topk_idx.shape[1], num_experts)
+    decode_alignment = _resolve_decode_b128_expert_alignment(
+        default_alignment=alignment,
+        expected_m=expected_m,
+        block_size_k=block_size_k,
+        w1_scale=w1_scale,
+        humming_gemms=humming_gemms,
+        run_config=run_config,
+    )
+    use_split_shared = (
+        use_full_sms
+        and shared_expert_dispatch_func is not None
+        and shared_expert_combine_func is not None
+        and _decode_split_shared_expert_enabled()
+    )
+    if use_split_shared:
+        from deep_ep import ElasticBuffer
+
+        dispatch_prev_event = ElasticBuffer.capture()
+        dispatch_sms = _get_dispatch_overlap_ep_num_sms()
+        recv_x, recv_topk_idx, recv_topk_weights, ep_handle, dispatch_event = buffer.dispatch(
+            (qinput_tensor, input_scale),
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            num_experts=num_experts,
+            num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_decode(),
+            expert_alignment=decode_alignment,
+            num_sms=dispatch_sms,
+            previous_event=dispatch_prev_event,
+            async_with_compute_stream=True,
+            allocate_on_comm_stream=True,
+            do_cpu_sync=False,
+            do_handle_copy=False,
+            do_expand=True,
+            do_zero_padding=_decode_deepep_zero_padding(),
+            use_tma_aligned_col_major_sf=True,
+        )
+        try:
+            _record_compute_stream(
+                recv_x,
+                recv_topk_idx,
+                recv_topk_weights,
+                getattr(ep_handle, "topk_idx", None),
+                getattr(ep_handle, "psum_num_recv_tokens_per_scaleup_rank", None),
+                getattr(ep_handle, "psum_num_recv_tokens_per_expert", None),
+                getattr(ep_handle, "num_unaligned_recv_tokens_per_expert", None),
+                getattr(ep_handle, "recv_src_metadata", None),
+                getattr(ep_handle, "dst_buffer_slot_idx", None),
+                getattr(ep_handle, "token_metadata_at_forward", None),
+                getattr(ep_handle, "channel_linked_list", None),
+            )
+            with use_overlap_deepgemm_sms(hidden_states.device, dispatch_sms, enabled=True):
+                shared_mid = shared_expert_dispatch_func()
+        finally:
+            # Always join the async dispatch stream before unwinding or releasing
+            # cached routing/quantized inputs so allocator reuse cannot race dispatch.
+            dispatch_event.current_stream_wait()
+            del qinput_tensor, input_scale
+        combine_shared_func = lambda: shared_expert_combine_func(shared_mid)
+    else:
+        recv_x, _, recv_topk_weights, ep_handle, _ = buffer.dispatch(
+            (qinput_tensor, input_scale),
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            num_experts=num_experts,
+            num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_decode(),
+            expert_alignment=decode_alignment,
+            num_sms=get_ep_num_sms(overlap_with_compute=False),
+            async_with_compute_stream=False,
+            allocate_on_comm_stream=False,
+            do_cpu_sync=False,
+            do_handle_copy=False,
+            do_expand=True,
+            do_zero_padding=_decode_deepep_zero_padding(),
+            use_tma_aligned_col_major_sf=True,
+        )
+        del qinput_tensor, input_scale
+        combine_shared_func = effective_shared_expert_func
+
     with use_full_deepgemm_sms(hidden_states.device, enabled=use_full_sms):
         expert_output = decode_masked_group_gemm(
             recv_x=recv_x,
@@ -692,7 +872,7 @@ def fused_experts_impl(
         ep_handle,
         previous_event=None,
         allocate_on_comm_stream=False,
-        shared_expert_func=shared_expert_func,
+        shared_expert_func=combine_shared_func,
     )
 
 
@@ -727,9 +907,11 @@ def _combine_with_optional_shared_expert(
         # 引用归零时分配器才会等这条流上已经排队的 kernel 结束。
         combined_x.record_stream(torch.cuda.current_stream())
     if overlap:
-        with use_overlap_deepgemm_sms(expert_output.device, ep_sms, enabled=True):
-            shared = shared_expert_func()
-        event.current_stream_wait()
+        try:
+            with use_overlap_deepgemm_sms(expert_output.device, ep_sms, enabled=True):
+                shared = shared_expert_func()
+        finally:
+            event.current_stream_wait()
         combined_x.add_(shared)
     return combined_x
 

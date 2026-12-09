@@ -473,11 +473,6 @@ class DPChunkedPrefillBackend(ModeBackend):
         cross_dp_rematch_ms = 0.0
         pd_kv_wait_ms = 0.0
 
-        # Publish newly-completed big-page prefixes before broadcasting cross-DP epoch flags
-        # so peer DP ranks see advanced epochs immediately with zero extra collectives.
-        if getattr(self, "enable_prefill_progressive_radix_publish", False):
-            self._progressive_publish_ready_reqs()
-
         cross_dp_shm = getattr(self, "_cross_dp_epoch_shm", None)
         cross_dp_enabled = (
             getattr(self, "enable_prefill_cross_dp_rematch", False)
@@ -487,6 +482,13 @@ class DPChunkedPrefillBackend(ModeBackend):
             and getattr(g_infer_context, "is_hybrid_att_model", False)
             and g_infer_context.radix_cache is not None
         )
+        # Publish newly-completed big-page prefixes before cross-DP epoch checks when cross-DP
+        # rematch is active; otherwise defer to arrival batches with peer fetch enabled (or
+        # _get_classed_reqs), avoiding a duplicate full-queue scan on normal no-arrival steps.
+        progressive_published = False
+        if cross_dp_enabled and getattr(self, "enable_prefill_progressive_radix_publish", False):
+            self._progressive_publish_ready_reqs()
+            progressive_published = True
         if cross_dp_enabled and self.is_master_in_dp:
             t_xscan = time.perf_counter() if tl is not None else 0.0
             cross_dp_shm.arr[self.dp_rank_in_node, 0] = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
@@ -521,6 +523,8 @@ class DPChunkedPrefillBackend(ModeBackend):
             node_bcast.fill_((1 if pd_trans_ready else 0) if self.is_pd_mode else broadcast_flags)
 
         if reqs_ready:
+            if not progressive_published and getattr(self, "enable_prefill_progressive_radix_publish", False):
+                self._progressive_publish_ready_reqs()
             t_init = time.perf_counter() if tl is not None else 0.0
             self._read_reqs_buffer_and_init_reqs()
             if tl is not None:
@@ -634,8 +638,11 @@ class DPChunkedPrefillBackend(ModeBackend):
             and os.getenv("LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET") == "1"
         ):
             self._enable_dspark_target_queue()
-        if getattr(self, "run_mode", None) == "decode":
+        run_mode = getattr(self, "run_mode", None)
+        if run_mode == "decode":
             self._configure_decode_gc()
+        elif run_mode == "prefill":
+            self._configure_prefill_gc()
         return
 
     def _configure_decode_gc(self) -> None:
@@ -647,6 +654,16 @@ class DPChunkedPrefillBackend(ModeBackend):
             freeze=(os.getenv("LIGHTLLM_DISABLE_GC_FREEZE", "0") != "1"),
         )
         self._decode_gc_cb_installed = True
+
+    def _configure_prefill_gc(self) -> None:
+        from lightllm.utils.gc_utils import configure_process_gc
+
+        configure_process_gc(
+            process_label="model_infer_prefill",
+            rank=getattr(self, "global_rank", None),
+            freeze=(os.getenv("LIGHTLLM_DISABLE_GC_FREEZE", "0") != "1"),
+        )
+        self._prefill_gc_cb_installed = True
 
     def _enable_dspark_target_queue(self):
         from lightllm.models.deepseek_v41.model import DeepseekV41TpPartModel
@@ -660,6 +677,208 @@ class DPChunkedPrefillBackend(ModeBackend):
         self.queue_dspark_target = True
         self.dspark_eos_ids = torch.tensor(self.eos_id, dtype=torch.int64, device="cuda")
 
+    def _run_two_phase_cross_dp_kv_fetch(
+        self,
+        reqs: List[Tuple],
+        current_dp_reqs: List[Tuple],
+    ) -> None:
+        """Two-phase probe-then-materialize cross-DP KV fetch for hybrid attention models.
+
+        Phase 1 materializes only this DP replica's owned requests and runs a zero-alloc
+        read-only radix probe for foreign requests, publishing to dedicated Phase-1 SHM arrays.
+        When no request has a strictly longer peer prefix (96-98% of steps), exits after a single
+        SHM barrier with zero foreign InferReq allocations, SHM mmaps, CUDA kernels, or _filter calls.
+        Phase 2 materializes only the selected source requests on their winning source DP replicas,
+        coordinates errors and per-shard owner acceptance before mutating any owner, and executes
+        kv_trans strictly for shard-agreed transfers.
+        """
+        import torch.distributed as dist
+
+        dp_mod = self.dp_kv_shared_module
+        dp_rank_in_node = self.dp_rank_in_node
+        rank_in_node = int(getattr(self, "rank_in_node", dp_rank_in_node))
+        fenced_overlap = False
+        if current_dp_reqs and self.support_overlap and torch.cuda.is_available():
+            torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
+            fenced_overlap = True
+
+        owner_error: Optional[BaseException] = None
+        probe_error: Optional[BaseException] = None
+        local_by_id = {}
+        try:
+            local_infer_reqs = g_infer_context.add_reqs(current_dp_reqs, init_prefix_cache=True) if current_dp_reqs else []
+            local_by_id = {req.req_id: req for req in local_infer_reqs}
+        except BaseException as exc:
+            owner_error = exc
+
+        probed_lens: Optional[List[int]] = None
+        if owner_error is None and getattr(self, "is_master_in_dp", True):
+            probed_lens = []
+            try:
+                for req_tuple in reqs:
+                    r_id, r_index, multimodal_params, owner_dp = req_tuple
+                    if owner_dp == dp_rank_in_node:
+                        req_obj = local_by_id[r_id]
+                        if g_infer_context.is_shm_req_cross_dp_fetch_eligible(req_obj.shm_req):
+                            probed_lens.append(int(req_obj.cur_kv_len))
+                        else:
+                            probed_lens.append(-1)
+                    else:
+                        probed_len, eligible = g_infer_context.probe_hybrid_prefix_len_fast(r_index, multimodal_params)
+                        probed_lens.append(int(probed_len) if eligible else -1)
+            except Exception as exc:
+                probe_error = exc
+                probed_lens = [0] * len(reqs)
+
+        req_mgr = getattr(g_infer_context, "req_manager", None)
+        req_pool = getattr(req_mgr, "req_list", None) if req_mgr is not None else None
+        free_req_slots = int(req_pool.can_alloc_size) if req_pool is not None else 0
+        att_mgr = getattr(g_infer_context, "att_state_manager", None)
+        big_alloc = getattr(att_mgr, "bounded_att_big_page_allocator", None) if att_mgr is not None else None
+        free_big_pages = int(big_alloc.free_count) if big_alloc is not None else (1 << 30)
+        can_alloc_fn = getattr(g_infer_context, "get_can_alloc_token_num", None)
+        can_alloc_tokens = (
+            int(can_alloc_fn()) if (att_mgr is not None and callable(can_alloc_fn)) else (1 << 30)
+        )
+        error_flag = 2 if owner_error is not None else (1 if probe_error is not None else 0)
+
+        dp_mod.publish_phase1_probe(
+            probed_lens,
+            rank_in_node=rank_in_node,
+            free_req_slots=free_req_slots,
+            free_big_pages=free_big_pages,
+            error_flag=error_flag,
+            can_alloc_tokens=can_alloc_tokens,
+        )
+        dp_mod.sync_node_barrier()
+
+        max_error, candidates = dp_mod.select_phase1_candidates(reqs)
+        if max_error == 2:
+            if local_by_id:
+                g_infer_context._filter(
+                    finished_request_ids=list(local_by_id.keys()),
+                    modify_shm_finish_state=False,
+                )
+            if owner_error is not None:
+                raise owner_error
+            raise RuntimeError("Peer DP rank failed owner request admission during two-phase _init_reqs")
+        if max_error != 0:
+            if probe_error is not None:
+                self.logger.warning(
+                    "Skipping cross-DP initial fetch after foreign probe error: %r",
+                    probe_error,
+                )
+            return
+        if not candidates:
+            return
+
+        # Phase 2: materialize ONLY winning source candidates on their source DP replicas.
+        temp_src_req_ids: List[int] = []
+        cand_reqs: List[Optional[InferReq]] = []
+        phase2_error: Optional[Exception] = None
+        try:
+            need_src_materialize = any(src_dp == dp_rank_in_node for _, _, _, src_dp in candidates)
+            if need_src_materialize and not fenced_overlap and self.support_overlap and torch.cuda.is_available():
+                torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
+                fenced_overlap = True
+
+            try:
+                for _, req_tuple, owner_dp, src_dp in candidates:
+                    r_id = req_tuple[0]
+                    if owner_dp == dp_rank_in_node:
+                        cand_reqs.append(local_by_id[r_id])
+                    elif src_dp == dp_rank_in_node:
+                        added = g_infer_context.add_reqs([req_tuple], init_prefix_cache=True)
+                        temp_src_req_ids.append(r_id)
+                        cand_reqs.append(added[0])
+                    else:
+                        cand_reqs.append(None)
+                dp_mod.fill_candidate_reqs_info(cand_reqs)
+            except Exception as exc:
+                phase2_error = exc
+
+            dp_mod.shared_phase2_status.arr[rank_in_node] = 1 if phase2_error is not None else 0
+            dp_mod.sync_node_barrier()
+
+            if bool((dp_mod.shared_phase2_status.arr[: dp_mod.node_world_size] != 0).any()):
+                if phase2_error is not None:
+                    self.logger.warning(
+                        "Skipping cross-DP initial fetch after Phase-2 source/descriptor error: %r",
+                        phase2_error,
+                    )
+                return
+
+            agreed_accept = dp_mod.vote_phase2_candidate_acceptance(
+                cand_reqs,
+                candidates,
+                rank_in_node=rank_in_node,
+            )
+            if not any(agreed_accept):
+                return
+
+            staged_allocs: List = []
+            transfer_tasks: List = []
+            prepared_batches = None
+            stage_error: Optional[Exception] = None
+            try:
+                transfer_tasks = dp_mod.build_accepted_kv_trans_tasks(
+                    cand_reqs,
+                    candidates,
+                    agreed_accept,
+                    staged_allocs=staged_allocs,
+                )
+                participating_reqs = [
+                    req for req, accepted in zip(cand_reqs, agreed_accept) if accepted and req is not None
+                ]
+                if participating_reqs:
+                    self._copy_req_token_indexes_to_gpu(participating_reqs)
+                if transfer_tasks and hasattr(dp_mod, "prepare_kv_trans_batches"):
+                    prepared_batches = dp_mod.prepare_kv_trans_batches(transfer_tasks)
+            except Exception as exc:
+                stage_error = exc
+
+            dp_mod.shared_phase2_status.arr[rank_in_node] = 1 if stage_error is not None else 0
+            dp_mod.sync_node_barrier()
+
+            if bool((dp_mod.shared_phase2_status.arr[: dp_mod.node_world_size] != 0).any()):
+                if staged_allocs:
+                    dp_mod.rollback_staged_kv_trans_allocs(staged_allocs)
+                if stage_error is not None:
+                    self.logger.warning(
+                        "Skipping cross-DP initial fetch after Phase-2 staging/upload error: %r",
+                        stage_error,
+                    )
+                return
+
+            if self.support_overlap and torch.cuda.is_available():
+                g_infer_context.get_overlap_stream().synchronize()
+            dist.barrier(group=self.node_nccl_group)
+            kv_trans_t0 = (
+                time.perf_counter()
+                if (transfer_tasks and getattr(self, "prefill_timelog", None) is not None)
+                else 0.0
+            )
+            kv_trans_committed = False
+            try:
+                import inspect
+
+                if prepared_batches is not None and "prepared_batches" in inspect.signature(dp_mod.kv_trans).parameters:
+                    dp_mod.kv_trans(trans_tasks=transfer_tasks, prepared_batches=prepared_batches)
+                else:
+                    dp_mod.kv_trans(trans_tasks=transfer_tasks)
+                kv_trans_committed = True
+            finally:
+                if not kv_trans_committed and staged_allocs:
+                    dp_mod.rollback_staged_kv_trans_allocs(staged_allocs)
+            if transfer_tasks and getattr(self, "prefill_timelog", None) is not None:
+                self.prefill_timelog.record_kv_trans((time.perf_counter() - kv_trans_t0) * 1000.0)
+        finally:
+            if temp_src_req_ids:
+                g_infer_context._filter(
+                    finished_request_ids=temp_src_req_ids,
+                    modify_shm_finish_state=False,
+                )
+
     def _init_reqs(self, reqs: List[Tuple]):
         if not self.args.enable_dp_prompt_cache_fetch:
             return super()._init_reqs(reqs)
@@ -667,6 +886,39 @@ class DPChunkedPrefillBackend(ModeBackend):
         dp_rank_in_node = self.dp_rank_in_node
         current_dp_reqs = [req for req in reqs if req[3] == dp_rank_in_node]
         other_dp_reqs = [req for req in reqs if req[3] != dp_rank_in_node]
+
+        dp_mod = getattr(self, "dp_kv_shared_module", None)
+        max_chunk = int(getattr(dp_mod, "max_req_num", 0) or 0) if dp_mod is not None else 0
+        can_two_phase = (
+            getattr(g_infer_context, "is_hybrid_att_model", False)
+            and getattr(g_infer_context, "radix_cache", None) is not None
+            and getattr(g_infer_context, "shm_req_manager", None) is not None
+            and dp_mod is not None
+            and getattr(dp_mod, "shared_probe_kv_lens", None) is not None
+            and getattr(dp_mod, "shared_probe_status", None) is not None
+            and getattr(dp_mod, "shared_phase2_status", None) is not None
+            and getattr(dp_mod, "shared_phase2_accept", None) is not None
+            and max_chunk > 0
+        )
+        if can_two_phase:
+            admitted_local_ids: List[int] = []
+            try:
+                for start in range(0, len(reqs), max_chunk):
+                    chunk = reqs[start : start + max_chunk]
+                    chunk_local = [r for r in chunk if r[3] == dp_rank_in_node]
+                    self._run_two_phase_cross_dp_kv_fetch(reqs=chunk, current_dp_reqs=chunk_local)
+                    admitted_local_ids.extend(e[0] for e in chunk_local)
+            except BaseException:
+                if admitted_local_ids:
+                    g_infer_context._filter(
+                        finished_request_ids=admitted_local_ids,
+                        modify_shm_finish_state=False,
+                    )
+                raise
+            req_ids = [e[0] for e in current_dp_reqs]
+            if self.args.enable_cpu_cache:
+                self._load_cpu_cache_to_reqs(req_ids=req_ids)
+            return req_ids
 
         if self.support_overlap and torch.cuda.is_available():
             # Ensure local prefix-cache restore_state on default_stream waits for prior
@@ -946,6 +1198,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                         timelog_ctx = prefill_timelog.begin(
                             local_tokens=prefill_tokens,
                             dp_control_group=dist_group_manager.dp_control_group,
+                            shm_collective=getattr(self, "_shm_dp_control", None),
                         )
                         self.prefill(
                             event_pack=event_pack,
@@ -1608,8 +1861,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             timing_events["round_start"].record()
             timing_events["target_start"].record()
         elif (
-            timelog is None
-            and isinstance(getattr(self.spec_engine, "planner", None), DSparkPlanner)
+            isinstance(getattr(self.spec_engine, "planner", None), DSparkPlanner)
             and getattr(
                 self.spec_engine.planner,
                 "needs_runtime_timing",
@@ -1801,16 +2053,17 @@ class DPChunkedPrefillBackend(ModeBackend):
         is_dspark_planner = isinstance(planner, DSparkPlanner) and getattr(
             planner, "needs_runtime_timing", planner.enable_adaptive_cost
         )
+        timelog_active = timelog is not None and timelog.active
         record_planner_timing = (
             is_dspark_planner
-            and timelog is None
+            and not timelog_active
             and queued_target is None
             and (self.control_state_machine.step_count % 8 == 0)
         )
         profiler = getattr(self, "profiler", None)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
             if queued_target is None:
-                if timelog is not None:
+                if timelog_active:
                     timelog.mark("round_start")
                 elif record_planner_timing:
                     p_round_start = torch.cuda.Event(enable_timing=True)
@@ -1830,13 +2083,13 @@ class DPChunkedPrefillBackend(ModeBackend):
                         req_num=req_num,
                         plan=spec_plan,
                     )
-                    if timelog is not None:
+                    if timelog_active:
                         timelog.mark("target_start")
                     elif planner_target_events is not None:
                         planner_target_events[1].record()
                     with profiler.phase("dspark.target_verify") if profiler is not None else nullcontext():
                         model_output = self.model.forward(model_input)
-                    if timelog is not None:
+                    if timelog_active:
                         timelog.mark("target_end")
                     elif planner_target_events is not None:
                         planner_target_events[2].record()
@@ -1990,7 +2243,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                     next_token_ranks=next_token_ranks,
                 )
 
-            if timelog is not None:
+            if timelog_active:
                 timelog.mark("round_end")
             elif planner_target_events is not None:
                 planner_target_events[3].record()

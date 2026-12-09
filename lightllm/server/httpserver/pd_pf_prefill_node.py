@@ -13,6 +13,7 @@ from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo
 from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.log_utils import init_logger
+from lightllm.utils.pd_wire_codec import pd_wire_dumps
 
 logger = init_logger(__name__)
 
@@ -186,7 +187,7 @@ async def run_pd_pf_prefill_request(
     except ServerBusyError as e:
         logger.warning(f"prefill-first request {group_request_id} rejected: {e.message}")
         try:
-            await pd_upload_websocket.send(pickle.dumps((ObjType.PD_UPLOAD_SERVER_BUSY, group_request_id, e.message)))
+            await pd_upload_websocket.send(pd_wire_dumps((ObjType.PD_UPLOAD_SERVER_BUSY, group_request_id, e.message)))
         except BaseException as report_error:
             logger.exception(
                 f"report prefill-first request rejection failed, group_request_id: {group_request_id}, "
@@ -201,7 +202,7 @@ async def run_pd_pf_prefill_request(
         await manager.abort(group_req_id=group_request_id)
         try:
             await pd_upload_websocket.send(
-                pickle.dumps(
+                pd_wire_dumps(
                     (
                         ObjType.PD_UPLOAD_GENERATE_ERROR,
                         group_request_id,
@@ -222,7 +223,7 @@ async def run_pd_pf_prefill_request(
         await manager.abort(group_req_id=group_request_id)
         try:
             await pd_upload_websocket.send(
-                pickle.dumps((ObjType.PD_UPLOAD_GENERATE_ERROR, group_request_id, f"{type(e).__name__}: {str(e)}"))
+                pd_wire_dumps((ObjType.PD_UPLOAD_GENERATE_ERROR, group_request_id, f"{type(e).__name__}: {str(e)}"))
             )
         except BaseException as report_error:
             logger.exception(

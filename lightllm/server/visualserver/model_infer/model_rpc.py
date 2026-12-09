@@ -283,12 +283,37 @@ class VisualModelRpcServer(rpyc.Service):
 
         return tasks
 
+    def _wake_failed_images(self, images: List[ImageItem], error_msg: str = "") -> None:
+        if self.tp_rank_id == 0:
+            for image in images:
+                cuda_event = getattr(image, "cuda_event", None)
+                if cuda_event is not None:
+                    try:
+                        cuda_event.synchronize()
+                    except Exception:
+                        logger.exception("Failed synchronizing cuda_event during visual failure recovery")
+        for _ in images:
+            self.sempare.release()
+        if self.tp_rank_id == 0:
+            for image in images:
+                event = getattr(image, "event", None)
+                if event is not None:
+                    try:
+                        set_failed = getattr(event, "set_failed", None)
+                        if callable(set_failed):
+                            set_failed(error_msg)
+                        else:
+                            event.set()
+                    except Exception:
+                        logger.exception("Failed waking image waiter during visual failure recovery")
+
     def _infer_worker(self):
         """
         任务处理循环: 从队列中取出任务, 执行完成后通知调用者
         """
         torch.cuda.set_device(self.device_id)
         while True:
+            images: List[ImageItem] = []
             try:
                 # 从队列获取任务, 阻塞等待
                 if self.tp_rank_id == 0:
@@ -313,7 +338,7 @@ class VisualModelRpcServer(rpyc.Service):
 
             except Exception as e:
                 logger.exception(str(e))
-                raise e
+                self._wake_failed_images(images, error_msg=str(e))
 
     def _store_to_cpu_cache(self, all_img_embeds, valid_ids, images):
         for i in range(len(images)):
@@ -326,6 +351,7 @@ class VisualModelRpcServer(rpyc.Service):
             cuda_event = torch.cuda.Event()
             cuda_event.record()
             image.cuda_event = cuda_event
+        for image in images:
             self.store_queue.put(image)
 
     def _store_to_afs(self, all_img_embeds, valid_ids, images):
@@ -335,6 +361,7 @@ class VisualModelRpcServer(rpyc.Service):
             start, end = valid_id
             gen_embed = all_img_embeds[start:end]
             image.gen_embed = gen_embed
+        for image in images:
             self.store_queue.put(image)
 
     def _store_worker(self):
@@ -342,9 +369,10 @@ class VisualModelRpcServer(rpyc.Service):
         任务处理循环: 从队列中取出ImageItem和embed 放入 afs中, 执行完成后通知调用者
         """
         while True:
+            images: List[ImageItem] = []
             try:
                 # 从队列获取任务, 阻塞等待
-                images: List[ImageItem] = self._get_image_items_from_store_queue(max_num=self.infer_max_batch_size)
+                images = self._get_image_items_from_store_queue(max_num=self.infer_max_batch_size)
 
                 if self.is_visual_only_mode:
                     self._commit_to_afs(images=images)
@@ -356,7 +384,7 @@ class VisualModelRpcServer(rpyc.Service):
 
             except Exception as e:
                 logger.exception(str(e))
-                raise e
+                self._wake_failed_images(images, error_msg=str(e))
 
     def _commit_to_afs(self, images):
         if self.tp_rank_id == 0:

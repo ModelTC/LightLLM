@@ -157,14 +157,15 @@ def test_haproxy_config_streams_without_request_replay():
     assert f"server-state-file {state_path}" in config
     assert config.count("load-server-state-from-file global") == 3
     assert "maxconn 65536" not in config
-    assert "server worker_0 10.0.0.1:8100" in config
-    assert "server worker_1 10.0.0.1:8101" in config
+    assert "server worker_0 10.0.0.1:8100 track pd_master_liveness/worker_0" in config
+    assert "server worker_1 10.0.0.1:8101 track pd_master_liveness/worker_1" in config
     assert "bind 10.0.0.1:8000" in config
     assert "no option http-buffer-request" in config
     assert "option http-keep-alive" in config
     assert "http-reuse safe" in config
-    assert "retries 0" in config
-    assert "retry-on none" in config
+    assert "retries 1" in config
+    assert "option redispatch" in config
+    assert "retry-on conn-failure" in config
     assert "timeout client 3600s" in config
     assert "timeout server 3600s" in config
     assert "option clitcpka" in config

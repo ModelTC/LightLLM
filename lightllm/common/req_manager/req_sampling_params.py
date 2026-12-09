@@ -102,9 +102,9 @@ class ReqSamplingParamsManager:
                 req.out_token_id_count = collections.Counter(req.shm_req.get_prompt_ids())
             else:
                 req.out_token_id_count = collections.defaultdict(int)
-        else:
+        elif req.need_out_token_id_statistics:
             self.req_to_out_token_id_counter[req.req_idx].fill_(0)
-            if req.sampling_param.shm_param.input_penalty and req.need_out_token_id_statistics:
+            if req.sampling_param.shm_param.input_penalty:
                 prompt_tokens = req.shm_req.get_prompt_ids_numpy()
                 prompt_ids = torch.empty(len(prompt_tokens), dtype=torch.int32, device="cpu", pin_memory=True)
                 prompt_ids.numpy()[:] = prompt_tokens

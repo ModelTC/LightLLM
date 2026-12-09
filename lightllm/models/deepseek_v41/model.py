@@ -8,10 +8,11 @@ import torch
 from transformers import PreTrainedTokenizerFast
 
 from lightllm.distributed.communication_op import dist_group_manager
+from lightllm.utils.log_utils import init_logger
 from lightllm.models.deepseek_v4.config import create_swa_config
 from lightllm.common.basemodel.batch_objs import ModelMtpOutputCollector
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
-from lightllm.common.basemodel.triton_kernel.mhc import hc_contract
+from lightllm.common.basemodel.triton_kernel.mhc import hc_contract, hc_post
 from lightllm.models.deepseek_v4.model import DeepseekV4LayerHiddenCollector, DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.layer_weights.pre_and_post_layer_weight import DeepseekV4EmbeddingAndHeadWeight
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
@@ -30,6 +31,9 @@ if TYPE_CHECKING:
     from lightllm.server.core.objs.start_args_type import StartArgs
 
 
+logger = init_logger(__name__)
+
+
 class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
     """V4.1 DSpark consumes the residual streams entering each selected layer."""
 
@@ -42,7 +46,10 @@ class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
         if layer_index not in self.layer_ids:
             return
         # A layer's completed streams are the next layer's input; ignore the shifted pre-mix.
-        streams = hidden[0] if isinstance(hidden, tuple) else hidden
+        if isinstance(hidden, tuple) and len(hidden) == 5:
+            streams = hc_post(*hidden[:4], streams=self.model.config["hc_mult"])
+        else:
+            streams = hidden[0] if isinstance(hidden, tuple) else hidden
         LayerHiddenCollector.add(self, layer_index, hc_contract(streams, self.model.config["hc_mult"]))
 
     def finish_output(self, infer_state):
@@ -227,12 +234,41 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         assert self.config["candidate_block_size"] == 8, "the V4.1 indexer selects blocks of eight keys"
 
     def _init_custom(self):
+        from lightllm.utils.envs_utils import (
+            is_yoco_encoder_only_swa_checkpoint_enabled,
+            is_yoco_skip_intermediate_decoder_enabled,
+        )
+
         self._init_to_get_rotary()
         self._decoder_sync_tensor = torch.zeros(1, dtype=torch.int32, device="cpu")
         self._decoder_sync_np = np.zeros(1, dtype=np.int64)
         self._shm_dp_control = None
         self._prefetched_prefill_global_has_decoder = None
         self.prefill_decoder_window = 0 if self.is_mtp_draft_model else int(self.config["sliding_window"])
+        sliding_window = int(self.config["sliding_window"])
+        args = getattr(self, "args", None)
+        chunked_size = int(getattr(args, "chunked_prefill_size", 0) or 0) if args is not None else 0
+        chunked_enabled = not bool(getattr(args, "disable_chunked_prefill", False)) if args is not None else False
+        self._yoco_chunk_too_small = bool(chunked_enabled and 0 < chunked_size < sliding_window)
+        if self._yoco_chunk_too_small and (
+            is_yoco_skip_intermediate_decoder_enabled() or is_yoco_encoder_only_swa_checkpoint_enabled()
+        ):
+            logger.warning(
+                f"chunked_prefill_size={chunked_size} < sliding_window={sliding_window}; "
+                f"disabling YoCo intermediate decoder skip so decoder SWA stays fully populated"
+            )
+        self.yoco_decoder_tail_window = (
+            0
+            if (
+                self.is_mtp_draft_model
+                or getattr(self, "return_all_prompt_logics", False)
+                or self._yoco_chunk_too_small
+                or not (
+                    is_yoco_skip_intermediate_decoder_enabled() or is_yoco_encoder_only_swa_checkpoint_enabled()
+                )
+            )
+            else sliding_window
+        )
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
         dist_group_manager.new_deepep_group(
@@ -248,6 +284,10 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             self.hidden_collector_prototype = DeepseekV41LayerHiddenCollector(self)
         else:
             super()._init_hidden_collector()
+        # Materialize FFN streams on any layer captured by the hidden collector so hc_post is never run twice.
+        for layer_idx in getattr(self.hidden_collector_prototype, "layer_ids", ()):
+            if 0 <= layer_idx < len(self.layers_infer):
+                self.layers_infer[layer_idx]._can_defer_ffn_post = False
 
     def init_runtime(self):
         if self.is_mtp_draft_model:
@@ -297,7 +337,17 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         from lightllm.utils.envs_utils import is_yoco_skip_intermediate_decoder_enabled
 
         infer_state = super()._create_inferstate(model_input, microbatch_index)
-        if infer_state.is_prefill and not self.is_mtp_draft_model and is_yoco_skip_intermediate_decoder_enabled():
+        if infer_state.is_prefill and not self.is_mtp_draft_model:
+            infer_state.prefill_q_len_mod4_aligned = getattr(model_input, "prefill_q_len_mod4_aligned", None)
+            infer_state.prefill_active_q_len_mod4_aligned = getattr(
+                model_input, "prefill_active_q_len_mod4_aligned", None
+            )
+        if (
+            infer_state.is_prefill
+            and not self.is_mtp_draft_model
+            and not getattr(self, "_yoco_chunk_too_small", False)
+            and is_yoco_skip_intermediate_decoder_enabled()
+        ):
             if Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL):
                 infer_state.yoco_decoder_tail_slice = False
                 infer_state.skip_decoder = False

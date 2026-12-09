@@ -24,9 +24,10 @@ class Watchdog:
 
     def handle_timeout(self):
         logger.error("Watchdog: time out to exit")
-        import sys
+        import os
 
-        sys.exit(-1)
+        # Watchdog runs in a background daemon thread; sys.exit only terminates that thread.
+        os._exit(1)
 
     def stop(self):
         self.running = False

@@ -35,14 +35,22 @@ def _local_policy(config):
 
 
 def _insert_prompt(policy, prompt, worker):
+    from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import sample_prompt_key
+
     sample_stride = policy.config.sample_stride
-    asyncio.run(policy.prompt_cache_tree.insert_sampled(prompt[::sample_stride], worker.connection_key, sample_stride))
+    asyncio.run(
+        policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prompt, sample_stride), worker.connection_key, sample_stride)
+    )
 
 
 def _prefix_match(policy, prompt):
+    from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import sample_prompt_key
+
     sample_stride = policy.config.sample_stride
     return asyncio.run(
-        policy.prompt_cache_tree.prefix_match_sampled(prompt[::sample_stride], len(prompt), sample_stride)
+        policy.prompt_cache_tree.prefix_match_sampled(
+            sample_prompt_key(prompt, sample_stride), len(prompt), sample_stride
+        )
     )
 
 
@@ -253,8 +261,8 @@ def test_cache_aware_keeps_cache_worker_when_inflight_load_is_balanced():
     selected_worker, cache_info = asyncio.run(policy.select_worker([cache_worker, least_loaded_worker], prompt))
 
     assert selected_worker is cache_worker
-    # 前缀树每 512 个字符抽样一次，命中率保持原有的保守估算方式。
-    assert cache_info.estimated_cache_hit_rate == pytest.approx(1025 / len(prompt))
+    # 分块哈希覆盖每个 512 字符完整块，完整匹配同一 prompt 时命中率为 1.0。
+    assert cache_info.estimated_cache_hit_rate == pytest.approx(1.0)
 
 
 def test_cache_aware_uses_least_loaded_worker_when_cache_worker_is_overloaded():

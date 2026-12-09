@@ -9,7 +9,10 @@ from lightllm.server.httpserver_for_pd_master.pd_selector.cache_aware import (
     CacheAwarePolicy,
     build_cache_aware_config_from_env,
 )
-from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import PromptCacheTree
+from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import (
+    PromptCacheTree,
+    sample_prompt_key,
+)
 
 
 class _LocalTreeAdapter:
@@ -48,7 +51,7 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         warm = _worker("10.0.0.1:8000", chars=100, reqs=1)
         idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
         prompt = "shared prefix " * 500
-        asyncio.run(policy.prompt_cache_tree.insert_sampled(prompt[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride))
+        asyncio.run(policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prompt, cfg.sample_stride), warm.connection_key, cfg.sample_stride))
 
         sel, _ = asyncio.run(policy.select_worker([warm, idle], prompt))
         self.assertIs(sel, idle)
@@ -61,7 +64,7 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
         prefix = "a" * 190_000
         prompt = prefix + ("b" * 10_000)
-        asyncio.run(policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride))
+        asyncio.run(policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prefix, cfg.sample_stride), warm.connection_key, cfg.sample_stride))
 
         sel, extra = asyncio.run(policy.select_worker([warm, idle], prompt))
         self.assertIs(sel, warm)
@@ -75,7 +78,7 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
         prefix = "a" * 18_000
         prompt = prefix + ("b" * 2_000)
-        asyncio.run(policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride))
+        asyncio.run(policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prefix, cfg.sample_stride), warm.connection_key, cfg.sample_stride))
 
         sel, extra = asyncio.run(policy.select_worker([warm, idle], prompt))
         self.assertIs(sel, idle)
@@ -125,7 +128,7 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         prefix = "x" * 90_000
         prompt = prefix + ("y" * 10_000)
         asyncio.run(
-            policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride)
+            policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prefix, cfg.sample_stride), warm.connection_key, cfg.sample_stride)
         )
         sel, extra = asyncio.run(policy.select_worker([warm, cold], prompt))
         self.assertIs(sel, warm)
@@ -211,6 +214,118 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         with patch.dict(os.environ, {"LIGHTLLM_PD_CACHE_TREE_EVICT_BATCH": "0"}):
             with self.assertRaises(ValueError):
                 build_cache_aware_config_from_env()
+
+    def test_pd_cache_aware_abs_threshold_protects_short_warm_hit_on_busy_8dp_node(self):
+        cfg = CacheAwareConfig(
+            cache_threshold=0.05,
+            balance_rel_threshold=2.5,
+            balance_abs_threshold=800_000,
+            uncached_cost_routing=True,
+        )
+        policy = CacheAwarePolicy(_LocalTreeAdapter(cfg), cfg)
+        prefix = "a" * 18_000
+        prompt = prefix + ("b" * 2_000)
+        warm = _worker("10.0.0.1:8000", chars=600_000, reqs=2)
+        idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
+        asyncio.run(
+            policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prefix, cfg.sample_stride), warm.connection_key, cfg.sample_stride)
+        )
+
+        # 602K > 20K * 2.5 = 50K, but excess (582K) <= abs_threshold (800K) -> stays on warm 8-DP node!
+        sel, extra = asyncio.run(policy.select_worker([warm, idle], prompt))
+        self.assertIs(sel, warm)
+        self.assertGreater(extra.estimated_cache_hit_rate, 0.85)
+
+        # Once warm node exceeds BOTH rel AND abs (1,002K - 20K = 982K > 800K), spills to idle.
+        warm_heavy = _worker("10.0.0.1:8000", chars=1_000_000, reqs=5)
+        sel2, extra2 = asyncio.run(policy.select_worker([warm_heavy, idle], prompt))
+        self.assertIs(sel2, idle)
+        self.assertEqual(extra2.estimated_cache_hit_rate, 0.0)
+
+        with patch.dict(
+            os.environ,
+            {
+                "LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST": "1",
+                "LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD": "1000000",
+            },
+            clear=False,
+        ):
+            cfg_env = build_cache_aware_config_from_env()
+        self.assertEqual(cfg_env.balance_abs_threshold, 1_000_000)
+
+        with patch.dict(os.environ, {"LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD": "-1"}, clear=False):
+            with self.assertRaises(ValueError):
+                build_cache_aware_config_from_env()
+
+        # Positional constructor backward compatibility (balance_abs_threshold is kw_only).
+        pos_cfg = CacheAwareConfig(0.5, 1.5, 1.0, 2.0)
+        self.assertEqual((pos_cfg.cache_threshold, pos_cfg.balance_rel_threshold, pos_cfg.min_balance_rel_threshold, pos_cfg.max_balance_rel_threshold), (0.5, 1.5, 1.0, 2.0))
+        self.assertEqual(pos_cfg.balance_abs_threshold, 0)
+
+        # LengthTieredCacheAwareConfig.from_env() propagates LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD
+        # and LengthTieredCacheAwarePolicy applies it on comparable post-penalty projections.
+        from lightllm.server.httpserver_for_pd_master.pd_selector.tiered_dualpath import (
+            LengthTieredCacheAwareConfig,
+            LengthTieredCacheAwarePolicy,
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST": "1",
+                "LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD": "800000",
+                "LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS": "8192",
+            },
+            clear=False,
+        ):
+            tcfg = LengthTieredCacheAwareConfig.from_env()
+        self.assertEqual(tcfg.balance_abs_threshold, 800_000)
+        self.assertEqual(tcfg.min_matched_tokens, 8_192)
+
+        tpolicy = LengthTieredCacheAwarePolicy(_LocalTreeAdapter(tcfg), tcfg)
+        asyncio.run(
+            tpolicy.prompt_cache_tree.insert_sampled(
+                sample_prompt_key(prefix, tcfg.sample_stride), warm.connection_key, tcfg.sample_stride
+            )
+        )
+        # Warm node (600K) vs idle cold (0) on 20K warm hit: excess <= 800K -> stays on warm!
+        warm_t = _worker("10.0.0.1:8000", chars=600_000, reqs=2)
+        idle_t = _worker("10.0.0.2:8000", chars=0, reqs=0)
+        tsel, _ = asyncio.run(tpolicy.select_worker([warm_t, idle_t], prompt))
+        self.assertIs(tsel, warm_t)
+
+        # Once warm excess exceeds 800K (e.g. 1,500K chars), spills to idle cold node.
+        warm_t_heavy = _worker("10.0.0.1:8000", chars=1_500_000, reqs=5)
+        tsel2, _ = asyncio.run(tpolicy.select_worker([warm_t_heavy, idle_t], prompt))
+        self.assertIs(tsel2, idle_t)
+
+        # All-warm unequal-penalty co-owner regression: both W0 and W1 hold the prefix in
+        # candidate_matches. W0 has lower raw pending_chars (50K) so single-owner resolution
+        # would pick W0, but W0 carries an active long prefill (2.5x penalty -> ~129K) while W1
+        # is clean (80K chars -> ~81.6K). With balance_abs_threshold > 0, both co-owners must be
+        # recognized as warm (has_non_owners=False) so W1 is selected with warm hit metadata.
+        tpolicy_multi = LengthTieredCacheAwarePolicy(_LocalTreeAdapter(tcfg), tcfg)
+        w0 = _worker("10.0.0.1:8000", chars=50_000, reqs=1)
+        w0.dispatched_long_req_num = 1
+        w1 = _worker("10.0.0.2:8000", chars=80_000, reqs=1)
+        w1.dispatched_long_req_num = 0
+        asyncio.run(
+            tpolicy_multi.prompt_cache_tree.insert_sampled(
+                sample_prompt_key(prefix, tcfg.sample_stride), w0.connection_key, tcfg.sample_stride
+            )
+        )
+        asyncio.run(
+            tpolicy_multi.prompt_cache_tree.insert_sampled(
+                sample_prompt_key(prefix, tcfg.sample_stride), w1.connection_key, tcfg.sample_stride
+            )
+        )
+        tsel_multi, extra_multi = asyncio.run(
+            tpolicy_multi.select_worker([w0, w1], prompt, input_token_num=4_000)
+        )
+        self.assertIs(tsel_multi, w1)
+        self.assertGreater(extra_multi.estimated_cache_hit_rate, 0.8)
+        self.assertIsNotNone(extra_multi.effective_prefill_load_chars)
+        self.assertLess(extra_multi.effective_prefill_load_chars, len(prompt) * 0.25)
 
 
 if __name__ == "__main__":

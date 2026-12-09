@@ -18,7 +18,7 @@ from lightllm.utils.config_utils import is_hybrid_att_model
 from lightllm.utils.kv_cache_utils import compute_token_list_hash
 from typing import Any, Dict, List, Optional, Tuple, Union
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.shm_utils import create_or_link_shm
+from lightllm.utils.shm_utils import create_or_link_shm, unlink_shm_if_exists
 from .logprob_utils import logprob_info
 from .token_metadata import ReqFinalTokenMetadata
 
@@ -255,6 +255,8 @@ class Req(ctypes.Structure):
         self._mtp_step = get_env_start_args().mtp_step
         self.compiled_grammar_byte_len = 0
         ctypes.memset(self.compiled_grammar_digest, 0, 16)
+        # Reclaim any oversized historical compiled grammar segment left by a prior request on this slot.
+        self._unlink_grammar_shm()
 
         self.post_init()
 
@@ -335,11 +337,25 @@ class Req(ctypes.Structure):
         self.hybrid_token_hash_list.fill(hash_values)
         return
 
+    def _unlink_grammar_shm(self) -> bool:
+        return unlink_shm_if_exists(f"shm_grammar_{self.index_in_shm_mem}")
+
+    def _unlink_output_topk_logprobs_shm(self) -> bool:
+        return unlink_shm_if_exists(f"shm_output_topk_logprobs_{self.index_in_shm_mem}")
+
+    def cleanup_ephemeral_shm(self) -> None:
+        """Unlink request-optional SHM segments so idle/reused slots never retain 100-582 MiB in /dev/shm."""
+        self.compiled_grammar_byte_len = 0
+        ctypes.memset(self.compiled_grammar_digest, 0, 16)
+        self._unlink_grammar_shm()
+        self._unlink_output_topk_logprobs_shm()
+
     def set_compiled_grammar(self, payload: bytes, digest: Optional[bytes] = None) -> None:
         """在请求转发 Router 前，将 HTTP 侧编译好的语法写入当前请求槽的共享内存。"""
         if not payload:
             self.compiled_grammar_byte_len = 0
             ctypes.memset(self.compiled_grammar_digest, 0, 16)
+            self._unlink_grammar_shm()
             return
         payload_len = len(payload)
         if digest is None:
@@ -434,6 +450,9 @@ class Req(ctypes.Structure):
         topk = int(self.sample_params.output_top_logprobs)
         if topk >= 1:
             self._create_output_topk_logprobs_shm_array(topk=topk)
+        else:
+            # Reclaim any historical top-k logprobs segment from a previous request on this slot.
+            self._unlink_output_topk_logprobs_shm()
         return
 
     def link_logprobs_shm_array(self):

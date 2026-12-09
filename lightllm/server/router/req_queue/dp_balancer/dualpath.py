@@ -22,6 +22,7 @@ from lightllm.server.router.req_queue.base_queue import BaseQueue
 from .base import DpBalancer
 from .cache_aware import (
     CACHE_AWARE_MIN_MATCHED_TOKENS_ENV,
+    DP_CACHE_AWARE_ABS_THRESHOLD_ENV,
     DP_CACHE_AWARE_BLOCK_SIZE_ENV,
     DP_CACHE_AWARE_CACHE_THRESHOLD_ENV,
     DP_CACHE_AWARE_MAX_ENTRIES_ENV,
@@ -172,6 +173,7 @@ class DpTieredCacheAwareConfig(DpCacheAwareConfig):
         return cls(
             cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, defaults.cache_threshold),
             balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, defaults.balance_rel_threshold),
+            balance_abs_threshold=_read_nonneg_int_env((DP_CACHE_AWARE_ABS_THRESHOLD_ENV,), defaults.balance_abs_threshold),
             block_size=_read_pos_int_env(DP_CACHE_AWARE_BLOCK_SIZE_ENV, defaults.block_size),
             max_cache_entries=max_cache_entries,
             evict_entries=evict_entries,
@@ -311,6 +313,9 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                         dp_to_matched_tokens[dp] = tok
 
             has_cache_hit = bool(dp_to_matched_tokens)
+            max_matched = max(dp_to_matched_tokens.values()) if dp_to_matched_tokens else 0
+            min_near_longest = max_matched * 0.95
+            abs_threshold = cfg.balance_abs_threshold
 
             non_reserved_saturated = all(
                 next_step_runnable_per_dp[dp] >= chunk_budget
@@ -324,8 +329,9 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                 and non_reserved_saturated
             )
 
-            best_score: Optional[Tuple[int, float, int]] = None
-            tied_dps: List[int] = []
+            # Pass 1: compute comparable post-penalty raw_projected for every rank so
+            # balance_abs_threshold compares identical post-penalty units across owners & non-owners.
+            rank_evals: List[Tuple[int, bool, float, float, float, bool]] = []
             for dp in dp_indexes:
                 dp_matched = dp_to_matched_tokens.get(dp, 0)
                 is_cache_hit = dp_matched > 0
@@ -366,8 +372,18 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                     ):
                         projected = projected * cfg.short_lane_protect_mult + cfg.short_lane_protect_bias_tokens
 
-                if is_cache_hit:
-                    projected /= max(1.0, dp_eff_rel)
+                is_near_longest_owner = is_cache_hit and dp_matched >= min_near_longest
+                rank_evals.append((dp, is_near_longest_owner, dp_eff_rel, projected, work, is_idle_short_borrow))
+
+            non_owner_projs = [raw_proj for _, is_owner, _, raw_proj, _, _ in rank_evals if not is_owner]
+            has_non_owners = bool(non_owner_projs)
+            min_non_owner_proj = min(non_owner_projs) if has_non_owners else 0.0
+
+            # Pass 2: apply cache affinity and optional post-penalty balance_abs_threshold protection.
+            best_score: Optional[Tuple[int, float, int]] = None
+            tied_dps: List[int] = []
+            for dp, is_near_longest_owner, dp_eff_rel, raw_projected, work, is_idle_short_borrow in rank_evals:
+                projected = (raw_projected / max(1.0, dp_eff_rel)) if is_near_longest_owner else raw_projected
 
                 # For cold arrivals only, prefer filling under-filled/idle ranks on the next
                 # 8192-token DP step (respecting short-lane protection unless idle-borrow applies).
@@ -382,7 +398,18 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                     else:
                         step_fill = next_step_runnable_per_dp[dp]
                 else:
-                    step_fill = 0
+                    # When balance_abs_threshold > 0 and non-owners exist, protect near-longest
+                    # warm owners whose post-penalty excess over the lightest non-owner is <= abs_threshold.
+                    step_fill = (
+                        -1
+                        if (
+                            abs_threshold > 0
+                            and has_non_owners
+                            and is_near_longest_owner
+                            and (raw_projected - min_non_owner_proj) <= abs_threshold
+                        )
+                        else 0
+                    )
 
                 score = (step_fill, projected, req_count_per_dp[dp])
                 if best_score is None or score < best_score:

@@ -9,7 +9,7 @@ import pytest
 from lightllm.server.core.objs import FinishStatus, SamplingParams, StartArgs
 from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster, PDManager, ReqStatus
 from lightllm.server.multimodal_params import MultimodalParams
-from lightllm.server.pd_io_struct import ObjType, PD_Client_Obj
+from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PD_Client_Obj
 
 
 def _node(mode="prefill", send_bytes=None):
@@ -67,7 +67,16 @@ def test_direct_requests_handshake_and_abort_preserve_int64_ids():
         params = SamplingParams()
         params.group_request_id, params.max_new_tokens = 123, 4
         ids = array("q", [1, 2 ** 40, 2 ** 63 - 1])
-        decode_info = SimpleNamespace(ready_kv_len=len(ids) - 1)
+        decode_info = PDDecodeNodeInfo(
+            decode_node_id=1,
+            pd_master_node_id=1,
+            agent_name="decode-agent",
+            agent_metadata=b"meta",
+            num_pages=1,
+            page_reg_desc=pickle.dumps({"memory": b"desc", "pd_page_kind_payload_bytes": {"kv": 16}}),
+            request_id=123,
+            ready_kv_len=len(ids) - 1,
+        )
 
         async def handshake(event, _request, **kwargs):
             if kwargs["stage"] == "prefill":

@@ -108,6 +108,12 @@ class ShmReqManager:
 
     def release_req_index(self, req_index_in_mem):
         assert req_index_in_mem < self.max_req_num
+        # Slot is still exclusively owned until returned to linked_req_manager; unlink optional
+        # per-slot SHM segments (grammar, topk logprobs) outside manager_lock before freeing.
+        try:
+            self.reqs[req_index_in_mem].cleanup_ephemeral_shm()
+        except Exception as e:
+            logger.warning(f"cleanup_ephemeral_shm failed for slot {req_index_in_mem}: {e}")
         with self.manager_lock:
             assert self.alloc_state_shm.arr[req_index_in_mem] == 1
             self.alloc_state_shm.arr[req_index_in_mem] = 0

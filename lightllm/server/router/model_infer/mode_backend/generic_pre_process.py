@@ -21,9 +21,12 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     b_mtp_index = []
     b_prefill_has_output = []
     b_is_decode_req = []
+    backend = getattr(g_infer_context, "backend", None)
+    is_pd_prefill_backend = (
+        backend is not None and getattr(backend, "pd_prefill_chunked_handle_func", None) is not None
+    )
 
     for req in req_objs:
-        token_lookback.extend(req.take_token_lookback())
         run_reqs.append(req)
         batch_multimodal_params.append(req.multimodal_params)
         b_req_idx.append(req.req_idx)
@@ -36,6 +39,9 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         b_prefill_has_output.append(False if len(input_token_ids) < req.get_cur_total_len() else True)
 
         seq_len = len(input_token_ids)
+        is_mixed_decode = hasattr(req, "is_decode_req_mixed_in_prefill")
+        token_lookback.extend(req.take_token_lookback())
+
         input_token_len = seq_len - req.cur_kv_len
 
         input_id = input_token_ids[req.cur_kv_len :]
@@ -47,11 +53,13 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         total_token_num += seq_len
         b_ready_cache_len.append(req.cur_kv_len)
         b_mtp_index.append(0)
-        if hasattr(req, "is_decode_req_mixed_in_prefill"):
+        if is_mixed_decode:
             b_is_decode_req.append(True)
             del req.is_decode_req_mixed_in_prefill
         else:
             b_is_decode_req.append(False)
+        if is_pd_prefill_backend and not is_mixed_decode and hasattr(req, "pd_pending_post_handle_count"):
+            req.pd_pending_post_handle_count += 1
 
     # DP 模式下某个 rank 可能没有本地请求。这里保留真实的 0 shape，
     # 推理所需的 dummy request 统一由 BaseModel 在执行前补齐。
@@ -64,6 +72,8 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     if active_seq_lens:
         prefill_active_max_kv_seq_len = max(active_seq_lens)
         prefill_active_total_token_num = sum(active_seq_lens)
+    prefill_q_len_mod4_aligned = all((q_len % 4) == 0 for q_len in b_q_seq_len)
+    prefill_active_q_len_mod4_aligned = None
     prefill_tail_token_num = None
     backend = getattr(g_infer_context, "backend", None)
     model = getattr(backend, "model", None) if backend is not None else None
@@ -78,6 +88,11 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
             )
             if not b_q_seq_len or tail_token_num < total_input_token_num:
                 prefill_tail_token_num = tail_token_num
+            prefill_active_q_len_mod4_aligned = all(
+                (min(length, decoder_window) % 4) == 0
+                for length, has_output in zip(b_q_seq_len, b_prefill_has_output)
+                if has_output
+            )
 
     token_ids = torch.empty(total_input_token_num, dtype=torch.int64, device="cpu", pin_memory=True)
     if input_ids:
@@ -110,6 +125,8 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         prefill_tail_token_num=prefill_tail_token_num,
         prefill_active_max_kv_seq_len=prefill_active_max_kv_seq_len,
         prefill_active_total_token_num=prefill_active_total_token_num,
+        prefill_q_len_mod4_aligned=prefill_q_len_mod4_aligned,
+        prefill_active_q_len_mod4_aligned=prefill_active_q_len_mod4_aligned,
     )
 
     return model_input, run_reqs

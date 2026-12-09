@@ -1,9 +1,13 @@
 import contextlib
 import fcntl
 import os
-from multiprocessing import shared_memory
+import threading
+try:
+    import _posixshmem
+except ImportError:
+    _posixshmem = None
+from multiprocessing import resource_tracker, shared_memory
 from threading import RLock
-from unittest.mock import patch
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.log_utils import init_logger
 
@@ -13,8 +17,10 @@ logger = init_logger(__name__)
 class ServiceSharedMemory(shared_memory.SharedMemory):
     """Shared memory reclaimed by the launcher's dedicated cleanup process."""
 
-    # patch() changes process-wide functions. Share one lock across all instances
-    # so concurrent calls through this class cannot restore patches out of order.
+    # Mutating resource_tracker attributes is process-global. Share one lock across all
+    # instances so concurrent ServiceSharedMemory calls cannot restore callbacks out of order.
+    # Filtering by calling thread ID ensures concurrent ordinary SharedMemory calls on other
+    # threads still reach the real resource_tracker.
     # RLock also allows the constructor to call unlink() if initialization fails.
     _tracking_lock = RLock()
 
@@ -25,16 +31,38 @@ class ServiceSharedMemory(shared_memory.SharedMemory):
         # LightLLM reclaims service-owned blocks via its launcher cleanup process,
         # so skip tracking for both creation and attachment.
         # Workaround: https://stackoverflow.com/q/62748654/9191338
+        tid = threading.get_ident()
         with self._tracking_lock:
-            with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
+            orig_register = resource_tracker.register
+
+            def _filtered_register(*args, **kwargs):
+                if threading.get_ident() == tid:
+                    return None
+                return orig_register(*args, **kwargs)
+
+            resource_tracker.register = _filtered_register
+            try:
                 super().__init__(name=name, create=create, size=size)
+            finally:
+                resource_tracker.register = orig_register
 
     def unlink(self):
         # These blocks bypass registration, so suppress unregister as well.
         # Unregistering an unknown name would raise KeyError in the tracker process.
+        tid = threading.get_ident()
         with self._tracking_lock:
-            with patch("multiprocessing.resource_tracker.unregister", lambda *args, **kwargs: None):
+            orig_unregister = resource_tracker.unregister
+
+            def _filtered_unregister(*args, **kwargs):
+                if threading.get_ident() == tid:
+                    return None
+                return orig_unregister(*args, **kwargs)
+
+            resource_tracker.unregister = _filtered_unregister
+            try:
                 super().unlink()
+            finally:
+                resource_tracker.unregister = orig_unregister
 
 
 def get_service_shm_name(name):
@@ -158,3 +186,39 @@ def _smart_create_or_link_shm(name, expected_size, init_fn=None):
     shm = _force_create_shm(name=name, expected_size=expected_size)
     _run_init_fn(shm, init_fn)
     return shm
+
+
+def create_or_link_shm_strict_size(name, expected_size, init_fn=None):
+    """Link an existing service shm or create it if absent, failing closed on live size mismatch.
+
+    Unlike create_or_link_shm (which unlinks and recreates on size mismatch for resizable buffers),
+    this never unlinks a live segment whose size disagrees with expected_size.
+    """
+    phys_name = get_service_shm_name(name)
+    lock_name = f"/tmp/{phys_name}.lock"
+    with _flock_shm(lock_name, shared=False):
+        try:
+            return _force_link_shm(name=phys_name, expected_size=expected_size)
+        except FileNotFoundError:
+            pass
+        shm = ServiceSharedMemory(name=phys_name, create=True, size=expected_size)
+        _run_init_fn(shm, init_fn)
+        return shm
+
+
+def unlink_shm_if_exists(name: str) -> bool:
+    """Unlink a service-scoped POSIX shared memory segment if present without mmap overhead."""
+    phys_name = get_service_shm_name(name)
+    dev_shm_path = f"/dev/shm/{phys_name}"
+    if os.path.isdir("/dev/shm") and not os.path.exists(dev_shm_path):
+        return False
+    lock_name = f"/tmp/{phys_name}.lock"
+    with _flock_shm(lock_name, shared=False):
+        try:
+            if _posixshmem is not None:
+                _posixshmem.shm_unlink(f"/{phys_name}")
+            else:
+                os.unlink(dev_shm_path)
+            return True
+        except FileNotFoundError:
+            return False
