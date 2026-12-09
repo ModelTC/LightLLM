@@ -234,8 +234,10 @@ class TestDpCacheAwareUncachedCost(unittest.TestCase):
             queues = [_FakeQueue() for _ in range(2)]
             bal = DpCacheAwareBalancer(dp_size_in_node=2, inner_queues=queues, run_mode="prefill")
             self.assertEqual(bal.config.max_cache_entries, 2048)
+            self.assertEqual(bal.config.evict_entries, 204)
             self.assertEqual(bal.config.block_size, 512)
             self.assertEqual(bal.prefix_cache.max_entries, 2048)
+            self.assertEqual(bal.prefix_cache.evict_entries, 204)
             self.assertEqual(bal.prefix_cache.block_size, 512)
 
             prompt = np.arange(1, 2049, dtype=np.int64)
@@ -251,6 +253,7 @@ class TestDpCacheAwareUncachedCost(unittest.TestCase):
             tqueues = [_FakeQueue() for _ in range(2)]
             tbal = DpTieredCacheAwareBalancer(dp_size_in_node=2, inner_queues=tqueues, run_mode="prefill")
             self.assertEqual(tbal.config.max_cache_entries, 2048)
+            self.assertEqual(tbal.config.evict_entries, 204)
             self.assertEqual(tbal.config.block_size, 512)
             disabled_req2 = _FakeReq(prompt)
             disabled_req2.sample_params.disable_prompt_cache = True

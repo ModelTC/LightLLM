@@ -467,6 +467,7 @@ class CacheSRPTPrefillStrategy(PrefillQueueStrategy):
         self.next_max_wait_tokens = 0
         self._pending_promoted_req_id = None
         self._pending_promoted_kv_len = -1
+        self._last_promoted_req_id = None
 
     def _sync_tp_now(self, now: float) -> float:
         return _sync_tp_scheduling_now(self.backend, now)
@@ -483,6 +484,7 @@ class CacheSRPTPrefillStrategy(PrefillQueueStrategy):
         return float(req.arrival_monotonic_time)
 
     def reorder_prefill(self, prefill_reqs: List["InferReq"], *, now_s: float | None = None) -> List["InferReq"]:
+        self._last_promoted_req_id = None
         high_priority_reqs = [req for req in prefill_reqs if infer_priority(req) < 0]
         normal_reqs = [req for req in prefill_reqs if infer_priority(req) >= 0]
         if not normal_reqs:
@@ -540,6 +542,7 @@ class CacheSRPTPrefillStrategy(PrefillQueueStrategy):
                 normal_reqs.insert(0, normal_reqs.pop(idx))
             self._pending_promoted_req_id = promoted_req.req_id
             self._pending_promoted_kv_len = promoted_req.cur_kv_len
+            self._last_promoted_req_id = promoted_req.req_id
 
         high_priority_reqs.extend(normal_reqs)
         return high_priority_reqs

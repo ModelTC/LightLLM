@@ -167,11 +167,14 @@ class DpTieredCacheAwareConfig(DpCacheAwareConfig):
             next_step_chunk_budget = max(1, int(args.batch_max_tokens))
         else:
             next_step_chunk_budget = defaults.next_step_chunk_budget
+        max_cache_entries = _read_nonneg_int_env((DP_CACHE_AWARE_MAX_ENTRIES_ENV,), defaults.max_cache_entries)
+        evict_entries = min(defaults.evict_entries, max(1, max_cache_entries // 10))
         return cls(
             cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, defaults.cache_threshold),
             balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, defaults.balance_rel_threshold),
             block_size=_read_pos_int_env(DP_CACHE_AWARE_BLOCK_SIZE_ENV, defaults.block_size),
-            max_cache_entries=_read_nonneg_int_env((DP_CACHE_AWARE_MAX_ENTRIES_ENV,), defaults.max_cache_entries),
+            max_cache_entries=max_cache_entries,
+            evict_entries=evict_entries,
             min_matched_tokens=_read_nonneg_int_env(
                 (DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV, CACHE_AWARE_MIN_MATCHED_TOKENS_ENV),
                 defaults.min_matched_tokens,

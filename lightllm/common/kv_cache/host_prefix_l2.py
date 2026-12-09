@@ -792,6 +792,7 @@ class _RestorePageState:
     ring_slot: Optional[int] = None
     cpu_future: Optional[Future] = None
     h2d_event: Optional[torch.cuda.Event] = None
+    done_event: Optional[torch.cuda.Event] = None
     stage: str = "queued"  # queued -> cpu_copy -> h2d_copy -> done | aborted
     cuda_submitted: bool = False
 
@@ -1334,6 +1335,27 @@ class HostPrefixL2Manager:
             self._rematch_needed = False
             return needed
 
+    def expire_timed_out_waiters(self, req_ids: Sequence[int], now: float) -> List[int]:
+        """Expire timed-out single-DP waiters before scheduling/budget snapshotting; returns expired req IDs."""
+        with self._op_lock:
+            if self._closed or self._is_cp_mode or not self._waiting_req_ids:
+                return []
+            expired: List[int] = []
+            for req_id in req_ids:
+                tx = self._waiting_req_ids.get(req_id)
+                if tx is None:
+                    continue
+                started_at = tx.waiter_started_at.get(req_id, now)
+                if (now - started_at) >= self.config.max_restore_wait_s:
+                    target_end = tx.waiter_target_end.get(req_id, tx.target_end)
+                    prev = self._timed_out_req_targets.get(req_id, 0)
+                    self._timed_out_req_targets[req_id] = max(prev, target_end)
+                    if tx.published_end > tx.start_len:
+                        self._rematch_needed = True
+                    self._release_waiter_from_tx(tx, req_id)
+                    expired.append(req_id)
+            return expired
+
     def is_req_waiting_restore(self, req_id: int, now: float) -> bool:
         with self._op_lock:
             if self._closed:
@@ -1411,23 +1433,47 @@ class HostPrefixL2Manager:
             max_probes = 32
             count = len(ready_reqs)
             max_total_scan = min(count, 512)
-            # Split probe budget: inspect front-of-queue requests first (avoiding GPU recompute
-            # on immediate next-to-run hits) and reserve the rest for a rotating scan so repeated
-            # misses at the head never starve eligible deeper requests.
-            offset = self._restore_scan_offset % count
+            # Split probe budget cleanly:
+            # 1) Head pass probes up to max_probes//2 eligible requests at the front of ready_reqs
+            #    so immediate next-to-run hits start L2 restore before GPU recompute steals them.
+            # 2) Rotating pass starts at _restore_scan_offset and advances the cursor ONLY across
+            #    rotating indices actually examined before stopping on max_probes, ensuring tail
+            #    requests in large queues (e.g. >32 eligible misses at head) are always reached.
             head_limit = min(count, max_probes // 2)
-            scan_order: List[int] = list(range(head_limit))
-            seen_indices = set(scan_order)
-            last_idx = offset
-            for step in range(max_total_scan):
-                idx = (offset + step) % count
-                last_idx = (idx + 1) % count
-                if idx not in seen_indices:
-                    scan_order.append(idx)
-                    seen_indices.add(idx)
-                if len(scan_order) >= max_total_scan:
+            head_probe_budget = max_probes // 2
+            head_scanned: Set[int] = set()
+            for idx in range(head_limit):
+                head_scanned.add(idx)
+                req = ready_reqs[idx]
+                if req.shm_req.input_len < min_tokens:
+                    continue
+                if req.req_id in self._waiting_req_ids:
+                    continue
+                if not self._is_restore_eligible(req, leased_req_indices):
+                    continue
+                allow_launch = (
+                    started < self.config.max_restores_per_step and len(self._inflight_restores) < self.store.ring_slots
+                )
+                if not allow_launch and not self._inflight_restores:
                     break
-            for idx in scan_order:
+                probes += 1
+                if self._try_start_restore_for_req(req, g_infer_context, allow_launch):
+                    started += 1
+                if probes >= head_probe_budget:
+                    break
+
+            offset = self._restore_scan_offset % count
+            last_rot_idx = offset
+            rot_scan_limit = max(0, max_total_scan - len(head_scanned))
+            rot_scanned = 0
+            for step in range(count):
+                if probes >= max_probes or rot_scanned >= rot_scan_limit:
+                    break
+                idx = (offset + step) % count
+                last_rot_idx = (idx + 1) % count
+                if idx in head_scanned:
+                    continue
+                rot_scanned += 1
                 req = ready_reqs[idx]
                 # Fast length gate BEFORE any hash materialization, locks, or tree walks.
                 if req.shm_req.input_len < min_tokens:
@@ -1444,9 +1490,7 @@ class HostPrefixL2Manager:
                 probes += 1
                 if self._try_start_restore_for_req(req, g_infer_context, allow_launch):
                     started += 1
-                if probes >= max_probes:
-                    break
-            self._restore_scan_offset = last_idx
+            self._restore_scan_offset = last_rot_idx
             # Kick pipeline stages immediately so CPU copy starts without waiting another step.
             if started > 0:
                 self._advance_restore_pipelines()
@@ -1873,6 +1917,7 @@ class HostPrefixL2Manager:
                         if page.ring_slot is not None:
                             self.store.release_ring_slot(page.ring_slot)
                             page.ring_slot = None
+                        page.done_event = page.h2d_event
                         page.h2d_event = None
                         page.stage = "done"
 
@@ -1891,7 +1936,7 @@ class HostPrefixL2Manager:
                     failed = True
 
             if failed:
-                if published_any:
+                if published_any or tx.published_end > tx.start_len:
                     g_infer_context.radix_cache_insert_epoch = (
                         getattr(g_infer_context, "radix_cache_insert_epoch", 0) + 1
                     )
@@ -2035,13 +2080,22 @@ class HostPrefixL2Manager:
         if cur_node.node_prefix_total_len != tx.published_end:
             return 0, False, True
 
-        # Fence BOTH current_stream and overlap_stream on h2d_stream before radix publishes GPU mems.
+        # Fence BOTH current_stream and overlap_stream on only the completed pages' H2D events
+        # (avoiding stalling compute behind later queued H2D pages on _h2d_stream); fall back to
+        # wait_stream if any ready page lacked a recorded event.
         if self.use_cuda and self._h2d_stream is not None:
             cur_stream = torch.cuda.current_stream()
-            cur_stream.wait_stream(self._h2d_stream)
             overlap_stream = g_infer_context.get_overlap_stream()
-            if overlap_stream is not None and overlap_stream != cur_stream:
-                overlap_stream.wait_stream(self._h2d_stream)
+            ready_events = [tx.pages[i].done_event for i in range(tx.published_count, end_idx)]
+            if all(ev is not None for ev in ready_events):
+                for ev in ready_events:
+                    cur_stream.wait_event(ev)
+                    if overlap_stream is not None and overlap_stream != cur_stream:
+                        overlap_stream.wait_event(ev)
+            else:
+                cur_stream.wait_stream(self._h2d_stream)
+                if overlap_stream is not None and overlap_stream != cur_stream:
+                    overlap_stream.wait_stream(self._h2d_stream)
 
         added_tokens = 0
         published_any = False
@@ -2060,14 +2114,20 @@ class HostPrefixL2Manager:
                     page_hash=page.key[0],
                     big_page_buffer_idx=page_slot,
                 )
-                # Explicit per-page ownership transfer: detach immediately once settled in tree or dup-freed.
-                page.kv_mems_cpu = None
-                page.big_page_slot = -1
+                # Explicit per-page ownership transfer: for duplicate pages, clear each handle ONLY
+                # after its corresponding free() succeeds so a mid-free exception never leaks capacity.
                 if is_dup:
-                    self.att_state_manager.full_att_allocator.free(page_mems)
-                    self.att_state_manager.bounded_att_big_page_allocator.free([page_slot])
+                    if page_mems is not None:
+                        self.att_state_manager.full_att_allocator.free(page_mems)
+                        page.kv_mems_cpu = None
+                    if page_slot >= 0:
+                        self.att_state_manager.bounded_att_big_page_allocator.free([page_slot])
+                        page.big_page_slot = -1
                 else:
+                    page.kv_mems_cpu = None
+                    page.big_page_slot = -1
                     added_tokens += self.big_page_tokens
+                page.done_event = None
                 # Pin the new canonical child BEFORE releasing the previous transaction anchor pin.
                 self.radix_cache.add_node_ref_counter(child_node)
                 if tx.ancestor_node is not None:

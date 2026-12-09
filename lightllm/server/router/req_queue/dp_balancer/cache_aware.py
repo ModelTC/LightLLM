@@ -266,11 +266,14 @@ class DpCacheAwareBalancer(DpBalancer):
         if config is None:
             use_uncached_cost = _read_bool_env(DP_CACHE_AWARE_UNCACHED_COST_ENV, False)
             default_min_matched = 4096 if use_uncached_cost else 0
+            max_cache_entries = _read_nonneg_int_env((DP_CACHE_AWARE_MAX_ENTRIES_ENV,), 1_000_000)
+            evict_entries = min(10_000, max(1, max_cache_entries // 10))
             config = DpCacheAwareConfig(
                 cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, 0.5),
                 balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, 1.8),
                 block_size=_read_pos_int_env(DP_CACHE_AWARE_BLOCK_SIZE_ENV, 256),
-                max_cache_entries=_read_nonneg_int_env((DP_CACHE_AWARE_MAX_ENTRIES_ENV,), 1_000_000),
+                max_cache_entries=max_cache_entries,
+                evict_entries=evict_entries,
                 use_uncached_cost=use_uncached_cost,
                 min_matched_tokens=_read_nonneg_int_env(
                     (DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV, CACHE_AWARE_MIN_MATCHED_TOKENS_ENV),

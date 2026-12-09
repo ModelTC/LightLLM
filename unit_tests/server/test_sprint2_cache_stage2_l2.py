@@ -4488,3 +4488,227 @@ def test_l2_transient_pin_cap_defers_instead_of_permanent_drop():
         assert h.l2.store.contains_key((rec2.hashes[2 * h.big_page_num - 1], 2 * h.big_page_tokens))
     finally:
         h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_rotating_scan_reaches_tail_with_64_reqs_and_multipoll_failure_sets_rematch(monkeypatch):
+    """Verifier findings #2 & #4: 64-req rotating cursor reaches tail index 63; multi-poll partial failure triggers rematch."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=16,
+        ring_slots=2,
+        max_pages_per_restore=4,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=512 * 16,
+        spill_headroom_tokens=512,
+        restore_headroom_tokens=512,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+    )
+    h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
+    try:
+        rec = _insert_filled_pages(h, num_big_pages=4, seed=9501, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+
+        # Build 64 eligible requests: indices 0..62 miss L2, index 63 hits L2!
+        reqs = []
+        for idx in range(63):
+            miss_hashes = _make_hashes(seed=9600 + idx, num_small_pages=4 * h.big_page_num)
+            reqs.append(
+                _FakeReq(
+                    req_id=9600 + idx,
+                    token_ids=list(range(4 * h.big_page_tokens + 1)),
+                    block_hashs=miss_hashes,
+                    hash_page_size=h.hash_page_size,
+                    big_page_num=h.big_page_num,
+                    radix_cache=h.radix,
+                )
+            )
+        hit_req = _FakeReq(
+            req_id=9663,
+            token_ids=rec.token_ids + [1],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        reqs.append(hit_req)
+        h.ctx.requests_mapping = {r.req_id: r for r in reqs}
+
+        # Within at most 4 calls (16 rotating probes/call across 48 tail entries), index 63 MUST be probed and started.
+        started_total = 0
+        for _ in range(4):
+            started_total += h.l2.maybe_start_restores(reqs, h.ctx)
+            if started_total > 0:
+                break
+        assert started_total == 1
+        assert h.l2.is_req_waiting_restore_readonly(hit_req.req_id)
+
+        # Finding #4: wait for wave 1 (pages 0..1) to publish, then inject failure on wave 2 (page 2) on a later poll.
+        tx = h.l2._inflight_restores[0]
+        deadline = time.monotonic() + 5.0
+        while tx.published_count < 2 and time.monotonic() < deadline:
+            h.l2.poll_transfers(h.ctx)
+            time.sleep(0.001)
+        assert tx.published_count == 2
+        epoch_before_fail = h.ctx.radix_cache_insert_epoch
+        h.l2.consume_rematch_needed()  # Clear any prior flag
+
+        orig_insert = h.radix.insert_single_big_page_child
+
+        def _fail_next_wave(*args, **kwargs):
+            raise RuntimeError("injected wave-2 failure on later poll")
+
+        monkeypatch.setattr(h.radix, "insert_single_big_page_child", _fail_next_wave)
+        _poll_until_idle(h.l2, h.ctx)
+        monkeypatch.setattr(h.radix, "insert_single_big_page_child", orig_insert)
+
+        # Even though wave 2 published 0 pages on the failing poll, wave 1's published prefix MUST bump epoch & rematch!
+        assert h.ctx.radix_cache_insert_epoch > epoch_before_fail
+        assert h.l2.consume_rematch_needed() is True
+        assert h.radix.get_tree_total_tokens_num() == 2 * h.big_page_tokens
+        assert h.radix.get_refed_tokens_num() == 0
+        assert h.l2.store.free_ring_slot_count == 2
+        assert all(m.pin_count == 0 for m in h.l2.store._slots)
+        h.radix.clear_tree_nodes()
+        assert h.att_mgr.full_att_allocator.can_use_mem_size == 8192
+        assert h.att_mgr.bounded_att_big_page_allocator.free_count == 16
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_pre_loop_timeout_rematch_updates_budget_and_encoder_only_prefill(monkeypatch):
+    """Verifier finding #1: timed-out L2 waiter is rematched BEFORE can_alloc_token_num snapshot and encoder_only_prefill."""
+    import lightllm.server.router.model_infer.mode_backend.base_backend as bb_mod
+
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=16,
+        ring_slots=2,
+        max_pages_per_restore=4,
+        max_restore_wait_s=0.05,
+        max_spill_pin_tokens=512 * 16,
+        spill_headroom_tokens=512,
+        restore_headroom_tokens=512,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+    )
+    h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
+    try:
+        rec = _insert_filled_pages(h, num_big_pages=4, seed=9701, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+
+        # Request length = 2*512 + 256 (1280) with chunk=512:
+        # - Before rematch (cur_kv_len=0): chunked_end=512 < 1280 -> non-final (allowed by encoder_only_prefill=True).
+        # - After progressive wave-1 rematch (cur_kv_len=1024): chunked_end=1280 >= 1280 -> FINAL (must be skipped by encoder_only_prefill=True!).
+        req = _FakeReq(
+            req_id=9701,
+            token_ids=rec.token_ids[: 2 * h.big_page_tokens] + list(range(256)),
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        req.get_chuncked_input_token_len = lambda: min(req.shm_req.input_len, req.cur_kv_len + 512)
+        h.ctx.requests_mapping = {req.req_id: req}
+
+        ctx = h.ctx
+        ctx.probe_hybrid_prefix_len = InferenceContext.probe_hybrid_prefix_len.__get__(ctx, InferenceContext)
+        ctx.release_unstarted_prefix_cache = InferenceContext.release_unstarted_prefix_cache.__get__(
+            ctx, InferenceContext
+        )
+        ctx._free_req_mem_without_radix_insert = InferenceContext._free_req_mem_without_radix_insert.__get__(
+            ctx, InferenceContext
+        )
+        ctx.try_rematch_unstarted_req = InferenceContext.try_rematch_unstarted_req.__get__(ctx, InferenceContext)
+        ctx.cache_placement_controller = SimpleNamespace(set_req_cache_way=lambda reqs: None)
+        ctx.filter_reqs = lambda finished_reqs: None
+        ctx.pause_reqs = lambda pause_reqs, is_master_in_dp: None
+        ctx.recover_paused_reqs = lambda paused_reqs, is_master_in_dp: None
+        monkeypatch.setattr(bb_mod, "g_infer_context", ctx)
+
+        # Manually start restore of 4 pages via a longer leader and join req with 4-page target, OR start on req with 4 pages:
+        req_long = _FakeReq(
+            req_id=9702,
+            token_ids=rec.token_ids + [9],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        # Give req a 3-big-page length (1536+256=1792 -> 3 big pages probe) so wave 1 (2 pages=1024) is partial!
+        req.shm_req.input_len = 2 * h.big_page_tokens + 256
+        req_long.shm_req.input_len = 4 * h.big_page_tokens + 1
+        h.ctx.requests_mapping = {req.req_id: req, req_long.req_id: req_long}
+        assert h.l2.maybe_start_restores([req_long], h.ctx) == 1
+        tx = h.l2._inflight_restores[0]
+        # Attach req as waiter targeting 3 pages (1536) so wave 1 (1024) doesn't satisfy it yet, then let it time out!
+        now0 = time.monotonic()
+        tx.waiter_req_ids.add(req.req_id)
+        tx.waiter_started_at[req.req_id] = now0 - 1.0  # Already past max_restore_wait_s=0.05!
+        tx.waiter_target_end[req.req_id] = 3 * h.big_page_tokens
+        h.l2._waiting_req_ids[req.req_id] = tx
+
+        # Publish wave 1 (pages 0..1 = 1024 tokens) into radix_cache while keeping tx alive.
+        deadline = time.monotonic() + 5.0
+        while tx.published_count < 2 and time.monotonic() < deadline:
+            h.l2.poll_transfers(h.ctx)
+            time.sleep(0.001)
+        assert tx.published_count >= 2
+
+        backend = object.__new__(ModeBackend)
+        backend.args = SimpleNamespace(
+            run_mode="prefill",
+            enable_cpu_cache=False,
+            page_size=128,
+            chunked_prefill_size=512,
+            batch_max_tokens=8192,
+            linear_att_hash_page_size=h.hash_page_size,
+            linear_att_page_block_num=h.big_page_num,
+            enable_prefill_decode_mixed=False,
+        )
+        backend.is_master_in_dp = True
+        backend.support_overlap = False
+        backend.disable_chunked_prefill = False
+        backend.enable_prefill_decode_mixed = False
+        backend.batch_max_tokens = 8192
+        backend.enable_prefill_inflight_coalesce = False
+        backend.enable_prefill_progressive_radix_publish = False
+        backend.prefill_timelog = None
+        backend.host_prefix_l2 = h.l2
+        backend.radix_cache = h.radix
+        backend._enable_radix_tree_timer_merge = False
+        backend._radix_tree_merge_counter = 0
+        backend._radix_tree_merge_update_delta = 100
+        backend.prefill_queue_strategy = SimpleNamespace(
+            use_adaptive_chunk_budget=False,
+            reorder=lambda rs, **kw: list(rs),
+        )
+        backend._report_prefill_first_last_chunk = lambda req_obj: None
+        backend._copy_req_token_indexes_to_gpu = lambda rs: None
+        backend._sync_tp_monotonic_now = lambda: time.monotonic()
+
+        # Run _get_classed_reqs with encoder_only_prefill=True:
+        # Pre-loop expiry MUST rematch req to cur_kv_len=1024 BEFORE encoder_only_prefill check,
+        # so req (now final chunk: 1024+512 >= 1280) is skipped rather than admitted into an encoder-only step!
+        prefill_reqs, _, _ = backend._get_classed_reqs(req_ids=[req.req_id], no_decode=True, encoder_only_prefill=True)
+        assert req.cur_kv_len == 2 * h.big_page_tokens
+        assert prefill_reqs == []
+
+        if req.shared_kv_node is not None:
+            h.radix.dec_node_ref_counter(req.shared_kv_node)
+            req.shared_kv_node = None
+        h.l2.is_req_waiting_restore(req_long.req_id, time.monotonic() + 10.0)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+        assert h.att_mgr.full_att_allocator.can_use_mem_size == 8192
+        assert h.att_mgr.bounded_att_big_page_allocator.free_count == 16
+    finally:
+        h.l2.close()

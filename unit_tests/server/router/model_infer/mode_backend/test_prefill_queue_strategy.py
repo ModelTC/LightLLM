@@ -501,22 +501,27 @@ def test_cache_srpt_ordering_warm_tiebreak_and_progress_charged_promotion(monkey
     cold_monster.arrival_monotonic_time = 90.0
     ordered = policy.reorder_prefill(reqs, now_s=100.0)
     assert ordered == [high_prio, warm_tiny, warm_same_unc, cold_short, cold_monster]
+    assert policy._last_promoted_req_id is None
 
     # At t=155s (cold_monster wait=65s >= 60s, others wait=55s < 60s), cold_monster is promoted to front of normal reqs.
     ordered_overdue = policy.reorder_prefill(reqs, now_s=155.0)
     assert ordered_overdue[:2] == [high_prio, cold_monster]
+    assert policy._last_promoted_req_id == cold_monster.req_id
 
     # If cold_monster was NOT scheduled yet (cur_kv_len unchanged), cooldown is NOT charged and it stays promoted.
     ordered_still_pending = policy.reorder_prefill(reqs, now_s=156.0)
     assert ordered_still_pending[:2] == [high_prio, cold_monster]
+    assert policy._last_promoted_req_id == cold_monster.req_id
 
     # Once cold_monster advances cur_kv_len, cooldown (2 * 8192 = 16384 tokens) is charged and warm_tiny runs next!
     cold_monster.cur_kv_len = 8192
     backend.processed_prefill_tokens = 8192
     ordered_after_progress = policy.reorder_prefill(reqs, now_s=157.0)
     assert ordered_after_progress[:2] == [high_prio, warm_tiny]
+    assert policy._last_promoted_req_id is None
 
     # After advancing past cooldown, overdue promotion activates again.
     backend.processed_prefill_tokens = 8192 + 16384
     ordered_next_window = policy.reorder_prefill(reqs, now_s=158.0)
     assert ordered_next_window[:2] == [high_prio, cold_monster]
+    assert policy._last_promoted_req_id == cold_monster.req_id
