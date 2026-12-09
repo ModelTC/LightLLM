@@ -25,6 +25,7 @@ PrefixHash = Tuple[int, int]
 
 DP_CACHE_AWARE_UNCACHED_COST_ENV = "LIGHTLLM_DP_CACHE_AWARE_UNCACHED_COST"
 DP_CACHE_AWARE_REL_THRESHOLD_ENV = "LIGHTLLM_DP_CACHE_AWARE_REL_THRESHOLD"
+DP_CACHE_AWARE_ABS_THRESHOLD_ENV = "LIGHTLLM_DP_CACHE_AWARE_ABS_THRESHOLD"
 DP_CACHE_AWARE_CACHE_THRESHOLD_ENV = "LIGHTLLM_DP_CACHE_AWARE_CACHE_THRESHOLD"
 DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV = "LIGHTLLM_DP_CACHE_AWARE_MIN_MATCHED_TOKENS"
 CACHE_AWARE_MIN_MATCHED_TOKENS_ENV = "LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS"
@@ -122,6 +123,11 @@ def _min_qualifying_tokens(prompt_tokens: int, cache_threshold: float, min_match
 class DpCacheAwareConfig:
     cache_threshold: float = 0.5
     balance_rel_threshold: float = 1.8
+    # Additive token-load difference floor (prefill mode only; ignored in decode request-count mode):
+    # a warm DP owner is only overridden when BOTH relative load exceeds balance_rel_threshold
+    # AND (cache_proj - least_proj) > balance_abs_threshold. In legacy mode (use_uncached_cost=False),
+    # idle-rank-first precedence still runs before the busy-cluster overload check.
+    balance_abs_threshold: int = 0
     # DeepSeek-V4 prompt-cache entries are reusable only at 256-token boundaries.
     block_size: int = 256
     max_cache_entries: int = 1_000_000
@@ -271,6 +277,7 @@ class DpCacheAwareBalancer(DpBalancer):
             config = DpCacheAwareConfig(
                 cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, 0.5),
                 balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, 1.8),
+                balance_abs_threshold=_read_nonneg_int_env((DP_CACHE_AWARE_ABS_THRESHOLD_ENV,), 0),
                 block_size=_read_pos_int_env(DP_CACHE_AWARE_BLOCK_SIZE_ENV, 256),
                 max_cache_entries=max_cache_entries,
                 evict_entries=evict_entries,
@@ -363,9 +370,16 @@ class DpCacheAwareBalancer(DpBalancer):
                         dp_to_matched_tokens[dp] = tok
 
                 if dp_to_matched_tokens:
+                    # Match PD Master PromptCacheTree's >=95% max-match owner filter so shallow
+                    # shared-system-prompt ranks cannot bypass balance_rel_threshold and hijack
+                    # deep multi-turn HBM/Host-L2 prefix owners.
+                    max_matched = max(dp_to_matched_tokens.values())
+                    min_near_longest = max_matched * 0.95
                     best_rank = None
                     tied_candidates: List[Tuple[int, int, float]] = []
                     for dp, tok in dp_to_matched_tokens.items():
+                        if tok < min_near_longest:
+                            continue
                         rate = tok / first_req.input_len
                         dp_rel = _effective_balance_rel_threshold(
                             rate, self.config.cache_threshold, self.config.balance_rel_threshold
@@ -391,6 +405,13 @@ class DpCacheAwareBalancer(DpBalancer):
                 else group_load
             )
 
+            def _pick_fallback_dp(candidates: List[int]) -> int:
+                if dp_to_matched_tokens and len(candidates) > 1:
+                    best_fb_tok = max(dp_to_matched_tokens.get(dp, 0) for dp in candidates)
+                    if best_fb_tok > 0:
+                        candidates = [dp for dp in candidates if dp_to_matched_tokens.get(dp, 0) == best_fb_tok]
+                return random.choice(candidates)
+
             idle_dp_indexes = [dp for dp in dp_indexes if total_load_per_dp[dp] == 0]
             if use_uncached_cost:
                 if cache_dp_index is not None and cache_dp_index in idle_dp_indexes:
@@ -404,14 +425,23 @@ class DpCacheAwareBalancer(DpBalancer):
                         selected_dp_index = random.choice(least_loaded_dp_indexes)
                 else:
                     if idle_dp_indexes:
-                        least_loaded_dp_index = random.choice(idle_dp_indexes)
+                        least_loaded_dp_index = _pick_fallback_dp(idle_dp_indexes)
                     else:
                         min_load = min(total_load_per_dp[dp] for dp in dp_indexes)
                         least_loaded_dp_indexes = [dp for dp in dp_indexes if total_load_per_dp[dp] == min_load]
-                        least_loaded_dp_index = random.choice(least_loaded_dp_indexes)
+                        least_loaded_dp_index = _pick_fallback_dp(least_loaded_dp_indexes)
                     cache_projected_load = total_load_per_dp[cache_dp_index] + cache_group_load
-                    least_projected_load = total_load_per_dp[least_loaded_dp_index] + group_load
-                    if cache_projected_load > least_projected_load * eff_rel_threshold:
+                    fallback_matched = dp_to_matched_tokens.get(least_loaded_dp_index, 0)
+                    fallback_group_load = (
+                        sum(max(1, req.input_len - min(req.input_len, fallback_matched)) for req in req_group)
+                        if fallback_matched > 0
+                        else group_load
+                    )
+                    least_projected_load = total_load_per_dp[least_loaded_dp_index] + fallback_group_load
+                    abs_threshold = self.config.balance_abs_threshold if prefill else 0
+                    if cache_projected_load > least_projected_load * eff_rel_threshold and (
+                        abs_threshold <= 0 or (cache_projected_load - least_projected_load) > abs_threshold
+                    ):
                         selected_dp_index = least_loaded_dp_index
                     else:
                         selected_dp_index = cache_dp_index
@@ -419,17 +449,20 @@ class DpCacheAwareBalancer(DpBalancer):
                 if cache_dp_index in idle_dp_indexes:
                     selected_dp_index = cache_dp_index
                 else:
-                    selected_dp_index = random.choice(idle_dp_indexes)
+                    selected_dp_index = _pick_fallback_dp(idle_dp_indexes)
             else:
                 min_load = min(total_load_per_dp[dp] for dp in dp_indexes)
                 least_loaded_dp_indexes = [dp for dp in dp_indexes if total_load_per_dp[dp] == min_load]
-                least_loaded_dp_index = random.choice(least_loaded_dp_indexes)
+                least_loaded_dp_index = _pick_fallback_dp(least_loaded_dp_indexes)
                 if cache_dp_index is None:
                     selected_dp_index = least_loaded_dp_index
                 else:
                     cache_projected_load = total_load_per_dp[cache_dp_index] + group_load
                     least_projected_load = total_load_per_dp[least_loaded_dp_index] + group_load
-                    if cache_projected_load > least_projected_load * eff_rel_threshold:
+                    abs_threshold = self.config.balance_abs_threshold if prefill else 0
+                    if cache_projected_load > least_projected_load * eff_rel_threshold and (
+                        abs_threshold <= 0 or (cache_projected_load - least_projected_load) > abs_threshold
+                    ):
                         selected_dp_index = least_loaded_dp_index
                     else:
                         selected_dp_index = cache_dp_index

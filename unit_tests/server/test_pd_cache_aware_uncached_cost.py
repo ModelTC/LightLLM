@@ -212,6 +212,48 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_cache_aware_config_from_env()
 
+    def test_pd_cache_aware_abs_threshold_protects_short_warm_hit_on_busy_8dp_node(self):
+        cfg = CacheAwareConfig(
+            cache_threshold=0.05,
+            balance_rel_threshold=2.5,
+            balance_abs_threshold=800_000,
+            uncached_cost_routing=True,
+        )
+        policy = CacheAwarePolicy(_LocalTreeAdapter(cfg), cfg)
+        prefix = "a" * 18_000
+        prompt = prefix + ("b" * 2_000)
+        warm = _worker("10.0.0.1:8000", chars=600_000, reqs=2)
+        idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
+        asyncio.run(
+            policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride)
+        )
+
+        # 602K > 20K * 2.5 = 50K, but excess (582K) <= abs_threshold (800K) -> stays on warm 8-DP node!
+        sel, extra = asyncio.run(policy.select_worker([warm, idle], prompt))
+        self.assertIs(sel, warm)
+        self.assertGreater(extra.estimated_cache_hit_rate, 0.85)
+
+        # Once warm node exceeds BOTH rel AND abs (1,002K - 20K = 982K > 800K), spills to idle.
+        warm_heavy = _worker("10.0.0.1:8000", chars=1_000_000, reqs=5)
+        sel2, extra2 = asyncio.run(policy.select_worker([warm_heavy, idle], prompt))
+        self.assertIs(sel2, idle)
+        self.assertEqual(extra2.estimated_cache_hit_rate, 0.0)
+
+        with patch.dict(
+            os.environ,
+            {
+                "LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST": "1",
+                "LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD": "1000000",
+            },
+            clear=False,
+        ):
+            cfg_env = build_cache_aware_config_from_env()
+        self.assertEqual(cfg_env.balance_abs_threshold, 1_000_000)
+
+        with patch.dict(os.environ, {"LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD": "-1"}, clear=False):
+            with self.assertRaises(ValueError):
+                build_cache_aware_config_from_env()
+
 
 if __name__ == "__main__":
     unittest.main()

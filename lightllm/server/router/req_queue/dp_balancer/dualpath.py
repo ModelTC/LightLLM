@@ -22,6 +22,7 @@ from lightllm.server.router.req_queue.base_queue import BaseQueue
 from .base import DpBalancer
 from .cache_aware import (
     CACHE_AWARE_MIN_MATCHED_TOKENS_ENV,
+    DP_CACHE_AWARE_ABS_THRESHOLD_ENV,
     DP_CACHE_AWARE_BLOCK_SIZE_ENV,
     DP_CACHE_AWARE_CACHE_THRESHOLD_ENV,
     DP_CACHE_AWARE_MAX_ENTRIES_ENV,
@@ -172,6 +173,7 @@ class DpTieredCacheAwareConfig(DpCacheAwareConfig):
         return cls(
             cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, defaults.cache_threshold),
             balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, defaults.balance_rel_threshold),
+            balance_abs_threshold=_read_nonneg_int_env((DP_CACHE_AWARE_ABS_THRESHOLD_ENV,), defaults.balance_abs_threshold),
             block_size=_read_pos_int_env(DP_CACHE_AWARE_BLOCK_SIZE_ENV, defaults.block_size),
             max_cache_entries=max_cache_entries,
             evict_entries=evict_entries,
@@ -311,6 +313,36 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                         dp_to_matched_tokens[dp] = tok
 
             has_cache_hit = bool(dp_to_matched_tokens)
+            max_matched = max(dp_to_matched_tokens.values()) if dp_to_matched_tokens else 0
+            min_near_longest = max_matched * 0.95
+            abs_threshold = cfg.balance_abs_threshold
+            min_non_owner_proj = (
+                min(
+                    (
+                        float(total_load_per_dp[dp])
+                        + (
+                            float(
+                                max(
+                                    1,
+                                    int(
+                                        round(
+                                            group_load
+                                            * max(cfg.cache_min_load_floor, 1.0 - dp_to_matched_tokens[dp] / prompt_tokens)
+                                        )
+                                    ),
+                                )
+                            )
+                            if dp in dp_to_matched_tokens
+                            else float(group_load)
+                        )
+                        for dp in dp_indexes
+                        if dp_to_matched_tokens.get(dp, 0) < min_near_longest
+                    ),
+                    default=0.0,
+                )
+                if (has_cache_hit and abs_threshold > 0)
+                else 0.0
+            )
 
             non_reserved_saturated = all(
                 next_step_runnable_per_dp[dp] >= chunk_budget
@@ -366,7 +398,9 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                     ):
                         projected = projected * cfg.short_lane_protect_mult + cfg.short_lane_protect_bias_tokens
 
-                if is_cache_hit:
+                is_near_longest_owner = is_cache_hit and dp_matched >= min_near_longest
+                raw_projected = projected
+                if is_near_longest_owner:
                     projected /= max(1.0, dp_eff_rel)
 
                 # For cold arrivals only, prefer filling under-filled/idle ranks on the next
@@ -382,7 +416,17 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                     else:
                         step_fill = next_step_runnable_per_dp[dp]
                 else:
-                    step_fill = 0
+                    # When balance_abs_threshold > 0, protect near-longest warm owners whose
+                    # raw projected load excess over the lightest alternative is <= abs_threshold.
+                    step_fill = (
+                        -1
+                        if (
+                            abs_threshold > 0
+                            and is_near_longest_owner
+                            and (raw_projected - min_non_owner_proj) <= abs_threshold
+                        )
+                        else 0
+                    )
 
                 score = (step_fill, projected, req_count_per_dp[dp])
                 if best_score is None or score < best_score:

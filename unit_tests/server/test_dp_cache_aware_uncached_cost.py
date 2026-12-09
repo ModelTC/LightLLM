@@ -11,6 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 from lightllm.server.router.req_queue.dp_balancer.cache_aware import (
+    DP_CACHE_AWARE_ABS_THRESHOLD_ENV,
     DP_CACHE_AWARE_CACHE_THRESHOLD_ENV,
     DP_CACHE_AWARE_REL_THRESHOLD_ENV,
     DP_CACHE_AWARE_UNCACHED_COST_ENV,
@@ -56,6 +57,7 @@ class TestDpCacheAwareUncachedCost(unittest.TestCase):
             for k in (
                 DP_CACHE_AWARE_UNCACHED_COST_ENV,
                 DP_CACHE_AWARE_REL_THRESHOLD_ENV,
+                DP_CACHE_AWARE_ABS_THRESHOLD_ENV,
                 DP_CACHE_AWARE_CACHE_THRESHOLD_ENV,
             )
         }
@@ -259,6 +261,196 @@ class TestDpCacheAwareUncachedCost(unittest.TestCase):
             disabled_req2.sample_params.disable_prompt_cache = True
             tbal.assign_reqs_to_dp(None, [[disabled_req2]])
             self.assertEqual(len(tbal.prefix_cache), 0)
+
+    def test_shallow_system_prompt_owner_cannot_hijack_deep_multiturn_owner(self):
+        """A DP rank holding only a shallow shared system prompt must not bypass rel_threshold=8.0."""
+        from lightllm.server.router.req_queue.dp_balancer.dualpath import (
+            DpTieredCacheAwareBalancer,
+            DpTieredCacheAwareConfig,
+        )
+
+        # Shared 10K system prompt on DP5 vs 150K multi-turn session history on DP3 (156K prompt).
+        sys_prompt = np.arange(1, 10_241, dtype=np.int64)  # 10,240 tokens -> 9,728 (19*512)
+        full_turn4 = np.concatenate([sys_prompt, np.arange(200_000, 340_000, dtype=np.int64)])  # 150,240
+        turn5 = np.concatenate([full_turn4, np.arange(500_000, 506_000, dtype=np.int64)])  # 156,240
+
+        # 1) DpCacheAwareBalancer: DP3 has 150K queued (well below 156K * 8.0 = 1.25M), DP5 is idle.
+        queues = [_FakeQueue() for _ in range(8)]
+        cfg = DpCacheAwareConfig(
+            cache_threshold=0.05,
+            balance_rel_threshold=8.0,
+            block_size=512,
+            use_uncached_cost=True,
+            min_matched_tokens=4096,
+        )
+        bal = DpCacheAwareBalancer(8, queues, run_mode="prefill", config=cfg)
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(full_turn4), dp_index=3)
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(sys_prompt), dp_index=5)
+        queues[3].extend([_FakeReq(np.arange(700_000, 850_000, dtype=np.int64))])  # 150K load on DP3
+
+        req = _FakeReq(turn5)
+        bal.assign_reqs_to_dp(None, [[req]])
+        self.assertEqual(req.sample_params.suggested_dp_index, 3)
+
+        # 2) When DP3 IS genuinely overloaded (> 8.0x), fallback prefers shallow owner DP5 over cold idle ranks!
+        queues[3].extend([_FakeReq(np.arange(1_000_000, 2_500_000, dtype=np.int64))])  # +1.5M -> 1.65M load
+        req_overflow = _FakeReq(turn5)
+        bal.assign_reqs_to_dp(None, [[req_overflow]])
+        self.assertEqual(req_overflow.sample_params.suggested_dp_index, 5)
+        self.assertLess(req_overflow._dp_cache_aware_est_uncached, len(turn5))
+
+        # 3) DpTieredCacheAwareBalancer parity: DP3 keeps deep multi-turn hit over shallow idle DP5.
+        tqueues = [_FakeQueue() for _ in range(8)]
+        tcfg = DpTieredCacheAwareConfig(
+            cache_threshold=0.05,
+            balance_rel_threshold=8.0,
+            block_size=512,
+            min_matched_tokens=4096,
+        )
+        tbal = DpTieredCacheAwareBalancer(8, tqueues, run_mode="prefill", config=tcfg)
+        tbal.prefix_cache.insert(tbal.prefix_cache.hash_prefixes(full_turn4), dp_index=3)
+        tbal.prefix_cache.insert(tbal.prefix_cache.hash_prefixes(sys_prompt), dp_index=5)
+        tqueues[3].extend([_FakeReq(np.arange(700_000, 850_000, dtype=np.int64))])
+        treq = _FakeReq(turn5)
+        tbal.assign_reqs_to_dp(None, [[treq]])
+        self.assertEqual(treq.sample_params.suggested_dp_index, 3)
+
+    def test_dp_cache_aware_abs_threshold_protects_short_warm_hit_and_env_validation(self):
+        prefix = np.arange(1, 15_361, dtype=np.int64)
+        warm_16k = np.concatenate([prefix, np.arange(900_000, 901_024, dtype=np.int64)])  # 16,384 tokens
+
+        # Without abs_threshold: DP0 has 128K queued (1 long cold req), DP1 idle -> 129K > 16K*4=65K -> bounces.
+        q0 = [_FakeQueue() for _ in range(2)]
+        cfg0 = DpCacheAwareConfig(
+            cache_threshold=0.05, balance_rel_threshold=4.0, balance_abs_threshold=0, block_size=512, use_uncached_cost=True
+        )
+        bal0 = DpCacheAwareBalancer(2, q0, run_mode="prefill", config=cfg0)
+        bal0.prefix_cache.insert(bal0.prefix_cache.hash_prefixes(prefix), dp_index=0)
+        q0[0].extend([_FakeReq(np.arange(500_000, 628_000, dtype=np.int64))])
+        r0 = _FakeReq(warm_16k)
+        bal0.assign_reqs_to_dp(None, [[r0]])
+        self.assertEqual(r0.sample_params.suggested_dp_index, 1)
+
+        # With abs_threshold=200_000: 129K - 16K = 113K <= 200K -> stays sticky on DP0!
+        q1 = [_FakeQueue() for _ in range(2)]
+        cfg1 = DpCacheAwareConfig(
+            cache_threshold=0.05,
+            balance_rel_threshold=4.0,
+            balance_abs_threshold=200_000,
+            block_size=512,
+            use_uncached_cost=True,
+        )
+        bal1 = DpCacheAwareBalancer(2, q1, run_mode="prefill", config=cfg1)
+        bal1.prefix_cache.insert(bal1.prefix_cache.hash_prefixes(prefix), dp_index=0)
+        q1[0].extend([_FakeReq(np.arange(500_000, 628_000, dtype=np.int64))])
+        r1 = _FakeReq(warm_16k)
+        bal1.assign_reqs_to_dp(None, [[r1]])
+        self.assertEqual(r1.sample_params.suggested_dp_index, 0)
+
+        # Once load exceeds BOTH rel AND abs (> 200K excess), spills to DP1.
+        q1[0].extend([_FakeReq(np.arange(628_000, 756_000, dtype=np.int64))])  # total ~257K (> 200K + 16K)
+        r2 = _FakeReq(warm_16k)
+        bal1.assign_reqs_to_dp(None, [[r2]])
+        self.assertEqual(r2.sample_params.suggested_dp_index, 1)
+
+        # Env parsing & negative validation.
+        with patch.dict(os.environ, {DP_CACHE_AWARE_ABS_THRESHOLD_ENV: "65536"}, clear=False):
+            bal_env = DpCacheAwareBalancer(2, [_FakeQueue(), _FakeQueue()], run_mode="prefill")
+            self.assertEqual(bal_env.config.balance_abs_threshold, 65536)
+        with patch.dict(os.environ, {DP_CACHE_AWARE_ABS_THRESHOLD_ENV: "-1"}, clear=False):
+            with self.assertRaises(ValueError):
+                DpCacheAwareBalancer(2, [_FakeQueue(), _FakeQueue()], run_mode="prefill")
+
+    def test_fallback_uncached_cost_pricing_and_abs_threshold_mode_scope(self):
+        from lightllm.server.router.req_queue.dp_balancer.dualpath import (
+            DpTieredCacheAwareBalancer,
+            DpTieredCacheAwareConfig,
+        )
+
+        # 1) Fallback uncached-cost pricing: 100K prompt, DP1 has 90K match + 50K load (proj=60K),
+        #    idle DP2 has 80K match (actual proj=20K), rel=2.0 -> 60K > 20K*2.0=40K -> spills to DP2!
+        p90 = np.arange(1, 90_113, dtype=np.int64)  # 90,112 tokens (176 * 512)
+        p80 = p90[:80_385]  # 79,872 tokens (156 * 512) -> < 95% of 90K so DP2 is fallback, not near-longest
+        prompt_100k = np.concatenate([p90, np.arange(500_000, 509_888, dtype=np.int64)])
+        q = [_FakeQueue() for _ in range(4)]
+        cfg = DpCacheAwareConfig(
+            cache_threshold=0.05,
+            balance_rel_threshold=2.0,
+            block_size=512,
+            use_uncached_cost=True,
+            min_matched_tokens=4096,
+        )
+        bal = DpCacheAwareBalancer(4, q, run_mode="prefill", config=cfg)
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(p90), dp_index=1)
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(p80), dp_index=2)
+        q[1].extend([_FakeReq(np.arange(700_000, 750_000, dtype=np.int64))])  # 50K load on DP1
+        req = _FakeReq(prompt_100k)
+        bal.assign_reqs_to_dp(None, [[req]])
+        self.assertEqual(req.sample_params.suggested_dp_index, 2)
+
+        # 2) Decode mode counts requests (not tokens) and must ignore token-valued balance_abs_threshold.
+        dq = [_FakeQueue() for _ in range(2)]
+        dcfg = DpCacheAwareConfig(
+            cache_threshold=0.5,
+            balance_rel_threshold=1.5,
+            balance_abs_threshold=65_536,
+            block_size=256,
+        )
+        dbal = DpCacheAwareBalancer(2, dq, run_mode="decode", config=dcfg)
+        dec_prefix = np.arange(1, 2_049, dtype=np.int64)
+        dbal.prefix_cache.insert(dbal.prefix_cache.hash_prefixes(dec_prefix), dp_index=0)
+        # DP0 has 5 reqs, DP1 has 1 req -> (5+1)=6 > (1+1)*1.5=3 -> must spill to DP1 despite abs_threshold=65536!
+        dq[0].extend([_FakeReq(np.arange(10_000 + i * 10, 10_010 + i * 10, dtype=np.int64)) for i in range(5)])
+        dq[1].extend([_FakeReq(np.arange(20_000, 20_010, dtype=np.int64))])
+        dreq = _FakeReq(dec_prefix)
+        dbal.assign_reqs_to_dp(None, [[dreq]])
+        self.assertEqual(dreq.sample_params.suggested_dp_index, 1)
+
+        # 3) DpTieredCacheAwareBalancer reads LIGHTLLM_DP_CACHE_AWARE_ABS_THRESHOLD and honors it.
+        with patch.dict(os.environ, {DP_CACHE_AWARE_ABS_THRESHOLD_ENV: "200000"}, clear=False):
+            tcfg_env = DpTieredCacheAwareConfig.from_env()
+            self.assertEqual(tcfg_env.balance_abs_threshold, 200_000)
+
+        short_pfx = np.arange(1, 15_361, dtype=np.int64)
+        warm_16k = np.concatenate([short_pfx, np.arange(900_000, 901_024, dtype=np.int64)])
+
+        # Without abs_threshold: DP2 has 80K load (1 long req -> 1.8x sla-short penalty -> 146K / 2.0 = 73K > 16K) -> bounces.
+        tq0 = [_FakeQueue() for _ in range(4)]
+        tcfg0 = DpTieredCacheAwareConfig(
+            cache_threshold=0.05,
+            balance_rel_threshold=2.0,
+            balance_abs_threshold=0,
+            block_size=512,
+            min_matched_tokens=4096,
+        )
+        tbal0 = DpTieredCacheAwareBalancer(4, tq0, run_mode="prefill", config=tcfg0)
+        tbal0.prefix_cache.insert(tbal0.prefix_cache.hash_prefixes(short_pfx), dp_index=2)
+        tq0[2].extend([_FakeReq(np.arange(500_000, 580_000, dtype=np.int64))])
+        treq0 = _FakeReq(warm_16k)
+        tbal0.assign_reqs_to_dp(None, [[treq0]])
+        self.assertNotEqual(treq0.sample_params.suggested_dp_index, 2)
+
+        # With abs_threshold=200_000: penalized excess (146K - 16K = 130K <= 200K) -> stays on DP2!
+        tq = [_FakeQueue() for _ in range(4)]
+        tcfg = DpTieredCacheAwareConfig(
+            cache_threshold=0.05,
+            balance_rel_threshold=2.0,
+            balance_abs_threshold=200_000,
+            block_size=512,
+            min_matched_tokens=4096,
+        )
+        tbal = DpTieredCacheAwareBalancer(4, tq, run_mode="prefill", config=tcfg)
+        tbal.prefix_cache.insert(tbal.prefix_cache.hash_prefixes(short_pfx), dp_index=2)
+        tq[2].extend([_FakeReq(np.arange(500_000, 580_000, dtype=np.int64))])
+        treq = _FakeReq(warm_16k)
+        tbal.assign_reqs_to_dp(None, [[treq]])
+        self.assertEqual(treq.sample_params.suggested_dp_index, 2)
+
+        # Once penalized excess exceeds 200K (e.g. +80K -> 290K - 16K = 274K > 200K), spills off DP2.
+        tq[2].extend([_FakeReq(np.arange(580_000, 660_000, dtype=np.int64))])
+        treq_spill = _FakeReq(warm_16k)
+        tbal.assign_reqs_to_dp(None, [[treq_spill]])
+        self.assertNotEqual(treq_spill.sample_params.suggested_dp_index, 2)
 
 
 if __name__ == "__main__":

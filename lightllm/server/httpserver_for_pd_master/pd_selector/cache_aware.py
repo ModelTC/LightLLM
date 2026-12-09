@@ -43,6 +43,11 @@ class CacheAwareConfig:
     cache_threshold: float = 0.5
     # cache 命中节点的在途量超过最空闲节点该倍数时，优先选择最空闲节点。
     balance_rel_threshold: float = 1.5
+    # Additive prompt-char load difference floor (LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD):
+    # a warm P-node is only overridden when BOTH relative load exceeds balance_rel_threshold
+    # AND (cache_projected_load - cold_projected_load) > balance_abs_threshold. In legacy mode
+    # (uncached_cost_routing=False), idle-node-first precedence still runs before this check.
+    balance_abs_threshold: int = 0
     # 动态调整 balance_rel_threshold 时允许的上下限。
     min_balance_rel_threshold: float = 1.0
     max_balance_rel_threshold: float = 2.0
@@ -92,6 +97,15 @@ def build_cache_aware_config_from_env() -> CacheAwareConfig:
                 f"LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS must be >= 0, got {min_matched_raw!r}"
             )
         kwargs["min_matched_tokens"] = min_matched_tokens
+
+    abs_threshold_raw = os.getenv("LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD", "").strip()
+    if abs_threshold_raw:
+        abs_threshold = int(abs_threshold_raw)
+        if abs_threshold < 0:
+            raise ValueError(
+                f"LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD must be >= 0, got {abs_threshold_raw!r}"
+            )
+        kwargs["balance_abs_threshold"] = abs_threshold
 
     uncached_cost = os.getenv("LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST") == "1"
     if not uncached_cost:
@@ -482,7 +496,10 @@ class CacheAwarePolicy:
         cache_worker_is_overloaded = False
         if cache_worker is not None:
             cache_projected_load = loads[cache_worker.connection_key][1] + request_load
-            cache_worker_is_overloaded = cache_projected_load > least_projected_load * self.config.balance_rel_threshold
+            abs_threshold = self.config.balance_abs_threshold
+            cache_worker_is_overloaded = cache_projected_load > least_projected_load * self.config.balance_rel_threshold and (
+                abs_threshold <= 0 or (cache_projected_load - least_projected_load) > abs_threshold
+            )
 
         if cache_worker is None or cache_worker_is_overloaded:
             selected_worker = least_loaded_worker
@@ -514,6 +531,10 @@ class CacheAwarePolicy:
         uncached_request_load = max(1, int(request_load * (1.0 - clamped_hit)))
         cold_projected_load = loads[cold_worker.connection_key][1] + request_load
         cache_projected_load = loads[cache_worker.connection_key][1] + uncached_request_load
-        if cache_projected_load <= cold_projected_load * self.config.balance_rel_threshold:
+        abs_threshold = self.config.balance_abs_threshold
+        cache_worker_is_overloaded = cache_projected_load > cold_projected_load * self.config.balance_rel_threshold and (
+            abs_threshold <= 0 or (cache_projected_load - cold_projected_load) > abs_threshold
+        )
+        if not cache_worker_is_overloaded:
             return cache_worker
         return cold_worker

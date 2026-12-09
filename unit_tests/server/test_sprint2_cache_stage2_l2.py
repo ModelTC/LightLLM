@@ -5230,3 +5230,337 @@ def test_l2_head_scan_cap_rotates_past_512_short_reqs_and_rejected_probe_does_no
         h.radix.clear_tree_nodes()
     finally:
         h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_leaf_only_eviction_prevents_root_decapitation_and_orphan_zombies():
+    """Prefix-tree leaf-only eviction trims tail leaves instead of decapitating shallow ancestors."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512,
+        min_restore_tokens=512,
+        max_pages_override=5,
+        ring_slots=4,
+        max_pages_per_restore=8,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=8192,
+        spill_headroom_tokens=0,
+        restore_headroom_tokens=0,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+        max_spills_per_step=4,
+        max_restores_per_step=4,
+        hot_evict_max_fraction=0.0,
+    )
+    h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
+    try:
+        store = h.l2.store
+
+        # 1) Direct store proof: insert 4-page chain A1->A2->A3->A4 in root-to-leaf order
+        #    (so A1 is oldest in _cold_lru), then insert 2 unrelated pages B1, B2 into 5-slot slab.
+        #    Eviction MUST evict tail leaf A4 (NOT root A1!), leaving A1->A2->A3 reachable!
+        a_keys = [(100 + i, (i + 1) * h.big_page_tokens) for i in range(4)]
+        for idx, k in enumerate(a_keys):
+            parent = a_keys[idx - 1] if idx > 0 else None
+            res = store.reserve_write_slot(k, parent_key=parent)
+            assert res is not None
+            store.finish_write_slot(res[0], res[1], success=True)
+
+        b1 = (201, h.big_page_tokens)
+        b2 = (202, 2 * h.big_page_tokens)
+        r_b1 = store.reserve_write_slot(b1, parent_key=None)
+        assert r_b1 is not None
+        store.finish_write_slot(r_b1[0], r_b1[1], success=True)
+        # 5/5 full -> next write must evict A4 (oldest leaf), keeping A1..A3 intact.
+        r_b2 = store.reserve_write_slot(b2, parent_key=b1)
+        assert r_b2 is not None
+        store.finish_write_slot(r_b2[0], r_b2[1], success=True)
+
+        assert store.is_key_ready(a_keys[0])
+        assert store.is_key_ready(a_keys[1])
+        assert store.is_key_ready(a_keys[2])
+        assert not store.is_key_ready(a_keys[3])
+
+        # Lookup contiguous prefix of A still hits 3/4 pages (75%!) instead of 0% zombie decapitation.
+        pinned = store.lookup_and_pin_prefix(a_keys)
+        assert [p[0] for p in pinned] == a_keys[:3]
+        for _, sid, _ in pinned:
+            store.unpin_read_slot(sid)
+
+        # 2) Touching A3 (now leaf of A) makes B2 the older leaf, so next write C1 evicts B2, not A3!
+        assert store.touch_key(a_keys[2]) is True
+        c1 = (301, h.big_page_tokens)
+        r_c1 = store.reserve_write_slot(c1, parent_key=None)
+        assert r_c1 is not None
+        store.finish_write_slot(r_c1[0], r_c1[1], success=True)
+        assert store.is_key_ready(a_keys[2])
+        assert not store.is_key_ready(b2)
+        assert store.is_key_ready(b1)
+
+        # 3) Parent self-eviction guard: writing child A4 with parent_key=A3 when all other leaves
+        #    are pinned must NOT evict its own parent A3.
+        pinned_others = store.lookup_and_pin_prefix([b1]) + store.lookup_and_pin_prefix([c1])
+        assert len(pinned_others) == 2
+        assert store.reserve_write_slot(a_keys[3], parent_key=a_keys[2]) is None
+        assert store.is_key_ready(a_keys[2])
+        for _, sid, _ in pinned_others:
+            store.unpin_read_slot(sid)
+
+        # 4) Failed parent write & orphan adoption cleanly preserve tree invariants.
+        store.invalidate_all()
+        child_k = (402, 2 * h.big_page_tokens)
+        parent_k = (401, h.big_page_tokens)
+        rc = store.reserve_write_slot(child_k, parent_key=parent_k)
+        assert rc is not None
+        store.finish_write_slot(rc[0], rc[1], success=True)
+        assert parent_k in store._orphan_children
+        rp = store.reserve_write_slot(parent_k, parent_key=None)
+        assert rp is not None
+        assert parent_k not in store._orphan_children
+        # Failing parent write detaches child back to orphan map without leaving dangling parent_slot.
+        store.finish_write_slot(rp[0], rp[1], success=False)
+        assert store._slots[rc[0]].parent_slot == -1
+        assert parent_k in store._orphan_children
+
+        # 5) Over-capacity 2-slot slab spilling 5-page chain P1..P5: P3 is rejected to protect P2,
+        #    and descendants P4/P5 (whose parents are absent) MUST NOT evict P1/P2 with orphans!
+        cfg2 = HostPrefixL2Config(
+            enabled=True,
+            min_tokens=512,
+            min_restore_tokens=512,
+            max_pages_override=2,
+            ring_slots=4,
+            max_pages_per_restore=8,
+            max_restore_wait_s=2.0,
+            max_spill_pin_tokens=8192,
+            spill_headroom_tokens=0,
+            restore_headroom_tokens=0,
+            advise_hugepage=False,
+            spill_start_free_frac=1.0,
+            max_spills_per_step=4,
+            max_restores_per_step=4,
+            hot_evict_max_fraction=0.0,
+        )
+        store2 = HostPrefixL2Store(h.l2.layout, cfg2, use_cuda_pin=False)
+        chain5 = [(500 + i, (i + 1) * h.big_page_tokens) for i in range(5)]
+        for idx, k in enumerate(chain5):
+            parent = chain5[idx - 1] if idx > 0 else None
+            res = store2.reserve_write_slot(k, parent_key=parent)
+            if res is not None:
+                store2.finish_write_slot(res[0], res[1], success=True)
+        assert store2.is_key_ready(chain5[0])
+        assert store2.is_key_ready(chain5[1])
+        assert not store2.is_key_ready(chain5[2])
+        assert not store2.is_key_ready(chain5[3])
+        assert not store2.is_key_ready(chain5[4])
+        pinned2 = store2.lookup_and_pin_prefix(chain5)
+        assert [p[0] for p in pinned2] == chain5[:2]
+        for _, sid, _ in pinned2:
+            store2.unpin_read_slot(sid)
+
+        # 6) End-to-end manager test: spill 4-page prefix A (root->leaf), flood 2 pages of B in
+        #    5-page slab, clear HBM, restore A -> recovers 3/4 contiguous pages (A1..A3)!
+        store.invalidate_all()
+        rec_a = _insert_filled_pages(h, num_big_pages=4, seed=710, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        assert store.ready_page_count == 4
+        h.radix.clear_tree_nodes()
+
+        _insert_filled_pages(h, num_big_pages=2, seed=720, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        assert store.ready_page_count == 5
+        h.radix.clear_tree_nodes()
+
+        req_a = _FakeReq(
+            req_id=9701,
+            token_ids=rec_a.token_ids + [1],
+            block_hashs=rec_a.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {req_a.req_id: req_a}
+        assert h.l2.maybe_start_restores([req_a], h.ctx) == 1
+        committed = _poll_until_idle(h.l2, h.ctx)
+        assert committed == 3 * h.big_page_tokens
+        h.radix.clear_tree_nodes()
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_restore_cap_defers_verified_hit_and_respects_timeout():
+    """When max_restores_per_step saturates, verified L2 hits defer instead of starting cold prefill."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512,
+        min_restore_tokens=512,
+        max_pages_override=16,
+        ring_slots=4,
+        max_pages_per_restore=8,
+        max_restore_wait_s=0.5,
+        max_spill_pin_tokens=8192,
+        spill_headroom_tokens=0,
+        restore_headroom_tokens=0,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+        max_spills_per_step=4,
+        max_restores_per_step=1,  # Cap at 1 launch/step so 2nd hit triggers deferred waiter guard.
+    )
+    h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
+    try:
+        rec_a = _insert_filled_pages(h, num_big_pages=2, seed=810, l2_eligible=True, fragmented=False)
+        rec_b = _insert_filled_pages(h, num_big_pages=2, seed=820, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        assert h.l2.store.ready_page_count == 4
+        h.radix.clear_tree_nodes()
+
+        req_a = _FakeReq(
+            req_id=9801,
+            token_ids=rec_a.token_ids + [1],
+            block_hashs=rec_a.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        req_b = _FakeReq(
+            req_id=9802,
+            token_ids=rec_b.token_ids + [1],
+            block_hashs=rec_b.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        cold_tokens = [99999 + i for i in range(2 * h.big_page_tokens + 1)]
+        cold_hashes = [88888 + i for i in range(2 * h.big_page_num)]
+        req_cold = _FakeReq(
+            req_id=9803,
+            token_ids=cold_tokens,
+            block_hashs=cold_hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {r.req_id: r for r in (req_a, req_b, req_cold)}
+
+        # Step 1: req_a launches (started==1); req_b is a verified L2 hit -> deferred; req_cold is NOT deferred.
+        assert h.l2.maybe_start_restores([req_a, req_b, req_cold], h.ctx) == 1
+        now = time.monotonic()
+        assert h.l2.is_req_waiting_restore(req_a.req_id, now) is True
+        assert h.l2.is_req_waiting_restore(req_b.req_id, now) is True
+        assert h.l2.is_req_waiting_restore_readonly(req_b.req_id) is True
+        assert h.l2.is_req_waiting_restore(req_cold.req_id, now) is False
+        assert h.l2.get_telemetry_snapshot()["l2_waiters"] == 2
+        orig_b_start = h.l2._deferred_restore_waiters[req_b.req_id][0]
+
+        # Step 2: req_b now launches its real restore and inherits its original wait start timestamp.
+        assert h.l2.maybe_start_restores([req_a, req_b, req_cold], h.ctx) == 1
+        assert req_b.req_id not in h.l2._deferred_restore_waiters
+        assert req_b.req_id in h.l2._waiting_req_ids
+        assert h.l2._waiting_req_ids[req_b.req_id].waiter_started_at[req_b.req_id] == orig_b_start
+        committed = _poll_until_idle(h.l2, h.ctx)
+        assert committed == 4 * h.big_page_tokens
+        h.radix.clear_tree_nodes()
+
+        # Timeout check: a deferred waiter that exceeds max_restore_wait_s expires cleanly and is suppressed.
+        req_a2 = _FakeReq(
+            req_id=9811,
+            token_ids=rec_a.token_ids + [2],
+            block_hashs=rec_a.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        req_b2 = _FakeReq(
+            req_id=9812,
+            token_ids=rec_b.token_ids + [2],
+            block_hashs=rec_b.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {r.req_id: r for r in (req_a2, req_b2)}
+        assert h.l2.maybe_start_restores([req_a2, req_b2], h.ctx) == 1
+        assert req_b2.req_id in h.l2._deferred_restore_waiters
+        future_now = time.monotonic() + 2.0
+        expired = h.l2.expire_timed_out_waiters([req_b2.req_id], future_now)
+        assert expired == [req_b2.req_id]
+        assert req_b2.req_id not in h.l2._deferred_restore_waiters
+        assert h.l2._timed_out_req_targets[req_b2.req_id] == 2 * h.big_page_tokens
+        # 3) Partial L2 gain below min_restore_tokens (e.g. 1 ready 512-tok page with 256-tok copied HBM tail
+        #    -> net gain 256 < min_restore_tokens=512) MUST NOT be deferred; verified hit records exact verified_end.
+        h.l2.on_flush_cache()
+        h.radix.clear_tree_nodes()
+        rec_p1 = _insert_filled_pages(h, num_big_pages=1, seed=830, l2_eligible=True, fragmented=False)
+        rec_p2 = _insert_filled_pages(h, num_big_pages=2, seed=840, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+
+        req_lead = _FakeReq(
+            req_id=9820,
+            token_ids=rec_p2.token_ids + [1],
+            block_hashs=rec_p2.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        # Prompt is 2 big pages long (1024), only page 1 (512) is in L2, and req already has cur_kv_len=256 copied tail.
+        # Net gain = 512 - 256 = 256 < min_restore_tokens (512) -> must NOT defer!
+        req_small_gain = _FakeReq(
+            req_id=9821,
+            token_ids=rec_p1.token_ids + [77] * h.big_page_tokens + [1],
+            block_hashs=rec_p1.hashes + [7770 + i for i in range(h.big_page_num)],
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+            cur_kv_len=h.big_page_tokens // 2,
+        )
+        # Same 1-page L2 hit with cur_kv_len=0 (net gain 512 >= 512) -> deferred with exact verified_end=512 (not 1024!).
+        req_exact_end = _FakeReq(
+            req_id=9822,
+            token_ids=rec_p1.token_ids + [88] * h.big_page_tokens + [1],
+            block_hashs=rec_p1.hashes + [8880 + i for i in range(h.big_page_num)],
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {r.req_id: r for r in (req_lead, req_small_gain, req_exact_end)}
+        assert h.l2.maybe_start_restores([req_lead, req_small_gain, req_exact_end], h.ctx) == 1
+        assert req_small_gain.req_id not in h.l2._deferred_restore_waiters
+        assert req_exact_end.req_id in h.l2._deferred_restore_waiters
+        assert h.l2._deferred_restore_waiters[req_exact_end.req_id][1] == h.big_page_tokens
+
+        # 4) Rotating scan saturation (65 eligible reqs): req_exact_end stays deferred even when cursor moves past it!
+        filler_reqs = [
+            _FakeReq(
+                req_id=9900 + i,
+                token_ids=[50000 + i] * (2 * h.big_page_tokens + 1),
+                block_hashs=[60000 + i * 8 + j for j in range(2 * h.big_page_num)],
+                hash_page_size=h.hash_page_size,
+                big_page_num=h.big_page_num,
+                radix_cache=h.radix,
+            )
+            for i in range(64)
+        ]
+        big_queue = filler_reqs[:25] + [req_exact_end] + filler_reqs[25:]
+        h.ctx.requests_mapping = {r.req_id: r for r in [req_lead] + big_queue}
+        # Saturate ring/cap so req_exact_end cannot launch on this tick, yet must remain deferred across rotation!
+        h.l2.config = replace(h.l2.config, ring_slots=1)
+        h.l2.store.ring_slots = 1
+        h.l2._restore_scan_offset = 40
+        assert h.l2.maybe_start_restores(big_queue, h.ctx) == 0
+        assert req_exact_end.req_id in h.l2._deferred_restore_waiters
+
+        # 5) Concurrent HBM publication of req_exact_end's first missing page before next tick ->
+        #    revalidation drops deferral AND signals consume_rematch_needed()==True so scheduler rematches immediately!
+        h.l2.consume_rematch_needed()
+        _insert_filled_pages(h, num_big_pages=1, seed=830, l2_eligible=False, fragmented=False)
+        assert h.l2.maybe_start_restores(big_queue, h.ctx) == 0
+        assert req_exact_end.req_id not in h.l2._deferred_restore_waiters
+        assert h.l2.consume_rematch_needed() is True
+
+        # Flush clears any remaining waiters cleanly.
+        h.l2.on_flush_cache()
+        assert not h.l2.has_waiting_reqs()
+    finally:
+        h.l2.close()
