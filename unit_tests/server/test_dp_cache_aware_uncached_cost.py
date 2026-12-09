@@ -219,6 +219,44 @@ class TestDpCacheAwareUncachedCost(unittest.TestCase):
         self.assertEqual(tl.samples, [])
         mock_log.assert_called_once()
 
+    def test_disable_prompt_cache_does_not_pollute_prefix_index_and_env_knobs(self):
+        from lightllm.server.router.req_queue.dp_balancer.dualpath import DpTieredCacheAwareBalancer
+
+        with patch.dict(
+            os.environ,
+            {
+                "LIGHTLLM_DP_CACHE_AWARE_MAX_ENTRIES": "2048",
+                "LIGHTLLM_DP_CACHE_AWARE_BLOCK_SIZE": "512",
+                "LIGHTLLM_DP_CACHE_AWARE_UNCACHED_COST": "1",
+            },
+            clear=False,
+        ):
+            queues = [_FakeQueue() for _ in range(2)]
+            bal = DpCacheAwareBalancer(dp_size_in_node=2, inner_queues=queues, run_mode="prefill")
+            self.assertEqual(bal.config.max_cache_entries, 2048)
+            self.assertEqual(bal.config.block_size, 512)
+            self.assertEqual(bal.prefix_cache.max_entries, 2048)
+            self.assertEqual(bal.prefix_cache.block_size, 512)
+
+            prompt = np.arange(1, 2049, dtype=np.int64)
+            disabled_req = _FakeReq(prompt)
+            disabled_req.sample_params.disable_prompt_cache = True
+            bal.assign_reqs_to_dp(None, [[disabled_req]])
+            self.assertEqual(len(bal.prefix_cache), 0)
+
+            enabled_req = _FakeReq(prompt)
+            bal.assign_reqs_to_dp(None, [[enabled_req]])
+            self.assertGreater(len(bal.prefix_cache), 0)
+
+            tqueues = [_FakeQueue() for _ in range(2)]
+            tbal = DpTieredCacheAwareBalancer(dp_size_in_node=2, inner_queues=tqueues, run_mode="prefill")
+            self.assertEqual(tbal.config.max_cache_entries, 2048)
+            self.assertEqual(tbal.config.block_size, 512)
+            disabled_req2 = _FakeReq(prompt)
+            disabled_req2.sample_params.disable_prompt_cache = True
+            tbal.assign_reqs_to_dp(None, [[disabled_req2]])
+            self.assertEqual(len(tbal.prefix_cache), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

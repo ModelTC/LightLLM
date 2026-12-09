@@ -5,6 +5,7 @@ from .base import PrefillQueueStrategy
 from .strategies import (
     AdaptiveHRRNPrefillStrategy,
     AdaptiveSLASRPTPrefillStrategy,
+    CacheSRPTPrefillStrategy,
     FCFSStrategy,
     HRRNPrefillStrategy,
     HRRNResumePrefillStrategy,
@@ -25,11 +26,12 @@ PREFILL_QUEUE_STRATEGIES = {
     "adaptive_hrrn": AdaptiveHRRNPrefillStrategy,
 }
 
-# Opt-in env-activatable strategies (LIGHTLLM_PREFILL_QUEUE_STRATEGY=sla_srpt | adaptive_sla_srpt).
+# Opt-in env-activatable strategies (LIGHTLLM_PREFILL_QUEUE_STRATEGY=sla_srpt | adaptive_sla_srpt | cache_srpt).
 ENV_PREFILL_QUEUE_STRATEGIES = {
     **PREFILL_QUEUE_STRATEGIES,
     "sla_srpt": SLASRPTPrefillStrategy,
     "adaptive_sla_srpt": AdaptiveSLASRPTPrefillStrategy,
+    "cache_srpt": CacheSRPTPrefillStrategy,
 }
 
 

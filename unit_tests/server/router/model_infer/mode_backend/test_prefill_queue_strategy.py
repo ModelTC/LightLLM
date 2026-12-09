@@ -474,3 +474,49 @@ def test_cli_default_and_invalid_strategy():
 def test_strategy_base_is_abstract():
     with pytest.raises(TypeError):
         PrefillQueueStrategy(SimpleNamespace())
+
+
+def test_cache_srpt_ordering_warm_tiebreak_and_progress_charged_promotion(monkeypatch):
+    monkeypatch.setenv("LIGHTLLM_PREFILL_QUEUE_STRATEGY", "cache_srpt")
+    monkeypatch.setenv("LIGHTLLM_CACHE_SRPT_MAX_WAIT_S", "60.0")
+    monkeypatch.setenv("LIGHTLLM_CACHE_SRPT_MAX_WAIT_INTERVAL_BATCHES", "2.0")
+
+    backend = SimpleNamespace(
+        args=SimpleNamespace(prefill_queue_strategy="hrrn_resume", chunked_prefill_size=8192, batch_max_tokens=8192),
+        batch_max_tokens=8192,
+        processed_prefill_tokens=0,
+        dp_world_size=1,
+        nnodes=1,
+        _is_decode_req=lambda req_obj, no_decode=False, strict_prefill=False: False,
+    )
+    policy = create_prefill_queue_strategy(backend)
+
+    high_prio = req(1, 200000, kv_len=0, priority=-1)
+    cold_short = req(2, 4096, kv_len=0)
+    warm_same_unc = req(3, 104096, kv_len=100000)  # 4096 uncached, 100K cached -> beats cold_short!
+    warm_tiny = req(4, 150000, kv_len=149000)      # 1000 uncached -> runs first among normal reqs!
+    cold_monster = req(5, 300000, kv_len=0)
+
+    reqs = [cold_monster, cold_short, warm_same_unc, high_prio, warm_tiny]
+    cold_monster.arrival_monotonic_time = 90.0
+    ordered = policy.reorder_prefill(reqs, now_s=100.0)
+    assert ordered == [high_prio, warm_tiny, warm_same_unc, cold_short, cold_monster]
+
+    # At t=155s (cold_monster wait=65s >= 60s, others wait=55s < 60s), cold_monster is promoted to front of normal reqs.
+    ordered_overdue = policy.reorder_prefill(reqs, now_s=155.0)
+    assert ordered_overdue[:2] == [high_prio, cold_monster]
+
+    # If cold_monster was NOT scheduled yet (cur_kv_len unchanged), cooldown is NOT charged and it stays promoted.
+    ordered_still_pending = policy.reorder_prefill(reqs, now_s=156.0)
+    assert ordered_still_pending[:2] == [high_prio, cold_monster]
+
+    # Once cold_monster advances cur_kv_len, cooldown (2 * 8192 = 16384 tokens) is charged and warm_tiny runs next!
+    cold_monster.cur_kv_len = 8192
+    backend.processed_prefill_tokens = 8192
+    ordered_after_progress = policy.reorder_prefill(reqs, now_s=157.0)
+    assert ordered_after_progress[:2] == [high_prio, warm_tiny]
+
+    # After advancing past cooldown, overdue promotion activates again.
+    backend.processed_prefill_tokens = 8192 + 16384
+    ordered_next_window = policy.reorder_prefill(reqs, now_s=158.0)
+    assert ordered_next_window[:2] == [high_prio, cold_monster]

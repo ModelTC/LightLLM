@@ -4146,3 +4146,345 @@ def test_cp_l2_p2_close_shm_collectives_and_slab_fd_cleanup(monkeypatch, tmp_pat
         os.fstat(opened_fds_fstat[0])
     assert exc_info.value.errno == errno.EBADF
     assert [f for f in os.listdir(tmp_path) if "lightllm_l2_slab" in f] == []
+
+
+# ---------------------------------------------------------------------------
+# 10. P0 Progressive Commit, Copied Small-Tail Restore & Spill Unblocking Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_progressive_commit_preserves_prefix_on_timeout_early_release_and_late_join():
+    """Verify progressive contiguous-prefix commit, early short-follower release, late nonzero-offset join, and timeout preservation."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=16,
+        ring_slots=2,
+        max_pages_per_restore=6,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=512 * 16,
+        spill_headroom_tokens=512,
+        restore_headroom_tokens=512,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+    )
+    h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
+    try:
+        rec = _insert_filled_pages(h, num_big_pages=6, seed=9101, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        assert h.l2.spills_completed == 6
+        h.radix.clear_tree_nodes()
+
+        # Leader wants all 6 big pages; short follower wants only the first 4 big pages (shares >= 50%).
+        leader = _FakeReq(
+            req_id=9101,
+            token_ids=rec.token_ids + [1],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        short_follower = _FakeReq(
+            req_id=9102,
+            token_ids=rec.token_ids[: 4 * h.big_page_tokens] + [2],
+            block_hashs=rec.hashes[: 4 * h.big_page_num],
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {leader.req_id: leader, short_follower.req_id: short_follower}
+
+        assert h.l2.maybe_start_restores([leader, short_follower], h.ctx) == 1
+        assert len(h.l2._inflight_restores) == 1
+        tx = h.l2._inflight_restores[0]
+        assert leader.req_id in tx.waiter_req_ids
+        assert short_follower.req_id in tx.waiter_req_ids
+
+        # Advance until first 2 pages publish progressively (ring_slots=2 -> wave 1 publishes pages 0..1).
+        deadline = time.monotonic() + 5.0
+        while tx.published_count < 2 and time.monotonic() < deadline:
+            h.l2.poll_transfers(h.ctx)
+            time.sleep(0.001)
+        assert tx.published_count >= 2
+        assert h.radix.get_tree_total_tokens_num() >= 2 * h.big_page_tokens
+        assert tx.start_len == 0  # Base remains immutable.
+
+        # Late follower already matched pages 0..1 in HBM and joins the in-flight tx at nonzero offset=2!
+        late_follower = _FakeReq(
+            req_id=9103,
+            token_ids=rec.token_ids + [3],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        late_follower._hybrid_match_radix_cache()
+        assert late_follower.cur_kv_len == tx.published_end
+        h.ctx.requests_mapping[late_follower.req_id] = late_follower
+        assert h.l2.maybe_start_restores([late_follower], h.ctx) == 0
+        if tx.published_count < 6:
+            assert late_follower.req_id in tx.waiter_req_ids
+            assert tx.waiter_target_end[late_follower.req_id] == 6 * h.big_page_tokens
+
+        # Advance until page 4 publishes -> short_follower MUST be released early while leader continues!
+        while tx.published_count < 4 and time.monotonic() < deadline:
+            h.l2.poll_transfers(h.ctx)
+            time.sleep(0.001)
+        assert tx.published_count >= 4
+        assert not h.l2.is_req_waiting_restore_readonly(short_follower.req_id)
+
+        # Now time out leader & late_follower mid-tx (if still waiting) -> already-published >=4 pages MUST stay in radix!
+        far_future = time.monotonic() + 100.0
+        h.l2.is_req_waiting_restore(leader.req_id, far_future)
+        h.l2.is_req_waiting_restore(late_follower.req_id, far_future)
+        _poll_until_idle(h.l2, h.ctx)
+        assert h.radix.get_tree_total_tokens_num() >= 4 * h.big_page_tokens
+        assert h.l2.store.free_ring_slot_count == 2
+        assert all(m.pin_count == 0 for m in h.l2.store._slots)
+
+        if late_follower.shared_kv_node is not None:
+            h.radix.dec_node_ref_counter(late_follower.shared_kv_node)
+            late_follower.shared_kv_node = None
+        h.radix.clear_tree_nodes()
+        assert h.att_mgr.full_att_allocator.can_use_mem_size == 8192
+        assert h.att_mgr.bounded_att_big_page_allocator.free_count == 16
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_progressive_commit_failure_and_flush_with_inflight_h2d(monkeypatch):
+    """Astra F2: insertion failure & flush with 1 published page, 1 H2D page, and 1 queued page drain with 0 leaks."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=16,
+        ring_slots=2,
+        max_pages_per_restore=4,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=512 * 16,
+        spill_headroom_tokens=512,
+        restore_headroom_tokens=512,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+    )
+    h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
+    try:
+        rec = _insert_filled_pages(h, num_big_pages=4, seed=9201, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+
+        req = _FakeReq(
+            req_id=9201,
+            token_ids=rec.token_ids + [1],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {req.req_id: req}
+        assert h.l2.maybe_start_restores([req], h.ctx) == 1
+        tx = h.l2._inflight_restores[0]
+
+        # Wait for page 0 cpu_copy done, inject commit failure on page 1 while pages 2..3 remain queued.
+        orig_insert = h.radix.insert_single_big_page_child
+        calls = {"n": 0}
+
+        def _fail_second_insert(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("injected page-1 commit failure")
+            return orig_insert(*args, **kwargs)
+
+        monkeypatch.setattr(h.radix, "insert_single_big_page_child", _fail_second_insert)
+        _poll_until_idle(h.l2, h.ctx)
+        monkeypatch.setattr(h.radix, "insert_single_big_page_child", orig_insert)
+
+        # Page 0 was safely published and preserved; pages 1..3 drained cleanly with 0 allocator leaks.
+        assert h.radix.get_tree_total_tokens_num() == h.big_page_tokens
+        assert h.l2.store.free_ring_slot_count == 2
+        assert all(m.pin_count == 0 for m in h.l2.store._slots)
+        assert h.radix.get_refed_tokens_num() == 0
+
+        # Now test on_flush_cache() mid-progressive-restore (after wave 1 published, wave 2 in flight).
+        h.radix.clear_tree_nodes()
+        req2 = _FakeReq(
+            req_id=9202,
+            token_ids=rec.token_ids + [2],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {req2.req_id: req2}
+        assert h.l2.maybe_start_restores([req2], h.ctx) == 1
+        tx2 = h.l2._inflight_restores[0]
+        deadline = time.monotonic() + 5.0
+        while tx2.published_count < 2 and time.monotonic() < deadline:
+            h.l2.poll_transfers(h.ctx)
+            time.sleep(0.001)
+        h.radix.flush_cache()
+        assert h.radix.get_tree_total_tokens_num() == 0
+        assert h.radix.get_refed_tokens_num() == 0
+        assert h.att_mgr.full_att_allocator.can_use_mem_size == 8192
+        assert h.att_mgr.bounded_att_big_page_allocator.free_count == 16
+        assert h.l2.store.free_ring_slot_count == 2
+        assert all(m.pin_count == 0 for m in h.l2.store._slots)
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_copied_small_tail_restore_root_and_big_ancestor():
+    """Astra F1: clean copied-tail HBM hits (root+tail and big-ancestor+tail) restore big pages from L2 and rematch cleanly."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=16,
+        ring_slots=4,
+        max_pages_per_restore=8,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=512 * 16,
+        spill_headroom_tokens=512,
+        restore_headroom_tokens=512,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+    )
+    h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
+    try:
+        ctx = h.ctx
+        ctx.probe_hybrid_prefix_len = InferenceContext.probe_hybrid_prefix_len.__get__(ctx, InferenceContext)
+        ctx.release_unstarted_prefix_cache = InferenceContext.release_unstarted_prefix_cache.__get__(
+            ctx, InferenceContext
+        )
+        ctx._free_req_mem_without_radix_insert = InferenceContext._free_req_mem_without_radix_insert.__get__(
+            ctx, InferenceContext
+        )
+        ctx.try_rematch_unstarted_req = InferenceContext.try_rematch_unstarted_req.__get__(ctx, InferenceContext)
+
+        # Insert 4 big pages and spill all 4 to L2.
+        rec = _insert_filled_pages(h, num_big_pages=4, seed=9301, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        assert h.l2.spills_completed == 4
+
+        # Case A: root + copied small-page tail (shared_kv_node=None, cur_kv_len=hash_page_size, hold_kv_len=hash_page_size).
+        h.radix.clear_tree_nodes()
+        priv_tail_a = h.att_mgr.full_att_allocator.alloc(h.hash_page_size)
+        assert priv_tail_a is not None
+        req_a = _FakeReq(
+            req_id=9301,
+            token_ids=rec.token_ids + [1],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+            cur_kv_len=h.hash_page_size,
+            shared_kv_node=None,
+            tail_small_page_buffer_id=None,
+        )
+        req_a.token_index.set_mems(priv_tail_a)
+        h.ctx.requests_mapping = {req_a.req_id: req_a}
+        assert h.l2.maybe_start_restores([req_a], h.ctx) == 1
+        committed_a = _poll_until_idle(h.l2, h.ctx)
+        assert committed_a == 4 * h.big_page_tokens
+        # Rematch frees private tail and upgrades req_a to all 4 restored big pages!
+        assert h.ctx.try_rematch_unstarted_req(req_a) is True
+        assert req_a.cur_kv_len == 4 * h.big_page_tokens
+        assert req_a.shared_kv_node is not None and req_a.shared_kv_node.is_big_page_node()
+        h.radix.dec_node_ref_counter(req_a.shared_kv_node)
+        req_a.shared_kv_node = None
+
+        # Case B: big-page ancestor (page 0 in HBM) + copied small-page tail (cur_kv_len = 512 + 128 = 640).
+        h.radix.clear_tree_nodes()
+        rec_p0 = _insert_filled_pages(h, num_big_pages=1, seed=9301, l2_eligible=False, fragmented=False)
+        node_p0 = rec_p0.leaf
+        h.radix.add_node_ref_counter(node_p0)
+        priv_tail_b = h.att_mgr.full_att_allocator.alloc(h.hash_page_size)
+        assert priv_tail_b is not None
+        req_b = _FakeReq(
+            req_id=9302,
+            token_ids=rec.token_ids + [2],
+            block_hashs=rec.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+            cur_kv_len=h.big_page_tokens + h.hash_page_size,
+            shared_kv_node=node_p0,
+            tail_small_page_buffer_id=None,
+        )
+        req_b.token_index.set_mems(torch.cat([rec_p0.mems, priv_tail_b]))
+        h.ctx.requests_mapping = {req_b.req_id: req_b}
+        assert h.l2.maybe_start_restores([req_b], h.ctx) == 1
+        committed_b = _poll_until_idle(h.l2, h.ctx)
+        assert committed_b == 3 * h.big_page_tokens  # Pages 1..3 restored cleanly onto node_p0!
+        assert h.ctx.try_rematch_unstarted_req(req_b) is True
+        assert req_b.cur_kv_len == 4 * h.big_page_tokens
+        h.radix.dec_node_ref_counter(req_b.shared_kv_node)
+        req_b.shared_kv_node = None
+
+        # Case C: net gain < min_restore_tokens must be skipped (e.g. only 1 page in L2 = 512, cur_kv_len = 128 -> gain=384 < 512).
+        h.radix.clear_tree_nodes()
+        h.l2.store.invalidate_all()
+        rec_1p = _insert_filled_pages(h, num_big_pages=1, seed=9302, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+        req_c = _FakeReq(
+            req_id=9303,
+            token_ids=rec_1p.token_ids + [1] * 2048,
+            block_hashs=rec_1p.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+            cur_kv_len=h.hash_page_size,
+            shared_kv_node=None,
+        )
+        h.ctx.requests_mapping = {req_c.req_id: req_c}
+        assert h.l2.maybe_start_restores([req_c], h.ctx) == 0
+
+        h.radix.clear_tree_nodes()
+        assert h.att_mgr.full_att_allocator.can_use_mem_size == 8192
+        assert h.att_mgr.bounded_att_big_page_allocator.free_count == 16
+        assert all(m.pin_count == 0 for m in h.l2.store._slots)
+    finally:
+        h.l2.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_l2_transient_pin_cap_defers_instead_of_permanent_drop():
+    """Astra F6: transient exclusive pin-cap contention defers the 2nd spill until the 1st finishes instead of dropping."""
+    cfg = HostPrefixL2Config(
+        enabled=True,
+        min_tokens=512 * 2,
+        min_restore_tokens=512,
+        max_pages_override=16,
+        ring_slots=4,
+        max_pages_per_restore=4,
+        max_restore_wait_s=2.0,
+        max_spill_pin_tokens=512 * 2,  # Fits one 2-page path at a time, NOT two concurrently!
+        spill_headroom_tokens=512,
+        restore_headroom_tokens=512,
+        advise_hugepage=False,
+        spill_start_free_frac=1.0,
+        max_spills_per_step=2,
+    )
+    h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
+    try:
+        rec1 = _insert_filled_pages(h, num_big_pages=2, seed=9401, l2_eligible=False, fragmented=False)
+        rec2 = _insert_filled_pages(h, num_big_pages=2, seed=9402, l2_eligible=False, fragmented=False)
+        h.radix.enqueue_l2_spill_candidate(rec1.leaf)
+        h.radix.enqueue_l2_spill_candidate(rec2.leaf)
+        # Step 1: launches rec1.leaf; rec2.leaf is deferred (not dropped!) because rec1 holds 1024 == cap.
+        h.l2._maybe_launch_spills(h.ctx)
+        assert len(h.l2._inflight_spills) == 1
+        assert h.l2.spills_dropped == 0
+        # Subsequent polls finish rec1 then automatically spill deferred rec2!
+        _poll_until_idle(h.l2, h.ctx)
+        assert h.l2.spills_completed == 2
+        assert h.l2.store.contains_key((rec1.hashes[2 * h.big_page_num - 1], 2 * h.big_page_tokens))
+        assert h.l2.store.contains_key((rec2.hashes[2 * h.big_page_num - 1], 2 * h.big_page_tokens))
+    finally:
+        h.l2.close()

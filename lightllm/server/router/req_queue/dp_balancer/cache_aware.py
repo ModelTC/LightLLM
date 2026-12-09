@@ -28,6 +28,8 @@ DP_CACHE_AWARE_REL_THRESHOLD_ENV = "LIGHTLLM_DP_CACHE_AWARE_REL_THRESHOLD"
 DP_CACHE_AWARE_CACHE_THRESHOLD_ENV = "LIGHTLLM_DP_CACHE_AWARE_CACHE_THRESHOLD"
 DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV = "LIGHTLLM_DP_CACHE_AWARE_MIN_MATCHED_TOKENS"
 CACHE_AWARE_MIN_MATCHED_TOKENS_ENV = "LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS"
+DP_CACHE_AWARE_MAX_ENTRIES_ENV = "LIGHTLLM_DP_CACHE_AWARE_MAX_ENTRIES"
+DP_CACHE_AWARE_BLOCK_SIZE_ENV = "LIGHTLLM_DP_CACHE_AWARE_BLOCK_SIZE"
 
 
 def _read_bool_env(name: str, default: bool = False) -> bool:
@@ -72,6 +74,16 @@ def _read_nonneg_int_env(names: Tuple[str, ...], default: int) -> int:
             raise ValueError(f"{name} must be >= 0, got {raw!r}")
         return val
     return default
+
+
+def _read_pos_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    val = int(raw.strip())
+    if val < 1:
+        raise ValueError(f"{name} must be >= 1, got {raw!r}")
+    return val
 
 
 def _effective_balance_rel_threshold(
@@ -257,6 +269,8 @@ class DpCacheAwareBalancer(DpBalancer):
             config = DpCacheAwareConfig(
                 cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, 0.5),
                 balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, 1.8),
+                block_size=_read_pos_int_env(DP_CACHE_AWARE_BLOCK_SIZE_ENV, 256),
+                max_cache_entries=_read_nonneg_int_env((DP_CACHE_AWARE_MAX_ENTRIES_ENV,), 1_000_000),
                 use_uncached_cost=use_uncached_cost,
                 min_matched_tokens=_read_nonneg_int_env(
                     (DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV, CACHE_AWARE_MIN_MATCHED_TOKENS_ENV),
@@ -434,6 +448,7 @@ class DpCacheAwareBalancer(DpBalancer):
             total_load_per_dp[selected_dp_index] += assigned_load
             if prefill:
                 free_req_slots[selected_dp_index] -= group_size
-            self.prefix_cache.insert(prefix_hashes, selected_dp_index)
+            if not first_req.sample_params.disable_prompt_cache:
+                self.prefix_cache.insert(prefix_hashes, selected_dp_index)
 
         reqs_waiting_for_dp_index.clear()

@@ -22,7 +22,9 @@ from lightllm.server.router.req_queue.base_queue import BaseQueue
 from .base import DpBalancer
 from .cache_aware import (
     CACHE_AWARE_MIN_MATCHED_TOKENS_ENV,
+    DP_CACHE_AWARE_BLOCK_SIZE_ENV,
     DP_CACHE_AWARE_CACHE_THRESHOLD_ENV,
+    DP_CACHE_AWARE_MAX_ENTRIES_ENV,
     DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV,
     DP_CACHE_AWARE_REL_THRESHOLD_ENV,
     DpCacheAwareBalancer,
@@ -31,6 +33,7 @@ from .cache_aware import (
     _min_qualifying_tokens,
     _read_nonneg_int_env,
     _read_pos_float_env,
+    _read_pos_int_env,
     _read_unit_float_env,
 )
 
@@ -167,6 +170,8 @@ class DpTieredCacheAwareConfig(DpCacheAwareConfig):
         return cls(
             cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, defaults.cache_threshold),
             balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, defaults.balance_rel_threshold),
+            block_size=_read_pos_int_env(DP_CACHE_AWARE_BLOCK_SIZE_ENV, defaults.block_size),
+            max_cache_entries=_read_nonneg_int_env((DP_CACHE_AWARE_MAX_ENTRIES_ENV,), defaults.max_cache_entries),
             min_matched_tokens=_read_nonneg_int_env(
                 (DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV, CACHE_AWARE_MIN_MATCHED_TOKENS_ENV),
                 defaults.min_matched_tokens,
@@ -405,6 +410,7 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
             if assigned_load > cfg.long_req_token_threshold:
                 long_reqs_per_dp[selected_dp_index] += 1
 
-            self.prefix_cache.insert(prefix_hashes, selected_dp_index)
+            if not first_req.sample_params.disable_prompt_cache:
+                self.prefix_cache.insert(prefix_hashes, selected_dp_index)
 
         reqs_waiting_for_dp_index.clear()
