@@ -5559,6 +5559,73 @@ def test_l2_restore_cap_defers_verified_hit_and_respects_timeout():
         assert req_exact_end.req_id not in h.l2._deferred_restore_waiters
         assert h.l2.consume_rematch_needed() is True
 
+        # 6) Bounded probe budget under saturated ring with 40 accumulated deferred waiters + 64 fresh reqs:
+        #    total _try_start_restore_for_req calls per tick MUST stay <= 32, unvisited deferred waiters
+        #    keep their original timestamps, and round-robin rotation visits all 40 waiters within 3 ticks.
+        h.l2.on_flush_cache()
+        h.radix.clear_tree_nodes()
+        rec_shared = _insert_filled_pages(h, num_big_pages=2, seed=860, l2_eligible=True, fragmented=False)
+        rec_lead2 = _insert_filled_pages(h, num_big_pages=2, seed=870, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+
+        h.l2.config = replace(h.l2.config, ring_slots=1, max_restores_per_step=1, max_restore_wait_s=10.0)
+        h.l2.store.ring_slots = 1
+        req_lead2 = _FakeReq(
+            req_id=9850,
+            token_ids=rec_lead2.token_ids + [1],
+            block_hashs=rec_lead2.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        # 40 distinct deferred waiters (all hitting rec_shared in L2) + 64 fresh cold reqs.
+        deferred_reqs = [
+            _FakeReq(
+                req_id=11000 + i,
+                token_ids=rec_shared.token_ids + [i + 1],
+                block_hashs=rec_shared.hashes,
+                hash_page_size=h.hash_page_size,
+                big_page_num=h.big_page_num,
+                radix_cache=h.radix,
+            )
+            for i in range(40)
+        ]
+        all_reqs = [req_lead2] + deferred_reqs + filler_reqs
+        h.ctx.requests_mapping = {r.req_id: r for r in all_reqs}
+        assert h.l2.maybe_start_restores([req_lead2], h.ctx) == 1
+        # Seed all 40 deferred waiters with distinct monotonic timestamps.
+        base_ts = time.monotonic() - 0.1
+        orig_ts = {}
+        for i, dr in enumerate(deferred_reqs):
+            ts_i = base_ts + i * 1e-4
+            orig_ts[dr.req_id] = ts_i
+            h.l2._deferred_restore_waiters[dr.req_id] = (ts_i, 2 * h.big_page_tokens)
+
+        probed_per_tick = []
+        revalidated_seen = set()
+        orig_try = h.l2._try_start_restore_for_req
+
+        def _counting_try(req, ctx, allow_launch=True, *, prev_deferred=None):
+            probed_per_tick[-1] += 1
+            if prev_deferred is not None and req.req_id in prev_deferred:
+                revalidated_seen.add(req.req_id)
+            return orig_try(req, ctx, allow_launch, prev_deferred=prev_deferred)
+
+        h.l2._try_start_restore_for_req = _counting_try
+        try:
+            for _ in range(3):
+                probed_per_tick.append(0)
+                assert h.l2.maybe_start_restores(deferred_reqs + filler_reqs, h.ctx) == 0
+                assert probed_per_tick[-1] <= 32
+                assert len(h.l2._deferred_restore_waiters) == 40
+                for rid, (ts_kept, _) in h.l2._deferred_restore_waiters.items():
+                    assert ts_kept == orig_ts[rid]
+        finally:
+            h.l2._try_start_restore_for_req = orig_try
+        # Fair round-robin (16/tick) covers all 40 deferred waiters within 3 ticks.
+        assert len(revalidated_seen) == 40
+
         # Flush clears any remaining waiters cleanly.
         h.l2.on_flush_cache()
         assert not h.l2.has_waiting_reqs()

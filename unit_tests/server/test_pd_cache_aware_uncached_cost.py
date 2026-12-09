@@ -254,6 +254,46 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_cache_aware_config_from_env()
 
+        # Positional constructor backward compatibility (balance_abs_threshold is kw_only).
+        pos_cfg = CacheAwareConfig(0.5, 1.5, 1.0, 2.0)
+        self.assertEqual((pos_cfg.cache_threshold, pos_cfg.balance_rel_threshold, pos_cfg.min_balance_rel_threshold, pos_cfg.max_balance_rel_threshold), (0.5, 1.5, 1.0, 2.0))
+        self.assertEqual(pos_cfg.balance_abs_threshold, 0)
+
+        # LengthTieredCacheAwareConfig.from_env() propagates LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD
+        # and LengthTieredCacheAwarePolicy applies it on comparable post-penalty projections.
+        from lightllm.server.httpserver_for_pd_master.pd_selector.tiered_dualpath import (
+            LengthTieredCacheAwareConfig,
+            LengthTieredCacheAwarePolicy,
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST": "1",
+                "LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD": "800000",
+            },
+            clear=False,
+        ):
+            tcfg = LengthTieredCacheAwareConfig.from_env()
+        self.assertEqual(tcfg.balance_abs_threshold, 800_000)
+
+        tpolicy = LengthTieredCacheAwarePolicy(_LocalTreeAdapter(tcfg), tcfg)
+        asyncio.run(
+            tpolicy.prompt_cache_tree.insert_sampled(
+                prefix[:: tcfg.sample_stride], warm.connection_key, tcfg.sample_stride
+            )
+        )
+        # Warm node (600K) vs idle cold (0) on 20K warm hit: excess <= 800K -> stays on warm!
+        warm_t = _worker("10.0.0.1:8000", chars=600_000, reqs=2)
+        idle_t = _worker("10.0.0.2:8000", chars=0, reqs=0)
+        tsel, _ = asyncio.run(tpolicy.select_worker([warm_t, idle_t], prompt))
+        self.assertIs(tsel, warm_t)
+
+        # Once warm excess exceeds 800K (e.g. 1,500K chars), spills to idle cold node.
+        warm_t_heavy = _worker("10.0.0.1:8000", chars=1_500_000, reqs=5)
+        tsel2, _ = asyncio.run(tpolicy.select_worker([warm_t_heavy, idle_t], prompt))
+        self.assertIs(tsel2, idle_t)
+
 
 if __name__ == "__main__":
     unittest.main()

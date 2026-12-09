@@ -1228,8 +1228,8 @@ class HostPrefixL2Manager:
         self._waiting_req_ids: Dict[int, _InflightRestore] = {}
         # Single-DP verified L2 hits deferred for 1+ steps when max_restores_per_step or ring_slots
         # is temporarily saturated by active restores, preventing premature cold prefill start.
-        # Maps req_id -> (started_at_monotonic, target_end_tokens).
-        self._deferred_restore_waiters: Dict[int, Tuple[float, int]] = {}
+        # OrderedDict preserves fair round-robin revalidation order: req_id -> (started_at_monotonic, target_end_tokens).
+        self._deferred_restore_waiters: "collections.OrderedDict[int, Tuple[float, int]]" = collections.OrderedDict()
         self._restore_scan_offset = 0
         self._timed_out_req_targets: Dict[int, int] = {}
         self._rematch_needed: bool = False
@@ -1782,16 +1782,24 @@ class HostPrefixL2Manager:
             count = len(ready_reqs)
             max_total_scan = min(count, 512)
 
-            # Revalidate previously verified deferred waiters first so cursor rotation can never
-            # silently drop a verified waiter while the restore ring/cap remains saturated.
-            prev_deferred = self._deferred_restore_waiters
-            self._deferred_restore_waiters = {}
+            # Fairly revalidate a bounded slice of previously verified deferred waiters within
+            # the shared max_probes budget (O(budget) via requests_mapping, zero full-queue scan).
+            # Unvisited waiters keep their original deadlines in _deferred_restore_waiters and
+            # advance to the front on the next tick.
             revalidated_ids: Set[int] = set()
-            if prev_deferred:
-                ready_by_id = {r.req_id: r for r in ready_reqs}
+            if self._deferred_restore_waiters:
+                req_map = g_infer_context.requests_mapping
                 cur_radix_epoch = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
-                for req_id, (orig_started_at, _orig_target) in prev_deferred.items():
-                    req = ready_by_id.get(req_id)
+                now_reval = time.monotonic()
+                deferred_probe_budget = max_probes // 2
+                deferred_probes = 0
+                # Bound cleanup iterations so departed/ineligible entries cannot cause O(N) stalls.
+                max_deferred_pops = min(len(self._deferred_restore_waiters), max_probes * 2)
+                for _ in range(max_deferred_pops):
+                    if not self._deferred_restore_waiters or deferred_probes >= deferred_probe_budget:
+                        break
+                    req_id, (orig_started_at, orig_target) = self._deferred_restore_waiters.popitem(last=False)
+                    req = req_map.get(req_id)
                     if (
                         req is None
                         or req.shm_req.input_len < min_tokens
@@ -1801,7 +1809,12 @@ class HostPrefixL2Manager:
                         if req is not None and getattr(req, "_radix_match_epoch", cur_radix_epoch) != cur_radix_epoch:
                             self._rematch_needed = True
                         continue
-                    revalidated_ids.add(req_id)
+                    if (now_reval - orig_started_at) >= self.config.max_restore_wait_s:
+                        prev_to = self._timed_out_req_targets.get(req_id, 0)
+                        self._timed_out_req_targets[req_id] = max(prev_to, orig_target)
+                        if getattr(req, "_radix_match_epoch", cur_radix_epoch) != cur_radix_epoch:
+                            self._rematch_needed = True
+                        continue
                     allow_launch = (
                         started < self.config.max_restores_per_step
                         and len(self._inflight_restores) < self.store.ring_slots
@@ -1810,11 +1823,14 @@ class HostPrefixL2Manager:
                         if getattr(req, "_radix_match_epoch", cur_radix_epoch) != cur_radix_epoch:
                             self._rematch_needed = True
                         continue
+                    revalidated_ids.add(req_id)
+                    deferred_probes += 1
+                    probes += 1
                     if self._try_start_restore_for_req(
                         req,
                         g_infer_context,
                         allow_launch,
-                        prev_deferred=prev_deferred,
+                        prev_deferred={req_id: (orig_started_at, orig_target)},
                     ):
                         started += 1
                     elif (
@@ -1824,25 +1840,27 @@ class HostPrefixL2Manager:
                     ):
                         self._rematch_needed = True
 
-            # Split probe budget cleanly:
-            # 1) Head pass scans forward from index 0 (in priority order) until up to max_probes//2
-            #    ELIGIBLE requests have been probed, skipping ineligible short/started requests so
-            #    short prompts at the head of CacheSRPT/HRRN never starve L2 probing of the next
-            #    eligible >=min_tokens request.
-            # 2) Rotating pass starts at _restore_scan_offset and advances the cursor ONLY across
-            #    rotating indices actually examined before stopping on max_probes, ensuring tail
-            #    requests in large queues (e.g. >32 eligible misses at head) are always reached.
-            head_probe_budget = max_probes // 2
+            # Split remaining probe budget cleanly across head priority scan and rotating tail scan:
+            # 1) Head pass scans forward from index 0 (in priority order) until up to half of the
+            #    remaining probe budget is used on ELIGIBLE requests, skipping short/started requests.
+            # 2) Rotating pass starts at _restore_scan_offset and uses the rest of max_probes so
+            #    total probes (deferred revalidation + head + rotating) never exceed max_probes.
+            remaining_probes = max(0, max_probes - probes)
+            head_probe_limit = probes + (remaining_probes + 1) // 2
             head_scan_limit = (max_total_scan // 2) if count > max_total_scan else max_total_scan
             head_scanned: Set[int] = set()
             for idx in range(head_scan_limit):
-                if probes >= head_probe_budget:
+                if probes >= head_probe_limit:
                     break
                 head_scanned.add(idx)
                 req = ready_reqs[idx]
                 if req.shm_req.input_len < min_tokens:
                     continue
-                if req.req_id in self._waiting_req_ids or req.req_id in revalidated_ids:
+                if (
+                    req.req_id in self._waiting_req_ids
+                    or req.req_id in self._deferred_restore_waiters
+                    or req.req_id in revalidated_ids
+                ):
                     continue
                 if not self._is_restore_eligible(req, leased_req_indices):
                     continue
@@ -1852,7 +1870,7 @@ class HostPrefixL2Manager:
                 if not allow_launch and not self._inflight_restores:
                     break
                 probes += 1
-                if self._try_start_restore_for_req(req, g_infer_context, allow_launch, prev_deferred=prev_deferred):
+                if self._try_start_restore_for_req(req, g_infer_context, allow_launch):
                     started += 1
 
             offset = self._restore_scan_offset % count
@@ -1871,7 +1889,11 @@ class HostPrefixL2Manager:
                 # Fast length gate BEFORE any hash materialization, locks, or tree walks.
                 if req.shm_req.input_len < min_tokens:
                     continue
-                if req.req_id in self._waiting_req_ids or req.req_id in revalidated_ids:
+                if (
+                    req.req_id in self._waiting_req_ids
+                    or req.req_id in self._deferred_restore_waiters
+                    or req.req_id in revalidated_ids
+                ):
                     continue
                 if not self._is_restore_eligible(req, leased_req_indices):
                     continue
@@ -1881,8 +1903,12 @@ class HostPrefixL2Manager:
                 if not allow_launch and not self._inflight_restores:
                     break
                 probes += 1
-                if self._try_start_restore_for_req(req, g_infer_context, allow_launch, prev_deferred=prev_deferred):
+                if self._try_start_restore_for_req(req, g_infer_context, allow_launch):
                     started += 1
+            if not self._inflight_restores and self._deferred_restore_waiters:
+                # Never keep deferred waiters parked if zero active restores remain to free slots.
+                self._deferred_restore_waiters.clear()
+                self._rematch_needed = True
             self._restore_scan_offset = last_rot_idx
             # Kick pipeline stages immediately so CPU copy starts without waiting another step.
             if started > 0:

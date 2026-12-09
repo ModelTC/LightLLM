@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import random
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import xxhash
@@ -123,17 +123,17 @@ def _min_qualifying_tokens(prompt_tokens: int, cache_threshold: float, min_match
 class DpCacheAwareConfig:
     cache_threshold: float = 0.5
     balance_rel_threshold: float = 1.8
-    # Additive token-load difference floor (prefill mode only; ignored in decode request-count mode):
-    # a warm DP owner is only overridden when BOTH relative load exceeds balance_rel_threshold
-    # AND (cache_proj - least_proj) > balance_abs_threshold. In legacy mode (use_uncached_cost=False),
-    # idle-rank-first precedence still runs before the busy-cluster overload check.
-    balance_abs_threshold: int = 0
     # DeepSeek-V4 prompt-cache entries are reusable only at 256-token boundaries.
     block_size: int = 256
     max_cache_entries: int = 1_000_000
     evict_entries: int = 10_000
     use_uncached_cost: bool = False
     min_matched_tokens: int = 0
+    # Additive token-load difference floor (prefill mode only; ignored in decode request-count mode):
+    # a warm DP owner is only overridden when BOTH relative load exceeds balance_rel_threshold
+    # AND (cache_proj - least_proj) > balance_abs_threshold. In legacy mode (use_uncached_cost=False),
+    # idle-rank-first precedence still runs before the busy-cluster overload check.
+    balance_abs_threshold: int = field(default=0, kw_only=True)
 
 
 class TokenPrefixCache:
@@ -370,15 +370,14 @@ class DpCacheAwareBalancer(DpBalancer):
                         dp_to_matched_tokens[dp] = tok
 
                 if dp_to_matched_tokens:
-                    # Match PD Master PromptCacheTree's >=95% max-match owner filter so shallow
-                    # shared-system-prompt ranks cannot bypass balance_rel_threshold and hijack
-                    # deep multi-turn HBM/Host-L2 prefix owners.
-                    max_matched = max(dp_to_matched_tokens.values())
-                    min_near_longest = max_matched * 0.95
+                    # In prefill mode, match PD Master PromptCacheTree's >=95% max-match owner
+                    # filter so shallow shared-system-prompt ranks cannot bypass balance_rel_threshold
+                    # and hijack deep multi-turn HBM/Host-L2 prefix owners. Keep decode mode unchanged.
+                    min_near_longest = (max(dp_to_matched_tokens.values()) * 0.95) if prefill else 0.0
                     best_rank = None
                     tied_candidates: List[Tuple[int, int, float]] = []
                     for dp, tok in dp_to_matched_tokens.items():
-                        if tok < min_near_longest:
+                        if prefill and tok < min_near_longest:
                             continue
                         rate = tok / first_req.input_len
                         dp_rel = _effective_balance_rel_threshold(
@@ -405,8 +404,14 @@ class DpCacheAwareBalancer(DpBalancer):
                 else group_load
             )
 
+            def _uncached_group_load(dp: int) -> int:
+                matched = dp_to_matched_tokens.get(dp, 0)
+                if matched > 0:
+                    return sum(max(1, req.input_len - min(req.input_len, matched)) for req in req_group)
+                return group_load
+
             def _pick_fallback_dp(candidates: List[int]) -> int:
-                if dp_to_matched_tokens and len(candidates) > 1:
+                if prefill and dp_to_matched_tokens and len(candidates) > 1:
                     best_fb_tok = max(dp_to_matched_tokens.get(dp, 0) for dp in candidates)
                     if best_fb_tok > 0:
                         candidates = [dp for dp in candidates if dp_to_matched_tokens.get(dp, 0) == best_fb_tok]
@@ -424,27 +429,25 @@ class DpCacheAwareBalancer(DpBalancer):
                         least_loaded_dp_indexes = [dp for dp in dp_indexes if total_load_per_dp[dp] == min_load]
                         selected_dp_index = random.choice(least_loaded_dp_indexes)
                 else:
-                    if idle_dp_indexes:
-                        least_loaded_dp_index = _pick_fallback_dp(idle_dp_indexes)
-                    else:
-                        min_load = min(total_load_per_dp[dp] for dp in dp_indexes)
-                        least_loaded_dp_indexes = [dp for dp in dp_indexes if total_load_per_dp[dp] == min_load]
-                        least_loaded_dp_index = _pick_fallback_dp(least_loaded_dp_indexes)
-                    cache_projected_load = total_load_per_dp[cache_dp_index] + cache_group_load
-                    fallback_matched = dp_to_matched_tokens.get(least_loaded_dp_index, 0)
-                    fallback_group_load = (
-                        sum(max(1, req.input_len - min(req.input_len, fallback_matched)) for req in req_group)
-                        if fallback_matched > 0
-                        else group_load
-                    )
-                    least_projected_load = total_load_per_dp[least_loaded_dp_index] + fallback_group_load
-                    abs_threshold = self.config.balance_abs_threshold if prefill else 0
-                    if cache_projected_load > least_projected_load * eff_rel_threshold and (
-                        abs_threshold <= 0 or (cache_projected_load - least_projected_load) > abs_threshold
-                    ):
-                        selected_dp_index = least_loaded_dp_index
-                    else:
+                    fallback_pool = [dp for dp in dp_indexes if dp != cache_dp_index]
+                    if not fallback_pool:
                         selected_dp_index = cache_dp_index
+                    else:
+                        # Select the lowest projected uncached-cost fallback across all alternative
+                        # ranks (so a lightly loaded shallow warm owner can beat an idle cold rank),
+                        # breaking ties by highest matched tokens then random.
+                        fb_projs = {dp: total_load_per_dp[dp] + _uncached_group_load(dp) for dp in fallback_pool}
+                        least_projected_load = min(fb_projs.values())
+                        best_fb_dps = [dp for dp, proj in fb_projs.items() if proj == least_projected_load]
+                        least_loaded_dp_index = _pick_fallback_dp(best_fb_dps)
+                        cache_projected_load = total_load_per_dp[cache_dp_index] + cache_group_load
+                        abs_threshold = self.config.balance_abs_threshold if prefill else 0
+                        if cache_projected_load > least_projected_load * eff_rel_threshold and (
+                            abs_threshold <= 0 or (cache_projected_load - least_projected_load) > abs_threshold
+                        ):
+                            selected_dp_index = least_loaded_dp_index
+                        else:
+                            selected_dp_index = cache_dp_index
             elif idle_dp_indexes:
                 if cache_dp_index in idle_dp_indexes:
                     selected_dp_index = cache_dp_index

@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
 
 from lightllm.server.pd_io_struct import PD_Client_Obj
@@ -43,11 +43,6 @@ class CacheAwareConfig:
     cache_threshold: float = 0.5
     # cache 命中节点的在途量超过最空闲节点该倍数时，优先选择最空闲节点。
     balance_rel_threshold: float = 1.5
-    # Additive prompt-char load difference floor (LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD):
-    # a warm P-node is only overridden when BOTH relative load exceeds balance_rel_threshold
-    # AND (cache_projected_load - cold_projected_load) > balance_abs_threshold. In legacy mode
-    # (uncached_cost_routing=False), idle-node-first precedence still runs before this check.
-    balance_abs_threshold: int = 0
     # 动态调整 balance_rel_threshold 时允许的上下限。
     min_balance_rel_threshold: float = 1.0
     max_balance_rel_threshold: float = 2.0
@@ -69,6 +64,11 @@ class CacheAwareConfig:
     # hit when match_rate > cache_threshold OR estimated matched tokens >= min_matched_tokens
     # (0 disables the absolute token floor; recovers e.g. 45K shared prefixes on 200K prompts).
     min_matched_tokens: int = 0
+    # Additive prompt-char load difference floor (LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD):
+    # a warm P-node is only overridden when BOTH relative load exceeds balance_rel_threshold
+    # AND (cache_projected_load - cold_projected_load) > balance_abs_threshold. In legacy mode
+    # (uncached_cost_routing=False), idle-node-first precedence still runs before this check.
+    balance_abs_threshold: int = field(default=0, kw_only=True)
 
 
 def build_cache_aware_config_from_env() -> CacheAwareConfig:

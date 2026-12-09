@@ -76,6 +76,7 @@ class LengthTieredCacheAwareConfig(CacheAwareConfig):
             evict_node_batch=base.evict_node_batch,
             sample_stride=base.sample_stride,
             uncached_cost_routing=base.uncached_cost_routing,
+            balance_abs_threshold=base.balance_abs_threshold,
         )
 
 
@@ -212,9 +213,8 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
         own_pool = set(pools[tier_idx])
         cache_key = cache_worker.connection_key if cache_worker is not None else None
 
-        best_score: Optional[Tuple[float, int]] = None
-        best_workers: List[PD_Client_Obj] = []
-
+        # Pass 1: compute comparable post-penalty raw_projected for every worker.
+        worker_evals: List[Tuple[PD_Client_Obj, bool, float, int]] = []
         for worker in workers:
             key = worker.connection_key
             req_num, pending_chars = loads[key]
@@ -249,10 +249,29 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
                 elif key not in own_pool:
                     projected *= cfg.cross_tier_penalty
 
-            if is_cache_hit:
-                projected /= max(1.0, cfg.balance_rel_threshold)
+            worker_evals.append((worker, is_cache_hit, projected, req_num))
 
-            score = (projected, req_num)
+        abs_threshold = cfg.balance_abs_threshold
+        non_owner_projs = [raw_proj for _, is_hit, raw_proj, _ in worker_evals if not is_hit]
+        has_non_owners = bool(non_owner_projs)
+        min_non_owner_proj = min(non_owner_projs) if has_non_owners else 0.0
+
+        # Pass 2: apply cache affinity and optional post-penalty balance_abs_threshold protection.
+        best_score: Optional[Tuple[int, float, int]] = None
+        best_workers: List[PD_Client_Obj] = []
+        for worker, is_cache_hit, raw_projected, req_num in worker_evals:
+            projected = (raw_projected / max(1.0, cfg.balance_rel_threshold)) if is_cache_hit else raw_projected
+            abs_prio = (
+                -1
+                if (
+                    abs_threshold > 0
+                    and has_non_owners
+                    and is_cache_hit
+                    and (raw_projected - min_non_owner_proj) <= abs_threshold
+                )
+                else 0
+            )
+            score = (abs_prio, projected, req_num)
             if best_score is None or score < best_score:
                 best_score = score
                 best_workers = [worker]
