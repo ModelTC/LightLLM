@@ -41,6 +41,13 @@ def get_req_hybrid_block_hashs(req_obj: Any) -> List[int]:
     return req_obj.shm_req.hybrid_token_hash_list.get_all()
 
 
+def get_yoco_decoder_tail_window() -> int:
+    """Return the minimum final-chunk token count required to populate YoCo decoder SWA without replay."""
+    backend = getattr(g_infer_context, "backend", None)
+    model = getattr(backend, "model", None) if backend is not None else None
+    return max(0, int(getattr(model, "yoco_decoder_tail_window", 0) or 0))
+
+
 @dataclass
 class InferenceContext:
     backend: Optional["ModeBackend"] = None
@@ -204,7 +211,9 @@ class InferenceContext:
             return 0
         hash_page_size = self.args.linear_att_hash_page_size
         block_hashs = shm_req.hybrid_token_hash_list.get_all()
-        match_tokens = min(len(block_hashs) * hash_page_size, total_len - 1)
+        yoco_tail_window = get_yoco_decoder_tail_window()
+        max_match_cap = max(0, total_len - yoco_tail_window) if yoco_tail_window > 0 else (total_len - 1)
+        match_tokens = min(len(block_hashs) * hash_page_size, max_match_cap)
         match_tokens = max(0, match_tokens) // hash_page_size * hash_page_size
         block_hashs = block_hashs[: match_tokens // hash_page_size]
         if match_tokens <= 1 or not block_hashs:
@@ -929,6 +938,7 @@ class InferReq:
         self.pd_task_success_num: int = 0
         self.pd_task_failed_num: int = 0
         self.pd_trans_device_id: int = -1
+        self.pd_pending_post_handle_count: int = 0
         self.prefill_chunk_end: Optional[int] = None
         self.pd_resume_processed_tokens: Optional[int] = None
 
@@ -1157,12 +1167,15 @@ class InferReq:
         enable_prompt_cache = (not self.sampling_param.disable_prompt_cache) and g_infer_context.radix_cache is not None
         block_hashs = self.get_hybrid_block_hashs()
         hash_page_size = self.args.linear_att_hash_page_size
-        match_tokens = min(len(block_hashs) * hash_page_size, self.get_cur_total_len() - 1)
+        yoco_tail_window = get_yoco_decoder_tail_window()
+        total_len = self.get_cur_total_len()
+        max_match_cap = max(0, total_len - yoco_tail_window) if yoco_tail_window > 0 else (total_len - 1)
+        match_tokens = min(len(block_hashs) * hash_page_size, max_match_cap)
         match_tokens = max(0, match_tokens)
         match_tokens = (match_tokens // hash_page_size) * hash_page_size
         match_block_num = match_tokens // hash_page_size
-        block_hashs = block_hashs[:match_block_num]
         assert len(block_hashs) == self.shm_req.hybrid_token_hash_list.size
+        block_hashs = block_hashs[:match_block_num]
         big_page_token_num = hash_page_size * self.args.linear_att_page_block_num
         big_page_is_disable = big_page_token_num > self.args.max_req_total_len
         is_local_dp_owner = (
@@ -1341,29 +1354,43 @@ class InferReq:
     def get_input_token_ids(self):
         return self.shm_req.shm_prompt_ids.arr[0 : self.get_cur_total_len()]
 
-    def take_token_lookback(self, prefix_end: Optional[int] = None) -> Sequence[tuple[int, int, int]]:
+    def take_token_lookback(self) -> Sequence[tuple[int, int, int]]:
         """Consume the cached prefix tail when preparing the first forward for this KV binding."""
         depth = g_infer_context.token_lookback_depth
         if not depth or self.token_lookback_taken:
             return ()
         # The first forward will record its own tokens even when the cached prefix is empty.
         self.token_lookback_taken = True
-        cached_prefix_len = self.cur_kv_len if prefix_end is None else min(self.cur_kv_len, prefix_end)
-        if not cached_prefix_len:
+        if not self.cur_kv_len:
             return ()
-        start = max(0, cached_prefix_len - depth)
-        token_ids = self.get_input_token_ids()[start:cached_prefix_len].tolist()
+        start = max(0, self.cur_kv_len - depth)
+        token_ids = self.get_input_token_ids()[start : self.cur_kv_len].tolist()
         return [(self.req_idx, position, token_id) for position, token_id in enumerate(token_ids, start)]
 
     def get_prefill_input_start(self, end):
-        """Replay a cached encoder window when this final extend cannot fill the decoder tail."""
+        """Replay a cached encoder window when this extend cannot fill the decoder tail."""
         backend = getattr(g_infer_context, "backend", None)
         model = getattr(backend, "model", None)
         window = getattr(model, "prefill_replay_window", 0)
         start = self.cur_kv_len
-        if window and end >= self.get_cur_total_len() and end - start < window:
+        if window and end - start < window:
             start = clamp_mm_cache_len(max(0, start - window), self.mm_input_spans)
         return start
+
+    def _adjust_yoco_chunk_end(self, chunked_start: int, end: int, total_end: int) -> int:
+        """Keep YoCo non-final chunks at least yoco_decoder_tail_window tokens before prompt end.
+
+        This avoids leaving a final chunk shorter than the 128-token decoder SWA window, so both
+        encoder SWA and decoder SWA stay exact without replaying cached tokens through encoder layers.
+        """
+        yoco_tail_window = get_yoco_decoder_tail_window()
+        if yoco_tail_window > 0 and end < total_end and (total_end - end) < yoco_tail_window:
+            clamped = total_end - yoco_tail_window
+            if clamped > chunked_start:
+                clamped = adjust_mm_chunk_end(chunked_start, clamped, self.mm_input_spans)
+                if chunked_start < clamped < end:
+                    return clamped
+        return end
 
     def get_chuncked_input_token_ids(self):
         return self.shm_req.shm_prompt_ids.arr[: self.get_chuncked_input_token_len()]
@@ -1372,28 +1399,31 @@ class InferReq:
         return self.shm_req.shm_prompt_ids.arr[: self.get_chuncked_input_token_len_for_hybrid_att()]
 
     def get_chuncked_input_token_len(self, chunk_size: Optional[int] = None):
-        if self.prefill_chunk_end is not None:
-            return self.prefill_chunk_end
-        chunk_size = self.args.chunked_prefill_size if chunk_size is None else chunk_size
         chunked_start = self.cur_kv_len
-        chunked_end = min(self.get_cur_total_len(), chunked_start + chunk_size)
-        return adjust_mm_chunk_end(chunked_start, chunked_end, self.mm_input_spans)
+        total_end = self.get_cur_total_len()
+        if self.prefill_chunk_end is not None:
+            return self._adjust_yoco_chunk_end(chunked_start, self.prefill_chunk_end, total_end)
+        chunk_size = self.args.chunked_prefill_size if chunk_size is None else chunk_size
+        chunked_end = min(total_end, chunked_start + chunk_size)
+        end = adjust_mm_chunk_end(chunked_start, chunked_end, self.mm_input_spans)
+        return self._adjust_yoco_chunk_end(chunked_start, end, total_end)
 
     def get_chuncked_input_token_len_for_hybrid_att(self, chunk_size: Optional[int] = None):
+        chunked_start = self.cur_kv_len
+        total_end = self.get_cur_total_len()
         if self.prefill_chunk_end is not None:
-            return self.prefill_chunk_end
+            return self._adjust_yoco_chunk_end(chunked_start, self.prefill_chunk_end, total_end)
         chunk_size = self.args.chunked_prefill_size if chunk_size is None else chunk_size
         big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
-        chunked_start = self.cur_kv_len
         chunked_end = chunked_start + chunk_size
         big_page_end = ((chunked_start // big_page_token_num) + 1) * big_page_token_num
-        total_end = self.get_cur_total_len()
         end = min(total_end, chunked_end, big_page_end)
         if chunked_start < self.hybrid_cache_len < end and not any(
             start < self.hybrid_cache_len < stop for start, stop in self.mm_input_spans
         ):
             end = self.hybrid_cache_len
-        return adjust_mm_chunk_end(chunked_start, end, self.mm_input_spans)
+        end = adjust_mm_chunk_end(chunked_start, end, self.mm_input_spans)
+        return self._adjust_yoco_chunk_end(chunked_start, end, total_end)
 
     def set_next_gen_token_id(self, next_token_id: int, logprob: float, output_len: int, rank: int = -1):
         index = self.shm_req.input_len + output_len
@@ -1484,6 +1514,12 @@ class InferReq:
 
     def fit_prefill_chunk(self, token_budget: int, kv_budget: int) -> Optional[Tuple[int, int, int]]:
         end = self.get_chuncked_input_token_len(chunk_size=min(token_budget, self.args.chunked_prefill_size))
+        total_end = self.get_cur_total_len()
+        yoco_tail_window = get_yoco_decoder_tail_window()
+        if yoco_tail_window > 0 and end < total_end and (total_end - end) < yoco_tail_window:
+            # Refuse to split inside the final decoder SWA tail; wait for a step with enough budget
+            # to process the full <= 128-token tail atomically.
+            return None
         tokens = end - self.get_prefill_input_start(end)
         if end <= self.cur_kv_len or tokens > token_budget:
             return None
@@ -1559,11 +1595,20 @@ class InferReqUpdatePack:
         # pd_prefill_chunked_handle_func 主要是为了处理 pd prefill 模式下
         # 分块 prefill 后，形成对应的pd 分块传输处理。
         if pd_prefill_chunked_handle_func is not None:
-            pd_prefill_chunked_handle_func(self.req_obj, next_token_id, next_token_logprob, self.output_len)
+            try:
+                pd_prefill_chunked_handle_func(self.req_obj, next_token_id, next_token_logprob, self.output_len)
+            finally:
+                pending_post = getattr(self.req_obj, "pd_pending_post_handle_count", 0)
+                if pending_post > 0:
+                    self.req_obj.pd_pending_post_handle_count = pending_post - 1
             if self.req_obj.finish_status.is_error_finished():
                 # PD transfer failure already latched FINISHED_ERROR and wrote the terminal EOS slot;
                 # skip writing the sampled token so detokenizer never observes an overwritten EOS slot.
                 return
+        else:
+            pending_post = getattr(self.req_obj, "pd_pending_post_handle_count", 0)
+            if pending_post > 0:
+                self.req_obj.pd_pending_post_handle_count = pending_post - 1
 
         if self.output_len <= 0:
             return

@@ -376,10 +376,6 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
     prefill_tail_token_num: int | None = None
     prefill_active_max_kv_seq_len: int | None = None
     prefill_active_total_token_num: int | None = None
-    b_prefill_orig_ready_cache_len_cpu: list[int] | None = None
-    b_orig_ready_cache_len: torch.Tensor | None = None
-    dsv4_prefill_replay_mask: torch.Tensor | None = None
-    dsv4_encoder_swa_runtime_write_slots: torch.Tensor | None = None
     prefill_q_len_mod4_aligned: bool | None = None
     prefill_active_q_len_mod4_aligned: bool | None = None
     b_prefill_has_output_cpu: list[bool] | None = None
@@ -403,8 +399,6 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
     cp_global_swa_lengths: torch.Tensor | None = None
     cp_global_swa_write_slots: torch.Tensor | None = None
     cp_global_swa_runtime_write_slots: torch.Tensor | None = None
-    cp_global_encoder_swa_runtime_write_slots: torch.Tensor | None = None
-    cp_global_prefill_replay_mask: torch.Tensor | None = None
     cp_global_pos_cos_sliding: torch.Tensor | None = None
     cp_global_pos_sin_sliding: torch.Tensor | None = None
     cp_global_pos_cos_compress: torch.Tensor | None = None
@@ -421,10 +415,6 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         self.prefill_tail_token_num = None
         self.prefill_active_max_kv_seq_len = None
         self.prefill_active_total_token_num = None
-        self.b_prefill_orig_ready_cache_len_cpu = None
-        self.b_orig_ready_cache_len = None
-        self.dsv4_prefill_replay_mask = None
-        self.dsv4_encoder_swa_runtime_write_slots = None
         self.prefill_q_len_mod4_aligned = None
         self.prefill_active_q_len_mod4_aligned = None
         self.b_prefill_has_output_cpu = None
@@ -451,8 +441,6 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         self.cp_global_swa_lengths = None
         self.cp_global_swa_write_slots = None
         self.cp_global_swa_runtime_write_slots = None
-        self.cp_global_encoder_swa_runtime_write_slots = None
-        self.cp_global_prefill_replay_mask = None
         self.cp_global_pos_cos_sliding = None
         self.cp_global_pos_sin_sliding = None
         self.cp_global_pos_cos_compress = None
@@ -477,8 +465,6 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         self.cp_global_swa_lengths = self.dsv4_swa_lengths
         self.cp_global_swa_write_slots = self.dsv4_swa_write_slots
         self.cp_global_swa_runtime_write_slots = self.dsv4_swa_runtime_write_slots
-        self.cp_global_encoder_swa_runtime_write_slots = self.dsv4_encoder_swa_runtime_write_slots
-        self.cp_global_prefill_replay_mask = self.dsv4_prefill_replay_mask
         self.cp_global_pos_cos_sliding = self.position_cos_sliding
         self.cp_global_pos_sin_sliding = self.position_sin_sliding
         self.cp_global_pos_cos_compress = self.position_cos_compress
@@ -503,14 +489,6 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             self.dsv4_swa_runtime_write_slots = cp_plan.slice_global_tensor(
                 self.cp_global_swa_runtime_write_slots, pad_value=hold_swa_slot
             )
-        if self.cp_global_encoder_swa_runtime_write_slots is not None:
-            self.dsv4_encoder_swa_runtime_write_slots = cp_plan.slice_global_tensor(
-                self.cp_global_encoder_swa_runtime_write_slots, pad_value=-1
-            )
-        if self.cp_global_prefill_replay_mask is not None:
-            self.dsv4_prefill_replay_mask = cp_plan.slice_global_tensor(
-                self.cp_global_prefill_replay_mask, pad_value=False
-            )
         self.position_cos_sliding = cp_plan.slice_global_tensor(self.cp_global_pos_cos_sliding, pad_value=1.0)
         self.position_sin_sliding = cp_plan.slice_global_tensor(self.cp_global_pos_sin_sliding, pad_value=0.0)
         self.position_cos_compress = cp_plan.slice_global_tensor(self.cp_global_pos_cos_compress, pad_value=1.0)
@@ -526,24 +504,6 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
 
     def init_some_extra_state(self, model):
         self.indexer_metadata = None
-        self.b_orig_ready_cache_len = None
-        self.dsv4_prefill_replay_mask = None
-        self.dsv4_encoder_swa_runtime_write_slots = None
-        if self.is_prefill and self.b_prefill_orig_ready_cache_len_cpu is not None:
-            orig_list = list(self.b_prefill_orig_ready_cache_len_cpu)
-            if len(orig_list) < self.b_req_idx.numel():
-                orig_list.extend([0] * (self.b_req_idx.numel() - len(orig_list)))
-            elif len(orig_list) > self.b_req_idx.numel():
-                orig_list = orig_list[: self.b_req_idx.numel()]
-            dev = self.b_ready_cache_len.device
-            if dev.type == "cuda":
-                self.b_orig_ready_cache_len = torch.tensor(
-                    orig_list, dtype=self.b_ready_cache_len.dtype, pin_memory=True
-                ).to(device=dev, non_blocking=True)
-            else:
-                self.b_orig_ready_cache_len = torch.tensor(
-                    orig_list, dtype=self.b_ready_cache_len.dtype, device=dev
-                )
         super().init_some_extra_state(model)
         self.v41_sparse_selection = None
         self.candidate_block_indices = None
@@ -621,8 +581,6 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         state.indexer_b_req_idx = None
         state.indexer_b_seq_len = None
         state.indexer_token_to_batch_idx = None
-        state.dsv4_prefill_replay_mask = None
-        state.dsv4_encoder_swa_runtime_write_slots = None
         state.prefill_q_len_mod4_aligned = True
         state.v41_sparse_selection = _slice_v41_sparse_selection(self.v41_sparse_selection, rows)
         if self.candidate_block_indices is not None:
@@ -652,8 +610,6 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         state.indexer_b_req_idx = None
         state.indexer_b_seq_len = None
         state.indexer_token_to_batch_idx = None
-        state.dsv4_prefill_replay_mask = None
-        state.dsv4_encoder_swa_runtime_write_slots = None
         if self.prefill_active_q_len_mod4_aligned is not None:
             state.prefill_q_len_mod4_aligned = self.prefill_active_q_len_mod4_aligned
         elif has_skipped_reqs or self.max_q_seq_len > window:
@@ -881,23 +837,6 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             token_to_batch_idx=self._dsv4_token_to_batch_idx,
             b_seq_len=self.b_seq_len,
         )
-        if self.is_prefill and self.b_orig_ready_cache_len is not None and positions.numel() > 0:
-            # Replayed requests started before their true cached prefix length to populate
-            # decoder SWA; runtime_swa_buffer does not hold slots before prefill_start, so
-            # bound encoder SWA attention for replayed requests to >= prefill_start and
-            # mask encoder runtime ring + global KV writes for replayed positions.
-            replay_req_mask = self.b_ready_cache_len < self.b_orig_ready_cache_len
-            replay_starts = torch.where(replay_req_mask, self.b_ready_cache_len, torch.zeros_like(self.b_ready_cache_len))
-            bound_swa_replay(self, rows=None, window=window_size, starts=replay_starts)
-            tok_orig_ready = self.b_orig_ready_cache_len[self._dsv4_token_to_batch_idx.long()]
-            is_replayed_pos = positions < tok_orig_ready
-            self.dsv4_prefill_replay_mask = is_replayed_pos
-            if self.dsv4_swa_runtime_write_slots is not None:
-                self.dsv4_encoder_swa_runtime_write_slots = torch.where(
-                    is_replayed_pos,
-                    torch.full_like(self.dsv4_swa_runtime_write_slots, -1),
-                    self.dsv4_swa_runtime_write_slots,
-                )
 
     def get_indexer_metadata(
         self,

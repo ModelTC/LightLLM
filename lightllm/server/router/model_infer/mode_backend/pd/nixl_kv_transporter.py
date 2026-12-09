@@ -170,6 +170,9 @@ class NixlKVTransporter:
         # Track Decode-side advertised destination pages (between READY and DONE/quiescence)
         # so shutdown() never deregisters local RDMA memory while inbound WRITEs are authorized.
         self._active_inbound_write_keys: Set[str] = set()
+        # Per-peer transition table ("connecting" / "removing") so blocking native NIXL calls run
+        # outside _remote_agents_lock without stalling unrelated peers.
+        self._peer_transitions: Dict[str, str] = {}
         # Serialize complete peer add/remove, lookup, and refcount transitions across worker threads (GH-1470).
         self._remote_agents_lock = threading.Lock()
         self._agents_cond = threading.Condition(self._remote_agents_lock)
@@ -184,6 +187,7 @@ class NixlKVTransporter:
             and "_agents_cond" in d
             and "_handle_to_agent" in d
             and "_active_inbound_write_keys" in d
+            and "_peer_transitions" in d
             and "_closing" in d
         ):
             return
@@ -196,6 +200,8 @@ class NixlKVTransporter:
                 d["_handle_to_agent"] = {}
             if "_active_inbound_write_keys" not in d:
                 d["_active_inbound_write_keys"] = set()
+            if "_peer_transitions" not in d:
+                d["_peer_transitions"] = {}
             if "_closing" not in d:
                 d["_closing"] = False
             if "remote_agents" not in d:
@@ -272,11 +278,9 @@ class NixlKVTransporter:
             raise
         return handles
 
-    def _finalize_remove_agent_locked(self, remote_agent: PDAgentMetadata) -> bool:
-        """Destroy native peer + prepared dlists; keep stale registry entry if partial cleanup fails."""
+    def _run_native_remove_agent(self, remote_agent: PDAgentMetadata) -> bool:
+        """Destroy native peer + prepared dlists OUTSIDE _remote_agents_lock."""
         peer_name = remote_agent.agent_name
-        if self.remote_agents.get(peer_name) is not remote_agent:
-            return True
         start_time = time.monotonic()
         cleanup_ok = True
         if not getattr(remote_agent, "native_removed", False):
@@ -302,102 +306,185 @@ class NixlKVTransporter:
             if not remote_agent.page_xfer_handles:
                 remote_agent.page_xfer_handles = None
         if cleanup_ok:
-            self.remote_agents.pop(peer_name, None)
             logger.info(f"Removed remote agent {peer_name}, cost time: {time.monotonic() - start_time:.6f} s")
-            return True
-        # Keep stale entry in self.remote_agents so a future reconnect retries cleanup rather than
-        # leaking handles or colliding with an unremoved native registration.
-        return False
+        return cleanup_ok
 
-    def _connect_add_remote_agent_locked(self, remote_agent: PDAgentMetadata) -> PDAgentMetadata:
-        if getattr(self, "_closing", False):
-            raise RuntimeError(f"NixlKVTransporter is shutting down; cannot connect to {remote_agent.agent_name}")
-        existing = self.remote_agents.get(remote_agent.agent_name)
-        if existing is not None:
-            if not existing.stale:
-                return existing
-            if existing.inflight_xfers == 0:
-                if not self._finalize_remove_agent_locked(existing):
-                    raise RuntimeError(
-                        f"Remote agent {remote_agent.agent_name} cleanup incomplete; cannot reconnect yet"
-                    )
-            else:
-                raise RuntimeError(
-                    f"Remote agent {remote_agent.agent_name} is stale/reconnecting with "
-                    f"{existing.inflight_xfers} inflight xfer(s)"
-                )
-
-        start_time = time.time()
-        page_reg_desc = pickle.loads(remote_agent.page_reg_desc)
-        assert (
-            page_reg_desc["pd_page_kind_payload_bytes"] == self.pd_page_kind_payload_bytes
-        ), "PD peers must use the same payload byte lengths"
-
-        peer_name = self.nixl_agent.add_remote_agent(remote_agent.agent_metadata)
-        if isinstance(peer_name, bytes):
-            peer_name = peer_name.decode()
-
-        prepared_handles: Dict[str, object] = {}
-        try:
-            assert (
-                peer_name == remote_agent.agent_name
-            ), f"Peer name {peer_name} does not match remote name {remote_agent.agent_name}"
-
-            page_mem_desc = self.nixl_agent.deserialize_descs(page_reg_desc["memory"])
-            page_kind_xfer_handles = self._create_paged_xfer_handles(
-                page_mem_desc,
-                remote_agent.num_pages,
-                agent_name=peer_name,
-                out_handles=prepared_handles,
-            )
-        except BaseException:
-            native_removed = False
-            try:
-                self.nixl_agent.remove_remote_agent(peer_name)
-                native_removed = True
-            except BaseException:
-                logger.exception(f"rollback remove_remote_agent({peer_name}) failed")
-            if not native_removed or prepared_handles:
-                # Retain surviving native registration/descriptors in a stale entry so subsequent
-                # reconnect attempts retry cleanup instead of leaking or colliding.
-                stale_meta = PDAgentMetadata(
-                    agent_name=peer_name,
-                    agent_metadata=remote_agent.agent_metadata,
-                    num_pages=remote_agent.num_pages,
-                    page_reg_desc=remote_agent.page_reg_desc,
-                    page_xfer_handles=prepared_handles if prepared_handles else None,
-                    inflight_xfers=0,
-                    stale=True,
-                    native_removed=native_removed,
-                )
-                self.remote_agents[peer_name] = stale_meta
-            raise
-
-        remote_agent.page_xfer_handles = page_kind_xfer_handles
-        remote_agent.inflight_xfers = 0
-        remote_agent.stale = False
-        remote_agent.native_removed = False
-
-        logger.info(
-            f"Added remote agent {peer_name} with mem desc {page_mem_desc} cost time: {time.time() - start_time} s"
-        )
-
-        self.remote_agents[remote_agent.agent_name] = remote_agent
-        return remote_agent
-
-    def _acquire_remote_agent(self, peer_name: str, create_agent_fn) -> PDAgentMetadata:
+    def _try_finalize_remove_agent(
+        self,
+        peer_name: str,
+        expected_agent: Optional[PDAgentMetadata] = None,
+        mark_stale: bool = True,
+    ) -> bool:
+        """Mark stale and tear down a peer outside _remote_agents_lock; return True iff fully removed."""
         self._ensure_sync_state()
         with self._remote_agents_lock:
-            if getattr(self, "_closing", False):
-                raise RuntimeError(f"NixlKVTransporter is shutting down; cannot acquire {peer_name}")
+            cond = self._agents_cond
+            while peer_name in self._peer_transitions:
+                cond.wait(timeout=0.05)
             remote_agent = self.remote_agents.get(peer_name)
-            if remote_agent is None or getattr(remote_agent, "stale", False):
-                if remote_agent is None:
-                    logger.warning(f"remote agent {peer_name} not exist")
-                remote_agent = self._connect_add_remote_agent_locked(create_agent_fn())
-            if hasattr(remote_agent, "inflight_xfers"):
-                remote_agent.inflight_xfers += 1
-            return remote_agent
+            if remote_agent is None:
+                if expected_agent is None:
+                    logger.warning(f"try to remove remote agent, but peer name {peer_name} agent did not exist")
+                return True
+            if expected_agent is not None and remote_agent is not expected_agent:
+                return True
+            if not hasattr(remote_agent, "inflight_xfers"):
+                self.remote_agents.pop(peer_name, None)
+                return True
+            assert remote_agent.agent_name == peer_name
+            if mark_stale:
+                remote_agent.stale = True
+            if not remote_agent.stale:
+                return False
+            if remote_agent.inflight_xfers > 0:
+                if expected_agent is None:
+                    logger.warning(
+                        f"Deferring removal of remote agent {peer_name} until "
+                        f"{remote_agent.inflight_xfers} inflight xfer(s) finish"
+                    )
+                return False
+            self._peer_transitions[peer_name] = "removing"
+
+        cleanup_ok = False
+        try:
+            cleanup_ok = self._run_native_remove_agent(remote_agent)
+        finally:
+            with self._remote_agents_lock:
+                self._peer_transitions.pop(peer_name, None)
+                if cleanup_ok and self.remote_agents.get(peer_name) is remote_agent:
+                    self.remote_agents.pop(peer_name, None)
+                self._notify_agents_cond_locked()
+        return cleanup_ok
+
+    def _connect_or_acquire_agent(
+        self,
+        peer_name: str,
+        create_agent_fn,
+        acquire_ref: bool,
+    ) -> PDAgentMetadata:
+        self._ensure_sync_state()
+        while True:
+            stale_to_remove: Optional[PDAgentMetadata] = None
+            with self._remote_agents_lock:
+                cond = self._agents_cond
+                while peer_name in self._peer_transitions:
+                    cond.wait(timeout=0.05)
+                if getattr(self, "_closing", False):
+                    raise RuntimeError(f"NixlKVTransporter is shutting down; cannot acquire {peer_name}")
+                existing = self.remote_agents.get(peer_name)
+                if existing is not None:
+                    if not getattr(existing, "stale", False):
+                        if acquire_ref and hasattr(existing, "inflight_xfers"):
+                            existing.inflight_xfers += 1
+                        return existing
+                    if getattr(existing, "inflight_xfers", 0) > 0:
+                        raise RuntimeError(
+                            f"Remote agent {peer_name} is stale/reconnecting with "
+                            f"{existing.inflight_xfers} inflight xfer(s)"
+                        )
+                    self._peer_transitions[peer_name] = "removing"
+                    stale_to_remove = existing
+                else:
+                    if acquire_ref:
+                        logger.warning(f"remote agent {peer_name} not exist")
+                    self._peer_transitions[peer_name] = "connecting"
+
+            if stale_to_remove is not None:
+                cleanup_ok = False
+                try:
+                    cleanup_ok = self._run_native_remove_agent(stale_to_remove)
+                finally:
+                    with self._remote_agents_lock:
+                        self._peer_transitions.pop(peer_name, None)
+                        if cleanup_ok and self.remote_agents.get(peer_name) is stale_to_remove:
+                            self.remote_agents.pop(peer_name, None)
+                        self._notify_agents_cond_locked()
+                if not cleanup_ok:
+                    raise RuntimeError(f"Remote agent {peer_name} cleanup incomplete; cannot reconnect yet")
+                continue
+
+            # Blocking native connect/prep runs OUTSIDE _remote_agents_lock so unrelated peers proceed.
+            start_time = time.time()
+            stale_meta: Optional[PDAgentMetadata] = None
+            connected_agent: Optional[PDAgentMetadata] = None
+            try:
+                remote_agent = create_agent_fn()
+                page_reg_desc = pickle.loads(remote_agent.page_reg_desc)
+                assert (
+                    page_reg_desc["pd_page_kind_payload_bytes"] == self.pd_page_kind_payload_bytes
+                ), "PD peers must use the same payload byte lengths"
+
+                resolved_name = self.nixl_agent.add_remote_agent(remote_agent.agent_metadata)
+                if isinstance(resolved_name, bytes):
+                    resolved_name = resolved_name.decode()
+
+                prepared_handles: Dict[str, object] = {}
+                try:
+                    assert (
+                        resolved_name == remote_agent.agent_name
+                    ), f"Peer name {resolved_name} does not match remote name {remote_agent.agent_name}"
+                    assert (
+                        resolved_name == peer_name
+                    ), f"Peer name {resolved_name} does not match requested peer {peer_name}"
+
+                    page_mem_desc = self.nixl_agent.deserialize_descs(page_reg_desc["memory"])
+                    page_kind_xfer_handles = self._create_paged_xfer_handles(
+                        page_mem_desc,
+                        remote_agent.num_pages,
+                        agent_name=resolved_name,
+                        out_handles=prepared_handles,
+                    )
+                except BaseException:
+                    native_removed = False
+                    try:
+                        self.nixl_agent.remove_remote_agent(resolved_name)
+                        native_removed = True
+                    except BaseException:
+                        logger.exception(f"rollback remove_remote_agent({resolved_name}) failed")
+                    if not native_removed or prepared_handles:
+                        stale_meta = PDAgentMetadata(
+                            agent_name=resolved_name,
+                            agent_metadata=remote_agent.agent_metadata,
+                            num_pages=remote_agent.num_pages,
+                            page_reg_desc=remote_agent.page_reg_desc,
+                            page_xfer_handles=prepared_handles if prepared_handles else None,
+                            inflight_xfers=0,
+                            stale=True,
+                            native_removed=native_removed,
+                        )
+                    raise
+
+                remote_agent.page_xfer_handles = page_kind_xfer_handles
+                remote_agent.inflight_xfers = 0
+                remote_agent.stale = False
+                remote_agent.native_removed = False
+                logger.info(
+                    f"Added remote agent {resolved_name} with mem desc {page_mem_desc} "
+                    f"cost time: {time.time() - start_time} s"
+                )
+                connected_agent = remote_agent
+            finally:
+                closing_during_connect = False
+                with self._remote_agents_lock:
+                    self._peer_transitions.pop(peer_name, None)
+                    if connected_agent is not None:
+                        self.remote_agents[peer_name] = connected_agent
+                        if getattr(self, "_closing", False):
+                            connected_agent.stale = True
+                            closing_during_connect = True
+                        elif acquire_ref:
+                            connected_agent.inflight_xfers = 1
+                    elif stale_meta is not None:
+                        self.remote_agents[stale_meta.agent_name] = stale_meta
+                    self._notify_agents_cond_locked()
+
+            if closing_during_connect and connected_agent is not None:
+                self._try_finalize_remove_agent(peer_name, expected_agent=connected_agent, mark_stale=True)
+                raise RuntimeError(f"NixlKVTransporter is shutting down; aborting connect to {peer_name}")
+            return connected_agent
+
+    def _acquire_remote_agent(self, peer_name: str, create_agent_fn) -> PDAgentMetadata:
+        return self._connect_or_acquire_agent(peer_name, create_agent_fn, acquire_ref=True)
 
     def _notify_agents_cond_locked(self) -> None:
         cond = getattr(self, "_agents_cond", None)
@@ -408,13 +495,16 @@ class NixlKVTransporter:
         self._ensure_sync_state()
         if not hasattr(remote_agent, "inflight_xfers"):
             return
+        need_remove = False
         with self._remote_agents_lock:
             if remote_agent.inflight_xfers > 0:
                 remote_agent.inflight_xfers -= 1
             if getattr(remote_agent, "stale", False) and remote_agent.inflight_xfers == 0:
-                self._finalize_remove_agent_locked(remote_agent)
+                need_remove = True
             if remote_agent.inflight_xfers == 0:
                 self._notify_agents_cond_locked()
+        if need_remove:
+            self._try_finalize_remove_agent(remote_agent.agent_name, expected_agent=remote_agent, mark_stale=False)
 
     def acquire_inbound_write_ref(self, task_key: str) -> None:
         """Hold a local memory-registration reference while a Decode page is advertised via READY."""
@@ -434,34 +524,18 @@ class NixlKVTransporter:
             if not self._active_inbound_write_keys:
                 self._notify_agents_cond_locked()
 
-    def fence_remote_agent(self, peer_name: Optional[str]) -> None:
-        """Mark an unresponsive peer stale and schedule disconnect/cleanup."""
+    def fence_remote_agent(self, peer_name: Optional[str]) -> bool:
+        """Mark an unresponsive peer stale and tear it down; return True only when native removal completed."""
         if not peer_name:
-            return
-        self.remove_remote_agent(peer_name)
+            return True
+        return self.remove_remote_agent(peer_name)
 
     def connect_add_remote_agent(self, remote_agent: PDAgentMetadata):
-        self._ensure_sync_state()
-        with self._remote_agents_lock:
-            self._connect_add_remote_agent_locked(remote_agent)
+        self._connect_or_acquire_agent(remote_agent.agent_name, lambda: remote_agent, acquire_ref=False)
         return
 
-    def remove_remote_agent(self, peer_name: str):
-        self._ensure_sync_state()
-        with self._remote_agents_lock:
-            remote_agent: Optional[PDAgentMetadata] = self.remote_agents.get(peer_name)
-            if remote_agent is None:
-                logger.warning(f"try to remove remote agent, but peer name {peer_name} agent did not exist")
-                return
-            assert remote_agent.agent_name == peer_name
-            remote_agent.stale = True
-            if remote_agent.inflight_xfers == 0:
-                self._finalize_remove_agent_locked(remote_agent)
-            else:
-                logger.warning(
-                    f"Deferring removal of remote agent {peer_name} until "
-                    f"{remote_agent.inflight_xfers} inflight xfer(s) finish"
-                )
+    def remove_remote_agent(self, peer_name: str) -> bool:
+        return self._try_finalize_remove_agent(peer_name, expected_agent=None, mark_stale=True)
 
     def send_write_done_task_to_decode_node(self, trans_task: PDChunckedTransTask):
         decode_agent_name = trans_task.decode_agent_name
@@ -672,45 +746,66 @@ class NixlKVTransporter:
                 if remote_agent is not None:
                     remote_agent.stale = True
             raise
+        need_remove_agent: Optional[PDAgentMetadata] = None
         with self._remote_agents_lock:
             remote_agent = self._handle_to_agent.pop(handle, None)
             if remote_agent is not None:
                 if remote_agent.inflight_xfers > 0:
                     remote_agent.inflight_xfers -= 1
                 if remote_agent.stale and remote_agent.inflight_xfers == 0:
-                    self._finalize_remove_agent_locked(remote_agent)
+                    need_remove_agent = remote_agent
                 if remote_agent.inflight_xfers == 0:
                     self._notify_agents_cond_locked()
+        if need_remove_agent is not None:
+            self._try_finalize_remove_agent(
+                need_remove_agent.agent_name, expected_agent=need_remove_agent, mark_stale=False
+            )
         return
 
     def shutdown(self, drain_timeout_sec: float = 1.0):
         self._ensure_sync_state()
+        deadline = time.monotonic() + max(0.0, float(drain_timeout_sec))
         with self._remote_agents_lock:
             self._closing = True
             for agent in list(self.remote_agents.values()):
-                agent.stale = True
-                if agent.inflight_xfers == 0:
-                    self._finalize_remove_agent_locked(agent)
-            deadline = time.monotonic() + max(0.0, float(drain_timeout_sec))
+                if hasattr(agent, "stale"):
+                    agent.stale = True
+            initial_idle = [
+                agent
+                for agent in list(self.remote_agents.values())
+                if getattr(agent, "inflight_xfers", 0) == 0 and getattr(agent, "agent_name", None) is not None
+            ]
+        for agent in initial_idle:
+            self._try_finalize_remove_agent(agent.agent_name, expected_agent=agent, mark_stale=False)
+
+        with self._remote_agents_lock:
             cond = getattr(self, "_agents_cond", None)
             while (
-                any(agent.inflight_xfers > 0 for agent in self.remote_agents.values())
+                any(getattr(agent, "inflight_xfers", 0) > 0 for agent in self.remote_agents.values())
                 or bool(self._active_inbound_write_keys)
+                or bool(self._peer_transitions)
             ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or cond is None:
                     break
                 cond.wait(timeout=min(0.05, remaining))
-            for agent in list(self.remote_agents.values()):
-                if agent.inflight_xfers == 0:
-                    self._finalize_remove_agent_locked(agent)
-            still_active = sum(agent.inflight_xfers for agent in self.remote_agents.values())
+            final_idle = [
+                agent
+                for agent in list(self.remote_agents.values())
+                if getattr(agent, "inflight_xfers", 0) == 0 and getattr(agent, "agent_name", None) is not None
+            ]
+        for agent in final_idle:
+            self._try_finalize_remove_agent(agent.agent_name, expected_agent=agent, mark_stale=False)
+
+        with self._remote_agents_lock:
+            still_active = sum(getattr(agent, "inflight_xfers", 0) for agent in self.remote_agents.values())
             still_inbound = len(self._active_inbound_write_keys)
-            if still_active > 0 or still_inbound > 0:
+            still_transitions = len(self._peer_transitions)
+            if still_active > 0 or still_inbound > 0 or still_transitions > 0:
                 logger.error(
-                    f"NixlKVTransporter.shutdown(): {still_active} outbound xfer(s) and "
-                    f"{still_inbound} inbound write(s) still active after {drain_timeout_sec:.2f}s; "
-                    f"skipping local dlist/memory deregistration to avoid UAF"
+                    f"NixlKVTransporter.shutdown(): {still_active} outbound xfer(s), "
+                    f"{still_inbound} inbound write(s), and {still_transitions} peer transition(s) still active "
+                    f"after {drain_timeout_sec:.2f}s; skipping local dlist/memory deregistration to avoid UAF"
                 )
                 return
         for handle in self.page_local_xfer_handles.values():

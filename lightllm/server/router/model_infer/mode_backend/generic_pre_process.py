@@ -18,8 +18,6 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     b_q_seq_len = []
     batch_multimodal_params = []
     b_ready_cache_len = []
-    b_orig_ready_cache_len = []
-    has_prefill_replay = False
     b_mtp_index = []
     b_prefill_has_output = []
     b_is_decode_req = []
@@ -38,36 +36,26 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
 
         seq_len = len(input_token_ids)
         is_mixed_decode = hasattr(req, "is_decode_req_mixed_in_prefill")
-        if is_mixed_decode:
-            prefill_start = req.cur_kv_len
-        else:
-            get_start = getattr(req, "get_prefill_input_start", None)
-            prefill_start = get_start(seq_len) if get_start is not None else req.cur_kv_len
-        if prefill_start < req.cur_kv_len:
-            has_prefill_replay = True
+        token_lookback.extend(req.take_token_lookback())
 
-        try:
-            token_lookback.extend(req.take_token_lookback(prefill_start))
-        except TypeError:
-            token_lookback.extend(req.take_token_lookback())
+        input_token_len = seq_len - req.cur_kv_len
 
-        input_token_len = seq_len - prefill_start
-
-        input_id = input_token_ids[prefill_start:]
+        input_id = input_token_ids[req.cur_kv_len :]
 
         b_seq_len.append(seq_len)
         b_q_seq_len.append(input_token_len)
         input_ids.append(input_id)
         total_input_token_num += input_token_len
         total_token_num += seq_len
-        b_ready_cache_len.append(prefill_start)
-        b_orig_ready_cache_len.append(req.cur_kv_len)
+        b_ready_cache_len.append(req.cur_kv_len)
         b_mtp_index.append(0)
         if is_mixed_decode:
             b_is_decode_req.append(True)
             del req.is_decode_req_mixed_in_prefill
         else:
             b_is_decode_req.append(False)
+        if hasattr(req, "pd_pending_post_handle_count"):
+            req.pd_pending_post_handle_count += 1
 
     # DP 模式下某个 rank 可能没有本地请求。这里保留真实的 0 shape，
     # 推理所需的 dummy request 统一由 BaseModel 在执行前补齐。
@@ -133,7 +121,6 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         prefill_tail_token_num=prefill_tail_token_num,
         prefill_active_max_kv_seq_len=prefill_active_max_kv_seq_len,
         prefill_active_total_token_num=prefill_active_total_token_num,
-        b_prefill_orig_ready_cache_len_cpu=b_orig_ready_cache_len if has_prefill_replay else None,
         prefill_q_len_mod4_aligned=prefill_q_len_mod4_aligned,
         prefill_active_q_len_mod4_aligned=prefill_active_q_len_mod4_aligned,
     )

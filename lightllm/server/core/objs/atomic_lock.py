@@ -5,7 +5,7 @@ import sys
 import time
 from multiprocessing import shared_memory
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.shm_utils import create_or_link_shm
+from lightllm.utils.shm_utils import create_or_link_shm_strict_size
 
 logger = init_logger(__name__)
 
@@ -98,7 +98,7 @@ class AtomicShmLock:
         def _init_lock(shm):
             shm.buf.cast("Q")[0] = 0
 
-        self.shm = create_or_link_shm(self.lock_name, self.dest_size, init_fn=_init_lock)
+        self.shm = create_or_link_shm_strict_size(self.lock_name, self.dest_size, init_fn=_init_lock)
         return
 
     def _acquire(self, *, sleep_1ms: bool = False) -> None:

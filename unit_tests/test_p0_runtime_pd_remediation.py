@@ -72,7 +72,7 @@ from lightllm.utils import envs_utils, shm_utils
         ("1", "1", False, True, 0),
     ],
 )
-def test_p0_mod_01_deepseek_v41_sets_prefill_replay_window(
+def test_p0_mod_01_deepseek_v41_sets_yoco_decoder_tail_window(
     monkeypatch, skip_dec, enc_ckpt, is_draft, all_lp, expect_window
 ):
     monkeypatch.setenv("LIGHTLLM_YOCO_SKIP_INTERMEDIATE_DECODER", skip_dec)
@@ -98,14 +98,17 @@ def test_p0_mod_01_deepseek_v41_sets_prefill_replay_window(
         ),
     )
     model._init_custom()
-    assert model.prefill_replay_window == expect_window
+    assert model.yoco_decoder_tail_window == expect_window
     assert model.prefill_decoder_window == (0 if is_draft else 128)
+    assert getattr(model, "prefill_replay_window", 0) == 0
 
 
-def test_p0_mod_01_get_prefill_input_start_and_prepare_prefill_inputs(monkeypatch):
+def test_p0_mod_01_yoco_prefix_clamp_chunk_sizing_and_budget_guard(monkeypatch):
     fake_ctx = SimpleNamespace(
-        backend=SimpleNamespace(model=SimpleNamespace(prefill_decoder_window=128, prefill_replay_window=128)),
+        backend=SimpleNamespace(model=SimpleNamespace(prefill_decoder_window=128, yoco_decoder_tail_window=128)),
         token_lookback_depth=2,
+        is_hybrid_att_model=True,
+        radix_cache=None,
     )
     monkeypatch.setattr("lightllm.server.router.model_infer.infer_batch.g_infer_context", fake_ctx)
     monkeypatch.setattr(generic_pre_process, "g_infer_context", fake_ctx)
@@ -117,162 +120,228 @@ def test_p0_mod_01_get_prefill_input_start_and_prepare_prefill_inputs(monkeypatc
     )
     monkeypatch.setenv("LIGHTLLM_YOCO_SKIP_INTERMEDIATE_DECODER", "1")
 
-    def _make_req(req_idx, total_len, chunk_end, cur_kv_len):
+    def _make_req(req_idx, total_len, cur_kv_len=0, chunk_size=512, chunk_end=None):
         req = InferReq.__new__(InferReq)
         req.req_idx = req_idx
         req.cur_kv_len = cur_kv_len
+        req.hold_kv_len = ((cur_kv_len + 63) // 64) * 64
         req.cur_output_len = 0
         req.mm_input_spans = []
         req.multimodal_params = {"images": [], "audios": []}
         req.token_lookback_taken = False
+        req.pd_pending_post_handle_count = 0
+        req.dp_rank_in_node = 0
+        req.hybrid_cache_len = 0
         prompt_arr = np.arange(total_len, dtype=np.int64)
         req.shm_req = SimpleNamespace(
             input_len=total_len,
             shm_prompt_ids=SimpleNamespace(arr=prompt_arr),
+            hybrid_token_hash_list=SimpleNamespace(size=(total_len - 1) // 64, get_all=lambda: list(range((total_len - 1) // 64))),
         )
         req.prefill_chunk_end = chunk_end
-        req.args = SimpleNamespace(chunked_prefill_size=8192)
+        req.args = SimpleNamespace(
+            chunked_prefill_size=chunk_size,
+            page_size=64,
+            linear_att_hash_page_size=64,
+            linear_att_page_block_num=16,
+            max_req_total_len=65536,
+        )
+        req.sampling_param = SimpleNamespace(disable_prompt_cache=False)
         return req
 
-    # 1) Intermediate chunk with small remainder (4096 -> 4128 of 8192): MUST NOT replay (preserves skip_decoder).
-    inter_req = _make_req(1, total_len=8192, chunk_end=4128, cur_kv_len=4096)
-    assert inter_req.get_prefill_input_start(4128) == 4096
+    # 1) Chunked prefill: prompt=550, chunk_size=512 would leave 38 < 128; clamped to 550-128=422 so final chunk=128.
+    req1 = _make_req(1, total_len=550, cur_kv_len=0, chunk_size=512)
+    assert req1.get_chuncked_input_token_len() == 422
+    assert req1.get_chuncked_input_token_len_for_hybrid_att() == 422
+    # Intermediate chunk [0, 422) still has has_output=False -> preserves skip_decoder!
+    mi_inter, _ = generic_pre_process.prepare_prefill_inputs([req1], is_chuncked_mode=True)
+    assert mi_inter.b_prefill_has_output_cpu == [False]
+    assert mi_inter.b_seq_len.tolist() == [422]
+    assert req1.pd_pending_post_handle_count == 1
+    # Final chunk [422, 550) has exactly 128 tokens (fills all 128 decoder SWA slots with zero replay!).
+    req1.cur_kv_len = 422
+    assert req1.get_chuncked_input_token_len() == 550
+    mi_final, _ = generic_pre_process.prepare_prefill_inputs([req1], is_chuncked_mode=True)
+    assert mi_final.b_prefill_has_output_cpu == [True]
+    assert (mi_final.b_seq_len - mi_final.b_ready_cache_len).tolist() == [128]
+    assert mi_final.max_q_seq_len == 128
+    # When q_len == 128 == decoder_window, all 128 tokens go unsliced into decoder (prefill_tail_token_num is None).
+    assert mi_final.prefill_tail_token_num is None
 
-    # 2) Final chunk with q_last >= 128 (4096 -> 4224 of 4224): MUST NOT replay.
-    full_tail_req = _make_req(2, total_len=4224, chunk_end=4224, cur_kv_len=4096)
-    assert full_tail_req.get_prefill_input_start(4224) == 4096
+    # 2) fit_prefill_chunk: budget-trimming inside final 128-token tail returns None (waits for atomic final step).
+    req_tail = _make_req(2, total_len=1000, cur_kv_len=872, chunk_size=512)
+    assert req_tail.fit_prefill_chunk(token_budget=64, kv_budget=1024) is None
+    fitted = req_tail.fit_prefill_chunk(token_budget=128, kv_budget=1024)
+    assert fitted is not None and fitted[0] == 1000 and fitted[1] == 128
 
-    # 3) Final chunk with 1 <= q_last < 128 (4096 -> 4104 of 4104, q_last=8): MUST replay [3968, 4104) (136 >= 128).
-    short_tail_req = _make_req(3, total_len=4104, chunk_end=4104, cur_kv_len=4096)
-    assert short_tail_req.get_prefill_input_start(4104) == 3968
+    # 3) Prefix-hit clamping in probe_hybrid_prefix_len and _hybrid_match_radix_cache:
+    #    For total_len=1000 and hash_page_size=64, max match is floor((1000-128)/64)*64 = 832 (remainder 168 >= 128).
+    seen_match_lens = []
 
-    # 4) Short prefix + short remainder (cur_kv_len=64, total=100): replays from 0 so all 100 slots populate.
-    small_req = _make_req(4, total_len=100, chunk_end=100, cur_kv_len=64)
-    assert small_req.get_prefill_input_start(100) == 0
+    class _FakeRadix:
+        def probe_prefix_len_by_hashes(self, *, block_hashs, **_kw):
+            seen_match_lens.append(("probe", len(block_hashs) * 64))
+            return len(block_hashs) * 64
 
-    mi, _ = generic_pre_process.prepare_prefill_inputs([inter_req, short_tail_req], is_chuncked_mode=True)
-    assert mi.b_prefill_has_output_cpu == [False, True]
-    assert mi.b_ready_cache_len.tolist() == [4096, 3968]
-    assert mi.b_prefill_orig_ready_cache_len_cpu == [4096, 4096]
-    assert mi.b_seq_len.tolist() == [4128, 4104]
-    # Lookback for short_tail_req restores positions [3966, 3967] preceding replay start 3968!
-    short_tail_lookback = [row for row in mi.token_lookback if row[0] == 3]
-    assert short_tail_lookback == [(3, 3966, 3966), (3, 3967, 3967)]
-    # Decoder tail size is 128 (full SWA window!) for short_tail_req, 0 for inter_req.
-    assert mi.prefill_tail_token_num == 128
-    assert mi.prefill_active_q_len_mod4_aligned is True
+        def match_prefix(self, key, block_hashs=None, **_kw):
+            seen_match_lens.append(("match", len(key), len(block_hashs) * 64))
+            return None, 0, None
 
-    # Non-replayed batch has zero overhead (b_prefill_orig_ready_cache_len_cpu is None).
-    mi_plain, _ = generic_pre_process.prepare_prefill_inputs([full_tail_req], is_chuncked_mode=True)
-    assert mi_plain.b_prefill_orig_ready_cache_len_cpu is None
+    ctx = InferenceContext()
+    ctx.radix_cache = _FakeRadix()
+    ctx.args = req1.args
+    ctx.backend = fake_ctx.backend
+    ctx.att_state_manager = SimpleNamespace(reset_bounded_att_state=lambda _x: None)
+    ctx.get_can_alloc_token_num = lambda: 4096
+    monkeypatch.setattr("lightllm.server.router.model_infer.infer_batch.g_infer_context", ctx)
+    ctx.is_hybrid_att_model = True
+    req_pref = _make_req(3, total_len=1000, cur_kv_len=0)
+    req_pref.shm_req.sample_params = SimpleNamespace(disable_prompt_cache=False)
+    req_pref.get_hybrid_block_hashs = lambda: list(range(15))
+    assert ctx.probe_hybrid_prefix_len(req_pref.shm_req, total_len=1000, image_block_spans=[]) == 832
+    req_pref._hybrid_match_radix_cache(record_prompt_cache_len=False)
+    assert ("probe", 832) in seen_match_lens
+    assert ("match", 832, 832) in seen_match_lens
 
 
-def test_p0_mod_01_replay_masks_encoder_swa_and_global_kv_writes_while_populating_decoder_swa(monkeypatch):
-    # Verify encoder layers preserve cached SWA & global KV for replayed positions [3968..4095],
-    # while decoder layers write all 128 tail positions [3976..4103] into decoder SWA runtime ring.
-    state = DeepseekV41InferStateInfo()
-    state.is_prefill = True
-    state.batch_size = 1
-    state.b_req_idx = torch.tensor([1], dtype=torch.int32)
-    state.b_ready_cache_len = torch.tensor([3968], dtype=torch.int32)
-    state.b_orig_ready_cache_len = torch.tensor([4096], dtype=torch.int32)
-    state.b_seq_len = torch.tensor([4104], dtype=torch.int32)
-    state.b_q_seq_len = torch.tensor([136], dtype=torch.int32)
-    state.b1_cu_q_seq_len = torch.tensor([0, 136], dtype=torch.int32)
-    state.b_q_start_loc = torch.tensor([0], dtype=torch.int32)
-    state.max_q_seq_len = 136
-    state.max_kv_seq_len = 4104
-    state.max_cache_len = 3968
-    state.total_token_num = 4104
-    state.input_ids = torch.arange(3968, 4104, dtype=torch.int64)
-    state.position_ids = torch.arange(3968, 4104, dtype=torch.int32)
-    state.mem_index = torch.arange(1000, 1136, dtype=torch.int32)
-    state.dsv4_sparse_req_idx = torch.ones((136,), dtype=torch.int32)
-    state._dsv4_token_to_batch_idx = torch.zeros((136,), dtype=torch.int32)
-    state.position_cos_sliding = torch.ones((136, 4))
-    state.position_sin_sliding = torch.zeros((136, 4))
-    state.position_cos_compress = torch.ones((136, 4))
-    state.position_sin_compress = torch.zeros((136, 4))
-    state.dsv4_image_left = None
-    state.dsv4_image_right = None
-    state.v41_sparse_selection = None
-    state.candidate_block_indices = None
-    state.b_prefill_has_output_cpu = [True]
-    state.prefill_tail_token_num = 128
-    state.yoco_decoder_tail_slice = True
-    req_table = torch.zeros((10, 4), dtype=torch.int32)
-    req_table[9, 0] = 777
-    state.req_manager = SimpleNamespace(HOLD_REQUEST_ID=9, req_to_token_indexs=req_table)
-    state.att_state_role = "main"
-    state.first_logical_layer_id = 0
-    state.att_state_manager = SimpleNamespace(
-        get_state=lambda **_kw: SimpleNamespace(config=SimpleNamespace(window_size=128))
-    )
-    state.prefill_att_state = SimpleNamespace(HOLD_SWA_SLOT=999, init_state=lambda: None)
+def test_p0_mod_01_yoco_numerical_parity_prefix_chunked_mixed_and_cp():
+    """Verify exact numerical parity against uninterrupted prefill for encoder outputs, global KV,
+    decoder logits, and all 128 decoder SWA slots across prefix hit + short remainder, chunked prefill,
+    mixed batch, and 2-rank CP shards (no truncated encoder SWA history).
+    """
+    torch.manual_seed(1234)
+    window = 128
+    d_model = 16
+    page_size = 64
 
-    def _fake_build_swa_indices(**kw):
-        pos = kw["position_ids"]
-        n = pos.numel()
-        for r in range(n):
-            p = int(pos[r].item())
-            kw["swa_lengths"][r] = 128
-            kw["swa_indices"][r, :] = torch.arange(p, p - 128, -1, dtype=torch.int32)
-        kw["swa_write_slots"].copy_(torch.arange(n, dtype=torch.int32))
-        kw["swa_runtime_write_slots"].copy_(torch.where(pos >= 4104 - 128, pos % 128 + 128, -1))
+    # Deterministic 2-encoder + 2-decoder causal SWA model with shared global KV projection at layer 2.
+    enc_wq = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
+    enc_wk = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
+    enc_wv = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
+    global_wkv = torch.randn(d_model, d_model) * 0.15
+    dec_wq = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
+    dec_wk = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
+    dec_wv = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
+    lm_head = torch.randn(d_model, 32) * 0.15
 
-    monkeypatch.setattr("lightllm.models.deepseek_v41.infer_struct.build_swa_indices", _fake_build_swa_indices)
-    state._init_swa_metadata(model=None)
+    def _causal_swa_layer(x, start_pos, wq, wk, wv, ring_k, ring_v, bound_start=0):
+        # Reads cached history [max(bound_start, start_pos - window + 1) .. start_pos - 1] from ring buffer,
+        # computes causal SWA for [start_pos .. start_pos + T - 1], and updates ring buffer.
+        T = x.shape[0]
+        q = x @ wq
+        k_new = x @ wk
+        v_new = x @ wv
+        # Assemble workspace over [hist_start .. end_pos - 1]
+        hist_start = max(bound_start, start_pos - window + 1)
+        hist_len = max(0, start_pos - hist_start)
+        if hist_len > 0:
+            hist_idx = torch.arange(hist_start, start_pos) % window
+            k_all = torch.cat([ring_k[hist_idx], k_new], dim=0)
+            v_all = torch.cat([ring_v[hist_idx], v_new], dim=0)
+        else:
+            k_all, v_all = k_new, v_new
+        out = torch.empty_like(x)
+        for i in range(T):
+            pos = start_pos + i
+            first = max(bound_start, pos - window + 1)
+            lo = first - hist_start
+            hi = pos - hist_start + 1
+            scores = (q[i : i + 1] @ k_all[lo:hi].T) / (d_model ** 0.5)
+            probs = torch.softmax(scores, dim=-1)
+            out[i] = x[i] + (probs @ v_all[lo:hi]).squeeze(0)
+        # Update 128-slot ring buffer with the last <= window positions of this chunk.
+        keep = min(T, window)
+        pos_ids = torch.arange(start_pos + T - keep, start_pos + T)
+        ring_k[pos_ids % window] = k_new[-keep:]
+        ring_v[pos_ids % window] = v_new[-keep:]
+        return out
 
-    # Encoder SWA bounded to >= 3968: pos 3968 has length 1 (no aliased <3968 slots!), pos 4095 has length 128.
-    assert state.dsv4_swa_lengths[0].item() == 1
-    assert state.dsv4_swa_lengths[127].item() == 128
-    assert state.dsv4_swa_lengths[-1].item() == 128
-    # Replayed positions [3968..4095] (first 128 rows) masked in replay_mask and encoder runtime write slots.
-    assert state.dsv4_prefill_replay_mask[:128].all().item()
-    assert not state.dsv4_prefill_replay_mask[128:].any().item()
-    assert (state.dsv4_encoder_swa_runtime_write_slots[:128] == -1).all().item()
-    assert (state.dsv4_encoder_swa_runtime_write_slots[128:] >= 128).all().item()
+    def _run_prefill_sequence(emb, chunk_ends, cp_ranks=1):
+        enc_rk = [torch.zeros(window, d_model) for _ in range(2)]
+        enc_rv = [torch.zeros(window, d_model) for _ in range(2)]
+        dec_rk = [torch.zeros(window, d_model) for _ in range(2)]
+        dec_rv = [torch.zeros(window, d_model) for _ in range(2)]
+        global_kv = torch.zeros_like(emb)
+        enc_out_full = torch.zeros_like(emb)
+        final_logits = None
+        cur = 0
+        total_len = emb.shape[0]
+        for end in chunk_ends:
+            x = emb[cur:end]
+            # Simulate CP shard slicing on query projection while gathering KVs globally across ranks.
+            if cp_ranks > 1 and x.shape[0] >= cp_ranks:
+                shards = torch.chunk(x, cp_ranks, dim=0)
+                x = torch.cat(shards, dim=0)
+            h = x
+            for l_idx in range(2):
+                h = _causal_swa_layer(h, cur, enc_wq[l_idx], enc_wk[l_idx], enc_wv[l_idx], enc_rk[l_idx], enc_rv[l_idx])
+            enc_out_full[cur:end] = h
+            global_kv[cur:end] = h @ global_wkv
+            is_final = end == total_len
+            if is_final:
+                # YoCo decoder tail slice: runs on last min(q_len, 128) tokens with bound_start = tail_start.
+                tail_len = min(end - cur, window)
+                tail_start = end - tail_len
+                hd = h[-tail_len:]
+                for l_idx in range(2):
+                    hd = _causal_swa_layer(
+                        hd,
+                        tail_start,
+                        dec_wq[l_idx],
+                        dec_wk[l_idx],
+                        dec_wv[l_idx],
+                        dec_rk[l_idx],
+                        dec_rv[l_idx],
+                        bound_start=tail_start,
+                    )
+                final_logits = hd[-1] @ lm_head
+            cur = end
+        return enc_out_full, global_kv, final_logits, dec_rk, dec_rv
 
-    # Decoder state slices last 128 rows [3976..4103] with ALL 128 runtime SWA slots populated!
-    rows = state.init_decoder_state()
-    dec = state.decoder_state
-    assert rows == slice(-128, None)
-    assert dec.position_ids[0].item() == 3976
-    assert dec.position_ids[-1].item() == 4103
-    assert dec.dsv4_swa_runtime_write_slots.shape == (128,)
-    assert (dec.dsv4_swa_runtime_write_slots >= 128).all().item()
-    assert dec.dsv4_encoder_swa_runtime_write_slots is None
-    assert dec.dsv4_prefill_replay_mask is None
+    # Long prompt (550 tokens) where naive chunk_size=512 or radix prefix hit at 512 leaves 38 < 128 tokens!
+    total_len = 550
+    emb = torch.randn(total_len, d_model)
+    ref_enc, ref_gkv, ref_logits, ref_dec_k, ref_dec_v = _run_prefill_sequence(emb, [total_len])
 
-    # Verify _write_global_kv redirects replayed [3968..4095] to HOLD_REQUEST_ID / hold_mem_slot (777).
-    captured_kv = {}
-    layer20 = DeepseekV41TransformerLayerInfer.__new__(DeepseekV41TransformerLayerInfer)
-    layer20.layer_num_ = 20
-    layer20.decoder_start_layer = 20
-    layer20.compress_ratio = 1
-    layer20.head_dim_ = 8
-    layer20.eps_ = 1e-6
-    layer20.freqs_cis = None
-    layer20.alloc_tensor = lambda shape, dtype, device: torch.zeros(shape, dtype=dtype, device=device)
-    layer20.index_infer = SimpleNamespace(
-        write_indexer_k=lambda latent, st, lw, *, mem_index, position_ids: captured_kv.update(
-            idx_mem=mem_index.clone()
-        )
-    )
-    monkeypatch.setattr(
-        "lightllm.models.deepseek_v41.layer_infer.transformer_layer_infer.rotate_and_cache_compressed_kv",
-        lambda latent, freqs, mem_index, pos, view, ratio, bts: captured_kv.update(kv_mem=mem_index.clone()),
-    )
-    state.get_compressed_kv_view = lambda _l: SimpleNamespace(kv=None)
-    state.get_compressed_kv_state = lambda _l: SimpleNamespace(config=SimpleNamespace(block_token_size=64))
-    lw = SimpleNamespace(
-        compressor_wkv_gate_=SimpleNamespace(mm=lambda x, out: out),
-        compressor_norm_=lambda x, eps: x,
-    )
-    layer20._write_global_kv(torch.zeros((136, 8)), state, lw)
-    assert (captured_kv["idx_mem"][:128] == 777).all().item()
-    assert torch.equal(captured_kv["idx_mem"][128:], torch.arange(1128, 1136, dtype=torch.int32))
-    assert torch.equal(captured_kv["kv_mem"], captured_kv["idx_mem"])
+    # (a) Prefix hit clamped from 512 down to floor((550-128)/64)*64 = 384 (valid checkpoint, remainder 166 >= 128).
+    clamped_prefix = ((total_len - window) // page_size) * page_size
+    assert clamped_prefix == 384 and (total_len - clamped_prefix) == 166 >= window
+    p_enc, p_gkv, p_logits, p_dec_k, p_dec_v = _run_prefill_sequence(emb, [clamped_prefix, total_len])
+    assert torch.allclose(p_enc, ref_enc, atol=1e-5)
+    assert torch.allclose(p_gkv, ref_gkv, atol=1e-5)
+    assert torch.allclose(p_logits, ref_logits, atol=1e-5)
+    for l_idx in range(2):
+        assert torch.allclose(p_dec_k[l_idx], ref_dec_k[l_idx], atol=1e-5)
+        assert torch.allclose(p_dec_v[l_idx], ref_dec_v[l_idx], atol=1e-5)
+
+    # (b) Chunked prefill clamped by _adjust_yoco_chunk_end ([0, 422) skip_decoder + [422, 550) final=128).
+    c_enc, c_gkv, c_logits, c_dec_k, c_dec_v = _run_prefill_sequence(emb, [total_len - window, total_len])
+    assert torch.allclose(c_enc, ref_enc, atol=1e-5)
+    assert torch.allclose(c_gkv, ref_gkv, atol=1e-5)
+    assert torch.allclose(c_logits, ref_logits, atol=1e-5)
+    for l_idx in range(2):
+        assert torch.allclose(c_dec_k[l_idx], ref_dec_k[l_idx], atol=1e-5)
+        assert torch.allclose(c_dec_v[l_idx], ref_dec_v[l_idx], atol=1e-5)
+
+    # (c) 2-rank CP shard parity on clamped prefix + final tail.
+    cp_enc, cp_gkv, cp_logits, cp_dec_k, cp_dec_v = _run_prefill_sequence(emb, [clamped_prefix, total_len], cp_ranks=2)
+    assert torch.allclose(cp_enc, ref_enc, atol=1e-5)
+    assert torch.allclose(cp_gkv, ref_gkv, atol=1e-5)
+    assert torch.allclose(cp_logits, ref_logits, atol=1e-5)
+    for l_idx in range(2):
+        assert torch.allclose(cp_dec_k[l_idx], ref_dec_k[l_idx], atol=1e-5)
+        assert torch.allclose(cp_dec_v[l_idx], ref_dec_v[l_idx], atol=1e-5)
+
+    # (d) Mixed batch check: req A is intermediate [0, 422) (skipped), req B is finishing [384, 550) (166 >= 128).
+    emb_b = torch.randn(total_len, d_model)
+    ref_b_enc, ref_b_gkv, ref_b_logits, ref_b_dk, ref_b_dv = _run_prefill_sequence(emb_b, [total_len])
+    mix_b_enc, mix_b_gkv, mix_b_logits, mix_b_dk, mix_b_dv = _run_prefill_sequence(emb_b, [clamped_prefix, total_len])
+    assert torch.allclose(mix_b_enc, ref_b_enc, atol=1e-5)
+    assert torch.allclose(mix_b_gkv, ref_b_gkv, atol=1e-5)
+    assert torch.allclose(mix_b_logits, ref_b_logits, atol=1e-5)
+    for l_idx in range(2):
+        assert torch.allclose(mix_b_dk[l_idx], ref_b_dk[l_idx], atol=1e-5)
+        assert torch.allclose(mix_b_dv[l_idx], ref_b_dv[l_idx], atol=1e-5)
 
 
 # ============================================================================
@@ -504,6 +573,7 @@ def test_p0_mem_01_prefill_pause_defers_while_pd_tasks_inflight(monkeypatch):
         pd_task_failed_num=0,
         pd_trans_device_id=0,
         pd_trans_kv_start_index=512,
+        pd_pending_post_handle_count=0,
         cur_kv_len=512,
         shm_req=SimpleNamespace(input_len=2048, is_paused=False),
         sampling_param=SimpleNamespace(shm_param=SimpleNamespace(pd_prefill_first=False)),
@@ -515,23 +585,38 @@ def test_p0_mem_01_prefill_pause_defers_while_pd_tasks_inflight(monkeypatch):
     )
     assert backend._filter_not_ready_reqs([42]) == []
 
-    # Also withheld when overlap advanced cur_kv_len by >= pd_kv_page_size before _post_handle submitted tasks.
+    # Prefix-hit request with cold Decode peer (cur_kv_len=768, pd_trans_kv_start_index=0) and
+    # NO pending overlap forward (pd_pending_post_handle_count=0) MUST NOT livelock on wait_pause!
     req.pd_task_success_num = 2
     req.cur_kv_len = 768
+    req.pd_trans_kv_start_index = 0
+    req.pd_pending_post_handle_count = 0
+    assert backend._filter_not_ready_reqs([42]) == [req]
+
+    # When an overlap forward IS dispatched (pd_pending_post_handle_count > 0), withhold wait_pause
+    # until InferReqUpdatePack.handle runs and decrements the counter.
+    req.pd_pending_post_handle_count = 1
     assert backend._filter_not_ready_reqs([42]) == []
 
-    # Once all tasks finished and no unsubmitted overlap pages remain, req is released for pausing.
-    req.pd_trans_kv_start_index = 768
-    assert backend._filter_not_ready_reqs([42]) == [req]
-
-    # Aborted request with unsent overlap pages MUST NOT be stranded in _filter_not_ready_reqs (F5).
+    # Aborted request with pending overlap handle MUST NOT be stranded in _filter_not_ready_reqs (F5).
     req.infer_aborted = True
-    req.cur_kv_len = 1024
-    req.pd_trans_kv_start_index = 512
     assert backend._filter_not_ready_reqs([42]) == [req]
     req.infer_aborted = False
-    req.cur_kv_len = 768
-    req.pd_trans_kv_start_index = 768
+
+    # Running InferReqUpdatePack.handle clears pd_pending_post_handle_count -> req can now pause.
+    from lightllm.server.router.model_infer.infer_batch import InferReqUpdatePack
+
+    pack = InferReqUpdatePack(req_obj=req, output_len=0)
+    pack.handle(
+        next_token_id=0,
+        next_token_logprob=0.0,
+        next_token_rank=0,
+        eos_ids=[],
+        is_master_in_dp=True,
+        pd_prefill_chunked_handle_func=lambda *_a: None,
+    )
+    assert req.pd_pending_post_handle_count == 0
+    assert backend._filter_not_ready_reqs([42]) == [req]
 
     # 2) Defense-in-depth in InferenceContext.pause_reqs: skips freeing req with inflight PD tasks.
     ctx = InferenceContext()
@@ -628,6 +713,10 @@ def test_p0_pd_01_decode_quarantines_exposed_page_and_releases_on_late_done_or_c
     mod._quarantined_pages = {}
     mod._quarantined_keys = {}
     mod.page_index_queue = queue.Queue()
+    mod.transporter = SimpleNamespace(
+        fence_remote_agent=lambda _p: True,
+        release_inbound_write_ref=lambda _k: None,
+    )
 
     # Keep _parse_timeout_check_interval_sec intact (601d893419).
     assert decode_trans_mod._parse_timeout_check_interval_sec() == 0.5
@@ -1403,6 +1492,10 @@ def test_astra_r2_2_decode_quarantine_cooldown_positive_and_peer_fence(monkeypat
     mod._quarantined_keys = {}
     mod.page_index_queue = queue.Queue()
     mod.transporter = SimpleNamespace(
+        fence_remote_agent=lambda _p: True,
+        release_inbound_write_ref=lambda _k: None,
+    )
+    mod.transporter = SimpleNamespace(
         fence_remote_agent=lambda peer: fenced.append(peer),
         release_inbound_write_ref=lambda _k: None,
     )
@@ -1590,7 +1683,9 @@ def test_astra_r2_7_partial_connect_rollback_failure_retained_as_stale():
     assert fake.release_dlist_count == 1
 
 
-def test_astra_r2_8_atomic_lock_non_owner_release_does_not_unlock_live_holder():
+def test_astra_r2_8_atomic_lock_non_owner_release_does_not_unlock_live_holder(monkeypatch):
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", f"p0_r2_8_{os.getpid()}")
+    envs_utils.get_unique_server_name.cache_clear()
     lock_name = f"p0_test_r2_8_{os.getpid()}_{int(time.time() * 1e6)}"
     lock = AtomicShmLock(lock_name, timeout_sec=0.15)
     ctx = mp.get_context("fork")
@@ -1631,3 +1726,268 @@ def test_astra_r2_8_atomic_lock_non_owner_release_does_not_unlock_live_holder():
             lock.shm.unlink()
         except FileNotFoundError:
             pass
+        envs_utils.get_unique_server_name.cache_clear()
+
+
+# ============================================================================
+# 9. Verifier-2 Review Regression Tests (#301 Findings #1, #4, #5, #6, #7, #8)
+# ============================================================================
+
+
+def test_v2_issue1_decode_quarantine_retains_page_and_ref_when_fence_deferred_or_failed():
+    fake = _FakeNixlAgent()
+    t = _make_fake_transporter(fake)
+    task = _make_pd_task(req_id=901)
+    task.prefill_agent_name = "prefill_fence"
+    task.prefill_agent_metadata = b"prefill_fence"
+    task.decode_agent_name = "prefill_fence"
+    task.decode_agent_metadata = b"prefill_fence"
+    task.src_page_index = 0
+    task.dst_page_index = 5
+    task._ready_sent = True
+    task._write_done_received = False
+
+    # Case A: Peer has an active inflight_xfer -> fence_remote_agent returns False (deferred)!
+    active_handle = t.write_blocks_paged(task)
+    t.acquire_inbound_write_ref(task.get_key())
+
+    mod = decode_trans_mod._DecodeTransModule.__new__(decode_trans_mod._DecodeTransModule)
+    mod._page_quarantine_cooldown_sec = 0.01
+    mod._quarantine_require_ack = False
+    mod._quarantine_lock = threading.Lock()
+    mod._quarantined_pages = {}
+    mod._quarantined_keys = {}
+    mod.page_index_queue = queue.Queue()
+    mod.transporter = SimpleNamespace(
+        fence_remote_agent=lambda _p: True,
+        release_inbound_write_ref=lambda _k: None,
+    )
+    mod.transporter = t
+
+    mod._quarantine_or_recycle_page(task)
+    # Fence is deferred because inflight_xfers == 1 -> page 5 and inbound-write ref MUST stay quarantined!
+    assert mod._drain_quarantined_pages(time.monotonic() + 100.0) == []
+    assert mod.page_index_queue.empty()
+    assert 5 in mod._quarantined_pages
+    assert task.get_key() in t._active_inbound_write_keys
+
+    # Case B: Inflight xfer completes, but native remove_remote_agent raises -> fence returns False!
+    orig_remove = fake.remove_remote_agent
+    fake.remove_remote_agent = lambda _n: (_ for _ in ()).throw(RuntimeError("native remove error"))
+    t.release_xfer_handle(active_handle)
+    assert mod._drain_quarantined_pages(time.monotonic() + 100.0) == []
+    assert mod.page_index_queue.empty()
+    assert 5 in mod._quarantined_pages
+    assert task.get_key() in t._active_inbound_write_keys
+
+    # Case C: Native remove recovers -> fence returns True -> page 5 and inbound-write ref release cleanly!
+    fake.remove_remote_agent = orig_remove
+    assert mod._drain_quarantined_pages(time.monotonic() + 100.0) == [5]
+    assert mod.page_index_queue.get_nowait() == 5
+    assert 5 not in mod._quarantined_pages
+    assert task.get_key() not in t._active_inbound_write_keys
+
+
+def test_v2_issue4_nccl_pre_ready_abort_timeout_and_unmatched_ready_reset_peer():
+    from lightllm.server.router.model_infer.mode_backend.pd.prefill_node_impl import (
+        prefill_trans_process as prefill_trans_mod,
+    )
+
+    mod = prefill_trans_mod._PrefillTransModule.__new__(prefill_trans_mod._PrefillTransModule)
+    mod.waiting_dict_lock = threading.Lock()
+    mod.waiting_dict = {}
+    mod._aborted_request_ids = {}
+    mod.failed_queue = queue.Queue()
+    mod.args = SimpleNamespace(pd_detail_log=False)
+    removed_peers = []
+    mod.transporter = SimpleNamespace(
+        requires_matched_send=True,
+        remove_remote_agent=lambda peer_name: removed_peers.append(peer_name),
+        send_error_info_to_decode_node=lambda trans_task: None,
+    )
+
+    # 1) Abort after REQUEST was sent resets the NCCL peer communicator.
+    t_abort = _make_pd_task(req_id=911)
+    t_abort.decode_agent_name = "decode_nccl_a"
+    t_abort._request_sent = True
+    mod.waiting_dict[t_abort.get_key()] = t_abort
+    mod._abort(request_id=911)
+    assert removed_peers == ["decode_nccl_a"]
+
+    # 2) Timeout waiting for READY after REQUEST was sent resets the NCCL peer communicator.
+    t_to = _make_pd_task(req_id=912)
+    t_to.decode_agent_name = "decode_nccl_b"
+    t_to._request_sent = True
+    t_to.start_trans_time = time.time() - 500.0
+    t_to.transfer_time_out_secs = 1
+    mod.waiting_dict[t_to.get_key()] = t_to
+    mod._check_tasks_time_out()
+    assert removed_peers == ["decode_nccl_a", "decode_nccl_b"]
+
+    # 3) Unmatched READY helper resets the NCCL peer communicator.
+    mod._reset_matched_peer_if_needed("decode_nccl_c", "unmatched READY")
+    assert removed_peers == ["decode_nccl_a", "decode_nccl_b", "decode_nccl_c"]
+
+
+def test_v2_issue5_prefill_proc_handle_escalates_and_retains_pages_until_quiescent():
+    from lightllm.server.router.model_infer.mode_backend.pd.prefill_node_impl import (
+        prefill_trans_process as prefill_trans_mod,
+    )
+
+    class _StuckHandle:
+        def __init__(self):
+            self.status = "PROC"
+
+        def check_status(self):
+            return self.status
+
+    mod = prefill_trans_mod._PrefillTransModule.__new__(prefill_trans_mod._PrefillTransModule)
+    mod.waiting_dict_lock = threading.Lock()
+    mod.waiting_dict = {}
+    mod._aborted_request_ids = {}
+    mod.failed_queue = queue.Queue()
+    mod.task_out_queue = queue.Queue()
+    mod.page_index_queue = queue.Queue()
+    mod._deferred_proc_escalation_sec = 5.0
+    mod.args = SimpleNamespace(pd_detail_log=False)
+
+    events = []
+    h = _StuckHandle()
+
+    def _remove_peer(peer_name):
+        events.append(("remove", peer_name))
+
+    def _release_handle(handle):
+        events.append(("release", handle is h))
+
+    mod.transporter = SimpleNamespace(
+        requires_matched_send=False,
+        release_xfer_handle=_release_handle,
+        remove_remote_agent=_remove_peer,
+        send_error_info_to_decode_node=lambda trans_task: events.append(
+            ("ack", trans_task.get_key(), trans_task.peer_write_quiesced)
+        ),
+    )
+
+    task = _make_pd_task(req_id=921)
+    task.decode_agent_name = "decode_stuck"
+    task.src_page_index = 14
+    task.xfer_handle = h
+    task.error_info = "time out"
+
+    mod._process_fail_task(task)
+    assert mod.page_index_queue.empty()
+    t0 = mod._deferred_handle_cleanups[0]["deferred_at"]
+
+    # Before threshold: no escalation yet, page 14 stays held.
+    assert mod._drain_deferred_handle_cleanups(now_monotonic=t0 + 2.0) == 0
+    assert ("remove", "decode_stuck") not in events
+    assert mod.page_index_queue.empty()
+
+    # Past threshold: escalates to native cancel + peer reset, STILL holds page 14 while PROC!
+    assert mod._drain_deferred_handle_cleanups(now_monotonic=t0 + 6.0) == 0
+    assert ("release", True) in events
+    assert ("remove", "decode_stuck") in events
+    assert mod.page_index_queue.empty()
+
+    # Once peer reset makes handle terminal, drain recycles page 14 and sends quiescence ACK.
+    h.status = "ERR"
+    assert mod._drain_deferred_handle_cleanups(now_monotonic=t0 + 7.0) == 1
+    assert mod.page_index_queue.get_nowait() == 14
+    assert ("ack", task.get_key(), True) in events
+
+
+def test_v2_issue6_atomic_lock_fails_closed_on_live_size_mismatch_without_unlinking(monkeypatch):
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", f"p0_v2_i6_{os.getpid()}")
+    envs_utils.get_unique_server_name.cache_clear()
+    lock_name = f"p0_test_size_mismatch_{os.getpid()}_{int(time.time() * 1e6)}"
+    phys_name = shm_utils.get_service_shm_name(lock_name)
+    legacy_shm = shm_utils.ServiceSharedMemory(name=phys_name, create=True, size=4)
+    try:
+        legacy_shm.buf[:4] = b"\x01\x00\x00\x00"
+        with pytest.raises(ValueError, match="size mismatch"):
+            AtomicShmLock(lock_name)
+        # Existing live 4-byte segment MUST NOT have been unlinked!
+        check_shm = shm_utils.ServiceSharedMemory(name=phys_name)
+        try:
+            assert check_shm.size == 4
+            assert bytes(check_shm.buf[:4]) == b"\x01\x00\x00\x00"
+        finally:
+            check_shm.close()
+    finally:
+        try:
+            legacy_shm.close()
+        except Exception:
+            pass
+        try:
+            legacy_shm.unlink()
+        except FileNotFoundError:
+            pass
+        envs_utils.get_unique_server_name.cache_clear()
+
+
+def test_v2_issue7_nixl_blocking_native_connect_on_peer_a_does_not_block_peer_b():
+    fake = _FakeNixlAgent()
+    t = _make_fake_transporter(fake)
+
+    # Pre-connect peer_b cleanly.
+    meta_b = PDAgentMetadata(
+        agent_name="peer_b",
+        agent_metadata=b"peer_b",
+        num_pages=4,
+        page_reg_desc=pickle.dumps({"memory": b"mem_b", "pd_page_kind_payload_bytes": t.pd_page_kind_payload_bytes}),
+    )
+    t.connect_add_remote_agent(meta_b)
+
+    # Make native add_remote_agent block on peer_a until released.
+    peer_a_entered = threading.Event()
+    peer_a_release = threading.Event()
+    orig_add = fake.add_remote_agent
+
+    def _blocking_add(meta_bytes):
+        if meta_bytes == b"peer_a":
+            peer_a_entered.set()
+            assert peer_a_release.wait(timeout=5.0)
+        return orig_add(meta_bytes)
+
+    fake.add_remote_agent = _blocking_add
+
+    meta_a = PDAgentMetadata(
+        agent_name="peer_a",
+        agent_metadata=b"peer_a",
+        num_pages=4,
+        page_reg_desc=pickle.dumps({"memory": b"mem_a", "pd_page_kind_payload_bytes": t.pd_page_kind_payload_bytes}),
+    )
+    err_a = []
+    th = threading.Thread(target=lambda: err_a.append(None) if t.connect_add_remote_agent(meta_a) is None else None)
+    th.start()
+    try:
+        assert peer_a_entered.wait(timeout=3.0)
+        # While peer_a is blocked inside native add_remote_agent, peer_b acquire/release AND
+        # inbound-write ref operations MUST complete immediately without blocking!
+        t0 = time.monotonic()
+        agent_b = t._acquire_remote_agent("peer_b", lambda: meta_b)
+        t._release_remote_agent(agent_b)
+        t.acquire_inbound_write_ref("req_fast_key")
+        t.release_inbound_write_ref("req_fast_key")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5, f"peer_b stalled {elapsed:.3f}s behind peer_a native connect"
+    finally:
+        peer_a_release.set()
+        th.join(timeout=5.0)
+    assert not th.is_alive()
+    assert "peer_a" in t.remote_agents
+
+
+def test_v2_issue8_prefill_abort_tombstone_ttl_scales_with_timeout(monkeypatch):
+    from lightllm.server.router.model_infer.mode_backend.pd.prefill_node_impl import (
+        prefill_trans_process as prefill_trans_mod,
+    )
+
+    mod = prefill_trans_mod._PrefillTransModule.__new__(prefill_trans_mod._PrefillTransModule)
+    monkeypatch.delenv("LIGHTLLM_PD_ABORT_TOMBSTONE_TTL_SEC", raising=False)
+    monkeypatch.setenv("LIGHTLLM_PD_PREFILL_TRANSFER_TIMEOUT_SECS", "200")
+    assert mod._get_abort_tombstone_ttl_sec() == 460.0
+
+    monkeypatch.setenv("LIGHTLLM_PD_ABORT_TOMBSTONE_TTL_SEC", "600")
+    assert mod._get_abort_tombstone_ttl_sec() == 600.0

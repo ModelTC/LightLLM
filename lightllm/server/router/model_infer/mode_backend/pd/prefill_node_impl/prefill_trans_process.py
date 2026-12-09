@@ -12,7 +12,7 @@ from lightllm.utils.log_utils import init_logger
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.server.router.model_infer.shared_att_resources_utils import load_att_resources
 from lightllm.server.router.model_infer.mode_backend.pd.resource_io import allocate_transfer_buffer, copy_page
-from lightllm.server.pd_io_struct import PDAbortReq, PDChunckedTransTask
+from lightllm.server.pd_io_struct import PDAbortReq, PDChunckedTransTask, get_pd_transfer_timeout_secs
 from lightllm.utils.graceful_utils import graceful_registry
 from lightllm.server.core.objs import StartArgs
 from ..kv_transporter import create_kv_transporter
@@ -234,6 +234,21 @@ class _PrefillTransModule:
                 torch.cuda.current_stream().synchronize()
         return
 
+    def _get_abort_tombstone_ttl_sec(self) -> float:
+        override = getattr(self, "_abort_tombstone_ttl_sec", None)
+        if override is not None:
+            return float(override)
+        raw = os.getenv("LIGHTLLM_PD_ABORT_TOMBSTONE_TTL_SEC", "").strip()
+        if raw:
+            val = float(raw)
+            if val > 0.0:
+                return val
+        try:
+            prefill_timeout = float(get_pd_transfer_timeout_secs(is_prefill=True))
+        except BaseException:
+            prefill_timeout = 66.0
+        return max(300.0, prefill_timeout * 2.0 + 60.0)
+
     def _record_aborted_request_locked(self, request_id: int) -> None:
         aborted = getattr(self, "_aborted_request_ids", None)
         if aborted is None:
@@ -245,7 +260,7 @@ class _PrefillTransModule:
             for req_id, exp in list(aborted.items()):
                 if exp <= now:
                     aborted.pop(req_id, None)
-        aborted[request_id] = now + 300.0
+        aborted[request_id] = now + self._get_abort_tombstone_ttl_sec()
 
     def _is_request_aborted_locked(self, request_id: int) -> bool:
         aborted = getattr(self, "_aborted_request_ids", None)
@@ -259,6 +274,19 @@ class _PrefillTransModule:
             return False
         return True
 
+    def _reset_matched_peer_if_needed(self, peer_name: Optional[str], reason: str) -> None:
+        """Tear down/reset a matched two-sided (NCCL) peer communicator after an unmatched REQUEST/READY."""
+        if not peer_name or not self._is_matched_two_sided_transport():
+            return
+        logger.warning(
+            f"Resetting two-sided matched peer communicator peer={peer_name} ({reason}) "
+            f"to prevent ordered send/recv stream desynchronization"
+        )
+        try:
+            self.transporter.remove_remote_agent(peer_name=peer_name)
+        except BaseException as e:
+            logger.warning(f"Failed resetting matched peer {peer_name}: {e}")
+
     def _abort(self, request_id: int, error_info: str = "aborted req"):
         aborted_tasks = []
         with self.waiting_dict_lock:
@@ -269,7 +297,11 @@ class _PrefillTransModule:
                     # 否则 fail_loop 可能在传输静默前归还 source page，导致脏数据。
                     aborted_tasks.append(self.waiting_dict.pop(key))
 
+        reset_peers = set()
         for trans_task in aborted_tasks:
+            if getattr(trans_task, "_request_sent", False) and trans_task.decode_agent_name not in reset_peers:
+                reset_peers.add(trans_task.decode_agent_name)
+                self._reset_matched_peer_if_needed(trans_task.decode_agent_name, f"abort req={request_id} after REQUEST")
             trans_task.error_info = error_info
             self.failed_queue.put(trans_task)
         return
@@ -342,6 +374,7 @@ class _PrefillTransModule:
             sync_event.synchronize()
             key = trans_task.get_key()
             try:
+                trans_task._request_sent = True
                 with self.waiting_dict_lock:
                     self.waiting_dict[key] = trans_task
                 self.transporter.send_write_request_task_to_decode_node(trans_task)
@@ -409,6 +442,12 @@ class _PrefillTransModule:
                                 logger.warning(
                                     f"can not find pending WRITE request for ready notify: {notify_obj.to_str()}"
                                 )
+                                # For matched two-sided transports (NCCL), Decode already posted recv before
+                                # sending READY; reset the peer communicator before notifying error.
+                                self._reset_matched_peer_if_needed(
+                                    notify_obj.decode_agent_name,
+                                    f"unmatched READY for req={notify_obj.request_id}",
+                                )
                                 # 发一个error信息回去给 decode 节点，让其可以知道这边有问题了，它可以选择其他清理掉请求。
                                 notify_obj.error_info = "can not find pending WRITE request for ready notify"
                                 self.transporter.send_error_info_to_decode_node(trans_task=notify_obj)
@@ -430,7 +469,14 @@ class _PrefillTransModule:
                 if trans_task.time_out():
                     timeout_tasks.append(self.waiting_dict.pop(key))
 
+        reset_peers = set()
         for trans_task in timeout_tasks:
+            if getattr(trans_task, "_request_sent", False) and trans_task.decode_agent_name not in reset_peers:
+                reset_peers.add(trans_task.decode_agent_name)
+                self._reset_matched_peer_if_needed(
+                    trans_task.decode_agent_name,
+                    f"timeout waiting READY req={trans_task.request_id}",
+                )
             trans_task.error_info = "time out waiting decode WRITE ready"
             self.failed_queue.put(trans_task)
         return
@@ -468,14 +514,32 @@ class _PrefillTransModule:
             return False
         return False
 
+    def _get_proc_escalation_sec(self) -> float:
+        override = getattr(self, "_deferred_proc_escalation_sec", None)
+        if override is not None:
+            return max(0.0, float(override))
+        raw = os.getenv("LIGHTLLM_PD_PREFILL_PROC_ESCALATION_SEC", "").strip()
+        if raw:
+            val = float(raw)
+            if val > 0.0:
+                return val
+        try:
+            prefill_timeout = float(get_pd_transfer_timeout_secs(is_prefill=True))
+        except BaseException:
+            prefill_timeout = 66.0
+        return max(30.0, prefill_timeout)
+
     def _try_release_raw_handle_or_defer(
         self,
         raw_handle,
         pages: List[int],
         failed_tasks: List[PDChunckedTransTask],
         check_running: bool = True,
+        peer_name: Optional[str] = None,
     ) -> bool:
         """Release a native handle if quiescent; otherwise defer handle + pages + quiescence ACKs."""
+        if peer_name is None and failed_tasks:
+            peer_name = failed_tasks[0].decode_agent_name
         if check_running and self._is_raw_handle_still_running(raw_handle):
             lock, cleanups = self._get_deferred_cleanups()
             with lock:
@@ -484,11 +548,14 @@ class _PrefillTransModule:
                         "raw_handle": raw_handle,
                         "pages": list(pages),
                         "failed_tasks": list(failed_tasks),
+                        "peer_name": peer_name,
+                        "deferred_at": time.monotonic(),
+                        "escalated": False,
                     }
                 )
             logger.warning(
                 f"Deferred prefill handle cleanup because transfer is still PROC "
-                f"(pages={pages}, failed_tasks={len(failed_tasks)})"
+                f"(peer={peer_name}, pages={pages}, failed_tasks={len(failed_tasks)})"
             )
             return False
 
@@ -503,6 +570,9 @@ class _PrefillTransModule:
                         "raw_handle": raw_handle,
                         "pages": list(pages),
                         "failed_tasks": list(failed_tasks),
+                        "peer_name": peer_name,
+                        "deferred_at": time.monotonic(),
+                        "escalated": False,
                     }
                 )
             logger.error(
@@ -521,7 +591,7 @@ class _PrefillTransModule:
             except BaseException as e:
                 logger.warning(f"Failed sending peer_write_quiesced ACK for {task.to_str()}: {e}")
 
-    def _drain_deferred_handle_cleanups(self) -> int:
+    def _drain_deferred_handle_cleanups(self, now_monotonic: Optional[float] = None) -> int:
         lock, cleanups = self._get_deferred_cleanups()
         with lock:
             if not cleanups:
@@ -529,11 +599,34 @@ class _PrefillTransModule:
             pending = list(cleanups)
             cleanups.clear()
 
+        if now_monotonic is None:
+            now_monotonic = time.monotonic()
+        escalation_sec = self._get_proc_escalation_sec()
         still_pending = []
         drained_count = 0
         for entry in pending:
             raw_handle = entry["raw_handle"]
             if self._is_raw_handle_still_running(raw_handle):
+                elapsed = now_monotonic - entry.get("deferred_at", now_monotonic)
+                if not entry.get("escalated", False) and elapsed >= escalation_sec:
+                    entry["escalated"] = True
+                    peer_name = entry.get("peer_name")
+                    logger.error(
+                        f"Prefill handle stayed PROC for {elapsed:.1f}s (threshold={escalation_sec:.1f}s, "
+                        f"peer={peer_name}, pages={entry['pages']}); escalating to cancel/peer reset "
+                        f"while retaining source pages until quiescence"
+                    )
+                    # Request native cancellation (NIXL) and peer reset (NCCL communicator teardown / NIXL stale).
+                    try:
+                        if not self._is_matched_two_sided_transport():
+                            self.transporter.release_xfer_handle(raw_handle)
+                    except BaseException as e:
+                        logger.warning(f"Escalation release_xfer_handle raised (keeping deferred): {e}")
+                    if peer_name and hasattr(self.transporter, "remove_remote_agent"):
+                        try:
+                            self.transporter.remove_remote_agent(peer_name=peer_name)
+                        except BaseException as e:
+                            logger.warning(f"Escalation remove_remote_agent({peer_name}) raised: {e}")
                 still_pending.append(entry)
                 continue
             try:
@@ -591,6 +684,7 @@ class _PrefillTransModule:
             pages=pages,
             failed_tasks=failed_tasks,
             check_running=check_running,
+            peer_name=trans_task.decode_agent_name,
         ):
             return True, pages, siblings
         return False, [], []

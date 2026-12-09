@@ -489,19 +489,24 @@ class _DecodeTransModule:
         if transporter is not None and hasattr(transporter, "release_inbound_write_ref"):
             transporter.release_inbound_write_ref(task_key)
 
-    def _fence_unresponsive_peer(self, peer_name: Optional[str]) -> None:
+    def _fence_unresponsive_peer(self, peer_name: Optional[str]) -> bool:
+        """Fence an unresponsive peer; return True only when native removal completed."""
         if not peer_name:
-            return
+            return True
         transporter = getattr(self, "transporter", None)
         if transporter is None:
-            return
+            return False
         try:
             if hasattr(transporter, "fence_remote_agent"):
-                transporter.fence_remote_agent(peer_name)
-            elif hasattr(transporter, "remove_remote_agent"):
-                transporter.remove_remote_agent(peer_name)
+                res = transporter.fence_remote_agent(peer_name)
+                return True if res is None else bool(res)
+            if hasattr(transporter, "remove_remote_agent"):
+                res = transporter.remove_remote_agent(peer_name)
+                return True if res is None else bool(res)
+            return False
         except BaseException as e:
             logger.warning(f"Failed fencing unresponsive prefill peer {peer_name}: {e}")
+            return False
 
     def _quarantine_or_recycle_page(self, trans_task: PDChunckedTransTask) -> None:
         page_index = trans_task.dst_page_index
@@ -577,7 +582,8 @@ class _DecodeTransModule:
         if now_monotonic is None:
             now_monotonic = time.monotonic()
         require_ack = getattr(self, "_quarantine_require_ack", False)
-        released_entries: List[tuple[int, str, Optional[str], bool]] = []
+        released_entries: List[tuple[int, str]] = []
+        nixl_candidates: List[tuple[int, str, Optional[str]]] = []
         with quarantine_lock:
             for page_index, entry in list(self._quarantined_pages.items()):
                 task_key, release_at, local_handle = entry[0], entry[1], entry[2]
@@ -586,26 +592,47 @@ class _DecodeTransModule:
                     # NCCL local receive handle: release only once local recv completes or errors.
                     if self._is_xfer_handle_still_running(local_handle):
                         continue
-                    needs_peer_fence = False
+                    self._quarantined_pages.pop(page_index, None)
+                    if self._quarantined_keys.get(task_key) == page_index:
+                        self._quarantined_keys.pop(task_key, None)
+                    released_entries.append((page_index, task_key))
                 else:
                     if require_ack or now_monotonic < release_at:
                         continue
-                    needs_peer_fence = True
-                self._quarantined_pages.pop(page_index, None)
-                if self._quarantined_keys.get(task_key) == page_index:
-                    self._quarantined_keys.pop(task_key, None)
-                released_entries.append((page_index, task_key, peer_name, needs_peer_fence))
+                    # Do NOT pop unquiesced NIXL pages until peer fencing succeeds.
+                    nixl_candidates.append((page_index, task_key, peer_name))
 
-        fenced_peers = set()
+        if nixl_candidates:
+            fenced_ok: Dict[Optional[str], bool] = {}
+            for _, _, peer_name in nixl_candidates:
+                if peer_name in fenced_ok:
+                    continue
+                if peer_name:
+                    logger.warning(
+                        f"Quarantine cooldown expired without DONE/quiescence ACK for peer={peer_name}; "
+                        f"fencing remote agent before recovering decode page(s)"
+                    )
+                ok = self._fence_unresponsive_peer(peer_name)
+                fenced_ok[peer_name] = ok
+                if not ok:
+                    logger.warning(
+                        f"Peer fence deferred/failed for peer={peer_name}; keeping decode page(s) and "
+                        f"inbound-write ref quarantined for retry"
+                    )
+            with quarantine_lock:
+                for page_index, task_key, peer_name in nixl_candidates:
+                    if not fenced_ok.get(peer_name, False):
+                        continue
+                    cur_entry = self._quarantined_pages.get(page_index)
+                    if cur_entry is None or cur_entry[0] != task_key:
+                        continue
+                    self._quarantined_pages.pop(page_index, None)
+                    if self._quarantined_keys.get(task_key) == page_index:
+                        self._quarantined_keys.pop(task_key, None)
+                    released_entries.append((page_index, task_key))
+
         released_pages: List[int] = []
-        for page_index, task_key, peer_name, needs_peer_fence in released_entries:
-            if needs_peer_fence and peer_name and peer_name not in fenced_peers:
-                fenced_peers.add(peer_name)
-                logger.warning(
-                    f"Quarantine cooldown expired without DONE/quiescence ACK for peer={peer_name}; "
-                    f"fencing remote agent before recovering decode page(s)"
-                )
-                self._fence_unresponsive_peer(peer_name)
+        for page_index, task_key in released_entries:
             self._release_inbound_write_ref(task_key)
             self.page_index_queue.put(page_index)
             released_pages.append(page_index)

@@ -188,6 +188,24 @@ def _smart_create_or_link_shm(name, expected_size, init_fn=None):
     return shm
 
 
+def create_or_link_shm_strict_size(name, expected_size, init_fn=None):
+    """Link an existing service shm or create it if absent, failing closed on live size mismatch.
+
+    Unlike create_or_link_shm (which unlinks and recreates on size mismatch for resizable buffers),
+    this never unlinks a live segment whose size disagrees with expected_size.
+    """
+    phys_name = get_service_shm_name(name)
+    lock_name = f"/tmp/{phys_name}.lock"
+    with _flock_shm(lock_name, shared=False):
+        try:
+            return _force_link_shm(name=phys_name, expected_size=expected_size)
+        except FileNotFoundError:
+            pass
+        shm = ServiceSharedMemory(name=phys_name, create=True, size=expected_size)
+        _run_init_fn(shm, init_fn)
+        return shm
+
+
 def unlink_shm_if_exists(name: str) -> bool:
     """Unlink a service-scoped POSIX shared memory segment if present without mmap overhead."""
     phys_name = get_service_shm_name(name)

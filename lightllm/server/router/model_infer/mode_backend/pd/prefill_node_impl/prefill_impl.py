@@ -94,18 +94,17 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                 wait_pause = getattr(req_obj, "wait_pause", False)
                 if infer_aborted or pd_transfer_failed or wait_pause:
                     # Do not release or pause a request while PD RDMA transfer tasks are in flight,
-                    # or while a healthy wait_pause request has unsubmitted overlap pages awaiting _post_handle.
-                    # Aborted/failed requests never submit new pages in _normal_prefill_chuncked_handle_func,
-                    # so only wait for already-submitted inflight tasks on abort/failure to avoid stranding.
+                    # or while a dispatched overlap forward still has a pending _post_handle that will
+                    # submit its PD tasks. Relying on an explicit pending-post-handle counter avoids
+                    # livelocking prefix-hit requests with wait_pause=True before their first forward.
                     has_inflight_pd = req_obj.pd_task_num != (req_obj.pd_task_failed_num + req_obj.pd_task_success_num)
-                    has_unsubmitted_overlap_pages = (
+                    has_pending_overlap_post_handle = (
                         wait_pause
                         and not infer_aborted
                         and not pd_transfer_failed
-                        and not req_obj.sampling_param.shm_param.pd_prefill_first
-                        and (req_obj.cur_kv_len - req_obj.pd_trans_kv_start_index) >= self.args.pd_kv_page_size
+                        and getattr(req_obj, "pd_pending_post_handle_count", 0) > 0
                     )
-                    if not has_inflight_pd and not has_unsubmitted_overlap_pages:
+                    if not has_inflight_pd and not has_pending_overlap_post_handle:
                         ans_list.append(req_obj)
                     else:
                         continue

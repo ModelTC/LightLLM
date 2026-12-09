@@ -241,7 +241,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         self._shm_dp_control = None
         self._prefetched_prefill_global_has_decoder = None
         self.prefill_decoder_window = 0 if self.is_mtp_draft_model else int(self.config["sliding_window"])
-        self.prefill_replay_window = (
+        self.yoco_decoder_tail_window = (
             0
             if (
                 self.is_mtp_draft_model
@@ -321,9 +321,6 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
 
         infer_state = super()._create_inferstate(model_input, microbatch_index)
         if infer_state.is_prefill and not self.is_mtp_draft_model:
-            infer_state.b_prefill_orig_ready_cache_len_cpu = getattr(
-                model_input, "b_prefill_orig_ready_cache_len_cpu", None
-            )
             infer_state.prefill_q_len_mod4_aligned = getattr(model_input, "prefill_q_len_mod4_aligned", None)
             infer_state.prefill_active_q_len_mod4_aligned = getattr(
                 model_input, "prefill_active_q_len_mod4_aligned", None
