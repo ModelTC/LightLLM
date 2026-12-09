@@ -40,19 +40,20 @@ class _SharedXferHandle:
 
     def release_once_when_last(self, release_fn, deferred_page_index: Optional[int] = None) -> List[int]:
         should_release = False
-        pages_to_recycle: List[int] = []
         with self._lock:
             if deferred_page_index is not None:
                 self._deferred_pages.append(deferred_page_index)
             if self._remaining > 0:
                 self._remaining -= 1
             if self._remaining == 0 and not self._released:
-                self._released = True
                 should_release = True
-                pages_to_recycle = self._deferred_pages
-                self._deferred_pages = []
-        if should_release:
-            release_fn(self.raw_handle)
+        if not should_release:
+            return []
+        release_fn(self.raw_handle)
+        with self._lock:
+            self._released = True
+            pages_to_recycle = self._deferred_pages
+            self._deferred_pages = []
         return pages_to_recycle
 
 
@@ -431,8 +432,14 @@ class _PrefillTransModule:
     def write_peer_kv_loop(self):
         torch.cuda.set_device(self.device_id)
         max_batch = getattr(self, "_write_batch_max", 16)
+        can_batch = max_batch > 1 and hasattr(self.transporter, "write_blocks_paged_batch")
         while True:
             first_task: PDChunckedTransTask = self.write_peer_kv_queue.get()
+            if not can_batch:
+                # Preserve strict FIFO ordering for non-batched / NCCL transports.
+                self._submit_write_group([first_task])
+                continue
+
             drained: List[PDChunckedTransTask] = [first_task]
             while len(drained) < max_batch:
                 try:
@@ -572,10 +579,11 @@ class _PrefillTransModule:
         torch.cuda.set_device(self.device_id)
         while True:
             trans_task: PDChunckedTransTask = self.success_queue.get()
-            # 写回后，回收页面
+            # 写回后，回收页面；同时回收同批中因失败延后归还的源页面。
             if trans_task.src_page_index is not None:
                 self.page_index_queue.put(trans_task.src_page_index)
-            self._release_task_xfer_handle(trans_task)
+            for deferred_page_idx in self._release_task_xfer_handle(trans_task):
+                self.page_index_queue.put(deferred_page_idx)
 
             ret = trans_task.createRetObj()
             ret.first_gen_token_id = None

@@ -12,7 +12,7 @@ from lightllm.utils.log_utils import init_logger
 logger = init_logger(__name__)
 
 
-def _resolve_physical_gpu_index(device_id: int) -> int:
+def _resolve_physical_gpu_index(device_id: int) -> Optional[int]:
     visible = os.getenv("CUDA_VISIBLE_DEVICES", "").strip()
     if not visible:
         return device_id
@@ -21,8 +21,9 @@ def _resolve_physical_gpu_index(device_id: int) -> int:
         try:
             return int(parts[device_id])
         except ValueError:
-            return device_id
-    return device_id
+            # GPU/MIG UUIDs (e.g. 'GPU-...') cannot be safely mapped by logical index.
+            return None
+    return None
 
 
 def _parse_pix_hca_map(map_str: str, physical_gpu: int) -> Optional[str]:
@@ -90,6 +91,8 @@ def configure_nixl_pix_hca(device_id: int) -> Optional[str]:
     # Respect an explicit single-device UCX_NET_DEVICES override unless LIGHTLLM_NIXL_PIX_HCA_MAP is set.
     explicit_map = os.getenv("LIGHTLLM_NIXL_PIX_HCA_MAP", "").strip()
     physical_gpu = _resolve_physical_gpu_index(device_id)
+    if physical_gpu is None:
+        return None
     if explicit_map:
         selected = _parse_pix_hca_map(explicit_map, physical_gpu)
     else:

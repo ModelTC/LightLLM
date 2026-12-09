@@ -119,6 +119,14 @@ def test_configure_nixl_pix_hca_modes(monkeypatch, tmp_path):
         is None
     )
 
+    # Mode 6: GPU UUIDs in CUDA_VISIBLE_DEVICES must gracefully no-op (never map logical idx to wrong NIC).
+    monkeypatch.delenv("LIGHTLLM_NIXL_PIX_HCA_PIN", raising=False)
+    monkeypatch.delenv("LIGHTLLM_NIXL_PIX_HCA_MAP", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaaa-bbbb,GPU-cccc-dddd")
+    monkeypatch.setenv("UCX_NET_DEVICES", all8)
+    assert nixl_mod.configure_nixl_pix_hca(0) is None
+    assert os.environ["UCX_NET_DEVICES"] == all8
+
 
 def _make_prefill_task(req_id: int, page_idx: int, peer: str = "2_0", kind: str = "kv") -> PDChunckedTransTask:
     t = PDChunckedTransTask(
@@ -262,6 +270,61 @@ def test_nixl_caches_metadata_and_batches_writes_with_single_release():
     r1 = mod._release_task_xfer_handle(fail_batch[1], defer_page_recycle=True)
     assert sorted(r1) == [0, 1]
     fake_agent.release_xfer_handle.assert_called_once_with(handle=1001)
+
+    # Verify mixed-success batch (task 0 failed & deferred page 0, task 1 succeeded & releases last ref)
+    # returns deferred page 0 to success_loop caller rather than leaking it.
+    fake_agent.release_xfer_handle.reset_mock()
+    fake_agent.make_prepped_xfer.return_value = 1002
+    mod.waiting_dict.clear()
+    mixed_batch = [_make_prefill_task(500, 0), _make_prefill_task(500, 1)]
+    mod._submit_write_group(mixed_batch)
+    assert mod._release_task_xfer_handle(mixed_batch[0], defer_page_recycle=True) == []
+    # Task 1 completes in success_loop (defer_page_recycle=False) and releases the last ref -> returns [0]!
+    assert mod._release_task_xfer_handle(mixed_batch[1], defer_page_recycle=False) == [0]
+    fake_agent.release_xfer_handle.assert_called_once_with(handle=1002)
+
+    # Verify non-batched / NCCL transporter preserves strict FIFO order (no peer/kind grouping).
+    nccl_order = []
+
+    class _FakeNcclTransporter:
+        def write_blocks_paged(self, trans_task):
+            nccl_order.append((trans_task.request_id, trans_task.decode_agent_name, trans_task.page_kind))
+            return trans_task.request_id
+
+    class _Stop(Exception):
+        pass
+
+    nccl_mod = prefill_trans_process._PrefillTransModule.__new__(prefill_trans_process._PrefillTransModule)
+    nccl_mod.device_id = 0
+    nccl_mod.args = SimpleNamespace(pd_detail_log=False)
+    nccl_mod.transporter = _FakeNcclTransporter()
+    nccl_mod.waiting_dict_lock = threading.Lock()
+    nccl_mod.waiting_dict = {}
+    nccl_mod.failed_queue = queue.Queue()
+    nccl_mod._write_batch_max = 16
+    items = [
+        _make_prefill_task(1, 0, peer="2_0", kind="kv"),
+        _make_prefill_task(2, 1, peer="3_0", kind="kv"),
+        _make_prefill_task(3, 2, peer="2_0", kind="kv"),
+    ]
+
+    class _SeqQ:
+        def get(self):
+            if items:
+                return items.pop(0)
+            raise _Stop()
+
+    nccl_mod.write_peer_kv_queue = _SeqQ()
+    import torch
+
+    orig_set_dev = torch.cuda.set_device
+    torch.cuda.set_device = lambda _d: None
+    try:
+        with pytest.raises(_Stop):
+            nccl_mod.write_peer_kv_loop()
+    finally:
+        torch.cuda.set_device = orig_set_dev
+    assert nccl_order == [(1, "2_0", "kv"), (2, "3_0", "kv"), (3, "2_0", "kv")]
 
 
 def test_visual_mps_priority_and_sm_cap(monkeypatch):

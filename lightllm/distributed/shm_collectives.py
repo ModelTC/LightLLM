@@ -113,6 +113,7 @@ class ShmNodeCollective:
         self._closed = False
         self._poisoned = False
         self._inode: Optional[tuple[int, int]] = None
+        self._poisoned_cell: Optional[ctypes.c_int64] = None
         self._fd: Optional[int] = None
         self._mm: Optional[mmap.mmap] = None
 
@@ -166,6 +167,9 @@ class ShmNodeCollective:
                 f"file=(world={hdr_world}, max_elems={hdr_max_elems}), "
                 f"expected=(world={self.world_size}, max_elems={self.max_elems})"
             )
+
+        # Header slot 5 (byte offset 40) stores a cross-process poisoned flag (0=ok, 1=poisoned).
+        self._poisoned_cell = ctypes.c_int64.from_buffer(mm, 40)
 
         # Pre-bind per-rank cache-line-aligned int64 ctypes cells for zero-alloc polling.
         self._arrive_cells: List[ctypes.c_int64] = [
@@ -240,7 +244,8 @@ class ShmNodeCollective:
     def _ensure_open(self) -> None:
         if self._closed:
             raise RuntimeError(f"ShmNodeCollective {self.name!r} is already closed")
-        if self._poisoned:
+        if self._poisoned or (self._poisoned_cell is not None and self._poisoned_cell.value != 0):
+            self._poisoned = True
             raise RuntimeError(
                 f"ShmNodeCollective {self.name!r} is poisoned after an incomplete/timed-out collective; "
                 "recreate the collective group before retrying"
@@ -249,15 +254,26 @@ class ShmNodeCollective:
     def _wait_peers(self, target_epoch: int, timeout_sec: Optional[float]) -> None:
         # Fast spin path (~5-20us for 8 local processes).
         peers = self._peer_arrive_cells
+        poisoned_cell = self._poisoned_cell
         spins = 0
         spin_limit = self.spin_iters
         while True:
+            if poisoned_cell.value != 0:
+                self._poisoned = True
+                raise RuntimeError(
+                    f"ShmNodeCollective({self.name!r}) rank={self.rank} aborted: peer poisoned the collective"
+                )
             all_ready = True
             for _, cell in peers:
                 if cell.value < target_epoch:
                     all_ready = False
                     break
             if all_ready:
+                if poisoned_cell.value != 0:
+                    self._poisoned = True
+                    raise RuntimeError(
+                        f"ShmNodeCollective({self.name!r}) rank={self.rank} aborted: peer poisoned the collective"
+                    )
                 return
             spins += 1
             if spins >= spin_limit:
@@ -268,12 +284,22 @@ class ShmNodeCollective:
         deadline = time.monotonic() + effective_timeout
         yield_iters = 0
         while True:
+            if poisoned_cell.value != 0:
+                self._poisoned = True
+                raise RuntimeError(
+                    f"ShmNodeCollective({self.name!r}) rank={self.rank} aborted: peer poisoned the collective"
+                )
             all_ready = True
             for _, cell in peers:
                 if cell.value < target_epoch:
                     all_ready = False
                     break
             if all_ready:
+                if poisoned_cell.value != 0:
+                    self._poisoned = True
+                    raise RuntimeError(
+                        f"ShmNodeCollective({self.name!r}) rank={self.rank} aborted: peer poisoned the collective"
+                    )
                 return
             if time.monotonic() >= deadline:
                 states = {r: cell.value for r, cell in peers}
@@ -290,14 +316,16 @@ class ShmNodeCollective:
                 time.sleep(0.0002)
 
     def _publish_and_wait(self, target_epoch: int, timeout_sec: Optional[float]) -> None:
-        # Advance local epoch on publication and poison the group if waiting fails,
-        # guaranteeing a retry can never reuse an already-published epoch or bank.
+        # Advance local epoch on publication and poison the shared header if waiting fails,
+        # guaranteeing neither this rank nor a late peer can silently succeed or reuse the epoch.
         self._epoch = target_epoch
         self._my_arrive_cell.value = target_epoch
         try:
             self._wait_peers(target_epoch, timeout_sec)
         except BaseException:
             self._poisoned = True
+            if self._poisoned_cell is not None:
+                self._poisoned_cell.value = 1
             raise
 
     def barrier(self, timeout_sec: Optional[float] = None) -> None:
@@ -532,6 +560,7 @@ class ShmNodeCollective:
         self._arrive_cells = []
         self._peer_arrive_cells = []
         self._my_arrive_cell = None
+        self._poisoned_cell = None
         self._bank_arrays = []
         if self._mm is not None:
             self._mm.close()
@@ -539,15 +568,16 @@ class ShmNodeCollective:
         if self._fd is not None:
             os.close(self._fd)
             self._fd = None
-        if unlink:
+        if unlink and self._inode is not None:
             self.unlink()
 
     def unlink(self) -> None:
+        if self._inode is None:
+            return
         try:
-            if self._inode is not None:
-                st = os.stat(self._path)
-                if (st.st_dev, st.st_ino) != self._inode:
-                    return
+            st = os.stat(self._path)
+            if (st.st_dev, st.st_ino) != self._inode:
+                return
             os.unlink(self._path)
         except FileNotFoundError:
             pass

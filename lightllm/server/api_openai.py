@@ -1211,6 +1211,12 @@ async def _handle_streaming_completion(
             current_finish_reason = None
             if finish_status.is_finished():
                 current_finish_reason = finish_status.get_finish_reason()
+                if current_finish_reason == "error":
+                    raise GenerationError(
+                        "Generation failed before producing output"
+                        if completion_tokens == 1
+                        else "Generation failed during streaming"
+                    )
 
             output_text = request_output
             if request.echo and metadata.get("is_first_token", False):

@@ -161,7 +161,8 @@ def test_haproxy_config_streams_without_request_replay():
     assert "server worker_1 10.0.0.1:8101" in config
     assert "bind 10.0.0.1:8000" in config
     assert "no option http-buffer-request" in config
-    assert "option http-server-close" in config
+    assert "option http-keep-alive" in config
+    assert "http-reuse safe" in config
     assert "retries 0" in config
     assert "retry-on none" in config
     assert "timeout client 3600s" in config

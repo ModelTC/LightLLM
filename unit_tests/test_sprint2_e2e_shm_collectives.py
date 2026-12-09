@@ -71,11 +71,33 @@ def test_shm_collective_poisons_on_timeout_and_closes_cleanly_on_header_mismatch
                 attach_timeout_sec=1.0,
                 shm_dir=str(tmp_path),
             )
-        # Timeout poisons the collective so a retry can never reuse the published epoch.
-        with pytest.raises(TimeoutError):
-            c0.barrier(timeout_sec=0.02)
-        with pytest.raises(RuntimeError, match="poisoned"):
-            c0.barrier(timeout_sec=0.02)
+        # Timeout poisons the collective (both locally and in shared SHM header) so
+        # neither rank 0 nor a late peer rank 1 can silently succeed or reuse the epoch.
+        c1 = ShmNodeCollective(
+            name=name,
+            rank=1,
+            world_size=2,
+            max_elems=8,
+            create=False,
+            default_timeout_sec=0.05,
+            spin_iters=10,
+            shm_dir=str(tmp_path),
+        )
+        try:
+            with pytest.raises(TimeoutError):
+                c0.barrier(timeout_sec=0.02)
+            with pytest.raises(RuntimeError, match="poisoned"):
+                c0.barrier(timeout_sec=0.02)
+            # Late peer observes the shared header poisoned flag and refuses to succeed.
+            with pytest.raises(RuntimeError, match="poisoned"):
+                c1.barrier(timeout_sec=0.02)
+        finally:
+            c1.close(unlink=False)
+
+        # A world_size=1 instance sharing the same name must never unlink c0's file on close.
+        w1 = ShmNodeCollective(name=name, rank=0, world_size=1, max_elems=8, shm_dir=str(tmp_path))
+        w1.close(unlink=True)
+        assert (tmp_path / f"lightllm_shm_coll_{name}").exists()
     finally:
         c0.close(unlink=True)
 
