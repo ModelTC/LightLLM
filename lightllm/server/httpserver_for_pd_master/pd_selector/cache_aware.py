@@ -60,6 +60,10 @@ class CacheAwareConfig:
     # compares projected uncached work (queue + uncached_req) vs cold work (cold_queue + full_req)
     # without unconditionally bouncing warm cache hits onto idle cold P nodes.
     uncached_cost_routing: bool = False
+    # Absolute matched-token floor (LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS): routes to a cache
+    # hit when match_rate > cache_threshold OR estimated matched tokens >= min_matched_tokens
+    # (0 disables the absolute token floor; recovers e.g. 45K shared prefixes on 200K prompts).
+    min_matched_tokens: int = 0
 
 
 def build_cache_aware_config_from_env() -> CacheAwareConfig:
@@ -78,10 +82,26 @@ def build_cache_aware_config_from_env() -> CacheAwareConfig:
             raise ValueError(f"LIGHTLLM_PD_CACHE_TREE_EVICT_BATCH must be >= 1, got {evict_batch_raw!r}")
         kwargs["evict_node_batch"] = evict_batch
 
+    min_matched_raw = os.getenv("LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS", "").strip()
+    if not min_matched_raw:
+        min_matched_raw = os.getenv("LIGHTLLM_PD_CACHE_AWARE_MIN_MATCHED_TOKENS", "").strip()
+    if min_matched_raw:
+        min_matched_tokens = int(min_matched_raw)
+        if min_matched_tokens < 0:
+            raise ValueError(
+                f"LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS must be >= 0, got {min_matched_raw!r}"
+            )
+        kwargs["min_matched_tokens"] = min_matched_tokens
+
     uncached_cost = os.getenv("LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST") == "1"
     if not uncached_cost:
+        threshold_raw = os.getenv("LIGHTLLM_PD_CACHE_AWARE_THRESHOLD", "").strip()
+        if threshold_raw:
+            kwargs["cache_threshold"] = float(threshold_raw)
         return CacheAwareConfig(**kwargs)
-    cache_threshold = float(os.getenv("LIGHTLLM_PD_CACHE_AWARE_THRESHOLD", "0.25"))
+    cache_threshold = float(os.getenv("LIGHTLLM_PD_CACHE_AWARE_THRESHOLD", "0.05"))
+    if "min_matched_tokens" not in kwargs:
+        kwargs["min_matched_tokens"] = 4096
     rel_threshold = float(os.getenv("LIGHTLLM_PD_CACHE_AWARE_REL_THRESHOLD", "2.5"))
     min_rel_raw = os.getenv("LIGHTLLM_PD_CACHE_AWARE_MIN_REL_THRESHOLD", "").strip()
     # Pin min_balance_rel_threshold to rel_threshold by default so BalanceRelThresholdController
@@ -188,6 +208,8 @@ class CacheAwarePolicy:
         workers: List[PD_Client_Obj],
         request_text: str,
         cache_match: PromptCacheMatchResult,
+        loads=None,
+        input_token_num: Optional[int] = None,
     ) -> PromptCacheMatchResult:
         if self._local_inflight_tree._node_count <= 0:
             return cache_match
@@ -199,10 +221,14 @@ class CacheAwarePolicy:
             return cache_match
         # Resolve both candidates against live workers so a stale local reservation on a
         # disconnected node can never shadow a usable shared hit on a live worker.
-        local_worker = self._resolve_cache_worker(workers, local_match)
+        local_worker = self._resolve_cache_worker(
+            workers, local_match, loads=loads, request_load=len(request_text), input_token_num=input_token_num
+        )
         if local_worker is None:
             return cache_match
-        shared_worker = self._resolve_cache_worker(workers, cache_match)
+        shared_worker = self._resolve_cache_worker(
+            workers, cache_match, loads=loads, request_load=len(request_text), input_token_num=input_token_num
+        )
         if shared_worker is None or local_match.matched_char_count > cache_match.matched_char_count:
             return local_match
         return cache_match
@@ -213,6 +239,7 @@ class CacheAwarePolicy:
         request_text: str,
         loads=None,
         prefetched_cache=None,
+        input_token_num: Optional[int] = None,
     ) -> tuple[Optional[PD_Client_Obj], PDSelectionExtraInfo]:
         """
         为一次请求选择 prefill worker。
@@ -228,7 +255,8 @@ class CacheAwarePolicy:
           1) workers 为空 -> 返回 None；
           2) 对 request_text 做前缀匹配，计算
              match_rate = matched_char_count / input_char_count；
-          3) match_rate > cache_threshold 且命中 prefill_node 仍在线 -> 得到 cache 命中节点；
+          3) match_rate > cache_threshold 或 matched_tokens >= min_matched_tokens 且命中 prefill_node 仍在线
+             -> 在满足 >=95% 最大匹配长度的多 owner 中选择最空闲的 cache 命中节点；
           4) 存在 dispatched_req_num 为 0 的空闲节点 -> 强制从空闲节点中选择；
              多个节点空闲时优先选择 cache 命中节点；
           5) cache 命中节点负载未严重高于最空闲节点 -> 选择 cache 命中节点；
@@ -247,14 +275,18 @@ class CacheAwarePolicy:
             cache_match, cache_rpc_ms = prefetched_cache
         else:
             cache_match, cache_rpc_ms = await self.prefetch_cache_match(request_text)
-        cache_match = self._merge_local_inflight_match(workers, request_text, cache_match)
-        cache_worker = self._resolve_cache_worker(workers, cache_match)
+        cache_match = self._merge_local_inflight_match(
+            workers, request_text, cache_match, loads=loads, input_token_num=input_token_num
+        )
+        cache_worker, matched_chars, matched_insert_time = self._resolve_best_cache_candidate(
+            workers, cache_match, loads=loads, request_load=len(request_text), input_token_num=input_token_num
+        )
 
         if self.config.uncached_cost_routing:
             match_rate = (
                 0.0
                 if cache_match.input_char_count == 0
-                else cache_match.matched_char_count / cache_match.input_char_count
+                else matched_chars / cache_match.input_char_count
             )
             selected_worker = self._select_worker_by_uncached_cost(
                 workers, cache_worker, len(request_text), match_rate, loads
@@ -272,18 +304,124 @@ class CacheAwarePolicy:
                 selected_worker = self._select_worker_by_cache_and_load(workers, cache_worker, len(request_text), loads)
 
         selection_extra_info = PDSelectionExtraInfo(cache_rpc_ms=cache_rpc_ms)
-        if self._matches_worker(cache_match, selected_worker) and cache_match.input_char_count != 0:
+        if cache_worker is not None and selected_worker is cache_worker and cache_match.input_char_count != 0:
             selection_extra_info = PDSelectionExtraInfo(
-                estimated_cache_hit_rate=cache_match.matched_char_count / cache_match.input_char_count,
-                cache_last_insert_time=cache_match.last_insert_time,
+                estimated_cache_hit_rate=matched_chars / cache_match.input_char_count,
+                cache_last_insert_time=matched_insert_time,
                 cache_rpc_ms=cache_rpc_ms,
             )
+        elif selected_worker is not None and cache_match.input_char_count != 0:
+            sel_match = self._find_worker_match_info(cache_match, selected_worker)
+            if sel_match is not None:
+                sel_chars, sel_ts = sel_match
+                selection_extra_info = PDSelectionExtraInfo(
+                    estimated_cache_hit_rate=sel_chars / cache_match.input_char_count,
+                    cache_last_insert_time=sel_ts,
+                    cache_rpc_ms=cache_rpc_ms,
+                )
         return selected_worker, selection_extra_info
 
     @staticmethod
-    def _matches_worker(result, worker: PD_Client_Obj) -> bool:
+    def _find_worker_match_info(result, worker: PD_Client_Obj) -> Optional[tuple[int, Optional[float]]]:
         epoch = getattr(result, "prefill_node_epoch", None)
-        return result.prefill_node == worker.connection_key and (epoch is None or epoch == worker.node_id)
+        if epoch is not None and epoch != getattr(worker, "node_id", None):
+            return None
+        key = worker.connection_key
+        candidates = getattr(result, "candidate_matches", ())
+        if candidates:
+            for owner_key, owner_chars, owner_ts in candidates:
+                if owner_key == key:
+                    return owner_chars, owner_ts
+            return None
+        if result.prefill_node == key:
+            return result.matched_char_count, result.last_insert_time
+        return None
+
+    @staticmethod
+    def _matches_worker(result, worker: PD_Client_Obj) -> bool:
+        return CacheAwarePolicy._find_worker_match_info(result, worker) is not None
+
+    def _qualifies_cache_match(
+        self,
+        matched_char_count: int,
+        input_char_count: int,
+        input_token_num: Optional[int] = None,
+    ) -> bool:
+        if input_char_count <= 0 or matched_char_count <= 0:
+            return False
+        match_rate = matched_char_count / input_char_count
+        if match_rate > self.config.cache_threshold:
+            return True
+        min_matched_tokens = self.config.min_matched_tokens
+        if min_matched_tokens > 0:
+            if input_token_num is not None and input_token_num > 0:
+                est_tokens = (matched_char_count * input_token_num) // input_char_count
+            else:
+                est_tokens = matched_char_count // 3
+            if est_tokens >= min_matched_tokens:
+                return True
+        return False
+
+    def _resolve_best_cache_candidate(
+        self,
+        workers: List[PD_Client_Obj],
+        result: PromptCacheMatchResult,
+        loads=None,
+        request_load: int = 0,
+        input_token_num: Optional[int] = None,
+    ) -> tuple[Optional[PD_Client_Obj], int, Optional[float]]:
+        candidates = getattr(result, "candidate_matches", ())
+        if not candidates:
+            if result.prefill_node is None:
+                return None, 0, None
+            if not self._qualifies_cache_match(
+                result.matched_char_count, result.input_char_count, input_token_num=input_token_num
+            ):
+                return None, 0, None
+            epoch = getattr(result, "prefill_node_epoch", None)
+            for worker in workers:
+                if worker.connection_key == result.prefill_node and (
+                    epoch is None or epoch == getattr(worker, "node_id", None)
+                ):
+                    return worker, result.matched_char_count, result.last_insert_time
+            return None, 0, None
+
+        workers_by_key = {worker.connection_key: worker for worker in workers}
+        epoch = getattr(result, "prefill_node_epoch", None)
+        best_choice = None
+        best_rank = None
+        input_chars = result.input_char_count
+        eff_req_load = request_load if request_load > 0 else input_chars
+        use_uncached = self.config.uncached_cost_routing
+        primary_key = result.prefill_node
+
+        for owner_key, owner_chars, owner_ts in candidates:
+            worker = workers_by_key.get(owner_key)
+            if worker is None:
+                continue
+            if epoch is not None and epoch != getattr(worker, "node_id", None):
+                continue
+            if not self._qualifies_cache_match(owner_chars, input_chars, input_token_num=input_token_num):
+                continue
+            if loads is not None and owner_key in loads:
+                req_num, prompt_chars = loads[owner_key]
+            else:
+                req_num = getattr(worker, "dispatched_req_num", 0)
+                prompt_chars = getattr(worker, "dispatched_prompt_chars", 0)
+            if use_uncached and input_chars > 0:
+                hit_rate = min(max(owner_chars / input_chars, 0.0), 1.0)
+                proj_load = prompt_chars + max(1, int(eff_req_load * (1.0 - hit_rate)))
+            else:
+                proj_load = prompt_chars
+            # Prefer idle owner, then lowest projected load, then longest match, then primary owner.
+            rank = (0 if req_num == 0 else 1, proj_load, -owner_chars, 0 if owner_key == primary_key else 1)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_choice = (worker, owner_chars, owner_ts)
+
+        if best_choice is None:
+            return None, 0, None
+        return best_choice
 
     def record_prompt_cache_hit_rate(self, cache_hit_rate: float) -> None:
         """记录推理侧上报的真实 cache 命中率，并更新动态负载阈值。"""
@@ -302,15 +440,17 @@ class CacheAwarePolicy:
         return result, cache_rpc_ms
 
     def _resolve_cache_worker(
-        self, workers: List[PD_Client_Obj], result: PromptCacheMatchResult
+        self,
+        workers: List[PD_Client_Obj],
+        result: PromptCacheMatchResult,
+        loads=None,
+        request_load: int = 0,
+        input_token_num: Optional[int] = None,
     ) -> Optional[PD_Client_Obj]:
-        match_rate = 0.0 if result.input_char_count == 0 else result.matched_char_count / result.input_char_count
-        if match_rate <= self.config.cache_threshold or result.prefill_node is None:
-            return None
-        for worker in workers:
-            if self._matches_worker(result, worker):
-                return worker
-        return None
+        worker, _, _ = self._resolve_best_cache_candidate(
+            workers, result, loads=loads, request_load=request_load, input_token_num=input_token_num
+        )
+        return worker
 
     async def _get_cache_worker(
         self, workers: List[PD_Client_Obj], request_text: str

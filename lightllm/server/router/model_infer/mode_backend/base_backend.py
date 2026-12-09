@@ -98,11 +98,27 @@ class ModeBackend:
             os.getenv("LIGHTLLM_PREFILL_INFLIGHT_COALESCE", "0").strip() == "1"
         )
         self.prefill_coalesce_min_tokens: int = max(
-            512, int(os.getenv("LIGHTLLM_PREFILL_COALESCE_MIN_TOKENS", "32768") or "32768")
+            512, int(os.getenv("LIGHTLLM_PREFILL_COALESCE_MIN_TOKENS", "4096") or "4096")
         )
         self.prefill_coalesce_max_wait_s: float = max(
             0.0, float(os.getenv("LIGHTLLM_PREFILL_COALESCE_MAX_WAIT_S", "15.0") or "15.0")
         )
+        self.enable_prefill_progressive_radix_publish: bool = (
+            os.getenv("LIGHTLLM_PREFILL_PROGRESSIVE_RADIX_PUBLISH", "0").strip() == "1"
+        )
+        self.prefill_progressive_publish_tokens: int = max(
+            512, int(os.getenv("LIGHTLLM_PREFILL_PROGRESSIVE_PUBLISH_TOKENS", "16384") or "16384")
+        )
+        raw_cross_dp_rematch = os.getenv("LIGHTLLM_PREFILL_CROSS_DP_REMATCH", "").strip()
+        self.enable_prefill_cross_dp_rematch: bool = (
+            raw_cross_dp_rematch == "1"
+            if raw_cross_dp_rematch
+            else self.enable_prefill_progressive_radix_publish
+        )
+        self._cross_dp_epoch_shm = None
+        self._last_cross_dp_epoch_sum: int = 0
+        self._cross_dp_global_epoch: int = 0
+        self._cross_dp_scan_cursor: int = 0
         pass
 
     def init_model(self, kvargs):
@@ -385,6 +401,17 @@ class ModeBackend:
             dp_size_in_node=self.dp_size_in_node,
             backend=self,
         )
+        if self.dp_size_in_node > 1:
+            from lightllm.server.core.objs.shm_array import ShmArray
+
+            self._cross_dp_epoch_shm = ShmArray(
+                name="dp_radix_publish_epoch",
+                shape=(self.dp_size_in_node, 2),
+                dtype=np.int64,
+            )
+            self._cross_dp_epoch_shm.create_shm()
+            if self.is_master_in_node:
+                self._cross_dp_epoch_shm.arr.fill(0)
 
         # 每个 DP 只保留对应 TP 分片，统一以节点内 DP rank 索引。
         self.dp_att_state_managers = {}
@@ -584,20 +611,45 @@ class ModeBackend:
         init_reqs_ms = 0.0
         pd_kv_wait_ms = 0.0
 
+        # Publish newly-completed big-page prefixes before broadcasting cross-DP epoch flags
+        # so peer DP ranks see advanced epochs immediately with zero extra Gloo collectives.
+        if getattr(self, "enable_prefill_progressive_radix_publish", False):
+            self._progressive_publish_ready_reqs()
+
+        cross_dp_shm = getattr(self, "_cross_dp_epoch_shm", None)
+        cross_dp_enabled = (
+            getattr(self, "enable_prefill_cross_dp_rematch", False)
+            and cross_dp_shm is not None
+            and getattr(self, "dp_kv_shared_module", None) is not None
+            and getattr(self, "dp_size_in_node", 1) > 1
+            and getattr(g_infer_context, "is_hybrid_att_model", False)
+            and g_infer_context.radix_cache is not None
+        )
+        if cross_dp_enabled and self.is_master_in_dp:
+            cross_dp_shm.arr[self.dp_rank_in_node, 0] = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
+            cross_dp_shm.arr[self.dp_rank_in_node, 1] = self._count_unstarted_cross_dp_candidates()
+
         if self.is_master_in_node:
-            if self.shm_reqs_io_buffer.is_ready():
-                self.node_broadcast_tensor.fill_(1)
-            else:
-                self.node_broadcast_tensor.fill_(0)
+            flags = 1 if self.shm_reqs_io_buffer.is_ready() else 0
+            if cross_dp_enabled:
+                epoch_sum = int(cross_dp_shm.arr[:, 0].sum())
+                unstarted_sum = int(cross_dp_shm.arr[:, 1].sum())
+                if epoch_sum > self._last_cross_dp_epoch_sum and unstarted_sum > 0:
+                    self._last_cross_dp_epoch_sum = epoch_sum
+                    flags |= 2
+            self.node_broadcast_tensor.fill_(flags)
 
         src_rank_id = self.args.node_rank * self.node_world_size
         broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_gloo_group, async_op=False)
-        new_buffer_is_ready = self.node_broadcast_tensor.item()
-        if new_buffer_is_ready:
+        broadcast_flags = int(self.node_broadcast_tensor.item())
+        if broadcast_flags & 1:
             t_init = time.perf_counter() if tl is not None else 0.0
             self._read_reqs_buffer_and_init_reqs()
             if tl is not None:
                 init_reqs_ms = (time.perf_counter() - t_init) * 1000.0
+        if (broadcast_flags & 2) and cross_dp_enabled:
+            self._cross_dp_global_epoch += 1
+            self._run_cross_dp_rematch()
 
         # pd mode 从 shm_pd_trans_io_buffer 读取分块传输的完成进度。
         if self.is_pd_mode:
@@ -809,7 +861,277 @@ class ModeBackend:
 
         return True
 
-    _COALESCE_BLOCK_LADDER = (63, 127, 255, 511, 1023)
+    _COALESCE_BLOCK_LADDER = (7, 15, 31, 63, 95, 127, 191, 255, 383, 511, 767, 1023)
+
+    def _progressive_publish_ready_reqs(
+        self,
+        ready_reqs: Optional[List[InferReq]] = None,
+        leased_req_indices=frozenset(),
+    ) -> int:
+        """Progressively publish completed 16K big-page prefixes of in-flight hybrid requests."""
+        if (
+            not getattr(self, "enable_prefill_progressive_radix_publish", False)
+            or not getattr(g_infer_context, "is_hybrid_att_model", False)
+            or g_infer_context.radix_cache is None
+        ):
+            return 0
+        if ready_reqs is None:
+            req_ids = g_infer_context.infer_req_ids
+            if not req_ids:
+                return 0
+            ready_reqs = [
+                g_infer_context.requests_mapping[rid]
+                for rid in req_ids
+                if rid in g_infer_context.requests_mapping
+            ]
+        interval = getattr(self, "prefill_progressive_publish_tokens", 16384)
+        published_toks = 0
+        for req_obj in ready_reqs:
+            if req_obj.req_idx in leased_req_indices:
+                continue
+            published_toks += g_infer_context.progressive_publish_hybrid_prefix(
+                req_obj, publish_interval_tokens=interval
+            )
+        return published_toks
+
+    def _is_eligible_cross_dp_rematch_req(self, req_obj: InferReq, min_epoch_exclusive: int) -> bool:
+        if (
+            getattr(req_obj, "_prefill_started", False)
+            or req_obj.filter_mark
+            or req_obj.infer_aborted
+            or req_obj.finish_status.is_finished()
+            or req_obj.wait_pause
+            or req_obj.paused
+            or req_obj.is_slave_req()
+            or req_obj.sampling_param.disable_prompt_cache
+            or getattr(req_obj, "skip_radix_cache", False)
+            or req_obj.mm_input_spans
+            or req_obj.tail_small_page_buffer_id is not None
+            or req_obj.hold_kv_len != req_obj.cur_kv_len
+            or req_obj.cur_kv_len >= req_obj.shm_req.input_len - 1
+            or not req_obj.cpu_cache_load_task_status.is_not_started()
+            or not req_obj.cpu_cache_offload_task_status.is_not_started()
+            or (req_obj.shared_kv_node is not None and not req_obj.shared_kv_node.is_big_page_node())
+            or getattr(req_obj, "_cross_dp_rematch_epoch", -1) >= min_epoch_exclusive
+        ):
+            return False
+        # Exclude requests requiring per-slot prompt logprobs or routed-expert captures, since
+        # cross-DP KV transfer copies attention state only and does not copy capture buffers.
+        shm_param = getattr(req_obj.sampling_param, "shm_param", None)
+        if shm_param is not None:
+            if getattr(shm_param, "prompt_logprobs", -1) >= 0:
+                return False
+            if getattr(shm_param, "return_routed_experts", False):
+                return False
+        if getattr(getattr(self, "args", None), "enable_return_routed_experts", False):
+            return False
+        return True
+
+    def _collect_unstarted_cross_dp_candidates(self, max_candidates: int = 8) -> List[Tuple[int, int, int, int]]:
+        """Return up to ``max_candidates`` local unstarted requests eligible for cross-DP rematch.
+
+        Uses a rotating cursor across ``infer_req_ids`` so earlier queued misses never starve
+        later requests in the queue.
+        """
+        req_ids = g_infer_context.infer_req_ids
+        if not req_ids or not getattr(g_infer_context, "is_hybrid_att_model", False):
+            return []
+        cur_global_epoch = getattr(self, "_cross_dp_global_epoch", 0)
+        n = len(req_ids)
+        start = getattr(self, "_cross_dp_scan_cursor", 0) % n
+        candidates: List[Tuple[int, int, int, int]] = []
+        visited = 0
+        for offset in range(n):
+            idx = (start + offset) % n
+            visited = offset + 1
+            req_obj = g_infer_context.requests_mapping.get(req_ids[idx])
+            if req_obj is None:
+                continue
+            if not self._is_eligible_cross_dp_rematch_req(req_obj, cur_global_epoch):
+                continue
+            candidates.append((req_obj.req_id, req_obj.shm_index, self.dp_rank_in_node, req_obj.cur_kv_len))
+            if len(candidates) >= max_candidates:
+                break
+        self._cross_dp_scan_cursor = (start + visited) % n
+        return candidates
+
+    def _count_unstarted_cross_dp_candidates(self) -> int:
+        # Use next epoch (+1) so candidates checked at the previous global epoch are eligible when
+        # a new peer publish advances epoch_sum.
+        if not g_infer_context.infer_req_ids:
+            return 0
+        next_epoch = getattr(self, "_cross_dp_global_epoch", 0) + 1
+        count = 0
+        for req_id in g_infer_context.infer_req_ids:
+            req_obj = g_infer_context.requests_mapping.get(req_id)
+            if req_obj is not None and self._is_eligible_cross_dp_rematch_req(req_obj, next_epoch):
+                count += 1
+        return count
+
+    def _run_cross_dp_rematch(self) -> int:
+        """Lockstep cross-DP rematch for unstarted requests when any peer DP rank advances radix epoch.
+
+        Read-only probes peer radix caches first (zero req_manager allocs or NCCL traffic on miss)
+        and only materializes temporary foreign InferReqs for verified prefix upgrades bounded by
+        every rank's free req_manager slots.
+        """
+        from lightllm.server.multimodal_params import MultimodalParams
+
+        gloo_group = getattr(self, "node_gloo_group", None)
+        if gloo_group is None or getattr(self, "dp_kv_shared_module", None) is None:
+            return 0
+
+        local_candidates = self._collect_unstarted_cross_dp_candidates() if self.is_master_in_dp else []
+        req_list = getattr(g_infer_context.req_manager, "req_list", None)
+        free_slots = int(req_list.can_alloc_size) if req_list is not None else 0
+        big_alloc = getattr(g_infer_context.att_state_manager, "bounded_att_big_page_allocator", None)
+        free_big_pages = int(big_alloc.free_count) if big_alloc is not None else 0
+
+        world_size = getattr(self, "node_world_size", None)
+        if world_size is None:
+            world_size = dist.get_world_size(group=gloo_group)
+        gathered = [None] * world_size
+        dist.all_gather_object(
+            gathered,
+            (local_candidates, free_slots, self.dp_rank_in_node, free_big_pages),
+            group=gloo_group,
+        )
+
+        min_free_slots = min((entry[1] for entry in gathered if entry is not None), default=0)
+        # Track minimum free big-page checkpoint slots per DP rank (minimum across TP ranks in each DP group).
+        dp_free_big_pages: dict[int, int] = {}
+        all_candidates: List[Tuple[int, int, int, int]] = []
+        seen_req_ids = set()
+        for entry in gathered:
+            if not entry:
+                continue
+            cands, _, entry_dp, entry_big_free = entry
+            prev_big = dp_free_big_pages.get(entry_dp)
+            dp_free_big_pages[entry_dp] = entry_big_free if prev_big is None else min(prev_big, entry_big_free)
+            for cand in cands:
+                if cand[0] not in seen_req_ids:
+                    seen_req_ids.add(cand[0])
+                    all_candidates.append(cand)
+
+        if not all_candidates or min_free_slots <= 0:
+            # When min_free_slots == 0, do NOT mark candidates checked at this epoch so they
+            # remain eligible once slots free up.
+            return 0
+
+        # Mark advertised local candidates as checked for this global epoch now that slots exist.
+        cur_global_epoch = getattr(self, "_cross_dp_global_epoch", 0)
+        for req_id, _, owner_dp, _ in all_candidates:
+            if owner_dp == self.dp_rank_in_node:
+                req_obj = g_infer_context.requests_mapping.get(req_id)
+                if req_obj is not None:
+                    req_obj._cross_dp_rematch_epoch = cur_global_epoch
+
+        # Read-only probe on every foreign candidate (no GPU allocs, no refcount mutation).
+        local_probe_lens: List[int] = []
+        for req_id, shm_index, owner_dp, cur_kv_len in all_candidates:
+            if owner_dp == self.dp_rank_in_node:
+                local_probe_lens.append(cur_kv_len)
+                continue
+            shm_req = self.shm_req_manager.get_req_obj_by_index(shm_index)
+            try:
+                shm_req.link_prompt_ids_shm_array()
+                probed = g_infer_context.probe_hybrid_prefix_len(shm_req, shm_req.input_len, ())
+            finally:
+                self.shm_req_manager.put_back_req_obj(shm_req)
+            local_probe_lens.append(probed)
+
+        probe_gathered = [None] * world_size
+        dist.all_gather_object(
+            probe_gathered,
+            (self.dp_rank_in_node, local_probe_lens) if self.is_master_in_dp else None,
+            group=gloo_group,
+        )
+
+        # Select winning candidates where a peer DP rank has a strictly longer usable prefix
+        # AND the destination DP rank has sufficient big-page checkpoint slots to receive them.
+        hash_page_size = self.args.linear_att_hash_page_size
+        big_page_tokens = hash_page_size * getattr(self.args, "linear_att_page_block_num", 16)
+        winners: List[Tuple[int, int, int, int, int]] = []  # (req_id, shm_index, owner_dp, cur_kv_len, best_src_dp)
+        for idx, (req_id, shm_index, owner_dp, cur_kv_len) in enumerate(all_candidates):
+            best_len = cur_kv_len
+            best_src_dp = owner_dp
+            for item in probe_gathered:
+                if item is None:
+                    continue
+                peer_dp, lens = item
+                if peer_dp == owner_dp:
+                    continue
+                if lens[idx] > best_len:
+                    best_len = lens[idx]
+                    best_src_dp = peer_dp
+            if best_src_dp != owner_dp and best_len > cur_kv_len:
+                need_big_pages = (
+                    max(0, (best_len // big_page_tokens) - (cur_kv_len // big_page_tokens))
+                    if big_page_tokens > 0
+                    else 0
+                )
+                avail_big = dp_free_big_pages.get(owner_dp, 0)
+                if need_big_pages > avail_big:
+                    continue
+                dp_free_big_pages[owner_dp] = avail_big - need_big_pages
+                winners.append((req_id, shm_index, owner_dp, cur_kv_len, best_src_dp))
+
+        if not winners:
+            return 0
+
+        # Clamp to min_free_slots so temporary foreign InferReq allocations never exhaust req_manager.
+        winners = winners[:min_free_slots]
+
+        if self.support_overlap and torch.cuda.is_available():
+            torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
+
+        batch_reqs: List[InferReq] = []
+        winner_owner_dps: List[int] = []
+        temp_foreign_req_ids: List[int] = []
+        upgraded_count = 0
+        try:
+            for req_id, shm_index, owner_dp, _, best_src_dp in winners:
+                winner_owner_dps.append(owner_dp)
+                if owner_dp == self.dp_rank_in_node:
+                    batch_reqs.append(g_infer_context.requests_mapping[req_id])
+                else:
+                    temp_reqs = g_infer_context.add_reqs(
+                        [(req_id, shm_index, MultimodalParams(), owner_dp)],
+                        init_prefix_cache=(self.dp_rank_in_node == best_src_dp),
+                    )
+                    temp_foreign_req_ids.append(req_id)
+                    batch_reqs.append(temp_reqs[0])
+
+            self.dp_kv_shared_module.fill_reqs_info(reqs=batch_reqs)
+            transfer_tasks = self.dp_kv_shared_module.build_shared_kv_trans_tasks(
+                reqs=batch_reqs, req_dp_ranks=winner_owner_dps
+            )
+            vote = getattr(self, "_dp_kv_trans_vote_tensor", None)
+            if vote is None:
+                vote = torch.zeros(1, dtype=torch.int32, device="cpu")
+                self._dp_kv_trans_vote_tensor = vote
+            vote[0] = 1 if transfer_tasks else 0
+            dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=gloo_group)
+            if bool(vote.item()):
+                self._copy_req_token_indexes_to_gpu(batch_reqs)
+                if self.support_overlap and torch.cuda.is_available():
+                    g_infer_context.get_overlap_stream().synchronize()
+                dist.barrier(group=self.node_nccl_group)
+                self.dp_kv_shared_module.kv_trans(trans_tasks=transfer_tasks)
+                for task in transfer_tasks:
+                    dst_req = task.dst_req
+                    if self.is_master_in_dp:
+                        dst_req.shm_req.prompt_cache_len = dst_req.cur_kv_len
+                    if hasattr(dst_req, "uncached_prefill_tokens"):
+                        delattr(dst_req, "uncached_prefill_tokens")
+                    upgraded_count += 1
+        finally:
+            if temp_foreign_req_ids:
+                g_infer_context._filter(
+                    finished_request_ids=temp_foreign_req_ids,
+                    modify_shm_finish_state=False,
+                )
+        return upgraded_count
 
     def _rematch_unstarted_prefill_reqs(self, ready_reqs: List[InferReq], leased_req_indices) -> float:
         """Layer 2A: re-match unstarted requests after new radix insertions, BEFORE HRRN & KV budget snapshot."""
@@ -863,7 +1185,7 @@ class ModeBackend:
             or getattr(self, "disable_chunked_prefill", False)
         ):
             return None
-        min_tokens = getattr(self, "prefill_coalesce_min_tokens", 32768)
+        min_tokens = getattr(self, "prefill_coalesce_min_tokens", 4096)
         hash_page_size = self.args.linear_att_hash_page_size
         leader_index = {}
         for req_obj in ready_reqs:
@@ -901,7 +1223,7 @@ class ModeBackend:
         """Return True iff deferring an unstarted follower behind an active leader strictly improves TTFT safely."""
         if leader_index is None or getattr(req_obj, "_prefill_started", False):
             return False
-        min_tokens = getattr(self, "prefill_coalesce_min_tokens", 32768)
+        min_tokens = getattr(self, "prefill_coalesce_min_tokens", 4096)
         input_len = req_obj.shm_req.input_len
         if input_len < min_tokens or req_obj.cur_kv_len >= input_len:
             return False
@@ -912,6 +1234,11 @@ class ModeBackend:
         follower_unc = input_len - req_obj.cur_kv_len
         n_blks = len(block_hashs)
         matched_leader = False
+        progressive_publish = getattr(self, "enable_prefill_progressive_radix_publish", False)
+        big_page_num = getattr(self.args, "linear_att_page_block_num", 16)
+        big_page_tokens = hash_page_size * big_page_num
+        raw_stride = max(big_page_tokens, getattr(self, "prefill_progressive_publish_tokens", 16384))
+        publish_stride = max(big_page_tokens, (raw_stride // big_page_tokens) * big_page_tokens)
         for blk_idx in reversed(self._COALESCE_BLOCK_LADDER):
             if blk_idx >= n_blks:
                 continue
@@ -924,12 +1251,30 @@ class ModeBackend:
             _, leader_req, leader_rem, leader_started = entry
             if leader_req.req_id == req_obj.req_id:
                 continue
+            if progressive_publish and not getattr(leader_req, "_progressive_publish_blocked", False):
+                # Align shared publishable boundary with infer_batch.progressive_publish_hybrid_prefix's
+                # `publish_len >= shared_kv_len + interval` trigger so followers match the exact
+                # next mid-prefill publication offset from the leader's current shared_kv_node.
+                leader_shared_node = getattr(leader_req, "shared_kv_node", None)
+                leader_shared = leader_shared_node.node_prefix_total_len if leader_shared_node is not None else 0
+                if matched_toks >= leader_shared:
+                    shared_pub_boundary = (
+                        leader_shared + ((matched_toks - leader_shared) // publish_stride) * publish_stride
+                    )
+                else:
+                    shared_pub_boundary = 0
+                if shared_pub_boundary > req_obj.cur_kv_len and shared_pub_boundary > leader_req.cur_kv_len:
+                    leader_wait = shared_pub_boundary - leader_req.cur_kv_len
+                else:
+                    leader_wait = leader_rem
+            else:
+                leader_wait = leader_rem
             if leader_started:
-                if leader_rem < follower_unc:
+                if leader_wait < follower_unc:
                     matched_leader = True
                     break
             else:
-                if leader_req.req_id < req_obj.req_id and leader_rem <= follower_unc:
+                if leader_req.req_id < req_obj.req_id and leader_wait <= follower_unc:
                     matched_leader = True
                     break
         if not matched_leader:
@@ -992,6 +1337,7 @@ class ModeBackend:
         support_overlap = self.support_overlap
         tl = getattr(self, "prefill_timelog", None)
         t_prep0 = time.perf_counter() if tl is not None else 0.0
+        self._progressive_publish_ready_reqs(ready_reqs, leased_req_indices=leased_req_indices)
         rematch_ms = self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
         coalesce_deferred = 0
         coalesce_wait_ms_max = 0.0

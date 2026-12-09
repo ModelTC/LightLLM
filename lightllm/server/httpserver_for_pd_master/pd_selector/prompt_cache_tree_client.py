@@ -35,6 +35,10 @@ class LocalPromptCacheTreeClient:
     async def insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
         self.prompt_cache_tree.insert_sampled(key, prefill_node, sample_stride)
 
+    async def insert_sampled_checked(self, key: str, prefill_node: str, sample_stride: int) -> bool:
+        self.prompt_cache_tree.insert_sampled(key, prefill_node, sample_stride)
+        return True
+
     async def reserve_sampled(self, key: str, prefill_node: str, sample_stride: int, ttl_s: float) -> float:
         return self.prompt_cache_tree.reserve_sampled(key, prefill_node, sample_stride, ttl_s)
 
@@ -80,7 +84,9 @@ class RemotePromptCacheTreeClient:
                     "allow_pickle": True,
                 },
             )
-            prefix_match_rpc = conn.root.prefix_match_sampled
+            prefix_match_rpc = getattr(conn.root, "prefix_match_sampled_multi", None)
+            if prefix_match_rpc is None:
+                prefix_match_rpc = conn.root.prefix_match_sampled
         except Exception:
             if conn is not None:
                 try:
@@ -203,6 +209,18 @@ class RemotePromptCacheTreeClient:
             sample_stride,
         )
 
+    async def insert_sampled_checked(self, key: str, prefill_node: str, sample_stride: int) -> bool:
+        return bool(
+            await self._run_write_rpc(
+                "insert_sampled",
+                self._insert_sampled_checked,
+                False,
+                key,
+                prefill_node,
+                sample_stride,
+            )
+        )
+
     async def reserve_sampled(
         self, key: str, prefill_node: str, sample_stride: int, ttl_s: float
     ):
@@ -281,6 +299,15 @@ class RemotePromptCacheTreeClient:
             except Exception:
                 self._reset_connection_locked()
                 raise
+        if len(result) >= 5:
+            prefill_node, matched_char_count, input_char_count, last_insert_time, candidate_matches = result[:5]
+            return PromptCacheMatchResult(
+                prefill_node=prefill_node,
+                matched_char_count=matched_char_count,
+                input_char_count=input_char_count,
+                last_insert_time=last_insert_time,
+                candidate_matches=tuple(candidate_matches) if candidate_matches else (),
+            )
         prefill_node, matched_char_count, input_char_count, last_insert_time = result
         return PromptCacheMatchResult(
             prefill_node=prefill_node,
@@ -297,6 +324,10 @@ class RemotePromptCacheTreeClient:
             except Exception:
                 self._reset_write_connection_locked()
                 raise
+
+    def _insert_sampled_checked(self, key: str, prefill_node: str, sample_stride: int) -> bool:
+        self._insert_sampled(key, prefill_node, sample_stride)
+        return True
 
     def _reserve_sampled(self, key: str, prefill_node: str, sample_stride: int, ttl_s: float):
         with self._write_lock:

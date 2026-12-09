@@ -21,16 +21,32 @@ class PromptCacheMatchResult:
     input_char_count: int
     # 命中节点最近一次由 prompt 插入更新的单调时钟时间戳；未命中时为 None。
     last_insert_time: Optional[float]
+    # 多 owner 候选列表：满足 >=95% 最大匹配长度的 (prefill_node, matched_char_count, last_insert_time) 元组。
+    # 单 owner 或未命中时为空元组 ()，保持与旧 4 字段比较及 RPyC 协议的完全兼容。
+    candidate_matches: tuple = ()
+
+
+_OWNER_IDX_BITS = 24
+_OWNER_IDX_MASK = (1 << _OWNER_IDX_BITS) - 1
+_OWNER_MASK_SHIFT = _OWNER_IDX_BITS
+_MAX_OWNER_COUNT = _OWNER_IDX_MASK
 
 
 class _PromptCacheNode:
-    """单字符边的 trie 节点：parent --edge_char--> self。"""
+    """单字符边的 trie 节点：parent --edge_char--> self。
+
+    ``owner_state`` 将 ``owner_mask``（高位移 16 位）与 ``last_owner_idx + 1``（低 16 位）
+    压缩到单个整数槽位中：
+      - ``owner_state == 0``：未分配；
+      - ``0 < owner_state < (1 << 16)``：仅在途预占/relay（``owner_mask == 0``）；
+      - ``owner_state >= (1 << 16)``：已提交，高位移位后为全部已提交 P-node 位掩码。
+    """
 
     __slots__ = (
         "children",
         "parent",
         "edge_char",
-        "last_prefill_node",
+        "owner_state",
         "last_insert_time",
         "last_time_mark",
     )
@@ -39,14 +55,14 @@ class _PromptCacheNode:
         self,
         parent: Optional["_PromptCacheNode"] = None,
         edge_char: Optional[str] = None,
-        last_prefill_node: Optional[str] = None,
+        owner_state: int = 0,
         last_insert_time: Optional[float] = None,
         last_time_mark: int = 0,
     ) -> None:
         self.children: Dict[str, "_PromptCacheNode"] = {}
         self.parent = parent
         self.edge_char = edge_char
-        self.last_prefill_node = last_prefill_node
+        self.owner_state = owner_state
         self.last_insert_time = last_insert_time
         self.last_time_mark = last_time_mark
 
@@ -99,6 +115,22 @@ class PromptCacheTree:
         self._leaf_lru: SortedDict[int, _PromptCacheNode] = SortedDict()
         self._lock = RLock()
         self._time_mark = 0
+        # Compact P-node registry: 1 bit per prefill_node in node.owner_mask (zero per-node dict overhead).
+        self._owner_to_bit: Dict[str, int] = {}
+        self._bit_to_owner: list[str] = []
+
+    def _get_or_alloc_owner_idx(self, prefill_node: str) -> int:
+        idx = self._owner_to_bit.get(prefill_node)
+        if idx is None:
+            if len(self._bit_to_owner) >= _MAX_OWNER_COUNT:
+                raise OverflowError(
+                    f"PromptCacheTree exceeded maximum distinct prefill_node count ({_MAX_OWNER_COUNT}); "
+                    "call clear() to reclaim owner slots"
+                )
+            idx = len(self._bit_to_owner)
+            self._bit_to_owner.append(prefill_node)
+            self._owner_to_bit[prefill_node] = idx
+        return idx
 
     def insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
         """将抽稀后的 prompt key 写入树，并关联到 prefill_node。
@@ -134,6 +166,8 @@ class PromptCacheTree:
             self._node_count = 0
             self._pending_evict_target = None
             self._leaf_lru.clear()
+            self._owner_to_bit.clear()
+            self._bit_to_owner.clear()
 
     def insert_key(self, key: str, prefill_node: str, last_insert_time: Optional[float]) -> None:
         if not isinstance(key, str):
@@ -148,6 +182,10 @@ class PromptCacheTree:
             # existing leaf (which either transitions 0 -> 1 children on the next char
             # or remains the terminal leaf and is re-inserted once after the loop).
             # Non-leaf nodes never touch _leaf_lru, eliminating O(depth) SortedDict lookups.
+            owner_idx = self._get_or_alloc_owner_idx(prefill_node)
+            owner_bit_shifted = 1 << (owner_idx + _OWNER_MASK_SHIFT)
+            owner_low = owner_idx + 1
+            init_owner_state = owner_bit_shifted | owner_low
             node = self.root
             leaf_lru = self._leaf_lru
             tm = self._time_mark
@@ -168,7 +206,7 @@ class PromptCacheTree:
                         tail = key[idx : idx + rem]
                         for tail_ch in tail:
                             tm += 1
-                            child = node_cls(node, tail_ch, prefill_node, insert_ts, tm)
+                            child = node_cls(node, tail_ch, init_owner_state, insert_ts, tm)
                             node.children[tail_ch] = child
                             node = child
                         self._node_count += rem
@@ -177,7 +215,8 @@ class PromptCacheTree:
                 if not child.children:
                     leaf_lru.pop(child.last_time_mark, None)
                 tm += 1
-                child.last_prefill_node = prefill_node
+                # Accumulate committed owners in upper bits without losing prior P-nodes.
+                child.owner_state = ((child.owner_state & ~_OWNER_IDX_MASK) | owner_bit_shifted) | owner_low
                 child.last_insert_time = insert_ts
                 child.last_time_mark = tm
                 node = child
@@ -205,8 +244,8 @@ class PromptCacheTree:
         Uses a negative monotonic expiry sentinel ``reserve_ts = -(now + ttl_s)`` in
         ``last_insert_time`` (zero extra memory per trie node). Only populates nodes that
         are unassigned or hold an expired speculative reservation; never overwrites
-        committed (``last_insert_time >= 0``), relay (``last_insert_time is None`` with
-        ``last_prefill_node is not None``), or active speculative reservations.
+        committed (``owner_mask != 0``), relay (``last_insert_time is None`` with
+        ``last_owner_idx >= 0``), or active speculative reservations.
         """
         assert (
             sample_stride == self.sample_stride
@@ -222,6 +261,8 @@ class PromptCacheTree:
         if self.max_node_count == 0:
             return reserve_ts
         with self._lock:
+            owner_idx = self._get_or_alloc_owner_idx(prefill_node)
+            spec_owner_state = owner_idx + 1
             node = self.root
             leaf_lru = self._leaf_lru
             tm = self._time_mark
@@ -242,7 +283,7 @@ class PromptCacheTree:
                         tail = key[idx : idx + rem]
                         for tail_ch in tail:
                             tm += 1
-                            child = node_cls(node, tail_ch, prefill_node, reserve_ts, tm)
+                            child = node_cls(node, tail_ch, spec_owner_state, reserve_ts, tm)
                             node.children[tail_ch] = child
                             node = child
                         self._node_count += rem
@@ -250,10 +291,11 @@ class PromptCacheTree:
                     break
                 if not child.children:
                     leaf_lru.pop(child.last_time_mark, None)
-                ts = child.last_insert_time
-                if child.last_prefill_node is None or (ts is not None and ts < 0.0 and -ts < now):
-                    child.last_prefill_node = prefill_node
-                    child.last_insert_time = reserve_ts
+                if child.owner_state <= _OWNER_IDX_MASK:
+                    ts = child.last_insert_time
+                    if child.owner_state == 0 or (ts is not None and ts < 0.0 and -ts < now):
+                        child.owner_state = spec_owner_state
+                        child.last_insert_time = reserve_ts
                 tm += 1
                 child.last_time_mark = tm
                 node = child
@@ -287,18 +329,22 @@ class PromptCacheTree:
             return 0
         cleared = 0
         with self._lock:
+            owner_idx = self._owner_to_bit.get(prefill_node, -1)
+            if owner_idx < 0:
+                return 0
+            spec_owner_state = owner_idx + 1
             node = self.root
             for ch in key:
                 child = node.children.get(ch)
                 if child is None:
                     break
                 node = child
-                if node.last_prefill_node == prefill_node and node.last_insert_time == reserve_ts:
-                    node.last_prefill_node = None
+                if node.owner_state == spec_owner_state and node.last_insert_time == reserve_ts:
+                    node.owner_state = 0
                     node.last_insert_time = None
                     cleared += 1
             if prune_empty_leaves:
-                while node is not self.root and not node.children and node.last_prefill_node is None:
+                while node is not self.root and not node.children and node.owner_state == 0:
                     parent = node.parent
                     self._remove_leaf_node(node)
                     if parent is None:
@@ -318,8 +364,9 @@ class PromptCacheTree:
           - matched_char_count：匹配到的原始 prompt 字符数；
           - input_char_count：原始 prompt 字符数；
           - prefill_node 为 None：匹配停在 root（无任何 key 字符命中）；
-          - prefill_node 为非空 str：匹配停在非 root 节点，取该节点的 last_prefill_node；
-          - last_insert_time：命中节点最近一次由 prompt 插入更新的单调时钟时间戳。
+          - prefill_node 为非空 str：匹配停在非 root 节点，取该节点的最近写入 owner；
+          - last_insert_time：命中节点最近一次由 prompt 插入更新的单调时钟时间戳；
+          - candidate_matches：多 owner 时满足 >=95% 最大匹配长度的候选元组列表。
         """
         assert (
             sample_stride == self.sample_stride
@@ -328,44 +375,113 @@ class PromptCacheTree:
             raise TypeError(f"key must be str, got {type(key).__name__}")
         now = time.monotonic()
         with self._lock:
-            # 逐字符沿树向下查找，始终记录最深的有效节点（committed / relay / 未过期 speculative）。
+            # 逐字符沿树向下查找，始终记录最深的有效节点（committed / relay / 未过期 speculative），
+            # 仅在 owner_mask 变化时记录段尾，零 per-char 额外分配。
             node = self.root
             matched = 0
             best_node = None
             best_matched = 0
             best_insert_time = None
+            best_owner_idx = -1
+            prev_mask = 0
+            prev_matched = 0
+            prev_ts = None
+            prev_owner_idx = -1
+            segments = []
             for ch in key:
                 child = node.children.get(ch)
                 if child is None:
                     break
                 node = child
                 matched += 1
-                if node.last_prefill_node is not None:
+                state = node.owner_state
+                eff_mask = state >> _OWNER_MASK_SHIFT
+                if eff_mask != 0:
+                    eff_ts = node.last_insert_time
+                    owner_idx = (state & _OWNER_IDX_MASK) - 1
+                    best_node = node
+                    best_matched = matched
+                    best_insert_time = eff_ts
+                    best_owner_idx = owner_idx
+                    if eff_mask != prev_mask:
+                        if prev_mask != 0:
+                            segments.append((prev_matched, prev_mask, prev_ts, prev_owner_idx))
+                        prev_mask = eff_mask
+                    prev_matched = matched
+                    prev_ts = eff_ts
+                    prev_owner_idx = owner_idx
+                elif state != 0:
+                    owner_idx = (state & _OWNER_IDX_MASK) - 1
                     ts = node.last_insert_time
                     if ts is None or ts >= 0.0:
+                        eff_mask = 1 << owner_idx
                         best_node = node
                         best_matched = matched
                         best_insert_time = ts
+                        best_owner_idx = owner_idx
+                        if eff_mask != prev_mask:
+                            if prev_mask != 0:
+                                segments.append((prev_matched, prev_mask, prev_ts, prev_owner_idx))
+                            prev_mask = eff_mask
+                        prev_matched = matched
+                        prev_ts = ts
+                        prev_owner_idx = owner_idx
                     elif -ts >= now:
                         # 活跃在途预占：暴露 prefill_node 用于同节点汇聚，但 last_insert_time=None
                         # 保持 has_fresh_high_cache_hit=False。
+                        eff_mask = 1 << owner_idx
                         best_node = node
                         best_matched = matched
                         best_insert_time = None
+                        best_owner_idx = owner_idx
+                        if eff_mask != prev_mask:
+                            if prev_mask != 0:
+                                segments.append((prev_matched, prev_mask, prev_ts, prev_owner_idx))
+                            prev_mask = eff_mask
+                        prev_matched = matched
+                        prev_ts = None
+                        prev_owner_idx = owner_idx
 
-            if best_node is None:
+            if best_node is None or best_owner_idx < 0:
                 return PromptCacheMatchResult(
                     prefill_node=None,
                     matched_char_count=0,
                     input_char_count=input_char_count,
                     last_insert_time=None,
                 )
+            if prev_mask != 0:
+                segments.append((prev_matched, prev_mask, prev_ts, prev_owner_idx))
+
+            bit_to_owner = self._bit_to_owner
             matched_char_count = min((best_matched - 1) * sample_stride + 1, input_char_count)
+            primary_node = bit_to_owner[best_owner_idx]
+
+            # Collect all owners achieving >= 95% of max matched_char_count.
+            # Only the owner that wrote the node's timestamp inherits seg_ts; co-owners receive
+            # None so one P-node's fresh insert never fabricates freshness for another P-node.
+            min_qualifying_chars = matched_char_count * 0.95
+            seen_mask = 0
+            candidates = []
+            for seg_matched, seg_mask, seg_ts, seg_owner_idx in reversed(segments):
+                seg_chars = min((seg_matched - 1) * sample_stride + 1, input_char_count)
+                if seg_chars < min_qualifying_chars:
+                    break
+                new_bits = seg_mask & ~seen_mask
+                while new_bits:
+                    lsb = new_bits & -new_bits
+                    bit_idx = lsb.bit_length() - 1
+                    owner_ts = seg_ts if bit_idx == seg_owner_idx else None
+                    candidates.append((bit_to_owner[bit_idx], seg_chars, owner_ts))
+                    new_bits ^= lsb
+                seen_mask |= seg_mask
+
+            candidate_matches = tuple(candidates) if len(candidates) > 1 else ()
             return PromptCacheMatchResult(
-                prefill_node=best_node.last_prefill_node,
+                prefill_node=primary_node,
                 matched_char_count=matched_char_count,
                 input_char_count=input_char_count,
                 last_insert_time=best_insert_time,
+                candidate_matches=candidate_matches,
             )
 
     def evict_lru_nodes(self) -> int:

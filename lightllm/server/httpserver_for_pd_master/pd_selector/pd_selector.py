@@ -195,6 +195,8 @@ class AdaptiveLoadSelector(PDSelector):
 class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
     """Cache-aware prefill 选点：按抽稀后的 prompt 前缀匹配 + 负载均衡。"""
 
+    accepts_input_token_num: bool = True
+
     def __init__(self, pd_manager):
         from .prompt_cache_tree_client import create_prompt_cache_tree_client
         from .cache_aware import CacheAwarePolicy, build_cache_aware_config_from_env
@@ -240,29 +242,39 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
             if self.decode_balancer is None:
                 return await super().select_p_d_node(prompt, sampling_params, multimodal_params)
             self._check_available_nodes()
-            await self.pd_node_stats.update_dispatched_info(p_nodes=self.decode_nodes)
-            self._check_available_nodes()
+            if len(self.decode_nodes) > 1:
+                await self.pd_node_stats.update_dispatched_info(p_nodes=self.decode_nodes)
+                self._check_available_nodes()
             p_node = self._importance_sampling(self.prefill_nodes)
-            d_node = self.decode_balancer.select_decode_node(
-                self.decode_nodes,
-                req_kv_tokens=self._estimate_req_kv_tokens(prompt, input_token_num),
+            d_node = (
+                self.decode_nodes[0]
+                if len(self.decode_nodes) == 1
+                else self.decode_balancer.select_decode_node(
+                    self.decode_nodes,
+                    req_kv_tokens=self._estimate_req_kv_tokens(prompt, input_token_num),
+                )
             )
             return p_node, d_node, PDSelectionExtraInfo()
         self._check_available_nodes()
         stats_nodes = (
-            self.prefill_nodes + self.decode_nodes if self.decode_balancer is not None else self.prefill_nodes
+            self.prefill_nodes + self.decode_nodes
+            if (self.decode_balancer is not None and len(self.decode_nodes) > 1)
+            else self.prefill_nodes
         )
         await self.pd_node_stats.update_dispatched_info(p_nodes=stats_nodes)
         p_node, selection_extra_info = await self.policy.select_worker(
             self.prefill_nodes,
             request_text=prompt,
             prefetched_cache=prefetched_cache,
+            input_token_num=input_token_num,
         )
         # 前缀查询期间 P 节点可能已经重连；即使 connection_key 相同，旧对象持有的 WebSocket 也已失效。
         # 必须按对象身份确认选中节点仍是当前连接，让上层通过 ServerBusyError 重新选点。
         if not any(node is p_node for node in self.prefill_nodes):
             raise ServerBusyError("Selected PD connection changed during cache lookup")
-        if self.decode_balancer is not None:
+        if len(self.decode_nodes) == 1:
+            d_node = self.decode_nodes[0]
+        elif self.decode_balancer is not None:
             d_node = self.decode_balancer.select_decode_node(
                 self.decode_nodes,
                 req_kv_tokens=self._estimate_req_kv_tokens(prompt, input_token_num),
@@ -280,6 +292,8 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
         input_token_num: Optional[int] = None,
     ) -> PD_Client_Obj:
         self._check_available_decode_nodes()
+        if len(self.decode_nodes) == 1:
+            return self.decode_nodes[0]
         if self.decode_balancer is None:
             return self._importance_sampling(self.decode_nodes)
         await self.pd_node_stats.update_dispatched_info(p_nodes=self.decode_nodes)
@@ -292,11 +306,14 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
     def record_prompt_cache_hit_rate(self, cache_hit_rate: float) -> None:
         self.policy.record_prompt_cache_hit_rate(cache_hit_rate)
 
-    async def insert_prompt_cache(self, prompt: str, p_node: PD_Client_Obj) -> None:
+    async def insert_prompt_cache(self, prompt: str, p_node: PD_Client_Obj) -> bool:
         sample_stride = self.policy.config.sample_stride
-        await self.policy.prompt_cache_tree.insert_sampled(
-            prompt[::sample_stride], p_node.connection_key, sample_stride
-        )
+        tree = self.policy.prompt_cache_tree
+        checked_fn = getattr(tree, "insert_sampled_checked", None)
+        if callable(checked_fn):
+            return bool(await checked_fn(prompt[::sample_stride], p_node.connection_key, sample_stride))
+        await tree.insert_sampled(prompt[::sample_stride], p_node.connection_key, sample_stride)
+        return True
     async def reserve_prompt_cache(
         self, prompt: str, p_node: PD_Client_Obj, ttl_s: float = 45.0
     ) -> Optional[float]:

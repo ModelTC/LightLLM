@@ -146,12 +146,27 @@ class PromptCacheTreeState(rpyc.Service):
         input_char_count = _unwrap_primitive(input_char_count)
         sample_stride = _unwrap_primitive(sample_stride)
         result = self.prompt_cache_tree.prefix_match_sampled(key, input_char_count, sample_stride)
-        # Return a plain tuple of primitives so RPyC brines by value with zero Netref round-trips.
+        # Preserve exact 4-tuple wire contract for backwards compatibility with older RPyC clients.
         return (
             result.prefill_node,
             result.matched_char_count,
             result.input_char_count,
             result.last_insert_time,
+        )
+
+    @rpyc.exposed
+    def prefix_match_sampled_multi(self, key, input_char_count, sample_stride):
+        key = _unwrap_primitive(key)
+        input_char_count = _unwrap_primitive(input_char_count)
+        sample_stride = _unwrap_primitive(sample_stride)
+        result = self.prompt_cache_tree.prefix_match_sampled(key, input_char_count, sample_stride)
+        # Versioned 5-tuple endpoint carrying multi-owner candidates for new RPyC clients.
+        return (
+            result.prefill_node,
+            result.matched_char_count,
+            result.input_char_count,
+            result.last_insert_time,
+            result.candidate_matches,
         )
 
     @rpyc.exposed

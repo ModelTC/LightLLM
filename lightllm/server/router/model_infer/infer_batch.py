@@ -234,6 +234,102 @@ class InferenceContext:
                 upgraded = True
         req._radix_match_epoch = epoch
         return upgraded
+
+    def progressive_publish_hybrid_prefix(self, req: "InferReq", publish_interval_tokens: int = 16384) -> int:
+        """Progressively publish completed big-page prefixes of an in-flight hybrid prefill request.
+
+        Transfers ownership of newly completed [shared_kv_len, publish_len) big pages and their KV
+        mem indices into ``HybridAttPagedRadixCache``, immediately pinning the deeper shared node
+        before releasing the ancestor refcount. If another leader already published the same next
+        big page, skips safely (leaving final deduplication to ``_hybrid_att_free_req``) so no
+        active request's GPU token indices are ever freed or mutated mid-prefill.
+        """
+        if (
+            not self.is_hybrid_att_model
+            or self.radix_cache is None
+            or CacheTier.GPU not in getattr(req, "cache_tiers", (CacheTier.GPU,))
+            or getattr(req, "skip_radix_cache", False)
+            or req.sampling_param.disable_prompt_cache
+            or req.filter_mark
+            or req.infer_aborted
+            or req.finish_status.is_finished()
+            or req.wait_pause
+            or req.paused
+            or req.is_slave_req()
+            or not req.cpu_cache_load_task_status.is_not_started()
+            or not req.cpu_cache_offload_task_status.is_not_started()
+        ):
+            return 0
+
+        if req.cur_kv_len >= req.shm_req.input_len:
+            return 0
+        if req.hybrid_cache_len is None or not req.hybrid_len_to_big_page_id:
+            return 0
+        if req.shared_kv_node is not None and not req.shared_kv_node.is_big_page_node():
+            return 0
+
+        hash_page_size = self.args.linear_att_hash_page_size
+        big_page_num = self.args.linear_att_page_block_num
+        big_page_tokens = hash_page_size * big_page_num
+        if big_page_tokens <= 0:
+            return 0
+
+        interval = max(big_page_tokens, (max(big_page_tokens, int(publish_interval_tokens)) // big_page_tokens) * big_page_tokens)
+        shared_kv_len = 0 if req.shared_kv_node is None else req.shared_kv_node.node_prefix_total_len
+        raw_publish_len = min(req.cur_kv_len, req.hybrid_cache_len) // big_page_tokens * big_page_tokens
+        publish_len = (
+            clamp_mm_cache_len(raw_publish_len, req.mm_input_spans) // big_page_tokens * big_page_tokens
+        )
+        if publish_len < shared_kv_len + interval:
+            return 0
+
+        needed_ends = range(shared_kv_len + big_page_tokens, publish_len + 1, big_page_tokens)
+        for page_end in needed_ends:
+            if page_end not in req.hybrid_len_to_big_page_id:
+                return 0
+
+        cur_page_num = publish_len // hash_page_size
+        all_block_hashs = req.shm_req.hybrid_token_hash_list.get_all()
+        if len(all_block_hashs) < cur_page_num:
+            return 0
+        block_hashs = all_block_hashs[:cur_page_num]
+
+        # Pre-check collision on the first newly-published big page: if another leader already
+        # inserted this prefix, skip mid-prefill publish so we never mutate or free GPU KV mem
+        # indices while this request may still be read on overlap_stream.
+        base_node = req.shared_kv_node if req.shared_kv_node is not None else self.radix_cache.root_node
+        first_new_big_hash = block_hashs[(shared_kv_len // hash_page_size) + big_page_num - 1]
+        if first_new_big_hash in base_node.children:
+            req._progressive_publish_blocked = True
+            return 0
+
+        sub_big_pages = SortedDict()
+        for page_end in needed_ends:
+            sub_big_pages[page_end] = req.hybrid_len_to_big_page_id.pop(page_end)
+
+        input_token_ids = req.get_input_token_ids()
+        key = torch.tensor(input_token_ids[0:publish_len], dtype=torch.int64, device="cpu")
+        value = req.token_index.get_cpu_token_indexes(0, publish_len)
+        state_idxs = [None for _ in range(cur_page_num)]
+        prefix_len, new_shared_node = self.radix_cache.insert(
+            key,
+            value,
+            block_hashs=block_hashs,
+            block_state_idxs=state_idxs,
+            len_to_big_page_id=sub_big_pages,
+        )
+        assert prefix_len == shared_kv_len, (
+            f"progressive_publish_hybrid_prefix expected prefix_len={shared_kv_len}, got {prefix_len}"
+        )
+        assert new_shared_node is not None and new_shared_node.node_prefix_total_len == publish_len
+        # Pin the deeper shared node BEFORE decrementing the old ancestor so refcounts never dip to 0.
+        self.radix_cache.add_node_ref_counter(new_shared_node)
+        if req.shared_kv_node is not None:
+            self.radix_cache.dec_node_ref_counter(req.shared_kv_node)
+        req.shared_kv_node = new_shared_node
+        req._progressive_publish_blocked = False
+        self.radix_cache_insert_epoch = getattr(self, "radix_cache_insert_epoch", 0) + 1
+        return publish_len - shared_kv_len
     def free_a_req_mem(self, free_token_index: List, req: "InferReq"):
         if self.radix_cache is None:
             free_token_index.append(req.token_index.get_free_token_indexes(0, req.hold_kv_len))
@@ -251,7 +347,12 @@ class InferenceContext:
         req.hold_kv_len = 0
         # 待释放列表已持有 CPU 快照或 GPU 行视图；reset 清理扩展状态，不改写 GPU 表。
         req.token_index.reset()
-        req.shm_req.shm_cur_kv_len = req.cur_kv_len
+        is_local_dp_owner = (
+            getattr(self, "backend", None) is None
+            or req.dp_rank_in_node == getattr(self.backend, "dp_rank_in_node", req.dp_rank_in_node)
+        )
+        if is_local_dp_owner:
+            req.shm_req.shm_cur_kv_len = req.cur_kv_len
         return
 
     def _free_req_mem_without_radix_insert(self, free_token_index: List, req: "InferReq"):
@@ -691,6 +792,8 @@ class InferReq:
         self._prefill_started: bool = False
         self._coalesce_start_time: Optional[float] = None
         self._radix_match_epoch: int = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
+        self._cross_dp_rematch_epoch: int = 0
+        self._progressive_publish_blocked: bool = False
         return
 
     def _init_all_state(self):
@@ -759,8 +862,13 @@ class InferReq:
         self.cur_kv_len = 0
         self.hold_kv_len = 0
         self.shared_kv_node = None
-        self.shm_req.prompt_cache_len = 0
-        self.shm_req.shm_cur_kv_len = 0
+        is_local_dp_owner = (
+            getattr(g_infer_context, "backend", None) is None
+            or self.dp_rank_in_node == getattr(g_infer_context.backend, "dp_rank_in_node", self.dp_rank_in_node)
+        )
+        if is_local_dp_owner:
+            self.shm_req.prompt_cache_len = 0
+            self.shm_req.shm_cur_kv_len = 0
         if g_infer_context.is_hybrid_att_model:
             g_infer_context.att_state_manager.reset_bounded_att_state([self.req_idx])
         return
@@ -770,6 +878,10 @@ class InferReq:
             g_infer_context.is_hybrid_att_model is False
         ), "current _match_radix_cache does not support hybrid attention models, to do..."
         enable_prompt_cache = (not self.sampling_param.disable_prompt_cache) and g_infer_context.radix_cache is not None
+        is_local_dp_owner = (
+            getattr(g_infer_context, "backend", None) is None
+            or self.dp_rank_in_node == getattr(g_infer_context.backend, "dp_rank_in_node", self.dp_rank_in_node)
+        )
         if enable_prompt_cache and self.get_cur_total_len() > 1 and self.cur_kv_len == 0:
             input_token_ids = self.shm_req.shm_prompt_ids.arr[0 : self.get_cur_total_len()]
             key = torch.tensor(input_token_ids, dtype=torch.int64, device="cpu")
@@ -785,9 +897,11 @@ class InferReq:
                 self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
                 self.hold_kv_len = self.cur_kv_len
                 assert self.hold_kv_len % self.args.page_size == 0
-                self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
+                if is_local_dp_owner:
+                    self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
 
-        self.shm_req.shm_cur_kv_len = self.cur_kv_len
+        if is_local_dp_owner:
+            self.shm_req.shm_cur_kv_len = self.cur_kv_len
         return
 
     def _restore_attention_page(self, node, page_kind):
@@ -815,6 +929,10 @@ class InferReq:
         assert len(block_hashs) == self.shm_req.hybrid_token_hash_list.size
         big_page_token_num = hash_page_size * self.args.linear_att_page_block_num
         big_page_is_disable = big_page_token_num > self.args.max_req_total_len
+        is_local_dp_owner = (
+            getattr(g_infer_context, "backend", None) is None
+            or self.dp_rank_in_node == getattr(g_infer_context.backend, "dp_rank_in_node", self.dp_rank_in_node)
+        )
         if enable_prompt_cache and match_tokens > 1 and len(block_hashs) > 0 and self.cur_kv_len == 0:
             input_token_ids = self.shm_req.shm_prompt_ids.arr[0 : self.get_cur_total_len()]
             key = torch.tensor(input_token_ids[0:match_tokens], dtype=torch.int64, device="cpu")
@@ -831,7 +949,8 @@ class InferReq:
                     self.token_index.reset()
                     self.token_index.append_token_indexes(value_tensor[:ready_cache_len])
                     self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                    self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
+                    if is_local_dp_owner:
+                        self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                     assert self.tail_small_page_buffer_id is None
                     # 恢复 hybrid checkpoint
                     self._restore_attention_page(share_node, "big")
@@ -844,7 +963,8 @@ class InferReq:
                         self.token_index.reset()
                         self.token_index.append_token_indexes(value_tensor[:ready_cache_len])
                         self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                        self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
+                        if is_local_dp_owner:
+                            self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                         assert self.tail_small_page_buffer_id is None
                         # 恢复 hybrid checkpoint
                         self._restore_attention_page(share_node, "small")
@@ -880,7 +1000,8 @@ class InferReq:
                             big_page_shared_node = radix_cache.deref_to_first_big_page_node(node=share_node)
                             self.shared_kv_node = big_page_shared_node
                             self.cur_kv_len = int(shared_kv_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                            self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
+                            if is_local_dp_owner:
+                                self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                         else:
                             # 没有充足的token 容量时， 直接找到最接近的大页，进行大页恢复
                             share_node = radix_cache.deref_to_first_big_page_node(
@@ -894,12 +1015,14 @@ class InferReq:
                                 self.token_index.reset()
                                 self.token_index.append_token_indexes(value_tensor[0:ready_cache_len])
                                 self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                                self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
+                                if is_local_dp_owner:
+                                    self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                                 assert self.tail_small_page_buffer_id is None
                                 # 恢复 hybrid checkpoint
                                 self._restore_attention_page(share_node, "big")
 
-        self.shm_req.shm_cur_kv_len = self.cur_kv_len
+        if is_local_dp_owner:
+            self.shm_req.shm_cur_kv_len = self.cur_kv_len
 
         # hybrid radix cache 使用自己的 hash page；启动检查保证它是模型
         # page_size 的整数倍，因此命中前缀和尾部重建后的持有长度均可直接

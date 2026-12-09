@@ -1,3 +1,5 @@
+import os
+from collections import OrderedDict
 import torch
 import numpy as np
 from typing import Tuple, Dict, Set, List, Optional, Sequence
@@ -5,6 +7,22 @@ from sortedcontainers import SortedSet, SortedDict
 from lightllm.utils.multimodal_chunk_utils import clamp_mm_cache_len
 from .shared_arr import SharedArray
 from .radix_cache import time_gen
+
+
+def _resolve_hot_pin_config(
+    hot_pin_min_hits: Optional[int], hot_pin_max_fraction: Optional[float]
+) -> Tuple[int, float]:
+    if hot_pin_min_hits is None:
+        raw_hits = os.getenv("LIGHTLLM_RADIX_HOT_PIN_MIN_HITS", "3").strip()
+        hot_pin_min_hits = int(raw_hits) if raw_hits else 3
+    if hot_pin_max_fraction is None:
+        raw_frac = os.getenv("LIGHTLLM_RADIX_HOT_PIN_MAX_FRACTION", "0.20").strip()
+        hot_pin_max_fraction = float(raw_frac) if raw_frac else 0.20
+    if hot_pin_min_hits < 0:
+        raise ValueError(f"LIGHTLLM_RADIX_HOT_PIN_MIN_HITS must be >= 0, got {hot_pin_min_hits}")
+    if not (0.0 <= hot_pin_max_fraction <= 1.0):
+        raise ValueError(f"LIGHTLLM_RADIX_HOT_PIN_MAX_FRACTION must be in [0.0, 1.0], got {hot_pin_max_fraction}")
+    return hot_pin_min_hits, hot_pin_max_fraction
 
 
 class HybridAttPagedTreeNode:
@@ -34,6 +52,15 @@ class HybridAttPagedTreeNode:
         self.small_page_buffer_idx = None  # 这个是对应小页的buffer_id, 可能存在可能不存在
         self.big_page_buffer_idx = None  # 当初始化后，如果该页面是大页，则该buffer_id 必然存在不是None
 
+        # Unified-pool Hot-Pin LRU tracking (reset on evict) & small-page checkpoint lease pinning.
+        self.hit_count: int = 0
+        self.is_hot_pinned: bool = False
+        self._small_page_lease_tokens: Set[int] = set()
+
+    @property
+    def small_page_lease_count(self) -> int:
+        return len(self._small_page_lease_tokens)
+
     def is_big_page_node(self):
         assert self.node_prefix_total_len % self.hash_page_size == 0
         return self.node_prefix_total_len % (self.hash_page_size * self.big_page_num) == 0
@@ -48,7 +75,9 @@ class HybridAttPagedTreeNode:
             else:
                 keya = 1
         # 对于叶节点，非大页节点，如果不存在buffer_idx 的时候，说明无法被复用了，所以应该提前被回收掉，放在evict_tree_set的前面。
-        return (0 if self.ref_counter == 0 else 1, keya, self.time_id)
+        # 单一统一池内的热前缀二级保护：hit_count >= min_hits 且在 <=20% HBM 配额内的节点排在普通 LRU 之后，
+        # 仍早于 ref_counter > 0，无分区容量浪费。
+        return (0 if self.ref_counter == 0 else 1, keya, 1 if self.is_hot_pinned else 0, self.time_id)
 
     def get_compare_key_for_buffer_idx(self):
         assert self.is_big_page_node() is False
@@ -64,6 +93,13 @@ class HybridAttPagedTreeNode:
         small_page_buffer_idx: Optional[int],
     ) -> "HybridAttPagedTreeNode":
         assert len(token_id_key) == self.hash_page_size == len(token_mem_index_value)
+        if token_id_key.untyped_storage().nbytes() > token_id_key.numel() * token_id_key.element_size():
+            token_id_key = token_id_key.clone()
+        if (
+            token_mem_index_value.untyped_storage().nbytes()
+            > token_mem_index_value.numel() * token_mem_index_value.element_size()
+        ):
+            token_mem_index_value = token_mem_index_value.clone()
         child = HybridAttPagedTreeNode(hash_page_size=self.hash_page_size, big_page_num=self.big_page_num)
         child.page_hash = block_hash
         child.small_page_buffer_idx = small_page_buffer_idx
@@ -83,6 +119,13 @@ class HybridAttPagedTreeNode:
         self, token_id_key: torch.Tensor, token_mem_index_value: torch.Tensor, block_hash: int, big_page_buffer_idx: int
     ) -> "HybridAttPagedTreeNode":
         assert len(token_id_key) == self.hash_page_size * self.big_page_num == len(token_mem_index_value)
+        if token_id_key.untyped_storage().nbytes() > token_id_key.numel() * token_id_key.element_size():
+            token_id_key = token_id_key.clone()
+        if (
+            token_mem_index_value.untyped_storage().nbytes()
+            > token_mem_index_value.numel() * token_mem_index_value.element_size()
+        ):
+            token_mem_index_value = token_mem_index_value.clone()
         child = HybridAttPagedTreeNode(hash_page_size=self.hash_page_size, big_page_num=self.big_page_num)
         child.page_hash = block_hash
         child.token_id_key = token_id_key
@@ -117,6 +160,8 @@ class HybridAttPagedRadixCache:
         hash_page_size: int,
         big_page_num: int,
         att_state_manager,
+        hot_pin_min_hits: Optional[int] = None,
+        hot_pin_max_fraction: Optional[float] = None,
     ):
         assert hash_page_size >= 1, "hash_page_size must be >= 1"
         assert big_page_num >= 1, "big_page_num must be >= 1"
@@ -125,6 +170,18 @@ class HybridAttPagedRadixCache:
         self.big_page_num = big_page_num
         self.big_page_tokens = hash_page_size * big_page_num
         self.total_token_num = total_token_num
+        self.hot_pin_min_hits, self.hot_pin_max_fraction = _resolve_hot_pin_config(
+            hot_pin_min_hits, hot_pin_max_fraction
+        )
+        self._hot_pin_max_tokens: int = (
+            int(self.total_token_num * self.hot_pin_max_fraction)
+            if (self.hot_pin_min_hits > 0 and self.hot_pin_max_fraction > 0.0)
+            else 0
+        )
+        self._hot_pin_enabled: bool = self.hot_pin_min_hits > 0 and self._hot_pin_max_tokens > 0
+        self._hot_pinned_lru: OrderedDict[HybridAttPagedTreeNode, None] = OrderedDict()
+        self._hot_pinned_tokens: int = 0
+        self._next_lease_token: int = 1
 
         self.att_state_manager = att_state_manager
         self._key_dtype = torch.int64
@@ -168,9 +225,90 @@ class HybridAttPagedRadixCache:
         # 和回收水位 guard 掩盖）。这里显式排除，使数据结构与回收逻辑的意图一致。
         if node.is_leaf() and node is not self.root_node:
             self._evict_tree_set.add(node)
-        if node.small_page_buffer_idx is not None:
+        if node.small_page_buffer_idx is not None and node.small_page_lease_count == 0:
             self._evict_tree_set_for_state_cache.add(node)
         return
+
+    def pin_small_page_lease(self, node: Optional[HybridAttPagedTreeNode]) -> Optional[int]:
+        """Pin a terminal small-page checkpoint and its ancestor path, returning a unique lease token.
+
+        Each caller receives a distinct token so double-unpinning by one holder is a safe no-op
+        and can never release another holder's active lease.
+        """
+        if (
+            node is None
+            or node is self.root_node
+            or node.parent is None
+            or node.is_big_page_node()
+            or node.small_page_buffer_idx is None
+        ):
+            return None
+        token = self._next_lease_token
+        self._next_lease_token += 1
+        # Acquire path refcount first so refed_tokens_num / get_can_alloc_token_num() reflect
+        # the full protected prefix path, then register the lease token to block state-only eviction.
+        self.add_node_ref_counter(node)
+        self._discard_node(node)
+        node._small_page_lease_tokens.add(token)
+        self._add_node(node)
+        return token
+
+    def unpin_small_page_lease(
+        self, node: Optional[HybridAttPagedTreeNode], lease_token: Optional[int] = None
+    ) -> bool:
+        """Release a terminal small-page checkpoint lease and its matching ancestor path refcount.
+
+        When ``lease_token`` is provided, double-releasing the same token is a no-op returning False.
+        """
+        if node is None or not node._small_page_lease_tokens:
+            return False
+        if lease_token is not None:
+            if lease_token not in node._small_page_lease_tokens:
+                return False
+            self._discard_node(node)
+            node._small_page_lease_tokens.remove(lease_token)
+        else:
+            self._discard_node(node)
+            node._small_page_lease_tokens.pop()
+        if node.parent is not None:
+            self._add_node(node)
+        self.dec_node_ref_counter(node)
+        return True
+
+    def _demote_hot_pin_node(self, node: HybridAttPagedTreeNode) -> None:
+        if not node.is_hot_pinned:
+            return
+        self._hot_pinned_lru.pop(node, None)
+        self._hot_pinned_tokens = max(0, self._hot_pinned_tokens - node.node_value_len)
+        self._discard_node(node)
+        node.is_hot_pinned = False
+        if node.parent is not None:
+            self._add_node(node)
+
+    def _record_hot_hits(self, nodes: List[HybridAttPagedTreeNode]) -> None:
+        for node in nodes:
+            if node is self.root_node:
+                continue
+            node.hit_count += 1
+            if not self._hot_pin_enabled:
+                continue
+            if node.is_hot_pinned:
+                self._hot_pinned_lru.move_to_end(node)
+            elif node.hit_count >= self.hot_pin_min_hits and node.node_value_len <= self._hot_pin_max_tokens:
+                self._discard_node(node)
+                node.is_hot_pinned = True
+                self._add_node(node)
+                self._hot_pinned_lru[node] = None
+                self._hot_pinned_tokens += node.node_value_len
+
+        if self._hot_pin_enabled and self._hot_pinned_tokens > self._hot_pin_max_tokens:
+            while self._hot_pinned_tokens > self._hot_pin_max_tokens and self._hot_pinned_lru:
+                old_node, _ = self._hot_pinned_lru.popitem(last=False)
+                self._discard_node(old_node)
+                old_node.is_hot_pinned = False
+                if old_node.parent is not None:
+                    self._add_node(old_node)
+                self._hot_pinned_tokens = max(0, self._hot_pinned_tokens - old_node.node_value_len)
 
     def insert(
         self,
@@ -377,6 +515,9 @@ class HybridAttPagedRadixCache:
         )
         if len(ans_node_list) == 0:
             return None, 0, None
+
+        if update_refs:
+            self._record_hot_hits(ans_node_list)
 
         ans_node = ans_node_list[-1]
         if not return_mem_indexes:
@@ -625,11 +766,17 @@ class HybridAttPagedRadixCache:
             return
 
         node: HybridAttPagedTreeNode = self._evict_tree_set_for_state_cache.pop(0)
+        assert node.small_page_lease_count == 0, "cannot evict leased small_page_buffer_idx"
         self._discard_node(node)
 
         assert node.small_page_buffer_idx is not None
         self._release_pages("small", page_slot_ids=[node.small_page_buffer_idx])
         node.small_page_buffer_idx = None
+        if node.is_hot_pinned:
+            self._hot_pinned_lru.pop(node, None)
+            self._hot_pinned_tokens = max(0, self._hot_pinned_tokens - node.node_value_len)
+            node.is_hot_pinned = False
+        node.hit_count = 0
 
         self._add_node(node)
         return
@@ -645,9 +792,18 @@ class HybridAttPagedRadixCache:
             self._discard_node(node)
 
             assert (
-                node.ref_counter == 0 and len(node.children) == 0 and node is not self.root_node
+                node.ref_counter == 0
+                and node.small_page_lease_count == 0
+                and len(node.children) == 0
+                and node is not self.root_node
             ), "error evict tree node state"
             num_evicted += len(node.token_mem_index_value)
+
+            if node.is_hot_pinned:
+                self._hot_pinned_lru.pop(node, None)
+                self._hot_pinned_tokens = max(0, self._hot_pinned_tokens - node.node_value_len)
+                node.is_hot_pinned = False
+            node.hit_count = 0
 
             if node.is_big_page_node():
                 assert node.big_page_buffer_idx is not None
