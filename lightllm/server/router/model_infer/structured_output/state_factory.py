@@ -42,15 +42,22 @@ def _validate_utf8_off_gil(arr: np.ndarray) -> None:
         return
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     pos = 0
-    while pos < n:
-        end = min(pos + _UTF8_VALIDATE_CHUNK_BYTES, n)
-        chunk = arr[pos:end]
-        if decoder.getstate()[0] == b"" and int(chunk.max()) < 0x80:
+    chunk = None
+    try:
+        while pos < n:
+            end = min(pos + _UTF8_VALIDATE_CHUNK_BYTES, n)
+            chunk = arr[pos:end]
+            if decoder.getstate()[0] == b"" and int(chunk.max()) < 0x80:
+                pos = end
+                continue
+            decoder.decode(chunk.tobytes(), final=False)
             pos = end
-            continue
-        decoder.decode(chunk.data, final=False)
-        pos = end
-    decoder.decode(b"", final=True)
+        decoder.decode(b"", final=True)
+    finally:
+        # Release any SharedMemory-backed buffer views before propagating UnicodeDecodeError
+        # so exception tracebacks cannot block shm.close() with BufferError.
+        chunk = None
+        arr = None
 
 
 class _TVMFFIByteArray(ctypes.Structure):
@@ -203,30 +210,33 @@ class _TvmFfiOffGilGrammarBridge:
         if tok_type_idx is None:
             return _OFF_GIL_UNSUPPORTED
 
+        arr = None
         try:
-            arr = np.frombuffer(payload, dtype=np.uint8)
-        except (TypeError, ValueError):
-            return _OFF_GIL_UNSUPPORTED
-        if not arr.flags.c_contiguous:
-            return _OFF_GIL_UNSUPPORTED
+            try:
+                arr = np.frombuffer(payload, dtype=np.uint8)
+            except (TypeError, ValueError):
+                return _OFF_GIL_UNSUPPORTED
+            if not arr.flags.c_contiguous:
+                return _OFF_GIL_UNSUPPORTED
 
-        _validate_utf8_off_gil(arr)
+            _validate_utf8_off_gil(arr)
 
-        # Pre-allocate all ctypes containers and resolve borrowed handles BEFORE creating the
-        # owned TVMFFIString so no fallible Python step can leak the payload-sized allocation.
-        tok_handle = int(tok_handle_obj.__chandle__())
-        deser_handle = int(self._deser_fn.__chandle__())
-        args = (_TVMFFIAny * 2)()
-        args[1].type_index = int(tok_type_idx)
-        args[1].zero_padding = 0
-        args[1].value.v_ptr = tok_handle
-        res = _TVMFFIAny()
+            # Pre-allocate all ctypes containers and resolve borrowed handles BEFORE creating the
+            # owned TVMFFIString so no fallible Python step can leak the payload-sized allocation.
+            tok_handle = int(tok_handle_obj.__chandle__())
+            deser_handle = int(self._deser_fn.__chandle__())
+            args = (_TVMFFIAny * 2)()
+            args[1].type_index = int(tok_type_idx)
+            args[1].zero_padding = 0
+            args[1].value.v_ptr = tok_handle
+            res = _TVMFFIAny()
 
-        ba = _TVMFFIByteArray(data=arr.ctypes.data if arr.nbytes > 0 else 0, size=arr.nbytes)
-        any_str = _TVMFFIAny()
-        rc = self._lib.TVMFFIStringFromByteArray(ctypes.byref(ba), ctypes.byref(any_str))
-        # Keep arr alive until TVMFFIStringFromByteArray returns.
-        del arr
+            ba = _TVMFFIByteArray(data=arr.ctypes.data if arr.nbytes > 0 else 0, size=arr.nbytes)
+            any_str = _TVMFFIAny()
+            rc = self._lib.TVMFFIStringFromByteArray(ctypes.byref(ba), ctypes.byref(any_str))
+        finally:
+            # Always release the SharedMemory-backed numpy view even if UTF-8 validation raises.
+            arr = None
         if rc != 0:
             self._raise_last_error(f"TVMFFIStringFromByteArray failed with code {rc}")
 

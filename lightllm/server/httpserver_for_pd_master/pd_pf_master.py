@@ -92,8 +92,10 @@ class HttpPdPrefillFirstManagerHelper:
                 f"negative resource_wait_seconds uses a 180s resource budget; otherwise two resource-wait budgets "
                 f"plus 15s margin, floored at 180s. another 180s is added for the prefill compute itself"
             )
-            p_accepts_int64_array = bool(
-                (getattr(p_node, "start_args", None) or {}).get("pd_prefill_accepts_int64_array", False)
+            p_accepts_int64_array = (
+                p_node.websocket_supports(p_websocket, "pd_prefill_accepts_int64_array")
+                if hasattr(p_node, "websocket_supports")
+                else bool((getattr(p_node, "start_args", None) or {}).get("pd_prefill_accepts_int64_array", False))
             )
             wire_prompt = array("q", prompt) if (isinstance(prompt, list) and p_accepts_int64_array) else prompt
             prefill_payload = pickle.dumps((ObjType.PD_PF_PREFILL_REQ, (wire_prompt, sampling_params, multimodal_params)))
@@ -103,7 +105,6 @@ class HttpPdPrefillFirstManagerHelper:
             finally:
                 wire_prompt = None
                 prefill_payload = None
-                prompt = None
             sampling_params.max_new_tokens = saved_max_new_tokens
             try:
                 await self._wait_for_event_or_disconnect(
@@ -156,10 +157,14 @@ class HttpPdPrefillFirstManagerHelper:
                             p_node=d_node, chars=decode_load_tokens, req_num=1
                         )
                         active_decode_load_tokens = decode_load_tokens
+                prompt = None
 
                 decode_payload = pickle.dumps((ObjType.REQ, (reported.prompt_ids, sampling_params, MultimodalParams())))
                 self._reject_oversized_control_message(payload=decode_payload, group_request_id=group_request_id)
-                await d_websocket.send_bytes(decode_payload)
+                try:
+                    await d_websocket.send_bytes(decode_payload)
+                finally:
+                    decode_payload = None
 
                 async def wait_decode_node_kv_ready() -> None:
                     # upkv 的时限从占页开始算，和最后一段 forward 重叠。
@@ -202,6 +207,8 @@ class HttpPdPrefillFirstManagerHelper:
                     await asyncio.gather(wait_decode_node_kv_ready_task, return_exceptions=True)
 
                 close_wait_decode_node_kv_ready_task = _close_wait_decode_node_kv_ready_task
+            else:
+                prompt = None
 
             # 3. 等这段 forward 的首 token。端点下发在后台进行。请求已经结束就停掉下发并 abort。
             try:

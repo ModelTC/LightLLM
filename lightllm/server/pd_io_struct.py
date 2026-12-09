@@ -110,6 +110,21 @@ class PD_Client_Obj:
     dp_index: Optional[int] = None
     # connection_id -> 该 httpserver worker 到本 Master 的存活 websocket。断开后从这里 pop 掉。
     sub_connections: Dict[Optional[str], object] = field(default_factory=dict)
+    # connection_id -> 该存活 websocket 注册时上报的 start_args，用于滚动升级时按连接校验能力。
+    sub_connection_start_args: Dict[Optional[str], dict] = field(default_factory=dict)
+
+    def all_connections_support(self, flag_name: str) -> bool:
+        if self.sub_connection_start_args:
+            return all(bool(args.get(flag_name, False)) for args in self.sub_connection_start_args.values())
+        return bool((self.start_args or {}).get(flag_name, False))
+
+    def websocket_supports(self, websocket, flag_name: str) -> bool:
+        if self.sub_connection_start_args:
+            for conn_id, current in self.sub_connections.items():
+                if current is websocket:
+                    return bool(self.sub_connection_start_args.get(conn_id, {}).get(flag_name, False))
+            return False
+        return bool((self.start_args or {}).get(flag_name, False))
 
     @staticmethod
     def make_connection_key(client_ip_port: str, dp_index: Optional[int]) -> str:

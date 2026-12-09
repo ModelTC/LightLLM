@@ -439,3 +439,28 @@ def test_off_gil_tvm_ffi_bridge_skips_utf8_decode_and_cleans_up_handles():
             factory._deserialize(b'{"broken":"json"}')
     assert ("decref", fake_str_ptr) in events
     assert ("decref", fake_err_ptr) in events
+
+    # 6. Real SharedMemory malformed-UTF-8 test: must raise UnicodeDecodeError (never BufferError on shm.close()).
+    from multiprocessing.shared_memory import SharedMemory
+
+    bad_shm_bytes = b'{"a":"' + b"x" * 16 + b"\xff\"}"
+    shm = SharedMemory(create=True, size=len(bad_shm_bytes))
+    try:
+        shm.buf[: len(bad_shm_bytes)] = bad_shm_bytes
+        with (
+            patch.dict("sys.modules", {"xgrammar": fake_xgr}),
+            patch.object(sf, "_get_tvm_ffi_grammar_bridge", return_value=bridge_ok),
+        ):
+            with pytest.raises(UnicodeDecodeError):
+                mv = memoryview(shm.buf)[: len(bad_shm_bytes)]
+                try:
+                    factory._deserialize(mv)
+                finally:
+                    mv.release()
+        # Must close cleanly without BufferError: cannot close exported pointers exist.
+        shm.close()
+    finally:
+        try:
+            shm.unlink()
+        except FileNotFoundError:
+            pass

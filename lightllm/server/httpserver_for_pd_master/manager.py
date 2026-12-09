@@ -625,9 +625,14 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     p_tokenizer_mode = p_start_args.get("tokenizer_mode")
                     p_is_mm = bool(p_start_args.get("enable_multimodal", False))
                     if p_is_mm:
+                        p_mm_forward_ok = (
+                            p_node.all_connections_support("pd_prefill_supports_pure_text_pretokenized_forward")
+                            if hasattr(p_node, "all_connections_support")
+                            else bool(p_start_args.get("pd_prefill_supports_pure_text_pretokenized_forward", False))
+                        )
                         mm_prefill_safe = bool(
                             getattr(self.tokenizer, "supports_pure_text_pretokenized_forward", False)
-                        ) and bool(p_start_args.get("pd_prefill_supports_pure_text_pretokenized_forward", False))
+                        ) and p_mm_forward_ok
                         model_dir_match = bool(p_model_dir and master_model_dir and p_model_dir == master_model_dir)
                     else:
                         mm_prefill_safe = True
@@ -1409,6 +1414,7 @@ class PDManager:
             self.selector.update_nodes(self.prefill_nodes, self.decode_nodes)
 
         node.sub_connections[connection_id] = websocket
+        node.sub_connection_start_args[connection_id] = dict(pd_client.start_args or {})
         logger.info(
             f"mode: {node.mode} url: {node.client_ip_port} dp_index: {node.dp_index} "
             f"connection_id: {connection_id} registed"
@@ -1422,6 +1428,7 @@ class PDManager:
             for connection_id, current in list(pd_client.sub_connections.items()):
                 if current is websocket:
                     pd_client.sub_connections.pop(connection_id, None)
+                    pd_client.sub_connection_start_args.pop(connection_id, None)
                     removed_connection_id = connection_id
                     break
             if pd_client.sub_connections:

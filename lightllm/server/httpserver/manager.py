@@ -553,6 +553,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 await pd_upload_websocket.send(
                     pickle.dumps((ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS, group_request_id, upload_prompt_ids))
                 )
+                del upload_prompt_ids
                 # 截止时间要盖住 Decode 拿到请求后的两段资源等待。两段各用一份预算，并且前后分开计时：
                 # _alloc_shm_req_indexes 先等共享请求槽，上限是 resource_wait_seconds；
                 # 槽到位、请求进入 Router 后，router_arrival_time 重新起算，

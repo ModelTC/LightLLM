@@ -922,6 +922,131 @@ def test_prefill_encode_pretokenized_multimodal_and_array_fast_path():
     _, (wire_prompt_old, _, _) = sent_payloads[0]
     assert wire_prompt_old == [11, 22, 33] and isinstance(wire_prompt_old, list)
 
+    # 8. Multi-socket rolling upgrade: adding a legacy socket revokes node-wide capability,
+    # and removing it restores capability; per-websocket check isolates legacy vs upgraded sockets.
+    from lightllm.server.httpserver_for_pd_master.manager import PDManager
+
+    pd_mgr = object.__new__(PDManager)
+    pd_mgr.args = SimpleNamespace(
+        model_dir="/models/ds41",
+        max_req_total_len=4096,
+        max_image_pixels=0,
+        disable_image_resize=False,
+    )
+    pd_mgr.url_to_pd_nodes = {}
+    pd_mgr.prefill_nodes = []
+    pd_mgr.decode_nodes = []
+    pd_mgr.selector = SimpleNamespace(update_nodes=lambda _p, _d: None)
+
+    ws_new = _FakeWS()
+    ws_old = _FakeWS()
+    base_start = {
+        "model_dir": "/models/ds41",
+        "max_req_total_len": 4096,
+        "max_image_pixels": 0,
+        "disable_image_resize": False,
+        "enable_multimodal": True,
+    }
+    node = pd_mgr.register_pd(
+        {
+            "node_id": 1,
+            "client_ip_port": "10.0.0.1:8000",
+            "mode": "prefill",
+            "dp_index": 0,
+            "connection_id": "w_new",
+            "start_args": {
+                **base_start,
+                "pd_prefill_accepts_int64_array": True,
+                "pd_prefill_supports_pure_text_pretokenized_forward": True,
+            },
+        },
+        ws_new,
+    )
+    assert node.all_connections_support("pd_prefill_supports_pure_text_pretokenized_forward") is True
+    assert node.websocket_supports(ws_new, "pd_prefill_accepts_int64_array") is True
+
+    pd_mgr.register_pd(
+        {
+            "node_id": 1,
+            "client_ip_port": "10.0.0.1:8000",
+            "mode": "prefill",
+            "dp_index": 0,
+            "connection_id": "w_old",
+            "start_args": dict(base_start),
+        },
+        ws_old,
+    )
+    assert node.all_connections_support("pd_prefill_supports_pure_text_pretokenized_forward") is False
+    assert node.websocket_supports(ws_new, "pd_prefill_accepts_int64_array") is True
+    assert node.websocket_supports(ws_old, "pd_prefill_accepts_int64_array") is False
+
+    pd_mgr.remove_pd(node, ws_old)
+    assert node.all_connections_support("pd_prefill_supports_pure_text_pretokenized_forward") is True
+
+    # 9. Prefill-first path keeps prompt intact through select_decode_node and fallback load accounting.
+    from lightllm.server.httpserver_for_pd_master.pd_pf_master import HttpPdPrefillFirstManagerHelper
+
+    pf_sent = []
+    seen_decode_prompts = []
+    dispatched_loads = []
+
+    class _FakePfWS:
+        async def send_bytes(self, data: bytes):
+            pf_sent.append(pickle.loads(data))
+
+    class _FakeDecodeWS:
+        async def send_bytes(self, data: bytes):
+            raise RuntimeError("stop_after_decode_send")
+
+    pf_p_node = SimpleNamespace(
+        pick_websocket=lambda: _FakePfWS(),
+        start_args={"pd_prefill_accepts_int64_array": True},
+    )
+    pf_d_node = SimpleNamespace(pick_websocket=lambda: _FakeDecodeWS())
+    pf_master = object.__new__(HttpServerManagerForPDMaster)
+    pf_master.args = SimpleNamespace(pd_node_id=1)
+    pf_master.req_id_to_out_inf = {}
+    pf_master._reject_oversized_control_message = lambda **_k: None
+    pf_master.pd_manager = SimpleNamespace(selector=SimpleNamespace(tracks_decode_load=lambda: True))
+
+    async def _fake_wait_event(event, **_k):
+        event.reported = SimpleNamespace(prompt_ids=None)
+
+    async def _fake_select_decode(prompt, **_k):
+        seen_decode_prompts.append(prompt)
+        return pf_d_node
+
+    async def _fake_add_dispatched(p_node, chars, req_num):
+        dispatched_loads.append((chars, req_num))
+
+    async def _fake_sub_dispatched(p_node, chars, req_num):
+        pass
+
+    async def _fake_abort(**_k):
+        pass
+
+    pf_master._wait_for_event_or_disconnect = _fake_wait_event
+    pf_master.select_decode_node = _fake_select_decode
+    pf_master.abort = _fake_abort
+    pf_master.pd_node_stats = SimpleNamespace(
+        add_dispatched_info=_fake_add_dispatched,
+        sub_dispatched_info=_fake_sub_dispatched,
+    )
+    sp_pf = SamplingParams()
+    sp_pf.init(SimpleNamespace(encode=lambda *_a, **_k: []), max_new_tokens=4, group_request_id=7)
+
+    async def _run_pf():
+        gen = HttpPdPrefillFirstManagerHelper.fetch_prefill_first_stream(
+            pf_master, pf_p_node, [10, 20, 30, 40], sp_pf, MultimodalParams(), None, 7
+        )
+        with pytest.raises(RuntimeError, match="stop_after_decode_send"):
+            await gen.__anext__()
+
+    asyncio.run(_run_pf())
+    assert seen_decode_prompts == [[10, 20, 30, 40]]
+    assert dispatched_loads == [(4, 1)]
+    assert isinstance(pf_sent[0][1][0], array) and list(pf_sent[0][1][0]) == [10, 20, 30, 40]
+
 
 async def _collect_async_gen(gen):
     return [item async for item in gen]

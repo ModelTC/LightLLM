@@ -69,8 +69,10 @@ class HttpPdNormalManagerHelper:
 
         old_max_new_tokens = sampling_params.max_new_tokens
         sampling_params.max_new_tokens = 1
-        p_accepts_int64_array = bool(
-            (getattr(p_node, "start_args", None) or {}).get("pd_prefill_accepts_int64_array", False)
+        p_accepts_int64_array = (
+            p_node.websocket_supports(p_websocket, "pd_prefill_accepts_int64_array")
+            if hasattr(p_node, "websocket_supports")
+            else bool((getattr(p_node, "start_args", None) or {}).get("pd_prefill_accepts_int64_array", False))
         )
         wire_prompt = array("q", prompt) if (isinstance(prompt, list) and p_accepts_int64_array) else prompt
         prefill_payload = pickle.dumps((ObjType.REQ, (wire_prompt, sampling_params, multimodal_params)))
