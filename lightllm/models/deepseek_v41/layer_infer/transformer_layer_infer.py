@@ -252,6 +252,9 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
                     res_mix = res_mix[:1]
                     post_mix = post_mix[:1]
                     attn_pre = attn_pre[:1]
+            elif getattr(infer_state, "yoco_encoder_only_swa_bound", False):
+                if getattr(infer_state, "init_decoder_bound_only_state", None) is not None:
+                    infer_state = infer_state.init_decoder_bound_only_state()
         if (
             self.next_engram is not None
             and infer_state.engram_stream is not None

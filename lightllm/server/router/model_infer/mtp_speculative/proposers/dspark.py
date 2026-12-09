@@ -50,13 +50,14 @@ class DSparkProposer(BaseSpecProposer):
             draft_input.input_ids = collector.spec_hidden_prefill_input_ids
             draft_input.b_ready_cache_len = ready
             draft_input.b_prefill_start_loc = collector.spec_hidden_prefill_start_loc
-            window = draft_model.config["sliding_window"]
+            tail_max_q = getattr(collector, "spec_hidden_prefill_max_q_seq_len", None)
+            window = int(tail_max_q) if tail_max_q is not None else draft_model.config["sliding_window"]
             draft_input.max_q_seq_len = min(draft_input.max_q_seq_len, window)
             has_output = getattr(target_model_input, "b_prefill_has_output_cpu", None)
             if has_output is not None and not all(has_output):
                 draft_input.max_cache_len = max(draft_input.max_cache_len, draft_input.max_kv_seq_len)
             else:
-                draft_input.max_cache_len = max(draft_input.max_cache_len, draft_input.max_kv_seq_len - window)
+                draft_input.max_cache_len = max(draft_input.max_cache_len, max(0, draft_input.max_kv_seq_len - window))
         assert target_hidden.shape[0] == draft_input.input_ids.shape[0]
         draft_model.forward(draft_input)
 

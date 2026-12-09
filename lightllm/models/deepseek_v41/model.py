@@ -34,6 +34,41 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def compute_yoco_decoder_tail_window(
+    model_config: dict[str, object],
+    *,
+    layers_num: int | None = None,
+) -> int:
+    """Return the exact causal SWA light-cone width needed at ``decoder_start_layer``.
+
+    Every decoder layer (``decoder_start_layer .. n_layer - 1``, count ``L_dec``)
+    computes and caches its own per-layer SWA KV with sliding window ``W``. Keeping
+    ``W + (L_dec - 1) * (W - 1)`` encoder tokens at ``decoder_start_layer`` ensures:
+      1. The final prompt token's logits after the last decoder layer are exact.
+      2. The last ``W`` positions' SWA KV in every decoder layer are exact, so all
+         subsequent decode steps match full un-sliced prefill exactly.
+    """
+    sliding_window = int(model_config["sliding_window"])
+    if sliding_window <= 0:
+        return 0
+    kv_source_layer_ids = model_config.get("kv_source_layer_ids")
+    total_layers = None
+    if model_config.get("n_layer") is not None:
+        total_layers = int(model_config["n_layer"])
+    elif model_config.get("num_hidden_layers") is not None:
+        total_layers = int(model_config["num_hidden_layers"])
+    elif model_config.get("compress_ratios") is not None:
+        total_layers = len(model_config["compress_ratios"])
+    elif layers_num is not None:
+        total_layers = int(layers_num)
+    if kv_source_layer_ids and total_layers is not None:
+        decoder_start = max(int(layer_id) for layer_id in kv_source_layer_ids)
+        num_decoder_layers = max(1, total_layers - decoder_start)
+    else:
+        num_decoder_layers = 1
+    return sliding_window + (num_decoder_layers - 1) * (sliding_window - 1)
+
+
 class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
     """V4.1 DSpark consumes the residual streams entering each selected layer."""
 
@@ -95,6 +130,9 @@ class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
             cp_global_ids = getattr(decoder, "cp_global_input_ids", None)
             output.spec_hidden_prefill_input_ids = decoder.input_ids if cp_global_ids is None else cp_global_ids
             output.spec_hidden_prefill_start_loc = decoder.b_q_start_loc
+            dec_max_q = getattr(decoder, "max_q_seq_len", None)
+            if dec_max_q is not None:
+                output.spec_hidden_prefill_max_q_seq_len = int(dec_max_q)
         return output
 
 
@@ -163,7 +201,19 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             and not getattr(args, "enable_prompt_logprobs", False)
             and is_yoco_encoder_only_swa_checkpoint_enabled()
         ):
-            checkpoint_layer_count = max(kv_source_layer_ids)
+            required_decoder_tail = compute_yoco_decoder_tail_window(
+                model_config,
+                layers_num=len(model_logical_layer_ids),
+            )
+            chunked_size = int(getattr(args, "chunked_prefill_size", 0) or 0)
+            chunked_enabled = not bool(getattr(args, "disable_chunked_prefill", False))
+            if required_decoder_tail > 0 and chunked_enabled and 0 < chunked_size < required_decoder_tail:
+                logger.warning(
+                    f"chunked_prefill_size={chunked_size} < yoco_decoder_tail_window={required_decoder_tail}; "
+                    f"disabling encoder-only SWA checkpoints so all decoder layers remain checkpointed"
+                )
+            else:
+                checkpoint_layer_count = max(kv_source_layer_ids)
         swa_config = create_swa_config(
             model_config,
             model_logical_layer_ids,
@@ -244,18 +294,27 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         self._decoder_sync_np = np.zeros(1, dtype=np.int64)
         self._shm_dp_control = None
         self._prefetched_prefill_global_has_decoder = None
-        self.prefill_decoder_window = 0 if self.is_mtp_draft_model else int(self.config["sliding_window"])
-        sliding_window = int(self.config["sliding_window"])
+        required_decoder_tail = (
+            0
+            if self.is_mtp_draft_model
+            else compute_yoco_decoder_tail_window(
+                self.config,
+                layers_num=getattr(self, "layers_num", None),
+            )
+        )
+        self.prefill_decoder_window = required_decoder_tail
         args = getattr(self, "args", None)
         chunked_size = int(getattr(args, "chunked_prefill_size", 0) or 0) if args is not None else 0
         chunked_enabled = not bool(getattr(args, "disable_chunked_prefill", False)) if args is not None else False
-        self._yoco_chunk_too_small = bool(chunked_enabled and 0 < chunked_size < sliding_window)
+        self._yoco_chunk_too_small = bool(
+            required_decoder_tail > 0 and chunked_enabled and 0 < chunked_size < required_decoder_tail
+        )
         if self._yoco_chunk_too_small and (
             is_yoco_skip_intermediate_decoder_enabled() or is_yoco_encoder_only_swa_checkpoint_enabled()
         ):
             logger.warning(
-                f"chunked_prefill_size={chunked_size} < sliding_window={sliding_window}; "
-                f"disabling YoCo intermediate decoder skip so decoder SWA stays fully populated"
+                f"chunked_prefill_size={chunked_size} < yoco_decoder_tail_window={required_decoder_tail}; "
+                f"disabling YoCo intermediate decoder skip so all decoder SWA layers stay exact"
             )
         self.yoco_decoder_tail_window = (
             0
@@ -267,7 +326,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
                     is_yoco_skip_intermediate_decoder_enabled() or is_yoco_encoder_only_swa_checkpoint_enabled()
                 )
             )
-            else sliding_window
+            else required_decoder_tail
         )
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
@@ -334,7 +393,10 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
 
     def _create_inferstate(self, model_input, microbatch_index=0):
         from lightllm.common.triton_utils.autotuner import AutotuneKernelType, Autotuner
-        from lightllm.utils.envs_utils import is_yoco_skip_intermediate_decoder_enabled
+        from lightllm.utils.envs_utils import (
+            is_yoco_encoder_only_swa_checkpoint_enabled,
+            is_yoco_skip_intermediate_decoder_enabled,
+        )
 
         infer_state = super()._create_inferstate(model_input, microbatch_index)
         if infer_state.is_prefill and not self.is_mtp_draft_model:
@@ -342,6 +404,8 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             infer_state.prefill_active_q_len_mod4_aligned = getattr(
                 model_input, "prefill_active_q_len_mod4_aligned", None
             )
+            infer_state.prefill_decoder_window = getattr(self, "prefill_decoder_window", None)
+            infer_state.yoco_encoder_only_swa_bound = False
         if (
             infer_state.is_prefill
             and not self.is_mtp_draft_model
@@ -373,6 +437,14 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         elif infer_state.is_prefill and not self.is_mtp_draft_model:
             infer_state.yoco_decoder_tail_slice = False
             self._last_prefill_skip_decoder = False
+            if (
+                not getattr(self, "_yoco_chunk_too_small", False)
+                and not self.return_all_prompt_logics
+                and is_yoco_encoder_only_swa_checkpoint_enabled()
+                and not Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL)
+                and int(getattr(infer_state, "max_cache_len", 0) or 0) > 0
+            ):
+                infer_state.yoco_encoder_only_swa_bound = True
         return infer_state
 
     def _context_forward(self, infer_state):

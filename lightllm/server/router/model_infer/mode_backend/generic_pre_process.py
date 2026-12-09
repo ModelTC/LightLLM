@@ -77,7 +77,11 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     prefill_tail_token_num = None
     backend = getattr(g_infer_context, "backend", None)
     model = getattr(backend, "model", None) if backend is not None else None
-    decoder_window = int(getattr(model, "prefill_decoder_window", 0) or 0)
+    decoder_window = (
+        0
+        if getattr(model, "_yoco_chunk_too_small", False)
+        else int(getattr(model, "prefill_decoder_window", 0) or 0)
+    )
     if decoder_window > 0:
         from lightllm.utils.envs_utils import is_yoco_skip_intermediate_decoder_enabled
 

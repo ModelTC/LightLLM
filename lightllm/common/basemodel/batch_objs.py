@@ -144,6 +144,7 @@ class ModelMtpOutputCollector:
     spec_hidden_prefill_ready_cache_len: Optional[torch.Tensor] = None
     spec_hidden_prefill_input_ids: Optional[torch.Tensor] = None
     spec_hidden_prefill_start_loc: Optional[torch.Tensor] = None
+    spec_hidden_prefill_max_q_seq_len: Optional[int] = None
 
     # DSpark block draft 模型直接生成的 token id，形状通常为
     # [request_count * block_size]。

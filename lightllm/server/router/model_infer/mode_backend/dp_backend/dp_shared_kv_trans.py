@@ -536,19 +536,32 @@ class DPKVSharedMoudle:
         self,
         trans_tasks: List["TransTask"],
     ) -> List[Tuple[int, List["TransTask"], torch.Tensor, torch.Tensor]]:
-        """Group and materialize source/destination index tensors before the pre-copy collective."""
+        """Group tasks and pre-allocate local buffers before the pre-copy collective.
+
+        Remote IPC ``src_token_indices`` views must not be read or concatenated here
+        because peer ranks' async H2D uploads are only guaranteed visible after
+        ``dist.barrier(group=node_nccl_group)``. For multi-task batches, only the
+        contiguous output buffer is pre-allocated here so OOM/allocation failures still
+        coordinate clean rollback before entering NCCL; the actual remote read/concat
+        into that buffer happens inside ``kv_trans()`` after the barrier.
+        """
         tasks_by_dp = defaultdict(list)
         for task in trans_tasks:
             tasks_by_dp[task.src_dp_rank].append(task)
         prepared: List[Tuple[int, List["TransTask"], torch.Tensor, torch.Tensor]] = []
         use_cuda = torch.cuda.is_available()
         for src_dp_rank, tasks in tasks_by_dp.items():
-            # 单个 tensor 的 cat 仍会拷贝。源索引已在 CUDA；目标索引保持 allocator 的 int32，kernel 读取时再扩成 int64。
+            # 单任务保留零拷贝视图；多任务仅在屏障前预分配本地缓冲区，避免提前读取远端 IPC 索引。
             if len(tasks) == 1:
                 src_token_indices = tasks[0].src_token_indices
                 dst_token_indices = tasks[0].dst_token_indices
             else:
-                src_token_indices = torch.cat([task.src_token_indices for task in tasks])
+                total_src_tokens = sum(task.src_token_indices.numel() for task in tasks)
+                src_token_indices = torch.empty(
+                    (total_src_tokens,),
+                    dtype=tasks[0].src_token_indices.dtype,
+                    device=tasks[0].src_token_indices.device,
+                )
                 dst_token_indices = torch.cat([task.dst_token_indices for task in tasks])
             if use_cuda:
                 dst_token_indices = dst_token_indices.to(device="cuda", non_blocking=True)
@@ -566,6 +579,8 @@ class DPKVSharedMoudle:
         copy_exc: Optional[BaseException] = None
         try:
             for src_dp_rank, tasks, src_token_indices, dst_token_indices in prepared_batches:
+                if len(tasks) > 1:
+                    torch.cat([task.src_token_indices for task in tasks], out=src_token_indices)
                 target.get_dp_shared_operator().copy_from_dp(
                     remote_att_manager=self.backend.dp_att_state_managers[src_dp_rank],
                     src_token_indices=src_token_indices,

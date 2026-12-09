@@ -374,12 +374,14 @@ class PagedIndexerMetadata:
 
 class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
     prefill_tail_token_num: int | None = None
+    prefill_decoder_window: int | None = None
     prefill_active_max_kv_seq_len: int | None = None
     prefill_active_total_token_num: int | None = None
     prefill_q_len_mod4_aligned: bool | None = None
     prefill_active_q_len_mod4_aligned: bool | None = None
     b_prefill_has_output_cpu: list[bool] | None = None
     yoco_decoder_tail_slice: bool = False
+    yoco_encoder_only_swa_bound: bool = False
     skip_decoder: bool = False
     decoder_is_dummy: bool = False
     decoder_state: object | None = None
@@ -413,12 +415,14 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         self.engram_prefetch = None
         self.indexer_metadata: PagedIndexerMetadata | None = None
         self.prefill_tail_token_num = None
+        self.prefill_decoder_window = None
         self.prefill_active_max_kv_seq_len = None
         self.prefill_active_total_token_num = None
         self.prefill_q_len_mod4_aligned = None
         self.prefill_active_q_len_mod4_aligned = None
         self.b_prefill_has_output_cpu = None
         self.yoco_decoder_tail_slice = False
+        self.yoco_encoder_only_swa_bound = False
         self.skip_decoder = False
         self.decoder_is_dummy = False
         self.decoder_state = None
@@ -592,12 +596,41 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         self.decoder_token_indices = rows
         return state
 
+    def init_decoder_bound_only_state(self):
+        """Bound decoder SWA reads to ``b_ready_cache_len`` without slicing rows (encoder-only checkpoint mode)."""
+        swa_window = self.swa_state.config.window_size
+        state = copy(self)
+        if self.cp_plan is not None:
+            state.position_ids = self.cp_global_position_ids
+            state._dsv4_token_to_batch_idx = self.cp_global_token_to_batch_idx
+            state.dsv4_swa_indices = self.cp_global_swa_indices
+            state.dsv4_swa_lengths = self.cp_global_swa_lengths
+            state.dsv4_image_left = self.cp_global_image_left
+            state.dsv4_image_right = self.cp_global_image_right
+            bound_swa_replay(state, rows=slice(None), window=swa_window)
+            state.cp_global_swa_indices = state.dsv4_swa_indices
+            state.cp_global_swa_lengths = state.dsv4_swa_lengths
+            hold_swa_slot = self.prefill_att_state.HOLD_SWA_SLOT
+            state.dsv4_swa_indices = self.cp_plan.slice_swa_indices(state.cp_global_swa_indices, hold_swa_slot)
+            state.dsv4_swa_lengths = self.cp_plan.slice_global_tensor(state.cp_global_swa_lengths, pad_value=1)
+            state.position_ids = self.position_ids
+            state._dsv4_token_to_batch_idx = self._dsv4_token_to_batch_idx
+            state.dsv4_image_left = self.dsv4_image_left
+            state.dsv4_image_right = self.dsv4_image_right
+        else:
+            bound_swa_replay(state, rows=slice(None), window=swa_window)
+        self.decoder_state = state
+        self.decoder_token_indices = slice(None)
+        return state
+
     def init_decoder_state(self):
-        """Slice decoder layers to at most the last SWA window of finishing requests."""
+        """Slice decoder layers to at most the exact multi-layer SWA tail of finishing requests."""
         if self.decoder_is_dummy:
             self.init_dummy_decoder_state()
             return self.decoder_token_indices
-        window = self.swa_state.config.window_size
+        swa_window = self.swa_state.config.window_size
+        raw_tail_window = getattr(self, "prefill_decoder_window", None)
+        tail_window = max(swa_window, int(raw_tail_window)) if raw_tail_window else swa_window
         has_output_cpu = self.b_prefill_has_output_cpu
         has_skipped_reqs = (
             has_output_cpu is not None
@@ -612,9 +645,9 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         state.indexer_token_to_batch_idx = None
         if self.prefill_active_q_len_mod4_aligned is not None:
             state.prefill_q_len_mod4_aligned = self.prefill_active_q_len_mod4_aligned
-        elif has_skipped_reqs or self.max_q_seq_len > window:
+        elif has_skipped_reqs or self.max_q_seq_len > tail_window:
             state.prefill_q_len_mod4_aligned = None
-        if self.max_q_seq_len <= window and not has_skipped_reqs:
+        if self.max_q_seq_len <= tail_window and not has_skipped_reqs:
             rows = slice(None)
         else:
             if has_skipped_reqs and not any(has_output_cpu):
@@ -632,14 +665,14 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             else:
                 has_output_mask = None
             state.b_q_seq_len, state.b_ready_cache_len, state.b1_cu_q_seq_len = build_decoder_lengths(
-                self.b_q_seq_len, self.b_seq_len, window, has_output=has_output_mask
+                self.b_q_seq_len, self.b_seq_len, tail_window, has_output=has_output_mask
             )
             state.b_q_start_loc = state.b1_cu_q_seq_len[:-1]
             if self.b_seq_len.numel() == 1 and not has_skipped_reqs:
-                rows = slice(-window, None)
+                rows = slice(-tail_window, None)
             elif self.prefill_tail_token_num is not None:
                 rows = build_decoder_tail_rows(
-                    self.b1_cu_q_seq_len, state.b1_cu_q_seq_len, self.prefill_tail_token_num, window
+                    self.b1_cu_q_seq_len, state.b1_cu_q_seq_len, self.prefill_tail_token_num, tail_window
                 )
             else:
                 batch = (
@@ -691,7 +724,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
                 state.dsv4_image_right = self.cp_global_image_right[rows]
             if self.cp_global_engram_embedding_row_ids is not None:
                 state.engram_embedding_row_ids = self.cp_global_engram_embedding_row_ids[rows]
-            bound_swa_replay(state, rows=rows, window=window)
+            bound_swa_replay(state, rows=rows, window=swa_window)
             if isinstance(rows, slice) and rows == slice(None):
                 tail_cp_plan = self.cp_plan
             else:
@@ -724,7 +757,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
                     ).tolist()
                     state.max_kv_seq_len = int(active_max_kv)
                     state.total_token_num = int(active_total_tokens)
-            state.max_q_seq_len = min(self.max_q_seq_len, window)
+            state.max_q_seq_len = min(self.max_q_seq_len, tail_window)
             if tail_cp_plan.parent_local_indices is not None:
                 state.v41_sparse_selection = None
                 state.candidate_block_indices = None
@@ -779,12 +812,12 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
                 state.total_token_num = int(active_total_tokens)
         if self.dsv4_swa_runtime_write_slots is not None:
             state.dsv4_swa_runtime_write_slots = self.dsv4_swa_runtime_write_slots[rows]
-        state.max_q_seq_len = min(self.max_q_seq_len, window)
+        state.max_q_seq_len = min(self.max_q_seq_len, tail_window)
         for name in ("dsv4_image_left", "dsv4_image_right"):
             value = getattr(self, name)
             if value is not None:
                 setattr(state, name, value[rows])
-        bound_swa_replay(state, rows=rows, window=window)
+        bound_swa_replay(state, rows=rows, window=swa_window)
         state.v41_sparse_selection = _slice_v41_sparse_selection(self.v41_sparse_selection, rows)
         if self.candidate_block_indices is not None:
             state.candidate_block_indices = self.candidate_block_indices[rows]

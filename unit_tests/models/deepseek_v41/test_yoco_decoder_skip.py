@@ -276,6 +276,35 @@ def test_encoder_only_swa_checkpoint_shrinks_page_pools_but_preserves_runtime_an
     assert swa_lp.config.checkpoint_layer_count is None
     assert swa_lp.config.effective_checkpoint_layer_count == 40
 
+    # chunked_prefill_size < required_decoder_tail (2541 for 20 decoder layers, W=128) disables encoder-only checkpoints.
+    args_small_chunk = SimpleNamespace(
+        mtp_step=0, enable_prompt_logprobs=False, chunked_prefill_size=2048, disable_chunked_prefill=False
+    )
+    states_small = DeepseekV41TpPartModel.create_bounded_att_states(
+        model_config=model_config,
+        args=args_small_chunk,
+        model_logical_layer_ids=tuple(range(40)),
+        request_capacity=4,
+        device="cpu",
+    )
+    swa_small = next(s for s in states_small if isinstance(s, FP8E8M0SlidingWindowState))
+    assert swa_small.config.checkpoint_layer_count is None
+    assert swa_small.config.effective_checkpoint_layer_count == 40
+
+    # chunked_prefill_size >= 2541 keeps encoder-only SWA checkpoints enabled.
+    args_ok_chunk = SimpleNamespace(
+        mtp_step=0, enable_prompt_logprobs=False, chunked_prefill_size=4096, disable_chunked_prefill=False
+    )
+    states_ok = DeepseekV41TpPartModel.create_bounded_att_states(
+        model_config=model_config,
+        args=args_ok_chunk,
+        model_logical_layer_ids=tuple(range(40)),
+        request_capacity=4,
+        device="cpu",
+    )
+    swa_ok = next(s for s in states_ok if isinstance(s, FP8E8M0SlidingWindowState))
+    assert swa_ok.config.checkpoint_layer_count == 20
+
 
 def _make_real_prefill_infer_state(v41_sparse_selection):
     class FakePrefillAttState:

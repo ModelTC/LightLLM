@@ -861,8 +861,10 @@ def _build_decoder_tail_rows(Q_OFFSETS, DECODER_OFFSETS, ROWS, BLOCK: tl.constex
     decoder_end = tl.load(DECODER_OFFSETS + req + 1)
     length = decoder_end - decoder_start
     source_end = tl.load(Q_OFFSETS + req + 1)
-    offsets = tl.arange(0, BLOCK)
-    tl.store(ROWS + decoder_start + offsets, source_end - length + offsets, offsets < length)
+    src_base = source_end - length
+    for base in range(0, length, BLOCK):
+        offsets = base + tl.arange(0, BLOCK)
+        tl.store(ROWS + decoder_start + offsets, src_base + offsets, offsets < length)
 
 
 def build_decoder_tail_rows(q_offsets, decoder_offsets, token_num, window):
@@ -878,9 +880,8 @@ def build_decoder_tail_rows(q_offsets, decoder_offsets, token_num, window):
         return rows
     rows = torch.empty((token_num,), dtype=torch.int64, device=q_offsets.device)
     if token_num > 0:
-        _build_decoder_tail_rows[(q_offsets.numel() - 1,)](
-            q_offsets, decoder_offsets, rows, triton.next_power_of_2(window)
-        )
+        block = min(256, triton.next_power_of_2(max(1, int(window))))
+        _build_decoder_tail_rows[(q_offsets.numel() - 1,)](q_offsets, decoder_offsets, rows, block)
     return rows
 
 

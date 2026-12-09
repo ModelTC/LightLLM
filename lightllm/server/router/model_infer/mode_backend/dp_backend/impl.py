@@ -832,6 +832,9 @@ class DPChunkedPrefillBackend(ModeBackend):
                 ]
                 if participating_reqs:
                     self._copy_req_token_indexes_to_gpu(participating_reqs)
+                # Pre-allocate local index buffers and stage local dst_token_indices before the
+                # rollback barrier; remote IPC src_token_indices are only read inside kv_trans()
+                # after dist.barrier(group=self.node_nccl_group).
                 if transfer_tasks and hasattr(dp_mod, "prepare_kv_trans_batches"):
                     prepared_batches = dp_mod.prepare_kv_trans_batches(transfer_tasks)
             except Exception as exc:

@@ -208,24 +208,29 @@ def test_p0_mod_01_yoco_prefix_clamp_chunk_sizing_and_budget_guard(monkeypatch):
 
 
 def test_p0_mod_01_yoco_numerical_parity_prefix_chunked_mixed_and_cp():
-    """Verify exact numerical parity against uninterrupted prefill for encoder outputs, global KV,
-    decoder logits, and all 128 decoder SWA slots across prefix hit + short remainder, chunked prefill,
-    mixed batch, and 2-rank CP shards (no truncated encoder SWA history).
+    """Verify exact numerical parity against a TRUE full un-sliced multi-layer decoder baseline
+    for encoder outputs, global KV, decoder logits, all decoder SWA slots, and subsequent decode
+    steps across prefix hit, chunked prefill, mixed batch, and 2-rank CP shards.
     """
     torch.manual_seed(1234)
     window = 128
+    num_enc = 2
+    num_dec = 2
+    tail_window = window + (num_dec - 1) * (window - 1)  # 255 for L_dec=2, W=128
     d_model = 16
     page_size = 64
+    decode_steps = 4
 
     # Deterministic 2-encoder + 2-decoder causal SWA model with shared global KV projection at layer 2.
-    enc_wq = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
-    enc_wk = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
-    enc_wv = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
+    enc_wq = [torch.randn(d_model, d_model) * 0.15 for _ in range(num_enc)]
+    enc_wk = [torch.randn(d_model, d_model) * 0.15 for _ in range(num_enc)]
+    enc_wv = [torch.randn(d_model, d_model) * 0.15 for _ in range(num_enc)]
     global_wkv = torch.randn(d_model, d_model) * 0.15
-    dec_wq = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
-    dec_wk = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
-    dec_wv = [torch.randn(d_model, d_model) * 0.15 for _ in range(2)]
+    dec_wq = [torch.randn(d_model, d_model) * 0.15 for _ in range(num_dec)]
+    dec_wk = [torch.randn(d_model, d_model) * 0.15 for _ in range(num_dec)]
+    dec_wv = [torch.randn(d_model, d_model) * 0.15 for _ in range(num_dec)]
     lm_head = torch.randn(d_model, 32) * 0.15
+    decode_embs = torch.randn(decode_steps, d_model)
 
     def _causal_swa_layer(x, start_pos, wq, wk, wv, ring_k, ring_v, bound_start=0):
         # Reads cached history [max(bound_start, start_pos - window + 1) .. start_pos - 1] from ring buffer,
@@ -234,7 +239,6 @@ def test_p0_mod_01_yoco_numerical_parity_prefix_chunked_mixed_and_cp():
         q = x @ wq
         k_new = x @ wk
         v_new = x @ wv
-        # Assemble workspace over [hist_start .. end_pos - 1]
         hist_start = max(bound_start, start_pos - window + 1)
         hist_len = max(0, start_pos - hist_start)
         if hist_len > 0:
@@ -252,18 +256,53 @@ def test_p0_mod_01_yoco_numerical_parity_prefix_chunked_mixed_and_cp():
             scores = (q[i : i + 1] @ k_all[lo:hi].T) / (d_model ** 0.5)
             probs = torch.softmax(scores, dim=-1)
             out[i] = x[i] + (probs @ v_all[lo:hi]).squeeze(0)
-        # Update 128-slot ring buffer with the last <= window positions of this chunk.
         keep = min(T, window)
         pos_ids = torch.arange(start_pos + T - keep, start_pos + T)
         ring_k[pos_ids % window] = k_new[-keep:]
         ring_v[pos_ids % window] = v_new[-keep:]
         return out
 
-    def _run_prefill_sequence(emb, chunk_ends, cp_ranks=1):
-        enc_rk = [torch.zeros(window, d_model) for _ in range(2)]
-        enc_rv = [torch.zeros(window, d_model) for _ in range(2)]
-        dec_rk = [torch.zeros(window, d_model) for _ in range(2)]
-        dec_rv = [torch.zeros(window, d_model) for _ in range(2)]
+    def _run_decode_steps(total_len, enc_rk, enc_rv, dec_rk, dec_rv):
+        step_logits = []
+        pos = total_len
+        for step in range(decode_steps):
+            h = decode_embs[step : step + 1]
+            for l_idx in range(num_enc):
+                h = _causal_swa_layer(h, pos, enc_wq[l_idx], enc_wk[l_idx], enc_wv[l_idx], enc_rk[l_idx], enc_rv[l_idx])
+            for l_idx in range(num_dec):
+                h = _causal_swa_layer(h, pos, dec_wq[l_idx], dec_wk[l_idx], dec_wv[l_idx], dec_rk[l_idx], dec_rv[l_idx])
+            step_logits.append((h[0] @ lm_head).clone())
+            pos += 1
+        return torch.stack(step_logits, dim=0)
+
+    def _run_true_full_baseline(emb):
+        """TRUE un-sliced baseline: runs ALL encoder + ALL decoder layers over ALL tokens with bound_start=0."""
+        enc_rk = [torch.zeros(window, d_model) for _ in range(num_enc)]
+        enc_rv = [torch.zeros(window, d_model) for _ in range(num_enc)]
+        dec_rk = [torch.zeros(window, d_model) for _ in range(num_dec)]
+        dec_rv = [torch.zeros(window, d_model) for _ in range(num_dec)]
+        h = emb
+        for l_idx in range(num_enc):
+            h = _causal_swa_layer(h, 0, enc_wq[l_idx], enc_wk[l_idx], enc_wv[l_idx], enc_rk[l_idx], enc_rv[l_idx])
+        enc_out_full = h.clone()
+        global_kv = h @ global_wkv
+        hd = h
+        for l_idx in range(num_dec):
+            hd = _causal_swa_layer(
+                hd, 0, dec_wq[l_idx], dec_wk[l_idx], dec_wv[l_idx], dec_rk[l_idx], dec_rv[l_idx], bound_start=0
+            )
+        final_logits = hd[-1] @ lm_head
+        dec_rk_snap = [t.clone() for t in dec_rk]
+        dec_rv_snap = [t.clone() for t in dec_rv]
+        decode_logits = _run_decode_steps(emb.shape[0], enc_rk, enc_rv, dec_rk, dec_rv)
+        return enc_out_full, global_kv, final_logits, dec_rk_snap, dec_rv_snap, decode_logits
+
+    def _run_yoco_prefill_sequence(emb, chunk_ends, yoco_tail_len, cp_ranks=1):
+        enc_rk = [torch.zeros(window, d_model) for _ in range(num_enc)]
+        enc_rv = [torch.zeros(window, d_model) for _ in range(num_enc)]
+        # Poison decoder SWA buffers before final chunk to verify bound_swa_replay never leaks stale state.
+        dec_rk = [torch.full((window, d_model), 1e3) for _ in range(num_dec)]
+        dec_rv = [torch.full((window, d_model), -1e3) for _ in range(num_dec)]
         global_kv = torch.zeros_like(emb)
         enc_out_full = torch.zeros_like(emb)
         final_logits = None
@@ -271,22 +310,20 @@ def test_p0_mod_01_yoco_numerical_parity_prefix_chunked_mixed_and_cp():
         total_len = emb.shape[0]
         for end in chunk_ends:
             x = emb[cur:end]
-            # Simulate CP shard slicing on query projection while gathering KVs globally across ranks.
             if cp_ranks > 1 and x.shape[0] >= cp_ranks:
                 shards = torch.chunk(x, cp_ranks, dim=0)
                 x = torch.cat(shards, dim=0)
             h = x
-            for l_idx in range(2):
+            for l_idx in range(num_enc):
                 h = _causal_swa_layer(h, cur, enc_wq[l_idx], enc_wk[l_idx], enc_wv[l_idx], enc_rk[l_idx], enc_rv[l_idx])
             enc_out_full[cur:end] = h
             global_kv[cur:end] = h @ global_wkv
             is_final = end == total_len
             if is_final:
-                # YoCo decoder tail slice: runs on last min(q_len, 128) tokens with bound_start = tail_start.
-                tail_len = min(end - cur, window)
+                tail_len = min(end - cur, yoco_tail_len)
                 tail_start = end - tail_len
                 hd = h[-tail_len:]
-                for l_idx in range(2):
+                for l_idx in range(num_dec):
                     hd = _causal_swa_layer(
                         hd,
                         tail_start,
@@ -299,50 +336,70 @@ def test_p0_mod_01_yoco_numerical_parity_prefix_chunked_mixed_and_cp():
                     )
                 final_logits = hd[-1] @ lm_head
             cur = end
-        return enc_out_full, global_kv, final_logits, dec_rk, dec_rv
+        dec_rk_snap = [t.clone() for t in dec_rk]
+        dec_rv_snap = [t.clone() for t in dec_rv]
+        decode_logits = _run_decode_steps(total_len, enc_rk, enc_rv, dec_rk, dec_rv)
+        return enc_out_full, global_kv, final_logits, dec_rk_snap, dec_rv_snap, decode_logits
 
-    # Long prompt (550 tokens) where naive chunk_size=512 or radix prefix hit at 512 leaves 38 < 128 tokens!
     total_len = 550
     emb = torch.randn(total_len, d_model)
-    ref_enc, ref_gkv, ref_logits, ref_dec_k, ref_dec_v = _run_prefill_sequence(emb, [total_len])
+    ref_enc, ref_gkv, ref_logits, ref_dec_k, ref_dec_v, ref_decode = _run_true_full_baseline(emb)
 
-    # (a) Prefix hit clamped from 512 down to floor((550-128)/64)*64 = 384 (valid checkpoint, remainder 166 >= 128).
-    clamped_prefix = ((total_len - window) // page_size) * page_size
-    assert clamped_prefix == 384 and (total_len - clamped_prefix) == 166 >= window
-    p_enc, p_gkv, p_logits, p_dec_k, p_dec_v = _run_prefill_sequence(emb, [clamped_prefix, total_len])
+    # First prove the old 1-window (128-token) tail slice DIVERGES from the TRUE un-sliced baseline!
+    _, _, bad_logits, bad_dec_k, _, bad_decode = _run_yoco_prefill_sequence(emb, [total_len], yoco_tail_len=window)
+    assert not torch.allclose(bad_logits, ref_logits, atol=1e-4)
+    assert not torch.allclose(bad_dec_k[1], ref_dec_k[1], atol=1e-4)
+    assert not torch.allclose(bad_decode, ref_decode, atol=1e-4)
+
+    # (a) Prefix hit clamped to floor((550 - 255) / 64) * 64 = 256 (remainder 294 >= 255).
+    clamped_prefix = ((total_len - tail_window) // page_size) * page_size
+    assert clamped_prefix == 256 and (total_len - clamped_prefix) == 294 >= tail_window
+    p_enc, p_gkv, p_logits, p_dec_k, p_dec_v, p_decode = _run_yoco_prefill_sequence(
+        emb, [clamped_prefix, total_len], yoco_tail_len=tail_window
+    )
     assert torch.allclose(p_enc, ref_enc, atol=1e-5)
     assert torch.allclose(p_gkv, ref_gkv, atol=1e-5)
     assert torch.allclose(p_logits, ref_logits, atol=1e-5)
-    for l_idx in range(2):
+    assert torch.allclose(p_decode, ref_decode, atol=1e-5)
+    for l_idx in range(num_dec):
         assert torch.allclose(p_dec_k[l_idx], ref_dec_k[l_idx], atol=1e-5)
         assert torch.allclose(p_dec_v[l_idx], ref_dec_v[l_idx], atol=1e-5)
 
-    # (b) Chunked prefill clamped by _adjust_yoco_chunk_end ([0, 422) skip_decoder + [422, 550) final=128).
-    c_enc, c_gkv, c_logits, c_dec_k, c_dec_v = _run_prefill_sequence(emb, [total_len - window, total_len])
+    # (b) Chunked prefill clamped by _adjust_yoco_chunk_end ([0, 295) skip_decoder + [295, 550) final=255).
+    c_enc, c_gkv, c_logits, c_dec_k, c_dec_v, c_decode = _run_yoco_prefill_sequence(
+        emb, [total_len - tail_window, total_len], yoco_tail_len=tail_window
+    )
     assert torch.allclose(c_enc, ref_enc, atol=1e-5)
     assert torch.allclose(c_gkv, ref_gkv, atol=1e-5)
     assert torch.allclose(c_logits, ref_logits, atol=1e-5)
-    for l_idx in range(2):
+    assert torch.allclose(c_decode, ref_decode, atol=1e-5)
+    for l_idx in range(num_dec):
         assert torch.allclose(c_dec_k[l_idx], ref_dec_k[l_idx], atol=1e-5)
         assert torch.allclose(c_dec_v[l_idx], ref_dec_v[l_idx], atol=1e-5)
 
     # (c) 2-rank CP shard parity on clamped prefix + final tail.
-    cp_enc, cp_gkv, cp_logits, cp_dec_k, cp_dec_v = _run_prefill_sequence(emb, [clamped_prefix, total_len], cp_ranks=2)
+    cp_enc, cp_gkv, cp_logits, cp_dec_k, cp_dec_v, cp_decode = _run_yoco_prefill_sequence(
+        emb, [clamped_prefix, total_len], yoco_tail_len=tail_window, cp_ranks=2
+    )
     assert torch.allclose(cp_enc, ref_enc, atol=1e-5)
     assert torch.allclose(cp_gkv, ref_gkv, atol=1e-5)
     assert torch.allclose(cp_logits, ref_logits, atol=1e-5)
-    for l_idx in range(2):
+    assert torch.allclose(cp_decode, ref_decode, atol=1e-5)
+    for l_idx in range(num_dec):
         assert torch.allclose(cp_dec_k[l_idx], ref_dec_k[l_idx], atol=1e-5)
         assert torch.allclose(cp_dec_v[l_idx], ref_dec_v[l_idx], atol=1e-5)
 
-    # (d) Mixed batch check: req A is intermediate [0, 422) (skipped), req B is finishing [384, 550) (166 >= 128).
+    # (d) Mixed batch check: req A is intermediate [0, 295) (skipped), req B is finishing [256, 550) (294 >= 255).
     emb_b = torch.randn(total_len, d_model)
-    ref_b_enc, ref_b_gkv, ref_b_logits, ref_b_dk, ref_b_dv = _run_prefill_sequence(emb_b, [total_len])
-    mix_b_enc, mix_b_gkv, mix_b_logits, mix_b_dk, mix_b_dv = _run_prefill_sequence(emb_b, [clamped_prefix, total_len])
+    ref_b_enc, ref_b_gkv, ref_b_logits, ref_b_dk, ref_b_dv, ref_b_dec = _run_true_full_baseline(emb_b)
+    mix_b_enc, mix_b_gkv, mix_b_logits, mix_b_dk, mix_b_dv, mix_b_dec = _run_yoco_prefill_sequence(
+        emb_b, [clamped_prefix, total_len], yoco_tail_len=tail_window
+    )
     assert torch.allclose(mix_b_enc, ref_b_enc, atol=1e-5)
     assert torch.allclose(mix_b_gkv, ref_b_gkv, atol=1e-5)
     assert torch.allclose(mix_b_logits, ref_b_logits, atol=1e-5)
-    for l_idx in range(2):
+    assert torch.allclose(mix_b_dec, ref_b_dec, atol=1e-5)
+    for l_idx in range(num_dec):
         assert torch.allclose(mix_b_dk[l_idx], ref_b_dk[l_idx], atol=1e-5)
         assert torch.allclose(mix_b_dv[l_idx], ref_b_dv[l_idx], atol=1e-5)
 

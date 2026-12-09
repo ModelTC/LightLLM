@@ -539,6 +539,12 @@ def create_yoco_phase_batcher(backend: Any) -> Optional[YoCoPhaseBatcher]:
     model = getattr(backend, "model", None)
     if getattr(model, "return_all_prompt_logics", False):
         return None
+    if getattr(model, "_yoco_chunk_too_small", False):
+        logger.warning(
+            "%s=1 ignored because chunked_prefill_size < yoco_decoder_tail_window disabled YoCo decoder skip",
+            YOCO_PHASE_BATCHING_ENV,
+        )
+        return None
     max_streak = _read_pos_int_env(YOCO_PHASE_MAX_ENCODER_STREAK_ENV, 3)
     min_ranks = _read_pos_int_env(YOCO_PHASE_MIN_ENCODER_RANKS_ENV, max(1, dp_size - 1))
     max_final_wait_ms = _read_nonneg_float_env(YOCO_PHASE_MAX_FINAL_WAIT_MS_ENV, 800.0)
