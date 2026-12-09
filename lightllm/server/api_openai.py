@@ -3,7 +3,6 @@ import collections
 import time
 import uvloop
 import requests
-import base64
 import os
 from io import BytesIO
 import pickle
@@ -297,17 +296,8 @@ def _build_multimodal_params(request: ChatCompletionRequest) -> MultimodalParams
                             multimodal_params_dict["images"].append({"type": "base64", "data": data})
                         else:
                             raise ValueError("Unrecognized image input.")
-                    elif img.startswith("file://"):
-                        # Local file path with file:// prefix
-                        file_path = img[7:]  # Remove "file://" prefix
-                        with open(file_path, "rb") as f:
-                            multimodal_params_dict["images"].append(
-                                {"type": "base64", "data": base64.b64encode(f.read()).decode("utf-8")}
-                            )
                     else:
-                        raise ValueError(
-                            "Unrecognized image input. Supports local path, http url, base64, and PIL.Image."
-                        )
+                        raise ValueError("Image input must be an HTTP(S) URL or a base64 image data URL.")
                 elif content.type == "audio_url" and content.audio_url is not None:
                     audio = content.audio_url.url
                     if audio.startswith("http://") or audio.startswith("https://"):
