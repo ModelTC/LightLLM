@@ -30,6 +30,28 @@ DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV = "LIGHTLLM_DP_CACHE_AWARE_MIN_MATCHED_TOK
 CACHE_AWARE_MIN_MATCHED_TOKENS_ENV = "LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS"
 DP_CACHE_AWARE_MAX_ENTRIES_ENV = "LIGHTLLM_DP_CACHE_AWARE_MAX_ENTRIES"
 DP_CACHE_AWARE_BLOCK_SIZE_ENV = "LIGHTLLM_DP_CACHE_AWARE_BLOCK_SIZE"
+HOST_PREFIX_L2_ENABLE_ENV = "LIGHTLLM_ENABLE_HOST_PREFIX_L2"
+HOST_PREFIX_L2_NODE_SHARED_ENV = "LIGHTLLM_HOST_PREFIX_L2_NODE_SHARED"
+HOST_PREFIX_L2_MIN_TOKENS_ENV = "LIGHTLLM_HOST_PREFIX_L2_MIN_TOKENS"
+HOST_PREFIX_L2_MIN_RESTORE_TOKENS_ENV = "LIGHTLLM_HOST_PREFIX_L2_MIN_RESTORE_TOKENS"
+HOST_PREFIX_L2_MAX_RESTORE_PAGES_ENV = "LIGHTLLM_HOST_PREFIX_L2_MAX_RESTORE_PAGES"
+DP_CACHE_AWARE_SHARED_L2_REL_THRESHOLD_ENV = "LIGHTLLM_DP_CACHE_AWARE_SHARED_L2_REL_THRESHOLD"
+DP_CACHE_AWARE_SHARED_L2_H2D_COST_RATIO_ENV = "LIGHTLLM_DP_CACHE_AWARE_SHARED_L2_H2D_COST_RATIO"
+
+
+def _is_l2_flag_enabled(name: str) -> bool:
+    """Match HostPrefixL2Config boolean flag parsing (strict ``== '1'``)."""
+    return os.getenv(name, "0").strip() == "1"
+
+
+def _read_nonneg_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    val = float(raw)
+    if val < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {raw!r}")
+    return val
 
 
 def _read_bool_env(name: str, default: bool = False) -> bool:
@@ -118,6 +140,125 @@ def _min_qualifying_tokens(prompt_tokens: int, cache_threshold: float, min_match
     return ratio_floor
 
 
+def _resolve_shared_l2_from_args(args, dp_size_in_node: int, run_mode: str) -> Tuple[bool, int]:
+    """Mirror HostPrefixL2Manager fail-closed eligibility checks on router ``args``."""
+    default_big_page_tokens = 8192
+    if run_mode != "prefill" or dp_size_in_node <= 1:
+        return False, default_big_page_tokens
+    if args is None:
+        return True, default_big_page_tokens
+
+    tp = int(getattr(args, "tp", 1) or 1)
+    dp = int(getattr(args, "dp", 1) or 1)
+    if dp > 0 and tp > 0 and (tp // dp) > 1:
+        return False, default_big_page_tokens
+    if getattr(args, "enable_cpu_cache", False):
+        return False, default_big_page_tokens
+    if getattr(args, "enable_prompt_logprobs", False) or getattr(args, "enable_return_routed_experts", False):
+        return False, default_big_page_tokens
+
+    has_linear_att = hasattr(args, "linear_att_hash_page_size") or hasattr(args, "linear_att_page_block_num")
+    block_num = 0
+    if has_linear_att:
+        hash_page_size = int(getattr(args, "linear_att_hash_page_size", 0) or 0)
+        block_num = int(getattr(args, "linear_att_page_block_num", 0) or 0)
+        big_page_tokens = hash_page_size * block_num
+    else:
+        big_page_tokens = default_big_page_tokens
+
+    max_req_total_len = int(getattr(args, "max_req_total_len", 0) or 0)
+    max_total_token_num = int(getattr(args, "max_total_token_num", 0) or 0)
+    if (
+        big_page_tokens <= 0
+        or (max_req_total_len > 0 and big_page_tokens > max_req_total_len)
+        or (max_total_token_num > 0 and big_page_tokens > max_total_token_num)
+        or (has_linear_att and max_req_total_len <= 0 and max_total_token_num <= 0 and block_num >= 10_000_000)
+    ):
+        return False, default_big_page_tokens
+    return True, big_page_tokens
+
+
+def _compute_shared_l2_aligned_tokens(
+    input_len: int,
+    node_matched_tokens: int,
+    *,
+    big_page_tokens: int,
+    min_tokens: int,
+    min_restore_tokens: int,
+    max_restore_pages: int,
+) -> int:
+    """Return big-page-aligned tokens recoverable via Node-Shared Host-DRAM L2, or 0 if ineligible."""
+    if big_page_tokens <= 0 or input_len < min_tokens or input_len <= 1 or node_matched_tokens <= 0:
+        return 0
+    raw_cap = min(input_len - 1, node_matched_tokens)
+    aligned = (raw_cap // big_page_tokens) * big_page_tokens
+    if max_restore_pages > 0:
+        aligned = min(aligned, max_restore_pages * big_page_tokens)
+    if aligned < min_restore_tokens:
+        return 0
+    return aligned
+
+
+def _shared_l2_effective_hit_and_restore(
+    input_len: int,
+    hbm_matched: int,
+    shared_l2_aligned: int,
+    *,
+    big_page_tokens: int,
+    min_tokens: int,
+    min_restore_tokens: int,
+) -> Tuple[int, int]:
+    """Return ``(effective_cached_tokens, l2_restored_tokens)`` for one request on a candidate rank."""
+    hbm_hit = min(max(0, input_len), max(0, hbm_matched))
+    if shared_l2_aligned <= 0 or big_page_tokens <= 0 or input_len < min_tokens or input_len <= 1:
+        return hbm_hit, 0
+    target = min(input_len - 1, shared_l2_aligned)
+    target = (target // big_page_tokens) * big_page_tokens
+    if target - hbm_hit < min_restore_tokens:
+        return hbm_hit, 0
+    # HostPrefixL2 restores from the big-page boundary at/below local HBM match up to target.
+    base_aligned = (hbm_hit // big_page_tokens) * big_page_tokens
+    return target, max(0, target - base_aligned)
+
+
+def _shared_l2_req_work(
+    input_len: int,
+    hbm_matched: int,
+    shared_l2_aligned: int,
+    config: "DpCacheAwareConfig",
+) -> Tuple[int, int]:
+    """Return ``(projected_work_tokens, l2_restored_tokens)`` for one request on a candidate rank."""
+    eff_hit, l2_restored = _shared_l2_effective_hit_and_restore(
+        input_len,
+        hbm_matched,
+        shared_l2_aligned,
+        big_page_tokens=config.shared_l2_big_page_tokens,
+        min_tokens=config.shared_l2_min_tokens,
+        min_restore_tokens=config.shared_l2_min_restore_tokens,
+    )
+    uncached = max(1, input_len - eff_hit)
+    if l2_restored > 0 and config.shared_l2_h2d_cost_ratio > 0.0:
+        h2d_cost = max(1, int(round(l2_restored * config.shared_l2_h2d_cost_ratio)))
+        return min(max(1, input_len), uncached + h2d_cost), l2_restored
+    return uncached, l2_restored
+
+
+def _shared_l2_group_work(
+    req_group: List[Req],
+    hbm_matched: int,
+    shared_l2_aligned: int,
+    config: "DpCacheAwareConfig",
+) -> Tuple[int, int]:
+    """Return ``(total_group_work_tokens, total_l2_restored_tokens)`` for a request group."""
+    total_work = 0
+    total_restored = 0
+    for req in req_group:
+        req_work, req_restored = _shared_l2_req_work(req.input_len, hbm_matched, shared_l2_aligned, config)
+        total_work += req_work
+        total_restored += req_restored
+    return total_work, total_restored
+
+
 @dataclass(slots=True)
 class DpCacheAwareConfig:
     cache_threshold: float = 0.5
@@ -128,6 +269,33 @@ class DpCacheAwareConfig:
     evict_entries: int = 10_000
     use_uncached_cost: bool = False
     min_matched_tokens: int = 0
+    # Opt-in Node-Shared Host-DRAM L2 aware balancing (default OFF).
+    shared_l2_enabled: bool = False
+    shared_l2_rel_threshold: float = 1.35
+    shared_l2_big_page_tokens: int = 8192
+    shared_l2_min_tokens: int = 32_768
+    shared_l2_min_restore_tokens: int = 8192
+    shared_l2_max_restore_pages: int = 64
+    shared_l2_h2d_cost_ratio: float = 0.01
+
+    def __post_init__(self) -> None:
+        if self.shared_l2_rel_threshold <= 0.0:
+            raise ValueError(f"shared_l2_rel_threshold must be > 0, got {self.shared_l2_rel_threshold!r}")
+        if self.shared_l2_h2d_cost_ratio < 0.0:
+            raise ValueError(f"shared_l2_h2d_cost_ratio must be >= 0, got {self.shared_l2_h2d_cost_ratio!r}")
+        if self.shared_l2_enabled:
+            if self.shared_l2_big_page_tokens < 1:
+                raise ValueError(f"shared_l2_big_page_tokens must be >= 1, got {self.shared_l2_big_page_tokens!r}")
+            if self.shared_l2_min_tokens < 0:
+                raise ValueError(f"shared_l2_min_tokens must be >= 0, got {self.shared_l2_min_tokens!r}")
+            if self.shared_l2_min_restore_tokens < 1:
+                raise ValueError(
+                    f"shared_l2_min_restore_tokens must be >= 1, got {self.shared_l2_min_restore_tokens!r}"
+                )
+            if self.shared_l2_max_restore_pages < 0:
+                raise ValueError(
+                    f"shared_l2_max_restore_pages must be >= 0, got {self.shared_l2_max_restore_pages!r}"
+                )
 
 
 class TokenPrefixCache:
@@ -175,11 +343,16 @@ class TokenPrefixCache:
         self,
         prefix_hashes: List[PrefixHash],
         allowed_dp_mask: Optional[int] = None,
+        min_token_count: int = 1,
     ) -> Tuple[int, int]:
         """Return ``(owner_mask, token_count)`` for the deepest matched prefix block."""
-        if allowed_dp_mask == 0:
+        if not prefix_hashes or allowed_dp_mask == 0:
             return 0, 0
-        for prefix_hash, token_count in reversed(prefix_hashes):
+        floor_idx = max(0, (min_token_count - 1) // self.block_size) if min_token_count > 0 else 0
+        if floor_idx >= len(prefix_hashes):
+            return 0, 0
+        for idx in range(len(prefix_hashes) - 1, floor_idx - 1, -1):
+            prefix_hash, token_count = prefix_hashes[idx]
             owner_mask = self._prefix_to_dp.get(prefix_hash)
             if owner_mask is None:
                 continue
@@ -260,14 +433,40 @@ class DpCacheAwareBalancer(DpBalancer):
         inner_queues: List[BaseQueue],
         run_mode: str,
         config: Optional[DpCacheAwareConfig] = None,
+        args=None,
     ) -> None:
         super().__init__(dp_size_in_node, inner_queues)
         self.run_mode = run_mode
+        if args is None and inner_queues:
+            args = getattr(inner_queues[0], "args", None)
         if config is None:
             use_uncached_cost = _read_bool_env(DP_CACHE_AWARE_UNCACHED_COST_ENV, False)
             default_min_matched = 4096 if use_uncached_cost else 0
             max_cache_entries = _read_nonneg_int_env((DP_CACHE_AWARE_MAX_ENTRIES_ENV,), 1_000_000)
             evict_entries = min(10_000, max(1, max_cache_entries // 10))
+            shared_l2_rel_threshold = _read_pos_float_env(DP_CACHE_AWARE_SHARED_L2_REL_THRESHOLD_ENV, 1.35)
+            shared_l2_h2d_cost_ratio = _read_nonneg_float_env(DP_CACHE_AWARE_SHARED_L2_H2D_COST_RATIO_ENV, 0.01)
+            shared_l2_env_on = _is_l2_flag_enabled(HOST_PREFIX_L2_ENABLE_ENV) and _is_l2_flag_enabled(
+                HOST_PREFIX_L2_NODE_SHARED_ENV
+            )
+            if shared_l2_env_on:
+                shared_l2_ok, shared_l2_big_page_tokens = _resolve_shared_l2_from_args(
+                    args, dp_size_in_node, run_mode
+                )
+            else:
+                shared_l2_ok, shared_l2_big_page_tokens = False, 8192
+            if shared_l2_ok:
+                shared_l2_min_tokens = max(0, int(os.getenv(HOST_PREFIX_L2_MIN_TOKENS_ENV, "32768") or "32768"))
+                shared_l2_min_restore_tokens = max(
+                    1, int(os.getenv(HOST_PREFIX_L2_MIN_RESTORE_TOKENS_ENV, "8192") or "8192")
+                )
+                shared_l2_max_restore_pages = max(
+                    1, int(os.getenv(HOST_PREFIX_L2_MAX_RESTORE_PAGES_ENV, "64") or "64")
+                )
+            else:
+                shared_l2_min_tokens = 32_768
+                shared_l2_min_restore_tokens = 8192
+                shared_l2_max_restore_pages = 64
             config = DpCacheAwareConfig(
                 cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, 0.5),
                 balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, 1.8),
@@ -279,6 +478,13 @@ class DpCacheAwareBalancer(DpBalancer):
                     (DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV, CACHE_AWARE_MIN_MATCHED_TOKENS_ENV),
                     default_min_matched,
                 ),
+                shared_l2_enabled=shared_l2_ok,
+                shared_l2_rel_threshold=shared_l2_rel_threshold,
+                shared_l2_big_page_tokens=shared_l2_big_page_tokens,
+                shared_l2_min_tokens=shared_l2_min_tokens,
+                shared_l2_min_restore_tokens=shared_l2_min_restore_tokens,
+                shared_l2_max_restore_pages=shared_l2_max_restore_pages,
+                shared_l2_h2d_cost_ratio=shared_l2_h2d_cost_ratio,
             )
         self.config = config
         self.prefix_cache = TokenPrefixCache(
@@ -292,8 +498,10 @@ class DpCacheAwareBalancer(DpBalancer):
             return
 
         prefill = self.run_mode == "prefill"
-        use_uncached_cost = prefill and self.config.use_uncached_cost
+        shared_l2_active = prefill and self.dp_size_in_node > 1 and self.config.shared_l2_enabled
+        use_uncached_cost = prefill and (self.config.use_uncached_cost or shared_l2_active)
         all_dp_indexes = range(self.dp_size_in_node)
+        all_node_dp_mask = (1 << self.dp_size_in_node) - 1
         if prefill:
             if use_uncached_cost:
                 total_load_per_dp = [
@@ -346,14 +554,35 @@ class DpCacheAwareBalancer(DpBalancer):
 
             cache_dp_index = None
             dp_to_matched_tokens: Dict[int, int] = {}
+            raw_matches: Dict[int, int] = {}
             matched_token_count = 0
             eff_rel_threshold = self.config.balance_rel_threshold
+            shared_l2_aligned = 0
             if not first_req.sample_params.disable_prompt_cache and first_req.input_len > 0:
                 min_tok = _min_qualifying_tokens(
                     first_req.input_len, self.config.cache_threshold, self.config.min_matched_tokens
                 )
+                if shared_l2_active and first_req.input_len >= self.config.shared_l2_min_tokens:
+                    l2_floor_tok = max(self.config.shared_l2_big_page_tokens, self.config.shared_l2_min_restore_tokens)
+                    _, node_best_matched = self.prefix_cache.match_owners(
+                        prefix_hashes,
+                        allowed_dp_mask=all_node_dp_mask,
+                        min_token_count=l2_floor_tok,
+                    )
+                    shared_l2_aligned = _compute_shared_l2_aligned_tokens(
+                        first_req.input_len,
+                        node_best_matched,
+                        big_page_tokens=self.config.shared_l2_big_page_tokens,
+                        min_tokens=self.config.shared_l2_min_tokens,
+                        min_restore_tokens=self.config.shared_l2_min_restore_tokens,
+                        max_restore_pages=self.config.shared_l2_max_restore_pages,
+                    )
+
+                match_min_tok = (
+                    min(min_tok, self.config.shared_l2_big_page_tokens) if shared_l2_aligned > 0 else min_tok
+                )
                 raw_matches = self.prefix_cache.match_all_owners(
-                    prefix_hashes, allowed_dp_mask=allowed_dp_mask, min_token_count=min_tok
+                    prefix_hashes, allowed_dp_mask=allowed_dp_mask, min_token_count=match_min_tok
                 )
                 for dp, tok in raw_matches.items():
                     rate = tok / first_req.input_len
@@ -362,9 +591,35 @@ class DpCacheAwareBalancer(DpBalancer):
                     ):
                         dp_to_matched_tokens[dp] = tok
 
-                if dp_to_matched_tokens:
+                if shared_l2_aligned > 0:
+                    # With Node-Shared Host-DRAM L2, any sibling rank can recover ``shared_l2_aligned``
+                    # tokens via ~6ms H2D. Keep light HBM affinity only for pure-HBM owners that need
+                    # no L2 restore; spill to the least-projected-load sibling once overloaded.
+                    cap_rel = min(self.config.balance_rel_threshold, self.config.shared_l2_rel_threshold)
                     best_rank = None
                     tied_candidates: List[Tuple[int, int, float]] = []
+                    for dp, tok in raw_matches.items():
+                        # Only ranks holding at least ``shared_l2_aligned`` in local HBM beat a cold
+                        # sibling's Shared-L2 restore and deserve pure-HBM affinity.
+                        if tok < shared_l2_aligned:
+                            continue
+                        dp_work, dp_l2_restored = _shared_l2_group_work(req_group, tok, shared_l2_aligned, self.config)
+                        if dp_l2_restored > 0:
+                            continue
+                        rate = tok / first_req.input_len
+                        dp_rel = _effective_balance_rel_threshold(rate, self.config.cache_threshold, cap_rel)
+                        dp_proj = total_load_per_dp[dp] + dp_work
+                        rank = (1, dp_proj / max(1e-9, dp_rel), dp_proj, -tok)
+                        if best_rank is None or rank < best_rank:
+                            best_rank = rank
+                            tied_candidates = [(dp, tok, dp_rel)]
+                        elif rank == best_rank:
+                            tied_candidates.append((dp, tok, dp_rel))
+                    if tied_candidates:
+                        cache_dp_index, matched_token_count, eff_rel_threshold = random.choice(tied_candidates)
+                elif dp_to_matched_tokens:
+                    best_rank = None
+                    tied_candidates = []
                     for dp, tok in dp_to_matched_tokens.items():
                         rate = tok / first_req.input_len
                         dp_rel = _effective_balance_rel_threshold(
@@ -385,14 +640,46 @@ class DpCacheAwareBalancer(DpBalancer):
                             tied_candidates.append((dp, tok, dp_rel))
                     cache_dp_index, matched_token_count, eff_rel_threshold = random.choice(tied_candidates)
 
-            cache_group_load = (
-                sum(max(1, req.input_len - min(req.input_len, matched_token_count)) for req in req_group)
-                if use_uncached_cost and cache_dp_index is not None
-                else group_load
-            )
-
             idle_dp_indexes = [dp for dp in dp_indexes if total_load_per_dp[dp] == 0]
-            if use_uncached_cost:
+            if shared_l2_aligned > 0:
+                if cache_dp_index is not None and cache_dp_index in idle_dp_indexes:
+                    selected_dp_index = cache_dp_index
+                else:
+                    # Pick the sibling with lowest projected post-L2 load (accounting for partial HBM hits
+                    # and post-L2 remaining uncached tokens + H2D cost instead of full input_len).
+                    best_sibling_key: Optional[Tuple[int, int]] = None
+                    tied_siblings: List[int] = []
+                    best_sibling_proj = 0
+                    for dp in dp_indexes:
+                        dp_work, _ = _shared_l2_group_work(
+                            req_group, raw_matches.get(dp, 0), shared_l2_aligned, self.config
+                        )
+                        dp_proj = total_load_per_dp[dp] + dp_work
+                        key = (dp_proj, total_load_per_dp[dp])
+                        if best_sibling_key is None or key < best_sibling_key:
+                            best_sibling_key = key
+                            best_sibling_proj = dp_proj
+                            tied_siblings = [dp]
+                        elif key == best_sibling_key:
+                            tied_siblings.append(dp)
+                    least_loaded_dp_index = random.choice(tied_siblings)
+                    if cache_dp_index is None:
+                        selected_dp_index = least_loaded_dp_index
+                    else:
+                        cache_work, _ = _shared_l2_group_work(
+                            req_group, matched_token_count, shared_l2_aligned, self.config
+                        )
+                        cache_projected_load = total_load_per_dp[cache_dp_index] + cache_work
+                        if cache_projected_load > best_sibling_proj * eff_rel_threshold:
+                            selected_dp_index = least_loaded_dp_index
+                        else:
+                            selected_dp_index = cache_dp_index
+            elif use_uncached_cost:
+                cache_group_load = (
+                    sum(max(1, req.input_len - min(req.input_len, matched_token_count)) for req in req_group)
+                    if cache_dp_index is not None
+                    else group_load
+                )
                 if cache_dp_index is not None and cache_dp_index in idle_dp_indexes:
                     selected_dp_index = cache_dp_index
                 elif cache_dp_index is None:
@@ -434,20 +721,31 @@ class DpCacheAwareBalancer(DpBalancer):
                     else:
                         selected_dp_index = cache_dp_index
 
-            selected_matched = dp_to_matched_tokens.get(selected_dp_index, 0)
-            selected_is_cache = selected_matched > 0
-            selected_cache_group_load = (
-                sum(max(1, req.input_len - min(req.input_len, selected_matched)) for req in req_group)
-                if use_uncached_cost and selected_is_cache
-                else group_load
-            )
-            for req in req_group:
-                req.sample_params.suggested_dp_index = selected_dp_index
-                if use_uncached_cost:
-                    hit = min(req.input_len, selected_matched) if selected_is_cache else 0
-                    req._dp_cache_aware_est_uncached = max(1, req.input_len - hit)
+            if shared_l2_aligned > 0:
+                selected_hbm_matched = raw_matches.get(selected_dp_index, 0)
+                assigned_load = 0
+                for req in req_group:
+                    req.sample_params.suggested_dp_index = selected_dp_index
+                    req_work, _ = _shared_l2_req_work(
+                        req.input_len, selected_hbm_matched, shared_l2_aligned, self.config
+                    )
+                    req._dp_cache_aware_est_uncached = req_work
+                    assigned_load += req_work
+            else:
+                selected_matched = dp_to_matched_tokens.get(selected_dp_index, 0)
+                selected_is_cache = selected_matched > 0
+                selected_cache_group_load = (
+                    sum(max(1, req.input_len - min(req.input_len, selected_matched)) for req in req_group)
+                    if use_uncached_cost and selected_is_cache
+                    else group_load
+                )
+                for req in req_group:
+                    req.sample_params.suggested_dp_index = selected_dp_index
+                    if use_uncached_cost:
+                        hit = min(req.input_len, selected_matched) if selected_is_cache else 0
+                        req._dp_cache_aware_est_uncached = max(1, req.input_len - hit)
+                assigned_load = selected_cache_group_load if (use_uncached_cost and selected_is_cache) else group_load
             self.inner_queues[selected_dp_index].extend(req_group)
-            assigned_load = selected_cache_group_load if (use_uncached_cost and selected_is_cache) else group_load
             total_load_per_dp[selected_dp_index] += assigned_load
             if prefill:
                 free_req_slots[selected_dp_index] -= group_size
