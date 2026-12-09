@@ -709,6 +709,107 @@ class TestDecodeKernelRooflineCUDA(unittest.TestCase):
             self.assertEqual(counter[1].sum().item(), 0)
             self.assertTrue(torch.isfinite(w).all())
 
+    def test_moe_topk_eplb_contract_validation_and_sample_index_one(self):
+        from lightllm.models.deepseek_v4.triton_kernel.moe_topk import deepseek_v4_eplb_topk
+
+        device = "cuda"
+        num_experts, topk, tokens = 256, 6, 8
+        logits = torch.randn((tokens, num_experts), device=device, dtype=torch.float32)
+        bias = torch.randn((num_experts,), device=device, dtype=torch.float32)
+        l2p = torch.arange(num_experts, device=device, dtype=torch.int32).view(num_experts, 1)
+        rc = torch.ones((num_experts,), device=device, dtype=torch.int32)
+        counter = torch.zeros((3, num_experts), device=device, dtype=torch.int64)
+
+        for backend in ("triton", "cuda"):
+            with patch.dict(os.environ, {"LIGHTLLM_DSV4_EPLB_TOPK_BACKEND": backend}):
+                # sample_index=1 must work cleanly (Triton 3.6 specializes scalar 1)
+                counter.zero_()
+                _, _, lids = deepseek_v4_eplb_topk(
+                    logits=logits,
+                    bias=bias,
+                    input_tokens=None,
+                    hash_indices_table=None,
+                    topk=topk,
+                    routed_scaling_factor=1.5,
+                    logical_to_physical_map=l2p,
+                    logical_replica_count=rc,
+                    expert_counter=counter,
+                    sample_index=1,
+                    record_load=True,
+                    return_logical_ids=True,
+                )
+                torch.cuda.synchronize()
+                self.assertEqual(counter[0].sum().item(), 0)
+                self.assertEqual(counter[1].sum().item(), tokens * topk)
+                self.assertEqual(counter[2].sum().item(), 0)
+                expected_row = torch.zeros((num_experts,), device=device, dtype=torch.int64)
+                expected_row.scatter_add_(0, lids.reshape(-1), torch.ones((tokens * topk,), device=device, dtype=torch.int64))
+                self.assertTrue(torch.equal(counter[1], expected_row))
+
+                # Dense routing with bias=None must be rejected
+                with self.assertRaisesRegex(RuntimeError, "bias is required"):
+                    deepseek_v4_eplb_topk(
+                        logits=logits,
+                        bias=None,
+                        input_tokens=None,
+                        hash_indices_table=None,
+                        topk=topk,
+                        routed_scaling_factor=1.0,
+                        logical_to_physical_map=l2p,
+                        logical_replica_count=rc,
+                        expert_counter=counter,
+                        sample_index=0,
+                        record_load=False,
+                    )
+
+                # Short expert_counter must be rejected
+                short_counter = torch.zeros((2, num_experts - 1), device=device, dtype=torch.int64)
+                with self.assertRaisesRegex(RuntimeError, "counter must be"):
+                    deepseek_v4_eplb_topk(
+                        logits=logits,
+                        bias=bias,
+                        input_tokens=None,
+                        hash_indices_table=None,
+                        topk=topk,
+                        routed_scaling_factor=1.0,
+                        logical_to_physical_map=l2p,
+                        logical_replica_count=rc,
+                        expert_counter=short_counter,
+                        sample_index=0,
+                        record_load=True,
+                    )
+
+    def test_h200_mhc_decode_configs_numerical_parity(self):
+        import lightllm.common.basemodel.triton_kernel.mhc.pre_norm as pn
+
+        if not dg_mod.is_sm90_gpu():
+            self.skipTest("Requires SM90 H200 GPU")
+        torch.manual_seed(42)
+        device = "cuda"
+        H, S = 5120, 4
+        fn = torch.randn((S * S + 2 * S, S * H), device=device, dtype=torch.float32) * 0.02
+        scale = torch.randn((S * S + 2 * S,), device=device, dtype=torch.float32) * 0.1
+        base = torch.randn((S * S + 2 * S,), device=device, dtype=torch.float32) * 0.1
+        norm_w = torch.randn((H,), device=device, dtype=torch.bfloat16)
+
+        for M in (64, 128, 192, 256, 384, 512):
+            x = torch.randn((M, S * H), device=device, dtype=torch.bfloat16)
+            prev_pre = torch.softmax(torch.randn((M, S), device=device, dtype=torch.float32), dim=-1)
+            opt_out = pn.shifted_hc_pre_norm(x, fn, scale, base, norm_w, S, 1e-6, 1e-6, 1e-6, 20, previous_pre=prev_pre)
+
+            old_proj = pn._hc_prenorm_projection
+            pn._hc_prenorm_projection = lambda x_, fn_, run_config=None: old_proj(x_, fn_, run_config={"n_splits": 8})
+            try:
+                ref_out = pn.shifted_hc_pre_norm(
+                    x, fn, scale, base, norm_w, S, 1e-6, 1e-6, 1e-6, 20, previous_pre=prev_pre
+                )
+            finally:
+                pn._hc_prenorm_projection = old_proj
+
+            torch.testing.assert_close(opt_out[0], ref_out[0], rtol=1e-2, atol=2e-2)
+            for idx in (1, 2, 3):
+                self.assertLessEqual((opt_out[idx] - ref_out[idx]).abs().max().item(), 1e-5)
+
     def test_decode_masked_group_gemm_align64_bit_exact_with_align128(self):
         if not dg_mod.HAS_DEEPGEMM or not dg_mod.is_sm90_gpu():
             self.skipTest("Requires SM90 GPU with DeepGEMM")

@@ -1,4 +1,5 @@
 import os
+import threading
 import torch
 import triton
 from contextlib import contextmanager
@@ -107,16 +108,21 @@ def use_overlap_deepgemm_sms(device: torch.device, ep_overlap_sms: int, *, enabl
         set_num_sms(previous)
 
 
+_DEEPGEMM_MK_ALIGNMENT_LOCK = threading.RLock()
+
+
 def get_mk_alignment_for_contiguous_layout() -> int:
     """返回 DeepGEMM contiguous grouped GEMM 使用的 M 对齐值。"""
     assert HAS_DEEPGEMM
-    return deep_gemm.get_mk_alignment_for_contiguous_layout()
+    with _DEEPGEMM_MK_ALIGNMENT_LOCK:
+        return deep_gemm.get_mk_alignment_for_contiguous_layout()
 
 
 def set_mk_alignment_for_contiguous_layout(alignment: int) -> None:
     """设置 DeepGEMM contiguous grouped GEMM 使用的 M 对齐值。"""
     assert HAS_DEEPGEMM
-    deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+    with _DEEPGEMM_MK_ALIGNMENT_LOCK:
+        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
 
 
 @contextmanager
@@ -132,16 +138,17 @@ def use_deepgemm_mk_alignment(alignment: Optional[int]):
         yield
         return
 
-    previous = get_mk_alignment_for_contiguous_layout()
-    if previous == alignment:
-        yield
-        return
+    with _DEEPGEMM_MK_ALIGNMENT_LOCK:
+        previous = deep_gemm.get_mk_alignment_for_contiguous_layout()
+        if previous == alignment:
+            yield
+            return
 
-    set_mk_alignment_for_contiguous_layout(alignment)
-    try:
-        yield
-    finally:
-        set_mk_alignment_for_contiguous_layout(previous)
+        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+        try:
+            yield
+        finally:
+            deep_gemm.set_mk_alignment_for_contiguous_layout(previous)
 
 
 def deepgemm_grouped_fp8_nt_contiguous(

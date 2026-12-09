@@ -23,6 +23,98 @@ def _eplb_topk_backend() -> str:
     raise ValueError(f"LIGHTLLM_DSV4_EPLB_TOPK_BACKEND must be 'triton' or 'cuda', got {raw!r}")
 
 
+def _validate_eplb_topk_inputs(
+    *,
+    logits: torch.Tensor,
+    bias: torch.Tensor | None,
+    bias_vl: torch.Tensor | None,
+    input_tokens: torch.Tensor | None,
+    hash_indices_table: torch.Tensor | None,
+    valid_rows: torch.Tensor | None,
+    topk: int,
+    logical_to_physical_map: torch.Tensor,
+    logical_replica_count: torch.Tensor,
+    expert_counter: torch.Tensor,
+    sample_index: int,
+) -> None:
+    """Enforce the exact tensor/shape/dtype/device contracts of moe_topk_eplb.cu."""
+
+    def _check(tensor: torch.Tensor, name: str, dtype: torch.dtype, require_contiguous: bool = True) -> None:
+        if not tensor.is_cuda:
+            raise RuntimeError(f"{name} must be CUDA")
+        if tensor.device != logits.device:
+            raise RuntimeError(f"{name} must share logits device")
+        if require_contiguous and not tensor.is_contiguous():
+            raise RuntimeError(f"{name} must be contiguous")
+        if tensor.dtype != dtype:
+            raise RuntimeError(f"{name} has unexpected dtype {tensor.dtype}, expected {dtype}")
+
+    _check(logits, "logits", torch.float32, require_contiguous=False)
+    if logits.dim() != 2 or logits.size(1) < 1 or logits.size(1) > 512:
+        raise RuntimeError(f"DeepSeek-V4 EPLB fused top-k requires logits [M, E] with 1 <= E <= 512, got {tuple(logits.shape)}")
+
+    token_num = int(logits.size(0))
+    num_experts = int(logits.size(1))
+    if topk < 1 or topk > 8 or topk > num_experts:
+        raise RuntimeError(f"DeepSeek-V4 EPLB fused top-k requires 1 <= topk <= min(8, {num_experts}), got {topk}")
+
+    _check(logical_to_physical_map, "logical_to_physical", torch.int32)
+    if (
+        logical_to_physical_map.dim() != 2
+        or logical_to_physical_map.size(0) != num_experts
+        or logical_to_physical_map.size(1) <= 0
+    ):
+        raise RuntimeError(
+            f"logical_to_physical must be [{num_experts}, map_slots] with map_slots > 0, got {tuple(logical_to_physical_map.shape)}"
+        )
+
+    _check(logical_replica_count, "replica_count", torch.int32)
+    if logical_replica_count.dim() != 1 or logical_replica_count.size(0) != num_experts:
+        raise RuntimeError(f"replica_count must be [{num_experts}], got {tuple(logical_replica_count.shape)}")
+
+    _check(expert_counter, "counter", torch.int64)
+    if expert_counter.dim() != 2 or expert_counter.size(0) <= 0 or expert_counter.size(1) != num_experts:
+        raise RuntimeError(f"counter must be [rows, {num_experts}] with rows > 0, got {tuple(expert_counter.shape)}")
+    if sample_index < 0 or sample_index >= int(expert_counter.size(0)):
+        raise RuntimeError(f"sample_index {sample_index} outside counter rows {expert_counter.size(0)}")
+
+    is_hash = hash_indices_table is not None
+    has_vision_bias = bias_vl is not None
+    if is_hash:
+        if not hash_indices_table.is_cuda or hash_indices_table.device != logits.device:
+            raise RuntimeError("tid2eid must be a CUDA tensor on the same device as logits")
+        if hash_indices_table.dtype not in (torch.int32, torch.int64):
+            raise RuntimeError(f"tid2eid must be int32 or int64, got {hash_indices_table.dtype}")
+        if hash_indices_table.dim() != 2 or hash_indices_table.size(1) != topk:
+            raise RuntimeError(f"tid2eid must be [vocab, {topk}], got {tuple(hash_indices_table.shape)}")
+    else:
+        if bias is None:
+            raise RuntimeError("bias is required when tid2eid is not provided")
+        _check(bias, "bias", torch.float32, require_contiguous=False)
+        if bias.dim() != 1 or bias.size(0) != num_experts:
+            raise RuntimeError(f"bias must be [{num_experts}], got {tuple(bias.shape)}")
+
+    if has_vision_bias:
+        _check(bias_vl, "bias_vl", torch.float32, require_contiguous=False)
+        if bias_vl.dim() != 1 or bias_vl.size(0) != num_experts:
+            raise RuntimeError(f"bias_vl must be [{num_experts}], got {tuple(bias_vl.shape)}")
+
+    if is_hash or has_vision_bias:
+        if input_tokens is None:
+            raise RuntimeError("input_ids is required for hash or vision routing")
+        if not input_tokens.is_cuda or input_tokens.device != logits.device:
+            raise RuntimeError("input_ids must be a CUDA tensor on the same device as logits")
+        if input_tokens.dtype not in (torch.int32, torch.int64):
+            raise RuntimeError(f"input_ids must be int32 or int64, got {input_tokens.dtype}")
+        if input_tokens.dim() != 1 or input_tokens.size(0) != token_num:
+            raise RuntimeError(f"input_ids must be [{token_num}], got {tuple(input_tokens.shape)}")
+
+    if valid_rows is not None:
+        _check(valid_rows, "valid_rows", torch.bool, require_contiguous=False)
+        if valid_rows.dim() != 1 or valid_rows.size(0) != token_num:
+            raise RuntimeError(f"valid_rows must be [{token_num}], got {tuple(valid_rows.shape)}")
+
+
 @triton.jit
 def _deepseek_v4_eplb_topk_triton_kernel(
     logits,
@@ -36,8 +128,7 @@ def _deepseek_v4_eplb_topk_triton_kernel(
     valid_rows,
     logical_to_physical,
     replica_count,
-    counter,
-    sample_index,
+    counter_row,
     routed_scaling_factor,
     image_token_start,
     num_tokens,
@@ -56,12 +147,12 @@ def _deepseek_v4_eplb_topk_triton_kernel(
 ):
     rows = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     valid = rows < num_tokens
-    active = valid
-    if HAS_VALID_ROWS:
-        active = valid & tl.load(valid_rows + rows, mask=valid, other=False)
     slots = tl.arange(0, BLOCK_K)
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
+    active = valid
+    if HAS_VALID_ROWS:
+        active = valid & tl.load(valid_rows + rows, mask=valid, other=False)
     if HAS_HASH_ROUTING and not HAS_VISION_BIAS:
         ids, selected = _hash_route(logits, input_ids, tid2eid, rows, active, slots, NUM_EXPERTS, TOP_K)
     else:
@@ -122,7 +213,7 @@ def _deepseek_v4_eplb_topk_triton_kernel(
 
     if RECORD_LOAD:
         tl.atomic_add(
-            counter + sample_index.to(tl.int64) * NUM_EXPERTS + ids,
+            counter_row + ids,
             tl.full((BLOCK_R, BLOCK_K), 1, dtype=tl.int64),
             mask=active_slot,
         )
@@ -162,13 +253,24 @@ def deepseek_v4_eplb_topk(
     valid_rows: torch.Tensor | None = None,
 ):
     """Select DeepSeek-V4 / V4.1 routes and emit EPLB physical expert IDs."""
-    token_num, num_experts = logits.shape
-    if num_experts <= 0 or num_experts > 512:
-        raise RuntimeError(f"DeepSeek-V4 EPLB fused top-k requires 1..512 experts, got {num_experts}")
     if hash_indices_table is not None:
-        topk = hash_indices_table.shape[1]
-    if topk < 1 or topk > 8 or topk > num_experts:
-        raise RuntimeError(f"DeepSeek-V4 EPLB fused top-k requires 1 <= topk <= min(8, {num_experts}), got {topk}")
+        if hash_indices_table.dim() != 2:
+            raise RuntimeError(f"tid2eid must be [vocab, K], got {tuple(hash_indices_table.shape)}")
+        topk = int(hash_indices_table.shape[1])
+    _validate_eplb_topk_inputs(
+        logits=logits,
+        bias=bias,
+        bias_vl=bias_vl,
+        input_tokens=input_tokens,
+        hash_indices_table=hash_indices_table,
+        valid_rows=valid_rows,
+        topk=topk,
+        logical_to_physical_map=logical_to_physical_map,
+        logical_replica_count=logical_replica_count,
+        expert_counter=expert_counter,
+        sample_index=int(sample_index),
+    )
+    token_num, num_experts = int(logits.shape[0]), int(logits.shape[1])
     weights = alloc_tensor_func((token_num, topk), dtype=torch.float32, device=logits.device)
     physical_ids = alloc_tensor_func((token_num, topk), dtype=torch.long, device=logits.device)
     logical_ids = (
@@ -197,8 +299,7 @@ def deepseek_v4_eplb_topk(
 
     if _eplb_topk_backend() == "triton":
         map_slots = int(logical_to_physical_map.shape[1])
-        if sample_index < 0 or sample_index >= int(expert_counter.shape[0]):
-            raise RuntimeError(f"sample_index {sample_index} outside counter rows {expert_counter.shape[0]}")
+        counter_row = expert_counter[int(sample_index)]
         hash_only = tid2eid_arg is not None and bias_vl_c is None
         block_r, warps = (16, 8) if hash_only and token_num >= 256 else (1, 1)
         _deepseek_v4_eplb_topk_triton_kernel[(triton.cdiv(token_num, block_r),)](
@@ -206,15 +307,14 @@ def deepseek_v4_eplb_topk(
             weights,
             physical_ids,
             logical_ids if logical_ids is not None else physical_ids,
-            bias_c if bias_c is not None else logits_c,
+            bias_c if bias_c is not None else bias_vl_c,
             input_ids_arg,
             tid2eid_arg,
             bias_vl_c,
             valid_rows_arg,
-            logical_to_physical_map.contiguous(),
-            logical_replica_count.contiguous(),
-            expert_counter,
-            int(sample_index),
+            logical_to_physical_map,
+            logical_replica_count,
+            counter_row,
             float(routed_scaling_factor),
             int(image_token_start),
             token_num,
@@ -248,7 +348,7 @@ def deepseek_v4_eplb_topk(
         logical_to_physical_map,
         logical_replica_count,
         expert_counter,
-        sample_index,
+        int(sample_index),
         int(image_token_start),
         record_load,
         float(routed_scaling_factor),
