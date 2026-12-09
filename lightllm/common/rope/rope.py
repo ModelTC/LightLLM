@@ -18,6 +18,33 @@ class Rope:
         return cls(config, cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype))
 
     @classmethod
+    def from_hf_config(
+        cls,
+        config: Mapping[str, Any],
+        *,
+        head_dim: int,
+        max_position: int,
+        dtype: torch.dtype,
+        device: Union[str, torch.device] = "cuda",
+        layer_type: Optional[str] = None,
+        ntk_alpha: float = 1.0,
+        is_neox_style: bool = True,
+        mrope_interleaved: Optional[bool] = None,
+        default_mrope_section: Optional[Tuple[int, ...]] = None,
+    ) -> "Rope":
+        rope_cfg = RopeConfig.from_hf_config(
+            config,
+            head_dim=head_dim,
+            max_position=max_position,
+            layer_type=layer_type,
+            ntk_alpha=ntk_alpha,
+            is_neox_style=is_neox_style,
+            mrope_interleaved=mrope_interleaved,
+            default_mrope_section=default_mrope_section,
+        )
+        return cls.build(rope_cfg, dtype=dtype, device=device)
+
+    @classmethod
     def from_rope(cls, other: "Rope") -> "Rope":
         return other if type(other) is cls else cls(other.config, other.cos_cached, other.sin_cached)
 

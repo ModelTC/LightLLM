@@ -7,7 +7,7 @@ from lightllm.models.qwen3_vl.layer_infer.transformer_layer_infer import Qwen3VL
 from lightllm.models.qwen3_vl.layer_weights.pre_and_post_layer_weight import Qwen3VLPreAndPostLayerWeight
 from lightllm.models.qwen2_vl.model import QWen2VLTokenizer
 from lightllm.models.qwen3.model import Qwen3TpPartModel
-from lightllm.common.rope import MRope, build_ropes
+from lightllm.common.rope import MRope
 from lightllm.utils.envs_utils import get_rope_ntk_alpha
 
 
@@ -38,20 +38,18 @@ class Qwen3VLTpPartModel(Qwen3TpPartModel):
         return
 
     def _init_rope(self, device: str = "cuda"):
-        layer_types = ["full_attention"] * len(self.layers_infer)
-        self.ropes = build_ropes(
-            layer_types,
+        rope = MRope.from_hf_config(
             self.config,
             head_dim=self.head_dim_,
             max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
             dtype=self.data_type,
             ntk_alpha=get_rope_ntk_alpha(),
             device=device,
-            rope_cls=MRope,
             mrope_interleaved=True,
         )
+        self.ropes = {"full_attention": rope}
         for layer in self.layers_infer:
-            layer.rope = self.ropes["full_attention"]
+            layer.rope = rope
 
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:

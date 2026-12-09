@@ -10,7 +10,7 @@ from lightllm.models.qwen2_vl.layer_infer.transformer_layer_infer import Qwen2VL
 
 from .vision_process import smart_resize
 from lightllm.models.qwen2.model import Qwen2TpPartModel
-from lightllm.common.rope import MRope, build_ropes
+from lightllm.common.rope import MRope
 from lightllm.utils.envs_utils import get_rope_ntk_alpha
 import os
 from typing import Union, List
@@ -114,19 +114,17 @@ class Qwen2VLTpPartModel(Qwen2TpPartModel):
         return
 
     def _init_rope(self, device: str = "cuda"):
-        layer_types = ["full_attention"] * len(self.layers_infer)
-        self.ropes = build_ropes(
-            layer_types,
+        rope = MRope.from_hf_config(
             self.config,
             head_dim=self.head_dim_,
             max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
             dtype=self.data_type,
             ntk_alpha=get_rope_ntk_alpha(),
             device=device,
-            rope_cls=MRope,
         )
+        self.ropes = {"full_attention": rope}
         for layer in self.layers_infer:
-            layer.rope = self.ropes["full_attention"]
+            layer.rope = rope
 
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:

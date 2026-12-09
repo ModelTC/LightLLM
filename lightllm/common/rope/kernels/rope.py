@@ -21,12 +21,7 @@ def _rotate_heads(
     BLOCK_SEQ: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
 ):
-    """Rotates the first ``2 * HALF_DIM`` channels of a [BLOCK_SEQ, BLOCK_HEAD] tile of heads in place.
-
-    ``cos`` / ``sin`` are float32 [BLOCK_SEQ, 1, BLOCK_HALF]; the rotation runs in float32 and is
-    rounded once on store, so the result does not depend on how the compiler contracts the
-    multiply-adds.
-    """
+    # Rotate the first 2 * HALF_DIM channels in float32 and round once on store.
     row_mask = seq_mask[:, None, None] & (head_range[None, :, None] < num_heads)
     rows = X + seq_range[:, None, None] * stride_t + head_range[None, :, None] * stride_h
     if IS_NEOX:
@@ -128,11 +123,7 @@ def _rope_kernel(
     return
 
 
-def launch_config(num_tokens: int, num_heads: int, rotary_dim: int, block_seq: int, block_head: int, num_warps: int):
-    """Grid and launch arguments of a RoPE kernel tiled ``[block_seq tokens, block_head heads]``.
-
-    ``num_heads`` is the larger of the q and k head counts.
-    """
+def _launch_config(num_tokens: int, num_heads: int, rotary_dim: int, block_seq: int, block_head: int, num_warps: int):
     grid = (triton.cdiv(num_heads, block_head), triton.cdiv(num_tokens, block_seq))
     launch = dict(
         BLOCK_HEAD=block_head,
@@ -169,7 +160,7 @@ def rope_fwd(
         tile = (4, 4, 8)
     else:
         tile = (16, 4, 8 if rotary_dim >= 128 else 4)
-    grid, launch = launch_config(num_tokens, num_heads, rotary_dim, *tile)
+    grid, launch = _launch_config(num_tokens, num_heads, rotary_dim, *tile)
     _rope_kernel[grid](
         q,
         k if has_k else q,

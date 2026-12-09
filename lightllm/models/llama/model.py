@@ -8,7 +8,7 @@ from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.common.basemodel import TpPartBaseModel
 from lightllm.common.rope import build_ropes
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.envs_utils import get_env_start_args, get_rope_ntk_alpha
+from lightllm.utils.envs_utils import get_rope_ntk_alpha
 
 logger = init_logger(__name__)
 

@@ -7,7 +7,7 @@ from lightllm.models.llama.layer_infer.pre_layer_infer import LlamaPreLayerInfer
 from lightllm.models.llama.layer_infer.post_layer_infer import LlamaPostLayerInfer
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.mistral.layer_infer.transformer_layer_infer import MistralTransformerLayerInfer
-from lightllm.utils.envs_utils import get_env_start_args, get_rope_ntk_alpha
+from lightllm.utils.envs_utils import get_rope_ntk_alpha
 
 
 if TYPE_CHECKING:

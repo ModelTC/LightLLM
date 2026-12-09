@@ -1,7 +1,6 @@
 from typing import TYPE_CHECKING
-import numpy as np
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
-from lightllm.common.rope import Rope, RopeConfig
+from lightllm.common.rope import Rope
 from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.models.llama.layer_infer.post_layer_infer import LlamaPostLayerInfer
 from lightllm.models.llama.layer_infer.pre_layer_infer import LlamaPreLayerInfer
@@ -39,14 +38,12 @@ class MixtralTpPartModel(TpPartBaseModel):
         return
 
     def _init_rope(self, device: str = "cuda"):
-        rope = Rope.build(
-            RopeConfig.from_hf_config(
-                self.config,
-                head_dim=self.head_dim_,
-                max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
-                ntk_alpha=get_rope_ntk_alpha(),
-            ),
+        rope = Rope.from_hf_config(
+            self.config,
+            head_dim=self.head_dim_,
+            max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
             dtype=self.data_type,
+            ntk_alpha=get_rope_ntk_alpha(),
             device=device,
         )
         self.ropes = {"full_attention": rope}

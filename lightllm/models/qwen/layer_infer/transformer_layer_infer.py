@@ -1,4 +1,3 @@
-import torch
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.models.qwen.layer_weights.transformer_layer_weight import QwenTransformerLayerWeight
 from lightllm.models.qwen.infer_struct import QwenInferStateInfo

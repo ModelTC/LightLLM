@@ -1,13 +1,11 @@
 from typing import TYPE_CHECKING
-import torch
-from typing import final
 from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepseek2TransformerLayerInfer
 from lightllm.models.deepseek2.layer_weights.transformer_layer_weight import Deepseek2TransformerLayerWeight
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.utils.log_utils import init_logger
 from lightllm.common.rope import build_ropes
-from lightllm.utils.envs_utils import enable_env_vars, get_env_start_args, get_rope_ntk_alpha
+from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.common.basemodel.attention import get_mla_decode_att_backend_class, get_mla_prefill_att_backend_class
 

@@ -3,7 +3,6 @@ from lightllm.models.glm4_moe_lite.layer_infer.transformer_layer_infer import Gl
 from lightllm.models.glm4_moe_lite.layer_weights.transformer_layer_weight import Glm4MoeLiteTransformerLayerWeight
 from lightllm.models.glm4_moe_lite.infer_struct import Glm4MoeLiteInferStateInfo
 from lightllm.distributed.communication_op import dist_group_manager
-from lightllm.utils.envs_utils import get_env_start_args
 
 
 class Glm4MoeLiteTpPartModel(Deepseek2TpPartModel):

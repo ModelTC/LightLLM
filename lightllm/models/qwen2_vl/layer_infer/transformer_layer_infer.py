@@ -1,4 +1,3 @@
-import torch
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 
 

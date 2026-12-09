@@ -25,6 +25,19 @@ def test_unknown_type_lists_supported_types():
         build_cos_sin(cfg)
 
 
+def test_longrope_requires_factors():
+    cfg = RopeConfig(
+        head_dim=8,
+        rotary_dim=8,
+        base=10000.0,
+        max_position=16,
+        scaling_type="longrope",
+        scaling_params={"original_max_position_embeddings": 8},
+    )
+    with pytest.raises(ValueError, match="short_factor"):
+        build_cos_sin(cfg)
+
+
 @pytest.mark.parametrize(
     "config, head_dim, rotary_dim",
     [

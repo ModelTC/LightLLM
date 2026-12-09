@@ -8,7 +8,7 @@ from lightllm.models.bloom.layer_infer.post_layer_infer import BloomPostLayerInf
 
 from lightllm.common.build_utils import repair_config
 from lightllm.common.basemodel import TpPartBaseModel
-from lightllm.common.rope import Rope, RopeConfig
+from lightllm.common.rope import Rope
 from lightllm.utils.envs_utils import get_rope_ntk_alpha
 
 
@@ -34,14 +34,12 @@ class Starcoder2TpPartModel(TpPartBaseModel):
         return
 
     def _init_rope(self, device: str = "cuda"):
-        rope = Rope.build(
-            RopeConfig.from_hf_config(
-                self.config,
-                head_dim=self.head_dim_,
-                max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
-                ntk_alpha=get_rope_ntk_alpha(),
-            ),
+        rope = Rope.from_hf_config(
+            self.config,
+            head_dim=self.head_dim_,
+            max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
             dtype=self.data_type,
+            ntk_alpha=get_rope_ntk_alpha(),
             device=device,
         )
         self.ropes = {"full_attention": rope}

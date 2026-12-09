@@ -151,16 +151,21 @@ def _longrope(cfg: RopeConfig) -> Tuple[torch.Tensor, torch.Tensor]:
         scale = trained / original
         attention_factor = 1.0 if scale <= 1.0 else math.sqrt(1 + math.log(scale) / math.log(original))
 
+    raw_short = p.get("short_factor")
+    raw_long = p.get("long_factor")
+    if raw_short is None or (rows > original and raw_long is None):
+        raise ValueError("longrope RoPE requires short_factor and long_factor")
+
     exponents = _exponents(dim, dim)
     cos = torch.empty((rows, dim // 2), dtype=torch.float32)
     sin = torch.empty((rows, dim // 2), dtype=torch.float32)
     head = min(rows, original)
-    short_factor = torch.tensor(p.get("short_factor"), dtype=torch.float32)
+    short_factor = torch.tensor(raw_short, dtype=torch.float32)
     inv_freq = 1.0 / (short_factor * cfg.base ** exponents)
     t_head = torch.arange(0, head, device="cpu", dtype=torch.float32)
     cos[:head], sin[:head] = _cos_sin(t_head, inv_freq, attention_factor)
     if rows > original:
-        long_factor = torch.tensor(p.get("long_factor"), dtype=torch.float32)
+        long_factor = torch.tensor(raw_long, dtype=torch.float32)
         inv_freq = 1.0 / (long_factor * cfg.base ** exponents)
         t_tail = torch.arange(original, rows, device="cpu", dtype=torch.float32)
         cos[head:], sin[head:] = _cos_sin(t_tail, inv_freq, attention_factor)

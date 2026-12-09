@@ -1,4 +1,3 @@
-import torch
 from lightllm.models.qwen3_vl_moe.layer_infer.transformer_layer_infer import Qwen3VLMOETransformerLayerInfer
 from lightllm.utils.log_utils import init_logger
 

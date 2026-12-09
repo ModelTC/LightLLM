@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .rope import _rotate_heads, launch_config
+from .rope import _launch_config, _rotate_heads
 
 
 @triton.jit
@@ -119,7 +119,7 @@ def mrope_fwd(
         tile = (1, 8, 4)
     else:
         tile = (16, 4, 8 if rotary_dim >= 128 else 4)
-    grid, launch = launch_config(num_tokens, num_heads, rotary_dim, *tile)
+    grid, launch = _launch_config(num_tokens, num_heads, rotary_dim, *tile)
     _mrope_kernel[grid](
         q,
         k,
