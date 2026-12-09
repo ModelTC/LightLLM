@@ -823,9 +823,10 @@ class DPChunkedPrefillBackend(ModeBackend):
                             dp_control_group=dist_group_manager.dp_control_group,
                             is_master_in_dp=self.is_master_in_dp,
                         )
+                        barrier_ms = (time.perf_counter() - t_yoco) * 1000.0 if prefill_tl is not None else 0.0
                         if prefill_tl is not None:
-                            prefill_tl.record_phase("dp_barrier_ms", (time.perf_counter() - t_yoco) * 1000.0)
-                        return enc_only
+                            prefill_tl.record_phase("dp_barrier_ms", barrier_ms)
+                        return enc_only, barrier_ms
 
                     yoco_phase_select_fn = _select_yoco_phase
 

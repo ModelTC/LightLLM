@@ -790,6 +790,216 @@ class TestYoCoPhaseBatching(unittest.TestCase):
                         f"{method_name} req_count={req_count} initial_skip={initial_skip} corrupted by overlap handoff",
                     )
 
+    def test_yoco_pack_finals_adaptive_planner_and_oversized_no_empty_batch_stall(self):
+        # Verifier #207 item 1: whole-final packing must never leave an empty batch when
+        # adaptive_planner splits a long-prefix final (512K cached + 8192 remaining -> 5376 tok)
+        # or when batch_max_tokens < chunked_prefill_size.
+        long_prefix_final = _FakeReq(1, input_len=512 * 1024 + 8192, cur_kv_len=512 * 1024, chunk_size=8192)
+
+        class _FakeAdaptivePlanner:
+            max_batch_tokens = 8192
+            step_budget = 8192.0
+
+            def plan_step_chunk(self, *, req_obj, remaining_tokens, remaining_budget, can_alloc_token_num, is_first_in_batch):
+                # Long-prefix quadratic budget caps first-in-batch chunk at 5376 < 8192.
+                toks = min(5376, remaining_tokens, req_obj.get_cur_total_len() - req_obj.cur_kv_len)
+                end = req_obj.cur_kv_len + toks
+                return (end, toks, toks, float(toks)), False
+
+        backend = ModeBackend.__new__(ModeBackend)
+        backend.args = SimpleNamespace(
+            enable_cpu_cache=False,
+            page_size=256,
+            chunked_prefill_size=8192,
+            run_mode="prefill",
+            enable_prefill_decode_mixed=False,
+        )
+        backend.support_overlap = False
+        backend.disable_chunked_prefill = False
+        backend.batch_max_tokens = 8192
+        backend.is_master_in_dp = True
+        backend.host_prefix_l2 = None
+        backend._timer_merge_radix_tree = lambda: None
+        backend._filter_not_ready_reqs = lambda _ids: [long_prefix_final]
+        backend._progressive_publish_ready_reqs = lambda *_a, **_kw: None
+        backend._rematch_unstarted_prefill_reqs = lambda *_a, **_kw: 0.0
+        backend.prefill_queue_strategy = SimpleNamespace(
+            reorder=lambda r, **_kw: list(r),
+            use_adaptive_chunk_budget=True,
+            chunk_planner=_FakeAdaptivePlanner(),
+        )
+        backend._build_inflight_leader_index = lambda _r: None
+        backend._copy_req_token_indexes_to_gpu = lambda *_a, **_kw: None
+
+        fake_ctx = SimpleNamespace(
+            infer_req_ids=[1],
+            get_can_alloc_token_num=lambda: 1_000_000,
+            cache_placement_controller=SimpleNamespace(set_req_cache_way=lambda _r: None),
+            filter_reqs=lambda **_kw: None,
+            pause_reqs=lambda *_a, **_kw: None,
+            recover_paused_reqs=lambda *_a, **_kw: None,
+        )
+
+        with patch.object(base_backend_module, "g_infer_context", fake_ctx):
+            prefill_reqs, _, toks = backend._get_classed_reqs(
+                req_ids=[1],
+                no_decode=True,
+                yoco_phase_select_fn=lambda _r, _d: (False, 0.0),
+                pack_finals_on_decoder=True,
+            )
+        self.assertEqual([r.req_id for r in prefill_reqs], [1])
+        self.assertEqual(toks, 5376)
+        self.assertEqual(long_prefix_final.prefill_chunk_end, 512 * 1024 + 5376)
+
+        # Standard path fallback when batch_max_tokens < chunked_prefill_size:
+        oversized_final = _FakeReq(2, input_len=6144, cur_kv_len=0, chunk_size=8192)
+        backend.batch_max_tokens = 4096
+        backend._filter_not_ready_reqs = lambda _ids: [oversized_final]
+        backend.prefill_queue_strategy = SimpleNamespace(reorder=lambda r, **_kw: list(r))
+        with patch.object(base_backend_module, "g_infer_context", fake_ctx):
+            prefill_reqs2, _, toks2 = backend._get_classed_reqs(
+                req_ids=[2],
+                no_decode=True,
+                yoco_phase_select_fn=lambda _r, _d: (False, 0.0),
+                pack_finals_on_decoder=True,
+            )
+        self.assertEqual([r.req_id for r in prefill_reqs2], [2])
+        self.assertEqual(toks2, 4096)
+
+    def test_yoco_pack_finals_bounds_consecutive_queue_head_bypass(self):
+        # Verifier #207 item 2: under HRRN_MAX_WAIT_S=0 / FCFS (_last_promoted_req_id=None),
+        # continuous short finals may bypass the leading non-final req at most max_bypass (3) times.
+        leading_inter = _FakeReq(100, input_len=65536, cur_kv_len=0)
+        backend = ModeBackend.__new__(ModeBackend)
+        backend.args = SimpleNamespace(
+            enable_cpu_cache=False,
+            page_size=256,
+            chunked_prefill_size=8192,
+            run_mode="prefill",
+            enable_prefill_decode_mixed=False,
+        )
+        backend.support_overlap = False
+        backend.disable_chunked_prefill = False
+        backend.batch_max_tokens = 8192
+        backend.is_master_in_dp = True
+        backend.host_prefix_l2 = None
+        backend._timer_merge_radix_tree = lambda: None
+        backend._progressive_publish_ready_reqs = lambda *_a, **_kw: None
+        backend._rematch_unstarted_prefill_reqs = lambda *_a, **_kw: 0.0
+        backend.prefill_queue_strategy = SimpleNamespace(reorder=lambda r, **_kw: list(r))
+        backend._build_inflight_leader_index = lambda _r: None
+        backend._copy_req_token_indexes_to_gpu = lambda *_a, **_kw: None
+
+        fake_ctx = SimpleNamespace(
+            infer_req_ids=[100, 101, 102],
+            get_can_alloc_token_num=lambda: 1_000_000,
+            cache_placement_controller=SimpleNamespace(set_req_cache_way=lambda _r: None),
+            filter_reqs=lambda **_kw: None,
+            pause_reqs=lambda *_a, **_kw: None,
+            recover_paused_reqs=lambda *_a, **_kw: None,
+        )
+
+        admitted_per_round = []
+        with patch.object(base_backend_module, "g_infer_context", fake_ctx):
+            for step in range(4):
+                fa = _FakeReq(200 + 2 * step, input_len=4096, cur_kv_len=0)
+                fb = _FakeReq(201 + 2 * step, input_len=4096, cur_kv_len=0)
+                backend._filter_not_ready_reqs = lambda _ids, _a=fa, _b=fb: [leading_inter, _a, _b]
+                prefill_reqs, _, _ = backend._get_classed_reqs(
+                    req_ids=[100, fa.req_id, fb.req_id],
+                    no_decode=True,
+                    yoco_phase_select_fn=lambda _r, _d: (False, 0.0),
+                    pack_finals_on_decoder=True,
+                )
+                admitted_per_round.append([r.req_id for r in prefill_reqs])
+
+        # Rounds 0, 1, 2 pack the two 4096-tok finals; round 3 preserves leading_inter (100)!
+        self.assertEqual(admitted_per_round[0], [200, 201])
+        self.assertEqual(admitted_per_round[1], [202, 203])
+        self.assertEqual(admitted_per_round[2], [204, 205])
+        self.assertEqual(admitted_per_round[3], [100])
+
+    def test_yoco_prepare_ms_retains_local_scan_and_subtracts_only_barrier_ms(self):
+        # Verifier #207 item 3: prepare_ms must include local summarize_local_ready_reqs scan time
+        # and subtract ONLY the collective barrier_ms reported by yoco_phase_select_fn.
+        import time
+
+        req = _FakeReq(1, input_len=4096, cur_kv_len=0)
+        recorded_phases = []
+        backend = ModeBackend.__new__(ModeBackend)
+        backend.args = SimpleNamespace(
+            enable_cpu_cache=False,
+            page_size=256,
+            chunked_prefill_size=8192,
+            run_mode="prefill",
+            enable_prefill_decode_mixed=False,
+        )
+        backend.support_overlap = False
+        backend.disable_chunked_prefill = False
+        backend.batch_max_tokens = 8192
+        backend.is_master_in_dp = True
+        backend.host_prefix_l2 = None
+        backend.prefill_timelog = SimpleNamespace(
+            record_phase=lambda name, val: recorded_phases.append((name, val)),
+            record_s1=lambda **_kw: None,
+        )
+        backend._timer_merge_radix_tree = lambda: None
+        backend._filter_not_ready_reqs = lambda _ids: [req]
+        backend._progressive_publish_ready_reqs = lambda *_a, **_kw: None
+        backend._rematch_unstarted_prefill_reqs = lambda *_a, **_kw: 0.0
+        backend.prefill_queue_strategy = SimpleNamespace(reorder=lambda r, **_kw: list(r))
+        backend._build_inflight_leader_index = lambda _r: None
+        backend._copy_req_token_indexes_to_gpu = lambda *_a, **_kw: None
+
+        fake_ctx = SimpleNamespace(
+            infer_req_ids=[1],
+            get_can_alloc_token_num=lambda: 1_000_000,
+            cache_placement_controller=SimpleNamespace(set_req_cache_way=lambda _r: None),
+            filter_reqs=lambda **_kw: None,
+            pause_reqs=lambda *_a, **_kw: None,
+            recover_paused_reqs=lambda *_a, **_kw: None,
+        )
+
+        def fake_vote(_reqs, _defs):
+            time.sleep(0.015)  # 15ms local scan work
+            return False, 2.0  # 2ms collective barrier only
+
+        with patch.object(base_backend_module, "g_infer_context", fake_ctx):
+            backend._get_classed_reqs(req_ids=[1], no_decode=True, yoco_phase_select_fn=fake_vote)
+
+        prep_vals = [val for name, val in recorded_phases if name == "prepare_ms"]
+        self.assertEqual(len(prep_vals), 1)
+        # Must retain the ~15ms local scan (minus only 2ms barrier -> >= 10ms).
+        self.assertGreaterEqual(prep_vals[0], 10.0)
+
+    def test_yoco_empty_decision_reason_distinct_from_no_inter(self):
+        # Verifier #207 item 4: globally empty tick records "empty", final-only records "no_inter".
+        b = YoCoPhaseBatcher(dp_size=8, max_encoder_streak=3, min_encoder_ranks=7)
+        self.assertFalse(
+            b.decide_from_global_stats(
+                global_inter_toks=0,
+                global_final_toks=0,
+                global_inter_ranks=0,
+                global_final_ranks=0,
+                max_final_wait_ms=0.0,
+            )
+        )
+        self.assertEqual(b.last_decision_reason, "empty")
+        self.assertEqual(b.decision_counts.get("empty"), 1)
+        self.assertEqual(b.decision_counts.get("no_inter", 0), 0)
+
+        self.assertFalse(
+            b.decide_from_global_stats(
+                global_inter_toks=0,
+                global_final_toks=4096,
+                global_inter_ranks=0,
+                global_final_ranks=1,
+                max_final_wait_ms=0.0,
+            )
+        )
+        self.assertEqual(b.last_decision_reason, "no_inter")
+        self.assertEqual(b.decision_counts.get("no_inter"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

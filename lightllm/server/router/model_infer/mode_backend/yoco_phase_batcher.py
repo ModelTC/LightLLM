@@ -332,6 +332,9 @@ class YoCoPhaseBatcher:
         global_combined_toks: Optional[int] = None,
     ) -> bool:
         """Deterministic work-weighted + TTFT-slack decision (identical across all EP/DP ranks)."""
+        if global_inter_ranks <= 0 and global_final_ranks <= 0:
+            self.encoder_streak = 0
+            return self._record_decision("empty", False)
         if global_inter_ranks <= 0 or global_inter_toks <= 0:
             self.encoder_streak = 0
             return self._record_decision("no_inter", False)

@@ -1908,6 +1908,7 @@ class ModeBackend:
             if yoco_phase_select_fn is not None:
                 # Empty DP/CP replicas must still participate in the single lockstep phase vote.
                 yoco_phase_select_fn([], frozenset())
+            self._yoco_packed_decoder_bypass_streak = 0
             self._assert_cp_batch_lockstep([], 0)
             return [], [], 0
 
@@ -1964,19 +1965,27 @@ class ModeBackend:
                         if wait_ms > coalesce_wait_ms_max:
                             coalesce_wait_ms_max = wait_ms
 
-        yoco_vote_ms = 0.0
+        yoco_barrier_ms = 0.0
         if yoco_phase_select_fn is not None:
-            t_yoco0 = time.perf_counter() if tl is not None else 0.0
-            encoder_only_prefill = bool(yoco_phase_select_fn(ready_reqs, deferred_req_ids))
-            if tl is not None:
-                yoco_vote_ms = (time.perf_counter() - t_yoco0) * 1000.0
+            yoco_res = yoco_phase_select_fn(ready_reqs, deferred_req_ids)
+            if isinstance(yoco_res, tuple):
+                encoder_only_prefill = bool(yoco_res[0])
+                yoco_barrier_ms = float(yoco_res[1])
+            else:
+                encoder_only_prefill = bool(yoco_res)
 
         packed_final_ids: set[int] = set()
         if pack_finals_on_decoder and not encoder_only_prefill and no_decode and not self.disable_chunked_prefill:
             promoted_req_id = getattr(self.prefill_queue_strategy, "_last_promoted_req_id", None)
+            max_bypass = max(
+                1,
+                int(getattr(getattr(self, "yoco_phase_batcher", None), "max_packed_decoder_bypass", 3) or 3),
+            )
+            bypass_streak = int(getattr(self, "_yoco_packed_decoder_bypass_streak", 0) or 0)
             leading_reqs = []
             packed_final_reqs = []
             trailing_reqs = []
+            first_normal_non_final = None
             for req_obj in ready_reqs:
                 if (
                     req_obj.filter_mark
@@ -2001,9 +2010,26 @@ class ModeBackend:
                     packed_final_reqs.append(req_obj)
                     packed_final_ids.add(req_obj.req_id)
                 else:
+                    if first_normal_non_final is None and req_obj.req_id not in deferred_req_ids:
+                        first_normal_non_final = req_obj
                     trailing_reqs.append(req_obj)
             if packed_final_reqs:
+                if first_normal_non_final is not None:
+                    # Bound consecutive packed-final bypasses of the leading non-final req
+                    # so queue head still advances even when HRRN_MAX_WAIT_S=0 or FCFS is used.
+                    if bypass_streak >= max_bypass:
+                        trailing_reqs.remove(first_normal_non_final)
+                        leading_reqs.append(first_normal_non_final)
+                        self._yoco_packed_decoder_bypass_streak = 0
+                    else:
+                        self._yoco_packed_decoder_bypass_streak = bypass_streak + 1
+                else:
+                    self._yoco_packed_decoder_bypass_streak = 0
                 ready_reqs = leading_reqs + packed_final_reqs + trailing_reqs
+            else:
+                self._yoco_packed_decoder_bypass_streak = 0
+        else:
+            self._yoco_packed_decoder_bypass_streak = 0
 
         wait_pause_reqs = []
         paused_reqs = []
@@ -2017,6 +2043,7 @@ class ModeBackend:
         pause_max_req_num = 2
         wait_pause_count = 0
         prefill_tokens = 0
+        skipped_packed_finals: List[InferReq] = []
         partial_first_chunk_scheduled = False
         partial_cont_chunk_scheduled = False
         raw_cont_min = os.getenv("LIGHTLLM_PREFILL_CONT_PARTIAL_MIN_TOKENS")
@@ -2128,6 +2155,7 @@ class ModeBackend:
                             and chunk_end is not None
                             and chunk_end < req_obj.get_cur_total_len()
                         ):
+                            skipped_packed_finals.append(req_obj)
                             continue
                         req_obj.alloc_kv_mem(alloc_token_num)
                         if chunk_end is not None:
@@ -2157,6 +2185,7 @@ class ModeBackend:
                     if req_obj.req_id in packed_final_ids:
                         # Packed Decoder pass admits whole finals only so a final chunk is not
                         # partially split into an intermediate chunk; keep scanning for smaller finals.
+                        skipped_packed_finals.append(req_obj)
                         continue
                     can_partial_first = (
                         no_decode
@@ -2194,6 +2223,58 @@ class ModeBackend:
                     can_alloc_token_num -= alloc_token_num
                     # 已经选进本轮 prefill，后面一定会执行。最后一段在这里上报。
                     self._report_prefill_first_last_chunk(req_obj=req_obj)
+                elif wait_pause_count < pause_max_req_num:
+                    req_obj.wait_pause = True
+                    wait_pause_count += 1
+
+        # Empty-batch stall guard: if whole-final packing skipped every candidate (e.g., adaptive_planner
+        # splitting a long-prefix final or batch_max_tokens < chunked_prefill_size) and nothing else was
+        # admitted, fall back to admitting the first skipped final chunk so progress is guaranteed.
+        if len(prefill_reqs) == 0 and skipped_packed_finals:
+            for req_obj in skipped_packed_finals:
+                if getattr(req_obj, "prefill_chunk_end", None) is not None:
+                    req_obj.prefill_chunk_end = None
+                if adaptive_planner is not None:
+                    remaining = effective_batch_max_tokens - prefill_tokens
+                    if remaining <= 0:
+                        break
+                    plan, kv_exhausted = adaptive_planner.plan_step_chunk(
+                        req_obj=req_obj,
+                        remaining_tokens=remaining,
+                        remaining_budget=remaining_compute_budget,
+                        can_alloc_token_num=can_alloc_token_num,
+                        is_first_in_batch=True,
+                    )
+                    if plan is not None:
+                        chunk_end, token_num, alloc_token_num, step_cost = plan
+                        req_obj.alloc_kv_mem(alloc_token_num)
+                        if chunk_end is not None:
+                            req_obj.prefill_chunk_end = chunk_end
+                        prefill_tokens += token_num
+                        remaining_compute_budget = max(0.0, remaining_compute_budget - step_cost)
+                        req_obj._prefill_started = True
+                        prefill_reqs.append(req_obj)
+                        can_alloc_token_num -= alloc_token_num
+                        self._report_prefill_first_last_chunk(req_obj=req_obj)
+                        break
+                    if kv_exhausted and wait_pause_count < pause_max_req_num:
+                        req_obj.wait_pause = True
+                        wait_pause_count += 1
+                    continue
+                remaining = self.batch_max_tokens - prefill_tokens
+                if remaining <= 0:
+                    break
+                fitted = req_obj.fit_prefill_chunk(remaining, can_alloc_token_num)
+                if fitted is not None:
+                    chunk_end, token_num, alloc_token_num = fitted
+                    req_obj.alloc_kv_mem(alloc_token_num)
+                    req_obj.prefill_chunk_end = chunk_end
+                    prefill_tokens += token_num
+                    req_obj._prefill_started = True
+                    prefill_reqs.append(req_obj)
+                    can_alloc_token_num -= alloc_token_num
+                    self._report_prefill_first_last_chunk(req_obj=req_obj)
+                    break
                 elif wait_pause_count < pause_max_req_num:
                     req_obj.wait_pause = True
                     wait_pause_count += 1
@@ -2252,7 +2333,7 @@ class ModeBackend:
 
         self._copy_req_token_indexes_to_gpu(prefill_reqs + decode_reqs)
         if tl is not None:
-            prep_ms = max(0.0, (time.perf_counter() - t_prep0) * 1000.0 - rematch_ms - yoco_vote_ms)
+            prep_ms = max(0.0, (time.perf_counter() - t_prep0) * 1000.0 - rematch_ms - yoco_barrier_ms)
             tl.record_phase("prepare_ms", prep_ms)
             if coalesce_deferred > 0:
                 tl.record_s1(
