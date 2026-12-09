@@ -3,7 +3,6 @@ import torch
 from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.models.qwen3_dflash.layer_infer.transformer_layer_infer import Qwen3DFlashTransformerLayerInfer
 from lightllm.models.qwen3_dflash2.triton_kernel import grouped_dynamic_conv
 
@@ -38,10 +37,10 @@ class Qwen3DFlash2TransformerLayerInfer(Qwen3DFlashTransformerLayerInfer):
         )
         return LayerAttentionConfig(prefill=None, decode=decode)
 
-    def _gqa_attention(self, phase: str, q: torch.Tensor, infer_state: InferStateInfo, layer_weight) -> torch.Tensor:
+    def _token_attention_kernel(self, q, infer_state, layer_weight, out=None):
         backend = infer_state.attention_backend_manager.get_backend(
             model_role=infer_state.att_state_role,
-            phase=phase,
+            phase="decode",
             logical_layer_id=self.layer_num_,
             microbatch_index=infer_state.microbatch_index,
         )
@@ -71,10 +70,6 @@ class Qwen3DFlash2TransformerLayerInfer(Qwen3DFlashTransformerLayerInfer):
             out=self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device),
             alloc_func=self.alloc_tensor,
         )
-        return output.view(q.shape)
-
-    def _token_attention_kernel(self, q, infer_state, layer_weight, out=None):
-        output = super()._token_attention_kernel(q, infer_state, layer_weight)
         return output.view(-1, self.tp_q_head_num_ * self.head_dim_)
 
     def _post_cache_kv(self, cache_kv, infer_state, layer_weight):
