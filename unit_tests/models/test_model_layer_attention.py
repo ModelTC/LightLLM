@@ -336,7 +336,7 @@ def test_deepseek2_layers_attend_over_expanded_keys_in_prefill_and_the_latent_ca
 
 @pytest.mark.parametrize("kv_type, kv_cache_format", [("None", "bf16"), ("fp8kv_dsa", "fp8_ds_mla")])
 def test_deepseek_v32_layers_attend_to_the_indexer_selection(runtime_start_args, kv_type, kv_cache_format):
-    from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
+    from lightllm.common.attention.backends.sparse_mla.rope import RopeSparseMLAAttConfig
     from lightllm.models.deepseek3_2.layer_infer.transformer_layer_infer import (
         Deepseek3_2TransformerLayerInfer,
     )
@@ -349,7 +349,7 @@ def test_deepseek_v32_layers_attend_to_the_indexer_selection(runtime_start_args,
     model = make_model(None, backend="flashmla_sparse")
     model.args.llm_kv_type = kv_type
     bind_layers(model, layer)
-    expected = SparseMLAAttConfig(
+    expected = RopeSparseMLAAttConfig(
         num_heads=64,
         kv_lora_rank=512,
         qk_rope_head_dim=64,

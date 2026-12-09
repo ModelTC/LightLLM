@@ -7,8 +7,8 @@ import pytest
 import torch
 
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-from lightllm.common.attention.backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
+from lightllm.common.attention.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+from lightllm.common.attention.backends.sparse_mla.nope.fa3_decode import FA3SparseMLADecodeBackend
 from lightllm.common.attention.backends.cx_swa import CxSWAAttConfig
 from lightllm.common.attention.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
@@ -40,16 +40,14 @@ def test_cx_swa_allocates_separate_metadata_only_for_capture(monkeypatch):
             assert state.capture_sched_meta is None
 
 
-def fa3_decode(kpool, causal=True):
-    config = SparseMLAAttConfig(
+def fa3_decode(kpool):
+    config = NopeSparseMLAAttConfig(
         num_heads=16,
         kv_lora_rank=512,
-        qk_rope_head_dim=64,
         softmax_scale=0.1,
         dtype=torch.bfloat16,
         topk=TOPK,
         kpool=kpool,
-        causal=causal,
     )
     # The reused slot map is max_decode_rows * max_seq_len. The length cases below exceed the default 8 * 512.
     return FA3SparseMLADecodeBackend(
@@ -99,6 +97,6 @@ def assert_att_state(att_metadata, lengths, kpool):
 @pytest.mark.parametrize("kpool", [1, 4])
 def test_fa3_sparse_decode_lengths_follow_the_indexer_selection(kpool):
     lengths = [1, 3, 5, 2047, 2048, 2049, 2051, 2052, 9000]
-    att_metadata = fa3_decode(kpool, causal=kpool == 1).create_att_metadata(make_batch(lengths))
+    att_metadata = fa3_decode(kpool).create_att_metadata(make_batch(lengths))
     assert_att_state(att_metadata, lengths, kpool)
     assert att_metadata.max_q_seq_len == 1

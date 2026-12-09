@@ -10,7 +10,18 @@ class Glm5NextMTPTransformerLayerInfer(Glm5NextTransformerLayerInfer):
         hidden, _, kv = self._project_sparse_qkv_a(normed, infer_state, layer_weight)
         infer_state.mtp_draft_input_hiddens = None
         self._post_cache_kv(self._normalize_sparse_kv(kv, layer_weight), infer_state, layer_weight)
-        self.indexer.write_k_pools(hidden, infer_state, infer_state.nsa_metadata, layer_weight)
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase="prefill",
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
+        self.indexer.write_k_pools(
+            hidden_states=hidden,
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+            nsa_metadata=infer_state.att_metadata[backend.att_config].query_rows,
+        )
         # BaseModel pads empty ranks to at least one row. An empty result marks
         # the discarded draft output for our post layer without retaining hiddens.
         return input_embeddings.new_empty((0, self.embed_dim_))

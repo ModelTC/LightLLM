@@ -12,8 +12,8 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
-from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_bytes
+from . import NopeSparseMLAAttConfig, NopeSparseMLAPrefillAttInputs
+from .utils import PrefillQueryRows, build_prefill_query_rows
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -33,10 +33,12 @@ class FA3SparseMLAPrefillMetadata:
     b1_cu_kv_seq_len: torch.Tensor
     # query 的 int32 累积起点，形状 [batch + 1]。
     b1_cu_q_seq_len: torch.Tensor
+    # 每个 query 行的可见长度、请求槽和 ragged key 起点。indexer 与本 kernel 共用。
+    query_rows: PrefillQueryRows
 
 
 class FA3SparseMLAPrefillBackend(
-    PrefillAttentionBackend[SparseMLAAttConfig, FA3SparseMLAPrefillMetadata, SparseMLAPrefillAttInputs]
+    PrefillAttentionBackend[NopeSparseMLAAttConfig, FA3SparseMLAPrefillMetadata, NopeSparseMLAPrefillAttInputs]
 ):
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLAPrefillMetadata:
@@ -46,6 +48,7 @@ class FA3SparseMLAPrefillBackend(
             total_token_num=infer_state.total_token_num,
             b1_cu_kv_seq_len=infer_state.b1_cu_kv_seq_len,
             b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len,
+            query_rows=build_prefill_query_rows(infer_state),
         )
 
     @torch.no_grad()
@@ -53,7 +56,7 @@ class FA3SparseMLAPrefillBackend(
         self,
         infer_state: InferStateInfo,
         att_metadata: FA3SparseMLAPrefillMetadata,
-        att_inputs: SparseMLAPrefillAttInputs,
+        att_inputs: NopeSparseMLAPrefillAttInputs,
         *,
         out: torch.Tensor,
         alloc_func=torch.empty,
@@ -76,7 +79,8 @@ class FA3SparseMLAPrefillBackend(
             att_inputs.current_kv,
             att_inputs.topk_token_positions,
         )
-        assert current_kv is not None and topk_token_positions is not None and att_inputs.q_kv_start_loc is not None
+        q_kv_start_loc = att_metadata.query_rows.q_kv_start_loc
+        assert current_kv is not None and topk_token_positions is not None and q_kv_start_loc is not None
         buffers = att_inputs.fp8_workspace
         assert buffers is not None, "FA3 sparse MLA prefill requires the reserved FP8 workspace"
         q_token_num, q_head_num, _ = q.shape
@@ -132,7 +136,7 @@ class FA3SparseMLAPrefillBackend(
                 chunk_kv = current_kv[chunk_start : chunk_start + chunk_token_num].view(-1, 1, 1, 512)
             _compact_topk_indices_kernel[(q_token_num,)](
                 topk_token_positions,
-                att_inputs.q_kv_start_loc,
+                q_kv_start_loc,
                 chunk_topk_indices,
                 chunk_cache_seqlens,
                 chunk_start,
@@ -183,14 +187,16 @@ class FA3SparseMLAPrefillBackend(
     # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(
-        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
+        cls, role: str, att_config: NopeSparseMLAAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        if att_config.kv_cache_format != "fp8_group64_e8m0" or att_config.qk_rope_head_dim != 0:
-            raise NotImplementedError("FA3 sparse MLA prefill supports only the NoPE fp8_group64_e8m0 cache")
+        if att_config.kv_cache_format != "fp8_group64_e8m0":
+            raise NotImplementedError("FA3 NoPE sparse prefill supports only the fp8_group64_e8m0 cache")
 
     # --- 机器检查 ---
     @classmethod
-    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
+    def check_runtime_available(
+        cls, role: str, att_config: NopeSparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         """用这份 AttConfig 跑一个没有缓存前缀的请求，走 FA3 稀疏 MLA prefill。"""
         tokens, heads, rank = 2, att_config.num_heads, att_config.kv_lora_rank
         topk = att_config.topk or 4
@@ -209,14 +215,18 @@ class FA3SparseMLAPrefillBackend(
                 total_token_num=tokens,
                 b1_cu_kv_seq_len=torch.tensor(data=[0, tokens], dtype=torch.int32, device="cuda"),
                 b1_cu_q_seq_len=torch.tensor(data=[0, tokens], dtype=torch.int32, device="cuda"),
+                query_rows=PrefillQueryRows(
+                    q_kv_seq_len=torch.full((tokens,), tokens, dtype=torch.int32, device="cuda"),
+                    q_req_idx=torch.zeros(tokens, dtype=torch.int32, device="cuda"),
+                    q_kv_start_loc=torch.zeros(tokens, dtype=torch.int32, device="cuda"),
+                ),
             ),
-            SparseMLAPrefillAttInputs(
+            NopeSparseMLAPrefillAttInputs(
                 q=q,
                 kv_cache=current_kv,
                 topk_cache_indices=positions,
                 topk_token_positions=positions,
                 current_kv=current_kv,
-                q_kv_start_loc=torch.zeros(tokens, dtype=torch.int32, device="cuda"),
                 fp8_workspace={
                     "gathered_kv": torch.empty(tokens, 1, rank, dtype=att_config.dtype, device="cuda"),
                     "chunk_topk_indices": torch.empty(tokens, topk, dtype=torch.int32, device="cuda"),

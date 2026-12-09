@@ -14,8 +14,8 @@ from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
 from lightllm.common.attention.backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
 from lightllm.common.attention.backends.mla import MLAPrefillAttConfig
 from lightllm.common.attention.backends.mla.triton_prefill import TritonMLAPrefillBackend
-from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-from lightllm.common.attention.backends.sparse_mla.fa3_prefill import FA3SparseMLAPrefillBackend
+from lightllm.common.attention.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import FA3SparseMLAPrefillBackend
 from unit_tests.common.attention.build_info import build_info
 
 
@@ -98,7 +98,7 @@ def test_infer_state_without_attention_builds_no_att_metadata():
         ),
         (
             FA3SparseMLAPrefillBackend,
-            SparseMLAAttConfig(8, 512, 0, 0.125, torch.bfloat16, kv_cache_format="fp8_group64_e8m0"),
+            NopeSparseMLAAttConfig(8, 512, 0.125, torch.bfloat16, kv_cache_format="fp8_group64_e8m0"),
             "b_req_idx",
         ),
     ],
@@ -107,8 +107,17 @@ def test_prefill_backend_state_outlives_step(no_cycle_gc, backend_cls, config, f
     owner = InferStateInfo()
     owner.is_prefill = True
     owner.req_manager = SimpleNamespace(req_to_token_indexs=None)
-    tensor = torch.arange(4)
+    tensor = torch.arange(4, device="cuda" if torch.cuda.is_available() else "cpu")
     setattr(owner, field, tensor)
+    device = tensor.device
+    if field != "position_ids":
+        owner.position_ids = torch.arange(4, device=device)
+    if field != "b_seq_len":
+        owner.b_seq_len = torch.tensor([4], device=device)
+    if field != "b1_cu_q_seq_len":
+        owner.b1_cu_q_seq_len = torch.tensor([0, 4], device=device)
+    if field != "b1_cu_kv_seq_len":
+        owner.b1_cu_kv_seq_len = torch.tensor([0, 4], device=device)
     backend = backend_cls(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
     runtime = _runtime({"prefill": {0: {backend.att_config: backend}}})
     owner.att_metadata = runtime.create_att_metadata_by_group(owner)

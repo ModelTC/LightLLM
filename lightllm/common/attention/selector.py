@@ -42,11 +42,15 @@ from .backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
 from .backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
 from .backends.mla.triton_decode import TritonMLADecodeBackend
 from .backends.mla.triton_prefill import TritonMLAPrefillBackend
-from .backends.sparse_mla import SparseMLAAttConfig
-from .backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
-from .backends.sparse_mla.fa3_prefill import FA3SparseMLAPrefillBackend
-from .backends.sparse_mla.flashmla_prefill import FlashMLASparsePrefillBackend
-from .backends.sparse_mla.flashmla_decode import FP8SparseMLADecodeBackend
+from .backends.sparse_mla.nope import NopeSparseMLAAttConfig
+from .backends.sparse_mla.nope.fa3_decode import FA3SparseMLADecodeBackend as NopeFA3SparseDecodeBackend
+from .backends.sparse_mla.nope.fa3_prefill import FA3SparseMLAPrefillBackend as NopeFA3SparsePrefillBackend
+from .backends.sparse_mla.nope.flashmla_decode import FP8SparseMLADecodeBackend as NopeFP8SparseDecodeBackend
+from .backends.sparse_mla.nope.flashmla_prefill import FlashMLASparsePrefillBackend as NopeFlashMLASparsePrefillBackend
+from .backends.sparse_mla.rope import RopeSparseMLAAttConfig
+from .backends.sparse_mla.rope.fa3_decode import FA3SparseMLADecodeBackend as RopeFA3SparseDecodeBackend
+from .backends.sparse_mla.rope.flashmla_decode import FP8SparseMLADecodeBackend as RopeFP8SparseDecodeBackend
+from .backends.sparse_mla.rope.flashmla_prefill import FlashMLASparsePrefillBackend as RopeFlashMLASparsePrefillBackend
 from .backends.cx_swa import CxSWAAttConfig
 from .backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
 from .backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
@@ -162,22 +166,37 @@ _REGISTRY: dict[type, Family] = {
         decode_auto_priority=("flashinfer", "fa3", "triton"),
         mtp_decode_auto_priority=("fa3", "flashinfer", "triton"),
     ),
-    SparseMLAAttConfig: Family(
+    RopeSparseMLAAttConfig: Family(
         "sparse_mla",
         {
             "prefill": {
-                "flashmla": (FlashMLASparsePrefillBackend,),
-                "fa3": (FA3SparseMLAPrefillBackend,),
-                "flashmla_sparse": (FlashMLASparsePrefillBackend, FA3SparseMLAPrefillBackend),
+                "flashmla": (RopeFlashMLASparsePrefillBackend,),
+                "flashmla_sparse": (RopeFlashMLASparsePrefillBackend,),
             },
             "decode": {
-                "flashmla": (FP8SparseMLADecodeBackend,),
-                "fa3": (FA3SparseMLADecodeBackend,),
-                "flashmla_sparse": (FA3SparseMLADecodeBackend, FP8SparseMLADecodeBackend),
+                "flashmla": (RopeFP8SparseDecodeBackend,),
+                "fa3": (RopeFA3SparseDecodeBackend,),
+                "flashmla_sparse": (RopeFA3SparseDecodeBackend, RopeFP8SparseDecodeBackend),
             },
         },
-        # origin/main 只选 flashmla_sparse，所以这个名字排在最前。后面补上其余登记名。
-        # flashmla 和 fa3 各挂一个类；显式点名时只构造自己的那一个类。
+        # origin/main 只选 flashmla_sparse，所以这个名字排在最前。
+        prefill_auto_priority=("flashmla_sparse", "flashmla"),
+        decode_auto_priority=("flashmla_sparse", "fa3", "flashmla"),
+    ),
+    NopeSparseMLAAttConfig: Family(
+        "sparse_mla",
+        {
+            "prefill": {
+                "flashmla": (NopeFlashMLASparsePrefillBackend,),
+                "fa3": (NopeFA3SparsePrefillBackend,),
+                "flashmla_sparse": (NopeFlashMLASparsePrefillBackend, NopeFA3SparsePrefillBackend),
+            },
+            "decode": {
+                "flashmla": (NopeFP8SparseDecodeBackend,),
+                "fa3": (NopeFA3SparseDecodeBackend,),
+                "flashmla_sparse": (NopeFA3SparseDecodeBackend, NopeFP8SparseDecodeBackend),
+            },
+        },
         prefill_auto_priority=("flashmla_sparse", "flashmla", "fa3"),
         decode_auto_priority=("flashmla_sparse", "fa3", "flashmla"),
     ),

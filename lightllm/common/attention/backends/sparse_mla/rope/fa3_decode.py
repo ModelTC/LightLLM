@@ -12,7 +12,7 @@ from lightllm.common.attention.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
+from . import RopeSparseMLAAttConfig, RopeSparseMLADecodeAttInputs
 from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_bytes
 
 if TYPE_CHECKING:
@@ -42,7 +42,7 @@ class FA3SparseMLADecodeMetadata:
 
 
 class FA3SparseMLADecodeBackend(
-    DecodeAttentionBackend[SparseMLAAttConfig, FA3SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
+    DecodeAttentionBackend[RopeSparseMLAAttConfig, FA3SparseMLADecodeMetadata, RopeSparseMLADecodeAttInputs]
 ):
     """AttConfig.causal 是 kernel 的 mask 模式。一行 decode 不受它影响。"""
 
@@ -51,7 +51,7 @@ class FA3SparseMLADecodeBackend(
         self,
         role: str,
         microbatch_index: int,
-        att_config: SparseMLAAttConfig,
+        att_config: RopeSparseMLAAttConfig,
         build_info: AttentionBuildInfo,
     ) -> None:
         super().__init__(
@@ -70,17 +70,15 @@ class FA3SparseMLADecodeBackend(
 
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FA3SparseMLADecodeMetadata:
-        """按 kpool 打分的 indexer 会在 top-k 宽度内选整池，再加上最新的不满一池。"""
-        lengths, topk, kpool = (
-            infer_state.b_seq_len,
+        """每个请求读到的槽数不超过 top-k，也不超过已经写入的长度。"""
+        lengths = infer_state.b_seq_len
+        topk = torch.full(
+            (infer_state.batch_size,),
             self.att_config.topk,
-            self.att_config.kpool,
+            dtype=lengths.dtype,
+            device=lengths.device,
         )
-        topk = torch.full((infer_state.batch_size,), topk, dtype=lengths.dtype, device=lengths.device)
-        if kpool == 1:
-            cache_seqlens = torch.minimum(topk, lengths)
-        else:
-            cache_seqlens = torch.minimum(lengths // kpool * kpool, topk) + lengths % kpool
+        cache_seqlens = torch.minimum(topk, lengths)
         padded = torch.zeros(infer_state.batch_size + 1, dtype=torch.int32, device=lengths.device)
         padded[1:].copy_(cache_seqlens, non_blocking=True)
         cu_seqlens_k = padded.cumsum(dim=0, dtype=torch.int32)
@@ -100,7 +98,7 @@ class FA3SparseMLADecodeBackend(
         self,
         infer_state: InferStateInfo,
         att_metadata: FA3SparseMLADecodeMetadata,
-        att_inputs: SparseMLADecodeAttInputs,
+        att_inputs: RopeSparseMLADecodeAttInputs,
         *,
         out: torch.Tensor,
         alloc_func=torch.empty,
@@ -110,12 +108,12 @@ class FA3SparseMLADecodeBackend(
 
         config, q_nope = self.att_config, att_inputs.q_nope
         assert q_nope.shape[1] == config.num_heads, "q does not match the att_config"
-        kv, rank, rope = (
-            att_inputs.kv_cache,
-            config.kv_lora_rank,
-            config.qk_rope_head_dim,
-        )
-        selected = dict(
+        kv, rank, rope = att_inputs.kv_cache, config.kv_lora_rank, config.qk_rope_head_dim
+        flash_attn_with_kvcache(
+            q=att_inputs.q_rope,
+            k_cache=kv[:, :, rank:].view(-1, 1, 1, rope),
+            v_cache=kv[:, :, :rank].view(-1, 1, 1, rank),
+            qv=q_nope,
             page_table=att_inputs.topk_cache_indices,
             cache_seqlens=att_metadata.nsa_cache_seqlens,
             cu_seqlens_q=att_metadata.b1_cu_q_seq_len,
@@ -125,30 +123,12 @@ class FA3SparseMLADecodeBackend(
             causal=config.causal,
             out=out,
         )
-        if rope == 0:
-            # NoPE：only_qv 只用 latent query 和 cache。
-            flash_attn_with_kvcache(
-                q=None,
-                qv=q_nope,
-                k_cache=None,
-                v_cache=kv.view(-1, 1, 1, rank),
-                only_qv=True,
-                **selected,
-            )
-        else:
-            flash_attn_with_kvcache(
-                q=att_inputs.q_rope,
-                k_cache=kv[:, :, rank:].view(-1, 1, 1, rope),
-                v_cache=kv[:, :, :rank].view(-1, 1, 1, rank),
-                qv=q_nope,
-                **selected,
-            )
         return out
 
     # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(
-        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
+        cls, role: str, att_config: RopeSparseMLAAttConfig, build_info: AttentionBuildInfo
     ) -> None:
         if att_config.kv_cache_format != "bf16":
             raise NotImplementedError("FA3 sparse MLA decode supports only the bf16 cache")
@@ -157,7 +137,9 @@ class FA3SparseMLADecodeBackend(
 
     # --- 机器检查 ---
     @classmethod
-    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
+    def check_runtime_available(
+        cls, role: str, att_config: RopeSparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         """用这份 AttConfig 跑一行 query 的 FA3 稀疏 MLA decode。"""
         from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
@@ -180,23 +162,13 @@ class FA3SparseMLADecodeBackend(
             causal=att_config.causal,
             out=torch.empty_like(q_nope),
         )
-        if rope == 0:
-            flash_attn_with_kvcache(
-                q=None,
-                qv=q_nope,
-                k_cache=None,
-                v_cache=kv.view(-1, 1, 1, rank),
-                only_qv=True,
-                **selected,
-            )
-        else:
-            flash_attn_with_kvcache(
-                q=torch.randn(1, heads, rope, dtype=att_config.dtype, device="cuda"),
-                k_cache=kv[:, :, rank:].view(-1, 1, 1, rope),
-                v_cache=kv[:, :, :rank].view(-1, 1, 1, rank),
-                qv=q_nope,
-                **selected,
-            )
+        flash_attn_with_kvcache(
+            q=torch.randn(1, heads, rope, dtype=att_config.dtype, device="cuda"),
+            k_cache=kv[:, :, rank:].view(-1, 1, 1, rope),
+            v_cache=kv[:, :, :rank].view(-1, 1, 1, rank),
+            qv=q_nope,
+            **selected,
+        )
         torch.cuda.synchronize()
         if not torch.isfinite(selected["out"]).all():
             raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")

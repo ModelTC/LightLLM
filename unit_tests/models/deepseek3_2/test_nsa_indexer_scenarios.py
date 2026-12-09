@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.sparse_mla.dsv32_indexer import (
+from lightllm.common.attention.backends.sparse_mla.rope.dsv32_indexer import (
     build_dsv32_indexer_tensors,
     dsv32_ragged_reused_bytes,
 )
@@ -427,10 +427,10 @@ def test_shorter_replay_rewrites_the_graph_buffer_prefix():
 
 def test_fa3_decode_metadata_keeps_topk_seqlens_apart_from_indexer_lengths():
     from lightllm.common.attention.backend import AttentionBuildInfo
-    from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.rope import RopeSparseMLAAttConfig
+    from lightllm.common.attention.backends.sparse_mla.rope.fa3_decode import FA3SparseMLADecodeBackend
 
-    config = SparseMLAAttConfig(
+    config = RopeSparseMLAAttConfig(
         num_heads=8,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
@@ -478,10 +478,10 @@ def test_fa3_decode_metadata_keeps_topk_seqlens_apart_from_indexer_lengths():
 
 def test_flashmla_prefill_metadata_carries_ks_ke():
     from lightllm.common.attention.backend import AttentionBuildInfo
-    from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.flashmla_prefill import FlashMLASparsePrefillBackend
+    from lightllm.common.attention.backends.sparse_mla.rope import RopeSparseMLAAttConfig
+    from lightllm.common.attention.backends.sparse_mla.rope.flashmla_prefill import FlashMLASparsePrefillBackend
 
-    config = SparseMLAAttConfig(
+    config = RopeSparseMLAAttConfig(
         num_heads=8,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
@@ -530,7 +530,7 @@ def test_flashmla_prefill_metadata_carries_ks_ke():
 
 
 def test_cuda_graph_replay_copies_ks_into_the_captured_metadata():
-    from lightllm.common.attention.backends.sparse_mla.fa3_decode import FA3SparseMLADecodeMetadata
+    from lightllm.common.attention.backends.sparse_mla.rope.fa3_decode import FA3SparseMLADecodeMetadata
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
     case = dict(
@@ -592,11 +592,11 @@ def test_cuda_graph_replay_copies_ks_into_the_captured_metadata():
 
 def test_fp8_decode_metadata_carries_indexer_fields():
     from lightllm.common.attention.backend import AttentionBuildInfo
-    from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.flashmla_decode import FP8SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.rope import RopeSparseMLAAttConfig
+    from lightllm.common.attention.backends.sparse_mla.rope.flashmla_decode import FP8SparseMLADecodeBackend
     from lightllm.common.basemodel.infer_struct import GraphMode
 
-    config = SparseMLAAttConfig(
+    config = RopeSparseMLAAttConfig(
         num_heads=8,
         kv_lora_rank=512,
         qk_rope_head_dim=64,

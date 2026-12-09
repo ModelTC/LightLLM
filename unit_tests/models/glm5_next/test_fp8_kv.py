@@ -8,17 +8,16 @@ import triton
 
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.attention.manager import AttentionBackendManager
-from lightllm.common.attention.backends.sparse_mla.flashmla_decode import (
+from lightllm.common.attention.backends.sparse_mla.nope.flashmla_decode import (
     FP8SparseMLADecodeBackend,
     FP8SparseMLADecodeMetadata,
 )
-from lightllm.common.attention.backends.sparse_mla import (
-    SparseMLADecodeAttInputs,
-    SparseMLAAttConfig,
-    SparseMLAPrefillAttInputs,
+from lightllm.common.attention.backends.sparse_mla.nope import (
+    NopeSparseMLADecodeAttInputs,
+    NopeSparseMLAAttConfig,
+    NopeSparseMLAPrefillAttInputs,
 )
-from lightllm.common.attention.backends.sparse_mla.fa3_prefill import FA3SparseMLAPrefillBackend
-from lightllm.models.glm5_next.infer_struct import build_glm5_nsa_metadata
+from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import FA3SparseMLAPrefillBackend
 from lightllm.common.attention.kernels.sparse_mla.fp8_group64_decode import (
     can_use_fp8_sparse_direct_decode,
     fp8_sparse_direct_decode,
@@ -55,16 +54,14 @@ def _make_infer_state(**attributes):
 
 def _att_config(q, softmax_scale):
     """A GLM-5 sparse layer's attention config over the packed FP8 cache."""
-    return SparseMLAAttConfig(
+    return NopeSparseMLAAttConfig(
         num_heads=q.shape[1],
         kv_lora_rank=512,
-        qk_rope_head_dim=0,
         softmax_scale=softmax_scale,
         dtype=q.dtype,
         kv_cache_format="fp8_group64_e8m0",
         topk=2048,
         kpool=4,
-        causal=False,
     )
 
 
@@ -73,7 +70,7 @@ def _decode(infer_state, att_metadata, q, kv, params, direct_decode_topk_bound=2
 
     direct_decode_topk_bound overrides the bound the backend takes from the AttConfig (2051 for topk 2048, kpool 4).
     """
-    q_nope, q_rope = q
+    q_nope, _q_rope = q
     backend = FP8SparseMLADecodeBackend(
         role="main",
         att_config=_att_config(q_nope, params["softmax_scale"]),
@@ -81,9 +78,8 @@ def _decode(infer_state, att_metadata, q, kv, params, direct_decode_topk_bound=2
         microbatch_index=0,
     )
     backend.direct_decode_topk_bound = direct_decode_topk_bound
-    inputs = SparseMLADecodeAttInputs(
+    inputs = NopeSparseMLADecodeAttInputs(
         q_nope=q_nope,
-        q_rope=q_rope,
         kv_cache=kv,
         topk_cache_indices=params["topk_mem_indices"],
     )
@@ -101,7 +97,6 @@ class _Fp8PrefillState:
     def __init__(self, att_metadata, workspace):
         self.att_metadata = att_metadata
         self.workspace = workspace
-        self.nsa_metadata = None
 
     def prefill_att(self, q, kv, params):
         backend = FA3SparseMLAPrefillBackend(
@@ -110,13 +105,12 @@ class _Fp8PrefillState:
             build_info=build_info(),
             microbatch_index=0,
         )
-        inputs = SparseMLAPrefillAttInputs(
+        inputs = NopeSparseMLAPrefillAttInputs(
             q=q,
             kv_cache=kv,
             topk_cache_indices=params["topk_mem_indices"],
             topk_token_positions=params.get("topk_indices"),
             current_kv=params.get("prefill_cache_kv"),
-            q_kv_start_loc=params.get("q_kv_start_loc"),
             fp8_workspace=self.workspace,
         )
         out = torch.empty((q.shape[0], q.shape[1], 512), dtype=q.dtype, device=q.device)
@@ -141,14 +135,7 @@ class _Fp8DecodeState:
         return self.owner
 
     def decode_att(self, q, kv, params):
-        indexer = torch.empty(0, dtype=torch.int32, device="cuda")
-        att_metadata = FP8SparseMLADecodeMetadata(
-            sched_meta=self.sched_meta,
-            ks=indexer,
-            ke=indexer,
-            lengths=indexer,
-            ragged_mem_index=indexer,
-        )
+        att_metadata = FP8SparseMLADecodeMetadata(sched_meta=self.sched_meta)
         return _decode(self.owner, att_metadata, q, kv, params, direct_decode_topk_bound=self.bound)
 
 
@@ -270,8 +257,6 @@ class _PrefillCase:
         else:
             infer = self.infer_state
         state = self.backend.create_att_prefill_state(infer)
-        # The model's per-step NSA metadata, which it passes with each layer's indices.
-        state.nsa_metadata = build_glm5_nsa_metadata(infer)
         return infer, state
 
     def refresh(self):
@@ -285,7 +270,6 @@ class _PrefillCase:
     def run(self, state=None):
         self.refresh()
         active = self.att_metadata if state is None else state
-        self.control["q_kv_start_loc"] = active.nsa_metadata.q_kv_start_loc
         return active.prefill_att(self.q, self.packed_kv[..., :584], self.control)
 
     def check(self, actual):
@@ -689,7 +673,9 @@ def test_fp8_prefill_graph_with_empty_requests_and_changing_boundaries():
     case.infer_state.b1_cu_q_seq_len.copy_(replacement.infer_state.b1_cu_q_seq_len)
     case.infer_state.position_ids.copy_(replacement.infer_state.position_ids)
     for name in ("q_kv_seq_len", "q_req_idx", "q_kv_start_loc"):
-        getattr(case.att_metadata.nsa_metadata, name).copy_(getattr(replacement.att_metadata.nsa_metadata, name))
+        getattr(case.att_metadata.att_metadata.query_rows, name).copy_(
+            getattr(replacement.att_metadata.att_metadata.query_rows, name)
+        )
     graph.replay()
     case.check(output)
 
@@ -1333,31 +1319,45 @@ def test_fp8_state_preserves_kv_and_indexer_across_cpu_and_pd(monkeypatch):
 
 @pytest.mark.parametrize("prefill", [False, True])
 def test_indexer_metadata_is_built_with_the_step_attention(prefill):
-    from lightllm.models.glm5_next.infer_struct import Glm5NextInferStateInfo
+    from lightllm.common.attention.backend import AttentionBuildInfo
+    from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import FA3SparseMLAPrefillBackend
+    from lightllm.common.attention.backends.sparse_mla.nope.utils import build_prefill_query_rows
 
-    state = Glm5NextInferStateInfo()
+    state = InferStateInfo()
     state.is_prefill = prefill
     state.b_req_idx = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
     state.b_seq_len = torch.tensor([3, 2], device="cuda", dtype=torch.int32)
     state.input_ids = torch.arange(5 if prefill else 2, device="cuda")
     state.b_ready_cache_len = torch.zeros_like(state.b_seq_len)
-    # A model without attention builds no indexer metadata.
-    state.init_some_extra_state(
-        SimpleNamespace(
-            att_state_role="main",
-            attention_backend_manager=SimpleNamespace(has_attention=lambda role: False),
-        )
+    state.batch_size = 2
+    state.b_q_seq_len = torch.tensor([3, 2] if prefill else [1, 1], device="cuda", dtype=torch.int32)
+    state.b1_cu_q_seq_len = torch.tensor([0, 3, 5] if prefill else [0, 1, 2], device="cuda", dtype=torch.int32)
+    state.b1_cu_kv_seq_len = torch.tensor([0, 3, 5], device="cuda", dtype=torch.int32)
+    state.position_ids = torch.tensor([0, 1, 2, 0, 1] if prefill else [2, 1], device="cuda", dtype=torch.int32)
+    state.total_token_num = int(state.b_seq_len.sum())
+    state.max_kv_seq_len = 3
+    state.max_q_seq_len = 3 if prefill else 1
+    state.req_manager = SimpleNamespace(
+        req_to_token_indexs=torch.arange(8, device="cuda", dtype=torch.int32).view(1, -1),
+        HOLD_REQUEST_ID=0,
     )
-    assert state.nsa_metadata is None
-    state.init_some_extra_state(
-        SimpleNamespace(
-            att_state_role="main",
-            attention_backend_manager=SimpleNamespace(has_attention=lambda role: True),
-        )
-    )
-    assert torch.equal(
-        state.nsa_metadata.q_req_idx,
-        torch.tensor([1, 1, 1, 0, 0] if prefill else [1, 0]).cuda().int(),
+    state.graph_mode = GraphMode.EAGER
+    config = _att_config(torch.empty(1, 8, 512, dtype=torch.bfloat16), 1.0)
+    info = AttentionBuildInfo(
+        page_size=1,
+        max_seq_len=8,
+        graph_max_batch_size=2,
+        diverse_mode=False,
+        max_decode_rows=2,
+        graph_max_kv_seq_len=8,
+        max_decode_rows_per_request=1,
+        dynamic_verify=False,
     )
     if prefill:
-        assert state.nsa_metadata.q_kv_start_loc.tolist() == [0, 0, 0, 3, 3]
+        backend = FA3SparseMLAPrefillBackend(role="main", microbatch_index=0, att_config=config, build_info=info)
+        rows = backend.create_att_metadata(state).query_rows
+        assert torch.equal(rows.q_req_idx, torch.tensor([1, 1, 1, 0, 0], device="cuda", dtype=torch.int32))
+        assert rows.q_kv_start_loc.tolist() == [0, 0, 0, 3, 3]
+        return
+    with pytest.raises(AssertionError, match="prefill"):
+        build_prefill_query_rows(state)

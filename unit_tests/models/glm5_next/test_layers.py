@@ -8,11 +8,11 @@ import torch
 import torch.nn.functional as F
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.sparse_mla.fa3_decode import (
+from lightllm.common.attention.backends.sparse_mla.nope.fa3_decode import (
     FA3SparseMLADecodeBackend,
     FA3SparseMLADecodeMetadata,
 )
-from lightllm.common.attention.backends.sparse_mla.flashmla_prefill import (
+from lightllm.common.attention.backends.sparse_mla.nope.flashmla_prefill import (
     FlashMLASparsePrefillBackend,
     FlashMLASparsePrefillMetadata,
 )
@@ -211,7 +211,6 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
     state.att_state_manager = SimpleNamespace(
         get_state=lambda **kwargs: SimpleNamespace(get_layer_view=lambda logical_layer_id: SimpleNamespace(kv=kv))
     )
-    state.nsa_metadata = SimpleNamespace(q_kv_start_loc=None)
     state.b1_cu_q_seq_len = torch.arange(4, device="cuda", dtype=torch.int32)
     state.max_q_seq_len = 1
 
@@ -227,30 +226,17 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
         FA3SparseMLADecodeBackend,
     )
     backends = {"prefill": prefill, "decode": decode}
-    state.attention_backend_manager = SimpleNamespace(
-        get_backend=lambda role, phase, layer_id, microbatch_index=0: backends[phase]
-    )
+    state.attention_backend_manager = SimpleNamespace(get_backend=lambda *args, **kwargs: backends[kwargs["phase"]])
     # The attention state the group's backends would build for this batch.
-    indexer = torch.empty(0, dtype=torch.int32, device=lengths.device)
-    prefill_att_state = FlashMLASparsePrefillMetadata(
-        mem_index=None,
-        has_cached_prefix=False,
-        ks=indexer,
-        ke=indexer,
-        lengths=indexer,
-        ragged_mem_index=indexer,
-    )
+    rows = SimpleNamespace(q_kv_seq_len=None, q_req_idx=None, q_kv_start_loc=None)
+    prefill_att_state = FlashMLASparsePrefillMetadata(query_rows=rows)
     decode_att_state = FA3SparseMLADecodeMetadata(
         nsa_cache_seqlens=lengths,
         b1_cu_q_seq_len=state.b1_cu_q_seq_len,
         b1_cu_nsa_seq_len=F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)),
         max_q_seq_len=1,
-        ks=indexer,
-        ke=indexer,
-        lengths=indexer,
-        ragged_mem_index=indexer,
     )
-    assert decode.att_config.causal is False
+    assert decode.att_config.kpool == config["index_kpool"]
     projected = torch.bmm(q.transpose(0, 1), kv_b.view(4, 256, 512)[:, :128]).transpose(0, 1)
     expected = []
     for row, length in enumerate(lengths.tolist()):

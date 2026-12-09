@@ -183,8 +183,7 @@ def test_sparse_layer_passes_each_microbatch_its_reserved_workspace():
             att_state_role="main",
             att_state_manager=SimpleNamespace(get_state=lambda **kwargs: kv_state),
             attention_backend_manager=SimpleNamespace(get_backend=lambda *args, **kwargs: backend),
-            att_metadata={backend.att_config: None},
-            nsa_metadata=SimpleNamespace(q_kv_start_loc=None),
+            att_metadata={backend.att_config: SimpleNamespace(query_rows=None)},
             get_topk_indices_params={"hidden_states": query, "q_lora": query},
         )
         assert layer._context_attention_kernel(query, query, state, weights) is regions[slot]

@@ -564,19 +564,20 @@ def test_shared_chunk_kernel_preserves_gdn_natural_log_decay():
 
 @pytest.mark.parametrize("heads", [16, 64, 128])
 def test_nope_attention_native_512_and_cuda_graph(heads):
-    from lightllm.common.attention.backends.sparse_mla import (
-        SparseMLADecodeAttInputs,
-        SparseMLAAttConfig,
-        SparseMLAPrefillAttInputs,
+    from lightllm.common.attention.backends.sparse_mla.nope import (
+        NopeSparseMLADecodeAttInputs,
+        NopeSparseMLAAttConfig,
+        NopeSparseMLAPrefillAttInputs,
     )
-    from lightllm.common.attention.backends.sparse_mla.fa3_decode import (
+    from lightllm.common.attention.backends.sparse_mla.nope.fa3_decode import (
         FA3SparseMLADecodeBackend,
         FA3SparseMLADecodeMetadata,
     )
-    from lightllm.common.attention.backends.sparse_mla.flashmla_prefill import (
+    from lightllm.common.attention.backends.sparse_mla.nope.flashmla_prefill import (
         FlashMLASparsePrefillBackend,
         FlashMLASparsePrefillMetadata,
     )
+    from lightllm.common.attention.backends.sparse_mla.nope.utils import PrefillQueryRows
 
     if torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("FA3 NoPE requires Hopper")
@@ -598,28 +599,22 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         return torch.stack(expected)
 
     expected = reference()
-    att_config = SparseMLAAttConfig(
+    att_config = NopeSparseMLAAttConfig(
         num_heads=heads,
         kv_lora_rank=512,
-        qk_rope_head_dim=0,
         softmax_scale=0.0625,
         dtype=torch.bfloat16,
         topk=indexes.shape[1],
-        causal=False,
     )
     prefill_backend = FlashMLASparsePrefillBackend(
         role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
     )
-    indexer = torch.empty(0, dtype=torch.int32, device=q.device)
-    prefill_args = FlashMLASparsePrefillMetadata(
-        mem_index=None,
-        has_cached_prefix=False,
-        ks=indexer,
-        ke=indexer,
-        lengths=indexer,
-        ragged_mem_index=indexer,
+    rows = PrefillQueryRows(
+        q_kv_seq_len=lengths,
+        q_req_idx=torch.arange(lengths.shape[0], dtype=torch.int32, device="cuda"),
     )
-    prefill_inputs = SparseMLAPrefillAttInputs(q=q, kv_cache=kv, topk_cache_indices=indexes)
+    prefill_args = FlashMLASparsePrefillMetadata(query_rows=rows)
+    prefill_inputs = NopeSparseMLAPrefillAttInputs(q=q, kv_cache=kv, topk_cache_indices=indexes)
     decode_backend = FA3SparseMLADecodeBackend(
         role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
     )
@@ -629,12 +624,8 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         b1_cu_q_seq_len=torch.arange(10, dtype=torch.int32, device="cuda"),
         b1_cu_nsa_seq_len=cu_seqlens_k,
         max_q_seq_len=1,
-        ks=indexer,
-        ke=indexer,
-        lengths=indexer,
-        ragged_mem_index=indexer,
     )
-    decode_inputs = SparseMLADecodeAttInputs(q_nope=q, q_rope=q[..., :0], kv_cache=kv, topk_cache_indices=indexes)
+    decode_inputs = NopeSparseMLADecodeAttInputs(q_nope=q, kv_cache=kv, topk_cache_indices=indexes)
 
     def prefill():
         return prefill_backend.forward(InferStateInfo(), prefill_args, prefill_inputs, out=torch.empty_like(q))
@@ -730,7 +721,13 @@ def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len):
         },
         1,
     )
-    _, full = indexer._get_indices(hidden, hidden, infer, state, weights)
+    _, full = indexer._get_indices(
+        hidden_states=hidden,
+        q_lora=hidden,
+        infer_state=infer,
+        layer_weight=weights,
+        nsa_metadata=state,
+    )
     assert full[-1, 2048].item() == tokens - 1  # Always-selected incomplete tail.
     assert full[0, 0].item() == 0 and (full[0, 1:] == -1).all()
     assert full[-1, :2049].unique().numel() == 2049
@@ -748,9 +745,12 @@ def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len):
         infer.mem_index = ragged[pos : pos + 1]
         infer.max_kv_seq_len = pos + 1
         infer.b_seq_len.fill_(pos + 1)
-        state.q_kv_seq_len = torch.tensor([pos + 1], device="cuda", dtype=torch.int32)
-        state.q_req_idx = infer.b_req_idx
-        _, decoded = indexer._get_indices(hidden[pos : pos + 1], hidden[pos : pos + 1], infer, state, weights)
+        _, decoded = indexer._get_indices(
+            hidden_states=hidden[pos : pos + 1],
+            q_lora=hidden[pos : pos + 1],
+            infer_state=infer,
+            layer_weight=weights,
+        )
         valid = 2048 + (pos + 1) % 4
         assert set(decoded[0, :valid].tolist()) == set(full[pos, :valid].tolist())
 

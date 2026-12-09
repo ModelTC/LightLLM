@@ -218,19 +218,18 @@ def test_mla_layers_with_different_scales_form_separate_groups(backend):
 
 
 def test_sparse_mla_metadata_follow_the_layer_selection():
-    from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
-    from lightllm.common.attention.backends.sparse_mla.flashmla_decode import FP8SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+    from lightllm.common.attention.backends.sparse_mla.nope.fa3_decode import FA3SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.nope.flashmla_decode import FP8SparseMLADecodeBackend
 
     def config(**fields):
         fields = {
             "num_heads": 64,
             "kv_lora_rank": 512,
-            "qk_rope_head_dim": 0,
             "softmax_scale": 0.1,
             **fields,
         }
-        return SparseMLAAttConfig(dtype=torch.bfloat16, **fields)
+        return NopeSparseMLAAttConfig(dtype=torch.bfloat16, **fields)
 
     with pytest.raises(NotImplementedError, match="topk"):
         FA3SparseMLADecodeBackend(

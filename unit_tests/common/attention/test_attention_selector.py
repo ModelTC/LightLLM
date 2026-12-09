@@ -438,17 +438,28 @@ def test_mla_phases_have_their_own_att_config_types():
 def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
     monkeypatch, kv_cache_format, rope, expected
 ):
-    from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
+    from lightllm.common.attention.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+    from lightllm.common.attention.backends.sparse_mla.rope import RopeSparseMLAAttConfig
 
-    config = SparseMLAAttConfig(
-        num_heads=64,
-        kv_lora_rank=512,
-        qk_rope_head_dim=rope,
-        softmax_scale=0.1,
-        dtype=torch.bfloat16,
-        kv_cache_format=kv_cache_format,
-        topk=2048,
-    )
+    if rope:
+        config = RopeSparseMLAAttConfig(
+            num_heads=64,
+            kv_lora_rank=512,
+            qk_rope_head_dim=rope,
+            softmax_scale=0.1,
+            dtype=torch.bfloat16,
+            kv_cache_format=kv_cache_format,
+            topk=2048,
+        )
+    else:
+        config = NopeSparseMLAAttConfig(
+            num_heads=64,
+            kv_lora_rank=512,
+            softmax_scale=0.1,
+            dtype=torch.bfloat16,
+            kv_cache_format=kv_cache_format,
+            topk=2048,
+        )
     names = tuple(
         type(
             select_backend(
@@ -463,7 +474,10 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
     )
     assert names == expected
     sparse = selector._REGISTRY[type(config)]
-    assert sparse.prefill_auto_priority == ("flashmla_sparse", "flashmla", "fa3")
+    if rope:
+        assert sparse.prefill_auto_priority == ("flashmla_sparse", "flashmla")
+    else:
+        assert sparse.prefill_auto_priority == ("flashmla_sparse", "flashmla", "fa3")
     assert sparse.decode_auto_priority == ("flashmla_sparse", "fa3", "flashmla")
     assert sparse.mtp_decode_auto_priority is None
     # Explicit providers preserve the same choice when supported and never switch libraries.
@@ -474,7 +488,7 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
             == expected_name
         )
         other = "flashmla" if provider == "fa3" else "fa3"
-        with pytest.raises(ValueError, match="does not support"):
+        with pytest.raises(ValueError, match="does not support|is not available"):
             select_backend(config, phase, other, build_info=build_info(), microbatch_index=0)
     validated = record_runtime(monkeypatch, passing=expected)
     assert (

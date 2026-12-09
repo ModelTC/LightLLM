@@ -15,8 +15,8 @@ from lightllm.common.attention.backend import (
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
-from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
-from .utils import supports_flashmla_out
+from ..utils import supports_flashmla_out
+from . import RopeSparseMLAAttConfig, RopeSparseMLADecodeAttInputs
 from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_bytes
 
 
@@ -37,19 +37,16 @@ class FP8SparseMLADecodeMetadata:
 
 
 class FP8SparseMLADecodeBackend(
-    DecodeAttentionBackend[SparseMLAAttConfig, FP8SparseMLADecodeMetadata, SparseMLADecodeAttInputs]
+    DecodeAttentionBackend[RopeSparseMLAAttConfig, FP8SparseMLADecodeMetadata, RopeSparseMLADecodeAttInputs]
 ):
-    """direct_decode_topk_bound 有值时，限制每一行 top-k 的有效项数。
-
-    这样小的 CUDA graph 步可以在 "fp8_group64_e8m0" cache 上走直接的 Triton kernel。
-    """
+    """打包 fp8_ds_mla cache 上的稀疏 decode。每个请求一行 query。"""
 
     # --- 构造函数 ---
     def __init__(
         self,
         role: str,
         microbatch_index: int,
-        att_config: SparseMLAAttConfig,
+        att_config: RopeSparseMLAAttConfig,
         build_info: AttentionBuildInfo,
     ) -> None:
         super().__init__(
@@ -58,9 +55,6 @@ class FP8SparseMLADecodeBackend(
             att_config=att_config,
             build_info=build_info,
         )
-        # 2048 个池化项再加上最多三个余数，落在 direct 窗口里。
-        topk, kpool = att_config.topk, att_config.kpool
-        self.direct_decode_topk_bound = topk + kpool - 1 if (topk, kpool) == (2048, 4) else None
         self._graph_sched_meta: dict[int, object] = {}
         self.max_decode_rows = build_info.max_decode_rows
         self.graph_max_kv_seq_len = build_info.graph_max_kv_seq_len
@@ -96,7 +90,7 @@ class FP8SparseMLADecodeBackend(
         self,
         infer_state: InferStateInfo,
         att_metadata: FP8SparseMLADecodeMetadata,
-        att_inputs: SparseMLADecodeAttInputs,
+        att_inputs: RopeSparseMLADecodeAttInputs,
         *,
         out: torch.Tensor,
         alloc_func=torch.empty,
@@ -112,28 +106,7 @@ class FP8SparseMLADecodeBackend(
             indices = indices.unsqueeze(1)
         assert indices.shape[1] == 1, "FlashMLA sparse decode expects one query row per request"
         heads = q_nope.shape[1]
-
-        if config.kv_cache_format == "fp8_group64_e8m0":
-            from lightllm.common.attention.kernels.sparse_mla import fp8_group64_decode
-            from lightllm.common.attention.kernels.sparse_mla.pad_query_heads import (
-                pad_query_heads,
-            )
-            from lightllm.common.basemodel.infer_struct import GraphMode
-
-            is_cuda_graph_capture = infer_state.graph_mode is GraphMode.CAPTURE
-            if fp8_group64_decode.can_use_fp8_sparse_direct_decode(
-                q_nope,
-                packed,
-                indices,
-                config.kv_lora_rank,
-                self.direct_decode_topk_bound,
-                is_cuda_graph_capture=is_cuda_graph_capture,
-            ):
-                fp8_group64_decode.fp8_sparse_direct_decode(q_nope, packed, indices, config.softmax_scale, out=out)
-                return out
-            q = pad_query_heads(q_nope, is_cuda_graph_capture=is_cuda_graph_capture)
-        else:
-            q = torch.cat([q_nope, att_inputs.q_rope], dim=-1).unsqueeze(1).contiguous()
+        q = torch.cat([q_nope, att_inputs.q_rope], dim=-1).unsqueeze(1).contiguous()
 
         # 一页一个 cache 槽，所以 top-k 下标直接指向槽。
         kv = torch.as_strided(
@@ -169,18 +142,20 @@ class FP8SparseMLADecodeBackend(
     # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(
-        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
+        cls, role: str, att_config: RopeSparseMLAAttConfig, build_info: AttentionBuildInfo
     ) -> None:
-        if att_config.kv_cache_format not in ("fp8_ds_mla", "fp8_group64_e8m0"):
-            raise NotImplementedError("FlashMLA sparse decode supports only the packed FP8 caches")
+        if att_config.kv_cache_format != "fp8_ds_mla":
+            raise NotImplementedError("FlashMLA sparse decode supports only the fp8_ds_mla cache")
 
     # --- 机器检查 ---
     @classmethod
-    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
+    def check_runtime_available(
+        cls, role: str, att_config: RopeSparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         """用这份 AttConfig 跑一行 query 的 FlashMLA 稀疏 decode。"""
-        import triton
-
         import flash_mla
+        from types import SimpleNamespace
+        from lightllm.common.basemodel.infer_struct import GraphMode
 
         heads, rank, rope = (
             att_config.num_heads,
@@ -190,27 +165,16 @@ class FP8SparseMLADecodeBackend(
         backend = cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0)
         q_nope = torch.randn(1, heads, rank, dtype=att_config.dtype, device="cuda")
         q_rope = torch.randn(1, heads, rope, dtype=att_config.dtype, device="cuda")
-        direct = att_config.kv_cache_format == "fp8_group64_e8m0" and backend.direct_decode_topk_bound is not None
-        if att_config.kv_cache_format == "fp8_group64_e8m0":
-            packed = torch.zeros(4, 1, 584, dtype=torch.uint8, device="cuda")
-            packed[:, :, 576:583] = 127
-            index_width = (
-                triton.cdiv(att_config.topk + att_config.kpool - 1, 128) * 128 if direct else (att_config.topk or 4)
-            )
-        else:
-            packed = torch.zeros(4, 1, rank + 16 + rope * 2, dtype=torch.uint8, device="cuda")
-            packed[:, :, rank : rank + 16].copy_(
-                torch.ones(4, 1, 4, dtype=torch.float32, device="cuda").view(dtype=torch.uint8)
-            )
-            index_width = att_config.topk or 4
+        packed = torch.zeros(4, 1, rank + 16 + rope * 2, dtype=torch.uint8, device="cuda")
+        packed[:, :, rank : rank + 16].copy_(
+            torch.ones(4, 1, 4, dtype=torch.float32, device="cuda").view(dtype=torch.uint8)
+        )
+        index_width = att_config.topk or 4
         indices = torch.full((1, index_width), -1, dtype=torch.int32, device="cuda")
         indices[:, 0] = 0
         out = torch.empty_like(q_nope)
         indexer = torch.empty(0, dtype=torch.int32, device="cuda")
-        from types import SimpleNamespace
-        from lightllm.common.basemodel.infer_struct import GraphMode
-
-        infer_state = SimpleNamespace(graph_mode=GraphMode.CAPTURE if direct else GraphMode.EAGER)
+        infer_state = SimpleNamespace(graph_mode=GraphMode.EAGER)
         result = backend.forward(
             infer_state,
             FP8SparseMLADecodeMetadata(
@@ -220,7 +184,7 @@ class FP8SparseMLADecodeBackend(
                 lengths=indexer,
                 ragged_mem_index=indexer,
             ),
-            SparseMLADecodeAttInputs(
+            RopeSparseMLADecodeAttInputs(
                 q_nope=q_nope,
                 q_rope=q_rope,
                 kv_cache=packed,

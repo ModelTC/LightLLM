@@ -10,10 +10,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.sparse_mla import (
-    SparseMLADecodeAttInputs,
-    SparseMLAAttConfig,
-    SparseMLAPrefillAttInputs,
+from lightllm.common.attention.backends.sparse_mla.rope import (
+    RopeSparseMLADecodeAttInputs,
+    RopeSparseMLAAttConfig,
+    RopeSparseMLAPrefillAttInputs,
 )
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.triton_kernel.gen_decode_params import gen_decode_params
@@ -35,7 +35,7 @@ SLOTS, MAX_LEN = 16384, 4096
 
 def layer_attention(heads, kv_cache_format):
     """Attention matching a DeepSeek V3.2 layer's sparse MLA spec."""
-    config = SparseMLAAttConfig(
+    config = RopeSparseMLAAttConfig(
         num_heads=heads,
         kv_lora_rank=RANK,
         qk_rope_head_dim=ROPE,
@@ -143,7 +143,7 @@ def check_decode_and_graph(attention, cache, reference_cache, heads):
     indices = select(req_to_token, first, torch.empty((4, TOPK), device="cuda", dtype=torch.int32), seed=10)
     q_nope = torch.randn(4, heads, RANK, device="cuda", dtype=torch.bfloat16, generator=gen(1)) * 0.5
     q_rope = torch.randn(4, heads, ROPE, device="cuda", dtype=torch.bfloat16, generator=gen(2)) * 0.5
-    inputs = SparseMLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=cache, topk_cache_indices=indices)
+    inputs = RopeSparseMLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=cache, topk_cache_indices=indices)
 
     def run(att_metadata):
         return attention.run("decode", att_metadata, inputs, out=torch.empty_like(q_nope))
@@ -190,11 +190,11 @@ def test_bf16_fa3_decode_with_rope_matches_reference_and_cuda_graph_replay():
     "heads, strided, legacy", [(64, False, False), (8, False, False), (64, True, False), (64, False, True)]
 )
 def test_bf16_flashmla_prefill_output_and_peak(heads, strided, legacy, monkeypatch, record_property):
-    from lightllm.common.attention.backends.sparse_mla import flashmla_prefill as flashmla
+    from lightllm.common.attention.backends.sparse_mla.rope import flashmla_prefill as flashmla
 
     if legacy:
-        monkeypatch.setattr(flashmla, "_bf16_prefill_out_kernel", lambda: None)
-    elif heads == 64 and not strided and flashmla._bf16_prefill_out_kernel() is None:
+        monkeypatch.setattr(flashmla.FlashMLASparsePrefillBackend, "_bf16_prefill_out_kernel", lambda: None)
+    elif heads == 64 and not strided and flashmla.FlashMLASparsePrefillBackend._bf16_prefill_out_kernel() is None:
         pytest.skip("FlashMLA with out support is required")
     rows = 512
     query = torch.randn(rows, heads, RANK + ROPE, dtype=torch.bfloat16, device="cuda", generator=gen(21))
@@ -204,7 +204,7 @@ def test_bf16_flashmla_prefill_output_and_peak(heads, strided, legacy, monkeypat
     indices[:, 0] = slots
     storage = torch.full((rows, heads + int(strided), RANK), torch.nan, dtype=query.dtype, device="cuda")
     out = storage[:, :heads]
-    config = SparseMLAAttConfig(heads, RANK, ROPE, SCALE, query.dtype, topk=TOPK)
+    config = RopeSparseMLAAttConfig(heads, RANK, ROPE, SCALE, query.dtype, topk=TOPK)
     backend = flashmla.FlashMLASparsePrefillBackend(config)
     indexer = torch.empty(0, dtype=torch.int32, device=query.device)
     state = flashmla.FlashMLASparsePrefillMetadata(
@@ -215,7 +215,7 @@ def test_bf16_flashmla_prefill_output_and_peak(heads, strided, legacy, monkeypat
         lengths=indexer,
         ragged_mem_index=indexer,
     )
-    inputs = SparseMLAPrefillAttInputs(q=query, kv_cache=cache, topk_cache_indices=indices)
+    inputs = RopeSparseMLAPrefillAttInputs(q=query, kv_cache=cache, topk_cache_indices=indices)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
@@ -324,7 +324,7 @@ def test_fp8_ds_mla_flashmla_prefill_matches_reference(ready, ends, flashmla_api
         step_offset += end - start
 
     attention = layer_attention(heads, "fp8_ds_mla")
-    inputs = SparseMLAPrefillAttInputs(
+    inputs = RopeSparseMLAPrefillAttInputs(
         q=q,
         kv_cache=packed,
         topk_cache_indices=topk_mem_indices,

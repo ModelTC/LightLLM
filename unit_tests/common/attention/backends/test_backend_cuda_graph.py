@@ -161,10 +161,10 @@ def triton_mla():
 
 
 def fa3_sparse_mla():
-    from lightllm.common.attention.backends.sparse_mla import SparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.fa3_decode import FA3SparseMLADecodeBackend
+    from lightllm.common.attention.backends.sparse_mla.rope import RopeSparseMLAAttConfig
+    from lightllm.common.attention.backends.sparse_mla.rope.fa3_decode import FA3SparseMLADecodeBackend
 
-    return ready(FA3SparseMLADecodeBackend, SparseMLAAttConfig(**MLA_DECODE, topk=64, kpool=4))
+    return ready(FA3SparseMLADecodeBackend, RopeSparseMLAAttConfig(**MLA_DECODE, topk=64))
 
 
 def recurrent(replay):

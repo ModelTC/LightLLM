@@ -16,9 +16,9 @@ from lightllm.common.attention.backend import (
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
-from . import SparseMLADecodeAttInputs, SparseMLAAttConfig, SparseMLAPrefillAttInputs
-from .utils import supports_flashmla_out
-from .dsv32_indexer import build_dsv32_indexer_tensors, dsv32_ragged_reused_bytes
+from ..utils import supports_flashmla_out
+from . import RopeSparseMLAAttConfig, RopeSparseMLAPrefillAttInputs
+from .dsv32_indexer import build_dsv32_indexer_tensors
 
 
 @dataclass(frozen=True)
@@ -39,17 +39,8 @@ class FlashMLASparsePrefillMetadata:
     ragged_mem_index: torch.Tensor
 
 
-@lru_cache(maxsize=1)
-def _bf16_prefill_out_kernel():
-    try:
-        from flash_mla import flash_mla_sparse_fwd
-    except ImportError:
-        return None
-    return flash_mla_sparse_fwd if supports_flashmla_out(kernel=flash_mla_sparse_fwd) else None
-
-
 class FlashMLASparsePrefillBackend(
-    PrefillAttentionBackend[SparseMLAAttConfig, FlashMLASparsePrefillMetadata, SparseMLAPrefillAttInputs]
+    PrefillAttentionBackend[RopeSparseMLAAttConfig, FlashMLASparsePrefillMetadata, RopeSparseMLAPrefillAttInputs]
 ):
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLASparsePrefillMetadata:
@@ -67,7 +58,7 @@ class FlashMLASparsePrefillBackend(
         self,
         infer_state: InferStateInfo,
         att_metadata: FlashMLASparsePrefillMetadata,
-        att_inputs: SparseMLAPrefillAttInputs,
+        att_inputs: RopeSparseMLAPrefillAttInputs,
         *,
         out: Optional[torch.Tensor] = None,
         alloc_func=torch.empty,
@@ -96,7 +87,7 @@ class FlashMLASparsePrefillBackend(
             kv = att_inputs.kv_cache
             softmax_scale = config.softmax_scale
             if heads == padded_heads and out.is_contiguous():
-                kernel = _bf16_prefill_out_kernel()
+                kernel = self._bf16_prefill_out_kernel()
                 if kernel is not None:
                     kernel(
                         q=q,
@@ -165,14 +156,16 @@ class FlashMLASparsePrefillBackend(
     # --- 配置检查 ---
     @classmethod
     def check_att_config_supported(
-        cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo
+        cls, role: str, att_config: RopeSparseMLAAttConfig, build_info: AttentionBuildInfo
     ) -> None:
         if att_config.kv_cache_format not in ("bf16", "fp8_ds_mla"):
             raise NotImplementedError(f"FlashMLA sparse prefill does not support {att_config.kv_cache_format!r}")
 
     # --- 机器检查 ---
     @classmethod
-    def check_runtime_available(cls, role: str, att_config: SparseMLAAttConfig, build_info: AttentionBuildInfo) -> None:
+    def check_runtime_available(
+        cls, role: str, att_config: RopeSparseMLAAttConfig, build_info: AttentionBuildInfo
+    ) -> None:
         """用这份 AttConfig 跑两个没有缓存前缀的 query token，走 FlashMLA 稀疏 prefill。"""
         tokens, heads, rank, rope = (
             2,
@@ -188,9 +181,9 @@ class FlashMLASparsePrefillBackend(
         indices[:, : min(tokens, topk)] = torch.arange(min(tokens, topk), dtype=torch.int32, device="cuda")
         out = torch.empty(tokens, heads, rank, dtype=att_config.dtype, device="cuda")
         if att_config.kv_cache_format == "bf16":
-            att_inputs = SparseMLAPrefillAttInputs(q=q, kv_cache=keys, topk_cache_indices=indices)
+            att_inputs = RopeSparseMLAPrefillAttInputs(q=q, kv_cache=keys, topk_cache_indices=indices)
         else:
-            att_inputs = SparseMLAPrefillAttInputs(
+            att_inputs = RopeSparseMLAPrefillAttInputs(
                 q=q,
                 kv_cache=keys,
                 topk_cache_indices=indices,
@@ -216,3 +209,14 @@ class FlashMLASparsePrefillBackend(
         torch.cuda.synchronize()
         if not torch.isfinite(result).all():
             raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")
+
+    # --- 辅助函数 ---
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _bf16_prefill_out_kernel():
+        """能把结果直接写入 out 的 bf16 sparse prefill kernel。没有这个入口时返回 None。"""
+        try:
+            from flash_mla import flash_mla_sparse_fwd
+        except ImportError:
+            return None
+        return flash_mla_sparse_fwd if supports_flashmla_out(kernel=flash_mla_sparse_fwd) else None

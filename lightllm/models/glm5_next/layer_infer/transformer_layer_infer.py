@@ -7,12 +7,13 @@ from lightllm.common.attention_state.full_att import FullAttentionState
 import torch
 
 from lightllm.common.basemodel import TransformerLayerInferTpl
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.attention.backends.kda import KDAAttInputs, NativeKDAAttConfig, ReplayKDAAttConfig
-from lightllm.common.attention.backends.sparse_mla import (
-    SparseMLADecodeAttInputs,
-    SparseMLAAttConfig,
-    SparseMLAPrefillAttInputs,
+from lightllm.common.attention.backends.sparse_mla.nope import (
+    NopeSparseMLADecodeAttInputs,
+    NopeSparseMLAAttConfig,
+    NopeSparseMLAPrefillAttInputs,
 )
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
@@ -95,16 +96,14 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             return LayerAttentionConfig(prefill=config, decode=config)
         # NoPE sparse MLA: absorbed queries attend to the indexer's selected latent slots, which it
         # restricts to visible keys.
-        config = SparseMLAAttConfig(
+        config = NopeSparseMLAAttConfig(
             num_heads=self.tp_q_head_num_,
             kv_lora_rank=self.kv_lora_rank,
-            qk_rope_head_dim=0,
             softmax_scale=self.softmax_scale,
             dtype=model.data_type,
             kv_cache_format="fp8_group64_e8m0" if model.args.llm_kv_type == "fp8kv_dsa" else "bf16",
             topk=self.network_config_["index_topk"],
             kpool=self.network_config_["index_kpool"],
-            causal=False,
         )
         return LayerAttentionConfig(config, config)
 
@@ -241,17 +240,27 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         q = layer_weight.q_b_proj_.mm(q).view(-1, self.tp_q_head_num_, self.qk_nope_head_dim)
         return q, self._normalize_sparse_kv(cache_kv, layer_weight)
 
+    def _sparse_backend(self, infer_state: InferStateInfo, phase: str):
+        """这一步 sparse 组的 backend。Prefill 的 query 行在它的 metadata 上。"""
+        return infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase=phase,
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
+
     def _context_attention_kernel(self, q, kv, infer_state, layer_weight, out=None):
         q_nope = self.alloc_tensor((q.shape[0], self.tp_q_head_num_, self.kv_lora_rank), dtype=q.dtype, device=q.device)
         # Write [tokens, heads, latent] directly for sparse prefill attention.
         layer_weight.k_b_proj_.bmm(q.transpose(0, 1), out=q_nope.transpose(0, 1))
         q = q_nope
+        backend = self._sparse_backend(infer_state=infer_state, phase="prefill")
         topk_cache_indices, topk_token_positions = self.indexer._get_indices(
             hidden_states=infer_state.get_topk_indices_params["hidden_states"],
             q_lora=infer_state.get_topk_indices_params["q_lora"],
             infer_state=infer_state,
-            nsa_metadata=infer_state.nsa_metadata,
             layer_weight=layer_weight,
+            nsa_metadata=infer_state.att_metadata[backend.att_config].query_rows,
         )
         del infer_state.get_topk_indices_params
         kv_state = infer_state.att_state_manager.get_state(
@@ -260,21 +269,17 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             logical_layer_id=self.layer_num_,
             state_class=FullAttentionState,
         )
-        inputs = SparseMLAPrefillAttInputs(
+        inputs = NopeSparseMLAPrefillAttInputs(
             q=q,
             kv_cache=kv_state.get_layer_view(logical_layer_id=self.layer_num_).kv,
             topk_cache_indices=topk_cache_indices,
             topk_token_positions=topk_token_positions,
             current_kv=kv,
-            q_kv_start_loc=infer_state.nsa_metadata.q_kv_start_loc,
             fp8_workspace=(
                 self.fp8_sparse_prefill_workspaces[infer_state.microbatch_index]
                 if self.fp8_sparse_prefill_workspaces is not None
                 else None
             ),
-        )
-        backend = infer_state.attention_backend_manager.get_backend(
-            infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
             infer_state,
@@ -339,11 +344,11 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         if self.is_linear_attention_layer:
             raise AssertionError("KDA uses its dedicated backend")
         q_nope = layer_weight.k_b_proj_.bmm(q.transpose(0, 1)).transpose(0, 1)
+        backend = self._sparse_backend(infer_state=infer_state, phase="decode")
         topk_cache_indices, _ = self.indexer._get_indices(
             hidden_states=infer_state.get_topk_indices_params["hidden_states"],
             q_lora=infer_state.get_topk_indices_params["q_lora"],
             infer_state=infer_state,
-            nsa_metadata=infer_state.nsa_metadata,
             layer_weight=layer_weight,
         )
         del infer_state.get_topk_indices_params
@@ -353,14 +358,10 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             logical_layer_id=self.layer_num_,
             state_class=FullAttentionState,
         )
-        inputs = SparseMLADecodeAttInputs(
+        inputs = NopeSparseMLADecodeAttInputs(
             q_nope=q_nope,
-            q_rope=q_nope[..., :0],
             kv_cache=kv_state.get_layer_view(logical_layer_id=self.layer_num_).kv,
             topk_cache_indices=topk_cache_indices,
-        )
-        backend = infer_state.attention_backend_manager.get_backend(
-            infer_state.att_state_role, "decode", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         return backend.forward(
             infer_state,

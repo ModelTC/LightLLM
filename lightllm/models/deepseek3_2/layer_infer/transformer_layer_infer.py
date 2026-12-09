@@ -7,10 +7,10 @@ from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepse
 from lightllm.models.deepseek3_2.layer_weights.transformer_layer_weight import Deepseek3_2TransformerLayerWeight
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
 from lightllm.models.deepseek2.triton_kernel.rotary_emb import rotary_emb_fwd
-from lightllm.common.attention.backends.sparse_mla import (
-    SparseMLADecodeAttInputs,
-    SparseMLAAttConfig,
-    SparseMLAPrefillAttInputs,
+from lightllm.common.attention.backends.sparse_mla.rope import (
+    RopeSparseMLADecodeAttInputs,
+    RopeSparseMLAAttConfig,
+    RopeSparseMLAPrefillAttInputs,
 )
 from lightllm.models.deepseek3_2.triton_kernel.act_quant import act_quant
 from lightllm.models.deepseek3_2.triton_kernel.destindex_copy_indexer_ks import destindex_copy_indexer_ks
@@ -31,7 +31,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
 
     def attention_config(self, model) -> LayerAttentionConfig:
         # Absorbed queries attend to the indexer's top-k slots of the latent cache in both phases.
-        config = SparseMLAAttConfig(
+        config = RopeSparseMLAAttConfig(
             num_heads=self.tp_q_head_num_,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
@@ -110,7 +110,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             logical_layer_id=self.layer_num_,
             state_class=FullAttentionState,
         )
-        inputs = SparseMLAPrefillAttInputs(
+        inputs = RopeSparseMLAPrefillAttInputs(
             q=q_all,
             kv_cache=state.get_layer_view(logical_layer_id=self.layer_num_).kv,
             topk_cache_indices=topk_cache_indices,
@@ -153,7 +153,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             logical_layer_id=self.layer_num_,
             state_class=FullAttentionState,
         )
-        inputs = SparseMLADecodeAttInputs(
+        inputs = RopeSparseMLADecodeAttInputs(
             q_nope=q_nope,
             q_rope=q_rope,
             kv_cache=state.get_layer_view(logical_layer_id=self.layer_num_).kv,

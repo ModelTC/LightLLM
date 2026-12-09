@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.models.glm5_next.infer_struct import build_glm5_nsa_metadata
+from lightllm.common.attention.backends.sparse_mla.nope.utils import build_prefill_query_rows
 from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import write_fp8_e8m0_packed_kv
@@ -91,22 +91,13 @@ def test_topk_direct_request_lookup_preserves_mtp_hold_and_strided_tables(dense)
     check(actual)
 
 
-def test_decode_aliases_infer_state_without_ragged_allocation(monkeypatch):
-    import lightllm.common.basemodel.triton_kernel.gen_nsa_ks_ke as legacy
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("GLM must not generate or copy a full ragged index")
-
-    monkeypatch.setattr(legacy, "gen_nsa_ks_ke", forbidden)
+def test_query_rows_are_built_for_prefill_only():
     infer = InferStateInfo()
     infer.is_prefill = False
     infer.b_req_idx = tensor([2, 2, 0, 3, 3])
     infer.b_seq_len = tensor([999999, 1000000, 65536, 2, 2])
-    # The indexer's decode metadata aliases the request tensors, so CUDA graph replays read updated values.
-    step = build_glm5_nsa_metadata(infer)
-    assert step.q_kv_seq_len is infer.b_seq_len
-    assert step.q_req_idx is infer.b_req_idx
-    assert step.q_kv_start_loc is None
+    with pytest.raises(AssertionError, match="prefill"):
+        build_prefill_query_rows(infer)
 
 
 @pytest.mark.parametrize(
@@ -189,7 +180,7 @@ def test_fp8_prefill_reads_request_table_without_ragged_buffer(monkeypatch, quer
         "topk_indices": topk,
         "topk_mem_indices": topk_mem,
         "prefill_cache_kv": prefill_kv,
-        "q_kv_start_loc": build_glm5_nsa_metadata(infer).q_kv_start_loc,
+        "q_kv_start_loc": build_prefill_query_rows(infer).q_kv_start_loc,
         "softmax_scale": 512 ** -0.5,
     }
 
