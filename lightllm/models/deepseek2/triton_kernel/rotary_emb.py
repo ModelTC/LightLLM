@@ -41,9 +41,10 @@ def _rotary_kernel(
     cos_range = tl.arange(0, BLOCK_DMODEL // 2)
     for seq_index in tl.range(seq_start_index, seq_end_index):
 
-        off_dimcos_sin = seq_index * stride_cosbs + cos_range * stride_cosd
-        cos = tl.load(Cos + off_dimcos_sin)
-        sin = tl.load(Sin + off_dimcos_sin)
+        off_dimcos = seq_index * stride_cosbs + cos_range * stride_cosd
+        off_dimsin = seq_index * stride_sinbs + cos_range * stride_sind
+        cos = tl.load(Cos + off_dimcos)
+        sin = tl.load(Sin + off_dimsin)
 
         if HEAD_PARALLEL_NUM == 1:
             for q_head_index in tl.static_range(0, HEAD_Q, step=1):
