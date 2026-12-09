@@ -838,6 +838,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
             return emitted
 
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
+            is_aborted_finish = finish_status.status == FinishStatus.FINISHED_ABORTED
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id)
             prompt_tokens = metadata["prompt_tokens"]
             cached_tokens = metadata.get("prompt_cache_len", 0)
@@ -851,6 +852,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                 logprob_buffer = logprob_buffers[sub_req_id]
                 logprob_buffer.record(text=delta, metadata=metadata, finish_status=finish_status)
             current_finish_reason = finish_status.get_finish_reason()
+            is_normal_stop = current_finish_reason == "stop" and not is_aborted_finish
             if current_finish_reason == "error":
                 raise GenerationError(
                     "Generation failed before producing output"
@@ -922,7 +924,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                 if calls:
                     fc_parser = parser_dict[choice_index]
                     for call_item in calls:
-                        if current_finish_reason == "stop":
+                        if is_normal_stop:
                             det = fc_parser.detector
                             ti = call_item.tool_index
                             if ti >= 0 and ti < len(det.prev_tool_call_arr) and ti < len(det.streamed_args_for_tool):
@@ -947,7 +949,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     content_logprobs = logprob_buffer.content_logprobs() if logprob_buffer is not None else None
                     # If this is the final token, merge content with finish_reason
                     if current_finish_reason is not None:
-                        if has_emitted_tool_calls[sub_req_id] and current_finish_reason == "stop":
+                        if has_emitted_tool_calls[sub_req_id] and is_normal_stop:
                             current_finish_reason = "tool_calls"
                         yield _build_chat_stream_chunk_dict(
                             chat_completion_id=chat_completion_id,
@@ -1003,7 +1005,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                                 logprobs=flush_logprobs,
                             )
                         if flush_text:
-                            if has_tools and current_finish_reason == "stop" and choice_index in parser_dict:
+                            if has_tools and is_normal_stop and choice_index in parser_dict:
                                 r_normal, r_calls = _process_tools_stream(
                                     index=choice_index,
                                     delta=flush_text,
@@ -1041,25 +1043,13 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                                     choice_nulls=_choice_nulls,
                                     logprobs=flush_logprobs,
                                 )
-                if has_tools and current_finish_reason == "stop":
+                if has_tools and is_normal_stop:
                     fc_parser = parser_dict.get(choice_index)
+                    fc_flush_normal = ""
                     if fc_parser is not None:
                         fc_flush_normal, fc_flush_calls = fc_parser.flush()
-                        if fc_flush_normal and (
-                            fc_flush_normal.strip() or not has_emitted_tool_calls[sub_req_id]
-                        ):
-                            flush_logprobs = (
-                                logprob_buffer.content_logprobs() if logprob_buffer is not None else None
-                            )
-                            yield _build_chat_stream_chunk_dict(
-                                chat_completion_id=chat_completion_id,
-                                created_time=created_time,
-                                model=model_name,
-                                choice_index=choice_index,
-                                delta={"content": fc_flush_normal},
-                                choice_nulls=_choice_nulls,
-                                logprobs=flush_logprobs,
-                            )
+                        # Emit flushed tool-call arguments BEFORE any trailing normal text so
+                        # Responses / Anthropic consumers finish the open tool_use block cleanly.
                         for call_item in fc_flush_calls:
                             for chunk_dict in _iter_tool_call_chunks(choice_index, sub_req_id, call_item):
                                 yield chunk_dict
@@ -1082,7 +1072,22 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                                 delta={"tool_calls": [fallback_tc]},
                                 choice_nulls=_choice_nulls,
                             )
-                if has_emitted_tool_calls[sub_req_id] and current_finish_reason == "stop":
+                    if fc_flush_normal and (
+                        fc_flush_normal.strip() or not has_emitted_tool_calls[sub_req_id]
+                    ):
+                        flush_logprobs = (
+                            logprob_buffer.content_logprobs() if logprob_buffer is not None else None
+                        )
+                        yield _build_chat_stream_chunk_dict(
+                            chat_completion_id=chat_completion_id,
+                            created_time=created_time,
+                            model=model_name,
+                            choice_index=choice_index,
+                            delta={"content": fc_flush_normal},
+                            choice_nulls=_choice_nulls,
+                            logprobs=flush_logprobs,
+                        )
+                if has_emitted_tool_calls[sub_req_id] and is_normal_stop:
                     current_finish_reason = "tool_calls"
                 final_logprobs = None
                 if logprob_buffer is not None:

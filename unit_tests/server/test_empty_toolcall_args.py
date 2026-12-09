@@ -657,3 +657,268 @@ def test_starts_in_tool_calls_unclosed_invoke_flushes_on_eos(monkeypatch):
     assert calls[0]["name"] == "WebFetch"
     assert json.loads(calls[0]["arguments"]) == {"url": "https://example.org"}
 
+
+def test_eos_flush_emits_tool_args_before_trailing_text_all_protocols(monkeypatch):
+    # Write followed by plain </invoke></calls>done: flushed tool args MUST precede
+    # trailing normal text so Responses doesn't close function_call with arguments=""
+    # and Anthropic doesn't reopen block index 0 after opening a text block.
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "<"),
+        (DSML_ID, DSML),
+        (2, " calls>\n<"),
+        (DSML_ID, DSML),
+        (3, ' invoke name="Write">\n<'),
+        (DSML_ID, DSML),
+        (4, ' parameter name="content" string="true">hello</'),
+        (DSML_ID, DSML),
+        (5, " parameter>\n</invoke></calls>done"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    chat_req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "write"}],
+        tools=TOOLS,
+        tool_choice="auto",
+        stream=True,
+    )
+
+    # 1. OpenAI Responses
+    async def collect_responses():
+        downstream = await api_openai.chat_completions_impl(chat_req, None)
+        source_iter = getattr(downstream, "_structured_chunk_iterator", None) or downstream.body_iterator
+        events = []
+        async for raw in api_responses._openai_sse_to_responses_events(source_iter, {"model": "v41"}):
+            s = raw.decode() if isinstance(raw, (bytes, bytearray)) else raw
+            for line in s.splitlines():
+                if line.startswith("data: "):
+                    events.append(json.loads(line[6:]))
+        return events
+
+    resp_events = asyncio.run(collect_responses())
+    completed = [e for e in resp_events if e.get("type") == "response.completed"][0]["response"]
+    fcs = [it for it in completed["output"] if it.get("type") == "function_call"]
+    msgs = [it for it in completed["output"] if it.get("type") == "message"]
+    assert len(fcs) == 1
+    assert fcs[0]["name"] == "Write"
+    assert json.loads(fcs[0]["arguments"]) == {"content": "hello"}
+    assert len(msgs) == 1
+    assert msgs[0]["content"][0]["text"] == "done"
+
+    # 2. Anthropic Messages
+    async def collect_anthropic():
+        downstream = await api_openai.chat_completions_impl(chat_req, None)
+        source_iter = getattr(downstream, "_structured_chunk_iterator", None) or downstream.body_iterator
+        events = []
+        async for raw in api_anthropic._openai_sse_to_anthropic_events(
+            source_iter, requested_model="v41", message_id="msg_order"
+        ):
+            s = raw.decode() if isinstance(raw, (bytes, bytearray)) else raw
+            for line in s.splitlines():
+                if line.startswith("data: "):
+                    events.append(json.loads(line[6:]))
+        return events
+
+    anth_events = asyncio.run(collect_anthropic())
+    starts = [(e["index"], e["content_block"]["type"]) for e in anth_events if e.get("type") == "content_block_start"]
+    assert starts == [(0, "tool_use"), (1, "text")]
+    json_deltas = [
+        e["delta"]["partial_json"]
+        for e in anth_events
+        if e.get("type") == "content_block_delta" and e.get("delta", {}).get("type") == "input_json_delta"
+    ]
+    assert json.loads("".join(json_deltas)) == {"content": "hello"}
+    text_deltas = [
+        e["delta"]["text"]
+        for e in anth_events
+        if e.get("type") == "content_block_delta" and e.get("delta", {}).get("type") == "text_delta"
+    ]
+    assert "".join(text_deltas) == "done"
+
+
+def test_aborted_mid_invoke_does_not_flush_or_emit_tool_calls_finish_reason(monkeypatch):
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "<"),
+        (DSML_ID, DSML),
+        (2, " calls>\n<"),
+        (DSML_ID, DSML),
+        (3, ' invoke name="Write">\n<'),
+        (DSML_ID, DSML),
+        (4, ' parameter name="content" string="true">halfway', FinishStatus.FINISHED_ABORTED),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "write"}],
+        tools=TOOLS,
+        tool_choice="auto",
+        stream=True,
+    )
+    finish_reason, _, calls = _collect_chat_stream(req)
+    assert finish_reason == "stop"
+    assert len(calls) == 1
+    assert calls[0]["name"] == "Write"
+    assert calls[0]["arguments"] == ""
+
+
+def test_flush_does_not_promote_plain_bpe_invoke_opener_into_tool_call(monkeypatch):
+    plain_id = 55555
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "<"),
+        (DSML_ID, DSML),
+        (2, " calls>\n<"),
+        (plain_id, DSML),
+        (3, ' invoke name="ping"></'),
+        (plain_id, DSML),
+        (4, " invoke>"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=TOOLS,
+        tool_choice="auto",
+        stream=True,
+    )
+    finish_reason, _, calls = _collect_chat_stream(req)
+    assert finish_reason == "stop"
+    assert calls == []
+
+
+def test_recovery_preserves_literal_close_invoke_in_param_and_does_not_swallow_next_param(monkeypatch):
+    plain_id = 55555
+    two_param_tools = [
+        Tool.model_validate(
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                    },
+                },
+            }
+        )
+    ]
+    # Param a has a plain-BPE </｜DSML｜ parameter> AND contains literal `</invoke>`,
+    # param b has a genuine special-token </｜DSML｜ parameter>, invoke ends at </｜DSML｜ calls>.
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "<"),
+        (DSML_ID, DSML),
+        (2, " calls>\n<"),
+        (DSML_ID, DSML),
+        (3, ' invoke name="edit_file">\n<'),
+        (DSML_ID, DSML),
+        (4, ' parameter name="a" string="true">before </invoke> after</'),
+        (plain_id, DSML),
+        (5, " parameter>\n<"),
+        (DSML_ID, DSML),
+        (6, ' parameter name="b" string="true">second </invoke> val</'),
+        (DSML_ID, DSML),
+        (7, " parameter>\n</"),
+        (DSML_ID, DSML),
+        (8, " calls>"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "edit"}],
+        tools=two_param_tools,
+        tool_choice="auto",
+        stream=True,
+    )
+    finish_reason, _, calls = _collect_chat_stream(req)
+    assert finish_reason == "tool_calls"
+    assert len(calls) == 1
+    assert calls[0]["name"] == "edit_file"
+    assert json.loads(calls[0]["arguments"]) == {
+        "a": "before </invoke> after",
+        "b": "second </invoke> val",
+    }
+
+
+def test_dsml_params_to_json_rejects_non_standard_nan_and_infinity():
+    num_tools = [
+        Tool.model_validate(
+            {
+                "type": "function",
+                "function": {
+                    "name": "calc",
+                    "parameters": {"type": "object", "properties": {"x": {}, "y": {}, "z": {}}},
+                },
+            }
+        )
+    ]
+    text = (
+        f'<{DSML} calls><{DSML} invoke name="calc">'
+        f'<{DSML} parameter name="x" string="false">1e400</{DSML} parameter>'
+        f'<{DSML} parameter name="y" string="false">NaN</{DSML} parameter>'
+        f'<{DSML} parameter name="z" string="false">Infinity</{DSML} parameter>'
+        f"</{DSML} invoke></{DSML} calls>"
+    )
+    _, calls = FunctionCallParser(num_tools, "deepseekv41").parse_non_stream(text)
+    assert len(calls) == 1
+
+    def _forbid_constant(tok):
+        raise AssertionError(f"Non-standard JSON constant emitted: {tok}")
+
+    parsed = json.loads(calls[0].parameters, parse_constant=_forbid_constant)
+    assert parsed == {"x": "1e400", "y": "NaN", "z": "Infinity"}
+
+
+def test_large_100kb_streaming_invoke_stays_linear_time(monkeypatch):
+    import time
+
+    token_map = {"</think>": THINK_END_ID, DSML: DSML_ID}
+    monkeypatch.setattr("lightllm.utils.config_utils.get_token_id", lambda t: token_map.get(t))
+
+    payload_chunks = ["abcdefghij" * 2] * 5000  # 100 KB across 5,000 chunks
+    # 1. Token-ID-tracked streaming
+    p_tid = FunctionCallParser(TOOLS, "deepseekv41")
+    t0 = time.monotonic()
+    for tid, piece in [
+        (1, "<"),
+        (DSML_ID, DSML),
+        (2, " calls><"),
+        (DSML_ID, DSML),
+        (3, ' invoke name="Write"><'),
+        (DSML_ID, DSML),
+        (4, ' parameter name="content" string="true">'),
+    ]:
+        p_tid.parse_stream_chunk(piece, token_id=tid)
+    for chunk in payload_chunks:
+        p_tid.parse_stream_chunk(chunk, token_id=100)
+    args_tid = ""
+    for tid, piece in [
+        (5, "</"),
+        (DSML_ID, DSML),
+        (6, " parameter></"),
+        (DSML_ID, DSML),
+        (7, " invoke></"),
+        (DSML_ID, DSML),
+        (8, " calls>"),
+    ]:
+        _, deltas = p_tid.parse_stream_chunk(piece, token_id=tid)
+        for d in deltas:
+            args_tid += d.parameters
+    elapsed_tid = time.monotonic() - t0
+    assert json.loads(args_tid) == {"content": "".join(payload_chunks)}
+    assert elapsed_tid < 2.0
+
+    # 2. Non-token-ID streaming
+    p_plain = FunctionCallParser(TOOLS, "deepseekv41")
+    t1 = time.monotonic()
+    p_plain.parse_stream_chunk(f'<{DSML} calls><{DSML} invoke name="Write"><{DSML} parameter name="content" string="true">')
+    for chunk in payload_chunks:
+        p_plain.parse_stream_chunk(chunk)
+    _, deltas = p_plain.parse_stream_chunk(f"</{DSML} parameter></{DSML} invoke></{DSML} calls>")
+    elapsed_plain = time.monotonic() - t1
+    assert json.loads("".join(d.parameters for d in deltas)) == {"content": "".join(payload_chunks)}
+    assert elapsed_plain < 2.0

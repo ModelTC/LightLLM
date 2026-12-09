@@ -2023,6 +2023,8 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         self._token_id_capable: Optional[bool] = None
         self._special_dsml_offsets: set[int] = set()
         self._track_dsml_offsets: bool = False
+        self._non_tid_scan_pos: int = 0
+        self._non_tid_next_invoke_pos: int = 0
 
         _de = re.escape(self.dsml_token)
         self._invoke_open_regex = re.compile(rf'<{_de}invoke\s+name="([^"]+)"\s*>')
@@ -2055,6 +2057,8 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         if advance <= 0:
             return
         self._buffer = self._buffer[advance:]
+        self._non_tid_scan_pos = 0
+        self._non_tid_next_invoke_pos = 0
         if self._special_dsml_offsets:
             self._special_dsml_offsets = {
                 off - advance for off in self._special_dsml_offsets if off >= advance
@@ -2063,14 +2067,38 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
     def _find_valid_tag(
         self, text: str, tag: str, dsml_rel_offset: int, start_pos: int = 0, end_pos: Optional[int] = None
     ) -> int:
-        pos = text.find(tag, start_pos, end_pos)
+        limit = len(text) if end_pos is None else end_pos
         if not self._track_dsml_offsets:
-            return pos
-        while pos != -1:
-            if (pos + dsml_rel_offset) in self._special_dsml_offsets:
-                return pos
-            pos = text.find(tag, pos + 1, end_pos)
-        return -1
+            return text.find(tag, start_pos, limit)
+        tag_len = len(tag)
+        best = -1
+        for off in self._special_dsml_offsets:
+            pos = off - dsml_rel_offset
+            if pos < start_pos or pos + tag_len > limit:
+                continue
+            if best != -1 and pos >= best:
+                continue
+            if text.startswith(tag, pos):
+                best = pos
+        return best
+
+    def _find_last_valid_tag(
+        self, text: str, tag: str, dsml_rel_offset: int, start_pos: int = 0, end_pos: Optional[int] = None
+    ) -> int:
+        limit = len(text) if end_pos is None else end_pos
+        if not self._track_dsml_offsets:
+            return text.rfind(tag, start_pos, limit)
+        tag_len = len(tag)
+        best = -1
+        for off in self._special_dsml_offsets:
+            pos = off - dsml_rel_offset
+            if pos < start_pos or pos + tag_len > limit:
+                continue
+            if pos <= best:
+                continue
+            if text.startswith(tag, pos):
+                best = pos
+        return best
 
     def _search_valid_regex(self, pattern: re.Pattern, text: str, end_pos: Optional[int] = None):
         limit = len(text) if end_pos is None else end_pos
@@ -2089,59 +2117,97 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         self, text: str, start_pos: int = 0, end_pos: Optional[int] = None
     ):
         limit = len(text) if end_pos is None else end_pos
-        match = self._invoke_open_regex.search(text, start_pos, limit)
         if not self._track_dsml_offsets:
-            return match
-        while match is not None:
-            if (match.start() + 1) in self._special_dsml_offsets:
-                return match
-            match = self._invoke_open_regex.search(text, match.start() + 1, limit)
-        return None
+            return self._invoke_open_regex.search(text, start_pos, limit)
+        prefix = self.invoke_start_prefix
+        best_match = None
+        for off in sorted(self._special_dsml_offsets):
+            pos = off - 1
+            if pos < start_pos:
+                continue
+            if pos >= limit:
+                break
+            if text.startswith(prefix, pos):
+                match = self._invoke_open_regex.match(text, pos, limit)
+                if match is not None:
+                    best_match = match
+                    break
+        return best_match
+
+    def _param_tail_search_start(self, text: str, start_pos: int, end_pos: int) -> int:
+        """Return the earliest offset after completed parameters to search fallback close tags."""
+        last_valid = self._find_last_valid_tag(text, self.param_end_token, 2, start_pos, end_pos)
+        if last_valid != -1:
+            return last_valid + len(self.param_end_token)
+        last_fb = None
+        for m in self._fallback_param_end_regex.finditer(text, start_pos, end_pos):
+            last_fb = m
+        return last_fb.end() if last_fb is not None else start_pos
 
     def _find_last_fallback_invoke_end(self, text: str, start_pos: int, end_pos: int):
+        search_start = self._param_tail_search_start(text, start_pos, end_pos)
         last = None
-        for m in self._fallback_invoke_end_regex.finditer(text, start_pos, end_pos):
+        for m in self._fallback_invoke_end_regex.finditer(text, search_start, end_pos):
             last = m
         return last
+
+    def _find_last_fallback_calls_end(self, text: str, start_pos: int = 0, end_pos: Optional[int] = None):
+        limit = len(text) if end_pos is None else end_pos
+        search_start = self._param_tail_search_start(text, start_pos, limit)
+        last = None
+        for m in self._fallback_calls_end_regex.finditer(text, search_start, limit):
+            last = m
+        return last
+
+    @staticmethod
+    def _parse_strict_json_value(value: str) -> Any:
+        def _reject_constant(token: str):
+            raise ValueError(f"Non-standard JSON constant: {token}")
+
+        parsed = json.loads(value, parse_constant=_reject_constant)
+        # Reject finite-syntax numbers that overflow IEEE-754 float (e.g., 1e400 -> inf).
+        json.dumps(parsed, allow_nan=False)
+        return parsed
+
+    def _find_next_valid_param_open(self, buf: str, start_pos: int, end_pos: int):
+        if not self._track_dsml_offsets:
+            return self._param_open_regex.search(buf, start_pos, end_pos)
+        prefix = f"<{self.dsml_token}parameter"
+        for off in sorted(self._special_dsml_offsets):
+            pos = off - 1
+            if pos < start_pos:
+                continue
+            if pos >= end_pos:
+                break
+            if buf.startswith(prefix, pos):
+                cand = self._param_open_regex.match(buf, pos, end_pos)
+                if cand is not None:
+                    return cand
+        return None
 
     def _extract_valid_params(
         self, buf: str, body_start: int, body_end: int, *, allow_fallback_tags: bool = False
     ) -> List[tuple]:
         """Extract DSML parameters from ``buf[body_start:body_end]`` respecting token-ID offsets."""
-        if not self._track_dsml_offsets:
-            params = self.param_regex.findall(buf[body_start:body_end])
-            if params or not allow_fallback_tags:
-                return params
         params: List[tuple] = []
         pos = body_start
         while pos < body_end:
-            m = self._param_open_regex.search(buf, pos, body_end)
+            m = self._find_next_valid_param_open(buf, pos, body_end)
             if m is None:
                 break
-            if self._track_dsml_offsets and (m.start() + 1) not in self._special_dsml_offsets:
-                pos = m.start() + 1
-                continue
             val_start = m.end()
-            end = self._find_valid_tag(buf, self.param_end_token, 2, val_start, body_end)
+            next_param = self._find_next_valid_param_open(buf, val_start, body_end)
+            param_limit = next_param.start() if next_param is not None else body_end
+            end = self._find_valid_tag(buf, self.param_end_token, 2, val_start, param_limit)
             if end != -1:
                 params.append((m.group(1), m.group(2), buf[val_start:end]))
                 pos = end + len(self.param_end_token)
                 continue
             if not allow_fallback_tags:
-                break
+                pos = param_limit
+                continue
             # Fallback recovery when finalizing an invoke whose closing parameter tag used
             # plain BPE tokens, minor typos, or was omitted before the next parameter / end.
-            next_param = None
-            scan_pos = val_start
-            while scan_pos < body_end:
-                cand = self._param_open_regex.search(buf, scan_pos, body_end)
-                if cand is None:
-                    break
-                if not self._track_dsml_offsets or (cand.start() + 1) in self._special_dsml_offsets:
-                    next_param = cand
-                    break
-                scan_pos = cand.start() + 1
-            param_limit = next_param.start() if next_param is not None else body_end
             last_close = None
             for close_m in self._fallback_param_end_regex.finditer(buf, val_start, param_limit):
                 last_close = close_m
@@ -2154,7 +2220,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                     stripped = raw_val.strip()
                     if stripped:
                         try:
-                            json.loads(stripped)
+                            self._parse_strict_json_value(stripped)
                             params.append((m.group(1), m.group(2), stripped))
                         except (json.JSONDecodeError, ValueError):
                             pass
@@ -2190,7 +2256,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         self.current_tool_name_sent = False
 
     def _dsml_params_to_json(self, params: List[tuple]) -> str:
-        """Convert V4.1 DSML parameter tuples to JSON using last-key-wins on duplicate keys."""
+        """Convert V4.1 DSML parameter tuples to strict JSON using last-key-wins on duplicate keys."""
         args = {}
         for name, is_str, value in params:
             if name in args:
@@ -2199,10 +2265,10 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                 args[name] = value
             else:
                 try:
-                    args[name] = json.loads(value)
+                    args[name] = self._parse_strict_json_value(value)
                 except (json.JSONDecodeError, ValueError):
                     args[name] = value
-        return json.dumps(args, ensure_ascii=False)
+        return json.dumps(args, ensure_ascii=False, allow_nan=False)
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool], token_id: Optional[int] = None
@@ -2246,17 +2312,40 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                 self._in_function_calls = True
 
             tool_indices = self._get_tool_indices(tools)
-            block_end = self._find_valid_tag(self._buffer, self.eot_token, 2)
-            body_end = len(self._buffer) if block_end == -1 else block_end
-            open_match = self._find_valid_invoke_open(self._buffer, 0, body_end)
+            if self._track_dsml_offsets:
+                block_end = self._find_valid_tag(self._buffer, self.eot_token, 2)
+                body_end = len(self._buffer) if block_end == -1 else block_end
+                open_match = self._find_valid_invoke_open(self._buffer, 0, body_end)
+            else:
+                eot_start = max(0, self._non_tid_scan_pos - len(self.eot_token))
+                block_end = self._find_valid_tag(self._buffer, self.eot_token, 2, eot_start)
+                body_end = len(self._buffer) if block_end == -1 else block_end
+                open_match = self._find_valid_invoke_open(self._buffer, 0, body_end)
             if open_match is not None:
                 func_name = open_match.group(1)
                 body_start = open_match.end()
-                close_pos = self._find_valid_tag(
-                    self._buffer, self.invoke_end_token, 2, body_start, body_end
-                )
-                search_limit = close_pos if close_pos != -1 else body_end
-                next_open = self._find_valid_invoke_open(self._buffer, body_start, search_limit)
+                if self._track_dsml_offsets:
+                    close_pos = self._find_valid_tag(
+                        self._buffer, self.invoke_end_token, 2, body_start, body_end
+                    )
+                    search_limit = close_pos if close_pos != -1 else body_end
+                    next_open = self._find_valid_invoke_open(self._buffer, body_start, search_limit)
+                else:
+                    close_start = max(body_start, self._non_tid_scan_pos - len(self.invoke_end_token))
+                    close_pos = self._find_valid_tag(
+                        self._buffer, self.invoke_end_token, 2, close_start, body_end
+                    )
+                    search_limit = close_pos if close_pos != -1 else body_end
+                    next_start = max(body_start, self._non_tid_next_invoke_pos)
+                    prefix_pos = self._buffer.find(self.invoke_start_prefix, next_start, search_limit)
+                    if prefix_pos != -1:
+                        next_open = self._invoke_open_regex.search(self._buffer, prefix_pos, search_limit)
+                        self._non_tid_next_invoke_pos = prefix_pos
+                    else:
+                        next_open = None
+                        self._non_tid_next_invoke_pos = max(
+                            body_start, search_limit - len(self.invoke_start_prefix)
+                        )
 
                 if next_open is not None:
                     inv_end = next_open.start()
@@ -2294,6 +2383,8 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                 if not self.current_tool_name_sent and func_name in tool_indices:
                     calls.append(ToolCallItem(tool_index=self.current_tool_id, name=func_name, parameters=""))
                     self.current_tool_name_sent = True
+                if not self._track_dsml_offsets:
+                    self._non_tid_scan_pos = len(self._buffer)
                 break
 
             if block_end != -1:
@@ -2304,6 +2395,8 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                 self._in_function_calls = False
                 self._advance_buffer(block_end + len(self.eot_token))
                 continue
+            if not self._track_dsml_offsets:
+                self._non_tid_scan_pos = len(self._buffer)
             break
 
         return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
@@ -2316,6 +2409,8 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         if not self._in_function_calls:
             normal_text = self._buffer
             self._buffer = ""
+            self._non_tid_scan_pos = 0
+            self._non_tid_next_invoke_pos = 0
             self._special_dsml_offsets.clear()
             return StreamingParseResult(normal_text=normal_text)
 
@@ -2324,14 +2419,12 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         calls: List[ToolCallItem] = []
 
         while self._buffer and self._in_function_calls:
-            calls_end_m = None
-            for m in self._fallback_calls_end_regex.finditer(self._buffer):
-                calls_end_m = m
+            calls_end_m = self._find_last_fallback_calls_end(self._buffer)
             block_end = calls_end_m.start() if calls_end_m is not None else len(self._buffer)
 
+            # Respect special-token DSML offsets: never promote plain-BPE `<｜DSML｜ invoke>`
+            # into a real tool call when token-ID tracking is active.
             open_match = self._find_valid_invoke_open(self._buffer, 0, block_end)
-            if open_match is None:
-                open_match = self._invoke_open_regex.search(self._buffer, 0, block_end)
 
             if open_match is None:
                 if self.current_tool_name_sent:
@@ -2347,6 +2440,8 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                         self._special_dsml_offsets.clear()
                 else:
                     self._buffer = ""
+                    self._non_tid_scan_pos = 0
+                    self._non_tid_next_invoke_pos = 0
                     self._special_dsml_offsets.clear()
                     self._in_function_calls = False
                 break
