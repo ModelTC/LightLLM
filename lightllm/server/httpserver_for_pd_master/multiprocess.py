@@ -69,6 +69,7 @@ def start_multiprocess_pd_master(
         server_state_path.write_text(_build_initial_health_state(worker_ports), encoding="utf-8")
         config_path = Path(runtime_dir) / "haproxy.cfg"
         config_path.write_text(_build_haproxy_config(args, worker_ports, server_state_path), encoding="utf-8")
+        os.chmod(config_path, 0o600)
         logger.info("PD master HAProxy configuration file %s", config_path)
         subprocess.run([haproxy_binary, "-c", "-f", str(config_path)], check=True, timeout=10)
         # -db 使 HAProxy 保持前台运行，便于统一进程管理器直接监督。
@@ -92,10 +93,52 @@ def start_multiprocess_pd_master(
         process_manager.supervise_processes(proxy_process)
 
 
+def _resolve_worker_bind_host(args: StartArgs) -> str:
+    """Resolve bind host for internal PD master workers (defaults to args.host)."""
+    env_host = os.getenv("LIGHTLLM_PD_MASTER_WORKER_HOST", "").strip()
+    if env_host:
+        return env_host
+    internal_host = getattr(args, "internal_bind_host", None)
+    if internal_host:
+        return str(internal_host).strip()
+    return args.host
+
+
+def _resolve_haproxy_health_api_key(args: StartArgs) -> str | None:
+    require_health_auth = os.getenv("LIGHTLLM_REQUIRE_AUTH_FOR_HEALTH", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if not require_health_auth:
+        return None
+    key = getattr(args, "api_key", None)
+    if isinstance(key, str) and key.strip():
+        resolved = key.strip()
+    else:
+        resolved = os.getenv("LIGHTLLM_API_KEY", "").strip()
+    if not resolved:
+        return None
+    if any(ch in resolved for ch in ("\r", "\n", "\x00")):
+        raise ValueError("api_key must not contain control characters")
+    return resolved
+
+
+def _escape_haproxy_quoted(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("#", "\\#")
+
+
 def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state_path: Path) -> str:
     """生成 PD master 多 worker 的 HAProxy 配置。"""
+    worker_host = _resolve_worker_bind_host(args)
     worker_servers = [
-        f"    server worker_{worker_index} {format_host_port(args.host, worker_port)}"
+        f"    server worker_{worker_index} {format_host_port(worker_host, worker_port)}"
+        for worker_index, worker_port in enumerate(worker_ports)
+    ]
+    worker_tracked_servers = [
+        f"    server worker_{worker_index} {format_host_port(worker_host, worker_port)}"
+        f" track pd_master_liveness/worker_{worker_index}"
         for worker_index, worker_port in enumerate(worker_ports)
     ]
     worker_count = len(worker_ports)
@@ -132,8 +175,9 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         "    option clitcpka",
         "    option forwardfor",
         "    no option http-buffer-request",
-        "    retries 0",
-        "    retry-on none",
+        "    retries 1",
+        "    option redispatch",
+        "    retry-on conn-failure",
         "    timeout connect 10s",
         "    timeout client 3600s",
         "    timeout server 3600s",
@@ -152,13 +196,18 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         "    use_backend pd_master_health if { path /healthz } { method GET }",
         "    default_backend pd_master_workers",
         "",
-        # 普通请求继续使用全部 worker，不受健康聚合 backend 状态影响。
+        # 普通请求跟踪 liveness 探活状态，避免把流量继续转发到已崩溃的 worker。
         "backend pd_master_workers",
         "    balance leastconn",
-        *worker_servers,
+        *worker_tracked_servers,
     ]
 
     # 每类健康接口使用独立 backend。nbsrv 只有在全部 worker 正常时才满足条件。
+    health_api_key = _resolve_haproxy_health_api_key(args)
+    unauth_health_json = json.dumps(
+        {"error": {"message": "Invalid or missing API key", "type": "authentication_error", "code": 401}},
+        separators=(",", ":"),
+    )
     for name, interval, timeout, success_body, failure_body in (
         ("liveness", "6s", "6s", {"status": "ok"}, {"status": "not alive"}),
         ("readiness", "6s", "6s", {"status": "ok"}, {"status": "not ready"}),
@@ -167,16 +216,43 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         backend_name = f"pd_master_{name}"
         success_json = json.dumps(success_body, separators=(",", ":"))
         failure_json = json.dumps(failure_body, separators=(",", ":"))
+        default_server_check = (
+            f"    default-server check inter {interval} fastinter 1s downinter 1s fall 1 rise 1"
+            if name == "liveness"
+            else f"    default-server check inter {interval} fall 1 rise 1"
+        )
+        if health_api_key is not None:
+            escaped_key = _escape_haproxy_quoted(health_api_key)
+            check_lines = [
+                "    option httpchk",
+                f'    http-check send meth GET uri /{name} hdr Authorization "Bearer {escaped_key}"',
+                "    http-check expect status 200",
+            ]
+            auth_guard_lines = [
+                f'    acl _health_auth_bearer req.hdr(Authorization) -m str "Bearer {escaped_key}"',
+                f'    acl _health_auth_xapikey req.hdr(X-Api-Key) -m str "{escaped_key}"',
+                (
+                    "    http-request return status 401 content-type application/json "
+                    f"hdr WWW-Authenticate Bearer string '{unauth_health_json}' "
+                    "unless _health_auth_bearer || _health_auth_xapikey"
+                ),
+            ]
+        else:
+            check_lines = [
+                f"    option httpchk GET /{name}",
+                "    http-check expect status 200",
+            ]
+            auth_guard_lines = []
         config.extend(
             [
                 "",
                 f"backend {backend_name}",
                 # 首次探测成功前保持 DOWN，避免 HAProxy 启动窗口误报健康。
                 "    load-server-state-from-file global",
-                f"    option httpchk GET /{name}",
-                "    http-check expect status 200",
+                *check_lines,
                 f"    timeout check {timeout}",
-                f"    default-server check inter {interval} fall 1 rise 1",
+                default_server_check,
+                *auth_guard_lines,
                 (
                     "    http-request return status 503 content-type application/json "
                     f"string '{failure_json}' unless {{ nbsrv({backend_name}) eq {worker_count} }}"
@@ -263,7 +339,7 @@ def _start_pd_master_worker() -> None:
             "--workers",
             "0",
             "--bind",
-            format_host_port(args.host, worker_port),
+            format_host_port(_resolve_worker_bind_host(args), worker_port),
             "--log-level",
             "info",
             "--error-logfile",

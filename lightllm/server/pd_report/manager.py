@@ -6,7 +6,6 @@ Decode 上报 KV 握手。Prefill 在最后一段被调度时上报 prompt，让
 import asyncio
 import inspect
 import os
-import pickle
 import socket
 from multiprocessing.connection import Connection
 from typing import Dict
@@ -28,6 +27,7 @@ from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size, g
 from lightllm.utils.graceful_utils import graceful_registry
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_pd_report_ipc_address
+from lightllm.utils.pd_wire_codec import pd_wire_dumps
 from lightllm.utils.process_check import start_parent_check_thread
 from lightllm.utils.websocket_utils import PD_WEBSOCKET_WRITE_LIMIT
 
@@ -191,8 +191,11 @@ class PdReportManager:
         就清空这个 Master 的待发报告。任务结束时只删除自己使用的队列。
         """
         import websockets
+        from lightllm.server.httpserver.pd_loop import _ws_auth_connect_kwargs
+        from lightllm.utils.pd_wire_codec import resolve_pd_control_auth_token
 
         uri = f"ws://{master.host_ip_port}/pd_report"
+        auth_kwargs = _ws_auth_connect_kwargs(resolve_pd_control_auth_token(self._args))
 
         logger.info(f"pd report serve master {master.node_id} {uri}")
         pending = None
@@ -207,6 +210,7 @@ class PdReportManager:
                         ping_timeout=60,
                         max_size=get_lightllm_websocket_max_message_size(),
                         write_limit=PD_WEBSOCKET_WRITE_LIMIT,
+                        **auth_kwargs,
                     ) as websocket:
                         logger.info(f"pd report connected master {master.node_id} {uri}")
                         sock = websocket.transport.get_extra_info("socket")
@@ -215,7 +219,7 @@ class PdReportManager:
                         while True:
                             if pending is None:
                                 pending = await outgoing.get()
-                            await websocket.send(pickle.dumps(pending))
+                            await websocket.send(pd_wire_dumps(pending))
                             pending = None
                             consecutive_failures = 0
                 except asyncio.CancelledError:

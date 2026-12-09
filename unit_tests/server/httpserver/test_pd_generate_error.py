@@ -13,7 +13,7 @@ from lightllm.server.httpserver_for_pd_master.manager import (
     ReqStatus,
 )
 from lightllm.server.multimodal_params import MultimodalParams
-from lightllm.server.pd_io_struct import ObjType, PD_Client_Obj
+from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PD_Client_Obj
 from lightllm.utils.error_utils import InvalidRequestError, PDPrefillNodeStopGenToken, ServerBusyError
 
 
@@ -316,7 +316,17 @@ def test_pd_master_first_token_dedup_preserves_terminal_status(terminal_status, 
             if kwargs["stage"] == "prefill":
                 event.prompt_ids = [1, 2]
             else:
-                event.upkv_status = SimpleNamespace(pd_kv_trans_params=pickle.dumps(SimpleNamespace(ready_kv_len=0)))
+                decode_info = PDDecodeNodeInfo(
+                    decode_node_id=1,
+                    pd_master_node_id=1,
+                    agent_name="decode-agent",
+                    agent_metadata=b"meta",
+                    num_pages=1,
+                    page_reg_desc=b"desc",
+                    request_id=123,
+                    ready_kv_len=0,
+                )
+                event.upkv_status = SimpleNamespace(pd_kv_trans_params=pickle.dumps(decode_info))
                 status = manager.req_id_to_out_inf[123]
                 status.out_token_info_list.extend(
                     [

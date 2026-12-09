@@ -9,6 +9,7 @@ from lightllm.server.core.objs import SamplingParams
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.log_utils import init_logger
+from .prompt_cache_tree import sample_prompt_key
 
 
 logger = init_logger(__name__)
@@ -111,6 +112,10 @@ class PDSelector:
         self, prompt: str, p_node: PD_Client_Obj, reserve_token: Optional[float]
     ) -> None:
         """Synchronously clear a worker-local in-flight prefix reservation."""
+        return
+
+    def invalidate_prefill_node(self, prefill_node: str) -> None:
+        """Epoch-invalidate cached prefix ownership for a disconnected/restarted P-node."""
         return
 
 class RandomSelector(PDSelector):
@@ -224,10 +229,12 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
             return max(1, len(prompt))
         return max(1, len(prompt) // 3)
 
-    async def prefetch_prompt_cache(self, prompt: Union[str, List[int]]):
+    async def prefetch_prompt_cache(self, prompt: Union[str, List[int]], *, sampled_key: Optional[bytes] = None):
         """Run the read-only prompt cache lookup outside selection_lock to prevent FIFO convoys."""
         if isinstance(prompt, str) and len(prompt) > 1:
-            return await self.policy.prefetch_cache_match(prompt)
+            key = sampled_key if sampled_key is not None else self.policy.compute_sampled_key(prompt)
+            match, rpc_ms = await self.policy.prefetch_cache_match(prompt, sampled_key=key)
+            return match, rpc_ms, key
         return None
 
     async def select_p_d_node(
@@ -306,27 +313,30 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
     def record_prompt_cache_hit_rate(self, cache_hit_rate: float) -> None:
         self.policy.record_prompt_cache_hit_rate(cache_hit_rate)
 
-    async def insert_prompt_cache(self, prompt: str, p_node: PD_Client_Obj) -> bool:
+    async def insert_prompt_cache(
+        self, prompt: str, p_node: PD_Client_Obj, *, sampled_key: Optional[bytes] = None
+    ) -> bool:
         sample_stride = self.policy.config.sample_stride
+        key = sampled_key if sampled_key is not None else sample_prompt_key(prompt, sample_stride)
         tree = self.policy.prompt_cache_tree
         checked_fn = getattr(tree, "insert_sampled_checked", None)
         if callable(checked_fn):
-            return bool(await checked_fn(prompt[::sample_stride], p_node.connection_key, sample_stride))
-        await tree.insert_sampled(prompt[::sample_stride], p_node.connection_key, sample_stride)
+            return bool(await checked_fn(key, p_node.connection_key, sample_stride))
+        await tree.insert_sampled(key, p_node.connection_key, sample_stride)
         return True
+
     async def reserve_prompt_cache(
-        self, prompt: str, p_node: PD_Client_Obj, ttl_s: float = 45.0
+        self, prompt: str, p_node: PD_Client_Obj, ttl_s: float = 45.0, *, sampled_key: Optional[bytes] = None
     ) -> Optional[float]:
         tree = self.policy.prompt_cache_tree
         if not hasattr(tree, "reserve_sampled"):
             return None
         sample_stride = self.policy.config.sample_stride
-        return await tree.reserve_sampled(
-            prompt[::sample_stride], p_node.connection_key, sample_stride, ttl_s
-        )
+        key = sampled_key if sampled_key is not None else sample_prompt_key(prompt, sample_stride)
+        return await tree.reserve_sampled(key, p_node.connection_key, sample_stride, ttl_s)
 
     async def cancel_inflight_prompt_cache(
-        self, prompt: str, p_node: PD_Client_Obj, reserve_token: float
+        self, prompt: str, p_node: PD_Client_Obj, reserve_token: float, *, sampled_key: Optional[bytes] = None
     ) -> None:
         if reserve_token is None:
             return
@@ -334,20 +344,42 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
         if not hasattr(tree, "cancel_inflight_sampled"):
             return
         sample_stride = self.policy.config.sample_stride
-        await tree.cancel_inflight_sampled(
-            prompt[::sample_stride], p_node.connection_key, sample_stride, reserve_token
-        )
+        key = sampled_key if sampled_key is not None else sample_prompt_key(prompt, sample_stride)
+        await tree.cancel_inflight_sampled(key, p_node.connection_key, sample_stride, reserve_token)
+
+    def invalidate_prefill_node(self, prefill_node: str) -> None:
+        if not prefill_node:
+            return
+        invalidate_local = getattr(self.policy, "invalidate_local_owner", None)
+        if callable(invalidate_local):
+            invalidate_local(prefill_node)
+        tree = self.policy.prompt_cache_tree
+        invalidate_fn = getattr(tree, "invalidate_owner", None)
+        if not callable(invalidate_fn):
+            return
+        # LocalPromptCacheTreeClient owns the underlying PromptCacheTree directly: invalidate synchronously
+        # so sync callers (e.g. PDManager.remove_pd outside an event loop) also clear stale bits immediately.
+        local_tree = getattr(tree, "prompt_cache_tree", None)
+        if local_tree is not None and hasattr(local_tree, "invalidate_owner"):
+            local_tree.invalidate_owner(prefill_node)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(invalidate_fn(prefill_node))
+        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
     def reserve_local_inflight_cache(
-        self, prompt: str, p_node: PD_Client_Obj, ttl_s: float = 45.0
+        self, prompt: str, p_node: PD_Client_Obj, ttl_s: float = 45.0, *, sampled_key: Optional[bytes] = None
     ) -> Optional[float]:
         if not isinstance(prompt, str) or len(prompt) <= 1:
             return None
-        return self.policy.reserve_local_inflight(prompt, p_node.connection_key, ttl_s)
+        return self.policy.reserve_local_inflight(prompt, p_node.connection_key, ttl_s, sampled_key=sampled_key)
 
     def cancel_local_inflight_cache(
-        self, prompt: str, p_node: PD_Client_Obj, reserve_token: Optional[float]
+        self, prompt: str, p_node: PD_Client_Obj, reserve_token: Optional[float], *, sampled_key: Optional[bytes] = None
     ) -> None:
         if reserve_token is None or not isinstance(prompt, str) or len(prompt) <= 1:
             return
-        self.policy.cancel_local_inflight(prompt, p_node.connection_key, reserve_token)
+        self.policy.cancel_local_inflight(prompt, p_node.connection_key, reserve_token, sampled_key=sampled_key)

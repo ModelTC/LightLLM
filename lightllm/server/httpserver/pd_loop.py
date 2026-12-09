@@ -1,5 +1,5 @@
 import asyncio
-import pickle
+import inspect
 import websockets
 import ujson as json
 import socket
@@ -17,6 +17,12 @@ from lightllm.server.httpserver.async_queue import AsyncQueue
 from lightllm.utils.net_utils import get_hostname_ip, format_host_port
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
+from lightllm.utils.pd_wire_codec import (
+    get_pd_control_auth_headers,
+    pd_wire_dumps,
+    pd_wire_loads,
+    resolve_pd_control_auth_token,
+)
 from lightllm.utils.websocket_utils import PD_WEBSOCKET_WRITE_LIMIT, websocket_message_exceeds_limit
 from lightllm.server.httpserver.manager import HttpServerManager
 from ..pd_io_struct import PD_Client_Obj, PD_Master_Obj
@@ -75,6 +81,22 @@ async def pd_handle_loop(manager: HttpServerManager, dp_index: Optional[int] = N
             await asyncio.sleep(10)
 
 
+def _resolve_auth_api_key(args) -> Optional[str]:
+    return resolve_pd_control_auth_token(args)
+
+
+def _ws_auth_connect_kwargs(api_key: Optional[str]) -> dict:
+    if not api_key:
+        return {}
+    headers = {"Authorization": f"Bearer {api_key}", "X-PD-Wire-Secret": api_key}
+    params = inspect.signature(websockets.connect).parameters
+    if "additional_headers" in params:
+        return {"additional_headers": headers}
+    if "extra_headers" in params:
+        return {"extra_headers": headers}
+    return {}
+
+
 async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_Obj, dp_index: Optional[int] = None):
     """
     pd_handle_loop 主要负责与 pd master 进行注册连接，然后接收pd master发来的请求，然后
@@ -82,6 +104,7 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
     """
     # 创建转发队列
     forwarding_queue = AsyncQueue()
+    auth_kwargs = _ws_auth_connect_kwargs(_resolve_auth_api_key(manager.args))
 
     while True:
         forwarding_tokens_task = None
@@ -98,12 +121,14 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                 max_queue=(2048 * 1024, 2048 * 1023),  # 关键修改
                 # 下方应用层心跳已负责存活检测，禁用协议层 keepalive，避免繁忙连接被误断。
                 ping_interval=None,
+                **auth_kwargs,
             ) as websocket:
 
                 sock = websocket.transport.get_extra_info("socket")
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
                 args_dict = vars(manager.args).copy()
+                args_dict.pop("api_key", None)
                 args_dict["host"] = manager.host_ip
                 if manager.pd_mode.is_P():
                     args_dict["pd_prefill_accepts_int64_array"] = True
@@ -127,14 +152,14 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                 forwarding_tokens_task = asyncio.create_task(
                     _up_tokens_to_pd_master(forwarding_queue, websocket, dp_index)
                 )
-                heartbeat_task = asyncio.create_task(_send_heartbeat_to_pd_master(websocket))
+                heartbeat_task = asyncio.create_task(_send_heartbeat_to_pd_master(websocket, dp_index=dp_index))
 
                 group_req_id_to_event: Dict[int, asyncio.Event] = weakref.WeakValueDictionary()
                 decode_kv_ready_events: Dict[int, asyncio.Event] = weakref.WeakValueDictionary()
                 # 接收 pd master 发来的请求，并推理后，将生成的token转发回pd master。
                 while True:
                     recv_bytes = await websocket.recv()
-                    obj = pickle.loads(recv_bytes)
+                    obj = pd_wire_loads(recv_bytes)
                     if obj[0] == ObjType.PD_PF_PREFILL_REQ:
                         from lightllm.server.httpserver.pd_pf_prefill_node import (
                             run_pd_pf_prefill_request,
@@ -270,16 +295,20 @@ async def _get_pd_master_objs(args: StartArgs) -> Optional[Dict[int, PD_Master_O
     ports = get_shm_port_args()
 
     async def get_from_config_server(client, endpoint):
-        response = await client.get(f"http://{endpoint}/registered_objects")
+        auth_headers = get_pd_control_auth_headers(args)
+        req_kwargs = {"headers": auth_headers} if auth_headers else {}
+        response = await client.get(f"http://{endpoint}/registered_objects", **req_kwargs)
         if response.status_code != 200:
             logger.error(f"get pd_master_objs error {response.status_code}")
             return None
         base64data = response.json()["data"]
-        return pickle.loads(base64.b64decode(base64data))
+        return pd_wire_loads(base64.b64decode(base64data))
 
     async def get_from_pd_master(client):
         endpoint = format_host_port(args.pd_master_ip, ports.pd_master_port)
-        response = await client.get(f"http://{endpoint}/get_server_info")
+        auth_headers = get_pd_control_auth_headers(args)
+        req_kwargs = {"headers": auth_headers} if auth_headers else {}
+        response = await client.get(f"http://{endpoint}/get_server_info", **req_kwargs)
         response.raise_for_status()
         info = response.json()
         if info["run_mode"] != "pd_master":
@@ -344,7 +373,7 @@ async def _pd_process_generate(
         group_request_id = sampling_params.group_request_id
         logger.warning(f"pd node rejected request {group_request_id}: {e.message}")
         try:
-            await pd_upload_websocket.send(pickle.dumps((ObjType.PD_UPLOAD_SERVER_BUSY, group_request_id, e.message)))
+            await pd_upload_websocket.send(pd_wire_dumps((ObjType.PD_UPLOAD_SERVER_BUSY, group_request_id, e.message)))
         except Exception:
             logger.exception(f"report pd node request rejection failed, group_request_id: {group_request_id}")
     except asyncio.CancelledError:
@@ -357,7 +386,7 @@ async def _pd_process_generate(
             # 本地生成在任意阶段失败后，及时通知 PD master 终止对应请求，避免 master
             # 只能依赖 prefill/decode 阶段的超时才能发现异常。
             await pd_upload_websocket.send(
-                pickle.dumps((ObjType.PD_UPLOAD_GENERATE_ERROR, group_request_id, f"{type(e).__name__}: {str(e)}"))
+                pd_wire_dumps((ObjType.PD_UPLOAD_GENERATE_ERROR, group_request_id, f"{type(e).__name__}: {str(e)}"))
             )
         except Exception:
             logger.exception(f"report pd node generate error failed, group_request_id: {group_request_id}")
@@ -376,7 +405,7 @@ async def _up_tokens_to_pd_master(
 
 
 async def _send_token_packs(websocket: ClientConnection, handle_list: list, load_info: dict) -> None:
-    payload = pickle.dumps((ObjType.TOKEN_PACKS, handle_list, load_info))
+    payload = pd_wire_dumps((ObjType.TOKEN_PACKS, handle_list, load_info))
     if len(handle_list) > 1 and websocket_message_exceeds_limit(payload=payload):
         midpoint = len(handle_list) // 2
         await _send_token_packs(websocket=websocket, handle_list=handle_list[:midpoint], load_info=load_info)
@@ -385,11 +414,29 @@ async def _send_token_packs(websocket: ClientConnection, handle_list: list, load
         await websocket.send(payload)
 
 
-async def _send_heartbeat_to_pd_master(websocket: ClientConnection):
-    heartbeat_interval_seconds = 15
+async def _send_heartbeat_to_pd_master(websocket: ClientConnection, dp_index: Optional[int] = None):
+    heartbeat_interval_seconds = max(1.0, float(os.getenv("LIGHTLLM_PD_HEARTBEAT_INTERVAL_SECONDS", "5")))
     while True:
-        await websocket.send(pickle.dumps((ObjType.HEARTBEAT,)))
+        load_info = _try_get_load_info(dp_index)
+        if load_info is not None:
+            await websocket.send(pd_wire_dumps((ObjType.HEARTBEAT, load_info)))
+        else:
+            await websocket.send(pd_wire_dumps((ObjType.HEARTBEAT,)))
         await asyncio.sleep(heartbeat_interval_seconds)
+
+
+def _try_get_load_info(dp_index: Optional[int] = None) -> Optional[dict]:
+    from lightllm.server.api_http import g_objs
+
+    if g_objs.shared_token_load is None or g_objs.httpserver_manager is None:
+        return None
+    if getattr(g_objs.httpserver_manager, "host_ip", None) is None:
+        return None
+    try:
+        return _get_load_info(dp_index)
+    except Exception:
+        logger.debug("Failed to collect live load_info for PD heartbeat", exc_info=True)
+        return None
 
 
 # 获取节点负载信息

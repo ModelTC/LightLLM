@@ -8,7 +8,6 @@ from __future__ import annotations
 from array import array
 from contextlib import nullcontext
 import asyncio
-import pickle
 from typing import TYPE_CHECKING, Any, Optional
 
 from fastapi import Request
@@ -18,6 +17,7 @@ from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PDUpKVStatus, PD_Client_Obj, PdPfPrefillPromptIds
 from lightllm.utils.error_utils import ClientDisconnected, RequestStopped, ServerBusyError
 from lightllm.utils.log_utils import init_logger
+from lightllm.utils.pd_wire_codec import pd_wire_dumps, pd_wire_loads_decode_node_info
 
 if TYPE_CHECKING:
     from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
@@ -98,7 +98,7 @@ class HttpPdPrefillFirstManagerHelper:
                 else bool((getattr(p_node, "start_args", None) or {}).get("pd_prefill_accepts_int64_array", False))
             )
             wire_prompt = array("q", prompt) if (isinstance(prompt, list) and p_accepts_int64_array) else prompt
-            prefill_payload = pickle.dumps((ObjType.PD_PF_PREFILL_REQ, (wire_prompt, sampling_params, multimodal_params)))
+            prefill_payload = pd_wire_dumps((ObjType.PD_PF_PREFILL_REQ, (wire_prompt, sampling_params, multimodal_params)))
             self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
             try:
                 await p_websocket.send_bytes(prefill_payload)
@@ -159,7 +159,7 @@ class HttpPdPrefillFirstManagerHelper:
                         active_decode_load_tokens = decode_load_tokens
                 prompt = None
 
-                decode_payload = pickle.dumps((ObjType.REQ, (reported.prompt_ids, sampling_params, MultimodalParams())))
+                decode_payload = pd_wire_dumps((ObjType.REQ, (reported.prompt_ids, sampling_params, MultimodalParams())))
                 self._reject_oversized_control_message(payload=decode_payload, group_request_id=group_request_id)
                 try:
                     await d_websocket.send_bytes(decode_payload)
@@ -195,8 +195,8 @@ class HttpPdPrefillFirstManagerHelper:
                         raise
                     req_status.raise_if_error()
                     upkv_status: PDUpKVStatus = req_status.up_status_event.upkv_status
-                    decode_node_info: PDDecodeNodeInfo = pickle.loads(upkv_status.pd_kv_trans_params)
-                    ready_payload = pickle.dumps((ObjType.PD_PF_DECODE_KV_READY, group_request_id, decode_node_info))
+                    decode_node_info: PDDecodeNodeInfo = pd_wire_loads_decode_node_info(upkv_status.pd_kv_trans_params)
+                    ready_payload = pd_wire_dumps((ObjType.PD_PF_DECODE_KV_READY, group_request_id, decode_node_info))
                     await p_websocket.send_bytes(ready_payload)
 
                 wait_decode_node_kv_ready_task = asyncio.create_task(wait_decode_node_kv_ready())

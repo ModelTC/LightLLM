@@ -146,11 +146,15 @@ class ProxyVisualManager(VisualManager):
             config_server_port = get_shm_port_args().config_server_port
             uri = f"http://{self.args.config_server_host}:{config_server_port}/registered_visual_objects"
             try:
+                from lightllm.utils.pd_wire_codec import get_pd_control_auth_headers, pd_wire_loads
+
+                auth_headers = get_pd_control_auth_headers(self.args)
+                req_kwargs = {"headers": auth_headers} if auth_headers else {}
                 async with httpx.AsyncClient(timeout=10.0) as client:
-                    response = await client.get(uri)
+                    response = await client.get(uri, **req_kwargs)
                     if response.status_code == 200:
                         base64data = response.json()["data"]
-                        id_to_vit_obj = pickle.loads(base64.b64decode(base64data))
+                        id_to_vit_obj = pd_wire_loads(base64.b64decode(base64data))
 
                         counter += 1
                         if counter % 6 == 0:

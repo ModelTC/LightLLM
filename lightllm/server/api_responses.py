@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse, Response
 from lightllm.utils.log_utils import init_logger
 
 from .api_errors import create_error_response, is_rate_limit_error
-from .api_stream_obj import CustomStreamingResponse
+from .api_stream_obj import CustomStreamingResponse, close_on_exit
 
 logger = init_logger(__name__)
 
@@ -695,7 +695,7 @@ async def responses_impl(raw_request: Request) -> Response:
             return downstream
         source_iterator = getattr(downstream, "_structured_chunk_iterator", None) or downstream.body_iterator
         return CustomStreamingResponse(
-            _openai_sse_to_responses_events(source_iterator, body),
+            close_on_exit(_openai_sse_to_responses_events(source_iterator, body), source_iterator),
             media_type="text/event-stream",
         )
 

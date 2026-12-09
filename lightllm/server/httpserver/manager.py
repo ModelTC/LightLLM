@@ -550,8 +550,10 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 upload_prompt_ids = (
                     prompt_ids if isinstance(prompt_ids, array) and prompt_ids.typecode == "q" else array("q", prompt_ids)
                 )
+                from lightllm.utils.pd_wire_codec import pd_wire_dumps
+
                 await pd_upload_websocket.send(
-                    pickle.dumps((ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS, group_request_id, upload_prompt_ids))
+                    pd_wire_dumps((ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS, group_request_id, upload_prompt_ids))
                 )
                 del upload_prompt_ids
                 # 截止时间要盖住 Decode 拿到请求后的两段资源等待。两段各用一份预算，并且前后分开计时：

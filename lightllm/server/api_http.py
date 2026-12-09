@@ -18,6 +18,7 @@
 
 import asyncio
 import collections
+import hmac
 import time
 
 import uvloop
@@ -164,6 +165,154 @@ class _AccessLogMiddleware:
                         logger.warning(msg)
 
 
+_HEALTH_PROBE_PATHS = frozenset({"/liveness", "/readiness", "/health", "/healthz"})
+
+
+def _get_configured_api_key() -> str | None:
+    args = g_objs.args
+    key = getattr(args, "api_key", None) if args is not None else None
+    if isinstance(key, str) and key.strip():
+        return key.strip()
+    env_key = os.getenv("LIGHTLLM_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    try:
+        env_args = get_env_start_args()
+        env_arg_key = getattr(env_args, "api_key", None)
+        if isinstance(env_arg_key, str) and env_arg_key.strip():
+            return env_arg_key.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _extract_provided_api_key_from_headers(headers) -> str | None:
+    if headers is None:
+        return None
+    auth_val = None
+    x_api_key_val = None
+    if hasattr(headers, "get"):
+        auth_val = headers.get("authorization")
+        x_api_key_val = headers.get("x-api-key")
+    else:
+        for raw_name, raw_val in headers:
+            name = raw_name.decode("latin-1").lower() if isinstance(raw_name, (bytes, bytearray)) else str(raw_name).lower()
+            val = raw_val.decode("latin-1") if isinstance(raw_val, (bytes, bytearray)) else str(raw_val)
+            if name == "authorization":
+                auth_val = val
+            elif name == "x-api-key":
+                x_api_key_val = val
+    if isinstance(auth_val, str):
+        parts = auth_val.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+    if isinstance(x_api_key_val, str) and x_api_key_val.strip():
+        return x_api_key_val.strip()
+    return None
+
+
+def _is_request_authorized(headers, expected_key: str) -> bool:
+    provided = _extract_provided_api_key_from_headers(headers)
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, expected_key)
+
+
+def _require_auth_for_health() -> bool:
+    return os.getenv("LIGHTLLM_REQUIRE_AUTH_FOR_HEALTH", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+_PD_CONTROL_WS_PATHS = frozenset({"/pd_register", "/pd_report"})
+
+
+class _ApiKeyAuthMiddleware:
+    """Optional Bearer / x-api-key auth middleware (no-op when --api_key and PD wire secret are unset)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        scope_type = scope["type"]
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if path in _PD_CONTROL_WS_PATHS:
+            from lightllm.utils.pd_wire_codec import is_pd_control_authorized
+
+            if is_pd_control_authorized(scope.get("headers"), g_objs.args):
+                await self.app(scope, receive, send)
+                return
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 1008, "reason": "Unauthorized"})
+                return
+            body = json.dumps(
+                {"error": {"message": "Invalid or missing PD control credential", "type": "authentication_error", "code": 401}}
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": HTTPStatus.UNAUTHORIZED.value,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"www-authenticate", b"Bearer"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        api_key = _get_configured_api_key()
+        if not api_key:
+            await self.app(scope, receive, send)
+            return
+
+        if scope_type == "http" and path in _HEALTH_PROBE_PATHS and not _require_auth_for_health():
+            await self.app(scope, receive, send)
+            return
+
+        if _is_request_authorized(scope.get("headers"), api_key):
+            await self.app(scope, receive, send)
+            return
+
+        if path == "/get_server_info":
+            from lightllm.utils.pd_wire_codec import is_pd_control_authorized, resolve_pd_control_auth_token
+
+            if resolve_pd_control_auth_token(g_objs.args) is not None and is_pd_control_authorized(
+                scope.get("headers"), g_objs.args
+            ):
+                await self.app(scope, receive, send)
+                return
+
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 1008, "reason": "Unauthorized"})
+            return
+
+        if path.startswith("/v1/messages"):
+            body = json.dumps(
+                {"type": "error", "error": {"type": "authentication_error", "message": "Invalid or missing API key"}}
+            ).encode("utf-8")
+        else:
+            body = json.dumps(
+                {"error": {"message": "Invalid or missing API key", "type": "authentication_error", "code": 401}}
+            ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": HTTPStatus.UNAUTHORIZED.value,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"www-authenticate", b"Bearer"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(_ApiKeyAuthMiddleware)
 app.add_middleware(_AccessLogMiddleware)
 
 
@@ -234,14 +383,26 @@ def get_model_name():
 
 @app.get("/get_server_info")
 @app.post("/get_server_info")
-def get_server_info():
+def get_server_info(request: Request = None):
     if is_dataclass(g_objs.args):
         info = asdict(g_objs.args)
     else:
         # HTTP workers restore StartArgs from the environment as an EasyDict.
         info = dict(g_objs.args)
+    api_key = _get_configured_api_key()
+    if info.get("api_key") is not None:
+        info.pop("api_key", None)
     # P/D 节点通过此接口获取 PD master 的 worker 端口列表；单 worker 直接返回当前端口。
-    if info.get("run_mode") == "pd_master":
+    # 开启 --api_key 或 LIGHTLLM_PD_WIRE_SECRET 时，未通过鉴权的直接调用不得泄露内部 pd_master_multi_ports。
+    expose_internal_ports = True
+    from lightllm.utils.pd_wire_codec import is_pd_control_authorized, resolve_pd_control_auth_token
+
+    if api_key is not None or resolve_pd_control_auth_token(g_objs.args) is not None:
+        headers = request.headers if request is not None else None
+        expose_internal_ports = (api_key is not None and _is_request_authorized(headers, api_key)) or (
+            is_pd_control_authorized(headers, g_objs.args)
+        )
+    if info.get("run_mode") == "pd_master" and expose_internal_ports:
         if info["httpserver_workers"] == 1:
             info["pd_master_multi_ports"] = [info["port"]]
         else:
@@ -480,6 +641,8 @@ async def anthropic_count_tokens(raw_request: Request) -> Response:
 
     try:
         return await anthropic_count_tokens_impl(raw_request)
+    except ValueError as e:
+        return _anthropic_error_response(HTTPStatus.BAD_REQUEST, str(e))
     except ClientDisconnected as e:
         logger.warning(str(e))
         return Response(status_code=499)

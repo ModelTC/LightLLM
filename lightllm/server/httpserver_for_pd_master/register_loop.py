@@ -4,7 +4,9 @@ import websockets
 import socket
 from lightllm.utils.net_utils import get_hostname_ip, format_host_port
 from lightllm.utils.log_utils import init_logger
+from lightllm.server.httpserver.pd_loop import _ws_auth_connect_kwargs
 from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
+from lightllm.utils.pd_wire_codec import pd_wire_dumps, resolve_pd_control_auth_token
 from lightllm.utils.shm_port_args import get_shm_port_args
 from lightllm.utils.websocket_utils import PD_WEBSOCKET_WRITE_LIMIT
 from ..pd_io_struct import PD_Master_Obj
@@ -21,6 +23,7 @@ async def register_loop(manager: HttpServerManagerForPDMaster):
         manager.host_ip = manager.args.host
 
     ports = get_shm_port_args()
+    auth_kwargs = _ws_auth_connect_kwargs(resolve_pd_control_auth_token(manager.args))
     while True:
 
         try:
@@ -30,6 +33,7 @@ async def register_loop(manager: HttpServerManagerForPDMaster):
                 compression=None,
                 write_limit=PD_WEBSOCKET_WRITE_LIMIT,
                 max_queue=(2048 * 1024, 2048 * 1023),
+                **auth_kwargs,
             ) as websocket:
 
                 sock = websocket.transport.get_extra_info("socket")
@@ -39,7 +43,7 @@ async def register_loop(manager: HttpServerManagerForPDMaster):
                     node_id=manager.args.pd_node_id, host_ip_port=format_host_port(manager.host_ip, ports.port)
                 )
 
-                await websocket.send(pickle.dumps(pd_master_obj))
+                await websocket.send(pd_wire_dumps(pd_master_obj))
                 logger.info(f"Sent registration pd_master obj: {pd_master_obj}")
 
                 while True:

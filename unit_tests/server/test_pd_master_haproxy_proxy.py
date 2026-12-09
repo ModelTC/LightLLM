@@ -183,17 +183,26 @@ def haproxy_proxy(tmp_path, request):
             state["haproxy"] = haproxy
             opener = build_opener(ProxyHandler({}))
             base_url = f"http://127.0.0.1:{public_port}"
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 15
+            block_initial = getattr(request, "param", None) == "block_initial_health_checks"
             while True:
                 assert haproxy.poll() is None, (tmp_path / "haproxy.stderr").read_text()
                 try:
-                    with opener.open(base_url + "/worker", timeout=0.5) as response:
-                        assert response.status == 200
-                    break
+                    if block_initial:
+                        # Under block_initial_health_checks, liveness starts DOWN so /liveness returns 503.
+                        status, _, _ = _probe_response(opener, base_url, "/liveness")
+                        if status == 503:
+                            break
+                    else:
+                        # Wait until all workers pass initial /liveness so pd_master_workers tracks both UP.
+                        status, _, _ = _probe_response(opener, base_url, "/liveness")
+                        if status == 200:
+                            break
                 except (OSError, URLError):
-                    if time.monotonic() >= deadline:
-                        pytest.fail("HAProxy did not start: " + (tmp_path / "haproxy.stderr").read_text())
-                    time.sleep(0.02)
+                    pass
+                if time.monotonic() >= deadline:
+                    pytest.fail("HAProxy did not start: " + (tmp_path / "haproxy.stderr").read_text())
+                time.sleep(0.05)
             yield base_url, opener, state
     finally:
         state["release_stream"].set()
@@ -334,15 +343,17 @@ def _wait_for_probe_response(opener, base_url, path, status, timeout=15):
 def test_real_haproxy_reports_unready_until_every_initial_probe_succeeds(haproxy_proxy):
     base_url, opener, state = haproxy_proxy
 
-    # 后端首次探测仍在处理中时，三类健康接口及 healthz 别名必须全部返回 503。
+    # 后端首次探测仍在处理中时，三类健康接口及 healthz 别名必须全部返回 503；
+    # pd_master_workers 跟踪 liveness 状态，因此在首个 liveness 成功前也返回 503。
     for path in ("/liveness", "/readiness", "/health", "/healthz"):
         assert _probe_response(opener, base_url, path)[0] == 503
-    with opener.open(base_url + "/worker", timeout=3) as response:
-        assert response.status == 200
+    assert _probe_response(opener, base_url, "/worker")[0] == 503
 
     state["release_initial_probes"].set()
     for path in ("/liveness", "/readiness", "/health", "/healthz"):
         assert _wait_for_probe_response(opener, base_url, path, 200)[0] == 200
+    with opener.open(base_url + "/worker", timeout=3) as response:
+        assert response.status == 200
 
 
 @pytest.mark.parametrize(
@@ -382,13 +393,15 @@ def test_real_haproxy_requires_every_worker_for_each_probe(haproxy_proxy, path, 
         if other != path:
             assert _probe_response(opener, base_url, other)[0] == 200
 
-    # Probe failure must not filter ordinary traffic.
+    # /liveness failure removes the unhealthy worker from pd_master_workers via track,
+    # whereas /readiness and /health failures keep routing ordinary traffic across both workers.
+    expected_workers = {0} if path == "/liveness" else {0, 1}
     for ordinary_path in ("/worker", "/metrics"):
         workers = set()
         for _ in range(6):
             with opener.open(base_url + ordinary_path, timeout=3) as response:
                 workers.add(json.load(response)["worker_id"])
-        assert workers == {0, 1}
+        assert workers == expected_workers
     aliases = ("/health", "/healthz") if path == "/health" else (path,)
     for alias in aliases:
         assert _probe_response(opener, base_url, alias + "?detail=1")[0] == 503
@@ -432,3 +445,112 @@ def test_real_haproxy_allows_slow_health_checks_and_rejects_a_timed_out_worker(h
     _wait_for_probe_response(opener, base_url, "/health", 503, timeout=30)
     assert _probe_response(opener, base_url, "/liveness")[0] == 200
     assert _probe_response(opener, base_url, "/readiness")[0] == 200
+
+
+
+def test_real_haproxy_with_api_key_and_protected_health_keeps_workers_up(tmp_path, monkeypatch):
+    """Verify P0-GW-01 + P0-SEC-04 (Astra F3): authenticated HAProxy health probes keep workers healthy."""
+    import os
+    from lightllm.server.httpserver_for_pd_master import multiprocess
+
+    haproxy_binary = get_test_haproxy_binary()
+    api_key = "haproxy-protected-health-key"
+    monkeypatch.setenv("LIGHTLLM_REQUIRE_AUTH_FOR_HEALTH", "1")
+
+    worker_servers = []
+    worker_ports = []
+
+    def make_auth_handler(worker_id):
+        class AuthWorkerHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                auth = self.headers.get("Authorization")
+                x_key = self.headers.get("X-Api-Key")
+                if auth != f"Bearer {api_key}" and x_key != api_key:
+                    body = b'{"error":{"message":"Unauthorized"}}'
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps({"worker_id": worker_id, "status": "ok"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        return AuthWorkerHandler
+
+    for worker_id in range(2):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_auth_handler(worker_id))
+        server.daemon_threads = True
+        worker_servers.append(server)
+        worker_ports.append(server.server_port)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        public_port = probe_sock.getsockname()[1]
+    state_path = tmp_path / "haproxy-auth.state"
+    state_path.write_text(multiprocess._build_initial_health_state(worker_ports), encoding="utf-8")
+    config_path = tmp_path / "haproxy-auth.cfg"
+    args = StartArgs(
+        run_mode="pd_master",
+        host="127.0.0.1",
+        port=public_port,
+        httpserver_workers=2,
+        api_key=api_key,
+    )
+    config_path.write_text(multiprocess._build_haproxy_config(args, worker_ports, state_path), encoding="utf-8")
+    os.chmod(config_path, 0o600)
+    subprocess.run([haproxy_binary, "-c", "-f", str(config_path)], check=True, timeout=10)
+
+    haproxy = subprocess.Popen([haproxy_binary, "-db", "-f", str(config_path)])
+    opener = build_opener(ProxyHandler({}))
+    base_url = f"http://127.0.0.1:{public_port}"
+    try:
+        # Wait until authenticated /liveness and /health return 200 (proves HAProxy probes sent Bearer auth!).
+        deadline = time.monotonic() + 20.0
+        for path in ("/liveness", "/readiness", "/health", "/healthz"):
+            while True:
+                try:
+                    req = Request(base_url + path, headers={"Authorization": f"Bearer {api_key}"})
+                    with opener.open(req, timeout=3) as resp:
+                        if resp.status == 200:
+                            break
+                except (HTTPError, OSError):
+                    pass
+                assert time.monotonic() < deadline, f"Authenticated {path} did not become 200"
+                time.sleep(0.1)
+
+        # Unauthenticated public health and inference requests must return 401.
+        for path in ("/liveness", "/readiness", "/health", "/healthz", "/worker"):
+            with pytest.raises(HTTPError) as err:
+                opener.open(Request(base_url + path), timeout=3)
+            assert err.value.code == 401
+            err.value.close()
+
+        # Authenticated inference traffic reaches BOTH healthy workers (not evicted by track!).
+        seen_workers = set()
+        for _ in range(8):
+            req = Request(base_url + "/worker", headers={"Authorization": f"Bearer {api_key}"})
+            with opener.open(req, timeout=3) as resp:
+                assert resp.status == 200
+                seen_workers.add(json.load(resp)["worker_id"])
+        assert seen_workers == {0, 1}
+    finally:
+        haproxy.terminate()
+        try:
+            haproxy.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            haproxy.kill()
+            haproxy.wait(timeout=5)
+        for server in worker_servers:
+            server.shutdown()
+            server.server_close()

@@ -70,17 +70,21 @@ class VisualOnlyManager(rpyc.Service):
             host_ip = args.host
 
         ports = get_shm_port_args()
+        from lightllm.server.httpserver.pd_loop import _ws_auth_connect_kwargs
+        from lightllm.utils.pd_wire_codec import pd_wire_dumps, resolve_pd_control_auth_token
+
+        auth_kwargs = _ws_auth_connect_kwargs(resolve_pd_control_auth_token(args))
         while True:
             try:
                 uri = f"ws://{args.config_server_host}:{ports.config_server_port}/visual_register"
-                async with websockets.connect(uri, max_queue=(2048 * 1024, 2048 * 1023)) as websocket:
+                async with websockets.connect(uri, max_queue=(2048 * 1024, 2048 * 1023), **auth_kwargs) as websocket:
 
                     sock = websocket.transport.get_extra_info("socket")
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
                     vit_obj = VIT_Obj(node_id=args.visual_node_id, host_ip=host_ip, port=ports.visual_rpyc_port)
 
-                    await websocket.send(pickle.dumps(vit_obj))
+                    await websocket.send(pd_wire_dumps(vit_obj))
                     logger.info(f"Sent registration vit_obj: {vit_obj}")
 
                     while True:

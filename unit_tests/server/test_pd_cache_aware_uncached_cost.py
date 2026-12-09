@@ -9,7 +9,10 @@ from lightllm.server.httpserver_for_pd_master.pd_selector.cache_aware import (
     CacheAwarePolicy,
     build_cache_aware_config_from_env,
 )
-from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import PromptCacheTree
+from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import (
+    PromptCacheTree,
+    sample_prompt_key,
+)
 
 
 class _LocalTreeAdapter:
@@ -48,7 +51,7 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         warm = _worker("10.0.0.1:8000", chars=100, reqs=1)
         idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
         prompt = "shared prefix " * 500
-        asyncio.run(policy.prompt_cache_tree.insert_sampled(prompt[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride))
+        asyncio.run(policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prompt, cfg.sample_stride), warm.connection_key, cfg.sample_stride))
 
         sel, _ = asyncio.run(policy.select_worker([warm, idle], prompt))
         self.assertIs(sel, idle)
@@ -61,7 +64,7 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
         prefix = "a" * 190_000
         prompt = prefix + ("b" * 10_000)
-        asyncio.run(policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride))
+        asyncio.run(policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prefix, cfg.sample_stride), warm.connection_key, cfg.sample_stride))
 
         sel, extra = asyncio.run(policy.select_worker([warm, idle], prompt))
         self.assertIs(sel, warm)
@@ -75,7 +78,7 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
         prefix = "a" * 18_000
         prompt = prefix + ("b" * 2_000)
-        asyncio.run(policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride))
+        asyncio.run(policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prefix, cfg.sample_stride), warm.connection_key, cfg.sample_stride))
 
         sel, extra = asyncio.run(policy.select_worker([warm, idle], prompt))
         self.assertIs(sel, idle)
@@ -125,7 +128,7 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         prefix = "x" * 90_000
         prompt = prefix + ("y" * 10_000)
         asyncio.run(
-            policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride)
+            policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prefix, cfg.sample_stride), warm.connection_key, cfg.sample_stride)
         )
         sel, extra = asyncio.run(policy.select_worker([warm, cold], prompt))
         self.assertIs(sel, warm)
@@ -225,7 +228,7 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         warm = _worker("10.0.0.1:8000", chars=600_000, reqs=2)
         idle = _worker("10.0.0.2:8000", chars=0, reqs=0)
         asyncio.run(
-            policy.prompt_cache_tree.insert_sampled(prefix[:: cfg.sample_stride], warm.connection_key, cfg.sample_stride)
+            policy.prompt_cache_tree.insert_sampled(sample_prompt_key(prefix, cfg.sample_stride), warm.connection_key, cfg.sample_stride)
         )
 
         # 602K > 20K * 2.5 = 50K, but excess (582K) <= abs_threshold (800K) -> stays on warm 8-DP node!
@@ -282,7 +285,7 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         tpolicy = LengthTieredCacheAwarePolicy(_LocalTreeAdapter(tcfg), tcfg)
         asyncio.run(
             tpolicy.prompt_cache_tree.insert_sampled(
-                prefix[:: tcfg.sample_stride], warm.connection_key, tcfg.sample_stride
+                sample_prompt_key(prefix, tcfg.sample_stride), warm.connection_key, tcfg.sample_stride
             )
         )
         # Warm node (600K) vs idle cold (0) on 20K warm hit: excess <= 800K -> stays on warm!
@@ -308,12 +311,12 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         w1.dispatched_long_req_num = 0
         asyncio.run(
             tpolicy_multi.prompt_cache_tree.insert_sampled(
-                prefix[:: tcfg.sample_stride], w0.connection_key, tcfg.sample_stride
+                sample_prompt_key(prefix, tcfg.sample_stride), w0.connection_key, tcfg.sample_stride
             )
         )
         asyncio.run(
             tpolicy_multi.prompt_cache_tree.insert_sampled(
-                prefix[:: tcfg.sample_stride], w1.connection_key, tcfg.sample_stride
+                sample_prompt_key(prefix, tcfg.sample_stride), w1.connection_key, tcfg.sample_stride
             )
         )
         tsel_multi, extra_multi = asyncio.run(

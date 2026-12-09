@@ -1478,7 +1478,7 @@ async def anthropic_messages_impl(raw_request: Request) -> Response:
     downstream = await chat_completions_impl(chat_request, raw_request)
 
     if is_stream:
-        from .api_stream_obj import CustomStreamingResponse
+        from .api_stream_obj import CustomStreamingResponse, close_on_exit
 
         if not isinstance(downstream, CustomStreamingResponse):
             # chat_completions_impl returned an OpenAI-format error — rewrap it.
@@ -1494,7 +1494,9 @@ async def anthropic_messages_impl(raw_request: Request) -> Response:
             message_id=message_id,
             initial_prompt_usage=getattr(downstream, "_stream_prompt_usage", None),
         )
-        return CustomStreamingResponse(anthropic_stream, media_type="text/event-stream")
+        return CustomStreamingResponse(
+            close_on_exit(anthropic_stream, source_iterator), media_type="text/event-stream"
+        )
 
     if not isinstance(downstream, ChatCompletionResponse):
         if isinstance(downstream, JSONResponse):
@@ -1525,8 +1527,8 @@ async def anthropic_count_tokens_impl(raw_request: Request) -> Response:
     chat_dict, _ = await asyncio.to_thread(_anthropic_to_chat_request, raw_body)
     chat_request = ChatCompletionRequest(**chat_dict)
 
-    prompt = await build_prompt(chat_request, _select_chat_template_tools(chat_request))
     multimodal_params = _build_multimodal_params(chat_request)
+    prompt = await build_prompt(chat_request, _select_chat_template_tools(chat_request))
     await multimodal_params.verify_and_preload(raw_request)
 
     sampling_params = SamplingParams()

@@ -14,6 +14,7 @@ from lightllm.server.embed_cache.utils import MULTIMODAL_TOKEN_ID_START
 from ..pd_io_struct import PD_Master_Obj
 from .nccl_tcp_store import start_tcp_store_server
 from lightllm.utils.envs_utils import get_env_start_args, get_unique_server_name
+from lightllm.utils.pd_wire_codec import is_pd_control_authorized, pd_wire_dumps, pd_wire_loads
 from lightllm.utils.process_check import start_parent_check_thread
 
 
@@ -54,10 +55,16 @@ async def healthcheck(request: Request):
 
 @app.websocket("/pd_master_register")
 async def websocket_endpoint(websocket: WebSocket):
+    if not is_pd_control_authorized(getattr(websocket, "headers", None)):
+        await websocket.close(code=1008, reason="Unauthorized")
+        return
     await websocket.accept()
     client_ip, client_port = websocket.client
     logger.info(f"ws connected from IP: {client_ip}, Port: {client_port}")
-    registered_pd_master_obj: PD_Master_Obj = pickle.loads(await websocket.receive_bytes())
+    registered_pd_master_obj: PD_Master_Obj = pd_wire_loads(await websocket.receive_bytes())
+    if not isinstance(registered_pd_master_obj, PD_Master_Obj):
+        await websocket.close(code=1008, reason="Invalid registration object")
+        return
     logger.info(f"received registered_pd_master_obj {registered_pd_master_obj}")
     with registered_pd_master_obj_lock:
         registered_pd_master_objs[registered_pd_master_obj.node_id] = registered_pd_master_obj
@@ -78,10 +85,16 @@ async def websocket_endpoint(websocket: WebSocket):
 
 @app.websocket("/visual_register")
 async def visual_websocket_endpoint(websocket: WebSocket):
+    if not is_pd_control_authorized(getattr(websocket, "headers", None)):
+        await websocket.close(code=1008, reason="Unauthorized")
+        return
     await websocket.accept()
     client_ip, client_port = websocket.client
     logger.info(f"ws connected from IP: {client_ip}, Port: {client_port}")
-    registered_visual_server_obj: VIT_Obj = pickle.loads(await websocket.receive_bytes())
+    registered_visual_server_obj: VIT_Obj = pd_wire_loads(await websocket.receive_bytes())
+    if not isinstance(registered_visual_server_obj, VIT_Obj):
+        await websocket.close(code=1008, reason="Invalid visual registration object")
+        return
     logger.info(f"received registered_visual_server_obj {registered_visual_server_obj}")
     with registered_visual_server_obj_lock:
         registered_visual_server_objs[registered_visual_server_obj.node_id] = registered_visual_server_obj
@@ -101,17 +114,21 @@ async def visual_websocket_endpoint(websocket: WebSocket):
 
 
 @app.get("/registered_objects")
-async def get_registered_objects():
+async def get_registered_objects(request: Request):
+    if not is_pd_control_authorized(request.headers):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
     with registered_pd_master_obj_lock:
-        serialized_data = pickle.dumps(registered_pd_master_objs)
+        serialized_data = pd_wire_dumps(registered_pd_master_objs)
         base64_encoded = base64.b64encode(serialized_data).decode("utf-8")
         return {"data": base64_encoded}
 
 
 @app.get("/registered_visual_objects")
-async def get_vit_registered_objects():
+async def get_vit_registered_objects(request: Request):
+    if not is_pd_control_authorized(request.headers):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
     with registered_visual_server_obj_lock:
-        serialized_data = pickle.dumps(registered_visual_server_objs)
+        serialized_data = pd_wire_dumps(registered_visual_server_objs)
         base64_encoded = base64.b64encode(serialized_data).decode("utf-8")
         return {"data": base64_encoded}
 
