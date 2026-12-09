@@ -114,16 +114,23 @@ class ModeBackend:
         self.prefill_progressive_publish_tokens: int = max(
             512, int(os.getenv("LIGHTLLM_PREFILL_PROGRESSIVE_PUBLISH_TOKENS", "16384") or "16384")
         )
-        raw_cross_dp_rematch = os.getenv("LIGHTLLM_PREFILL_CROSS_DP_REMATCH", "").strip()
-        self.enable_prefill_cross_dp_rematch: bool = (
-            raw_cross_dp_rematch == "1"
-            if raw_cross_dp_rematch
-            else self.enable_prefill_progressive_radix_publish
+        # Decoupled from LIGHTLLM_PREFILL_PROGRESSIVE_RADIX_PUBLISH: default OFF so local 16K
+        # progressive publish + local rematch run without per-step cross-DP rematch overhead.
+        raw_cross_dp_rematch = os.getenv("LIGHTLLM_PREFILL_CROSS_DP_REMATCH", "0").strip().lower()
+        self.enable_prefill_cross_dp_rematch: bool = raw_cross_dp_rematch in ("1", "true", "yes", "on")
+        self.prefill_cross_dp_rematch_min_steps: int = max(
+            1, int(os.getenv("LIGHTLLM_PREFILL_CROSS_DP_REMATCH_MIN_STEPS", "8") or "8")
+        )
+        self.prefill_cross_dp_rematch_min_epoch_delta: int = max(
+            1, int(os.getenv("LIGHTLLM_PREFILL_CROSS_DP_REMATCH_MIN_EPOCH_DELTA", "1") or "1")
         )
         self._cross_dp_epoch_shm = None
         self._last_cross_dp_epoch_sum: int = 0
         self._cross_dp_global_epoch: int = 0
         self._cross_dp_scan_cursor: int = 0
+        self._cross_dp_rematch_step_counter: int = 0
+        self._cross_dp_last_rematch_step: int = -self.prefill_cross_dp_rematch_min_steps
+        self._shm_cross_dp_rematch = None
         self.host_prefix_l2 = None
         self.tp_sched_gloo_group = None
         self._shm_tp_sched = None
@@ -419,6 +426,14 @@ class ModeBackend:
             backend=self,
         )
         if self.dp_size_in_node > 1:
+            local_xrem = bool(getattr(self, "enable_prefill_cross_dp_rematch", False))
+            gloo_group = getattr(self, "node_gloo_group", None)
+            if gloo_group is not None and dist.is_available() and dist.is_initialized():
+                xrem_flag = torch.tensor([1 if local_xrem else 0], dtype=torch.int32, device="cpu")
+                dist.all_reduce(xrem_flag, op=dist.ReduceOp.MIN, group=gloo_group)
+                self.enable_prefill_cross_dp_rematch = bool(xrem_flag.item())
+
+        if self.dp_size_in_node > 1 and getattr(self, "enable_prefill_cross_dp_rematch", False):
             from lightllm.server.core.objs.shm_array import ShmArray
 
             self._cross_dp_epoch_shm = ShmArray(
@@ -626,6 +641,7 @@ class ModeBackend:
         tl = getattr(self, "prefill_timelog", None)
         t_start = time.perf_counter() if tl is not None else 0.0
         init_reqs_ms = 0.0
+        cross_dp_rematch_ms = 0.0
         pd_kv_wait_ms = 0.0
 
         # Publish newly-completed big-page prefixes before broadcasting cross-DP epoch flags
@@ -643,17 +659,20 @@ class ModeBackend:
             and g_infer_context.radix_cache is not None
         )
         if cross_dp_enabled and self.is_master_in_dp:
+            t_xscan = time.perf_counter() if tl is not None else 0.0
             cross_dp_shm.arr[self.dp_rank_in_node, 0] = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
             cross_dp_shm.arr[self.dp_rank_in_node, 1] = self._count_unstarted_cross_dp_candidates()
+            if tl is not None:
+                cross_dp_rematch_ms += (time.perf_counter() - t_xscan) * 1000.0
 
         if self.is_master_in_node:
             flags = 1 if self.shm_reqs_io_buffer.is_ready() else 0
             if cross_dp_enabled:
-                epoch_sum = int(cross_dp_shm.arr[:, 0].sum())
-                unstarted_sum = int(cross_dp_shm.arr[:, 1].sum())
-                if epoch_sum > self._last_cross_dp_epoch_sum and unstarted_sum > 0:
-                    self._last_cross_dp_epoch_sum = epoch_sum
+                t_xgate = time.perf_counter() if tl is not None else 0.0
+                if self._should_trigger_cross_dp_rematch(cross_dp_shm):
                     flags |= 2
+                if tl is not None:
+                    cross_dp_rematch_ms += (time.perf_counter() - t_xgate) * 1000.0
             self.node_broadcast_tensor.fill_(flags)
 
         src_rank_id = self.args.node_rank * self.node_world_size
@@ -666,7 +685,10 @@ class ModeBackend:
                 init_reqs_ms = (time.perf_counter() - t_init) * 1000.0
         if (broadcast_flags & 2) and cross_dp_enabled:
             self._cross_dp_global_epoch += 1
+            t_xrem = time.perf_counter() if tl is not None else 0.0
             self._run_cross_dp_rematch()
+            if tl is not None:
+                cross_dp_rematch_ms += (time.perf_counter() - t_xrem) * 1000.0
 
         # pd mode 从 shm_pd_trans_io_buffer 读取分块传输的完成进度。
         if self.is_pd_mode:
@@ -689,9 +711,11 @@ class ModeBackend:
             total_ms = (time.perf_counter() - t_start) * 1000.0
             if init_reqs_ms > 0.0:
                 tl.record_phase("init_reqs_ms", init_reqs_ms)
+            if cross_dp_rematch_ms > 0.0:
+                tl.record_phase("cross_dp_rematch_ms", cross_dp_rematch_ms)
             if pd_kv_wait_ms > 0.0:
                 tl.record_phase("pd_kv_wait_ms", pd_kv_wait_ms)
-            router_wait_ms = max(0.0, total_ms - init_reqs_ms - pd_kv_wait_ms)
+            router_wait_ms = max(0.0, total_ms - init_reqs_ms - cross_dp_rematch_ms - pd_kv_wait_ms)
             tl.record_phase("router_wait_ms", router_wait_ms)
         return
 
@@ -1291,20 +1315,49 @@ class ModeBackend:
                 count += 1
         return count
 
+    _CROSS_DP_MAX_CANDIDATES_PER_DP: int = 8
+
+    def _should_trigger_cross_dp_rematch(self, cross_dp_shm) -> bool:
+        """Master-in-node cadence and epoch-delta gate for lockstep cross-DP rematch."""
+        step_counter = getattr(self, "_cross_dp_rematch_step_counter", 0) + 1
+        self._cross_dp_rematch_step_counter = step_counter
+        epoch_sum = int(cross_dp_shm.arr[:, 0].sum())
+        unstarted_sum = int(cross_dp_shm.arr[:, 1].sum())
+        last_epoch = getattr(self, "_last_cross_dp_epoch_sum", 0)
+        epoch_delta = epoch_sum - last_epoch
+        if epoch_delta <= 0 or unstarted_sum <= 0:
+            return False
+        min_steps = max(1, int(getattr(self, "prefill_cross_dp_rematch_min_steps", 1)))
+        min_epoch_delta = max(1, int(getattr(self, "prefill_cross_dp_rematch_min_epoch_delta", 1)))
+        last_step = getattr(self, "_cross_dp_last_rematch_step", -min_steps)
+        if (step_counter - last_step) < min_steps:
+            return False
+        if epoch_delta < min_epoch_delta:
+            return False
+        self._cross_dp_pending_prev_epoch_sum = last_epoch
+        self._last_cross_dp_epoch_sum = epoch_sum
+        self._cross_dp_last_rematch_step = step_counter
+        return True
+
     def _run_cross_dp_rematch(self) -> int:
         """Lockstep cross-DP rematch for unstarted requests when any peer DP rank advances radix epoch.
 
-        Read-only probes peer radix caches first (zero req_manager allocs or NCCL traffic on miss)
+        Uses lock-free single-node SHM collectives when available (falling back to Gloo otherwise),
+        read-only probes peer radix caches first (zero req_manager allocs or NCCL traffic on miss),
         and only materializes temporary foreign InferReqs for verified prefix upgrades bounded by
         every rank's free req_manager slots.
         """
         from lightllm.server.multimodal_params import MultimodalParams
 
+        shm_rematch = getattr(self, "_shm_cross_dp_rematch", None)
         gloo_group = getattr(self, "node_gloo_group", None)
-        if gloo_group is None or getattr(self, "dp_kv_shared_module", None) is None:
+        if (shm_rematch is None and gloo_group is None) or getattr(self, "dp_kv_shared_module", None) is None:
             return 0
 
-        local_candidates = self._collect_unstarted_cross_dp_candidates() if self.is_master_in_dp else []
+        max_cands = self._CROSS_DP_MAX_CANDIDATES_PER_DP
+        local_candidates = (
+            self._collect_unstarted_cross_dp_candidates(max_candidates=max_cands) if self.is_master_in_dp else []
+        )
         req_list = getattr(g_infer_context.req_manager, "req_list", None)
         free_slots = int(req_list.can_alloc_size) if req_list is not None else 0
         big_alloc = getattr(g_infer_context.att_state_manager, "bounded_att_big_page_allocator", None)
@@ -1312,33 +1365,93 @@ class ModeBackend:
 
         world_size = getattr(self, "node_world_size", None)
         if world_size is None:
-            world_size = dist.get_world_size(group=gloo_group)
-        gathered = [None] * world_size
-        dist.all_gather_object(
-            gathered,
-            (local_candidates, free_slots, self.dp_rank_in_node, free_big_pages),
-            group=gloo_group,
+            world_size = shm_rematch.world_size if shm_rematch is not None else dist.get_world_size(group=gloo_group)
+
+        pass1_len = 4 + 4 * max_cands
+        use_shm = (
+            shm_rematch is not None
+            and shm_rematch.world_size == world_size
+            and pass1_len <= shm_rematch.max_elems
         )
 
-        min_free_slots = min((entry[1] for entry in gathered if entry is not None), default=0)
         # Track minimum free big-page checkpoint slots per DP rank (minimum across TP ranks in each DP group).
         dp_free_big_pages: dict[int, int] = {}
         all_candidates: List[Tuple[int, int, int, int]] = []
         seen_req_ids = set()
-        for entry in gathered:
-            if not entry:
-                continue
-            cands, _, entry_dp, entry_big_free = entry
-            prev_big = dp_free_big_pages.get(entry_dp)
-            dp_free_big_pages[entry_dp] = entry_big_free if prev_big is None else min(prev_big, entry_big_free)
-            for cand in cands:
-                if cand[0] not in seen_req_ids:
-                    seen_req_ids.add(cand[0])
-                    all_candidates.append(cand)
+
+        if use_shm:
+            send1 = getattr(self, "_shm_cross_dp_pass1_send", None)
+            if send1 is None or send1.shape != (pass1_len,):
+                send1 = np.zeros(pass1_len, dtype=np.int64)
+                self._shm_cross_dp_pass1_send = send1
+            else:
+                send1.fill(0)
+            out1 = getattr(self, "_shm_cross_dp_pass1_out", None)
+            if out1 is None or out1.shape != (world_size, pass1_len):
+                out1 = np.empty((world_size, pass1_len), dtype=np.int64)
+                self._shm_cross_dp_pass1_out = out1
+
+            n_local = min(len(local_candidates), max_cands)
+            send1[0] = free_slots
+            send1[1] = int(self.dp_rank_in_node)
+            send1[2] = free_big_pages
+            send1[3] = n_local
+            for i in range(n_local):
+                req_id, shm_index, owner_dp, cur_kv_len = local_candidates[i]
+                base = 4 + 4 * i
+                send1[base] = int(req_id)
+                send1[base + 1] = int(shm_index)
+                send1[base + 2] = int(owner_dp)
+                send1[base + 3] = int(cur_kv_len)
+
+            shm_rematch.all_gather_int64(send1, out=out1)
+            min_free_slots = int(out1[:, 0].min()) if world_size > 0 else 0
+            for r in range(world_size):
+                entry_dp = int(out1[r, 1])
+                entry_big_free = int(out1[r, 2])
+                prev_big = dp_free_big_pages.get(entry_dp)
+                dp_free_big_pages[entry_dp] = entry_big_free if prev_big is None else min(prev_big, entry_big_free)
+                n_cands_r = min(max(0, int(out1[r, 3])), max_cands)
+                for i in range(n_cands_r):
+                    base = 4 + 4 * i
+                    cand = (
+                        int(out1[r, base]),
+                        int(out1[r, base + 1]),
+                        int(out1[r, base + 2]),
+                        int(out1[r, base + 3]),
+                    )
+                    if cand[0] not in seen_req_ids:
+                        seen_req_ids.add(cand[0])
+                        all_candidates.append(cand)
+        else:
+            if gloo_group is None:
+                return 0
+            gathered = [None] * world_size
+            dist.all_gather_object(
+                gathered,
+                (local_candidates, free_slots, self.dp_rank_in_node, free_big_pages),
+                group=gloo_group,
+            )
+            min_free_slots = min((entry[1] for entry in gathered if entry is not None), default=0)
+            for entry in gathered:
+                if not entry:
+                    continue
+                cands, _, entry_dp, entry_big_free = entry
+                prev_big = dp_free_big_pages.get(entry_dp)
+                dp_free_big_pages[entry_dp] = entry_big_free if prev_big is None else min(prev_big, entry_big_free)
+                for cand in cands:
+                    if cand[0] not in seen_req_ids:
+                        seen_req_ids.add(cand[0])
+                        all_candidates.append(cand)
 
         if not all_candidates or min_free_slots <= 0:
-            # When min_free_slots == 0, do NOT mark candidates checked at this epoch so they
-            # remain eligible once slots free up.
+            # When min_free_slots == 0, do NOT mark candidates checked at this epoch AND restore
+            # the master's previous epoch watermark (keeping _cross_dp_last_rematch_step so we
+            # retry cleanly after the cadence interval once slots free up).
+            if all_candidates and min_free_slots <= 0 and getattr(self, "is_master_in_node", False):
+                prev_ep = getattr(self, "_cross_dp_pending_prev_epoch_sum", None)
+                if prev_ep is not None:
+                    self._last_cross_dp_epoch_sum = prev_ep
             return 0
 
         # Mark advertised local candidates as checked for this global epoch now that slots exist.
@@ -1350,25 +1463,71 @@ class ModeBackend:
                     req_obj._cross_dp_rematch_epoch = cur_global_epoch
 
         # Read-only probe on every foreign candidate (no GPU allocs, no refcount mutation).
+        # Keep non-master TP/CP ranks probing in lockstep so radix LRU timestamps stay identical.
+        # Catch local probe failures so all ranks still enter Pass 2 gather and abort together.
         local_probe_lens: List[int] = []
-        for req_id, shm_index, owner_dp, cur_kv_len in all_candidates:
-            if owner_dp == self.dp_rank_in_node:
-                local_probe_lens.append(cur_kv_len)
-                continue
-            shm_req = self.shm_req_manager.get_req_obj_by_index(shm_index)
-            try:
-                shm_req.link_prompt_ids_shm_array()
-                probed = g_infer_context.probe_hybrid_prefix_len(shm_req, shm_req.input_len, ())
-            finally:
-                self.shm_req_manager.put_back_req_obj(shm_req)
-            local_probe_lens.append(probed)
+        local_probe_error: Optional[Exception] = None
+        try:
+            for req_id, shm_index, owner_dp, cur_kv_len in all_candidates:
+                if owner_dp == self.dp_rank_in_node:
+                    local_probe_lens.append(cur_kv_len)
+                    continue
+                shm_req = self.shm_req_manager.get_req_obj_by_index(shm_index)
+                try:
+                    shm_req.link_prompt_ids_shm_array()
+                    probed = g_infer_context.probe_hybrid_prefix_len(shm_req, shm_req.input_len, ())
+                finally:
+                    self.shm_req_manager.put_back_req_obj(shm_req)
+                local_probe_lens.append(probed)
+        except Exception as exc:
+            local_probe_error = exc
+            local_probe_lens = [0] * len(all_candidates)
 
-        probe_gathered = [None] * world_size
-        dist.all_gather_object(
-            probe_gathered,
-            (self.dp_rank_in_node, local_probe_lens) if self.is_master_in_dp else None,
-            group=gloo_group,
-        )
+        pass2_len = 2 + len(all_candidates)
+        any_probe_error = local_probe_error is not None
+        if use_shm and pass2_len <= shm_rematch.max_elems:
+            send2 = getattr(self, "_shm_cross_dp_pass2_send", None)
+            if send2 is None or send2.shape[0] < pass2_len:
+                send2 = np.zeros(max(pass2_len, shm_rematch.max_elems), dtype=np.int64)
+                self._shm_cross_dp_pass2_send = send2
+            out2 = getattr(self, "_shm_cross_dp_pass2_out", None)
+            if out2 is None or out2.shape != (world_size, shm_rematch.max_elems):
+                out2 = np.empty((world_size, shm_rematch.max_elems), dtype=np.int64)
+                self._shm_cross_dp_pass2_out = out2
+            send2_view = send2[:pass2_len]
+            out2_view = out2[:, :pass2_len]
+            send2_view[0] = -1 if local_probe_error is not None else (1 if self.is_master_in_dp else 0)
+            send2_view[1] = int(self.dp_rank_in_node)
+            if self.is_master_in_dp and local_probe_error is None:
+                send2_view[2:] = local_probe_lens
+            else:
+                send2_view[2:] = 0
+            shm_rematch.all_gather_int64(send2_view, out=out2_view)
+            any_probe_error = any(int(out2_view[r, 0]) < 0 for r in range(world_size))
+            probe_gathered = [
+                (int(out2_view[r, 1]), out2_view[r, 2:].tolist()) if int(out2_view[r, 0]) > 0 else None
+                for r in range(world_size)
+            ]
+        else:
+            if gloo_group is None:
+                if local_probe_error is not None:
+                    raise local_probe_error
+                return 0
+            probe_gathered = [None] * world_size
+            send_obj = (
+                ("ERROR", str(local_probe_error))
+                if local_probe_error is not None
+                else ((self.dp_rank_in_node, local_probe_lens) if self.is_master_in_dp else None)
+            )
+            dist.all_gather_object(probe_gathered, send_obj, group=gloo_group)
+            any_probe_error = any(
+                isinstance(item, tuple) and len(item) == 2 and item[0] == "ERROR" for item in probe_gathered
+            )
+
+        if any_probe_error:
+            if local_probe_error is not None:
+                raise local_probe_error
+            raise RuntimeError("Peer rank failed during cross-DP rematch probe")
 
         # Select winning candidates where a peer DP rank has a strictly longer usable prefix
         # AND the destination DP rank has sufficient big-page checkpoint slots to receive them.
@@ -1412,30 +1571,70 @@ class ModeBackend:
         winner_owner_dps: List[int] = []
         temp_foreign_req_ids: List[int] = []
         upgraded_count = 0
+        shm_vote = getattr(self, "_shm_dp_kv_trans", None) or (shm_rematch if use_shm else None)
         try:
-            for req_id, shm_index, owner_dp, _, best_src_dp in winners:
-                winner_owner_dps.append(owner_dp)
-                if owner_dp == self.dp_rank_in_node:
-                    batch_reqs.append(g_infer_context.requests_mapping[req_id])
-                else:
-                    temp_reqs = g_infer_context.add_reqs(
-                        [(req_id, shm_index, MultimodalParams(), owner_dp)],
-                        init_prefix_cache=(self.dp_rank_in_node == best_src_dp),
-                    )
-                    temp_foreign_req_ids.append(req_id)
-                    batch_reqs.append(temp_reqs[0])
+            local_add_error: Optional[Exception] = None
+            try:
+                for req_id, shm_index, owner_dp, _, best_src_dp in winners:
+                    winner_owner_dps.append(owner_dp)
+                    if owner_dp == self.dp_rank_in_node:
+                        batch_reqs.append(g_infer_context.requests_mapping[req_id])
+                    else:
+                        temp_reqs = g_infer_context.add_reqs(
+                            [(req_id, shm_index, MultimodalParams(), owner_dp)],
+                            init_prefix_cache=(self.dp_rank_in_node == best_src_dp),
+                        )
+                        temp_foreign_req_ids.append(req_id)
+                        batch_reqs.append(temp_reqs[0])
+            except Exception as exc:
+                local_add_error = exc
+
+            # Coordinate add_reqs health across all ranks before entering build_shared_kv_trans_tasks
+            # so a single-rank allocation failure never strands peers inside the transfer barrier.
+            any_add_error = local_add_error is not None
+            if shm_vote is not None:
+                err_buf = getattr(self, "_shm_kv_trans_vote_buf", None)
+                if err_buf is None:
+                    err_buf = np.zeros(1, dtype=np.int64)
+                    self._shm_kv_trans_vote_buf = err_buf
+                err_buf[0] = 1 if any_add_error else 0
+                shm_vote.all_reduce_int64(err_buf, op="max", out=err_buf)
+                any_add_error = bool(err_buf[0])
+            elif gloo_group is not None and dist.is_available() and dist.is_initialized():
+                err_t = getattr(self, "_dp_kv_trans_vote_tensor", None)
+                if err_t is None:
+                    err_t = torch.zeros(1, dtype=torch.int32, device="cpu")
+                    self._dp_kv_trans_vote_tensor = err_t
+                err_t[0] = 1 if any_add_error else 0
+                dist.all_reduce(err_t, op=dist.ReduceOp.MAX, group=gloo_group)
+                any_add_error = bool(err_t.item())
+
+            if any_add_error:
+                if local_add_error is not None:
+                    raise local_add_error
+                raise RuntimeError("Peer rank failed during cross-DP rematch foreign add_reqs")
 
             self.dp_kv_shared_module.fill_reqs_info(reqs=batch_reqs)
             transfer_tasks = self.dp_kv_shared_module.build_shared_kv_trans_tasks(
                 reqs=batch_reqs, req_dp_ranks=winner_owner_dps
             )
-            vote = getattr(self, "_dp_kv_trans_vote_tensor", None)
-            if vote is None:
-                vote = torch.zeros(1, dtype=torch.int32, device="cpu")
-                self._dp_kv_trans_vote_tensor = vote
-            vote[0] = 1 if transfer_tasks else 0
-            dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=gloo_group)
-            if bool(vote.item()):
+            if shm_vote is not None:
+                vote_buf = getattr(self, "_shm_kv_trans_vote_buf", None)
+                if vote_buf is None:
+                    vote_buf = np.zeros(1, dtype=np.int64)
+                    self._shm_kv_trans_vote_buf = vote_buf
+                vote_buf[0] = 1 if transfer_tasks else 0
+                shm_vote.all_reduce_int64(vote_buf, op="max", out=vote_buf)
+                has_any_transfer = bool(vote_buf[0])
+            else:
+                vote = getattr(self, "_dp_kv_trans_vote_tensor", None)
+                if vote is None:
+                    vote = torch.zeros(1, dtype=torch.int32, device="cpu")
+                    self._dp_kv_trans_vote_tensor = vote
+                vote[0] = 1 if transfer_tasks else 0
+                dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=gloo_group)
+                has_any_transfer = bool(vote.item())
+            if has_any_transfer:
                 self._copy_req_token_indexes_to_gpu(batch_reqs)
                 if self.support_overlap and torch.cuda.is_available():
                     g_infer_context.get_overlap_stream().synchronize()

@@ -347,6 +347,7 @@ class PrefillTimeLog:
     PHASE_KEYS = (
         "router_wait_ms",
         "init_reqs_ms",
+        "cross_dp_rematch_ms",
         "rematch_ms",
         "dp_barrier_ms",
         "prepare_ms",

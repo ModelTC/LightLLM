@@ -246,8 +246,69 @@ class DPChunkedPrefillBackend(ModeBackend):
 
                 dp_control = _make("dp_control", max_elems=8)
                 dp_kv_trans = None
+                cross_dp_rematch_coll = None
                 if getattr(getattr(self, "args", None), "enable_dp_prompt_cache_fetch", False):
                     dp_kv_trans = _make("dp_kv_trans", max_elems=4)
+                    want_xrem = bool(getattr(self, "enable_prefill_cross_dp_rematch", False))
+                    xrem_agreed = want_xrem
+                    if sync_group is not None:
+                        import torch.distributed as dist
+
+                        if dist.is_available() and dist.is_initialized():
+                            xrem_flag = torch.tensor([1 if want_xrem else 0], dtype=torch.int32, device="cpu")
+                            dist.all_reduce(xrem_flag, op=dist.ReduceOp.MIN, group=sync_group)
+                            xrem_agreed = bool(xrem_flag.item())
+                            self.enable_prefill_cross_dp_rematch = xrem_agreed
+                    if xrem_agreed:
+                        max_cands = getattr(self, "_CROSS_DP_MAX_CANDIDATES_PER_DP", 8)
+                        cross_dp_max_elems = max(64, 4 + 4 * max_cands, 2 + dp_size_in_node * max_cands)
+                        has_sync_dist = False
+                        if sync_group is not None:
+                            import torch.distributed as dist
+
+                            has_sync_dist = dist.is_available() and dist.is_initialized()
+                        if has_sync_dist:
+                            # Rank 0 creates first and broadcasts status so peers never stall on attach timeout.
+                            rank0_ok = torch.zeros(1, dtype=torch.int64, device="cpu")
+                            if rank == 0:
+                                try:
+                                    cross_dp_rematch_coll = _make("cross_dp_rematch", max_elems=cross_dp_max_elems)
+                                except Exception:
+                                    cross_dp_rematch_coll = None
+                                rank0_ok[0] = 1 if cross_dp_rematch_coll is not None else 0
+                            dist.broadcast(rank0_ok, src=0, group=sync_group)
+                            if rank != 0 and int(rank0_ok[0].item()) == 1:
+                                try:
+                                    cross_dp_rematch_coll = _make("cross_dp_rematch", max_elems=cross_dp_max_elems)
+                                except Exception:
+                                    cross_dp_rematch_coll = None
+                            attach_vote = torch.tensor(
+                                [
+                                    1 if cross_dp_rematch_coll is not None else 0,
+                                    int(cross_dp_rematch_coll.max_elems) if cross_dp_rematch_coll is not None else 0,
+                                ],
+                                dtype=torch.int64,
+                                device="cpu",
+                            )
+                            dist.all_reduce(attach_vote, op=dist.ReduceOp.MIN, group=sync_group)
+                            min_ok = int(attach_vote[0].item())
+                            min_cap = int(attach_vote[1].item())
+                            if min_ok == 0 or min_cap < cross_dp_max_elems:
+                                if cross_dp_rematch_coll is not None:
+                                    try:
+                                        created.remove(cross_dp_rematch_coll)
+                                    except ValueError:
+                                        pass
+                                    try:
+                                        cross_dp_rematch_coll.close(unlink=cross_dp_rematch_coll._is_creator)
+                                    except Exception:
+                                        pass
+                                    cross_dp_rematch_coll = None
+                        else:
+                            try:
+                                cross_dp_rematch_coll = _make("cross_dp_rematch", max_elems=cross_dp_max_elems)
+                            except Exception:
+                                cross_dp_rematch_coll = None
 
                 yoco_phase = None
                 yoco_batcher = getattr(self, "yoco_phase_batcher", None)
@@ -292,6 +353,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             self._shm_node_io = node_io
             self._shm_dp_control = dp_control
             self._shm_dp_kv_trans = dp_kv_trans
+            self._shm_cross_dp_rematch = cross_dp_rematch_coll
             self._shm_yoco_phase = yoco_phase
             self._shm_decoder_sync = decoder_sync
             self._shm_dspark_plan = dspark_plan
@@ -370,6 +432,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         for attr in (
             "_shm_node_io",
             "_shm_dp_kv_trans",
+            "_shm_cross_dp_rematch",
             "_shm_yoco_phase",
             "_shm_dp_control",
             "_shm_decoder_sync",
@@ -397,6 +460,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         tl = getattr(self, "prefill_timelog", None)
         t_start = time.perf_counter() if tl is not None else 0.0
         init_reqs_ms = 0.0
+        cross_dp_rematch_ms = 0.0
         pd_kv_wait_ms = 0.0
 
         # Publish newly-completed big-page prefixes before broadcasting cross-DP epoch flags
@@ -414,8 +478,11 @@ class DPChunkedPrefillBackend(ModeBackend):
             and g_infer_context.radix_cache is not None
         )
         if cross_dp_enabled and self.is_master_in_dp:
+            t_xscan = time.perf_counter() if tl is not None else 0.0
             cross_dp_shm.arr[self.dp_rank_in_node, 0] = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
             cross_dp_shm.arr[self.dp_rank_in_node, 1] = self._count_unstarted_cross_dp_candidates()
+            if tl is not None:
+                cross_dp_rematch_ms += (time.perf_counter() - t_xscan) * 1000.0
 
         buf = getattr(self, "_shm_node_io_buf", None)
         if buf is None:
@@ -425,11 +492,11 @@ class DPChunkedPrefillBackend(ModeBackend):
         if self.is_master_in_node:
             flags = 1 if self.shm_reqs_io_buffer.is_ready() else 0
             if cross_dp_enabled:
-                epoch_sum = int(cross_dp_shm.arr[:, 0].sum())
-                unstarted_sum = int(cross_dp_shm.arr[:, 1].sum())
-                if epoch_sum > self._last_cross_dp_epoch_sum and unstarted_sum > 0:
-                    self._last_cross_dp_epoch_sum = epoch_sum
+                t_xgate = time.perf_counter() if tl is not None else 0.0
+                if self._should_trigger_cross_dp_rematch(cross_dp_shm):
                     flags |= 2
+                if tl is not None:
+                    cross_dp_rematch_ms += (time.perf_counter() - t_xgate) * 1000.0
             buf[0] = flags
             buf[1] = 1 if (self.is_pd_mode and self.shm_pd_trans_io_buffer.claim_ready()) else 0
 
@@ -451,7 +518,10 @@ class DPChunkedPrefillBackend(ModeBackend):
 
         if cross_dp_rematch:
             self._cross_dp_global_epoch += 1
+            t_xrem = time.perf_counter() if tl is not None else 0.0
             self._run_cross_dp_rematch()
+            if tl is not None:
+                cross_dp_rematch_ms += (time.perf_counter() - t_xrem) * 1000.0
 
         if self.is_pd_mode and pd_trans_ready:
             t_pd = time.perf_counter() if tl is not None else 0.0
@@ -463,9 +533,11 @@ class DPChunkedPrefillBackend(ModeBackend):
             total_ms = (time.perf_counter() - t_start) * 1000.0
             if init_reqs_ms > 0.0:
                 tl.record_phase("init_reqs_ms", init_reqs_ms)
+            if cross_dp_rematch_ms > 0.0:
+                tl.record_phase("cross_dp_rematch_ms", cross_dp_rematch_ms)
             if pd_kv_wait_ms > 0.0:
                 tl.record_phase("pd_kv_wait_ms", pd_kv_wait_ms)
-            router_wait_ms = max(0.0, total_ms - init_reqs_ms - pd_kv_wait_ms)
+            router_wait_ms = max(0.0, total_ms - init_reqs_ms - cross_dp_rematch_ms - pd_kv_wait_ms)
             tl.record_phase("router_wait_ms", router_wait_ms)
         return
 
