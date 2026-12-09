@@ -24,6 +24,8 @@ from lightllm.models.qwen3_dflash2.model import Qwen3DFlash2Model
 from lightllm.models.qwen3_eagle.model import Qwen3EagleModel
 from lightllm.models.qwen3_vl.model import Qwen3VLTpPartModel
 from lightllm.models.qwen3next.model import Qwen3NextTpPartModel
+from lightllm.models.qwen4_moe.model import Qwen4MoeTpPartModel
+from lightllm.models.qwen4_moe_mtp.model import Qwen4MoeMTPModel
 
 
 def _model(model_class, config, num_layers=3, layer_fields=None, **attrs):
@@ -169,14 +171,18 @@ def test_qwen3next_linear_attention_layers_have_no_rope():
     assert model.layers_infer[3].rope.config.rotary_dim == 64
 
 
-def test_qwen35_uses_interleaved_mrope_and_mtp_shares_it():
+@pytest.mark.parametrize(
+    "main_class,mtp_class",
+    [(Qwen3_5TpPartModel, Qwen3_5MTPModel), (Qwen4MoeTpPartModel, Qwen4MoeMTPModel)],
+)
+def test_qwen35_uses_interleaved_mrope_and_mtp_shares_it(main_class, mtp_class):
     config = {
         "rope_theta": 10000000.0,
         "partial_rotary_factor": 0.25,
         "layer_types": ["linear_attention", "full_attention"],
     }
     main = _model(
-        Qwen3_5TpPartModel,
+        main_class,
         config,
         num_layers=2,
         layer_fields=lambda i: {"is_linear_attention_layer": i == 0},
@@ -190,7 +196,7 @@ def test_qwen35_uses_interleaved_mrope_and_mtp_shares_it():
     assert type(full) is MRope
     assert full.config.rotary_dim == 64 and full.config.mrope_section == (11, 11, 10) and full.config.mrope_interleaved
 
-    mtp = _draft(main, model_class=Qwen3_5MTPModel, config={"layer_types": ["full_attention"]}, head_dim_=256)
+    mtp = _draft(main, model_class=mtp_class, config={"layer_types": ["full_attention"]}, head_dim_=256)
     mtp._init_rope(device="cpu")
     assert mtp.layers_infer[0].rope is full
 

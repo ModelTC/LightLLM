@@ -18,8 +18,8 @@ class Qwen4MoeMTPModel(Qwen4MoeTpPartModel):
         super().__init__(kvargs)
 
     def _init_custom(self):
-        self._cos_cached = self.main_model._cos_cached
-        self._sin_cached = self.main_model._sin_cached
+        # Skip the target's model-wide setup (e.g. the DeepEP group); RoPE is shared via _init_rope.
+        return
 
     @classmethod
     def normalize_model_config(cls, model_config):

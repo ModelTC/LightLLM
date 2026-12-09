@@ -182,6 +182,7 @@ def make_model(config, args, main=None):
     model.config, model.args = config, args
     model.tp_world_size_, model.tp_rank_ = 1, 0
     model.max_req_num, model.max_total_token_num = 4, 64
+    model.max_seq_length = 16
     model.num_kv_heads = config["num_key_value_heads"]
     model.data_type = torch.bfloat16
     model.quant_cfg = Quantcfg(config)
@@ -227,13 +228,13 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     req = ReqManager(model.max_req_num, 16)
     model.bind_req_manager(req)
     model.prepare_attention_states()
-    angle = torch.randn(16, 2, device="cuda")
-    model._cos_cached, model._sin_cached = angle.cos().bfloat16(), angle.sin().bfloat16()
+    model._init_rope()
     models = [model]
     if args.mtp_step:
         draft = make_model(config, args, model)
         draft.bind_req_manager(req)
         draft.prepare_attention_states()
+        draft._init_rope()
         draft._init_custom()
         source = {
             name.replace("model.language_model.layers.1.", "mtp.layers.0.", 1): tensor

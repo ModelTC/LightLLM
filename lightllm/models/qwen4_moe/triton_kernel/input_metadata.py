@@ -133,16 +133,17 @@ def build_qwen4_prefill_metadata(requests, lengths, query_lengths, token_count, 
 def _combine_mrope(
     cos_ptr,
     sin_ptr,
+    pos_ptr,
     output_cos_ptr,
     output_sin_ptr,
-    NUM_TOKENS: tl.constexpr,
+    num_tokens,
     HALF_ROTARY_DIM: tl.constexpr,
-    COS_AXIS_STRIDE: tl.constexpr,
-    COS_TOKEN_STRIDE: tl.constexpr,
+    COS_ROW_STRIDE,
     COS_DIM_STRIDE: tl.constexpr,
-    SIN_AXIS_STRIDE: tl.constexpr,
-    SIN_TOKEN_STRIDE: tl.constexpr,
+    SIN_ROW_STRIDE,
     SIN_DIM_STRIDE: tl.constexpr,
+    POS_AXIS_STRIDE,
+    POS_TOKEN_STRIDE: tl.constexpr,
     HEIGHT_SECTION: tl.constexpr,
     WIDTH_SECTION: tl.constexpr,
     HAS_MROPE_AXES: tl.constexpr,
@@ -150,35 +151,41 @@ def _combine_mrope(
 ):
     index = tl.program_id(0) * BLOCK_ELEMENTS + tl.arange(0, BLOCK_ELEMENTS)
     row, col = index // (2 * HALF_ROTARY_DIM), index % HALF_ROTARY_DIM
+    valid = row < num_tokens
     axis = tl.full((BLOCK_ELEMENTS,), 0, tl.int32)
     if HAS_MROPE_AXES:
-        height = (col % 3 == 1) & (col <= 3 * HEIGHT_SECTION)
-        width = (col % 3 == 2) & (col <= 3 * WIDTH_SECTION)
+        height = (col % 3 == 1) & (col < 3 * HEIGHT_SECTION)
+        width = (col % 3 == 2) & (col < 3 * WIDTH_SECTION)
         axis = tl.where(height, 1, tl.where(width, 2, 0))
-    cosine = tl.load(
-        cos_ptr + axis * COS_AXIS_STRIDE + row * COS_TOKEN_STRIDE + col * COS_DIM_STRIDE, row < NUM_TOKENS, 0
-    )
-    sine = tl.load(
-        sin_ptr + axis * SIN_AXIS_STRIDE + row * SIN_TOKEN_STRIDE + col * SIN_DIM_STRIDE, row < NUM_TOKENS, 0
-    )
-    tl.store(output_cos_ptr + index, cosine, row < NUM_TOKENS)
-    tl.store(output_sin_ptr + index, sine, row < NUM_TOKENS)
+    pos = tl.load(pos_ptr + axis * POS_AXIS_STRIDE + row * POS_TOKEN_STRIDE, valid, 0).to(tl.int64)
+    cosine = tl.load(cos_ptr + pos * COS_ROW_STRIDE + col * COS_DIM_STRIDE, valid, 0)
+    sine = tl.load(sin_ptr + pos * SIN_ROW_STRIDE + col * SIN_DIM_STRIDE, valid, 0)
+    tl.store(output_cos_ptr + index, cosine, valid)
+    tl.store(output_sin_ptr + index, sine, valid)
 
 
-def combine_mrope(cos: torch.Tensor, sin: torch.Tensor, sections):
-    num_tokens, half_rotary_dim = cos.shape[-2:]
-    out_cos = cos.new_empty((num_tokens, 2 * half_rotary_dim))
+def combine_mrope(cos_table: torch.Tensor, sin_table: torch.Tensor, positions: torch.Tensor, sections):
+    num_tokens = positions.shape[-1]
+    half_rotary_dim = cos_table.shape[1]
+    out_cos = cos_table.new_empty((num_tokens, 2 * half_rotary_dim))
     out_sin = torch.empty_like(out_cos)
-    has_axes = cos.ndim == 3
+    if num_tokens == 0:
+        return out_cos, out_sin
+    has_axes = positions.ndim == 2
     _combine_mrope[(triton.cdiv(num_tokens * 2 * half_rotary_dim, 256),)](
-        cos,
-        sin,
+        cos_table,
+        sin_table,
+        positions,
         out_cos,
         out_sin,
         num_tokens,
         half_rotary_dim,
-        *(cos.stride() if has_axes else (0, *cos.stride())),
-        *(sin.stride() if has_axes else (0, *sin.stride())),
+        cos_table.stride(0),
+        cos_table.stride(1),
+        sin_table.stride(0),
+        sin_table.stride(1),
+        positions.stride(0) if has_axes else 0,
+        positions.stride(-1),
         sections[1] if has_axes else 0,
         sections[2] if has_axes else 0,
         has_axes,
