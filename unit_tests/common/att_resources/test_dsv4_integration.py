@@ -1,6 +1,6 @@
 """通过模型工厂和生产 fused kernel 验证 V4 State 接入。"""
 
-from lightllm.models.deepseek_v4.swa_prefill_workspace import prepare_swa_prefill_workspace
+from lightllm.models.deepseek_v4.swa_prefill_workspace import SwaPrefillBuffer
 import json
 from types import SimpleNamespace
 
@@ -81,6 +81,7 @@ def cache(monkeypatch):
         att_state_role="main",
         args=SimpleNamespace(run_mode="normal", enable_prefill_microbatch_overlap=True),
     )
+    model.swa_prefill_buffer = SwaPrefillBuffer(model)
     yield manager, window, model
     torch.cuda.synchronize()
     get_env_start_args.cache_clear()
@@ -211,7 +212,7 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
         infer.b_ready_cache_len, infer.b_seq_len = (
             torch.tensor([value], dtype=torch.int32, device="cuda") for value in (start, end)
         )
-        prefill = prepare_swa_prefill_workspace(infer, model)
+        prefill = model.swa_prefill_buffer.prepare(infer_state=infer)
         infer.swa_prefill_workspace = prefill
         infer.dsv4_layer_compress_ratios = dict(enumerate(model.config["compress_ratios"]))
         infer.dsv4_sparse_req_idx = torch.zeros_like(positions)
@@ -240,15 +241,6 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
     from lightllm.models.deepseek_v4_dspark.model import DeepseekV4DSparkModel
 
     _, _, model = cache
-    claim_workspace = model_module.claim_swa_prefill_workspace
-    reserved_layouts = {}
-
-    def claim_owned_workspace(model, swa_config):
-        assert model.att_state_manager.full_att_allocator is None
-        reserved_layouts[model.att_state_role] = swa_config
-        return claim_workspace(model=model, swa_config=swa_config)
-
-    monkeypatch.setattr(model_module, "claim_swa_prefill_workspace", claim_owned_workspace)
     config = dict(
         model.config,
         compress_ratios=[4, 128, 0, 0, 0],
@@ -299,7 +291,6 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
         drafts.append(draft)
     manager = main.att_state_manager
     assert all(model.att_state_manager is manager for model in drafts)
-    assert set(reserved_layouts) == {model.att_state_role for model in (main, *drafts)}
     manager.finish_state_registration()
     manager.allocate_storage(token_capacity=8192, page_size=256, big_page_tokens=2048, small_page_capacity=2)
     assert len(manager.get_full_attention_states()) == 2
@@ -315,7 +306,14 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
         model._init_att_backend()
         states = manager.get_bounded_attention_states(model.att_state_role)
         state = next(item for item in states if isinstance(item, FP8E8M0SlidingWindowState))
-        assert state.config == reserved_layouts[model.att_state_role]
+        from lightllm.models.deepseek_v4.config import create_swa_config
+
+        assert state.config == create_swa_config(
+            model_config=model.config,
+            model_logical_layer_ids=tuple(layer.layer_num_ for layer in model.layers_infer),
+            tp_rank=model.tp_rank_,
+            tp_world_size=model.tp_world_size_,
+        )
         assert model.swa_cache_config is state.config
         assert state.config.logical_layer_ids == tuple(layer.layer_num_ for layer in model.layers_infer)
         assert state.swa_buffer.is_cuda

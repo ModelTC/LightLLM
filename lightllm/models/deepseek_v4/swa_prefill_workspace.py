@@ -1,13 +1,36 @@
-"""Sliding-window cache staging for DeepSeek V4 prefill.
+"""DeepSeek V4 prefill 的滑动窗口临时区。
 
-A prefill writes each request's window into a workspace instead of the runtime SWA cache, so long
-prompts can attend to keys the ring would already have overwritten. The model reserves the
-workspace before sizing the KV cache.
+运行时的 SWA 是一个定长环，只保留每个请求最近一个窗口，位置 p 落在槽 p % 环长。
+长 prefill 分成多个 chunk。后一个 chunk 里靠前的 query 还要读上一段留在环里的 key，
+同时这一整段又要写进同一条环。段内是一起算 attention 的，不是写一个 token 再读下一个，
+所以本段后部会先把前部还要读的槽盖掉。
+
+例如窗口长度为 4，环有 4 个槽。第一段写入位置 0..3 之后，环是：
+
+    槽:  0  1  2  3
+    key: 0  1  2  3
+
+第二段是位置 4..7。位置 4 的 query 要看 key 1、2、3、4。整段按取模写进环会变成：
+
+    槽:  0  1  2  3
+    key: 4  5  6  7
+
+key 1、2、3 已经没了。临时区先把还要用的前缀从环里拷出来，再接上本段，这段里线性排列、互不覆盖：
+
+    临时区: 1  2  3  4  5  6  7
+
+位置 4 读 1..4，位置 7 读 4..7。attention 读的是这块临时区，不是环。
+
+临时区分两份：
+
+* SwaPrefillBuffer 是常驻的 KV 张量，形状是 [层数, token 数, 每 token 打包字节]。模型在 _init_custom 里创建，
+  这一刻还没估算 KV 容量，先占上显存，后面按剩余显存分 KV 时会把这块扣掉。token 轴先按 microbatch 各放一段
+  capacity，最后一页（page_token_size 个 token）留给 HOLD 请求。draft 共用 main 的这一块，只看前面几层。
+* SwaPrefillWorkspace 是某一次 prefill 的下标，只说明这个 batch 写在临时区的哪一段，不另存 KV。
 """
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from weakref import WeakKeyDictionary
 
 import torch
 import triton
@@ -15,126 +38,84 @@ import triton
 from lightllm.utils.dist_utils import get_current_device_id
 
 if TYPE_CHECKING:
-    from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowConfig
-    from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
+    from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
 
 
 @dataclass
 class SwaPrefillWorkspace:
-    """One prefill step's SWA workspace.
+    """一次 prefill 的下标，指向常驻临时区，本身不存 KV。"""
 
-    swa_buffer is [layers, slots, packed_bytes]; HOLD_SWA_SLOT is its trailing page for the HOLD
-    request. Per request slot, prefill_token_ranges holds [ready, end) positions written to the
-    workspace and swa_prefill_workspace_offsets the request's first workspace slot (-1 unused).
-    """
-
+    # 本模型用到的层前缀，形状 [层数, token 数, 每 token 打包字节]。这一步的 attention 从这里读 KV。
     swa_buffer: torch.Tensor
+    # 临时区 token 轴上最后一页的起点。补齐用的 HOLD 请求写到这一页，位置对 page_token_size 取模。
     HOLD_SWA_SLOT: int
+    # [请求容量, 2]。每个请求写进临时区的区间 [ready, end)：ready 是已在 cache 里的长度，end 是本步结束位置。
     prefill_token_ranges: torch.Tensor
+    # [请求容量]。该请求在临时区 token 轴上的起点。这一步没出现的请求保持 -1。
     swa_prefill_workspace_offsets: torch.Tensor
 
 
-# One slice per manager and token layout. A draft with fewer layers reads a prefix.
-_SWA_SPANS: WeakKeyDictionary = WeakKeyDictionary()
+class SwaPrefillBuffer:
+    """模型持有的 prefill KV 临时区。kv_buffer 形状是 [层数, token 数, 每 token 打包字节]。
 
+    capacity 要放下本次新 token，以及每个请求窗口里已经进过 cache、但环可能已经转走的那段。
+    decode 节点没有长 prefill，capacity 为 0，张量里只留 HOLD 页。
+    """
 
-def claim_swa_prefill_workspace(model: "DeepseekV4TpPartModel", swa_config: "FP8E8M0SlidingWindowConfig") -> None:
-    """Reserve this layout's bytes. A draft with fewer layers later reads a prefix of the same slice."""
-    key, nbytes, _capacity, _layers, _tokens, _slot_bytes = _swa_prefill_spec(model=model, swa_config=swa_config)
-    manager = model.attention_backend_manager
-    table = _SWA_SPANS.get(manager)
-    if table is None:
-        table = {}
-        _SWA_SPANS[manager] = table
-    span = table.get(key)
-    if span is None or (nbytes > span[1] and not manager._workspace_initialized):
-        span = [None, nbytes]
-        table[key] = span
-    elif nbytes > span[1]:
-        raise RuntimeError(f"reused swa workspace is {span[1]} bytes and cannot grow to {nbytes}")
-    model._swa_span = span
-
-
-def view_swa_prefill_workspace(
-    model: "DeepseekV4TpPartModel", swa_config: "FP8E8M0SlidingWindowConfig"
-) -> tuple[torch.Tensor, int]:
-    """Return this model's slice of the shared region and the token capacity of each microbatch."""
-    _key, nbytes, capacity, layer_count, token_num, slot_bytes = _swa_prefill_spec(model=model, swa_config=swa_config)
-    region = _ensure_owned(model._swa_span)[:nbytes]
-    return region.view(torch.uint8).view(layer_count, token_num, slot_bytes), capacity
-
-
-def reserve_swa_prefill_workspace(
-    model: "DeepseekV4TpPartModel", swa_config: "FP8E8M0SlidingWindowConfig"
-) -> tuple[torch.Tensor, int]:
-    """Claim, allocate when this manager has not initialized yet, and return the slice."""
-    claim_swa_prefill_workspace(model=model, swa_config=swa_config)
-    manager = model.attention_backend_manager
-    if not manager._backend_registration_finished:
-        manager.finish_backend_registration()
-    if not manager._workspace_initialized:
-        manager.init_shared_workspace()
-    return view_swa_prefill_workspace(model=model, swa_config=swa_config)
-
-
-def _swa_prefill_spec(
-    model: "DeepseekV4TpPartModel", swa_config: "FP8E8M0SlidingWindowConfig"
-) -> tuple[str, int, int, int, int, int]:
-    page_token_num = swa_config.page_token_size
-    max_forward_tokens = max(model.batch_max_tokens, model.max_req_num) + 2 * model.tp_world_size_
-    capacity = (
-        triton.cdiv(
-            max_forward_tokens + model.max_req_num * (swa_config.window_size + 2 * page_token_num), page_token_num
+    def __init__(self, model):
+        from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_state import (
+            FP8E8M0SlidingWindowConfig,
         )
-        * page_token_num
-    )
-    if model.args.run_mode == "decode":
-        # D 节点初始化仍会对 HOLD 请求执行一次 prefill；只保留末尾的 HOLD 页，
-        # 不为普通请求预留长 prefill 临时区，实际请求的前缀由 P 节点传入。
-        capacity = 0
-    regions = 1 + int(model.args.enable_prefill_microbatch_overlap)
-    # 每个 microbatch 使用独立临时区；最后一页留给 HOLD 请求。
-    token_num = regions * capacity + page_token_num
-    # 物理行宽由 SWA 原子配置给出，这里仅决定 workspace 的 token 容量。
-    slot_bytes = swa_config.get_packed_kv_bytes(page_token_num) // page_token_num
-    layer_count = len(swa_config.logical_layer_ids)
-    # The key is the token layout, not the model role. A draft with fewer layers reads a prefix.
-    key = f"deepseek_v4_swa_prefill_{token_num}x{slot_bytes}"
-    return key, layer_count * token_num * slot_bytes, capacity, layer_count, token_num, slot_bytes
 
-
-def prepare_swa_prefill_workspace(infer_state, model) -> SwaPrefillWorkspace:
-    """Stage the step's requests into the workspace region of the step's microbatch."""
-    from lightllm.models.deepseek_v4.triton_kernel.swa_cache import prepare_swa_prefill_workspace as stage
-
-    swa_state = infer_state.swa_state
-    if getattr(model, "swa_prefill_scratch", None) is None:
-        model.swa_prefill_scratch, model.swa_prefill_capacity = reserve_swa_prefill_workspace(
-            model=model, swa_config=swa_state.config
+        swa_config = FP8E8M0SlidingWindowConfig(
+            logical_layer_ids=(0,),
+            window_size=int(model.config["sliding_window"]),
+            kv_dim=int(model.config["head_dim"]),
+            rope_dim=int(model.config["qk_rope_head_dim"]),
+            tp_world_size=model.tp_world_size_,
         )
-    swa_buffer, capacity = model.swa_prefill_scratch, model.swa_prefill_capacity
-    workspace = SwaPrefillWorkspace(
-        swa_buffer=swa_buffer,
-        HOLD_SWA_SLOT=swa_buffer.shape[1] - swa_state.config.page_token_size,
-        prefill_token_ranges=torch.zeros((swa_state.request_capacity, 2), dtype=torch.int32, device=swa_buffer.device),
-        swa_prefill_workspace_offsets=torch.full(
-            (swa_state.request_capacity,), -1, dtype=torch.int32, device=swa_buffer.device
-        ),
-    )
-    stage(
-        swa_state=swa_state,
-        prefill_state=workspace,
-        b_req_idx=infer_state.b_req_idx,
-        b_ready_cache_len=infer_state.b_ready_cache_len,
-        b_seq_len=infer_state.b_seq_len,
-        workspace_base=infer_state.microbatch_index * capacity,
-    )
-    return workspace
+        page_token_num = swa_config.page_token_size
+        batch_max_tokens = int(model.batch_max_tokens)
+        max_req_num = int(model.max_req_num)
+        if model.args.run_mode == "decode":
+            self.capacity = 0
+        else:
+            max_forward_tokens = max(batch_max_tokens, max_req_num) + 2 * model.tp_world_size_
+            tokens = max_forward_tokens + max_req_num * (swa_config.window_size + 2 * page_token_num)
+            self.capacity = triton.cdiv(tokens, page_token_num) * page_token_num
+        token_num = (1 + int(model.args.enable_prefill_microbatch_overlap)) * self.capacity + page_token_num
+        slot_bytes = swa_config.get_packed_kv_bytes(page_token_num) // page_token_num
+        self.kv_buffer = torch.empty(
+            (len(model.layers_infer), token_num, slot_bytes),
+            dtype=torch.uint8,
+            device=get_current_device_id(),
+        )
 
+    def prepare(self, infer_state: "DeepseekV4InferStateInfo") -> SwaPrefillWorkspace:
+        """把这一步的请求放进已经分配好的临时区，只生成下标。"""
+        from lightllm.models.deepseek_v4.triton_kernel.swa_cache import prepare_swa_prefill_workspace as stage
 
-def _ensure_owned(record: list) -> torch.Tensor:
-    tensor = record[0]
-    if tensor is None:
-        tensor = torch.empty(record[1], dtype=torch.int8, device=get_current_device_id())
-        record[0] = tensor
-    return tensor
+        swa_state = infer_state.swa_state
+        layer_count = len(swa_state.config.logical_layer_ids)
+        if not 0 < layer_count <= self.kv_buffer.shape[0]:
+            raise ValueError(f"SWA prefill buffer has {self.kv_buffer.shape[0]} layers and cannot serve {layer_count}")
+        swa_buffer = self.kv_buffer[:layer_count]
+        workspace = SwaPrefillWorkspace(
+            swa_buffer=swa_buffer,
+            HOLD_SWA_SLOT=swa_buffer.shape[1] - swa_state.config.page_token_size,
+            prefill_token_ranges=torch.zeros(
+                (swa_state.request_capacity, 2), dtype=torch.int32, device=swa_buffer.device
+            ),
+            swa_prefill_workspace_offsets=torch.full(
+                (swa_state.request_capacity,), -1, dtype=torch.int32, device=swa_buffer.device
+            ),
+        )
+        stage(
+            swa_state=swa_state,
+            prefill_state=workspace,
+            b_req_idx=infer_state.b_req_idx,
+            b_ready_cache_len=infer_state.b_ready_cache_len,
+            b_seq_len=infer_state.b_seq_len,
+            workspace_base=infer_state.microbatch_index * self.capacity,
+        )
+        return workspace

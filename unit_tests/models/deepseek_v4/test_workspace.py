@@ -33,6 +33,7 @@ def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, dra
     main.layers_infer = [SimpleNamespace(layer_num_=0, compress_ratio=0)]
     main.att_state_manager = manager
     main.dsv4_workspace = DeepseekV4Workspace(main)
+    main.swa_prefill_buffer = object()
     for name in (
         "_freqs_cis_sliding",
         "_freqs_cis_compress",
@@ -60,6 +61,7 @@ def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, dra
     draft._init_att_backend()
 
     assert draft.dsv4_workspace is main.dsv4_workspace
+    assert draft.swa_prefill_buffer is main.swa_prefill_buffer
     assert main.dsv4_workspace.flashmla_prefill_q is buffer
     # Two local heads pad to one 64-head FlashMLA tile.
     assert draft.layers_infer[0].flashmla_q_head_num_ == 64

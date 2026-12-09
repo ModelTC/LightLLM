@@ -11,6 +11,7 @@ from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
 from lightllm.common.basemodel.triton_kernel.mhc import hc_contract
 from lightllm.models.deepseek_v4.model import DeepseekV4LayerHiddenCollector, DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.layer_weights.pre_and_post_layer_weight import DeepseekV4EmbeddingAndHeadWeight
+from lightllm.models.deepseek_v4.swa_prefill_workspace import SwaPrefillBuffer
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from .config import create_compressed_configs, create_compressor_configs
 from .engram_hasher import EngramHasher
@@ -143,6 +144,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         self._init_to_get_rotary()
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
+        self.swa_prefill_buffer = SwaPrefillBuffer(self)
         dist_group_manager.new_deepep_group(
             n_routed_experts=self.config["n_routed_experts"],
             hidden_size=self.config["hidden_size"],

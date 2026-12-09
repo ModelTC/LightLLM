@@ -22,10 +22,7 @@ from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import (
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
 from lightllm.common.basemodel.triton_kernel.mhc import hc_contract, hc_post
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
-from lightllm.models.deepseek_v4.swa_prefill_workspace import (
-    claim_swa_prefill_workspace,
-    view_swa_prefill_workspace,
-)
+from lightllm.models.deepseek_v4.swa_prefill_workspace import SwaPrefillBuffer
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from lightllm.models.llama.yarn_rotary_utils import (
     find_correction_range,
@@ -196,25 +193,6 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
                 )
         return states
 
-    def prepare_attention_states(self) -> None:
-        from .config import create_swa_config
-
-        super().prepare_attention_states()
-        swa_config = create_swa_config(
-            self.config,
-            tuple(layer.layer_num_ for layer in self.layers_infer),
-            self.tp_rank_,
-            self.tp_world_size_,
-        )
-        # 在统一容量规划前声明长 prefill 的 SWA 临时区，避免 KV 分配挤占计算所需空间。
-        claim_swa_prefill_workspace(model=self, swa_config=swa_config)
-
-    def bind_shared_workspace(self) -> None:
-        super().bind_shared_workspace()
-        self.swa_prefill_scratch, self.swa_prefill_capacity = view_swa_prefill_workspace(
-            model=self, swa_config=self.swa_cache_config
-        )
-
     def _init_quant(self):
         if not self.is_mtp_draft_model:
             return super()._init_quant()
@@ -241,7 +219,6 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             if isinstance(state, FP8E8M0SlidingWindowState)
         )
         self.swa_cache_config = swa_state.config
-        claim_swa_prefill_workspace(model=self, swa_config=self.swa_cache_config)
         self.compressed_cache_configs = {
             state.config.compress_ratio: state.config
             for state in self.att_state_manager.get_full_attention_states(role)
@@ -267,6 +244,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
     def _init_custom(self):
         self._init_to_get_rotary()
         self.dsv4_workspace = DeepseekV4Workspace(self)
+        self.swa_prefill_buffer = SwaPrefillBuffer(self)
         self.dsv4_workspace.init_c128_compress_scratch(self)
         if self.run_mode != "decode" and 4 in self.config["compress_ratios"]:
             self.dsv4_workspace.init_c4_prefill_aux(self)

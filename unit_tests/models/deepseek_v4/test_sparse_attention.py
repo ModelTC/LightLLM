@@ -10,15 +10,11 @@ import torch
 
 pytest.importorskip("flash_mla")
 
-from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_state import (
-    FP8E8M0SlidingWindowConfig,
-)
 from lightllm.common.attention.backends.cx_swa import CxSWAAttConfig
 from lightllm.common.attention.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
 from lightllm.common.attention.backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
 from unit_tests.common.attention.build_info import build_info
-from lightllm.common.attention.manager import AttentionBackendManager
 from lightllm.common.basemodel.layer_weights.meta_weights import TpAttSinkWeight
 from lightllm.models.deepseek_v4 import swa_prefill_workspace
 from lightllm.models.deepseek_v4.config import (
@@ -28,11 +24,7 @@ from lightllm.models.deepseek_v4.config import (
 from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import (
     DeepseekV4TransformerLayerInfer,
 )
-from lightllm.models.deepseek_v4.swa_prefill_workspace import (
-    claim_swa_prefill_workspace,
-    reserve_swa_prefill_workspace,
-    view_swa_prefill_workspace,
-)
+from lightllm.models.deepseek_v4.swa_prefill_workspace import SwaPrefillBuffer
 
 
 @pytest.fixture(autouse=True)
@@ -74,30 +66,22 @@ assert not any(name == 'vllm' or name.startswith('vllm.') for name in sys.module
 
 @pytest.mark.parametrize("run_mode", ["normal", "prefill", "decode"])
 def test_swa_workspace_includes_decode_padding_prefill(monkeypatch: pytest.MonkeyPatch, run_mode: str) -> None:
-    swa_config = FP8E8M0SlidingWindowConfig(
-        logical_layer_ids=(0, 1, 2),
-        window_size=128,
-        kv_dim=512,
-        rope_dim=64,
-        tp_world_size=4,
-    )
     model = SimpleNamespace(
         args=SimpleNamespace(run_mode=run_mode, enable_prefill_microbatch_overlap=False),
         tp_world_size_=4,
         batch_max_tokens=4096,
         max_req_num=8,
-        att_state_role="main",
-        attention_backend_manager=AttentionBackendManager(),
+        config={"sliding_window": 128, "head_dim": 512, "qk_rope_head_dim": 64},
+        layers_infer=[0, 1, 2],
     )
-    workspace, capacity = reserve_swa_prefill_workspace(model, swa_config)
+    buffer = SwaPrefillBuffer(model)
     # D 节点仍执行 HOLD 请求的单 token prefill，但无需保留普通请求的长 prefill 临时区。
-    assert workspace is not None
     if run_mode == "decode":
-        assert capacity == 0
-        assert workspace.shape == (3, 128, 585)
+        assert buffer.capacity == 0
+        assert buffer.kv_buffer.shape == (3, 128, 585)
     else:
-        assert capacity >= model.batch_max_tokens
-        assert workspace.shape == (3, capacity + 128, 585)
+        assert buffer.capacity >= model.batch_max_tokens
+        assert buffer.kv_buffer.shape == (3, buffer.capacity + 128, 585)
 
 
 def test_draft_models_reuse_the_main_swa_workspace_of_the_same_layout(
@@ -106,40 +90,25 @@ def test_draft_models_reuse_the_main_swa_workspace_of_the_same_layout(
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", str(torch.cuda.current_device()))
-    manager = AttentionBackendManager()
 
-    def reserve(role, layers, batch_max_tokens=512):
+    def allocate(layers, batch_max_tokens=512):
         model = SimpleNamespace(
             args=SimpleNamespace(run_mode="normal", enable_prefill_microbatch_overlap=False),
             tp_world_size_=4,
             batch_max_tokens=batch_max_tokens,
             max_req_num=8,
-            att_state_role=role,
-            attention_backend_manager=manager,
+            config={"sliding_window": 128, "head_dim": 512, "qk_rope_head_dim": 64},
+            layers_infer=[SimpleNamespace(layer_num_=layer) for layer in layers],
         )
-        config = FP8E8M0SlidingWindowConfig(
-            logical_layer_ids=tuple(layers),
-            window_size=128,
-            kv_dim=512,
-            rope_dim=64,
-            tp_world_size=4,
-        )
-        claim_swa_prefill_workspace(model=model, swa_config=config)
-        return model, config
+        return SwaPrefillBuffer(model)
 
-    main_model, main_config = reserve("main", range(3))
-    draft_model, draft_config = reserve("draft0", [0])
-    # A different token layout is a separate region, claimed before the buffer is allocated.
-    other_model, other_config = reserve("draft1", [0], batch_max_tokens=1024)
-    manager.finish_backend_registration()
-    manager.init_shared_workspace()
-    main, capacity = view_swa_prefill_workspace(model=main_model, swa_config=main_config)
-    draft, draft_capacity = view_swa_prefill_workspace(model=draft_model, swa_config=draft_config)
+    main = allocate(range(3))
+    draft = main.kv_buffer[:1]
     # The one-layer draft stages into the main model's first layer slice.
-    assert draft_capacity == capacity and draft.shape == (1, *main.shape[1:])
-    assert draft.data_ptr() == main.data_ptr()
-    other, _ = view_swa_prefill_workspace(model=other_model, swa_config=other_config)
-    assert other.data_ptr() != main.data_ptr()
+    assert draft.shape == (1, *main.kv_buffer.shape[1:])
+    assert draft.data_ptr() == main.kv_buffer.data_ptr()
+    other = allocate([0], batch_max_tokens=1024)
+    assert other.kv_buffer.data_ptr() != main.kv_buffer.data_ptr()
 
 
 def _pool(page_size, pages):

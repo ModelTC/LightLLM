@@ -146,6 +146,7 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
         self._cos_cached_compress = self.main_model._cos_cached_compress
         self._sin_cached_compress = self.main_model._sin_cached_compress
         self.dsv4_workspace = self.main_model.dsv4_workspace
+        self.swa_prefill_buffer = self.main_model.swa_prefill_buffer
         self.block_size = int(self.config["block_size"])
         self.mask_token_id = self.config["dspark_noise_token_id"]
         for layer in self.layers_infer:

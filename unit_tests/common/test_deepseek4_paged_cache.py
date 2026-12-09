@@ -3,10 +3,7 @@ from types import SimpleNamespace
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
-from lightllm.models.deepseek_v4.swa_prefill_workspace import (
-    prepare_swa_prefill_workspace,
-    reserve_swa_prefill_workspace,
-)
+from lightllm.models.deepseek_v4.swa_prefill_workspace import SwaPrefillBuffer
 import numpy as np
 import pytest
 import torch
@@ -301,6 +298,7 @@ def _test_model(requests, token_capacity=8192):
         mtp_mode=None,
         mtp_step=0,
     )
+    model.swa_prefill_buffer = SwaPrefillBuffer(model)
     return model
 
 
@@ -309,8 +307,8 @@ def _prepare_prefill(requests, req_ids, starts, ends, microbatch_index=0):
     if not hasattr(requests, "_test_model"):
         requests._test_model = _test_model(requests)
         requests._test_prefill_states = {}
-    state = prepare_swa_prefill_workspace(
-        SimpleNamespace(
+    state = requests._test_model.swa_prefill_buffer.prepare(
+        infer_state=SimpleNamespace(
             req_manager=requests,
             swa_state=requests.swa_state,
             get_compressor_state=requests.get_compressor_state,
@@ -321,7 +319,6 @@ def _prepare_prefill(requests, req_ids, starts, ends, microbatch_index=0):
             b_seq_len=ends,
             microbatch_index=microbatch_index,
         ),
-        requests._test_model,
     )
     requests._test_prefill_states.update((req, state) for req in req_ids.tolist())
     if not hasattr(requests, "_test_prefill_ends"):
@@ -595,7 +592,7 @@ def test_prefill_checkpoint_reads_precede_window_retention(cache):
     _write_swa(requests, 2, req, positions, packed.flip(0))
     _finish_prefill(requests, [req])
     # Reuse the scratch: only fixed request windows and CPU snapshots remain.
-    reserve_swa_prefill_workspace(requests._test_model, requests.swa_state.config)[0].zero_()
+    requests._test_model.swa_prefill_buffer.kv_buffer.zero_()
     requests.save_state(_checkpoint_req(req, 2048), index, states)
     saved_swa = states.get_state_cache(index)[0]
     torch.testing.assert_close(saved_swa[0].cuda(), packed[-requests.sliding_window :], rtol=0, atol=0)
@@ -1628,6 +1625,7 @@ def test_dspark_swa_metadata_is_built_once(cache, monkeypatch, microbatch_index,
     )
     model.block_size = 3
     model.dsv4_workspace = DeepseekV4Workspace(model)
+    model.swa_prefill_buffer = SwaPrefillBuffer(model)
     rope = torch.zeros((512, 32), device="cuda")
     model._cos_cached_sliding = model._sin_cached_sliding = rope
     model._cos_cached_compress = model._sin_cached_compress = rope
@@ -2229,7 +2227,8 @@ def test_full_batch_unaligned_prefill_workspace_is_bounded_and_private(cache, mt
     required = request_count * ((end + page_token_num - 1) // page_token_num * page_token_num - first)
     requests._test_model = _test_model(requests, request_count * chunk_tokens)
     requests._test_prefill_states = {}
-    workspace, capacity = reserve_swa_prefill_workspace(requests._test_model, requests.swa_state.config)
+    workspace = requests._test_model.swa_prefill_buffer.kv_buffer
+    capacity = requests._test_model.swa_prefill_buffer.capacity
     assert capacity >= required
     assert workspace.untyped_storage().data_ptr() != requests.req_to_swa.untyped_storage().data_ptr()
     workspace[:, capacity : 2 * capacity].fill_(173)

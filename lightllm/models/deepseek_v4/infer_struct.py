@@ -10,7 +10,6 @@ from lightllm.common.attention_state.full_att.compressed_att.compressed_att_stat
     CompressedAttentionLayerView,
 )
 from .triton_kernel.norm_rope import gather_rope_tables
-from lightllm.models.deepseek_v4.swa_prefill_workspace import prepare_swa_prefill_workspace
 
 C4_PREFILL_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 
@@ -65,8 +64,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         return self.get_compressed_kv_state(logical_layer_id).get_layer_view(logical_layer_id)
 
     def get_att_kv(self, logical_layer_id: int):
-        """Return the layer's packed SWA rows (the prefill workspace during prefill) and its packed
-        compressed KV, or None for a layer without compression."""
+        """返回这一层打包后的 SWA。prefill 读临时区，decode 读运行时的环。有压缩的层再带上压缩 KV。"""
         state = self.swa_state
         config = state.config
         row_bytes = config.get_packed_kv_bytes(config.page_token_size)
@@ -99,7 +97,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         self.dsv4_c4_lengths = None
         self.dsv4_workspace = None
         self.dsv4_layer_compress_ratios: dict[int, int] = {}
-        # Prefill only: the step's sliding-window cache staging, see swa_prefill_workspace.py.
+        # 只在 prefill 使用：这一步写进 SWA 临时区的下标，见 swa_prefill_workspace.py。
         self.swa_prefill_workspace = None
         # token -> batch-position map for the compressor; built per prefill forward in init_some_extra_state.
         self._dsv4_token_to_batch_idx = None
@@ -127,7 +125,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         self.dsv4_c128_indices = None
         self.dsv4_c128_lengths = None
         super().init_some_extra_state(model)  # sets position_ids, b_q_seq_len, b_q_start_loc (prefill)
-        self.swa_prefill_workspace = prepare_swa_prefill_workspace(self, model) if self.is_prefill else None
+        self.swa_prefill_workspace = model.swa_prefill_buffer.prepare(infer_state=self) if self.is_prefill else None
         pos = self.position_ids
         (
             self.position_cos_sliding,
