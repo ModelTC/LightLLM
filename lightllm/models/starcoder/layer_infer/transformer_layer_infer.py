@@ -1,6 +1,6 @@
 import torch
 
-from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs
+from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -17,20 +17,18 @@ class StarcoderTransformerLayerInfer(BloomTransformerLayerInfer):
         return
 
     def attention_config(self, model) -> LayerAttentionConfig:
-        state = model.att_state_manager.get_state(
-            model_role=model.att_state_role,
-            state_type_filter="gqa",
-            logical_layer_id=self.layer_num_,
-            state_class=FullAttentionState,
-        )
-        scales = state.get_layer_kv_scales(logical_layer_id=self.layer_num_)
+        args = model.args
         config = gqa_att_config(
             num_heads=self.tp_q_head_num_,
             num_kv_heads=self.tp_k_head_num_,
             head_dim=self.head_dim_,
             dtype=model.data_type,
-            llm_kv_type=model.args.llm_kv_type,
-            kv_scales=scales,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=gqa_has_q_scale(
+                llm_kv_type=args.llm_kv_type,
+                calibration_config_path=args.kv_quant_calibration_config_path,
+            ),
         )
         return LayerAttentionConfig(prefill=config, decode=config)
 

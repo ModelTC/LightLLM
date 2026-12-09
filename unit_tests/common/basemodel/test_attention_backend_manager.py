@@ -1,5 +1,6 @@
 """Model initialization selects layer implementations and builds each group's attention state once per batch."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -11,14 +12,12 @@ from lightllm.common.attention.backend import (
     PrefillAttentionBackend,
 )
 from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
-from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
-from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVScales
 from lightllm.common.attention import manager as attention_backend_manager
 from lightllm.common.attention.manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
 )
-from lightllm.common.attention.backends.gqa import gqa_kv_quant_fields
+from lightllm.common.attention.backends.gqa import gqa_has_q_scale, gqa_kv_quant_fields
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from unit_tests.common.attention.backends.attention_runner import init_backend
 from unit_tests.common.attention.build_info import build_info
@@ -57,6 +56,8 @@ def start_args(**overrides):
         enable_decode_microbatch_overlap=False,
         diverse_mode=False,
         llm_kv_type="None",
+        llm_kv_quant_group_size=8,
+        kv_quant_calibration_config_path=None,
         ssm_state_mode="native",
         linear_att_ssm_data_type="float32",
     )
@@ -562,53 +563,76 @@ def test_roles_share_the_manager_but_not_backend_instances():
 
 
 @pytest.mark.parametrize(
-    "kv_type, scales, expected",
+    "kv_type, group_size, has_q_scale, expected",
     [
         (
             "None",
             None,
+            False,
             dict(kv_quant=None, kv_quant_group_size=None, has_q_scale=False),
         ),
         (
             "int8kv",
-            IntXKVScales(torch.ones(4, 2, 8), torch.ones(4, 2, 8)),
+            8,
+            False,
             dict(kv_quant="int8_group", kv_quant_group_size=8, has_q_scale=False),
         ),
         (
             "int4kv",
-            IntXKVScales(torch.ones(4, 2, 2), torch.ones(4, 2, 2)),
+            32,
+            False,
             dict(kv_quant="int4_group", kv_quant_group_size=32, has_q_scale=False),
         ),
         (
             "fp8kv_spt",
-            FP8KVScales(0.5, 0.5),
+            None,
+            False,
             dict(kv_quant="fp8_per_tensor", kv_quant_group_size=None, has_q_scale=False),
         ),
         (
             "fp8kv_sph",
-            FP8KVScales(torch.ones(2), torch.ones(2)),
+            None,
+            False,
             dict(kv_quant="fp8_per_head", kv_quant_group_size=None, has_q_scale=False),
         ),
         (
             "fp8kv_sph",
-            FP8KVScales(torch.ones(2), torch.ones(2), torch.ones(2)),
+            None,
+            True,
             dict(kv_quant="fp8_per_head", kv_quant_group_size=None, has_q_scale=True),
         ),
     ],
 )
-def test_kv_quant_fields_follow_the_kv_type_and_the_cache_scales(kv_type, scales, expected):
-    fields = gqa_kv_quant_fields(kv_type, scales, head_dim=64)
+def test_kv_quant_fields_follow_the_startup_quant(kv_type, group_size, has_q_scale, expected):
+    fields = gqa_kv_quant_fields(
+        llm_kv_type=kv_type,
+        kv_quant_group_size=group_size,
+        has_q_scale=has_q_scale,
+    )
     assert fields == expected
     from unit_tests.common.attention.build_info import gqa_att
 
     gqa_att(**{"num_heads": 8, "num_kv_heads": 2, "head_dim": 64, "dtype": torch.bfloat16, **fields})
 
 
-def test_kv_quant_fields_reject_mismatched_caches():
-    with pytest.raises(ValueError, match="does not match"):
-        gqa_kv_quant_fields("int8kv", None, head_dim=64)
+def test_kv_quant_fields_reject_incomplete_startup_quant():
+    with pytest.raises(ValueError, match="kv_quant_group_size"):
+        gqa_kv_quant_fields(llm_kv_type="int8kv")
+    with pytest.raises(ValueError, match="has_q_scale"):
+        gqa_kv_quant_fields(llm_kv_type="int8kv", kv_quant_group_size=8, has_q_scale=True)
     with pytest.raises(ValueError, match="no GQA KV cache layout"):
-        gqa_kv_quant_fields("fp8kv_dsa", None, head_dim=64)
+        gqa_kv_quant_fields(llm_kv_type="fp8kv_dsa")
+
+
+def test_per_head_q_scale_comes_from_the_calibration_file(tmp_path):
+    with_q = tmp_path / "with_q.json"
+    with_q.write_text(json.dumps({"q_calibration": {"num_head": 2}}))
+    without_q = tmp_path / "without_q.json"
+    without_q.write_text(json.dumps({"scales": [1.0]}))
+    assert gqa_has_q_scale(llm_kv_type="fp8kv_sph", calibration_config_path=str(with_q))
+    assert not gqa_has_q_scale(llm_kv_type="fp8kv_sph", calibration_config_path=str(without_q))
+    assert not gqa_has_q_scale(llm_kv_type="fp8kv_spt", calibration_config_path=str(with_q))
+    assert not gqa_has_q_scale(llm_kv_type="fp8kv_sph", calibration_config_path=None)
 
 
 def test_decode_page_table_is_a_view_of_the_reused_buffer():
@@ -722,9 +746,8 @@ def model_with_state(state, **args):
     return model
 
 
-def test_llama_layer_creates_its_attention_from_its_cache(runtime_start_args):
-    scales = IntXKVScales(k_scale=torch.ones(16, 2, 8), v_scale=torch.ones(16, 2, 8))
-    model = model_with_state(FakeState(scales=scales), llm_kv_type="int8kv")
+def test_llama_layer_creates_its_attention_from_startup_quant(runtime_start_args):
+    model = model_with_state(FakeState(), llm_kv_type="int8kv", llm_kv_quant_group_size=8)
     model.layers_infer = [llama_layer()]
     ((prefill, decode),) = layer_backends(register_model(model), "draft0", [3])
     expected = gqa(kv_quant="int8_group", kv_quant_group_size=8)
@@ -753,9 +776,8 @@ def test_only_prefill_attends_inside_image_spans(runtime_start_args):
 
 def test_unsupported_att_configs_fail_when_the_model_loads(runtime_start_args):
     # FlashInfer cannot run the static FP8 per-head cache that only FA3 supports.
-    scales = FP8KVScales(k_scale=torch.ones(2), v_scale=torch.ones(2))
     model = model_with_state(
-        FakeState(scales=scales),
+        FakeState(),
         llm_kv_type="fp8kv_sph",
         att_backend=attention_backends(prefill="flashinfer"),
     )

@@ -375,14 +375,14 @@ def test_int4_prefill_with_separate_storage(device, monkeypatch):
     owner.req_manager = SimpleNamespace(req_to_token_indexs=torch.arange(8, device=device).view(1, -1))
     owner.is_prefill, owner.batch_size = True, 1
     owner.b1_cu_q_seq_len = owner.b1_cu_kv_seq_len = torch.tensor([0, 2], dtype=torch.int32, device=device)
-    # The AttConfig a layer creates from the int4 cache, and the attention state of its group.
+    # The AttConfig a layer creates from the int4 startup quant, and the attention state of its group.
     att_config = gqa_att_config(
         num_heads=2,
         num_kv_heads=1,
         head_dim=64,
         dtype=torch.float32,
         llm_kv_type="int4kv",
-        kv_scales=kv_scales,
+        kv_quant_group_size=state.config.group_size,
     )
     backend = TritonQuantGQAPrefillBackend(
         role="main", att_config=att_config, build_info=build_info(), microbatch_index=0

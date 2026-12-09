@@ -47,6 +47,8 @@ def make_model(state, backend="fa3", draft=False):
         enable_decode_microbatch_overlap=False,
         diverse_mode=False,
         llm_kv_type="None",
+        llm_kv_quant_group_size=8,
+        kv_quant_calibration_config_path=None,
     )
     model = SimpleNamespace(
         args=args,

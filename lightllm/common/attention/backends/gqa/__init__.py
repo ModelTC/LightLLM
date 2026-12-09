@@ -1,5 +1,7 @@
 """GQA。未量化、分组整数和 FP8 各放在自己的子目录里。"""
 
+import json
+from functools import lru_cache
 from typing import Any, Optional
 
 import torch
@@ -14,18 +16,36 @@ _GQA_KV_QUANT = {
 }
 
 
-def gqa_kv_quant_fields(llm_kv_type: str, kv_scales: Any, head_dim: int) -> dict[str, Any]:
-    """把启动配置里的 cache 格式和这一层的 scale 译成量化字段。"""
+def gqa_has_q_scale(llm_kv_type: str, calibration_config_path: str | None) -> bool:
+    """per-head FP8 在标定文件包含 q_calibration 时使用静态 query scale。"""
+    if llm_kv_type != "fp8kv_sph" or not calibration_config_path:
+        return False
+    return _calibration_file_has_q_scale(calibration_config_path)
+
+
+def gqa_kv_quant_fields(
+    llm_kv_type: str,
+    *,
+    kv_quant_group_size: int | None = None,
+    has_q_scale: bool = False,
+) -> dict[str, Any]:
+    """把启动配置里的 cache 格式译成量化字段。
+
+    group size 来自 --llm_kv_quant_group_size，只用于 int4/int8。
+    has_q_scale 只用于 fp8 per-head。scale 张量在每步的 att_inputs 里传入。
+    """
     if llm_kv_type not in _GQA_KV_QUANT:
         raise ValueError(f"--llm_kv_type {llm_kv_type!r} has no GQA KV cache layout; choose from {list(_GQA_KV_QUANT)}")
     kv_quant = _GQA_KV_QUANT[llm_kv_type]
-    if (kv_quant is None) != (kv_scales is None):
-        raise ValueError(f"--llm_kv_type {llm_kv_type!r} does not match the cache's scales")
     grouped = kv_quant in ("int8_group", "int4_group")
+    if grouped and (kv_quant_group_size is None or kv_quant_group_size <= 0):
+        raise ValueError("kv_quant_group_size must be positive for int4kv and int8kv")
+    if has_q_scale and kv_quant != "fp8_per_head":
+        raise ValueError("has_q_scale applies only to kv_quant='fp8_per_head'")
     return dict(
         kv_quant=kv_quant,
-        kv_quant_group_size=head_dim // kv_scales.k_scale.shape[-1] if grouped else None,
-        has_q_scale=kv_quant == "fp8_per_head" and kv_scales.q_scale is not None,
+        kv_quant_group_size=kv_quant_group_size if grouped else None,
+        has_q_scale=has_q_scale,
     )
 
 
@@ -36,7 +56,8 @@ def gqa_att_config(
     head_dim: int,
     dtype: torch.dtype,
     llm_kv_type: str,
-    kv_scales: Any = None,
+    kv_quant_group_size: int | None = None,
+    has_q_scale: bool = False,
     sliding_window: tuple[int, int] = (-1, -1),
     softmax_scale: Optional[float] = None,
     causal: bool = True,
@@ -44,12 +65,16 @@ def gqa_att_config(
     has_alibi: bool = False,
     bidirectional_image_spans: bool = False,
 ):
-    """按 cache 格式构造未量化、分组整数或 FP8 的配置。"""
+    """按启动时的 cache 格式构造未量化、分组整数或 FP8 的配置。"""
     from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig
     from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVAttConfig
     from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
 
-    quant = gqa_kv_quant_fields(llm_kv_type=llm_kv_type, kv_scales=kv_scales, head_dim=head_dim)
+    quant = gqa_kv_quant_fields(
+        llm_kv_type=llm_kv_type,
+        kv_quant_group_size=kv_quant_group_size,
+        has_q_scale=has_q_scale,
+    )
     kv_quant = quant["kv_quant"]
     if kv_quant is None:
         return GQAAttConfig(
@@ -122,3 +147,10 @@ def gqa_att_inputs(
     if isinstance(kv_scales, FP8KVScales):
         return FP8KVAttInputs(q=q, k_cache=k_cache, v_cache=v_cache, kv_scales=kv_scales)
     raise TypeError(f"kv_scales must be an int or FP8 scale bundle, got {type(kv_scales).__name__}")
+
+
+@lru_cache(maxsize=4)
+def _calibration_file_has_q_scale(path: str) -> bool:
+    with open(path) as file:
+        calibration = json.load(file)
+    return calibration.get("q_calibration") is not None

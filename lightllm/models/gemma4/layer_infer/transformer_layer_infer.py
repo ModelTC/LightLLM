@@ -3,7 +3,7 @@ import math
 import torch
 import torch.nn as nn
 
-from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs
+from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
@@ -93,20 +93,19 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
 
     def attention_config(self, model) -> LayerAttentionConfig:
         window = (self.sliding_window_ - 1, 0) if self.is_sliding and self.sliding_window_ > 0 else (-1, -1)
-        state = model.att_state_manager.get_state(
-            model_role=model.att_state_role,
-            state_type_filter="gqa",
-            logical_layer_id=self.layer_num_,
-            state_class=FullAttentionState,
+        args = model.args
+        has_q_scale = gqa_has_q_scale(
+            llm_kv_type=args.llm_kv_type,
+            calibration_config_path=args.kv_quant_calibration_config_path,
         )
-        scales = state.get_layer_kv_scales(logical_layer_id=self.layer_num_)
         decode = gqa_att_config(
             num_heads=self.tp_q_head_num_,
             num_kv_heads=self.tp_k_head_num_,
             head_dim=self.head_dim_,
             dtype=model.data_type,
-            llm_kv_type=model.args.llm_kv_type,
-            kv_scales=scales,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=has_q_scale,
             sliding_window=window,
         )
         prefill = gqa_att_config(
@@ -114,8 +113,9 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
             num_kv_heads=self.tp_k_head_num_,
             head_dim=self.head_dim_,
             dtype=model.data_type,
-            llm_kv_type=model.args.llm_kv_type,
-            kv_scales=scales,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=has_q_scale,
             sliding_window=window,
             bidirectional_image_spans=self.is_sliding,
         )

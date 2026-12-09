@@ -61,6 +61,7 @@ class Starcoder2TpPartModel(TpPartBaseModel):
             ),
             kv_type=args.llm_kv_type,
             page_size=args.page_size,
+            group_size=args.llm_kv_quant_group_size,
             device="meta",
         )
         return [state]

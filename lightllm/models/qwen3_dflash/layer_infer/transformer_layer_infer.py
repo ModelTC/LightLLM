@@ -1,8 +1,7 @@
 import torch
 
-from lightllm.common.attention.backends.gqa import gqa_att_config
+from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_has_q_scale
 from lightllm.common.attention.manager import LayerAttentionConfig
-from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.basemodel.triton_kernel.norm.qk_norm import qk_rmsnorm_forward
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
@@ -26,20 +25,18 @@ class Qwen3DFlashTransformerLayerInfer(LlamaTransformerLayerInfer):
         self.partial_rotary_factor = network_config.get("partial_rotary_factor", 1.0)
 
     def attention_config(self, model) -> LayerAttentionConfig:
-        state = model.att_state_manager.get_state(
-            model_role=model.att_state_role,
-            state_type_filter="gqa",
-            logical_layer_id=self.layer_num_,
-            state_class=FullAttentionState,
-        )
-        scales = state.get_layer_kv_scales(logical_layer_id=self.layer_num_)
+        args = model.args
         decode = gqa_att_config(
             num_heads=self.tp_q_head_num_,
             num_kv_heads=self.tp_k_head_num_,
             head_dim=self.head_dim_,
             dtype=model.data_type,
-            llm_kv_type=model.args.llm_kv_type,
-            kv_scales=scales,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=gqa_has_q_scale(
+                llm_kv_type=args.llm_kv_type,
+                calibration_config_path=args.kv_quant_calibration_config_path,
+            ),
             causal=False,
         )
         return LayerAttentionConfig(prefill=None, decode=decode)

@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs
+from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeMetadata
 from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillMetadata
@@ -24,14 +25,14 @@ class FP8Attention:
         self.backend, self.kv_type, self.att_metadata = backend, kv_type, att_metadata
 
     def run(self, *, q, k, v, kv_scales, alloc_func=torch.empty):
-        # The AttConfig a layer creates from its cache scales when the model loads.
+        # The AttConfig a layer creates from the startup quant when the model loads.
         att_config = gqa_att_config(
             num_heads=q.shape[1],
             num_kv_heads=k.shape[1],
             head_dim=q.shape[2],
             dtype=q.dtype,
             llm_kv_type=self.kv_type,
-            kv_scales=kv_scales,
+            has_q_scale=isinstance(kv_scales, FP8KVScales) and kv_scales.q_scale is not None,
         )
         backend = self.backend(att_config)
         inputs = gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)

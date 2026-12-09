@@ -26,7 +26,7 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
         return
 
     def attention_config(self, model) -> LayerAttentionConfig:
-        """Describe this layer's attention once the model's cache has been allocated."""
+        """Describe this layer's static attention configuration."""
         raise NotImplementedError(f"{type(self).__name__} does not implement attention_config")
 
     def _att_norm(self, input, infer_state: InferStateInfo, layer_weight) -> torch.Tensor:

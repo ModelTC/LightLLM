@@ -4,7 +4,7 @@ from typing import Tuple
 # basemodel 要先导入。attention.manager 会拉到 FA3，FA3 再导入 basemodel；包还没开始初始化时两边会循环。
 from lightllm.common.basemodel import InferStateInfo, TransformerLayerInferTpl
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
-from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs
+from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.models.bloom.layer_weights.transformer_layer_weight import BloomTransformerLayerWeight
@@ -26,20 +26,18 @@ class BloomTransformerLayerInfer(TransformerLayerInferTpl):
 
     def attention_config(self, model: TpPartBaseModel) -> LayerAttentionConfig:
         # Only the Triton backend implements ALiBi.
-        state = model.att_state_manager.get_state(
-            model_role=model.att_state_role,
-            state_type_filter="gqa",
-            logical_layer_id=self.layer_num_,
-            state_class=FullAttentionState,
-        )
-        scales = state.get_layer_kv_scales(logical_layer_id=self.layer_num_)
+        args = model.args
         config = gqa_att_config(
             num_heads=self.tp_q_head_num_,
             num_kv_heads=self.tp_k_head_num_,
             head_dim=self.head_dim_,
             dtype=model.data_type,
-            llm_kv_type=model.args.llm_kv_type,
-            kv_scales=scales,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=gqa_has_q_scale(
+                llm_kv_type=args.llm_kv_type,
+                calibration_config_path=args.kv_quant_calibration_config_path,
+            ),
             has_alibi=True,
         )
         return LayerAttentionConfig(prefill=config, decode=config)
