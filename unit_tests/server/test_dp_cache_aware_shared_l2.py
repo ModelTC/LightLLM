@@ -263,13 +263,17 @@ class TestDpCacheAwareSharedL2(unittest.TestCase):
         # cache_proj = 100K + 5K = 105K <= least_proj (100K) * 8.0 -> stays on rank 0.
         self.assertEqual(req.sample_params.suggested_dp_index, 0)
 
-        # Legacy use_uncached_cost=False, shared_l2_enabled=False does not set _dp_cache_aware_est_uncached.
+        # Legacy use_uncached_cost=False, shared_l2_enabled=False does not set _dp_cache_aware_est_uncached
+        # and does NOT allocate/populate _prefix_to_committed_dp (Astra R2-11).
         bal_plain, _ = self._make_balancer(
             8, use_uncached_cost=False, rel_threshold=8.0, shared_l2_enabled=False
         )
         req_plain = _FakeReq(follow)
         bal_plain.assign_reqs_to_dp(None, [[req_plain]])
         self.assertFalse(hasattr(req_plain, "_dp_cache_aware_est_uncached"))
+        self.assertFalse(bal_plain.prefix_cache.track_committed)
+        self.assertEqual(len(bal_plain.prefix_cache._prefix_to_committed_dp), 0)
+        self.assertEqual(len(bal_off.prefix_cache._prefix_to_committed_dp), 0)
 
     def test_light_hbm_affinity_when_idle_and_spillover_when_hot(self):
         # 100K prompt with 98,304 (12 * 8192) matched prefix on rank 0 -> HBM uncached = 1,696.
@@ -776,17 +780,25 @@ class TestDpCacheAwareSharedL2(unittest.TestCase):
         bal.assign_reqs_to_dp(None, [[r2]])
         self.assertEqual(r2.sample_params.suggested_dp_index, owner_dp)
 
-        # Simulate ShmReqManager object reuse: r2 completes and its Python Req object is reused
-        # for a new aborted request (different request_id) before the next assign_reqs_to_dp call.
+        # Simulate ShmReqManager pool reuse after abort (Astra R2-05):
+        # If r2's Req object is recycled with a new request_id before _reconcile_inflight_dispatches runs,
+        # identity mismatch MUST NOT falsely promote a potentially aborted prefix!
         queues[owner_dp].waiting_req_list.remove(r2)
-        r2.request_id = 999  # reused slot!
-        r2.is_aborted = True  # new request's abort flag must NOT suppress r2 (id=203) commit!
+        r2.request_id = 999  # recycled slot before reconcile
+        r2.is_aborted = False
         p3 = np.concatenate([prefix[:98_304], np.arange(920_000, 921_696, dtype=np.int64)])
         r3 = _FakeReq(p3, request_id=204)
         bal.assign_reqs_to_dp(None, [[r3]])
-        # r2 (203) was promoted to committed, so r3 spills off overloaded owner_dp with post-L2 cost!
-        self.assertNotEqual(r3.sample_params.suggested_dp_index, owner_dp)
-        self.assertEqual(r3._dp_cache_aware_est_uncached, 1_696 + 983)
+        self.assertEqual(bal.prefix_cache.match_committed_owners(bal.prefix_cache.hash_prefixes(prefix)), (0, 0))
+        self.assertEqual(r3.sample_params.suggested_dp_index, owner_dp)
+
+        # Conversely, once r3 finishes cleanly (same identity, not aborted), it DOES promote to committed!
+        queues[owner_dp].waiting_req_list.remove(r3)
+        p4 = np.concatenate([prefix[:98_304], np.arange(930_000, 931_696, dtype=np.int64)])
+        r4 = _FakeReq(p4, request_id=205)
+        bal.assign_reqs_to_dp(None, [[r4]])
+        self.assertNotEqual(r4.sample_params.suggested_dp_index, owner_dp)
+        self.assertEqual(r4._dp_cache_aware_est_uncached, 1_696 + 983)
 
     def test_f2_backend_status_reader_fail_closed_and_generation_invalidation(self):
         reader = _FakeStatusReader(status=None)  # Backend L2 init failed / returned None
@@ -811,32 +823,79 @@ class TestDpCacheAwareSharedL2(unittest.TestCase):
         self.assertEqual(r1.sample_params.suggested_dp_index, 0)
 
         # 2) active=1 but ready_pages=0 (cold HBM, EAGER_SPILL=0) -> fail-closed (stays on rank 0).
-        reader.status = {"active": 1, "ready_pages": 0, "generation": 1}
+        reader.status = {"active": 1, "ready_pages": 0, "generation": 1, "incarnation": 101}
         r2 = _req(2)
         bal.assign_reqs_to_dp(None, [[r2]])
         self.assertEqual(r2.sample_params.suggested_dp_index, 0)
 
         # 3) active=1 and ready_pages > 0 -> shared-L2 spillover activates!
-        reader.status = {"active": 1, "ready_pages": 16, "generation": 1}
+        reader.status = {"active": 1, "ready_pages": 16, "generation": 1, "incarnation": 101}
         r3 = _req(3)
         bal.assign_reqs_to_dp(None, [[r3]])
         spilled_dp = r3.sample_params.suggested_dp_index
         self.assertNotEqual(spilled_dp, 0)
         self.assertEqual(r3._dp_cache_aware_est_uncached, 1_696 + 983)
 
-        # 4) Generation bump (flush_cache / recovery) clears committed prefixes:
-        # Even with 60K load on BOTH existing HBM owners (0 and spilled_dp) while other ranks are idle,
-        # r4 MUST stay on an existing HBM owner (legacy rel=8.0) instead of spilling to a cold rank!
+        # 4) Incarnation bump (overlapping worker restart reusing generation=1, Astra R2-06)
+        # clears committed prefixes cleanly!
         queues[spilled_dp].extend([_FakeReq(np.arange(760_000, 820_000, dtype=np.int64))])  # 60K load
-        reader.status = {"active": 1, "ready_pages": 4, "generation": 2}
+        reader.status = {"active": 1, "ready_pages": 16, "generation": 1, "incarnation": 202}
         r4 = _req(4)
         bal.assign_reqs_to_dp(None, [[r4]])
         self.assertEqual(bal.prefix_cache.match_committed_owners(bal.prefix_cache.hash_prefixes(prefix)), (0, 0))
         self.assertIn(r4.sample_params.suggested_dp_index, (0, spilled_dp))
         self.assertEqual(r4._dp_cache_aware_est_uncached, 1_696)
 
+        # 5) Generation bump (flush_cache / recovery) also clears committed prefixes.
+        bal.prefix_cache.mark_committed(bal.prefix_cache.hash_prefixes(prefix), dp_index=0)
+        reader.status = {"active": 1, "ready_pages": 4, "generation": 2, "incarnation": 202}
+        r5 = _req(5)
+        bal.assign_reqs_to_dp(None, [[r5]])
+        self.assertEqual(bal.prefix_cache.match_committed_owners(bal.prefix_cache.hash_prefixes(prefix)), (0, 0))
+        self.assertIn(r5.sample_params.suggested_dp_index, (0, spilled_dp))
+
+        # 6) Astra R2-04: ready_pages=2 caps estimated restore at 2*8192=16,384 tokens (NOT 98,304)!
+        # Put 150K load on owners 0 and spilled_dp so r6 spills to an idle cold rank with capped work.
+        bal.prefix_cache.mark_committed(bal.prefix_cache.hash_prefixes(prefix), dp_index=0)
+        queues[0].extend([_FakeReq(np.arange(820_000, 920_000, dtype=np.int64))])  # +100K -> 160K+
+        queues[spilled_dp].extend([_FakeReq(np.arange(820_000, 920_000, dtype=np.int64))])  # +100K -> 160K+
+        reader.status = {"active": 1, "ready_pages": 2, "generation": 2, "incarnation": 202}
+        r6 = _req(6)
+        bal.assign_reqs_to_dp(None, [[r6]])
+        self.assertNotIn(r6.sample_params.suggested_dp_index, (0, spilled_dp))
+        self.assertEqual(r6._dp_cache_aware_est_uncached, (100_000 - 16_384) + 164)
+
         bal.close()
         self.assertTrue(reader.closed)
+
+    def test_r2_03_env_configured_missing_status_reader_fails_closed(self):
+        """Regression for Astra R2-03: env-configured mode MUST fail closed if status reader is None."""
+        from unittest.mock import patch
+
+        os.environ[HOST_PREFIX_L2_ENABLE_ENV] = "1"
+        os.environ[HOST_PREFIX_L2_NODE_SHARED_ENV] = "1"
+        os.environ[DP_CACHE_AWARE_UNCACHED_COST_ENV] = "1"
+        os.environ[DP_CACHE_AWARE_REL_THRESHOLD_ENV] = "8.0"
+        os.environ[DP_CACHE_AWARE_CACHE_THRESHOLD_ENV] = "0.05"
+        os.environ[HOST_PREFIX_L2_MIN_TOKENS_ENV] = "16384"
+
+        queues = [_FakeQueue() for _ in range(4)]
+        with patch(
+            "lightllm.server.router.req_queue.dp_balancer.cache_aware._maybe_create_shared_l2_status_reader",
+            return_value=None,
+        ):
+            bal = DpCacheAwareBalancer(4, queues, run_mode="prefill", args=self._hybrid_args(tp=4, dp=4))
+        self.assertTrue(bal.config.shared_l2_enabled)
+        self.assertIsNone(bal._shared_l2_status_reader)
+        self.assertEqual(bal._get_shared_l2_ready_pages(), 0)
+
+        prefix = np.arange(1, 98_561, dtype=np.int64)
+        bal.prefix_cache.insert(bal.prefix_cache.hash_prefixes(prefix), dp_index=0)
+        queues[0].extend([_FakeReq(np.arange(700_000, 760_000, dtype=np.int64))])  # 60K load
+        req = _FakeReq(np.concatenate([prefix[:98_304], np.arange(900_000, 901_696, dtype=np.int64)]))
+        bal.assign_reqs_to_dp(None, [[req]])
+        # Failed-closed to legacy rel=8.0 -> stays on HBM owner rank 0!
+        self.assertEqual(req.sample_params.suggested_dp_index, 0)
 
     def test_f7_per_candidate_max_restore_pages_and_subpage_partial_hbm(self):
         """Regression for Astra F7: cap max_restore_pages from base_aligned and include sub-page HBM hits."""

@@ -235,8 +235,11 @@ def _shared_l2_req_work(
     hbm_matched: int,
     shared_l2_aligned: int,
     config: "DpCacheAwareConfig",
+    *,
+    max_restore_pages: Optional[int] = None,
 ) -> Tuple[int, int]:
     """Return ``(projected_work_tokens, l2_restored_tokens)`` for one request on a candidate rank."""
+    eff_max_pages = config.shared_l2_max_restore_pages if max_restore_pages is None else max_restore_pages
     eff_hit, l2_restored = _shared_l2_effective_hit_and_restore(
         input_len,
         hbm_matched,
@@ -244,7 +247,7 @@ def _shared_l2_req_work(
         big_page_tokens=config.shared_l2_big_page_tokens,
         min_tokens=config.shared_l2_min_tokens,
         min_restore_tokens=config.shared_l2_min_restore_tokens,
-        max_restore_pages=config.shared_l2_max_restore_pages,
+        max_restore_pages=eff_max_pages,
     )
     uncached = max(1, input_len - eff_hit)
     if l2_restored > 0 and config.shared_l2_h2d_cost_ratio > 0.0:
@@ -274,12 +277,16 @@ def _shared_l2_group_work(
     hbm_matched: int,
     shared_l2_aligned: int,
     config: "DpCacheAwareConfig",
+    *,
+    max_restore_pages: Optional[int] = None,
 ) -> Tuple[int, int]:
     """Return ``(total_group_work_tokens, total_l2_restored_tokens)`` for a request group."""
     total_work = 0
     total_restored = 0
     for req in req_group:
-        req_work, req_restored = _shared_l2_req_work(req.input_len, hbm_matched, shared_l2_aligned, config)
+        req_work, req_restored = _shared_l2_req_work(
+            req.input_len, hbm_matched, shared_l2_aligned, config, max_restore_pages=max_restore_pages
+        )
         total_work += req_work
         total_restored += req_restored
     return total_work, total_restored
@@ -327,7 +334,14 @@ class DpCacheAwareConfig:
 class TokenPrefixCache:
     """Bounded LRU mapping from cumulative token-prefix hashes to local DP owner bitmasks."""
 
-    def __init__(self, block_size: int, max_entries: int, evict_entries: int) -> None:
+    def __init__(
+        self,
+        block_size: int,
+        max_entries: int,
+        evict_entries: int,
+        *,
+        track_committed: bool = False,
+    ) -> None:
         if block_size < 1:
             raise ValueError(f"block_size must be >= 1, got {block_size}")
         if max_entries < 0:
@@ -337,9 +351,11 @@ class TokenPrefixCache:
         self.block_size = block_size
         self.max_entries = max_entries
         self.evict_entries = evict_entries
+        self.track_committed = bool(track_committed)
         # Maps cumulative prefix hash -> bitmask of owning local DP ranks (1 << dp_index).
         self._prefix_to_dp: OrderedDict[int, int] = OrderedDict()
         # Maps cumulative prefix hash -> bitmask of DP ranks that have *completed* prefill for this prefix.
+        # Populated only when track_committed=True so default-OFF mode pays zero extra memory/CPU.
         self._prefix_to_committed_dp: Dict[int, int] = {}
 
     def hash_prefixes(self, prompt_ids) -> List[PrefixHash]:
@@ -473,22 +489,25 @@ class TokenPrefixCache:
         if dp_index < 0:
             raise ValueError(f"dp_index must be >= 0, got {dp_index}")
         bit = 1 << dp_index
+        write_committed = self.track_committed and committed
         for prefix_index in range(start_index, len(prefix_hashes)):
             prefix_hash = prefix_hashes[prefix_index][0]
             self._prefix_to_dp[prefix_hash] = self._prefix_to_dp.get(prefix_hash, 0) | bit
             self._prefix_to_dp.move_to_end(prefix_hash)
-            if committed:
+            if write_committed:
                 self._prefix_to_committed_dp[prefix_hash] = self._prefix_to_committed_dp.get(prefix_hash, 0) | bit
 
         if len(self._prefix_to_dp) > self.max_entries:
             evict_count = len(self._prefix_to_dp) - self.max_entries + self.evict_entries
+            has_committed = bool(self._prefix_to_committed_dp)
             for _ in range(min(evict_count, len(self._prefix_to_dp))):
                 evicted_hash, _ = self._prefix_to_dp.popitem(last=False)
-                self._prefix_to_committed_dp.pop(evicted_hash, None)
+                if has_committed:
+                    self._prefix_to_committed_dp.pop(evicted_hash, None)
 
     def mark_committed(self, prefix_hashes: List[PrefixHash], dp_index: int) -> None:
         """Promote previously inserted prefix hashes on ``dp_index`` to committed status."""
-        if dp_index < 0 or not prefix_hashes:
+        if not self.track_committed or dp_index < 0 or not prefix_hashes:
             return
         bit = 1 << dp_index
         prefix_to_dp = self._prefix_to_dp
@@ -574,17 +593,19 @@ class DpCacheAwareBalancer(DpBalancer):
                 shared_l2_h2d_cost_ratio=shared_l2_h2d_cost_ratio,
             )
         self.config = config
+        self._env_configured = env_configured
         self.prefix_cache = TokenPrefixCache(
             block_size=self.config.block_size,
             max_entries=self.config.max_cache_entries,
             evict_entries=self.config.evict_entries,
+            track_committed=self.config.shared_l2_enabled,
         )
         # Track in-flight dispatches so prefixes are promoted to L2-committed status only after
         # completion (preserving S1 in-flight coalescing on the owner rank while prefill is running).
         self._inflight_dispatches: OrderedDict[Tuple[int, object], Tuple[object, int, List[PrefixHash], int, bool]] = (
             OrderedDict()
         )
-        self._shared_l2_last_generation: Optional[int] = None
+        self._shared_l2_last_stamp: Optional[Tuple[int, int]] = None
         if shared_l2_status_reader is not None:
             self._shared_l2_status_reader = shared_l2_status_reader
         elif env_configured and self.config.shared_l2_enabled:
@@ -601,27 +622,29 @@ class DpCacheAwareBalancer(DpBalancer):
             except Exception:
                 pass
 
-    def _is_shared_l2_backend_ready(self) -> bool:
-        """Fail closed unless backend Node-Shared L2 is active and reports ready_pages > 0."""
+    def _get_shared_l2_ready_pages(self) -> int:
+        """Return backend ready_pages (>0), -1 for explicit test config without reader, or 0 (fail-closed)."""
         reader = self._shared_l2_status_reader
         if reader is None:
-            return True
+            # Fail closed in env-configured production mode if the status reader could not be created;
+            # only allow reader-less operation for explicit config= unit tests.
+            return 0 if self._env_configured else -1
         try:
             status = reader.get_status()
         except Exception:
-            return False
+            return 0
         if not isinstance(status, dict) or int(status.get("active", 0)) != 1:
-            return False
+            return 0
         gen = status.get("generation")
         if gen is not None:
-            gen_int = int(gen)
-            if self._shared_l2_last_generation is not None and gen_int != self._shared_l2_last_generation:
+            stamp = (int(status.get("incarnation", 0) or 0), int(gen))
+            if self._shared_l2_last_stamp is not None and stamp != self._shared_l2_last_stamp:
                 self.prefix_cache.clear_committed()
-            self._shared_l2_last_generation = gen_int
-        return int(status.get("ready_pages", 0)) > 0
+            self._shared_l2_last_stamp = stamp
+        return max(0, int(status.get("ready_pages", 0)))
 
     def _reconcile_inflight_dispatches(self, current_batch: Optional[Batch]) -> None:
-        """Promote completed in-flight dispatches to committed prefix status; drop aborted ones."""
+        """Promote completed in-flight dispatches to committed prefix status; drop aborted/recycled ones."""
         if not self._inflight_dispatches:
             return
         active_reqs: Dict[Tuple[int, object], object] = {}
@@ -649,8 +672,10 @@ class DpCacheAwareBalancer(DpBalancer):
 
             self._inflight_dispatches.pop(req_key, None)
             same_req_identity = getattr(req_obj, "request_id", None) == req_key[1]
-            aborted = was_aborted or (same_req_identity and bool(getattr(req_obj, "is_aborted", False)))
-            if not aborted:
+            aborted = was_aborted or bool(getattr(req_obj, "is_aborted", False))
+            # Promote on disappearance only when identity still matches and the request was not aborted;
+            # drop conservatively if ShmReqManager already recycled the pooled Req slot.
+            if same_req_identity and not aborted:
                 self.prefix_cache.mark_committed(track_hashes, dp_index)
 
     def _record_inflight_dispatch(self, req: Req, dp_index: int, prefix_hashes: List[PrefixHash]) -> None:
@@ -684,9 +709,19 @@ class DpCacheAwareBalancer(DpBalancer):
         shared_l2_active = prefill and self.dp_size_in_node > 1 and self.config.shared_l2_enabled
         if shared_l2_active:
             self._reconcile_inflight_dispatches(current_batch)
-            shared_l2_backend_ready = self._is_shared_l2_backend_ready()
+            shared_l2_ready_pages = self._get_shared_l2_ready_pages()
+            shared_l2_backend_ready = shared_l2_ready_pages != 0
+            if shared_l2_ready_pages > 0:
+                eff_max_restore_pages = (
+                    min(self.config.shared_l2_max_restore_pages, shared_l2_ready_pages)
+                    if self.config.shared_l2_max_restore_pages > 0
+                    else shared_l2_ready_pages
+                )
+            else:
+                eff_max_restore_pages = self.config.shared_l2_max_restore_pages
         else:
             shared_l2_backend_ready = False
+            eff_max_restore_pages = self.config.shared_l2_max_restore_pages
         use_uncached_cost = prefill and (self.config.use_uncached_cost or shared_l2_active)
         all_dp_indexes = range(self.dp_size_in_node)
         all_node_dp_mask = (1 << self.dp_size_in_node) - 1
@@ -793,7 +828,13 @@ class DpCacheAwareBalancer(DpBalancer):
                         # sibling's Shared-L2 restore and deserve pure-HBM affinity.
                         if tok < shared_l2_aligned:
                             continue
-                        dp_work, dp_l2_restored = _shared_l2_group_work(req_group, tok, shared_l2_aligned, self.config)
+                        dp_work, dp_l2_restored = _shared_l2_group_work(
+                            req_group,
+                            tok,
+                            shared_l2_aligned,
+                            self.config,
+                            max_restore_pages=eff_max_restore_pages,
+                        )
                         if dp_l2_restored > 0:
                             continue
                         rate = tok / first_req.input_len
@@ -842,7 +883,11 @@ class DpCacheAwareBalancer(DpBalancer):
                     best_sibling_proj = 0
                     for dp in dp_indexes:
                         dp_work, _ = _shared_l2_group_work(
-                            req_group, raw_matches.get(dp, 0), shared_l2_aligned, self.config
+                            req_group,
+                            raw_matches.get(dp, 0),
+                            shared_l2_aligned,
+                            self.config,
+                            max_restore_pages=eff_max_restore_pages,
                         )
                         dp_proj = total_load_per_dp[dp] + dp_work
                         key = (dp_proj, total_load_per_dp[dp])
@@ -857,7 +902,11 @@ class DpCacheAwareBalancer(DpBalancer):
                         selected_dp_index = least_loaded_dp_index
                     else:
                         cache_work, _ = _shared_l2_group_work(
-                            req_group, matched_token_count, shared_l2_aligned, self.config
+                            req_group,
+                            matched_token_count,
+                            shared_l2_aligned,
+                            self.config,
+                            max_restore_pages=eff_max_restore_pages,
                         )
                         cache_projected_load = total_load_per_dp[cache_dp_index] + cache_work
                         if cache_projected_load > best_sibling_proj * eff_rel_threshold:
@@ -917,7 +966,11 @@ class DpCacheAwareBalancer(DpBalancer):
                 for req in req_group:
                     req.sample_params.suggested_dp_index = selected_dp_index
                     req_work, _ = _shared_l2_req_work(
-                        req.input_len, selected_hbm_matched, shared_l2_aligned, self.config
+                        req.input_len,
+                        selected_hbm_matched,
+                        shared_l2_aligned,
+                        self.config,
+                        max_restore_pages=eff_max_restore_pages,
                     )
                     req._dp_cache_aware_est_uncached = req_work
                     assigned_load += req_work
