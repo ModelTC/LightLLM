@@ -1686,6 +1686,7 @@ class HostPrefixL2Manager:
                         prev = self._timed_out_req_targets.get(req_id, 0)
                         self._timed_out_req_targets[req_id] = max(prev, target_end)
                         self._deferred_restore_waiters.pop(req_id, None)
+                        self._rematch_needed = True
                         expired.append(req_id)
             return expired
 
@@ -1705,6 +1706,7 @@ class HostPrefixL2Manager:
                     prev = self._timed_out_req_targets.get(req_id, 0)
                     self._timed_out_req_targets[req_id] = max(prev, target_end)
                     self._deferred_restore_waiters.pop(req_id, None)
+                    self._rematch_needed = True
                     return False
                 return True
             if self._is_cp_mode:
@@ -1769,7 +1771,9 @@ class HostPrefixL2Manager:
         if (not self.store.has_ready_entries() and not self._inflight_restores) or not ready_reqs:
             if self._deferred_restore_waiters:
                 with self._op_lock:
-                    self._deferred_restore_waiters.clear()
+                    if self._deferred_restore_waiters:
+                        self._deferred_restore_waiters.clear()
+                        self._rematch_needed = True
             return 0
         with self._op_lock:
             if self._closed:
@@ -1789,6 +1793,10 @@ class HostPrefixL2Manager:
             revalidated_ids: Set[int] = set()
             if self._deferred_restore_waiters:
                 req_map = g_infer_context.requests_mapping
+                # For bounded queues (<= max_total_scan), also cross-check exact ready_reqs membership
+                # so requests withheld from ready_reqs by caller/subclass filters are not launched ahead
+                # of runnable prefill; for larger queues, _is_restore_eligible gates grammar/PD/CPU state.
+                ready_ids: Optional[Set[int]] = {r.req_id for r in ready_reqs} if count <= max_total_scan else None
                 cur_radix_epoch = getattr(g_infer_context, "radix_cache_insert_epoch", 0)
                 now_reval = time.monotonic()
                 deferred_probe_budget = max_probes // 2
@@ -1802,6 +1810,7 @@ class HostPrefixL2Manager:
                     req = req_map.get(req_id)
                     if (
                         req is None
+                        or (ready_ids is not None and req_id not in ready_ids)
                         or req.shm_req.input_len < min_tokens
                         or req_id in self._waiting_req_ids
                         or not self._is_restore_eligible(req, leased_req_indices)
@@ -1905,8 +1914,17 @@ class HostPrefixL2Manager:
                 probes += 1
                 if self._try_start_restore_for_req(req, g_infer_context, allow_launch):
                     started += 1
-            if not self._inflight_restores and self._deferred_restore_waiters:
-                # Never keep deferred waiters parked if zero active restores remain to free slots.
+            if (
+                self._deferred_restore_waiters
+                and not self._inflight_restores
+                and (
+                    not self.store.has_ready_entries()
+                    or self.config.max_restores_per_step <= 0
+                    or self.store.ring_slots <= 0
+                )
+            ):
+                # Only bulk-clear when no restore can possibly launch (empty L2 or zero launch capacity);
+                # unvisited waiters (#17+) otherwise keep their original deadlines for the next tick.
                 self._deferred_restore_waiters.clear()
                 self._rematch_needed = True
             self._restore_scan_offset = last_rot_idx
@@ -1999,6 +2017,13 @@ class HostPrefixL2Manager:
             or getattr(req, "skip_radix_cache", False)
             or not req.cpu_cache_load_task_status.is_not_started()
             or not req.cpu_cache_offload_task_status.is_not_started()
+            or getattr(req, "_grammar_sync_pending", False)
+            or (callable(getattr(req, "is_output_constraint_ready", None)) and not req.is_output_constraint_ready())
+            or getattr(req, "pd_task_failed_num", 0) > 0
+            or (
+                getattr(req, "pd_task_num", 0)
+                != (getattr(req, "pd_task_failed_num", 0) + getattr(req, "pd_task_success_num", 0))
+            )
         ):
             return False
         pre_media_limit = self.get_pre_media_text_limit(req)

@@ -271,11 +271,13 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
             {
                 "LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST": "1",
                 "LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD": "800000",
+                "LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS": "8192",
             },
             clear=False,
         ):
             tcfg = LengthTieredCacheAwareConfig.from_env()
         self.assertEqual(tcfg.balance_abs_threshold, 800_000)
+        self.assertEqual(tcfg.min_matched_tokens, 8_192)
 
         tpolicy = LengthTieredCacheAwarePolicy(_LocalTreeAdapter(tcfg), tcfg)
         asyncio.run(
@@ -293,6 +295,34 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         warm_t_heavy = _worker("10.0.0.1:8000", chars=1_500_000, reqs=5)
         tsel2, _ = asyncio.run(tpolicy.select_worker([warm_t_heavy, idle_t], prompt))
         self.assertIs(tsel2, idle_t)
+
+        # All-warm unequal-penalty co-owner regression: both W0 and W1 hold the prefix in
+        # candidate_matches. W0 has lower raw pending_chars (50K) so single-owner resolution
+        # would pick W0, but W0 carries an active long prefill (2.5x penalty -> ~129K) while W1
+        # is clean (80K chars -> ~81.6K). With balance_abs_threshold > 0, both co-owners must be
+        # recognized as warm (has_non_owners=False) so W1 is selected with warm hit metadata.
+        tpolicy_multi = LengthTieredCacheAwarePolicy(_LocalTreeAdapter(tcfg), tcfg)
+        w0 = _worker("10.0.0.1:8000", chars=50_000, reqs=1)
+        w0.dispatched_long_req_num = 1
+        w1 = _worker("10.0.0.2:8000", chars=80_000, reqs=1)
+        w1.dispatched_long_req_num = 0
+        asyncio.run(
+            tpolicy_multi.prompt_cache_tree.insert_sampled(
+                prefix[:: tcfg.sample_stride], w0.connection_key, tcfg.sample_stride
+            )
+        )
+        asyncio.run(
+            tpolicy_multi.prompt_cache_tree.insert_sampled(
+                prefix[:: tcfg.sample_stride], w1.connection_key, tcfg.sample_stride
+            )
+        )
+        tsel_multi, extra_multi = asyncio.run(
+            tpolicy_multi.select_worker([w0, w1], prompt, input_token_num=4_000)
+        )
+        self.assertIs(tsel_multi, w1)
+        self.assertGreater(extra_multi.estimated_cache_hit_rate, 0.8)
+        self.assertIsNotNone(extra_multi.effective_prefill_load_chars)
+        self.assertLess(extra_multi.effective_prefill_load_chars, len(prompt) * 0.25)
 
 
 if __name__ == "__main__":

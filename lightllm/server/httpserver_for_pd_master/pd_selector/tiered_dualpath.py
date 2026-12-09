@@ -76,6 +76,7 @@ class LengthTieredCacheAwareConfig(CacheAwareConfig):
             evict_node_batch=base.evict_node_batch,
             sample_stride=base.sample_stride,
             uncached_cost_routing=base.uncached_cost_routing,
+            min_matched_tokens=base.min_matched_tokens,
             balance_abs_threshold=base.balance_abs_threshold,
         )
 
@@ -181,49 +182,84 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
                 for worker in workers
             }
 
-        cache_worker: Optional[PD_Client_Obj] = None
         cache_match = PromptCacheMatchResult(
             prefill_node=None,
             matched_char_count=0,
             input_char_count=request_load_chars,
             last_insert_time=None,
         )
-        match_rate = 0.0
+        warm_owner_matches: dict[str, Tuple[int, Optional[float]]] = {}
         cache_rpc_ms = 0.0
         if is_str_prompt and len(request_text) > 1:
             if prefetched_cache is not None:
                 cache_match, cache_rpc_ms = prefetched_cache
             else:
                 cache_match, cache_rpc_ms = await self.prefetch_cache_match(request_text)
-            cache_match = self._merge_local_inflight_match(workers, request_text, cache_match)
-            cache_worker = self._resolve_cache_worker(workers, cache_match)
-            if cache_match.input_char_count > 0:
-                match_rate = cache_match.matched_char_count / cache_match.input_char_count
-
-        eff_cache_load_chars = max(
-            1, int(round(request_load_chars * max(cfg.cache_min_load_floor, 1.0 - match_rate)))
-        )
-        eff_cache_tokens = max(
-            1, int(round(prompt_tokens * max(cfg.cache_min_load_floor, 1.0 - match_rate)))
-        )
+            cache_match = self._merge_local_inflight_match(
+                workers, request_text, cache_match, loads=loads, input_token_num=input_token_num
+            )
+            workers_by_key = {worker.connection_key: worker for worker in workers}
+            epoch = getattr(cache_match, "prefill_node_epoch", None)
+            input_chars = cache_match.input_char_count
+            candidates = getattr(cache_match, "candidate_matches", ())
+            if candidates:
+                for owner_key, owner_chars, owner_ts in candidates:
+                    worker = workers_by_key.get(owner_key)
+                    if worker is None:
+                        continue
+                    if epoch is not None and epoch != getattr(worker, "node_id", None):
+                        continue
+                    if not self._qualifies_cache_match(owner_chars, input_chars, input_token_num=input_token_num):
+                        continue
+                    prev = warm_owner_matches.get(owner_key)
+                    if prev is None or owner_chars > prev[0]:
+                        warm_owner_matches[owner_key] = (owner_chars, owner_ts)
+            elif cache_match.prefill_node is not None:
+                worker = workers_by_key.get(cache_match.prefill_node)
+                if (
+                    worker is not None
+                    and (epoch is None or epoch == getattr(worker, "node_id", None))
+                    and self._qualifies_cache_match(
+                        cache_match.matched_char_count, input_chars, input_token_num=input_token_num
+                    )
+                ):
+                    warm_owner_matches[cache_match.prefill_node] = (
+                        cache_match.matched_char_count,
+                        cache_match.last_insert_time,
+                    )
 
         tier_idx = self.get_length_tier(prompt_tokens)
         pools = self.allocate_tier_pools(workers)
         short_reserved = set(pools[0]) if len(workers) >= 2 else set()
         own_pool = set(pools[tier_idx])
-        cache_key = cache_worker.connection_key if cache_worker is not None else None
+        max_matched_chars = max((c for c, _ in warm_owner_matches.values()), default=0)
+        min_near_longest_chars = max_matched_chars * 0.95
+        input_chars_denom = cache_match.input_char_count
 
-        # Pass 1: compute comparable post-penalty raw_projected for every worker.
-        worker_evals: List[Tuple[PD_Client_Obj, bool, float, int]] = []
+        # Pass 1: compute comparable post-penalty raw_projected for every worker using each
+        # qualifying warm co-owner's own matched prefix length so co-owners are never charged cold work.
+        worker_evals: List[Tuple[PD_Client_Obj, bool, float, int, int, int]] = []
         for worker in workers:
             key = worker.connection_key
             req_num, pending_chars = loads[key]
             # dispatched_long_req_num is worker-local advisory; pending_chars is cluster-shared via pd_node_stats.
             pending_long = getattr(worker, "dispatched_long_req_num", 0)
-            is_cache_hit = cache_key is not None and key == cache_key
-            work_chars = float(eff_cache_load_chars if is_cache_hit else request_load_chars)
-            work_tokens = eff_cache_tokens if is_cache_hit else prompt_tokens
+            owner_match = warm_owner_matches.get(key)
+            if owner_match is not None and input_chars_denom > 0:
+                owner_chars = owner_match[0]
+                owner_rate = min(max(owner_chars / input_chars_denom, 0.0), 1.0)
+                eff_load_chars = max(
+                    1, int(round(request_load_chars * max(cfg.cache_min_load_floor, 1.0 - owner_rate)))
+                )
+                eff_tokens = max(1, int(round(prompt_tokens * max(cfg.cache_min_load_floor, 1.0 - owner_rate))))
+                is_near_longest_owner = owner_chars >= min_near_longest_chars
+            else:
+                eff_load_chars = request_load_chars
+                eff_tokens = prompt_tokens
+                is_near_longest_owner = False
 
+            work_chars = float(eff_load_chars)
+            work_tokens = eff_tokens
             projected = float(pending_chars) + work_chars
 
             if tier_idx == 0:
@@ -249,24 +285,24 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
                 elif key not in own_pool:
                     projected *= cfg.cross_tier_penalty
 
-            worker_evals.append((worker, is_cache_hit, projected, req_num))
+            worker_evals.append((worker, is_near_longest_owner, projected, req_num, eff_load_chars, eff_tokens))
 
         abs_threshold = cfg.balance_abs_threshold
-        non_owner_projs = [raw_proj for _, is_hit, raw_proj, _ in worker_evals if not is_hit]
+        non_owner_projs = [raw_proj for _, is_owner, raw_proj, _, _, _ in worker_evals if not is_owner]
         has_non_owners = bool(non_owner_projs)
         min_non_owner_proj = min(non_owner_projs) if has_non_owners else 0.0
 
         # Pass 2: apply cache affinity and optional post-penalty balance_abs_threshold protection.
         best_score: Optional[Tuple[int, float, int]] = None
-        best_workers: List[PD_Client_Obj] = []
-        for worker, is_cache_hit, raw_projected, req_num in worker_evals:
-            projected = (raw_projected / max(1.0, cfg.balance_rel_threshold)) if is_cache_hit else raw_projected
+        best_workers: List[Tuple[PD_Client_Obj, int, int]] = []
+        for worker, is_near_longest_owner, raw_projected, req_num, eff_load_chars, eff_tokens in worker_evals:
+            projected = (raw_projected / max(1.0, cfg.balance_rel_threshold)) if is_near_longest_owner else raw_projected
             abs_prio = (
                 -1
                 if (
                     abs_threshold > 0
                     and has_non_owners
-                    and is_cache_hit
+                    and is_near_longest_owner
                     and (raw_projected - min_non_owner_proj) <= abs_threshold
                 )
                 else 0
@@ -274,14 +310,11 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
             score = (abs_prio, projected, req_num)
             if best_score is None or score < best_score:
                 best_score = score
-                best_workers = [worker]
+                best_workers = [(worker, eff_load_chars, eff_tokens)]
             elif score == best_score:
-                best_workers.append(worker)
+                best_workers.append((worker, eff_load_chars, eff_tokens))
 
-        selected_worker = random.choice(best_workers)
-        selected_is_cache = cache_worker is not None and selected_worker is cache_worker
-        effective_load_chars = eff_cache_load_chars if selected_is_cache else request_load_chars
-        effective_tokens = eff_cache_tokens if selected_is_cache else prompt_tokens
+        selected_worker, effective_load_chars, effective_tokens = random.choice(best_workers)
         is_long_prefill = effective_tokens > cfg.long_req_token_threshold
 
         # Update dynamic 4-tier EMA work shares
@@ -291,15 +324,14 @@ class LengthTieredCacheAwarePolicy(CacheAwarePolicy):
                 alpha * float(effective_tokens) if ti == tier_idx else 0.0
             )
 
+        selected_match_info = self._find_worker_match_info(cache_match, selected_worker)
         extra = PDSelectionExtraInfo(
             estimated_cache_hit_rate=(
-                cache_match.matched_char_count / cache_match.input_char_count
-                if self._matches_worker(cache_match, selected_worker) and cache_match.input_char_count > 0
+                selected_match_info[0] / cache_match.input_char_count
+                if selected_match_info is not None and cache_match.input_char_count > 0
                 else 0.0
             ),
-            cache_last_insert_time=(
-                cache_match.last_insert_time if self._matches_worker(cache_match, selected_worker) else None
-            ),
+            cache_last_insert_time=(selected_match_info[1] if selected_match_info is not None else None),
             effective_prefill_load_chars=effective_load_chars,
             is_long_prefill=is_long_prefill,
             cache_rpc_ms=cache_rpc_ms,

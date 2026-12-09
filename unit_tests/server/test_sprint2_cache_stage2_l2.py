@@ -5626,6 +5626,126 @@ def test_l2_restore_cap_defers_verified_hit_and_respects_timeout():
         # Fair round-robin (16/tick) covers all 40 deferred waiters within 3 ticks.
         assert len(revalidated_seen) == 40
 
+        # 7) 17-waiter ring-free regression: when the ring frees (0 inflight restores) and the first 16
+        #    deferred waiters are already published in HBM (launching 0 restores), waiter #17 MUST be
+        #    retained in _deferred_restore_waiters with its original timestamp (not bulk-cleared into
+        #    cold prefill) and launch its L2 restore on the next tick.
+        h.l2.on_flush_cache()
+        h.radix.clear_tree_nodes()
+        rec_l2_17 = _insert_filled_pages(h, num_big_pages=2, seed=880, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+        # Keep rec_hbm_16 resident in HBM so waiters #1..#16 hit HBM (0 L2 launches).
+        rec_hbm_16 = _insert_filled_pages(h, num_big_pages=2, seed=890, l2_eligible=False, fragmented=False)
+        h.l2.config = replace(h.l2.config, ring_slots=1, max_restores_per_step=1, max_restore_wait_s=10.0)
+        h.l2.store.ring_slots = 1
+        assert len(h.l2._inflight_restores) == 0
+
+        hbm_waiters = [
+            _FakeReq(
+                req_id=12000 + i,
+                token_ids=rec_hbm_16.token_ids + [i + 1],
+                block_hashs=rec_hbm_16.hashes,
+                hash_page_size=h.hash_page_size,
+                big_page_num=h.big_page_num,
+                radix_cache=h.radix,
+            )
+            for i in range(16)
+        ]
+        waiter_17 = _FakeReq(
+            req_id=12099,
+            token_ids=rec_l2_17.token_ids + [1],
+            block_hashs=rec_l2_17.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        all_17 = hbm_waiters + [waiter_17]
+        h.ctx.requests_mapping = {r.req_id: r for r in all_17}
+        ts_17 = time.monotonic() - 0.05
+        for i, wr in enumerate(hbm_waiters):
+            h.l2._deferred_restore_waiters[wr.req_id] = (ts_17 - 0.01 + i * 1e-4, 2 * h.big_page_tokens)
+        h.l2._deferred_restore_waiters[waiter_17.req_id] = (ts_17, 2 * h.big_page_tokens)
+
+        # Tick 1: probes #1..#16 (already in HBM -> 0 launches), retains #17 with original timestamp.
+        assert h.l2.maybe_start_restores(all_17, h.ctx) == 0
+        assert list(h.l2._deferred_restore_waiters.keys()) == [waiter_17.req_id]
+        assert h.l2._deferred_restore_waiters[waiter_17.req_id][0] == ts_17
+        assert h.l2.is_req_waiting_restore(waiter_17.req_id, time.monotonic()) is True
+
+        # Tick 2: waiter #17 is popped first and launches its L2 restore cleanly.
+        assert h.l2.maybe_start_restores(all_17, h.ctx) == 1
+        assert waiter_17.req_id in h.l2._waiting_req_ids
+        assert waiter_17.req_id not in h.l2._deferred_restore_waiters
+
+        # 8) Grammar-sync / output-constraint & withheld-from-ready_reqs guards:
+        #    requests not ready for prefill must NOT launch L2 restores ahead of runnable reqs.
+        h.l2.on_flush_cache()
+        h.radix.clear_tree_nodes()
+        rec_guard = _insert_filled_pages(h, num_big_pages=2, seed=900, l2_eligible=True, fragmented=False)
+        _poll_until_idle(h.l2, h.ctx)
+        h.radix.clear_tree_nodes()
+        h.l2.config = replace(h.l2.config, ring_slots=2, max_restores_per_step=2, max_restore_wait_s=0.5)
+        h.l2.store.ring_slots = 2
+
+        req_grammar = _FakeReq(
+            req_id=12101,
+            token_ids=rec_guard.token_ids + [1],
+            block_hashs=rec_guard.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        req_grammar._grammar_sync_pending = True
+
+        req_constraint = _FakeReq(
+            req_id=12102,
+            token_ids=rec_guard.token_ids + [2],
+            block_hashs=rec_guard.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        req_constraint.is_output_constraint_ready = lambda: False
+
+        req_withheld = _FakeReq(
+            req_id=12103,
+            token_ids=rec_guard.token_ids + [3],
+            block_hashs=rec_guard.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        req_runnable = _FakeReq(
+            req_id=12104,
+            token_ids=rec_guard.token_ids + [4],
+            block_hashs=rec_guard.hashes,
+            hash_page_size=h.hash_page_size,
+            big_page_num=h.big_page_num,
+            radix_cache=h.radix,
+        )
+        h.ctx.requests_mapping = {
+            r.req_id: r for r in (req_grammar, req_constraint, req_withheld, req_runnable)
+        }
+        now_g = time.monotonic()
+        h.l2._deferred_restore_waiters[req_grammar.req_id] = (now_g, 2 * h.big_page_tokens)
+        h.l2._deferred_restore_waiters[req_constraint.req_id] = (now_g, 2 * h.big_page_tokens)
+        h.l2._deferred_restore_waiters[req_withheld.req_id] = (now_g, 2 * h.big_page_tokens)
+        # Only req_grammar, req_constraint, req_runnable are passed in ready_reqs (req_withheld omitted).
+        assert h.l2.maybe_start_restores([req_grammar, req_constraint, req_runnable], h.ctx) == 1
+        assert req_grammar.req_id not in h.l2._waiting_req_ids
+        assert req_constraint.req_id not in h.l2._waiting_req_ids
+        assert req_withheld.req_id not in h.l2._waiting_req_ids
+        assert req_runnable.req_id in h.l2._waiting_req_ids
+
+        # 9) Expiring an unvisited deferred waiter via is_req_waiting_restore marks _rematch_needed=True.
+        h.l2.consume_rematch_needed()
+        h.l2._deferred_restore_waiters[12199] = (now_g - 5.0, 2 * h.big_page_tokens)
+        assert h.l2.is_req_waiting_restore(12199, now_g) is False
+        assert 12199 not in h.l2._deferred_restore_waiters
+        assert h.l2._timed_out_req_targets.get(12199, 0) >= 2 * h.big_page_tokens
+        assert h.l2.consume_rematch_needed() is True
+
         # Flush clears any remaining waiters cleanly.
         h.l2.on_flush_cache()
         assert not h.l2.has_waiting_reqs()
