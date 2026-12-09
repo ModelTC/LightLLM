@@ -1,3 +1,4 @@
+import os
 import torch
 import threading
 from typing import Dict, Any, Optional, Tuple, List
@@ -32,6 +33,33 @@ from lightllm.utils.dist_utils import get_global_world_size, get_global_rank, ge
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
+
+STATIC_PREFILL_EPLB_ENV = "LIGHTLLM_PREFILL_STATIC_EPLB_PATH"
+
+
+def get_prefill_static_eplb_path() -> str:
+    return os.environ.get(STATIC_PREFILL_EPLB_ENV, "").strip()
+
+
+def is_prefill_static_eplb_enabled(args: Any) -> bool:
+    """Return True when static full-permutation R=0 Prefill EPLB is explicitly enabled."""
+    path = get_prefill_static_eplb_path()
+    if not path:
+        return False
+    run_mode = getattr(args, "run_mode", None)
+    if run_mode not in ("prefill", "normal"):
+        return False
+    if getattr(args, "enable_prefill_eplb", False):
+        raise ValueError(f"{STATIC_PREFILL_EPLB_ENV} cannot be combined with --enable_prefill_eplb")
+    if run_mode == "normal" and get_decode_static_eplb_path():
+        raise ValueError(
+            f"{STATIC_PREFILL_EPLB_ENV} cannot be combined with LIGHTLLM_DECODE_STATIC_EPLB_PATH in run_mode='normal'"
+        )
+    if not getattr(args, "enable_ep_moe", False):
+        raise ValueError(f"{STATIC_PREFILL_EPLB_ENV} requires --enable_ep_moe")
+    if getattr(args, "ep_moe_backend", None) == "triton":
+        raise ValueError(f"--ep_moe_backend triton does not support {STATIC_PREFILL_EPLB_ENV}")
+    return True
 
 
 class FusedMoeWeight(BaseWeightTpl):
@@ -106,6 +134,9 @@ class FusedMoeWeight(BaseWeightTpl):
         self._static_full_permutation_expert_ids: Optional[List[int]] = None
         eplb = None
         eplb_allowed = not is_eplb_model_init_disabled()
+        # Resolve static EPLB flags & conflicts BEFORE entering the online-EPLB branch so
+        # conflicting env + CLI combinations always fail fast.
+        prefill_static_eplb = eplb_allowed and is_prefill_static_eplb_enabled(args)
         decode_static_eplb = eplb_allowed and is_decode_static_eplb_enabled(args)
         if getattr(args, "enable_prefill_eplb", False) and eplb_allowed:
             num_redundant_experts_per_rank = args.eplb_num_redundant_experts_per_rank
@@ -132,6 +163,60 @@ class FusedMoeWeight(BaseWeightTpl):
                     device="cuda",
                 ),
             )
+        elif prefill_static_eplb:
+            static_path = get_prefill_static_eplb_path()
+            placement_mode, layer_placement = load_static_decode_eplb_layer_spec(
+                static_path,
+                layer_num=self.layer_num_,
+                num_logical_experts=self.n_routed_experts,
+                world_size=self.global_world_size,
+            )
+            if placement_mode != PLACEMENT_MODE_FULL_PERMUTATION:
+                raise ValueError(
+                    f"{STATIC_PREFILL_EPLB_ENV} requires placement_mode={PLACEMENT_MODE_FULL_PERMUTATION!r} "
+                    f"with R=0, got placement_mode={placement_mode!r} in {static_path}"
+                )
+            num_primary_experts_per_rank = self.n_routed_experts // self.global_world_size
+            num_redundant_experts_per_rank = int(layer_placement.shape[1]) - num_primary_experts_per_rank
+            if num_redundant_experts_per_rank != 0:
+                raise ValueError(
+                    f"{STATIC_PREFILL_EPLB_ENV} requires R=0 (slots_per_rank={num_primary_experts_per_rank}, "
+                    f"zero extra HBM slots), got R={num_redundant_experts_per_rank} in {static_path}"
+                )
+            self._static_full_permutation_expert_ids = layer_placement[self.global_rank_].tolist()
+            self._initial_redundant_expert_ids = []
+            logical_to_physical, logical_replica_count = build_full_permutation_logical_to_physical_map(
+                layer_placement,
+                self.n_routed_experts,
+                source_rank=self.global_rank_,
+                node_world_size=get_node_world_size(),
+            )
+            device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+            # Keep enable_decode=True because weights are permanently permuted across ranks:
+            # any decode-style forward (e.g. warmup or run_mode='normal') must also route
+            # through logical_to_physical_map with recording=False and R=0.
+            eplb = EPLBState(
+                num_redundant_experts_per_rank=0,
+                initial_redundant_expert_ids_by_rank=layer_placement,
+                logical_to_physical_map=logical_to_physical.to(device=device),
+                logical_replica_count=logical_replica_count.to(device=device),
+                route_counter=torch.zeros(
+                    (1, self.n_routed_experts),
+                    dtype=torch.int64,
+                    device=device,
+                ),
+                recording=False,
+                enable_decode=True,
+            )
+            if self.global_rank_ == 0 and self.layer_num_ == 0:
+                logger.info(
+                    "Static full-permutation R=0 prefill EPLB enabled: path=%s "
+                    "num_logical_experts=%d world_size=%d slots_per_rank=%d",
+                    static_path,
+                    self.n_routed_experts,
+                    self.global_world_size,
+                    num_primary_experts_per_rank,
+                )
         elif decode_static_eplb:
             placement_mode, layer_placement = load_static_decode_eplb_layer_spec(
                 get_decode_static_eplb_path(),

@@ -38,10 +38,18 @@ class EPLBManager:
     def __init__(self, model: TpPartBaseModel):
         self.weights = _find_fused_moe_weights(model)
         assert self.weights, "EPLB requires at least one EP MoE layer"
+        if any(getattr(weight, "_static_full_permutation_expert_ids", None) is not None for weight in self.weights):
+            raise ValueError(
+                "Online EPLBManager cannot be used with static full-permutation EPLB "
+                "(LIGHTLLM_PREFILL_STATIC_EPLB_PATH / LIGHTLLM_DECODE_STATIC_EPLB_PATH); "
+                "disable --enable_prefill_eplb"
+            )
         self.global_rank = get_global_rank()
         self.world_size = get_global_world_size()
         self.node_world_size = get_node_world_size()
         self._eplb_states = [weight.expert_parallel_state.eplb for weight in self.weights]
+        if any(state is None for state in self._eplb_states):
+            raise ValueError("Online EPLBManager requires EPLBState to be initialized on every EP MoE layer")
         self.step_interval = get_prefill_eplb_step_interval()
         self.rebalance_gain_threshold = get_eplb_rebalance_gain_threshold()
         self.placement_stickiness = get_eplb_placement_stickiness()
@@ -52,6 +60,10 @@ class EPLBManager:
         assert len(routed) == len(redundant) == 1
         self.num_logical_experts = routed.pop()
         self.num_redundant_experts_per_rank = redundant.pop()
+        if self.num_redundant_experts_per_rank <= 0:
+            raise ValueError(
+                f"Online EPLBManager requires num_redundant_experts_per_rank > 0, got {self.num_redundant_experts_per_rank}"
+            )
         self.current_placement = torch.stack(
             [state.initial_redundant_expert_ids_by_rank for state in self._eplb_states]
         )

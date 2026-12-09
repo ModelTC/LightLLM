@@ -9,20 +9,29 @@ from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel im
     per_token_group_quant_fp8,
 )
 from lightllm.common.basemodel.triton_kernel.fused_moe.deepep_expanded_layout_kernels import (
+    ep_build_chunk_psum_ends,
+    ep_copy_chunk_sf_async,
+    ep_gather_chunk_async,
     ep_reduce_decode_output,
+    ep_silu_and_mul_psum_quant_fp8,
 )
+from lightllm.utils.device_utils import is_sm90_gpu
 from lightllm.utils.envs_utils import (
     get_deepep_num_max_dispatch_tokens_per_rank_prefill,
     get_deepep_num_max_dispatch_tokens_per_rank_decode,
     get_env_start_args,
     get_env_use_ue8m0_scales,
 )
+from lightllm.utils.log_utils import init_logger
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
 
 from .common import GROUP32_EP_METHODS, check_ep_expert_dtype, get_ep_num_sms
 from .deepgemm import (
+    HAS_DEEPGEMM,
     chunked_expanded_moe_forward,
     decode_masked_group_gemm,
+    deep_gemm,
+    deepgemm_grouped_fp8_nt_contiguous,
     get_mk_alignment_for_contiguous_layout,
     use_full_deepgemm_sms,
     use_overlap_deepgemm_sms,
@@ -34,6 +43,11 @@ from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
 from lightllm.common.quantization.w8a8 import STEP927_POW2_B128_MOE_QUANT_METHOD
 
 
+logger = init_logger(__name__)
+_PREFILL_ASYNC_DISPATCH_LOGGED = False
+_PREFILL_ASYNC_FALLBACK_LOGGED = False
+
+
 def _decode_deepep_zero_padding() -> bool:
     """Return whether decode DeepEP dispatch should zero inter-expert alignment gaps."""
     raw = os.getenv("LIGHTLLM_DEEPEP_DECODE_ZERO_PADDING", "0").strip().upper()
@@ -42,6 +56,231 @@ def _decode_deepep_zero_padding() -> bool:
     if raw in ("1", "TRUE", "ON", "YES"):
         return True
     raise ValueError(f"LIGHTLLM_DEEPEP_DECODE_ZERO_PADDING must be boolean (0/1/true/false), got {raw!r}")
+
+
+def _prefill_deepep_async_dispatch() -> bool:
+    """Return whether prefill DeepEP dispatch should run with do_cpu_sync=False."""
+    raw = os.getenv("LIGHTLLM_PREFILL_DEEPEP_ASYNC_DISPATCH", "0").strip().upper()
+    if raw in ("0", "FALSE", "OFF", "NO", ""):
+        return False
+    if raw in ("1", "TRUE", "ON", "YES"):
+        return True
+    raise ValueError(f"LIGHTLLM_PREFILL_DEEPEP_ASYNC_DISPATCH must be boolean (0/1/true/false), got {raw!r}")
+
+
+def _get_prefill_async_max_chunk_rows(all_capacity_rows: int, alignment: int) -> int:
+    """Resolve aligned chunk size for tiled async B128 PSUM prefill MoE."""
+    raw_psum_chunk = os.getenv("LIGHTLLM_B128_PSUM_MAX_CHUNK_ROWS", "").strip()
+    psum_limit = 65536 if not raw_psum_chunk else int(raw_psum_chunk)
+    if psum_limit < alignment:
+        psum_limit = alignment
+    psum_limit = (psum_limit // alignment) * alignment
+    return min(all_capacity_rows, psum_limit)
+
+
+def _can_use_prefill_async_dispatch(
+    *,
+    hidden_dtype: torch.dtype,
+    q_dtype: torch.dtype,
+    w1: torch.Tensor,
+    w1_scale: Optional[torch.Tensor],
+    w2: torch.Tensor,
+    w2_scale: Optional[torch.Tensor],
+    block_size_k: int,
+    alignment: int,
+    previous_event: Optional[Any],
+    humming_gemms: Any,
+) -> tuple[bool, str]:
+    """Check rank-uniform eligibility for zero-sync prefill DeepEP dispatch.
+
+    Never depends on local batch size or received token counts so all EP ranks
+    enter the exact same DeepEP collective mode.
+    """
+    if previous_event is not None:
+        return False, "previous_event is set"
+    if Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL):
+        return False, "autotune warmup active"
+    if humming_gemms is not None:
+        return False, "humming_gemms active"
+    if block_size_k != 128:
+        return False, f"unsupported block_size_k={block_size_k}"
+    if hidden_dtype != torch.bfloat16:
+        return False, f"unsupported hidden_dtype={hidden_dtype}"
+    if q_dtype != torch.float8_e4m3fn or w1.dtype != torch.float8_e4m3fn or w2.dtype != torch.float8_e4m3fn:
+        return False, "requires float8_e4m3fn activations and weights"
+    if w1_scale is None or w2_scale is None or w1_scale.dtype == torch.int32 or w2_scale.dtype == torch.int32:
+        return False, "requires non-int32 FP8 block scales"
+    if w1.shape[1] % (2 * block_size_k) != 0:
+        return False, f"intermediate_size {w1.shape[1] // 2} not divisible by block_size_k={block_size_k}"
+    if not is_sm90_gpu() or not HAS_DEEPGEMM or deep_gemm is None:
+        return False, "requires SM90 GPU with deep_gemm"
+    if not (
+        hasattr(deep_gemm, "m_grouped_gemm_fp8_fp8_bf16_nt_contiguous")
+        or hasattr(deep_gemm, "m_grouped_fp8_gemm_nt_contiguous")
+    ):
+        return False, "deep_gemm missing grouped fp8 NT contiguous API"
+    if alignment != get_mk_alignment_for_contiguous_layout():
+        return False, f"alignment {alignment} != DeepGEMM contiguous alignment"
+    return True, ""
+
+
+def _prefill_async_expanded_moe_forward(
+    *,
+    recv_x: tuple[torch.Tensor, torch.Tensor],
+    recv_topk_weights: torch.Tensor,
+    recv_src_metadata: torch.Tensor,
+    expert_ends: torch.Tensor,
+    num_valid_recv_tokens: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    block_size_k: int,
+    hidden_dtype: torch.dtype,
+    alignment: int,
+    expected_m_base: int,
+    alpha: Optional[float] = None,
+    limit: Optional[float] = None,
+    clamp_up_add_one: bool = True,
+    use_ue8m0_scales: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Execute tiled B128 PSUM prefill MoE with zero host-device synchronization.
+
+    Returns ``(dense_output, compact_metadata)`` sized to ``recv_src_metadata.shape[0]``
+    so DeepEP combine uses its native GPU-count branch.
+    """
+    device = recv_x[0].device
+    q_dtype = recv_x[0].dtype
+    all_capacity_rows = recv_x[0].shape[0]
+    max_recv_tokens = recv_src_metadata.shape[0]
+    intermediate_twice = w1.shape[1]
+    intermediate_size = intermediate_twice // 2
+    hidden_size = w2.shape[1]
+    assert all_capacity_rows > 0 and all_capacity_rows % alignment == 0
+    assert expert_ends.ndim == 1 and expert_ends.numel() == w1.shape[0]
+
+    max_chunk_rows = _get_prefill_async_max_chunk_rows(all_capacity_rows, alignment)
+    assert max_chunk_rows > 0 and max_chunk_rows % alignment == 0
+
+    all_chunk_ends = ep_build_chunk_psum_ends(expert_ends, max_chunk_rows, all_capacity_rows)
+    num_chunks = int(all_chunk_ends.shape[0])
+    total_expanded_end = expert_ends[-1:]
+
+    # Reuse one flat BF16 workspace for gemm_out_a and gemm_out_b (strictly non-overlapping
+    # liveness on the compute stream) plus one FP8 activation buffer and flat scale storage.
+    work_bf16 = torch.empty(
+        (max_chunk_rows * max(intermediate_twice, hidden_size),),
+        dtype=hidden_dtype,
+        device=device,
+    )
+    qsilu_out_buf = torch.empty(
+        (max_chunk_rows, intermediate_size),
+        dtype=q_dtype,
+        device=device,
+    )
+    num_q_scale_cols = intermediate_size // block_size_k
+    qsilu_scale_flat = torch.empty(
+        (num_q_scale_cols * triton.cdiv(max_chunk_rows, 4) * 4,),
+        dtype=torch.float32,
+        device=device,
+    )
+    num_in_scale_cols = recv_x[1].shape[1]
+    need_sf_repack = (
+        num_chunks > 1
+        or recv_x[1].stride(0) != 1
+        or recv_x[1].stride(1) != triton.cdiv(all_capacity_rows, 4) * 4
+    )
+    chunk_sf_flat = (
+        torch.empty(
+            (num_in_scale_cols * triton.cdiv(max_chunk_rows, 4) * 4,),
+            dtype=recv_x[1].dtype,
+            device=device,
+        )
+        if need_sf_repack
+        else None
+    )
+    dense_output = torch.empty((max_recv_tokens, hidden_size), dtype=hidden_dtype, device=device)
+    compact_metadata = torch.empty_like(recv_src_metadata)
+
+    for chunk_index in range(num_chunks):
+        chunk_start = chunk_index * max_chunk_rows
+        chunk_end = min(chunk_start + max_chunk_rows, all_capacity_rows)
+        chunk_rows = chunk_end - chunk_start
+        chunk_ends = all_chunk_ends[chunk_index]
+        chunk_expected_m = max(1, min(chunk_rows, expected_m_base))
+        aligned_chunk_m = triton.cdiv(chunk_rows, 4) * 4
+
+        if need_sf_repack:
+            chunk_sf = chunk_sf_flat[: num_in_scale_cols * aligned_chunk_m].view(
+                num_in_scale_cols, aligned_chunk_m
+            ).T[:chunk_rows]
+            ep_copy_chunk_sf_async(
+                recv_x[1],
+                chunk_sf,
+                chunk_start,
+                chunk_rows,
+                total_expanded_end,
+                expert_alignment=alignment,
+                skip_if_empty=chunk_index > 0,
+            )
+            chunk_x = (recv_x[0][chunk_start:chunk_end], chunk_sf)
+        else:
+            chunk_x = recv_x
+
+        gemm_out_a = work_bf16[: chunk_rows * intermediate_twice].view(chunk_rows, intermediate_twice)
+        deepgemm_grouped_fp8_nt_contiguous(
+            chunk_x,
+            (w1, w1_scale),
+            gemm_out_a,
+            chunk_ends,
+            use_psum_layout=True,
+            expected_m_for_psum_layout=chunk_expected_m,
+        )
+
+        qsilu_out = qsilu_out_buf[:chunk_rows]
+        qsilu_scale = qsilu_scale_flat[: num_q_scale_cols * aligned_chunk_m].view(
+            num_q_scale_cols, aligned_chunk_m
+        ).T[:chunk_rows]
+        ep_silu_and_mul_psum_quant_fp8(
+            input=gemm_out_a,
+            output=qsilu_out,
+            output_scale=qsilu_scale,
+            expert_ends=chunk_ends,
+            expert_alignment=alignment,
+            group_size=block_size_k,
+            total_expanded_end=total_expanded_end,
+            chunk_start=chunk_start,
+            skip_if_empty=chunk_index > 0,
+            alpha=alpha,
+            limit=limit,
+            clamp_up_add_one=clamp_up_add_one,
+            use_ue8m0_scales=use_ue8m0_scales,
+        )
+
+        gemm_out_b = work_bf16[: chunk_rows * hidden_size].view(chunk_rows, hidden_size)
+        deepgemm_grouped_fp8_nt_contiguous(
+            (qsilu_out, qsilu_scale),
+            (w2, w2_scale),
+            gemm_out_b,
+            chunk_ends,
+            use_psum_layout=True,
+            expected_m_for_psum_layout=chunk_expected_m,
+        )
+
+        ep_gather_chunk_async(
+            chunk=gemm_out_b,
+            chunk_start=chunk_start,
+            weights=recv_topk_weights,
+            recv_src_metadata=recv_src_metadata,
+            num_valid_recv_tokens=num_valid_recv_tokens,
+            total_expanded_end=total_expanded_end,
+            output=dense_output,
+            compact_metadata=compact_metadata if chunk_index == 0 else None,
+            init_output=chunk_index == 0,
+        )
+
+    del work_bf16, qsilu_out_buf, qsilu_scale_flat, chunk_sf_flat, all_chunk_ends
+    return dense_output, compact_metadata
 
 
 def _get_combine_ep_num_sms(overlap_with_compute: bool) -> int:
@@ -174,9 +413,95 @@ def fused_experts_impl(
     # combine 期间算 down，把两段通信的空闲都盖住。
 
     if is_prefill:
+        global _PREFILL_ASYNC_DISPATCH_LOGGED, _PREFILL_ASYNC_FALLBACK_LOGGED
+        use_async_dispatch = False
+        if _prefill_deepep_async_dispatch():
+            use_async_dispatch, fallback_reason = _can_use_prefill_async_dispatch(
+                hidden_dtype=hidden_states.dtype,
+                q_dtype=q_dtype,
+                w1=w1,
+                w1_scale=w1_scale,
+                w2=w2,
+                w2_scale=w2_scale,
+                block_size_k=block_size_k,
+                alignment=alignment,
+                previous_event=previous_event,
+                humming_gemms=humming_gemms,
+            )
+            if use_async_dispatch and not _PREFILL_ASYNC_DISPATCH_LOGGED:
+                _PREFILL_ASYNC_DISPATCH_LOGGED = True
+                logger.info(
+                    "LIGHTLLM_PREFILL_DEEPEP_ASYNC_DISPATCH=1 active (do_cpu_sync=False, tiled B128 PSUM); "
+                    "ep_balance_monitor_bypassed=%s",
+                    ep_balance_counters is not None,
+                )
+            elif not use_async_dispatch and not _PREFILL_ASYNC_FALLBACK_LOGGED and fallback_reason != "autotune warmup active":
+                _PREFILL_ASYNC_FALLBACK_LOGGED = True
+                logger.info(
+                    "LIGHTLLM_PREFILL_DEEPEP_ASYNC_DISPATCH=1 falling back to do_cpu_sync=True (%s)",
+                    fallback_reason,
+                )
+
         qinput_tensor, input_scale = per_token_group_quant_fp8(
             hidden_states, block_size_k, dtype=q_dtype, use_ue8m0_scales=effective_ue8m0
         )
+        if use_async_dispatch:
+            recv_x, _, recv_topk_weights, handle, _ = buffer.dispatch(
+                (qinput_tensor, input_scale),
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+                num_experts=num_experts,
+                num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_prefill(),
+                expert_alignment=alignment,
+                num_sms=get_ep_num_sms(overlap_with_compute=False),
+                previous_event=None,
+                async_with_compute_stream=False,
+                allocate_on_comm_stream=False,
+                do_cpu_sync=False,
+                do_handle_copy=False,
+                do_expand=True,
+                do_zero_padding=True,
+                use_tma_aligned_col_major_sf=True,
+            )
+            del qinput_tensor, input_scale
+
+            # Host-only tuning hint for DeepGEMM PSUM scheduler; zero device sync.
+            expected_m_base = max(
+                1,
+                triton.cdiv(max(1, hidden_states.shape[0]) * buffer.num_ranks * topk_idx.shape[1], num_experts),
+            )
+            with use_full_deepgemm_sms(hidden_states.device, enabled=use_full_sms):
+                dense_output, compact_metadata = _prefill_async_expanded_moe_forward(
+                    recv_x=recv_x,
+                    recv_topk_weights=recv_topk_weights,
+                    recv_src_metadata=handle.recv_src_metadata,
+                    expert_ends=handle.psum_num_recv_tokens_per_expert,
+                    num_valid_recv_tokens=handle.psum_num_recv_tokens_per_scaleup_rank[-1:],
+                    w1=w1,
+                    w1_scale=w1_scale,
+                    w2=w2,
+                    w2_scale=w2_scale,
+                    block_size_k=block_size_k,
+                    hidden_dtype=hidden_states.dtype,
+                    alignment=alignment,
+                    expected_m_base=expected_m_base,
+                    alpha=alpha,
+                    limit=limit,
+                    clamp_up_add_one=clamp_up_add_one,
+                    use_ue8m0_scales=effective_ue8m0,
+                )
+            del recv_x, recv_topk_weights
+            handle.recv_src_metadata = compact_metadata
+
+            return _combine_with_optional_shared_expert(
+                buffer,
+                dense_output,
+                handle,
+                previous_event=None,
+                allocate_on_comm_stream=False,
+                shared_expert_func=shared_expert_func,
+            )
+
         allocate_on_comm_stream = previous_event is not None
         recv_x, _, recv_topk_weights, handle, _ = buffer.dispatch(
             (qinput_tensor, input_scale),

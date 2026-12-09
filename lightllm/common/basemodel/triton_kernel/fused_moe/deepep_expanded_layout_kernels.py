@@ -2,6 +2,9 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import _ceil_to_ue8m0
+from lightllm.utils.config_utils import ffn_use_tanh_approximate_gelu
+
 
 @triton.jit(do_not_specialize=["CHUNK_START", "ROWS"])
 def _ep_aligned_expert_offsets_kernel(
@@ -594,4 +597,465 @@ def ep_compact_metadata(
         BLOCK_TOKEN=block_token,
         BLOCK_TOPK=triton.next_power_of_2(topk),
         num_warps=4,
+    )
+
+
+@triton.jit(do_not_specialize=["max_chunk_rows", "all_capacity_rows"])
+def _ep_build_chunk_psum_ends_kernel(
+    expert_ends_ptr,
+    chunk_ends_out_ptr,
+    max_chunk_rows,
+    all_capacity_rows,
+    NUM_EXPERTS: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+):
+    chunk_idx = tl.program_id(0)
+    chunk_start = chunk_idx * max_chunk_rows
+    chunk_end = tl.minimum(chunk_start + max_chunk_rows, all_capacity_rows)
+    chunk_rows = chunk_end - chunk_start
+
+    e = tl.arange(0, BLOCK_E)
+    mask = e < NUM_EXPERTS
+    ends = tl.load(expert_ends_ptr + e, mask=mask, other=0)
+    local_ends = tl.minimum(tl.maximum(ends - chunk_start, 0), chunk_rows)
+    out_offset = chunk_idx.to(tl.int64) * NUM_EXPERTS + e.to(tl.int64)
+    tl.store(chunk_ends_out_ptr + out_offset, local_ends.to(tl.int32), mask=mask)
+
+
+@torch.no_grad()
+def ep_build_chunk_psum_ends(
+    expert_ends: torch.Tensor,  # [num_local_experts], int32 exclusive ends
+    max_chunk_rows: int,
+    all_capacity_rows: int,
+) -> torch.Tensor:
+    """Compute per-chunk clamped exclusive psum ends [num_chunks, num_local_experts] in one launch."""
+    assert expert_ends.ndim == 1 and expert_ends.dtype == torch.int32
+    assert max_chunk_rows > 0 and all_capacity_rows > 0
+    num_experts = expert_ends.numel()
+    num_chunks = triton.cdiv(all_capacity_rows, max_chunk_rows)
+    out = torch.empty((num_chunks, num_experts), dtype=torch.int32, device=expert_ends.device)
+    _ep_build_chunk_psum_ends_kernel[(num_chunks,)](
+        expert_ends,
+        out,
+        max_chunk_rows,
+        all_capacity_rows,
+        NUM_EXPERTS=num_experts,
+        BLOCK_E=triton.next_power_of_2(num_experts),
+        num_warps=1,
+    )
+    return out
+
+
+@triton.jit(do_not_specialize=["chunk_start", "chunk_rows"])
+def _ep_copy_chunk_sf_async_kernel(
+    src_sf_ptr,
+    src_stride_m,
+    src_stride_k,
+    dst_sf_ptr,
+    dst_stride_m,
+    dst_stride_k,
+    total_expanded_end_ptr,
+    chunk_start,
+    chunk_rows,
+    EXPERT_ALIGNMENT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    SKIP_IF_EMPTY: tl.constexpr,
+):
+    total_end = tl.load(total_expanded_end_ptr)
+    if SKIP_IF_EMPTY and chunk_start >= total_end:
+        return
+
+    raw_valid = tl.maximum(total_end - chunk_start, 0)
+    valid_aligned = tl.minimum(tl.cdiv(raw_valid, EXPERT_ALIGNMENT) * EXPERT_ALIGNMENT, chunk_rows)
+    if valid_aligned <= 0:
+        return
+
+    col = tl.program_id(0).to(tl.int64)
+    row_block_start = tl.program_id(1)
+    row_block_step = tl.num_programs(1)
+    src_stride_m_i64 = tl.cast(src_stride_m, tl.int64)
+    src_stride_k_i64 = tl.cast(src_stride_k, tl.int64)
+    dst_stride_m_i64 = tl.cast(dst_stride_m, tl.int64)
+    dst_stride_k_i64 = tl.cast(dst_stride_k, tl.int64)
+    chunk_start_i64 = tl.cast(chunk_start, tl.int64)
+
+    num_row_blocks = tl.cdiv(valid_aligned, BLOCK_M)
+    for rb in range(row_block_start, num_row_blocks, row_block_step):
+        local_rows = rb * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask = local_rows < valid_aligned
+        local_rows_i64 = local_rows.to(tl.int64)
+        src_ptrs = src_sf_ptr + (chunk_start_i64 + local_rows_i64) * src_stride_m_i64 + col * src_stride_k_i64
+        dst_ptrs = dst_sf_ptr + local_rows_i64 * dst_stride_m_i64 + col * dst_stride_k_i64
+        vals = tl.load(src_ptrs, mask=mask, other=0.0)
+        tl.store(dst_ptrs, vals, mask=mask)
+
+
+@torch.no_grad()
+def ep_copy_chunk_sf_async(
+    src_sf: torch.Tensor,  # [all_capacity_rows, num_sf_cols]
+    dst_sf: torch.Tensor,  # [chunk_rows, num_sf_cols], exact TMA-aligned col-major pitch
+    chunk_start: int,
+    chunk_rows: int,
+    total_expanded_end: torch.Tensor,  # GPU int32 1-element scalar
+    *,
+    expert_alignment: int = 128,
+    skip_if_empty: bool = False,
+):
+    """Copy active aligned rows of a full-capacity col-major SF tensor into an exact-pitch chunk SF buffer."""
+    assert src_sf.ndim == 2 and dst_sf.ndim == 2
+    assert src_sf.shape[1] == dst_sf.shape[1] and dst_sf.shape[0] == chunk_rows
+    assert chunk_rows % expert_alignment == 0
+    num_sf_cols = src_sf.shape[1]
+    block_m = 256
+    row_programs = min(triton.cdiv(chunk_rows, block_m), 256)
+    _ep_copy_chunk_sf_async_kernel[(num_sf_cols, row_programs)](
+        src_sf,
+        src_sf.stride(0),
+        src_sf.stride(1),
+        dst_sf,
+        dst_sf.stride(0),
+        dst_sf.stride(1),
+        total_expanded_end,
+        chunk_start,
+        chunk_rows,
+        EXPERT_ALIGNMENT=expert_alignment,
+        BLOCK_M=block_m,
+        SKIP_IF_EMPTY=skip_if_empty,
+        num_warps=4,
+    )
+
+
+@triton.jit(do_not_specialize=["chunk_start"])
+def _ep_silu_and_mul_psum_quant_fp8_kernel(
+    input_ptr,
+    input_stride_m,
+    output_ptr,
+    output_stride_m,
+    output_scale_ptr,
+    output_scale_stride_m,
+    output_scale_stride_k,
+    expert_ends_ptr,
+    total_expanded_end_ptr,
+    chunk_start,
+    size_n: tl.constexpr,
+    limit,
+    alpha,
+    eps: tl.constexpr,
+    fp8_max: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    EXPERT_ALIGNMENT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    USE_LIMIT: tl.constexpr,
+    USE_ALPHA: tl.constexpr,
+    CLAMP_UP_ADD_ONE: tl.constexpr,
+    USE_GELU: tl.constexpr,
+    USE_UE8M0_SCALE: tl.constexpr,
+    SKIP_IF_EMPTY: tl.constexpr,
+):
+    if SKIP_IF_EMPTY:
+        total_end = tl.load(total_expanded_end_ptr)
+        if chunk_start >= total_end:
+            return
+
+    group_id = tl.program_id(0)
+    row_pid = tl.program_id(1)
+    row_step = tl.num_programs(1)
+    expert_id = tl.program_id(2)
+
+    expert_end = tl.load(expert_ends_ptr + expert_id)
+    prev_end = tl.load(expert_ends_ptr + expert_id - 1, mask=expert_id > 0, other=0)
+    expert_start = tl.cdiv(prev_end, EXPERT_ALIGNMENT) * EXPERT_ALIGNMENT
+    if expert_end <= expert_start:
+        return
+
+    aligned_end = tl.cdiv(expert_end, EXPERT_ALIGNMENT) * EXPERT_ALIGNMENT
+    input_stride_m_i64 = tl.cast(input_stride_m, tl.int64)
+    output_stride_m_i64 = tl.cast(output_stride_m, tl.int64)
+    output_scale_stride_m_i64 = tl.cast(output_scale_stride_m, tl.int64)
+    output_scale_stride_k_i64 = tl.cast(output_scale_stride_k, tl.int64)
+
+    cols = group_id * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
+    group_id_i64 = tl.cast(group_id, tl.int64)
+    zero_q = tl.zeros((BLOCK_M, GROUP_SIZE), dtype=output_ptr.dtype.element_ty)
+    zero_s = tl.zeros((BLOCK_M,), dtype=output_scale_ptr.dtype.element_ty)
+
+    for first in tl.range(expert_start + row_pid * BLOCK_M, aligned_end, row_step * BLOCK_M, num_stages=3):
+        rows = first + tl.arange(0, BLOCK_M)
+        in_aligned = rows < aligned_end
+        valid_row = rows < expert_end
+        rows_i64 = rows.to(tl.int64)
+
+        in_offsets = rows_i64[:, None] * input_stride_m_i64 + cols[None, :]
+        gate = tl.load(input_ptr + in_offsets, mask=valid_row[:, None], other=0.0).to(tl.float32)
+        up = tl.load(input_ptr + in_offsets + size_n, mask=valid_row[:, None], other=0.0).to(tl.float32)
+
+        if USE_LIMIT:
+            gate = tl.minimum(gate, limit)
+            up = tl.minimum(tl.maximum(up, -limit), limit)
+        if USE_ALPHA:
+            gate = (1.0 / (1.0 + tl.exp(-gate * alpha))) * gate
+            if CLAMP_UP_ADD_ONE:
+                up = up + 1.0
+        elif USE_GELU:
+            cubed = gate * gate * gate
+            arg = 0.7978845608028654 * (gate + 0.044715 * cubed)
+            gate = 0.5 * gate * (1.0 + (2.0 / (1.0 + tl.exp(-2.0 * arg)) - 1.0))
+        else:
+            gate = gate / (1.0 + tl.exp(-gate))
+
+        # Match moe_silu_and_mul._silu_and_mul_quant_fp8 rounding boundaries bit-for-bit.
+        gate = gate.to(input_ptr.dtype.element_ty)
+        value = (up * gate.to(tl.float32)).to(input_ptr.dtype.element_ty).to(tl.float32)
+        absmax = tl.max(tl.abs(value), axis=1)
+        scale = tl.maximum(absmax, eps) / fp8_max
+        if USE_UE8M0_SCALE:
+            scale = _ceil_to_ue8m0(scale)
+        quant = tl.clamp(value / scale[:, None], -fp8_max, fp8_max).to(output_ptr.dtype.element_ty)
+
+        quant_out = tl.where(valid_row[:, None], quant, zero_q)
+        scale_out = tl.where(valid_row, scale.to(output_scale_ptr.dtype.element_ty), zero_s)
+
+        out_offsets = rows_i64[:, None] * output_stride_m_i64 + cols[None, :]
+        tl.store(output_ptr + out_offsets, quant_out, mask=in_aligned[:, None])
+        scale_offsets = rows_i64 * output_scale_stride_m_i64 + group_id_i64 * output_scale_stride_k_i64
+        tl.store(output_scale_ptr + scale_offsets, scale_out, mask=in_aligned)
+
+
+@torch.no_grad()
+def ep_silu_and_mul_psum_quant_fp8(
+    input: torch.Tensor,  # [chunk_rows, 2 * intermediate_size] contiguous bf16/fp16
+    output: torch.Tensor,  # [chunk_rows, intermediate_size] contiguous fp8
+    output_scale: torch.Tensor,  # [chunk_rows, intermediate_size // group_size] fp32
+    expert_ends: torch.Tensor,  # [num_local_experts] int32 exclusive ends in this chunk
+    expert_alignment: int,
+    group_size: int,
+    *,
+    total_expanded_end: torch.Tensor | None = None,
+    chunk_start: int = 0,
+    skip_if_empty: bool = False,
+    alpha: float | None = None,
+    limit: float | None = None,
+    clamp_up_add_one: bool = True,
+    use_ue8m0_scales: bool = True,
+    eps: float = 1e-10,
+):
+    """Psum-bounded SwiGLU + FP8 quantization matching silu_and_mul_quant_fp8 bit-for-bit on valid rows."""
+    assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
+    assert input.ndim == 2 and input.is_contiguous()
+    assert output.ndim == 2 and output.is_contiguous()
+    assert output_scale.ndim == 2
+    assert input.shape[0] == output.shape[0] == output_scale.shape[0]
+    assert input.shape[1] == output.shape[1] * 2
+    assert input.shape[0] % expert_alignment == 0
+    assert expert_ends.ndim == 1 and expert_ends.numel() > 0 and expert_ends.dtype == torch.int32
+    size_n = output.shape[1]
+    assert size_n % group_size == 0 and group_size == triton.next_power_of_2(group_size)
+    assert output_scale.shape[1] == size_n // group_size
+    if skip_if_empty:
+        assert total_expanded_end is not None
+
+    num_groups = size_n // group_size
+    num_experts = expert_ends.numel()
+    # Provide enough row workers per expert so even a single hot expert saturates all SMs.
+    row_programs = 16 if num_experts >= 16 else 32
+    grid = (num_groups, row_programs, num_experts)
+    fp8_max = torch.finfo(output.dtype).max
+    _ep_silu_and_mul_psum_quant_fp8_kernel[grid](
+        input,
+        input.stride(0),
+        output,
+        output.stride(0),
+        output_scale,
+        output_scale.stride(0),
+        output_scale.stride(1),
+        expert_ends,
+        total_expanded_end if total_expanded_end is not None else expert_ends,
+        chunk_start,
+        size_n=size_n,
+        limit=0.0 if limit is None else float(limit),
+        alpha=1.0 if alpha is None else float(alpha),
+        eps=eps,
+        fp8_max=fp8_max,
+        GROUP_SIZE=group_size,
+        EXPERT_ALIGNMENT=expert_alignment,
+        BLOCK_M=4,
+        USE_LIMIT=limit is not None,
+        USE_ALPHA=alpha is not None,
+        CLAMP_UP_ADD_ONE=clamp_up_add_one,
+        USE_GELU=ffn_use_tanh_approximate_gelu() and limit is None,
+        USE_UE8M0_SCALE=use_ue8m0_scales,
+        SKIP_IF_EMPTY=skip_if_empty,
+        num_warps=4,
+    )
+
+
+@triton.jit(do_not_specialize=["chunk_start", "chunk_end"])
+def _ep_gather_chunk_async_kernel(
+    chunk,
+    chunk_stride_m,
+    chunk_stride_k,
+    chunk_start,
+    chunk_end,
+    weights,
+    recv_src_metadata,
+    metadata_stride_m,
+    metadata_stride_k,
+    num_valid_recv_tokens_ptr,
+    total_expanded_end_ptr,
+    output,
+    output_stride_m,
+    output_stride_k,
+    compact_metadata,
+    compact_metadata_stride_m,
+    compact_metadata_stride_k,
+    hidden_size,
+    TOPK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_METADATA: tl.constexpr,
+    NEED_HIDDEN_MASK: tl.constexpr,
+    INIT_OUTPUT: tl.constexpr,
+):
+    if not INIT_OUTPUT:
+        total_expanded_end = tl.load(total_expanded_end_ptr)
+        if chunk_start >= total_expanded_end:
+            return
+
+    num_valid_recv_tokens = tl.load(num_valid_recv_tokens_ptr)
+    if num_valid_recv_tokens <= 0:
+        return
+
+    hidden_block_id = tl.program_id(0)
+    first_recv_token_id = tl.program_id(1)
+    recv_token_step = tl.num_programs(1)
+
+    chunk_stride_m_i64 = tl.cast(chunk_stride_m, tl.int64)
+    metadata_stride_m_i64 = tl.cast(metadata_stride_m, tl.int64)
+    output_stride_m_i64 = tl.cast(output_stride_m, tl.int64)
+    compact_metadata_stride_m_i64 = tl.cast(compact_metadata_stride_m, tl.int64)
+
+    hidden_offsets = hidden_block_id * BLOCK_D + tl.arange(0, BLOCK_D)
+    if NEED_HIDDEN_MASK:
+        hidden_mask = hidden_offsets < hidden_size
+        other = 0.0
+    else:
+        hidden_mask = None
+        other = None
+
+    for recv_token_id in range(first_recv_token_id, num_valid_recv_tokens, recv_token_step):
+        recv_row = recv_token_id.to(tl.int64)
+        out_ptrs = output + recv_row * output_stride_m_i64 + hidden_offsets * output_stride_k
+        if INIT_OUTPUT:
+            accumulator = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            for topk_id in range(TOPK):
+                slot = tl.load(
+                    recv_src_metadata + recv_row * metadata_stride_m_i64 + (topk_id + 2) * metadata_stride_k
+                )
+                if slot >= chunk_start and slot < chunk_end:
+                    local_row = (slot - chunk_start).to(tl.int64)
+                    chunk_ptrs = chunk + local_row * chunk_stride_m_i64 + hidden_offsets * chunk_stride_k
+                    value = tl.load(chunk_ptrs, mask=hidden_mask, other=other)
+                    weight = tl.load(weights + slot.to(tl.int64))
+                    accumulator += value.to(tl.float32) * weight
+            tl.store(out_ptrs, accumulator, mask=hidden_mask)
+
+            if hidden_block_id == 0:
+                meta_offsets = tl.arange(0, BLOCK_METADATA)
+                source_header = tl.load(
+                    recv_src_metadata + recv_row * metadata_stride_m_i64 + meta_offsets * metadata_stride_k,
+                    mask=meta_offsets < 2,
+                    other=0,
+                )
+                compact_values = tl.where(
+                    meta_offsets < 2,
+                    source_header,
+                    tl.where(meta_offsets == 2, recv_token_id, -1),
+                )
+                tl.store(
+                    compact_metadata
+                    + recv_row * compact_metadata_stride_m_i64
+                    + meta_offsets * compact_metadata_stride_k,
+                    compact_values,
+                    mask=meta_offsets < TOPK + 2,
+                )
+        else:
+            match_count = tl.zeros((), dtype=tl.int32)
+            for topk_id in range(TOPK):
+                slot = tl.load(
+                    recv_src_metadata + recv_row * metadata_stride_m_i64 + (topk_id + 2) * metadata_stride_k
+                )
+                match_count += ((slot >= chunk_start) & (slot < chunk_end)).to(tl.int32)
+            if match_count > 0:
+                accumulator = tl.load(out_ptrs, mask=hidden_mask, other=other).to(tl.float32)
+                for topk_id in range(TOPK):
+                    slot = tl.load(
+                        recv_src_metadata + recv_row * metadata_stride_m_i64 + (topk_id + 2) * metadata_stride_k
+                    )
+                    if slot >= chunk_start and slot < chunk_end:
+                        local_row = (slot - chunk_start).to(tl.int64)
+                        chunk_ptrs = chunk + local_row * chunk_stride_m_i64 + hidden_offsets * chunk_stride_k
+                        value = tl.load(chunk_ptrs, mask=hidden_mask, other=other)
+                        weight = tl.load(weights + slot.to(tl.int64))
+                        accumulator += value.to(tl.float32) * weight
+                tl.store(out_ptrs, accumulator, mask=hidden_mask)
+
+
+@torch.no_grad()
+def ep_gather_chunk_async(
+    chunk: torch.Tensor,  # [chunk_rows, hidden_size]
+    chunk_start: int,
+    weights: torch.Tensor,  # [max_expanded_rows]
+    recv_src_metadata: torch.Tensor,  # [max_recv_tokens, topk + 2]
+    num_valid_recv_tokens: torch.Tensor,  # GPU int32 1-element scalar
+    total_expanded_end: torch.Tensor,  # GPU int32 1-element scalar
+    output: torch.Tensor,  # [max_recv_tokens, hidden_size]
+    compact_metadata: torch.Tensor | None = None,  # [max_recv_tokens, topk + 2], written when init_output=True
+    *,
+    init_output: bool = False,
+):
+    """GPU-count-bounded chunk gather with fused compact metadata generation on chunk 0.
+
+    Never reads ``recv_src_metadata`` rows at or beyond ``num_valid_recv_tokens``.
+    For chunks with ``init_output=False``, exits immediately when ``chunk_start >= total_expanded_end``
+    and only touches ``output`` rows that have at least one top-k slot in ``[chunk_start, chunk_end)``.
+    """
+    max_recv_tokens = recv_src_metadata.shape[0]
+    if max_recv_tokens == 0:
+        return
+    topk = recv_src_metadata.shape[1] - 2
+    hidden_size = output.shape[1]
+    assert chunk.shape[1] == hidden_size
+    assert output.shape[0] == max_recv_tokens
+    if init_output:
+        assert compact_metadata is not None and compact_metadata.shape == recv_src_metadata.shape
+    else:
+        compact_metadata = recv_src_metadata
+
+    block_d = 1024
+    token_programs = min(max_recv_tokens, 2048)
+    grid = (triton.cdiv(hidden_size, block_d), token_programs)
+    _ep_gather_chunk_async_kernel[grid](
+        chunk=chunk,
+        chunk_stride_m=chunk.stride(0),
+        chunk_stride_k=chunk.stride(1),
+        chunk_start=chunk_start,
+        chunk_end=chunk_start + chunk.shape[0],
+        weights=weights,
+        recv_src_metadata=recv_src_metadata,
+        metadata_stride_m=recv_src_metadata.stride(0),
+        metadata_stride_k=recv_src_metadata.stride(1),
+        num_valid_recv_tokens_ptr=num_valid_recv_tokens,
+        total_expanded_end_ptr=total_expanded_end,
+        output=output,
+        output_stride_m=output.stride(0),
+        output_stride_k=output.stride(1),
+        compact_metadata=compact_metadata,
+        compact_metadata_stride_m=compact_metadata.stride(0),
+        compact_metadata_stride_k=compact_metadata.stride(1),
+        hidden_size=hidden_size,
+        TOPK=topk,
+        BLOCK_D=block_d,
+        BLOCK_METADATA=triton.next_power_of_2(topk + 2),
+        NEED_HIDDEN_MASK=hidden_size % block_d != 0,
+        INIT_OUTPUT=init_output,
+        num_warps=2,
     )
