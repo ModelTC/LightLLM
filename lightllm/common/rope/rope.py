@@ -1,29 +1,9 @@
-from typing import Any, Mapping, Optional, Sequence, Tuple, Type, Union
-from weakref import WeakValueDictionary
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Type, Union
 
 import torch
 
 from .config import RopeConfig
 from .scaling import build_cos_sin
-
-
-class _RopeTable:
-    def __init__(self, cos: torch.Tensor, sin: torch.Tensor, freqs_cis: Optional[torch.Tensor] = None):
-        self.cos = cos
-        self.sin = sin
-        self.freqs_cis = freqs_cis
-
-
-_table_cache: "WeakValueDictionary[Tuple[Any, ...], _RopeTable]" = WeakValueDictionary()
-_rope_cache: "WeakValueDictionary[Tuple[Any, ...], Rope]" = WeakValueDictionary()
-
-
-def _make_table(config: RopeConfig, dtype: torch.dtype, device: Union[str, torch.device]) -> _RopeTable:
-    cos, sin = build_cos_sin(config)
-    if dtype == torch.complex64:
-        freqs_cis = torch.complex(cos.to(device=device), sin.to(device=device))
-        return _RopeTable(freqs_cis.real, freqs_cis.imag, freqs_cis=freqs_cis)
-    return _RopeTable(cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype))
 
 
 class Rope:
@@ -32,25 +12,23 @@ class Rope:
         config: RopeConfig,
         cos_cached: torch.Tensor,
         sin_cached: torch.Tensor,
-        _table: Optional[_RopeTable] = None,
+        freqs_cis: Optional[torch.Tensor] = None,
     ):
         self.config = config
         self.cos_cached = cos_cached
         self.sin_cached = sin_cached
-        self._table = _table
-        self._freqs_cis: Optional[torch.Tensor] = None
+        self._freqs_cis = freqs_cis
 
     @classmethod
     def build(cls, config: RopeConfig, dtype: torch.dtype, device: Union[str, torch.device] = "cuda") -> "Rope":
-        table = _make_table(config, dtype, device)
-        return cls(config, table.cos, table.sin, _table=table)
+        cos, sin = build_cos_sin(config)
+        if dtype == torch.complex64:
+            freqs_cis = torch.complex(cos.to(device=device), sin.to(device=device))
+            return cls(config, freqs_cis.real, freqs_cis.imag, freqs_cis=freqs_cis)
+        return cls(config, cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype))
 
     @property
     def freqs_cis(self) -> torch.Tensor:
-        if self._table is not None:
-            if self._table.freqs_cis is None:
-                self._table.freqs_cis = torch.complex(self.cos_cached.float(), self.sin_cached.float())
-            return self._table.freqs_cis
         if self._freqs_cis is None:
             self._freqs_cis = torch.complex(self.cos_cached.float(), self.sin_cached.float())
         return self._freqs_cis
@@ -69,13 +47,13 @@ class MRope(Rope):
         config: RopeConfig,
         cos_cached: torch.Tensor,
         sin_cached: torch.Tensor,
-        _table: Optional[_RopeTable] = None,
+        freqs_cis: Optional[torch.Tensor] = None,
     ):
         if config.mrope_section is None or len(config.mrope_section) != 3:
             raise ValueError(f"MRope requires a 3-element mrope_section, got {config.mrope_section}")
         if not config.is_neox_style:
             raise ValueError("MRope only supports NeoX layout")
-        super().__init__(config, cos_cached, sin_cached, _table=_table)
+        Rope.__init__(self, config, cos_cached, sin_cached, freqs_cis=freqs_cis)
 
     def __call__(self, positions: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> None:
         from .kernels.mrope import mrope_fwd
@@ -117,6 +95,10 @@ class MultiAxisRope:
             start = end
 
 
+_table_cache: Dict[Tuple[Any, ...], Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = {}
+_rope_cache: Dict[Tuple[Any, ...], Rope] = {}
+
+
 def get_rope(
     config: Union[RopeConfig, Mapping[str, Any]],
     *,
@@ -151,19 +133,16 @@ def get_rope(
             default_mrope_section=default_mrope_section,
         )
 
-    dev_key = str(torch.device(device))
-    table_key = (rope_cfg.table_key(), dtype, dev_key)
+    table_key = (rope_cfg.table_key(), dtype, str(torch.device(device)))
     rope_key = (rope_cls, table_key, rope_cfg.is_neox_style, rope_cfg.mrope_section, rope_cfg.mrope_interleaved)
+    if rope_key in _rope_cache:
+        return _rope_cache[rope_key]
 
-    cached = _rope_cache.get(rope_key)
-    if cached is not None:
-        return cached
-
-    table = _table_cache.get(table_key)
-    if table is None:
-        table = _make_table(rope_cfg, dtype, device)
-        _table_cache[table_key] = table
-
-    rope = rope_cls(rope_cfg, table.cos, table.sin, _table=table)
+    if table_key not in _table_cache:
+        rope = rope_cls.build(rope_cfg, dtype=dtype, device=device)
+        _table_cache[table_key] = (rope.cos_cached, rope.sin_cached, rope._freqs_cis)
+    else:
+        cos, sin, freqs_cis = _table_cache[table_key]
+        rope = rope_cls(rope_cfg, cos, sin, freqs_cis=freqs_cis)
     _rope_cache[rope_key] = rope
     return rope

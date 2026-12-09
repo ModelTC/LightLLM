@@ -34,7 +34,7 @@ class RopeConfig:
         mrope_interleaved: Optional[bool] = None,
         default_mrope_section: Optional[Tuple[int, ...]] = None,
     ) -> "RopeConfig":
-        params = _extract_rope_params(config, layer_type)
+        params = cls._extract_rope_params(config, layer_type)
 
         if config.get("use_dynamic_ntk", False) and config.get("use_logn_attn", False):
             scaling_type = "ntk_alpha_set"
@@ -114,8 +114,8 @@ class RopeConfig:
             mrope_interleaved=mrope_interleaved,
         )
 
-
     def table_key(self) -> Tuple[Any, ...]:
+        params = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in self.scaling_params.items()))
         return (
             self.head_dim,
             self.rotary_dim,
@@ -123,26 +123,20 @@ class RopeConfig:
             self.max_position,
             self.scaling_type,
             self.scaling_factor,
-            tuple(sorted((k, _hashable(v)) for k, v in self.scaling_params.items())),
+            params,
         )
 
-
-def _hashable(value: Any) -> Any:
-    if isinstance(value, (list, tuple)):
-        return tuple(_hashable(v) for v in value)
-    return value
-
-
-def _extract_rope_params(config: Mapping[str, Any], layer_type: Optional[str]) -> dict:
-    params = config.get("rope_parameters")
-    if params is None:
-        params = config.get("rope_scaling")
-    if not params:
-        return {}
-    if all(isinstance(v, Mapping) for v in params.values()):
-        if layer_type is None:
-            raise ValueError(f"rope parameters are grouped by layer type {sorted(params)}; pass layer_type")
-        if layer_type not in params:
-            raise ValueError(f"no rope parameters for layer_type={layer_type!r}; available: {sorted(params)}")
-        return dict(params[layer_type])
-    return dict(params)
+    @staticmethod
+    def _extract_rope_params(config: Mapping[str, Any], layer_type: Optional[str]) -> dict:
+        params = config.get("rope_parameters")
+        if params is None:
+            params = config.get("rope_scaling")
+        if not params:
+            return {}
+        if all(isinstance(v, Mapping) for v in params.values()):
+            if layer_type is None:
+                raise ValueError(f"rope parameters are grouped by layer type {sorted(params)}; pass layer_type")
+            if layer_type not in params:
+                raise ValueError(f"no rope parameters for layer_type={layer_type!r}; available: {sorted(params)}")
+            return dict(params[layer_type])
+        return dict(params)

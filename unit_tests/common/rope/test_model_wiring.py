@@ -1,6 +1,4 @@
 """How TransformerLayerInfer subclasses and get_rope wire ``layer.rope`` (CPU-only)."""
-import gc
-
 import pytest
 import torch
 
@@ -98,22 +96,13 @@ def test_layer_types_select_the_rope_of_each_type():
     assert [layer.rope for layer in model.layers_infer] == [sliding, full, sliding]
 
 
-def test_get_rope_caches_tables_and_releases_on_gc():
-    from lightllm.common.rope.rope import _rope_cache, _table_cache
-
+def test_get_rope_caches_instances_and_shares_tables():
     cfg = {"rope_theta": 123456.0, "rope_scaling": {"type": "mrope", "mrope_section": [8, 8, 16]}}
     r1 = get_rope(cfg, head_dim=64, max_position=32, dtype=torch.float32, device="cpu")
     r2 = get_rope(cfg, head_dim=64, max_position=32, dtype=torch.float32, device="cpu")
     m1 = get_rope(cfg, head_dim=64, max_position=32, dtype=torch.float32, device="cpu", rope_cls=MRope)
     assert r1 is r2
     assert m1 is not r1 and m1.cos_cached is r1.cos_cached and m1.sin_cached is r1.sin_cached
-
-    table_key = (r1.config.table_key(), torch.float32, "cpu")
-    assert table_key in _table_cache
-    del r1, r2, m1
-    gc.collect()
-    assert table_key not in _table_cache
-    assert all(k[1] != table_key for k in _rope_cache)
 
 
 @pytest.mark.parametrize("model_class", [BloomTpPartModel, Glm5NextTpPartModel])
