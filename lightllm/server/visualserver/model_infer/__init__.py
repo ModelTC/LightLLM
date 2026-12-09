@@ -17,7 +17,19 @@ from .model_rpc import VisualModelRpcServer
 from ..objs import rpyc_config
 
 
+def _configure_visual_mps_env() -> None:
+    """Lower ViT MPS client priority and cap SMs so ViT bursts never preempt LLM kernels."""
+    if os.getenv("LIGHTLLM_VISUAL_MPS_DISABLE", "0").strip().lower() in ("1", "true", "yes", "on"):
+        return
+    os.environ["CUDA_MPS_CLIENT_PRIORITY"] = os.getenv("LIGHTLLM_VISUAL_MPS_CLIENT_PRIORITY", "1").strip() or "1"
+    sm_pct = os.getenv("LIGHTLLM_VISUAL_MPS_ACTIVE_THREAD_PERCENTAGE", "15").strip()
+    if sm_pct and sm_pct != "0":
+        os.environ["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = sm_pct
+
+
 def _init_env(socket_path: str, success_event):
+    # Must be set before the CUDA driver creates the first context in exposed_init_model().
+    _configure_visual_mps_env()
     # 注册graceful 退出的处理
     graceful_registry(inspect.currentframe().f_code.co_name)
     setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::visual_model_infer")
@@ -54,7 +66,11 @@ async def start_model_process():
     assert proc.is_alive()
 
     # 服务端需要调用客户端传入的event所以，客户端需要一个后台线程进行相关的处理。
-    conn._bg_thread = rpyc.BgServingThread(conn, sleep_interval=0.001)
+    # Use a blocking poll serve_interval (default 50ms) so idle visual workers sleep in the
+    # kernel instead of spinning at 1000 wakeups/s per DP rank (25%+ idle CPU), while waking
+    # immediately (<50us) when the ViT worker sends an event.set() callback.
+    serve_interval = max(0.001, float(os.getenv("LIGHTLLM_VISUAL_BG_SERVE_INTERVAL", "0.05")))
+    conn._bg_thread = rpyc.BgServingThread(conn, serve_interval=serve_interval, sleep_interval=0.001)
 
     return VisualModelRpcClient(conn)
 

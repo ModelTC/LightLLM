@@ -27,22 +27,36 @@ def compute_token_list_hash(tokens: List[int] | np.ndarray, cpu_cache_token_page
     if len(tokens) == 0:
         return []
 
-    chunks_hash_value = []
-    hsum = xxhash.xxh3_128()
-
     # 计算每个分块的哈希值, 但是输入token需要少一个，因为
     # 如果计算所有的token，会导致输入input_len 命中全长的
     # cpu cache, 导致prefill 过程无法有输入来导出下一个输出。
     calcu_num = (len(tokens) - 1) // cpu_cache_token_page_size
+    if calcu_num <= 0:
+        return []
+
+    total_tokens = calcu_num * cpu_cache_token_page_size
+    if (
+        isinstance(tokens, np.ndarray)
+        and tokens.ndim == 1
+        and tokens.dtype in (np.uint64, np.int64)
+        and tokens.flags["C_CONTIGUOUS"]
+    ):
+        # Zero-copy uint64 view: int64 and uint64 share identical 8-byte two's-complement bytes.
+        arr_u64 = tokens[:total_tokens].view(np.uint64)
+    else:
+        arr_u64 = np.asarray(tokens[:total_tokens], dtype=np.uint64)
+        if not arr_u64.flags["C_CONTIGUOUS"]:
+            arr_u64 = np.ascontiguousarray(arr_u64, dtype=np.uint64)
+
+    mv = memoryview(arr_u64).cast("B")
+    step_bytes = cpu_cache_token_page_size * 8
+    chunks_hash_value = []
+    hsum = xxhash.xxh3_128()
 
     for i in range(calcu_num):
-        start_index = i * cpu_cache_token_page_size
-        end_index = (i + 1) * cpu_cache_token_page_size
-        chunk = tokens[start_index:end_index]
-        chunk_np = np.array(chunk, dtype=np.uint64)
-        hsum.update(chunk_np.tobytes())
-        hash_value = hsum.intdigest()
-        chunks_hash_value.append(hash_value)
+        start_byte = i * step_bytes
+        hsum.update(mv[start_byte : start_byte + step_bytes])
+        chunks_hash_value.append(hsum.intdigest())
 
     return chunks_hash_value
 

@@ -1,3 +1,4 @@
+import os
 import torch
 import time
 import inspect
@@ -22,6 +23,8 @@ from lightllm.server.pd_report.ipc import ReportIpc
 from lightllm.utils.graceful_utils import graceful_registry
 from lightllm.server.core.objs import StartArgs
 from ..kv_transporter import create_kv_transporter
+from ..nixl_kv_transporter import configure_nixl_pix_hca
+from lightllm.utils.gc_utils import configure_process_gc
 from lightllm.utils.error_utils import log_exception
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.process_check import install_fatal_thread_excepthook, start_parent_check_thread
@@ -74,18 +77,24 @@ def _init_env(
     #   否则该变量不生效。 启动 mps 的命令为 nvidia-cuda-mps-control -d
     # -------------------------------------------------------------------------
     os.environ["CUDA_MPS_CLIENT_PRIORITY"] = "0"
+    mps_sm_cap = os.getenv("LIGHTLLM_DECODE_TRANS_MPS_ACTIVE_THREAD_PERCENTAGE", "").strip()
+    if mps_sm_cap:
+        os.environ["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = mps_sm_cap
 
     torch.backends.cudnn.enabled = False
     setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::decode_trans:Device{device_id}")
 
     try:
+        node_world_size = args.tp // args.nnodes
+        from lightllm.server.router.model_infer.model_rpc import pin_process_to_numa_socket
+
+        pin_process_to_numa_socket(local_index=device_id, node_world_size=node_world_size, role="trans")
         torch.cuda.set_device(device_id)
         graceful_registry(inspect.currentframe().f_code.co_name)
 
         task_out_queue.put("proc_start")
 
         # 从共享内存读取所有 rank 的 attention 资源
-        node_world_size = args.tp // args.nnodes
         resource_managers: List[AttentionStateManager] = [
             load_att_resources(rank, kind="pd")[0] for rank in range(node_world_size)
         ]
@@ -140,6 +149,7 @@ class _DecodeTransModule:
             payload_bytes = pd_operator.get_pd_page_kind_payload_bytes(kind)
             if payload_bytes > 0:
                 pd_page_kind_payload_bytes[kind] = payload_bytes
+        configure_nixl_pix_hca(device_id)
         self.transporter = create_kv_transporter(
             args=self.args,
             node_id=self.args.pd_node_id,
@@ -147,6 +157,7 @@ class _DecodeTransModule:
             kv_move_buffer=kv_move_buffer,
             pd_page_kind_payload_bytes=pd_page_kind_payload_bytes,
         )
+        self._poll_active_sleep_sec = max(0.0, float(os.getenv("LIGHTLLM_PD_TRANS_POLL_INTERVAL_SEC", "0.0002")))
         self.recv_task_group_queue = queue.Queue()
         self.waiting_dict_lock = threading.Lock()
         self.waiting_dict: Dict[str, PDChunckedTransTask] = {}
@@ -161,6 +172,7 @@ class _DecodeTransModule:
 
         # warmup 预先加载一次kv 数据到 mem manager，避免第一次拷贝时出现卡顿。
         self._warmup()
+        configure_process_gc(process_label="decode_trans", rank=device_id)
 
         for func in [
             self.recv_task_loop,
@@ -359,7 +371,8 @@ class _DecodeTransModule:
 
             self._check_tasks_time_out()
             if not notifies_dict:
-                time.sleep(0.001)
+                poll_sleep = getattr(self, "_poll_active_sleep_sec", 0.0002)
+                time.sleep(poll_sleep if self.waiting_dict else 0.001)
 
     def _check_tasks_time_out(self):
         with self.waiting_dict_lock:
@@ -411,7 +424,7 @@ class _DecodeTransModule:
                 while True:
                     status = self.transporter.check_task_status(trans_task=trans_task)
                     if status == "PROC":
-                        time.sleep(0.001)
+                        time.sleep(getattr(self, "_poll_active_sleep_sec", 0.0002) or 0.0002)
                         continue
                     if status != "DONE":
                         trans_task.error_info = trans_task.xfer_handle.error_info

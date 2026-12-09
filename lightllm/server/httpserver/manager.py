@@ -56,6 +56,23 @@ logger = init_logger(__name__)
 _GRAMMAR_OFFLOAD_THRESHOLD_BYTES = 1024 * 1024
 _GRAMMAR_DIGEST_CACHE_MAXSIZE = 512
 _MAX_ZMQ_DRAIN_MSGS = 32
+_OPENAI_COMPAT_LOGPROBS_FREE_PATHS = (
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/v1/messages",
+)
+
+
+def _parse_skip_output_logprobs_env() -> Optional[bool]:
+    raw = os.getenv("LIGHTLLM_SKIP_OUTPUT_LOGPROBS_METADATA", "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 def _compute_grammar_digest(payload: bytes) -> bytes:
@@ -158,8 +175,42 @@ class HttpServerManager(HttpRlManagerHelper, object):
         # 会触发整个系统崩溃，所以httpserver需要知道真实的 max_total_token_num的数据，用于提前拦截非法请求等参数。
         # router 进程会在启动后向这个共享内存写入正确的max_total_token_num 参数，用于后续的请求控制。
         self.shm_max_total_token_num = SharedInt("shm_max_total_token_num")
+        self._skip_output_logprobs_override = _parse_skip_output_logprobs_env()
         wait_httpserver_workers(worker_num=self.args.httpserver_workers or 1)
+        from lightllm.utils.gc_utils import configure_process_gc
+
+        configure_process_gc(process_label=f"httpserver_{args.run_mode}", default_threshold=(50000, 20, 20))
         return
+
+    def _needs_output_logprobs_metadata(
+        self,
+        sampling_params: SamplingParams,
+        request: Optional[Request],
+    ) -> bool:
+        """Gate legacy per-token metadata['logprobs'] HF tokenizer.decode() calls.
+
+        OpenAI Chat, Responses, and Anthropic endpoints never read metadata['logprobs']
+        (OpenAI chat logprobs use metadata['id'], metadata['logprob'], and
+        metadata['output_top_logprobs']). Skipping the unconditional Python HF
+        tokenizer.decode([token_id]) frees the single httpserver event-loop core.
+        """
+        if sampling_params.output_top_logprobs >= 0 or sampling_params.prompt_logprobs >= 0:
+            return True
+        override = getattr(self, "_skip_output_logprobs_override", None)
+        if override is None:
+            override = _parse_skip_output_logprobs_env()
+        if override is not None:
+            return not override
+        pd_mode = getattr(self, "pd_mode", None)
+        if pd_mode is not None and pd_mode.is_P_or_D():
+            return False
+        if getattr(sampling_params, "_skip_output_logprobs_metadata", False):
+            return False
+        if request is not None:
+            path = getattr(getattr(request, "url", None), "path", "") or ""
+            if path.startswith(_OPENAI_COMPAT_LOGPROBS_FREE_PATHS):
+                return False
+        return True
 
     async def _get_compiled_grammar_digest(
         self, sampling_params: SamplingParams, compiled_grammar: bytes
@@ -605,7 +656,14 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 f"{[(req_obj.request_id, req_obj.index_in_shm_mem) for req_obj in req_objs]}"
             )
 
-            req_status = ReqStatus(group_request_id, multimodal_params, req_objs, start_time)
+            need_output_logprobs_meta = self._needs_output_logprobs_metadata(sampling_params, request)
+            req_status = ReqStatus(
+                group_request_id,
+                multimodal_params,
+                req_objs,
+                start_time,
+                need_output_logprobs_meta=need_output_logprobs_meta,
+            )
             self.req_id_to_out_inf[group_request_id] = req_status
             # RL：请求已登记到 req_id_to_out_inf 并即将转发下游，从 admission gate
             # 注销，避免 pause 统计里仍把它算作“等待准入”的 pending 请求。
@@ -1196,7 +1254,15 @@ class HttpServerManager(HttpRlManagerHelper, object):
                         "mtp_verify_token_num": req.mtp_verify_token_num,
                         "mtp_verify_step_num": req.mtp_verify_step_num,
                     }
-                    metadata["logprobs"] = req.get_output_logprobs_metadata(src_index, self.tokenizer)
+                    need_logprobs_meta = getattr(req_status, "need_output_logprobs_meta", True)
+                    if (
+                        need_logprobs_meta
+                        or req.sample_params.output_top_logprobs >= 0
+                        or req.sample_params.prompt_logprobs >= 0
+                    ):
+                        metadata["logprobs"] = req.get_output_logprobs_metadata(src_index, self.tokenizer)
+                    else:
+                        metadata["logprobs"] = {}
                     if self.args.use_reward_model:
                         metadata["score"] = float(req.reward_score)
 
@@ -1354,7 +1420,14 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
 
 class ReqStatus:
-    def __init__(self, group_request_id, multimodal_params, req_objs: List[Req], start_time) -> None:
+    def __init__(
+        self,
+        group_request_id,
+        multimodal_params,
+        req_objs: List[Req],
+        start_time,
+        need_output_logprobs_meta: bool = True,
+    ) -> None:
         self.lock = asyncio.Lock()
         self.event = asyncio.Event()
         self.group_req_objs = GroupReqObjs(
@@ -1364,6 +1437,7 @@ class ReqStatus:
             time_mark=start_time,
         )
         self.out_token_info_list = []
+        self.need_output_logprobs_meta = need_output_logprobs_meta
 
     def has_timed_out_waiting_for_inference(self) -> bool:
         """按 PD Master 下发的资源等待上限判断请求是否在 Router 中超时。"""

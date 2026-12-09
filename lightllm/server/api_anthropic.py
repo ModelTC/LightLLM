@@ -23,6 +23,17 @@ import tempfile
 import time
 import uuid
 import ujson as json
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _dumps_json_bytes(obj: Any) -> bytes:
+    if _orjson is not None:
+        return _orjson.dumps(obj)
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 from collections import OrderedDict
 from http import HTTPStatus
 from threading import Lock
@@ -982,7 +993,7 @@ def _fallback_openai_to_anthropic(openai_dict: Dict[str, Any], requested_model: 
 
 def _sse_event(event_type: str, data_obj: Dict[str, Any]) -> bytes:
     """Encode an Anthropic-style SSE event."""
-    return f"event: {event_type}\ndata: {json.dumps(data_obj)}\n\n".encode("utf-8")
+    return f"event: {event_type}\ndata: ".encode("utf-8") + _dumps_json_bytes(data_obj) + b"\n\n"
 
 
 def _content_block_close_events(current_open: tuple[str, int]) -> list[bytes]:
@@ -1063,25 +1074,28 @@ async def _openai_sse_to_anthropic_events(
     async for raw_chunk in openai_body_iterator:
         if not raw_chunk:
             continue
-        # chat_completions_impl yields str ("data: {...}\n\n"); some callers or
-        # middlewares may hand us bytes. Normalise to str so the splitter below
-        # does not have to branch on type.
-        if isinstance(raw_chunk, (bytes, bytearray)):
-            raw_chunk = raw_chunk.decode("utf-8", errors="replace")
-        # A single StreamingResponse chunk may contain multiple SSE lines.
-        for line in raw_chunk.split("\n"):
-            line = line.strip()
-            if not line or not line.startswith("data: "):
-                continue
-            payload = line[len("data: ") :]
-            if payload == "[DONE]":
-                continue
-            try:
-                chunk = json.loads(payload)
-            except Exception:
-                logger.debug("Skipping non-JSON SSE payload: %r", payload)
-                continue
+        if isinstance(raw_chunk, dict):
+            parsed_chunks = (raw_chunk,)
+        else:
+            # chat_completions_impl yields bytes/str ("data: {...}\n\n") when invoked
+            # via legacy/test SSE mocks; normalise to str and split lines.
+            if isinstance(raw_chunk, (bytes, bytearray)):
+                raw_chunk = raw_chunk.decode("utf-8", errors="replace")
+            parsed_chunks = []
+            for line in raw_chunk.split("\n"):
+                line = line.strip()
+                if not line or not line.startswith("data: "):
+                    continue
+                payload = line[len("data: ") :]
+                if payload == "[DONE]":
+                    continue
+                try:
+                    parsed_chunks.append(json.loads(payload))
+                except Exception:
+                    logger.debug("Skipping non-JSON SSE payload: %r", payload)
+                    continue
 
+        for chunk in parsed_chunks:
             if "error" in chunk and "choices" not in chunk:
                 error = chunk["error"]
                 yield _sse_event(
@@ -1411,8 +1425,9 @@ async def anthropic_messages_impl(raw_request: Request) -> Response:
             return downstream
 
         message_id = f"msg_{uuid.uuid4().hex[:24]}"
+        source_iterator = getattr(downstream, "_structured_chunk_iterator", None) or downstream.body_iterator
         anthropic_stream = _openai_sse_to_anthropic_events(
-            downstream.body_iterator, requested_model=requested_model, message_id=message_id
+            source_iterator, requested_model=requested_model, message_id=message_id
         )
         return CustomStreamingResponse(anthropic_stream, media_type="text/event-stream")
 

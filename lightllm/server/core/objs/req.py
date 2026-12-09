@@ -3,6 +3,7 @@ import math
 import ctypes
 import asyncio
 import hashlib
+import weakref
 from contextlib import contextmanager
 import numpy as np
 import time
@@ -21,6 +22,28 @@ from .logprob_utils import logprob_info
 from .token_metadata import ReqFinalTokenMetadata
 
 logger = init_logger(__name__)
+
+_OUTPUT_LOGPROB_TOKEN_DECODE_CACHE: "weakref.WeakKeyDictionary[Any, Dict[int, str]]" = weakref.WeakKeyDictionary()
+_OUTPUT_LOGPROB_TOKEN_DECODE_CACHE_MAX = 262144
+
+
+def _decode_single_token_cached(tokenizer: Any, token_id: int) -> Optional[str]:
+    if tokenizer is None:
+        return None
+    try:
+        cache = _OUTPUT_LOGPROB_TOKEN_DECODE_CACHE.get(tokenizer)
+        if cache is None:
+            cache = {}
+            _OUTPUT_LOGPROB_TOKEN_DECODE_CACHE[tokenizer] = cache
+    except TypeError:
+        return tokenizer.decode([token_id], skip_special_tokens=False)
+
+    decoded = cache.get(token_id)
+    if decoded is None:
+        decoded = tokenizer.decode([token_id], skip_special_tokens=False)
+        if len(cache) < _OUTPUT_LOGPROB_TOKEN_DECODE_CACHE_MAX:
+            cache[token_id] = decoded
+    return decoded
 
 
 def should_skip_decode_hybrid_prefix_cache(args, is_hybrid: bool) -> bool:
@@ -397,8 +420,13 @@ class Req(ctypes.Structure):
         )
         self.shm_logprobs.create_shm()
         # rank=-1 表示该位置没有请求或没有计算 rank 元信息。
-        self.shm_logprobs.arr["logprob"][:] = 0.0
-        self.shm_logprobs.arr["rank"][:] = -1
+        # 未开启 prompt_logprobs 时，[:input_len] 永远不会被读取，跳过初始化可避免 500K prompt 上的 ~4MB/1000+ 页错误。
+        if self.sample_params.prompt_logprobs >= 0:
+            self.shm_logprobs.arr["logprob"][:] = 0.0
+            self.shm_logprobs.arr["rank"][:] = -1
+        else:
+            self.shm_logprobs.arr["logprob"][self.input_len :] = 0.0
+            self.shm_logprobs.arr["rank"][self.input_len :] = -1
         topk = int(self.sample_params.output_top_logprobs)
         if topk >= 1:
             self._create_output_topk_logprobs_shm_array(topk=topk)
@@ -580,13 +608,13 @@ class Req(ctypes.Structure):
         token_id = int(self.shm_prompt_ids.arr[src_index])
         rank = int(self.shm_logprobs.arr["rank"][src_index])
         rank = None if rank < 0 else rank
+        logprob_val = float(self.shm_logprobs.arr["logprob"][src_index])
         return {
-            token_id: logprob_info(
-                tokenizer,
-                token_id,
-                self.shm_logprobs.arr["logprob"][src_index],
-                rank,
-            )
+            token_id: {
+                "logprob": logprob_val,
+                "rank": rank,
+                "decoded_token": _decode_single_token_cached(tokenizer, token_id),
+            }
         }
 
     def is_infer_decode(self) -> bool:

@@ -199,6 +199,9 @@ def start_visual_process(args, pipe_writer):
     try:
         visualserver = VisualManager(args=args)
         asyncio.run(visualserver.wait_to_model_ready())
+        from lightllm.utils.gc_utils import configure_process_gc
+
+        configure_process_gc(process_label="visual_server")
     except Exception as e:
         logger.exception(str(e))
         visualserver.clean_up()

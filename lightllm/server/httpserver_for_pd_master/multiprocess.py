@@ -102,6 +102,14 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
     listen_address = format_host_port(args.host, args.port)
     proxy_threads = min(args.httpserver_workers, MAX_PROXY_THREADS)
     keep_alive_timeout = max(1, int(os.getenv("LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT", "300")))
+    tune_bufsize = max(16384, int(os.getenv("LIGHTLLM_PD_MASTER_HAPROXY_BUFSIZE", "65536")))
+    tune_rcvbuf_client = max(65536, int(os.getenv("LIGHTLLM_PD_MASTER_HAPROXY_RCVBUF_CLIENT", "262144")))
+    enable_httplog = os.getenv("LIGHTLLM_PD_MASTER_HAPROXY_HTTPLOG", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
     # 进程级配置和所有 HTTP frontend/backend 共用的连接策略。
     config = [
@@ -111,12 +119,15 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         # 让 HAProxy 根据进程的 FD 硬上限自动计算 maxconn，同时限制其最多使用的 FD 数量。
         "    fd-hard-limit 131072",
         f"    nbthread {proxy_threads}",
+        f"    tune.bufsize {tune_bufsize}",
+        f"    tune.rcvbuf.client {tune_rcvbuf_client}",
         "",
         "defaults",
         "    mode http",
         "    log global",
-        "    option httplog",
-        "    option http-server-close",
+        "    option httplog" if enable_httplog else "    option dontlog-normal",
+        "    option http-keep-alive",
+        "    http-reuse safe",
         "    option abortonclose",
         "    option clitcpka",
         "    option forwardfor",

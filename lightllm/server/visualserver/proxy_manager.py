@@ -1,3 +1,4 @@
+import os
 import time
 import asyncio
 import uvloop
@@ -170,7 +171,12 @@ class ProxyVisualManager(VisualManager):
 
                                     conn = rpyc.connect(vit_obj.host_ip, vit_obj.port, config=rpyc_config)
                                     conn._channel.stream.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                                    conn._bg_thread = rpyc.BgServingThread(conn, sleep_interval=0.001)
+                                    serve_interval = max(
+                                        0.001, float(os.getenv("LIGHTLLM_VISUAL_BG_SERVE_INTERVAL", "0.05"))
+                                    )
+                                    conn._bg_thread = rpyc.BgServingThread(
+                                        conn, serve_interval=serve_interval, sleep_interval=0.001
+                                    )
                                     logger.info(
                                         f"Connected to visual server {node_id} at {vit_obj.host_ip}:{vit_obj.port}"
                                     )

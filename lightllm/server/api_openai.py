@@ -17,6 +17,11 @@ from .build_prompt import build_prompt, init_tokenizer
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 import ujson as json
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
 from http import HTTPStatus
 from PIL import Image
 import multiprocessing as mp
@@ -74,6 +79,18 @@ from .api_models import (
 )
 
 logger = init_logger(__name__)
+
+
+def _dumps_json_bytes(obj: Any) -> bytes:
+    if _orjson is not None:
+        return _orjson.dumps(obj)
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _dumps_json_str(obj: Any) -> str:
+    if _orjson is not None:
+        return _orjson.dumps(obj).decode("utf-8")
+    return json.dumps(obj, ensure_ascii=False)
 
 
 async def _safe_stream_wrapper(stream_generator):
@@ -135,7 +152,106 @@ def _serialize_sse_chunk(chunk, choice_nulls=(), response_nulls=(), logprobs: Op
         d[field] = None
     if logprobs is not None:
         d["choices"][0]["logprobs"] = logprobs
-    return json.dumps(d, ensure_ascii=False)
+    return _dumps_json_str(d)
+
+
+def _make_tool_call_dict(
+    *,
+    tool_call_id: Optional[str] = None,
+    index: Optional[int] = None,
+    call_type: Optional[str] = None,
+    name: Optional[str] = None,
+    arguments: Optional[str] = None,
+) -> Dict[str, Any]:
+    fn: Dict[str, Any] = {}
+    if name is not None:
+        fn["name"] = name
+    if arguments is not None:
+        fn["arguments"] = arguments
+    tc: Dict[str, Any] = {}
+    if tool_call_id is not None:
+        tc["id"] = tool_call_id
+    if index is not None:
+        tc["index"] = index
+    if call_type is not None:
+        tc["type"] = call_type
+    tc["function"] = fn
+    return tc
+
+
+def _build_chat_stream_chunk_dict(
+    *,
+    chat_completion_id: str,
+    created_time: int,
+    model: str,
+    choice_index: int,
+    delta: Dict[str, Any],
+    finish_reason: Optional[str] = None,
+    choice_nulls: Tuple[str, ...] = (),
+    response_nulls: Tuple[str, ...] = (),
+    logprobs: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Build a chat.completion.chunk dict directly without per-token Pydantic model_dump."""
+    choice: Dict[str, Any] = {
+        "index": choice_index,
+        "delta": delta,
+    }
+    if finish_reason is not None:
+        choice["finish_reason"] = finish_reason
+    for field in choice_nulls:
+        choice[field] = None
+    if logprobs is not None:
+        choice["logprobs"] = logprobs
+    d: Dict[str, Any] = {
+        "id": chat_completion_id,
+        "object": "chat.completion.chunk",
+        "created": created_time,
+        "model": model,
+        "choices": [choice],
+    }
+    for field in response_nulls:
+        d[field] = None
+    return d
+
+
+async def _safe_structured_stream_wrapper(
+    chunk_generator: AsyncGenerator[Dict[str, Any], None],
+) -> AsyncGenerator[Dict[str, Any], None]:
+    """Convert generation errors to structured error dicts after the first chunk."""
+    first_chunk_sent = False
+    try:
+        async for chunk in chunk_generator:
+            first_chunk_sent = True
+            yield chunk
+    except InvalidRequestError as e:
+        if not first_chunk_sent:
+            raise
+        yield {"error": {"message": str(e), "type": "invalid_request_error"}}
+    except ValueError as e:
+        if not first_chunk_sent:
+            raise InvalidRequestError(str(e)) from e
+        yield {"error": {"message": str(e), "type": "invalid_request_error"}}
+    except GenerationError as e:
+        if not first_chunk_sent and not get_env_start_args().disable_delay_response_start:
+            raise
+        yield {"error": {"message": str(e), "type": "server_error", "code": "stream_error"}}
+    except ServerBusyError as e:
+        logger.debug("Server busy detail: %s", e.message)
+        if not first_chunk_sent:
+            raise
+        yield {"error": {"message": SERVER_BUSY_MESSAGE, "type": "server_error", "code": "stream_error"}}
+    except ClientDisconnected as e:
+        logger.warning(str(e))
+        return
+
+
+async def _format_structured_chunks_as_sse(
+    chunk_generator: AsyncGenerator[Dict[str, Any], None],
+) -> AsyncGenerator[bytes, None]:
+    """Serialize structured chunk dicts directly to UTF-8 SSE frames."""
+    async for chunk in chunk_generator:
+        yield b"data: " + _dumps_json_bytes(chunk) + b"\n\n"
+    yield b"data: [DONE]\n\n"
 
 
 def _process_tool_call_id(
@@ -470,6 +586,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         _new_logprob_buffer()
         logprob_buffers = collections.defaultdict(_new_logprob_buffer)
 
+    sampling_params._skip_output_logprobs_metadata = True
     results_generator = g_objs.httpserver_manager.generate(
         prompt, sampling_params, multimodal_params, request=raw_request
     )
@@ -621,8 +738,9 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
     _final_choice_nulls = ("logprobs", "token_ids", "stop_reason")
     _first_resp_nulls = ("prompt_token_ids",)
 
-    # Streaming case
-    async def stream_results() -> AsyncGenerator[bytes, None]:
+    # Streaming case: emit structured chunk dicts directly so Responses/Anthropic
+    # consumers avoid double JSON encode+decode, and OpenAI SSE encodes once via orjson.
+    async def stream_chunk_dicts() -> AsyncGenerator[Dict[str, Any], None]:
         has_emitted_tool_calls: Dict[int, bool] = collections.defaultdict(bool)
         has_emitted_first_chunk: Dict[int, bool] = collections.defaultdict(bool)
         stream_tool_call_ids: Dict[Tuple[int, int], str] = {}
@@ -631,6 +749,13 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
+        reasoning_parser_name = get_env_start_args().reasoning_parser
+        tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
+        has_tools = request.tool_choice != "none" and bool(request.tools)
+        starts_in_tool_calls = has_tools and isinstance(prompt, str) and prompt.endswith("<｜DSML｜ calls>\n")
+        history_tool_calls_cnt = _get_history_tool_calls_cnt(request) if has_tools else 0
+        model_name = request.model
+
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id)
             prompt_tokens = metadata["prompt_tokens"]
@@ -645,53 +770,50 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                 logprob_buffer = logprob_buffers[sub_req_id]
                 logprob_buffer.record(text=delta, metadata=metadata, finish_status=finish_status)
             current_finish_reason = finish_status.get_finish_reason()
-            if current_finish_reason == "error" and completion_tokens == 1:
-                raise GenerationError("Generation failed before producing output")
+            if current_finish_reason == "error":
+                raise GenerationError(
+                    "Generation failed before producing output"
+                    if completion_tokens == 1
+                    else "Generation failed during streaming"
+                )
 
             # Emit the initial role-only chunk once per choice, as required by the
             # OpenAI SSE spec: role appears only in the first delta with content="".
             if not has_emitted_first_chunk[choice_index]:
                 has_emitted_first_chunk[choice_index] = True
-                first_choice = ChatCompletionStreamResponseChoice(
-                    index=choice_index,
-                    delta=DeltaMessage(role="assistant", content=""),
-                    finish_reason=None,
+                yield _build_chat_stream_chunk_dict(
+                    chat_completion_id=chat_completion_id,
+                    created_time=created_time,
+                    model=model_name,
+                    choice_index=choice_index,
+                    delta={"role": "assistant", "content": ""},
+                    choice_nulls=_first_choice_nulls,
+                    response_nulls=_first_resp_nulls,
                 )
-                first_chunk = ChatCompletionStreamResponse(
-                    id=chat_completion_id,
-                    created=created_time,
-                    model=request.model,
-                    choices=[first_choice],
-                )
-                yield f"data: {_serialize_sse_chunk(first_chunk, _first_choice_nulls, _first_resp_nulls)}\n\n"
 
             # Handle reasoning content
-            if get_env_start_args().reasoning_parser:
+            if reasoning_parser_name:
                 reasoning_text, delta = _process_reasoning_stream(
                     choice_index, delta, reasoning_parser_dict, metadata, request
                 )
                 if reasoning_text:
                     if request.separate_reasoning:
                         choice_logprobs = logprob_buffer.reasoning_logprobs() if logprob_buffer is not None else None
-                        choice_data = ChatCompletionStreamResponseChoice(
-                            index=choice_index,
-                            delta=DeltaMessage(reasoning=reasoning_text, reasoning_content=reasoning_text),
-                            finish_reason=None,
+                        yield _build_chat_stream_chunk_dict(
+                            chat_completion_id=chat_completion_id,
+                            created_time=created_time,
+                            model=model_name,
+                            choice_index=choice_index,
+                            delta={"reasoning": reasoning_text, "reasoning_content": reasoning_text},
+                            choice_nulls=_choice_nulls,
+                            logprobs=choice_logprobs,
                         )
-                        chunk = ChatCompletionStreamResponse(
-                            id=chat_completion_id,
-                            created=created_time,
-                            choices=[choice_data],
-                            model=request.model,
-                        )
-                        yield f"data: {_serialize_sse_chunk(chunk, _choice_nulls, logprobs=choice_logprobs)}\n\n"
                     else:
                         delta = reasoning_text + (delta or "")
 
-            if request.tool_choice != "none" and request.tools:
+            if has_tools:
                 raw_tid = metadata.get("id")
                 tool_token_id = int(raw_tid) if (raw_tid is not None and delta == request_output) else None
-                starts_in_tool_calls = isinstance(prompt, str) and prompt.endswith("<｜DSML｜ calls>\n")
                 # parse_increment => returns (normal_text, calls)
                 normal_text, calls = _process_tools_stream(
                     index=choice_index,
@@ -704,126 +826,105 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
 
                 # 1) if there's normal_text, output it as normal content
                 if normal_text and (normal_text.strip() or not has_emitted_tool_calls[sub_req_id]):
-                    choice_data = ChatCompletionStreamResponseChoice(
-                        index=choice_index,
-                        delta=DeltaMessage(content=normal_text),
-                        finish_reason=None,
-                    )
-                    chunk = ChatCompletionStreamResponse(
-                        id=chat_completion_id,
-                        created=created_time,
-                        choices=[choice_data],
-                        model=request.model,
-                    )
                     choice_logprobs = logprob_buffer.content_logprobs() if logprob_buffer is not None else None
-                    yield f"data: {_serialize_sse_chunk(chunk, _choice_nulls, logprobs=choice_logprobs)}\n\n"
+                    yield _build_chat_stream_chunk_dict(
+                        chat_completion_id=chat_completion_id,
+                        created_time=created_time,
+                        model=model_name,
+                        choice_index=choice_index,
+                        delta={"content": normal_text},
+                        choice_nulls=_choice_nulls,
+                        logprobs=choice_logprobs,
+                    )
 
                 # 2) if we found calls, we output them as separate chunk(s)
-                history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
-                fc_parser = parser_dict[choice_index]
-                for call_item in calls:
-                    has_emitted_tool_calls[sub_req_id] = True
-                    # transform call_item -> FunctionResponse + ToolCall
-                    if current_finish_reason == "stop":
-                        det = fc_parser.detector
-                        ti = call_item.tool_index
-                        if ti >= 0 and ti < len(det.prev_tool_call_arr) and ti < len(det.streamed_args_for_tool):
-                            latest_delta_len = 0
-                            if isinstance(call_item.parameters, str):
-                                latest_delta_len = len(call_item.parameters)
+                if calls:
+                    fc_parser = parser_dict[choice_index]
+                    for call_item in calls:
+                        has_emitted_tool_calls[sub_req_id] = True
+                        if current_finish_reason == "stop":
+                            det = fc_parser.detector
+                            ti = call_item.tool_index
+                            if ti >= 0 and ti < len(det.prev_tool_call_arr) and ti < len(det.streamed_args_for_tool):
+                                latest_delta_len = 0
+                                if isinstance(call_item.parameters, str):
+                                    latest_delta_len = len(call_item.parameters)
 
-                            expected_call = json.dumps(
-                                det.prev_tool_call_arr[ti].get("arguments", {}),
-                                ensure_ascii=False,
-                            )
-                            actual_call = det.streamed_args_for_tool[ti]
-                            if latest_delta_len > 0:
-                                actual_call = actual_call[:-latest_delta_len]
-                            remaining_call = expected_call.replace(actual_call, "", 1)
-                            call_item.parameters = remaining_call
+                                expected_call = json.dumps(
+                                    det.prev_tool_call_arr[ti].get("arguments", {}),
+                                    ensure_ascii=False,
+                                )
+                                actual_call = det.streamed_args_for_tool[ti]
+                                if latest_delta_len > 0:
+                                    actual_call = actual_call[:-latest_delta_len]
+                                remaining_call = expected_call.replace(actual_call, "", 1)
+                                call_item.parameters = remaining_call
 
-                    tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
-                    stream_index = getattr(call_item, "tool_index", None)
-                    id_key = (choice_index, stream_index)
-                    if call_item.name:
-                        if id_key not in stream_tool_call_ids:
-                            stream_tool_call_ids[id_key] = _process_tool_call_id(
-                                tool_parser, call_item, history_tool_calls_cnt
-                            )
-                        tool_call_id = stream_tool_call_ids[id_key]
-                        function_name = call_item.name
-                    else:
-                        tool_call_id = stream_tool_call_ids.get(id_key)
-                        function_name = None
+                        stream_index = getattr(call_item, "tool_index", None)
+                        id_key = (choice_index, stream_index)
+                        if call_item.name:
+                            if id_key not in stream_tool_call_ids:
+                                stream_tool_call_ids[id_key] = _process_tool_call_id(
+                                    tool_parser, call_item, history_tool_calls_cnt
+                                )
+                            tool_call_id = stream_tool_call_ids[id_key]
+                            function_name = call_item.name
+                        else:
+                            tool_call_id = stream_tool_call_ids.get(id_key)
+                            function_name = None
 
-                    is_tool_head = call_item.name is not None
+                        is_tool_head = call_item.name is not None
 
-                    if is_tool_head and call_item.parameters:
-                        head_tool_call = ToolCall(
-                            id=tool_call_id,
-                            index=stream_index,
-                            type="function",
-                            function=FunctionResponse(
+                        if is_tool_head and call_item.parameters:
+                            head_tool_call = _make_tool_call_dict(
+                                tool_call_id=tool_call_id,
+                                index=stream_index,
+                                call_type="function",
                                 name=function_name,
                                 arguments="",
-                            ),
-                        )
-                        head_choice = ChatCompletionStreamResponseChoice(
-                            index=choice_index,
-                            delta=DeltaMessage(tool_calls=[head_tool_call]),
-                            finish_reason=None,
-                        )
-                        head_chunk = ChatCompletionStreamResponse(
-                            id=chat_completion_id,
-                            created=created_time,
-                            choices=[head_choice],
-                            model=request.model,
-                        )
-                        yield f"data: {_serialize_sse_chunk(head_chunk, _choice_nulls)}\n\n"
+                            )
+                            yield _build_chat_stream_chunk_dict(
+                                chat_completion_id=chat_completion_id,
+                                created_time=created_time,
+                                model=model_name,
+                                choice_index=choice_index,
+                                delta={"tool_calls": [head_tool_call]},
+                                choice_nulls=_choice_nulls,
+                            )
 
-                        for arg_delta in _split_tool_argument_delta(call_item.parameters):
-                            arg_tool_call = ToolCall(
+                            for arg_delta in _split_tool_argument_delta(call_item.parameters):
+                                arg_tool_call = _make_tool_call_dict(
+                                    index=stream_index,
+                                    arguments=arg_delta,
+                                )
+                                yield _build_chat_stream_chunk_dict(
+                                    chat_completion_id=chat_completion_id,
+                                    created_time=created_time,
+                                    model=model_name,
+                                    choice_index=choice_index,
+                                    delta={"tool_calls": [arg_tool_call]},
+                                    choice_nulls=_choice_nulls,
+                                )
+                        else:
+                            tool_call = _make_tool_call_dict(
+                                tool_call_id=tool_call_id if is_tool_head else None,
                                 index=stream_index,
-                                function=FunctionResponse(arguments=arg_delta),
-                            )
-                            arg_choice = ChatCompletionStreamResponseChoice(
-                                index=choice_index,
-                                delta=DeltaMessage(tool_calls=[arg_tool_call]),
-                                finish_reason=None,
-                            )
-                            arg_chunk = ChatCompletionStreamResponse(
-                                id=chat_completion_id,
-                                created=created_time,
-                                choices=[arg_choice],
-                                model=request.model,
-                            )
-                            yield f"data: {_serialize_sse_chunk(arg_chunk, _choice_nulls)}\n\n"
-                    else:
-                        tool_call = ToolCall(
-                            id=tool_call_id if is_tool_head else None,
-                            index=stream_index,
-                            type="function" if is_tool_head else None,
-                            function=FunctionResponse(
+                                call_type="function" if is_tool_head else None,
                                 name=function_name,
                                 arguments=(
                                     (call_item.parameters if call_item.parameters is not None else "")
                                     if is_tool_head
                                     else call_item.parameters
                                 ),
-                            ),
-                        )
-                        choice_data = ChatCompletionStreamResponseChoice(
-                            index=choice_index,
-                            delta=DeltaMessage(tool_calls=[tool_call]),
-                            finish_reason=None,
-                        )
-                        chunk = ChatCompletionStreamResponse(
-                            id=chat_completion_id,
-                            created=created_time,
-                            choices=[choice_data],
-                            model=request.model,
-                        )
-                        yield f"data: {_serialize_sse_chunk(chunk, _choice_nulls)}\n\n"
+                            )
+                            yield _build_chat_stream_chunk_dict(
+                                chat_completion_id=chat_completion_id,
+                                created_time=created_time,
+                                model=model_name,
+                                choice_index=choice_index,
+                                delta={"tool_calls": [tool_call]},
+                                choice_nulls=_choice_nulls,
+                            )
             else:
                 if delta:
                     content_logprobs = logprob_buffer.content_logprobs() if logprob_buffer is not None else None
@@ -831,40 +932,35 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     if current_finish_reason is not None:
                         if has_emitted_tool_calls[sub_req_id] and current_finish_reason == "stop":
                             current_finish_reason = "tool_calls"
-                        delta_message = DeltaMessage(content=delta)
-                        stream_choice = ChatCompletionStreamResponseChoice(
-                            index=choice_index, delta=delta_message, finish_reason=current_finish_reason
+                        yield _build_chat_stream_chunk_dict(
+                            chat_completion_id=chat_completion_id,
+                            created_time=created_time,
+                            model=model_name,
+                            choice_index=choice_index,
+                            delta={"content": delta},
+                            finish_reason=current_finish_reason,
+                            choice_nulls=_final_choice_nulls,
+                            logprobs=content_logprobs,
                         )
-                        stream_resp = ChatCompletionStreamResponse(
-                            id=chat_completion_id,
-                            created=created_time,
-                            model=request.model,
-                            choices=[stream_choice],
-                        )
-                        payload = _serialize_sse_chunk(stream_resp, _final_choice_nulls, logprobs=content_logprobs)
-                        yield f"data: {payload}\n\n"
                         # Skip the separate final-chunk logic below
                         continue
                     else:
-                        delta_message = DeltaMessage(content=delta)
-                        stream_choice = ChatCompletionStreamResponseChoice(
-                            index=choice_index, delta=delta_message, finish_reason=None
+                        yield _build_chat_stream_chunk_dict(
+                            chat_completion_id=chat_completion_id,
+                            created_time=created_time,
+                            model=model_name,
+                            choice_index=choice_index,
+                            delta={"content": delta},
+                            choice_nulls=_choice_nulls,
+                            logprobs=content_logprobs,
                         )
-                        stream_resp = ChatCompletionStreamResponse(
-                            id=chat_completion_id,
-                            created=created_time,
-                            model=request.model,
-                            choices=[stream_choice],
-                        )
-                        payload = _serialize_sse_chunk(stream_resp, _choice_nulls, logprobs=content_logprobs)
-                        yield f"data: {payload}\n\n"
 
             # Emit a per-choice final chunk with finish_reason (for tool_calls path
             # or when no delta was emitted alongside finish_reason).
             if current_finish_reason is not None:
                 # Flush any buffered reasoning content that was never released
                 # (e.g., max_completion_tokens hit before </think/> was seen).
-                if get_env_start_args().reasoning_parser:
+                if reasoning_parser_name:
                     parser = reasoning_parser_dict.get(choice_index)
                     if parser is not None:
                         flush_reasoning, flush_text = parser.flush()
@@ -873,91 +969,78 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                                 flush_logprobs = (
                                     logprob_buffer.reasoning_logprobs() if logprob_buffer is not None else None
                                 )
-                                flush_choice = ChatCompletionStreamResponseChoice(
-                                    index=choice_index,
-                                    delta=DeltaMessage(reasoning=flush_reasoning),
-                                    finish_reason=None,
-                                )
+                                flush_delta = {"reasoning": flush_reasoning}
                             else:
                                 flush_logprobs = (
                                     logprob_buffer.content_logprobs() if logprob_buffer is not None else None
                                 )
                                 # vLLM compat: emit buffered thinking as content
-                                flush_choice = ChatCompletionStreamResponseChoice(
-                                    index=choice_index,
-                                    delta=DeltaMessage(content=flush_reasoning),
-                                    finish_reason=None,
-                                )
-                            flush_chunk = ChatCompletionStreamResponse(
-                                id=chat_completion_id,
-                                created=created_time,
-                                model=request.model,
-                                choices=[flush_choice],
+                                flush_delta = {"content": flush_reasoning}
+                            yield _build_chat_stream_chunk_dict(
+                                chat_completion_id=chat_completion_id,
+                                created_time=created_time,
+                                model=model_name,
+                                choice_index=choice_index,
+                                delta=flush_delta,
+                                choice_nulls=_choice_nulls,
+                                logprobs=flush_logprobs,
                             )
-                            payload = _serialize_sse_chunk(flush_chunk, _choice_nulls, logprobs=flush_logprobs)
-                            yield f"data: {payload}\n\n"
                         if flush_text:
-                            flush_choice = ChatCompletionStreamResponseChoice(
-                                index=choice_index,
-                                delta=DeltaMessage(content=flush_text),
-                                finish_reason=None,
-                            )
-                            flush_chunk = ChatCompletionStreamResponse(
-                                id=chat_completion_id,
-                                created=created_time,
-                                model=request.model,
-                                choices=[flush_choice],
-                            )
                             flush_logprobs = logprob_buffer.content_logprobs() if logprob_buffer is not None else None
-                            payload = _serialize_sse_chunk(flush_chunk, _choice_nulls, logprobs=flush_logprobs)
-                            yield f"data: {payload}\n\n"
+                            yield _build_chat_stream_chunk_dict(
+                                chat_completion_id=chat_completion_id,
+                                created_time=created_time,
+                                model=model_name,
+                                choice_index=choice_index,
+                                delta={"content": flush_text},
+                                choice_nulls=_choice_nulls,
+                                logprobs=flush_logprobs,
+                            )
                 if has_emitted_tool_calls[sub_req_id] and current_finish_reason == "stop":
                     current_finish_reason = "tool_calls"
-                final_choice = ChatCompletionStreamResponseChoice(
-                    index=choice_index,
-                    delta=DeltaMessage(),
-                    finish_reason=current_finish_reason,
-                )
-                final_chunk = ChatCompletionStreamResponse(
-                    id=chat_completion_id,
-                    created=created_time,
-                    model=request.model,
-                    choices=[final_choice],
-                )
                 final_logprobs = None
                 if logprob_buffer is not None:
                     content_tokens, reasoning_tokens = logprob_buffer.message_logprobs()
                     if content_tokens or reasoning_tokens:
                         final_logprobs = {"content": content_tokens, "reasoning_content": reasoning_tokens}
-                yield f"data: {_serialize_sse_chunk(final_chunk, _final_choice_nulls, logprobs=final_logprobs)}\n\n"
+                yield _build_chat_stream_chunk_dict(
+                    chat_completion_id=chat_completion_id,
+                    created_time=created_time,
+                    model=model_name,
+                    choice_index=choice_index,
+                    delta={},
+                    finish_reason=current_finish_reason,
+                    choice_nulls=_final_choice_nulls,
+                    logprobs=final_logprobs,
+                )
 
-        reasoning_parser = get_env_start_args().reasoning_parser
-        completion_tokens_details = None
-        if reasoning_parser:
+        usage_dict: Dict[str, Any] = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": cached_tokens, "audio_tokens": 0},
+        }
+        if reasoning_parser_name:
             reasoning_tokens = sum(parser.reasoning_tokens for parser in reasoning_parser_dict.values())
-            completion_tokens_details = CompletionTokensDetails(reasoning_tokens=reasoning_tokens)
-        usage = UsageInfo(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-            prompt_tokens_details=PromptTokensDetails(cached_tokens=cached_tokens),
-            completion_tokens_details=completion_tokens_details,
-        )
-        usage_chunk = ChatCompletionStreamResponse(
-            id=chat_completion_id,
-            created=created_time,
-            choices=[],  # Empty choices array as per OpenAI spec
-            model=request.model,
-            usage=usage,
-        )
-        yield f"data: {json.dumps(usage_chunk.model_dump(exclude_none=True), ensure_ascii=False)}\n\n"
-
-        yield "data: [DONE]\n\n".encode("utf-8")
+            usage_dict["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+        yield {
+            "id": chat_completion_id,
+            "object": "chat.completion.chunk",
+            "created": created_time,
+            "model": model_name,
+            "choices": [],
+            "usage": usage_dict,
+        }
 
     background_tasks = BackgroundTasks()
-    return CustomStreamingResponse(
-        _safe_stream_wrapper(stream_results()), media_type="text/event-stream", background=background_tasks
+    structured_stream = _safe_structured_stream_wrapper(stream_chunk_dicts())
+    response = CustomStreamingResponse(
+        _format_structured_chunks_as_sse(structured_stream),
+        media_type="text/event-stream",
+        background=background_tasks,
     )
+    response._structured_chunk_iterator = structured_stream
+    return response
 
 
 async def completions_impl(request: CompletionRequest, raw_request: Request) -> Response:
@@ -1074,6 +1157,7 @@ async def _process_prompts_completion(
         # 深拷贝整个结构体缓冲区，确保每个 prompt 的参数（含嵌套字段）拥有独立内存，
         # 避免仅复制引用或创建共享缓冲区视图时，原地修改仍影响其他请求。
         individual_sampling_params = SamplingParams.from_buffer_copy(sampling_params)
+        individual_sampling_params._skip_output_logprobs_metadata = True
 
         # Convert token array to string for _collect_generation_results
         prompt_str = prompt
@@ -1102,6 +1186,7 @@ async def _handle_streaming_completion(
 ) -> Response:
     from .api_http import g_objs
 
+    sampling_params._skip_output_logprobs_metadata = True
     results_generator = g_objs.httpserver_manager.generate(
         prompt, sampling_params, multimodal_params, request=raw_request
     )
@@ -1112,6 +1197,9 @@ async def _handle_streaming_completion(
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
+        group_request_id = ""
+        model_name = request.model
+        has_logprobs = request.logprobs is not None
 
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id)
@@ -1131,36 +1219,40 @@ async def _handle_streaming_completion(
                     prompt_str = g_objs.httpserver_manager.tokenizer.decode(prompt, skip_special_tokens=False)
                 output_text = prompt_str + output_text
 
-            stream_choice = CompletionStreamChoice(
-                index=choice_index,
-                text=output_text,
-                finish_reason=current_finish_reason,
-                logprobs=None if request.logprobs is None else {},
-            )
-            stream_resp = CompletionStreamResponse(
-                id=group_request_id,
-                created=created_time,
-                model=request.model,
-                choices=[stream_choice],
-            )
-            yield f"data: {json.dumps(stream_resp.model_dump(), ensure_ascii=False)}\n\n"
+            stream_resp_dict = {
+                "id": str(group_request_id),
+                "object": "text_completion",
+                "created": created_time,
+                "model": model_name,
+                "choices": [
+                    {
+                        "text": output_text,
+                        "index": choice_index,
+                        "logprobs": {} if has_logprobs else None,
+                        "finish_reason": current_finish_reason,
+                    }
+                ],
+                "usage": None,
+            }
+            yield b"data: " + _dumps_json_bytes(stream_resp_dict) + b"\n\n"
 
-        usage = UsageInfo(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-            prompt_tokens_details=PromptTokensDetails(cached_tokens=cached_tokens),
-        )
-        usage_chunk = CompletionStreamResponse(
-            id=group_request_id,
-            created=created_time,
-            choices=[],  # Empty choices array as per OpenAI spec
-            model=request.model,
-            usage=usage,
-        )
-        yield f"data: {json.dumps(usage_chunk.model_dump(), ensure_ascii=False)}\n\n"
+        usage_chunk_dict = {
+            "id": str(group_request_id),
+            "object": "text_completion",
+            "created": created_time,
+            "model": model_name,
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+                "prompt_tokens_details": {"cached_tokens": cached_tokens, "audio_tokens": 0},
+                "completion_tokens_details": None,
+            },
+        }
+        yield b"data: " + _dumps_json_bytes(usage_chunk_dict) + b"\n\n"
 
-        yield "data: [DONE]\n\n"
+        yield b"data: [DONE]\n\n"
 
     background_tasks = BackgroundTasks()
     return CustomStreamingResponse(

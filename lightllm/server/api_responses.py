@@ -3,6 +3,17 @@ from __future__ import annotations
 import time
 import uuid
 import ujson as json
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _dumps_json_bytes(obj: Any) -> bytes:
+    if _orjson is not None:
+        return _orjson.dumps(obj)
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 from http import HTTPStatus
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
@@ -370,7 +381,7 @@ async def _openai_sse_to_responses_events(
         nonlocal seq
         seq += 1
         data = {"type": event_type, "sequence_number": seq, **data}
-        return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+        return f"event: {event_type}\ndata: ".encode("utf-8") + _dumps_json_bytes(data) + b"\n\n"
 
     ids = _new_ids()
     response = _response_envelope(body, ids["response"], int(time.time()))
@@ -507,21 +518,26 @@ async def _openai_sse_to_responses_events(
     async for raw_chunk in openai_body_iterator:
         if not raw_chunk:
             continue
-        if isinstance(raw_chunk, (bytes, bytearray)):
-            raw_chunk = raw_chunk.decode("utf-8", errors="replace")
-        for line in raw_chunk.split("\n"):
-            line = line.strip()
-            if not line.startswith("data: "):
-                continue
-            payload = line[len("data: ") :]
-            if payload == "[DONE]":
-                continue
-            try:
-                chunk = json.loads(payload)
-            except Exception:
-                logger.debug("Skipping non-JSON SSE payload: %r", payload)
-                continue
+        if isinstance(raw_chunk, dict):
+            parsed_chunks = (raw_chunk,)
+        else:
+            if isinstance(raw_chunk, (bytes, bytearray)):
+                raw_chunk = raw_chunk.decode("utf-8", errors="replace")
+            parsed_chunks = []
+            for line in raw_chunk.split("\n"):
+                line = line.strip()
+                if not line.startswith("data: "):
+                    continue
+                payload = line[len("data: ") :]
+                if payload == "[DONE]":
+                    continue
+                try:
+                    parsed_chunks.append(json.loads(payload))
+                except Exception:
+                    logger.debug("Skipping non-JSON SSE payload: %r", payload)
+                    continue
 
+        for chunk in parsed_chunks:
             if "error" in chunk and "choices" not in chunk:
                 failed_error = chunk["error"]
                 break
@@ -677,8 +693,9 @@ async def responses_impl(raw_request: Request) -> Response:
     if chat_request.stream:
         if not isinstance(downstream, CustomStreamingResponse):
             return downstream
+        source_iterator = getattr(downstream, "_structured_chunk_iterator", None) or downstream.body_iterator
         return CustomStreamingResponse(
-            _openai_sse_to_responses_events(downstream.body_iterator, body),
+            _openai_sse_to_responses_events(source_iterator, body),
             media_type="text/event-stream",
         )
 

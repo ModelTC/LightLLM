@@ -1,5 +1,6 @@
 import inspect
-from typing import Optional, Tuple, Union, List
+import weakref
+from typing import Dict, Optional, Tuple, Union, List
 
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 from lightllm.server.embed_cache.utils import MULTIMODAL_TOKEN_ID_START
@@ -16,6 +17,40 @@ _FAST_DECODE_HAS_SPACES_BETWEEN_SPECIAL_TOKENS = (
     "spaces_between_special_tokens" in inspect.signature(PreTrainedTokenizerFast._decode).parameters
 )
 _FAST_DECODER_CACHE_ATTR = "_lightllm_fast_rust_decoder_info"
+_SINGLE_TOKEN_CACHE_MAX = 262144
+_SINGLE_TOKEN_DECODE_CACHE: "weakref.WeakKeyDictionary[object, Dict[Tuple[bool, bool], Dict[int, str]]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _decode_single_token_id_cached(
+    tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
+    token_id: int,
+    skip_special_tokens: bool,
+    spaces_between_special_tokens: bool,
+) -> str:
+    mode_key = (bool(skip_special_tokens), bool(spaces_between_special_tokens))
+    try:
+        per_tok = _SINGLE_TOKEN_DECODE_CACHE.get(tokenizer)
+        if per_tok is None:
+            per_tok = {}
+            _SINGLE_TOKEN_DECODE_CACHE[tokenizer] = per_tok
+    except TypeError:
+        return _decode_ids(tokenizer, [token_id], skip_special_tokens, spaces_between_special_tokens)
+
+    cache = per_tok.get(mode_key)
+    if cache is None:
+        cache = {}
+        per_tok[mode_key] = cache
+
+    cached = cache.get(token_id)
+    if cached is not None:
+        return cached
+
+    decoded = _decode_ids(tokenizer, [token_id], skip_special_tokens, spaces_between_special_tokens)
+    if len(cache) < _SINGLE_TOKEN_CACHE_MAX:
+        cache[token_id] = decoded
+    return decoded
 
 
 def _resolve_fast_rust_decoder(tokenizer) -> Optional[Tuple[object, Optional[int], Optional[int]]]:
@@ -131,21 +166,34 @@ def decode_token(
     skip_special_tokens = decode_req.req.sample_params.skip_special_tokens
     spaces_between_special_tokens = decode_req.req.sample_params.add_spaces_between_special_tokens
 
-    prefix_key = (tuple(prefix_tokens), skip_special_tokens, spaces_between_special_tokens)
-    if getattr(decode_req, "_cached_prefix_key", None) == prefix_key:
-        prefix_text = decode_req._cached_prefix_text
+    prefix_len = len(prefix_tokens)
+    if prefix_len == 0:
+        prefix_text = ""
+    elif prefix_len == 1:
+        # Clean tokens advance prefix_offset = old_read_offset so the next prefix is
+        # almost always a single token. Caching single-token decodes is mathematically
+        # bit-exact for every tokenizer and eliminates the redundant 2nd FFI call/token.
+        prefix_text = _decode_single_token_id_cached(
+            tokenizer, prefix_tokens[0], skip_special_tokens, spaces_between_special_tokens
+        )
     else:
-        prefix_text = _decode_ids(tokenizer, prefix_tokens, skip_special_tokens, spaces_between_special_tokens)
-        decode_req._cached_prefix_key = prefix_key
-        decode_req._cached_prefix_text = prefix_text
+        prefix_key = (tuple(prefix_tokens), skip_special_tokens, spaces_between_special_tokens)
+        if getattr(decode_req, "_cached_prefix_key", None) == prefix_key:
+            prefix_text = decode_req._cached_prefix_text
+        else:
+            prefix_text = _decode_ids(tokenizer, prefix_tokens, skip_special_tokens, spaces_between_special_tokens)
+            decode_req._cached_prefix_key = prefix_key
+            decode_req._cached_prefix_text = prefix_text
 
     new_text = _decode_ids(tokenizer, read_tokens, skip_special_tokens, spaces_between_special_tokens)
     if len(new_text) > len(prefix_text) and not new_text.endswith("\ufffd"):
-        new_text = new_text[len(prefix_text) :]
+        emitted_text = new_text[len(prefix_text) :]
         decode_req.prefix_offset = decode_req.read_offset
         decode_req.read_offset = len(decode_req.output_ids) + decode_req.input_len
+        # Multi-token cached prefix is cleared on window advance; clean single-token
+        # advances immediately hit the exact _SINGLE_TOKEN_DECODE_CACHE on the next call.
         decode_req._cached_prefix_key = None
         decode_req._cached_prefix_text = None
-        return new_text
+        return emitted_text
     else:
         return ""

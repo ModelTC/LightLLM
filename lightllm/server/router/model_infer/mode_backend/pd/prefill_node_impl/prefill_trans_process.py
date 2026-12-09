@@ -1,3 +1,4 @@
+import os
 import torch
 import time
 import inspect
@@ -6,7 +7,7 @@ import setproctitle
 import torch.multiprocessing as mp
 import queue
 import pickle
-from typing import List, Dict, Union
+from typing import List, Dict, Optional, Union
 from lightllm.utils.log_utils import init_logger
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.server.router.model_infer.shared_att_resources_utils import load_att_resources
@@ -15,12 +16,44 @@ from lightllm.server.pd_io_struct import PDAbortReq, PDChunckedTransTask
 from lightllm.utils.graceful_utils import graceful_registry
 from lightllm.server.core.objs import StartArgs
 from ..kv_transporter import create_kv_transporter
+from ..nixl_kv_transporter import configure_nixl_pix_hca
+from lightllm.utils.gc_utils import configure_process_gc
 from lightllm.utils.error_utils import log_exception
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.process_check import install_fatal_thread_excepthook, start_parent_check_thread
 
 
 logger = init_logger(__name__)
+
+
+class _SharedXferHandle:
+    """Ref-counted wrapper for a batched NIXL RDMA handle shared by multiple page tasks."""
+
+    __slots__ = ("raw_handle", "_lock", "_remaining", "_released", "_deferred_pages")
+
+    def __init__(self, raw_handle, refcount: int) -> None:
+        self.raw_handle = raw_handle
+        self._lock = threading.Lock()
+        self._remaining = int(refcount)
+        self._released = False
+        self._deferred_pages: List[int] = []
+
+    def release_once_when_last(self, release_fn, deferred_page_index: Optional[int] = None) -> List[int]:
+        should_release = False
+        pages_to_recycle: List[int] = []
+        with self._lock:
+            if deferred_page_index is not None:
+                self._deferred_pages.append(deferred_page_index)
+            if self._remaining > 0:
+                self._remaining -= 1
+            if self._remaining == 0 and not self._released:
+                self._released = True
+                should_release = True
+                pages_to_recycle = self._deferred_pages
+                self._deferred_pages = []
+        if should_release:
+            release_fn(self.raw_handle)
+        return pages_to_recycle
 
 
 def start_prefill_trans_process(
@@ -55,12 +88,15 @@ def _init_env(
     setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::prefill_trans:Device{device_id}")
 
     try:
+        node_world_size = args.tp // args.nnodes
+        from lightllm.server.router.model_infer.model_rpc import pin_process_to_numa_socket
+
+        pin_process_to_numa_socket(local_index=device_id, node_world_size=node_world_size, role="trans")
         torch.cuda.set_device(device_id)
         graceful_registry(inspect.currentframe().f_code.co_name)
         task_out_queue.put("proc_start")
 
         # 从共享内存读取所有 rank 的 attention 资源
-        node_world_size = args.tp // args.nnodes
         resource_managers: List[AttentionStateManager] = [
             load_att_resources(rank, kind="pd")[0] for rank in range(node_world_size)
         ]
@@ -114,6 +150,7 @@ class _PrefillTransModule:
             payload_bytes = pd_operator.get_pd_page_kind_payload_bytes(kind)
             if payload_bytes > 0:
                 pd_page_kind_payload_bytes[kind] = payload_bytes
+        configure_nixl_pix_hca(device_id)
         self.transporter = create_kv_transporter(
             args=self.args,
             node_id=self.args.pd_node_id,
@@ -121,6 +158,8 @@ class _PrefillTransModule:
             kv_move_buffer=kv_move_buffer,
             pd_page_kind_payload_bytes=pd_page_kind_payload_bytes,
         )
+        self._write_batch_max = max(1, int(os.getenv("LIGHTLLM_NIXL_WRITE_BATCH_MAX", "16")))
+        self._poll_active_sleep_sec = max(0.0, float(os.getenv("LIGHTLLM_PD_TRANS_POLL_INTERVAL_SEC", "0.0002")))
         self.waiting_dict_lock = threading.Lock()
         self.waiting_dict: Dict[str, PDChunckedTransTask] = {}
 
@@ -136,6 +175,7 @@ class _PrefillTransModule:
 
         # warmup 预先执行一次 kv 写入 page buffer，避免第一次拷贝时出现卡顿。
         self._warmup()
+        configure_process_gc(process_label="prefill_trans", rank=device_id)
 
         for func in [
             self.recv_task_loop,
@@ -318,7 +358,7 @@ class _PrefillTransModule:
             self._check_tasks_time_out()
 
             if not notifies_dict:
-                time.sleep(0.001)
+                time.sleep(self._poll_active_sleep_sec if self.waiting_dict else 0.001)
         return
 
     def _check_tasks_time_out(self):
@@ -333,59 +373,132 @@ class _PrefillTransModule:
             self.failed_queue.put(trans_task)
         return
 
+    def _release_task_xfer_handle(
+        self,
+        trans_task: PDChunckedTransTask,
+        defer_page_recycle: bool = False,
+    ) -> List[int]:
+        handle = trans_task.xfer_handle
+        if handle is None:
+            if defer_page_recycle and trans_task.src_page_index is not None:
+                return [trans_task.src_page_index]
+            return []
+        trans_task.xfer_handle = None
+        if isinstance(handle, _SharedXferHandle):
+            deferred = trans_task.src_page_index if defer_page_recycle else None
+            return handle.release_once_when_last(self.transporter.release_xfer_handle, deferred_page_index=deferred)
+        self.transporter.release_xfer_handle(handle)
+        if defer_page_recycle and trans_task.src_page_index is not None:
+            return [trans_task.src_page_index]
+        return []
+
+    def _submit_write_group(self, group: List[PDChunckedTransTask]) -> None:
+        use_batch = len(group) > 1 and hasattr(self.transporter, "write_blocks_paged_batch")
+        try:
+            if use_batch:
+                raw_handle = self.transporter.write_blocks_paged_batch(group)
+                shared_handle = _SharedXferHandle(raw_handle, refcount=len(group))
+                now = time.time()
+                with self.waiting_dict_lock:
+                    for task in group:
+                        task.xfer_handle = shared_handle
+                        task.start_trans_time = now
+                        self.waiting_dict[task.get_key()] = task
+                if self.args.pd_detail_log:
+                    logger.debug(
+                        f"start batched WRITE ({len(group)} pages) to decode={group[0].decode_agent_name} "
+                        f"kind={group[0].page_kind}"
+                    )
+            else:
+                for trans_task in group:
+                    xfer_handle = self.transporter.write_blocks_paged(trans_task=trans_task)
+                    trans_task.xfer_handle = xfer_handle
+                    trans_task.start_trans_time = time.time()
+                    with self.waiting_dict_lock:
+                        self.waiting_dict[trans_task.get_key()] = trans_task
+                    if self.args.pd_detail_log:
+                        logger.debug(f"start WRITE to decode node: {trans_task.to_str()}")
+        except BaseException as e:
+            logger.error(f"write_blocks_paged failed for {len(group)} task(s): {group[0].to_str()}")
+            logger.exception(str(e))
+            self.transporter.remove_remote_agent(peer_name=group[0].decode_agent_name)
+            for trans_task in group:
+                if trans_task.xfer_handle is None:
+                    trans_task.error_info = f"write_blocks_paged failed: {str(e)}"
+                    self.failed_queue.put(trans_task)
+
     @log_exception
     def write_peer_kv_loop(self):
         torch.cuda.set_device(self.device_id)
+        max_batch = getattr(self, "_write_batch_max", 16)
         while True:
-            trans_task = self.write_peer_kv_queue.get()
-            trans_task: PDChunckedTransTask = trans_task
+            first_task: PDChunckedTransTask = self.write_peer_kv_queue.get()
+            drained: List[PDChunckedTransTask] = [first_task]
+            while len(drained) < max_batch:
+                try:
+                    drained.append(self.write_peer_kv_queue.get_nowait())
+                except queue.Empty:
+                    break
 
-            try:
-                xfer_handle = self.transporter.write_blocks_paged(trans_task=trans_task)
-                trans_task.xfer_handle = xfer_handle
-                trans_task.start_trans_time = time.time()
-                with self.waiting_dict_lock:
-                    self.waiting_dict[trans_task.get_key()] = trans_task
-                if self.args.pd_detail_log:
-                    logger.debug(f"start WRITE to decode node: {trans_task.to_str()}")
-                continue
-            except BaseException as e:
-                logger.error(f"write_blocks_paged failed: {trans_task.to_str()}")
-                logger.exception(str(e))
-                self.transporter.remove_remote_agent(peer_name=trans_task.decode_agent_name)
-                trans_task.error_info = f"write_blocks_paged failed: {str(e)}"
-                self.failed_queue.put(trans_task)
-                continue
+            # Group ready pages by (decode_agent_name, page_kind) preserving FIFO arrival order.
+            groups: Dict[tuple, List[PDChunckedTransTask]] = {}
+            for task in drained:
+                gkey = (task.decode_agent_name, task.page_kind)
+                if gkey not in groups:
+                    groups[gkey] = [task]
+                else:
+                    groups[gkey].append(task)
+
+            for group in groups.values():
+                self._submit_write_group(group)
         return
 
     @log_exception
     def update_task_status_loop(
         self,
     ):
+        poll_sleep = getattr(self, "_poll_active_sleep_sec", 0.0002)
         while True:
             if len(self.waiting_dict) == 0:
                 time.sleep(0.001)
                 continue
 
             self._update_task_status_once()
-            time.sleep(0.001)
+            time.sleep(poll_sleep if poll_sleep > 0 else 0.0002)
 
     def _update_task_status_once(self):
+        checked_handles: Dict[int, tuple] = {}
         with self.waiting_dict_lock:
             tasks = list(self.waiting_dict.values())
             for trans_task in tasks:
                 if trans_task.xfer_handle is None:
                     continue
 
+                is_shared = isinstance(trans_task.xfer_handle, _SharedXferHandle)
+                raw_handle = trans_task.xfer_handle.raw_handle if is_shared else trans_task.xfer_handle
+                handle_key = id(trans_task.xfer_handle) if is_shared else id(raw_handle)
+
                 # A native NIXL error must fail this task without terminating the
                 # status thread and stranding every transfer queued behind it.
-                try:
-                    ret = self.transporter.check_task_status(trans_task=trans_task)
-                except BaseException as e:
+                if handle_key in checked_handles:
+                    ret, exc = checked_handles[handle_key]
+                else:
+                    try:
+                        if is_shared and hasattr(self.transporter, "check_handle_status"):
+                            ret = self.transporter.check_handle_status(raw_handle, task_desc=trans_task.to_str())
+                        else:
+                            ret = self.transporter.check_task_status(trans_task=trans_task)
+                        exc = None
+                    except BaseException as e:
+                        ret = None
+                        exc = e
+                    checked_handles[handle_key] = (ret, exc)
+
+                if exc is not None:
                     failed_task = self.waiting_dict.pop(trans_task.get_key(), None)
                     if failed_task is not None:
                         logger.exception(f"check transfer status failed: {failed_task.to_str()}")
-                        failed_task.error_info = f"check transfer status failed: {str(e)}"
+                        failed_task.error_info = f"check transfer status failed: {str(exc)}"
                         self.failed_queue.put(failed_task)
                     continue
 
@@ -393,13 +506,13 @@ class _PrefillTransModule:
                     completed_task = self.waiting_dict.pop(trans_task.get_key(), None)
                     if completed_task is None:
                         continue
-                    if self.transporter.capture_telemetry:
+                    if getattr(self.transporter, "capture_telemetry", False):
                         try:
-                            telem = self.transporter.nixl_agent.get_xfer_telemetry(completed_task.xfer_handle)
+                            telem = self.transporter.nixl_agent.get_xfer_telemetry(raw_handle)
                             total_us = telem.xferDuration
                             post_us = telem.postDuration
                             backend_us = telem.xferDuration - telem.postDuration
-                            nixl_backend = self.transporter.nixl_agent.query_xfer_backend(completed_task.xfer_handle)
+                            nixl_backend = self.transporter.nixl_agent.query_xfer_backend(raw_handle)
                             if self.args.pd_detail_log:
                                 logger.debug(
                                     f"write trans task request_id={completed_task.request_id} "
@@ -435,10 +548,24 @@ class _PrefillTransModule:
                         failed_task.error_info = "xfer error"
                         self.failed_queue.put(failed_task)
                 elif trans_task.time_out():
-                    failed_task = self.waiting_dict.pop(trans_task.get_key(), None)
-                    if failed_task is not None:
-                        failed_task.error_info = "time out in update_task_status_loop"
-                        self.failed_queue.put(failed_task)
+                    if is_shared:
+                        # Fail all tasks sharing this timed-out RDMA handle together so
+                        # the native handle is cancelled/released before any source page
+                        # in the batch can be returned to page_index_queue.
+                        shared_obj = trans_task.xfer_handle
+                        batch_keys = [
+                            k for k, t in list(self.waiting_dict.items()) if t.xfer_handle is shared_obj
+                        ]
+                        for bkey in batch_keys:
+                            failed_task = self.waiting_dict.pop(bkey, None)
+                            if failed_task is not None:
+                                failed_task.error_info = "time out in update_task_status_loop"
+                                self.failed_queue.put(failed_task)
+                    else:
+                        failed_task = self.waiting_dict.pop(trans_task.get_key(), None)
+                        if failed_task is not None:
+                            failed_task.error_info = "time out in update_task_status_loop"
+                            self.failed_queue.put(failed_task)
 
     @log_exception
     def success_loop(self):
@@ -448,8 +575,7 @@ class _PrefillTransModule:
             # 写回后，回收页面
             if trans_task.src_page_index is not None:
                 self.page_index_queue.put(trans_task.src_page_index)
-            if trans_task.xfer_handle is not None:
-                self.transporter.release_xfer_handle(trans_task.xfer_handle)
+            self._release_task_xfer_handle(trans_task)
 
             ret = trans_task.createRetObj()
             ret.first_gen_token_id = None
@@ -468,11 +594,11 @@ class _PrefillTransModule:
         while True:
             trans_task: PDChunckedTransTask = self.failed_queue.get()
 
-            # 回收页面
-            if trans_task.src_page_index is not None:
-                self.page_index_queue.put(trans_task.src_page_index)
-            if trans_task.xfer_handle is not None:
-                self.transporter.release_xfer_handle(trans_task.xfer_handle)
+            # Defer source page recycling until the native transfer handle is released
+            # (for batched handles, after the last task in the batch finishes) so no page
+            # can be reused while an RDMA write handle is still alive.
+            for page_idx in self._release_task_xfer_handle(trans_task, defer_page_recycle=True):
+                self.page_index_queue.put(page_idx)
 
             ret = trans_task.createRetObj()
             self.task_out_queue.put(ret)

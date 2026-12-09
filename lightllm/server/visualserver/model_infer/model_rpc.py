@@ -158,6 +158,9 @@ class VisualModelRpcServer(rpyc.Service):
             raise e
 
         set_random_seed(2147483647)
+        from lightllm.utils.gc_utils import configure_process_gc
+
+        configure_process_gc(process_label="visual_model_infer", rank=self.device_id)
         return
 
     def _hold_vision_peak_vram(self):
