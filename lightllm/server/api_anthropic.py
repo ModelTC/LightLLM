@@ -37,7 +37,7 @@ def _dumps_json_bytes(obj: Any) -> bytes:
 from collections import OrderedDict
 from http import HTTPStatus
 from threading import Lock
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
@@ -858,6 +858,33 @@ def _prepend_thinking_block(result: Dict[str, Any], reasoning_text: str) -> None
     )
 
 
+def _extract_anthropic_usage_counts(usage: Any) -> Tuple[int, int, int]:
+    """Translate an OpenAI usage dict to Anthropic ``(input_tokens, output_tokens, cache_read_input_tokens)``.
+
+    Anthropic's Messages API defines ``input_tokens`` as non-cached input tokens so that
+    ``input_tokens + cache_read_input_tokens + cache_creation_input_tokens == prompt_tokens``.
+    """
+    if not isinstance(usage, dict):
+        return 0, 0, 0
+    try:
+        prompt_tokens = max(0, int(usage.get("prompt_tokens") or 0))
+    except (TypeError, ValueError):
+        prompt_tokens = 0
+    try:
+        output_tokens = max(0, int(usage.get("completion_tokens") or 0))
+    except (TypeError, ValueError):
+        output_tokens = 0
+    details = usage.get("prompt_tokens_details")
+    raw_cached = details.get("cached_tokens", 0) if isinstance(details, dict) else 0
+    try:
+        cached_tokens = max(0, int(raw_cached or 0))
+    except (TypeError, ValueError):
+        cached_tokens = 0
+    if cached_tokens > prompt_tokens:
+        cached_tokens = prompt_tokens
+    return prompt_tokens - cached_tokens, output_tokens, cached_tokens
+
+
 def _chat_response_to_anthropic(
     chat_response: Any,
     tool_name_mapping: Dict[str, str],
@@ -899,12 +926,16 @@ def _chat_response_to_anthropic(
     else:
         result = dict(anthropic_obj)
 
-    result = _normalize_anthropic_response(result, requested_model)
+    result = _normalize_anthropic_response(result, requested_model, openai_usage=openai_dict.get("usage"))
     _prepend_thinking_block(result, reasoning_text)
     return result
 
 
-def _normalize_anthropic_response(result: Dict[str, Any], requested_model: str) -> Dict[str, Any]:
+def _normalize_anthropic_response(
+    result: Dict[str, Any],
+    requested_model: str,
+    openai_usage: Any = None,
+) -> Dict[str, Any]:
     """Cosmetic clean-ups applied to every non-streaming Anthropic response:
 
     - echo the client-supplied model name (LiteLLM sometimes emits the
@@ -940,6 +971,17 @@ def _normalize_anthropic_response(result: Dict[str, Any], requested_model: str) 
         cleaned_content.append(block)
     result["content"] = cleaned_content
 
+    if isinstance(openai_usage, dict) and openai_usage:
+        input_tokens, output_tokens, cached_tokens = _extract_anthropic_usage_counts(openai_usage)
+        usage_out = result.get("usage")
+        if not isinstance(usage_out, dict):
+            usage_out = {}
+            result["usage"] = usage_out
+        usage_out["input_tokens"] = input_tokens
+        usage_out.setdefault("output_tokens", output_tokens)
+        usage_out.setdefault("cache_creation_input_tokens", 0)
+        usage_out["cache_read_input_tokens"] = cached_tokens
+
     return result
 
 
@@ -967,7 +1009,7 @@ def _fallback_openai_to_anthropic(openai_dict: Dict[str, Any], requested_model: 
         )
     if text:
         content.append({"type": "text", "text": text})
-    usage = openai_dict.get("usage") or {}
+    input_tokens, output_tokens, cached_tokens = _extract_anthropic_usage_counts(openai_dict.get("usage"))
     finish_reason = choice.get("finish_reason")
     return {
         "id": f"msg_{uuid.uuid4().hex[:24]}",
@@ -978,10 +1020,10 @@ def _fallback_openai_to_anthropic(openai_dict: Dict[str, Any], requested_model: 
         "stop_reason": _FINISH_REASON_TO_STOP_REASON.get(finish_reason, "end_turn"),
         "stop_sequence": None,
         "usage": {
-            "input_tokens": int(usage.get("prompt_tokens", 0)),
-            "output_tokens": int(usage.get("completion_tokens", 0)),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
             "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 0,
+            "cache_read_input_tokens": cached_tokens,
         },
     }
 
@@ -1036,6 +1078,7 @@ async def _openai_sse_to_anthropic_events(
     openai_body_iterator,
     requested_model: str,
     message_id: str,
+    initial_prompt_usage: Optional[Dict[str, Any]] = None,
 ):
     """Async generator: consume OpenAI-format SSE bytes and yield
     Anthropic-format SSE event bytes.
@@ -1064,6 +1107,8 @@ async def _openai_sse_to_anthropic_events(
     final_stop_reason = "end_turn"
     final_output_tokens = 0
     final_input_tokens = 0
+    final_cached_tokens = 0
+    saw_usage_chunk = False
 
     _OPENAI_TO_ANTHROPIC_STOP = {
         "stop": "end_turn",
@@ -1115,9 +1160,13 @@ async def _openai_sse_to_anthropic_events(
             # estimate it per delta because that would diverge from the
             # tokenizer-accurate count on any upstream change.
             usage = chunk.get("usage")
-            if usage:
-                final_input_tokens = int(usage.get("prompt_tokens", 0))
-                final_output_tokens = int(usage.get("completion_tokens", final_output_tokens))
+            if isinstance(usage, dict) and usage:
+                inp_tokens, out_tokens, cached_tokens = _extract_anthropic_usage_counts(usage)
+                final_input_tokens = inp_tokens
+                final_cached_tokens = cached_tokens
+                if usage.get("completion_tokens") is not None:
+                    final_output_tokens = out_tokens
+                saw_usage_chunk = True
 
             choices = chunk.get("choices") or []
             if not choices:
@@ -1126,15 +1175,23 @@ async def _openai_sse_to_anthropic_events(
             delta = choice.get("delta") or {}
             finish_reason = choice.get("finish_reason")
 
-            # Emit message_start the first time we see any content.
-            # NOTE: The upstream usage chunk arrives AFTER all content chunks, so
-            # final_input_tokens is still 0 here. message_start.message.usage.input_tokens
-            # will always be 0 on this path — Anthropic clients that care about prompt
-            # token counts should read message_delta.usage instead. Fixing this would
-            # require buffering until the usage chunk arrives, trading streaming
-            # latency for accurate prompt-token reporting at message_start time.
+            # Emit message_start the first time we see any content. When backed by
+            # chat_completions_impl's structured stream, initial_prompt_usage is
+            # already populated from the first token's metadata (prompt_tokens and
+            # prompt_cache_len) without buffering any extra chunks.
             if not message_started:
                 message_started = True
+                if not saw_usage_chunk and isinstance(initial_prompt_usage, dict):
+                    init_inp, _, init_cached = _extract_anthropic_usage_counts(
+                        {
+                            "prompt_tokens": initial_prompt_usage.get("prompt_tokens", 0),
+                            "prompt_tokens_details": {
+                                "cached_tokens": initial_prompt_usage.get("cached_tokens", 0),
+                            },
+                        }
+                    )
+                    final_input_tokens = init_inp
+                    final_cached_tokens = init_cached
                 yield _sse_event(
                     "message_start",
                     {
@@ -1151,7 +1208,7 @@ async def _openai_sse_to_anthropic_events(
                                 "input_tokens": final_input_tokens,
                                 "output_tokens": 0,
                                 "cache_creation_input_tokens": 0,
-                                "cache_read_input_tokens": 0,
+                                "cache_read_input_tokens": final_cached_tokens,
                             },
                         },
                     },
@@ -1317,14 +1374,19 @@ async def _openai_sse_to_anthropic_events(
         for event in _content_block_close_events(current_open):
             yield event
 
-    # message_delta carries the final stop_reason and cumulative output_tokens.
+    # message_delta carries the final stop_reason and cumulative usage.
     if message_started:
         yield _sse_event(
             "message_delta",
             {
                 "type": "message_delta",
                 "delta": {"stop_reason": final_stop_reason, "stop_sequence": None},
-                "usage": {"input_tokens": final_input_tokens, "output_tokens": final_output_tokens},
+                "usage": {
+                    "input_tokens": final_input_tokens,
+                    "output_tokens": final_output_tokens,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": final_cached_tokens,
+                },
             },
         )
         yield _sse_event("message_stop", {"type": "message_stop"})
@@ -1427,7 +1489,10 @@ async def anthropic_messages_impl(raw_request: Request) -> Response:
         message_id = f"msg_{uuid.uuid4().hex[:24]}"
         source_iterator = getattr(downstream, "_structured_chunk_iterator", None) or downstream.body_iterator
         anthropic_stream = _openai_sse_to_anthropic_events(
-            source_iterator, requested_model=requested_model, message_id=message_id
+            source_iterator,
+            requested_model=requested_model,
+            message_id=message_id,
+            initial_prompt_usage=getattr(downstream, "_stream_prompt_usage", None),
         )
         return CustomStreamingResponse(anthropic_stream, media_type="text/event-stream")
 

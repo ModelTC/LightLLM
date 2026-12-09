@@ -579,11 +579,11 @@ class InferenceContext:
                     break
 
                 if getattr(req, "skip_radix_cache", False):
-                    req._init_without_prefix_cache()
+                    req._init_without_prefix_cache(record_prompt_cache_len=False)
                 elif g_infer_context.is_hybrid_att_model:
-                    req._hybrid_match_radix_cache()
+                    req._hybrid_match_radix_cache(record_prompt_cache_len=False)
                 else:
-                    req._match_radix_cache()
+                    req._match_radix_cache(record_prompt_cache_len=False)
 
                 assert req.paused is True
                 req.paused = False
@@ -883,7 +883,7 @@ class InferReq:
             self.output_constraint = ConstraintState(matcher=None, in_reasoning=False, error=str(exc))
         return True
 
-    def _init_without_prefix_cache(self):
+    def _init_without_prefix_cache(self, record_prompt_cache_len: bool = True):
         """Initialize request KV/state invariants for full-prefix receive without radix matching."""
         self.cur_kv_len = 0
         self.hold_kv_len = 0
@@ -893,13 +893,14 @@ class InferReq:
             or self.dp_rank_in_node == getattr(g_infer_context.backend, "dp_rank_in_node", self.dp_rank_in_node)
         )
         if is_local_dp_owner:
-            self.shm_req.prompt_cache_len = 0
+            if record_prompt_cache_len:
+                self.shm_req.prompt_cache_len = 0
             self.shm_req.shm_cur_kv_len = 0
         if g_infer_context.is_hybrid_att_model:
             g_infer_context.att_state_manager.reset_bounded_att_state([self.req_idx])
         return
 
-    def _match_radix_cache(self):
+    def _match_radix_cache(self, record_prompt_cache_len: bool = True):
         assert (
             g_infer_context.is_hybrid_att_model is False
         ), "current _match_radix_cache does not support hybrid attention models, to do..."
@@ -923,7 +924,7 @@ class InferReq:
                 self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
                 self.hold_kv_len = self.cur_kv_len
                 assert self.hold_kv_len % self.args.page_size == 0
-                if is_local_dp_owner:
+                if is_local_dp_owner and record_prompt_cache_len:
                     self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
 
         if is_local_dp_owner:
@@ -940,7 +941,7 @@ class InferReq:
             page_slot_ids=[slot],
         )
 
-    def _hybrid_match_radix_cache(self):
+    def _hybrid_match_radix_cache(self, record_prompt_cache_len: bool = True):
         assert (
             g_infer_context.is_hybrid_att_model is True
         ), "current _hybrid_match_radix_cache only supports hybrid attention models, to do..."
@@ -975,7 +976,7 @@ class InferReq:
                     self.token_index.reset()
                     self.token_index.append_token_indexes(value_tensor[:ready_cache_len])
                     self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                    if is_local_dp_owner:
+                    if is_local_dp_owner and record_prompt_cache_len:
                         self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                     assert self.tail_small_page_buffer_id is None
                     # 恢复 hybrid checkpoint
@@ -989,7 +990,7 @@ class InferReq:
                         self.token_index.reset()
                         self.token_index.append_token_indexes(value_tensor[:ready_cache_len])
                         self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                        if is_local_dp_owner:
+                        if is_local_dp_owner and record_prompt_cache_len:
                             self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                         assert self.tail_small_page_buffer_id is None
                         # 恢复 hybrid checkpoint
@@ -1026,7 +1027,7 @@ class InferReq:
                             big_page_shared_node = radix_cache.deref_to_first_big_page_node(node=share_node)
                             self.shared_kv_node = big_page_shared_node
                             self.cur_kv_len = int(shared_kv_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                            if is_local_dp_owner:
+                            if is_local_dp_owner and record_prompt_cache_len:
                                 self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                         else:
                             # 没有充足的token 容量时， 直接找到最接近的大页，进行大页恢复
@@ -1041,7 +1042,7 @@ class InferReq:
                                 self.token_index.reset()
                                 self.token_index.append_token_indexes(value_tensor[0:ready_cache_len])
                                 self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                                if is_local_dp_owner:
+                                if is_local_dp_owner and record_prompt_cache_len:
                                     self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                                 assert self.tail_small_page_buffer_id is None
                                 # 恢复 hybrid checkpoint

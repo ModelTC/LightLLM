@@ -14,17 +14,22 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from lightllm.server.router.batch import Batch, Req
 from lightllm.server.router.req_queue.base_queue import BaseQueue
 
 from .base import DpBalancer
 from .cache_aware import (
+    CACHE_AWARE_MIN_MATCHED_TOKENS_ENV,
     DP_CACHE_AWARE_CACHE_THRESHOLD_ENV,
+    DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV,
     DP_CACHE_AWARE_REL_THRESHOLD_ENV,
     DpCacheAwareBalancer,
     DpCacheAwareConfig,
+    _effective_balance_rel_threshold,
+    _min_qualifying_tokens,
+    _read_nonneg_int_env,
     _read_pos_float_env,
     _read_unit_float_env,
 )
@@ -162,6 +167,10 @@ class DpTieredCacheAwareConfig(DpCacheAwareConfig):
         return cls(
             cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, defaults.cache_threshold),
             balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, defaults.balance_rel_threshold),
+            min_matched_tokens=_read_nonneg_int_env(
+                (DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV, CACHE_AWARE_MIN_MATCHED_TOKENS_ENV),
+                defaults.min_matched_tokens,
+            ),
             next_step_chunk_budget=next_step_chunk_budget,
             allow_idle_short_lane_borrow=_read_bool_env(
                 "LIGHTLLM_DP_TIERED_IDLE_SHORT_BORROW", defaults.allow_idle_short_lane_borrow
@@ -278,16 +287,22 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                     first_req.shm_prompt_ids.detach_shm()
                     del first_req.shm_prompt_ids
 
-            cache_dp_index: Optional[int] = None
-            matched_token_count = 0
-            match_rate = 0.0
-            if not first_req.sample_params.disable_prompt_cache:
-                matched_dp_index, matched_token_count = self.prefix_cache.match(prefix_hashes)
-                match_rate = matched_token_count / prompt_tokens if prompt_tokens else 0.0
-                if match_rate > cfg.cache_threshold and matched_dp_index in dp_indexes:
-                    cache_dp_index = matched_dp_index
+            allowed_dp_mask = 0
+            for dp in dp_indexes:
+                allowed_dp_mask |= 1 << dp
 
-            eff_cache_load = max(1, int(round(group_load * max(cfg.cache_min_load_floor, 1.0 - match_rate))))
+            dp_to_matched_tokens: Dict[int, int] = {}
+            if not first_req.sample_params.disable_prompt_cache and prompt_tokens > 0:
+                min_tok = _min_qualifying_tokens(prompt_tokens, cfg.cache_threshold, cfg.min_matched_tokens)
+                raw_matches = self.prefix_cache.match_all_owners(
+                    prefix_hashes, allowed_dp_mask=allowed_dp_mask, min_token_count=min_tok
+                )
+                for dp, tok in raw_matches.items():
+                    rate = tok / prompt_tokens
+                    if rate > cfg.cache_threshold or (cfg.min_matched_tokens > 0 and tok >= cfg.min_matched_tokens):
+                        dp_to_matched_tokens[dp] = tok
+
+            has_cache_hit = bool(dp_to_matched_tokens)
 
             non_reserved_saturated = all(
                 next_step_runnable_per_dp[dp] >= chunk_budget
@@ -296,7 +311,7 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
             )
             can_borrow_idle_short_lane = (
                 cfg.allow_idle_short_lane_borrow
-                and cache_dp_index is None
+                and not has_cache_hit
                 and pending_short_groups == 0
                 and non_reserved_saturated
             )
@@ -304,8 +319,18 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
             best_score: Optional[Tuple[int, float, int]] = None
             tied_dps: List[int] = []
             for dp in dp_indexes:
-                is_cache_hit = cache_dp_index is not None and dp == cache_dp_index
-                work = float(eff_cache_load if is_cache_hit else group_load)
+                dp_matched = dp_to_matched_tokens.get(dp, 0)
+                is_cache_hit = dp_matched > 0
+                if is_cache_hit:
+                    dp_match_rate = dp_matched / prompt_tokens
+                    dp_eff_load = max(1, int(round(group_load * max(cfg.cache_min_load_floor, 1.0 - dp_match_rate))))
+                    work = float(dp_eff_load)
+                    dp_eff_rel = _effective_balance_rel_threshold(
+                        dp_match_rate, cfg.cache_threshold, cfg.balance_rel_threshold
+                    )
+                else:
+                    work = float(group_load)
+                    dp_eff_rel = 1.0
                 projected = float(total_load_per_dp[dp]) + work
                 # Allow clean Rank-0 borrow whenever Rank 0 is under-filled on the next chunk step
                 # and holds no long request yet, so Rank 0 does not idle when non-reserved ranks
@@ -334,11 +359,11 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                         projected = projected * cfg.short_lane_protect_mult + cfg.short_lane_protect_bias_tokens
 
                 if is_cache_hit:
-                    projected /= max(1.0, cfg.balance_rel_threshold)
+                    projected /= max(1.0, dp_eff_rel)
 
                 # For cold arrivals only, prefer filling under-filled/idle ranks on the next
                 # 8192-token DP step (respecting short-lane protection unless idle-borrow applies).
-                if cache_dp_index is None:
+                if not has_cache_hit:
                     if (
                         prompt_tokens > cfg.sla_short_max_tokens
                         and dp in self.short_reserved_ranks
@@ -359,8 +384,10 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                     tied_dps.append(dp)
 
             selected_dp_index = random.choice(tied_dps)
-            selected_is_cache = selected_dp_index == cache_dp_index
-            eff_factor = max(cfg.cache_min_load_floor, 1.0 - match_rate) if selected_is_cache else 1.0
+            selected_matched = dp_to_matched_tokens.get(selected_dp_index, 0)
+            selected_is_cache = selected_matched > 0
+            selected_match_rate = selected_matched / prompt_tokens if (selected_is_cache and prompt_tokens) else 0.0
+            eff_factor = max(cfg.cache_min_load_floor, 1.0 - selected_match_rate) if selected_is_cache else 1.0
             for req in req_group:
                 req.sample_params.suggested_dp_index = selected_dp_index
                 req._dp_cache_aware_est_uncached = (
@@ -368,7 +395,7 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
                 )
             self.inner_queues[selected_dp_index].extend(req_group)
 
-            assigned_load = eff_cache_load if selected_is_cache else group_load
+            assigned_load = max(1, int(round(group_load * eff_factor))) if selected_is_cache else group_load
             total_load_per_dp[selected_dp_index] += assigned_load
             next_step_runnable_per_dp[selected_dp_index] = min(
                 chunk_budget, next_step_runnable_per_dp[selected_dp_index] + assigned_load
@@ -378,9 +405,6 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
             if assigned_load > cfg.long_req_token_threshold:
                 long_reqs_per_dp[selected_dp_index] += 1
 
-            insert_start_index = 0
-            if cache_dp_index == selected_dp_index:
-                insert_start_index = (matched_token_count + cfg.block_size - 1) // cfg.block_size
-            self.prefix_cache.insert(prefix_hashes, selected_dp_index, start_index=insert_start_index)
+            self.prefix_cache.insert(prefix_hashes, selected_dp_index)
 
         reqs_waiting_for_dp_index.clear()

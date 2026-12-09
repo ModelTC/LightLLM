@@ -607,6 +607,8 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
             from .httpserver.req_id_generator_server import convert_sub_id_to_group_id
 
             group_request_id = convert_sub_id_to_group_id(sub_req_id)
+            if sub_req_id not in prompt_cache_len_dict:
+                prompt_cache_len_dict[sub_req_id] = metadata.get("prompt_cache_len", 0)
             count_output_tokens_dict[sub_req_id] += 1
             final_output_dict[sub_req_id].append(request_output)
             if logprob_buffers is not None:
@@ -626,7 +628,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
             if finish_status.is_finished():
                 finish_reason_dict[sub_req_id] = finish_status.get_finish_reason()
                 prompt_tokens_dict[sub_req_id] = metadata["prompt_tokens"]
-                prompt_cache_len_dict[sub_req_id] = metadata.get("prompt_cache_len", 0)
+                prompt_cache_len_dict.setdefault(sub_req_id, metadata.get("prompt_cache_len", 0))
         choices = []
         sub_ids = list(final_output_dict.keys())[: request.n]
         prompt_tokens = prompt_tokens_dict[sub_ids[0]]
@@ -740,6 +742,8 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
 
     # Streaming case: emit structured chunk dicts directly so Responses/Anthropic
     # consumers avoid double JSON encode+decode, and OpenAI SSE encodes once via orjson.
+    stream_prompt_usage: Dict[str, int] = {"prompt_tokens": 0, "cached_tokens": 0}
+
     async def stream_chunk_dicts() -> AsyncGenerator[Dict[str, Any], None]:
         has_emitted_tool_calls: Dict[int, bool] = collections.defaultdict(bool)
         has_emitted_first_chunk: Dict[int, bool] = collections.defaultdict(bool)
@@ -749,7 +753,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
 
         prompt_tokens = 0
         completion_tokens = 0
-        cached_tokens = 0
+        cached_tokens: Optional[int] = None
         reasoning_parser_name = get_env_start_args().reasoning_parser
         tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
         has_tools = request.tool_choice != "none" and bool(request.tools)
@@ -841,7 +845,10 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
             is_aborted_finish = finish_status.status == FinishStatus.FINISHED_ABORTED
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id)
             prompt_tokens = metadata["prompt_tokens"]
-            cached_tokens = metadata.get("prompt_cache_len", 0)
+            if cached_tokens is None:
+                cached_tokens = metadata.get("prompt_cache_len", 0)
+                stream_prompt_usage["cached_tokens"] = cached_tokens
+            stream_prompt_usage["prompt_tokens"] = prompt_tokens
             completion_tokens += 1
             group_request_id = convert_sub_id_to_group_id(sub_req_id)
             choice_index = sub_req_id - group_request_id
@@ -1109,7 +1116,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
-            "prompt_tokens_details": {"cached_tokens": cached_tokens, "audio_tokens": 0},
+            "prompt_tokens_details": {"cached_tokens": cached_tokens or 0, "audio_tokens": 0},
         }
         if reasoning_parser_name:
             reasoning_tokens = sum(parser.reasoning_tokens for parser in reasoning_parser_dict.values())
@@ -1131,6 +1138,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         background=background_tasks,
     )
     response._structured_chunk_iterator = structured_stream
+    response._stream_prompt_usage = stream_prompt_usage
     return response
 
 

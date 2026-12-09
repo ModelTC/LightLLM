@@ -11,7 +11,7 @@ import os
 import random
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import xxhash
 
@@ -26,6 +26,8 @@ PrefixHash = Tuple[int, int]
 DP_CACHE_AWARE_UNCACHED_COST_ENV = "LIGHTLLM_DP_CACHE_AWARE_UNCACHED_COST"
 DP_CACHE_AWARE_REL_THRESHOLD_ENV = "LIGHTLLM_DP_CACHE_AWARE_REL_THRESHOLD"
 DP_CACHE_AWARE_CACHE_THRESHOLD_ENV = "LIGHTLLM_DP_CACHE_AWARE_CACHE_THRESHOLD"
+DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV = "LIGHTLLM_DP_CACHE_AWARE_MIN_MATCHED_TOKENS"
+CACHE_AWARE_MIN_MATCHED_TOKENS_ENV = "LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS"
 
 
 def _read_bool_env(name: str, default: bool = False) -> bool:
@@ -60,6 +62,46 @@ def _read_unit_float_env(name: str, default: float) -> float:
     return val
 
 
+def _read_nonneg_int_env(names: Tuple[str, ...], default: int) -> int:
+    for name in names:
+        raw = os.getenv(name)
+        if raw is None or raw.strip() == "":
+            continue
+        val = int(raw.strip())
+        if val < 0:
+            raise ValueError(f"{name} must be >= 0, got {raw!r}")
+        return val
+    return default
+
+
+def _effective_balance_rel_threshold(
+    match_rate: float,
+    cache_threshold: float,
+    balance_rel_threshold: float,
+) -> float:
+    """Bound cache preference when a hit qualifies only via min_matched_tokens.
+
+    Ratio-qualified hits (``match_rate > cache_threshold``) keep the full
+    ``balance_rel_threshold``. Absolute-threshold-only hits scale the bonus
+    linearly from ``1.0`` up to ``balance_rel_threshold`` so a small prefix
+    match on a huge prompt cannot route onto a heavily overloaded rank.
+    """
+    if match_rate > cache_threshold or cache_threshold <= 0.0 or balance_rel_threshold <= 1.0:
+        return balance_rel_threshold
+    ratio = max(0.0, min(1.0, match_rate / cache_threshold))
+    return 1.0 + (balance_rel_threshold - 1.0) * ratio
+
+
+def _min_qualifying_tokens(prompt_tokens: int, cache_threshold: float, min_matched_tokens: int) -> int:
+    """Return the smallest matched token count that can qualify as a cache hit."""
+    if prompt_tokens <= 0:
+        return 1
+    ratio_floor = int(prompt_tokens * cache_threshold) + 1
+    if min_matched_tokens > 0:
+        return min(ratio_floor, min_matched_tokens)
+    return ratio_floor
+
+
 @dataclass(slots=True)
 class DpCacheAwareConfig:
     cache_threshold: float = 0.5
@@ -69,10 +111,11 @@ class DpCacheAwareConfig:
     max_cache_entries: int = 1_000_000
     evict_entries: int = 10_000
     use_uncached_cost: bool = False
+    min_matched_tokens: int = 0
 
 
 class TokenPrefixCache:
-    """Bounded LRU mapping from cumulative token-prefix hashes to local DP indexes."""
+    """Bounded LRU mapping from cumulative token-prefix hashes to local DP owner bitmasks."""
 
     def __init__(self, block_size: int, max_entries: int, evict_entries: int) -> None:
         if block_size < 1:
@@ -84,6 +127,7 @@ class TokenPrefixCache:
         self.block_size = block_size
         self.max_entries = max_entries
         self.evict_entries = evict_entries
+        # Maps cumulative prefix hash -> bitmask of owning local DP ranks (1 << dp_index).
         self._prefix_to_dp: OrderedDict[int, int] = OrderedDict()
 
     def hash_prefixes(self, prompt_ids) -> List[PrefixHash]:
@@ -105,20 +149,81 @@ class TokenPrefixCache:
             prefix_hashes.append((hasher.intdigest(), end))
         return prefix_hashes
 
-    def match(self, prefix_hashes: List[PrefixHash]) -> Tuple[Optional[int], int]:
+    def has_owner(self, prefix_hash: int, dp_index: int) -> bool:
+        """Return True if ``prefix_hash`` is currently indexed with ``dp_index`` as an owner."""
+        if dp_index < 0:
+            return False
+        return bool(self._prefix_to_dp.get(prefix_hash, 0) & (1 << dp_index))
+
+    def match_owners(
+        self,
+        prefix_hashes: List[PrefixHash],
+        allowed_dp_mask: Optional[int] = None,
+    ) -> Tuple[int, int]:
+        """Return ``(owner_mask, token_count)`` for the deepest matched prefix block."""
+        if allowed_dp_mask == 0:
+            return 0, 0
         for prefix_hash, token_count in reversed(prefix_hashes):
-            try:
-                dp_index = self._prefix_to_dp[prefix_hash]
-            except KeyError:
+            owner_mask = self._prefix_to_dp.get(prefix_hash)
+            if owner_mask is None:
                 continue
+            if allowed_dp_mask is not None:
+                owner_mask &= allowed_dp_mask
+                if not owner_mask:
+                    continue
             self._prefix_to_dp.move_to_end(prefix_hash)
-            return dp_index, token_count
-        return None, 0
+            return owner_mask, token_count
+        return 0, 0
+
+    def match_all_owners(
+        self,
+        prefix_hashes: List[PrefixHash],
+        allowed_dp_mask: int,
+        min_token_count: int = 1,
+    ) -> Dict[int, int]:
+        """Return ``{dp_index: deepest_matched_tokens}`` for every allowed DP owning ``>= min_token_count``."""
+        if not prefix_hashes or allowed_dp_mask == 0:
+            return {}
+        floor_idx = max(0, (min_token_count - 1) // self.block_size) if min_token_count > 0 else 0
+        if floor_idx >= len(prefix_hashes):
+            return {}
+
+        dp_to_tokens: Dict[int, int] = {}
+        remaining = allowed_dp_mask
+        prefix_to_dp = self._prefix_to_dp
+        for idx in range(len(prefix_hashes) - 1, floor_idx - 1, -1):
+            prefix_hash, token_count = prefix_hashes[idx]
+            owner_mask = prefix_to_dp.get(prefix_hash)
+            if not owner_mask:
+                continue
+            matched = owner_mask & remaining
+            if not matched:
+                continue
+            prefix_to_dp.move_to_end(prefix_hash)
+            m = matched
+            while m:
+                lsb = m & -m
+                dp_to_tokens[lsb.bit_length() - 1] = token_count
+                m ^= lsb
+            remaining &= ~matched
+            if not remaining:
+                break
+        return dp_to_tokens
+
+    def match(self, prefix_hashes: List[PrefixHash]) -> Tuple[Optional[int], int]:
+        owner_mask, token_count = self.match_owners(prefix_hashes)
+        if not owner_mask:
+            return None, 0
+        # Return lowest-index owning DP rank deterministically for single-owner callers.
+        return (owner_mask & -owner_mask).bit_length() - 1, token_count
 
     def insert(self, prefix_hashes: List[PrefixHash], dp_index: int, start_index: int = 0) -> None:
+        if dp_index < 0:
+            raise ValueError(f"dp_index must be >= 0, got {dp_index}")
+        bit = 1 << dp_index
         for prefix_index in range(start_index, len(prefix_hashes)):
             prefix_hash = prefix_hashes[prefix_index][0]
-            self._prefix_to_dp[prefix_hash] = dp_index
+            self._prefix_to_dp[prefix_hash] = self._prefix_to_dp.get(prefix_hash, 0) | bit
             self._prefix_to_dp.move_to_end(prefix_hash)
 
         if len(self._prefix_to_dp) > self.max_entries:
@@ -144,10 +249,15 @@ class DpCacheAwareBalancer(DpBalancer):
         self.run_mode = run_mode
         if config is None:
             use_uncached_cost = _read_bool_env(DP_CACHE_AWARE_UNCACHED_COST_ENV, False)
+            default_min_matched = 4096 if use_uncached_cost else 0
             config = DpCacheAwareConfig(
                 cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, 0.5),
                 balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, 1.8),
                 use_uncached_cost=use_uncached_cost,
+                min_matched_tokens=_read_nonneg_int_env(
+                    (DP_CACHE_AWARE_MIN_MATCHED_TOKENS_ENV, CACHE_AWARE_MIN_MATCHED_TOKENS_ENV),
+                    default_min_matched,
+                ),
             )
         self.config = config
         self.prefix_cache = TokenPrefixCache(
@@ -209,13 +319,50 @@ class DpCacheAwareBalancer(DpBalancer):
                     first_req.shm_prompt_ids.detach_shm()
                     del first_req.shm_prompt_ids
 
+            allowed_dp_mask = 0
+            for dp in dp_indexes:
+                allowed_dp_mask |= 1 << dp
+
             cache_dp_index = None
+            dp_to_matched_tokens: Dict[int, int] = {}
             matched_token_count = 0
-            if not first_req.sample_params.disable_prompt_cache:
-                matched_dp_index, matched_token_count = self.prefix_cache.match(prefix_hashes)
-                match_rate = matched_token_count / first_req.input_len if first_req.input_len else 0.0
-                if match_rate > self.config.cache_threshold and matched_dp_index in dp_indexes:
-                    cache_dp_index = matched_dp_index
+            eff_rel_threshold = self.config.balance_rel_threshold
+            if not first_req.sample_params.disable_prompt_cache and first_req.input_len > 0:
+                min_tok = _min_qualifying_tokens(
+                    first_req.input_len, self.config.cache_threshold, self.config.min_matched_tokens
+                )
+                raw_matches = self.prefix_cache.match_all_owners(
+                    prefix_hashes, allowed_dp_mask=allowed_dp_mask, min_token_count=min_tok
+                )
+                for dp, tok in raw_matches.items():
+                    rate = tok / first_req.input_len
+                    if rate > self.config.cache_threshold or (
+                        self.config.min_matched_tokens > 0 and tok >= self.config.min_matched_tokens
+                    ):
+                        dp_to_matched_tokens[dp] = tok
+
+                if dp_to_matched_tokens:
+                    best_rank = None
+                    tied_candidates: List[Tuple[int, int, float]] = []
+                    for dp, tok in dp_to_matched_tokens.items():
+                        rate = tok / first_req.input_len
+                        dp_rel = _effective_balance_rel_threshold(
+                            rate, self.config.cache_threshold, self.config.balance_rel_threshold
+                        )
+                        dp_work = (
+                            sum(max(1, req.input_len - min(req.input_len, tok)) for req in req_group)
+                            if use_uncached_cost
+                            else group_load
+                        )
+                        dp_proj = total_load_per_dp[dp] + dp_work
+                        idle_rank = 0 if (not use_uncached_cost and total_load_per_dp[dp] == 0) else 1
+                        rank = (idle_rank, dp_proj / max(1e-9, dp_rel), dp_proj, -tok)
+                        if best_rank is None or rank < best_rank:
+                            best_rank = rank
+                            tied_candidates = [(dp, tok, dp_rel)]
+                        elif rank == best_rank:
+                            tied_candidates.append((dp, tok, dp_rel))
+                    cache_dp_index, matched_token_count, eff_rel_threshold = random.choice(tied_candidates)
 
             cache_group_load = (
                 sum(max(1, req.input_len - min(req.input_len, matched_token_count)) for req in req_group)
@@ -243,7 +390,7 @@ class DpCacheAwareBalancer(DpBalancer):
                         least_loaded_dp_index = random.choice(least_loaded_dp_indexes)
                     cache_projected_load = total_load_per_dp[cache_dp_index] + cache_group_load
                     least_projected_load = total_load_per_dp[least_loaded_dp_index] + group_load
-                    if cache_projected_load > least_projected_load * self.config.balance_rel_threshold:
+                    if cache_projected_load > least_projected_load * eff_rel_threshold:
                         selected_dp_index = least_loaded_dp_index
                     else:
                         selected_dp_index = cache_dp_index
@@ -261,26 +408,28 @@ class DpCacheAwareBalancer(DpBalancer):
                 else:
                     cache_projected_load = total_load_per_dp[cache_dp_index] + group_load
                     least_projected_load = total_load_per_dp[least_loaded_dp_index] + group_load
-                    if cache_projected_load > least_projected_load * self.config.balance_rel_threshold:
+                    if cache_projected_load > least_projected_load * eff_rel_threshold:
                         selected_dp_index = least_loaded_dp_index
                     else:
                         selected_dp_index = cache_dp_index
 
+            selected_matched = dp_to_matched_tokens.get(selected_dp_index, 0)
+            selected_is_cache = selected_matched > 0
+            selected_cache_group_load = (
+                sum(max(1, req.input_len - min(req.input_len, selected_matched)) for req in req_group)
+                if use_uncached_cost and selected_is_cache
+                else group_load
+            )
             for req in req_group:
                 req.sample_params.suggested_dp_index = selected_dp_index
                 if use_uncached_cost:
-                    hit = min(req.input_len, matched_token_count) if selected_dp_index == cache_dp_index else 0
+                    hit = min(req.input_len, selected_matched) if selected_is_cache else 0
                     req._dp_cache_aware_est_uncached = max(1, req.input_len - hit)
             self.inner_queues[selected_dp_index].extend(req_group)
-            assigned_load = (
-                cache_group_load if (use_uncached_cost and selected_dp_index == cache_dp_index) else group_load
-            )
+            assigned_load = selected_cache_group_load if (use_uncached_cost and selected_is_cache) else group_load
             total_load_per_dp[selected_dp_index] += assigned_load
             if prefill:
                 free_req_slots[selected_dp_index] -= group_size
-            insert_start_index = 0
-            if cache_dp_index == selected_dp_index:
-                insert_start_index = (matched_token_count + self.config.block_size - 1) // self.config.block_size
-            self.prefix_cache.insert(prefix_hashes, selected_dp_index, start_index=insert_start_index)
+            self.prefix_cache.insert(prefix_hashes, selected_dp_index)
 
         reqs_waiting_for_dp_index.clear()
