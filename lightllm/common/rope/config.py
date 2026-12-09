@@ -46,11 +46,6 @@ class RopeConfig:
                 scaling_type = "default"
 
         base = float(params.get("rope_theta", config.get("rope_theta", config.get("rotary_emb_base", 10000.0))))
-        if layer_type == "sliding_attention" and "rope_local_base_freq" in config:
-            # Gemma3 sliding layers use plain RoPE with their own base.
-            base = float(config["rope_local_base_freq"])
-            scaling_type = "default"
-            params = {}
 
         partial = float(params.get("partial_rotary_factor", config.get("partial_rotary_factor", 1.0)))
         rotary_dim = head_dim if scaling_type == "proportional" else int(partial * head_dim)
@@ -118,6 +113,24 @@ class RopeConfig:
             mrope_section=mrope_section,
             mrope_interleaved=mrope_interleaved,
         )
+
+
+    def table_key(self) -> Tuple[Any, ...]:
+        return (
+            self.head_dim,
+            self.rotary_dim,
+            self.base,
+            self.max_position,
+            self.scaling_type,
+            self.scaling_factor,
+            tuple(sorted((k, _hashable(v)) for k, v in self.scaling_params.items())),
+        )
+
+
+def _hashable(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return tuple(_hashable(v) for v in value)
+    return value
 
 
 def _extract_rope_params(config: Mapping[str, Any], layer_type: Optional[str]) -> dict:

@@ -109,18 +109,6 @@ def test_grouped_rope_parameters_require_a_known_layer_type():
         _cfg(config, layer_type="linear_attention")
 
 
-def test_gemma3_sliding_layers_use_local_base_without_scaling():
-    config = {
-        "rope_theta": 1000000.0,
-        "rope_local_base_freq": 10000.0,
-        "rope_scaling": {"rope_type": "linear", "factor": 8.0},
-    }
-    sliding = _cfg(config, head_dim=256, layer_type="sliding_attention")
-    full = _cfg(config, head_dim=256, layer_type="full_attention")
-    assert (sliding.base, sliding.scaling_type, sliding.scaling_factor) == (10000.0, "default", 1.0)
-    assert (full.base, full.scaling_type, full.scaling_factor) == (1000000.0, "linear", 8.0)
-
-
 def test_qwen1_dynamic_ntk_flags_select_ntk_alpha_set():
     config = {
         "use_dynamic_ntk": True,

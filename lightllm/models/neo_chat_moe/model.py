@@ -24,7 +24,6 @@ from lightllm.common.basemodel.attention import (
     get_decode_att_backend_class,
     BaseAttBackend,
 )
-from lightllm.models.neo_chat.model import NeoModelBase
 
 IMG_START_TOKEN = "<img>"
 IMG_END_TOKEN = "</img>"
@@ -165,7 +164,7 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
         return query_condition, query_uncondition
 
 
-class NeoTpMOEPartModel(NeoModelBase, Qwen3MOEModel):
+class NeoTpMOEPartModel(Qwen3MOEModel):
 
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer
     transformer_layer_infer_class = NeoChatMOETransformerLayerInfer

@@ -5,7 +5,9 @@ import triton
 from lightllm.models.deepseek2.layer_weights.transformer_layer_weight import Deepseek2TransformerLayerWeight
 from lightllm.common.basemodel.attention.base_att import AttControl
 from lightllm.models.deepseek2.triton_kernel.sample_kv import sample_kv
+from lightllm.common.rope import Rope, get_rope
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
+from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import (
     use_sm100_mega_moe,
@@ -56,6 +58,21 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.num_heads = network_config["num_attention_heads"]
         self.num_kv_heads = network_config["num_key_value_heads"]
         return
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda", shared_rope=None):
+        if shared_rope is not None:
+            self.rope = Rope.from_rope(shared_rope)
+            return
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            self.network_config_,
+            head_dim=self.qk_rope_head_dim,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+            ntk_alpha=get_rope_ntk_alpha(),
+            is_neox_style=False,
+        )
 
     def _bind_func(self):
         super()._bind_func()

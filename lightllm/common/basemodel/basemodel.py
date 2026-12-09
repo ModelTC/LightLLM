@@ -59,6 +59,7 @@ torch.backends.cudnn.enabled = True
 
 class TpPartBaseModel:
     is_mtp_draft_model = False
+    share_main_model_rope = True
 
     # weight class
     pre_and_post_weight_class = None
@@ -401,8 +402,12 @@ class TpPartBaseModel:
             else:
                 self.prefill_graph.warmup(self)
 
-    def _init_rope(self):
-        pass
+    def _init_rope(self, device: str = "cuda"):
+        shared_rope = None
+        if self.is_mtp_draft_model and self.share_main_model_rope:
+            shared_rope = next((layer.rope for layer in self.main_model.layers_infer if layer.rope is not None), None)
+        for layer in self.layers_infer:
+            layer.init_rope(dtype=self.data_type, max_seq_length=self.max_seq_length, device=device, shared_rope=shared_rope)
 
     def _init_custom(self):
         pass

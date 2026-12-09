@@ -78,10 +78,6 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
 
     infer_state_class = DeepseekV4InferStateInfo
 
-    def _init_rope(self):
-        # DeepSeek-V4 builds its own complex freqs_cis tables (_init_to_get_rotary) for its fused kernels.
-        pass
-
     def _verify_params(self):
         assert self.load_way == "HF", "only support HF format weights"
         assert self.config["num_attention_heads"] % self.tp_world_size_ == 0

@@ -11,8 +11,6 @@ from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
 )
 from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
 from lightllm.utils.log_utils import init_logger
-from lightllm.common.rope import Rope, build_ropes
-from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.models.qwen3next.config import Qwen3NextResourceConfig
 
 if TYPE_CHECKING:
@@ -87,31 +85,6 @@ class Qwen3NextTpPartModel(Qwen3MOEModel):
             ssm_replay_config=args.ssm_replay_config,
         )
         return [state]
-
-    def _init_rope(self, rope_cls=Rope, mrope_interleaved=None, default_mrope_section=None, device: str = "cuda"):
-        layer_types = (
-            ["full_attention"] * len(self.layers_infer)
-            if self.is_mtp_draft_model
-            else [
-                "linear_attention" if layer.is_linear_attention_layer else "full_attention"
-                for layer in self.layers_infer
-            ]
-        )
-        self.ropes = build_ropes(
-            layer_types,
-            self.config,
-            head_dim=self.head_dim_,
-            max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
-            dtype=self.data_type,
-            ntk_alpha=get_rope_ntk_alpha(),
-            device=device,
-            rope_cls=rope_cls,
-            shared_ropes=self.main_model.ropes if self.is_mtp_draft_model else None,
-            mrope_interleaved=mrope_interleaved,
-            default_mrope_section=default_mrope_section,
-        )
-        for layer, layer_type in zip(self.layers_infer, layer_types):
-            layer.rope = self.ropes[layer_type]
 
     def autotune_layers(self):
         return self.config["full_attention_interval"]

@@ -12,7 +12,7 @@ class QwenInferStateInfo(LlamaInferStateInfo):
 
     def init_some_extra_state(self, model):
         super().init_some_extra_state(model)
-        rope = model.ropes["full_attention"]
+        rope = model.layers_infer[0].rope
         if rope.config.scaling_type == "ntk_alpha_set":
             ntk_ids = torch.clamp(
                 torch.ceil(torch.log2(self.b_seq_len / model.config.get("seq_length", 2048)) + 1),

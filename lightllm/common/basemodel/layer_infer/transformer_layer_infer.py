@@ -8,6 +8,8 @@ class TransformerLayerInfer(BaseLayerInfer):
         super().__init__()
         self.layer_num_ = layer_num
         self.network_config_ = network_config
-        # RoPE op of this layer's type, bound by the model's _init_rope (None without RoPE).
         self.rope = None
         return
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda", shared_rope=None):
+        pass

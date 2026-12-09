@@ -10,6 +10,7 @@ from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 
 
 class Qwen3VLTransformerLayerInfer(Qwen2VLTransformerLayerInfer):
+    mrope_interleaved = True
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)
         self.head_dim_ = network_config["head_dim"]

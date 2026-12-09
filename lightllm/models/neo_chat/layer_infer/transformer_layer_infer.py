@@ -10,6 +10,8 @@ from lightllm.distributed import all_reduce
 import torch.distributed as dist
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.common.rope import MultiAxisRope, get_rope
+from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -19,6 +21,28 @@ class NeoChatTransformerLayerInfer(Qwen3TransformerLayerInfer):
     def __init__(self, data_type, network_config):
         super().__init__(data_type, network_config)
         return
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda", shared_rope=None):
+        max_pos = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        ntk_alpha = get_rope_ntk_alpha()
+        temporal = get_rope(
+            self.network_config_,
+            head_dim=self.head_dim_ // 2,
+            max_position=max_pos,
+            dtype=dtype,
+            ntk_alpha=ntk_alpha,
+            device=device,
+        )
+        hw_config = dict(self.network_config_, rope_theta=self.network_config_.get("rope_theta_hw", 10000.0))
+        spatial = get_rope(
+            hw_config,
+            head_dim=self.head_dim_ // 4,
+            max_position=max_pos,
+            dtype=dtype,
+            ntk_alpha=ntk_alpha,
+            device=device,
+        )
+        self.rope = MultiAxisRope([temporal, spatial, spatial])
 
     def _get_qkv(self, input, infer_state: NeoChatInferStateInfo, layer_weight: NeoChatTransformerLayerWeight):
         input = input.view(-1, self.embed_dim_)

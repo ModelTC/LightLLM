@@ -19,12 +19,6 @@ class Glm4MoeLiteTpPartModel(Deepseek2TpPartModel):
         if "scoring_func" not in self.config:
             self.config["scoring_func"] = "sigmoid"
 
-    def _init_rope(self, device: str = "cuda"):
-        config = self.config
-        if not config.get("rope_scaling") and "rope_theta" not in config:
-            config = dict(config, rope_theta=1000000.0)
-        super()._init_rope(config=config, device=device)
-
     def _init_custom(self):
         dist_group_manager.new_deepep_group(
             n_routed_experts=self.config["n_routed_experts"],

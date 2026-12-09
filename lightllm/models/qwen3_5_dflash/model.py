@@ -1,6 +1,4 @@
-from lightllm.common.rope import Rope
 from lightllm.models.qwen3_dflash.model import Qwen3DFlashModel
-from lightllm.utils.envs_utils import get_rope_ntk_alpha
 from lightllm.models.qwen3_5_dflash.layer_weights.pre_and_post_layer_weight import (
     Qwen35DFlashPreAndPostLayerWeight,
 )
@@ -10,19 +8,7 @@ class Qwen3_5DFlashModel(Qwen3DFlashModel):
     """Adapter for a Qwen3 DFlash checkpoint paired with a Qwen3.5 target."""
 
     pre_and_post_weight_class = Qwen35DFlashPreAndPostLayerWeight
-
-    def _init_rope(self, device: str = "cuda"):
-        rope = Rope.from_hf_config(
-            self.config,
-            head_dim=self.head_dim_,
-            max_position=max(self.max_seq_length, self.config.get("max_position_embeddings", 0)),
-            dtype=self.data_type,
-            ntk_alpha=get_rope_ntk_alpha(),
-            device=device,
-        )
-        self.ropes = {"full_attention": rope}
-        for layer in self.layers_infer:
-            layer.rope = rope
+    share_main_model_rope = False
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

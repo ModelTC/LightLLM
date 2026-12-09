@@ -16,7 +16,6 @@ from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import (
 )
 from lightllm.models.qwen3_5.infer_struct import Qwen35InferStateInfo
 from lightllm.utils.log_utils import init_logger
-from lightllm.common.rope import MRope
 
 logger = init_logger(__name__)
 
@@ -78,11 +77,6 @@ class Qwen3_5TpPartModel(Qwen3NextTpPartModel):
             config["norm_topk_prob"] = True
 
         return config
-
-    def _init_rope(self, device: str = "cuda"):
-        super()._init_rope(
-            rope_cls=MRope, mrope_interleaved=True, default_mrope_section=(11, 11, 10), device=device
-        )
 
     def _init_config(self):
         config_path = os.path.join(self.weight_dir_, "config.json")

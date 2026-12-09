@@ -85,7 +85,7 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
             segment_capacity=self.qwen4_moe_segment_capacity,
             decode=not self.is_prefill,
         )
-        rope = model.ropes["full_attention"]
+        rope = next(layer.rope for layer in model.layers_infer if layer.rope is not None)
         cos, sin = combine_mrope(rope.cos_cached, rope.sin_cached, self.position_ids, rope.config.mrope_section)
         self.qsa_batch = QSABatch.from_metadata(
             self.qwen4_moe_metadata,

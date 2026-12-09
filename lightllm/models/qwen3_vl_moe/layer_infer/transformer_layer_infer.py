@@ -1,6 +1,7 @@
 import torch
 from typing import Tuple
 from lightllm.common.basemodel.infer_struct import InferStateInfo
+from lightllm.common.rope import MRope
 from lightllm.models.qwen3_moe.layer_infer.transformer_layer_infer import Qwen3MOETransformerLayerInfer
 from lightllm.models.qwen3_moe.layer_weights.transformer_layer_weight import Qwen3MOETransformerLayerWeight
 from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
@@ -9,6 +10,8 @@ from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 
 
 class Qwen3VLMOETransformerLayerInfer(Qwen3MOETransformerLayerInfer):
+    rope_cls = MRope
+    mrope_interleaved = True
     def _get_qkv(
         self,
         input: torch.Tensor,

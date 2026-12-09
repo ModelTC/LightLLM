@@ -394,11 +394,16 @@ def test_qwen35_parallel_block_draft_builds_its_own_partial_rope(model_class):
     model.max_seq_length = 64
     model.data_type = torch.float32
     model.is_mtp_draft_model = True
-    model.main_model = SimpleNamespace(ropes={"full_attention": sentinel_main_rope})
-    model.layers_infer = [SimpleNamespace(layer_num_=64, rope=None)]
+    model.main_model = SimpleNamespace(layers_infer=[SimpleNamespace(rope=sentinel_main_rope)])
+    layer = model_class.transformer_layer_infer_class.__new__(model_class.transformer_layer_infer_class)
+    layer.layer_num_ = 64
+    layer.network_config_ = model.config
+    layer.head_dim_ = 128
+    layer.rope = None
+    model.layers_infer = [layer]
 
     model._init_rope(device="cpu")
-    rope = model.ropes["full_attention"]
+    rope = model.layers_infer[0].rope
 
     assert rope is not sentinel_main_rope
     assert type(rope) is Rope

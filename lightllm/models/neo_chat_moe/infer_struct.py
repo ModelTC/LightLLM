@@ -31,7 +31,7 @@ class NeoChatInferStateInfo(LlamaInferStateInfo):
             self.position_ids = position_ids.unsqueeze(0).expand(3, -1).clone()
             self.position_ids[1:].zero_()
 
-        # [3, T]: temporal, height and width position of each token (see NeoModelBase._init_rope).
+        # [3, T]: temporal, height and width position of each token.
         self.position_ids = self.position_ids.contiguous()
         return
 

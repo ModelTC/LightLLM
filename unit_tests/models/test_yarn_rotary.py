@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 import json
 
 import pytest
@@ -7,6 +6,7 @@ from transformers.modeling_rope_utils import _compute_yarn_parameters
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
 from lightllm.common.rope import MRope
+from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import Qwen35TransformerLayerInfer
 from lightllm.models.qwen3_5.model import Qwen3_5TpPartModel
 
 
@@ -40,10 +40,16 @@ def qwen35_model(tmp_path):
     model.max_seq_length = 262148
     model.data_type = torch.float32
     model.is_mtp_draft_model = False
-    model.layers_infer = [
-        SimpleNamespace(layer_num_=0, rope=None, is_linear_attention_layer=False),
-        SimpleNamespace(layer_num_=1, rope=None, is_linear_attention_layer=True),
-    ]
+    layers = []
+    for idx, is_linear in [(0, False), (1, True)]:
+        layer = Qwen35TransformerLayerInfer.__new__(Qwen35TransformerLayerInfer)
+        layer.layer_num_ = idx
+        layer.network_config_ = model.config
+        layer.head_dim_ = model.head_dim_
+        layer.is_linear_attention_layer = is_linear
+        layer.rope = None
+        layers.append(layer)
+    model.layers_infer = layers
     return model
 
 
@@ -55,7 +61,7 @@ def test_mrope_respects_explicit_scaling_type(qwen35_model, type_key, rope_type,
     rope_scaling[type_key] = rope_type
 
     qwen35_model._init_rope(device="cpu")
-    cfg = qwen35_model.ropes["full_attention"].config
+    cfg = qwen35_model.layers_infer[0].rope.config
 
     assert cfg.scaling_type == expected
     assert cfg.mrope_section == (11, 11, 10) and cfg.mrope_interleaved
@@ -64,7 +70,6 @@ def test_mrope_respects_explicit_scaling_type(qwen35_model, type_key, rope_type,
 
 def test_linear_attention_layers_have_no_rope(qwen35_model):
     qwen35_model._init_rope(device="cpu")
-    assert qwen35_model.ropes["linear_attention"] is None
     assert qwen35_model.layers_infer[1].rope is None
 
 
@@ -96,7 +101,7 @@ def test_yarn_cache_matches_transformers(qwen35_model, data_type, partial_rotary
     model.config["rope_scaling"]["factor"] = factor
 
     model._init_rope()
-    rope = model.ropes["full_attention"]
+    rope = model.layers_infer[0].rope
 
     assert isinstance(rope, MRope)
     half_rotary_dim = int(model.head_dim_ * partial_rotary_factor) // 2
@@ -115,7 +120,7 @@ def test_qwen35_yarn_interleaved_mrope_matches_reference(qwen35_model, data_type
     model = qwen35_model
     model.data_type = data_type
     model._init_rope()
-    rope = model.ropes["full_attention"]
+    rope = model.layers_infer[0].rope
     position_ids = torch.tensor(
         [[0, 1, 127, 8191, 262143, 262147], [0, 7, 83, 8189, 262144, 262145], [0, 5, 61, 8190, 262145, 262146]],
         device="cuda",

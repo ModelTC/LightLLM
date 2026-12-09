@@ -1,4 +1,5 @@
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Type, Union
+from typing import Any, Mapping, Optional, Sequence, Tuple, Type, Union
+from weakref import WeakValueDictionary
 
 import torch
 
@@ -6,11 +7,28 @@ from .config import RopeConfig
 from .scaling import build_cos_sin
 
 
+class _RopeTable:
+    def __init__(self, cos: torch.Tensor, sin: torch.Tensor):
+        self.cos = cos
+        self.sin = sin
+
+
+_table_cache: "WeakValueDictionary[Tuple[Any, ...], _RopeTable]" = WeakValueDictionary()
+_rope_cache: "WeakValueDictionary[Tuple[Any, ...], Rope]" = WeakValueDictionary()
+
+
 class Rope:
-    def __init__(self, config: RopeConfig, cos_cached: torch.Tensor, sin_cached: torch.Tensor):
+    def __init__(
+        self,
+        config: RopeConfig,
+        cos_cached: torch.Tensor,
+        sin_cached: torch.Tensor,
+        _table: Optional[_RopeTable] = None,
+    ):
         self.config = config
         self.cos_cached = cos_cached
         self.sin_cached = sin_cached
+        self._table = _table
 
     @classmethod
     def build(cls, config: RopeConfig, dtype: torch.dtype, device: Union[str, torch.device] = "cuda") -> "Rope":
@@ -18,35 +36,10 @@ class Rope:
         return cls(config, cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype))
 
     @classmethod
-    def from_hf_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        head_dim: int,
-        max_position: int,
-        dtype: torch.dtype,
-        device: Union[str, torch.device] = "cuda",
-        layer_type: Optional[str] = None,
-        ntk_alpha: float = 1.0,
-        is_neox_style: bool = True,
-        mrope_interleaved: Optional[bool] = None,
-        default_mrope_section: Optional[Tuple[int, ...]] = None,
-    ) -> "Rope":
-        rope_cfg = RopeConfig.from_hf_config(
-            config,
-            head_dim=head_dim,
-            max_position=max_position,
-            layer_type=layer_type,
-            ntk_alpha=ntk_alpha,
-            is_neox_style=is_neox_style,
-            mrope_interleaved=mrope_interleaved,
-            default_mrope_section=default_mrope_section,
-        )
-        return cls.build(rope_cfg, dtype=dtype, device=device)
-
-    @classmethod
     def from_rope(cls, other: "Rope") -> "Rope":
-        return other if type(other) is cls else cls(other.config, other.cos_cached, other.sin_cached)
+        if type(other) is cls:
+            return other
+        return cls(other.config, other.cos_cached, other.sin_cached, _table=other._table)
 
     def __call__(
         self,
@@ -62,12 +55,18 @@ class Rope:
 
 
 class MRope(Rope):
-    def __init__(self, config: RopeConfig, cos_cached: torch.Tensor, sin_cached: torch.Tensor):
+    def __init__(
+        self,
+        config: RopeConfig,
+        cos_cached: torch.Tensor,
+        sin_cached: torch.Tensor,
+        _table: Optional[_RopeTable] = None,
+    ):
         if config.mrope_section is None or len(config.mrope_section) != 3:
             raise ValueError(f"MRope requires a 3-element mrope_section, got {config.mrope_section}")
         if not config.is_neox_style:
             raise ValueError("MRope only supports NeoX layout")
-        super().__init__(config, cos_cached, sin_cached)
+        super().__init__(config, cos_cached, sin_cached, _table=_table)
 
     def __call__(self, positions: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> None:
         from .kernels.mrope import mrope_fwd
@@ -97,36 +96,28 @@ class MultiAxisRope:
             start = end
 
 
-def build_ropes(
-    layer_types: Sequence[str],
-    config: Mapping[str, Any],
+def get_rope(
+    config: Union[RopeConfig, Mapping[str, Any]],
     *,
-    head_dim: Union[int, Mapping[str, int]],
-    max_position: int,
     dtype: torch.dtype,
-    ntk_alpha: float = 1.0,
     device: Union[str, torch.device] = "cuda",
     rope_cls: Type[Rope] = Rope,
-    shared_ropes: Optional[Mapping[str, Optional[Rope]]] = None,
+    head_dim: Optional[int] = None,
+    max_position: Optional[int] = None,
+    layer_type: Optional[str] = None,
+    ntk_alpha: float = 1.0,
     is_neox_style: bool = True,
     mrope_interleaved: Optional[bool] = None,
     default_mrope_section: Optional[Tuple[int, ...]] = None,
-) -> Dict[str, Optional[Rope]]:
-    ropes: Dict[str, Optional[Rope]] = {}
-    built: List[Tuple[RopeConfig, Rope]] = []
-
-    for layer_type in dict.fromkeys(layer_types):
-        if shared_ropes and (main_rope := shared_ropes.get(layer_type)) is not None:
-            ropes[layer_type] = rope_cls.from_rope(main_rope)
-            continue
-        if layer_type == "linear_attention":
-            ropes[layer_type] = None
-            continue
-
-        dim = head_dim[layer_type] if isinstance(head_dim, Mapping) else head_dim
+) -> Rope:
+    if isinstance(config, RopeConfig):
+        rope_cfg = config
+    else:
+        if head_dim is None or max_position is None:
+            raise ValueError("head_dim and max_position are required when building from an HF config dict")
         rope_cfg = RopeConfig.from_hf_config(
             config,
-            head_dim=dim,
+            head_dim=head_dim,
             max_position=max_position,
             layer_type=layer_type,
             ntk_alpha=ntk_alpha,
@@ -134,10 +125,21 @@ def build_ropes(
             mrope_interleaved=mrope_interleaved,
             default_mrope_section=default_mrope_section,
         )
-        matched = next((r for c, r in built if c == rope_cfg), None)
-        if matched is None:
-            matched = rope_cls.build(rope_cfg, dtype=dtype, device=device)
-            built.append((rope_cfg, matched))
-        ropes[layer_type] = matched
 
-    return ropes
+    dev_key = str(torch.device(device))
+    table_key = (rope_cfg.table_key(), dtype, dev_key)
+    rope_key = (rope_cls, table_key, rope_cfg.is_neox_style, rope_cfg.mrope_section, rope_cfg.mrope_interleaved)
+
+    cached = _rope_cache.get(rope_key)
+    if cached is not None:
+        return cached
+
+    table = _table_cache.get(table_key)
+    if table is None:
+        cos, sin = build_cos_sin(rope_cfg)
+        table = _RopeTable(cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype))
+        _table_cache[table_key] = table
+
+    rope = rope_cls(rope_cfg, table.cos, table.sin, _table=table)
+    _rope_cache[rope_key] = rope
+    return rope

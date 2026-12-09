@@ -1,6 +1,7 @@
 import torch
 from typing import Tuple
 
+from lightllm.common.rope import MRope
 from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
     Qwen3NextTransformerLayerInfer,
 )
@@ -11,6 +12,9 @@ from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 
 
 class Qwen35TransformerLayerInfer(Qwen3NextTransformerLayerInfer):
+    rope_cls = MRope
+    mrope_interleaved = True
+    default_mrope_section = (11, 11, 10)
     def _get_qkv(
         self,
         input: torch.Tensor,

@@ -3,7 +3,9 @@ import torch.nn as nn
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.models.gemma3.layer_weights.transformer_layer_weight import Gemma3TransformerLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
+from lightllm.common.rope import get_rope
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
+from lightllm.utils.envs_utils import get_rope_ntk_alpha
 
 
 class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
@@ -17,6 +19,21 @@ class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.head_dim_ = 256
         self.sliding_window_pattern = 6
         return
+
+    def init_rope(self, dtype, max_seq_length: int, device: str = "cuda", shared_rope=None):
+        is_sliding = bool((self.layer_num_ + 1) % self.sliding_window_pattern)
+        config = self.network_config_
+        if is_sliding and "rope_local_base_freq" in config:
+            config = {"rope_theta": config["rope_local_base_freq"]}
+        max_position = max(max_seq_length, self.network_config_.get("max_position_embeddings", 0))
+        self.rope = get_rope(
+            config,
+            head_dim=self.head_dim_,
+            max_position=max_position,
+            dtype=dtype,
+            device=device,
+            ntk_alpha=get_rope_ntk_alpha(),
+        )
 
     def _get_qkv(
         self, input, infer_state: LlamaInferStateInfo, layer_weight: Gemma3TransformerLayerWeight

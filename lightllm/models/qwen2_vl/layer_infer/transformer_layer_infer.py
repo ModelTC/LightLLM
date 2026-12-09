@@ -1,7 +1,9 @@
+from lightllm.common.rope import MRope
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 
 
 class Qwen2VLTransformerLayerInfer(LlamaTransformerLayerInfer):
+    rope_cls = MRope
     def _get_qkv(self, input, infer_state, layer_weight):
         input = self._tpsp_allgather(input, infer_state)
         q = layer_weight.q_proj.mm(input)

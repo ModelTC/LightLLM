@@ -1,5 +1,5 @@
 from .config import RopeConfig
-from .rope import MRope, MultiAxisRope, Rope, build_ropes
+from .rope import MRope, MultiAxisRope, Rope, get_rope
 from .scaling import build_cos_sin, qwen_ntk_alphas
 
 __all__ = [
@@ -8,6 +8,6 @@ __all__ = [
     "Rope",
     "RopeConfig",
     "build_cos_sin",
-    "build_ropes",
+    "get_rope",
     "qwen_ntk_alphas",
 ]
