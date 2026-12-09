@@ -28,6 +28,18 @@ rpyc_config = {
     "sync_request_timeout": 600,
 }
 
+# Config for the node-local parent <-> ViT worker channel (a 0600 unix socket owned by the
+# same server process tree). That channel passes kvargs / ImageItem lists through
+# rpyc.classic.obtain() and calls Event.set() on client netrefs, which needs pickle and
+# attribute access. Network-facing endpoints (VisualOnlyManager) keep rpyc_config above.
+local_rpyc_config = {
+    "allow_pickle": True,
+    "allow_all_attrs": True,
+    "allow_getattr": True,
+    "allow_setattr": True,
+    "sync_request_timeout": 600,
+}
+
 _VISUAL_AUTH_NONCE_BYTES = 16
 _VISUAL_AUTH_MAC_BYTES = 32
 _VISUAL_AUTH_TIMEOUT_SEC = 10.0

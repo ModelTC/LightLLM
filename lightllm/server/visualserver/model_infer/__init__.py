@@ -14,7 +14,7 @@ from lightllm.utils.envs_utils import get_env_start_args, get_unique_server_name
 from lightllm.utils.process_check import start_parent_check_thread
 from .model_rpc_client import VisualModelRpcClient
 from .model_rpc import VisualModelRpcServer
-from ..objs import rpyc_config
+from ..objs import local_rpyc_config
 
 
 def _configure_visual_mps_env() -> None:
@@ -37,7 +37,8 @@ def _init_env(socket_path: str, success_event):
 
     import lightllm.utils.rpyc_fix_utils as _
 
-    t = ThreadedServer(VisualModelRpcServer(), socket_path=socket_path, protocol_config=rpyc_config)
+    t = ThreadedServer(VisualModelRpcServer(), socket_path=socket_path, protocol_config=local_rpyc_config)
+    os.chmod(socket_path, 0o600)
     success_event.set()
     t.start()
     return
@@ -62,7 +63,7 @@ async def start_model_process():
     await asyncio.to_thread(success_event.wait, timeout=40)
     assert proc.is_alive()
 
-    conn = retry(max_attempts=20, wait_time=2)(unix_connect)(socket_path, config=rpyc_config)
+    conn = retry(max_attempts=20, wait_time=2)(unix_connect)(socket_path, config=local_rpyc_config)
     assert proc.is_alive()
 
     # 服务端需要调用客户端传入的event所以，客户端需要一个后台线程进行相关的处理。
