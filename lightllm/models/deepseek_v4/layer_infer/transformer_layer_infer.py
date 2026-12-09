@@ -579,7 +579,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         )
 
     # ------------------------------------------------------------------ moe
-    def _ffn_shared_expert(
+    def _ffn_shared_expert_prepare(
         self, input, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight
     ):
         input = input.view(-1, self.embed_dim_)
@@ -598,9 +598,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             )
             shared.scale = scale
             del gate_up
-            # FP8 输入不再携带原始激活 dtype，由调用方保留浮点输出类型。
-            out = self.alloc_tensor((input.size(0), layer_weight.down_proj.mm_param.weight.shape[0]), input.dtype)
-            return layer_weight.down_proj.mm(shared, out=out)
+            return shared, input.dtype, True
         shared = self.alloc_tensor((input.size(0), gate_up.size(1) // 2), input.dtype)
         silu_and_mul_fwd(
             gate_up,
@@ -610,7 +608,25 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             clamp_up_add_one=False,
         )
         del gate_up
+        return shared, input.dtype, False
+
+    def _ffn_shared_expert_down(
+        self,
+        shared_state,
+        layer_weight: DeepseekV4TransformerLayerWeight,
+    ):
+        shared, out_dtype, is_fp8 = shared_state
+        if is_fp8:
+            # FP8 输入不再携带原始激活 dtype，由调用方保留浮点输出类型。
+            out = self.alloc_tensor((shared.size(0), layer_weight.down_proj.mm_param.weight.shape[0]), out_dtype)
+            return layer_weight.down_proj.mm(shared, out=out)
         return layer_weight.down_proj.mm(shared)
+
+    def _ffn_shared_expert(
+        self, input, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight
+    ):
+        shared_state = self._ffn_shared_expert_prepare(input, infer_state, layer_weight)
+        return self._ffn_shared_expert_down(shared_state, layer_weight)
 
     def _ffn_mega_moe(
         self,
@@ -675,6 +691,19 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         experts = layer_weight.experts
         if use_sm100_mega_moe(getattr(experts, "quant_method", None)):
             return self._ffn_mega_moe(x, infer_state, layer_weight, topk_weights, topk_indices)
+        split_kwargs = {}
+        if (
+            not infer_state.is_prefill
+            and "_ffn_shared_expert" not in self.__dict__
+            and getattr(layer_weight, "gate_up_proj", None) is not None
+            and getattr(layer_weight, "down_proj", None) is not None
+        ):
+            split_kwargs["shared_expert_dispatch_func"] = lambda: self._ffn_shared_expert_prepare(
+                x, infer_state, layer_weight
+            )
+            split_kwargs["shared_expert_combine_func"] = lambda shared_state: self._ffn_shared_expert_down(
+                shared_state, layer_weight
+            )
         return experts.experts_with_topk(
             input_tensor=x,
             topk_weights=topk_weights,
@@ -686,6 +715,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             clamp_up_add_one=False,
             shared_expert_func=lambda: self._ffn_shared_expert(x, infer_state, layer_weight),
             logical_topk_ids=logical_topk_ids,
+            **split_kwargs,
         )
 
     def _ffn(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
