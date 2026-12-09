@@ -42,6 +42,19 @@ FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 FP8_TOL = 0.06
 
 
+@pytest.mark.parametrize("backend", [FA3GQAPrefillBackend, FA3GQADecodeBackend])
+def test_runtime_check_supports_fp16_queries_with_bf16_sinks(backend):
+    config = GQAAttConfig(
+        num_heads=64,
+        num_kv_heads=8,
+        head_dim=64,
+        dtype=torch.float16,
+        sliding_window=(127, 0),
+        has_sinks=True,
+    )
+    backend.check_runtime_available(role="main", att_config=config, build_info=build_info(page_size=16))
+
+
 def reference(q, k, v, token_map, rows, *, causal=True, window=(-1, -1), sinks=None):
     """rows: per query row (request id, keys the row may see causally, keys of its request)."""
     out = []

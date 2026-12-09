@@ -207,7 +207,7 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
         cache_seqlens = torch.tensor([page_size], dtype=torch.int32, device="cuda")
         cu_q = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
         out = torch.empty_like(q)
-        sinks = torch.zeros(heads, dtype=att_config.dtype, device="cuda") if att_config.has_sinks else None
+        sinks = torch.zeros(heads, dtype=torch.bfloat16, device="cuda") if att_config.has_sinks else None
         from lightllm.utils.sgl_utils import flash_attn_with_kvcache_autotune
 
         flash_attn_with_kvcache_autotune(

@@ -187,7 +187,7 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
         cache_seqlens = torch.tensor([page_size], dtype=torch.int32, device="cuda")
         cu = torch.tensor([0, page_size], dtype=torch.int32, device="cuda")
         out = torch.empty_like(q)
-        sinks = torch.zeros(heads, dtype=att_config.dtype, device="cuda") if att_config.has_sinks else None
+        sinks = torch.zeros(heads, dtype=torch.bfloat16, device="cuda") if att_config.has_sinks else None
         if att_config.bidirectional_image_spans:
             from lightllm.utils.neo_fa3_utils import flash_attn_with_kvcache_neo
 
