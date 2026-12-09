@@ -1,3 +1,4 @@
+from array import array
 import os
 import math
 import ctypes
@@ -244,7 +245,10 @@ class Req(ctypes.Structure):
         self.create_logprobs_shm_array()
         self.create_prompt_ids_shm_array()
         self.chunked_prefill_size = chunked_prefill_size
-        self.shm_prompt_ids.arr[0 : len(prompt_ids)] = prompt_ids
+        if isinstance(prompt_ids, array) and prompt_ids.typecode == "q":
+            self.shm_prompt_ids.arr[0 : len(prompt_ids)] = np.frombuffer(prompt_ids, dtype=np.int64)
+        else:
+            self.shm_prompt_ids.arr[0 : len(prompt_ids)] = prompt_ids
         self.mtp_accepted_token_num = 0
         self.mtp_verify_token_num = 0
         self.mtp_verify_step_num = 0

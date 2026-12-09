@@ -105,6 +105,11 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
 
                 args_dict = vars(manager.args).copy()
                 args_dict["host"] = manager.host_ip
+                if manager.pd_mode.is_P():
+                    args_dict["pd_prefill_accepts_int64_array"] = True
+                    args_dict["pd_prefill_supports_pure_text_pretokenized_forward"] = bool(
+                        getattr(getattr(manager, "tokenizer", None), "supports_pure_text_pretokenized_forward", False)
+                    )
                 # 发送注册信息
                 regist_json = {
                     "node_id": manager.args.pd_node_id,

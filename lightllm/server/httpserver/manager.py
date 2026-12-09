@@ -547,8 +547,11 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 logger.debug(
                     f"pd prefill node upload group_req_id {group_request_id} prompt ids len : {len(prompt_ids)}"
                 )
+                upload_prompt_ids = (
+                    prompt_ids if isinstance(prompt_ids, array) and prompt_ids.typecode == "q" else array("q", prompt_ids)
+                )
                 await pd_upload_websocket.send(
-                    pickle.dumps((ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS, group_request_id, array("q", prompt_ids)))
+                    pickle.dumps((ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS, group_request_id, upload_prompt_ids))
                 )
                 # 截止时间要盖住 Decode 拿到请求后的两段资源等待。两段各用一份预算，并且前后分开计时：
                 # _alloc_shm_req_indexes 先等共享请求槽，上限是 resource_wait_seconds；
@@ -836,18 +839,42 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 return prompt
             raise InvalidRequestError("PD Decode prompt arrays must be one-dimensional int64 arrays.")
 
-        if isinstance(prompt, array) and prompt.typecode == "q" and self.pd_mode.is_D():
-            return np.frombuffer(prompt, dtype=np.int64)
+        if isinstance(prompt, array) and prompt.typecode == "q":
+            if self.pd_mode.is_D():
+                return np.frombuffer(prompt, dtype=np.int64)
+            if self.pd_mode.is_P():
+                has_mm = multimodal_params is not None and bool(multimodal_params.images or multimodal_params.audios)
+                if has_mm:
+                    raise InvalidRequestError(
+                        "PD Prefill pretokenized array prompts must not carry multimodal images or audios."
+                    )
+                if self.enable_multimodal and not getattr(
+                    self.tokenizer, "supports_pure_text_pretokenized_forward", False
+                ):
+                    raise InvalidRequestError(
+                        "PD Prefill multimodal tokenizer does not opt in to pretokenized array prompts."
+                    )
+                arr_view = np.frombuffer(prompt, dtype=np.int64)
+                if arr_view.size > 0 and (int(arr_view.min()) < 0 or int(arr_view.max()) >= self.vocab_size):
+                    raise InvalidRequestError("The input contains token IDs outside the model vocabulary.")
+                return prompt
 
         # 这里的校验对多模态不是很充分, to do
         if all(map(isinstance, prompt, repeat(int))):
             if not self.enable_multimodal and self.pd_mode.is_P_or_NORMAL():
-                if all(e < self.vocab_size for e in prompt):
+                if all(0 <= e < self.vocab_size for e in prompt):
                     return prompt
                 else:
                     raise InvalidRequestError("The input contains token IDs outside the model vocabulary.")
             else:
                 if self.enable_multimodal and self.pd_mode.is_P_or_NORMAL():
+                    has_mm = multimodal_params is not None and bool(
+                        multimodal_params.images or multimodal_params.audios
+                    )
+                    if not has_mm and getattr(self.tokenizer, "supports_pure_text_pretokenized_forward", False):
+                        if all(0 <= e < self.vocab_size for e in prompt):
+                            return prompt
+                        raise InvalidRequestError("The input contains token IDs outside the model vocabulary.")
                     multimodal_params.verify_resource_limits()
                     await self._alloc_multimodal_resources(multimodal_params, sampling_params)
                     # prompt 已是 List[int]（预分词），但仍可能携带 images/audios。

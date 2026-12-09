@@ -577,7 +577,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
                 # 分段请求始终复用循环外选定的 P 节点；这里只按每段实际发送的
                 # prompt 更新该节点的在途 prefill 负载，不会重新选点。
-                block_prompt = prompt + "".join(history_gen_token_strs)
+                # Preserve SegmentedPrompt subclass on segment 0 so fallback encoding
+                # stays bit-identical with master-side _encode_prompt_with_ids.
+                block_prompt = prompt if not history_gen_token_strs else (prompt + "".join(history_gen_token_strs))
                 if segment_index > 0:
                     pending_prefill_load_chars = len(block_prompt)
                     await self.pd_node_stats.add_dispatched_info(
@@ -610,14 +612,34 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         or (not multimodal_params.images and not multimodal_params.audios)
                     )
                 ):
-                    # Only forward pretokenized IDs to non-multimodal Prefill nodes running the
-                    # same model_dir/tokenizer so multimodal tokenizers (e.g. Gemma3/InternVL)
-                    # and mismatched tokenizer revisions always receive raw text.
+                    # Forward pretokenized IDs for pure-text requests when model_dir and
+                    # tokenizer_mode match. When Prefill has enable_multimodal=True, require
+                    # BOTH master tokenizer parity and explicit Prefill capability advertisement
+                    # plus explicit matching model_dir so rolling upgrades and tag-validating
+                    # multimodal tokenizers (e.g. Gemma3/InternVL/Qwen2VL) always get raw text.
                     p_start_args = getattr(p_node, "start_args", None) or {}
-                    master_model_dir = getattr(getattr(self, "args", None), "model_dir", None)
+                    master_args = getattr(self, "args", None)
+                    master_model_dir = getattr(master_args, "model_dir", None)
                     p_model_dir = p_start_args.get("model_dir")
-                    if not p_start_args.get("enable_multimodal", False) and (
-                        not p_model_dir or not master_model_dir or p_model_dir == master_model_dir
+                    master_tokenizer_mode = getattr(master_args, "tokenizer_mode", None)
+                    p_tokenizer_mode = p_start_args.get("tokenizer_mode")
+                    p_is_mm = bool(p_start_args.get("enable_multimodal", False))
+                    if p_is_mm:
+                        mm_prefill_safe = bool(
+                            getattr(self.tokenizer, "supports_pure_text_pretokenized_forward", False)
+                        ) and bool(p_start_args.get("pd_prefill_supports_pure_text_pretokenized_forward", False))
+                        model_dir_match = bool(p_model_dir and master_model_dir and p_model_dir == master_model_dir)
+                    else:
+                        mm_prefill_safe = True
+                        model_dir_match = not p_model_dir or not master_model_dir or p_model_dir == master_model_dir
+                    if (
+                        mm_prefill_safe
+                        and model_dir_match
+                        and (
+                            not p_tokenizer_mode
+                            or not master_tokenizer_mode
+                            or p_tokenizer_mode == master_tokenizer_mode
+                        )
                     ):
                         dispatch_prompt = pretokenized_prompt_ids
                 results_generator = self._wait_to_token_package(

@@ -150,6 +150,10 @@ class DeepSeekV4Tokenizer:
     supports_thinking = True
     image_token_alignment = 4
     expects_json_tool_arguments = True
+    # Pure-text encode(prompt, None) is bit-identical to encode(prompt, empty MultimodalParams),
+    # so PD Master can safely forward pretokenized IDs to multimodal Prefill nodes when no
+    # images/audios are attached.
+    supports_pure_text_pretokenized_forward = True
 
     def __init__(self, tokenizer, model_dir, model_config=None):
         self.tokenizer = tokenizer

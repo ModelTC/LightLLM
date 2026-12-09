@@ -734,6 +734,194 @@ def test_pretokenized_prompt_ids_forwarding_and_safety_gates():
     asyncio.run(_collect_async_gen(mgr._generate_choices("hello world", params, mm_empty, req)))
     assert dispatched_prompts == ["hello world"]
 
+    # 5. Multimodal Prefill WITH supports_pure_text_pretokenized_forward=True (e.g. DeepSeek-V4/V4.1)
+    #    -> forwards pretokenized list[int] for pure-text requests while keeping raw str for:
+    #    (a) multimodal requests with images/audios, (b) mismatched tokenizer_mode, and
+    #    (c) PromptCacheTree insert/select (which always receives raw str).
+    mgr.enable_pd_master_pretokenize_to_prefill = True
+    mgr.args = SimpleNamespace(
+        pd_prefill_first=False,
+        model_dir="/models/ds41",
+        tokenizer_mode="fast",
+        max_image_token_count=4096,
+    )
+    mgr.tokenizer = SimpleNamespace(
+        supports_pure_text_pretokenized_forward=True,
+        encode=lambda text, _mm=None, **kw: [10, 20, 30, 40],
+        init_imageitem_extral_params=lambda *_a, **_k: None,
+        get_image_token_length=lambda *_a, **_k: 16,
+    )
+    p_mm_fast = _make_pd_node(
+        "10.120.0.29:8129",
+        start_args={
+            "enable_multimodal": True,
+            "model_dir": "/models/ds41",
+            "tokenizer_mode": "fast",
+            "pd_prefill_supports_pure_text_pretokenized_forward": True,
+            "pd_prefill_accepts_int64_array": True,
+        },
+    )
+    dispatched_prompts.clear()
+    selector.insert_prompt_cache.reset_mock()
+    mgr.select_p_d_node = AsyncMock(return_value=(p_mm_fast, d0, PDSelectionExtraInfo()))
+    asyncio.run(_collect_async_gen(mgr._generate_choices("hello world", params, mm_empty, req)))
+    assert dispatched_prompts == [[10, 20, 30, 40]]
+    assert selector.insert_prompt_cache.await_args_list[0].args[0] == "hello world"
+
+    # 5a. Rolling upgrade: unpatched multimodal Prefill (does not advertise capability) -> raw str,
+    #     and SegmentedPrompt subclass is preserved verbatim on segment 0 fallback.
+    from lightllm.models.deepseek_v4.tokenizer import SegmentedPrompt
+
+    dispatched_prompts.clear()
+    p_mm_old = _make_pd_node(
+        "10.120.0.29:8129",
+        start_args={"enable_multimodal": True, "model_dir": "/models/ds41", "tokenizer_mode": "fast"},
+    )
+    seg_prompt = SegmentedPrompt("a<x>", special_ranges=())
+    mgr.select_p_d_node = AsyncMock(return_value=(p_mm_old, d0, PDSelectionExtraInfo()))
+    asyncio.run(_collect_async_gen(mgr._generate_choices(seg_prompt, params, mm_empty, req)))
+    assert len(dispatched_prompts) == 1
+    assert isinstance(dispatched_prompts[0], SegmentedPrompt)
+    assert dispatched_prompts[0].special_ranges == ()
+
+    # 5b. Mismatched tokenizer_mode -> MUST send raw str.
+    dispatched_prompts.clear()
+    p_mm_slow = _make_pd_node(
+        "10.120.0.29:8129",
+        start_args={
+            "enable_multimodal": True,
+            "model_dir": "/models/ds41",
+            "tokenizer_mode": "slow",
+            "pd_prefill_supports_pure_text_pretokenized_forward": True,
+        },
+    )
+    mgr.select_p_d_node = AsyncMock(return_value=(p_mm_slow, d0, PDSelectionExtraInfo()))
+    asyncio.run(_collect_async_gen(mgr._generate_choices("hello world", params, mm_empty, req)))
+    assert dispatched_prompts == ["hello world"]
+
+    # 5c. Multimodal request (has images) -> MUST send raw str even with supports_pure_text_pretokenized_forward=True.
+    dispatched_prompts.clear()
+    mm_with_img = SimpleNamespace(images=[SimpleNamespace()], audios=[], verify_and_preload=AsyncMock())
+    mgr.select_p_d_node = AsyncMock(return_value=(p_mm_fast, d0, PDSelectionExtraInfo()))
+    asyncio.run(_collect_async_gen(mgr._generate_choices("hello <image>", params, mm_with_img, req)))
+    assert dispatched_prompts == ["hello <image>"]
+
+
+def test_prefill_encode_pretokenized_multimodal_and_array_fast_path():
+    from array import array
+    import pickle
+    from lightllm.models.deepseek_v4.tokenizer import DeepSeekV4Tokenizer
+    from lightllm.server.httpserver.manager import HttpServerManager
+    from lightllm.utils.error_utils import InvalidRequestError
+
+    assert DeepSeekV4Tokenizer.supports_pure_text_pretokenized_forward is True
+
+    mgr = object.__new__(HttpServerManager)
+    mgr.enable_multimodal = True
+    mgr.vocab_size = 100
+    mgr.max_req_total_len = 8192
+    mgr.args = SimpleNamespace(detail_log=False)
+    mgr.pd_mode = SimpleNamespace(is_D=lambda: False, is_P=lambda: True, is_P_or_NORMAL=lambda: True)
+    encode_calls = []
+    alloc_calls = []
+    mgr.tokenizer = SimpleNamespace(
+        supports_pure_text_pretokenized_forward=True,
+        encode=lambda *a, **kw: (encode_calls.append((a, kw)), [1, 2, 3])[1],
+    )
+
+    async def _fake_alloc(*a, **kw):
+        alloc_calls.append((a, kw))
+
+    mgr._alloc_multimodal_resources = _fake_alloc
+    sp = SamplingParams()
+    sp.init(SimpleNamespace(encode=lambda *_a, **_k: []), max_new_tokens=4, group_request_id=1)
+    mm_empty = SimpleNamespace(images=[], audios=[], verify_resource_limits=MagicMock())
+
+    # 1. Pure-text array('q') on Prefill with enable_multimodal=True skips tokenizer.encode & mm alloc.
+    arr_prompt = array("q", [1, 2, 99])
+    res_arr = asyncio.run(mgr._encode(arr_prompt, mm_empty, sp))
+    assert res_arr is arr_prompt
+    assert encode_calls == []
+    assert alloc_calls == []
+    mm_empty.verify_resource_limits.assert_not_called()
+
+    # 1b. Multimodal Prefill whose tokenizer does NOT opt in rejects array('q') at receive time.
+    mgr.tokenizer.supports_pure_text_pretokenized_forward = False
+    with pytest.raises(InvalidRequestError):
+        asyncio.run(mgr._encode(arr_prompt, mm_empty, sp))
+    mgr.tokenizer.supports_pure_text_pretokenized_forward = True
+
+    # 2. Out-of-vocab or negative token ID in array('q') is rejected.
+    with pytest.raises(InvalidRequestError):
+        asyncio.run(mgr._encode(array("q", [1, 100]), mm_empty, sp))
+    with pytest.raises(InvalidRequestError):
+        asyncio.run(mgr._encode(array("q", [-1, 2]), mm_empty, sp))
+
+    # 3. array('q') carrying multimodal images is rejected.
+    mm_img = SimpleNamespace(images=[object()], audios=[], verify_resource_limits=MagicMock())
+    with pytest.raises(InvalidRequestError):
+        asyncio.run(mgr._encode(array("q", [1, 2]), mm_img, sp))
+
+    # 4. Pure-text list[int] on multimodal Prefill with supports_pure_text_pretokenized_forward=True bypasses encode.
+    res_list = asyncio.run(mgr._encode([5, 6, 7], mm_empty, sp))
+    assert res_list == [5, 6, 7]
+    assert encode_calls == []
+    assert alloc_calls == []
+
+    # 5. Out-of-vocab list[int] is rejected.
+    with pytest.raises(InvalidRequestError):
+        asyncio.run(mgr._encode([5, 100], mm_empty, sp))
+
+    # 6. Multimodal str request STILL runs verify_resource_limits + _alloc_multimodal_resources + tokenizer.encode.
+    res_mm = asyncio.run(mgr._encode("describe <image>", mm_img, sp))
+    assert res_mm == [1, 2, 3]
+    mm_img.verify_resource_limits.assert_called_once()
+    assert len(alloc_calls) == 1
+    assert len(encode_calls) == 1
+
+    # 7. PD Normal wire packing converts list[int] to array('q') ONLY when Prefill advertises array support.
+    from lightllm.server.httpserver_for_pd_master.pd_normal_master import HttpPdNormalManagerHelper
+    from lightllm.server.multimodal_params import MultimodalParams
+    from lightllm.server.pd_io_struct import ObjType
+
+    sent_payloads = []
+
+    class _FakeWS:
+        async def send_bytes(self, data: bytes):
+            sent_payloads.append(pickle.loads(data))
+            raise RuntimeError("stop_after_send")
+
+    p_node_new = SimpleNamespace(
+        pick_websocket=lambda: _FakeWS(),
+        start_args={"pd_prefill_accepts_int64_array": True},
+    )
+    p_node_old = SimpleNamespace(pick_websocket=lambda: _FakeWS(), start_args={})
+    d_node = SimpleNamespace(pick_websocket=lambda: _FakeWS())
+    master_stub = object.__new__(HttpServerManagerForPDMaster)
+    master_stub.args = SimpleNamespace(pd_node_id=1)
+    master_stub.req_id_to_out_inf = {}
+    master_stub._reject_oversized_control_message = lambda **_k: None
+
+    async def _run_wire(p_node):
+        gen = HttpPdNormalManagerHelper.fetch_pd_stream(
+            master_stub, p_node, d_node, [11, 22, 33], sp, MultimodalParams(), None, 1
+        )
+        with pytest.raises(RuntimeError, match="stop_after_send"):
+            await gen.__anext__()
+
+    asyncio.run(_run_wire(p_node_new))
+    assert len(sent_payloads) == 1
+    obj_type, (wire_prompt, _, _) = sent_payloads[0]
+    assert obj_type == ObjType.REQ
+    assert isinstance(wire_prompt, array) and wire_prompt.typecode == "q" and list(wire_prompt) == [11, 22, 33]
+
+    # Rolling upgrade peer without capability gets plain list[int].
+    sent_payloads.clear()
+    asyncio.run(_run_wire(p_node_old))
+    assert len(sent_payloads) == 1
+    _, (wire_prompt_old, _, _) = sent_payloads[0]
+    assert wire_prompt_old == [11, 22, 33] and isinstance(wire_prompt_old, list)
+
 
 async def _collect_async_gen(gen):
     return [item async for item in gen]

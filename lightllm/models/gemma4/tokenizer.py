@@ -6,6 +6,9 @@ from lightllm.server.multimodal_params import AudioItem, ImageItem, MultimodalPa
 
 
 class Gemma4Tokenizer(BaseMultiModalTokenizer):
+    # Pure-text encode(prompt, None) matches encode(prompt, empty MultimodalParams).
+    supports_pure_text_pretokenized_forward = True
+
     def __init__(self, tokenizer, model_cfg, image_processor=None):
         super().__init__(tokenizer)
         self.image_token_index = model_cfg.get("image_token_id", 258880)

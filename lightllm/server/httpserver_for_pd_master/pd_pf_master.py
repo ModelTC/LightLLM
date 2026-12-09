@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from array import array
 from contextlib import nullcontext
 import asyncio
 import pickle
@@ -91,9 +92,18 @@ class HttpPdPrefillFirstManagerHelper:
                 f"negative resource_wait_seconds uses a 180s resource budget; otherwise two resource-wait budgets "
                 f"plus 15s margin, floored at 180s. another 180s is added for the prefill compute itself"
             )
-            prefill_payload = pickle.dumps((ObjType.PD_PF_PREFILL_REQ, (prompt, sampling_params, multimodal_params)))
+            p_accepts_int64_array = bool(
+                (getattr(p_node, "start_args", None) or {}).get("pd_prefill_accepts_int64_array", False)
+            )
+            wire_prompt = array("q", prompt) if (isinstance(prompt, list) and p_accepts_int64_array) else prompt
+            prefill_payload = pickle.dumps((ObjType.PD_PF_PREFILL_REQ, (wire_prompt, sampling_params, multimodal_params)))
             self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
-            await p_websocket.send_bytes(prefill_payload)
+            try:
+                await p_websocket.send_bytes(prefill_payload)
+            finally:
+                wire_prompt = None
+                prefill_payload = None
+                prompt = None
             sampling_params.max_new_tokens = saved_max_new_tokens
             try:
                 await self._wait_for_event_or_disconnect(

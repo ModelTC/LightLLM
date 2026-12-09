@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from array import array
 import asyncio
 import math
 import os
@@ -68,9 +69,19 @@ class HttpPdNormalManagerHelper:
 
         old_max_new_tokens = sampling_params.max_new_tokens
         sampling_params.max_new_tokens = 1
-        prefill_payload = pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params)))
+        p_accepts_int64_array = bool(
+            (getattr(p_node, "start_args", None) or {}).get("pd_prefill_accepts_int64_array", False)
+        )
+        wire_prompt = array("q", prompt) if (isinstance(prompt, list) and p_accepts_int64_array) else prompt
+        prefill_payload = pickle.dumps((ObjType.REQ, (wire_prompt, sampling_params, multimodal_params)))
         self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
-        await p_websocket.send_bytes(prefill_payload)
+        try:
+            await p_websocket.send_bytes(prefill_payload)
+        finally:
+            # Drop large prompt / serialized payload buffers before awaiting long-lived stream waits.
+            wire_prompt = None
+            prefill_payload = None
+            prompt = None
 
         try:
             try:
@@ -88,11 +99,17 @@ class HttpPdNormalManagerHelper:
             req_status.raise_if_error()
 
             prompt_ids = prefill_prompt_ids_event.prompt_ids
+            prompt_ids_len = len(prompt_ids)
 
             sampling_params.max_new_tokens = old_max_new_tokens
             decode_payload = pickle.dumps((ObjType.REQ, (prompt_ids, sampling_params, MultimodalParams())))
             self._reject_oversized_control_message(payload=decode_payload, group_request_id=group_request_id)
-            await d_websocket.send_bytes(decode_payload)
+            try:
+                await d_websocket.send_bytes(decode_payload)
+            finally:
+                decode_payload = None
+                prompt_ids = None
+                prefill_prompt_ids_event.prompt_ids = None
 
             # Master 在等 Decode 上报。截止时间要盖住 Decode 拿到请求后的两段资源等待。
             # 两段各用一份预算，并且前后分开计时：_alloc_shm_req_indexes 先等共享请求槽，
@@ -135,7 +152,7 @@ class HttpPdNormalManagerHelper:
             )
 
             first_token_gen = False
-            needs_prefill_first_token = decode_node_info.ready_kv_len != len(prompt_ids) - 1
+            needs_prefill_first_token = decode_node_info.ready_kv_len != prompt_ids_len - 1
             peer_abort_sent = False
             prompt_cache_len_from_prefill = await self._wait_for_prefill_token_if_needed(
                 req_status=req_status,
