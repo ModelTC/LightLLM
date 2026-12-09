@@ -11,7 +11,7 @@ from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.models.deepseek_v4.config import create_swa_config
 from lightllm.common.basemodel.batch_objs import ModelMtpOutputCollector
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
-from lightllm.common.basemodel.triton_kernel.mhc import hc_contract
+from lightllm.common.basemodel.triton_kernel.mhc import hc_contract, hc_post
 from lightllm.models.deepseek_v4.model import DeepseekV4LayerHiddenCollector, DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.layer_weights.pre_and_post_layer_weight import DeepseekV4EmbeddingAndHeadWeight
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
@@ -42,7 +42,10 @@ class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
         if layer_index not in self.layer_ids:
             return
         # A layer's completed streams are the next layer's input; ignore the shifted pre-mix.
-        streams = hidden[0] if isinstance(hidden, tuple) else hidden
+        if isinstance(hidden, tuple) and len(hidden) == 5:
+            streams = hc_post(*hidden[:4], streams=self.model.config["hc_mult"])
+        else:
+            streams = hidden[0] if isinstance(hidden, tuple) else hidden
         LayerHiddenCollector.add(self, layer_index, hc_contract(streams, self.model.config["hc_mult"]))
 
     def finish_output(self, infer_state):
@@ -248,6 +251,10 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             self.hidden_collector_prototype = DeepseekV41LayerHiddenCollector(self)
         else:
             super()._init_hidden_collector()
+        # Materialize FFN streams on any layer captured by the hidden collector so hc_post is never run twice.
+        for layer_idx in getattr(self.hidden_collector_prototype, "layer_ids", ()):
+            if 0 <= layer_idx < len(self.layers_infer):
+                self.layers_infer[layer_idx]._can_defer_ffn_post = False
 
     def init_runtime(self):
         if self.is_mtp_draft_model:

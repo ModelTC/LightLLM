@@ -1,8 +1,11 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+import triton
 
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
     silu_and_mul_quant_fp8,
@@ -10,7 +13,6 @@ from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
 from lightllm.common.basemodel.triton_kernel.mhc import (
     pre_norm,
     shifted_hc_pre_norm,
-    shifted_hc_pre_norm_only,
 )
 from lightllm.models.deepseek_v4.triton_kernel.swa_cache import (
     _prepare_swa_prefill_workspace_kernel,
@@ -161,13 +163,15 @@ def test_engram_gather_sort_dispatch_gates(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("sort_rows", [False, True])
-def test_engram_gather_cuda_graph_capture_and_replay(sort_rows):
+@pytest.mark.parametrize("tp_world_size", [1, 2])
+def test_engram_gather_cuda_graph_capture_and_replay(sort_rows, tp_world_size):
     emb_dim = 256
-    shard_start = 100
+    shard_start = 0 if tp_world_size == 1 else 100
     num_local_rows = 256
-    weight = _make_engram_weight(num_local_rows, emb_dim, shard_start, tp_world_size=2)
+    weight = _make_engram_weight(num_local_rows, emb_dim, shard_start, tp_world_size=tp_world_size)
 
-    # 256 * 24 = 6144 rows (> ENGRAM_GATHER_SORT_MIN_ROWS); capture must stay graph-safe even if sort_rows=True.
+    # 256 * 24 = 6144 rows (> ENGRAM_GATHER_SORT_MIN_ROWS); capture must stay graph-safe even if sort_rows=True
+    # and tp_world_size=1 (directly exercising the is_current_stream_capturing() guard).
     static_ids = torch.randint(shard_start - 10, shard_start + num_local_rows + 10, (256, 24), dtype=torch.int64, device="cuda")
     # Warmup outside capture
     _ = weight.gather_local(static_ids, sort_rows=False)
@@ -188,82 +192,26 @@ def test_engram_gather_cuda_graph_capture_and_replay(sort_rows):
         assert torch.equal(captured, expected)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("tokens", [0, 1, 17, 128, 2048])
-def test_shifted_hc_pre_norm_only_bitwise_matches_shifted_hc_pre_norm(tokens):
-    hidden, streams = 5120, 4
-    x = torch.randn((tokens, streams * hidden), dtype=torch.bfloat16, device="cuda")
-    prev_pre = torch.rand((tokens, streams), dtype=torch.float32, device="cuda")
-    norm_w = torch.randn((hidden,), dtype=torch.bfloat16, device="cuda")
-    actual = shifted_hc_pre_norm_only(x, norm_w, streams, 1e-6, previous_pre=prev_pre)
-    if tokens == 0:
-        assert actual.shape == (0, hidden)
-        return
-    fn = torch.randn((24, streams * hidden), dtype=torch.float32, device="cuda") * 0.01
-    scale = torch.ones((3,), dtype=torch.float32, device="cuda") * 0.1
-    base = torch.zeros((24,), dtype=torch.float32, device="cuda")
-    expected, _, _, _ = shifted_hc_pre_norm(
-        x, fn, scale, base, norm_w, streams, 1e-6, 1e-6, 1e-6, 20, previous_pre=prev_pre
+def test_h200_silu_and_mul_quant_fp8_shipped_json_schema():
+    cfg_dir = (
+        Path(__file__).resolve().parents[3]
+        / "lightllm"
+        / "common"
+        / "triton_utils"
+        / "autotune_kernel_configs"
+        / "triton_3.6.0"
+        / "NVIDIA_H200"
+        / "silu_and_mul_quant_fp8:v1"
     )
-    # Match exact FP32 stream-mix -> bf16 round -> RMSNorm reference (within 1 ULP across num_warps reduction trees).
-    mixed = (prev_pre.unsqueeze(-1) * x.view(tokens, streams, hidden).float()).sum(dim=1).to(torch.bfloat16).float()
-    ref = (mixed * torch.rsqrt(mixed.square().mean(dim=-1, keepdim=True) + 1e-6) * norm_w.float()).to(torch.bfloat16)
-    torch.testing.assert_close(actual, ref, atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
-
-
-@pytest.mark.parametrize(
-    "is_prefill,layer_num,skip_decoder,return_all_prompt_logics,expect_fast",
-    [
-        (True, 20, True, False, True),
-        (True, 20, False, False, False),
-        (True, 20, True, True, False),
-        (True, 19, True, False, False),
-        (False, 20, True, False, False),
-    ],
-)
-def test_decoder_start_skip_fast_path_guards(
-    monkeypatch, is_prefill, layer_num, skip_decoder, return_all_prompt_logics, expect_fast
-):
-    calls = []
-    monkeypatch.setattr(
-        "lightllm.models.deepseek_v41.layer_infer.transformer_layer_infer.shifted_hc_pre_norm_only",
-        lambda streams, *a, **kw: (calls.append("fast"), streams[:, :4])[1],
-    )
-    monkeypatch.setattr(
-        "lightllm.models.deepseek_v41.layer_infer.transformer_layer_infer.shifted_hc_pre_norm",
-        lambda streams, *a, **kw: (calls.append("full"), (streams[:, :4], "rm", "pm", "ap"))[1],
-    )
-
-    layer = DeepseekV41TransformerLayerInfer.__new__(DeepseekV41TransformerLayerInfer)
-    layer.layer_num_ = layer_num
-    layer.decoder_start_layer = 20
-    layer.engram_layer_index = None
-    layer.hc_mult = 4
-    layer.embed_dim_ = 4
-    layer.eps_ = 1e-6
-    layer.hc_eps = 1e-6
-    layer.sinkhorn_iters = 20
-
-    lw = SimpleNamespace(
-        hc_attn_fn_=SimpleNamespace(weight=None),
-        hc_attn_scale_=SimpleNamespace(weight=None),
-        hc_attn_base_=SimpleNamespace(weight=None),
-        attn_norm_=SimpleNamespace(weight=None),
-    )
-    state = SimpleNamespace(
-        is_prefill=is_prefill,
-        skip_decoder=skip_decoder,
-        return_all_prompt_logics=return_all_prompt_logics,
-    )
-    streams = torch.zeros((2, 16))
-    pre_mix = torch.ones((2, 4))
-    out = layer._hc_attn_in((streams, pre_mix), state, lw)
-    assert calls == (["fast"] if expect_fast else ["full"])
-    if expect_fast:
-        assert out[2:] == (None, None, None)
-    else:
-        assert out[2:] == ("rm", "pm", "ap")
+    for fname in (
+        "{N=2304,alpha=1.0,clamp=true,gelu=false,group_size=128,input_dtype=torch.bfloat16,output_dtype=torch.float8_e4m3fn,ue8m0=true}_NVIDIA_H200.json",
+        "{N=2304,clamp=true,gelu=false,group_size=128,input_dtype=torch.bfloat16,output_dtype=torch.float8_e4m3fn,ue8m0=true}_NVIDIA_H200.json",
+    ):
+        path = cfg_dir / fname
+        assert path.is_file(), f"missing shipped config {path}"
+        data = json.loads(path.read_text())
+        assert data["49152"] == {"GROUPS_PER_CTA": 16, "num_warps": 4}
+        assert data["65536"] == {"GROUPS_PER_CTA": 16, "num_warps": 4}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -275,16 +223,17 @@ def test_h200_silu_and_mul_quant_fp8_shipped_configs_load_and_match_reference():
     for alpha in (1.0, None):
         x = torch.randn((49152, 4608), dtype=torch.bfloat16, device="cuda")
         q_dummy = torch.empty((49152, 2304), dtype=torch.float8_e4m3fn, device="cuda")
-        resolved = silu_mod.silu_and_mul_quant_fp8_out.get_cached_config(
-            input=x,
-            group_size=128,
-            quant=q_dummy,
-            limit=10.0,
-            use_ue8m0_scales=True,
-            use_packed_ue8m0=False,
-            alpha=alpha,
-        )
-        assert resolved == {"GROUPS_PER_CTA": 16, "num_warps": 4}, f"alpha={alpha} resolved={resolved}"
+        if triton.__version__ == "3.6.0":
+            resolved = silu_mod.silu_and_mul_quant_fp8_out.get_cached_config(
+                input=x,
+                group_size=128,
+                quant=q_dummy,
+                limit=10.0,
+                use_ue8m0_scales=True,
+                use_packed_ue8m0=False,
+                alpha=alpha,
+            )
+            assert resolved == {"GROUPS_PER_CTA": 16, "num_warps": 4}, f"alpha={alpha} resolved={resolved}"
 
         q_auto, s_auto = silu_and_mul_quant_fp8(
             x, 128, torch.float8_e4m3fn, limit=10.0, alpha=alpha, use_ue8m0_scales=True

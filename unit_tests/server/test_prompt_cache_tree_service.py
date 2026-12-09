@@ -400,3 +400,301 @@ def test_tree_and_statistics_servers_use_independent_sockets_and_state():
         stats_server.close()
         tree_thread.join(timeout=5)
         stats_thread.join(timeout=5)
+
+
+def test_remote_client_micro_batches_concurrent_reads_and_isolates_cancellations(rpc_tree_cluster):
+    _, clients = rpc_tree_cluster
+    client = clients[0]
+    prompts = [f"{chr(65 + i)}" + ("x" * 2048) for i in range(12)]
+
+    async def run():
+        for i, p in enumerate(prompts):
+            await client.insert_sampled(_key(p), f"prefill-{i % 3}", SAMPLE_STRIDE)
+
+        batch_sizes = []
+        orig_batch = client._prefix_match_sampled_batch
+
+        def spy_batch(items):
+            batch_sizes.append(len(items))
+            return orig_batch(items)
+
+        client._prefix_match_sampled_batch = spy_batch
+        # Fire 12 concurrent reads; the first batch coalesces concurrent waiters into >1 item per RPC.
+        results = await asyncio.gather(
+            *(client.prefix_match_sampled(_key(p), len(p), SAMPLE_STRIDE) for p in prompts)
+        )
+        assert [r.prefill_node for r in results] == [f"prefill-{i % 3}" for i in range(12)]
+        assert sum(batch_sizes) == 12
+        assert max(batch_sizes) > 1
+
+        # Cancelling one waiter while others are queued must not break siblings or drop connection.
+        await client.async_lock.acquire()
+        t_cancel = asyncio.create_task(client.prefix_match_sampled(_key(prompts[0]), len(prompts[0]), SAMPLE_STRIDE))
+        t_keep = asyncio.create_task(client.prefix_match_sampled(_key(prompts[1]), len(prompts[1]), SAMPLE_STRIDE))
+        await asyncio.sleep(0)
+        t_cancel.cancel()
+        await asyncio.sleep(0)
+        client.async_lock.release()
+        with pytest.raises(asyncio.CancelledError):
+            await t_cancel
+        kept = await t_keep
+        assert kept.prefill_node == "prefill-1"
+        assert client.connection is not None
+
+        # Legacy server fallback: when _prefix_match_batch_rpc is None, concurrent reads still succeed.
+        client._prefix_match_batch_rpc = None
+        fallback_results = await asyncio.gather(
+            *(client.prefix_match_sampled(_key(p), len(p), SAMPLE_STRIDE) for p in prompts[:4])
+        )
+        assert [r.prefill_node for r in fallback_results] == [f"prefill-{i % 3}" for i in range(4)]
+
+    asyncio.run(run())
+
+
+def test_remote_client_batched_read_recovers_after_connection_drop(rpc_tree_cluster):
+    _, clients = rpc_tree_cluster
+    client = clients[0]
+    p0 = "drop-batch-0-" + ("y" * 2048)
+    p1 = "drop-batch-1-" + ("z" * 2048)
+
+    async def run():
+        await client.insert_sampled(_key(p0), "prefill-0", SAMPLE_STRIDE)
+        await client.insert_sampled(_key(p1), "prefill-1", SAMPLE_STRIDE)
+        client.connection.close()
+        misses = await asyncio.gather(
+            client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE),
+            client.prefix_match_sampled(_key(p1), len(p1), SAMPLE_STRIDE),
+        )
+        assert [m.prefill_node for m in misses] == [None, None]
+        assert client.connection is None
+        hits = await asyncio.gather(
+            client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE),
+            client.prefix_match_sampled(_key(p1), len(p1), SAMPLE_STRIDE),
+        )
+        assert [h.prefill_node for h in hits] == ["prefill-0", "prefill-1"]
+
+    asyncio.run(run())
+
+
+def test_remote_client_batch_flusher_cancellation_settles_all_waiters(rpc_tree_cluster):
+    _, clients = rpc_tree_cluster
+    client = clients[0]
+    p0 = "cancel-flush-0-" + ("a" * 2048)
+    p1 = "cancel-flush-1-" + ("b" * 2048)
+
+    async def run():
+        await client.insert_sampled(_key(p0), "prefill-0", SAMPLE_STRIDE)
+        await client.insert_sampled(_key(p1), "prefill-1", SAMPLE_STRIDE)
+
+        # Case A: Cancel flusher before its first coroutine step executes (done_callback cleanup).
+        await client.async_lock.acquire()
+        t0 = asyncio.create_task(client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE))
+        t1 = asyncio.create_task(client.prefix_match_sampled(_key(p1), len(p1), SAMPLE_STRIDE))
+        await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
+        state = client._read_batch_states[loop]
+        flushers = [
+            t for t in asyncio.all_tasks() if getattr(t.get_coro(), "__name__", None) == "_flush_read_batch_loop"
+        ]
+        assert len(flushers) == 1
+        flushers[0].cancel()
+        await asyncio.sleep(0)
+        client.async_lock.release()
+
+        for task in (t0, t1):
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+        assert not state.pending
+        assert state.flusher_task is None
+
+        # Case B: Cancel flusher while suspended mid-batch on async_lock (in-flight batch_futs + queued).
+        await client.async_lock.acquire()
+        t2 = asyncio.create_task(client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)  # Let flusher pop t2 and block on async_lock.
+        t3 = asyncio.create_task(client.prefix_match_sampled(_key(p1), len(p1), SAMPLE_STRIDE))
+        await asyncio.sleep(0)  # Queue t3 behind the blocked flusher.
+        flushers = [
+            t
+            for t in asyncio.all_tasks()
+            if not t.done() and getattr(t.get_coro(), "__name__", None) == "_flush_read_batch_loop"
+        ]
+        assert len(flushers) == 1
+        flushers[0].cancel()
+        await asyncio.sleep(0)
+        client.async_lock.release()
+
+        for task in (t2, t3):
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+        assert not state.pending
+        assert state.flusher_task is None
+
+        # Case C: Old flusher cancelled, new request immediately enqueued before done_callback runs
+        # must NOT be cancelled by the old flusher's done_callback.
+        await client.async_lock.acquire()
+        old_req = asyncio.create_task(client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)  # Old flusher is blocked on async_lock.
+        old_flusher = state.flusher_task
+        assert old_flusher is not None
+        old_flusher.cancel()
+        new_req = asyncio.create_task(client.prefix_match_sampled(_key(p1), len(p1), SAMPLE_STRIDE))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        client.async_lock.release()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(old_req, timeout=2.0)
+        new_res = await asyncio.wait_for(new_req, timeout=2.0)
+        assert new_res.prefill_node == "prefill-1"
+        assert not state.pending
+        assert state.flusher_task is None
+        remaining_flushers = [
+            t
+            for t in asyncio.all_tasks()
+            if not t.done() and getattr(t.get_coro(), "__name__", None) == "_flush_read_batch_loop"
+        ]
+        assert not remaining_flushers
+
+        # Subsequent call recovers cleanly and creates a fresh flusher.
+        after = await client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE)
+        assert after.prefill_node == "prefill-0"
+
+    asyncio.run(run())
+
+
+def test_remote_client_batch_cardinality_mismatch_resets_connection(rpc_tree_cluster):
+    _, clients = rpc_tree_cluster
+    client = clients[0]
+    p0 = "short-reply-0-" + ("m" * 2048)
+    p1 = "short-reply-1-" + ("n" * 2048)
+
+    async def run():
+        await client.insert_sampled(_key(p0), "prefill-0", SAMPLE_STRIDE)
+        await client.insert_sampled(_key(p1), "prefill-1", SAMPLE_STRIDE)
+        # Ensure read connection is established, then simulate a malformed short batch reply.
+        hit = await client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE)
+        assert hit.prefill_node == "prefill-0"
+        assert client.connection is not None
+
+        client._prefix_match_batch_rpc = lambda items: ((0, 0, None, (), None),)
+        r0, r1 = await asyncio.gather(
+            client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE),
+            client.prefix_match_sampled(_key(p1), len(p1), SAMPLE_STRIDE),
+        )
+        assert r0.prefill_node is None and r1.prefill_node is None
+        assert client.connection is None
+
+        # Next call reconnects cleanly to the real server and succeeds.
+        rec = await client.prefix_match_sampled(_key(p1), len(p1), SAMPLE_STRIDE)
+        assert rec.prefill_node == "prefill-1"
+
+    asyncio.run(run())
+
+
+def test_remote_client_legacy_server_independent_delivery_on_partial_failure(rpc_tree_cluster):
+    _, clients = rpc_tree_cluster
+    client = clients[0]
+    p0 = "legacy-0-" + ("q" * 2048)
+    p1 = "legacy-1-" + ("r" * 2048)
+
+    async def run():
+        await client.insert_sampled(_key(p0), "prefill-0", SAMPLE_STRIDE)
+        await client.insert_sampled(_key(p1), "prefill-1", SAMPLE_STRIDE)
+        first = await client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE)
+        assert first.prefill_node == "prefill-0"
+
+        # Simulate legacy server without batch endpoint (keep _prefix_match_sampled unpatched so
+        # the self._prefix_match_batch_rpc is None guard itself routes through _run_rpc).
+        assert "_prefix_match_sampled" not in client.__dict__
+        client._prefix_match_batch_rpc = None
+        orig_rpc = client._prefix_match_rpc
+        calls = {"n": 0}
+
+        def flaky_rpc(key, prompt_len, sample_stride):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise EOFError("simulated disconnect on second legacy read")
+            return orig_rpc(key, prompt_len, sample_stride)
+
+        client._prefix_match_rpc = flaky_rpc
+        r0, r1 = await asyncio.gather(
+            client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE),
+            client.prefix_match_sampled(_key(p1), len(p1), SAMPLE_STRIDE),
+        )
+        assert r0.prefill_node == "prefill-0"
+        assert r1.prefill_node is None
+
+        # Also verify disconnected cold reconnect into a legacy server (two reads enter batch path
+        # before connection is known to be legacy; first hit must still be delivered if second fails).
+        with client.lock:
+            client._reset_connection_locked()
+        assert client.connection is None
+        orig_ensure = client._ensure_connected_locked
+        calls_cold = {"n": 0}
+
+        def legacy_ensure():
+            orig_ensure()
+            client._prefix_match_batch_rpc = None
+            real_rpc = client._prefix_match_rpc
+
+            def flaky_cold_rpc(key, prompt_len, sample_stride):
+                calls_cold["n"] += 1
+                if calls_cold["n"] == 2:
+                    raise EOFError("simulated disconnect during legacy batch fallback")
+                return real_rpc(key, prompt_len, sample_stride)
+
+            client._prefix_match_rpc = flaky_cold_rpc
+
+        client._ensure_connected_locked = legacy_ensure
+        c0, c1 = await asyncio.gather(
+            client.prefix_match_sampled(_key(p0), len(p0), SAMPLE_STRIDE),
+            client.prefix_match_sampled(_key(p1), len(p1), SAMPLE_STRIDE),
+        )
+        assert c0.prefill_node == "prefill-0"
+        assert c1.prefill_node is None
+        assert client.connection is None
+
+    asyncio.run(run())
+
+
+def test_remote_client_batch_backlog_larger_than_max_batch_with_cancellations(rpc_tree_cluster):
+    _, clients = rpc_tree_cluster
+    client = clients[0]
+    prompts = [f"{chr(65 + i)}" + ("w" * 2048) for i in range(10)]
+
+    async def run():
+        for i, p in enumerate(prompts):
+            await client.insert_sampled(_key(p), f"prefill-{i % 2}", SAMPLE_STRIDE)
+
+        client._read_batch_size = 4
+        batch_sizes = []
+        orig_batch = client._prefix_match_sampled_batch
+
+        def spy_batch(items):
+            batch_sizes.append(len(items))
+            return orig_batch(items)
+
+        client._prefix_match_sampled_batch = spy_batch
+        await client.async_lock.acquire()
+        tasks = [
+            asyncio.create_task(client.prefix_match_sampled(_key(p), len(p), SAMPLE_STRIDE))
+            for p in prompts
+        ]
+        await asyncio.sleep(0)
+        tasks[2].cancel()
+        tasks[7].cancel()
+        await asyncio.sleep(0)
+        client.async_lock.release()
+
+        for idx in (2, 7):
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[idx]
+        kept = [await tasks[i] for i in range(len(prompts)) if i not in (2, 7)]
+        expected = [f"prefill-{i % 2}" for i in range(len(prompts)) if i not in (2, 7)]
+        assert [r.prefill_node for r in kept] == expected
+        assert sum(batch_sizes) == 8
+        assert max(batch_sizes) <= 4
+        assert len(batch_sizes) >= 2
+
+    asyncio.run(run())

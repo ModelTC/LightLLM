@@ -170,6 +170,31 @@ class PromptCacheTreeState(rpyc.Service):
         )
 
     @rpyc.exposed
+    def prefix_match_sampled_batch(self, items):
+        """Batch multiple prefix_match_sampled queries in a single RPyC round-trip and lock acquisition."""
+        if type(items) is not tuple and type(items) is not list:
+            items = obtain(items)
+        tree = self.prompt_cache_tree
+        results = []
+        with tree._lock:
+            for key, input_char_count, sample_stride in items:
+                result = tree.prefix_match_sampled(
+                    _unwrap_primitive(key),
+                    _unwrap_primitive(input_char_count),
+                    _unwrap_primitive(sample_stride),
+                )
+                results.append(
+                    (
+                        result.prefill_node,
+                        result.matched_char_count,
+                        result.input_char_count,
+                        result.last_insert_time,
+                        result.candidate_matches,
+                    )
+                )
+        return tuple(results)
+
+    @rpyc.exposed
     def insert_sampled(self, key, prefill_node, sample_stride) -> None:
         key = _unwrap_primitive(key)
         prefill_node = _unwrap_primitive(prefill_node)

@@ -13,7 +13,90 @@ from .triton_kernel.attention import bound_swa_replay, build_decoder_lengths, bu
 from .prefill_cp import PrefillCPPlan
 
 INDEXER_PREFILL_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
+INDEXER_PREFILL_LOGITS_MAX_WAVE_BUDGET_BYTES = 2 * 1024 * 1024 * 1024
 INDEXER_DECODE_LOGITS_BUDGET_BYTES = 256 * 1024 * 1024
+
+
+def _prefill_indexer_wave_align_enabled() -> bool:
+    raw = os.getenv("LIGHTLLM_PREFILL_INDEXER_WAVE_ALIGN", "1").strip().upper()
+    if raw in ("0", "FALSE", "OFF", "NO"):
+        return False
+    if raw in ("1", "TRUE", "ON", "YES", ""):
+        return True
+    raise ValueError(f"LIGHTLLM_PREFILL_INDEXER_WAVE_ALIGN must be boolean, got {raw!r}")
+
+
+def _resolve_prefill_indexer_rows_per_chunk(
+    num_rows: int,
+    capacity: int,
+    num_sms: int,
+    *,
+    wave_align: bool = True,
+    index_n_heads: int = 32,
+    budget_bytes: int = INDEXER_PREFILL_LOGITS_BUDGET_BYTES,
+) -> int:
+    """Resolve prefill indexer chunk size for DeepGEMM dense fp8_mqa_logits.
+
+    DeepGEMM SM90 dense MQA derives BLOCK_Q = max(1, 128 // num_heads) (4 for 32 heads,
+    2 for 64 heads) and pads logits width to a multiple of 256. When ``wave_align=True``,
+    minimizes SM wave-tail quantization across chunks while strictly respecting the
+    logits memory ceiling (512 MiB normal budget, up to 2 GiB to form one full SM wave
+    at >512K contexts).
+    """
+    num_rows = max(1, int(num_rows))
+    aligned_capacity = ((max(1, int(capacity)) + 255) // 256) * 256
+    block_q = max(1, 128 // max(1, int(index_n_heads)))
+    clamped_budget_bytes = min(max(1, int(budget_bytes)), INDEXER_PREFILL_LOGITS_MAX_WAVE_BUDGET_BYTES)
+    max_cap_bytes = INDEXER_PREFILL_LOGITS_MAX_WAVE_BUDGET_BYTES
+    budget_rows = max(1, clamped_budget_bytes // (aligned_capacity * 4))
+    if not wave_align or not _prefill_indexer_wave_align_enabled() or num_sms <= 0:
+        return min(num_rows, budget_rows)
+
+    def _aligned_logits_bytes(rows: int) -> int:
+        aligned_rows = ((rows + block_q - 1) // block_q) * block_q
+        return aligned_rows * aligned_capacity * 4
+
+    raw_max_rows = max_cap_bytes // (aligned_capacity * 4)
+    # Round down to a multiple of block_q so DeepGEMM row padding cannot exceed max_cap_bytes.
+    max_safe_rows = max(1, (raw_max_rows // block_q) * block_q) if raw_max_rows >= block_q else max(1, raw_max_rows)
+    if min(budget_rows, max_safe_rows) >= num_rows:
+        return num_rows
+
+    wave_rows = int(num_sms) * block_q
+    eff_budget = min(num_rows, max(min(budget_rows, max_safe_rows), min(wave_rows, max_safe_rows)))
+    while eff_budget > 1 and _aligned_logits_bytes(eff_budget) > max_cap_bytes:
+        eff_budget -= 1
+    if eff_budget >= num_rows:
+        return num_rows
+
+    def _score_rpc(rpc: int) -> tuple[int, int, int]:
+        n_full, rem = divmod(num_rows, rpc)
+        ctas_full = (rpc + block_q - 1) // block_q
+        waves_full = (ctas_full + num_sms - 1) // num_sms
+        total_waves = n_full * waves_full
+        n_chunks = n_full
+        if rem > 0:
+            ctas_rem = (rem + block_q - 1) // block_q
+            total_waves += (ctas_rem + num_sms - 1) // num_sms
+            n_chunks += 1
+        return (total_waves, n_chunks, rpc)
+
+    candidates = {eff_budget}
+    # Only emit full-wave multiples that strictly fit inside eff_budget.
+    for w in range(1, eff_budget // wave_rows + 1):
+        candidates.add(min(num_rows, w * wave_rows))
+    min_chunks = (num_rows + eff_budget - 1) // eff_budget
+    max_chunks = min(num_rows, max(min_chunks, (num_rows + wave_rows - 1) // wave_rows + 1))
+    for chunks in range(min_chunks, min(max_chunks + 1, min_chunks + 32)):
+        balanced = (((num_rows + chunks - 1) // chunks) + block_q - 1) // block_q * block_q
+        if 0 < balanced <= eff_budget:
+            candidates.add(min(num_rows, balanced))
+    # Enforce hard physical allocation cap on every candidate (accounting for row & col alignment).
+    hard_limit = max(max_cap_bytes, _aligned_logits_bytes(1))
+    valid_candidates = [c for c in candidates if 0 < c <= eff_budget and _aligned_logits_bytes(c) <= hard_limit]
+    if not valid_candidates:
+        return eff_budget
+    return min(valid_candidates, key=_score_rpc)
 
 
 def _decode_indexer_group_next_n_enabled() -> bool:
@@ -281,6 +364,7 @@ class PagedIndexerMetadata:
     schedulers: tuple[torch.Tensor, ...]
     page_rows: torch.Tensor | None
     request_pages: bool = False
+    dense_mqa: bool = False
     next_n: int = 1
     gather_indices: torch.Tensor | None = None
     grouped_valid_lengths: torch.Tensor | None = None
@@ -745,14 +829,23 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             b_seq_len=self.b_seq_len,
         )
 
-    def get_indexer_metadata(self, logical_layer_id, capacity, *, request_pages=False):
-        """Reuse scorer inputs for layers using the same compression ratio and page layout."""
+    def get_indexer_metadata(
+        self,
+        logical_layer_id,
+        capacity,
+        *,
+        request_pages=False,
+        dense_mqa=False,
+        index_n_heads=32,
+    ):
+        """Reuse scorer inputs for layers using the same compression ratio, page layout, and scorer mode."""
         config = self.get_compressed_kv_state(logical_layer_id).config
         ratio = config.compress_ratio
         if (
             self.indexer_metadata is not None
             and self.indexer_metadata.compress_ratio == ratio
             and self.indexer_metadata.request_pages == request_pages
+            and self.indexer_metadata.dense_mqa == dense_mqa
         ):
             return self.indexer_metadata
         import deep_gemm
@@ -771,9 +864,14 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         next_n = 2 if use_decode_next2 else 1
 
         if self.is_prefill:
-            # DeepGEMM rounds the logits width to a multiple of 256.
-            aligned_capacity = ((capacity + 255) // 256) * 256
-            rows_per_chunk = max(1, INDEXER_PREFILL_LOGITS_BUDGET_BYTES // (aligned_capacity * 4))
+            num_sms = deep_gemm.get_num_sms() if dense_mqa else 0
+            rows_per_chunk = _resolve_prefill_indexer_rows_per_chunk(
+                num_rows,
+                capacity,
+                num_sms,
+                wave_align=bool(dense_mqa),
+                index_n_heads=index_n_heads,
+            )
         else:
             rows_per_chunk = _resolve_decode_indexer_rows_per_chunk(num_rows, capacity, next_n)
 
@@ -866,6 +964,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             schedulers=schedulers,
             page_rows=page_rows,
             request_pages=request_pages,
+            dense_mqa=bool(dense_mqa),
             next_n=next_n,
             gather_indices=gather_indices,
             grouped_valid_lengths=grouped_valid_lengths,
