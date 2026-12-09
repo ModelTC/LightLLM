@@ -235,6 +235,19 @@ class InferenceContext:
         req._radix_match_epoch = epoch
         return upgraded
 
+    def _is_req_l2_eligible(self, req: "InferReq") -> bool:
+        backend = getattr(self, "backend", None)
+        host_l2 = getattr(backend, "host_prefix_l2", None) if backend is not None else None
+        if host_l2 is None:
+            return False
+        if req.shm_req.input_len < host_l2.config.min_tokens:
+            return False
+        if CacheTier.GPU not in getattr(req, "cache_tiers", (CacheTier.GPU,)) or getattr(req, "skip_radix_cache", False):
+            return False
+        if req.sampling_param.disable_prompt_cache or host_l2._is_multimodal_req(req):
+            return False
+        return True
+
     def progressive_publish_hybrid_prefix(self, req: "InferReq", publish_interval_tokens: int = 16384) -> int:
         """Progressively publish completed big-page prefixes of an in-flight hybrid prefill request.
 
@@ -317,6 +330,7 @@ class InferenceContext:
             block_hashs=block_hashs,
             block_state_idxs=state_idxs,
             len_to_big_page_id=sub_big_pages,
+            l2_eligible=self._is_req_l2_eligible(req),
         )
         assert prefix_len == shared_kv_len, (
             f"progressive_publish_hybrid_prefix expected prefix_len={shared_kv_len}, got {prefix_len}"
@@ -431,6 +445,7 @@ class InferenceContext:
                 block_hashs=block_hashs,
                 block_state_idxs=state_idxs,
                 len_to_big_page_id=req.hybrid_len_to_big_page_id,
+                l2_eligible=self._is_req_l2_eligible(req),
             )
             self.radix_cache_insert_epoch = getattr(self, "radix_cache_insert_epoch", 0) + 1
             old_prefix_len = 0 if req.shared_kv_node is None else req.shared_kv_node.node_prefix_total_len
@@ -459,6 +474,7 @@ class InferenceContext:
                 block_hashs=block_hashs,
                 block_state_idxs=state_idxs,
                 len_to_big_page_id=req.hybrid_len_to_big_page_id,
+                l2_eligible=self._is_req_l2_eligible(req),
             )
             self.radix_cache_insert_epoch = getattr(self, "radix_cache_insert_epoch", 0) + 1
             old_prefix_len = 0 if req.shared_kv_node is None else req.shared_kv_node.node_prefix_total_len

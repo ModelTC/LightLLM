@@ -119,6 +119,7 @@ class ModeBackend:
         self._last_cross_dp_epoch_sum: int = 0
         self._cross_dp_global_epoch: int = 0
         self._cross_dp_scan_cursor: int = 0
+        self.host_prefix_l2 = None
         pass
 
     def init_model(self, kvargs):
@@ -268,6 +269,9 @@ class ModeBackend:
             cache_placement_controller=cache_placement_controller,
             token_lookback_depth=getattr(self.model, "token_lookback_depth", 0),
         )
+        from lightllm.common.kv_cache.host_prefix_l2 import HostPrefixL2Manager
+
+        self.host_prefix_l2 = HostPrefixL2Manager.maybe_create(self)
         # 初始化 dp 模式使用的通信 tensor, 对于非dp模式，不会使用到
         if self.dp_size > 1:
             self.dp_control_tensor = torch.zeros(4, dtype=torch.int32, device="cpu", requires_grad=False)
@@ -1135,7 +1139,10 @@ class ModeBackend:
 
     def _rematch_unstarted_prefill_reqs(self, ready_reqs: List[InferReq], leased_req_indices) -> float:
         """Layer 2A: re-match unstarted requests after new radix insertions, BEFORE HRRN & KV budget snapshot."""
-        if not getattr(self, "enable_prefill_inflight_coalesce", False):
+        if (
+            not getattr(self, "enable_prefill_inflight_coalesce", False)
+            and getattr(self, "host_prefix_l2", None) is None
+        ):
             return 0.0
         if g_infer_context.radix_cache is None:
             return 0.0
@@ -1327,6 +1334,12 @@ class ModeBackend:
             self.multi_level_cache_module.update_cpu_cache_load_task_states()
             self.multi_level_cache_module.update_cpu_cache_offload_task_states()
 
+        # Advance in-process Host-DRAM L2 restores and spills BEFORE empty-queue early return
+        # so pinned HBM refs and staging ring slots always drain promptly.
+        host_l2 = getattr(self, "host_prefix_l2", None)
+        if host_l2 is not None:
+            host_l2.poll_transfers(g_infer_context)
+
         if req_ids is None:
             req_ids = g_infer_context.infer_req_ids
 
@@ -1339,6 +1352,10 @@ class ModeBackend:
         t_prep0 = time.perf_counter() if tl is not None else 0.0
         self._progressive_publish_ready_reqs(ready_reqs, leased_req_indices=leased_req_indices)
         rematch_ms = self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
+        if host_l2 is not None:
+            if host_l2.maybe_start_restores(ready_reqs, g_infer_context, leased_req_indices=leased_req_indices) > 0:
+                if host_l2.poll_transfers(g_infer_context) > 0:
+                    rematch_ms += self._rematch_unstarted_prefill_reqs(ready_reqs, leased_req_indices)
         coalesce_deferred = 0
         coalesce_wait_ms_max = 0.0
         ready_reqs = self.prefill_queue_strategy.reorder(
@@ -1347,7 +1364,8 @@ class ModeBackend:
             strict_prefill=strict_prefill,
         )
         inflight_leader_index = self._build_inflight_leader_index(ready_reqs)
-        coalesce_now = time.monotonic() if inflight_leader_index is not None else 0.0
+        need_sched_now = inflight_leader_index is not None or (host_l2 is not None and host_l2.has_waiting_reqs())
+        coalesce_now = time.monotonic() if need_sched_now else 0.0
 
         wait_pause_reqs = []
         paused_reqs = []
@@ -1447,6 +1465,9 @@ class ModeBackend:
                     continue
 
                 if encoder_only_prefill and req_obj.get_chuncked_input_token_len() >= req_obj.get_cur_total_len():
+                    continue
+
+                if host_l2 is not None and host_l2.is_req_waiting_restore(req_obj.req_id, coalesce_now):
                     continue
 
                 if self._should_defer_coalesced_follower(req_obj, inflight_leader_index, coalesce_now):

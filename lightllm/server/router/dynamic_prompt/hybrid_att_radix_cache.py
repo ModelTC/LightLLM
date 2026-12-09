@@ -1,5 +1,6 @@
 import os
-from collections import OrderedDict
+from collections import OrderedDict, deque
+import threading
 import torch
 import numpy as np
 from typing import Tuple, Dict, Set, List, Optional, Sequence
@@ -56,6 +57,7 @@ class HybridAttPagedTreeNode:
         self.hit_count: int = 0
         self.is_hot_pinned: bool = False
         self._small_page_lease_tokens: Set[int] = set()
+        self._l2_pending: bool = False
 
     @property
     def small_page_lease_count(self) -> int:
@@ -182,6 +184,11 @@ class HybridAttPagedRadixCache:
         self._hot_pinned_lru: OrderedDict[HybridAttPagedTreeNode, None] = OrderedDict()
         self._hot_pinned_tokens: int = 0
         self._next_lease_token: int = 1
+        # Stage 2 Host-DRAM L2 hooks: bounded FIFO of eligible big-page spill candidates
+        # and flush callbacks so external host L2 invalidates immediately on flush_cache().
+        self._l2_spill_candidates: deque[HybridAttPagedTreeNode] = deque(maxlen=4096)
+        self._l2_flush_lock = threading.RLock()
+        self._flush_callbacks: List = []
 
         self.att_state_manager = att_state_manager
         self._key_dtype = torch.int64
@@ -202,6 +209,73 @@ class HybridAttPagedRadixCache:
         self.refed_tokens_num.arr[0] = 0
         self.tree_total_tokens_num = SharedArray(f"tree_total_tokens_num_{rank_in_node}", (1,), dtype=np.int64)
         self.tree_total_tokens_num.arr[0] = 0
+
+    def register_flush_callback(self, callback) -> None:
+        if callback not in self._flush_callbacks:
+            self._flush_callbacks.append(callback)
+
+    def unregister_flush_callback(self, callback) -> None:
+        if callback in self._flush_callbacks:
+            self._flush_callbacks.remove(callback)
+
+    def enqueue_l2_spill_candidate(self, node: HybridAttPagedTreeNode) -> None:
+        with self._l2_flush_lock:
+            if node._l2_pending:
+                return
+            if (
+                self._l2_spill_candidates.maxlen is not None
+                and len(self._l2_spill_candidates) >= self._l2_spill_candidates.maxlen
+            ):
+                dropped = self._l2_spill_candidates.popleft()
+                dropped._l2_pending = False
+            node._l2_pending = True
+            self._l2_spill_candidates.append(node)
+
+    def insert_single_big_page_child(
+        self,
+        parent_node: HybridAttPagedTreeNode,
+        token_id_key: torch.Tensor,
+        token_mem_index_value: torch.Tensor,
+        page_hash: int,
+        big_page_buffer_idx: int,
+    ) -> Tuple[bool, HybridAttPagedTreeNode]:
+        """Atomically attach one big-page child under ``parent_node`` for Host L2 commit.
+
+        Returns ``(is_duplicate, child_node)``. When ``is_duplicate`` is True, the caller
+        retains ownership of ``token_mem_index_value`` and ``big_page_buffer_idx`` and must
+        free them; when False, the radix tree now owns both.
+        """
+        assert parent_node.is_big_page_node()
+        assert len(token_id_key) == self.big_page_tokens == len(token_mem_index_value)
+        self._discard_node(parent_node)
+        parent_node.update_time()
+        try:
+            existing = parent_node.children.get(page_hash)
+            if existing is not None:
+                assert existing.is_big_page_node()
+                self._discard_node(existing)
+                existing.update_time()
+                self._add_node(existing)
+                return True, existing
+            new_child = parent_node.add_and_return_new_big_page_child(
+                token_id_key,
+                token_mem_index_value,
+                page_hash,
+                big_page_buffer_idx,
+            )
+            try:
+                self.tree_total_tokens_num.arr[0] += self.big_page_tokens
+                self._add_node(new_child)
+            except Exception:
+                # Roll back tree link and token accounting so caller cleanly owns & frees detached KV/slot.
+                self._discard_node(new_child)
+                if parent_node.children.get(page_hash) is new_child:
+                    parent_node.remove_child(new_child)
+                    self.tree_total_tokens_num.arr[0] -= self.big_page_tokens
+                raise
+            return False, new_child
+        finally:
+            self._add_node(parent_node)
 
     def _release_pages(self, page_kind, page_slot_ids):
         resources = self.att_state_manager
@@ -317,6 +391,7 @@ class HybridAttPagedRadixCache:
         block_hashs: Optional[List[int]] = None,
         block_state_idxs: Optional[List[int]] = None,
         len_to_big_page_id: Optional[SortedDict] = None,
+        l2_eligible: bool = False,
     ) -> Tuple[int, Optional[HybridAttPagedTreeNode]]:
         assert key is not None
         if value is None:
@@ -354,7 +429,9 @@ class HybridAttPagedRadixCache:
                 block_state_idxs[-1] is not None
             ), "the last block_state_idx must not be None, for compatibility with non-paged radix cache"
 
-        ans = self._insert_helper(self.root_node, key, value, block_hashs, block_state_idxs, len_to_big_page_id)
+        ans = self._insert_helper(
+            self.root_node, key, value, block_hashs, block_state_idxs, len_to_big_page_id, l2_eligible=l2_eligible
+        )
         assert len(len_to_big_page_id) == 0
         return ans
 
@@ -366,6 +443,7 @@ class HybridAttPagedRadixCache:
         block_hashs: List[int],
         block_state_idxs: List[int],
         len_to_big_page_id: SortedDict,
+        l2_eligible: bool = False,
     ) -> Tuple[int, Optional[HybridAttPagedTreeNode]]:
         self._discard_node(node)
         node.update_time()
@@ -390,6 +468,9 @@ class HybridAttPagedRadixCache:
                         # 因为节点已经存在，所以无法插入，但是要释放对应的buffer_id 节点
                         self._release_pages("big", [new_big_page_buffer_id])
 
+                    if l2_eligible:
+                        self.enqueue_l2_spill_candidate(child)
+
                     # 已经存在了
                     sub_prefix_len, ans_node = self._insert_helper(
                         child,
@@ -398,6 +479,7 @@ class HybridAttPagedRadixCache:
                         block_hashs[self.big_page_num :],
                         block_state_idxs[self.big_page_num :],
                         len_to_big_page_id,
+                        l2_eligible=l2_eligible,
                     )
                     return self.big_page_tokens + sub_prefix_len, ans_node
                 else:
@@ -415,6 +497,8 @@ class HybridAttPagedRadixCache:
                         new_big_page_buffer_id,
                     )
                     self.tree_total_tokens_num.arr[0] += self.big_page_tokens
+                    if l2_eligible:
+                        self.enqueue_l2_spill_candidate(new_child)
                     assert new_child.is_big_page_node()
                     assert new_child.page_num == self.big_page_num
                     _, ans_node = self._insert_helper(
@@ -424,6 +508,7 @@ class HybridAttPagedRadixCache:
                         block_hashs[self.big_page_num :],
                         block_state_idxs[self.big_page_num :],
                         len_to_big_page_id,
+                        l2_eligible=l2_eligible,
                     )
                     return 0, ans_node
             else:
@@ -627,7 +712,13 @@ class HybridAttPagedRadixCache:
         return
 
     def flush_cache(self):
-        self.free_radix_cache_to_get_enough_token(need_token_num=self.total_token_num)
+        with self._l2_flush_lock:
+            while self._l2_spill_candidates:
+                queued = self._l2_spill_candidates.popleft()
+                queued._l2_pending = False
+            for cb in list(self._flush_callbacks):
+                cb()
+            self.free_radix_cache_to_get_enough_token(need_token_num=self.total_token_num)
         return
 
     def deref_to_first_big_page_node(
@@ -756,6 +847,48 @@ class HybridAttPagedRadixCache:
                 self._release_pages("small", small_page_buffer_ids)
         return
 
+    def free_radix_cache_for_big_pages(self, need_big_pages: int) -> int:
+        """Evict unreferenced radix leaves until at least ``need_big_pages`` big-page slots are free."""
+        allocator = self.att_state_manager.bounded_att_big_page_allocator
+        if allocator is None or need_big_pages <= allocator.free_count:
+            return allocator.free_count if allocator is not None else 0
+
+        release_mems = []
+        small_page_buffer_ids = []
+        evicted_tokens = 0
+        while allocator.free_count < need_big_pages and self._evict_tree_set:
+            candidate: HybridAttPagedTreeNode = self._evict_tree_set[0]
+            if candidate.ref_counter > 0 or candidate.small_page_lease_count > 0 or candidate is self.root_node:
+                break
+            node: HybridAttPagedTreeNode = self._evict_tree_set.pop(0)
+            self._discard_node(node)
+            assert len(node.children) == 0, "error evict tree node state"
+            evicted_tokens += len(node.token_mem_index_value)
+            if node.is_hot_pinned:
+                self._hot_pinned_lru.pop(node, None)
+                self._hot_pinned_tokens = max(0, self._hot_pinned_tokens - node.node_value_len)
+                node.is_hot_pinned = False
+            node.hit_count = 0
+            node._l2_pending = False
+            if node.is_big_page_node():
+                assert node.big_page_buffer_idx is not None
+                self._release_pages("big", [node.big_page_buffer_idx])
+            release_mems.append(node.token_mem_index_value)
+            if node.small_page_buffer_idx is not None:
+                small_page_buffer_ids.append(node.small_page_buffer_idx)
+            self.tree_total_tokens_num.arr[0] -= len(node.token_mem_index_value)
+            parent_node: HybridAttPagedTreeNode = node.parent
+            parent_node.remove_child(node)
+            self._add_node(parent_node)
+
+        if release_mems:
+            self.att_state_manager.full_att_allocator.free(torch.concat(release_mems))
+        if small_page_buffer_ids:
+            self._release_pages("small", small_page_buffer_ids)
+        if evicted_tokens:
+            self.evicted_tokens_total = getattr(self, "evicted_tokens_total", 0) + evicted_tokens
+        return allocator.free_count
+
     def free_one_small_page_buffer(self):
         allocator = self.att_state_manager.bounded_att_small_page_allocator
         if allocator is None:
@@ -804,6 +937,7 @@ class HybridAttPagedRadixCache:
                 self._hot_pinned_tokens = max(0, self._hot_pinned_tokens - node.node_value_len)
                 node.is_hot_pinned = False
             node.hit_count = 0
+            node._l2_pending = False
 
             if node.is_big_page_node():
                 assert node.big_page_buffer_idx is not None
