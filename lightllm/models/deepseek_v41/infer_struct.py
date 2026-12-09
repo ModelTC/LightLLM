@@ -2,7 +2,7 @@ import dataclasses
 
 import torch
 
-from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
+from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo, paged_mqa_metadata_row_limit
 from lightllm.models.deepseek_v4.triton_kernel.build_c4_indexer_page_table import build_c4_indexer_page_table
 from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import build_swa_indices
 
@@ -105,6 +105,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         schedulers = ()
         if not request_pages:
             num_sms = deep_gemm.get_num_sms()
+            rows_per_chunk = min(rows_per_chunk, paged_mqa_metadata_row_limit(device=context_lengths.device))
             schedulers = tuple(
                 deep_gemm.get_paged_mqa_logits_metadata(
                     context_lengths[start : start + rows_per_chunk], page_size, num_sms

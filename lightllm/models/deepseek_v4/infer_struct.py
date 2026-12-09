@@ -1,4 +1,5 @@
 import dataclasses
+import functools
 from typing import Literal
 
 import torch
@@ -265,6 +266,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
             # DeepGEMM rounds the logits width to a multiple of 256.
             aligned_c4_cap = ((c4_cap + 255) // 256) * 256
             rows_per_chunk = max(1, C4_PREFILL_LOGITS_BUDGET_BYTES // (aligned_c4_cap * 4))
+        rows_per_chunk = min(rows_per_chunk, paged_mqa_metadata_row_limit(device=ctx_lens.device))
         num_sms = deep_gemm.get_num_sms()
         schedulers = tuple(
             deep_gemm.get_paged_mqa_logits_metadata(ctx_lens[start : start + rows_per_chunk], page_size, num_sms)
@@ -278,3 +280,21 @@ class DeepseekV4InferStateInfo(InferStateInfo):
             schedulers=schedulers,
         )
         return self.c4_indexer_metadata
+
+
+# --- DeepGEMM paged MQA metadata 的 shared memory 上限 ---
+@functools.lru_cache(maxsize=8)
+def paged_mqa_metadata_row_limit(device: torch.device) -> int:
+    """一次 get_paged_mqa_logits_metadata 能接受的最大行数。
+
+    DeepGEMM 把行数对齐到 32。非 varlen kernel 的静态 shared memory 是 prefix_sum，
+    每个对齐行 4 字节；host 另外申请 (3 * aligned + 1) 个 int32 的 dynamic shared memory。
+    cuFuncSetAttribute 要求两者之和不超过 device opt-in。只检查动态部分时，16384 行
+    的 196612 字节能通过，加上 65536 字节的 prefix_sum 后 H200（opt-in 232448）返回
+    CUDA_ERROR_INVALID_VALUE。调用方按这个上限切行，每段单独要一份 scheduler。
+    """
+    device_index = device.index if device.index is not None else torch.cuda.current_device()
+    # (4 * aligned + 1) * 4 字节 = prefix_sum + host 申请的 dynamic shared memory。
+    max_smem = torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+    max_aligned = (max_smem // 4 - 1) // 4
+    return max(32, (max_aligned // 32) * 32)
