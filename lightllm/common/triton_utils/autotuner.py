@@ -350,8 +350,26 @@ class Autotuner:
         if static_key in self.cached_configs or static_key in self._missing_config_keys:
             return False
 
-        cache_file = os.path.join(self.cache_dir, KernelConfigs.get_config_file_name(static_key))
-        if os.path.exists(cache_file):
+        config_name = KernelConfigs.get_config_file_name(static_key)
+        cache_file = os.path.join(self.cache_dir, config_name)
+        found = os.path.exists(cache_file)
+        if (
+            not found
+            and os.environ.get("LIGHTLLM_AUTOTUNE_CACHE_DIR")
+            and get_triton_autotune_level() == AutotuneLevel.USE_AUTOTUNE_HIS_CONFIG
+        ):
+            bundled_file = os.path.join(
+                Path(__file__).parent,
+                "autotune_kernel_configs",
+                get_triton_version(),
+                get_current_device_name(),
+                self.kernel_name,
+                config_name,
+            )
+            if os.path.exists(bundled_file):
+                cache_file = bundled_file
+                found = True
+        if found:
             logger.info(f"Loading cached configs for {self.kernel_name} - {static_key}")
             with open(cache_file, "rb") as f:
                 self.cached_configs[static_key] = orjson.loads(f.read())

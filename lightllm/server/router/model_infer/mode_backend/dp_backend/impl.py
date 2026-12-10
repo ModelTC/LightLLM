@@ -2198,6 +2198,15 @@ class DPChunkedPrefillBackend(ModeBackend):
                     key="mtp_accept_len",
                     gpu_tensor=mtp_accept_len,
                 )
+                (
+                    next_token_ids_cpu,
+                    next_token_logprobs_cpu,
+                    next_token_ranks_cpu,
+                ) = self._async_copy_next_token_infos_to_pin_mem(
+                    next_token_ids=next_token_ids,
+                    next_token_logprobs=next_token_logprobs,
+                    next_token_ranks=next_token_ranks,
+                )
                 g_infer_context.req_sampling_manager.update_reqs_out_token_counter_gpu(
                     b_req_idx=model_input.b_req_idx,
                     next_token_ids=next_token_ids,
@@ -2235,15 +2244,6 @@ class DPChunkedPrefillBackend(ModeBackend):
                     b_req_mtp_start_loc=b_req_mtp_start_loc,
                     b_req_idx=model_input.b_req_idx,
                     mtp_accept_len=mtp_accept_len,
-                )
-                (
-                    next_token_ids_cpu,
-                    next_token_logprobs_cpu,
-                    next_token_ranks_cpu,
-                ) = self._async_copy_next_token_infos_to_pin_mem(
-                    next_token_ids=next_token_ids,
-                    next_token_logprobs=next_token_logprobs,
-                    next_token_ranks=next_token_ranks,
                 )
 
             if timelog_active:
@@ -2291,6 +2291,24 @@ class DPChunkedPrefillBackend(ModeBackend):
         if timelog is not None:
             t_sync = time.perf_counter()
             timelog.add_cpu_phase("ipc_send_ms", (t_sync - t_ipc) * 1000.0)
+
+        # Stage CPU-only post-handle slices while draft/propose_next runs on GPU;
+        # keep actual token publication strictly after sync_event.synchronize().
+        staged_post = None
+        if req_num > 0 and not spec_plan.skip_verify_sync:
+            select_mask = accepted_index_cpu.to(dtype=torch.bool)
+            post_kwargs = {}
+            if output_topk_logprobs:
+                post_kwargs["output_topk_logprobs"] = [
+                    row for row, keep in zip(output_topk_logprobs, select_mask.tolist()) if keep
+                ]
+            staged_post = (
+                next_token_ids_cpu[select_mask],
+                next_token_logprobs_cpu[select_mask],
+                next_token_ranks_cpu[select_mask],
+                post_kwargs,
+            )
+
         sync_event.synchronize()
         if timelog is not None:
             timelog.add_cpu_phase("kv_wait_ms", (time.perf_counter() - t_sync) * 1000.0)
@@ -2357,18 +2375,23 @@ class DPChunkedPrefillBackend(ModeBackend):
                 accept_lengths_cpu=mtp_accept_len_cpu,
                 verify_run_reqs=run_reqs,
             )
-
-            select_mask = accepted_index_cpu.to(dtype=torch.bool)
-            post_kwargs = {}
-            if output_topk_logprobs:
-                post_kwargs["output_topk_logprobs"] = [
-                    row for row, keep in zip(output_topk_logprobs, select_mask.tolist()) if keep
-                ]
+            if staged_post is not None:
+                sel_ids, sel_logprobs, sel_ranks, post_kwargs = staged_post
+            else:
+                select_mask = accepted_index_cpu.to(dtype=torch.bool)
+                post_kwargs = {}
+                if output_topk_logprobs:
+                    post_kwargs["output_topk_logprobs"] = [
+                        row for row, keep in zip(output_topk_logprobs, select_mask.tolist()) if keep
+                    ]
+                sel_ids = next_token_ids_cpu[select_mask]
+                sel_logprobs = next_token_logprobs_cpu[select_mask]
+                sel_ranks = next_token_ranks_cpu[select_mask]
             self._post_handle(
                 run_reqs=verify_ok_reqs,
-                next_token_ids=next_token_ids_cpu[select_mask],
-                next_token_logprobs=next_token_logprobs_cpu[select_mask],
-                next_token_ranks=next_token_ranks_cpu[select_mask],
+                next_token_ids=sel_ids,
+                next_token_logprobs=sel_logprobs,
+                next_token_ranks=sel_ranks,
                 run_reqs_update_packs=update_packs,
                 extra_post_req_handle_func=self.extra_post_req_handle_func,
                 **post_kwargs,

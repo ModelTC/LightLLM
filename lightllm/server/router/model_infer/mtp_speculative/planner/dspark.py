@@ -245,8 +245,24 @@ class DSparkPlanner(BaseMtpPlanner):
         self.enable_adaptive_cost = os.getenv("LIGHTLLM_DSPARK_ADAPTIVE_COST", "0") == "1"
         self.enable_affine_cost = os.getenv("LIGHTLLM_DSPARK_AFFINE_COST", "0") == "1"
         self.enable_dp_max_free_fill = os.getenv("LIGHTLLM_DSPARK_DP_MAX_FREE_FILL", "0") == "1"
+        raw_min_surv = os.getenv("LIGHTLLM_DSPARK_MIN_SURVIVAL_PROB", "0.0").strip()
+        try:
+            self.min_survival_prob = float(raw_min_surv) if raw_min_surv else 0.0
+        except ValueError as exc:
+            raise ValueError(f"LIGHTLLM_DSPARK_MIN_SURVIVAL_PROB must be a float in [0.0, 1.0), got {raw_min_surv!r}") from exc
+        if not (0.0 <= self.min_survival_prob < 1.0) or not math.isfinite(self.min_survival_prob):
+            raise ValueError(f"LIGHTLLM_DSPARK_MIN_SURVIVAL_PROB must be in [0.0, 1.0), got {raw_min_surv!r}")
+
+        raw_min_span = os.getenv("LIGHTLLM_DSPARK_MIN_BUCKET_SPAN", "16").strip()
+        try:
+            self.affine_min_bucket_span = int(raw_min_span) if raw_min_span else 16
+        except ValueError as exc:
+            raise ValueError(f"LIGHTLLM_DSPARK_MIN_BUCKET_SPAN must be an integer >= 1, got {raw_min_span!r}") from exc
+        if self.affine_min_bucket_span < 1:
+            raise ValueError(f"LIGHTLLM_DSPARK_MIN_BUCKET_SPAN must be >= 1, got {raw_min_span!r}")
+
         self._forward_slope_estimator = _ForwardSlopeEstimator()
-        self._forward_affine_estimator = _ForwardAffineEstimator()
+        self._forward_affine_estimator = _ForwardAffineEstimator(min_bucket_span=self.affine_min_bucket_span)
         self._overhead_by_req_num: Dict[int, _SlidingMedianEstimator] = {}
         self._overhead_fallback = _SlidingMedianEstimator()
         self._validate_dp_sync_config()
@@ -490,6 +506,13 @@ class DSparkPlanner(BaseMtpPlanner):
             )
             if req_num > 0 and q_max > dynamic_batch_size:
                 fill_cap = full_batch_size
+                if delayed_scores is not None:
+                    fill_cap = self._apply_min_survival_prob_cap(
+                        req_num=req_num,
+                        max_batch_size=fill_cap,
+                        sorted_survival_scores=delayed_scores[1],
+                        recorded_req_num=delayed_scores[0],
+                    )
                 max_graph = self._get_max_graph_batch_size()
                 if max_graph is not None and req_num <= max_graph < fill_cap:
                     fill_cap = max_graph
@@ -557,6 +580,13 @@ class DSparkPlanner(BaseMtpPlanner):
             local_best_q = curve[0]
         else:
             local_max_q = int(origin_batch_size)
+            if delayed_scores is not None:
+                local_max_q = self._apply_min_survival_prob_cap(
+                    req_num=req_num,
+                    max_batch_size=local_max_q,
+                    sorted_survival_scores=delayed_scores[1],
+                    recorded_req_num=delayed_scores[0],
+                )
             for i, target_q in enumerate(curve):
                 if target_q < req_num:
                     continue
@@ -596,7 +626,7 @@ class DSparkPlanner(BaseMtpPlanner):
 
         if req_num <= 0:
             return 0
-        return min(max(int(target_q), req_num), int(origin_batch_size))
+        return min(max(int(target_q), req_num), int(local_max_q))
 
     @staticmethod
     def _dp_sync_max_free_fill(*, group, local_bucket: int) -> int:
@@ -749,6 +779,28 @@ class DSparkPlanner(BaseMtpPlanner):
         predicted_batch_size = int(self._pending_verify_batch_sizes.popleft())
         return min(max(predicted_batch_size, int(req_num)), int(max_batch_size))
 
+    def _apply_min_survival_prob_cap(
+        self,
+        *,
+        req_num: int,
+        max_batch_size: int,
+        sorted_survival_scores: Optional[np.ndarray],
+        recorded_req_num: int,
+    ) -> int:
+        """Cap verify batch size to draft rows meeting ``self.min_survival_prob`` (opt-in)."""
+        min_survival_prob = float(getattr(self, "min_survival_prob", 0.0))
+        if min_survival_prob <= 0.0 or sorted_survival_scores is None or req_num <= 0:
+            return int(max_batch_size)
+        if sorted_survival_scores.size == 0:
+            return int(req_num)
+        # sorted_survival_scores is sorted descending; count entries >= min_survival_prob.
+        valid_recorded = int(np.searchsorted(-sorted_survival_scores, -min_survival_prob, side="right"))
+        if recorded_req_num > 0 and req_num < recorded_req_num:
+            max_valid_drafts = int(round(valid_recorded * (float(req_num) / float(recorded_req_num))))
+        else:
+            max_valid_drafts = valid_recorded
+        return min(int(max_batch_size), int(req_num) + max(0, max_valid_drafts))
+
     def _select_dynamic_batch_size_from_sorted_scores(
         self,
         *,
@@ -760,13 +812,24 @@ class DSparkPlanner(BaseMtpPlanner):
         if sorted_survival_scores.shape[0] == 0 or max_batch_size <= req_num:
             return int(req_num)
         if len(self.target_infer_costs.infer_cost_ms_table) == 0:
-            return int(max_batch_size)
+            return self._apply_min_survival_prob_cap(
+                req_num=req_num,
+                max_batch_size=max_batch_size,
+                sorted_survival_scores=sorted_survival_scores,
+                recorded_req_num=recorded_req_num,
+            )
 
         max_graph = self._get_max_graph_batch_size()
         effective_max_batch_size = (
             min(max_batch_size, max_graph)
             if max_graph is not None and req_num <= max_graph < max_batch_size
             else max_batch_size
+        )
+        effective_max_batch_size = self._apply_min_survival_prob_cap(
+            req_num=req_num,
+            max_batch_size=effective_max_batch_size,
+            sorted_survival_scores=sorted_survival_scores,
+            recorded_req_num=recorded_req_num,
         )
 
         candidate_batch_sizes = set(
