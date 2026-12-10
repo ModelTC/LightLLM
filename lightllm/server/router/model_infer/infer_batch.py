@@ -372,6 +372,7 @@ class InferenceContext:
         if self.is_hybrid_att_model:
             new_len = self.probe_hybrid_prefix_len(req.shm_req, req.get_cur_total_len(), req.mm_input_spans)
             if new_len > req.cur_kv_len:
+                prev_prompt_cache_len = int(getattr(req.shm_req, "prompt_cache_len", 0) or 0)
                 if (
                     req.cur_kv_len > 0
                     or req.hold_kv_len > 0
@@ -381,6 +382,8 @@ class InferenceContext:
                 ):
                     self.release_unstarted_prefix_cache(req)
                 req._hybrid_match_radix_cache()
+                if prev_prompt_cache_len > int(getattr(req.shm_req, "prompt_cache_len", 0) or 0):
+                    req.shm_req.prompt_cache_len = prev_prompt_cache_len
                 if hasattr(req, "uncached_prefill_tokens"):
                     delattr(req, "uncached_prefill_tokens")
                 upgraded = True
@@ -777,12 +780,25 @@ class InferenceContext:
                 if alloc_token_num > can_alloc_token_num:
                     break
 
+                prev_prompt_cache_len = int(getattr(req.shm_req, "prompt_cache_len", 0) or 0)
                 if getattr(req, "skip_radix_cache", False):
                     req._init_without_prefix_cache(record_prompt_cache_len=False)
                 elif g_infer_context.is_hybrid_att_model:
                     req._hybrid_match_radix_cache(record_prompt_cache_len=False)
                 else:
                     req._match_radix_cache(record_prompt_cache_len=False)
+
+                if (
+                    is_master_in_dp
+                    and not getattr(req, "skip_radix_cache", False)
+                    and not getattr(req, "_prefill_started", False)
+                ):
+                    prompt_len = int(getattr(req.shm_req, "input_len", req.cur_kv_len) or 0)
+                    cur_total_len = req.get_cur_total_len()
+                    if prompt_len <= 0 or cur_total_len <= prompt_len:
+                        matched_prompt_len = min(int(req.cur_kv_len), prompt_len) if prompt_len > 0 else int(req.cur_kv_len)
+                        if matched_prompt_len > prev_prompt_cache_len:
+                            req.shm_req.prompt_cache_len = matched_prompt_len
 
                 assert req.paused is True
                 req.paused = False

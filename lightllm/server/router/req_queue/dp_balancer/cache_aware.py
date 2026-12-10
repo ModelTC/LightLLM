@@ -38,6 +38,7 @@ HOST_PREFIX_L2_MIN_RESTORE_TOKENS_ENV = "LIGHTLLM_HOST_PREFIX_L2_MIN_RESTORE_TOK
 HOST_PREFIX_L2_MAX_RESTORE_PAGES_ENV = "LIGHTLLM_HOST_PREFIX_L2_MAX_RESTORE_PAGES"
 DP_CACHE_AWARE_SHARED_L2_REL_THRESHOLD_ENV = "LIGHTLLM_DP_CACHE_AWARE_SHARED_L2_REL_THRESHOLD"
 DP_CACHE_AWARE_SHARED_L2_H2D_COST_RATIO_ENV = "LIGHTLLM_DP_CACHE_AWARE_SHARED_L2_H2D_COST_RATIO"
+DP_CACHE_AWARE_SHARED_L2_MIN_READY_PAGES_ENV = "LIGHTLLM_DP_CACHE_AWARE_SHARED_L2_MIN_READY_PAGES"
 
 
 def _is_l2_flag_enabled(name: str) -> bool:
@@ -316,12 +317,22 @@ class DpCacheAwareConfig:
     shared_l2_min_restore_tokens: int = 8192
     shared_l2_max_restore_pages: int = 64
     shared_l2_h2d_cost_ratio: float = 0.01
+    # Minimum backend ready_pages before Shared-L2 spillover activates (prevents premature scattering
+    # on the very first single spilled page; env-configured production defaults to 64).
+    shared_l2_min_ready_pages: int = field(default=1, kw_only=True)
+    # Hybrid attention hash page size (tokens/block) used to map req.hybrid_token_hash_list to
+    # Shared-L2 big-page keys for lock-free Bloom residency verification (0 disables probe).
+    shared_l2_hash_page_size: int = field(default=0, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.shared_l2_rel_threshold <= 0.0:
             raise ValueError(f"shared_l2_rel_threshold must be > 0, got {self.shared_l2_rel_threshold!r}")
         if self.shared_l2_h2d_cost_ratio < 0.0:
             raise ValueError(f"shared_l2_h2d_cost_ratio must be >= 0, got {self.shared_l2_h2d_cost_ratio!r}")
+        if self.shared_l2_min_ready_pages < 1:
+            raise ValueError(f"shared_l2_min_ready_pages must be >= 1, got {self.shared_l2_min_ready_pages!r}")
+        if self.shared_l2_hash_page_size < 0:
+            raise ValueError(f"shared_l2_hash_page_size must be >= 0, got {self.shared_l2_hash_page_size!r}")
         if self.shared_l2_enabled:
             if self.shared_l2_big_page_tokens < 1:
                 raise ValueError(f"shared_l2_big_page_tokens must be >= 1, got {self.shared_l2_big_page_tokens!r}")
@@ -573,12 +584,16 @@ class DpCacheAwareBalancer(DpBalancer):
                 shared_l2_max_restore_pages = max(
                     1, int(os.getenv(HOST_PREFIX_L2_MAX_RESTORE_PAGES_ENV, "64") or "64")
                 )
+                shared_l2_min_ready_pages = _read_pos_int_env(DP_CACHE_AWARE_SHARED_L2_MIN_READY_PAGES_ENV, 64)
+                shared_l2_hash_page_size = int(getattr(args, "linear_att_hash_page_size", 0) or 0) if args is not None else 0
             else:
                 shared_l2_rel_threshold = 1.35
                 shared_l2_h2d_cost_ratio = 0.01
                 shared_l2_min_tokens = 32_768
                 shared_l2_min_restore_tokens = 8192
                 shared_l2_max_restore_pages = 64
+                shared_l2_min_ready_pages = 1
+                shared_l2_hash_page_size = 0
             config = DpCacheAwareConfig(
                 cache_threshold=_read_unit_float_env(DP_CACHE_AWARE_CACHE_THRESHOLD_ENV, 0.5),
                 balance_rel_threshold=_read_pos_float_env(DP_CACHE_AWARE_REL_THRESHOLD_ENV, 1.8),
@@ -598,6 +613,8 @@ class DpCacheAwareBalancer(DpBalancer):
                 shared_l2_min_restore_tokens=shared_l2_min_restore_tokens,
                 shared_l2_max_restore_pages=shared_l2_max_restore_pages,
                 shared_l2_h2d_cost_ratio=shared_l2_h2d_cost_ratio,
+                shared_l2_min_ready_pages=shared_l2_min_ready_pages,
+                shared_l2_hash_page_size=shared_l2_hash_page_size,
             )
         self.config = config
         self._env_configured = env_configured
@@ -649,6 +666,36 @@ class DpCacheAwareBalancer(DpBalancer):
                 self.prefix_cache.clear_committed()
             self._shared_l2_last_stamp = stamp
         return max(0, int(status.get("ready_pages", 0)))
+
+    def _probe_verified_shared_l2_tokens(self, req: Req, max_tokens: int) -> Optional[int]:
+        """Verify actual Shared-L2 big-page residency via the reader's lock-free Bloom filter when available."""
+        reader = self._shared_l2_status_reader
+        if reader is None or max_tokens <= 0:
+            return None
+        probe_fn = getattr(reader, "match_verified_ready_tokens", None)
+        if probe_fn is None:
+            return None
+        hash_page_size = self.config.shared_l2_hash_page_size
+        big_page_tokens = self.config.shared_l2_big_page_tokens
+        if hash_page_size <= 0 or big_page_tokens <= 0 or (big_page_tokens % hash_page_size) != 0:
+            return None
+        hash_list = getattr(req, "hybrid_token_hash_list", None)
+        if hash_list is None:
+            return None
+        if int(getattr(hash_list, "size", 0) or 0) <= 0:
+            return 0
+        try:
+            block_hashs = hash_list.get_all()
+            if not block_hashs:
+                return 0
+            return probe_fn(
+                block_hashs,
+                hash_page_size,
+                big_page_tokens // hash_page_size,
+                max_tokens,
+            )
+        except Exception:
+            return None
 
     def _reconcile_inflight_dispatches(self, current_batch: Optional[Batch]) -> None:
         """Promote completed in-flight dispatches to committed prefix status; drop aborted/recycled ones."""
@@ -722,7 +769,10 @@ class DpCacheAwareBalancer(DpBalancer):
         if shared_l2_active:
             self._reconcile_inflight_dispatches(current_batch)
             shared_l2_ready_pages = self._get_shared_l2_ready_pages()
-            shared_l2_backend_ready = shared_l2_ready_pages != 0
+            shared_l2_backend_ready = (
+                shared_l2_ready_pages < 0
+                or shared_l2_ready_pages >= self.config.shared_l2_min_ready_pages
+            )
             if shared_l2_ready_pages > 0:
                 eff_max_restore_pages = (
                     min(self.config.shared_l2_max_restore_pages, shared_l2_ready_pages)
@@ -804,6 +854,10 @@ class DpCacheAwareBalancer(DpBalancer):
                         allowed_dp_mask=all_node_dp_mask,
                         min_token_count=l2_floor_tok,
                     )
+                    if node_best_matched > 0:
+                        verified_l2_tokens = self._probe_verified_shared_l2_tokens(first_req, node_best_matched)
+                        if verified_l2_tokens is not None:
+                            node_best_matched = min(node_best_matched, verified_l2_tokens)
                     # Do NOT clip by max_restore_pages from root 0 here; per-candidate capping
                     # relative to base_aligned happens inside _shared_l2_effective_hit_and_restore.
                     shared_l2_aligned = _compute_shared_l2_aligned_tokens(

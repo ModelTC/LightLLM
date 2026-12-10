@@ -79,6 +79,16 @@ def _decode_split_shared_expert_enabled() -> bool:
     raise ValueError(f"LIGHTLLM_DECODE_SPLIT_SHARED_EXPERT must be boolean (0/1/true/false), got {raw!r}")
 
 
+def _prefill_split_shared_expert_enabled() -> bool:
+    """Return whether prefill overlaps shared-expert gate_up+silu with dispatch and down with combine."""
+    raw = os.getenv("LIGHTLLM_PREFILL_SPLIT_SHARED_EXPERT", "0").strip().upper()
+    if raw in ("0", "FALSE", "OFF", "NO", ""):
+        return False
+    if raw in ("1", "TRUE", "ON", "YES"):
+        return True
+    raise ValueError(f"LIGHTLLM_PREFILL_SPLIT_SHARED_EXPERT must be boolean (0/1/true/false), got {raw!r}")
+
+
 _DECODE_B128_ALIGN64_MAX_EXPECTED_M = 56
 
 
@@ -576,9 +586,6 @@ def fused_experts_impl(
     use_full_sms = previous_event is None and not (
         args.enable_prefill_microbatch_overlap or args.enable_decode_microbatch_overlap
     )
-    # TODO: 共享专家目前整段只和 combine 重叠。可以拆开：dispatch 期间算 up，
-    # combine 期间算 down，把两段通信的空闲都盖住。
-
     if is_prefill:
         global _PREFILL_ASYNC_DISPATCH_LOGGED, _PREFILL_ASYNC_FALLBACK_LOGGED
         use_async_dispatch = False
@@ -612,28 +619,80 @@ def fused_experts_impl(
                     fallback_reason,
                 )
 
+        use_split_shared = (
+            use_full_sms
+            and shared_expert_dispatch_func is not None
+            and shared_expert_combine_func is not None
+            and _prefill_split_shared_expert_enabled()
+            and not Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL)
+        )
+
         qinput_tensor, input_scale = per_token_group_quant_fp8(
             hidden_states, block_size_k, dtype=q_dtype, use_ue8m0_scales=effective_ue8m0
         )
         if use_async_dispatch:
-            recv_x, _, recv_topk_weights, handle, _ = buffer.dispatch(
-                (qinput_tensor, input_scale),
-                topk_idx=topk_idx,
-                topk_weights=topk_weights,
-                num_experts=num_experts,
-                num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_prefill(),
-                expert_alignment=alignment,
-                num_sms=get_ep_num_sms(overlap_with_compute=False),
-                previous_event=None,
-                async_with_compute_stream=False,
-                allocate_on_comm_stream=False,
-                do_cpu_sync=False,
-                do_handle_copy=False,
-                do_expand=True,
-                do_zero_padding=True,
-                use_tma_aligned_col_major_sf=True,
-            )
-            del qinput_tensor, input_scale
+            if use_split_shared:
+                from deep_ep import ElasticBuffer
+
+                dispatch_prev_event = ElasticBuffer.capture()
+                dispatch_sms = _get_dispatch_overlap_ep_num_sms()
+                recv_x, recv_topk_idx, recv_topk_weights, handle, dispatch_event = buffer.dispatch(
+                    (qinput_tensor, input_scale),
+                    topk_idx=topk_idx,
+                    topk_weights=topk_weights,
+                    num_experts=num_experts,
+                    num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_prefill(),
+                    expert_alignment=alignment,
+                    num_sms=dispatch_sms,
+                    previous_event=dispatch_prev_event,
+                    async_with_compute_stream=True,
+                    allocate_on_comm_stream=True,
+                    do_cpu_sync=False,
+                    do_handle_copy=False,
+                    do_expand=True,
+                    do_zero_padding=True,
+                    use_tma_aligned_col_major_sf=True,
+                )
+                try:
+                    _record_compute_stream(
+                        recv_x,
+                        recv_topk_idx,
+                        recv_topk_weights,
+                        getattr(handle, "topk_idx", None),
+                        getattr(handle, "psum_num_recv_tokens_per_scaleup_rank", None),
+                        getattr(handle, "psum_num_recv_tokens_per_expert", None),
+                        getattr(handle, "num_unaligned_recv_tokens_per_expert", None),
+                        getattr(handle, "recv_src_metadata", None),
+                        getattr(handle, "dst_buffer_slot_idx", None),
+                        getattr(handle, "token_metadata_at_forward", None),
+                        getattr(handle, "channel_linked_list", None),
+                    )
+                    with use_overlap_deepgemm_sms(hidden_states.device, dispatch_sms, enabled=True):
+                        shared_mid = shared_expert_dispatch_func()
+                finally:
+                    dispatch_event.current_stream_wait()
+                    del qinput_tensor, input_scale
+                combine_shared_func = lambda: shared_expert_combine_func(shared_mid)
+            else:
+                recv_x, _, recv_topk_weights, handle, _ = buffer.dispatch(
+                    (qinput_tensor, input_scale),
+                    topk_idx=topk_idx,
+                    topk_weights=topk_weights,
+                    num_experts=num_experts,
+                    num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_prefill(),
+                    expert_alignment=alignment,
+                    num_sms=get_ep_num_sms(overlap_with_compute=False),
+                    previous_event=None,
+                    async_with_compute_stream=False,
+                    allocate_on_comm_stream=False,
+                    do_cpu_sync=False,
+                    do_handle_copy=False,
+                    do_expand=True,
+                    do_zero_padding=True,
+                    use_tma_aligned_col_major_sf=True,
+                )
+                del qinput_tensor, input_scale
+                combine_shared_func = effective_shared_expert_func
 
             # Host-only tuning hint for DeepGEMM PSUM scheduler; zero device sync.
             expected_m_base = max(
@@ -669,33 +728,82 @@ def fused_experts_impl(
                 handle,
                 previous_event=None,
                 allocate_on_comm_stream=False,
-                shared_expert_func=effective_shared_expert_func,
+                shared_expert_func=combine_shared_func,
             )
 
         allocate_on_comm_stream = previous_event is not None
-        recv_x, _, recv_topk_weights, handle, _ = buffer.dispatch(
-            (qinput_tensor, input_scale),
-            topk_idx=topk_idx,
-            topk_weights=topk_weights,
-            num_experts=num_experts,
-            num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_prefill(),
-            expert_alignment=alignment,
-            num_sms=get_ep_num_sms(overlap_with_compute=False),
-            previous_event=previous_event,
-            async_with_compute_stream=False,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-            do_cpu_sync=True,
-            do_handle_copy=False,
-            do_expand=True,
-            use_tma_aligned_col_major_sf=True,
-        )
-        if ep_balance_counters is not None:
-            # Count the expanded rows produced by this dispatch, including alignment padding.
-            ep_balance_counters.accumulate(
-                route_load=topk_idx.numel(),
-                compute_load=recv_x[0].shape[0],
+        if use_split_shared:
+            from deep_ep import ElasticBuffer
+
+            dispatch_prev_event = ElasticBuffer.capture()
+            dispatch_sms = _get_dispatch_overlap_ep_num_sms()
+            recv_x, recv_topk_idx, recv_topk_weights, handle, dispatch_event = buffer.dispatch(
+                (qinput_tensor, input_scale),
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+                num_experts=num_experts,
+                num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_prefill(),
+                expert_alignment=alignment,
+                num_sms=dispatch_sms,
+                previous_event=dispatch_prev_event,
+                async_with_compute_stream=True,
+                allocate_on_comm_stream=True,
+                do_cpu_sync=True,
+                do_handle_copy=False,
+                do_expand=True,
+                use_tma_aligned_col_major_sf=True,
             )
-        del qinput_tensor, input_scale
+            try:
+                _record_compute_stream(
+                    recv_x,
+                    recv_topk_idx,
+                    recv_topk_weights,
+                    getattr(handle, "topk_idx", None),
+                    getattr(handle, "psum_num_recv_tokens_per_scaleup_rank", None),
+                    getattr(handle, "psum_num_recv_tokens_per_expert", None),
+                    getattr(handle, "num_unaligned_recv_tokens_per_expert", None),
+                    getattr(handle, "recv_src_metadata", None),
+                    getattr(handle, "dst_buffer_slot_idx", None),
+                    getattr(handle, "token_metadata_at_forward", None),
+                    getattr(handle, "channel_linked_list", None),
+                )
+                if ep_balance_counters is not None:
+                    # Count the expanded rows produced by this dispatch, including alignment padding.
+                    ep_balance_counters.accumulate(
+                        route_load=topk_idx.numel(),
+                        compute_load=recv_x[0].shape[0],
+                    )
+                with use_overlap_deepgemm_sms(hidden_states.device, dispatch_sms, enabled=True):
+                    shared_mid = shared_expert_dispatch_func()
+            finally:
+                dispatch_event.current_stream_wait()
+                del qinput_tensor, input_scale
+            combine_shared_func = lambda: shared_expert_combine_func(shared_mid)
+        else:
+            recv_x, _, recv_topk_weights, handle, _ = buffer.dispatch(
+                (qinput_tensor, input_scale),
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+                num_experts=num_experts,
+                num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_prefill(),
+                expert_alignment=alignment,
+                num_sms=get_ep_num_sms(overlap_with_compute=False),
+                previous_event=previous_event,
+                async_with_compute_stream=False,
+                allocate_on_comm_stream=allocate_on_comm_stream,
+                do_cpu_sync=True,
+                do_handle_copy=False,
+                do_expand=True,
+                use_tma_aligned_col_major_sf=True,
+            )
+            if ep_balance_counters is not None:
+                # Count the expanded rows produced by this dispatch, including alignment padding.
+                ep_balance_counters.accumulate(
+                    route_load=topk_idx.numel(),
+                    compute_load=recv_x[0].shape[0],
+                )
+            del qinput_tensor, input_scale
+            combine_shared_func = effective_shared_expert_func
 
         all_tokens = sum(handle.num_recv_tokens_per_expert_list)
         if all_tokens > 0:
@@ -751,7 +859,7 @@ def fused_experts_impl(
             handle,
             previous_event,
             allocate_on_comm_stream,
-            effective_shared_expert_func,
+            combine_shared_func,
         )
         return combined_x
 

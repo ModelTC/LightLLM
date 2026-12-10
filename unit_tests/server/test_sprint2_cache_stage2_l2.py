@@ -635,7 +635,7 @@ def test_pressure_gate_stale_scan_and_slot_staging(pressure, monkeypatch):
             h.att_mgr.full_att_allocator.alloc(10 * h.big_page_tokens)
         else:
             h.att_mgr.bounded_att_big_page_allocator.alloc(10)
-        queue.extendleft([None] * 32)
+        queue.extend([None] * 32)
         h.l2.poll_transfers(h.ctx)
         assert len(queue) == 2 and not h.l2._inflight_spills
         h.l2.poll_transfers(h.ctx)

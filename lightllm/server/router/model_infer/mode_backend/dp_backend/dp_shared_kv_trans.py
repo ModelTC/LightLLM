@@ -622,6 +622,9 @@ class DPKVSharedMoudle:
             assert req.cur_kv_len <= req.hold_kv_len
             if self.backend.is_master_in_dp:
                 req.shm_req.shm_cur_kv_len = req.cur_kv_len
+                prev_prompt_cache_len = int(getattr(req.shm_req, "prompt_cache_len", 0) or 0)
+                if req.cur_kv_len > prev_prompt_cache_len:
+                    req.shm_req.prompt_cache_len = req.cur_kv_len
 
 
 @dataclasses.dataclass
