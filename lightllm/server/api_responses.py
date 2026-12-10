@@ -82,23 +82,18 @@ def _input_items_to_messages(items: List[Any]) -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             raise ValueError("input items must be objects")
         itype = item.get("type")
-        if itype in ("function_call", "custom_tool_call"):
+        if itype == "function_call":
             if assistant_message is None:
                 assistant_message = {"role": "assistant", "content": ""}
                 messages.append(assistant_message)
-            raw_args = item.get("arguments") if itype == "function_call" else item.get("input")
-            if raw_args is None:
-                raw_args = ""
-            elif not isinstance(raw_args, str):
-                raw_args = json.dumps(raw_args, ensure_ascii=False)
             assistant_message.setdefault("tool_calls", []).append(
                 {
                     "id": item.get("call_id") or item.get("id"),
                     "type": "function",
-                    "function": {"name": item.get("name"), "arguments": raw_args},
+                    "function": {"name": item.get("name"), "arguments": item.get("arguments") or ""},
                 }
             )
-        elif itype in ("function_call_output", "custom_tool_call_output"):
+        elif itype == "function_call_output":
             assistant_message = None
             output = item.get("output")
             if isinstance(output, list):
