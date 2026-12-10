@@ -53,7 +53,7 @@ def test_hash_lookup_gating_and_dilated_convolution(config, weight_environment):
     hasher.restore_token_history(history_rows, request_to_kv_slots)
     rows = hasher.compute_embedding_row_ids(
         torch.tensor(tokens, device="cuda"), kv_slots, visible_lengths, request_ids, request_to_kv_slots
-    )[:, 0]
+    )[0]
     torch.testing.assert_close(rows, expected_rows, atol=0, rtol=0)
     embeddings = weight.ngram_embedding.lookup(rows, tp_group=None)
     expected_embeddings = weight.ngram_embedding.weight[expected_rows].flatten(1)
@@ -77,7 +77,16 @@ def test_hash_lookup_gating_and_dilated_convolution(config, weight_environment):
         conv = F.conv1d(values, weight.ple_conv.weight, dilation=3, groups=64)
         convolved.append(F.silu(conv[0].T))
     result, conv_inputs = infer._ple_forward(
-        residual, embeddings, conv_input_history, b1_cu_q_seq_len, token_mask, weight
+        residual=residual,
+        embeddings=embeddings,
+        request_conv_history=conv_input_history,
+        mtp_state_index=None,
+        b1_cu_q_seq_len=b1_cu_q_seq_len,
+        active_req_idx=torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+        active_kv_seq_len=torch.tensor([9, 9], dtype=torch.int32, device="cuda"),
+        token_mask=token_mask,
+        reset_empty_prefix=False,
+        layer_weight=weight,
     )
     torch.testing.assert_close(conv_inputs, expected_inputs, atol=0.016, rtol=0.016)
     torch.testing.assert_close(result, gated + torch.cat(convolved), atol=0.016, rtol=0.016)

@@ -103,7 +103,9 @@ class EngramTableWeight(BaseWeightTpl):
 
     def _lookup_shard(self, row_ids: torch.Tensor) -> torch.Tensor:
         """Look up this shard and fill rows owned by other ranks with zeros."""
+        assert row_ids.is_contiguous(), "engram lookup expects contiguous [tokens, heads] row_ids"
         out = torch.empty((*row_ids.shape, self.dim), dtype=self.data_type_, device=row_ids.device)
-        row_ids = row_ids.contiguous().view(-1)
-        self._lookup_op(row_ids, self._tables, self.tp_vocab_start_id, self.tp_vocab_end_id, out.view(-1, self.dim))
+        self._lookup_op(
+            row_ids.view(-1), self._tables, self.tp_vocab_start_id, self.tp_vocab_end_id, out.view(-1, self.dim)
+        )
         return out

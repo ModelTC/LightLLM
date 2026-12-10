@@ -61,7 +61,7 @@ def compute_engram_row_ids(
         positions_are_lengths,
         history_block_tokens,
     )
-    # Keep each layer's lookup rows contiguous while exposing [token, layer, head].
+    # Keep each layer's lookup rows contiguous as [layer, token, head].
     row_ids = torch.empty((num_layers, num_tokens, num_hash_columns), dtype=torch.int64, device=token_ids.device)
     hash_block_tokens = 16
     _compute_engram_embedding_row_ids_kernel[(triton.cdiv(num_tokens, hash_block_tokens), num_layers)](
@@ -83,7 +83,7 @@ def compute_engram_row_ids(
         hash_block_tokens,
         triton.next_power_of_2(num_hash_heads),
     )
-    return row_ids.transpose(0, 1)
+    return row_ids
 
 
 @triton.jit

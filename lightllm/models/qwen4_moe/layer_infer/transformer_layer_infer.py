@@ -118,7 +118,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         engram_weight = layer_weight.ngram_embedding
         engram_prefetch = infer_state.engram_prefetch
         prefetched_shard = engram_prefetch.take_shard(self.layer_num_) if engram_prefetch is not None else None
-        row_ids = infer_state.engram_embedding_row_ids[:, infer_state.engram_layer_indices[self.layer_num_]]
+        row_ids = infer_state.engram_embedding_row_ids[infer_state.engram_layer_indices[self.layer_num_]]
         embeddings = engram_weight.lookup(row_ids, infer_state.dist_group, prefetched_shard=prefetched_shard)
 
         ple_output, conv_inputs = self._ple_forward(

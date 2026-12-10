@@ -90,7 +90,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             engram_weight = layer_weight.engram_embed_
             engram_prefetch = infer_state.engram_prefetch
             prefetched_shard = engram_prefetch.take_shard(self.layer_num_) if engram_prefetch is not None else None
-            row_ids = infer_state.engram_embedding_row_ids[:, self.engram_layer_index]
+            row_ids = infer_state.engram_embedding_row_ids[self.engram_layer_index]
             embeddings = engram_weight.lookup(row_ids, infer_state.dist_group, prefetched_shard=prefetched_shard)
             projected_key_value = layer_weight.engram_wkv_.mm(embeddings)
             streams = add_gated_engram_value(

@@ -396,7 +396,7 @@ def test_engram_fused_hash_matches_torch_for_ragged_inputs_and_graph(monkeypatch
         for shift in range(1, hasher.max_ngram_size):
             rolling = torch.bitwise_xor(rolling, products[..., shift])
             hashes.append(rolling[..., None] % hasher.head_bucket_counts[:, (shift - 1) * heads : shift * heads])
-        return torch.cat(hashes, -1) + hasher.head_row_offsets
+        return (torch.cat(hashes, -1) + hasher.head_row_offsets).transpose(0, 1).contiguous()
 
     expected = reference()
     expected_history = history.clone()

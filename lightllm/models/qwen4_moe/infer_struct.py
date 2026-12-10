@@ -57,7 +57,7 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
         if model.engram_prefetch is not None:
             rows = self.engram_embedding_row_ids
             layers = self.engram_layer_indices
-            self.engram_prefetch = model.engram_prefetch.start(lambda layer: rows[:, layers[layer]])
+            self.engram_prefetch = model.engram_prefetch.start(lambda layer: rows[layers[layer]])
 
     def _prepare_qwen_state(self, model):
         super().init_some_extra_state(model)

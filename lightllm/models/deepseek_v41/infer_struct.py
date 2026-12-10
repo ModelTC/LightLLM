@@ -45,7 +45,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         if self._engram_prefetcher is not None:
             rows = self.engram_embedding_row_ids
             layers = self._engram_layers
-            self.engram_prefetch = self._engram_prefetcher.start(lambda layer: rows[:, layers.index(layer)])
+            self.engram_prefetch = self._engram_prefetcher.start(lambda layer: rows[layers.index(layer)])
 
     def _init_swa_metadata(self, model):
         """Build causal sliding-window metadata for both text and image tokens."""
