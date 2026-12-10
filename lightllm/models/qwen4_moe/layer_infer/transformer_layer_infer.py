@@ -5,8 +5,10 @@ from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.attention_state.full_att.qsa import (
     FP8PerHeadQSAFullAttentionState,
     FP8PerTensorQSAFullAttentionState,
+    QSAFullAttentionState,
 )
-from lightllm.common.attention.backends.qsa import qsa_att_config, qsa_att_inputs
+from lightllm.common.attention.backends.qsa.qsa_fp8kv import FP8QSAAttConfig, FP8QSAAttInputs
+from lightllm.common.attention.backends.qsa.qsa_noquant import QSAAttConfig, QSAAttInputs
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import grouped_gemma_rmsnorm
@@ -28,14 +30,27 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
     def attention_config(self, model) -> LayerAttentionConfig:
         if self.is_linear_attention_layer:
             return super().attention_config(model)
-        config = qsa_att_config(
-            num_heads=self.tp_q_head_num_,
-            head_dim=self.head_dim_,
-            dtype=model.data_type,
-            llm_kv_type=model.args.llm_kv_type,
-            compress_ratio=self.indexer.compress_ratio,
-            token_budget=self.indexer.token_budget,
-        )
+        llm_kv_type = model.args.llm_kv_type
+        if llm_kv_type == "fp8kv_spt":
+            config = FP8QSAAttConfig(
+                num_heads=self.tp_q_head_num_,
+                head_dim=self.head_dim_,
+                dtype=model.data_type,
+                compress_ratio=self.indexer.compress_ratio,
+                token_budget=self.indexer.token_budget,
+            )
+        elif llm_kv_type == "None":
+            config = QSAAttConfig(
+                num_heads=self.tp_q_head_num_,
+                head_dim=self.head_dim_,
+                dtype=model.data_type,
+                compress_ratio=self.indexer.compress_ratio,
+                token_budget=self.indexer.token_budget,
+            )
+        else:
+            raise ValueError(
+                f"--llm_kv_type {llm_kv_type!r} has no QSA KV cache layout; choose from ('None', 'fp8kv_spt')"
+            )
         return LayerAttentionConfig(prefill=config, decode=config)
 
     def _reduce_linear_output(self, output, infer_state):
@@ -173,11 +188,6 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         )
         key, value, pooled_keys = cache.get_layer_view(logical_layer_id=self.layer_num_)
         indexer_tail = compressor_state.get_layer_view(self.layer_num_)
-        kv_descales = (
-            cache.get_kv_descales(logical_layer_id=self.layer_num_)
-            if isinstance(cache, (FP8PerTensorQSAFullAttentionState, FP8PerHeadQSAFullAttentionState))
-            else None
-        )
         phase = "prefill" if infer_state.is_prefill else "decode"
         backend = infer_state.attention_backend_manager.get_backend(
             model_role=infer_state.att_state_role,
@@ -215,16 +225,27 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         )
         query = query.view(-1, self.tp_q_head_num_, self.head_dim_)
         output = self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device)
-        backend.forward(
-            infer_state=infer_state,
-            att_metadata=att_metadata,
-            att_inputs=qsa_att_inputs(
+        if isinstance(cache, (FP8PerTensorQSAFullAttentionState, FP8PerHeadQSAFullAttentionState)):
+            att_inputs = FP8QSAAttInputs(
                 q=query,
                 k_cache=key,
                 v_cache=value,
                 page_table=page_table,
-                kv_descales=kv_descales,
-            ),
+                kv_descales=cache.get_kv_descales(logical_layer_id=self.layer_num_),
+            )
+        elif isinstance(cache, QSAFullAttentionState):
+            att_inputs = QSAAttInputs(
+                q=query,
+                k_cache=key,
+                v_cache=value,
+                page_table=page_table,
+            )
+        else:
+            raise TypeError(f"Unsupported QSA full attention state type: {type(cache).__name__}")
+        backend.forward(
+            infer_state=infer_state,
+            att_metadata=att_metadata,
+            att_inputs=att_inputs,
             out=output,
             alloc_func=self.alloc_tensor,
         )
