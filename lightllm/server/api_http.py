@@ -42,6 +42,7 @@ from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response, JSONResponse
+from pydantic import ValidationError
 from lightllm.server.core.objs.sampling_params import SamplingParams
 from lightllm.server.core.objs import StartArgs
 from .multimodal_params import MultimodalParams
@@ -568,18 +569,116 @@ async def compat_generate(request: Request) -> Response:
         return await generate(request)
 
 
+_ANTHROPIC_CONTENT_BLOCK_TYPES = frozenset({"tool_use", "tool_result", "thinking", "redacted_thinking", "document"})
+
+
+def _is_responses_payload(body: dict) -> bool:
+    return "messages" not in body and "input" in body
+
+
+def _is_anthropic_messages_payload(body: dict) -> bool:
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return False
+    if "system" in body and body["system"] is not None:
+        return True
+    tools = body.get("tools")
+    if isinstance(tools, list) and any(
+        isinstance(t, dict) and "function" not in t and "input_schema" in t for t in tools
+    ):
+        return True
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list) and any(
+            isinstance(blk, dict) and blk.get("type") in _ANTHROPIC_CONTENT_BLOCK_TYPES for blk in content
+        ):
+            return True
+    return False
+
+
+def _normalize_flat_function_tools(body: dict) -> dict:
+    tools = body.get("tools")
+    if not isinstance(tools, list) or not any(
+        isinstance(t, dict) and t.get("type") == "function" and "function" not in t and isinstance(t.get("name"), str) and t["name"]
+        for t in tools
+    ):
+        return body
+    normalized = []
+    for t in tools:
+        if (
+            isinstance(t, dict)
+            and t.get("type") == "function"
+            and "function" not in t
+            and isinstance(t.get("name"), str)
+            and t["name"]
+        ):
+            normalized.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description"),
+                        "parameters": t.get("parameters"),
+                    },
+                }
+            )
+        else:
+            normalized.append(t)
+    out = dict(body)
+    out["tools"] = normalized
+    return out
+
+
+async def _parse_chat_completion_request(raw_request: Request, default_model_name: str) -> ChatCompletionRequest:
+    raw_body = await raw_request.json()
+    if not isinstance(raw_body, dict):
+        raise ValueError("Request body must be a JSON object")
+
+    has_explicit_model = "model" in raw_body and raw_body["model"] is not None
+    if _is_responses_payload(raw_body):
+        from .api_responses import _responses_to_chat_request
+
+        chat_dict = _responses_to_chat_request(raw_body)
+        if raw_body.get("stream_options") is not None:
+            chat_dict.setdefault("stream_options", raw_body["stream_options"])
+    elif _is_anthropic_messages_payload(raw_body):
+        from .api_anthropic import _anthropic_to_chat_request
+
+        chat_dict, _ = await asyncio.to_thread(_anthropic_to_chat_request, raw_body)
+        chat_dict["stream"] = bool(raw_body.get("stream"))
+        if raw_body.get("stream_options") is not None:
+            chat_dict.setdefault("stream_options", raw_body["stream_options"])
+    else:
+        chat_dict = _normalize_flat_function_tools(raw_body)
+
+    request = ChatCompletionRequest.model_validate(chat_dict)
+    if not has_explicit_model:
+        request.model = default_model_name
+    return request
+
+
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
-async def chat_completions(request: ChatCompletionRequest, raw_request: Request) -> Response:
+async def chat_completions(raw_request: Request) -> Response:
     args = get_env_start_args()
     if args.run_mode in ["prefill", "decode"]:
         return create_error_response(
             HTTPStatus.EXPECTATION_FAILED, "service in pd mode dont recv reqs from http interface"
         )
 
+    try:
+        request = await _parse_chat_completion_request(raw_request, args.model_name)
+    except ValidationError as exc:
+        message = "; ".join(
+            f"{'.'.join(('body', *map(str, error['loc'])))}: {error['msg']}" for error in exc.errors()
+        )
+        return create_error_response(HTTPStatus.BAD_REQUEST, message)
+    except Exception as exc:
+        return create_error_response(HTTPStatus.BAD_REQUEST, str(exc))
+
     if not request.messages:
         return create_error_response(HTTPStatus.BAD_REQUEST, "messages must be a non-empty list", param="messages")
-    if "model" not in request.model_fields_set:
-        request.model = args.model_name
 
     try:
         resp = await chat_completions_impl(request, raw_request)
