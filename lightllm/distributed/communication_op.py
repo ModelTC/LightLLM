@@ -182,9 +182,8 @@ class DistributeGroupManager:
 
         from lightllm.common.basemodel.triton_kernel.fused_moe import grouped_fused_moe_ep
 
-        # LightLLM 的 expanded layout 按 128 行构造 expert 分段。初始化阶段同步
-        # 设置 DeepGEMM 的全局 M 对齐值，后续 prefill 和 decode 都通过 getter
-        # 读取它，避免通信布局与 GEMM 分块不一致。
+        # 所有使用 DeepGEMM 的 expanded layout 按 128 行构造 expert 分段。
+        # 小批量 decode 的 Triton 路径单独指定 dispatch 对齐值，不改动此全局配置。
         grouped_fused_moe_ep.set_mk_alignment_for_contiguous_layout(128)
 
         global_world_size = get_global_world_size()

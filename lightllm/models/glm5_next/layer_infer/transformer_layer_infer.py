@@ -148,9 +148,8 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             topk_group=self.topk_group,
             num_expert_group=self.n_group,
             scoring_func=experts.scoring_func,
+            routed_scaling_factor=experts.routed_scaling_factor,
         )
-        if experts.routed_scaling_factor != 1.0:
-            topk_weights.mul_(experts.routed_scaling_factor)
         return topk_weights, topk_ids
 
     def _moe_ffn_tp(self, input, infer_state, layer_weight, topk_weights, topk_ids):

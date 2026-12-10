@@ -112,5 +112,33 @@ def test_single_group_matches_selection_with_all_groups_active(token_count, bias
     torch.testing.assert_close(weights, expected_weights, rtol=1e-6, atol=1e-7)
 
 
+@pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("rows", [8, 16, 32, 33])
+def test_single_group_top8_preserves_sort_and_scaled_weights(monkeypatch, rows, renormalize):
+    from lightllm.common.basemodel.triton_kernel.fused_moe import grouped_topk as routing
+
+    logits = torch.randn((rows, 288), device="cuda", dtype=torch.float32)
+    bias = torch.randn(288, device="cuda", dtype=torch.bfloat16) * 0.025
+    bias[:9] = 0
+    # Ties at the maximum and at the eighth slot must use the original
+    # ordering. Other rows in this launch still take the partial selection.
+    logits[0, :2] = 100
+    logits[1, :9] = 100
+    logits[2, :7] = torch.arange(7, device="cuda") + 5
+    logits[2, 7:9] = 4
+    logits[3, 0] = float("nan")
+    logits[:3, 9:] = -10
+
+    def route(scale):
+        return triton_grouped_topk(None, logits, bias, 8, renormalize, 1, 1, "sigmoid", routed_scaling_factor=scale)
+
+    monkeypatch.setattr(routing, "is_hopper", lambda: False)
+    ref_weights, ref_ids = route(1.0)
+    monkeypatch.setattr(routing, "is_hopper", lambda: True)
+    weights, ids = route(2.5)
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(weights, ref_weights * 2.5, rtol=0, atol=0, equal_nan=True)
+
+
 if __name__ == "__main__":
     pytest.main()

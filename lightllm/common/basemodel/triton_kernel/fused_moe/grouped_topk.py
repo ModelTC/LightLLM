@@ -4,6 +4,8 @@ import triton
 import triton.language as tl
 from triton.language.standard import _log2, sum, zeros_like
 
+from lightllm.utils.device_utils import is_hopper
+
 
 @triton.jit
 def _compare_and_swap(x, x_1, ids, flip, i: tl.core.constexpr, n_dims: tl.core.constexpr):
@@ -90,6 +92,28 @@ def argsort(x, x_1, ids, dim: tl.core.constexpr = None, descending: tl.core.cons
 
 
 @triton.jit
+def _select_top8(scores, weights, ids, BLOCK: tl.constexpr):
+    # Only the first eight positions are consumed by the caller. Keep the
+    # original sort for ties, including ties across the selection boundary.
+    remaining = scores
+    indexes = tl.full((BLOCK,), 0, tl.int32)
+    selected = tl.full((BLOCK,), 0.0, tl.float32)
+    fallback = tl.min((tl.abs(scores) < float("inf")).to(tl.int32), axis=0) == 0
+    for j in tl.static_range(8):
+        match = remaining == tl.max(remaining, axis=0)
+        # With one match the sum is in [BLOCK, 2 * BLOCK). Two or more
+        # matches always overflow that interval, even if one is expert 0.
+        code = tl.sum(tl.where(match, ids + BLOCK, 0), axis=0)
+        fallback = fallback | (code >= 2 * BLOCK)
+        indexes = tl.where(ids == j, code - BLOCK, indexes)
+        selected = tl.where(ids == j, tl.sum(tl.where(match, weights, 0.0), axis=0), selected)
+        remaining = tl.where(match, -float("inf"), remaining)
+    if fallback:
+        _, selected, indexes = argsort(scores, weights, ids, descending=True)
+    return selected, indexes
+
+
+@triton.jit
 def grouped_topk_kernel(
     gating_output_ptr,
     gating_output_stride_m,
@@ -119,6 +143,8 @@ def grouped_topk_kernel(
     EXPERT_GROUP_SIZE: tl.constexpr,  # tl.next_power_two_of(group_expert_num)
     RENORMALIZE: tl.constexpr,
     GROUP_SCORE_USED_TOPK_NUM: tl.constexpr,
+    SELECT_TOP8: tl.constexpr,
+    ROUTED_SCALING_FACTOR: tl.constexpr,
 ):
     token_index = tl.program_id(axis=0)
     offs_n = tl.arange(0, EXPERT_BLOCK_SIZE)
@@ -188,24 +214,20 @@ def grouped_topk_kernel(
             mask=offs_n < total_expert_num,
             other=-10000000.0,
         )
-    _, sorted_scores, sorted_indexes = argsort(mask_scores, old_scores, offs_n, descending=True)
+    if SELECT_TOP8:
+        sorted_scores, sorted_indexes = _select_top8(mask_scores, old_scores, offs_n, EXPERT_BLOCK_SIZE)
+    else:
+        _, sorted_scores, sorted_indexes = argsort(mask_scores, old_scores, offs_n, descending=True)
 
     if RENORMALIZE:
         sum_scores = tl.sum(tl.where(offs_n < topk_num, sorted_scores, 0.0))
-        renormlize_scores = sorted_scores / sum_scores
-
-        tl.store(
-            out_topk_weights + token_index * out_topk_weights_stride_m + offs_n,
-            renormlize_scores,
-            mask=offs_n < topk_num,
-        )
-        tl.store(out_topk_ids + token_index * out_topk_ids_stride_m + offs_n, sorted_indexes, mask=offs_n < topk_num)
-    else:
-        tl.store(
-            out_topk_weights + token_index * out_topk_weights_stride_m + offs_n, sorted_scores, mask=offs_n < topk_num
-        )
-        tl.store(out_topk_ids + token_index * out_topk_ids_stride_m + offs_n, sorted_indexes, mask=offs_n < topk_num)
-    return
+        sorted_scores = sorted_scores / sum_scores
+    tl.store(
+        out_topk_weights + token_index * out_topk_weights_stride_m + offs_n,
+        sorted_scores * ROUTED_SCALING_FACTOR,
+        mask=offs_n < topk_num,
+    )
+    tl.store(out_topk_ids + token_index * out_topk_ids_stride_m + offs_n, sorted_indexes, mask=offs_n < topk_num)
 
 
 def triton_grouped_topk(
@@ -218,6 +240,7 @@ def triton_grouped_topk(
     topk_group: int = 0,
     scoring_func: str = "softmax",
     group_score_used_topk_num=2,
+    routed_scaling_factor: float = 1.0,
 ):
 
     if correction_bias is not None:
@@ -239,6 +262,15 @@ def triton_grouped_topk(
 
     assert total_expert_num % num_expert_group == 0
 
+    select_top8 = (
+        num_expert_group == 1
+        and topk == 8
+        and total_expert_num == 288
+        and token_num <= 32
+        and gating_output.dtype == torch.float32
+        and scoring_func == "sigmoid"
+        and is_hopper()
+    )
     if token_num <= 256 or num_expert_group == 1:
         num_warps = 4
     else:
@@ -270,6 +302,8 @@ def triton_grouped_topk(
         EXPERT_GROUP_SIZE=triton.next_power_of_2(total_expert_num // num_expert_group),
         RENORMALIZE=renormalize,
         GROUP_SCORE_USED_TOPK_NUM=group_score_used_topk_num,
+        SELECT_TOP8=select_top8,
+        ROUTED_SCALING_FACTOR=routed_scaling_factor,
         num_warps=num_warps,
         num_stages=1,
     )
