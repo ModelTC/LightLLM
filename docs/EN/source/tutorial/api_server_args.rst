@@ -578,6 +578,15 @@ Performance Optimization Parameters
 
     Example: ``--att_backend gqa.prefill=fa3 gqa.decode=flashinfer gdn.prefill=flashqla``.
 
+    For Gemma 4 with the default unquantized KV cache, explicitly select Triton when launching the server.
+    FlashInfer planning for full-attention layers copies metadata from the GPU to the CPU and synchronizes
+    the CUDA stream during prefill, eager decode, and decode CUDA Graph replay. Triton avoids those planner waits.
+
+    .. code-block:: bash
+
+        python -m lightllm.server.api_server --model_dir /path/to/gemma-4 \
+            --att_backend gqa.prefill=triton gqa.decode=triton
+
     ``kda.prefill`` (GLM-5.3-Flash linear attention):
 
     * ``auto`` (default): On Hopper with BF16 computation and BF16 recurrent state, use FlashKDA

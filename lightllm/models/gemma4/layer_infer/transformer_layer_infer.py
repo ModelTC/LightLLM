@@ -92,6 +92,9 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.ple_static_buffer = None
 
     def attention_config(self, model) -> LayerAttentionConfig:
+        # FlashInfer's GQA planner can synchronize the CUDA stream to read metadata back to the host
+        # for full-attention layers, including during decode graph replay. For latency-sensitive serving,
+        # prefer --att_backend gqa.prefill=triton gqa.decode=triton.
         window = (self.sliding_window_ - 1, 0) if self.is_sliding and self.sliding_window_ > 0 else (-1, -1)
         args = model.args
         has_q_scale = gqa_has_q_scale(

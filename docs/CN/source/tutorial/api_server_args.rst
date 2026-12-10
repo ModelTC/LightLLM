@@ -549,6 +549,15 @@ PD 分离模式参数
 
     示例：``--att_backend gqa.prefill=fa3 gqa.decode=flashinfer gdn.prefill=flashqla``。
 
+    Gemma 4 使用默认的未量化 KV 缓存时，建议在启动参数中显式指定 Triton。
+    全注意力层走 FlashInfer 时，规划器会在 prefill、eager decode 和 decode CUDA Graph 回放中将元数据
+    从 GPU 回读到 CPU 并同步 CUDA 流。指定 Triton 可避开这部分同步。
+
+    .. code-block:: bash
+
+        python -m lightllm.server.api_server --model_dir /path/to/gemma-4 \
+            --att_backend gqa.prefill=triton gqa.decode=triton
+
     请将旧配置中的 ``--llm_prefill_att_backend`` 和 ``--llm_decode_att_backend`` 替换为 ``--att_backend`` 的阶段配置。
 
 .. option:: --llm_kv_type
