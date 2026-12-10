@@ -1,5 +1,6 @@
 from dataclasses import replace
 from functools import cached_property
+import os
 
 import torch
 
@@ -85,6 +86,8 @@ def _humming_grouped_decode_gemm(
             use_m_major_input_scale=True,
             device=inputs.device,
         )
+    elif run_config is None and gemm.fast_fp4_decode_schedule:
+        tuning_config = gemm._get_fast_fp4_decode_tuning_config(inputs.device)
     gemm._forward(inputs, scales, output, offsets, valid_rows, locks, tuning_config)
 
 
@@ -111,9 +114,14 @@ class HummingExpertGemm:
             torch_dtype=output_dtype,
             device=pack.weight.device,
         )
-        # Preserve the checkpoint's full UE8M0 exponent range. Humming's fused
-        # FP4 dequantization rebases scales and narrows that range.
-        if config.use_fused_e8m0_scale:
+        # Preserve the checkpoint's full UE8M0 exponent range by default. Humming's fused
+        # FP4 dequantization rebases scales and narrows that range, so only enable it for
+        # native MXFP4 weights when explicitly opted in via LIGHTLLM_HUMMING_FP4_FUSED_E8M0=1.
+        allow_fused_e8m0 = (
+            str(weight_dtype) == "float4e2m1"
+            and os.getenv("LIGHTLLM_HUMMING_FP4_FUSED_E8M0", "0").strip() == "1"
+        )
+        if config.use_fused_e8m0_scale and not allow_fused_e8m0:
             config = replace(config, use_fused_e8m0_scale=False, weight_scale_2_type="none")
         tensors = transform_humming_tensors(
             config,
@@ -133,6 +141,30 @@ class HummingExpertGemm:
         self.tensors = tensors
         self.locks = locks
         self.forward = humming_forward
+        self.fast_fp4_decode_schedule = (
+            str(weight_dtype) == "float4e2m1"
+            and os.getenv("LIGHTLLM_HUMMING_FP4_DECODE_FAST_SCHEDULE", "0").strip() == "1"
+        )
+        self._fast_fp4_decode_tuning_cache = {}
+
+    def _get_fast_fp4_decode_tuning_config(self, device):
+        """Return cached non-Stream-K H200 decode TuningConfig for native MXFP4 when autotune is OFF."""
+        dev_key = int(device.index) if getattr(device, "index", None) is not None else 0
+        if dev_key in self._fast_fp4_decode_tuning_cache:
+            return self._fast_fp4_decode_tuning_cache[dev_key]
+        from humming.tune import get_heuristics_config
+
+        tuning_config = get_heuristics_config(
+            self.config,
+            shape_m=64 * self.config.num_experts,
+            gemm_type="grouped_contiguous",
+            use_m_major_input_scale=True,
+            device=device,
+        )
+        if tuning_config is not None and getattr(tuning_config, "use_stream_k", False):
+            tuning_config = replace(tuning_config, use_stream_k=False)
+        self._fast_fp4_decode_tuning_cache[dev_key] = tuning_config
+        return tuning_config
 
     @cached_property
     def fp4_schedule_config(self):

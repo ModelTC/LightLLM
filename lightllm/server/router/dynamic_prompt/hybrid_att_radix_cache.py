@@ -267,6 +267,9 @@ class HybridAttPagedRadixCache:
                 page_hash,
                 big_page_buffer_idx,
             )
+            # Restored big pages came from L2-eligible prefixes; keep them eligible for future
+            # victim re-spill if they stay hot in HBM after being evicted from L2.
+            new_child._l2_eligible = True
             try:
                 self.tree_total_tokens_num.arr[0] += self.big_page_tokens
                 self._add_node(new_child)

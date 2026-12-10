@@ -427,6 +427,7 @@ def _make_harness(
         restore_headroom_tokens=big_page_tokens,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     l2 = HostPrefixL2Manager.maybe_create(backend, config=cfg)
     assert l2 is not None
@@ -1084,6 +1085,7 @@ def test_ring_saturation_pinned_slab_protection_and_concurrent_dedup():
         restore_headroom_tokens=512,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -1181,6 +1183,7 @@ def test_spill_headroom_drop_abort_drain_and_flush_cache():
         restore_headroom_tokens=512,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=6144, big_page_capacity=12, config=cfg)
     try:
@@ -1382,6 +1385,7 @@ def test_l2_eligibility_gate_and_restore_timeout_fallback():
         restore_headroom_tokens=512,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -1484,6 +1488,7 @@ def test_codex_warm_full_hbm_eviction_and_l2_refill_after_lru_evict():
         restore_headroom_tokens=0,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     # Exact 8-page HBM (4096 tokens, 8 big slots) so 2x4-page prefixes fill HBM 100% (0 free KV & 0 free big slots)!
     h = _make_harness(device="cuda", token_capacity=4096, big_page_capacity=8, config=cfg)
@@ -1579,6 +1584,7 @@ def test_codex_error_unwinding_mid_commit_and_global_spill_pin_cap(monkeypatch):
         restore_headroom_tokens=512,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -1641,6 +1647,7 @@ def test_codex_error_unwinding_mid_commit_and_global_spill_pin_cap(monkeypatch):
             restore_headroom_tokens=512,
             advise_hugepage=False,
             spill_start_free_frac=1.0,
+            spill_policy="hot_mru",
         )
         rec_ok = _insert_filled_pages(h, num_big_pages=4, seed=905, l2_eligible=True, fragmented=False)
         _poll_until_idle(h.l2, h.ctx)
@@ -1801,6 +1808,7 @@ def test_codex_reaudit_five_p1_regressions(monkeypatch):
         restore_headroom_tokens=0,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -1989,6 +1997,7 @@ def test_verifier74_six_safety_regressions(monkeypatch):
         restore_headroom_tokens=0,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -3293,6 +3302,7 @@ def _mp_cp_l2_gpu_worker(rank: int, cp_size: int, service_name: str, nonce: int,
         restore_headroom_tokens=big_page_tokens,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     l2 = HostPrefixL2Manager.maybe_create(backend, config=cfg, cp_collective=coll, shm_dir=shm_dir)
     assert l2 is not None and l2.is_cp_mode
@@ -4169,6 +4179,7 @@ def test_l2_progressive_commit_preserves_prefix_on_timeout_early_release_and_lat
         restore_headroom_tokens=512,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -4270,6 +4281,7 @@ def test_l2_progressive_commit_failure_and_flush_with_inflight_h2d(monkeypatch):
         restore_headroom_tokens=512,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -4353,6 +4365,7 @@ def test_l2_copied_small_tail_restore_root_and_big_ancestor():
         restore_headroom_tokens=512,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -4506,6 +4519,7 @@ def test_l2_rotating_scan_reaches_tail_with_64_reqs_and_multipoll_failure_sets_r
         restore_headroom_tokens=512,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -4598,6 +4612,7 @@ def test_l2_pre_loop_timeout_rematch_updates_budget_and_encoder_only_prefill(mon
         restore_headroom_tokens=512,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
     )
     h = _make_harness(device="cuda", token_capacity=8192, big_page_capacity=16, config=cfg)
     try:
@@ -4809,6 +4824,7 @@ def test_l2_pre_media_pure_text_prefix_spill_and_restore_fail_closed():
         restore_headroom_tokens=0,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
         max_spills_per_step=4,
     )
     h = _make_harness(device="cuda", token_capacity=16384, big_page_capacity=32, config=cfg)
@@ -4946,6 +4962,7 @@ def test_l2_post_reorder_priority_eligible_head_scan_and_spill_skip_budget(monke
         restore_headroom_tokens=0,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
         max_spills_per_step=1,
         max_spill_scan_per_step=8,
     )
@@ -5079,6 +5096,7 @@ def test_l2_multiworker_out_of_order_abort_and_flush_ownership():
         restore_headroom_tokens=0,
         advise_hugepage=False,
         spill_start_free_frac=1.0,
+        spill_policy="hot_mru",
         max_spills_per_step=4,
         max_restores_per_step=2,
     )

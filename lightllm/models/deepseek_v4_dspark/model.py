@@ -93,7 +93,17 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
         expert_quant_type = self.quant_cfg.get_quant_type(draft_start - 1, "fused_moe")
         for layer_idx in range(draft_start, len(self.config["compress_ratios"])):
             self.quant_cfg.quant_cfg[layer_idx]["fused_moe"] = expert_quant_type
-        if os.getenv("LIGHTLLM_DSPARK_MOE_B128", "0") == "1":
+        native_fp4_draft = os.getenv("LIGHTLLM_DSPARK_MOE_NATIVE_FP4", "0").strip() == "1"
+        if native_fp4_draft:
+            from lightllm.common.quantization.humming import HUMMING_FP4_QUANT_METHOD
+
+            if expert_quant_type == HUMMING_FP4_QUANT_METHOD:
+                logger.info(
+                    "LIGHTLLM_DSPARK_MOE_NATIVE_FP4=1: keeping native Humming MXFP4 W4A8 MoE weights "
+                    "(%s) for DSpark draft (skipping FP8 B128 upcast)",
+                    expert_quant_type,
+                )
+        if os.getenv("LIGHTLLM_DSPARK_MOE_B128", "0") == "1" and not native_fp4_draft:
             run_mode = getattr(getattr(self, "args", None), "run_mode", "normal")
             enable_ep_moe = bool(getattr(getattr(self, "args", None), "enable_ep_moe", False))
             if run_mode != "prefill" and enable_ep_moe:

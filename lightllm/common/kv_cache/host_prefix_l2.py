@@ -60,7 +60,7 @@ HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV = "LIGHTLLM_HOST_PREFIX_L2_NODE_SHARE
 _NODE_SHARED_MAGIC = 0x4C4C4D4C32534831  # "LLML2SH1"
 _NODE_SHARED_VERSION = 1
 _NODE_SHARED_MAX_RANKS = 64
-_NODE_SHARED_EVICT_WINDOW = 16
+_NODE_SHARED_EVICT_WINDOW = 128
 
 _HDR_MAGIC = 0
 _HDR_VERSION = 1
@@ -1440,6 +1440,80 @@ class _NodeSharedL2Index:
                 end = int(key[1])
         return end
 
+    def is_key_slot_ready_lockfree(self, key: Tuple[int, int], slot_id: int, generation: int, version: int) -> bool:
+        """Zero-flock O(1) seqlock-verified residency check using monotonic slot_version."""
+        if self._closed or self._header is None:
+            return False
+        s = int(slot_id)
+        if s < 0 or s >= self.num_pages:
+            return False
+        h_lo, h_hi, pe = _key_to_u64_triple(key)
+        v1 = int(self._slot_version[s])
+        if v1 != int(version):
+            return False
+        if (
+            int(self._header[_HDR_GENERATION]) != int(generation)
+            or int(self._slot_state[s]) != _SLOT_READY
+            or int(self._slot_hash_lo[s]) != h_lo
+            or int(self._slot_hash_hi[s]) != h_hi
+            or int(self._slot_prefix_end[s]) != pe
+        ):
+            return False
+        v2 = int(self._slot_version[s])
+        return v2 == v1
+
+    def get_slot_version_lockfree(self, slot_id: int) -> int:
+        if self._closed or self._slot_version is None:
+            return -1
+        s = int(slot_id)
+        if s < 0 or s >= self.num_pages:
+            return -1
+        return int(self._slot_version[s])
+
+    def lookup_for_spill_dedup(
+        self, key: Tuple[int, int], *, touch: bool = True
+    ) -> Tuple[bool, bool, bool, int, int, int, int]:
+        """Spill deduplication check returning ``(present, is_foreign, is_ready, gen, evict_total, slot_id, slot_ver)``.
+
+        When ``touch=False`` (victim-cache spill checks), READY hits do NOT refresh L2 LRU so
+        HBM-resident pages never push HBM-evicted pages out of L2.
+        """
+        if self._closed or self._header is None:
+            return False, False, False, 0, 0, -1, -1
+        h_lo, h_hi, pe = _key_to_u64_triple(key)
+        with self._locked(mutating=True):
+            s = self._ht_find_locked(h_lo, h_hi, pe)
+            if s < 0:
+                return False, False, False, 0, 0, -1, -1
+            gen = int(self._header[_HDR_GENERATION])
+            if int(self._slot_generation[s]) != gen:
+                return False, False, False, 0, 0, -1, -1
+            evict_total = int(self._header[_HDR_EVICTIONS_TOTAL])
+            st = int(self._slot_state[s])
+            if st == _SLOT_READY:
+                owner = int(self._slot_owner_rank[s])
+                is_foreign = owner >= 0 and owner != self.rank
+                if touch:
+                    self._lru_move_to_tail_locked(s)
+                self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
+                if is_foreign:
+                    self._header[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL] += 1
+                else:
+                    self._header[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL] += 1
+                return True, is_foreign, True, gen, evict_total, s, int(self._slot_version[s])
+            if st == _SLOT_WRITING:
+                writer = int(self._slot_writer_rank[s])
+                if self._reclaim_rank_if_dead_locked(writer):
+                    return False, False, False, 0, 0, -1, -1
+                is_foreign = writer >= 0 and writer != self.rank
+                self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
+                if is_foreign:
+                    self._header[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL] += 1
+                else:
+                    self._header[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL] += 1
+                return True, is_foreign, False, gen, evict_total, s, int(self._slot_version[s])
+            return False, False, False, 0, 0, -1, -1
+
     def contains_or_touch_key_ex(self, key: Tuple[int, int]) -> Tuple[bool, bool, bool, int, int]:
         """Spill deduplication check returning ``(present, is_foreign, is_ready, gen, evict_total)``.
 
@@ -1447,46 +1521,18 @@ class _NodeSharedL2Index:
         with ``(gen, evict_total)`` sampled atomically under ``flock`` (R2-07) and records
         separate foreign vs same-rank dedup telemetry.
         """
-        if self._closed or self._header is None:
-            return False, False, False, 0, 0
-        h_lo, h_hi, pe = _key_to_u64_triple(key)
-        with self._locked(mutating=True):
-            s = self._ht_find_locked(h_lo, h_hi, pe)
-            if s < 0:
-                return False, False, False, 0, 0
-            gen = int(self._header[_HDR_GENERATION])
-            if int(self._slot_generation[s]) != gen:
-                return False, False, False, 0, 0
-            evict_total = int(self._header[_HDR_EVICTIONS_TOTAL])
-            st = int(self._slot_state[s])
-            if st == _SLOT_READY:
-                owner = int(self._slot_owner_rank[s])
-                is_foreign = owner >= 0 and owner != self.rank
-                self._lru_move_to_tail_locked(s)
-                self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
-                if is_foreign:
-                    self._header[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL] += 1
-                else:
-                    self._header[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL] += 1
-                return True, is_foreign, True, gen, evict_total
-            if st == _SLOT_WRITING:
-                writer = int(self._slot_writer_rank[s])
-                if self._reclaim_rank_if_dead_locked(writer):
-                    return False, False, False, 0, 0
-                is_foreign = writer >= 0 and writer != self.rank
-                self._header[_HDR_DEDUP_SKIPS_TOTAL] += 1
-                if is_foreign:
-                    self._header[_HDR_FOREIGN_DEDUP_SKIPS_TOTAL] += 1
-                else:
-                    self._header[_HDR_SAME_RANK_DEDUP_SKIPS_TOTAL] += 1
-                return True, is_foreign, False, gen, evict_total
-            return False, False, False, 0, 0
+        present, is_foreign, is_ready, gen, evict_total, _slot_id, _slot_ver = self.lookup_for_spill_dedup(
+            key, touch=True
+        )
+        return present, is_foreign, is_ready, gen, evict_total
 
     def contains_or_touch_key(self, key: Tuple[int, int]) -> bool:
         present, _is_foreign, _is_ready, _gen, _evict = self.contains_or_touch_key_ex(key)
         return present
 
-    def reserve_write_slot_info(self, key: Tuple[int, int]) -> Tuple[Optional[int], int, bool, bool, bool, int]:
+    def reserve_write_slot_info(
+        self, key: Tuple[int, int], *, touch_existing: bool = True
+    ) -> Tuple[Optional[int], int, bool, bool, bool, int]:
         """Atomically reserve & pin a slab slot for writing ``key``.
 
         Returns ``(slot_id, generation, is_dedup, is_foreign, is_ready, evict_total)``
@@ -1507,7 +1553,8 @@ class _NodeSharedL2Index:
                     is_ready = st == _SLOT_READY
                     if is_ready:
                         owner = int(self._slot_owner_rank[existing])
-                        self._lru_move_to_tail_locked(existing)
+                        if touch_existing:
+                            self._lru_move_to_tail_locked(existing)
                     else:
                         owner = int(self._slot_writer_rank[existing])
                     is_foreign = owner >= 0 and owner != self.rank
@@ -2181,7 +2228,8 @@ class HostPrefixL2Config:
     node_shared: bool = False
     node_budget_bytes: int = 0  # If > 0, total node-wide shared slab bytes; 0 => falls back to budget_bytes
     node_shared_eager_spill: bool = False  # Opt-in eager spill on cold HBM (default OFF)
-    spill_policy: str = "hot_mru"  # "hot_mru" (MRU + parent-first + eviction-frontier hot rescue) or "fifo"
+    spill_policy: str = "victim_lru"  # "victim_lru" (exclusive victim cache), "hot_mru", or "fifo"
+    victim_frontier_frac: float = 0.15  # Oldest HBM fraction eligible for proactive victim spill under victim_lru
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.spill_start_free_frac <= 1.0:
@@ -2194,8 +2242,10 @@ class HostPrefixL2Config:
             raise ValueError(f"hot_evict_max_fraction must be in [0, 1], got {self.hot_evict_max_fraction}")
         if self.node_budget_bytes < 0:
             raise ValueError(f"node_budget_bytes must be >= 0, got {self.node_budget_bytes}")
-        if self.spill_policy not in ("hot_mru", "fifo"):
-            raise ValueError(f"spill_policy must be 'hot_mru' or 'fifo', got {self.spill_policy!r}")
+        if self.spill_policy not in ("victim_lru", "hot_mru", "fifo"):
+            raise ValueError(f"spill_policy must be 'victim_lru', 'hot_mru', or 'fifo', got {self.spill_policy!r}")
+        if not 0.0 < self.victim_frontier_frac <= 1.0:
+            raise ValueError(f"victim_frontier_frac must be in (0, 1], got {self.victim_frontier_frac}")
 
     @property
     def effective_node_budget_bytes(self) -> int:
@@ -2259,11 +2309,16 @@ class HostPrefixL2Config:
             raw_eager = os.getenv(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, "").strip()
             if raw_eager:
                 node_shared_eager_spill = _read_bool_env(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, False)
-        raw_spill_policy = os.getenv("LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY", "hot_mru").strip().lower() or "hot_mru"
-        if raw_spill_policy not in ("hot_mru", "fifo"):
+        raw_spill_policy = (
+            os.getenv("LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY", "victim_lru").strip().lower() or "victim_lru"
+        )
+        if raw_spill_policy not in ("victim_lru", "hot_mru", "fifo"):
             raise ValueError(
-                f"LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY must be 'hot_mru' or 'fifo', got {raw_spill_policy!r}"
+                f"LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY must be 'victim_lru', 'hot_mru', or 'fifo', got {raw_spill_policy!r}"
             )
+        victim_frontier_frac = float(
+            os.getenv("LIGHTLLM_HOST_PREFIX_L2_VICTIM_FRONTIER_FRAC", "0.15") or "0.15"
+        )
         return cls(
             enabled=enabled,
             min_tokens=min_tokens,
@@ -2287,6 +2342,7 @@ class HostPrefixL2Config:
             node_budget_bytes=node_budget_bytes,
             node_shared_eager_spill=node_shared_eager_spill,
             spill_policy=raw_spill_policy,
+            victim_frontier_frac=victim_frontier_frac,
         )
 
 
@@ -2647,18 +2703,30 @@ class HostPrefixL2Store:
                 self._bump_lru_seq_locked(slot_id)
             return True
 
-    def contains_or_touch_key_ex(self, key: Tuple[int, int]) -> Tuple[bool, bool, bool, int, int]:
-        """Check if ``key`` is indexed returning ``(present, is_foreign, is_ready, gen, evict_total)``."""
+    def is_key_slot_ready_lockfree(self, key: Tuple[int, int], slot_id: int, generation: int, version: int) -> bool:
         if self._shared_index is not None:
-            return self._shared_index.contains_or_touch_key_ex(key)
+            return self._shared_index.is_key_slot_ready_lockfree(key, slot_id, generation, version)
+        return self.is_key_ready(key)
+
+    def get_slot_version_lockfree(self, slot_id: int) -> int:
+        if self._shared_index is not None:
+            return self._shared_index.get_slot_version_lockfree(slot_id)
+        return 0
+
+    def lookup_for_spill_dedup(
+        self, key: Tuple[int, int], *, touch: bool = True
+    ) -> Tuple[bool, bool, bool, int, int, int, int]:
+        """Spill deduplication check returning ``(present, is_foreign, is_ready, gen, evict_total, slot_id, slot_ver)``."""
+        if self._shared_index is not None:
+            return self._shared_index.lookup_for_spill_dedup(key, touch=touch)
         with self._lock:
             slot_id = self._index.get(key)
             if slot_id is None:
-                return False, False, False, 0, 0
+                return False, False, False, 0, 0, -1, -1
             meta = self._slots[slot_id]
             if meta.generation != self._generation:
-                return False, False, False, 0, 0
-            if meta.ready:
+                return False, False, False, 0, 0, -1, -1
+            if meta.ready and touch:
                 self._index.move_to_end(key)
                 if meta.is_hot:
                     if key in self._hot_lru:
@@ -2666,7 +2734,14 @@ class HostPrefixL2Store:
                 elif key in self._cold_lru:
                     self._cold_lru.move_to_end(key)
                 self._bump_lru_seq_locked(slot_id)
-            return True, False, bool(meta.ready), self._generation, 0
+            return True, False, bool(meta.ready), self._generation, 0, int(slot_id), 0
+
+    def contains_or_touch_key_ex(self, key: Tuple[int, int]) -> Tuple[bool, bool, bool, int, int]:
+        """Check if ``key`` is indexed returning ``(present, is_foreign, is_ready, gen, evict_total)``."""
+        present, is_foreign, is_ready, gen, evict_total, _slot_id, _slot_ver = self.lookup_for_spill_dedup(
+            key, touch=True
+        )
+        return present, is_foreign, is_ready, gen, evict_total
 
     def contains_or_touch_key(self, key: Tuple[int, int]) -> bool:
         """Check if ``key`` is already indexed; touches recency on READY hit."""
@@ -2786,10 +2861,11 @@ class HostPrefixL2Store:
         key: Tuple[int, int],
         *,
         parent_key: Optional[Tuple[int, int]] = None,
+        touch_existing: bool = True,
     ) -> Tuple[Optional[int], int, bool, bool, bool, int]:
         """Reserve & pin a slab slot returning ``(slot_id, gen, is_dedup, is_foreign, is_ready, evict_total)``."""
         if self._shared_index is not None:
-            return self._shared_index.reserve_write_slot_info(key)
+            return self._shared_index.reserve_write_slot_info(key, touch_existing=touch_existing)
         with self._lock:
             existing = self._index.get(key)
             if existing is not None:
@@ -3271,11 +3347,12 @@ class HostPrefixL2Manager:
         self.cross_rank_restore_hits: int = 0
         self.cross_rank_restored_tokens_total: int = 0
 
-        # F1: lock-free per-rank already-spilled key filter (invalidated on generation or eviction change)
-        # so re-enqueued ancestor big pages never hammer fcntl.flock.
+        # F1: lock-free per-rank already-spilled key cache (key -> (gen, slot_id, slot_version))
+        # verified via seqlock slot_version reads so unrelated L2 evictions NEVER invalidate it
+        # and HBM-resident pages never hammer fcntl.flock or poison L2 LRU!
         self._known_spilled_gen: int = self.store.generation
         self._known_spilled_evictions: int = self.store.get_evictions_total()
-        self._known_spilled_keys: Set[Tuple[int, int]] = set()
+        self._known_spilled_keys: Dict[Tuple[int, int], Tuple[int, int, int]] = {}
         self._known_spilled_max_entries: int = max(4096, int(self.store.num_pages) * 2)
 
         # Hook flush_cache on radix_cache so cache flushes invalidate host L2 immediately.
@@ -3285,7 +3362,8 @@ class HostPrefixL2Manager:
         logger.info(
             "HostPrefixL2Manager initialized: cp=%d/%d node_shared=%s dp_rank_in_node=%d pages=%d page_bytes=%d "
             "(%.2f MiB/page, %.2f GiB %s slab) ring_slots=%d copy_workers=%d min_tokens=%d "
-            "spill_start_free_frac=%.2f eager_spill=%s max_spills_per_step=%d max_restores_per_step=%d "
+            "spill_start_free_frac=%.2f eager_spill=%s spill_policy=%s victim_frontier_frac=%.2f "
+            "max_spills_per_step=%d max_restores_per_step=%d "
             "hot_evict_max_frac=%.2f advise_hugepage=%s",
             self._cp_rank,
             self._cp_size,
@@ -3301,6 +3379,8 @@ class HostPrefixL2Manager:
             self.config.min_tokens,
             self.config.spill_start_free_frac,
             self.config.effective_node_shared_eager_spill if self._is_node_shared else False,
+            self.config.spill_policy,
+            self.config.victim_frontier_frac,
             self.config.max_spills_per_step,
             self.config.max_restores_per_step,
             self.config.hot_evict_max_fraction,
@@ -5115,7 +5195,14 @@ class HostPrefixL2Manager:
                 if committed:
                     self.spills_completed += 1
                     if self._is_node_shared:
-                        self._remember_spilled_key(sp.key, gen=finish_gen, evictions_total=finish_evict)
+                        slot_ver = self.store.get_slot_version_lockfree(sp.slab_slot)
+                        self._remember_spilled_key(
+                            sp.key,
+                            gen=finish_gen,
+                            evictions_total=finish_evict,
+                            slot_id=sp.slab_slot,
+                            slot_version=slot_ver,
+                        )
                 else:
                     self.spills_dropped += 1
         self._inflight_spills = remaining
@@ -5175,30 +5262,47 @@ class HostPrefixL2Manager:
     def _sync_known_spilled_cache(self) -> None:
         cur_gen = self.store.generation
         cur_evict = self.store.get_evictions_total()
-        if cur_gen != self._known_spilled_gen or cur_evict != self._known_spilled_evictions:
+        if cur_gen != self._known_spilled_gen:
             self._known_spilled_keys.clear()
             self._known_spilled_gen = cur_gen
-            self._known_spilled_evictions = cur_evict
+        self._known_spilled_evictions = cur_evict
+
+    def _is_known_spilled_lockfree(self, key: Tuple[int, int]) -> bool:
+        """O(1) lock-free residency check against remembered ``(gen, slot_id, slot_version)``."""
+        stamp = self._known_spilled_keys.get(key)
+        if stamp is None:
+            return False
+        gen, slot_id, slot_ver = stamp
+        if slot_id >= 0 and slot_ver >= 0 and self.store.is_key_slot_ready_lockfree(key, slot_id, gen, slot_ver):
+            return True
+        self._known_spilled_keys.pop(key, None)
+        return False
 
     def _remember_spilled_key(
-        self, key: Tuple[int, int], *, gen: Optional[int] = None, evictions_total: Optional[int] = None
+        self,
+        key: Tuple[int, int],
+        *,
+        gen: Optional[int] = None,
+        evictions_total: Optional[int] = None,
+        slot_id: int = -1,
+        slot_version: int = -1,
     ) -> None:
-        if gen is None or evictions_total is None:
+        if slot_id < 0 or slot_version < 0:
+            return
+        if gen is None:
             self._sync_known_spilled_cache()
+            gen = self._known_spilled_gen
         else:
-            if gen <= 0:
+            if gen <= 0 or gen < self._known_spilled_gen:
                 return
-            if gen < self._known_spilled_gen or (
-                gen == self._known_spilled_gen and evictions_total < self._known_spilled_evictions
-            ):
-                return
-            if gen != self._known_spilled_gen or evictions_total != self._known_spilled_evictions:
+            if gen != self._known_spilled_gen:
                 self._known_spilled_keys.clear()
                 self._known_spilled_gen = gen
+            if evictions_total is not None and evictions_total > self._known_spilled_evictions:
                 self._known_spilled_evictions = evictions_total
         if len(self._known_spilled_keys) >= self._known_spilled_max_entries:
             self._known_spilled_keys.clear()
-        self._known_spilled_keys.add(key)
+        self._known_spilled_keys[key] = (int(gen), int(slot_id), int(slot_version))
 
     def maybe_launch_eager_spills(self, g_infer_context) -> None:
         """Proactively launch node-shared spills (zero-op when node_shared_eager_spill is disabled)."""
@@ -5243,32 +5347,78 @@ class HostPrefixL2Manager:
         chain.reverse()
         return chain
 
-    def _collect_eviction_frontier_candidates(self, inflight_keys: set, max_candidates: int = 8) -> List[Any]:
-        """Inspect HBM's LRU eviction frontier for proven-hot (``hit_count > 0``) L2-eligible big pages."""
+    def _collect_eviction_frontier_candidates(
+        self,
+        inflight_keys: set,
+        max_candidates: int = 8,
+        *,
+        hot_only: bool = True,
+        max_frontier_tokens: Optional[int] = None,
+    ) -> List[Any]:
+        """Inspect HBM's LRU eviction frontier for L2-eligible big pages about to be evicted.
+
+        Walks past trailing small-page leaves (15/16 of real prompts) up to their nearest
+        big-page ancestor so prefixes ending on non-big-page boundaries are rescued before
+        HBM eviction. When ``max_frontier_tokens`` is set (``victim_lru`` mode), bounds
+        the danger zone to the oldest ``max_frontier_tokens`` of unreferenced HBM capacity
+        so L2 acts as an exclusive victim cache rather than mirroring young HBM-resident pages.
+        """
         evict_set = getattr(self.radix_cache, "_evict_tree_set", None)
         if not evict_set:
             return []
         root = self.radix_cache.root_node
         rescued = []
+        seen_bp_ids: Set[int] = set()
+        visited_nodes: Set[int] = set()
+        frontier_tokens = 0
         scanned = 0
+        max_scan = max(256, max_candidates * 32)
         for cand in evict_set:
-            if scanned >= max_candidates * 4 or len(rescued) >= max_candidates:
+            if scanned >= max_scan or len(rescued) >= max_candidates:
+                break
+            if max_frontier_tokens is not None and frontier_tokens >= max_frontier_tokens:
                 break
             scanned += 1
             if cand is None or cand is root or cand.parent is None:
                 continue
             if getattr(cand, "ref_counter", 0) > 0:
                 break
-            if not cand.is_big_page_node() or cand.big_page_buffer_idx is None:
+            # Accumulate unique unreferenced exclusive-tail tokens along this eviction branch.
+            if max_frontier_tokens is not None:
+                cur = cand
+                while cur is not None and cur is not root and getattr(cur, "ref_counter", 0) == 0:
+                    cid = id(cur)
+                    if cid in visited_nodes:
+                        break
+                    visited_nodes.add(cid)
+                    frontier_tokens += int(getattr(cur, "node_value_len", 0) or 0)
+                    parent = cur.parent
+                    if parent is None or parent is root or len(parent.children) > 1:
+                        break
+                    cur = parent
+            # Walk up past trailing small-page nodes to the nearest big-page ancestor.
+            bp = cand
+            while bp is not None and bp is not root and not bp.is_big_page_node():
+                bp = bp.parent
+            if bp is None or bp is root or bp.parent is None or bp.big_page_buffer_idx is None:
                 continue
-            if not getattr(cand, "_l2_eligible", False) or getattr(cand, "hit_count", 0) <= 0:
+            bp_id = id(bp)
+            if bp_id in seen_bp_ids:
                 continue
-            key = (int(cand.page_hash), int(cand.node_prefix_total_len))
+            seen_bp_ids.add(bp_id)
+            if not getattr(bp, "_l2_eligible", False):
+                continue
+            if hot_only and getattr(bp, "hit_count", 0) <= 0:
+                continue
+            key = (int(bp.page_hash), int(bp.node_prefix_total_len))
             if key in inflight_keys:
                 continue
-            if self._is_node_shared and key in self._known_spilled_keys:
+            if self._is_node_shared:
+                if self._is_known_spilled_lockfree(key):
+                    continue
+            elif self.store.is_key_ready(key):
                 continue
-            rescued.append(cand)
+            rescued.append(bp)
         return rescued
 
     def _try_launch_single_spill(
@@ -5279,6 +5429,8 @@ class HostPrefixL2Manager:
         inflight_keys: set,
         queue,
         deferred_nodes: List[Any],
+        *,
+        touch_existing: bool = True,
     ) -> Tuple[bool, bool, bool]:
         """Attempt to launch one big-page spill.
 
@@ -5295,10 +5447,12 @@ class HostPrefixL2Manager:
         key = (int(node.page_hash), int(node.node_prefix_total_len))
         if key in inflight_keys:
             return False, False, False
-        # F1: lock-free local filter BEFORE acquiring fcntl.flock!
-        if self._is_node_shared and key in self._known_spilled_keys:
+        # F1: lock-free local seqlock filter BEFORE acquiring fcntl.flock!
+        if self._is_node_shared and self._is_known_spilled_lockfree(key):
             return False, False, False
-        present, is_foreign, is_ready, stamp_gen, stamp_evict = self.store.contains_or_touch_key_ex(key)
+        present, is_foreign, is_ready, stamp_gen, stamp_evict, found_slot, found_ver = (
+            self.store.lookup_for_spill_dedup(key, touch=touch_existing)
+        )
         if present:
             if self._is_node_shared:
                 self.spill_dedup_skips += 1
@@ -5306,9 +5460,15 @@ class HostPrefixL2Manager:
                     self.spill_foreign_dedup_skips += 1
                 else:
                     self.spill_same_rank_dedup_skips += 1
-                # R2-07: memoize ONLY confirmed READY keys under the exact (gen, evict) sampled under flock.
-                if is_ready:
-                    self._remember_spilled_key(key, gen=stamp_gen, evictions_total=stamp_evict)
+                # Memoize confirmed READY keys with exact (gen, slot_id, slot_version).
+                if is_ready and found_slot >= 0 and found_ver >= 0:
+                    self._remember_spilled_key(
+                        key,
+                        gen=stamp_gen,
+                        evictions_total=stamp_evict,
+                        slot_id=found_slot,
+                        slot_version=found_ver,
+                    )
             return False, False, False
 
         # Must-Fix #4 + #9: enforce exact union spill-pin cap across shared & disjoint paths + headroom.
@@ -5333,7 +5493,7 @@ class HostPrefixL2Manager:
             return False, True, True
         parent_key = self._big_page_parent_key(node, self.radix_cache.root_node)
         slab_slot, gen, is_dedup, is_foreign, is_ready, stamp_evict = self.store.reserve_write_slot_info(
-            key, parent_key=parent_key
+            key, parent_key=parent_key, touch_existing=touch_existing
         )
         if slab_slot is None:
             self.store.release_ring_slot(ring_slot)
@@ -5344,8 +5504,6 @@ class HostPrefixL2Manager:
                         self.spill_foreign_dedup_skips += 1
                     else:
                         self.spill_same_rank_dedup_skips += 1
-                    if is_ready:
-                        self._remember_spilled_key(key, gen=gen, evictions_total=stamp_evict)
             else:
                 self.spills_dropped += 1
             return False, True, False
@@ -5418,6 +5576,7 @@ class HostPrefixL2Manager:
 
     def _maybe_launch_spills(self, g_infer_context) -> None:
         queue = getattr(self.radix_cache, "_l2_spill_candidates", None)
+        use_victim_lru = self.config.spill_policy == "victim_lru"
         use_hot_mru = self.config.spill_policy == "hot_mru"
         if queue is None:
             return
@@ -5434,7 +5593,7 @@ class HostPrefixL2Manager:
             # completely to active foreground restores so H2D restore latency never suffers.
             if self._inflight_restores:
                 return
-        elif not queue and not use_hot_mru:
+        elif not queue and not use_hot_mru and not use_victim_lru:
             return
         if self._is_node_shared:
             self._sync_known_spilled_cache()
@@ -5449,10 +5608,67 @@ class HostPrefixL2Manager:
         inflight_keys = {sp.key for sp in self._inflight_spills}
         deferred_nodes: List[Any] = []
 
+        if use_victim_lru and under_pressure:
+            # Exclusive victim-cache spill: spill ONLY unspilled L2-eligible big-page branches
+            # inside HBM's oldest eviction danger zone (parent-first, zero L2 LRU poisoning).
+            # Young HBM-resident pages stay exclusively in HBM so L2 holds HBM-evicted prefixes
+            # even when L2 capacity <= HBM capacity (e.g. 256 GiB L2 vs 17,042-page HBM/node).
+            max_frontier_tokens = max(
+                self.big_page_tokens,
+                int(self._kv_capacity * self.config.victim_frontier_frac),
+            )
+            evict_candidates = self._collect_eviction_frontier_candidates(
+                inflight_keys,
+                max_candidates=max(8, self.config.max_spill_scan_per_step),
+                hot_only=False,
+                max_frontier_tokens=max_frontier_tokens,
+            )
+            for evict_bp in evict_candidates:
+                if (
+                    launches >= self.config.max_spills_per_step
+                    or work_checked >= self.config.max_spill_scan_per_step
+                    or self.store.free_ring_slot_count <= reserved_restore_slots
+                ):
+                    break
+                chain = self._collect_pending_ancestor_chain(evict_bp, include_eligible_ancestors=True)
+                stop_all = False
+                for target in chain:
+                    if (
+                        launches >= self.config.max_spills_per_step
+                        or work_checked >= self.config.max_spill_scan_per_step
+                        or self.store.free_ring_slot_count <= reserved_restore_slots
+                    ):
+                        break
+                    if getattr(target, "_l2_pending", False):
+                        try:
+                            queue.remove(target)
+                        except ValueError:
+                            pass
+                        target._l2_pending = False
+                    launched, counted_work, stop_ring = self._try_launch_single_spill(
+                        target,
+                        g_infer_context,
+                        overlap_stream,
+                        inflight_keys,
+                        queue,
+                        deferred_nodes,
+                        touch_existing=False,
+                    )
+                    if counted_work:
+                        work_checked += 1
+                    if launched:
+                        launches += 1
+                    if stop_ring:
+                        stop_all = True
+                        break
+                if stop_all:
+                    break
+            return
+
         if use_hot_mru and under_pressure:
             # Rescue proven-hot (hit_count > 0) L2-eligible prefixes sitting at the HBM eviction
             # frontier before HBM evicts them, spilling their eligible ancestor chain parent-first.
-            evict_candidates = self._collect_eviction_frontier_candidates(inflight_keys)
+            evict_candidates = self._collect_eviction_frontier_candidates(inflight_keys, hot_only=True)
             for evict_leaf in evict_candidates:
                 if (
                     launches >= self.config.max_spills_per_step
@@ -5475,7 +5691,13 @@ class HostPrefixL2Manager:
                             pass
                         target._l2_pending = False
                     launched, counted_work, stop_ring = self._try_launch_single_spill(
-                        target, g_infer_context, overlap_stream, inflight_keys, queue, deferred_nodes
+                        target,
+                        g_infer_context,
+                        overlap_stream,
+                        inflight_keys,
+                        queue,
+                        deferred_nodes,
+                        touch_existing=False,
                     )
                     if counted_work:
                         work_checked += 1
@@ -5512,7 +5734,7 @@ class HostPrefixL2Manager:
             if use_hot_mru:
                 # Lock-free fast-path skip for already-known-spilled tail pages (zero flock!).
                 tail_key = (int(node.page_hash), int(node.node_prefix_total_len))
-                if self._is_node_shared and tail_key in self._known_spilled_keys:
+                if self._is_node_shared and self._is_known_spilled_lockfree(tail_key):
                     continue
                 chain = self._collect_pending_ancestor_chain(node, include_eligible_ancestors=False)
                 chain_stop_ring = False
@@ -6075,7 +6297,14 @@ class HostPrefixL2Manager:
                 if committed:
                     self.spills_completed += 1
                     if self._is_node_shared:
-                        self._remember_spilled_key(sp.key, gen=finish_gen, evictions_total=finish_evict)
+                        slot_ver = self.store.get_slot_version_lockfree(sp.slab_slot)
+                        self._remember_spilled_key(
+                            sp.key,
+                            gen=finish_gen,
+                            evictions_total=finish_evict,
+                            slot_id=sp.slab_slot,
+                            slot_version=slot_ver,
+                        )
                 else:
                     self.spills_dropped += 1
 

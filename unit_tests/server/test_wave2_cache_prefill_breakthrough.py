@@ -332,10 +332,25 @@ def test_host_l2_eviction_frontier_rescues_hot_prefix_under_pressure(monkeypatch
 def test_host_l2_spill_policy_env_validation(monkeypatch):
     monkeypatch.setenv("LIGHTLLM_ENABLE_HOST_PREFIX_L2", "1")
     monkeypatch.delenv("LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY", raising=False)
+    monkeypatch.delenv("LIGHTLLM_HOST_PREFIX_L2_VICTIM_FRONTIER_FRAC", raising=False)
+    cfg_default = HostPrefixL2Config.from_env()
+    assert cfg_default.spill_policy == "victim_lru"
+    assert cfg_default.victim_frontier_frac == pytest.approx(0.15)
+
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY", "hot_mru")
     assert HostPrefixL2Config.from_env().spill_policy == "hot_mru"
 
     monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY", "fifo")
     assert HostPrefixL2Config.from_env().spill_policy == "fifo"
+
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY", "victim_lru")
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_VICTIM_FRONTIER_FRAC", "0.20")
+    assert HostPrefixL2Config.from_env().victim_frontier_frac == pytest.approx(0.20)
+
+    monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_VICTIM_FRONTIER_FRAC", "0.0")
+    with pytest.raises(ValueError, match="victim_frontier_frac"):
+        HostPrefixL2Config.from_env()
+    monkeypatch.delenv("LIGHTLLM_HOST_PREFIX_L2_VICTIM_FRONTIER_FRAC", raising=False)
 
     monkeypatch.setenv("LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY", "invalid")
     with pytest.raises(ValueError, match="LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY"):
