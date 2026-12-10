@@ -116,14 +116,12 @@ class FlashInferMLADecodeBackend(
         b_page_len = (infer_state.b_seq_len + (infer_page_size - 1)) // infer_page_size
         page_indptr, _ = gen_cumsum_pad0_tensor(b_page_len, b_page_len)
         kv_indices = self._fixed_page_indices(infer_state)
-        q_indptr = torch.arange(infer_state.batch_size + 1, dtype=torch.int32, device=device)
         key = infer_state.batch_size
         captured = self._graph_wrappers.get(key) if infer_state.graph_mode is not GraphMode.EAGER else None
         if captured is not None:
-            _wrapper, captured_page_indptr, captured_q_indptr = captured
+            wrapper, captured_page_indptr, _captured_q_indptr = captured
             captured_page_indptr.copy_(page_indptr)
-            captured_q_indptr.copy_(q_indptr)
-            page_indptr, q_indptr = captured_page_indptr, captured_q_indptr
+            page_indptr = captured_page_indptr
         repack_kv_index(
             req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
@@ -140,11 +138,12 @@ class FlashInferMLADecodeBackend(
                 decode_wrapper=wrapper,
                 kv_page_indptr=page_indptr,
                 kv_lens=infer_state.b_seq_len,
-                batch_size=infer_state.batch_size,
+                batch_size=key,
                 num_heads=config.num_heads,
                 max_kv_len=infer_state.max_kv_seq_len,
             )
             return FlashInferMLADecodeMetadata(wrapper=wrapper, infer_page_size=infer_page_size)
+        q_indptr = torch.arange(key + 1, dtype=torch.int32, device=device)
         wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(
             workspace,
             use_cuda_graph=True,
