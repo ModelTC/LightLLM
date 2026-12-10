@@ -22,9 +22,11 @@ def pool_with_ring(
 ) -> None:
     """Pool indexer keys per compress window and update the per-request ring tail."""
     head_dim = raw_keys.shape[1]
-    rotary_dim = position_cos.shape[1]
     tail_size = indexer_tail.shape[1]
     tail_width = indexer_tail.shape[2]
+    rotary_dim = (tail_width - head_dim) // 2
+    cos_width = position_cos.shape[1]
+    assert rotary_dim == 0 or cos_width in (rotary_dim, rotary_dim // 2)
     _pool_ring[(raw_keys.shape[0],)](
         raw_keys_ptr=raw_keys,
         cos_ptr=position_cos,
@@ -38,6 +40,8 @@ def pool_with_ring(
         KV_SLOTS_PER_POOL_ROW=pool_slot_stride,
         MEM_INDEX_STRIDE=mem_index.stride(0),
         RAW_KEY_STRIDE=raw_keys.stride(0),
+        COS_ROW_STRIDE=position_cos.stride(0),
+        COS_WIDTH=max(1, cos_width),
         TAIL_SIZE=tail_size,
         TAIL_WIDTH=tail_width,
         INDEX_HEAD_DIM=head_dim,
@@ -57,6 +61,8 @@ def pool_with_ring(
         active_req_idx_ptr=active_req_idx,
         active_kv_seq_len_ptr=active_kv_seq_len,
         RAW_KEY_STRIDE=raw_keys.stride(0),
+        COS_ROW_STRIDE=position_cos.stride(0),
+        COS_WIDTH=max(1, cos_width),
         TAIL_SIZE=tail_size,
         TAIL_WIDTH=tail_width,
         INDEX_HEAD_DIM=head_dim,
@@ -79,6 +85,8 @@ def _pool_ring(
     KV_SLOTS_PER_POOL_ROW: tl.constexpr,
     MEM_INDEX_STRIDE: tl.constexpr,
     RAW_KEY_STRIDE: tl.constexpr,
+    COS_ROW_STRIDE: tl.constexpr,
+    COS_WIDTH: tl.constexpr,
     TAIL_SIZE: tl.constexpr,
     TAIL_WIDTH: tl.constexpr,
     INDEX_HEAD_DIM: tl.constexpr,
@@ -125,12 +133,13 @@ def _pool_ring(
             first_visible = tl.load(q_kv_seq_len_ptr + current_row, current_row >= 0, other=0)
             first_current = (current_row >= 0) & (first_request == request) & (first_visible == first_position + 1)
             ring_row = (request * TAIL_SIZE + first_position % TAIL_SIZE) * TAIL_WIDTH
-            cos = tl.load(cos_ptr + current_row * ROTARY_DIM + col, first_current & (col < ROTARY_DIM), other=0).to(
-                tl.float32
-            )
-            sin = tl.load(sin_ptr + current_row * ROTARY_DIM + col, first_current & (col < ROTARY_DIM), other=0).to(
-                tl.float32
-            )
+            cos_col = tl.where(col < ROTARY_DIM, col, 0) % COS_WIDTH
+            cos = tl.load(
+                cos_ptr + current_row * COS_ROW_STRIDE + cos_col, first_current & (col < ROTARY_DIM), other=0
+            ).to(tl.float32)
+            sin = tl.load(
+                sin_ptr + current_row * COS_ROW_STRIDE + cos_col, first_current & (col < ROTARY_DIM), other=0
+            ).to(tl.float32)
             cos += tl.load(
                 indexer_tail_ptr + ring_row + INDEX_HEAD_DIM + col, ~first_current & (col < ROTARY_DIM), other=0
             ).to(tl.float32)
@@ -164,6 +173,8 @@ def _store_ring(
     active_req_idx_ptr,
     active_kv_seq_len_ptr,
     RAW_KEY_STRIDE: tl.constexpr,
+    COS_ROW_STRIDE: tl.constexpr,
+    COS_WIDTH: tl.constexpr,
     TAIL_SIZE: tl.constexpr,
     TAIL_WIDTH: tl.constexpr,
     INDEX_HEAD_DIM: tl.constexpr,
@@ -182,17 +193,21 @@ def _store_ring(
         col = tl.arange(0, BLOCK_TAIL_WIDTH)
         raw = tl.load(raw_keys_ptr + source_row.to(tl.int64) * RAW_KEY_STRIDE + col, col < INDEX_HEAD_DIM, other=0)
         if ROTARY_DIM > 0:
+            mask_cos = (col >= INDEX_HEAD_DIM) & (col < INDEX_HEAD_DIM + ROTARY_DIM)
+            mask_sin = (col >= INDEX_HEAD_DIM + ROTARY_DIM) & (col < INDEX_HEAD_DIM + 2 * ROTARY_DIM)
+            cos_col = tl.where(mask_cos, col - INDEX_HEAD_DIM, 0) % COS_WIDTH
+            sin_col = tl.where(mask_sin, col - INDEX_HEAD_DIM - ROTARY_DIM, 0) % COS_WIDTH
             cos = tl.load(
-                cos_ptr + source_row.to(tl.int64) * ROTARY_DIM + col - INDEX_HEAD_DIM,
-                (col >= INDEX_HEAD_DIM) & (col < INDEX_HEAD_DIM + ROTARY_DIM),
+                cos_ptr + source_row.to(tl.int64) * COS_ROW_STRIDE + cos_col,
+                mask_cos,
                 other=0,
             )
             sin = tl.load(
-                sin_ptr + source_row.to(tl.int64) * ROTARY_DIM + col - INDEX_HEAD_DIM - ROTARY_DIM,
-                (col >= INDEX_HEAD_DIM + ROTARY_DIM) & (col < INDEX_HEAD_DIM + 2 * ROTARY_DIM),
+                sin_ptr + source_row.to(tl.int64) * COS_ROW_STRIDE + sin_col,
+                mask_sin,
                 other=0,
             )
-            raw = tl.where(col < INDEX_HEAD_DIM, raw, tl.where(col < INDEX_HEAD_DIM + ROTARY_DIM, cos, sin))
+            raw = tl.where(col < INDEX_HEAD_DIM, raw, tl.where(mask_cos, cos, sin))
         tl.store(
             indexer_tail_ptr + (request * TAIL_SIZE + position % TAIL_SIZE) * TAIL_WIDTH + col, raw, col < TAIL_WIDTH
         )

@@ -15,6 +15,8 @@ def _rotate_query_kernel(
     NUM_QUERY_HEADS: tl.constexpr,
     INDEX_HEAD_DIM: tl.constexpr,
     ROTARY_DIM: tl.constexpr,
+    COS_WIDTH: tl.constexpr,
+    COS_ROW_STRIDE: tl.constexpr,
     BLOCK_HEAD_DIM: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -26,8 +28,9 @@ def _rotate_query_kernel(
         query_ptr + (row * NUM_QUERY_HEADS + head) * INDEX_HEAD_DIM + partner, col < ROTARY_DIM, other=0
     ).to(tl.float32)
     other = tl.where(col < ROTARY_DIM // 2, -other, other)
-    cos = tl.load(cos_ptr + row * ROTARY_DIM + col, col < ROTARY_DIM, other=0).to(tl.float32)
-    sin = tl.load(sin_ptr + row * ROTARY_DIM + col, col < ROTARY_DIM, other=0).to(tl.float32)
+    cos_col = tl.where(col < ROTARY_DIM, col, 0) % COS_WIDTH
+    cos = tl.load(cos_ptr + row * COS_ROW_STRIDE + cos_col, col < ROTARY_DIM, other=0).to(tl.float32)
+    sin = tl.load(sin_ptr + row * COS_ROW_STRIDE + cos_col, col < ROTARY_DIM, other=0).to(tl.float32)
     left = (x.to(tl.float32) * cos).to(query_ptr.dtype.element_ty).to(tl.float32)
     right = (other * sin).to(query_ptr.dtype.element_ty).to(tl.float32)
     x = tl.where(col < ROTARY_DIM, left + right, x.to(tl.float32))
@@ -185,11 +188,24 @@ def _expand_selected_pools_kernel(
     tl.store(topk_mem_indices_ptr + query_row.to(tl.int64) * MAX_SELECTED_TOKENS + col, slot, col < MAX_SELECTED_TOKENS)
 
 
-def qsa_rotate_query(query, cos, sin):
+def qsa_rotate_query(query, cos, sin, rotary_dim=None):
     tokens, heads, head_dim = query.shape
+    cos_width = cos.shape[1]
+    effective_rotary_dim = cos_width if rotary_dim is None else rotary_dim
+    assert cos_width in (effective_rotary_dim, effective_rotary_dim // 2) or effective_rotary_dim == 0
     output = torch.empty_like(query)
     _rotate_query_kernel[(tokens, heads)](
-        query, cos, sin, output, heads, head_dim, cos.shape[1], triton.next_power_of_2(head_dim), enable_fp_fusion=False
+        query_ptr=query,
+        cos_ptr=cos,
+        sin_ptr=sin,
+        rotated_query_ptr=output,
+        NUM_QUERY_HEADS=heads,
+        INDEX_HEAD_DIM=head_dim,
+        ROTARY_DIM=effective_rotary_dim,
+        COS_WIDTH=max(1, cos_width),
+        COS_ROW_STRIDE=cos.stride(0),
+        BLOCK_HEAD_DIM=triton.next_power_of_2(head_dim),
+        enable_fp_fusion=False,
     )
     return output
 

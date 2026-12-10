@@ -83,7 +83,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         return self._tpsp_reduce(output, infer_state)
 
     def _moe_ffn_edp(self, input, infer_state, layer_weight):
-        mask = infer_state.qwen4_moe_metadata.token_mask
+        mask = infer_state.qwen4_token_mask
         mask = self._tpsp_sp_split(mask[:, None], infer_state).view(-1)
         return layer_weight.experts.experts(
             input,
@@ -113,7 +113,6 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             logical_layer_id=self.layer_num_,
             state_class=PLEState,
         )
-        metadata = infer_state.qwen4_moe_metadata
         request_conv_history = ple_state.get_layer_view(logical_layer_id=self.layer_num_)
         mtp_state_index = None if infer_state.is_prefill else ple_state.mtp_state_index
         engram_weight = layer_weight.ngram_embedding
@@ -127,23 +126,23 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             embeddings=embeddings,
             request_conv_history=request_conv_history,
             mtp_state_index=mtp_state_index,
-            b1_cu_q_seq_len=metadata.b1_cu_q_seq_len,
-            active_req_idx=metadata.active_rows,
-            active_kv_seq_len=metadata.key_lengths,
-            token_mask=metadata.token_mask,
+            b1_cu_q_seq_len=infer_state.qwen4_b1_cu_q_seq_len,
+            active_req_idx=infer_state.qwen4_active_req_idx,
+            active_kv_seq_len=infer_state.qwen4_active_kv_seq_len,
+            token_mask=infer_state.qwen4_token_mask,
             reset_empty_prefix=infer_state.is_prefill,
             layer_weight=layer_weight,
         )
         update_ple_history(
             inputs=conv_inputs,
-            b1_cu_q_seq_len=metadata.b1_cu_q_seq_len,
-            active_requests=metadata.active_rows,
-            active_kv_seq_lengths=metadata.key_lengths,
+            b1_cu_q_seq_len=infer_state.qwen4_b1_cu_q_seq_len,
+            active_requests=infer_state.qwen4_active_req_idx,
+            active_kv_seq_lengths=infer_state.qwen4_active_kv_seq_len,
             request_history=request_conv_history,
             history_len=ple_state.config.conv_history_len,
             mtp_state_index=mtp_state_index,
             reset_empty_prefix=infer_state.is_prefill,
-            speculative=infer_state.qwen4_moe_speculative,
+            speculative=not infer_state.is_prefill and ple_state.mtp_step > 0,
         )
         return self._tpsp_sp_split(ple_output, infer_state)
 
@@ -264,7 +263,6 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             infer_state.qwen4_qsa_position_sin,
             layer_weight,
         )
-        metadata = infer_state.qwen4_moe_metadata
         page_table = self.indexer.select_cache_slots(
             index_query=index_query,
             raw_keys=raw_keys,
@@ -274,11 +272,11 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             position_cos=infer_state.qwen4_qsa_position_cos,
             position_sin=infer_state.qwen4_qsa_position_sin,
             mem_index=infer_state.mem_index,
-            q_req_idx=metadata.query_rows,
-            q_kv_seq_len=metadata.visible_lengths,
-            b1_cu_q_seq_len=metadata.b1_cu_q_seq_len,
-            active_req_idx=metadata.active_rows,
-            active_kv_seq_len=metadata.key_lengths,
+            q_req_idx=infer_state.qwen4_q_req_idx,
+            q_kv_seq_len=infer_state.qwen4_q_kv_seq_len,
+            b1_cu_q_seq_len=infer_state.qwen4_b1_cu_q_seq_len,
+            active_req_idx=infer_state.qwen4_active_req_idx,
+            active_kv_seq_len=infer_state.qwen4_active_kv_seq_len,
             req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             pool_slot_stride=cache.pool_slot_stride,
             decode=not infer_state.is_prefill,

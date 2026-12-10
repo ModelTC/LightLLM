@@ -50,7 +50,6 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
         self.engram_prefetch = None
         self.engram_embedding_row_ids = None
         self.qwen4_moe_segment_capacity = model.max_req_num + 1 if self.is_prefill else None
-        self.qwen4_moe_speculative = not self.is_prefill and model.args.mtp_step > 0
         self._prepare_qwen_state(model)
 
     def prepare_decode(self):
@@ -63,7 +62,7 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
     def _prepare_qwen_state(self, model):
         super().init_some_extra_state(model)
         config = self.qwen4_moe_config
-        self.qwen4_moe_metadata = PackedBatchMetadata.prepare(
+        metadata = PackedBatchMetadata.prepare(
             self.b_req_idx,
             self.b_seq_len,
             self.b_q_seq_len,
@@ -72,31 +71,32 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
             segment_capacity=self.qwen4_moe_segment_capacity,
             decode=not self.is_prefill,
         )
-        self.qwen4_qsa_position_cos, self.qwen4_qsa_position_sin = combine_mrope(
-            self.position_cos,
-            self.position_sin,
-            config["rope_scaling"]["mrope_section"],
-        )
+        self.qwen4_b1_cu_q_seq_len = metadata.b1_cu_q_seq_len
+        self.qwen4_active_req_idx = metadata.active_rows
+        self.qwen4_active_kv_seq_len = metadata.key_lengths
+        self.qwen4_q_req_idx = metadata.query_rows
+        self.qwen4_q_kv_seq_len = metadata.visible_lengths
+        self.qwen4_token_mask = metadata.token_mask
+
+        has_multimodal = self.is_prefill and any(params.get("images") for params in (self.multimodal_params or ()))
+        if has_multimodal and self.position_cos.ndim == 3:
+            self.qwen4_qsa_position_cos, self.qwen4_qsa_position_sin = combine_mrope(
+                self.position_cos,
+                self.position_sin,
+                config["rope_scaling"]["mrope_section"],
+            )
+        else:
+            # 纯文本或 decode 时三轴一致，直接复用单轴连续视图，跳过合轴 kernel。
+            self.qwen4_qsa_position_cos = self.position_cos[0] if self.position_cos.ndim == 3 else self.position_cos
+            self.qwen4_qsa_position_sin = self.position_sin[0] if self.position_sin.ndim == 3 else self.position_sin
 
         hasher = model.engram_hasher
         if hasher is not None:
-            metadata = self.qwen4_moe_metadata
             self.engram_layer_indices = hasher.layer_indices
             self.engram_embedding_row_ids = hasher.compute_embedding_row_ids(
                 self.input_ids,
                 self.mem_index,
-                metadata.visible_lengths,
-                metadata.query_rows,
+                self.qwen4_q_kv_seq_len,
+                self.qwen4_q_req_idx,
                 self.req_manager.req_to_token_indexs,
             )
-        self._share_cuda_graph_tensors()
-
-    def _share_cuda_graph_tensors(self) -> None:
-        """把这一步的元数据张量挂到 infer state 上，供基类在 CUDA graph 回放时拷入已捕获缓冲。"""
-        metadata = self.qwen4_moe_metadata
-        self.qwen4_packed_b1_cu_q_seq_len = metadata.b1_cu_q_seq_len
-        self.qwen4_active_rows = metadata.active_rows
-        self.qwen4_key_lengths = metadata.key_lengths
-        self.qwen4_query_rows = metadata.query_rows
-        self.qwen4_visible_lengths = metadata.visible_lengths
-        self.qwen4_token_mask = metadata.token_mask

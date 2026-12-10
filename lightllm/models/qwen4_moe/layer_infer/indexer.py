@@ -29,6 +29,8 @@ def _load_flashinfer_topk():
 class Qwen4QSAIndexer:
     def __init__(self, config):
         self.head_dim = config["indexer_head_dim"]
+        head_dim = config.get("head_dim")
+        self.rotary_dim = int(head_dim * config.get("partial_rotary_factor", 1.0)) if head_dim is not None else None
         self.query_heads = config["indexer_n_heads"]
         self.token_budget = config["indexer_budget"]
         self.compress_ratio = config["indexer_compress_ratio"]
@@ -42,7 +44,7 @@ class Qwen4QSAIndexer:
         query = grouped_gemma_rmsnorm(query, layer_weight.indexer_q_norm.weight, 1, self.eps).view(
             hidden.shape[0], self.query_heads, self.head_dim
         )
-        return qsa_rotate_query(query, cos, sin), projected[:, query_width:]
+        return qsa_rotate_query(query, cos, sin, rotary_dim=self.rotary_dim), projected[:, query_width:]
 
     @torch.no_grad()
     def select(
