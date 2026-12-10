@@ -3,7 +3,7 @@ import json
 import torch
 
 from lightllm.common.attention_state.bounded_att.ple import PLEState
-from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
+from lightllm.common.attention_state.bounded_att.window_compressor import WindowCompressorState
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.attention_state.full_att.qsa import (
     FP8PerHeadQSAFullAttentionState,
@@ -244,9 +244,9 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         )
         compressor_state = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role,
-            state_type_filter="qsa_",
+            state_type_filter="compressor_indexer_",
             logical_layer_id=self.layer_num_,
-            state_class=QSACompressorState,
+            state_class=WindowCompressorState,
         )
         key, value, pooled_keys = cache.get_layer_view(logical_layer_id=self.layer_num_)
         indexer_tail = compressor_state.get_layer_view(self.layer_num_)

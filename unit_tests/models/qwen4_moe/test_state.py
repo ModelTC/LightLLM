@@ -6,7 +6,10 @@ import torch
 
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att.ple import PLEState, PLEStateConfig
-from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
+from lightllm.common.attention_state.bounded_att.window_compressor import (
+    WindowCompressorStateConfig,
+    create_window_compressor_state,
+)
 from lightllm.common.attention_state.full_att.qsa import (
     FP8PerHeadQSAAttentionConfig,
     FP8PerHeadQSAFullAttentionState,
@@ -203,8 +206,18 @@ def test_qsa_fp8_per_head_state_calibration_and_transfers(config, runtime_start_
 @pytest.mark.parametrize("length", [3, 13])
 def test_qsa_tail_restores_across_different_mtp_window_sizes(length, runtime_start_args):
     get_env_start_args().cpu_cache_token_page_size = 512
-    source = QSACompressorState((1,), 16, 4, 4, torch.bfloat16, 4, 3, 0, 1, "cuda")
-    target = QSACompressorState((1,), 16, 4, 4, torch.bfloat16, 4, 1, 0, 1, "cuda")
+    compressor_config = WindowCompressorStateConfig(
+        logical_layer_ids=(1,),
+        window_size=4,
+        compress_stride=4,
+        state_dim=16 + 2 * 4,
+        target="indexer",
+        dtype=torch.bfloat16,
+        tp_rank=0,
+        tp_world_size=1,
+    )
+    source = create_window_compressor_state(config=compressor_config, request_capacity=4, mtp_step=3, device="cuda")
+    target = create_window_compressor_state(config=compressor_config, request_capacity=4, mtp_step=1, device="cuda")
     source.buffer.normal_()
     pages, layout = transfer_page(source, source.get_pd_transfer_regions(), None, "cuda")
     source.write_to_pd_page(1, pages, 1, length, layout)

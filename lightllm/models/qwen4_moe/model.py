@@ -142,21 +142,28 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
             layer for layer, kind in zip(model_logical_layer_ids, config["layer_types"]) if kind == "full_attention"
         )
         if qsa_layers:
-            from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import (
-                QSACompressorState,
+            from lightllm.common.attention_state.bounded_att.window_compressor import (
+                WindowCompressorStateConfig,
+                create_window_compressor_state,
             )
 
+            compress_ratio = config["indexer_compress_ratio"]
+            rotary_dim = int(config["head_dim"] * config["partial_rotary_factor"])
             states.append(
-                QSACompressorState(
-                    logical_layer_ids=qsa_layers,
-                    indexer_head_dim=config["indexer_head_dim"],
-                    rotary_dim=int(config["head_dim"] * config["partial_rotary_factor"]),
-                    compress_ratio=config["indexer_compress_ratio"],
-                    dtype=get_torch_dtype(args.data_type),
+                create_window_compressor_state(
+                    config=WindowCompressorStateConfig(
+                        logical_layer_ids=qsa_layers,
+                        window_size=compress_ratio,
+                        compress_stride=compress_ratio,
+                        # 每行保存 [raw indexer key | cos | sin]。
+                        state_dim=config["indexer_head_dim"] + 2 * rotary_dim,
+                        target="indexer",
+                        dtype=get_torch_dtype(args.data_type),
+                        tp_rank=tp_rank,
+                        tp_world_size=tp_world_size,
+                    ),
                     request_capacity=request_capacity,
                     mtp_step=args.mtp_step,
-                    tp_rank=tp_rank,
-                    tp_world_size=tp_world_size,
                     device=device,
                 )
             )
