@@ -1,4 +1,3 @@
-from dataclasses import dataclass
 from functools import lru_cache
 from inspect import signature
 from typing import Optional
@@ -220,40 +219,6 @@ def select_qsa_pages(
             selected = torch.topk(scores, topk, dim=-1, sorted=False).indices
         qsa_expand_indices(selected, requests, visible_lengths, indices, output, first, block_budget, compress_ratio)
     return output
-
-
-@dataclass
-class QSAExecutionState:
-    """一层的 pooled indexer key，以及可选的 FP8 KV scale。"""
-
-    pooled_keys: torch.Tensor
-    indexer_tail: torch.Tensor
-    pool_slot_stride: int
-    kv_descales: torch.Tensor | None = None
-
-
-def qsa_execution_state(model, layer_num: int) -> QSAExecutionState:
-    """cache 分配之后，取出这一层的 pooled indexer key 和可选的 FP8 KV scale。"""
-    from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
-    from lightllm.common.attention_state.full_att.qsa import FP8QSAFullAttentionState, QSAFullAttentionState
-
-    manager = model.att_state_manager
-    role = model.att_state_role
-    tail = None
-    for state in manager.get_bounded_attention_states(role):
-        if isinstance(state, QSACompressorState) and layer_num in state.config.logical_layer_ids:
-            tail = state.get_layer_view(layer_num)
-    for state in manager.get_full_attention_states(role):
-        if not isinstance(state, (QSAFullAttentionState, FP8QSAFullAttentionState)):
-            continue
-        if any(layer_num in group for group in state.config.logical_layer_groups):
-            return QSAExecutionState(
-                pooled_keys=state.indexer_view(layer_num),
-                indexer_tail=tail,
-                pool_slot_stride=state.pool_slot_stride,
-                kv_descales=state.get_kv_descales(layer_num) if isinstance(state, FP8QSAFullAttentionState) else None,
-            )
-    raise RuntimeError(f"Qwen4 layer {layer_num} has no QSA cache")
 
 
 def _tp_shard(infer_state) -> tuple[int, int]:

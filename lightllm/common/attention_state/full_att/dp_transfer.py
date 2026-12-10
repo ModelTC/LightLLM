@@ -24,6 +24,25 @@ def copy_gqa_tokens(
     )
 
 
+def copy_qsa_tokens(
+    src_k_storage: torch.Tensor,
+    src_v_storage: torch.Tensor,
+    src_indexer_k_storage: torch.Tensor,
+    dst_k_storage: torch.Tensor,
+    dst_v_storage: torch.Tensor,
+    dst_indexer_k_storage: torch.Tensor,
+    src_token_indices: torch.Tensor,
+    dst_token_indices: torch.Tensor,
+) -> None:
+    """融合 QSA 的 K、V 与 pooled indexer key 槽位复制。"""
+    _copy_token_storages(
+        src_storages=(src_k_storage, src_v_storage, src_indexer_k_storage),
+        dst_storages=(dst_k_storage, dst_v_storage, dst_indexer_k_storage),
+        src_token_indices=src_token_indices,
+        dst_token_indices=dst_token_indices,
+    )
+
+
 def copy_group_quantized_tokens(
     src_k_storage: torch.Tensor,
     src_v_storage: torch.Tensor,

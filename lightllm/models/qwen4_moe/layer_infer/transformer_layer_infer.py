@@ -1,6 +1,11 @@
 import torch
 
+from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
 from lightllm.common.attention_state.full_att import FullAttentionState
+from lightllm.common.attention_state.full_att.qsa import (
+    FP8PerHeadQSAFullAttentionState,
+    FP8PerTensorQSAFullAttentionState,
+)
 from lightllm.common.attention.backends.qsa import qsa_att_config, qsa_att_inputs
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post
@@ -9,7 +14,7 @@ from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import Qwen35TransformerLayerInfer
 from ..triton_kernel.hyper_connection import inject_and_norm, project_and_mix
 from ..triton_kernel.ple import add_ple_convolution_, ple_gate
-from .indexer import Qwen4QSAIndexer, qsa_execution_state
+from .indexer import Qwen4QSAIndexer
 
 
 class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
@@ -32,12 +37,6 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             token_budget=self.indexer.token_budget,
         )
         return LayerAttentionConfig(prefill=config, decode=config)
-
-    def bind_qsa_execution(self, model) -> None:
-        """cache 分配之后，取出这一层的 pooled indexer key 和 FP8 scale。"""
-        if self.is_linear_attention_layer:
-            return
-        self.qsa_execution = qsa_execution_state(model=model, layer_num=self.layer_num_)
 
     def _reduce_linear_output(self, output, infer_state):
         return self._tpsp_reduce(output, infer_state)
@@ -161,9 +160,24 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         query, kv = self._project_qkv(hidden, infer_state, layer_weight)
         self._post_cache_kv(kv, infer_state, layer_weight)
         cache = infer_state.att_state_manager.get_state(
-            infer_state.att_state_role, "gqa", self.layer_num_, FullAttentionState
+            model_role=infer_state.att_state_role,
+            state_type_filter="qsa_",
+            logical_layer_id=self.layer_num_,
+            state_class=FullAttentionState,
         )
-        key, value = cache.get_layer_view(self.layer_num_)
+        compressor_state = infer_state.att_state_manager.get_state(
+            model_role=infer_state.att_state_role,
+            state_type_filter="qsa_",
+            logical_layer_id=self.layer_num_,
+            state_class=QSACompressorState,
+        )
+        key, value, pooled_keys = cache.get_layer_view(logical_layer_id=self.layer_num_)
+        indexer_tail = compressor_state.get_layer_view(self.layer_num_)
+        kv_descales = (
+            cache.get_kv_descales(logical_layer_id=self.layer_num_)
+            if isinstance(cache, (FP8PerTensorQSAFullAttentionState, FP8PerHeadQSAFullAttentionState))
+            else None
+        )
         phase = "prefill" if infer_state.is_prefill else "decode"
         backend = infer_state.attention_backend_manager.get_backend(
             model_role=infer_state.att_state_role,
@@ -182,11 +196,11 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             index_query=index_query,
             raw_keys=raw_keys,
             key_norm_weight=layer_weight.indexer_k_norm.weight,
-            pooled_keys=self.qsa_execution.pooled_keys,
-            indexer_tail=self.qsa_execution.indexer_tail,
+            pooled_keys=pooled_keys,
+            indexer_tail=indexer_tail,
             position_cos=infer_state.qwen4_qsa_position_cos,
             position_sin=infer_state.qwen4_qsa_position_sin,
-            pool_slot_stride=self.qsa_execution.pool_slot_stride,
+            pool_slot_stride=cache.pool_slot_stride,
             decode=not infer_state.is_prefill,
             max_kv_seq_len=infer_state.max_kv_seq_len if infer_state.is_prefill else None,
             infer_state=infer_state,
@@ -201,7 +215,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
                 k_cache=key,
                 v_cache=value,
                 page_table=page_table,
-                kv_descales=self.qsa_execution.kv_descales,
+                kv_descales=kv_descales,
             ),
             out=output,
             alloc_func=self.alloc_tensor,

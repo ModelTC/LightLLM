@@ -56,8 +56,12 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
 
     @classmethod
     def create_full_att_states(cls, model_config, args, model_logical_layer_ids, tp_rank=0, tp_world_size=1):
-        from lightllm.common.attention_state.full_att.gqa.gqa_state import GQAAttentionConfig
-        from lightllm.common.attention_state.full_att.qsa import FP8QSAFullAttentionState, QSAFullAttentionState
+        from lightllm.common.attention_state.full_att.qsa import (
+            FP8PerTensorQSAAttentionConfig,
+            FP8PerTensorQSAFullAttentionState,
+            QSAAttentionConfig,
+            QSAFullAttentionState,
+        )
 
         config = cls.normalize_model_config(model_config)
         layers = tuple(
@@ -65,22 +69,37 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
         )
         if not layers:
             return []
-        state_cls = FP8QSAFullAttentionState if args.llm_kv_type == "fp8kv_spt" else QSAFullAttentionState
         dtype = get_torch_dtype(args.data_type)
-        layout = GQAAttentionConfig(
-            logical_layer_groups=layers,
-            global_head_num=config["num_key_value_heads"],
-            head_dim=config["head_dim"],
-            dtype=dtype,
-            tp_rank=tp_rank,
-            tp_world_size=tp_world_size,
-        )
+        pool_slot_stride = config["indexer_compress_ratio"] if args.page_size > 1 else 1
+        if args.llm_kv_type == "fp8kv_spt":
+            return [
+                FP8PerTensorQSAFullAttentionState(
+                    layout_config=FP8PerTensorQSAAttentionConfig(
+                        logical_layer_groups=layers,
+                        global_head_num=config["num_key_value_heads"],
+                        head_dim=config["head_dim"],
+                        indexer_dtype=dtype,
+                        indexer_dim=config["indexer_head_dim"],
+                        pool_slot_stride=pool_slot_stride,
+                        tp_rank=tp_rank,
+                        tp_world_size=tp_world_size,
+                    ),
+                    page_size=args.page_size,
+                )
+            ]
         return [
-            state_cls(
-                layout,
-                config["indexer_head_dim"],
-                args.page_size,
-                pool_slot_stride=config["indexer_compress_ratio"] if args.page_size > 1 else 1,
+            QSAFullAttentionState(
+                layout_config=QSAAttentionConfig(
+                    logical_layer_groups=layers,
+                    global_head_num=config["num_key_value_heads"],
+                    head_dim=config["head_dim"],
+                    dtype=dtype,
+                    indexer_dim=config["indexer_head_dim"],
+                    pool_slot_stride=pool_slot_stride,
+                    tp_rank=tp_rank,
+                    tp_world_size=tp_world_size,
+                ),
+                page_size=args.page_size,
             )
         ]
 
@@ -133,11 +152,6 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
             )
         )
         return states
-
-    def bind_shared_workspace(self) -> None:
-        super().bind_shared_workspace()
-        for layer in self.layers_infer:
-            layer.bind_qsa_execution(model=self)
 
     def _init_engram(self):
         self.engram_hasher = self.engram_prefetch = None

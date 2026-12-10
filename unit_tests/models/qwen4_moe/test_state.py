@@ -7,7 +7,12 @@ import torch
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att.ple import PLEState, PLEStateConfig
 from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
-from lightllm.common.attention_state.full_att.qsa import FP8QSAFullAttentionState, QSAFullAttentionState
+from lightllm.common.attention_state.full_att.qsa import (
+    FP8PerHeadQSAAttentionConfig,
+    FP8PerHeadQSAFullAttentionState,
+    FP8PerTensorQSAFullAttentionState,
+    QSAFullAttentionState,
+)
 from lightllm.common.attention_state.types import StateTransferLayout
 from lightllm.models.qwen4_moe.infer_struct import PackedBatchMetadata
 from lightllm.models.qwen4_moe.model import Qwen4MoeTpPartModel
@@ -34,7 +39,7 @@ def transfer_page(state, regions, page_tokens, device):
     ("kv_type", "state_cls", "storage_dtype", "state_type"),
     [
         ("None", QSAFullAttentionState, torch.bfloat16, "qsa_gqa_bf16_h2_d16_c4"),
-        ("fp8kv_spt", FP8QSAFullAttentionState, torch.uint8, "qsa_gqa_fp8_static_per_tensor_h2_d16_c4"),
+        ("fp8kv_spt", FP8PerTensorQSAFullAttentionState, torch.uint8, "qsa_gqa_fp8_static_per_tensor_h2_d16_c4"),
     ],
 )
 def test_qsa_kv_and_compact_pool_transfer(
@@ -61,7 +66,7 @@ def test_qsa_kv_and_compact_pool_transfer(
         return state
 
     def bytes_at(state):
-        return tuple(t.view(torch.uint8) for t in (state.k_storage, state.v_storage, state.indexer.k_storage))
+        return tuple(t.view(torch.uint8) for t in (state.k_storage, state.v_storage, state.indexer_k_storage))
 
     source, target = allocate(), allocate()
     assert type(source) is state_cls
@@ -70,10 +75,9 @@ def test_qsa_kv_and_compact_pool_transfer(
     dst = torch.arange(8, 16, device="cuda", dtype=torch.int32)
     kv = torch.randn(8, 4, config["head_dim"], device="cuda", dtype=torch.bfloat16)
     source.write_full_att_kv(1, src, kv)
-    pooled = source.indexer_view(1)
+    key, value, pooled = source.get_layer_view(1)
     assert pooled.shape == (5, 16) and pooled.dtype == torch.bfloat16
     pooled.normal_()
-    key, value = source.get_layer_view(1)
     assert key.dtype == value.dtype == storage_dtype
     expected_key, expected_value = kv.chunk(2, dim=1)
     if fp8:
@@ -102,6 +106,97 @@ def test_qsa_kv_and_compact_pool_transfer(
             torch.testing.assert_close(actual[:, dst], wanted)
             assert (actual[:, :8] == 173).all()
         assert (pages[0] == 91).all() and (pages[:, :16] == 91).all()
+
+
+def test_qsa_fp8_per_head_state_calibration_and_transfers(config, runtime_start_args, tmp_path):
+    args = get_env_start_args()
+    args.data_type, args.page_size = "bfloat16", 4
+    args.cpu_cache_token_page_size = args.pd_kv_page_size = 8
+    calibration_path = tmp_path / "per_head_calibration.json"
+    scales = [[0.0625, 0.03125, 0.125, 0.25]]
+    calibration_path.write_text(
+        json.dumps(
+            {
+                "quant_type": "per_head",
+                "num_layers": 1,
+                "num_head": 2,
+                "scales": scales,
+                "scales_shape": [1, 4],
+            }
+        )
+    )
+    args.kv_quant_calibration_config_path = str(calibration_path)
+
+    def allocate():
+        state = FP8PerHeadQSAFullAttentionState(
+            layout_config=FP8PerHeadQSAAttentionConfig(
+                logical_layer_groups=((1,),),
+                global_head_num=config["num_key_value_heads"],
+                head_dim=config["head_dim"],
+                indexer_dtype=torch.bfloat16,
+                indexer_dim=config["indexer_head_dim"],
+                pool_slot_stride=4,
+            ),
+            page_size=4,
+        )
+        manager = AttentionStateManager(request_capacity=1)
+        manager.register_state("main", state)
+        manager.finish_state_registration()
+        manager.load_full_att_calibration(args)
+        state.device = torch.device("cuda")
+        state.allocate_storage(16)
+        return state
+
+    def bytes_at(state):
+        return tuple(t.view(torch.uint8) for t in (state.k_storage, state.v_storage, state.indexer_k_storage))
+
+    source, target = allocate(), allocate()
+    assert source.get_state_type() == "qsa_gqa_fp8_static_per_head_h2_d16_c4"
+    torch.testing.assert_close(
+        source.get_kv_descales(logical_layer_id=1),
+        torch.tensor([[0.0625, 0.03125], [0.125, 0.25]], device="cuda", dtype=torch.float32),
+        atol=0,
+        rtol=0,
+    )
+    src = torch.arange(0, 8, device="cuda", dtype=torch.int32)
+    dst = torch.arange(8, 16, device="cuda", dtype=torch.int32)
+    kv = torch.randn(8, 4, config["head_dim"], device="cuda", dtype=torch.bfloat16)
+    source.write_full_att_kv(1, src, kv)
+    key, value, pooled = source.get_layer_view(1)
+    assert pooled.shape == (5, 16) and pooled.dtype == torch.bfloat16
+    pooled.normal_()
+    expected_key, expected_value = kv.chunk(2, dim=1)
+    k_scale = torch.tensor([0.0625, 0.03125], device="cuda", dtype=torch.float32)[None, :, None]
+    v_scale = torch.tensor([0.125, 0.25], device="cuda", dtype=torch.float32)[None, :, None]
+    torch.testing.assert_close(
+        key.view(torch.float8_e4m3fn)[:8].float(),
+        (expected_key.float() / k_scale).to(torch.float8_e4m3fn).float(),
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        value.view(torch.float8_e4m3fn)[:8].float(),
+        (expected_value.float() / v_scale).to(torch.float8_e4m3fn).float(),
+        atol=0,
+        rtol=0,
+    )
+    expected = tuple(t[:, src] for t in bytes_at(source))
+    target.copy_tokens_from_dp(src, dst, source)
+    for actual, wanted in zip(bytes_at(target), expected):
+        torch.testing.assert_close(actual[:, dst], wanted)
+    for device, regions in (("cpu", source.get_cpu_transfer_regions()), ("cuda", source.get_pd_transfer_regions())):
+        pages, layout = transfer_page(source, regions, 8, device)
+        for actual in bytes_at(target):
+            actual.fill_(173)
+        if device == "cpu":
+            source.write_to_cpu(src, pages, [1], layout)
+            target.read_from_cpu(pages, [1], dst, layout)
+        else:
+            source.write_to_pd_page(src, pages, 1, layout)
+            target.read_from_pd_page(pages, dst, 1, layout)
+        torch.cuda.synchronize()
+        for actual, wanted in zip(bytes_at(target), expected):
+            torch.testing.assert_close(actual[:, dst], wanted)
 
 
 @pytest.mark.parametrize("length", [3, 13])

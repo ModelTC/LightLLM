@@ -140,9 +140,17 @@ class AttentionStateManager:
         """
         import json
         from .full_att.gqa.static_fp8_state import StaticFP8FullAttentionState
+        from .full_att.qsa.fp8_per_head_state import FP8PerHeadQSAFullAttentionState
+        from .full_att.qsa.fp8_per_tensor_state import FP8PerTensorQSAFullAttentionState
 
         full_states = self.get_full_attention_states()
-        calibration_states = [state for state in full_states if isinstance(state, StaticFP8FullAttentionState)]
+        calibration_states = [
+            state
+            for state in full_states
+            if isinstance(
+                state, (StaticFP8FullAttentionState, FP8PerTensorQSAFullAttentionState, FP8PerHeadQSAFullAttentionState)
+            )
+        ]
         if not calibration_states:
             return
 
@@ -152,7 +160,11 @@ class AttentionStateManager:
         if path is not None:
             with open(path) as file:
                 calibration = json.load(file)
-            if any(state.config.scale_mode == "per_tensor" for state in calibration_states):
+            if any(
+                isinstance(state, FP8PerTensorQSAFullAttentionState)
+                or (isinstance(state, StaticFP8FullAttentionState) and state.config.scale_mode == "per_tensor")
+                for state in calibration_states
+            ):
                 from lightllm.utils.config_utils import get_model_architectures
 
                 assert calibration["architectures"] == get_model_architectures(
@@ -170,7 +182,10 @@ class AttentionStateManager:
                 ),
             )
             for state in states:
-                if isinstance(state, StaticFP8FullAttentionState):
+                if isinstance(
+                    state,
+                    (StaticFP8FullAttentionState, FP8PerTensorQSAFullAttentionState, FP8PerHeadQSAFullAttentionState),
+                ):
                     state.bind_calibration(
                         calibration=calibration,
                         storage_layer_start=storage_layer_start,
