@@ -159,19 +159,24 @@ def load_checkpoint(target, source):
     target.verify_load()
 
 
-def write_kv_calibration(model_dir, config, scales):
+def write_kv_calibration(model_dir, config, scales, *, quant_type="per_tensor", q_scales=None):
     path = model_dir / "kv_cache_calib.json"
-    path.write_text(
-        json.dumps(
-            dict(
-                architectures=config["architectures"][0],
-                quant_type="per_tensor",
-                num_layers=len(scales),
-                scales_shape=[len(scales), 2],
-                scales=scales,
-            )
-        )
+    num_heads = len(scales[0]) // 2 if quant_type == "per_head" else 1
+    payload = dict(
+        architectures=config["architectures"][0],
+        quant_type=quant_type,
+        num_layers=len(scales),
+        num_head=num_heads,
+        scales_shape=[len(scales), len(scales[0])],
+        scales=scales,
     )
+    if q_scales is not None:
+        payload["q_calibration"] = dict(
+            num_head=len(q_scales[0]),
+            scales_shape=[len(q_scales), len(q_scales[0])],
+            scales=q_scales,
+        )
+    path.write_text(json.dumps(payload))
     return str(path)
 
 
@@ -280,6 +285,16 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     if args.llm_kv_type == "fp8kv_spt":
         args.kv_quant_calibration_config_path = write_kv_calibration(
             tmp_path, config, [[0.125, 0.03125], [0.0625, 0.015625]]
+        )
+    elif args.llm_kv_type == "fp8kv_sph":
+        heads = config["num_key_value_heads"]
+        layer_scales = [[0.125] * heads + [0.03125] * heads, [0.0625] * heads + [0.015625] * heads]
+        args.kv_quant_calibration_config_path = write_kv_calibration(
+            tmp_path,
+            config,
+            layer_scales,
+            quant_type="per_head",
+            q_scales=[[0.0625] * heads, [0.03125] * heads],
         )
     manager.load_full_att_calibration(args)
     manager.allocate_storage(64, args.page_size, 8, device="cuda")

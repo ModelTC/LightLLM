@@ -46,7 +46,11 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
             not args.enable_dp_prefill_balance
         ), "Qwen4-MoE does not support --enable_dp_prefill_balance because QSA and PLE use request order"
         assert self.data_type in (torch.float16, torch.bfloat16), "Qwen4-MoE requires FP16 or BF16 model dtype"
-        assert args.llm_kv_type in ("None", "fp8kv_spt"), "QSA supports native or calibrated FP8 KV storage"
+        assert args.llm_kv_type in (
+            "None",
+            "fp8kv_spt",
+            "fp8kv_sph",
+        ), "QSA supports native or calibrated FP8 KV storage"
         assert (
             args.page_size == 1 or args.page_size % compress_ratio == 0
         ), "QSA compact cache pages must align to the indexer compression ratio"
@@ -57,6 +61,8 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
     @classmethod
     def create_full_att_states(cls, model_config, args, model_logical_layer_ids, tp_rank=0, tp_world_size=1):
         from lightllm.common.attention_state.full_att.qsa import (
+            FP8PerHeadQSAAttentionConfig,
+            FP8PerHeadQSAFullAttentionState,
             FP8PerTensorQSAAttentionConfig,
             FP8PerTensorQSAFullAttentionState,
             QSAAttentionConfig,
@@ -87,21 +93,42 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
                     page_size=args.page_size,
                 )
             ]
-        return [
-            QSAFullAttentionState(
-                layout_config=QSAAttentionConfig(
-                    logical_layer_groups=layers,
-                    global_head_num=config["num_key_value_heads"],
-                    head_dim=config["head_dim"],
-                    dtype=dtype,
-                    indexer_dim=config["indexer_head_dim"],
-                    pool_slot_stride=pool_slot_stride,
-                    tp_rank=tp_rank,
-                    tp_world_size=tp_world_size,
-                ),
-                page_size=args.page_size,
-            )
-        ]
+        if args.llm_kv_type == "fp8kv_sph":
+            return [
+                FP8PerHeadQSAFullAttentionState(
+                    layout_config=FP8PerHeadQSAAttentionConfig(
+                        logical_layer_groups=layers,
+                        global_head_num=config["num_key_value_heads"],
+                        head_dim=config["head_dim"],
+                        indexer_dtype=dtype,
+                        indexer_dim=config["indexer_head_dim"],
+                        pool_slot_stride=pool_slot_stride,
+                        tp_rank=tp_rank,
+                        tp_world_size=tp_world_size,
+                    ),
+                    page_size=args.page_size,
+                )
+            ]
+        if args.llm_kv_type == "None":
+            return [
+                QSAFullAttentionState(
+                    layout_config=QSAAttentionConfig(
+                        logical_layer_groups=layers,
+                        global_head_num=config["num_key_value_heads"],
+                        head_dim=config["head_dim"],
+                        dtype=dtype,
+                        indexer_dim=config["indexer_head_dim"],
+                        pool_slot_stride=pool_slot_stride,
+                        tp_rank=tp_rank,
+                        tp_world_size=tp_world_size,
+                    ),
+                    page_size=args.page_size,
+                )
+            ]
+        raise ValueError(
+            f"--llm_kv_type {args.llm_kv_type!r} has no QSA KV cache layout; "
+            "choose from ('None', 'fp8kv_spt', 'fp8kv_sph')"
+        )
 
     @classmethod
     def create_bounded_att_states(

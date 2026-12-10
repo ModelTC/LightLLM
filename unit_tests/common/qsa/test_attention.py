@@ -7,10 +7,14 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from lightllm.common.attention.backend import AttentionBuildInfo
-from lightllm.common.attention.backends.qsa.qsa_fp8kv import FP8QSAAttConfig
-from lightllm.common.attention.backends.qsa.qsa_fp8kv.fa3_decode import FP8FA3QSADecodeBackend
-from lightllm.common.attention.backends.qsa.qsa_fp8kv.fa3_prefill import FP8FA3QSAPrefillBackend
-from lightllm.common.attention.backends.qsa.qsa_fp8kv.utils import qsa_fp8_fa3_attention
+from lightllm.common.attention.backends.qsa.qsa_fp8_per_head import FP8PerHeadQSAAttConfig
+from lightllm.common.attention.backends.qsa.qsa_fp8_per_head.fa3_decode import FP8PerHeadFA3QSADecodeBackend
+from lightllm.common.attention.backends.qsa.qsa_fp8_per_head.fa3_prefill import FP8PerHeadFA3QSAPrefillBackend
+from lightllm.common.attention.backends.qsa.qsa_fp8_per_head.utils import qsa_fp8_per_head_fa3_attention
+from lightllm.common.attention.backends.qsa.qsa_fp8_per_tensor import FP8PerTensorQSAAttConfig
+from lightllm.common.attention.backends.qsa.qsa_fp8_per_tensor.fa3_decode import FP8PerTensorFA3QSADecodeBackend
+from lightllm.common.attention.backends.qsa.qsa_fp8_per_tensor.fa3_prefill import FP8PerTensorFA3QSAPrefillBackend
+from lightllm.common.attention.backends.qsa.qsa_fp8_per_tensor.utils import qsa_fp8_per_tensor_fa3_attention
 from lightllm.common.attention.backends.qsa.qsa_noquant import QSAAttConfig
 from lightllm.common.attention.backends.qsa.qsa_noquant.fa3_decode import FA3QSADecodeBackend
 from lightllm.common.attention.backends.qsa.qsa_noquant.fa3_prefill import FA3QSAPrefillBackend
@@ -27,33 +31,65 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("dtype,fp8", [(torch.float16, False), (torch.bfloat16, True)])
-def test_qsa_fa3_graph_matches_sdpa_with_changed_selection(dtype, fp8):
+@pytest.mark.parametrize(
+    "dtype,variant",
+    [
+        (torch.float16, "noquant"),
+        (torch.bfloat16, "fp8_per_tensor"),
+        (torch.bfloat16, "fp8_per_head"),
+        (torch.bfloat16, "fp8_per_head_qscale"),
+    ],
+)
+def test_qsa_fa3_graph_matches_sdpa_with_changed_selection(dtype, variant):
     torch.manual_seed(437)
     slots, width, dim = 4096, 2051, 256
     query = torch.randn(3, 9, dim, device="cuda", dtype=dtype)[:, :-1]
     key, value = torch.randn(slots, 4, dim, device="cuda", dtype=dtype).chunk(2, dim=1)
     reference_key, reference_value = key.float(), value.float()
     kv_descales = None
-    if fp8:
+    q_scale = None
+    fp8 = variant != "noquant"
+    if variant == "fp8_per_tensor":
         k_scale, v_scale = 0.0625, 0.025
         kv_descales = torch.tensor([[k_scale] * 2, [v_scale] * 2], dtype=torch.float32, device="cuda")
         key = (reference_key / k_scale).to(torch.float8_e4m3fn)
         value = (reference_value / v_scale).to(torch.float8_e4m3fn)
         reference_key, reference_value = key.float() * k_scale, value.float() * v_scale
         key, value = key.view(torch.uint8), value.view(torch.uint8)
+    elif variant in ("fp8_per_head", "fp8_per_head_qscale"):
+        k_scale = torch.tensor([0.0625, 0.03125], dtype=torch.float32, device="cuda")
+        v_scale = torch.tensor([0.025, 0.05], dtype=torch.float32, device="cuda")
+        kv_descales = torch.stack((k_scale, v_scale), dim=0)
+        key = (reference_key / k_scale[None, :, None]).to(torch.float8_e4m3fn)
+        value = (reference_value / v_scale[None, :, None]).to(torch.float8_e4m3fn)
+        reference_key = key.float() * k_scale[None, :, None]
+        reference_value = value.float() * v_scale[None, :, None]
+        key, value = key.view(torch.uint8), value.view(torch.uint8)
+        if variant == "fp8_per_head_qscale":
+            fp8_max = torch.finfo(torch.float8_e4m3fn).max
+            q_scale = query.abs().reshape(query.shape[0], 2, -1).amax(dim=(0, 2)).float().clamp_min(1e-6) / fp8_max
     lengths = torch.tensor([0, 73, width], dtype=torch.int32, device="cuda")
     pages = torch.randint(slots, (3, width), dtype=torch.int32, device="cuda")
 
     def attend():
-        if fp8:
-            return qsa_fp8_fa3_attention(
+        if variant == "fp8_per_tensor":
+            return qsa_fp8_per_tensor_fa3_attention(
                 query=query,
                 key=key,
                 value=value,
                 page_table=pages,
                 cache_seqlens=lengths,
                 kv_descales=kv_descales,
+            )
+        if variant in ("fp8_per_head", "fp8_per_head_qscale"):
+            return qsa_fp8_per_head_fa3_attention(
+                query=query,
+                key=key,
+                value=value,
+                page_table=pages,
+                cache_seqlens=lengths,
+                kv_descales=kv_descales,
+                q_scale=q_scale,
             )
         return qsa_fa3_attention(
             query=query,
@@ -212,7 +248,8 @@ def test_qsa_att_metadata_builds_b_att_seq_len_independently():
     )
     for cfg_cls, pre_cls, dec_cls in (
         (QSAAttConfig, FA3QSAPrefillBackend, FA3QSADecodeBackend),
-        (FP8QSAAttConfig, FP8FA3QSAPrefillBackend, FP8FA3QSADecodeBackend),
+        (FP8PerTensorQSAAttConfig, FP8PerTensorFA3QSAPrefillBackend, FP8PerTensorFA3QSADecodeBackend),
+        (FP8PerHeadQSAAttConfig, FP8PerHeadFA3QSAPrefillBackend, FP8PerHeadFA3QSADecodeBackend),
     ):
         cfg = cfg_cls(
             num_heads=4, head_dim=128, dtype=torch.bfloat16, compress_ratio=compress_ratio, token_budget=token_budget

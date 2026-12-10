@@ -1,4 +1,4 @@
-"""FP8 KV 的 QSA。cache 按 E4M3 存，query 按 token 量化。"""
+"""静态 per-tensor FP8 KV 的 QSA。cache 按 E4M3 存，query 按 token 动态量化。"""
 
 from __future__ import annotations
 
@@ -10,14 +10,14 @@ from ... import require_positive
 
 
 @dataclass(frozen=True)
-class FP8QSAAttConfig:
-    """FP8 QSA 的静态配置。头数按本 rank 计。prefill 和 decode 共用这一份。"""
+class FP8PerTensorQSAAttConfig:
+    """静态 per-tensor FP8 QSA 的静态配置。头数按本 rank 计。prefill 和 decode 共用这一份。"""
 
     # 本 rank 的 query 头数。key、value 头数与 query 相同。
     num_heads: int
     # query、key、value 的通道数。
     head_dim: int
-    # query 和输出的 dtype。KV cache 本身是 FP8。
+    # query 和输出的 dtype。KV cache 本身是 FP8 E4M3。
     dtype: torch.dtype
     # indexer 对历史 key 做池化分组的步长（每 compress_ratio 个连续 token 池化为 1 组）。
     compress_ratio: int
@@ -35,16 +35,16 @@ class FP8QSAAttConfig:
 
 
 @dataclass
-class FP8QSAAttInputs:
-    """一次 FP8 QSA 计算借用的逐层张量。页表由调用方选好，cache 长度由 att_metadata 提供。"""
+class FP8PerTensorQSAAttInputs:
+    """一次静态 per-tensor FP8 QSA 计算借用的逐层张量。页表由调用方选好，cache 长度由 att_metadata 提供。"""
 
-    # 本层的原始 query 张量（计算前会在后端内按 token 量化为 FP8），形状 [num_tokens, num_heads, head_dim]。
+    # 本层的原始 query 张量（计算前会在后端内按 token 动态量化为 FP8），形状 [num_tokens, num_heads, head_dim]。
     q: torch.Tensor
-    # 本层已写入的 FP8 E4M3 K cache 字节视图（底层通常为 uint8 存储，计算前按 float8_e4m3fn 查看）。
+    # 本层已写入的 FP8 E4M3 K cache 字节视图（底层为 uint8 存储，计算前按 float8_e4m3fn 查看）。
     k_cache: torch.Tensor
-    # 本层已写入的 FP8 E4M3 V cache 字节视图（底层通常为 uint8 存储，计算前按 float8_e4m3fn 查看）。
+    # 本层已写入的 FP8 E4M3 V cache 字节视图（底层为 uint8 存储，计算前按 float8_e4m3fn 查看）。
     v_cache: torch.Tensor
     # indexer 为每个 query 选出的 KV cache 槽位页表，形状 [num_tokens, max_selected]，无效位置为 -1。
     page_table: torch.Tensor
-    # 本层静态标定的 K、V 反量化 scale（[2, kv_heads]，第 0 行为 K descale，第 1 行为 V descale）。
+    # 本层静态标定并按头展开的 per-tensor K、V 反量化 scale（[2, kv_heads]，第 0 行为 K descale，第 1 行为 V descale）。
     kv_descales: torch.Tensor

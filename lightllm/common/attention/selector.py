@@ -71,9 +71,12 @@ from .backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
 from .backends.qsa.qsa_noquant import QSAAttConfig
 from .backends.qsa.qsa_noquant.fa3_decode import FA3QSADecodeBackend
 from .backends.qsa.qsa_noquant.fa3_prefill import FA3QSAPrefillBackend
-from .backends.qsa.qsa_fp8kv import FP8QSAAttConfig
-from .backends.qsa.qsa_fp8kv.fa3_decode import FP8FA3QSADecodeBackend
-from .backends.qsa.qsa_fp8kv.fa3_prefill import FP8FA3QSAPrefillBackend
+from .backends.qsa.qsa_fp8_per_tensor import FP8PerTensorQSAAttConfig
+from .backends.qsa.qsa_fp8_per_tensor.fa3_decode import FP8PerTensorFA3QSADecodeBackend
+from .backends.qsa.qsa_fp8_per_tensor.fa3_prefill import FP8PerTensorFA3QSAPrefillBackend
+from .backends.qsa.qsa_fp8_per_head import FP8PerHeadQSAAttConfig
+from .backends.qsa.qsa_fp8_per_head.fa3_decode import FP8PerHeadFA3QSADecodeBackend
+from .backends.qsa.qsa_fp8_per_head.fa3_prefill import FP8PerHeadFA3QSAPrefillBackend
 
 logger = init_logger(__name__)
 
@@ -275,7 +278,7 @@ _REGISTRY: dict[type, Family] = {
         prefill_auto_priority=("flashkda", "triton"),
         decode_auto_priority=("triton",),
     ),
-    # 未量化和 FP8 的命令行都是 qsa.prefill / qsa.decode。
+    # 未量化、per-tensor FP8 与 per-head FP8 的命令行都是 qsa.prefill / qsa.decode。
     QSAAttConfig: Family(
         "qsa",
         {
@@ -285,11 +288,20 @@ _REGISTRY: dict[type, Family] = {
         prefill_auto_priority=("fa3",),
         decode_auto_priority=("fa3",),
     ),
-    FP8QSAAttConfig: Family(
+    FP8PerTensorQSAAttConfig: Family(
         "qsa",
         {
-            "prefill": {"fa3": (FP8FA3QSAPrefillBackend,)},
-            "decode": {"fa3": (FP8FA3QSADecodeBackend,)},
+            "prefill": {"fa3": (FP8PerTensorFA3QSAPrefillBackend,)},
+            "decode": {"fa3": (FP8PerTensorFA3QSADecodeBackend,)},
+        },
+        prefill_auto_priority=("fa3",),
+        decode_auto_priority=("fa3",),
+    ),
+    FP8PerHeadQSAAttConfig: Family(
+        "qsa",
+        {
+            "prefill": {"fa3": (FP8PerHeadFA3QSAPrefillBackend,)},
+            "decode": {"fa3": (FP8PerHeadFA3QSADecodeBackend,)},
         },
         prefill_auto_priority=("fa3",),
         decode_auto_priority=("fa3",),

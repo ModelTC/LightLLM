@@ -1,4 +1,4 @@
-"""FP8 QSA 的 FA3。先把 query 量化成 E4M3，再和 FP8 KV 一起计算。"""
+"""静态 per-tensor FP8 QSA 的 FA3。先把 query 按 token 动态量化成 E4M3，再和 FP8 KV 一起计算。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Callable, Optional
 import torch
 
 
-def qsa_fp8_fa3_attention(
+def qsa_fp8_per_tensor_fa3_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -18,7 +18,7 @@ def qsa_fp8_fa3_attention(
     out: Optional[torch.Tensor] = None,
     alloc_func: Callable[..., torch.Tensor] = torch.empty,
 ) -> torch.Tensor:
-    """量化 query，对已经选出的页跑 FA3。每个 query 自己占一行，页长是 1。"""
+    """动态量化 query，对已经选出的页跑静态 per-tensor FP8 FA3。每个 query 自己占一行，页长是 1。"""
     from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
         lightllm_per_token_group_quant_fp8,
     )

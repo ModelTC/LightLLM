@@ -151,7 +151,10 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
 @requires_cuda
 @pytest.mark.parametrize(
     "runtime",
-    [{"mtp_step": 3, "mtp_mode": "eagle_with_att", "page_size": 4, "llm_kv_type": "fp8kv_spt"}],
+    [
+        {"mtp_step": 3, "mtp_mode": "eagle_with_att", "page_size": 4, "llm_kv_type": "fp8kv_spt"},
+        {"mtp_step": 3, "mtp_mode": "eagle_with_att", "page_size": 4, "llm_kv_type": "fp8kv_sph"},
+    ],
     indirect=True,
 )
 def test_mtp_draft_cached_graph_matches_fresh_prefill(runtime):
@@ -159,10 +162,12 @@ def test_mtp_draft_cached_graph_matches_fresh_prefill(runtime):
     assert draft.pre_post_weight.wte_weight_ is main.pre_post_weight.wte_weight_
     assert draft.pre_post_weight.lm_head_weight_ is main.pre_post_weight.lm_head_weight_
     with open(main.args.kv_quant_calibration_config_path) as calibration:
-        scales = json.load(calibration)["scales"]
+        calib_data = json.load(calibration)
+    scales = calib_data["scales"]
+    q_calib_scales = calib_data.get("q_calibration", {}).get("scales")
     from lightllm.common.attention_state.full_att import FullAttentionState
 
-    for model, layer_scales in zip(runtime, scales):
+    for layer_idx, (model, layer_scales) in enumerate(zip(runtime, scales)):
         (qsa_layer,) = tuple(layer for layer in model.layers_infer if not layer.is_linear_attention_layer)
         cache = model.att_state_manager.get_state(
             model_role=model.att_state_role,
@@ -170,7 +175,13 @@ def test_mtp_draft_cached_graph_matches_fresh_prefill(runtime):
             logical_layer_id=qsa_layer.layer_num_,
             state_class=FullAttentionState,
         )
-        assert cache.get_kv_descales(logical_layer_id=qsa_layer.layer_num_)[:, 0].tolist() == layer_scales
+        if main.args.llm_kv_type == "fp8kv_spt":
+            assert cache.get_kv_descales(logical_layer_id=qsa_layer.layer_num_)[:, 0].tolist() == layer_scales
+        else:
+            head_num = cache.config.local_head_num
+            expected_kv = [layer_scales[:head_num], layer_scales[head_num:]]
+            assert cache.get_kv_descales(logical_layer_id=qsa_layer.layer_num_).tolist() == expected_kv
+            assert cache.get_q_scale(logical_layer_id=qsa_layer.layer_num_).tolist() == q_calib_scales[layer_idx]
     hidden = torch.randn(5, 64, device="cuda", dtype=torch.bfloat16)
     tokens = [7, 11, 13, 17, 19]
     draft._context_forward(make_state(draft, [0], [4], tokens[:4], prefix=[0], hidden=hidden[:4]))

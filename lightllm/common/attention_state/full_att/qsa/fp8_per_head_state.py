@@ -228,6 +228,13 @@ class FP8PerHeadQSAFullAttentionState(FullAttentionState):
         storage_layer_index = self.get_storage_layer_index(logical_layer_id=logical_layer_id)
         return self._kv_descales[storage_layer_index]
 
+    def get_q_scale(self, logical_layer_id: int) -> torch.Tensor | None:
+        """返回该逻辑层的静态 per-head query 量化 scale，未配置 q_calibration 时返回 None。"""
+        if self.q_scales is None:
+            return None
+        storage_layer_index = self.get_storage_layer_index(logical_layer_id=logical_layer_id)
+        return self.q_scales[storage_layer_index]
+
     def get_layer_kv_scales(self, logical_layer_id: int) -> "FP8KVScales":
         """返回该层 attention 使用的静态 per-head FP8 scale。"""
         from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales

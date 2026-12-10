@@ -1,3 +1,5 @@
+import json
+
 import torch
 
 from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
@@ -7,7 +9,11 @@ from lightllm.common.attention_state.full_att.qsa import (
     FP8PerTensorQSAFullAttentionState,
     QSAFullAttentionState,
 )
-from lightllm.common.attention.backends.qsa.qsa_fp8kv import FP8QSAAttConfig, FP8QSAAttInputs
+from lightllm.common.attention.backends.qsa.qsa_fp8_per_head import FP8PerHeadQSAAttConfig, FP8PerHeadQSAAttInputs
+from lightllm.common.attention.backends.qsa.qsa_fp8_per_tensor import (
+    FP8PerTensorQSAAttConfig,
+    FP8PerTensorQSAAttInputs,
+)
 from lightllm.common.attention.backends.qsa.qsa_noquant import QSAAttConfig, QSAAttInputs
 from lightllm.common.attention.manager import LayerAttentionConfig
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post
@@ -32,12 +38,30 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             return super().attention_config(model)
         llm_kv_type = model.args.llm_kv_type
         if llm_kv_type == "fp8kv_spt":
-            config = FP8QSAAttConfig(
+            config = FP8PerTensorQSAAttConfig(
                 num_heads=self.tp_q_head_num_,
                 head_dim=self.head_dim_,
                 dtype=model.data_type,
                 compress_ratio=self.indexer.compress_ratio,
                 token_budget=self.indexer.token_budget,
+            )
+        elif llm_kv_type == "fp8kv_sph":
+
+            def has_calibration_q_scale(calibration_config_path: str | None) -> bool:
+                if not calibration_config_path:
+                    return False
+                with open(calibration_config_path) as calibration_file:
+                    return json.load(calibration_file).get("q_calibration") is not None
+
+            config = FP8PerHeadQSAAttConfig(
+                num_heads=self.tp_q_head_num_,
+                head_dim=self.head_dim_,
+                dtype=model.data_type,
+                compress_ratio=self.indexer.compress_ratio,
+                token_budget=self.indexer.token_budget,
+                has_q_scale=has_calibration_q_scale(
+                    calibration_config_path=getattr(model.args, "kv_quant_calibration_config_path", None)
+                ),
             )
         elif llm_kv_type == "None":
             config = QSAAttConfig(
@@ -49,7 +73,8 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             )
         else:
             raise ValueError(
-                f"--llm_kv_type {llm_kv_type!r} has no QSA KV cache layout; choose from ('None', 'fp8kv_spt')"
+                f"--llm_kv_type {llm_kv_type!r} has no QSA KV cache layout; "
+                "choose from ('None', 'fp8kv_spt', 'fp8kv_sph')"
             )
         return LayerAttentionConfig(prefill=config, decode=config)
 
@@ -225,13 +250,22 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         )
         query = query.view(-1, self.tp_q_head_num_, self.head_dim_)
         output = self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device)
-        if isinstance(cache, (FP8PerTensorQSAFullAttentionState, FP8PerHeadQSAFullAttentionState)):
-            att_inputs = FP8QSAAttInputs(
+        if isinstance(cache, FP8PerTensorQSAFullAttentionState):
+            att_inputs = FP8PerTensorQSAAttInputs(
                 q=query,
                 k_cache=key,
                 v_cache=value,
                 page_table=page_table,
                 kv_descales=cache.get_kv_descales(logical_layer_id=self.layer_num_),
+            )
+        elif isinstance(cache, FP8PerHeadQSAFullAttentionState):
+            att_inputs = FP8PerHeadQSAAttInputs(
+                q=query,
+                k_cache=key,
+                v_cache=value,
+                page_table=page_table,
+                kv_descales=cache.get_kv_descales(logical_layer_id=self.layer_num_),
+                q_scale=cache.get_q_scale(logical_layer_id=self.layer_num_),
             )
         elif isinstance(cache, QSAFullAttentionState):
             att_inputs = QSAAttInputs(
