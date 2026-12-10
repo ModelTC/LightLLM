@@ -8,13 +8,13 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from lightllm.common.attention import selector
-from lightllm.common.attention.backend import (
+from lightllm.common.attention_backend import selector
+from lightllm.common.attention_backend.backend import (
     AttentionBackend,
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig
 from unit_tests.common.attention.build_info import build_info, gqa_att, select_backend
 
 
@@ -321,8 +321,8 @@ def test_auto_reports_all_rejected_backends():
 
 
 def _select_with_missing_flashqla(rank, store, backend):
-    from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
-    from lightllm.common.attention.backends.gdn.native.flashqla_prefill import (
+    from lightllm.common.attention_backend.backends.gdn import NativeGDNAttConfig
+    from lightllm.common.attention_backend.backends.gdn.native.flashqla_prefill import (
         FlashQLAGDNPrefillBackend,
     )
 
@@ -388,7 +388,7 @@ def test_unregistered_att_config_type_is_rejected():
 
 
 def test_mla_phases_have_their_own_att_config_types():
-    from lightllm.common.attention.backends.mla import (
+    from lightllm.common.attention_backend.backends.mla import (
         MLADecodeAttConfig,
         MLAPrefillAttConfig,
     )
@@ -443,8 +443,8 @@ def test_mla_phases_have_their_own_att_config_types():
 def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
     monkeypatch, kv_cache_format, rope, expected
 ):
-    from lightllm.common.attention.backends.sparse_mla.nope import NopeSparseMLAAttConfig
-    from lightllm.common.attention.backends.sparse_mla.rope import RopeSparseMLAAttConfig
+    from lightllm.common.attention_backend.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+    from lightllm.common.attention_backend.backends.sparse_mla.rope import RopeSparseMLAAttConfig
 
     if rope:
         config = RopeSparseMLAAttConfig(
@@ -507,7 +507,7 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
 
 
 def test_att_backend_names_each_family_and_phase():
-    from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
+    from lightllm.common.attention_backend.backends.gdn import NativeGDNAttConfig
 
     gdn = NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
     args = SimpleNamespace(
@@ -531,7 +531,7 @@ def test_att_backend_names_each_family_and_phase():
 
 @pytest.mark.parametrize("phase", selector.PHASES)
 def test_cx_swa_accepts_only_flashmla(phase):
-    from lightllm.common.attention.backends.cx_swa import CxSWAAttConfig
+    from lightllm.common.attention_backend.backends.cx_swa import CxSWAAttConfig
 
     config = CxSWAAttConfig(64, 512, 0.1, torch.bfloat16)
     selected = select_backend(config, phase, "flashmla", build_info=build_info(), microbatch_index=0)
@@ -627,7 +627,7 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
 def test_linear_attention_takes_triton_without_validation_and_follows_the_state_kind(
     monkeypatch, replay, prefill, tried, decode
 ):
-    from lightllm.common.attention.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
+    from lightllm.common.attention_backend.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
 
     config_cls = ReplayGDNAttConfig if replay else NativeGDNAttConfig
     config = config_cls(
@@ -655,7 +655,7 @@ def test_linear_attention_takes_triton_without_validation_and_follows_the_state_
 @pytest.mark.parametrize("name", ["triton", "flashkda"])
 @pytest.mark.parametrize("replay", [False, True])
 def test_flashkda_names_the_kda_backends_of_the_state_kind(name, replay):
-    from lightllm.common.attention.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
+    from lightllm.common.attention_backend.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
 
     config_cls = ReplayKDAAttConfig if replay else NativeKDAAttConfig
     config = config_cls(
@@ -684,21 +684,21 @@ def test_importing_the_selector_does_not_import_optional_operators():
     root = Path(__file__).resolve().parents[3]
     script = """
 import sys
-import lightllm.common.attention.selector
+import lightllm.common.attention_backend.selector
 optional = [
     name
     for name in ("flashinfer", "flash_attn", "flash_mla", "flash_qla", "flash_kda", "sgl_kernel")
     if name in sys.modules or any(loaded.startswith(name + ".") for loaded in sys.modules)
 ]
 assert not optional, optional
-assert "lightllm.common.attention.backends.gqa.gqa_noquant.fa3_prefill" in sys.modules
+assert "lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_prefill" in sys.modules
 """
     result = subprocess.run([sys.executable, "-c", script], cwd=root, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_selector_checks_config_support_before_constructing_backend(monkeypatch):
-    from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
 
     init_calls = []
     original_init = FlashInferGQADecodeBackend.__init__

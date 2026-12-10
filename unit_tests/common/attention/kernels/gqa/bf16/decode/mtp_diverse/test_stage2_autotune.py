@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from lightllm.common.basemodel import cuda_graph as graph_module
-from lightllm.common.attention.kernels.gqa.bf16.decode.mtp_diverse import stage2_single_token as stage2_module
+from lightllm.common.attention_backend.kernels.gqa.bf16.decode.mtp_diverse import stage2_single_token as stage2_module
 from lightllm.common.triton_utils import autotuner as autotuner_module
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType, AutotuneLevel
 from lightllm.utils.envs_utils import get_decode_attn_autotune_seq_len

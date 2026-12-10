@@ -17,7 +17,7 @@ from ..dp_transfer import copy_qsa_tokens
 from .qsa_transfer import transfer_qsa_pages
 
 if TYPE_CHECKING:
-    from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
+    from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv import FP8KVScales
     from lightllm.common.attention_state.types import StateTransferLayout
 
 
@@ -201,7 +201,7 @@ class FP8PerTensorQSAFullAttentionState(FullAttentionState):
 
     def get_layer_kv_scales(self, logical_layer_id: int) -> "FP8KVScales":
         """返回该层 attention 使用的静态 per-tensor FP8 scale。"""
-        from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
+        from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv import FP8KVScales
 
         storage_layer_index = self.get_storage_layer_index(logical_layer_id=logical_layer_id)
         return FP8KVScales(

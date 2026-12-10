@@ -17,7 +17,7 @@ from .group_quantized_transfer import transfer_group_quantized_pages
 from ..dp_transfer import copy_group_quantized_tokens
 
 if TYPE_CHECKING:
-    from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVScales
+    from lightllm.common.attention_backend.backends.gqa.gqa_intxkv import IntXKVScales
     from lightllm.common.attention_state.types import StateTransferLayout
 
 
@@ -158,7 +158,7 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
 
     def get_layer_kv_scales(self, logical_layer_id: int) -> "IntXKVScales":
         """返回该层 K/V 逐 token 分组 scale 视图，与 KV 数据按相同 token 位置寻址。"""
-        from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVScales
+        from lightllm.common.attention_backend.backends.gqa.gqa_intxkv import IntXKVScales
 
         storage_layer_index = self.get_storage_layer_index(logical_layer_id=logical_layer_id)
         return IntXKVScales(k_scale=self.k_scales[storage_layer_index], v_scale=self.v_scales[storage_layer_index])

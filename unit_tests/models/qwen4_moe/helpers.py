@@ -241,7 +241,7 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     for layer, weight in enumerate(model.trans_layers_weight):
         load_checkpoint(weight, checkpoint(config, layer))
 
-    from lightllm.common.attention.manager import AttentionBackendManager
+    from lightllm.common.attention_backend.manager import AttentionBackendManager
     from lightllm.common.attention_state import AttentionStateManager
 
     req = ReqManager(model.max_req_num, 16)

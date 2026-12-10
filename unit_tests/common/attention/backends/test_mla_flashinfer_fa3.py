@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from lightllm.common.attention.manager import AttentionBackendManager
+from lightllm.common.attention_backend.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from unit_tests.common.attention.backends.attention_runner import (
     init_backend,
@@ -14,18 +14,18 @@ from unit_tests.common.attention.backends.step_fixture import (
     configure_infer_state,
     make_infer_state,
 )
-from lightllm.common.attention.backends.mla import (
+from lightllm.common.attention_backend.backends.mla import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
     MLAPrefillAttConfig,
     MLAPrefillAttInputs,
 )
-from lightllm.common.attention.backends.mla.fa3_decode import FA3MLADecodeBackend
-from lightllm.common.attention.backends.mla.fa3_prefill import FA3MLAPrefillBackend
-from lightllm.common.attention.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
-from lightllm.common.attention.backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
-from lightllm.common.attention.backends.mla.triton_decode import TritonMLADecodeBackend
-from lightllm.common.attention.backends.mla.triton_prefill import TritonMLAPrefillBackend
+from lightllm.common.attention_backend.backends.mla.fa3_decode import FA3MLADecodeBackend
+from lightllm.common.attention_backend.backends.mla.fa3_prefill import FA3MLAPrefillBackend
+from lightllm.common.attention_backend.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
+from lightllm.common.attention_backend.backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
+from lightllm.common.attention_backend.backends.mla.triton_decode import TritonMLADecodeBackend
+from lightllm.common.attention_backend.backends.mla.triton_prefill import TritonMLAPrefillBackend
 from unit_tests.common.attention.build_info import build_info
 
 RANK, ROPE, NOPE, V_DIM, SCALE = 512, 64, 128, 128, 0.1

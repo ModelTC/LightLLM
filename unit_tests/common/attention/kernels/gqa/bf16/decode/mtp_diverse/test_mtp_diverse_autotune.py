@@ -11,10 +11,10 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.basemodel import cuda_graph as graph_module
-from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
 from lightllm.common.basemodel.triton_kernel import mtp_utils
-from lightllm.common.attention.kernels.gqa.bf16.decode.mtp_diverse import (
+from lightllm.common.attention_backend.kernels.gqa.bf16.decode.mtp_diverse import (
     mtp_diverse_attn as decode_module,
     stage1_single_token as stage1_module,
     stage2_single_token as stage2_module,

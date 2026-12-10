@@ -26,7 +26,9 @@ import math
 import pytest
 import torch
 
-from lightllm.common.attention.kernels.gqa.bf16.prefill.context_attention_fwd_neo import context_attention_fwd_neo
+from lightllm.common.attention_backend.kernels.gqa.bf16.prefill.context_attention_fwd_neo import (
+    context_attention_fwd_neo,
+)
 
 
 def torch_reference_context_attention_neo(

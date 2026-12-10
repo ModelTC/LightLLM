@@ -1,5 +1,5 @@
 from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.attention.manager import LayerAttentionConfig
+from lightllm.common.attention_backend.manager import LayerAttentionConfig
 import torch
 from typing import Any
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
@@ -7,7 +7,7 @@ from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepse
 from lightllm.models.deepseek3_2.layer_weights.transformer_layer_weight import Deepseek3_2TransformerLayerWeight
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
 from lightllm.models.deepseek2.triton_kernel.rotary_emb import rotary_emb_fwd
-from lightllm.common.attention.backends.sparse_mla.rope import (
+from lightllm.common.attention_backend.backends.sparse_mla.rope import (
     RopeSparseMLADecodeAttInputs,
     RopeSparseMLAAttConfig,
     RopeSparseMLAPrefillAttInputs,

@@ -1,0 +1,158 @@
+"""FA3 GQA prefill。KV cache 按头做 FP8。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import torch
+import triton
+
+from lightllm.common.attention_backend.backend import AttentionBuildInfo, PrefillAttentionBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv import FP8KVAttConfig, FP8KVAttInputs, FP8KVScales
+from .utils import check_fp8_fa3_config, check_fp8_fa3_inputs, run_fp8_fa3_attention
+
+if TYPE_CHECKING:
+    from lightllm.common.basemodel.infer_struct import InferStateInfo
+
+
+@dataclass(frozen=True)
+class FP8FA3GQAPrefillMetadata:
+    """Prefill 的页表。请求 i 占 page_table 的第 i 行。页大小为 1。"""
+
+    # page_table[i, j] 是请求 i 上第 j 页的物理页号。
+    page_table: torch.Tensor
+    # 每个请求已经写入的 kv 长度，形状 [batch]。
+    b_att_seq_len: torch.Tensor
+    # query token 的 int32 累积起点，形状 [batch + 1]。
+    b1_cu_q_seq_len: torch.Tensor
+    # 新写入 kv 的 int32 累积起点，形状 [batch + 1]。
+    b1_cu_kv_seq_len: torch.Tensor
+    # 这一步最长的 query。
+    max_q_seq_len: int
+    # kernel 读 cache 用的页大小。外部分配页是 backend.page_size。
+    infer_page_size: int
+
+
+class FP8FA3GQAPrefillBackend(PrefillAttentionBackend[FP8KVAttConfig, FP8FA3GQAPrefillMetadata, FP8KVAttInputs]):
+    """按头的 FP8 cache。q 按 KV 头量化，用静态 q scale，或者按请求动态量化。
+
+    推理页固定为 1。外部分配页可以更大，只要能被推理页整除。页表布局与未量化 FA3 prefill 相同。
+    """
+
+    # --- 构造函数 ---
+    def __init__(
+        self,
+        role: str,
+        microbatch_index: int,
+        att_config: FP8KVAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        super().__init__(
+            role=role,
+            microbatch_index=microbatch_index,
+            att_config=att_config,
+            build_info=build_info,
+        )
+        self.page_size = build_info.page_size
+        self.infer_page_size = 1
+        assert self.page_size % self.infer_page_size == 0, (
+            "infer_page_size must divide page_size, "
+            f"got page_size={self.page_size}, infer_page_size={self.infer_page_size}"
+        )
+
+    # --- 属性 ---
+    @property
+    def requires_cpu_cache_sync(self) -> bool:
+        # 设为 1 / TRUE / ON 时，FA3 与 CPU cache 搬运在 GPU 上互相等待。
+        from lightllm.utils.envs_utils import enable_env_vars
+
+        return enable_env_vars("LIGHTLLM_FA3_CPU_CACHE_SYNC")
+
+    # --- 功能函数 ---
+    def create_att_metadata(self, infer_state: InferStateInfo) -> FP8FA3GQAPrefillMetadata:
+        """为这一步的请求现建一份页表。"""
+        from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
+
+        page_table = torch.empty(
+            (
+                infer_state.batch_size,
+                triton.cdiv(infer_state.max_kv_seq_len, self.infer_page_size),
+            ),
+            dtype=torch.int32,
+            device=infer_state.b_seq_len.device,
+        )
+        page_table_copy(
+            page_table=page_table,
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
+            b_req_idx=infer_state.b_req_idx,
+            page_size=self.infer_page_size,
+        )
+        return FP8FA3GQAPrefillMetadata(
+            page_table=page_table,
+            b_att_seq_len=infer_state.b_seq_len,
+            b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len.int(),
+            b1_cu_kv_seq_len=infer_state.b1_cu_kv_seq_len.int(),
+            max_q_seq_len=infer_state.max_q_seq_len,
+            infer_page_size=self.infer_page_size,
+        )
+
+    def forward(
+        self,
+        infer_state: InferStateInfo,
+        att_metadata: FP8FA3GQAPrefillMetadata,
+        att_inputs: FP8KVAttInputs,
+        out: torch.Tensor,
+        alloc_func=torch.empty,
+    ) -> torch.Tensor:
+        """把结果写入并返回 out，形状、dtype 和设备与 q 相同。FA3 自己管 scratch，所以这里不调用 alloc_func。"""
+        check_fp8_fa3_inputs(att_config=self.att_config, att_inputs=att_inputs)
+        run_fp8_fa3_attention(
+            att_config=self.att_config,
+            att_inputs=att_inputs,
+            att_metadata=att_metadata,
+            out=out,
+        )
+        return out
+
+    # --- 配置检查 ---
+    @classmethod
+    def check_att_config_supported(cls, role: str, att_config: FP8KVAttConfig, build_info: AttentionBuildInfo) -> None:
+        check_fp8_fa3_config(att_config=att_config)
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(cls, role: str, att_config: FP8KVAttConfig, build_info: AttentionBuildInfo) -> None:
+        """用这份配置跑一个请求的 FP8 FA3 prefill。"""
+        heads, kv_heads, dim = att_config.num_heads, att_config.num_kv_heads, att_config.head_dim
+        q = torch.randn(1, heads, dim, dtype=att_config.dtype, device="cuda")
+        cache_shape = (1, kv_heads, dim)
+        k_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+        v_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+        page_table = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
+        cache_seqlens = torch.tensor([1], dtype=torch.int32, device="cuda")
+        cu = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        scales = torch.ones(kv_heads, dtype=torch.float32, device="cuda")
+        q_scale = scales if att_config.has_q_scale else None
+        out = torch.empty_like(q)
+        run_fp8_fa3_attention(
+            att_config=att_config,
+            att_inputs=FP8KVAttInputs(
+                q=q,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                kv_scales=FP8KVScales(k_scale=scales, v_scale=scales, q_scale=q_scale),
+            ),
+            att_metadata=FP8FA3GQAPrefillMetadata(
+                page_table=page_table,
+                b_att_seq_len=cache_seqlens,
+                b1_cu_q_seq_len=cu,
+                b1_cu_kv_seq_len=cu,
+                max_q_seq_len=1,
+                infer_page_size=1,
+            ),
+            out=out,
+        )
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all():
+            raise RuntimeError(f"{cls.__name__} runtime check produced a non-finite output")

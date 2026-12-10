@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from lightllm.common.attention.kernels.sparse_mla import fp8_group64_prefill as fp8
+from lightllm.common.attention_backend.kernels.sparse_mla import fp8_group64_prefill as fp8
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 

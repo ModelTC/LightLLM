@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.sparse_mla.nope.utils import build_prefill_query_rows
-from lightllm.common.attention.manager import AttentionBackendManager
+from lightllm.common.attention_backend.backends.sparse_mla.nope.utils import build_prefill_query_rows
+from lightllm.common.attention_backend.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import write_fp8_e8m0_packed_kv
 from unit_tests.models.glm5_next.test_fp8_kv import _Fp8SparseAttention

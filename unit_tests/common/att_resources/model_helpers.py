@@ -138,7 +138,7 @@ def main_linear_state(resources: AttentionStateManager):
 
 
 def prepare_model_states(model: TpPartBaseModel, logical_layer_ids: Sequence[int] | None = None):
-    from lightllm.common.attention.manager import AttentionBackendManager
+    from lightllm.common.attention_backend.manager import AttentionBackendManager
     from lightllm.common.attention_state import AttentionStateManager
 
     config = model.config.get("text_config", model.config)

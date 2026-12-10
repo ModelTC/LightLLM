@@ -1,7 +1,7 @@
 import torch
 
-from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
-from lightllm.common.attention.manager import LayerAttentionConfig
+from lightllm.common.attention_backend.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
+from lightllm.common.attention_backend.manager import LayerAttentionConfig
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.models.gpt_oss.layer_weights.transformer_layer_weight import GptOssTransformerLayerWeight

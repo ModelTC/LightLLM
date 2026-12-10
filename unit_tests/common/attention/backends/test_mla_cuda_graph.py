@@ -13,11 +13,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.mla import (
+from lightllm.common.attention_backend.backends.mla import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
 )
-from lightllm.common.attention.backends.mla import MLAPrefillAttConfig
+from lightllm.common.attention_backend.backends.mla import MLAPrefillAttConfig
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.utils.envs_utils import get_env_start_args
 from unit_tests.common.attention.backends.attention_runner import ModelAttentionRunner

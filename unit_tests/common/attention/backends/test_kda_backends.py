@@ -7,18 +7,18 @@ from functools import partial
 import pytest
 import torch
 
-from lightllm.common.attention.backends.kda import (
+from lightllm.common.attention_backend.backends.kda import (
     KDAAttConfig,
     KDAAttInputs,
     NativeKDAAttConfig,
     ReplayKDAAttConfig,
 )
-from lightllm.common.attention.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
-from lightllm.common.attention.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
-from lightllm.common.attention.backends.kda.native.triton_prefill import KDAPrefillBackend
-from lightllm.common.attention.backends.kda.native.triton_decode import TritonKDADecodeBackend
-from lightllm.common.attention.backends.kda.replay.triton_decode import ReplayKDADecodeBackend
-from lightllm.common.attention.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
+from lightllm.common.attention_backend.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+from lightllm.common.attention_backend.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
+from lightllm.common.attention_backend.backends.kda.native.triton_prefill import KDAPrefillBackend
+from lightllm.common.attention_backend.backends.kda.native.triton_decode import TritonKDADecodeBackend
+from lightllm.common.attention_backend.backends.kda.replay.triton_decode import ReplayKDADecodeBackend
+from lightllm.common.attention_backend.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
 from unit_tests.common.attention.build_info import build_info
 from unit_tests.common.attention.backends.linear_ref import (
     CAPACITY,

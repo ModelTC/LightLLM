@@ -8,9 +8,9 @@ import torch
 import triton
 
 from lightllm.common.basemodel import TransformerLayerInferTpl
-from lightllm.common.attention.manager import LayerAttentionConfig
-from lightllm.common.attention.backends.kda import KDAAttInputs, NativeKDAAttConfig, ReplayKDAAttConfig
-from lightllm.common.attention.backends.sparse_mla.nope import (
+from lightllm.common.attention_backend.manager import LayerAttentionConfig
+from lightllm.common.attention_backend.backends.kda import KDAAttInputs, NativeKDAAttConfig, ReplayKDAAttConfig
+from lightllm.common.attention_backend.backends.sparse_mla.nope import (
     NopeSparseMLADecodeAttInputs,
     NopeSparseMLAAttConfig,
     NopeSparseMLAPrefillAttInputs,

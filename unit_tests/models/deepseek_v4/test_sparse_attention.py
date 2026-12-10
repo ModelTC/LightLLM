@@ -10,9 +10,9 @@ import torch
 
 pytest.importorskip("flash_mla")
 
-from lightllm.common.attention.backends.cx_swa import CxSWAAttConfig
-from lightllm.common.attention.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
-from lightllm.common.attention.backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
+from lightllm.common.attention_backend.backends.cx_swa import CxSWAAttConfig
+from lightllm.common.attention_backend.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
+from lightllm.common.attention_backend.backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
 from unit_tests.common.attention.build_info import build_info
 from lightllm.common.basemodel.layer_weights.meta_weights import TpAttSinkWeight
@@ -48,7 +48,7 @@ class BlockVllm(importlib.abc.MetaPathFinder):
             raise ModuleNotFoundError('vllm deliberately unavailable')
 
 sys.meta_path.insert(0, BlockVllm())
-from lightllm.common.attention.backends.cx_swa import flashmla_prefill
+from lightllm.common.attention_backend.backends.cx_swa import flashmla_prefill
 import flash_mla
 assert not any(name == 'vllm' or name.startswith('vllm.') for name in sys.modules)
 """

@@ -3,7 +3,7 @@ import collections
 import pytest
 import torch
 
-from lightllm.common.attention.kernels.gdn.replayssm import replay_gdn as tuning
+from lightllm.common.attention_backend.kernels.gdn.replayssm import replay_gdn as tuning
 from unit_tests.common.attention.kernels.gdn.replayssm.replay_history import (
     attach_replay_history as ReplaySSMExecutor,
 )
@@ -117,7 +117,7 @@ def test_tuning_with_the_callers_out_benchmarks_scratch(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_kda_rebuild_accepts_the_callers_out():
-    from lightllm.common.attention.kernels.kda import replay_kda
+    from lightllm.common.attention_backend.kernels.kda import replay_kda
 
     slots, heads, dim, capacity, tokens = 3, 2, 32, 8, 2
     device = "cuda"

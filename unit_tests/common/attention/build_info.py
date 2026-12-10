@@ -2,10 +2,10 @@
 
 from types import SimpleNamespace
 
-from lightllm.common.attention.backend import AttentionBackend, AttentionBuildInfo
-from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
-from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig
-from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVAttConfig
+from lightllm.common.attention_backend.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv import FP8KVAttConfig
+from lightllm.common.attention_backend.backends.gqa.gqa_intxkv import IntXKVAttConfig
 
 
 def build_info(
@@ -63,7 +63,7 @@ def select_backend(
     enable_ep_moe: bool = False,
 ) -> AttentionBackend:
     """Select the way a model does: one FAMILY.PHASE entry on BackendSelector."""
-    from lightllm.common.attention import selector
+    from lightllm.common.attention_backend import selector
 
     registered = selector._REGISTRY.get(type(att_config))
     att_backend = {}

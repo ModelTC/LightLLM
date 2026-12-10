@@ -7,8 +7,8 @@ from functools import partial
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
-from lightllm.common.attention.manager import LayerAttentionConfig
+from lightllm.common.attention_backend.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
+from lightllm.common.attention_backend.manager import LayerAttentionConfig
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.distributed.communication_op import all_gather_into_tensor, reduce_scatter_tensor

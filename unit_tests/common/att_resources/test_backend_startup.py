@@ -266,7 +266,7 @@ def test_backend_allocates_all_roles_before_warmup(
             )
             for item in models:
                 item.bind_req_manager(req_manager=req_manager)
-            from lightllm.common.attention.manager import AttentionBackendManager
+            from lightllm.common.attention_backend.manager import AttentionBackendManager
             from lightllm.common.attention_state import AttentionStateManager
 
             att_state_manager = AttentionStateManager(request_capacity=models[0].max_req_num + 1)

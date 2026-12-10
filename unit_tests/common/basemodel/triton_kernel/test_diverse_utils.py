@@ -6,8 +6,8 @@ if not torch.cuda.is_available():
 
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from unit_tests.common.attention.build_info import build_info
-from lightllm.common.attention.backends.gqa.gqa_intxkv import IntXKVAttConfig
-from lightllm.common.attention.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_intxkv import IntXKVAttConfig
+from lightllm.common.attention_backend.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
 from lightllm.common.basemodel.triton_kernel import diverse_utils
 
 

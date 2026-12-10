@@ -6,20 +6,25 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
-from lightllm.common.attention.backend import AttentionBuildInfo
-from lightllm.common.attention.backends.qsa.qsa_fp8_per_head import FP8PerHeadQSAAttConfig
-from lightllm.common.attention.backends.qsa.qsa_fp8_per_head.fa3_decode import FP8PerHeadFA3QSADecodeBackend
-from lightllm.common.attention.backends.qsa.qsa_fp8_per_head.fa3_prefill import FP8PerHeadFA3QSAPrefillBackend
-from lightllm.common.attention.backends.qsa.qsa_fp8_per_head.utils import qsa_fp8_per_head_fa3_attention
-from lightllm.common.attention.backends.qsa.qsa_fp8_per_tensor import FP8PerTensorQSAAttConfig
-from lightllm.common.attention.backends.qsa.qsa_fp8_per_tensor.fa3_decode import FP8PerTensorFA3QSADecodeBackend
-from lightllm.common.attention.backends.qsa.qsa_fp8_per_tensor.fa3_prefill import FP8PerTensorFA3QSAPrefillBackend
-from lightllm.common.attention.backends.qsa.qsa_fp8_per_tensor.utils import qsa_fp8_per_tensor_fa3_attention
-from lightllm.common.attention.backends.qsa.qsa_noquant import QSAAttConfig
-from lightllm.common.attention.backends.qsa.qsa_noquant.fa3_decode import FA3QSADecodeBackend
-from lightllm.common.attention.backends.qsa.qsa_noquant.fa3_prefill import FA3QSAPrefillBackend
-from lightllm.common.attention.backends.qsa.qsa_noquant.utils import qsa_fa3_attention
-from lightllm.common.attention.backends.qsa.utils import build_qsa_decode_att_seq_len, build_qsa_prefill_att_seq_len
+from lightllm.common.attention_backend.backend import AttentionBuildInfo
+from lightllm.common.attention_backend.backends.qsa.qsa_fp8_per_head import FP8PerHeadQSAAttConfig
+from lightllm.common.attention_backend.backends.qsa.qsa_fp8_per_head.fa3_decode import FP8PerHeadFA3QSADecodeBackend
+from lightllm.common.attention_backend.backends.qsa.qsa_fp8_per_head.fa3_prefill import FP8PerHeadFA3QSAPrefillBackend
+from lightllm.common.attention_backend.backends.qsa.qsa_fp8_per_head.utils import qsa_fp8_per_head_fa3_attention
+from lightllm.common.attention_backend.backends.qsa.qsa_fp8_per_tensor import FP8PerTensorQSAAttConfig
+from lightllm.common.attention_backend.backends.qsa.qsa_fp8_per_tensor.fa3_decode import FP8PerTensorFA3QSADecodeBackend
+from lightllm.common.attention_backend.backends.qsa.qsa_fp8_per_tensor.fa3_prefill import (
+    FP8PerTensorFA3QSAPrefillBackend,
+)
+from lightllm.common.attention_backend.backends.qsa.qsa_fp8_per_tensor.utils import qsa_fp8_per_tensor_fa3_attention
+from lightllm.common.attention_backend.backends.qsa.qsa_noquant import QSAAttConfig
+from lightllm.common.attention_backend.backends.qsa.qsa_noquant.fa3_decode import FA3QSADecodeBackend
+from lightllm.common.attention_backend.backends.qsa.qsa_noquant.fa3_prefill import FA3QSAPrefillBackend
+from lightllm.common.attention_backend.backends.qsa.qsa_noquant.utils import qsa_fa3_attention
+from lightllm.common.attention_backend.backends.qsa.utils import (
+    build_qsa_decode_att_seq_len,
+    build_qsa_prefill_att_seq_len,
+)
 from lightllm.models.qwen4_moe.infer_struct import PackedBatchMetadata
 from lightllm.models.qwen4_moe.layer_infer.indexer import Qwen4QSAIndexer
 from lightllm.utils.device_utils import is_hopper

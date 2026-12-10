@@ -155,7 +155,7 @@ class ModeBackend:
             self.init_mtp_draft_model(model_kvargs)
         from lightllm.utils.envs_utils import set_model_init_status
         from lightllm.utils.torch_memory_saver_utils import MemoryTag
-        from lightllm.common.attention.manager import AttentionBackendManager
+        from lightllm.common.attention_backend.manager import AttentionBackendManager
         from lightllm.common.attention_state import AttentionStateManager
         from lightllm.common.req_manager import ReqManager
 

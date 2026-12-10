@@ -5,21 +5,21 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.manager import AttentionBackendManager
+from lightllm.common.attention_backend.manager import AttentionBackendManager
 import torch.nn.functional as F
 
 from unit_tests.common.attention.backends.step_fixture import (
     configure_infer_state,
     make_infer_state,
 )
-from lightllm.common.attention.backends.gqa import gqa_att_inputs
-from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
-from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
-from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
-from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVAttConfig
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
+from lightllm.common.attention_backend.backends.gqa import gqa_att_inputs
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv import FP8KVScales
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv import FP8KVAttConfig
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
 from unit_tests.common.attention.backends.attention_runner import (
     ModelAttentionRunner,
     init_backend,

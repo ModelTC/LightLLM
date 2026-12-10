@@ -6,11 +6,11 @@ from unit_tests.common.attention.kernels.gdn.replayssm.replay_history import (
     attach_replay_history as ReplaySSMExecutor,
     replay_layer,
 )
-from lightllm.common.attention.kernels.gdn.mtp_state_params import (
+from lightllm.common.attention_backend.kernels.gdn.mtp_state_params import (
     build_dynamic_mtp_linear_att_state_params,
 )
-from lightllm.common.attention.kernels.gdn.replayssm.replayssm_cursor import advance_cursor
-from lightllm.common.attention.kernels.gdn.replayssm.ssm_acceptance import commit_ssm_prefix
+from lightllm.common.attention_backend.kernels.gdn.replayssm.replayssm_cursor import advance_cursor
+from lightllm.common.attention_backend.kernels.gdn.replayssm.ssm_acceptance import commit_ssm_prefix
 from types import SimpleNamespace
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -18,8 +18,8 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 @pytest.mark.parametrize("kda", [False, True], ids=["gdn", "kda"])
 def test_decode_compilation_uses_shape_buckets(monkeypatch, kda):
-    from lightllm.common.attention.kernels.gdn.replayssm.replayssm_cursor import _advance_cursor
-    from lightllm.common.attention.kernels.gdn.replayssm.replayssm_decode import _decode_replay
+    from lightllm.common.attention_backend.kernels.gdn.replayssm.replayssm_cursor import _advance_cursor
+    from lightllm.common.attention_backend.kernels.gdn.replayssm.replayssm_decode import _decode_replay
 
     kernels = {"_decode_replay": _decode_replay, "_advance_cursor": _advance_cursor}
     hashes = {name: set() for name in kernels}

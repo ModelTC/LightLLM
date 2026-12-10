@@ -10,7 +10,7 @@ import torch
 
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention.manager import AttentionBackendManager
+from lightllm.common.attention_backend.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.server.core.objs.start_args_type import StartArgs
 from unit_tests.common.att_resources.test_capacity import definition

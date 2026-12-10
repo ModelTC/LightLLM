@@ -1,8 +1,8 @@
 import torch
 import triton
 from lightllm.common.basemodel import TransformerLayerInferTpl
-from lightllm.common.attention.manager import LayerAttentionConfig
-from lightllm.common.attention.backends.cx_swa import CxSWAAttConfig, CxSWAAttInputs
+from lightllm.common.attention_backend.manager import LayerAttentionConfig
+from lightllm.common.attention_backend.backends.cx_swa import CxSWAAttConfig, CxSWAAttInputs
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, hc_pre_norm
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import use_sm100_mega_moe
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (

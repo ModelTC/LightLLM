@@ -5,17 +5,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs
-from lightllm.common.attention.backends.gqa.gqa_fp8kv import FP8KVScales
+from lightllm.common.attention_backend.backends.gqa import gqa_att_config, gqa_att_inputs
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv import FP8KVScales
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeMetadata
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillMetadata
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeMetadata
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillMetadata
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeMetadata
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillMetadata
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeMetadata
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillMetadata
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
 
 
 from unit_tests.common.attention.backends.attention_runner import init_backend

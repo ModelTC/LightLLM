@@ -10,16 +10,16 @@ from frozendict import frozendict
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
-from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
-from lightllm.common.attention.kernels.gqa.bf16.decode import (
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
+from lightllm.common.attention_backend.kernels.gqa.bf16.decode import (
     gqa_flash_decoding as decode_module,
     gqa_flash_decoding_stage1 as stage1_module,
 )
-from lightllm.common.attention.kernels.gqa.bf16.decode.gqa_flash_decoding_stage2 import (
+from lightllm.common.attention_backend.kernels.gqa.bf16.decode.gqa_flash_decoding_stage2 import (
     flash_decode_stage2,
 )
-from lightllm.common.attention.kernels.gqa.bf16.decode import (
+from lightllm.common.attention_backend.kernels.gqa.bf16.decode import (
     flash_decoding as mha_decode_module,
 )
 from lightllm.common.triton_utils import autotuner as autotuner_module

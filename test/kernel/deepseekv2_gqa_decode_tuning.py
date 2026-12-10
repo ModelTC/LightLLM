@@ -4,7 +4,7 @@ import os
 import torch.multiprocessing as mp
 from typing import List
 from lightllm.utils.log_utils import init_logger
-from lightllm.common.attention.kernels.mla.decode.gqa_flash_decoding import (
+from lightllm.common.attention_backend.kernels.mla.decode.gqa_flash_decoding import (
     gqa_token_decode_attention_flash_decoding,
     plan_mla_decode_schedule,
 )
@@ -295,7 +295,7 @@ if __name__ == "__main__":
     torch.multiprocessing.set_start_method("spawn")
 
     from lightllm.utils.tuning_utils import mp_tuning
-    from lightllm.common.attention.kernels.mla.decode.gqa_flash_decoding_config import (
+    from lightllm.common.attention_backend.kernels.mla.decode.gqa_flash_decoding_config import (
         MlaDecodeAttentionKernelConfig,
     )
 

@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from lightllm.common.attention.kernels.qsa.compress import pool_with_ring
+from lightllm.common.attention_backend.kernels.qsa.compress import pool_with_ring
 from lightllm.models.qwen4_moe.infer_struct import PackedBatchMetadata
 from lightllm.models.qwen4_moe.layer_infer.indexer import Qwen4QSAIndexer, _load_flashinfer_topk
 

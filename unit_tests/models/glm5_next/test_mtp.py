@@ -4,10 +4,10 @@ import torch
 from lightllm.common.attention_state import AttentionStateManager
 from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, KDAState
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda_decode import (
+from lightllm.common.attention_backend.kernels.gdn.third_party_fla.ops.kda_decode import (
     fused_recurrent_kda,
 )
-from lightllm.common.attention.kernels.gdn.replayssm.replayssm_fold import fold_prefix
+from lightllm.common.attention_backend.kernels.gdn.replayssm.replayssm_fold import fold_prefix
 from lightllm.models.glm5_next.triton_kernel.kpool import compress_pools
 
 
@@ -148,7 +148,7 @@ def test_kda_backend_routes_accepted_conv_and_ssm_states(dynamic, role: str, mod
     from lightllm.common.attention_state.bounded_att.kda.replay_kda_state import (
         ReplayKDAState,
     )
-    from lightllm.common.attention.kernels.gdn.causal_conv1d import (
+    from lightllm.common.attention_backend.kernels.gdn.causal_conv1d import (
         causal_conv1d_update,
     )
 

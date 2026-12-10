@@ -5,16 +5,16 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.kda import KDAAttConfig
+from lightllm.common.attention_backend.backends.kda import KDAAttConfig
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import (
+from lightllm.common.attention_backend.kernels.gdn.third_party_fla.ops.kda import (
     chunk_kda_with_fused_gate,
 )
-from lightllm.common.attention.kernels.kda.kda_prefill import (
+from lightllm.common.attention_backend.kernels.kda.kda_prefill import (
     flash_kda_prefill,
     triton_kda_prefill,
 )
-from lightllm.common.attention.kernels.kda.kda_state_io import (
+from lightllm.common.attention_backend.kernels.kda.kda_state_io import (
     gather_kda_state,
     scatter_kda_state,
 )
@@ -62,7 +62,7 @@ def att_config(model) -> KDAAttConfig:
 
 
 def kda_attention(model) -> KDAAttention:
-    from lightllm.common.attention import selector
+    from lightllm.common.attention_backend import selector
 
     config = att_config(model)
     family = selector._REGISTRY[type(config)]
@@ -132,7 +132,7 @@ def test_flashkda_selected_for_native_and_replay(flash_module, mode):
     model.args.ssm_state_mode = mode
     attention = kda_attention(model)
     assert attention.uses_flash_kda
-    from lightllm.common.attention.backends.kda import ReplayKDAAttConfig
+    from lightllm.common.attention_backend.backends.kda import ReplayKDAAttConfig
 
     assert attention.att_config.num_heads == 2
     assert isinstance(attention.att_config, ReplayKDAAttConfig) == (mode == "replay")
@@ -148,7 +148,7 @@ def test_fp32_auto_and_explicit_triton_do_not_import_flashkda(monkeypatch, flash
 
 def test_missing_explicit_flashkda_raises_on_runtime_check(monkeypatch, flash_module):
     from unit_tests.common.attention.build_info import build_info
-    from lightllm.common.attention.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+    from lightllm.common.attention_backend.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
 
     monkeypatch.setitem(sys.modules, "flash_kda", None)
     model = make_model()
@@ -203,7 +203,7 @@ def test_extension_load_failure_is_reported_or_falls_back(monkeypatch, flash_mod
         assert not uses_flash_kda(model)
     else:
         from unit_tests.common.attention.build_info import build_info
-        from lightllm.common.attention.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+        from lightllm.common.attention_backend.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
 
         with pytest.raises(ImportError, match="pip install --no-build-isolation") as exc:
             FlashKDAPrefillBackend.check_runtime_available(

@@ -7,11 +7,11 @@ import torch.nn.functional as F
 import flashinfer
 from lightllm.utils.log_utils import init_logger
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention.backends.mla import (
+from lightllm.common.attention_backend.backends.mla import (
     MLADecodeAttInputs,
     MLADecodeAttConfig,
 )
-from lightllm.common.attention.backends.mla.triton_decode import TritonMLADecodeBackend
+from lightllm.common.attention_backend.backends.mla.triton_decode import TritonMLADecodeBackend
 from unit_tests.common.attention.build_info import build_info
 
 logger = init_logger(__name__)

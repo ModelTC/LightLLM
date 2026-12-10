@@ -37,7 +37,7 @@ except ImportError:
     triton_testing = None
 
 try:
-    from lightllm.common.attention.kernels.gqa.bf16.prefill.context_attention_fwd_neo import (
+    from lightllm.common.attention_backend.kernels.gqa.bf16.prefill.context_attention_fwd_neo import (
         context_attention_fwd_neo,
     )
 except ImportError:

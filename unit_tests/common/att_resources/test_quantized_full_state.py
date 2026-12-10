@@ -337,11 +337,11 @@ def test_deferred_storage_preserves_real_fp8_calibration(kind: str):
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_int4_prefill_with_separate_storage(device, monkeypatch):
     from types import SimpleNamespace
-    from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_att_inputs
-    from lightllm.common.attention.backends.gqa.gqa_intxkv.triton_prefill import TritonQuantGQAPrefillBackend
+    from lightllm.common.attention_backend.backends.gqa import gqa_att_config, gqa_att_inputs
+    from lightllm.common.attention_backend.backends.gqa.gqa_intxkv.triton_prefill import TritonQuantGQAPrefillBackend
     from lightllm.common.basemodel.infer_struct import InferStateInfo
     from lightllm.common.basemodel.triton_kernel.kv_copy import ppl_int4kv_copy_kv
-    from lightllm.common.attention.kernels.gqa.bf16.prefill import (
+    from lightllm.common.attention_backend.kernels.gqa.bf16.prefill import (
         context_flashattention_nopad,
     )
 

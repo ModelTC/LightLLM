@@ -1121,7 +1121,7 @@ class _AttentionBackendOverrides(argparse.Action):
     """
 
     def __call__(self, parser, namespace, values, option_string=None):
-        from lightllm.common.attention.selector import validate_backend_overrides
+        from lightllm.common.attention_backend.selector import validate_backend_overrides
 
         # 命令行上可以写多次 --att_backend，后一次接在已经收下的字典后面。
         collected = dict(getattr(namespace, self.dest) or {})

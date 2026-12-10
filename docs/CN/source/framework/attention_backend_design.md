@@ -4,7 +4,7 @@
 
 ## 1. 设计目标
 
-`lightllm/common/attention/` 把"如何为一步推理准备 kernel 参数"和"如何执行一次 attention"从模型代码与推理状态中分离出来。设计满足：
+`lightllm/common/attention_backend/` 把"如何为一步推理准备 kernel 参数"和"如何执行一次 attention"从模型代码与推理状态中分离出来。设计满足：
 
 - kernel 不读写 `InferStateInfo`，所有输入通过显式类型传入。
 - `AttConfig` 在模型加载时确定，在加载时选择并构造 backend 实例；不支持的配置在 warmup 之前报错，而不是在第一次推理时。
@@ -25,10 +25,10 @@ flowchart TD
     Layer -->|写 KV cache / 解析逐层数据| State[AttentionStateManager]
     AttentionMetadata -->|按 backend 取本步参数| Layer
     Layer -->|forward| Impl[backend 实例]
-    Impl --> Kernels[lightllm/common/attention/kernels 与第三方库]
+    Impl --> Kernels[lightllm/common/attention_backend/kernels 与第三方库]
 ```
 
-backend 和 kernel 不导入模型。`AttentionBackendManager` 放在 `lightllm/common/attention/` 根目录，负责按模型登记 backend；它只在 `TYPE_CHECKING` 里为注解引用 `TpPartBaseModel` 和 `InferStateInfo`。
+backend 和 kernel 不导入模型。`AttentionBackendManager` 放在 `lightllm/common/attention_backend/` 根目录，负责按模型登记 backend；它只在 `TYPE_CHECKING` 里为注解引用 `TpPartBaseModel` 和 `InferStateInfo`。
 
 ### 2.1 模型层
 
@@ -40,7 +40,7 @@ backend 和 kernel 不导入模型。`AttentionBackendManager` 放在 `lightllm/
 
 GQA 的声明和调用写在各模型的 layer infer 上。`LlamaTransformerLayerInfer` 和 `BloomTransformerLayerInfer` 各自实现：`attention_config()` 默认让 prefill 和 decode 使用同一份 `GQAAttConfig`，`_context_attention_kernel` / `_token_attention_kernel` 从 manager 取本层的 backend 并调用。通用的 `TransformerLayerInferTpl` 不假定 attention 类型。派生模型和 Llama、Bloom 一样，在自己的 `attention_config()` 里直接构造 `GQAAttConfig`：GPT-OSS 打开 sinks 和滑窗，Bloom 打开 ALiBi，Starcoder 关掉 ALiBi，Gemma4 和 Neo 在 prefill 打开图像区间，DFlash 只声明 decode。组装 `GQAAttInputs` 时直接写入本层权重：GPT-OSS 传入 `attn_sinks`，Bloom 传入 `tp_alibi`，其余 GQA 层这两项是 `None`。Gemma4 和 DFlash2 的 KV 存储布局和本层 head 不一致，它们在调用 backend 前把 cache 视图切成 `(slots, kv_heads, head_dim)`。
 
-模型层不直接调用 attention kernel。`unit_tests/common/attention/test_attention_call_sites.py` 检查 layer infer、infer state、model 和 `attention/manager.py` 不导入 attention kernel 模块（视觉编码器除外，它在单张图像内计算 attention，不使用 KV cache），并检查 `lightllm/common/attention/**` 在运行时不导入模型侧代码：backend 只在 `TYPE_CHECKING` 下为注解引用 `InferStateInfo`。`GraphMode` 定义在 `infer_struct.py`，FlashMLA 滑窗 prefill 在运行时从那里引入它来判断捕获步。
+模型层不直接调用 attention kernel。`unit_tests/common/attention/test_attention_call_sites.py` 检查 layer infer、infer state、model 和 `attention_backend/manager.py` 不导入 attention kernel 模块（视觉编码器除外，它在单张图像内计算 attention，不使用 KV cache），并检查 `lightllm/common/attention_backend/**` 在运行时不导入模型侧代码：backend 只在 `TYPE_CHECKING` 下为注解引用 `InferStateInfo`。`GraphMode` 定义在 `infer_struct.py`，FlashMLA 滑窗 prefill 在运行时从那里引入它来判断捕获步。
 
 ### 2.2 模型初始化与每步参数
 
@@ -73,7 +73,7 @@ o = backend.forward(infer_state, infer_state.att_metadata[backend.att_config], G
 
 MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常相同。输出 `out` 由调用方分配，`alloc_func` 语义见第 4.4 节。
 
-`lightllm/common/attention/selector.py` 按 `AttConfig` 的类型确定算法族，按名称选择实现，规则见第 5 节。
+`lightllm/common/attention_backend/selector.py` 按 `AttConfig` 的类型确定算法族，按名称选择实现，规则见第 5 节。
 
 ### 2.4 Backend 层
 
@@ -89,7 +89,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型，其余族通常�
 
 ### 2.5 Kernel 层
 
-`lightllm/common/attention/kernels/<family>/` 存放 Triton kernel 及其封装；第三方库（FA3、FlashInfer、FlashMLA、FlashKDA、FlashQLA）只由 backend 层调用。
+`lightllm/common/attention_backend/kernels/<family>/` 存放 Triton kernel 及其封装；第三方库（FA3、FlashInfer、FlashMLA、FlashKDA、FlashQLA）只由 backend 层调用。
 
 ## 3. 类型及其生命周期
 
@@ -233,7 +233,7 @@ sequenceDiagram
 ## 9. 目录和代码组织
 
 ```text
-lightllm/common/attention/
+lightllm/common/attention_backend/
 ├── manager.py                      # AttentionBackendManager、LayerAttentionConfig
 ├── backend.py                      # 公共接口：AttentionBackend、AttentionBuildInfo
 ├── selector.py                     # BackendSelector：选择规则与角色内的 backend 实例复用

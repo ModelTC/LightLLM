@@ -7,11 +7,11 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.manager import AttentionBackendManager
+from lightllm.common.attention_backend.manager import AttentionBackendManager
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
-from lightllm.common.attention.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
 from unit_tests.common.attention.backends.step_fixture import (
     configure_infer_state,
     make_infer_state,

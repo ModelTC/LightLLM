@@ -3,16 +3,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.mla import (
+from lightllm.common.attention_backend.backends.mla import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
 )
-from lightllm.common.attention.backends.mla import (
+from lightllm.common.attention_backend.backends.mla import (
     MLAPrefillAttConfig,
     MLAPrefillAttInputs,
 )
-from lightllm.common.attention.backends.mla.triton_decode import TritonMLADecodeBackend
-from lightllm.common.attention.backends.mla.triton_prefill import TritonMLAPrefillBackend
+from lightllm.common.attention_backend.backends.mla.triton_decode import TritonMLADecodeBackend
+from lightllm.common.attention_backend.backends.mla.triton_prefill import TritonMLAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from unit_tests.common.attention.build_info import build_info
 
@@ -218,7 +218,7 @@ def test_decode_keeps_one_graph_schedule_per_microbatch_and_batch_size(decode_ba
     ],
 )
 def test_specs_reject_non_positive_dims(spec_cls, fields):
-    from lightllm.common.attention.backends import mla
+    from lightllm.common.attention_backend.backends import mla
 
     with pytest.raises(ValueError, match="must be positive"):
         getattr(mla, spec_cls)(softmax_scale=0.1, dtype=torch.bfloat16, **fields)

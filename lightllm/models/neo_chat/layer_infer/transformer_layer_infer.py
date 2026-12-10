@@ -2,8 +2,8 @@ import os
 import torch
 from functools import partial
 from typing import Tuple
-from lightllm.common.attention.backends.gqa import gqa_att_config, gqa_has_q_scale
-from lightllm.common.attention.manager import LayerAttentionConfig
+from lightllm.common.attention_backend.backends.gqa import gqa_att_config, gqa_has_q_scale
+from lightllm.common.attention_backend.manager import LayerAttentionConfig
 from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
 from lightllm.models.neo_chat_moe.infer_struct import NeoChatInferStateInfo
 from lightllm.models.qwen3.layer_infer.transformer_layer_infer import Qwen3TransformerLayerInfer

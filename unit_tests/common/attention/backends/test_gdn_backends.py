@@ -6,18 +6,18 @@ from functools import partial
 import pytest
 import torch
 
-from lightllm.common.attention.backends.gdn import (
+from lightllm.common.attention_backend.backends.gdn import (
     GDNAttConfig,
     GDNAttInputs,
     NativeGDNAttConfig,
     ReplayGDNAttConfig,
 )
-from lightllm.common.attention.backends.gdn.native.flashqla_prefill import FlashQLAGDNPrefillBackend
-from lightllm.common.attention.backends.gdn.native.triton_decode import TritonGDNDecodeBackend
-from lightllm.common.attention.backends.gdn.native.triton_prefill import TritonGDNPrefillBackend
-from lightllm.common.attention.backends.gdn.replay.flashqla_prefill import ReplayFlashQLAGDNPrefillBackend
-from lightllm.common.attention.backends.gdn.replay.triton_decode import ReplayGDNDecodeBackend
-from lightllm.common.attention.backends.gdn.replay.triton_prefill import ReplayGDNPrefillBackend
+from lightllm.common.attention_backend.backends.gdn.native.flashqla_prefill import FlashQLAGDNPrefillBackend
+from lightllm.common.attention_backend.backends.gdn.native.triton_decode import TritonGDNDecodeBackend
+from lightllm.common.attention_backend.backends.gdn.native.triton_prefill import TritonGDNPrefillBackend
+from lightllm.common.attention_backend.backends.gdn.replay.flashqla_prefill import ReplayFlashQLAGDNPrefillBackend
+from lightllm.common.attention_backend.backends.gdn.replay.triton_decode import ReplayGDNDecodeBackend
+from lightllm.common.attention_backend.backends.gdn.replay.triton_prefill import ReplayGDNPrefillBackend
 from unit_tests.common.attention.build_info import build_info
 from unit_tests.common.attention.backends.linear_ref import (
     CAPACITY,

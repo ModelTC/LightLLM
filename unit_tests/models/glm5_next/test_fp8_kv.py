@@ -7,28 +7,28 @@ import torch
 import triton
 
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
-from lightllm.common.attention.manager import AttentionBackendManager
-from lightllm.common.attention.backends.sparse_mla.nope.flashmla_decode import (
+from lightllm.common.attention_backend.manager import AttentionBackendManager
+from lightllm.common.attention_backend.backends.sparse_mla.nope.flashmla_decode import (
     NopeFP8SparseMLADecodeBackend,
     NopeFP8SparseMLADecodeMetadata,
 )
-from lightllm.common.attention.backends.sparse_mla.nope import (
+from lightllm.common.attention_backend.backends.sparse_mla.nope import (
     NopeSparseMLADecodeAttInputs,
     NopeSparseMLAAttConfig,
     NopeSparseMLAPrefillAttInputs,
 )
-from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
-from lightllm.common.attention.kernels.sparse_mla.fp8_group64_decode import (
+from lightllm.common.attention_backend.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
+from lightllm.common.attention_backend.kernels.sparse_mla.fp8_group64_decode import (
     can_use_fp8_sparse_direct_decode,
     fp8_sparse_direct_decode,
 )
-from lightllm.common.attention.kernels.sparse_mla.pad_query_heads import (
+from lightllm.common.attention_backend.kernels.sparse_mla.pad_query_heads import (
     _fused_strided_qpad_kernel,
 )
 from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import (
     write_fp8_e8m0_packed_kv,
 )
-from lightllm.common.attention.kernels.sparse_mla.fp8_group64_prefill import (
+from lightllm.common.attention_backend.kernels.sparse_mla.fp8_group64_prefill import (
     _gather_prefill_kv_kernel,
 )
 from unit_tests.common.attention.build_info import build_info
@@ -318,7 +318,7 @@ class _PrefillCase:
     ],
 )
 def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_type, expected):
-    from lightllm.common.attention.manager import AttentionBackendManager
+    from lightllm.common.attention_backend.manager import AttentionBackendManager
     from lightllm.models.glm5_next.model import Glm5NextTpPartModel
     from lightllm.models.glm5_next_mtp.model import Glm5NextMTPModel
 
@@ -1208,7 +1208,7 @@ def test_fp8_sparse_direct_decode_large_workload_retains_native_graph(monkeypatc
         raise AssertionError("larger workload took the slower direct path")
 
     monkeypatch.setattr(
-        "lightllm.common.attention.kernels.sparse_mla.fp8_group64_decode.fp8_sparse_direct_decode",
+        "lightllm.common.attention_backend.kernels.sparse_mla.fp8_group64_decode.fp8_sparse_direct_decode",
         direct_must_not_run,
     )
     infer = _make_infer_state(graph_mode=GraphMode.CAPTURE)
@@ -1337,9 +1337,9 @@ def test_fp8_state_preserves_kv_and_indexer_across_cpu_and_pd(monkeypatch):
 
 @pytest.mark.parametrize("prefill", [False, True])
 def test_indexer_metadata_is_built_with_the_step_attention(prefill):
-    from lightllm.common.attention.backend import AttentionBuildInfo
-    from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
-    from lightllm.common.attention.backends.sparse_mla.nope.utils import build_prefill_query_rows
+    from lightllm.common.attention_backend.backend import AttentionBuildInfo
+    from lightllm.common.attention_backend.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
+    from lightllm.common.attention_backend.backends.sparse_mla.nope.utils import build_prefill_query_rows
 
     state = InferStateInfo()
     state.is_prefill = prefill

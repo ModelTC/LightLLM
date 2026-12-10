@@ -6,9 +6,9 @@ from typing import Any, Optional
 
 import torch
 
-from lightllm.common.attention.backends.gqa import gqa_att_inputs
+from lightllm.common.attention_backend.backends.gqa import gqa_att_inputs
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.manager import (
+from lightllm.common.attention_backend.manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
 )

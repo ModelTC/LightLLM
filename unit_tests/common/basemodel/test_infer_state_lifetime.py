@@ -8,14 +8,14 @@ import pytest
 import torch
 
 from lightllm.common.basemodel.cuda_graph import CudaGraph
-from lightllm.common.attention.manager import AttentionBackendManager
+from lightllm.common.attention_backend.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.backends.gqa.gqa_noquant import GQAAttConfig
-from lightllm.common.attention.backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
-from lightllm.common.attention.backends.mla import MLAPrefillAttConfig
-from lightllm.common.attention.backends.mla.triton_prefill import TritonMLAPrefillBackend
-from lightllm.common.attention.backends.sparse_mla.nope import NopeSparseMLAAttConfig
-from lightllm.common.attention.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig
+from lightllm.common.attention_backend.backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
+from lightllm.common.attention_backend.backends.mla import MLAPrefillAttConfig
+from lightllm.common.attention_backend.backends.mla.triton_prefill import TritonMLAPrefillBackend
+from lightllm.common.attention_backend.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+from lightllm.common.attention_backend.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
 from unit_tests.common.attention.build_info import build_info
 
 

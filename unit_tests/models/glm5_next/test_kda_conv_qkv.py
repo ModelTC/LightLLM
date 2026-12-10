@@ -4,18 +4,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backends.kda import KDAAttConfig, KDAAttInputs
-from lightllm.common.attention.backends.kda.native.triton_prefill import KDAPrefillBackend
-from lightllm.common.attention.backends.kda.native.triton_prefill import KDAPrefillMetadata
+from lightllm.common.attention_backend.backends.kda import KDAAttConfig, KDAAttInputs
+from lightllm.common.attention_backend.backends.kda.native.triton_prefill import KDAPrefillBackend
+from lightllm.common.attention_backend.backends.kda.native.triton_prefill import KDAPrefillMetadata
 from unit_tests.models.glm5_next.kda_test_utils import kda_params
-from lightllm.common.attention.kernels.gdn.causal_conv1d import causal_conv1d_fn
-from lightllm.common.attention.kernels.kda.causal_conv1d_qkv import (
+from lightllm.common.attention_backend.kernels.gdn.causal_conv1d import causal_conv1d_fn
+from lightllm.common.attention_backend.kernels.kda.causal_conv1d_qkv import (
     causal_conv1d_qkv,
 )
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import (
+from lightllm.common.attention_backend.kernels.gdn.third_party_fla.ops.kda import (
     chunk_kda_with_fused_gate,
 )
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.l2norm import (
+from lightllm.common.attention_backend.kernels.gdn.third_party_fla.ops.l2norm import (
     l2norm_fwd,
     USE_DEFAULT_FLA_NORM,
 )

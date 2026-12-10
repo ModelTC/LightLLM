@@ -7,11 +7,11 @@ import pytest
 import torch
 
 from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeMetadata
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillMetadata
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeMetadata
-from lightllm.common.attention.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillMetadata
-from lightllm.common.attention.manager import AttentionBackendManager
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeMetadata
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillMetadata
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeMetadata
+from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillMetadata
+from lightllm.common.attention_backend.manager import AttentionBackendManager
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.llama.layer_infer.transformer_layer_infer import (
     LlamaTransformerLayerInfer,
@@ -113,7 +113,7 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
     # The layer creates its attention as the model loads it: kv_quant and the static q scale come
     # from the State, and the layer's group then reads the step's attention state.
     monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", "0")
-    from lightllm.common.attention import selector
+    from lightllm.common.attention_backend import selector
 
     monkeypatch.setattr(selector, "runtime_is_available", lambda **kwargs: True)
     args = SimpleNamespace(

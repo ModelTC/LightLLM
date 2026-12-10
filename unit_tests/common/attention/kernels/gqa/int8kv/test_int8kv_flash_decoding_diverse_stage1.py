@@ -1,6 +1,6 @@
 import pytest
 import torch
-from lightllm.common.attention.kernels.gqa.int8kv.int8kv_flash_decoding_diverse_stage1 import (
+from lightllm.common.attention_backend.kernels.gqa.int8kv.int8kv_flash_decoding_diverse_stage1 import (
     flash_decode_stage1,
 )
 
@@ -95,7 +95,7 @@ def test_flash_decode_stage1_execution(setup_tensors):
     new_k = k.to(q.dtype)
     new_v = v.to(q.dtype)
 
-    from lightllm.common.attention.kernels.gqa.bf16.decode.gqa_flash_decoding_stage1 import (
+    from lightllm.common.attention_backend.kernels.gqa.bf16.decode.gqa_flash_decoding_stage1 import (
         flash_decode_stage1 as gqa_flash_decode_stage1,
     )
 

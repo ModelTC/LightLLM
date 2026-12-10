@@ -3,7 +3,7 @@ from typing import Optional
 import pytest
 import torch
 
-from lightllm.common.attention.kernels.gdn.causal_conv1d_mtp import causal_conv1d_update
+from lightllm.common.attention_backend.kernels.gdn.causal_conv1d_mtp import causal_conv1d_update
 
 
 def causal_conv1d_ref(
