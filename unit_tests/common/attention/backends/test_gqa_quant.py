@@ -68,6 +68,7 @@ def test_att_config_rejects_malformed_kv_quant(fields, match):
 
 
 def _accepts(backend_cls, att_config) -> None:
+    backend_cls.check_att_config_supported("main", att_config, build_info())
     backend_cls(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
 
 
@@ -111,11 +112,10 @@ def test_fa3_fp8_rejects_window_and_sinks():
         dict(softmax_scale=1.0),
     ):
         with pytest.raises(NotImplementedError, match="FP8"):
-            FP8FA3GQADecodeBackend(
-                role="main",
-                att_config=config(kv_quant="fp8_per_head", **fields),
-                build_info=build_info(),
-                microbatch_index=0,
+            FP8FA3GQADecodeBackend.check_att_config_supported(
+                "main",
+                config(kv_quant="fp8_per_head", **fields),
+                build_info(),
             )
 
 
@@ -124,18 +124,8 @@ def test_fa3_fp8_needs_a_bf16_model():
     att_config = config(dtype=torch.float16, kv_quant="fp8_per_head")
     for backend_cls in (FP8FA3GQAPrefillBackend, FP8FA3GQADecodeBackend):
         with pytest.raises(NotImplementedError, match="BF16 model"):
-            backend_cls(
-                role="main",
-                att_config=att_config,
-                build_info=build_info(),
-                microbatch_index=0,
-            )
-    FP8FA3GQADecodeBackend(
-        role="main",
-        att_config=config(kv_quant="fp8_per_head"),
-        build_info=build_info(),
-        microbatch_index=0,
-    )
+            backend_cls.check_att_config_supported("main", att_config, build_info())
+    _accepts(FP8FA3GQADecodeBackend, config(kv_quant="fp8_per_head"))
 
 
 # ---- numerics on GPU ----
@@ -354,11 +344,10 @@ def test_quant_triton_rejects_non_causal_layers(prefill):
     # 非因果的 block draft 不能在分组整数 cache 上被当成因果来跑。
     backend_cls = TritonQuantGQAPrefillBackend if prefill else TritonQuantGQADecodeBackend
     with pytest.raises(NotImplementedError, match="causal"):
-        backend_cls(
-            role="draft0",
-            att_config=config(kv_quant="int8_group", kv_quant_group_size=8, causal=False),
-            build_info=build_info(),
-            microbatch_index=0,
+        backend_cls.check_att_config_supported(
+            "draft0",
+            config(kv_quant="int8_group", kv_quant_group_size=8, causal=False),
+            build_info(),
         )
 
 

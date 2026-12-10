@@ -1,7 +1,7 @@
 """按 AttConfig 和阶段选出 attention 实现。
 
 命令行写成 --att_backend FAMILY.PHASE=NAME，例如 gqa.prefill=fa3。
-一个名字可以挂同一族的多个类，按登记顺序试，第一个构造函数接受这份配置的留下。
+一个名字可以挂同一族的多个类，按登记顺序试，第一个接受这份配置且构造成功的留下。
 未量化 GQA、分组 int8/int4、FP8 是不同的 AttConfig，家族名都是 gqa。
 写了某个实现名时，只在这份 AttConfig 登记过它才会构造；分组整数只有 triton。
 Native 与 Replay 的 GDN、KDA 也是不同的 AttConfig，各自有一份登记。
@@ -432,34 +432,35 @@ class BackendSelector:
         role: str,
         microbatch_index: int,
     ) -> tuple[Optional[AttentionBackend], list[str]]:
-        """按登记顺序试这些类，返回第一个留下来的实例，以及它前面失败的原因。
+        """按登记顺序试这些类，先校验配置支持再构造实例，返回第一个留下来的实例，以及它前面失败的原因。
 
         一个名字可以挂多个类，按顺序试。类在登记表里，
         算子仍在函数里导入。阶段对不上抛 TypeError，不当成可跳过的失败。
-        可跳过的只有三种：配置不支持时的 NotImplementedError，以及缺库时的 ImportError、OSError。
+        配置检查或构造阶段抛出的异常均记录原因并继续尝试后续实现。
         """
         reasons: list[str] = []
         for backend_cls in backend_classes:
             backend = None
             reason = None
             label = backend_cls.__name__
+            expected = PrefillAttentionBackend if phase == "prefill" else DecodeAttentionBackend
+            if not issubclass(backend_cls, expected):
+                if issubclass(backend_cls, PrefillAttentionBackend):
+                    actual = "prefill"
+                elif issubclass(backend_cls, DecodeAttentionBackend):
+                    actual = "decode"
+                else:
+                    actual = backend_cls.__name__
+                raise TypeError(f"{label} is a {actual} backend, registered for {phase}")
             try:
-                expected = PrefillAttentionBackend if phase == "prefill" else DecodeAttentionBackend
-                if not issubclass(backend_cls, expected):
-                    if issubclass(backend_cls, PrefillAttentionBackend):
-                        actual = "prefill"
-                    elif issubclass(backend_cls, DecodeAttentionBackend):
-                        actual = "decode"
-                    else:
-                        actual = backend_cls.__name__
-                    raise TypeError(f"{label} is a {actual} backend, registered for {phase}")
+                backend_cls.check_att_config_supported(role, att_config, build_info)
                 backend = backend_cls(
                     role=role,
                     microbatch_index=microbatch_index,
                     att_config=att_config,
                     build_info=build_info,
                 )
-            except (NotImplementedError, ImportError, OSError) as error:
+            except BaseException as error:
                 reason = f"{label}: {error}"
             # 任一 rank 构造失败时一起放弃这一实现，避免其他 rank 等待机器检查广播。
             if dist.is_initialized() and dist.get_world_size() > 1:

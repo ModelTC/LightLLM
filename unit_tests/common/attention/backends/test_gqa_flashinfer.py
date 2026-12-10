@@ -229,12 +229,7 @@ def test_backends_reject_unsupported_specs(fields):
     att_config = GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16, **fields)
     for backend in (FlashInferGQAPrefillBackend, FlashInferGQADecodeBackend):
         with pytest.raises(NotImplementedError, match="FlashInfer GQA"):
-            backend(
-                role="main",
-                att_config=att_config,
-                build_info=build_info(),
-                microbatch_index=0,
-            )
+            backend.check_att_config_supported("main", att_config, build_info())
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])

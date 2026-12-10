@@ -269,12 +269,7 @@ def test_mha_decode_rejects_sliding_window_at_construction():
         sliding_window=(15, 0),
     )
     with pytest.raises(NotImplementedError, match="MHA decode"):
-        TritonGQADecodeBackend(
-            role="main",
-            att_config=att_config,
-            build_info=build_info(),
-            microbatch_index=0,
-        )
+        TritonGQADecodeBackend.check_att_config_supported("main", att_config, build_info())
 
 
 def test_graph_decode_bounds_lengths_by_capacity():
@@ -304,6 +299,7 @@ def test_spec_defaults_scale_and_triton_rejects_other_scales_and_right_windows()
     att_config = GQAAttConfig(num_heads=4, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
     assert att_config.softmax_scale == 0.125 and att_config.has_default_scale
     for backend in (TritonGQAPrefillBackend, TritonGQADecodeBackend):
+        backend.check_att_config_supported("main", att_config, build_info())
         backend(
             role="main",
             att_config=att_config,
@@ -311,17 +307,16 @@ def test_spec_defaults_scale_and_triton_rejects_other_scales_and_right_windows()
             microbatch_index=0,
         )
         with pytest.raises(NotImplementedError, match="softmax_scale"):
-            backend(
-                role="main",
-                att_config=GQAAttConfig(
+            backend.check_att_config_supported(
+                "main",
+                GQAAttConfig(
                     num_heads=4,
                     num_kv_heads=2,
                     head_dim=64,
                     dtype=torch.bfloat16,
                     softmax_scale=1.0,
                 ),
-                build_info=build_info(),
-                microbatch_index=0,
+                build_info(),
             )
         # A two-sided window is a valid att_config (block drafting) but not a Triton GQA mode.
         two_sided = GQAAttConfig(
@@ -333,12 +328,7 @@ def test_spec_defaults_scale_and_triton_rejects_other_scales_and_right_windows()
             causal=False,
         )
         with pytest.raises(NotImplementedError, match="causal sliding windows"):
-            backend(
-                role="main",
-                att_config=two_sided,
-                build_info=build_info(),
-                microbatch_index=0,
-            )
+            backend.check_att_config_supported("main", two_sided, build_info())
 
 
 def test_spec_rejects_causal_window_that_looks_right():
@@ -496,20 +486,10 @@ def test_alibi_is_supported_only_for_triton_mha_without_window():
 
     for fields in (dict(num_kv_heads=2), dict(sliding_window=(15, 0))):
         with pytest.raises(NotImplementedError, match="ALiBi"):
-            TritonGQAPrefillBackend(
-                role="main",
-                att_config=att_config(**fields),
-                build_info=build_info(),
-                microbatch_index=0,
-            )
+            TritonGQAPrefillBackend.check_att_config_supported("main", att_config(**fields), build_info())
     for backend in (FA3GQAPrefillBackend, FlashInferGQAPrefillBackend):
         with pytest.raises(NotImplementedError):
-            backend(
-                role="main",
-                microbatch_index=0,
-                att_config=att_config(),
-                build_info=build_info(),
-            )
+            backend.check_att_config_supported("main", att_config(), build_info())
 
 
 @pytest.mark.parametrize(
@@ -606,14 +586,10 @@ def test_bidirectional_image_spans_are_prefill_only():
         dtype=torch.bfloat16,
         bidirectional_image_spans=True,
     )
+    TritonGQAPrefillBackend.check_att_config_supported("main", att_config, build_info())
     TritonGQAPrefillBackend(role="main", att_config=att_config, build_info=build_info(), microbatch_index=0)
     with pytest.raises(NotImplementedError, match="prefill only"):
-        TritonGQADecodeBackend(
-            role="main",
-            att_config=att_config,
-            build_info=build_info(),
-            microbatch_index=0,
-        )
+        TritonGQADecodeBackend.check_att_config_supported("main", att_config, build_info())
 
 
 def test_head_dim_limit_of_alibi_and_unwindowed_image_span_kernels_is_checked_at_construction():
@@ -625,6 +601,7 @@ def test_head_dim_limit_of_alibi_and_unwindowed_image_span_kernels_is_checked_at
         dict(has_alibi=True),
         dict(num_kv_heads=2, bidirectional_image_spans=True),
     ):
+        TritonGQAPrefillBackend.check_att_config_supported("main", att_config(head_dim=256, **fields), build_info())
         TritonGQAPrefillBackend(
             role="main",
             att_config=att_config(head_dim=256, **fields),
@@ -632,12 +609,7 @@ def test_head_dim_limit_of_alibi_and_unwindowed_image_span_kernels_is_checked_at
             microbatch_index=0,
         )
         with pytest.raises(NotImplementedError, match="head_dim <= 256"):
-            TritonGQAPrefillBackend(
-                role="main",
-                att_config=att_config(head_dim=512, **fields),
-                build_info=build_info(),
-                microbatch_index=0,
-            )
+            TritonGQAPrefillBackend.check_att_config_supported("main", att_config(head_dim=512, **fields), build_info())
     TritonGQAPrefillBackend(
         role="main",
         att_config=att_config(

@@ -42,26 +42,18 @@ def decode_config(heads=16, causal=True):
 def test_non_causal_mla_is_rejected_except_by_fa3():
     for backend in (TritonMLAPrefillBackend, FlashInferMLAPrefillBackend):
         with pytest.raises(NotImplementedError, match="causal"):
-            backend(
-                role="main",
-                att_config=prefill_config(causal=False),
-                build_info=build_info(),
-                microbatch_index=0,
-            )
+            backend.check_att_config_supported("main", prefill_config(causal=False), build_info())
     for backend in (TritonMLADecodeBackend, FlashInferMLADecodeBackend):
         with pytest.raises(NotImplementedError, match="causal"):
-            backend(
-                role="main",
-                att_config=decode_config(causal=False),
-                build_info=build_info(),
-                microbatch_index=0,
-            )
+            backend.check_att_config_supported("main", decode_config(causal=False), build_info())
+    FA3MLAPrefillBackend.check_att_config_supported("main", prefill_config(causal=False), build_info())
     FA3MLAPrefillBackend(
         role="main",
         att_config=prefill_config(causal=False),
         build_info=build_info(),
         microbatch_index=0,
     )
+    FA3MLADecodeBackend.check_att_config_supported("main", decode_config(causal=False), build_info())
     FA3MLADecodeBackend(
         role="main",
         att_config=decode_config(causal=False),

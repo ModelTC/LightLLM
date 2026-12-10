@@ -122,8 +122,9 @@ class KDAAttention:
             prefill_cls = flash_cls
         elif prefill == "auto":
             # auto uses FlashKDA only when this process can run it, matching selector fallback.
-            # The constructor runs the config check; the machine check stays on the class.
+            # The config and machine checks both run on the class before construction.
             try:
+                flash_cls.check_att_config_supported("main", att_config, build_info())
                 flash_cls(
                     role="main",
                     att_config=att_config,

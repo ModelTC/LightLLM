@@ -232,12 +232,7 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
         return NopeSparseMLAAttConfig(dtype=torch.bfloat16, **fields)
 
     with pytest.raises(NotImplementedError, match="topk"):
-        NopeFA3SparseMLADecodeBackend(
-            role="main",
-            att_config=config(),
-            build_info=build_info(),
-            microbatch_index=0,
-        )
+        NopeFA3SparseMLADecodeBackend.check_att_config_supported("main", config(), build_info())
     # 2048 pooled entries plus at most three kpool remainder entries bound the direct decode window.
     fp8 = dict(kv_cache_format="fp8_group64_e8m0", topk=2048)
     assert (

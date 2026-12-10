@@ -467,11 +467,10 @@ def test_decode_reuses_the_page_table_per_microbatch():
 
 def test_backend_rejects_unsupported_specs():
     with pytest.raises(NotImplementedError, match="FA3 GQA"):
-        FA3GQADecodeBackend(
-            role="main",
-            att_config=GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=512, dtype=torch.bfloat16),
-            build_info=build_info(),
-            microbatch_index=0,
+        FA3GQADecodeBackend.check_att_config_supported(
+            "main",
+            GQAAttConfig(num_heads=8, num_kv_heads=2, head_dim=512, dtype=torch.bfloat16),
+            build_info(),
         )
 
 

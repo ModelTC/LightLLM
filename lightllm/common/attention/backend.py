@@ -73,7 +73,7 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     # (role, microbatch_index, AttConfig)：同一角色、同一阶段、同一 microbatch、同一份配置的层共用这一份实例。
     # 阶段写在子类上，PrefillAttentionBackend 或 DecodeAttentionBackend，没有单独的 phase 字段。
     # 从 AttentionBuildInfo 抄走本实现用到的容量（page size、decode 行数、graph 上限），不保留那份对象，
-    # 也不保存 InferStateInfo。构造里只做配置检查；库和 GPU 能不能跑由选择器在构造成功后另做机器检查。
+    # 也不保存 InferStateInfo。配置检查和机器检查均由选择器在类上分别前置/后置执行，构造里不再隐式调用。
     def __init__(
         self,
         role: str,
@@ -86,10 +86,9 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         role is "main" or "draft0" .. "draft35". microbatch_index 0 is the unsplit batch; overlap
         builds a second instance at 1. att_config is the static configuration shared by the layers
         this instance serves. build_info carries capacities already fixed for this model; copy the
-        fields this backend needs and drop the object. Raises NotImplementedError, through
-        check_att_config_supported, when this class cannot run att_config.
+        fields this backend needs and drop the object. BackendSelector validates att_config through
+        check_att_config_supported before calling this constructor.
         """
-        self.check_att_config_supported(role, att_config, build_info)
         self.att_config = att_config
         # main, or draft0 .. draft35. One instance serves one model role.
         self.role = role
@@ -197,7 +196,7 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         """
 
     # --- 配置检查 ---
-    # 构造函数在服务进程里调用。子类读 AttConfig、role 和 AttentionBuildInfo，判断形状、dtype、滑窗、
+    # 选择器在构造实例前于服务进程里调用。子类读 AttConfig、role 和 AttentionBuildInfo，判断形状、dtype、滑窗、
     # 因果、sinks、KV 量化和已经固定的容量。不支持就抛 NotImplementedError。auto 会跳过这个实现再试
     # 下一个名字；命令行显式指定的名字则在加载时变成 ValueError。基类接受任何配置。这里不启动子进程，
     # 也不跑 kernel。
@@ -205,7 +204,7 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     def check_att_config_supported(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
         """Raise NotImplementedError when this class cannot run att_config for role.
 
-        Called from __init__ in the server process, before the instance is stored. Inspect the
+        Called by BackendSelector in the server process before constructing an instance. Inspect the
         static configuration, the role and the build info: head counts, dtypes, windows, the causal
         mask, sinks, KV quantization and the capacities already fixed for this model. Do not read
         the machine, import an optional library, or launch a kernel; that belongs to

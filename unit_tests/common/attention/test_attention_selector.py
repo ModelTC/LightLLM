@@ -344,9 +344,9 @@ def _select_with_missing_flashqla(rank, store, backend):
             return True
 
         config = NativeGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16)
-        with patch.object(FlashQLAGDNPrefillBackend, "check_att_config_supported", reject_flashqla), patch.object(
-            selector, "runtime_is_available", available
-        ):
+        with patch.object(
+            FlashQLAGDNPrefillBackend, "check_att_config_supported", classmethod(reject_flashqla)
+        ), patch.object(selector, "runtime_is_available", available):
             if backend == "auto":
                 choice = select_backend(config, "prefill", backend, build_info=build_info(), microbatch_index=0)
                 assert type(choice).__name__ == "TritonGDNPrefillBackend"
@@ -695,3 +695,25 @@ assert "lightllm.common.attention.backends.gqa.gqa_noquant.fa3_prefill" in sys.m
 """
     result = subprocess.run([sys.executable, "-c", script], cwd=root, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_selector_checks_config_support_before_constructing_backend(monkeypatch):
+    from lightllm.common.attention.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+
+    init_calls = []
+    original_init = FlashInferGQADecodeBackend.__init__
+
+    def tracked_init(self, *args, **kwargs):
+        init_calls.append(kwargs.get("att_config"))
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(FlashInferGQADecodeBackend, "__init__", tracked_init)
+    backend = select_backend(
+        gqa(sliding_window=(15, 0)),
+        "decode",
+        "auto",
+        build_info=build_info(),
+        microbatch_index=0,
+    )
+    assert type(backend).__name__ == "FA3GQADecodeBackend"
+    assert init_calls == []
