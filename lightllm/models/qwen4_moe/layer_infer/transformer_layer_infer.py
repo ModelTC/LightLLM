@@ -192,6 +192,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             infer_state.qwen4_qsa_position_sin,
             layer_weight,
         )
+        metadata = infer_state.qwen4_moe_metadata
         page_table = self.indexer.select_cache_slots(
             index_query=index_query,
             raw_keys=raw_keys,
@@ -200,10 +201,17 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             indexer_tail=indexer_tail,
             position_cos=infer_state.qwen4_qsa_position_cos,
             position_sin=infer_state.qwen4_qsa_position_sin,
+            mem_index=infer_state.mem_index,
+            q_req_idx=metadata.query_rows,
+            q_kv_seq_len=metadata.visible_lengths,
+            b1_cu_q_seq_len=metadata.b1_cu_q_seq_len,
+            active_req_idx=metadata.active_rows,
+            active_kv_seq_len=metadata.key_lengths,
+            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
             pool_slot_stride=cache.pool_slot_stride,
             decode=not infer_state.is_prefill,
             max_kv_seq_len=infer_state.max_kv_seq_len if infer_state.is_prefill else None,
-            infer_state=infer_state,
+            dist_group=infer_state.dist_group,
         )
         query = query.view(-1, self.tp_q_head_num_, self.head_dim_)
         output = self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device)

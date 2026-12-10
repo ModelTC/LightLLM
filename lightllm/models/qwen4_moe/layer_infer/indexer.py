@@ -81,13 +81,19 @@ class Qwen4QSAIndexer:
         indexer_tail: torch.Tensor,
         position_cos: torch.Tensor,
         position_sin: torch.Tensor,
+        mem_index: torch.Tensor,
+        q_req_idx: torch.Tensor,
+        q_kv_seq_len: torch.Tensor,
+        b1_cu_q_seq_len: torch.Tensor,
+        active_req_idx: torch.Tensor,
+        active_kv_seq_len: torch.Tensor,
+        req_to_token_indexs: torch.Tensor,
         pool_slot_stride: int,
         decode: bool,
         max_kv_seq_len: Optional[int],
-        infer_state,
+        dist_group,
     ) -> torch.Tensor:
         """池化 indexer key，选出这一层每个 query 要看的 cache 槽。"""
-        metadata = infer_state.qwen4_moe_metadata
         pool_with_ring(
             raw_keys=raw_keys,
             indexer_tail=indexer_tail,
@@ -98,26 +104,26 @@ class Qwen4QSAIndexer:
             eps=self.eps,
             position_cos=position_cos,
             position_sin=position_sin,
-            mem_index=infer_state.mem_index,
-            q_req_idx=metadata.query_rows,
-            q_kv_seq_len=metadata.visible_lengths,
-            b1_cu_q_seq_len=metadata.b1_cu_q_seq_len,
-            active_req_idx=metadata.active_rows,
-            active_kv_seq_len=metadata.key_lengths,
+            mem_index=mem_index,
+            q_req_idx=q_req_idx,
+            q_kv_seq_len=q_kv_seq_len,
+            b1_cu_q_seq_len=b1_cu_q_seq_len,
+            active_req_idx=active_req_idx,
+            active_kv_seq_len=active_kv_seq_len,
         )
-        tp_world_size, tp_rank = _tp_shard(infer_state)
+        tp_world_size, tp_rank = _tp_shard(dist_group=dist_group)
         return self.select_sharded(
             query=index_query,
             cache=pooled_keys,
-            q_req_idx=metadata.query_rows,
-            q_kv_seq_len=metadata.visible_lengths,
-            req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
+            q_req_idx=q_req_idx,
+            q_kv_seq_len=q_kv_seq_len,
+            req_to_token_indexs=req_to_token_indexs,
             decode=decode,
             max_visible_length=max_kv_seq_len,
             pool_slot_stride=pool_slot_stride,
             tp_world_size=tp_world_size,
             tp_rank=tp_rank,
-            dist_group=infer_state.dist_group,
+            dist_group=dist_group,
         )
 
     @torch.no_grad()
@@ -221,14 +227,13 @@ def select_qsa_pages(
     return output
 
 
-def _tp_shard(infer_state) -> tuple[int, int]:
+def _tp_shard(dist_group) -> tuple[int, int]:
     """选页切分用的 TP 大小和序号，与 all_gather 用的是同一个 dist_group。"""
     import torch.distributed as dist
 
     from lightllm.distributed.communication_op import CustomProcessGroup, _is_single_group
 
-    group = infer_state.dist_group
-    if group is None or _is_single_group(group=group):
+    if dist_group is None or _is_single_group(group=dist_group):
         return 1, 0
-    device_group = group.device_group if isinstance(group, CustomProcessGroup) else group
+    device_group = dist_group.device_group if isinstance(dist_group, CustomProcessGroup) else dist_group
     return dist.get_world_size(group=device_group), dist.get_rank(group=device_group)
