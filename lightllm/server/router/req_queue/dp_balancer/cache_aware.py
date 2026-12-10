@@ -939,7 +939,10 @@ class DpCacheAwareBalancer(DpBalancer):
                             max_restore_pages=eff_max_restore_pages,
                         )
                         cache_projected_load = total_load_per_dp[cache_dp_index] + cache_work
-                        if cache_projected_load > best_sibling_proj * eff_rel_threshold:
+                        abs_threshold = self.config.balance_abs_threshold if prefill else 0
+                        if cache_projected_load > best_sibling_proj * eff_rel_threshold and (
+                            abs_threshold <= 0 or (cache_projected_load - best_sibling_proj) > abs_threshold
+                        ):
                             selected_dp_index = least_loaded_dp_index
                         else:
                             selected_dp_index = cache_dp_index

@@ -1047,6 +1047,46 @@ class TestDpCacheAwareSharedL2(unittest.TestCase):
         with self.assertRaises(ValueError):
             DpCacheAwareBalancer(8, queues, run_mode="prefill", args=hybrid_args)
 
+    def test_shared_l2_respects_balance_abs_threshold_under_light_load(self):
+        """Regression: balance_abs_threshold prevents lightly loaded HBM owners from spilling to idle cold siblings."""
+        queues = [_FakeQueue() for _ in range(4)]
+        cfg = DpCacheAwareConfig(
+            cache_threshold=0.05,
+            balance_rel_threshold=8.0,
+            balance_abs_threshold=65_536,
+            block_size=256,
+            use_uncached_cost=True,
+            min_matched_tokens=4096,
+            shared_l2_enabled=True,
+            shared_l2_rel_threshold=1.35,
+            shared_l2_big_page_tokens=8192,
+            shared_l2_min_tokens=16_384,
+            shared_l2_min_restore_tokens=8192,
+            shared_l2_max_restore_pages=64,
+            shared_l2_h2d_cost_ratio=0.01,
+        )
+        reader = _FakeStatusReader({"active": 1, "ready_pages": 64, "generation": 1, "incarnation": 1})
+        bal = DpCacheAwareBalancer(4, queues, run_mode="prefill", config=cfg, shared_l2_status_reader=reader)
+
+        # Rank 0 commits a 64K prefix in HBM.
+        p64k = np.arange(1, 65_537, dtype=np.int64)
+        hashes = bal.prefix_cache.hash_prefixes(p64k)
+        bal.prefix_cache.insert(hashes, dp_index=0)
+        bal.prefix_cache.mark_committed([ph for ph in hashes if ph[1] % 8192 == 0], dp_index=0)
+
+        # Light load on Rank 0 (8K queued) vs idle siblings (0 queued):
+        # relative ratio (8K+2K)/(0+2K+655) = 3.76 > 1.35, but delta 7,345 <= abs_threshold (65,536) -> stay on Rank 0!
+        queues[0].extend([_FakeReq(np.arange(900_000, 908_192, dtype=np.int64))])
+        turn2_light = _FakeReq(np.concatenate([p64k, np.arange(700_000, 702_000, dtype=np.int64)]))
+        bal.assign_reqs_to_dp(None, [[turn2_light]])
+        self.assertEqual(turn2_light.sample_params.suggested_dp_index, 0)
+
+        # Heavy hotspot on Rank 0 (80K queued > abs_threshold 65,536) -> spills to an idle sibling!
+        queues[0].extend([_FakeReq(np.arange(910_000, 982_000, dtype=np.int64))])
+        turn2_hot = _FakeReq(np.concatenate([p64k, np.arange(710_000, 712_000, dtype=np.int64)]))
+        bal.assign_reqs_to_dp(None, [[turn2_hot]])
+        self.assertNotEqual(turn2_hot.sample_params.suggested_dp_index, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
