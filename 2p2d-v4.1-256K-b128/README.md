@@ -9,41 +9,47 @@
 | D0 | Decode | D rank 0 | 8121 |
 | D1 | Decode | D rank 1 | 8121 |
 
-## 当前启动配置（2026-12-10）
+## 默认启动配置（对应 2026-12-08 09:25 的 1000 VU 实测）
+
+[LLM Bench 原生报告（北京时间 12 月 8 日 09:25）](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=23fcb40f-4da2-42ed-a888-96e51005029a) 使用 `ded6f2888`、256K 2P2D 和 `last_chunk`。发压机实际 VU 上限为 1000，会话采样 80%，seed 为 `6XzQ8`，1× 回放 30 分钟，未添加跨轮随机前缀。总 TPM 为 **8,687.73 万/分钟**，TTFT P50/P90 为 **6.90/18.22 秒**，OTPS P50/P90 为 **84.99/49.59 tok/s**。
+
+本目录沿用实测服务参数，四台地址和本地运行、磁盘缓存目录按当前集群填写。原报告使用另一组机器，Master 地址为 `10.119.18.206:60011`。
 
 | 角色 | 节点 IP | 关键配置 |
 | --- | --- | --- |
-| PD Master | `10.119.26.73` | 8 个 HTTP worker，每个最多 256 个活跃请求，合计 2048 |
-| P0 / P1 | `10.119.26.73` / `10.119.26.69` | 每节点 1024 个请求槽，`mem_fraction=0.765`，每 rank 实测 4,701,440 个 KV tokens |
-| D0 / D1 | `10.119.26.58` / `10.119.26.66` | 每节点 1024 个请求槽，`mem_fraction=0.75`，batch token 上限 1024，graph batch 上限 96 |
+| PD Master | `10.119.26.73` | 4 个 HTTP worker，每个最多 512 个活跃请求，合计 2048 |
+| P0 / P1 | `10.119.26.73` / `10.119.26.69` | 每节点 512 个请求槽，`mem_fraction=0.75` |
+| D0 / D1 | `10.119.26.58` / `10.119.26.66` | 每节点 768 个请求槽，`mem_fraction=0.75`，batch token 上限 1024，graph batch 上限 96 |
 
 三端均使用 `last_chunk` 和 262144 上下文。P、D 使用 DeepEP V2、NIXL 和 DSpark 固定 4 步。P 使用 `hrrn_resume`、8192-token chunk、512 GiB CPU 前缀缓存和 5120 GiB 磁盘前缀缓存，开启跨 DP 获取与 `cache_aware` 路由。
 
-**运行源码依赖。** 实测基线为 `ded6f2888`，Master 准入逻辑为 `b8ccbfcc4`，已验证的启动配置来自 `72e1c70a3`。脚本从 `$RUN_DIR/source` 导入服务代码。使用缺少 `b8ccbfcc4` 的源码时，单靠导出环境变量无法复现准入行为。每个 Master worker 同时允许 48 个普通 prefill 和 48 个预计只需少量补算的 prefill，收到首个模型输出时释放许可。低补算请求按估算未缓存字符数（至多 8192）识别。LLM Bench 的 4096 VU 是客户端上限，和上述服务端额度分别配置。回放直接访问 P0 的 60011 端口。
+实测使用原版 Master，无普通与低补算 prefill 分组限额。服务端 2048 个活跃名额和 LLM Bench 的 1000 VU 上限分别配置。Master 收到节点 busy 后的重试窗口为 120 秒。
 
-## LLM Bench 回放对照
+## 对应报告和其他回放对照
+
+第一行对应本目录的默认启动配置。后续各行是另一组机器上的历史实验；其中 4096 VU 的 8-worker 分组实验使用了 `b8ccbfcc4`。复查当时的启动脚本可查看 `940528afc`。
 
 各行使用同一数据集、会话 seed `6XzQ8`、1× 和 30 分钟统计窗口。**总 TPM = 成功请求的输入与输出 token 总和 ÷ 30**，含命中的输入 token。TTFT 单位为秒，OTPS 单位为 token/s，分位数沿用平台字段。失败数不包含截止时仍在途的请求。点回放名称可打开 LLM Bench 原生报告。
 
 | 回放 | VU 上限 | 采样 | 总 TPM（万/分钟） | TTFT P50 / P90（秒） | OTPS P50 / P90 | 成功 | 失败 | 截止在途 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| [历史 1000 对照（另一组机器）](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=23fcb40f-4da2-42ed-a888-96e51005029a) | 1000 | 80% | 8,687.73 | 6.90 / 18.22 | 84.99 / 49.59 | 50,785 | 169 | 998 |
+| [本目录对应实测（12/08 09:25，原机器）](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=23fcb40f-4da2-42ed-a888-96e51005029a) | 1000 | 80% | 8,687.73 | 6.90 / 18.22 | 84.99 / 49.59 | 50,785 | 169 | 998 |
 | [同组机器 1000 对照（调整前）](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=ca774f12-f270-41bd-8a49-4d3a275d64dd) | 1000 | 80% | 7,741.21 | 9.01 / 28.10 | 99.03 / 54.94 | 45,503 | 287 | 1,000 |
 | [P/D 1024 槽，调整前](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=f1c78830-7861-4327-9b26-d2b9d3605733) | 4096 | 60% | 6,042.24 | 26.03 / 74.84 | 117.92 / 57.60 | 44,101 | 899 | 2,016 |
-| [保留配置，8 workers × 48](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=b867f170-42e8-409c-a214-edd784e8d60b) | 4096 | 60% | 8,755.19 | 6.11 / 25.47 | 86.78 / 52.98 | 51,416 | 215 | 816 |
-| [保留配置复测，自动换前缀](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=5d33d2da-b6ed-4e36-911a-86c9e7dd3f5a) | 4096 | 60% | 8,697.50 | 6.14 / 26.03 | 87.15 / 52.96 | 51,337 | 213 | 835 |
+| [4096 分组配置，8 workers × 48](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=b867f170-42e8-409c-a214-edd784e8d60b) | 4096 | 60% | 8,755.19 | 6.11 / 25.47 | 86.78 / 52.98 | 51,416 | 215 | 816 |
+| [4096 分组配置复测，自动换前缀](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=5d33d2da-b6ed-4e36-911a-86c9e7dd3f5a) | 4096 | 60% | 8,697.50 | 6.14 / 26.03 | 87.15 / 52.96 | 51,337 | 213 | 835 |
 | [P/D 1024 槽，调整前](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=8119b7db-0bd4-4af1-bb09-bfce53a2b1c4) | 4096 | 80% | 4,375.02 | 34.76 / 116.32 | 158.75 / 65.24 | 38,563 | 20,450 | 2,068 |
 | [4 workers，已隔离路由前缀](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=1404d130-38ac-488f-8c0b-5ad967e84524) | 4096 | 80% | 7,255.84 | 38.41 / 76.37 | 89.70 / 49.15 | 54,533 | 754 | 3,857 |
-| [保留配置，8 workers × 48](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=cdd44a46-90b7-4e28-a489-b2970a16c2db) | 4096 | 80% | 8,728.40 | 7.01 / 35.69 | 79.73 / 48.12 | 57,641 | 1,003 | 1,788 |
-| [保留配置复测](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=e7ccc648-2488-49bd-b7fc-e0d1ac2ecdc1) | 4096 | 80% | 8,399.48 | 7.58 / 34.44 | 81.00 / 48.02 | 58,240 | 1,199 | 2,299 |
+| [4096 分组配置，8 workers × 48](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=cdd44a46-90b7-4e28-a489-b2970a16c2db) | 4096 | 80% | 8,728.40 | 7.01 / 35.69 | 79.73 / 48.12 | 57,641 | 1,003 | 1,788 |
+| [4096 分组配置复测](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=e7ccc648-2488-49bd-b7fc-e0d1ac2ecdc1) | 4096 | 80% | 8,399.48 | 7.58 / 34.44 | 81.00 / 48.02 | 58,240 | 1,199 | 2,299 |
 | [普通 prefill 上限 56（已回撤）](http://10.9.66.47:5174/spaces/default/env/v41-256k-lastchunk-1207-validation/reports?region=ms-01-tech-cci&taskId=b6e11d2b-e707-4269-b6cf-9f53216887e8) | 4096 | 80% | 8,084.77 | 7.64 / 37.40 | 82.66 / 49.16 | 57,295 | 1,374 | 2,107 |
 
-- **同为 4096、60% 采样**，保留配置两次总 TPM 为 8,697.50～8,755.19 万，比调整前高约 44%～45%。TTFT P90 从 74.84 秒降至 25.47～26.03 秒。这个收益涵盖整套配置调整。
-- **对齐到 80% 采样**，保留配置两轮分别比历史 1000 VU 的总 TPM 高 0.47%、低 3.32%，TTFT P90 均高于历史的 18.22 秒。两轮总 TPM 均超过同组机器调整前的 1000 VU。历史与当前的机器、配置及起始缓存状态有差异，60% 和 80% 的请求集合也不同，因此不能把差值都归因于 VU 上限。
-- 80% 下把每个 worker 的普通 prefill 上限从 48 提到 56 后，总 TPM 降到 8,084.77 万，TTFT P90 升到 37.40 秒，最终保留 48。
+- **同为 4096、60% 采样**，4096 分组配置两次总 TPM 为 8,697.50～8,755.19 万，比调整前高约 44%～45%。TTFT P90 从 74.84 秒降至 25.47～26.03 秒。这个收益涵盖整套配置调整。
+- **对齐到 80% 采样**，4096 分组配置两轮分别比历史 1000 VU 的总 TPM 高 0.47%、低 3.32%，TTFT P90 均高于历史的 18.22 秒。两轮总 TPM 均超过同组机器调整前的 1000 VU。历史与当前的机器、配置及起始缓存状态有差异，60% 和 80% 的请求集合也不同，因此不能把差值都归因于 VU 上限。
+- 80% 下把每个 worker 的普通 prefill 上限从 48 提到 56 后，总 TPM 降到 8,084.77 万，TTFT P90 升到 37.40 秒，当时的 4096 分组实验选用 48。
 - 在已安装回放前缀功能的 LLM Bench 发压机上，同服务换轮可设 `clear_cache_before_run=false`、`replay.isolate_cache_prefix=true` 和 `replay.cache_prefix_pad_chars="auto"`。轮内共享前缀，换轮自动更换，无需因回放而重启服务或删除磁盘缓存。此设置不释放已有缓存空间。
 
-## 历史配置与早期实验
+## 11 月历史配置与早期实验
 
 如需取回旧启动脚本，可在本仓库用 `git show ec15f62bd:2p2d-v4.1-256K-b128/launch_prefill.sh` 查看，对应版本的其余文件也在同一目录。
 
@@ -74,12 +80,12 @@
 
 ## 2. 在控制机准备一份部署副本
 
-当前四台节点共用相同的运行目录布局。每台的 `$RUN_DIR/source` 放实测版本的 LightLLM，`$RUN_DIR/deps` 放对应的依赖。P0 上的 Master 和 P0 的 Prefill 共用这份源码。H200-34 保留了实测源码工作树，可从以下位置导出到新部署的 `source/`。在已有节点沿用已验证的 `source/` 和 `deps/` 即可。
+当前四台节点共用相同的运行目录布局。每台的 `$RUN_DIR/source` 放实测版本的 LightLLM，`$RUN_DIR/deps` 放对应的依赖。P0 上的 Master 和 P0 的 Prefill 共用这份源码。H200-34 保留了实测源码工作树，可从以下位置导出到新部署的 `source/`。复现实测时请确认 `source/` 对应下方提交，`deps/` 与该运行环境匹配。
 
 ```bash
 # 在 H200-34 上从实测提交导出。将压缩包分发至新节点后解压到 $RUN_DIR/source。
-SRC=/mnt/vqa/wanzihao/v41-1017-fp8-1x32-20261112/20261210-256k-4096-master8-source
-git -C "$SRC" archive --format=tar.gz --output=/tmp/lightllm-256k-72e1c70a3.tar.gz 72e1c70a3
+SRC=/mnt/vqa/wanzihao/v41-1017-fp8-1x32-20261112/20261207-v41-last-chunk-four/fixed-source
+git -C "$SRC" archive --format=tar.gz --output=/tmp/lightllm-256k-ded6f2888.tar.gz ded6f2888
 ```
 
 在控制机从本目录准备配置副本。
