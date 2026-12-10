@@ -30,7 +30,9 @@ from lightllm.utils.envs_utils import (
     get_deepep_num_max_dispatch_tokens_per_rank,
 )
 from lightllm.utils.dist_utils import (
+    get_global_rank,
     get_global_world_size,
+    get_node_world_size,
     get_dp_world_size,
     create_new_group_for_current_dp,
     create_dp_special_inter_group,
@@ -232,6 +234,10 @@ class DistributeGroupManager:
     def __init__(self):
         self.groups = []
         self.dp_control_group = None
+        self.inter_node_dp_control_gloo_group = None
+        self.inter_node_dp_control_nccl_group = None
+        self.inter_node_dp_control_stream = None
+        self.inter_node_dp_control_leader_ranks: List[int] = []
         self.ep_balance_monitor_group = None
         self.ep_buffer = None
         self.ep_mega_moe_buffer = None
@@ -252,7 +258,46 @@ class DistributeGroupManager:
                 group.init_flashinfer_reduce()
             self.groups.append(group)
         if getattr(args, "dp", 1) > 1:
-            self.dp_control_group = dist.new_group(ranks=list(range(get_global_world_size())), backend="gloo")
+            global_world_size = get_global_world_size()
+            self.dp_control_group = dist.new_group(ranks=list(range(global_world_size)), backend="gloo")
+            nnodes = int(getattr(args, "nnodes", 1) or 1)
+            node_world_size = get_node_world_size()
+            if nnodes > 1 and node_world_size > 0 and global_world_size == nnodes * node_world_size:
+                from lightllm.distributed.shm_collectives import (
+                    get_multinode_dp_sync_backend,
+                    is_shm_node_collectives_enabled,
+                )
+
+                leader_ranks = [i * node_world_size for i in range(nnodes)]
+                global_rank = get_global_rank()
+                is_leader = global_rank in leader_ranks
+                self.inter_node_dp_control_leader_ranks = leader_ranks
+                # Always create the tiny nnodes-rank leader Gloo group (zero GPU memory) as fallback/option.
+                gloo_pg = dist.new_group(ranks=leader_ranks, backend="gloo")
+                self.inter_node_dp_control_gloo_group = gloo_pg if is_leader else None
+                # Create and warm up the dedicated leader-only NCCL group BEFORE KV-cache sizing
+                # so its small communicator buffers are accounted for and never contend with overlap_stream.
+                # Agree across all global ranks first so mismatched env vars can never hang dist.new_group.
+                want_nccl = (
+                    is_shm_node_collectives_enabled()
+                    and get_multinode_dp_sync_backend() == "nccl"
+                    and torch.cuda.is_available()
+                )
+                want_nccl_flag = torch.tensor([1 if want_nccl else 0], dtype=torch.int32, device="cpu")
+                dist.all_reduce(want_nccl_flag, op=dist.ReduceOp.MIN, group=self.dp_control_group)
+                if bool(want_nccl_flag.item()):
+                    nccl_pg = dist.new_group(ranks=leader_ranks, backend="nccl")
+                    if is_leader:
+                        self.inter_node_dp_control_nccl_group = nccl_pg
+                        self.inter_node_dp_control_stream = torch.cuda.Stream(priority=-1)
+                        with torch.cuda.stream(self.inter_node_dp_control_stream):
+                            _warm = torch.zeros(1, dtype=torch.int64, device=torch.cuda.current_device())
+                            dist.all_reduce(_warm, op=dist.ReduceOp.SUM, group=nccl_pg)
+                        self.inter_node_dp_control_stream.synchronize()
+                        del _warm
+                    else:
+                        self.inter_node_dp_control_nccl_group = None
+                        self.inter_node_dp_control_stream = None
         if (
             getattr(args, "enable_ep_moe", False)
             and not getattr(args, "disable_ep_balance_monitor", False)

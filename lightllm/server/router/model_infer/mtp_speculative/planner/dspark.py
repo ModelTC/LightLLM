@@ -265,6 +265,7 @@ class DSparkPlanner(BaseMtpPlanner):
         self._forward_affine_estimator = _ForwardAffineEstimator(min_bucket_span=self.affine_min_bucket_span)
         self._overhead_by_req_num: Dict[int, _SlidingMedianEstimator] = {}
         self._overhead_fallback = _SlidingMedianEstimator()
+        self._dp_sync_collective = None
         self._validate_dp_sync_config()
 
     def _validate_dp_sync_config(self) -> None:
@@ -314,10 +315,16 @@ class DSparkPlanner(BaseMtpPlanner):
             return group
         return dist_group_manager.dp_control_group
 
+    def _get_dp_sync_target(self):
+        coll = getattr(self, "_dp_sync_collective", None)
+        if coll is not None:
+            return coll
+        return self._get_dp_control_group()
+
     def _should_dp_sync(self) -> bool:
         return (
             self.dp_sync_algorithm != "disable"
-            and self._get_dp_control_group() is not None
+            and self._get_dp_sync_target() is not None
             and len(self.target_infer_costs.infer_cost_ms_table) > 0
         )
 
@@ -325,7 +332,7 @@ class DSparkPlanner(BaseMtpPlanner):
         return (
             bool(getattr(self, "enable_dp_max_free_fill", False))
             and self.dp_sync_algorithm == "disable"
-            and self._get_dp_control_group() is not None
+            and self._get_dp_sync_target() is not None
         )
 
     def _snap_to_graph_bucket(self, batch_size: int) -> int:
@@ -501,7 +508,7 @@ class DSparkPlanner(BaseMtpPlanner):
         if self._should_dp_max_free_fill():
             local_bucket = self._snap_to_graph_bucket(dynamic_batch_size) if req_num > 0 else 0
             q_max = self._dp_sync_max_free_fill(
-                group=self._get_dp_control_group(),
+                group=self._get_dp_sync_target(),
                 local_bucket=local_bucket,
             )
             if req_num > 0 and q_max > dynamic_batch_size:
@@ -606,7 +613,7 @@ class DSparkPlanner(BaseMtpPlanner):
             else:
                 local_best_q = curve[_select_best_throughput_index(expected, times)]
 
-        group = self._get_dp_control_group()
+        group = self._get_dp_sync_target()
         if self.dp_sync_algorithm == "simple":
             target_q = self._dp_sync_simple(
                 group=group,
@@ -631,6 +638,11 @@ class DSparkPlanner(BaseMtpPlanner):
     @staticmethod
     def _dp_sync_max_free_fill(*, group, local_bucket: int) -> int:
         """Return Q_max = max_r bucket(q_r) across DP ranks so lighter ranks fill spare capacity."""
+        if group is None:
+            return int(local_bucket)
+        if hasattr(group, "all_reduce_int64"):
+            res = group.all_reduce_int64([int(local_bucket)], op="max")
+            return int(res[0])
         q_max = torch.tensor([int(local_bucket)], dtype=torch.int32, device="cpu")
         dist.all_reduce(q_max, op=dist.ReduceOp.MAX, group=group)
         return int(q_max[0].item())
@@ -644,13 +656,18 @@ class DSparkPlanner(BaseMtpPlanner):
         req_num: int,
     ) -> int:
         """Upper median of rank-local optimal Q, floored by max(req_num) and rounded up to a graph bucket."""
-        world_size = dist.get_world_size(group=group)
-        local_pair = torch.tensor([int(local_best_q), int(req_num)], dtype=torch.int32, device="cpu")
-        gathered = [torch.empty(2, dtype=torch.int32, device="cpu") for _ in range(world_size)]
-        dist.all_gather(gathered, local_pair, group=group)
+        if hasattr(group, "all_gather_int64"):
+            gathered_np = group.all_gather_int64([int(local_best_q), int(req_num)])
+            choices = sorted(int(gathered_np[r, 0]) for r in range(group.world_size))
+            max_num_seqs = max(int(gathered_np[r, 1]) for r in range(group.world_size))
+        else:
+            world_size = dist.get_world_size(group=group)
+            local_pair = torch.tensor([int(local_best_q), int(req_num)], dtype=torch.int32, device="cpu")
+            gathered = [torch.empty(2, dtype=torch.int32, device="cpu") for _ in range(world_size)]
+            dist.all_gather(gathered, local_pair, group=group)
 
-        choices = sorted(int(entry[0].item()) for entry in gathered)
-        max_num_seqs = max(int(entry[1].item()) for entry in gathered)
+            choices = sorted(int(entry[0].item()) for entry in gathered)
+            max_num_seqs = max(int(entry[1].item()) for entry in gathered)
         upper_median = choices[len(choices) // 2]
         minimum_q = max(upper_median, max_num_seqs)
 
@@ -670,6 +687,33 @@ class DSparkPlanner(BaseMtpPlanner):
         times: List[float],
     ) -> int:
         """Global SUM(expected) / MAX(time) optimization across [min_q, max_q] graph buckets."""
+        if hasattr(group, "all_reduce_float64"):
+            bounds_np = group.all_reduce_float64(
+                [-float(local_best_q), float(local_best_q), float(req_num)],
+                op="max",
+            )
+            min_best_q = int(round(-float(bounds_np[0])))
+            max_q = int(round(float(bounds_np[1])))
+            max_num_seqs = int(round(float(bounds_np[2])))
+            min_q = max(min_best_q, max_num_seqs)
+
+            first = bisect.bisect_left(curve, min_q)
+            last = bisect.bisect_right(curve, max_q)
+            if first >= last:
+                return max(max_q, min_q)
+            if last - first == 1:
+                return curve[first]
+
+            max_chunk = max(1, int(getattr(group, "max_elems", last - first)))
+            exp_list: List[float] = []
+            time_list: List[float] = []
+            for start in range(first, last, max_chunk):
+                end = min(last, start + max_chunk)
+                exp_list.extend(group.all_reduce_float64(expected[start:end], op="sum").tolist())
+                time_list.extend(group.all_reduce_float64(times[start:end], op="max").tolist())
+            best_offset = _select_best_throughput_index(exp_list, time_list)
+            return curve[first + best_offset]
+
         bounds = torch.tensor(
             [-float(local_best_q), float(local_best_q), float(req_num)],
             dtype=torch.float64,

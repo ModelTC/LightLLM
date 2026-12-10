@@ -12,6 +12,7 @@ length (FlashMLA attention latency & KV memory headroom) across local DP ranks:
 
 from __future__ import annotations
 
+import os
 import random
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -39,10 +40,29 @@ from .cache_aware import (
 )
 
 
+VALID_DP_DUALPATH_MODES = ("dualpath", "least_reqs")
+DP_DUALPATH_MODE_ENV = "LIGHTLLM_DP_DUALPATH_MODE"
+DP_DUALPATH_LONG_BS_SLACK_MIN_ENV = "LIGHTLLM_DP_DUALPATH_LONG_BS_SLACK_MIN"
+DP_DUALPATH_LONG_BS_SLACK_RATIO_ENV = "LIGHTLLM_DP_DUALPATH_LONG_BS_SLACK_RATIO"
+DP_DUALPATH_SHORT_BS_SLACK_ENV = "LIGHTLLM_DP_DUALPATH_SHORT_BS_SLACK"
+DP_DUALPATH_KV_SAFE_WATERMARK_ENV = "LIGHTLLM_DP_DUALPATH_KV_SAFE_WATERMARK"
+
+
+def _read_nonneg_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    val = float(raw)
+    if val < 0.0:
+        raise ValueError(f"{name} must be >= 0.0, got {raw!r}")
+    return val
+
+
 @dataclass(slots=True)
 class DpDualPathConfig:
-    """Configuration for DualPath 2D DP load balancing."""
+    """Configuration for DualPath 2D / strict least_reqs DP load balancing."""
 
+    mode: str = "dualpath"
     initial_kv_mean: float = 32_768.0
     kv_mean_ema_alpha: float = 0.005
     long_req_bs_slack_min: int = 2
@@ -50,9 +70,38 @@ class DpDualPathConfig:
     short_req_bs_slack: int = 1
     short_kv_safe_watermark: float = 0.88
 
+    @classmethod
+    def from_env(cls, *, default_mode: str = "dualpath", allow_mode_env_override: bool = True) -> "DpDualPathConfig":
+        defaults = cls(mode=default_mode)
+        raw_mode = os.getenv(DP_DUALPATH_MODE_ENV, "").strip().lower() if allow_mode_env_override else ""
+        mode = raw_mode if raw_mode else default_mode
+        if mode not in VALID_DP_DUALPATH_MODES:
+            raise ValueError(
+                f"{DP_DUALPATH_MODE_ENV} must be one of {VALID_DP_DUALPATH_MODES}, got {raw_mode!r}"
+            )
+        if mode == "least_reqs":
+            default_long_min = 0
+            default_long_ratio = 0.0
+            default_short_slack = 0
+        else:
+            default_long_min = defaults.long_req_bs_slack_min
+            default_long_ratio = defaults.long_req_bs_slack_ratio
+            default_short_slack = defaults.short_req_bs_slack
+        return cls(
+            mode=mode,
+            initial_kv_mean=defaults.initial_kv_mean,
+            kv_mean_ema_alpha=defaults.kv_mean_ema_alpha,
+            long_req_bs_slack_min=_read_nonneg_int_env((DP_DUALPATH_LONG_BS_SLACK_MIN_ENV,), default_long_min),
+            long_req_bs_slack_ratio=_read_nonneg_float_env(DP_DUALPATH_LONG_BS_SLACK_RATIO_ENV, default_long_ratio),
+            short_req_bs_slack=_read_nonneg_int_env((DP_DUALPATH_SHORT_BS_SLACK_ENV,), default_short_slack),
+            short_kv_safe_watermark=_read_unit_float_env(
+                DP_DUALPATH_KV_SAFE_WATERMARK_ENV, defaults.short_kv_safe_watermark
+            ),
+        )
+
 
 class DpDualPathBalancer(DpBalancer):
-    """2D DP balancer (DualPath heuristic): simultaneously balances request count and total KV tokens."""
+    """Decode DP balancer supporting DualPath 2D and strict least_reqs (bs_slack=0, tie-break by KV len)."""
 
     def __init__(
         self,
@@ -62,6 +111,10 @@ class DpDualPathBalancer(DpBalancer):
     ) -> None:
         super().__init__(dp_size_in_node, inner_queues)
         self.config = config or DpDualPathConfig()
+        if self.config.mode not in VALID_DP_DUALPATH_MODES:
+            raise ValueError(
+                f"Unsupported DpDualPathBalancer mode {self.config.mode!r}; expected one of {VALID_DP_DUALPATH_MODES}"
+            )
         self.running_kv_mean: float = self.config.initial_kv_mean
 
     def _collect_dp_state(self, current_batch: Optional[Batch]) -> Tuple[List[int], List[int], List[int], List[int]]:
@@ -101,27 +154,41 @@ class DpDualPathBalancer(DpBalancer):
             )
 
             dp_indexes = [dp for dp in all_dp_indexes if free_req_slots[dp] >= group_size] or all_dp_indexes
-            min_req = min(req_count[dp] for dp in dp_indexes)
 
-            if group_kv >= threshold:
-                # Long request: choose rank with smallest total KV within bounded BS slack.
-                slack = max(cfg.long_req_bs_slack_min, int(cfg.long_req_bs_slack_ratio * max(min_req, 1)))
-                candidates = [dp for dp in dp_indexes if req_count[dp] <= min_req + slack] or dp_indexes
-                best_key = min((total_kv[dp], req_count[dp]) for dp in candidates)
-                tied = [dp for dp in candidates if (total_kv[dp], req_count[dp]) == best_key]
-            else:
-                # Short request (DualPath anti-correlation): choose rank with lowest concurrency
-                # and HIGHEST total KV (within safe KV headroom).
-                candidates = [
+            if cfg.mode == "least_reqs":
+                # Strict request-count equalization (bs_slack=0) with KV-headroom guard and
+                # lowest-KV tie-breaking to eliminate Decode DP rank skew under DP_MAX_FREE_FILL.
+                kv_safe = [
                     dp
                     for dp in dp_indexes
-                    if req_count[dp] <= min_req + cfg.short_req_bs_slack
-                    and (kv_cap[dp] <= 0 or (total_kv[dp] + group_kv) < cfg.short_kv_safe_watermark * kv_cap[dp])
+                    if kv_cap[dp] <= 0 or (total_kv[dp] + group_kv) < cfg.short_kv_safe_watermark * kv_cap[dp]
                 ]
-                if not candidates:
-                    candidates = [dp for dp in dp_indexes if req_count[dp] == min_req] or dp_indexes
-                best_key = min((req_count[dp], -total_kv[dp]) for dp in candidates)
-                tied = [dp for dp in candidates if (req_count[dp], -total_kv[dp]) == best_key]
+                pool = kv_safe or dp_indexes
+                min_req = min(req_count[dp] for dp in pool)
+                candidates = [dp for dp in pool if req_count[dp] == min_req]
+                best_kv = min(total_kv[dp] for dp in candidates)
+                tied = [dp for dp in candidates if total_kv[dp] == best_kv]
+            else:
+                min_req = min(req_count[dp] for dp in dp_indexes)
+                if group_kv >= threshold:
+                    # Long request: choose rank with smallest total KV within bounded BS slack.
+                    slack = max(cfg.long_req_bs_slack_min, int(cfg.long_req_bs_slack_ratio * max(min_req, 1)))
+                    candidates = [dp for dp in dp_indexes if req_count[dp] <= min_req + slack] or dp_indexes
+                    best_key = min((total_kv[dp], req_count[dp]) for dp in candidates)
+                    tied = [dp for dp in candidates if (total_kv[dp], req_count[dp]) == best_key]
+                else:
+                    # Short request (DualPath anti-correlation): choose rank with lowest concurrency
+                    # and HIGHEST total KV (within safe KV headroom).
+                    candidates = [
+                        dp
+                        for dp in dp_indexes
+                        if req_count[dp] <= min_req + cfg.short_req_bs_slack
+                        and (kv_cap[dp] <= 0 or (total_kv[dp] + group_kv) < cfg.short_kv_safe_watermark * kv_cap[dp])
+                    ]
+                    if not candidates:
+                        candidates = [dp for dp in dp_indexes if req_count[dp] == min_req] or dp_indexes
+                    best_key = min((req_count[dp], -total_kv[dp]) for dp in candidates)
+                    tied = [dp for dp in candidates if (req_count[dp], -total_kv[dp]) == best_key]
 
             selected_dp_index = random.choice(tied)
             for req in req_group:
@@ -203,7 +270,9 @@ class DpTieredCacheAwareBalancer(DpCacheAwareBalancer):
             args = getattr(inner_queues[0], "args", None)
         self.tiered_config = config or DpTieredCacheAwareConfig.from_env(args=args)
         super().__init__(dp_size_in_node, inner_queues, run_mode=run_mode, config=self.tiered_config)
-        self.decode_dualpath = DpDualPathBalancer(dp_size_in_node, inner_queues)
+        self.decode_dualpath = DpDualPathBalancer(
+            dp_size_in_node, inner_queues, config=DpDualPathConfig.from_env()
+        )
         # Reserve ~1/6 of local DP ranks (at least 1 when dp >= 2, e.g., rank 0 on DP8)
         # as a soft-protected short-request fast lane.
         self.short_reserved_count = max(1, dp_size_in_node // 6) if dp_size_in_node >= 2 else 0

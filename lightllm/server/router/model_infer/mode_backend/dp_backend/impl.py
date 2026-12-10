@@ -10,7 +10,9 @@ import torch
 import time
 from typing import List, Optional, Tuple
 from lightllm.distributed.shm_collectives import (
+    HierarchicalDpCollective,
     create_service_shm_collective,
+    get_multinode_dp_sync_backend,
     is_shm_node_collectives_enabled,
 )
 from lightllm.common.basemodel.triton_kernel.mtp_utils import gen_b_req_mtp_start_loc
@@ -152,8 +154,9 @@ class DPChunkedPrefillBackend(ModeBackend):
 
     def init_model(self, kvargs):
         """Validate SHM env upfront and initialize SHM collectives synchronously before infer loops run."""
-        # Validate LIGHTLLM_SHM_NODE_COLLECTIVES before spawning daemon threads.
+        # Validate SHM / multi-node dp_sync envs before spawning daemon threads.
         is_shm_node_collectives_enabled()
+        get_multinode_dp_sync_backend()
         self._shm_init_gate.clear()
         try:
             super().init_model(kvargs)
@@ -204,6 +207,9 @@ class DPChunkedPrefillBackend(ModeBackend):
             dp_size_in_node = int(getattr(self, "dp_size_in_node", 1))
             world_size = int(getattr(self, "node_world_size", 1))
             rank = int(getattr(self, "rank_in_node", 0))
+            if nnodes > 1:
+                self._ensure_multinode_shm_collectives_locked()
+                return
             if nnodes != 1 or dp_size_in_node <= 1 or world_size <= 1:
                 self._shm_collectives_initialized = True
                 return
@@ -381,16 +387,309 @@ class DPChunkedPrefillBackend(ModeBackend):
                     )
 
     @staticmethod
+    def _agree_multinode_shm_startup(
+        *,
+        sync_group,
+        global_rank: int,
+        local_enabled: bool,
+        local_backend_code: int,
+    ) -> Tuple[bool, int, Optional[str]]:
+        """Agree across all global ranks on hierarchical SHM enablement, inter-node backend, and nonce."""
+        import torch.distributed as dist
+
+        if sync_group is None or not dist.is_available() or not dist.is_initialized():
+            return local_enabled, local_backend_code, None
+
+        vote = torch.tensor(
+            [1 if local_enabled else 0, int(local_backend_code) if local_enabled else 0],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=sync_group)
+        agreed_enabled = bool(vote[0].item())
+        agreed_backend_code = int(vote[1].item())
+        if not agreed_enabled or agreed_backend_code <= 0:
+            return False, 0, None
+
+        nonce_box: List[Optional[str]] = [f"{os.getpid()}_{time.monotonic_ns()}" if global_rank == 0 else None]
+        dist.broadcast_object_list(nonce_box, src=0, group=sync_group)
+        nonce = nonce_box[0]
+        if not nonce:
+            return False, 0, None
+        return True, agreed_backend_code, str(nonce)
+
+    def _ensure_multinode_shm_collectives_locked(self) -> None:
+        """Initialize node-local SHM + hierarchical multi-node SHM+NCCL/Gloo collectives (caller holds lock)."""
+        nnodes = int(getattr(self, "nnodes", 1))
+        node_world_size = int(getattr(self, "node_world_size", 1))
+        rank_in_node = int(getattr(self, "rank_in_node", 0))
+        dp_size = int(getattr(self, "dp_size", 1))
+        dp_size_in_node = int(getattr(self, "dp_size_in_node", 1))
+        global_world_size = int(getattr(self, "global_world_size", nnodes * node_world_size))
+        global_rank = int(getattr(self, "global_rank", rank_in_node))
+        node_rank = int(
+            getattr(getattr(self, "args", None), "node_rank", global_rank // max(1, node_world_size))
+        )
+
+        if nnodes <= 1 or dp_size <= 1 or node_world_size <= 1 or global_world_size != nnodes * node_world_size:
+            self._shm_collectives_initialized = True
+            return
+
+        backend_pref = get_multinode_dp_sync_backend()
+        local_enabled = (
+            is_shm_node_collectives_enabled()
+            and backend_pref != "disable"
+            and bool(os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID"))
+        )
+
+        from lightllm.distributed import dist_group_manager
+
+        sync_group = getattr(dist_group_manager, "dp_control_group", None)
+        if sync_group is None:
+            self._shm_collectives_initialized = True
+            return
+
+        nccl_pg = getattr(dist_group_manager, "inter_node_dp_control_nccl_group", None)
+        gloo_pg = getattr(dist_group_manager, "inter_node_dp_control_gloo_group", None)
+        nccl_stream = getattr(dist_group_manager, "inter_node_dp_control_stream", None)
+        leader_ranks = list(
+            getattr(dist_group_manager, "inter_node_dp_control_leader_ranks", None)
+            or [i * node_world_size for i in range(nnodes)]
+        )
+
+        if not local_enabled:
+            local_backend_code = 0
+        elif rank_in_node == 0:
+            if backend_pref == "nccl" and nccl_pg is not None:
+                local_backend_code = 2
+            elif gloo_pg is not None:
+                local_backend_code = 1
+            else:
+                local_backend_code = 0
+        else:
+            local_backend_code = 2 if backend_pref == "nccl" else 1
+
+        agreed_enabled, agreed_backend_code, generation = self._agree_multinode_shm_startup(
+            sync_group=sync_group,
+            global_rank=global_rank,
+            local_enabled=local_enabled,
+            local_backend_code=local_backend_code,
+        )
+        if not agreed_enabled or agreed_backend_code <= 0:
+            self._shm_collectives_initialized = True
+            return
+
+        inter_backend = "nccl" if agreed_backend_code == 2 else "gloo"
+        inter_group = nccl_pg if inter_backend == "nccl" else gloo_pg
+        inter_stream = nccl_stream if inter_backend == "nccl" else None
+
+        created = []
+        try:
+            def _make_local(name: str, max_elems: int):
+                coll = create_service_shm_collective(
+                    name=name,
+                    rank=rank_in_node,
+                    world_size=node_world_size,
+                    nnodes=nnodes,
+                    dp_size_in_node=dp_size_in_node,
+                    max_elems=max_elems,
+                    generation=generation,
+                    require_dp=False,
+                    allow_multinode_local=True,
+                )
+                if coll is not None:
+                    created.append(coll)
+                return coll
+
+            def _make_hier(name: str, max_elems: int):
+                local_shm = create_service_shm_collective(
+                    name=name,
+                    rank=rank_in_node,
+                    world_size=node_world_size,
+                    nnodes=nnodes,
+                    dp_size_in_node=dp_size_in_node,
+                    max_elems=max_elems,
+                    generation=generation,
+                    require_dp=False,
+                    allow_multinode_local=True,
+                )
+                if local_shm is None:
+                    return None
+                try:
+                    hier = HierarchicalDpCollective(
+                        local_shm,
+                        nnodes=nnodes,
+                        node_rank=node_rank,
+                        inter_node_group=inter_group,
+                        inter_node_backend=inter_backend,
+                        nccl_stream=inter_stream,
+                        leader_ranks=leader_ranks,
+                    )
+                except BaseException:
+                    try:
+                        local_shm.close(unlink=local_shm._is_creator)
+                    except Exception:
+                        pass
+                    raise
+                created.append(hier)
+                return hier
+
+            node_io = _make_local("node_io", max_elems=4)
+            if node_io is None:
+                self._shm_collectives_initialized = True
+                return
+
+            hier_elems = max(16, global_world_size * 4)
+            dp_control = _make_hier("dp_control", max_elems=hier_elems)
+
+            dp_kv_trans = None
+            cross_dp_rematch_coll = None
+            if getattr(getattr(self, "args", None), "enable_dp_prompt_cache_fetch", False) and dp_size_in_node > 1:
+                dp_kv_trans = _make_local("dp_kv_trans", max_elems=4)
+                want_xrem = bool(getattr(self, "enable_prefill_cross_dp_rematch", False))
+                node_sync_group = getattr(self, "node_gloo_group", None)
+                xrem_agreed = want_xrem
+                has_node_dist = False
+                if node_sync_group is not None:
+                    import torch.distributed as dist
+
+                    has_node_dist = dist.is_available() and dist.is_initialized()
+                if has_node_dist:
+                    xrem_flag = torch.tensor([1 if want_xrem else 0], dtype=torch.int32, device="cpu")
+                    dist.all_reduce(xrem_flag, op=dist.ReduceOp.MIN, group=node_sync_group)
+                    xrem_agreed = bool(xrem_flag.item())
+                    self.enable_prefill_cross_dp_rematch = xrem_agreed
+                if xrem_agreed:
+                    max_cands = getattr(self, "_CROSS_DP_MAX_CANDIDATES_PER_DP", 8)
+                    cross_dp_max_elems = max(64, 4 + 4 * max_cands, 2 + dp_size_in_node * max_cands)
+                    if has_node_dist:
+                        node_src_rank = node_rank * node_world_size
+                        rank0_ok = torch.zeros(1, dtype=torch.int64, device="cpu")
+                        if rank_in_node == 0:
+                            try:
+                                cross_dp_rematch_coll = _make_local("cross_dp_rematch", max_elems=cross_dp_max_elems)
+                            except Exception:
+                                cross_dp_rematch_coll = None
+                            rank0_ok[0] = 1 if cross_dp_rematch_coll is not None else 0
+                        dist.broadcast(rank0_ok, src=node_src_rank, group=node_sync_group)
+                        if rank_in_node != 0 and int(rank0_ok[0].item()) == 1:
+                            try:
+                                cross_dp_rematch_coll = _make_local("cross_dp_rematch", max_elems=cross_dp_max_elems)
+                            except Exception:
+                                cross_dp_rematch_coll = None
+                        attach_vote = torch.tensor(
+                            [
+                                1 if cross_dp_rematch_coll is not None else 0,
+                                int(cross_dp_rematch_coll.max_elems) if cross_dp_rematch_coll is not None else 0,
+                            ],
+                            dtype=torch.int64,
+                            device="cpu",
+                        )
+                        dist.all_reduce(attach_vote, op=dist.ReduceOp.MIN, group=node_sync_group)
+                        if int(attach_vote[0].item()) == 0 or int(attach_vote[1].item()) < cross_dp_max_elems:
+                            if cross_dp_rematch_coll is not None:
+                                try:
+                                    created.remove(cross_dp_rematch_coll)
+                                except ValueError:
+                                    pass
+                                try:
+                                    cross_dp_rematch_coll.close(unlink=cross_dp_rematch_coll._is_creator)
+                                except Exception:
+                                    pass
+                                cross_dp_rematch_coll = None
+                    else:
+                        try:
+                            cross_dp_rematch_coll = _make_local("cross_dp_rematch", max_elems=cross_dp_max_elems)
+                        except Exception:
+                            cross_dp_rematch_coll = None
+
+            yoco_phase = None
+            yoco_batcher = getattr(self, "yoco_phase_batcher", None)
+            if yoco_batcher is not None:
+                yoco_phase = _make_hier("yoco_phase", max_elems=hier_elems)
+
+            decoder_sync = None
+            model = getattr(self, "model", None)
+            if model is not None and getattr(self, "run_mode", None) in ("prefill", "normal"):
+                decoder_sync = _make_hier("decoder_sync", max_elems=8)
+
+            dspark_plan = None
+            planner = getattr(getattr(self, "spec_engine", None), "planner", None)
+            if isinstance(planner, DSparkPlanner):
+                dspark_plan = _make_hier("dspark_plan", max_elems=max(64, global_world_size * 4))
+
+            tp_sched = None
+            dp_world_size = int(getattr(self, "dp_world_size", 1) or 1)
+            if 1 < dp_world_size <= node_world_size:
+                rank_in_dp = int(getattr(self, "rank_in_dp", rank_in_node % dp_world_size))
+                dp_rank_in_node = int(getattr(self, "dp_rank_in_node", rank_in_node // dp_world_size))
+                tp_sched = create_service_shm_collective(
+                    name=f"tp_sched_dp{dp_rank_in_node}",
+                    rank=rank_in_dp,
+                    world_size=dp_world_size,
+                    nnodes=nnodes,
+                    dp_size_in_node=dp_size_in_node,
+                    max_elems=32,
+                    generation=generation,
+                    require_dp=False,
+                    allow_multinode_local=True,
+                )
+                if tp_sched is not None:
+                    created.append(tp_sched)
+        except BaseException:
+            for coll in created:
+                try:
+                    coll.close(unlink=coll._is_creator)
+                except Exception:
+                    pass
+            raise
+
+        self._shm_node_io = node_io
+        self._shm_dp_control = dp_control
+        self._shm_dp_kv_trans = dp_kv_trans
+        self._shm_cross_dp_rematch = cross_dp_rematch_coll
+        self._shm_yoco_phase = yoco_phase
+        self._shm_decoder_sync = decoder_sync
+        self._shm_dspark_plan = dspark_plan
+        self._shm_tp_sched = tp_sched
+
+        if yoco_batcher is not None and yoco_phase is not None:
+            yoco_batcher._shm_collective = yoco_phase
+        if model is not None and decoder_sync is not None:
+            model._shm_dp_control = decoder_sync
+        if isinstance(planner, DSparkPlanner) and dspark_plan is not None:
+            self._bind_dspark_planner_shm(planner, dspark_plan)
+
+        self._shm_collectives_initialized = True
+        if global_rank == 0:
+            active_names = [c.name for c in created]
+            logger = getattr(self, "logger", None)
+            if logger is not None:
+                logger.info(
+                    "Enabled hierarchical multi-node SHM+%s collectives "
+                    "(nnodes=%d, node_world_size=%d, global_world_size=%d, generation=%s, groups=%s)",
+                    inter_backend.upper(),
+                    nnodes,
+                    node_world_size,
+                    global_world_size,
+                    generation,
+                    active_names,
+                )
+
+    @staticmethod
     def _bind_dspark_planner_shm(planner: DSparkPlanner, shm_coll) -> None:
-        """Route DSparkPlanner int32/int64 DP sync collectives through lock-free SHM."""
+        """Route DSparkPlanner int64/float64 DP sync collectives through lock-free SHM or HierarchicalDpCollective."""
         if not hasattr(planner, "_orig_shm_dp_sync_methods"):
             planner._orig_shm_dp_sync_methods = (
                 planner.__dict__.get("_dp_sync_max_free_fill"),
                 planner.__dict__.get("_dp_sync_simple"),
+                planner.__dict__.get("_dp_sync_complex"),
             )
+        planner._dp_sync_collective = shm_coll
         max_fill_buf = np.zeros(1, dtype=np.int64)
         simple_in = np.zeros(2, dtype=np.int64)
         simple_out = np.empty((shm_coll.world_size, 2), dtype=np.int64)
+        bounds_buf = np.zeros(3, dtype=np.float64)
 
         def _shm_dp_sync_max_free_fill(*, group, local_bucket: int) -> int:
             if group is None:
@@ -412,8 +711,48 @@ class DPChunkedPrefillBackend(ModeBackend):
                 return curve[idx]
             return minimum_q
 
+        def _shm_dp_sync_complex(
+            *,
+            group,
+            curve: List[int],
+            local_best_q: int,
+            req_num: int,
+            expected: List[float],
+            times: List[float],
+        ) -> int:
+            from lightllm.server.router.model_infer.mtp_speculative.planner.dspark import (
+                _select_best_throughput_index,
+            )
+
+            bounds_buf[0] = -float(local_best_q)
+            bounds_buf[1] = float(local_best_q)
+            bounds_buf[2] = float(req_num)
+            shm_coll.all_reduce_float64(bounds_buf, op="max", out=bounds_buf)
+            min_best_q = int(round(-float(bounds_buf[0])))
+            max_q = int(round(float(bounds_buf[1])))
+            max_num_seqs = int(round(float(bounds_buf[2])))
+            min_q = max(min_best_q, max_num_seqs)
+
+            first = bisect.bisect_left(curve, min_q)
+            last = bisect.bisect_right(curve, max_q)
+            if first >= last:
+                return max(max_q, min_q)
+            if last - first == 1:
+                return curve[first]
+
+            max_chunk = max(1, int(shm_coll.max_elems))
+            exp_list: List[float] = []
+            time_list: List[float] = []
+            for start in range(first, last, max_chunk):
+                end = min(last, start + max_chunk)
+                exp_list.extend(shm_coll.all_reduce_float64(expected[start:end], op="sum").tolist())
+                time_list.extend(shm_coll.all_reduce_float64(times[start:end], op="max").tolist())
+            best_offset = _select_best_throughput_index(exp_list, time_list)
+            return curve[first + best_offset]
+
         planner._dp_sync_max_free_fill = _shm_dp_sync_max_free_fill
         planner._dp_sync_simple = _shm_dp_sync_simple
+        planner._dp_sync_complex = _shm_dp_sync_complex
 
     def close_shm_collectives(self) -> None:
         """Close all attached SHM collectives and restore planner methods (rank 0 unlinks its own inode)."""
@@ -425,8 +764,13 @@ class DPChunkedPrefillBackend(ModeBackend):
                 pass
             self.host_prefix_l2 = None
         planner = getattr(getattr(self, "spec_engine", None), "planner", None)
+        if planner is not None:
+            planner._dp_sync_collective = None
         if planner is not None and hasattr(planner, "_orig_shm_dp_sync_methods"):
-            orig_max_fill, orig_simple = planner._orig_shm_dp_sync_methods
+            orig_methods = planner._orig_shm_dp_sync_methods
+            orig_max_fill = orig_methods[0]
+            orig_simple = orig_methods[1]
+            orig_complex = orig_methods[2] if len(orig_methods) > 2 else None
             if orig_max_fill is None:
                 planner.__dict__.pop("_dp_sync_max_free_fill", None)
             else:
@@ -435,6 +779,10 @@ class DPChunkedPrefillBackend(ModeBackend):
                 planner.__dict__.pop("_dp_sync_simple", None)
             else:
                 planner._dp_sync_simple = orig_simple
+            if orig_complex is None:
+                planner.__dict__.pop("_dp_sync_complex", None)
+            else:
+                planner._dp_sync_complex = orig_complex
             delattr(planner, "_orig_shm_dp_sync_methods")
         for attr in (
             "_shm_node_io",

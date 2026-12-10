@@ -251,7 +251,7 @@ class StartArgs:
     disable_shm_warning: bool = field(default=False)
     dp_balancer: str = field(
         default="bs_balancer",
-        metadata={"choices": ["round_robin", "bs_balancer", "cache_aware", "dualpath", "tiered_cache_aware"]},
+        metadata={"choices": ["round_robin", "bs_balancer", "cache_aware", "dualpath", "least_reqs", "tiered_cache_aware"]},
     )
     enable_fused_shared_experts: bool = field(default=False)
     enable_mps: bool = field(default=False)

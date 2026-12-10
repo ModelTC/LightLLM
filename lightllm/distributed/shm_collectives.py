@@ -45,7 +45,36 @@ _CACHE_LINE_BYTES = 64
 _NUM_BANKS = 2
 _HEADER_BYTES = _CACHE_LINE_BYTES
 _SUPPORTED_OPS = ("sum", "max", "min", "band", "bor")
+_SUPPORTED_FLOAT_OPS = ("sum", "max", "min")
 LIGHTLLM_SHM_NODE_COLLECTIVES_ENV = "LIGHTLLM_SHM_NODE_COLLECTIVES"
+LIGHTLLM_MULTINODE_DP_SYNC_BACKEND_ENV = "LIGHTLLM_MULTINODE_DP_SYNC_BACKEND"
+
+
+def get_multinode_dp_sync_backend() -> str:
+    """Return the configured inter-node leader transport for hierarchical multi-node dp_sync.
+
+    Returns one of ``"nccl"``, ``"gloo"``, or ``"disable"``.
+    Defaults to ``"nccl"`` when CUDA is available (400GbE RoCEv2 / IB RDMA on a dedicated
+    high-priority CUDA stream), otherwise ``"gloo"``.
+    """
+    raw = os.getenv(LIGHTLLM_MULTINODE_DP_SYNC_BACKEND_ENV)
+    if raw is None or raw.strip() == "":
+        try:
+            import torch
+
+            return "nccl" if torch.cuda.is_available() else "gloo"
+        except Exception:
+            return "gloo"
+    val = raw.strip().lower()
+    if val in ("nccl", "rdma"):
+        return "nccl"
+    if val == "gloo":
+        return "gloo"
+    if val in ("disable", "disabled", "off", "0", "false", "none"):
+        return "disable"
+    raise ValueError(
+        f"{LIGHTLLM_MULTINODE_DP_SYNC_BACKEND_ENV} must be one of 'nccl', 'gloo', or 'disable', got {raw!r}"
+    )
 
 
 def _is_x86_64_supported() -> bool:
@@ -476,6 +505,61 @@ class ShmNodeCollective:
         self._epoch = next_epoch
         return result
 
+    def all_reduce_float64(
+        self,
+        values: Union[np.ndarray, Sequence[float]],
+        op: str = "sum",
+        out: Optional[np.ndarray] = None,
+        timeout_sec: Optional[float] = None,
+    ) -> np.ndarray:
+        """All-reduce a 1D float64 vector across all local ranks (sum, max, or min)."""
+        self._ensure_open()
+        if op not in _SUPPORTED_FLOAT_OPS:
+            raise ValueError(f"Unsupported float64 op {op!r}; expected one of {_SUPPORTED_FLOAT_OPS}")
+        arr = np.ascontiguousarray(values, dtype=np.float64)
+        if arr.ndim != 1:
+            raise ValueError(f"values must be 1D, got shape {arr.shape}")
+        n = arr.shape[0]
+        if n > self.max_elems:
+            raise ValueError(f"len(values)={n} exceeds max_elems={self.max_elems}")
+
+        if out is None:
+            result = np.empty(n, dtype=np.float64)
+        else:
+            if out.shape != (n,) or out.dtype != np.float64 or not out.flags.writeable:
+                raise ValueError(
+                    f"out must be a writeable float64 array of shape ({n},), "
+                    f"got {out.shape}/{out.dtype}/writeable={out.flags.writeable}"
+                )
+            result = out
+
+        if self.world_size == 1:
+            self._epoch += 1
+            if n > 0:
+                np.copyto(result, arr)
+            return result
+
+        next_epoch = self._epoch + 1
+        bank = self._bank_arrays[next_epoch & 1]
+        if n > 0:
+            bank[self.rank][:n] = arr.view(np.int64)
+        self._publish_and_wait(next_epoch, timeout_sec)
+
+        if n > 0:
+            np.copyto(result, bank[0][:n].view(np.float64))
+            if op == "sum":
+                for r in range(1, self.world_size):
+                    np.add(result, bank[r][:n].view(np.float64), out=result)
+            elif op == "max":
+                for r in range(1, self.world_size):
+                    np.maximum(result, bank[r][:n].view(np.float64), out=result)
+            elif op == "min":
+                for r in range(1, self.world_size):
+                    np.minimum(result, bank[r][:n].view(np.float64), out=result)
+
+        self._epoch = next_epoch
+        return result
+
     def all_gather_int64(
         self,
         values: Union[np.ndarray, Sequence[int]],
@@ -681,12 +765,14 @@ def create_service_shm_collective(
     generation: Optional[str] = None,
     shm_dir: Optional[str] = None,
     require_dp: bool = True,
+    allow_multinode_local: bool = False,
 ) -> Optional[ShmNodeCollective]:
-    """Create a service-scoped single-node SHM collective, or return None to fall back to Gloo.
+    """Create a service-scoped node-local SHM collective, or return None to fall back to Gloo.
 
-    Active ONLY when:
+    Active when:
     - ``LIGHTLLM_SHM_NODE_COLLECTIVES`` is enabled (default ON on x86_64)
-    - ``nnodes == 1`` and ``world_size > 1`` (and ``dp_size_in_node > 1`` when ``require_dp=True``)
+    - ``nnodes == 1`` (or ``allow_multinode_local=True`` for node-local collectives on multi-node)
+      and ``world_size > 1`` (and ``dp_size_in_node > 1`` when ``require_dp=True``)
     - ``LIGHTLLM_UNIQUE_SERVICE_NAME_ID`` (or explicit ``service_name``) is set
 
     Backing files are named ``{service_name}_lightllm_shm_coll_{name}[_{generation}]`` so
@@ -695,7 +781,9 @@ def create_service_shm_collective(
     """
     if not is_shm_node_collectives_enabled():
         return None
-    if int(nnodes) != 1 or int(world_size) <= 1 or (require_dp and int(dp_size_in_node) <= 1):
+    if (not allow_multinode_local and int(nnodes) != 1) or int(world_size) <= 1 or (
+        require_dp and int(dp_size_in_node) <= 1
+    ):
         return None
     resolved_service_name = (
         service_name if service_name is not None else os.getenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID")
@@ -715,3 +803,502 @@ def create_service_shm_collective(
         service_name=resolved_service_name,
         generation=generation,
     )
+
+
+class HierarchicalDpCollective:
+    """Hierarchical multi-node DP control-plane collective: intra-node SHM + inter-node leader NCCL/Gloo.
+
+    Replaces O(N_nodes * L_local) global TCP/Gloo control-plane collectives on multi-node EP16/EP32
+    deployments with a 3-stage hierarchical tree:
+      1. Intra-node lock-free ``/dev/shm`` reduce/gather across ``node_world_size`` local ranks (~5-15us).
+      2. Inter-node leader-only collective across ``nnodes`` node-0 ranks (2 leaders for EP16,
+         4 for EP32) via either a dedicated high-priority NCCL/RDMA stream (~15-60us) or a tiny
+         leader-only Gloo group (~150us, zero GPU interaction).
+      3. Intra-node lock-free ``/dev/shm`` broadcast from local rank 0 to all local ranks (~5-15us).
+
+    Implements the same duck-typed interface as ``ShmNodeCollective`` so ``DPChunkedPrefillBackend``,
+    ``DSparkPlanner``, ``YocoPhaseBatcher``, and ``PrefillTimeLog`` work seamlessly without branching.
+    """
+
+    def __init__(
+        self,
+        local_shm: ShmNodeCollective,
+        *,
+        nnodes: int,
+        node_rank: int,
+        inter_node_group: Any,
+        inter_node_backend: str = "nccl",
+        nccl_stream: Any = None,
+        leader_ranks: Optional[Sequence[int]] = None,
+        device: Optional[Any] = None,
+    ) -> None:
+        if int(nnodes) < 2:
+            raise ValueError(f"HierarchicalDpCollective requires nnodes >= 2, got {nnodes}")
+        if not (0 <= int(node_rank) < int(nnodes)):
+            raise ValueError(f"node_rank must be in [0, {nnodes}), got {node_rank}")
+        backend = str(inter_node_backend).strip().lower()
+        if backend not in ("nccl", "gloo"):
+            raise ValueError(f"inter_node_backend must be 'nccl' or 'gloo', got {inter_node_backend!r}")
+
+        self._local_shm = local_shm
+        self.name = local_shm.name
+        self.nnodes = int(nnodes)
+        self.node_rank = int(node_rank)
+        self.rank_in_node = int(local_shm.rank)
+        self.node_world_size = int(local_shm.world_size)
+        self.rank = self.node_rank * self.node_world_size + self.rank_in_node
+        self.world_size = self.nnodes * self.node_world_size
+        self.max_elems = int(local_shm.max_elems)
+        self._is_creator = bool(local_shm._is_creator)
+        self.is_node_leader = self.rank_in_node == 0
+        self.inter_node_backend = backend
+        self._inter_group = inter_node_group if self.is_node_leader else None
+        self._leader_ranks = (
+            [int(r) for r in leader_ranks]
+            if leader_ranks is not None
+            else [i * self.node_world_size for i in range(self.nnodes)]
+        )
+        if len(self._leader_ranks) != self.nnodes:
+            raise ValueError(f"leader_ranks length {len(self._leader_ranks)} != nnodes {self.nnodes}")
+        if self.is_node_leader and self._inter_group is None:
+            raise ValueError("Node leader rank (rank_in_node=0) requires a valid inter_node_group")
+
+        self._closed = False
+        self._nccl_stream = None
+        self._pin_i64 = None
+        self._gpu_i64 = None
+        self._gpu_i64_gather = None
+        self._pin_i64_gather = None
+        self._pin_f64 = None
+        self._gpu_f64 = None
+        self._cpu_i64 = None
+        self._cpu_f64 = None
+        self._local_i64_scratch = np.empty(self.max_elems, dtype=np.int64)
+        self._local_f64_scratch = np.empty(self.max_elems, dtype=np.float64)
+
+        if self.is_node_leader:
+            import torch
+
+            cap = self.max_elems
+            if self.inter_node_backend == "nccl":
+                resolved_device = (
+                    torch.device(device)
+                    if device is not None
+                    else torch.device(f"cuda:{torch.cuda.current_device()}")
+                )
+                self._nccl_stream = (
+                    nccl_stream if nccl_stream is not None else torch.cuda.Stream(device=resolved_device, priority=-1)
+                )
+                use_pin = resolved_device.type == "cuda"
+                self._pin_i64 = torch.empty(cap, dtype=torch.int64, device="cpu", pin_memory=use_pin)
+                self._gpu_i64 = torch.empty(cap, dtype=torch.int64, device=resolved_device)
+                self._pin_i64_gather = torch.empty(cap, dtype=torch.int64, device="cpu", pin_memory=use_pin)
+                self._gpu_i64_gather = torch.empty(cap, dtype=torch.int64, device=resolved_device)
+                self._pin_f64 = torch.empty(cap, dtype=torch.float64, device="cpu", pin_memory=use_pin)
+                self._gpu_f64 = torch.empty(cap, dtype=torch.float64, device=resolved_device)
+            else:
+                self._cpu_i64 = torch.empty(cap, dtype=torch.int64, device="cpu")
+                self._cpu_f64 = torch.empty(cap, dtype=torch.float64, device="cpu")
+
+    @property
+    def epoch(self) -> int:
+        return self._local_shm.epoch
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError(f"HierarchicalDpCollective {self.name!r} is already closed")
+        self._local_shm._ensure_open()
+
+    @staticmethod
+    def _torch_reduce_op(op: str):
+        import torch.distributed as dist
+
+        mapping = {
+            "sum": dist.ReduceOp.SUM,
+            "max": dist.ReduceOp.MAX,
+            "min": dist.ReduceOp.MIN,
+            "band": dist.ReduceOp.BAND,
+            "bor": dist.ReduceOp.BOR,
+        }
+        return mapping[op]
+
+    def _inter_all_reduce_i64(self, vec: np.ndarray, op: str) -> None:
+        """In-place inter-node all_reduce on a contiguous 1D int64 numpy array (leader only)."""
+        import torch
+        import torch.distributed as dist
+
+        n = vec.shape[0]
+        if n == 0:
+            return
+        if self.inter_node_backend == "nccl":
+            stream = self._nccl_stream
+            if op in ("band", "bor"):
+                # NCCL does not natively implement bitwise ReduceOp; gather across nnodes leaders
+                # (2 or 4 ranks) and reduce locally in numpy.
+                total = self.nnodes * n
+                pin_in = self._pin_i64[:n]
+                np.copyto(pin_in.numpy(), vec)
+                gpu_in = self._gpu_i64[:n]
+                gpu_out = self._gpu_i64_gather[:total]
+                pin_out = self._pin_i64_gather[:total]
+                with torch.cuda.stream(stream):
+                    gpu_in.copy_(pin_in, non_blocking=True)
+                    dist.all_gather_into_tensor(gpu_out, gpu_in, group=self._inter_group)
+                    pin_out.copy_(gpu_out, non_blocking=True)
+                stream.synchronize()
+                mat = pin_out.numpy().reshape(self.nnodes, n)
+                if op == "band":
+                    np.bitwise_and.reduce(mat, axis=0, out=vec)
+                else:
+                    np.bitwise_or.reduce(mat, axis=0, out=vec)
+                return
+
+            pin_buf = self._pin_i64[:n]
+            np.copyto(pin_buf.numpy(), vec)
+            gpu_buf = self._gpu_i64[:n]
+            reduce_op = self._torch_reduce_op(op)
+            with torch.cuda.stream(stream):
+                gpu_buf.copy_(pin_buf, non_blocking=True)
+                dist.all_reduce(gpu_buf, op=reduce_op, group=self._inter_group)
+                pin_buf.copy_(gpu_buf, non_blocking=True)
+            stream.synchronize()
+            np.copyto(vec, pin_buf.numpy())
+            return
+
+        cpu_buf = self._cpu_i64[:n]
+        np.copyto(cpu_buf.numpy(), vec)
+        dist.all_reduce(cpu_buf, op=self._torch_reduce_op(op), group=self._inter_group)
+        np.copyto(vec, cpu_buf.numpy())
+
+    def _inter_all_reduce_f64(self, vec: np.ndarray, op: str) -> None:
+        """In-place inter-node all_reduce on a contiguous 1D float64 numpy array (leader only)."""
+        import torch
+        import torch.distributed as dist
+
+        n = vec.shape[0]
+        if n == 0:
+            return
+        reduce_op = self._torch_reduce_op(op)
+        if self.inter_node_backend == "nccl":
+            stream = self._nccl_stream
+            pin_buf = self._pin_f64[:n]
+            np.copyto(pin_buf.numpy(), vec)
+            gpu_buf = self._gpu_f64[:n]
+            with torch.cuda.stream(stream):
+                gpu_buf.copy_(pin_buf, non_blocking=True)
+                dist.all_reduce(gpu_buf, op=reduce_op, group=self._inter_group)
+                pin_buf.copy_(gpu_buf, non_blocking=True)
+            stream.synchronize()
+            np.copyto(vec, pin_buf.numpy())
+            return
+
+        cpu_buf = self._cpu_f64[:n]
+        np.copyto(cpu_buf.numpy(), vec)
+        dist.all_reduce(cpu_buf, op=reduce_op, group=self._inter_group)
+        np.copyto(vec, cpu_buf.numpy())
+
+    def _inter_all_gather_i64(self, local_flat: np.ndarray, out_flat: np.ndarray) -> None:
+        """Gather ``local_flat`` (length M) across ``nnodes`` leaders into ``out_flat`` (length nnodes * M)."""
+        import torch
+        import torch.distributed as dist
+
+        m = local_flat.shape[0]
+        if m == 0:
+            return
+        total = self.nnodes * m
+        if self.inter_node_backend == "nccl":
+            stream = self._nccl_stream
+            pin_in = self._pin_i64[:m]
+            np.copyto(pin_in.numpy(), local_flat)
+            gpu_in = self._gpu_i64[:m]
+            gpu_out = self._gpu_i64_gather[:total]
+            pin_out = self._pin_i64_gather[:total]
+            with torch.cuda.stream(stream):
+                gpu_in.copy_(pin_in, non_blocking=True)
+                dist.all_gather_into_tensor(gpu_out, gpu_in, group=self._inter_group)
+                pin_out.copy_(gpu_out, non_blocking=True)
+            stream.synchronize()
+            np.copyto(out_flat, pin_out.numpy())
+            return
+
+        send_t = torch.from_numpy(np.ascontiguousarray(local_flat, dtype=np.int64))
+        gathered = [torch.empty(m, dtype=torch.int64, device="cpu") for _ in range(self.nnodes)]
+        dist.all_gather(gathered, send_t, group=self._inter_group)
+        for idx, tensor in enumerate(gathered):
+            out_flat[idx * m : (idx + 1) * m] = tensor.numpy()
+
+    def _inter_broadcast_i64(self, vec: np.ndarray, src_node: int) -> None:
+        """Broadcast 1D int64 vector across ``nnodes`` leaders from ``src_node`` (leader only)."""
+        import torch
+        import torch.distributed as dist
+
+        n = vec.shape[0]
+        if n == 0:
+            return
+        src_global_rank = self._leader_ranks[src_node]
+        if self.inter_node_backend == "nccl":
+            stream = self._nccl_stream
+            pin_buf = self._pin_i64[:n]
+            if self.node_rank == src_node:
+                np.copyto(pin_buf.numpy(), vec)
+            gpu_buf = self._gpu_i64[:n]
+            with torch.cuda.stream(stream):
+                if self.node_rank == src_node:
+                    gpu_buf.copy_(pin_buf, non_blocking=True)
+                dist.broadcast(gpu_buf, src=src_global_rank, group=self._inter_group)
+                pin_buf.copy_(gpu_buf, non_blocking=True)
+            stream.synchronize()
+            np.copyto(vec, pin_buf.numpy())
+            return
+
+        cpu_buf = self._cpu_i64[:n]
+        if self.node_rank == src_node:
+            np.copyto(cpu_buf.numpy(), vec)
+        dist.broadcast(cpu_buf, src=src_global_rank, group=self._inter_group)
+        np.copyto(vec, cpu_buf.numpy())
+
+    def barrier(self, timeout_sec: Optional[float] = None) -> None:
+        """Synchronize all ranks across all nodes."""
+        self._ensure_open()
+        self._local_shm.barrier(timeout_sec=timeout_sec)
+        if self.is_node_leader:
+            dummy = self._local_i64_scratch[:1]
+            dummy[0] = 1
+            self._inter_all_reduce_i64(dummy, op="sum")
+        self._local_shm.barrier(timeout_sec=timeout_sec)
+
+    def all_reduce_int64(
+        self,
+        values: Union[np.ndarray, Sequence[int]],
+        op: str = "sum",
+        out: Optional[np.ndarray] = None,
+        timeout_sec: Optional[float] = None,
+    ) -> np.ndarray:
+        """Hierarchical all-reduce of a 1D int64 vector across all nodes and local ranks."""
+        self._ensure_open()
+        if op not in _SUPPORTED_OPS:
+            raise ValueError(f"Unsupported op {op!r}; expected one of {_SUPPORTED_OPS}")
+        arr = np.asarray(values, dtype=np.int64)
+        if arr.ndim != 1:
+            raise ValueError(f"values must be 1D, got shape {arr.shape}")
+        n = arr.shape[0]
+        if n > self.max_elems:
+            raise ValueError(f"len(values)={n} exceeds max_elems={self.max_elems}")
+        if self.inter_node_backend == "nccl" and op in ("band", "bor") and self.nnodes * n > self.max_elems:
+            raise ValueError(
+                f"NCCL bitwise {op} requires nnodes*n ({self.nnodes * n}) <= max_elems ({self.max_elems})"
+            )
+
+        if out is None:
+            result = np.empty(n, dtype=np.int64)
+        else:
+            if out.shape != (n,) or out.dtype != np.int64 or not out.flags.writeable:
+                raise ValueError(
+                    f"out must be a writeable int64 array of shape ({n},), "
+                    f"got {out.shape}/{out.dtype}/writeable={out.flags.writeable}"
+                )
+            result = out
+
+        buf = self._local_i64_scratch[:n]
+        self._local_shm.all_reduce_int64(arr, op=op, out=buf, timeout_sec=timeout_sec)
+        if self.is_node_leader:
+            self._inter_all_reduce_i64(buf, op=op)
+        self._local_shm.broadcast_int64(buf, src=0, out=result, timeout_sec=timeout_sec)
+        return result
+
+    def all_reduce_float64(
+        self,
+        values: Union[np.ndarray, Sequence[float]],
+        op: str = "sum",
+        out: Optional[np.ndarray] = None,
+        timeout_sec: Optional[float] = None,
+    ) -> np.ndarray:
+        """Hierarchical all-reduce of a 1D float64 vector across all nodes and local ranks."""
+        self._ensure_open()
+        if op not in _SUPPORTED_FLOAT_OPS:
+            raise ValueError(f"Unsupported float64 op {op!r}; expected one of {_SUPPORTED_FLOAT_OPS}")
+        arr = np.ascontiguousarray(values, dtype=np.float64)
+        if arr.ndim != 1:
+            raise ValueError(f"values must be 1D, got shape {arr.shape}")
+        n = arr.shape[0]
+        if n > self.max_elems:
+            raise ValueError(f"len(values)={n} exceeds max_elems={self.max_elems}")
+
+        if out is None:
+            result = np.empty(n, dtype=np.float64)
+        else:
+            if out.shape != (n,) or out.dtype != np.float64 or not out.flags.writeable:
+                raise ValueError(
+                    f"out must be a writeable float64 array of shape ({n},), "
+                    f"got {out.shape}/{out.dtype}/writeable={out.flags.writeable}"
+                )
+            result = out
+
+        buf = self._local_f64_scratch[:n]
+        self._local_shm.all_reduce_float64(arr, op=op, out=buf, timeout_sec=timeout_sec)
+        if self.is_node_leader:
+            self._inter_all_reduce_f64(buf, op=op)
+        bcast_out = self._local_i64_scratch[:n]
+        self._local_shm.broadcast_int64(buf.view(np.int64), src=0, out=bcast_out, timeout_sec=timeout_sec)
+        if n > 0:
+            np.copyto(result, bcast_out.view(np.float64))
+        return result
+
+    def all_gather_int64(
+        self,
+        values: Union[np.ndarray, Sequence[int]],
+        out: Optional[np.ndarray] = None,
+        timeout_sec: Optional[float] = None,
+    ) -> np.ndarray:
+        """Hierarchical all-gather of a 1D int64 vector of length n into shape (global_world_size, n)."""
+        self._ensure_open()
+        arr = np.asarray(values, dtype=np.int64)
+        if arr.ndim != 1:
+            raise ValueError(f"values must be 1D, got shape {arr.shape}")
+        n = arr.shape[0]
+        total_elems = self.world_size * n
+        if total_elems > self.max_elems:
+            raise ValueError(
+                f"global_world_size*len(values)={total_elems} exceeds max_elems={self.max_elems}"
+            )
+
+        if out is None:
+            result = np.empty((self.world_size, n), dtype=np.int64)
+        else:
+            if out.shape != (self.world_size, n) or out.dtype != np.int64 or not out.flags.writeable:
+                raise ValueError(
+                    f"out must be a writeable int64 array of shape ({self.world_size}, {n}), "
+                    f"got {out.shape}/{out.dtype}/writeable={out.flags.writeable}"
+                )
+            result = out
+
+        local_mat = self._local_shm.all_gather_int64(arr, timeout_sec=timeout_sec)
+        global_flat = self._local_i64_scratch[:total_elems]
+        if self.is_node_leader and total_elems > 0:
+            self._inter_all_gather_i64(local_mat.reshape(-1), global_flat)
+        self._local_shm.broadcast_int64(global_flat, src=0, out=global_flat, timeout_sec=timeout_sec)
+        if total_elems > 0:
+            np.copyto(result, global_flat.reshape(self.world_size, n))
+        return result
+
+    def broadcast_int64(
+        self,
+        values: Union[np.ndarray, Sequence[int]],
+        src: int = 0,
+        out: Optional[np.ndarray] = None,
+        timeout_sec: Optional[float] = None,
+    ) -> np.ndarray:
+        """Hierarchical broadcast of a 1D int64 vector from global rank ``src`` to all ranks."""
+        self._ensure_open()
+        if not (0 <= src < self.world_size):
+            raise ValueError(f"src must be in [0, {self.world_size}), got {src}")
+        arr = np.asarray(values, dtype=np.int64)
+        if arr.ndim != 1:
+            raise ValueError(f"values must be 1D, got shape {arr.shape}")
+        n = arr.shape[0]
+        if n > self.max_elems:
+            raise ValueError(f"len(values)={n} exceeds max_elems={self.max_elems}")
+
+        if out is None:
+            result = np.empty(n, dtype=np.int64)
+        else:
+            if out.shape != (n,) or out.dtype != np.int64 or not out.flags.writeable:
+                raise ValueError(
+                    f"out must be a writeable int64 array of shape ({n},), "
+                    f"got {out.shape}/{out.dtype}/writeable={out.flags.writeable}"
+                )
+            result = out
+
+        src_node = int(src) // self.node_world_size
+        src_local = int(src) % self.node_world_size
+        buf = self._local_i64_scratch[:n]
+        if src_local != 0:
+            # Stage source payload onto src_node's leader while keeping local SHM epochs symmetric.
+            local_src = src_local if self.node_rank == src_node else 0
+            self._local_shm.broadcast_int64(arr, src=local_src, out=buf, timeout_sec=timeout_sec)
+        elif self.node_rank == src_node and self.is_node_leader and n > 0:
+            np.copyto(buf, arr)
+
+        if self.is_node_leader:
+            self._inter_broadcast_i64(buf, src_node=src_node)
+        self._local_shm.broadcast_int64(buf, src=0, out=result, timeout_sec=timeout_sec)
+        return result
+
+    def all_reduce_tensor(self, tensor, op: str = "sum", timeout_sec: Optional[float] = None):
+        """In-place all_reduce for a small 1D CPU int32/int64/float64 torch.Tensor."""
+        import torch
+
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
+            raise ValueError("all_reduce_tensor expects a CPU torch.Tensor")
+        flat = tensor.view(-1)
+        if tensor.dtype == torch.float64:
+            if flat.is_contiguous():
+                np_view = flat.numpy()
+                self.all_reduce_float64(np_view, op=op, out=np_view, timeout_sec=timeout_sec)
+            else:
+                res = self.all_reduce_float64(flat.numpy(), op=op, timeout_sec=timeout_sec)
+                flat.copy_(torch.from_numpy(res))
+            return tensor
+        if tensor.dtype not in (torch.int64, torch.int32):
+            raise ValueError(f"Unsupported tensor dtype {tensor.dtype}; expected int32, int64, or float64")
+        if tensor.dtype == torch.int64 and flat.is_contiguous():
+            np_view = flat.numpy()
+            self.all_reduce_int64(np_view, op=op, out=np_view, timeout_sec=timeout_sec)
+        else:
+            res = self.all_reduce_int64(flat.to(torch.int64).numpy(), op=op, timeout_sec=timeout_sec)
+            flat.copy_(torch.from_numpy(res).to(dtype=tensor.dtype))
+        return tensor
+
+    def broadcast_tensor(self, tensor, src: int = 0, timeout_sec: Optional[float] = None):
+        """In-place broadcast for a small 1D CPU int32/int64 torch.Tensor."""
+        import torch
+
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
+            raise ValueError("broadcast_tensor expects a CPU torch.Tensor")
+        if tensor.dtype not in (torch.int64, torch.int32):
+            raise ValueError(f"Unsupported tensor dtype {tensor.dtype}; expected int32 or int64")
+        flat = tensor.view(-1)
+        if tensor.dtype == torch.int64 and flat.is_contiguous():
+            np_view = flat.numpy()
+            self.broadcast_int64(np_view, src=src, out=np_view, timeout_sec=timeout_sec)
+        else:
+            res = self.broadcast_int64(flat.to(torch.int64).numpy(), src=src, timeout_sec=timeout_sec)
+            flat.copy_(torch.from_numpy(res).to(dtype=tensor.dtype))
+        return tensor
+
+    def all_gather_tensor(self, tensor_list: Sequence, tensor, timeout_sec: Optional[float] = None):
+        """In-place all_gather for small CPU int32/int64 torch.Tensors."""
+        import torch
+
+        if len(tensor_list) != self.world_size:
+            raise ValueError(f"len(tensor_list)={len(tensor_list)} != world_size={self.world_size}")
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
+            raise ValueError("all_gather_tensor expects a CPU torch.Tensor")
+        if tensor.dtype not in (torch.int64, torch.int32):
+            raise ValueError(f"Unsupported tensor dtype {tensor.dtype}; expected int32 or int64")
+        flat = tensor.view(-1)
+        gathered = self.all_gather_int64(flat.to(torch.int64).numpy(), timeout_sec=timeout_sec)
+        for r, dst_tensor in enumerate(tensor_list):
+            dst_tensor.view(-1).copy_(torch.from_numpy(gathered[r]).to(dtype=dst_tensor.dtype))
+        return tensor_list
+
+    def close(self, unlink: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._pin_i64 = None
+        self._gpu_i64 = None
+        self._gpu_i64_gather = None
+        self._pin_i64_gather = None
+        self._pin_f64 = None
+        self._gpu_f64 = None
+        self._cpu_i64 = None
+        self._cpu_f64 = None
+        self._nccl_stream = None
+        self._local_shm.close(unlink=unlink)
+
+    def __enter__(self) -> "HierarchicalDpCollective":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close(unlink=self._is_creator)
