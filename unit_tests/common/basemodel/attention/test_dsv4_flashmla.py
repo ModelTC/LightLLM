@@ -133,7 +133,7 @@ def _case(heads, ratio):
         extra_lengths=lengths.clone() if ratio else None,
     )
     # The attention call receives raw cache tensors while the backend uses registered layouts.
-    state_info = SimpleNamespace()
+    state_info = SimpleNamespace(microbatch_index=0)
     return backend, state_info, q, (pool, extra), decoded, extra_decoded, params
 
 

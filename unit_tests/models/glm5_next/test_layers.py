@@ -1,7 +1,9 @@
 import weakref
 import dataclasses
 import json
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -95,7 +97,16 @@ def test_kda_projections_need_no_sparse_attention_config(config):
     weight = Glm5NextTransformerLayerWeight(0, torch.bfloat16, config, Quantcfg(config))
     projections = {
         name: random_weight(size, 128)
-        for name, size in {"q": 512, "k": 512, "v": 512, "b": 4, "f_a": 128, "g_a": 128, "f_b": 512, "g_b": 512}.items()
+        for name, size in {
+            "q": 512,
+            "k": 512,
+            "v": 512,
+            "b": 4,
+            "f_a": 128,
+            "g_a": 128,
+            "f_b": 512,
+            "g_b": 512,
+        }.items()
     }
     weight.load_hf_weights(
         {f"model.language_model.layers.0.self_attn.{name}_proj.weight": value for name, value in projections.items()}
@@ -152,6 +163,74 @@ def test_mla_loading_preserves_replicated_qkv_and_sharded_bmm(config, monkeypatc
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("prefix", [0, 183])
+def test_nvfp4_dense_prefill_projects_per_head_kv_and_writes_cache(config, prefix):
+    from lightllm.common.basemodel.attention.nsa.nvfp4_glm5_next import NVFP4Glm5NextSparsePrefillState
+    from lightllm.common.basemodel.triton_kernel.kv_copy.nvfp4_mla import quantize_nvfp4_mla
+    from unit_tests.common.att_resources.test_nvfp4_mla import dequantize
+
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("GLM prefill kernels require Hopper")
+    torch.manual_seed(7204)
+    layer = Glm5NextTransformerLayerInfer(3, config)
+    heads, dim, latent_dim = 4, 256, 512
+    lengths = [51, 256]
+    rows = sum(lengths)
+    q = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
+    latent = torch.randn(rows, 1024, device="cuda", dtype=q.dtype)[:, -latent_dim:].unsqueeze(1)
+    wk = torch.randn(heads, dim, latent_dim, device="cuda", dtype=q.dtype) * latent_dim ** -0.5
+    wv = torch.randn(heads, latent_dim, dim, device="cuda", dtype=q.dtype) * latent_dim ** -0.5
+    weights = SimpleNamespace(
+        k_b_proj_=SimpleNamespace(weight=wk),
+        v_b_proj_=SimpleNamespace(bmm=lambda x, out: torch.bmm(x, wv, out=out)),
+        o_weight_=SimpleNamespace(mm=lambda x: x),
+    )
+    bounds = torch.tensor([0, lengths[0], rows], device="cuda", dtype=torch.int32)
+    kv_lengths = [lengths[0] + prefix, lengths[1]]
+    expected_latent = latent
+    packed = ragged = None
+    if prefix:
+        history = torch.randn(prefix, 1, latent_dim, device="cuda", dtype=q.dtype)
+        slots = torch.randperm(prefix, device="cuda", dtype=torch.int32)
+        packed = torch.empty((prefix, 1, 288), dtype=torch.uint8, device="cuda")
+        quantize_nvfp4_mla(history, slots, packed)
+        ragged = torch.cat([slots, ~torch.arange(rows, dtype=torch.int32, device="cuda")])
+        expected_latent = torch.cat([dequantize(packed)[slots.long()], latent])
+    att_state = SimpleNamespace(
+        project_dense_kv=True,
+        ragged_mem_index=ragged,
+        backend=SimpleNamespace(_prefill_workspaces=[{"gathered_kv": torch.empty_like(expected_latent)}]),
+        infer_state=SimpleNamespace(microbatch_index=0),
+    )
+    att_state.prefill_values = partial(NVFP4Glm5NextSparsePrefillState.prefill_values, att_state)
+    state = SimpleNamespace(
+        need_dp_prefill_balance=False,
+        prefill_att_state=att_state,
+        b1_cu_q_seq_len=bounds,
+        b1_cu_kv_seq_len=torch.tensor([0, kv_lengths[0], rows + prefix], device="cuda", dtype=torch.int32),
+        max_q_seq_len=max(lengths),
+        max_kv_seq_len=max(kv_lengths),
+        get_topk_indices_params={"hidden_states": q},
+    )
+    layer.tp_q_head_num_, layer.v_head_dim, layer.softmax_scale = heads, dim, dim ** -0.5
+    layer._get_qkv = Mock(return_value=(q, latent))
+    layer._post_cache_kv = Mock()
+    layer.indexer.write_k_pools = Mock(return_value=SimpleNamespace(kv=packed))
+    layer._tpsp_reduce = lambda input, infer_state: input
+    output = layer.context_attention_forward(q, state, weights).view(rows, heads, dim)
+    layer._post_cache_kv.assert_called_once_with(latent, state, weights)
+    layer.indexer.write_k_pools.assert_called_once_with(q, state, state.prefill_att_state, weights)
+    assert not hasattr(state, "get_topk_indices_params")
+    for queries, keys, actual in zip(q.split(lengths), expected_latent.split(kv_lengths), output.split(lengths)):
+        # Independent absorbed MLA reference with FP32 logits and value reduction.
+        projected_q = torch.bmm(queries.float().transpose(0, 1), wk.float())
+        scores = projected_q @ keys[:, 0].float().T * layer.softmax_scale
+        mask = torch.ones_like(scores[0], dtype=torch.bool).triu(1 + keys.size(0) - queries.size(0))
+        prob = scores.masked_fill(mask, -torch.inf).softmax(-1)
+        expected = torch.bmm(prob @ keys[:, 0].float(), wv.float()).transpose(0, 1)
+        torch.testing.assert_close(actual.float(), expected, atol=0.025, rtol=0.025)
+
+
 def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
     if torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("GLM sparse attention kernels require Hopper")
@@ -195,6 +274,39 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
     decode = layer._token_attention_kernel(q, state, weight)
     for output in (prefill, decode):
         torch.testing.assert_close(output.float(), expected, atol=1e-3, rtol=0.015)
+
+
+@pytest.mark.parametrize(
+    "source_dtype,enable_rl,expected_dtype",
+    [
+        (torch.bfloat16, False, torch.bfloat16),
+        (torch.float32, False, torch.float32),
+        (torch.bfloat16, True, torch.float32),
+    ],
+)
+def test_router_preserves_checkpoint_precision(config, monkeypatch, source_dtype, enable_rl, expected_dtype):
+    if torch.version.cuda is None or not torch.cuda.is_bf16_supported(including_emulation=False):
+        pytest.skip("native CUDA BF16 required")
+    args = StartArgs(enable_rl=enable_rl)
+    monkeypatch.setenv("LIGHTLLM_START_ARGS", json.dumps(dataclasses.asdict(args)))
+    get_env_start_args.cache_clear()
+    layer = Glm5NextTransformerLayerInfer(3, config)
+    weight = Glm5NextTransformerLayerWeight(3, torch.bfloat16, config, Quantcfg(config))
+    reference = torch.randn((config["n_routed_experts"], config["hidden_size"]), device="cuda", dtype=source_dtype)
+    weight.load_hf_weights({"model.language_model.layers.3.mlp.gate.weight": reference})
+    assert weight.moe_gate.data_type_ == expected_dtype
+    x = torch.randn(37, config["hidden_size"], dtype=torch.bfloat16, device="cuda")
+    observed = []
+
+    def capture(**kwargs):
+        logits = kwargs["router_logits"]
+        observed.append(logits)
+        return logits.clone(), logits.argmax(-1)
+
+    monkeypatch.setattr("lightllm.models.glm5_next.layer_infer.transformer_layer_infer.select_experts", capture)
+    layer._select_experts(x, weight)
+    assert observed[0].dtype == torch.float32
+    torch.testing.assert_close(observed[0], x.float() @ reference.float().T, rtol=2e-5, atol=2e-5)
 
 
 @pytest.mark.parametrize("mode", ["dense", "moe", "fused_moe"])
@@ -416,7 +528,10 @@ def test_native_drafts_share_weights_and_prepare_their_own_state(config):
     main = object.__new__(Glm5NextTpPartModel)
     main.config = dict(config, mhc=True)
     main.tp_world_size_ = 1
-    main.args, main.load_way = StartArgs(data_type="bfloat16", mtp_mode="vanilla_with_att", mtp_step=2), "HF"
+    main.args, main.load_way = (
+        StartArgs(data_type="bfloat16", page_size=4, mtp_mode="vanilla_with_att", mtp_step=2),
+        "HF",
+    )
     main._verify_params()
     main._init_some_value()
     main.layers_infer = [SimpleNamespace(layer_num_=i) for i in range(config["num_hidden_layers"])]
@@ -462,12 +577,12 @@ def test_native_drafts_share_weights_and_prepare_their_own_state(config):
         draft.prepare_attention_states()
         assert draft.att_state_manager is main.att_state_manager
         draft._init_att_backend1()
-        state = getattr(draft.att_state_manager, f"draft{step}_mla_packed_bf16_state")
-        assert state is not main.att_state_manager.main_mla_packed_bf16_state
+        state = getattr(draft.att_state_manager, f"draft{step}_mla_pooled4_bf16_state")
+        assert state is not main.att_state_manager.main_mla_pooled4_bf16_state
         assert not hasattr(draft, "full_att_state")
         assert state.storage is None
         assert state.config.logical_layer_groups == ((4 + step,),)
-        assert state.state_name == f"draft{step}_mla_packed_bf16_state"
+        assert state.state_name == f"draft{step}_mla_pooled4_bf16_state"
         assert draft.prefill_att_backend1 is None and draft.decode_att_backend1 is None
         assert getattr(draft.att_state_manager, f"draft{step}_compressor_indexer_w4_s4_bf16_state").buffer.is_cuda
 

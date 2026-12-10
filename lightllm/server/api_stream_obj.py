@@ -19,6 +19,8 @@ original behavior for clients and proxies that require response status and
 headers immediately.
 """
 
+import asyncio
+
 from fastapi.responses import StreamingResponse
 from starlette.types import Send
 
@@ -77,4 +79,8 @@ class CustomStreamingResponse(StreamingResponse):
         async for chunk in self.body_iterator:
             await send_chunk(chunk)
 
+        # A transport without backpressure can buffer the entire final batch
+        # until the loop runs again. Flush it before synchronous access logging
+        # and connection cleanup, after the generator has finished accounting.
+        await asyncio.sleep(0)
         await send({"type": "http.response.body", "body": b"", "more_body": False})

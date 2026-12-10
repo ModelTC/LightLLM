@@ -532,6 +532,9 @@ class HttpServerManager(HttpRlManagerHelper, object):
             # 计算输入 token 使用量统计
             image_tokens, audio_tokens = self._count_multimodal_tokens(multimodal_params)
             text_tokens = len(prompt_ids) - (image_tokens + audio_tokens)
+            # Req.init has copied the prompt to shared memory. Avoid retaining
+            # a second, potentially very large list until the last SSE event.
+            del prompt_ids
             input_usage = {
                 "input_text_tokens": text_tokens,
                 "input_audio_tokens": audio_tokens,
@@ -847,6 +850,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
         sub_req_id_to_mtp_verify_step_num: Dict[int, int] = {}
         first_token_cost_ms = sys.float_info.max
         prompt_tokens = len(prompt_ids)
+        del prompt_ids
         is_first_token = True
 
         while True:

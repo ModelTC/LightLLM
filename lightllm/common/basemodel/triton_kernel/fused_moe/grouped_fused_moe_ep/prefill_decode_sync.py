@@ -19,6 +19,7 @@ from lightllm.utils.envs_utils import (
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
 
 from .common import check_ep_expert_dtype, get_ep_num_sms
+from .decode_fp8 import DECODE_BLOCK_M, use_compact_decode
 from .deepgemm import (
     chunked_expanded_moe_forward,
     decode_masked_group_gemm,
@@ -213,16 +214,19 @@ def fused_experts_impl(
     qinput_tensor, input_scale = per_token_group_quant_fp8(
         hidden_states, block_size_k, dtype=w1.dtype, use_ue8m0_scales=get_env_use_ue8m0_scales()
     )
-    # 同一 token 命中目标 rank 上的多个 expert 时，hidden vector 只跨卡
-    # 发送一次；接收端再将其展开成 expert 连续布局。这里的对齐值必须与
-    # DeepGEMM contiguous grouped GEMM 的 M 对齐要求完全一致。
+    max_tokens = get_deepep_num_max_dispatch_tokens_per_rank_decode()
+    compact_decode = use_full_sms and use_compact_decode(
+        hidden_states, w1, w1_scale, w2, w2_scale, max_tokens * buffer.num_ranks * topk_idx.shape[1]
+    )
+    # Dispatch and both GEMMs share the same alignment. The compact kernel
+    # masks partial tiles, so the dispatch need not initialize padding rows.
     recv_x, _, recv_topk_weights, ep_handle, _ = buffer.dispatch(
         (qinput_tensor, input_scale),
         topk_idx=topk_idx,
         topk_weights=topk_weights,
         num_experts=num_experts,
-        num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_decode(),
-        expert_alignment=get_mk_alignment_for_contiguous_layout(),
+        num_max_tokens_per_rank=max_tokens,
+        expert_alignment=DECODE_BLOCK_M if compact_decode else get_mk_alignment_for_contiguous_layout(),
         # 串行 decode 会在 dispatch 内部等待通信完成，因此输出 tensor
         # 直接归属计算流，并使用非 overlap SM 配额缩短通信时间。
         num_sms=get_ep_num_sms(overlap_with_compute=False),
@@ -231,13 +235,13 @@ def fused_experts_impl(
         do_cpu_sync=False,
         do_handle_copy=False,
         do_expand=True,
-        do_zero_padding=True,
+        do_zero_padding=not compact_decode,
         use_tma_aligned_col_major_sf=True,
     )
     del qinput_tensor, input_scale
 
     expected_m = triton.cdiv(hidden_states.shape[0] * buffer.num_ranks * topk_idx.shape[1], num_experts)
-    with use_full_deepgemm_sms(hidden_states.device, enabled=use_full_sms):
+    with use_full_deepgemm_sms(hidden_states.device, enabled=use_full_sms and not compact_decode):
         expert_output = decode_masked_group_gemm(
             recv_x=recv_x,
             expert_token_psum=ep_handle.psum_num_recv_tokens_per_expert,
@@ -248,6 +252,7 @@ def fused_experts_impl(
             w2=w2,
             w2_scale=w2_scale,
             expected_m=expected_m,
+            compact_decode=compact_decode,
             alpha=alpha,
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,

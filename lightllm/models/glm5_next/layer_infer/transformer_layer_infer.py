@@ -21,6 +21,7 @@ from lightllm.common.basemodel.triton_kernel.mhc import (
 )
 from lightllm.common.triton_utils.autotuner import Autotuner
 from lightllm.models.glm5_next.indexer import Glm5NextNsaInfer
+from lightllm.utils.device_utils import is_hopper
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 
@@ -93,8 +94,15 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         input = input.view(-1, self.embed_dim_)
         up_gate_out = layer_weight.gate_up_proj.mm(input)
         quant_method = layer_weight.down_proj.quant_method
+        ue8m0 = getattr(quant_method, "use_ue8m0_scales", False)
+        fuse_float_scales = (
+            getattr(quant_method, "method_name", None) == "fp8w8a8-b128-deepgemm"
+            and getattr(infer_state, "is_prefill", False)
+            and input.shape[0] >= 512
+            and is_hopper()
+        )
         if (
-            getattr(quant_method, "use_ue8m0_scales", False)
+            (ue8m0 or fuse_float_scales)
             and not getattr(quant_method, "use_packed_ue8m0", False)
             and up_gate_out.dtype == torch.bfloat16
         ):
@@ -105,6 +113,8 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
                 limit=self.swiglu_limit,
                 alpha=1.0,
                 alloc_func=self.alloc_tensor,
+                use_ue8m0_scales=ue8m0,
+                run_config=None if ue8m0 else {"GROUPS_PER_CTA": 4, "num_warps": 1},
             )
             activated.scale = scale
             del up_gate_out
@@ -122,7 +132,12 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
 
     def _select_experts(self, input, layer_weight):
         experts = layer_weight.experts
-        router_logits = layer_weight.moe_gate.mm(input.to(layer_weight.moe_gate.data_type_))
+        gate = layer_weight.moe_gate
+        if gate.data_type_ == torch.bfloat16:
+            logits = self.alloc_tensor((input.shape[0], gate.out_dims[0]), torch.float32, device=input.device)
+            router_logits = gate.mm(input.to(gate.data_type_), out=logits)
+        else:
+            router_logits = gate.mm(input.to(gate.data_type_))
         topk_weights, topk_ids = select_experts(
             hidden_states=input,
             router_logits=router_logits,
@@ -133,9 +148,8 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             topk_group=self.topk_group,
             num_expert_group=self.n_group,
             scoring_func=experts.scoring_func,
+            routed_scaling_factor=experts.routed_scaling_factor,
         )
-        if experts.routed_scaling_factor != 1.0:
-            topk_weights.mul_(experts.routed_scaling_factor)
         return topk_weights, topk_ids
 
     def _moe_ffn_tp(self, input, infer_state, layer_weight, topk_weights, topk_ids):
@@ -324,14 +338,16 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             ),
         )
 
-    def _get_o(self, input, infer_state, layer_weight):
+    def _get_o(self, input, infer_state, layer_weight, values_are_projected=False):
         if infer_state.need_dp_prefill_balance:
             input = infer_state._all_to_all_balance_get(data=input)
-        values = self.alloc_tensor(
-            (input.shape[0], self.tp_q_head_num_, self.v_head_dim), dtype=input.dtype, device=input.device
-        )
-        # Token-major output lets prefill and decode flatten the heads without copying.
-        layer_weight.v_b_proj_.bmm(input.transpose(0, 1), out=values.transpose(0, 1))
+        values = input
+        if not values_are_projected:
+            values = self.alloc_tensor(
+                (input.shape[0], self.tp_q_head_num_, self.v_head_dim), dtype=input.dtype, device=input.device
+            )
+            # Token-major output lets prefill and decode flatten the heads without copying.
+            layer_weight.v_b_proj_.bmm(input.transpose(0, 1), out=values.transpose(0, 1))
         output = layer_weight.o_weight_.mm(values.view(-1, self.tp_q_head_num_ * self.v_head_dim))
         return self._tpsp_reduce(input=output, infer_state=infer_state)
 
@@ -430,8 +446,48 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         )
         return output
 
+    def _dense_context_attention_forward(self, input_embeddings, infer_state, layer_weight):
+        from sgl_kernel.flash_attn import flash_attn_varlen_func
+
+        q, latent = self._get_qkv(input_embeddings, infer_state, layer_weight)
+        self._post_cache_kv(latent, infer_state, layer_weight)
+        view = self.indexer.write_k_pools(
+            infer_state.get_topk_indices_params["hidden_states"],
+            infer_state,
+            infer_state.prefill_att_state,
+            layer_weight,
+        )
+        del infer_state.get_topk_indices_params
+        latent = infer_state.prefill_att_state.prefill_values(view.kv, latent)
+        # q @ (Wk @ latent) = q @ K and (P @ latent) @ Wv = P @ V.
+        # Both projections reuse the existing per-head weight and token layout.
+        latent = latent[:, 0].expand(self.tp_q_head_num_, -1, -1)
+        shape = (latent.shape[1], self.tp_q_head_num_, self.v_head_dim)
+        k = self.alloc_tensor(shape, dtype=q.dtype, device=q.device)
+        v = self.alloc_tensor(shape, dtype=q.dtype, device=q.device)
+        torch.bmm(latent, layer_weight.k_b_proj_.weight.transpose(1, 2), out=k.transpose(0, 1))
+        layer_weight.v_b_proj_.bmm(latent, out=v.transpose(0, 1))
+        values = flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=infer_state.b1_cu_q_seq_len,
+            cu_seqlens_k=infer_state.b1_cu_kv_seq_len,
+            max_seqlen_q=infer_state.max_q_seq_len,
+            max_seqlen_k=infer_state.max_kv_seq_len,
+            softmax_scale=self.softmax_scale,
+            causal=True,
+        )
+        return self._get_o(values, infer_state, layer_weight, values_are_projected=True)
+
     def context_attention_forward(self, input_embeddings, infer_state, layer_weight):
         if not self.is_linear_attention_layer:
+            if (
+                getattr(infer_state.prefill_att_state, "project_dense_kv", False)
+                and not infer_state.need_dp_prefill_balance
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                return self._dense_context_attention_forward(input_embeddings, infer_state, layer_weight)
             return super().context_attention_forward(input_embeddings, infer_state, layer_weight)
         qkv, raw_decay_gate, beta_logits, raw_output_gate = self._kda_projections(
             input_embeddings, infer_state, layer_weight

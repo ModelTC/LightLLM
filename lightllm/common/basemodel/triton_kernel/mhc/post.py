@@ -54,7 +54,7 @@ def _hc_post_kernel(
     out_stride_m: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     hidden_block = tl.program_id(1)
     hidden_offsets = hidden_block * BLOCK_H + tl.arange(0, BLOCK_H)
     hidden_mask = hidden_offsets < hidden
