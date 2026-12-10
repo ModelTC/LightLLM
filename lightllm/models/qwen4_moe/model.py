@@ -1,6 +1,7 @@
 import torch
 
 from lightllm.common.attention_state.bounded_att.ple import PLEState, PLEStateConfig
+from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.common.basemodel.layer_weights.meta_weights.engram import EngramPrefetch
 from lightllm.models.qwen3_5_moe.model import Qwen3_5MOETpPartModel
 from lightllm.utils.torch_dtype_utils import get_torch_dtype
@@ -154,7 +155,7 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
         self._init_engram()
         super().init_runtime()
 
-    def _create_inferstate(self, model_input, microbatch_index=0):
+    def _create_inferstate(self, model_input, microbatch_index=0, graph_mode: GraphMode = GraphMode.EAGER):
         if self.engram_hasher is not None and model_input.token_lookback:
             self.engram_hasher.restore_token_history(model_input.token_lookback, self.req_manager.req_to_token_indexs)
-        return super()._create_inferstate(model_input, microbatch_index)
+        return super()._create_inferstate(model_input, microbatch_index, graph_mode=graph_mode)

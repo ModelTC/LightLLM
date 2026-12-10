@@ -1,3 +1,4 @@
+from importlib import import_module
 from types import SimpleNamespace
 
 import torch
@@ -7,6 +8,39 @@ from lightllm.common.basemodel import basemodel
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelMtpOutputCollector, ModelOutput
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
+
+
+@pytest.mark.parametrize(
+    "module_name,class_name",
+    [
+        ("qwen4_moe", "Qwen4MoeTpPartModel"),
+        ("deepseek_v41", "DeepseekV41TpPartModel"),
+    ],
+)
+@pytest.mark.parametrize("graph_mode", tuple(GraphMode))
+def test_engram_inferstate_overrides_forward_decode_graph_mode(monkeypatch, module_name, class_name, graph_mode):
+    model_cls = getattr(import_module(f"lightllm.models.{module_name}.model"), class_name)
+    model = model_cls.__new__(model_cls)
+    model_input = SimpleNamespace(token_lookback=[(0, 0, 17)])
+    slots = object()
+    model.req_manager = SimpleNamespace(req_to_token_indexs=slots)
+    restored = []
+
+    def restore_token_history(history, indexes):
+        restored.append((history, indexes))
+
+    model.engram_hasher = SimpleNamespace(restore_token_history=restore_token_history)
+    state = SimpleNamespace(graph_mode=graph_mode)
+
+    def create_inferstate(self, received_input, microbatch_index=0, graph_mode=GraphMode.EAGER):
+        assert self is model and received_input is model_input
+        assert restored == [(model_input.token_lookback, slots)]
+        assert microbatch_index == 1
+        assert graph_mode is state.graph_mode
+        return state
+
+    monkeypatch.setattr(TpPartBaseModel, "_create_inferstate", create_inferstate)
+    assert model._create_inferstate(model_input, microbatch_index=1, graph_mode=graph_mode) is state
 
 
 def test_decode_unpad_slices_spec_output_with_logits():

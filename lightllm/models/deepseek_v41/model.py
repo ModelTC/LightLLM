@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 from transformers import PreTrainedTokenizerFast
 
+from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.common.basemodel.layer_weights.meta_weights.engram import EngramPrefetch
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.models.deepseek_v4.config import create_swa_config
@@ -175,10 +176,10 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         self.engram_prefetch = EngramPrefetch(layers) if layers else None
         super().init_runtime()
 
-    def _create_inferstate(self, model_input, microbatch_index=0):
+    def _create_inferstate(self, model_input, microbatch_index=0, graph_mode: GraphMode = GraphMode.EAGER):
         if not self.is_mtp_draft_model and model_input.token_lookback:
             self.engram_hasher.restore_token_history(model_input.token_lookback, self.req_manager.req_to_token_indexs)
-        return super()._create_inferstate(model_input, microbatch_index)
+        return super()._create_inferstate(model_input, microbatch_index, graph_mode=graph_mode)
 
 
 class DeepseekV41VisionTpPartModel(DeepseekV41TpPartModel):

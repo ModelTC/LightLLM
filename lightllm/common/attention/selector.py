@@ -374,7 +374,7 @@ class BackendSelector:
                     f"{phase} attention {backend_name!r} is not available for {att_config}; "
                     f"choose from {tuple(backend_paths)}"
                 )
-            # 不做跨 rank 汇总。某个 rank 缺库时，其余 rank 仍会进入下面的机器检查广播。
+            # 所有 rank 都确认构造成功后，才能进入机器检查广播。
             backend, reasons = BackendSelector._construct(
                 backend_classes=backend_paths[backend_name],
                 att_config=att_config,
@@ -419,7 +419,6 @@ class BackendSelector:
         *,
         role: str,
         microbatch_index: int,
-        sync_across_ranks: bool = False,
     ) -> tuple[Optional[AttentionBackend], list[str]]:
         """按登记顺序试这些类，返回第一个留下来的实例，以及它前面失败的原因。
 
@@ -450,9 +449,8 @@ class BackendSelector:
                 )
             except (NotImplementedError, ImportError, OSError) as error:
                 reason = f"{label}: {error}"
-            # 显式名字只看本 rank。auto 先 all_gather：有人构造失败就全体放弃这个类，
-            # 否则成功的 rank 会停在后面的机器检查广播上。单进程只看自己的 reason。
-            if sync_across_ranks and dist.is_initialized() and dist.get_world_size() > 1:
+            # 任一 rank 构造失败时一起放弃这一实现，避免其他 rank 等待机器检查广播。
+            if dist.is_initialized() and dist.get_world_size() > 1:
                 reports = [None] * dist.get_world_size()
                 dist.all_gather_object(reports, reason)
                 if all(report == reports[0] for report in reports):
@@ -492,7 +490,6 @@ class BackendSelector:
                 build_info=build_info,
                 role=role,
                 microbatch_index=microbatch_index,
-                sync_across_ranks=True,
             )
             reasons.extend(failures)
             if backend is None:
@@ -518,7 +515,6 @@ class BackendSelector:
                 build_info=build_info,
                 role=role,
                 microbatch_index=microbatch_index,
-                sync_across_ranks=True,
             )
             reasons.extend(failures)
         # 候选都没通过。triton 能构造出来就退回它，否则把收集到的原因抛出去。

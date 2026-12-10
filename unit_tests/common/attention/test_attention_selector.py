@@ -320,7 +320,7 @@ def test_auto_reports_all_rejected_backends():
         assert reason in str(error.value)
 
 
-def _select_with_missing_flashqla(rank, store):
+def _select_with_missing_flashqla(rank, store, backend):
     from lightllm.common.attention.backends.gdn import NativeGDNAttConfig
     from lightllm.common.attention.backends.gdn.native.flashqla_prefill import (
         FlashQLAGDNPrefillBackend,
@@ -347,14 +347,19 @@ def _select_with_missing_flashqla(rank, store):
         with patch.object(FlashQLAGDNPrefillBackend, "check_att_config_supported", reject_flashqla), patch.object(
             selector, "runtime_is_available", available
         ):
-            choice = select_backend(config, "prefill", "auto", build_info=build_info(), microbatch_index=0)
-        assert type(choice).__name__ == "TritonGDNPrefillBackend"
+            if backend == "auto":
+                choice = select_backend(config, "prefill", backend, build_info=build_info(), microbatch_index=0)
+                assert type(choice).__name__ == "TritonGDNPrefillBackend"
+            else:
+                with pytest.raises(ValueError, match="rank 1: FlashQLAGDNPrefillBackend: missing FlashQLA"):
+                    select_backend(config, "prefill", backend, build_info=build_info(), microbatch_index=0)
     finally:
         torch.distributed.destroy_process_group()
 
 
-def test_auto_falls_back_on_every_rank_if_one_cannot_load_flashqla(tmp_path):
-    torch.multiprocessing.spawn(_select_with_missing_flashqla, args=((tmp_path / "store").as_uri(),), nprocs=2)
+@pytest.mark.parametrize("backend", ["auto", "flashqla"])
+def test_every_rank_handles_missing_flashqla(tmp_path, backend):
+    torch.multiprocessing.spawn(_select_with_missing_flashqla, args=((tmp_path / "store").as_uri(), backend), nprocs=2)
 
 
 def test_every_registered_backend_runs_in_the_phase_it_is_registered_for():
