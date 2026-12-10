@@ -48,6 +48,7 @@ class FlashInferMLAPrefillBackend(
 
         config = self.att_config
         wrapper = flashinfer.prefill.BatchPrefillWithRaggedKVCacheWrapper(workspace, "NHD")
+        # TODO: 消除 FlashInfer prefill planner 的同步回读。plan() 会把 Q 和 KV 的累计长度从 GPU 拷回 CPU。
         wrapper.plan(
             qo_indptr=infer_state.b1_cu_q_seq_len.int(),
             kv_indptr=infer_state.b1_cu_kv_seq_len.int(),

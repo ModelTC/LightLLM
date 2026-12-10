@@ -98,6 +98,8 @@ class FP8FlashInferGQAPrefillBackend(
             paged_kv_indices_buf=kv_indices,
             paged_kv_last_page_len_buf=kv_last_page_len,
         )
+        # TODO: 消除 FlashInfer prefill planner 的同步回读。plan() 会把 Q 累计长度、
+        # KV 页偏移和末页长度从 GPU 拷回 CPU。
         wrapper.plan(
             q_starts,
             page_indptr,
