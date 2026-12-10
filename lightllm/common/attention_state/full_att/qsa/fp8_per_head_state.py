@@ -155,6 +155,13 @@ class FP8PerHeadQSAFullAttentionState(FullAttentionState):
             return expanded[:, config.tp_rank * local_heads : (config.tp_rank + 1) * local_heads].contiguous()
 
         calibrated_heads = calibration["num_head"]
+        # K/V 的标定分组必须覆盖逻辑 KV heads，同一 head 的 TP 副本共用 scale。
+        assert (
+            type(calibrated_heads) is int and calibrated_heads > 0 and config.global_head_num % calibrated_heads == 0
+        ), (
+            f"invalid FP8 QSA K/V calibration num_head={calibrated_heads!r}: "
+            f"expected a positive divisor of the model's {config.global_head_num} KV heads"
+        )
         all_scales = load_layer_slice(values=calibration, shape=(calibrated_layer_count, 2 * calibrated_heads))
         k_scales, v_scales = all_scales.split(split_size=calibrated_heads, dim=-1)
         self.scales = torch.cat(
