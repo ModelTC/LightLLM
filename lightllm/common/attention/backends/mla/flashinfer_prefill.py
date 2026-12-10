@@ -67,7 +67,6 @@ class FlashInferMLAPrefillBackend(
         infer_state: InferStateInfo,
         att_metadata: "BatchPrefillWithRaggedKVCacheWrapper",
         att_inputs: MLAPrefillAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

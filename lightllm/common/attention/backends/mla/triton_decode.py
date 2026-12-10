@@ -103,7 +103,6 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
         infer_state: InferStateInfo,
         att_metadata: TritonMLADecodeMetadata,
         att_inputs: MLADecodeAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

@@ -160,7 +160,6 @@ class FP8FlashInferGQADecodeBackend(
         infer_state: InferStateInfo,
         att_metadata: FP8FlashInferGQADecodeMetadata,
         att_inputs: FP8KVAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

@@ -165,7 +165,6 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         infer_state: InferStateInfo,
         att_metadata: FlashInferGQADecodeMetadata,
         att_inputs: GQAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

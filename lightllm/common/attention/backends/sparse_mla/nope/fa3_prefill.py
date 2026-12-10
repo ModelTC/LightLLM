@@ -57,7 +57,6 @@ class NopeFA3SparseMLAPrefillBackend(
         infer_state: InferStateInfo,
         att_metadata: NopeFA3SparseMLAPrefillMetadata,
         att_inputs: NopeSparseMLAPrefillAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

@@ -95,7 +95,6 @@ class ReplayGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, ReplayDecodeMe
         infer_state: InferStateInfo,
         att_metadata: ReplayDecodeMetadata,
         att_inputs: GDNAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

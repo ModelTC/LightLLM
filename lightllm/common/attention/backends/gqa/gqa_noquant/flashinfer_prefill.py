@@ -122,7 +122,6 @@ class FlashInferGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FlashInf
         infer_state: InferStateInfo,
         att_metadata: FlashInferGQAPrefillMetadata,
         att_inputs: GQAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

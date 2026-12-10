@@ -54,7 +54,6 @@ class FA3MLAPrefillBackend(PrefillAttentionBackend[MLAPrefillAttConfig, FA3MLAPr
         infer_state: InferStateInfo,
         att_metadata: FA3MLAPrefillMetadata,
         att_inputs: MLAPrefillAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

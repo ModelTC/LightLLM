@@ -90,7 +90,7 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         )
 
     def _gdn_attention(
-        self, inputs: GDNAttInputs, infer_state, *, prefill: bool, out: Optional[torch.Tensor] = None
+        self, inputs: GDNAttInputs, infer_state, prefill: bool, out: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role,

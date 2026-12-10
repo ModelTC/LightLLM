@@ -149,7 +149,6 @@ class FA3MLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, FA3MLADecod
         infer_state: InferStateInfo,
         att_metadata: FA3MLADecodeMetadata,
         att_inputs: MLADecodeAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

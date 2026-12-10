@@ -58,7 +58,6 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
         infer_state: InferStateInfo,
         att_metadata: FlashKDAPrefillMetadata,
         att_inputs: KDAAttInputs,
-        *,
         out: Optional[torch.Tensor],
         alloc_func=torch.empty,
     ) -> torch.Tensor:

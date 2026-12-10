@@ -39,7 +39,6 @@ class NopeFlashMLASparsePrefillBackend(
         infer_state: InferStateInfo,
         att_metadata: NopeFlashMLASparsePrefillMetadata,
         att_inputs: NopeSparseMLAPrefillAttInputs,
-        *,
         out: Optional[torch.Tensor] = None,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

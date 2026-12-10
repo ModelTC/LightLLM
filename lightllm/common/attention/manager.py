@@ -363,7 +363,6 @@ class AttentionBackendManager:
 
     def _decode_row_capacity(
         self,
-        *,
         running_max_req_size: int,
         mtp_step: int,
         tp_world_size: int,

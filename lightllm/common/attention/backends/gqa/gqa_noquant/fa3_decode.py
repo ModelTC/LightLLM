@@ -145,7 +145,6 @@ class FA3GQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FA3DecodeMetadata
         infer_state: InferStateInfo,
         att_metadata: FA3DecodeMetadata,
         att_inputs: GQAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

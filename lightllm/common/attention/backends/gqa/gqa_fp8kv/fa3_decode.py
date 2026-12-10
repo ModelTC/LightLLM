@@ -145,7 +145,6 @@ class FP8FA3GQADecodeBackend(DecodeAttentionBackend[FP8KVAttConfig, FP8FA3GQADec
         infer_state: InferStateInfo,
         att_metadata: FP8FA3GQADecodeMetadata,
         att_inputs: FP8KVAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

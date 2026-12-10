@@ -33,7 +33,6 @@ def ple_gate(
 
 
 def add_ple_convolution_(
-    *,
     conv_inputs: torch.Tensor,
     weight: torch.Tensor,
     b1_cu_q_seq_len: torch.Tensor,
@@ -76,7 +75,6 @@ def add_ple_convolution_(
 
 
 def update_ple_history(
-    *,
     inputs: torch.Tensor,
     b1_cu_q_seq_len: torch.Tensor,
     active_requests: torch.Tensor,

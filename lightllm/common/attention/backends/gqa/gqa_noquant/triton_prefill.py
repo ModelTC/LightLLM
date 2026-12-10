@@ -60,7 +60,6 @@ class TritonGQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, TritonGQAPre
         infer_state: InferStateInfo,
         att_metadata: TritonGQAPrefillMetadata,
         att_inputs: GQAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

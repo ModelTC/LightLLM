@@ -62,7 +62,6 @@ class TritonQuantGQAPrefillBackend(
         infer_state: InferStateInfo,
         att_metadata: TritonQuantGQAPrefillMetadata,
         att_inputs: IntXKVAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

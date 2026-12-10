@@ -148,7 +148,6 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
 
     def _ple_forward(
         self,
-        *,
         residual,
         embeddings,
         request_conv_history,

@@ -50,7 +50,6 @@ class FA3QSAPrefillBackend(PrefillAttentionBackend[QSAAttConfig, FA3QSAPrefillMe
         infer_state: InferStateInfo,
         att_metadata: FA3QSAPrefillMetadata,
         att_inputs: QSAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func: Callable[..., torch.Tensor] = torch.empty,
     ) -> torch.Tensor:

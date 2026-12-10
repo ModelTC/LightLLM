@@ -102,7 +102,6 @@ class FP8FA3GQAPrefillBackend(PrefillAttentionBackend[FP8KVAttConfig, FP8FA3GQAP
         infer_state: InferStateInfo,
         att_metadata: FP8FA3GQAPrefillMetadata,
         att_inputs: FP8KVAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

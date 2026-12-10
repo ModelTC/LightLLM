@@ -56,7 +56,6 @@ class FP8PerTensorFA3QSAPrefillBackend(
         infer_state: InferStateInfo,
         att_metadata: FP8PerTensorFA3QSAPrefillMetadata,
         att_inputs: FP8PerTensorQSAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func: Callable[..., torch.Tensor] = torch.empty,
     ) -> torch.Tensor:

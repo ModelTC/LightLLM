@@ -312,7 +312,7 @@ _REGISTRY: dict[type, Family] = {
 class BackendSelector:
     """登记一个角色时，按命令行为每份配置构造一份 backend。"""
 
-    def __init__(self, args, build_info: AttentionBuildInfo, *, role: str = "main"):
+    def __init__(self, args, build_info: AttentionBuildInfo, role: str = "main"):
         # 启动参数。auto 会读 --att_backend、mtp_step 和 enable_ep_moe。
         self.args = args
         # 这个角色已经固定的容量。
@@ -322,7 +322,7 @@ class BackendSelector:
         if args.enable_ep_moe:
             logger.info("Expert parallelism with MoE enabled, excluding flashinfer from auto-selection")
 
-    def select(self, att_config: Any, phase: str, *, microbatch_index: int) -> AttentionBackend:
+    def select(self, att_config: Any, phase: str, microbatch_index: int) -> AttentionBackend:
         """这个配置、阶段和 microbatch 的一份新实例。
 
         manager 先按 AttConfig 把层归到一组，再对每个 (阶段, microbatch, 配置) 调用一次。
@@ -365,7 +365,6 @@ class BackendSelector:
         att_config: Any,
         phase: str,
         backend_name: str,
-        *,
         build_info: AttentionBuildInfo,
         role: str,
         microbatch_index: int,
@@ -428,7 +427,6 @@ class BackendSelector:
         att_config: Any,
         phase: str,
         build_info: AttentionBuildInfo,
-        *,
         role: str,
         microbatch_index: int,
     ) -> tuple[Optional[AttentionBackend], list[str]]:
@@ -479,7 +477,6 @@ class BackendSelector:
 
     @staticmethod
     def _select_auto(
-        *,
         backend_paths: dict,
         att_config: Any,
         phase: str,

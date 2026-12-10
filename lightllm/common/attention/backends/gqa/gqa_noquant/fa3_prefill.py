@@ -112,7 +112,6 @@ class FA3GQAPrefillBackend(PrefillAttentionBackend[GQAAttConfig, FA3GQAPrefillMe
         infer_state: InferStateInfo,
         att_metadata: FA3GQAPrefillMetadata,
         att_inputs: GQAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

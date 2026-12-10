@@ -77,7 +77,6 @@ class NopeFA3SparseMLADecodeBackend(
         infer_state: InferStateInfo,
         att_metadata: NopeFA3SparseMLADecodeMetadata,
         att_inputs: NopeSparseMLADecodeAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

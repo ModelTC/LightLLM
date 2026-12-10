@@ -10,7 +10,6 @@ import torch
 
 
 def write_flashmla_swa(
-    *,
     kernel: Callable[..., tuple[torch.Tensor, torch.Tensor]],
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -93,7 +92,6 @@ def write_flashmla_swa(
 
 
 def _write_flashmla_swa_rows(
-    *,
     kernel: Callable[..., tuple[torch.Tensor, torch.Tensor]],
     q: torch.Tensor,
     k_cache: torch.Tensor,

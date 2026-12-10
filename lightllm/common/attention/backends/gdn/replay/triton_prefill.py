@@ -48,7 +48,6 @@ class ReplayGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, ReplayGDNPre
         infer_state: InferStateInfo,
         att_metadata: ReplayGDNPrefillMetadata,
         att_inputs: GDNAttInputs,
-        *,
         out: Optional[torch.Tensor],
         alloc_func=torch.empty,
     ) -> torch.Tensor:

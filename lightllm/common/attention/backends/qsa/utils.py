@@ -16,7 +16,6 @@ if TYPE_CHECKING:
 
 def build_qsa_prefill_att_seq_len(
     infer_state: InferStateInfo,
-    *,
     compress_ratio: int,
     token_budget: int,
 ) -> torch.Tensor:
@@ -51,7 +50,6 @@ def build_qsa_prefill_att_seq_len(
 
 def build_qsa_decode_att_seq_len(
     infer_state: InferStateInfo,
-    *,
     compress_ratio: int,
     token_budget: int,
 ) -> torch.Tensor:
@@ -77,13 +75,13 @@ def build_qsa_decode_att_seq_len(
     return q_att_seq_len
 
 
-def check_qsa_fa3_config_supported(*, head_dim: int) -> None:
+def check_qsa_fa3_config_supported(head_dim: int) -> None:
     """检查 QSA FA3 对头维度的约束。"""
     if head_dim > 256 or head_dim % 8 != 0:
         raise NotImplementedError(f"QSA FA3 requires head_dim <= 256 and divisible by 8, got {head_dim}")
 
 
-def check_qsa_fa3_available(*, head_dim: int) -> None:
+def check_qsa_fa3_available(head_dim: int) -> None:
     """Hopper 上要有 FlashAttention-3。"""
     from lightllm.utils.device_utils import is_hopper
     from lightllm.utils.sgl_utils import flash_attn_with_kvcache

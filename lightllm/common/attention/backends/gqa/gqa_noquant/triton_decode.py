@@ -100,7 +100,6 @@ class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecod
         infer_state: InferStateInfo,
         att_metadata: TritonGQADecodeMetadata,
         att_inputs: GQAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

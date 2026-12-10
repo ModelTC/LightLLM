@@ -99,7 +99,6 @@ class RopeFA3SparseMLADecodeBackend(
         infer_state: InferStateInfo,
         att_metadata: RopeFA3SparseMLADecodeMetadata,
         att_inputs: RopeSparseMLADecodeAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

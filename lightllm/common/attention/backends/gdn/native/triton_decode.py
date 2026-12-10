@@ -98,7 +98,6 @@ class TritonGDNDecodeBackend(DecodeAttentionBackend[GDNAttConfig, NativeDecodeMe
         infer_state: InferStateInfo,
         att_metadata: NativeDecodeMetadata,
         att_inputs: GDNAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

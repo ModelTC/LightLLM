@@ -417,7 +417,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             logical_layer_id=self.layer_num_,
         )
 
-    def _kda_attention(self, inputs: KDAAttInputs, infer_state, *, prefill: bool, out=None) -> torch.Tensor:
+    def _kda_attention(self, inputs: KDAAttInputs, infer_state, prefill: bool, out=None) -> torch.Tensor:
         x = inputs.mixed_qkv
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role,

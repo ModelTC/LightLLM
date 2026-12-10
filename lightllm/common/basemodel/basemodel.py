@@ -145,7 +145,6 @@ class TpPartBaseModel:
 
     def bind_att_manager(
         self,
-        *,
         att_state_manager: AttentionStateManager,
         attention_backend_manager: AttentionBackendManager,
     ) -> None:

@@ -75,7 +75,6 @@ class Qwen4QSAIndexer:
     @torch.no_grad()
     def select_cache_slots(
         self,
-        *,
         index_query: torch.Tensor,
         raw_keys: torch.Tensor,
         key_norm_weight: torch.Tensor,
@@ -131,7 +130,6 @@ class Qwen4QSAIndexer:
     @torch.no_grad()
     def select_sharded(
         self,
-        *,
         query: torch.Tensor,
         cache: torch.Tensor,
         q_req_idx: torch.Tensor,
@@ -174,7 +172,6 @@ def select_qsa_pages(
     requests: torch.Tensor,
     visible_lengths: torch.Tensor,
     indices: torch.Tensor,
-    *,
     token_budget: int,
     compress_ratio: int,
     query_chunk_size: int = 64,

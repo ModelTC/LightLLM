@@ -25,7 +25,6 @@ def gqa_has_q_scale(llm_kv_type: str, calibration_config_path: str | None) -> bo
 
 def gqa_kv_quant_fields(
     llm_kv_type: str,
-    *,
     kv_quant_group_size: int | None = None,
     has_q_scale: bool = False,
 ) -> dict[str, Any]:
@@ -50,7 +49,6 @@ def gqa_kv_quant_fields(
 
 
 def gqa_att_config(
-    *,
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
@@ -121,7 +119,6 @@ def gqa_att_config(
 
 
 def gqa_att_inputs(
-    *,
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,

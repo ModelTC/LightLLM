@@ -15,7 +15,6 @@ def qsa_fp8_per_head_fa3_attention(
     cache_seqlens: torch.Tensor,
     kv_descales: torch.Tensor,
     q_scale: Optional[torch.Tensor] = None,
-    *,
     out: Optional[torch.Tensor] = None,
     alloc_func: Callable[..., torch.Tensor] = torch.empty,
 ) -> torch.Tensor:

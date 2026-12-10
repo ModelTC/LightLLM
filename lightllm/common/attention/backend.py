@@ -173,7 +173,6 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         infer_state: InferStateInfo,
         att_metadata: AttentionMetadata,
         att_inputs: AttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

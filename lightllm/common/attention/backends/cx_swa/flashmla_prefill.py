@@ -49,7 +49,6 @@ class FlashMLACxSWAPrefillBackend(
         infer_state: InferStateInfo,
         att_metadata: FlashMLACxSWAPrefillMetadata,
         att_inputs: CxSWAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

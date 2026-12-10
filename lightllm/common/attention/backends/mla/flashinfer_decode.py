@@ -177,7 +177,6 @@ class FlashInferMLADecodeBackend(
         infer_state: InferStateInfo,
         att_metadata: FlashInferMLADecodeMetadata,
         att_inputs: MLADecodeAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

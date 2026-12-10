@@ -95,7 +95,6 @@ class ReplayKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, ReplayKDADecod
         infer_state: InferStateInfo,
         att_metadata: ReplayKDADecodeMetadata,
         att_inputs: KDAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

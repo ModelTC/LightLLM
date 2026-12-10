@@ -50,7 +50,6 @@ class FA3QSADecodeBackend(DecodeAttentionBackend[QSAAttConfig, FA3QSADecodeMetad
         infer_state: InferStateInfo,
         att_metadata: FA3QSADecodeMetadata,
         att_inputs: QSAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func: Callable[..., torch.Tensor] = torch.empty,
     ) -> torch.Tensor:

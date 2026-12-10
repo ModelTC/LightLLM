@@ -59,7 +59,6 @@ class RopeFlashMLASparsePrefillBackend(
         infer_state: InferStateInfo,
         att_metadata: RopeFlashMLASparsePrefillMetadata,
         att_inputs: RopeSparseMLAPrefillAttInputs,
-        *,
         out: Optional[torch.Tensor] = None,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

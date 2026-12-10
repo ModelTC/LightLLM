@@ -96,7 +96,6 @@ class TritonKDADecodeBackend(DecodeAttentionBackend[KDAAttConfig, NativeKDADecod
         infer_state: InferStateInfo,
         att_metadata: NativeKDADecodeMetadata,
         att_inputs: KDAAttInputs,
-        *,
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:

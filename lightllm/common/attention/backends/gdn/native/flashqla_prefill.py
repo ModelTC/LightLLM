@@ -49,7 +49,6 @@ class FlashQLAGDNPrefillBackend(PrefillAttentionBackend[GDNAttConfig, FlashQLAGD
         infer_state: InferStateInfo,
         att_metadata: FlashQLAGDNPrefillMetadata,
         att_inputs: GDNAttInputs,
-        *,
         out: Optional[torch.Tensor],
         alloc_func=torch.empty,
     ) -> torch.Tensor:

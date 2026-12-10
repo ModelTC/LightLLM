@@ -13,7 +13,6 @@ def qsa_fa3_attention(
     value: torch.Tensor,
     page_table: torch.Tensor,
     cache_seqlens: torch.Tensor,
-    *,
     out: Optional[torch.Tensor] = None,
     alloc_func: Callable[..., torch.Tensor] = torch.empty,
 ) -> torch.Tensor:
