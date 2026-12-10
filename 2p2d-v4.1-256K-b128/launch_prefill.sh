@@ -32,7 +32,7 @@ exec /opt/conda/bin/python -u -m "${LIGHTLLM_SERVER_MODULE:-lightllm.server.api_
     --httpserver_workers 4 \
     --pd_master_ip "$PD_MASTER_IP" \
     --pd_master_port "$PD_MASTER_PORT" \
-    --running_max_req_size 512 \
+    --running_max_req_size 1024 \
     --max_req_total_len "$MAX_REQ_TOTAL_LEN" \
     --mtp_mode dspark \
     --mtp_step 4 \
@@ -41,7 +41,7 @@ exec /opt/conda/bin/python -u -m "${LIGHTLLM_SERVER_MODULE:-lightllm.server.api_
     --batch_max_tokens 8192 \
     --chunked_prefill_size 8192 \
     --prefill_queue_strategy hrrn_resume \
-    --mem_fraction 0.75 \
+    --mem_fraction 0.765 \
     --disable_cudagraph \
     --linear_att_page_block_num 16 \
     --enable_cpu_cache \
@@ -51,5 +51,6 @@ exec /opt/conda/bin/python -u -m "${LIGHTLLM_SERVER_MODULE:-lightllm.server.api_
     --disk_cache_storage_size 5120 \
     --cache_placement_strategy legacy \
     --dp_balancer cache_aware \
-    --disk_cache_dir /root/.cache/lightllm-dsv41-opt/pd_disk_cache_v41_b128_256k_20261118 \
-    "${WEIGHT_CACHE_ARGS[@]}"
+    --disk_cache_dir /root/.cache/lightllm-dsv41-opt/wz_256k_1209_4096 \
+    "${WEIGHT_CACHE_ARGS[@]}" \
+    --pd_decode_allocation_policy last_chunk

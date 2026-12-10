@@ -31,7 +31,7 @@ exec /opt/conda/bin/python -u -m "${LIGHTLLM_SERVER_MODULE:-lightllm.server.api_
     --httpserver_workers 4 \
     --pd_master_ip "$PD_MASTER_IP" \
     --pd_master_port "$PD_MASTER_PORT" \
-    --running_max_req_size 768 \
+    --running_max_req_size 1024 \
     --max_req_total_len "$MAX_REQ_TOTAL_LEN" \
     --mtp_mode dspark \
     --mtp_step 4 \
@@ -44,4 +44,5 @@ exec /opt/conda/bin/python -u -m "${LIGHTLLM_SERVER_MODULE:-lightllm.server.api_
     --graph_grow_step_size 8 \
     --sampling_backend flashinfer \
     --enable_profiling torch_profiler \
-    "${WEIGHT_CACHE_ARGS[@]}"
+    "${WEIGHT_CACHE_ARGS[@]}" \
+    --pd_decode_allocation_policy last_chunk
