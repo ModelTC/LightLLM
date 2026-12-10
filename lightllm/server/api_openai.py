@@ -1079,6 +1079,7 @@ async def _handle_streaming_completion(
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
+        echoed_sub_req_ids = set()
 
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id)
@@ -1092,7 +1093,8 @@ async def _handle_streaming_completion(
                 current_finish_reason = finish_status.get_finish_reason()
 
             output_text = request_output
-            if request.echo and metadata.get("is_first_token", False):
+            if request.echo and sub_req_id not in echoed_sub_req_ids:
+                echoed_sub_req_ids.add(sub_req_id)
                 prompt_str = prompt
                 if isinstance(prompt, list):
                     prompt_str = g_objs.httpserver_manager.tokenizer.decode(prompt, skip_special_tokens=False)

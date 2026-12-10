@@ -127,3 +127,33 @@ def test_max_choices_with_replayed_tool_call(chat_service):
     assert response.json()["model"] == "test"
     assert [choice["index"] for choice in response.json()["choices"]] == list(range(8))
     assert encoder.call_args.args[0][1]["tool_calls"][0]["function"]["name"] == "f"
+
+
+@pytest.mark.parametrize("prompt", ["Hi", [1, 2]])
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("echo", [False, True])
+def test_completions_stream_echo(chat_service, monkeypatch, prompt, n, echo):
+    client, _, _ = chat_service
+
+    async def generate(prompt, sampling_params, *args, **kwargs):
+        # Two tokens per choice, interleaved the way the real manager yields them.
+        for step in range(2):
+            for index in range(sampling_params.n):
+                status = FinishStatus.FINISHED_STOP if step else FinishStatus.NO_FINISH
+                yield index, f"t{step}", {"id": 1, "prompt_tokens": 1}, FinishStatus(status)
+
+    monkeypatch.setattr(api_http.g_objs.httpserver_manager, "generate", generate)
+    monkeypatch.setattr(api_http.g_objs.httpserver_manager.tokenizer, "decode", lambda ids, **kwargs: "decoded")
+    response = client.post(
+        "/v1/completions",
+        json={"model": "test", "prompt": prompt, "stream": True, "n": n, "best_of": n, "echo": echo},
+    )
+    assert response.status_code == 200, response.text
+    chunks = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: {")]
+    texts = {index: [] for index in range(n)}
+    for chunk in chunks:
+        for choice in chunk["choices"]:
+            texts[choice["index"]].append(choice["text"])
+    echoed = "Hi" if prompt == "Hi" else "decoded"
+    expected = [echoed + "t0", "t1"] if echo else ["t0", "t1"]
+    assert texts == {index: expected for index in range(n)}
