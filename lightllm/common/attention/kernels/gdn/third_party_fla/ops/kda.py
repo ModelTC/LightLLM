@@ -401,6 +401,61 @@ def _chunk_kda_scaled_dot_kkt_sub_intra(q, k, gk, beta, Akk, Aqk, scale, cu_seql
     )
 
 
+@triton.jit
+def _bounded_kda_chunk_scores(
+    q,
+    k,
+    g,
+    beta,
+    Akk,
+    Aqk,
+    cu_seqlens,
+    chunk_indices,
+    scale,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    CHUNK: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    chunk = tl.program_id(0)
+    row_block = tl.program_id(1)
+    head = tl.program_id(2)
+    seq = tl.load(chunk_indices + chunk * 2)
+    start = tl.load(cu_seqlens + seq) + tl.load(chunk_indices + chunk * 2 + 1) * CHUNK
+    length = tl.load(cu_seqlens + seq + 1) - start
+    row_start = row_block * ROWS
+    if row_start >= length:
+        return
+
+    rows = row_start + tl.arange(0, ROWS)
+    cols = tl.arange(0, CHUNK)
+    dims = tl.arange(0, DIM)
+    base = (start.to(tl.int64) * HEADS + head) * DIM
+    row_offsets = base + rows[:, None] * HEADS * DIM + dims[None, :]
+    col_offsets = base + cols[:, None] * HEADS * DIM + dims[None, :]
+    row_mask = rows < length
+    col_mask = (cols < length) & (cols < row_start + ROWS)
+
+    # Center the gate factors in this query tile. With natural log-decays in
+    # [-5, 0], neither factor grows beyond exp(40) on any participating row.
+    anchor_row = tl.minimum(row_start + ROWS // 2, length - 1)
+    anchor = tl.load(g + base + anchor_row * HEADS * DIM + dims)
+    g_row = tl.load(g + row_offsets, row_mask[:, None], 0)
+    g_col = tl.load(g + col_offsets, col_mask[:, None], 0)
+    row_factor = tl.exp2(tl.where(row_mask[:, None], g_row - anchor[None, :], 0.0))
+    col_factor = tl.exp2(tl.where(col_mask[:, None], anchor[None, :] - g_col, 0.0))
+    q_row = tl.load(q + row_offsets, row_mask[:, None], 0) * row_factor * scale
+    k_row = tl.load(k + row_offsets, row_mask[:, None], 0) * row_factor
+    k_col = tl.load(k + col_offsets, col_mask[:, None], 0) * col_factor
+    k_col_t = tl.trans(k_col)
+    kk = tl.dot(k_row, k_col_t, input_precision="tf32")
+    qk = tl.dot(q_row, k_col_t, input_precision="tf32")
+    b = tl.load(beta + (start + rows) * HEADS + head, row_mask, 0)
+    offsets = ((start.to(tl.int64) + rows[:, None]) * HEADS + head) * CHUNK + cols[None, :]
+    tl.store(Akk + offsets, tl.where(rows[:, None] > cols[None, :], b[:, None] * kk, 0), row_mask[:, None])
+    tl.store(Aqk + offsets, tl.where(rows[:, None] >= cols[None, :], qk, 0), row_mask[:, None])
+
+
 def chunk_kda_scaled_dot_kkt_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -411,6 +466,8 @@ def chunk_kda_scaled_dot_kkt_fwd(
     chunk_indices: torch.Tensor | None = None,
     chunk_size: int = FLA_CHUNK_SIZE,
     output_dtype: torch.dtype = torch.float32,
+    bounded_gate: bool = False,
+    qk_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build the update coupling Akk and the output weights Aqk for every chunk.
 
@@ -427,8 +484,36 @@ def chunk_kda_scaled_dot_kkt_fwd(
     assert head_dim <= 256
     if chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+    if (
+        bounded_gate
+        and head_dim == 128
+        and chunk_size == 64
+        and k.dtype == torch.bfloat16
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(k.device)[0] == 9
+    ):
+        shape = (1, total_tokens, head_num, chunk_size)
+        Akk = torch.empty(shape, device=k.device, dtype=output_dtype)
+        Aqk = torch.empty(shape, device=k.device, dtype=qk_dtype or output_dtype)
+        _bounded_kda_chunk_scores[(len(chunk_indices), chunk_size // 16, head_num)](
+            q,
+            k,
+            gk,
+            beta,
+            Akk,
+            Aqk,
+            cu_seqlens,
+            chunk_indices,
+            scale,
+            HEADS=head_num,
+            DIM=head_dim,
+            CHUNK=chunk_size,
+            ROWS=16,
+            num_warps=4,
+        )
+        return Akk, Aqk
     Akk = torch.zeros(1, total_tokens, head_num, chunk_size, device=k.device, dtype=output_dtype)
-    Aqk = torch.zeros(1, total_tokens, head_num, chunk_size, device=k.device, dtype=output_dtype)
+    Aqk = torch.zeros(1, total_tokens, head_num, chunk_size, device=k.device, dtype=qk_dtype or output_dtype)
     _chunk_kda_scaled_dot_kkt_sub_inter(
         q=q,
         k=k,
@@ -904,9 +989,8 @@ def kda_gate_cumsum_fwd_kernel(
     """Fuse raw-gate activation with G_i = sum_{r<=i} ell_r / ln(2) in each chunk.
 
     g/y: [total_tokens, head_num, head_dim]; A_log: [head_num].
-    Activate ell with the bounded sigmoid or negative softplus, then multiply
-    a [chunk_size, chunk_size] lower-triangular matrix of ones by ell: [chunk_size, head_block_size]. The resulting
-    log2 prefixes reset at every sequence/chunk boundary. beta here is the
+    Activate ell with the bounded sigmoid or negative softplus and scan along
+    the token axis. The log2 prefixes reset at every sequence/chunk boundary. beta here is the
     scalar softplus parameter, not the per-token KDA update strength.
     """
     # One program handles one [chunk_size, head_block_size] tile for one request/head.
@@ -964,13 +1048,7 @@ def kda_gate_cumsum_fwd_kernel(
         )
         b_gate = b_a * b_softplus
 
-    # Out-of-bounds rows (load returns 0, but softplus/bias can still make
-    # b_gate non-zero) participate in the dot product. They only contribute to
-    # out-of-bounds output rows, which are masked away by `boundary_check` on
-    # the store, so visible output matches unfused gate + chunk-local cumsum.
-    o_t = tl.arange(0, chunk_size)
-    m_cumsum = tl.where(o_t[:, None] >= o_t[None, :], 1.0, 0.0)
-    b_y = tl.dot(m_cumsum, b_gate, allow_tf32=False) * cumsum_scale
+    b_y = tl.cumsum(b_gate, axis=0) * cumsum_scale
     tl.store(p_y, b_y.to(p_y.dtype.element_ty), boundary_check=(0, 1))
 
 
@@ -1085,6 +1163,7 @@ def _chunk_kda_fwd_with_cumulative_g(
     cu_seqlens: torch.Tensor,
     chunk_indices: torch.Tensor | None = None,
     chunk_size: int = FLA_CHUNK_SIZE,
+    bounded_gate: bool = False,
 ):
     """Compute KDA state updates and outputs from gate prefix sums.
 
@@ -1106,7 +1185,7 @@ def _chunk_kda_fwd_with_cumulative_g(
     """
     # 1. Build Akk and Aqk for all chunks: [1, total_tokens, head_num, chunk_size], where chunk_size is the chunk size.
     # Akk weights earlier writes in each token's value correction; Aqk weights writes in the chunk output.
-    # Keep Aqk in fp32 until the output matrix multiplication. Only Akk is passed to solve_tril.
+    # The output GEMM consumes Aqk at value precision. Keep its FP32 accumulator until the store.
     Akk, Aqk = chunk_kda_scaled_dot_kkt_fwd(
         q=q,
         k=k,
@@ -1117,6 +1196,8 @@ def _chunk_kda_fwd_with_cumulative_g(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
         output_dtype=torch.float32,
+        bounded_gate=bounded_gate,
+        qk_dtype=v.dtype if bounded_gate else None,
     )
     # 2. Compute R=(I+Akk)^-1, then use matrix multiplication to obtain U/W for all tokens in each chunk.
     R = solve_tril(
@@ -1229,6 +1310,7 @@ def chunk_kda_with_fused_gate_fwd(
     chunk_indices: torch.Tensor | None = None,
     safe_gate: bool = False,
     lower_bound: float = -5.0,
+    qk_normalized: bool = False,
 ):
     """Activate packed raw gates and build G in one kernel before the shared KDA path.
 
@@ -1265,6 +1347,7 @@ def chunk_kda_with_fused_gate_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
+        bounded_gate=qk_normalized and safe_gate and -5.0 <= lower_bound <= 0.0 and abs(scale) <= 1.0,
     )
 
 
@@ -1321,6 +1404,7 @@ def chunk_kda_with_fused_gate(
     chunk_indices: torch.Tensor | None = None,
     safe_gate: bool = False,
     lower_bound: float = -5.0,
+    qk_normalized: bool = False,
     **kwargs,
 ):
     """KDA prefill with 64-token chunks and fused gate activation.
@@ -1404,8 +1488,8 @@ def chunk_kda_with_fused_gate(
         k = l2norm_fwd(k.contiguous())
 
     o, final_state = chunk_kda_with_fused_gate_fwd(
-        q=q,
-        k=k,
+        q=q.contiguous(),
+        k=k.contiguous(),
         v=v.contiguous(),
         raw_g=raw_g.contiguous(),
         beta=beta.contiguous(),
@@ -1418,5 +1502,6 @@ def chunk_kda_with_fused_gate(
         chunk_indices=chunk_indices,
         safe_gate=safe_gate,
         lower_bound=lower_bound,
+        qk_normalized=use_qk_l2norm_in_kernel or qk_normalized,
     )
     return o, final_state

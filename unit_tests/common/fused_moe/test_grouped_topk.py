@@ -96,5 +96,21 @@ def test_grouped_topk(expert_num, topk_group, group_num, topk_num, scoring_func,
     return
 
 
+@pytest.mark.parametrize("token_count", [7, 512])
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.float64])
+def test_single_group_matches_selection_with_all_groups_active(token_count, bias_dtype):
+    # Include a non-power-of-two expert count, negative corrected scores, and exact ties.
+    logits = torch.randint(-3, 4, (token_count, 288), device="cuda").float()
+    bias = torch.randint(-4, 2, (288,), device="cuda").to(bias_dtype)
+
+    def route(groups):
+        return triton_grouped_topk(None, logits, bias, 8, True, groups, groups, "sigmoid")
+
+    weights, ids = route(1)
+    expected_weights, expected_ids = route(2)
+    assert torch.equal(ids, expected_ids)
+    torch.testing.assert_close(weights, expected_weights, rtol=1e-6, atol=1e-7)
+
+
 if __name__ == "__main__":
     pytest.main()

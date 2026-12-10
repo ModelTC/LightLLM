@@ -462,6 +462,7 @@ def _expand_topk(
     req_to_token_indexs,
     topk_mem_indices,
     topk_indices,
+    kv_starts,
     req_to_token_indexs_stride_b: tl.constexpr,
     req_to_token_indexs_stride_s: tl.constexpr,
     index_topk: tl.constexpr,
@@ -472,7 +473,6 @@ def _expand_topk(
     row = tl.program_id(0)
     lane = tl.arange(0, BLOCK)
     length = tl.load(q_kv_seq_len + row)
-    req = tl.load(q_req_idx + row).to(tl.int64)
     if DENSE:
         token = lane
         valid = lane < length
@@ -481,19 +481,25 @@ def _expand_topk(
         group = tl.load(topk_pool_indices + row * (index_topk // 4) + lane // 4, lane < closed_tokens, -1)
         token = tl.where(lane < closed_tokens, group * 4 + lane % 4, length // 4 * 4 + lane - closed_tokens)
         valid = (lane < closed_tokens + length % 4) & (token >= 0)
-    mem = tl.load(
-        req_to_token_indexs + req * req_to_token_indexs_stride_b + token * req_to_token_indexs_stride_s,
-        valid & (lane < WIDTH),
-        -1,
-    )
-    tl.store(topk_mem_indices + row * WIDTH + lane, mem, lane < WIDTH)
+    if kv_starts is None:
+        req = tl.load(q_req_idx + row).to(tl.int64)
+        mem = tl.load(
+            req_to_token_indexs + req * req_to_token_indexs_stride_b + token * req_to_token_indexs_stride_s,
+            valid & (lane < WIDTH),
+            -1,
+        )
+        tl.store(topk_mem_indices + row * WIDTH + lane, mem, lane < WIDTH)
+    else:
+        token += tl.load(kv_starts + row)
     tl.store(topk_indices + row * WIDTH + lane, tl.where(valid, token, -1), lane < WIDTH)
 
 
-def expand_topk(topk_pool_indices, q_kv_seq_len, q_req_idx, req_to_token_indexs, index_topk, dense=False):
+def expand_topk(
+    topk_pool_indices, q_kv_seq_len, q_req_idx, req_to_token_indexs, index_topk, dense=False, kv_starts=None
+):
     width = triton.cdiv(index_topk + 3, 128) * 128
-    topk_mem_indices = torch.empty((q_kv_seq_len.numel(), width), dtype=torch.int32, device=q_kv_seq_len.device)
-    topk_indices = torch.empty_like(topk_mem_indices)
+    topk_indices = torch.empty((q_kv_seq_len.numel(), width), dtype=torch.int32, device=q_kv_seq_len.device)
+    topk_mem_indices = torch.empty_like(topk_indices) if kv_starts is None else None
     _expand_topk[(q_kv_seq_len.numel(),)](
         topk_pool_indices,
         q_kv_seq_len,
@@ -501,6 +507,7 @@ def expand_topk(topk_pool_indices, q_kv_seq_len, q_req_idx, req_to_token_indexs,
         req_to_token_indexs,
         topk_mem_indices,
         topk_indices,
+        kv_starts,
         req_to_token_indexs.stride(0),
         req_to_token_indexs.stride(1),
         index_topk,

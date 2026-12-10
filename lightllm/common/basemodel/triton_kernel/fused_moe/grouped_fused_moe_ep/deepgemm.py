@@ -265,12 +265,11 @@ def chunked_expanded_moe_forward(
         dtype=hidden_dtype,
         device=recv_x[0].device,
     )
-    # GLM expanded-MoE prefill 的加速：Hopper 上把 SwiGLU 和 UE8M0 量化合成一次。
+    # Hopper GLM prefill fuses clamp SwiGLU with the configured FP8 scale format.
     # 只匹配 GLM expert（hidden 4096、intermediate 2048、block 128）和它的 clamp SwiGLU
     # （alpha=1、limit=10、不做 up+1）。warmup 以及其他模型继续走原来的两步。
     fuse_activation = (
         not is_autotune_warmup
-        and get_env_use_ue8m0_scales()
         and hidden_dtype == torch.bfloat16
         and w2.dtype == torch.float8_e4m3fn
         and (hidden_size, intermediate_size, block_size_k) == (4096, 2048, 128)
@@ -306,6 +305,7 @@ def chunked_expanded_moe_forward(
                     limit=limit,
                     alpha=alpha,
                     run_config={"GROUPS_PER_CTA": 4, "num_warps": 1},
+                    use_ue8m0_scales=get_env_use_ue8m0_scales(),
                 )
                 del gemm_out_a
             else:

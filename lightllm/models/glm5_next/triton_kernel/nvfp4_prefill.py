@@ -16,21 +16,28 @@ def prefill_uses_selected(rows, tokens, width):
 
 
 @triton.jit
-def _prefill_slots(Table, Requests, Bounds, Slots, STRIDE: tl.constexpr, batch_size, BLOCK: tl.constexpr):
+def _prefill_slots(Table, Requests, Bounds, QBounds, Slots, STRIDE: tl.constexpr, batch_size, BLOCK: tl.constexpr):
     batch, start, end, block = _get_query_block(Bounds, batch_size, BLOCK)
     row = start + block * BLOCK + tl.arange(0, BLOCK)
     req = tl.load(Requests + batch).to(tl.int64)
     slot = tl.load(Table + req * STRIDE + row - start, row < end, 0)
+    if QBounds is not None:
+        # Negative entries address the current BF16 chunk, others the FP4 cache.
+        q_start = tl.load(QBounds + batch)
+        q_end = tl.load(QBounds + batch + 1)
+        q_row = q_end + row - end
+        slot = tl.where(q_row >= q_start, ~q_row, slot)
     tl.store(Slots + row, slot, row < end)
 
 
-def prefill_slots(req_to_token_indexs, b_req_idx, b1_cu_kv_seq_len, total_tokens):
-    """Materialize physical slots only for bounded historical-KV staging."""
+def prefill_slots(req_to_token_indexs, b_req_idx, b1_cu_kv_seq_len, total_tokens, q_bounds=None):
+    """Map request-packed KV to physical slots, optionally encoding current BF16 rows as ~row."""
     slots = torch.empty(total_tokens, dtype=torch.int32, device=b_req_idx.device)
     _prefill_slots[(total_tokens // 256 + b_req_idx.numel(),)](
         req_to_token_indexs,
         b_req_idx,
         b1_cu_kv_seq_len,
+        q_bounds,
         slots,
         req_to_token_indexs.stride(0),
         b_req_idx.numel(),
@@ -124,7 +131,10 @@ def _gather(
     row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     dim = tl.arange(0, 512)
     slot = tl.load(Slots + row * SS, row < TOKENS, 0).to(tl.int64)
-    current = tl.load(RowTable + slot, row < TOKENS, -1).to(tl.int64) if HAS_CURRENT else -1
+    if HAS_CURRENT and RowTable is None:
+        current = ~slot
+    else:
+        current = tl.load(RowTable + slot, row < TOKENS, -1).to(tl.int64) if HAS_CURRENT else -1
     cached = (row < TOKENS) & (current < 0)
     base = Packed + slot[:, None] * KS
     packed = tl.load(base + dim[None, :] // 2, cached[:, None], 0)
@@ -138,6 +148,26 @@ def _gather(
         )
         value = tl.where((current >= 0)[:, None], raw, value)
     tl.store(Out + row[:, None] * 512 + dim[None, :], value, (row < TOKENS)[:, None])
+
+
+def gather_prefill_kv(packed, slots, current, workspace):
+    tokens = slots.numel()
+    staged = workspace[:tokens]
+    _gather[(triton.cdiv(tokens, 4),)](
+        packed,
+        slots,
+        None,
+        current,
+        staged,
+        tokens,
+        packed.stride(0),
+        slots.stride(0),
+        current.stride(),
+        True,
+        4,
+        num_warps=4,
+    )
+    return staged
 
 
 def nvfp4_sparse_prefill(

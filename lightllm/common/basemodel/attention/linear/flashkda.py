@@ -81,6 +81,7 @@ def kda_prefill(
             initial_state=ssm_states[state_indices],
             output_final_state=True,
             use_qk_l2norm_in_kernel=not qk_normalized,
+            qk_normalized=qk_normalized,
             cu_seqlens=cu_seqlens,
             safe_gate=True,
             lower_bound=lower_bound,

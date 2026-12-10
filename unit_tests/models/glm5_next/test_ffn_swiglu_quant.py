@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -33,10 +32,21 @@ def make_weight(values: torch.Tensor, quantized: bool, ue8m0: bool) -> MMWeightT
     return owner
 
 
-@pytest.mark.parametrize("rows,intermediate", [(1, 256), (7, 2048), (33, 2048), (256, 2048), (129, 12288)])
+@pytest.mark.parametrize(
+    "rows,intermediate,prefill",
+    [
+        (1, 256, None),
+        (7, 2048, None),
+        (33, 2048, None),
+        (256, 2048, None),
+        (129, 12288, None),
+        (512, 2048, True),
+        (512, 2048, False),
+    ],
+)
 @pytest.mark.parametrize("quantized,ue8m0", [(True, True), (True, False), (False, False)])
 def test_ffn_matches_main_and_preserves_quantization(
-    rows: int, intermediate: int, quantized: bool, ue8m0: bool, monkeypatch: pytest.MonkeyPatch
+    rows: int, intermediate: int, prefill: bool | None, quantized: bool, ue8m0: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     torch.manual_seed(seed=5512 + rows)
     hidden = 256
@@ -61,20 +71,19 @@ def test_ffn_matches_main_and_preserves_quantization(
     seen = []
     fused = glm.silu_and_mul_quant_fp8
 
-    def capture(
-        input: torch.Tensor, group_size: int, dtype: torch.dtype, limit: float, alpha: float, alloc_func: Callable
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        q, s = fused(input=input, group_size=group_size, dtype=dtype, limit=limit, alpha=alpha, alloc_func=alloc_func)
+    def capture(**kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        q, s = fused(**kwargs)
         seen.append((q.clone(), s.clone()))
         return q, s
 
     monkeypatch.setattr(target=glm, name="silu_and_mul_quant_fp8", value=capture)
-    actual = layer._ffn_tp(input=x, infer_state=None, layer_weight=weights)
+    state = None if prefill is None else SimpleNamespace(is_prefill=prefill)
+    actual = layer._ffn_tp(input=x, infer_state=state, layer_weight=weights)
     torch.testing.assert_close(actual=actual, expected=expected, atol=0, rtol=0)
-    assert len(seen) == int(quantized and ue8m0)
+    assert len(seen) == int(quantized and (ue8m0 or bool(prefill) and rows >= 512))
     if seen:
         q, s = per_token_group_quant_fp8(
-            x=activated, group_size=128, column_major_scales=True, scale_tma_aligned=True, use_ue8m0_scales=True
+            x=activated, group_size=128, column_major_scales=True, scale_tma_aligned=True, use_ue8m0_scales=ue8m0
         )
         torch.testing.assert_close(actual=seen[0][0].view(torch.uint8), expected=q.view(torch.uint8), atol=0, rtol=0)
         torch.testing.assert_close(actual=seen[0][1], expected=s, atol=0, rtol=0)

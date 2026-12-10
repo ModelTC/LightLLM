@@ -45,7 +45,7 @@ def _compare_and_swap(x, x_1, ids, flip, i: tl.core.constexpr, n_dims: tl.core.c
     idtype_1 = tl.core.get_int_dtype(bitwidth=x_1.dtype.primitive_bitwidth, signed=True)
     ileft_1 = left_1.to(idtype_1, bitcast=True)
     iright_1 = right_1.to(idtype_1, bitcast=True)
-    ix_1 = x_1.to(idtype, bitcast=True)
+    ix_1 = x_1.to(idtype_1, bitcast=True)
     ret_1 = ix_1 ^ tl.core.where(cond, ileft_1 ^ iright_1, zeros_like(ix_1))
 
     return ret.to(x.dtype, bitcast=True), ret_1.to(x_1.dtype, bitcast=True), new_ids
@@ -137,51 +137,57 @@ def grouped_topk_kernel(
     else:
         scores = old_scores
 
-    offs_group = tl.arange(0, EXPERT_GROUP_NUM)
-    offs_group_v = tl.arange(0, EXPERT_GROUP_SIZE)
-    tl.store(scores_buffer_ptr + scores_stride_m * token_index + offs_n, scores, mask=offs_n < total_expert_num)
-    tl.debug_barrier()
-    group_scores = tl.load(
-        scores_buffer_ptr
-        + scores_stride_token_m * token_index
-        + offs_group[:, None] * scores_stride_group
-        + offs_group_v[None, :] * scores_stride_group_v,
-        mask=(offs_group < group_num)[:, None] & (offs_group_v < group_expert_num)[None, :],
-        other=-10000000.0,
-    )  # [group, group_size]
-
-    group_value = tl.sum(
-        tl.where(
-            (offs_group < group_num)[:, None] & (offs_group_v < GROUP_SCORE_USED_TOPK_NUM)[None, :],
-            tl.sort(group_scores, dim=1, descending=True),
-            0.0,
-        ),
-        axis=1,
-    )
-
-    if EXPERT_GROUP_NUM > 1:
-        sorted_group_value = tl.sort(group_value, descending=True)
+    if EXPERT_GROUP_NUM == 1:
+        storage_dtype: tl.constexpr = tl.float64 if gating_output_ptr.dtype.element_ty == tl.float64 else tl.float32
+        mask_scores = tl.where(offs_n < total_expert_num, scores, -10000000.0).to(storage_dtype)
     else:
-        sorted_group_value = group_value
-    group_topk_value = tl.sum(tl.where(offs_group == group_topk_num - 1, sorted_group_value, 0.0))
-    mask_group_scores = tl.where(
-        ((group_value >= group_topk_value)[:, None]) & ((offs_group_v < group_expert_num)[None, :]),
-        group_scores,
-        -10000000.0,
-    )
+        offs_group = tl.arange(0, EXPERT_GROUP_NUM)
+        offs_group_v = tl.arange(0, EXPERT_GROUP_SIZE)
+        tl.store(scores_buffer_ptr + scores_stride_m * token_index + offs_n, scores, mask=offs_n < total_expert_num)
+        tl.debug_barrier()
+        group_scores = tl.load(
+            scores_buffer_ptr
+            + scores_stride_token_m * token_index
+            + offs_group[:, None] * scores_stride_group
+            + offs_group_v[None, :] * scores_stride_group_v,
+            mask=(offs_group < group_num)[:, None] & (offs_group_v < group_expert_num)[None, :],
+            other=-10000000.0,
+        )  # [group, group_size]
 
-    tl.store(
-        scores_buffer_ptr
-        + scores_stride_token_m * token_index
-        + offs_group[:, None] * scores_stride_group
-        + offs_group_v[None, :] * scores_stride_group_v,
-        mask_group_scores,
-        mask=((offs_group < group_num)[:, None]) & ((offs_group_v < group_expert_num)[None, :]),
-    )  # [group, group_size]
-    tl.debug_barrier()
-    mask_scores = tl.load(
-        scores_buffer_ptr + scores_stride_m * token_index + offs_n, mask=offs_n < total_expert_num, other=-10000000.0
-    )
+        group_value = tl.sum(
+            tl.where(
+                (offs_group < group_num)[:, None] & (offs_group_v < GROUP_SCORE_USED_TOPK_NUM)[None, :],
+                tl.sort(group_scores, dim=1, descending=True),
+                0.0,
+            ),
+            axis=1,
+        )
+
+        if EXPERT_GROUP_NUM > 1:
+            sorted_group_value = tl.sort(group_value, descending=True)
+        else:
+            sorted_group_value = group_value
+        group_topk_value = tl.sum(tl.where(offs_group == group_topk_num - 1, sorted_group_value, 0.0))
+        mask_group_scores = tl.where(
+            ((group_value >= group_topk_value)[:, None]) & ((offs_group_v < group_expert_num)[None, :]),
+            group_scores,
+            -10000000.0,
+        )
+
+        tl.store(
+            scores_buffer_ptr
+            + scores_stride_token_m * token_index
+            + offs_group[:, None] * scores_stride_group
+            + offs_group_v[None, :] * scores_stride_group_v,
+            mask_group_scores,
+            mask=((offs_group < group_num)[:, None]) & ((offs_group_v < group_expert_num)[None, :]),
+        )  # [group, group_size]
+        tl.debug_barrier()
+        mask_scores = tl.load(
+            scores_buffer_ptr + scores_stride_m * token_index + offs_n,
+            mask=offs_n < total_expert_num,
+            other=-10000000.0,
+        )
     _, sorted_scores, sorted_indexes = argsort(mask_scores, old_scores, offs_n, descending=True)
 
     if RENORMALIZE:
@@ -225,13 +231,15 @@ def triton_grouped_topk(
     else:
         dtype = torch.float32
 
-    scores_buffer = torch.empty((token_num, total_expert_num), dtype=dtype, device="cuda")
+    scores_buffer = None
+    if num_expert_group != 1:
+        scores_buffer = torch.empty((token_num, total_expert_num), dtype=dtype, device=gating_output.device)
     out_topk_weights = torch.empty((token_num, topk), dtype=torch.float32, device="cuda")
     out_topk_ids = torch.empty((token_num, topk), dtype=torch.long, device="cuda")
 
     assert total_expert_num % num_expert_group == 0
 
-    if token_num <= 256:
+    if token_num <= 256 or num_expert_group == 1:
         num_warps = 4
     else:
         num_warps = 1
@@ -241,8 +249,11 @@ def triton_grouped_topk(
         *gating_output.stride(),
         correction_bias,
         scores_buffer,
-        *scores_buffer.stride(),
-        *scores_buffer.view(token_num, num_expert_group, -1).stride(),
+        total_expert_num,
+        1,
+        total_expert_num,
+        total_expert_num // num_expert_group,
+        1,
         out_topk_weights,
         *out_topk_weights.stride(),
         out_topk_ids,

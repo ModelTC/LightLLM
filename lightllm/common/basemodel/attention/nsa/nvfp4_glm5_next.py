@@ -76,6 +76,9 @@ class NVFP4Glm5NextSparseAttBackend(Glm5NextSparseAttBackend):
 class NVFP4Glm5NextSparsePrefillState(Glm5NextSparsePrefillState):
     current_row_table: torch.Tensor = None
     ragged_mem_index: torch.Tensor = None
+    topk_kv_starts: torch.Tensor = None
+    sparse_lengths: torch.Tensor = None
+    project_dense_kv: bool = False
 
     def init_state(self):
         super().init_state()
@@ -83,18 +86,89 @@ class NVFP4Glm5NextSparsePrefillState(Glm5NextSparsePrefillState):
 
         infer = self.infer_state
         width = self.backend.selected_page_table.shape[1]
-        if infer.max_cache_len > 0 and not prefill_uses_selected(
-            infer.position_ids.numel(), infer.total_token_num, width
+        rows = infer.position_ids.numel()
+        selected = prefill_uses_selected(rows, infer.total_token_num, width)
+        model = self.backend.model
+        heads = model.config["num_attention_heads"] // model.tp_world_size_
+        workspace = self.backend._prefill_workspaces[infer.microbatch_index]
+        # The packed paths need all visible keys in one BF16 region.
+        if heads <= 64 and (
+            infer.max_cache_len == 0 or (not selected and infer.total_token_num <= workspace["gathered_kv"].size(0))
         ):
+            self.topk_kv_starts = self.q_kv_start_loc
+            # Projecting all visible K/V pays off when most tokens are
+            # current. A batch of short queries on long histories stays latent.
+            self.project_dense_kv = (
+                infer.total_token_num <= 2 * rows
+                and infer.max_q_seq_len >= 256
+                and infer.max_kv_seq_len <= model.config["index_topk"]
+                and model.config.get("qk_nope_head_dim") == model.config.get("v_head_dim") == 256
+            )
+            if infer.max_kv_seq_len > model.config["index_topk"] and (heads < 64 or infer.max_cache_len == 0):
+                lengths = self.q_kv_seq_len
+                self.sparse_lengths = ((lengths // 4 * 4).clamp_max(model.config["index_topk"]) + lengths % 4).int()
+
+        if infer.max_cache_len > 0 and not selected:
             self.ragged_mem_index = prefill_slots(
                 infer.req_manager.req_to_token_indexs,
                 infer.b_req_idx,
                 infer.b1_cu_kv_seq_len,
                 infer.total_token_num,
+                q_bounds=infer.b1_cu_q_seq_len if self.topk_kv_starts is not None else None,
             )
+
+    def prefill_values(self, packed, current):
+        from lightllm.models.glm5_next.triton_kernel.nvfp4_prefill import gather_prefill_kv
+
+        if self.ragged_mem_index is None:
+            return current
+        workspace = self.backend._prefill_workspaces[self.infer_state.microbatch_index]
+        return gather_prefill_kv(packed, self.ragged_mem_index, current, workspace["gathered_kv"])
+
+    def _packed_prefill(self, q, kv, params):
+        from sgl_kernel.flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+
+        infer = self.infer_state
+        workspace = self.backend._prefill_workspaces[infer.microbatch_index]
+        values = self.prefill_values(kv, params["prefill_cache_kv"])
+        if params["topk_indices"] is None:
+            return flash_attn_varlen_func(
+                q=q[..., :64],
+                k=values[..., :64],
+                v=values,
+                qv=q,
+                cu_seqlens_q=infer.b1_cu_q_seq_len,
+                cu_seqlens_k=infer.b1_cu_kv_seq_len,
+                max_seqlen_q=infer.max_q_seq_len,
+                max_seqlen_k=infer.max_kv_seq_len,
+                softmax_scale=params["softmax_scale"],
+                causal=True,
+                only_qv=True,
+            )
+        if self.sparse_lengths is None:
+            # Cached sparse prefill with a full 64-head tile can use FlashMLA directly.
+            from sgl_kernel.flash_mla import flash_mla_sparse_fwd
+
+            return flash_mla_sparse_fwd(q, values, params["topk_indices"].unsqueeze(1), params["softmax_scale"], 512)[0]
+        pages = values.unsqueeze(1)
+        return flash_attn_with_kvcache(
+            q=q[..., :64],
+            k_cache=pages[..., :64],
+            v_cache=pages,
+            qv=q,
+            page_table=params["topk_indices"],
+            cache_seqlens=self.sparse_lengths,
+            cu_seqlens_q=workspace["cu_seqlens_q"][: q.shape[0] + 1],
+            max_seqlen_q=1,
+            softmax_scale=params["softmax_scale"],
+            only_qv=True,
+            num_splits=1,
+        )
 
     def _nsa_prefill_att(self, q, kv, att_control):
         params = att_control.nsa_prefill_dict
+        if self.topk_kv_starts is not None:
+            return self._packed_prefill(q, kv, params)
         if self.infer_state.max_cache_len == 0:
             # All visible KV was produced by this chunk: preserve the existing
             # fast BF16 prefill, while the persistent cache is still written FP4.

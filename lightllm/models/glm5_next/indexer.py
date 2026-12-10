@@ -73,12 +73,16 @@ class Glm5NextNsaInfer:
             b_mtp_index=None if infer_state.is_prefill else infer_state.b_mtp_index,
             indexer_token_stride=view.indexer_token_stride,
         )
-        return indexer_k
+        return view
 
     def _get_indices(self, hidden_states, q_lora, infer_state, att_state, layer_weight):
-        indexer_k = self.write_k_pools(hidden_states, infer_state, att_state, layer_weight)
+        view = self.write_k_pools(hidden_states, infer_state, att_state, layer_weight)
 
+        kv_starts = getattr(att_state, "topk_kv_starts", None)
         if infer_state.max_kv_seq_len <= self.index_topk:
+            if kv_starts is not None:
+                # All causal keys are visible to dense attention on request-packed KV.
+                return None, None
             return expand_topk(
                 None,
                 att_state.q_kv_seq_len,
@@ -99,11 +103,11 @@ class Glm5NextNsaInfer:
         # Decode has few queries, so paged MQA also splits K across SMs for parallelism.
         if infer_state.is_prefill:
             topk_pool_indices = self._get_prefill_indices(
-                q_fp8, weights, indexer_k, infer_state, att_state, max_pools, view.indexer_token_stride
+                q_fp8, weights, view.indexer_k, infer_state, att_state, max_pools, view.indexer_token_stride
             )
         else:
             topk_pool_indices = self._get_decode_indices(
-                q_fp8, weights, indexer_k, infer_state, att_state, max_pools, view.indexer_token_stride
+                q_fp8, weights, view.indexer_k, infer_state, att_state, max_pools, view.indexer_token_stride
             )
         return expand_topk(
             topk_pool_indices,
@@ -111,6 +115,7 @@ class Glm5NextNsaInfer:
             att_state.q_req_idx,
             infer_state.req_manager.req_to_token_indexs,
             self.index_topk,
+            kv_starts=kv_starts,
         )
 
     def _get_prefill_chunk_size(self, max_pools):

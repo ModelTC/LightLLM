@@ -9,6 +9,7 @@ from lightllm.common.basemodel.attention.base_att import AttControl
 from lightllm.common.basemodel.attention.nsa.nvfp4_glm5_next import NVFP4Glm5NextSparseAttBackend
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.basemodel.triton_kernel.kv_copy.nvfp4_mla import quantize_nvfp4_mla
+from lightllm.models.glm5_next.triton_kernel.kpool import expand_topk
 from unit_tests.common.att_resources.test_nvfp4_mla import dequantize, reference
 
 
@@ -17,13 +18,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 @pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("rows", [5, 17])
-def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, rows):
+@pytest.mark.parametrize("heads,topk", [(64, 2048), (64, 8), (16, 2048), (16, 8)])
+def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, rows, heads, topk):
     torch.manual_seed(53)
     q_counts = [rows // 2, rows - rows // 2]
-    prefix = int(cached)
-    kv_counts = [count + prefix for count in q_counts]
+    prefixes = [0, 7 if cached else 0]
+    kv_counts = [count + prefix for count, prefix in zip(q_counts, prefixes)]
     total = sum(kv_counts)
-    q = torch.randn(rows, 8, 512, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, heads, 512, device="cuda", dtype=torch.bfloat16)
     raw = torch.randn(total, 1, 512, device="cuda", dtype=q.dtype)
     packed = torch.zeros(64, 1, 432, device="cuda", dtype=torch.uint8)
     mem = torch.randperm(64, device="cuda", dtype=torch.int32)[:total]
@@ -32,10 +34,12 @@ def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, 
     table[3, : kv_counts[0]] = mem[: kv_counts[0]]
     table[1, : kv_counts[1]] = mem[kv_counts[0] :]
     state = InferStateInfo()
-    state.max_cache_len = prefix
+    state.max_cache_len = max(prefixes)
+    state.max_q_seq_len = max(q_counts)
+    state.max_kv_seq_len = max(kv_counts)
     state.total_token_num = total
     state.position_ids = torch.cat(
-        [torch.arange(prefix, count, device="cuda", dtype=torch.int32) for count in kv_counts]
+        [torch.arange(prefix, count, device="cuda", dtype=torch.int32) for prefix, count in zip(prefixes, kv_counts)]
     )
     state.b_req_idx = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
     state.b1_cu_q_seq_len = torch.tensor([0, q_counts[0], rows], device="cuda", dtype=torch.int32)
@@ -43,8 +47,8 @@ def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, 
     state.req_manager = SimpleNamespace(req_to_token_indexs=table)
     raw_rows = torch.cat(
         [
-            torch.arange(prefix, kv_counts[0], device="cuda"),
-            torch.arange(kv_counts[0] + prefix, total, device="cuda"),
+            torch.arange(prefixes[0], kv_counts[0], device="cuda"),
+            torch.arange(kv_counts[0] + prefixes[1], total, device="cuda"),
         ]
     )
     state.mem_index = mem[raw_rows]
@@ -52,7 +56,8 @@ def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, 
         "Model",
         (),
         {
-            "config": {"index_topk": 2048},
+            "config": {"index_topk": topk, "num_attention_heads": 64},
+            "tp_world_size_": 64 // heads,
             "args": SimpleNamespace(enable_prefill_microbatch_overlap=False, run_mode="normal"),
             "batch_max_tokens": rows,
             "max_req_num": 2,
@@ -63,25 +68,46 @@ def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, 
     backend = NVFP4Glm5NextSparseAttBackend(model)
     backend_state = backend.create_att_prefill_state(state)
     backend_state.init_state()
-    if cached and rows > 8:
-        assert torch.equal(backend_state.ragged_mem_index, mem)
-    else:
-        assert backend_state.ragged_mem_index is None
-    relative = torch.full((rows, 2176), -1, device="cuda", dtype=torch.int32)
-    physical = relative.clone()
-    query = 0
-    for request, count in enumerate(q_counts):
-        start = 0 if request == 0 else kv_counts[0]
-        for offset in range(count):
-            length = prefix + offset + 1
-            relative[query, :length] = torch.arange(length, device="cuda", dtype=torch.int32)
-            physical[query, :length] = mem[start : start + length]
-            query += 1
+    dense = max(kv_counts) <= topk
+    # Include early causal rows, selected four-token groups, and a partial tail.
+    pools = torch.zeros((rows, topk // 4), device="cuda", dtype=torch.int32)
+    if not dense:
+        pools[:, :2] = torch.where(
+            backend_state.q_kv_seq_len[:, None] >= 8,
+            torch.tensor([1, 0], dtype=pools.dtype, device="cuda"),
+            torch.tensor([0, -1], dtype=pools.dtype, device="cuda"),
+        )
+    physical, relative = expand_topk(
+        pools, backend_state.q_kv_seq_len, backend_state.q_req_idx, table, topk, dense=dense
+    )
+    memory_indices = physical
+    if backend_state.topk_kv_starts is not None:
+        if dense:
+            memory_indices, relative = None, None
+        else:
+            memory_indices, relative = expand_topk(
+                pools,
+                backend_state.q_kv_seq_len,
+                backend_state.q_req_idx,
+                table,
+                topk,
+                kv_starts=backend_state.topk_kv_starts,
+            )
+            row = 0
+            for start, prefix, count in zip((0, kv_counts[0]), prefixes, q_counts):
+                for length in range(prefix + 1, prefix + count + 1):
+                    selected = list(range(length))
+                    if length >= 8:
+                        selected = [4, 5, 6, 7, 0, 1, 2, 3] + list(range(length // 4 * 4, length))
+                    expected_ids = [start + pos for pos in selected]
+                    assert relative[row, : len(selected)].tolist() == expected_ids
+                    assert (relative[row, len(selected) :] == -1).all()
+                    row += 1
     current = raw[raw_rows].clone().add_(0.25) if cached else raw[raw_rows]
     control = AttControl(
         nsa_prefill=True,
         nsa_prefill_dict=dict(
-            topk_mem_indices=physical,
+            topk_mem_indices=memory_indices,
             topk_indices=relative,
             prefill_cache_kv=current,
             softmax_scale=0.0625,
