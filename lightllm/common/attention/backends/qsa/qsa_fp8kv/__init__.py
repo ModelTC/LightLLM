@@ -11,11 +11,7 @@ from ... import require_positive
 
 @dataclass(frozen=True)
 class FP8QSAAttConfig:
-    """FP8 QSA 的静态配置。头数按本 rank 计。prefill 和 decode 看到同一份形状，所以共用这一份。
-
-    KV cache 是 float8_e4m3fn 的字节。query 在计算前按 token 做分组 FP8。
-    indexer 准备好的页表、cache 长度和 KV descale 由 FP8QSAAttInputs 传入。
-    """
+    """FP8 QSA 的静态配置。头数按本 rank 计。prefill 和 decode 共用这一份。"""
 
     # 本 rank 的 query 头数。key、value 头数与 query 相同。
     num_heads: int
@@ -23,26 +19,32 @@ class FP8QSAAttConfig:
     head_dim: int
     # query 和输出的 dtype。KV cache 本身是 FP8。
     dtype: torch.dtype
+    # indexer 对历史 key 做池化分组的步长（每 compress_ratio 个连续 token 池化为 1 组）。
+    compress_ratio: int
+    # 单个 query 从完整池化组中经 top-k 选页后还原出的 KV token 预算上限（不含末尾未凑满一组的 tail，实际最大可见长度为 token_budget + compress_ratio - 1）。
+    token_budget: int
 
     def __post_init__(self) -> None:
-        require_positive(self, "num_heads", "head_dim")
+        require_positive(self, "num_heads", "head_dim", "compress_ratio", "token_budget")
+        if self.token_budget % self.compress_ratio != 0:
+            raise ValueError(
+                f"QSA token_budget ({self.token_budget}) must be divisible by compress_ratio ({self.compress_ratio})"
+            )
         if self.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(f"QSA dtype must be float16 or bfloat16, got {self.dtype}")
 
 
 @dataclass
 class FP8QSAAttInputs:
-    """一次 FP8 QSA 计算借用的张量。页表由层上的 indexer 选好。cache 归调用方所有，backend 不写 KV。
+    """一次 FP8 QSA 计算借用的逐层张量。页表由调用方选好，cache 长度由 att_metadata 提供。"""
 
-    q 的形状是 [tokens, num_heads, head_dim]。k_cache、v_cache 是 FP8 E4M3 的字节视图。
-    page_table 是 indexer 选出的 cache 槽，形状 [tokens, selected]。不用的位置是 -1。
-    b_att_seq_len 是每个 query 的 cache 长度，形状 [tokens]。
-    kv_descales 是这一层的 K、V descale，形状 [2, heads]。
-    """
-
+    # 本层的原始 query 张量（计算前会在后端内按 token 量化为 FP8），形状 [num_tokens, num_heads, head_dim]。
     q: torch.Tensor
+    # 本层已写入的 FP8 E4M3 K cache 字节视图（底层通常为 uint8 存储，计算前按 float8_e4m3fn 查看）。
     k_cache: torch.Tensor
+    # 本层已写入的 FP8 E4M3 V cache 字节视图（底层通常为 uint8 存储，计算前按 float8_e4m3fn 查看）。
     v_cache: torch.Tensor
+    # indexer 为每个 query 选出的 KV cache 槽位页表，形状 [num_tokens, max_selected]，无效位置为 -1。
     page_table: torch.Tensor
-    b_att_seq_len: torch.Tensor
+    # 本层静态标定的 K、V 反量化 scale（[2, kv_heads]，第 0 行为 K descale，第 1 行为 V descale）。
     kv_descales: torch.Tensor

@@ -1,5 +1,4 @@
 from datetime import timedelta
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -7,8 +6,17 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
+from lightllm.common.attention.backend import AttentionBuildInfo
+from lightllm.common.attention.backends.qsa.qsa_fp8kv import FP8QSAAttConfig
+from lightllm.common.attention.backends.qsa.qsa_fp8kv.fa3_decode import FP8FA3QSADecodeBackend
+from lightllm.common.attention.backends.qsa.qsa_fp8kv.fa3_prefill import FP8FA3QSAPrefillBackend
 from lightllm.common.attention.backends.qsa.qsa_fp8kv.utils import qsa_fp8_fa3_attention
+from lightllm.common.attention.backends.qsa.qsa_noquant import QSAAttConfig
+from lightllm.common.attention.backends.qsa.qsa_noquant.fa3_decode import FA3QSADecodeBackend
+from lightllm.common.attention.backends.qsa.qsa_noquant.fa3_prefill import FA3QSAPrefillBackend
 from lightllm.common.attention.backends.qsa.qsa_noquant.utils import qsa_fa3_attention
+from lightllm.common.attention.backends.qsa.utils import build_qsa_decode_att_seq_len, build_qsa_prefill_att_seq_len
+from lightllm.models.qwen4_moe.infer_struct import PackedBatchMetadata
 from lightllm.models.qwen4_moe.layer_infer.indexer import Qwen4QSAIndexer
 from lightllm.utils.device_utils import is_hopper
 from lightllm.utils.sgl_utils import flash_attn_with_kvcache
@@ -100,15 +108,14 @@ def check_tp_selection(rank, world, rendezvous):
         table = (pages[:, :, None] * 4 + torch.arange(4, device="cuda")).reshape(4, -1).int()
         for tokens in (4 * world, 4 * world + 1):
             query = torch.randn(tokens, 4, 128, dtype=cache.dtype, device="cuda")
-            batch = SimpleNamespace(
-                q_req_idx=(torch.arange(tokens, device="cuda") // 4 % 4).int(),
-                q_kv_seq_len=torch.full((tokens,), table.shape[1], device="cuda", dtype=torch.int32),
-                req_to_token_indexs=table,
-            )
+            q_req_idx = (torch.arange(tokens, device="cuda") // 4 % 4).int()
+            q_kv_seq_len = torch.full((tokens,), table.shape[1], device="cuda", dtype=torch.int32)
             indexer.select_sharded(
                 query=query,
                 cache=cache,
-                batch=batch,
+                q_req_idx=q_req_idx,
+                q_kv_seq_len=q_kv_seq_len,
+                req_to_token_indexs=table,
                 decode=True,
                 max_visible_length=None,
                 pool_slot_stride=4,
@@ -121,7 +128,9 @@ def check_tp_selection(rank, world, rendezvous):
                 actual = indexer.select_sharded(
                     query=query,
                     cache=cache,
-                    batch=batch,
+                    q_req_idx=q_req_idx,
+                    q_kv_seq_len=q_kv_seq_len,
+                    req_to_token_indexs=table,
                     decode=True,
                     max_visible_length=None,
                     pool_slot_stride=4,
@@ -129,12 +138,14 @@ def check_tp_selection(rank, world, rendezvous):
                     tp_rank=rank,
                     dist_group=dist.group.WORLD,
                 )
-            batch.q_kv_seq_len.copy_((torch.arange(tokens, device="cuda") * 137 + 19) % table.shape[1])
-            batch.q_req_idx.add_(1).remainder_(4)
+            q_kv_seq_len.copy_((torch.arange(tokens, device="cuda") * 137 + 19) % table.shape[1])
+            q_req_idx.add_(1).remainder_(4)
             expected = indexer.select_sharded(
                 query=query,
                 cache=cache,
-                batch=batch,
+                q_req_idx=q_req_idx,
+                q_kv_seq_len=q_kv_seq_len,
+                req_to_token_indexs=table,
                 decode=True,
                 max_visible_length=None,
                 pool_slot_stride=4,
@@ -152,3 +163,63 @@ def check_tp_selection(rank, world, rendezvous):
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Two CUDA GPUs are required")
 def test_qsa_graph_tp_selection_matches_replicated(tmp_path):
     mp.spawn(check_tp_selection, args=(2, str(tmp_path / "qsa-rendezvous")), nprocs=2, join=True)
+
+
+def test_qsa_att_metadata_builds_b_att_seq_len_independently():
+    from types import SimpleNamespace
+
+    hold_req = 7
+    compress_ratio, token_budget = 4, 8
+    req_manager = SimpleNamespace(HOLD_REQUEST_ID=hold_req)
+
+    # Prefill with merged repeated requests and a HOLD row.
+    p_reqs = torch.tensor([1, 1, 2, hold_req], dtype=torch.int32, device="cuda")
+    p_lens = torch.tensor([6, 7, 13, 0], dtype=torch.int32, device="cuda")
+    p_q_lens = torch.tensor([2, 1, 5, 1], dtype=torch.int32, device="cuda")
+    p_state = SimpleNamespace(
+        b_req_idx=p_reqs,
+        b_seq_len=p_lens,
+        b_q_seq_len=p_q_lens,
+        input_ids=torch.empty(8, dtype=torch.int64, device="cuda"),
+        req_manager=req_manager,
+    )
+    packed_p = PackedBatchMetadata.prepare(p_reqs, p_lens, p_q_lens, 8, hold_req, decode=False)
+    tail_p = packed_p.visible_lengths % compress_ratio
+    expected_p = (packed_p.visible_lengths - tail_p).clamp_max(token_budget) + tail_p
+    actual_p = build_qsa_prefill_att_seq_len(p_state, compress_ratio=compress_ratio, token_budget=token_budget)
+    torch.testing.assert_close(actual_p, expected_p)
+
+    # Decode with multi-row speculative tokens and HOLD padding.
+    d_reqs = torch.tensor([0, 0, 0, 3, hold_req], dtype=torch.int32, device="cuda")
+    d_lens = torch.tensor([9, 10, 11, 15, 0], dtype=torch.int32, device="cuda")
+    d_state = SimpleNamespace(b_req_idx=d_reqs, b_seq_len=d_lens, req_manager=req_manager)
+    packed_d = PackedBatchMetadata.prepare(d_reqs, d_lens, None, 5, hold_req, decode=True)
+    tail_d = packed_d.visible_lengths % compress_ratio
+    expected_d = (packed_d.visible_lengths - tail_d).clamp_max(token_budget) + tail_d
+    actual_d = build_qsa_decode_att_seq_len(d_state, compress_ratio=compress_ratio, token_budget=token_budget)
+    torch.testing.assert_close(actual_d, expected_d)
+
+    # Verify backend create_att_metadata works directly without Qwen4 metadata.
+    build_info = AttentionBuildInfo(
+        page_size=4,
+        max_seq_len=32,
+        graph_max_batch_size=8,
+        diverse_mode=False,
+        max_decode_rows=8,
+        graph_max_kv_seq_len=32,
+        max_decode_rows_per_request=1,
+        dynamic_verify=False,
+    )
+    for cfg_cls, pre_cls, dec_cls in (
+        (QSAAttConfig, FA3QSAPrefillBackend, FA3QSADecodeBackend),
+        (FP8QSAAttConfig, FP8FA3QSAPrefillBackend, FP8FA3QSADecodeBackend),
+    ):
+        cfg = cfg_cls(
+            num_heads=4, head_dim=128, dtype=torch.bfloat16, compress_ratio=compress_ratio, token_budget=token_budget
+        )
+        torch.testing.assert_close(
+            pre_cls("main", 0, cfg, build_info).create_att_metadata(p_state).q_att_seq_len, expected_p
+        )
+        torch.testing.assert_close(
+            dec_cls("main", 0, cfg, build_info).create_att_metadata(d_state).q_att_seq_len, expected_d
+        )

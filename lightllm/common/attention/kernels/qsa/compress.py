@@ -1,5 +1,68 @@
+import torch
 import triton
 import triton.language as tl
+
+
+def pool_with_ring(
+    raw_keys: torch.Tensor,
+    indexer_tail: torch.Tensor,
+    pooled_keys: torch.Tensor,
+    pool_slot_stride: int,
+    key_norm_weight: torch.Tensor,
+    compress_ratio: int,
+    eps: float,
+    position_cos: torch.Tensor,
+    position_sin: torch.Tensor,
+    mem_index: torch.Tensor,
+    q_req_idx: torch.Tensor,
+    q_kv_seq_len: torch.Tensor,
+    b1_cu_q_seq_len: torch.Tensor,
+    active_req_idx: torch.Tensor,
+    active_kv_seq_len: torch.Tensor,
+) -> None:
+    """Pool indexer keys per compress window and update the per-request ring tail."""
+    head_dim = raw_keys.shape[1]
+    rotary_dim = position_cos.shape[1]
+    tail_size = indexer_tail.shape[1]
+    tail_width = indexer_tail.shape[2]
+    _pool_ring[(raw_keys.shape[0],)](
+        raw_keys_ptr=raw_keys,
+        cos_ptr=position_cos,
+        sin_ptr=position_sin,
+        indexer_tail_ptr=indexer_tail,
+        mem_index_ptr=mem_index,
+        q_req_idx_ptr=q_req_idx,
+        q_kv_seq_len_ptr=q_kv_seq_len,
+        key_norm_weight_ptr=key_norm_weight,
+        pooled_keys_ptr=pooled_keys,
+        KV_SLOTS_PER_POOL_ROW=pool_slot_stride,
+        MEM_INDEX_STRIDE=mem_index.stride(0),
+        RAW_KEY_STRIDE=raw_keys.stride(0),
+        TAIL_SIZE=tail_size,
+        TAIL_WIDTH=tail_width,
+        INDEX_HEAD_DIM=head_dim,
+        ROTARY_DIM=rotary_dim,
+        COMPRESS_RATIO=compress_ratio,
+        RMS_NORM_EPS=eps,
+        BLOCK_HEAD_DIM=triton.next_power_of_2(head_dim),
+        BLOCK_POOL_TOKENS=triton.next_power_of_2(compress_ratio),
+        enable_fp_fusion=False,
+    )
+    _store_ring[(active_req_idx.numel(), tail_size)](
+        raw_keys_ptr=raw_keys,
+        cos_ptr=position_cos,
+        sin_ptr=position_sin,
+        indexer_tail_ptr=indexer_tail,
+        b1_cu_q_seq_len_ptr=b1_cu_q_seq_len,
+        active_req_idx_ptr=active_req_idx,
+        active_kv_seq_len_ptr=active_kv_seq_len,
+        RAW_KEY_STRIDE=raw_keys.stride(0),
+        TAIL_SIZE=tail_size,
+        TAIL_WIDTH=tail_width,
+        INDEX_HEAD_DIM=head_dim,
+        ROTARY_DIM=rotary_dim,
+        BLOCK_TAIL_WIDTH=triton.next_power_of_2(tail_width),
+    )
 
 
 @triton.jit
@@ -133,45 +196,3 @@ def _store_ring(
         tl.store(
             indexer_tail_ptr + (request * TAIL_SIZE + position % TAIL_SIZE) * TAIL_WIDTH + col, raw, col < TAIL_WIDTH
         )
-
-
-def pool_with_ring(raw_keys, indexer_tail, batch, pooled_keys, pool_slot_stride, key_norm_weight, compress_ratio, eps):
-    head_dim = raw_keys.shape[1]
-    _pool_ring[(raw_keys.shape[0],)](
-        raw_keys_ptr=raw_keys,
-        cos_ptr=batch.position_cos,
-        sin_ptr=batch.position_sin,
-        indexer_tail_ptr=indexer_tail,
-        mem_index_ptr=batch.mem_index,
-        q_req_idx_ptr=batch.q_req_idx,
-        q_kv_seq_len_ptr=batch.q_kv_seq_len,
-        key_norm_weight_ptr=key_norm_weight,
-        pooled_keys_ptr=pooled_keys,
-        KV_SLOTS_PER_POOL_ROW=pool_slot_stride,
-        MEM_INDEX_STRIDE=batch.mem_index.stride(0),
-        RAW_KEY_STRIDE=raw_keys.stride(0),
-        TAIL_SIZE=indexer_tail.shape[1],
-        TAIL_WIDTH=indexer_tail.shape[2],
-        INDEX_HEAD_DIM=head_dim,
-        ROTARY_DIM=batch.position_cos.shape[1],
-        COMPRESS_RATIO=compress_ratio,
-        RMS_NORM_EPS=eps,
-        BLOCK_HEAD_DIM=triton.next_power_of_2(head_dim),
-        BLOCK_POOL_TOKENS=triton.next_power_of_2(compress_ratio),
-        enable_fp_fusion=False,
-    )
-    _store_ring[(batch.active_req_idx.numel(), indexer_tail.shape[1])](
-        raw_keys_ptr=raw_keys,
-        cos_ptr=batch.position_cos,
-        sin_ptr=batch.position_sin,
-        indexer_tail_ptr=indexer_tail,
-        b1_cu_q_seq_len_ptr=batch.b1_cu_q_seq_len,
-        active_req_idx_ptr=batch.active_req_idx,
-        active_kv_seq_len_ptr=batch.active_kv_seq_len,
-        RAW_KEY_STRIDE=raw_keys.stride(0),
-        TAIL_SIZE=indexer_tail.shape[1],
-        TAIL_WIDTH=indexer_tail.shape[2],
-        INDEX_HEAD_DIM=head_dim,
-        ROTARY_DIM=batch.position_cos.shape[1],
-        BLOCK_TAIL_WIDTH=triton.next_power_of_2(indexer_tail.shape[2]),
-    )

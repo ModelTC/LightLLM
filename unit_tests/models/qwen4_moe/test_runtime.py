@@ -95,6 +95,10 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
     (model,) = runtime
     all_tokens = [29, 31, 37, 41, 43, 47]
     expected = model._context_forward(make_state(model, [3], [6], all_tokens, prefix=[0])).logits.clone()
+    model.att_state_manager.reset_bounded_att_state([3])
+    expected_split = model._context_forward(
+        make_state(model, [2, 3], [2, 2], [19, 23] + all_tokens[:2], prefix=[0, 0])
+    ).logits.clone()
     calls = []
     qsa_forward = Qwen4MoeTransformerLayerInfer._qsa_attention_forward
 
@@ -105,7 +109,11 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
     monkeypatch.setattr(Qwen4MoeTransformerLayerInfer, "_qsa_attention_forward", track_qsa)
     model.prefill_graph = PrefillCudaGraph(None, 1)
     model._context_forward(make_state(model, [0], [4], [7, 11, 13, 17], prefix=[0]))
-    model._context_forward(make_state(model, [0, 1], [2, 2], [19, 23] + all_tokens[:2], prefix=[0, 0]))
+    model.att_state_manager.reset_bounded_att_state([0])
+    replay_logits = model._context_forward(
+        make_state(model, [0, 1], [2, 2], [19, 23] + all_tokens[:2], prefix=[0, 0])
+    ).logits
+    torch.testing.assert_close(replay_logits, expected_split, atol=0.025, rtol=0.025)
     # A prefix loaded from CPU or PD can have KV and convolution history without local token IDs.
     slots = model.req_manager.req_to_token_indexs[1, :2]
     model.engram_hasher.token_ids_by_slot[slots] = 0
@@ -137,7 +145,7 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
     actual = model._context_forward(state).logits
     torch.testing.assert_close(actual, expected, atol=0.025, rtol=0.025)
     assert model.engram_hasher.token_ids_by_slot[slots].tolist() == all_tokens[:2]
-    assert calls == [True, False]
+    assert calls == [True, False, False, False]
 
 
 @requires_cuda

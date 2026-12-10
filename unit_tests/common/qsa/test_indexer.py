@@ -2,7 +2,6 @@ import pytest
 import torch
 
 from lightllm.common.attention.kernels.qsa.compress import pool_with_ring
-from lightllm.common.basemodel.attention.qsa.fa3 import QSABatch
 from lightllm.models.qwen4_moe.infer_struct import PackedBatchMetadata
 from lightllm.models.qwen4_moe.layer_infer.indexer import Qwen4QSAIndexer, _load_flashinfer_topk
 
@@ -46,23 +45,41 @@ def test_pool_ring_rewrites_rejected_suffix_with_graph(stride):
     angle = torch.randn(8, 2, device="cuda").repeat(1, 2)
     cos, sin = angle.cos().to(dtype), angle.sin().to(dtype)
 
-    def batch(start, end):
-        metadata = PackedBatchMetadata.prepare(
+    def make_metadata(start, end):
+        return PackedBatchMetadata.prepare(
             torch.tensor([0], device="cuda", dtype=torch.int32),
             torch.tensor([end], device="cuda", dtype=torch.int32),
             torch.tensor([end - start], device="cuda", dtype=torch.int32),
             end - start,
             1,
         )
-        return QSABatch.from_metadata(metadata, table, table[0, start:end], cos[start:end], sin[start:end], 4, 8)
 
-    pool_with_ring(raw[:5], ring, batch(0, 5), cache, stride, norm, 4, 1e-6)
+    def pool(start, end, metadata):
+        pool_with_ring(
+            raw_keys=raw[start:end],
+            indexer_tail=ring,
+            pooled_keys=cache,
+            pool_slot_stride=stride,
+            key_norm_weight=norm,
+            compress_ratio=4,
+            eps=1e-6,
+            position_cos=cos[start:end],
+            position_sin=sin[start:end],
+            mem_index=table[0, start:end],
+            q_req_idx=metadata.query_rows,
+            q_kv_seq_len=metadata.visible_lengths,
+            b1_cu_q_seq_len=metadata.b1_cu_q_seq_len,
+            active_req_idx=metadata.active_rows,
+            active_kv_seq_len=metadata.key_lengths,
+        )
+
+    pool(0, 5, make_metadata(0, 5))
     first = cache[table[0, 3] // stride].clone()
-    suffix = batch(5, 8)
-    pool_with_ring(raw[5:], ring, suffix, cache, stride, norm, 4, 1e-6)
+    suffix_metadata = make_metadata(5, 8)
+    pool(5, 8, suffix_metadata)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        pool_with_ring(raw[5:], ring, suffix, cache, stride, norm, 4, 1e-6)
+        pool(5, 8, suffix_metadata)
     raw[5:].normal_()
     graph.replay()
 

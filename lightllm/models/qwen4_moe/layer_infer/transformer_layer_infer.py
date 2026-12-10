@@ -28,6 +28,8 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             head_dim=self.head_dim_,
             dtype=model.data_type,
             llm_kv_type=model.args.llm_kv_type,
+            compress_ratio=self.indexer.compress_ratio,
+            token_budget=self.indexer.token_budget,
         )
         return LayerAttentionConfig(prefill=config, decode=config)
 
@@ -170,18 +172,23 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             microbatch_index=infer_state.microbatch_index,
         )
         att_metadata = infer_state.att_metadata[backend.att_config]
-        batch = att_metadata.batch
-        index_query, raw_keys = self.indexer.project(hidden, batch.position_cos, batch.position_sin, layer_weight)
+        index_query, raw_keys = self.indexer.project(
+            hidden,
+            infer_state.qwen4_qsa_position_cos,
+            infer_state.qwen4_qsa_position_sin,
+            layer_weight,
+        )
         page_table = self.indexer.select_cache_slots(
             index_query=index_query,
             raw_keys=raw_keys,
             key_norm_weight=layer_weight.indexer_k_norm.weight,
             pooled_keys=self.qsa_execution.pooled_keys,
             indexer_tail=self.qsa_execution.indexer_tail,
-            batch=batch,
+            position_cos=infer_state.qwen4_qsa_position_cos,
+            position_sin=infer_state.qwen4_qsa_position_sin,
             pool_slot_stride=self.qsa_execution.pool_slot_stride,
             decode=not infer_state.is_prefill,
-            max_kv_seq_len=getattr(att_metadata, "max_kv_seq_len", None),
+            max_kv_seq_len=infer_state.max_kv_seq_len if infer_state.is_prefill else None,
             infer_state=infer_state,
         )
         query = query.view(-1, self.tp_q_head_num_, self.head_dim_)
@@ -194,36 +201,48 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
                 k_cache=key,
                 v_cache=value,
                 page_table=page_table,
-                b_att_seq_len=batch.b_att_seq_len,
                 kv_descales=self.qsa_execution.kv_descales,
             ),
             out=output,
+            alloc_func=self.alloc_tensor,
         )
         return self._get_o(output, infer_state, layer_weight)
 
-    def _qsa_prefill_cuda_graph_wrapper(self, input_embdings, infer_state, layer_weight):
-        # Capture QSA separately so longer KV sequences can run it eagerly with a larger score buffer.
+    def _qsa_prefill_cuda_graph_wrapper(self, input_embdings: torch.Tensor, infer_state, layer_weight) -> torch.Tensor:
+        # 与 TransformerLayerInferTpl._context_attention_wrapper_run 一致：prefill CUDA graph 下
+        # QSA 作为图段间 CPU 步执行，replay 时直接读取 new_infer_state 与其 att_metadata。
+        input_embdings = input_embdings.contiguous()
         captured_input = tensor_to_no_ref_tensor(input_embdings)
-        max_kv_seq_len = infer_state.max_kv_seq_len
         previous = infer_state.prefill_cuda_graph_get_current_capture_graph()
         previous.__exit__(None, None, None)
+
+        def get_o_shape_dtype_device():
+            # 在临时图中试跑一次只为获取输出张量的形状、dtype 和设备，该临时图不保存不重放。
+            with torch.cuda.graph(cuda_graph=torch.cuda.CUDAGraph()):
+                probe_output = self._qsa_attention_forward(captured_input, infer_state, layer_weight)
+                shape = probe_output.shape
+                dtype = probe_output.dtype
+                device = probe_output.device
+                del probe_output
+
+                import gc
+
+                gc.collect()
+                torch.cuda.empty_cache()
+            return shape, dtype, device
+
+        output_shape, output_dtype, output_device = get_o_shape_dtype_device()
         infer_state.prefill_cuda_graph_create_graph_obj()
         infer_state.prefill_cuda_graph_get_current_capture_graph().__enter__()
-        output = self._qsa_attention_forward(captured_input, infer_state, layer_weight).contiguous()
-        infer_state.prefill_cuda_graph_get_current_capture_graph().__exit__(None, None, None)
-        graph, _ = infer_state.prefill_cuda_graph_exe_list.pop()
+        output = torch.empty(output_shape, dtype=output_dtype, device=output_device)
         captured_output = tensor_to_no_ref_tensor(output)
 
-        def attention(state):
-            if max_kv_seq_len is None or (state.max_kv_seq_len is not None and state.max_kv_seq_len <= max_kv_seq_len):
-                graph.replay()
-            else:
-                result = self._qsa_attention_forward(captured_input, state, layer_weight)
-                captured_output.copy_(result)
+        def attention(new_infer_state) -> None:
+            result = self._qsa_attention_forward(captured_input, new_infer_state, layer_weight)
+            assert result.shape == captured_output.shape
+            captured_output.copy_(result)
 
         infer_state.prefill_cuda_graph_add_cpu_runnning_func(func=attention, after_graph=previous)
-        infer_state.prefill_cuda_graph_create_graph_obj()
-        infer_state.prefill_cuda_graph_get_current_capture_graph().__enter__()
         return output
 
     def context_attention_forward(self, input_embdings, infer_state, layer_weight):

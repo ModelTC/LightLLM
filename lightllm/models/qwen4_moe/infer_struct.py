@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import torch
 
 from lightllm.models.qwen3_5.infer_struct import Qwen35InferStateInfo
-from .triton_kernel.input_metadata import build_qwen4_decode_metadata, build_qwen4_prefill_metadata
+from .triton_kernel.input_metadata import build_qwen4_decode_metadata, build_qwen4_prefill_metadata, combine_mrope
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,6 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
         self.qwen4_moe_config = model.config
         self.engram_prefetch = None
         self.engram_embedding_row_ids = None
-        self.qsa_batch = None
         self.qwen4_moe_segment_capacity = model.max_req_num + 1 if self.is_prefill else None
         self.qwen4_moe_speculative = not self.is_prefill and model.args.mtp_step > 0
         self._prepare_qwen_state(model)
@@ -57,7 +56,6 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
     def _prepare_qwen_state(self, model):
         super().init_some_extra_state(model)
         config = self.qwen4_moe_config
-        ratio = config["indexer_compress_ratio"]
         self.qwen4_moe_metadata = PackedBatchMetadata.prepare(
             self.b_req_idx,
             self.b_seq_len,
@@ -67,15 +65,10 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
             segment_capacity=self.qwen4_moe_segment_capacity,
             decode=not self.is_prefill,
         )
-        from lightllm.common.attention.backends.qsa.utils import build_qsa_batch, publish_qsa_batch
-
-        publish_qsa_batch(
-            infer_state=self,
-            batch=build_qsa_batch(
-                infer_state=self,
-                compress_ratio=ratio,
-                token_budget=config["indexer_budget"],
-            ),
+        self.qwen4_qsa_position_cos, self.qwen4_qsa_position_sin = combine_mrope(
+            self.position_cos,
+            self.position_sin,
+            config["rope_scaling"]["mrope_section"],
         )
 
         self.qwen4_moe_ple_histories = {}
@@ -108,10 +101,6 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
         self.qwen4_query_rows = metadata.query_rows
         self.qwen4_visible_lengths = metadata.visible_lengths
         self.qwen4_token_mask = metadata.token_mask
-        batch = self.qsa_batch
-        self.qwen4_qsa_position_cos = batch.position_cos
-        self.qwen4_qsa_position_sin = batch.position_sin
-        self.qwen4_qsa_b_att_seq_len = batch.b_att_seq_len
         histories = self.qwen4_moe_ple_histories
         if not histories:
             self.qwen4_ple_history = None

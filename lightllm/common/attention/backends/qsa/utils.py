@@ -1,119 +1,149 @@
-"""QSA 两套实现共用的选页 batch。FA3 计算分别在 qsa_noquant 和 qsa_fp8kv 里。"""
+"""QSA 通用基础设施：按通用 InferStateInfo 生成步级 q_att_seq_len 及运行时检查。"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+import triton
+import triton.language as tl
+
+from lightllm.common.basemodel.triton_kernel.gen_nsa_ks_ke import gen_same_req_mark
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 
-@dataclass
-class QSABatch:
-    """一步里所有 QSA 层共用的选页信息。名字与 infer state、FA3 metadata 对齐。"""
+def build_qsa_prefill_att_seq_len(
+    infer_state: InferStateInfo,
+    *,
+    compress_ratio: int,
+    token_budget: int,
+) -> torch.Tensor:
+    """为 prefill 阶段每个 query token 计算经 QSA 预算裁剪后的 KV 长度。"""
+    requests = infer_state.b_req_idx
+    lengths = infer_state.b_seq_len
+    query_lengths = infer_state.b_q_seq_len
+    token_count = infer_state.input_ids.numel()
+    hold_request = infer_state.req_manager.HOLD_REQUEST_ID
 
-    # 请求到 token 槽的表，即 req_manager.req_to_token_indexs。
-    req_to_token_indexs: torch.Tensor
-    # 每个 packed 行对应的请求号。HOLD 行是 -1。
-    active_req_idx: torch.Tensor
-    # 每个请求已经写入的 kv 长度。
-    active_kv_seq_len: torch.Tensor
-    # 每个 query 属于哪个请求。
-    q_req_idx: torch.Tensor
-    # 每个 query 能看到的 kv 长度。
-    q_kv_seq_len: torch.Tensor
-    # FA3 读的每个 query 的 cache 长度，含还没凑满一组的尾巴。
-    b_att_seq_len: torch.Tensor
-    # 这一步新写入的物理槽，即 infer_state.mem_index。
-    mem_index: torch.Tensor
-    # 这一步 query 的 RoPE。
-    position_cos: torch.Tensor
-    position_sin: torch.Tensor
-    # query token 的 int32 累积起点，形状 [batch + 1]。
-    b1_cu_q_seq_len: torch.Tensor
+    q_att_seq_len = torch.zeros((token_count,), dtype=torch.int32, device=requests.device)
+    batch = requests.numel()
+    if token_count == 0 or batch == 0:
+        return q_att_seq_len
 
-    @classmethod
-    def from_metadata(
-        cls,
-        metadata,
-        req_to_token_indexs,
-        mem_index,
-        position_cos,
-        position_sin,
-        compress_ratio: int,
-        token_budget: int,
-    ):
-        q_kv_seq_len = metadata.visible_lengths
-        # indexer 的预算按完整组计算。query 还要看到还没凑满一组的尾巴。
-        tail = q_kv_seq_len % compress_ratio
-        b_att_seq_len = (q_kv_seq_len - tail).clamp_max(token_budget) + tail
-        return cls(
-            req_to_token_indexs=req_to_token_indexs,
-            active_req_idx=metadata.active_rows,
-            active_kv_seq_len=metadata.key_lengths,
-            q_req_idx=metadata.query_rows,
-            q_kv_seq_len=q_kv_seq_len,
-            b_att_seq_len=b_att_seq_len,
-            mem_index=mem_index,
-            position_cos=position_cos,
-            position_sin=position_sin,
-            b1_cu_q_seq_len=metadata.b1_cu_q_seq_len,
-        )
-
-
-def build_qsa_batch(infer_state, *, compress_ratio: int, token_budget: int) -> QSABatch:
-    """用这一步已经准备好的 packed metadata 和 RoPE 初始化 QSABatch。"""
-    from lightllm.models.qwen4_moe.triton_kernel.input_metadata import combine_mrope
-
-    config = infer_state.qwen4_moe_config
-    position_cos, position_sin = combine_mrope(
-        infer_state.position_cos,
-        infer_state.position_sin,
-        config["rope_scaling"]["mrope_section"],
+    cu_q_seq_len = torch.zeros((batch + 1,), dtype=torch.int32, device=requests.device)
+    marks = gen_same_req_mark(requests, hold_req_idx=hold_request)
+    counts = torch.where(marks > 0, query_lengths + marks - 1, 0)
+    torch.cumsum(counts, dim=0, dtype=torch.int32, out=cu_q_seq_len[1:])
+    _build_prefill_att_seq_len_kernel[(batch,)](
+        b_req_idx_ptr=requests,
+        b_seq_len_ptr=lengths,
+        b1_cu_q_seq_len_ptr=cu_q_seq_len,
+        q_att_seq_len_ptr=q_att_seq_len,
+        HOLD_REQUEST_ID=hold_request,
+        COMPRESS_RATIO=compress_ratio,
+        TOKEN_BUDGET=token_budget,
+        BLOCK_TOKENS=256,
     )
-    return QSABatch.from_metadata(
-        metadata=infer_state.qwen4_moe_metadata,
-        req_to_token_indexs=infer_state.req_manager.req_to_token_indexs,
-        mem_index=infer_state.mem_index,
-        position_cos=position_cos,
-        position_sin=position_sin,
-        compress_ratio=compress_ratio,
-        token_budget=token_budget,
+    return q_att_seq_len
+
+
+def build_qsa_decode_att_seq_len(
+    infer_state: InferStateInfo,
+    *,
+    compress_ratio: int,
+    token_budget: int,
+) -> torch.Tensor:
+    """为 decode 阶段每个 query token 计算经 QSA 预算裁剪后的 KV 长度（兼容 MTP 多行请求）。"""
+    requests = infer_state.b_req_idx
+    lengths = infer_state.b_seq_len
+    hold_request = infer_state.req_manager.HOLD_REQUEST_ID
+    batch = requests.numel()
+    if batch == 0:
+        return torch.empty((0,), dtype=torch.int32, device=requests.device)
+
+    q_att_seq_len = torch.empty((batch,), dtype=torch.int32, device=requests.device)
+    _build_decode_att_seq_len_kernel[(1,)](
+        b_req_idx_ptr=requests,
+        b_seq_len_ptr=lengths,
+        q_att_seq_len_ptr=q_att_seq_len,
+        BATCH_SIZE=batch,
+        HOLD_REQUEST_ID=hold_request,
+        COMPRESS_RATIO=compress_ratio,
+        TOKEN_BUDGET=token_budget,
+        BLOCK_TOKENS=triton.next_power_of_2(batch),
     )
+    return q_att_seq_len
 
 
-def qsa_batch_from_infer_state(infer_state: InferStateInfo) -> QSABatch | None:
-    """取这一步已经建好的 QSABatch。还没有、但 packed metadata 已经在时，用模型配置补建一份。"""
-    batch = getattr(infer_state, "qsa_batch", None)
-    if batch is not None or getattr(infer_state, "qwen4_moe_metadata", None) is None:
-        return batch
-    config = infer_state.qwen4_moe_config
-    batch = build_qsa_batch(
-        infer_state=infer_state,
-        compress_ratio=config["indexer_compress_ratio"],
-        token_budget=config["indexer_budget"],
-    )
-    infer_state.qsa_batch = batch
-    return batch
+def check_qsa_fa3_config_supported(*, head_dim: int) -> None:
+    """检查 QSA FA3 对头维度的约束。"""
+    if head_dim > 256 or head_dim % 8 != 0:
+        raise NotImplementedError(f"QSA FA3 requires head_dim <= 256 and divisible by 8, got {head_dim}")
 
 
-def publish_qsa_batch(infer_state, batch: QSABatch) -> None:
-    """把这一步的 QSABatch 放到 infer state 和已经创建的 metadata 上。"""
-    from .qsa_fp8kv.fa3_decode import FP8FA3QSADecodeMetadata
-    from .qsa_fp8kv.fa3_prefill import FP8FA3QSAPrefillMetadata
-    from .qsa_noquant.fa3_decode import FA3QSADecodeMetadata
-    from .qsa_noquant.fa3_prefill import FA3QSAPrefillMetadata
+def check_qsa_fa3_available(*, head_dim: int) -> None:
+    """Hopper 上要有 FlashAttention-3。"""
+    from lightllm.utils.device_utils import is_hopper
+    from lightllm.utils.sgl_utils import flash_attn_with_kvcache
 
-    infer_state.qsa_batch = batch
-    att_metadata = getattr(infer_state, "att_metadata", None)
-    if not att_metadata:
-        return
-    for metadata in att_metadata.values():
-        if isinstance(
-            metadata,
-            (FA3QSAPrefillMetadata, FA3QSADecodeMetadata, FP8FA3QSAPrefillMetadata, FP8FA3QSADecodeMetadata),
-        ):
-            metadata.batch = batch
+    check_qsa_fa3_config_supported(head_dim=head_dim)
+    if flash_attn_with_kvcache is None or not is_hopper():
+        raise NotImplementedError("Qwen4 QSA requires FlashAttention-3 on a Hopper GPU")
+
+
+@triton.jit
+def _minimum(a, b):
+    return tl.minimum(a, b)
+
+
+@triton.jit
+def _build_decode_att_seq_len_kernel(
+    b_req_idx_ptr,
+    b_seq_len_ptr,
+    q_att_seq_len_ptr,
+    BATCH_SIZE: tl.constexpr,
+    HOLD_REQUEST_ID: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    TOKEN_BUDGET: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+):
+    row = tl.arange(0, BLOCK_TOKENS)
+    valid = row < BATCH_SIZE
+    request = tl.load(b_req_idx_ptr + row, valid, -1)
+    following = tl.load(b_req_idx_ptr + row + 1, row + 1 < BATCH_SIZE, -1)
+    last = (row == BATCH_SIZE - 1) | (request != following) | (request == HOLD_REQUEST_ID)
+    end = tl.associative_scan(tl.where(last, row, BATCH_SIZE), 0, _minimum, reverse=True)
+    last_length = tl.load(b_seq_len_ptr + end, valid & (end < BATCH_SIZE), 0)
+    visible = tl.where(request != HOLD_REQUEST_ID, last_length - end + row, 0)
+    tail = visible % COMPRESS_RATIO
+    att_seq_len = tl.minimum(visible - tail, TOKEN_BUDGET) + tail
+    tl.store(q_att_seq_len_ptr + row, att_seq_len, valid)
+
+
+@triton.jit
+def _build_prefill_att_seq_len_kernel(
+    b_req_idx_ptr,
+    b_seq_len_ptr,
+    b1_cu_q_seq_len_ptr,
+    q_att_seq_len_ptr,
+    HOLD_REQUEST_ID: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    TOKEN_BUDGET: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    request = tl.load(b_req_idx_ptr + row)
+    start = tl.load(b1_cu_q_seq_len_ptr + row)
+    end = tl.load(b1_cu_q_seq_len_ptr + row + 1)
+    count = end - start
+    if (request != HOLD_REQUEST_ID) & (count > 0):
+        length = tl.load(b_seq_len_ptr + row)
+        for first in range(0, tl.cdiv(count, BLOCK_TOKENS)):
+            offset = first * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
+            mask = offset < count
+            visible = length - count + offset + 1
+            tail = visible % COMPRESS_RATIO
+            att_seq_len = tl.minimum(visible - tail, TOKEN_BUDGET) + tail
+            tl.store(q_att_seq_len_ptr + start + offset, att_seq_len, mask)
