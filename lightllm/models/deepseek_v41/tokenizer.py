@@ -6,6 +6,8 @@ from lightllm.models.deepseek_v4.tokenizer import DeepSeekV4Tokenizer
 
 class DeepSeekV41Tokenizer(DeepSeekV4Tokenizer):
     supports_content_blocks = True
+    # The checkpoint encoder accepts system instructions at any message position.
+    _developer_message_role = "system"
 
     def __init__(self, tokenizer, model_dir, model_config):
         self.vision_config = model_config.get("vision_config") or {}

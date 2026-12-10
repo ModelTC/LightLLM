@@ -12,6 +12,7 @@ class DeepSeekV4Tokenizer:
     # so advertise thinking support explicitly for tokenizer_supports_force_thinking().
     supports_thinking = True
     supports_content_blocks = False
+    _developer_message_role = "developer"
 
     def __init__(self, tokenizer, model_dir, model_config=None):
         self.tokenizer = tokenizer
@@ -122,6 +123,8 @@ class DeepSeekV4Tokenizer:
         # build_prompt normalizes tool arguments to dicts. The DSML encoder needs
         # JSON strings to encode each named argument separately.
         for msg in msgs:
+            if msg.get("role") == "developer":
+                msg["role"] = self._developer_message_role
             content = msg.get("content")
             if (
                 isinstance(content, list)
