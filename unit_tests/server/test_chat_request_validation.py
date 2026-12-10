@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from lightllm.models.deepseek_v41.tokenizer import DeepSeekV41Tokenizer
 from lightllm.server import api_http, build_prompt
+from lightllm.server.api_models import ChatCompletionRequest, CompletionRequest
 from lightllm.server.core.objs import FinishStatus, StartArgs
 from lightllm.utils.envs_utils import get_env_start_args
 
@@ -67,6 +68,51 @@ def test_invalid_chat_request_returns_400_before_generation(chat_service, fields
     assert body["type"] == "BadRequestError"
     assert error in body["message"]
     generate.assert_not_called()
+
+
+_NULLABLE_SAMPLING_FIELDS = [
+    "temperature",
+    "top_p",
+    "n",
+    "best_of",
+    "presence_penalty",
+    "frequency_penalty",
+    "do_sample",
+    "top_k",
+    "repetition_penalty",
+    "ignore_eos",
+]
+
+
+@pytest.mark.parametrize(
+    "request_cls,body",
+    [
+        (ChatCompletionRequest, {"messages": [{"role": "user", "content": "Hi"}]}),
+        (CompletionRequest, {"model": "test", "prompt": "Hi"}),
+    ],
+)
+def test_null_sampling_fields_take_their_defaults(request_cls, body):
+    fields = [field for field in _NULLABLE_SAMPLING_FIELDS if field in request_cls.model_fields]
+    default = request_cls(**body)
+    request = request_cls(**body, **dict.fromkeys(fields))
+    assert {field: getattr(request, field) for field in fields} == {field: getattr(default, field) for field in fields}
+
+
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
+        ("/v1/completions", {"model": "test", "prompt": "Hi"}),
+    ],
+)
+def test_null_sampling_fields_are_accepted(chat_service, path, body):
+    client, _, generate = chat_service
+    response = client.post(path, json={**body, **dict.fromkeys(_NULLABLE_SAMPLING_FIELDS)})
+    assert response.status_code == 200, response.text
+    assert len(response.json()["choices"]) == 1
+    sampling_params = generate.call_args.args[1]
+    assert sampling_params.n == 1
+    assert sampling_params.do_sample is True
 
 
 @pytest.mark.parametrize("stream", [False, True])
