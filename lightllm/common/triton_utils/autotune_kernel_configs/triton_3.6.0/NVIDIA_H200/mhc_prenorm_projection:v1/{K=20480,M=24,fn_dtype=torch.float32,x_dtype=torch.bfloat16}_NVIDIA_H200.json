@@ -6,7 +6,7 @@
     "n_splits": 64
   },
   "16": {
-    "n_splits": 32
+    "n_splits": 64
   },
   "192": {
     "n_splits": 32
@@ -18,7 +18,7 @@
     "n_splits": 32
   },
   "32": {
-    "n_splits": 16
+    "n_splits": 64
   },
   "320": {
     "n_splits": 16

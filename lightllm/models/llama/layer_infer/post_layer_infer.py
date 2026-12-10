@@ -128,9 +128,34 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
     ) -> PostLayerOutput:
         """执行原始 lm-head，并收集完整词表 logits。"""
 
+        lm_head_meta = layer_weight.lm_head_weight_
+        lm_head_weight = getattr(lm_head_meta, "weight", None) if isinstance(lm_head_meta, EmbeddingWeight) else None
+        vocab_size = lm_head_meta.vocab_size
+        if (
+            self.tp_world_size_ == 1
+            and lm_head_weight is not None
+            and hidden.is_cuda
+            and lm_head_weight.is_contiguous()
+            and lm_head_weight.ndim == 2
+            and lm_head_weight.shape[0] == vocab_size
+            and lm_head_weight.dtype == hidden.dtype
+            and lm_head_weight.device == hidden.device
+        ):
+            normed = self._norm(hidden, infer_state, layer_weight)
+            if (
+                normed.is_contiguous()
+                and normed.ndim == 2
+                and normed.shape[0] == token_num
+                and lm_head_weight.shape[1] == normed.shape[1]
+            ):
+                # Fuse the BF16/FP16 -> FP32 output cast directly into cuBLAS epilogue,
+                # eliminating the intermediate [T, V] BF16 buffer and copy kernel.
+                ans_logics = self.alloc_tensor((token_num, vocab_size), dtype=torch.float32)
+                torch.mm(normed, lm_head_weight.t(), out=ans_logics, out_dtype=torch.float32)
+                return PostLayerOutput(logits=ans_logics)
+
         local_logits = self._project_local_logits(hidden, token_num, layer_weight, infer_state)
 
-        vocab_size = layer_weight.lm_head_weight_.vocab_size
         if self.tp_world_size_ == 1:
             gather_data = local_logits
         else:

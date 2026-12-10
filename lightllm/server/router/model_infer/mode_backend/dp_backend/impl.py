@@ -1751,6 +1751,31 @@ class DPChunkedPrefillBackend(ModeBackend):
                 return int(bucket), True
         return aligned, False
 
+    def _can_queue_stop_sequence_req(self, req: InferReq) -> bool:
+        """Allow ZOS queueing for stop_sequences in PD decode when radix insert is off.
+
+        In PD decode without radix insertion (including hybrid decode requests that
+        have no pending radix pages), finished requests never snapshot SWA/KV into a
+        shared cache, leased_req_indices defers KV release until the queued target
+        graph completes, and _compact_queued_dspark_target drops finished rows before
+        sampling or proposing.
+        """
+        if getattr(self, "run_mode", None) != "decode":
+            return False
+        if getattr(g_infer_context, "radix_cache", None) is None:
+            return True
+        if getattr(req, "skip_radix_cache", False):
+            return True
+        if (
+            getattr(g_infer_context, "is_hybrid_att_model", False)
+            and getattr(req, "hybrid_cache_len", 0) == 0
+            and getattr(req, "tail_small_page_buffer_id", None) is None
+        ):
+            return True
+        from lightllm.server.multi_level_kv_cache import CacheTier
+
+        return CacheTier.GPU not in getattr(req, "cache_tiers", (CacheTier.GPU,))
+
     def _plan_next_dspark_kv(
         self, decode_reqs: List[InferReq], planned_rows: Optional[int] = None
     ) -> tuple[Optional[List[int]], Optional[str]]:
@@ -1767,7 +1792,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         for req in decode_reqs:
             if req.mtp_step + 1 != width:
                 return None, "verify_width"
-            if req.stop_sequences:
+            if req.stop_sequences and not self._can_queue_stop_sequence_req(req):
                 return None, "stop_sequences"
             kv_end = req.cur_kv_len + reserve
             if kv_end > self.model.req_manager.req_to_token_indexs.shape[1]:
@@ -2207,11 +2232,12 @@ class DPChunkedPrefillBackend(ModeBackend):
                     next_token_logprobs=next_token_logprobs,
                     next_token_ranks=next_token_ranks,
                 )
-                g_infer_context.req_sampling_manager.update_reqs_out_token_counter_gpu(
-                    b_req_idx=model_input.b_req_idx,
-                    next_token_ids=next_token_ids,
-                    mask=accepted_index == 1,
-                )
+                if any(getattr(req, "need_out_token_id_statistics", True) for req in decode_reqs):
+                    g_infer_context.req_sampling_manager.update_reqs_out_token_counter_gpu(
+                        b_req_idx=model_input.b_req_idx,
+                        next_token_ids=next_token_ids,
+                        mask=accepted_index == 1,
+                    )
             else:
                 next_token_ids = torch.empty(
                     (0,),

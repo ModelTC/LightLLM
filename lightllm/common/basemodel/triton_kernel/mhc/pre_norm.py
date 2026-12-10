@@ -35,6 +35,15 @@ def _is_fused_shifted_prefill_mhc_enabled() -> bool:
     raise ValueError(f"LIGHTLLM_MHC_FUSED_SHIFTED_PREFILL must be boolean, got {raw!r}")
 
 
+def _is_fused_shifted_decode_mhc_enabled() -> bool:
+    raw = os.getenv("LIGHTLLM_MHC_FUSED_SHIFTED_DECODE", "1").strip().upper()
+    if raw in ("0", "FALSE", "OFF", "NO"):
+        return False
+    if raw in ("1", "TRUE", "ON", "YES", ""):
+        return True
+    raise ValueError(f"LIGHTLLM_MHC_FUSED_SHIFTED_DECODE must be boolean, got {raw!r}")
+
+
 @triton.jit
 def _hc_mix_weights(
     gemm_partial,  # 输入 [P, T, M]，fp32；投影的 split-K 部分和。
@@ -639,6 +648,91 @@ def _hc_post_shifted_pre_norm_4stream_kernel(
         tl.store(output + token * out_stride_m + cols, mf * inv_rms * w, mask)
 
 
+@triton.jit
+def _hc_post_shifted_pre_norm_4stream_1pass_kernel(
+    layer_output,
+    residual,
+    residual_mix,
+    post_mix,
+    previous_pre,
+    norm_weight,
+    updated,
+    output,
+    layer_stride_m: tl.constexpr,
+    residual_stride_m: tl.constexpr,
+    mix_stride_m: tl.constexpr,
+    post_stride_m: tl.constexpr,
+    pre_stride_m: tl.constexpr,
+    updated_stride_m: tl.constexpr,
+    out_stride_m: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    NORM_EPS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Single-pass fused 4-stream post-update + shifted pre-mix + RMSNorm (no output reload)."""
+    token = tl.program_id(0).to(tl.int64)
+    pre_base = previous_pre + token * pre_stride_m
+    p0 = tl.load(pre_base + 0)
+    p1 = tl.load(pre_base + 1)
+    p2 = tl.load(pre_base + 2)
+    p3 = tl.load(pre_base + 3)
+
+    mix_base = residual_mix + token * mix_stride_m
+    post_base = post_mix + token * post_stride_m
+    pm0 = tl.load(post_base + 0)
+    pm1 = tl.load(post_base + 1)
+    pm2 = tl.load(post_base + 2)
+    pm3 = tl.load(post_base + 3)
+    m00 = tl.load(mix_base + 0)
+    m01 = tl.load(mix_base + 1)
+    m02 = tl.load(mix_base + 2)
+    m03 = tl.load(mix_base + 3)
+    m10 = tl.load(mix_base + 4)
+    m11 = tl.load(mix_base + 5)
+    m12 = tl.load(mix_base + 6)
+    m13 = tl.load(mix_base + 7)
+    m20 = tl.load(mix_base + 8)
+    m21 = tl.load(mix_base + 9)
+    m22 = tl.load(mix_base + 10)
+    m23 = tl.load(mix_base + 11)
+    m30 = tl.load(mix_base + 12)
+    m31 = tl.load(mix_base + 13)
+    m32 = tl.load(mix_base + 14)
+    m33 = tl.load(mix_base + 15)
+
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < HIDDEN
+    lv = tl.load(layer_output + token * layer_stride_m + cols, mask, 0.0).to(tl.float32)
+    rb = residual + token * residual_stride_m + cols
+    r0 = tl.load(rb, mask, 0.0).to(tl.float32)
+    r1 = tl.load(rb + HIDDEN, mask, 0.0).to(tl.float32)
+    r2 = tl.load(rb + 2 * HIDDEN, mask, 0.0).to(tl.float32)
+    r3 = tl.load(rb + 3 * HIDDEN, mask, 0.0).to(tl.float32)
+
+    a0 = (lv * pm0 + r0 * m00 + r1 * m10 + r2 * m20 + r3 * m30).to(tl.bfloat16)
+    a1 = (lv * pm1 + r0 * m01 + r1 * m11 + r2 * m21 + r3 * m31).to(tl.bfloat16)
+    a2 = (lv * pm2 + r0 * m02 + r1 * m12 + r2 * m22 + r3 * m32).to(tl.bfloat16)
+    a3 = (lv * pm3 + r0 * m03 + r1 * m13 + r2 * m23 + r3 * m33).to(tl.bfloat16)
+
+    ub = updated + token * updated_stride_m + cols
+    tl.store(ub, a0, mask)
+    tl.store(ub + HIDDEN, a1, mask)
+    tl.store(ub + 2 * HIDDEN, a2, mask)
+    tl.store(ub + 3 * HIDDEN, a3, mask)
+
+    # Match _hc_pre_norm_kernel's sequential stream-order FMA accumulation so
+    # bf16 rounding before RMSNorm is bit-exact.
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    acc += a0.to(tl.float32) * p0
+    acc += a1.to(tl.float32) * p1
+    acc += a2.to(tl.float32) * p2
+    acc += a3.to(tl.float32) * p3
+    mf = acc.to(tl.bfloat16).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(tl.where(mask, mf * mf, 0.0), axis=0) / HIDDEN + NORM_EPS)
+    w = tl.load(norm_weight + cols, mask, 0.0)
+    tl.store(output + token * out_stride_m + cols, mf * inv_rms * w, mask)
+
+
 def _hc_post_shifted_pre_norm_prefill(
     layer_output: torch.Tensor,
     residual: torch.Tensor,
@@ -655,6 +749,8 @@ def _hc_post_shifted_pre_norm_prefill(
     sinkhorn_iters: int,
     post_multiplier: float,
     previous_pre: torch.Tensor,
+    *,
+    use_1pass: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     tokens, hidden = layer_output.shape
     updated = torch.empty((tokens, streams * hidden), dtype=layer_output.dtype, device=layer_output.device)
@@ -667,28 +763,51 @@ def _hc_post_shifted_pre_norm_prefill(
             torch.empty((0, streams), dtype=torch.float32, device=layer_output.device),
             torch.empty_like(previous_pre),
         )
-    block_h = min(4096, triton.next_power_of_2(hidden))
-    _hc_post_shifted_pre_norm_4stream_kernel[(tokens,)](
-        layer_output,
-        residual,
-        residual_mix,
-        post_mix,
-        previous_pre,
-        norm_weight,
-        updated,
-        layer_input,
-        layer_stride_m=layer_output.stride(0),
-        residual_stride_m=residual.stride(0),
-        mix_stride_m=residual_mix.stride(0),
-        post_stride_m=post_mix.stride(0),
-        pre_stride_m=previous_pre.stride(0),
-        updated_stride_m=updated.stride(0),
-        out_stride_m=layer_input.stride(0),
-        HIDDEN=hidden,
-        NORM_EPS=norm_eps,
-        BLOCK_H=block_h,
-        num_warps=4,
-    )
+    if use_1pass and hidden <= 8192:
+        _hc_post_shifted_pre_norm_4stream_1pass_kernel[(tokens,)](
+            layer_output,
+            residual,
+            residual_mix,
+            post_mix,
+            previous_pre,
+            norm_weight,
+            updated,
+            layer_input,
+            layer_stride_m=layer_output.stride(0),
+            residual_stride_m=residual.stride(0),
+            mix_stride_m=residual_mix.stride(0),
+            post_stride_m=post_mix.stride(0),
+            pre_stride_m=previous_pre.stride(0),
+            updated_stride_m=updated.stride(0),
+            out_stride_m=layer_input.stride(0),
+            HIDDEN=hidden,
+            NORM_EPS=norm_eps,
+            BLOCK_H=triton.next_power_of_2(hidden),
+            num_warps=8,
+        )
+    else:
+        block_h = min(4096, triton.next_power_of_2(hidden))
+        _hc_post_shifted_pre_norm_4stream_kernel[(tokens,)](
+            layer_output,
+            residual,
+            residual_mix,
+            post_mix,
+            previous_pre,
+            norm_weight,
+            updated,
+            layer_input,
+            layer_stride_m=layer_output.stride(0),
+            residual_stride_m=residual.stride(0),
+            mix_stride_m=residual_mix.stride(0),
+            post_stride_m=post_mix.stride(0),
+            pre_stride_m=previous_pre.stride(0),
+            updated_stride_m=updated.stride(0),
+            out_stride_m=layer_input.stride(0),
+            HIDDEN=hidden,
+            NORM_EPS=norm_eps,
+            BLOCK_H=block_h,
+            num_warps=4,
+        )
     gemm_partial, sqrsum_partial = _project_pre_norm_inputs(updated, fn, streams)
     n_splits = gemm_partial.shape[0]
     next_post = torch.empty((tokens, streams), dtype=torch.float32, device=layer_output.device)
@@ -811,33 +930,15 @@ def hc_post_pre_norm(
         )
     if (
         previous_pre is not None
-        and tokens >= 2048
         and layer_output.dtype == torch.bfloat16
         and residual.dtype == torch.bfloat16
-        and _is_fused_shifted_prefill_mhc_enabled()
     ):
-        return _hc_post_shifted_pre_norm_prefill(
-            layer_output,
-            residual,
-            residual_mix,
-            post_mix,
-            fn,
-            scale,
-            base,
-            norm_weight,
-            streams,
-            rms_eps,
-            norm_eps,
-            hc_eps,
-            sinkhorn_iters,
-            post_multiplier,
-            previous_pre=previous_pre,
-        )
-    else:
-        updated = hc_post(layer_output, residual, residual_mix, post_mix, streams)
-        if previous_pre is not None:
-            result = shifted_hc_pre_norm(
-                updated,
+        if tokens >= 2048 and _is_fused_shifted_prefill_mhc_enabled():
+            return _hc_post_shifted_pre_norm_prefill(
+                layer_output,
+                residual,
+                residual_mix,
+                post_mix,
                 fn,
                 scale,
                 base,
@@ -847,11 +948,32 @@ def hc_post_pre_norm(
                 norm_eps,
                 hc_eps,
                 sinkhorn_iters,
+                post_multiplier,
                 previous_pre=previous_pre,
-                post_multiplier=post_multiplier,
+                use_1pass=False,
             )
-            return result[0], updated, *result[1:]
-        layer_input, next_residual_mix, next_post_mix = hc_pre_norm(
+        if 32 <= tokens < 2048 and layer_output.shape[1] <= 8192 and _is_fused_shifted_decode_mhc_enabled():
+            return _hc_post_shifted_pre_norm_prefill(
+                layer_output,
+                residual,
+                residual_mix,
+                post_mix,
+                fn,
+                scale,
+                base,
+                norm_weight,
+                streams,
+                rms_eps,
+                norm_eps,
+                hc_eps,
+                sinkhorn_iters,
+                post_multiplier,
+                previous_pre=previous_pre,
+                use_1pass=True,
+            )
+    updated = hc_post(layer_output, residual, residual_mix, post_mix, streams)
+    if previous_pre is not None:
+        result = shifted_hc_pre_norm(
             updated,
             fn,
             scale,
@@ -862,6 +984,21 @@ def hc_post_pre_norm(
             norm_eps,
             hc_eps,
             sinkhorn_iters,
-            post_multiplier,
+            previous_pre=previous_pre,
+            post_multiplier=post_multiplier,
         )
+        return result[0], updated, *result[1:]
+    layer_input, next_residual_mix, next_post_mix = hc_pre_norm(
+        updated,
+        fn,
+        scale,
+        base,
+        norm_weight,
+        streams,
+        rms_eps,
+        norm_eps,
+        hc_eps,
+        sinkhorn_iters,
+        post_multiplier,
+    )
     return layer_input, updated, next_residual_mix, next_post_mix

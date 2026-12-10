@@ -27,6 +27,16 @@ class TopkLogprobRow:
 TopkLogprobRows = List[Optional[TopkLogprobRow]]
 
 
+def _flashinfer_softmax_with_temp(
+    logits: torch.Tensor,
+    b_temperatures: torch.Tensor,
+    all_temp_one: bool = False,
+) -> torch.Tensor:
+    from flashinfer.sampling import softmax as flashinfer_softmax
+
+    return flashinfer_softmax(logits, 1.0 if all_temp_one else b_temperatures)
+
+
 def sample(
     logits: torch.Tensor,
     reqs: List[InferReq],
@@ -50,8 +60,17 @@ def sample(
         skip_top_p,
         exist_req_use_random_seed,
         has_output_constraints,
-    ) = _get_post_sample_tensors(reqs, sampling_params_manager, has_output, has_mtp_index=b_mtp_index is not None)
-    eos_ids = g_pin_mem_manager.gen_from_list(key="eos_ids", data=eos_id, dtype=torch.int32).cuda(non_blocking=True)
+        has_token_penalty,
+        has_eos_penalty,
+        all_temp_one,
+        all_temp_positive,
+    ) = _get_post_sample_tensors_with_flags(
+        reqs,
+        sampling_params_manager,
+        has_output,
+        has_mtp_index=b_mtp_index is not None,
+        skip_unused_h2d=True,
+    )
 
     # 这里需要区分历史token的频率惩罚类的系数的生效模式，目前支持两种在线统计方式:
     # 一种是基于 cpu 的，每个 req 对象利用其上绑定的dict对象out_token_id_count，每生成一个token就进行相应
@@ -65,33 +84,35 @@ def sample(
     # 使用int32类型进行计数大概需要600M的空间，这也不是一笔不菲的开销。
     # 所以需要根据具体的显卡，使用场景，来判断使用那种方式，默认情况下 为gpu模式，可以调整args.penalty_counter_mode
     # 参数来控制使用方式。
-    if sampling_params_manager.penalty_counter_mode == "cpu_counter":
-        (
-            p_token_ids,
-            p_token_counts,
-            p_cumsum_seq_len,
-        ) = sampling_params_manager.gen_cpu_out_token_counter_sampling_params(req_objs=reqs)
+    if has_token_penalty or has_eos_penalty:
+        eos_ids = g_pin_mem_manager.gen_from_list(key="eos_ids", data=eos_id, dtype=torch.int32).cuda(non_blocking=True)
+        if sampling_params_manager.penalty_counter_mode == "cpu_counter":
+            (
+                p_token_ids,
+                p_token_counts,
+                p_cumsum_seq_len,
+            ) = sampling_params_manager.gen_cpu_out_token_counter_sampling_params(req_objs=reqs)
 
-        apply_penalty(
-            Logits=logits,
-            b_req_idx=b_req_idx,
-            b_length_penalty_param=b_length_penalty_param,
-            b_mask_eos_reqs=b_mask_eos_reqs,
-            p_token_ids=p_token_ids,
-            p_token_counts=p_token_counts,
-            p_cumsum_seq_len=p_cumsum_seq_len,
-            eos_ids=eos_ids,
-            sampling_params_manager=sampling_params_manager,
-        )
-    else:
-        apply_penalty_gpu_cache(
-            Logits=logits,
-            b_req_idx=b_req_idx,
-            b_length_penalty_param=b_length_penalty_param,
-            b_mask_eos_reqs=b_mask_eos_reqs,
-            eos_ids=eos_ids,
-            sampling_params_manager=sampling_params_manager,
-        )
+            apply_penalty(
+                Logits=logits,
+                b_req_idx=b_req_idx,
+                b_length_penalty_param=b_length_penalty_param,
+                b_mask_eos_reqs=b_mask_eos_reqs,
+                p_token_ids=p_token_ids,
+                p_token_counts=p_token_counts,
+                p_cumsum_seq_len=p_cumsum_seq_len,
+                eos_ids=eos_ids,
+                sampling_params_manager=sampling_params_manager,
+            )
+        else:
+            apply_penalty_gpu_cache(
+                Logits=logits,
+                b_req_idx=b_req_idx,
+                b_length_penalty_param=b_length_penalty_param,
+                b_mask_eos_reqs=b_mask_eos_reqs,
+                eos_ids=eos_ids,
+                sampling_params_manager=sampling_params_manager,
+            )
 
     if has_invalid_token_ids:
         apply_invalid_token_ids(
@@ -100,7 +121,21 @@ def sample(
             cu_invalid_token_num=cu_invalid_token_num,
         )
 
-    logits.div_(b_temperatures.view((-1, 1)))
+    output_topk_logprobs: TopkLogprobRows = [None] * len(reqs)
+    topk_logprobs_rows, max_topk = _collect_topk_logprobs_rows(reqs=reqs, has_output=has_output)
+    use_flashinfer_softmax = (
+        not is_all_greedy
+        and not topk_logprobs_rows
+        and not exist_req_use_random_seed
+        and all_temp_positive
+        and logits.is_cuda
+        and logits.dtype == torch.float32
+        and logits.is_contiguous()
+        and get_env_start_args().sampling_backend == "flashinfer"
+    )
+
+    if not use_flashinfer_softmax and not all_temp_one:
+        logits.div_(b_temperatures.view((-1, 1)))
     # Apply hard constraints after all penalties. In particular, the EOS length
     # penalty must not turn a masked -inf into NaN or re-enable a forbidden EOS.
     if has_output_constraints:
@@ -115,7 +150,10 @@ def sample(
     if is_all_greedy:
         next_token_ids, next_token_logprobs = local_vocab_greedy_logprob(logits)
     else:
-        probs = torch.softmax(logits, dim=-1)
+        if use_flashinfer_softmax:
+            probs = _flashinfer_softmax_with_temp(logits, b_temperatures, all_temp_one=all_temp_one)
+        else:
+            probs = torch.softmax(logits, dim=-1)
         if skip_top_k and skip_top_p:
             next_token_ids = _random_sample(probs, reqs, exist_req_use_random_seed)
             next_token_logprobs = probs.gather(1, next_token_ids.view(-1, 1)).log().view(-1)
@@ -124,8 +162,6 @@ def sample(
                 reqs, probs, b_top_ps, b_top_ks, exist_req_use_random_seed
             )
 
-    output_topk_logprobs: TopkLogprobRows = [None] * len(reqs)
-    topk_logprobs_rows, max_topk = _collect_topk_logprobs_rows(reqs=reqs, has_output=has_output)
     if topk_logprobs_rows:
         next_token_logprobs, output_topk_logprobs = _capture_topk_logprobs(
             logits=logits,
@@ -344,6 +380,24 @@ def _random_sample(probs: torch.Tensor, reqs: List[InferReq], exist_req_use_rand
 
 def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_output=None, has_mtp_index: bool = False):
     """Collect per-logit sampling parameters and fill each request's masks once."""
+    return _get_post_sample_tensors_with_flags(
+        reqs,
+        sampling_params_manager,
+        has_output=has_output,
+        has_mtp_index=has_mtp_index,
+        skip_unused_h2d=False,
+    )[:14]
+
+
+def _get_post_sample_tensors_with_flags(
+    reqs: List[InferReq],
+    sampling_params_manager,
+    has_output=None,
+    has_mtp_index: bool = False,
+    *,
+    skip_unused_h2d: bool = False,
+):
+    """Collect per-logit sampling parameters plus fast-path skip flags."""
     req_idxes: List[int] = []
     temperatures: List[float] = []
     top_ps: List[float] = []
@@ -355,6 +409,10 @@ def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_
     skip_top_p = True
     exist_req_use_random_seed = False
     has_output_constraints = False
+    has_token_penalty = False
+    has_eos_penalty = False
+    all_temp_one = True
+    all_temp_positive = True
     # 仅在服务启用 XGrammar 输出约束时，按请求分组并为 MTP 验证位置准备语法掩码。
     if sampling_params_manager.req_to_bitmask_enabled is not None:
         request_groups = _group_contiguous_requests(reqs, has_output)
@@ -383,10 +441,33 @@ def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_
         shm_param = sample_param.shm_param
         exponential_decay_length_penalty = shm_param.exponential_decay_length_penalty.to_tuple()
         out_token_len = req_obj.get_cur_total_len() - req_obj.shm_req.input_len + mtp_step
-        length_penalty_param.append(max(out_token_len - exponential_decay_length_penalty[0], 0))
-        mask_eos_reqs.append(out_token_len < shm_param.min_new_tokens - 1)
+        length_penalty_val = max(out_token_len - exponential_decay_length_penalty[0], 0)
+        mask_eos_val = out_token_len < shm_param.min_new_tokens - 1
+        length_penalty_param.append(length_penalty_val)
+        mask_eos_reqs.append(mask_eos_val)
+        if not has_eos_penalty and (
+            mask_eos_val or (length_penalty_val > 0 and exponential_decay_length_penalty[1] != 1.0)
+        ):
+            has_eos_penalty = True
+        if not has_token_penalty:
+            presence_pen = getattr(shm_param, "presence_penalty", None)
+            freq_pen = getattr(shm_param, "frequency_penalty", None)
+            rep_pen = getattr(shm_param, "repetition_penalty", None)
+            if presence_pen is None and freq_pen is None and rep_pen is None:
+                has_token_penalty = bool(getattr(req_obj, "need_out_token_id_statistics", True))
+            elif (
+                (presence_pen is not None and presence_pen != 0.0)
+                or (freq_pen is not None and freq_pen != 0.0)
+                or (rep_pen is not None and rep_pen != 1.0)
+            ):
+                has_token_penalty = True
 
-        temperatures.append(shm_param.temperature)
+        temp_val = shm_param.temperature
+        temperatures.append(temp_val)
+        if temp_val != 1.0:
+            all_temp_one = False
+        if not (temp_val > 0.0):
+            all_temp_positive = False
         top_ps.append(shm_param.top_p)
         top_k_val = shm_param.top_k
         top_ks.append(top_k_val)
@@ -405,14 +486,47 @@ def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_
             has_invalid_token_ids = True
             invalid_token_ids.extend(req_obj.sampling_param.invalid_token_ids)
 
-    req_idxes_cpu = g_pin_mem_manager.gen_from_list(key="req_idxes", data=req_idxes, dtype=torch.int32)
-    temperatures_cpu = g_pin_mem_manager.gen_from_list(key="temperatures", data=temperatures, dtype=torch.float32)
-    top_ps_cpu = g_pin_mem_manager.gen_from_list(key="top_ps", data=top_ps, dtype=torch.float32)
-    top_ks_cpu = g_pin_mem_manager.gen_from_list(key="top_ks", data=top_ks, dtype=torch.int32)
-    length_penalty_param_cpu = g_pin_mem_manager.gen_from_list(
-        key="length_penalty_param", data=length_penalty_param, dtype=torch.int32
+    need_penalty_tensors = (not skip_unused_h2d) or has_token_penalty or has_eos_penalty
+    need_req_idx_tensor = need_penalty_tensors or has_output_constraints
+    need_temp_tensor = (not skip_unused_h2d) or (not all_temp_one)
+    need_top_pk_tensors = (not skip_unused_h2d) or (not is_all_greedy and not (skip_top_k and skip_top_p))
+
+    b_req_idx = (
+        g_pin_mem_manager.gen_from_list(key="req_idxes", data=req_idxes, dtype=torch.int32).cuda(non_blocking=True)
+        if need_req_idx_tensor
+        else None
     )
-    mask_eos_reqs_cpu = g_pin_mem_manager.gen_from_list(key="mask_eos_reqs", data=mask_eos_reqs, dtype=torch.bool)
+    b_temperatures = (
+        g_pin_mem_manager.gen_from_list(key="temperatures", data=temperatures, dtype=torch.float32).cuda(
+            non_blocking=True
+        )
+        if need_temp_tensor
+        else None
+    )
+    b_top_ps = (
+        g_pin_mem_manager.gen_from_list(key="top_ps", data=top_ps, dtype=torch.float32).cuda(non_blocking=True)
+        if need_top_pk_tensors
+        else None
+    )
+    b_top_ks = (
+        g_pin_mem_manager.gen_from_list(key="top_ks", data=top_ks, dtype=torch.int32).cuda(non_blocking=True)
+        if need_top_pk_tensors
+        else None
+    )
+    b_length_penalty_param = (
+        g_pin_mem_manager.gen_from_list(
+            key="length_penalty_param", data=length_penalty_param, dtype=torch.int32
+        ).cuda(non_blocking=True)
+        if need_penalty_tensors
+        else None
+    )
+    b_mask_eos_reqs = (
+        g_pin_mem_manager.gen_from_list(key="mask_eos_reqs", data=mask_eos_reqs, dtype=torch.bool).cuda(
+            non_blocking=True
+        )
+        if need_penalty_tensors
+        else None
+    )
 
     if has_invalid_token_ids:
         invalid_token_ids_cpu = g_pin_mem_manager.gen_from_list(
@@ -423,12 +537,12 @@ def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_
         )
 
     return (
-        req_idxes_cpu.cuda(non_blocking=True),
-        temperatures_cpu.cuda(non_blocking=True),
-        top_ps_cpu.cuda(non_blocking=True),
-        top_ks_cpu.cuda(non_blocking=True),
-        length_penalty_param_cpu.cuda(non_blocking=True),
-        mask_eos_reqs_cpu.cuda(non_blocking=True),
+        b_req_idx,
+        b_temperatures,
+        b_top_ps,
+        b_top_ks,
+        b_length_penalty_param,
+        b_mask_eos_reqs,
         invalid_token_ids_cpu.cuda(non_blocking=True) if has_invalid_token_ids else None,
         cu_invalid_token_num_cpu.cuda(non_blocking=True) if has_invalid_token_ids else None,
         is_all_greedy,
@@ -437,6 +551,10 @@ def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_
         skip_top_p,
         exist_req_use_random_seed,
         has_output_constraints,
+        has_token_penalty,
+        has_eos_penalty,
+        all_temp_one,
+        all_temp_positive,
     )
 
 
