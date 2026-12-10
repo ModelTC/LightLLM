@@ -71,6 +71,10 @@ class CacheAwareConfig:
     # AND (cache_projected_load - cold_projected_load) > balance_abs_threshold. In legacy mode
     # (uncached_cost_routing=False), idle-node-first precedence still runs before this check.
     balance_abs_threshold: int = field(default=0, kw_only=True)
+    # Multi-owner recency staleness TTL in seconds (LIGHTLLM_PD_CACHE_AWARE_OWNER_STALE_TTL_S):
+    # owners whose recorded owner_ts is older than this TTL are demoted behind fresher co-owners
+    # so a P-node that likely evicted a prefix does not steal hits from a fresher owner (0 disables).
+    owner_stale_ttl_s: float = field(default=600.0, kw_only=True)
 
 
 def build_cache_aware_config_from_env() -> CacheAwareConfig:
@@ -108,6 +112,15 @@ def build_cache_aware_config_from_env() -> CacheAwareConfig:
                 f"LIGHTLLM_PD_CACHE_AWARE_ABS_THRESHOLD must be >= 0, got {abs_threshold_raw!r}"
             )
         kwargs["balance_abs_threshold"] = abs_threshold
+
+    stale_ttl_raw = os.getenv("LIGHTLLM_PD_CACHE_AWARE_OWNER_STALE_TTL_S", "").strip()
+    if stale_ttl_raw:
+        stale_ttl = float(stale_ttl_raw)
+        if stale_ttl < 0.0:
+            raise ValueError(
+                f"LIGHTLLM_PD_CACHE_AWARE_OWNER_STALE_TTL_S must be >= 0, got {stale_ttl_raw!r}"
+            )
+        kwargs["owner_stale_ttl_s"] = stale_ttl
 
     uncached_cost = os.getenv("LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST") == "1"
     if not uncached_cost:
@@ -465,6 +478,9 @@ class CacheAwarePolicy:
         eff_req_load = request_load if request_load > 0 else input_chars
         use_uncached = self.config.uncached_cost_routing
         primary_key = result.prefill_node
+        stale_ttl_s = max(0.0, float(getattr(self.config, "owner_stale_ttl_s", 0.0) or 0.0))
+        now = time.monotonic() if stale_ttl_s > 0.0 else 0.0
+        fresh_window_s = stale_ttl_s * 0.25 if stale_ttl_s > 0.0 else 0.0
 
         for owner_key, owner_chars, owner_ts in candidates:
             worker = workers_by_key.get(owner_key)
@@ -479,13 +495,35 @@ class CacheAwarePolicy:
             else:
                 req_num = getattr(worker, "dispatched_req_num", 0)
                 prompt_chars = getattr(worker, "dispatched_prompt_chars", 0)
+
+            has_valid_ts = owner_ts is not None and owner_ts >= 0.0
+            is_stale = False
+            recency_factor = 1.0
+            if stale_ttl_s > 0.0 and has_valid_ts:
+                age_s = max(0.0, now - owner_ts)
+                if age_s > stale_ttl_s:
+                    is_stale = True
+                    recency_factor = 0.0
+                elif age_s > fresh_window_s and stale_ttl_s > fresh_window_s:
+                    decay_progress = (age_s - fresh_window_s) / (stale_ttl_s - fresh_window_s)
+                    recency_factor = max(0.5, 1.0 - 0.5 * decay_progress)
+
             if use_uncached and input_chars > 0:
-                hit_rate = min(max(owner_chars / input_chars, 0.0), 1.0)
+                hit_rate = min(max(owner_chars / input_chars, 0.0), 1.0) * recency_factor
                 proj_load = prompt_chars + max(1, int(eff_req_load * (1.0 - hit_rate)))
             else:
                 proj_load = prompt_chars
-            # Prefer idle owner, then lowest projected load, then longest match, then primary owner.
-            rank = (0 if req_num == 0 else 1, proj_load, -owner_chars, 0 if owner_key == primary_key else 1)
+            recency_ts = owner_ts if has_valid_ts else -1.0
+            # Prefer fresh (non-stale) owner first, then idle owner, then lowest projected load,
+            # then longest match, then fresher owner_ts, then primary owner.
+            rank = (
+                1 if is_stale else 0,
+                0 if req_num == 0 else 1,
+                proj_load,
+                -owner_chars,
+                -recency_ts,
+                0 if owner_key == primary_key else 1,
+            )
             if best_rank is None or rank < best_rank:
                 best_rank = rank
                 best_choice = (worker, owner_chars, owner_ts)

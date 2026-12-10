@@ -58,6 +58,7 @@ class HybridAttPagedTreeNode:
         self.is_hot_pinned: bool = False
         self._small_page_lease_tokens: Set[int] = set()
         self._l2_pending: bool = False
+        self._l2_eligible: bool = False
 
     @property
     def small_page_lease_count(self) -> int:
@@ -222,6 +223,7 @@ class HybridAttPagedRadixCache:
 
     def enqueue_l2_spill_candidate(self, node: HybridAttPagedTreeNode) -> None:
         with self._l2_flush_lock:
+            node._l2_eligible = True
             if node._l2_pending:
                 return
             if (
@@ -966,6 +968,7 @@ class HybridAttPagedRadixCache:
                 node.is_hot_pinned = False
             node.hit_count = 0
             node._l2_pending = False
+            node._l2_eligible = False
             if node.is_big_page_node():
                 assert node.big_page_buffer_idx is not None
                 self._release_pages("big", [node.big_page_buffer_idx])
@@ -1034,6 +1037,7 @@ class HybridAttPagedRadixCache:
                 node.is_hot_pinned = False
             node.hit_count = 0
             node._l2_pending = False
+            node._l2_eligible = False
 
             if node.is_big_page_node():
                 assert node.big_page_buffer_idx is not None

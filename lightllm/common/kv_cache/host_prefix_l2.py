@@ -92,9 +92,14 @@ _HDR_FOREIGN_DEDUP_SKIPS_TOTAL = 26
 _HDR_SAME_RANK_DEDUP_SKIPS_TOTAL = 27
 _HDR_LEN = 64
 
-# Tiny 64-byte read-only status beacon for router <-> infer-worker readiness check (F2).
+# Status beacon + lock-free 256 KiB Bloom filter for router <-> infer-worker readiness & residency checks (F2).
 _STATUS_BEACON_MAGIC = 0x4C4C4D4C32535431  # "LLML2ST1"
-_STATUS_BEACON_BYTES = 64
+_STATUS_BEACON_HEADER_BYTES = 64
+_STATUS_BLOOM_WORDS = 32768  # 32768 * 8 = 256 KiB = 2,097,152 bits (~0.0013% FP at 16,694 pages)
+_STATUS_BLOOM_BITS = _STATUS_BLOOM_WORDS * 64
+_STATUS_BLOOM_BIT_MASK = _STATUS_BLOOM_BITS - 1
+_STATUS_BLOOM_REBUILD_EVICT_INTERVAL = 256
+_STATUS_BEACON_BYTES = _STATUS_BEACON_HEADER_BYTES + _STATUS_BLOOM_WORDS * 8
 _STAT_MAGIC = 0
 _STAT_ACTIVE = 1
 _STAT_READY_PAGES = 2
@@ -103,6 +108,26 @@ _STAT_CAPACITY = 4
 _STAT_LEADER_PID = 5
 _STAT_BIG_PAGE_TOKENS = 6
 _STAT_INCARNATION = 7
+
+
+def _status_bloom_bit_positions(h_lo: int, h_hi: int, pe: int) -> Tuple[int, int, int]:
+    """Return 3 independent 21-bit positions in the status beacon Bloom filter for ``(h_lo, h_hi, pe)``."""
+    x = (
+        int(h_lo)
+        ^ ((int(h_hi) * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF)
+        ^ ((int(pe) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF)
+    ) & 0xFFFFFFFFFFFFFFFF
+    z1 = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z1 = ((z1 ^ (z1 >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    z1 ^= z1 >> 31
+    z2 = (((z1 + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF) ^ (z1 >> 29))
+    z2 = (z2 * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z2 ^= z2 >> 31
+    return (
+        int(z1 & _STATUS_BLOOM_BIT_MASK),
+        int((z1 >> 21) & _STATUS_BLOOM_BIT_MASK),
+        int(z2 & _STATUS_BLOOM_BIT_MASK),
+    )
 
 _SLOT_EMPTY = 0
 _SLOT_WRITING = 1
@@ -574,6 +599,7 @@ class NodeSharedL2StatusReader:
         self._fd: Optional[int] = None
         self._mm: Optional[mmap.mmap] = None
         self._arr: Optional[np.ndarray] = None
+        self._bloom: Optional[np.ndarray] = None
         self._inode: Optional[Tuple[int, int]] = None
         self._last_open_attempt: float = 0.0
         self._last_pid_check: float = 0.0
@@ -582,6 +608,7 @@ class NodeSharedL2StatusReader:
         self._closed: bool = False
 
     def _detach_locked(self) -> None:
+        self._bloom = None
         self._arr = None
         if self._mm is not None:
             try:
@@ -610,14 +637,21 @@ class NodeSharedL2StatusReader:
         try:
             fd = os.open(self._path, os.O_RDONLY)
             st = os.fstat(fd)
-            if st.st_size < _STATUS_BEACON_BYTES:
+            if st.st_size < _STATUS_BEACON_HEADER_BYTES:
                 os.close(fd)
                 return False
-            mm = mmap.mmap(fd, _STATUS_BEACON_BYTES, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+            map_len = _STATUS_BEACON_BYTES if st.st_size >= _STATUS_BEACON_BYTES else _STATUS_BEACON_HEADER_BYTES
+            mm = mmap.mmap(fd, map_len, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
             arr = np.frombuffer(mm, dtype=np.int64, count=8, offset=0)
+            bloom = (
+                np.frombuffer(mm, dtype=np.uint64, count=_STATUS_BLOOM_WORDS, offset=_STATUS_BEACON_HEADER_BYTES)
+                if map_len >= _STATUS_BEACON_BYTES
+                else None
+            )
             self._fd = fd
             self._mm = mm
             self._arr = arr
+            self._bloom = bloom
             self._inode = (int(st.st_dev), int(st.st_ino))
             return True
         except OSError:
@@ -696,6 +730,52 @@ class NodeSharedL2StatusReader:
         st = self.get_status()
         return st is not None and st["ready_pages"] > 0
 
+    def match_verified_ready_tokens(
+        self,
+        block_hashs: Sequence[int],
+        hash_page_size: int,
+        big_page_num: int,
+        max_tokens: int,
+    ) -> Optional[int]:
+        """Lock-free probe of contiguous big-page prefix residency in the Shared-L2 Bloom filter.
+
+        Returns the contiguous verified-resident prefix token length (multiple of ``hash_page_size * big_page_num``),
+        or ``None`` if the status beacon is unavailable or does not expose a Bloom filter.
+        """
+        if hash_page_size <= 0 or big_page_num <= 0 or max_tokens <= 0 or not block_hashs:
+            return 0
+        with self._lock:
+            if self._closed:
+                return None
+            now = time.monotonic()
+            if not self._try_attach_locked(now):
+                return None
+            arr = self._arr
+            bloom = self._bloom
+            if arr is None or int(arr[_STAT_MAGIC]) != _STATUS_BEACON_MAGIC or int(arr[_STAT_ACTIVE]) != 1:
+                self._detach_locked()
+                return None
+            if bloom is None:
+                return None
+            if int(arr[_STAT_READY_PAGES]) <= 0:
+                return 0
+            big_page_tokens = hash_page_size * big_page_num
+            max_pages = min(max_tokens // big_page_tokens, len(block_hashs) // big_page_num)
+            matched_tokens = 0
+            for page_idx in range(max_pages):
+                prefix_end = (page_idx + 1) * big_page_tokens
+                page_hash = int(block_hashs[(page_idx + 1) * big_page_num - 1])
+                h_lo, h_hi, pe = _key_to_u64_triple((page_hash, prefix_end))
+                b0, b1, b2 = _status_bloom_bit_positions(h_lo, h_hi, pe)
+                if not (
+                    (int(bloom[b0 >> 6]) & (1 << (b0 & 63)))
+                    and (int(bloom[b1 >> 6]) & (1 << (b1 & 63)))
+                    and (int(bloom[b2 >> 6]) & (1 << (b2 & 63)))
+                ):
+                    break
+                matched_tokens = prefix_end
+            return matched_tokens
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -743,6 +823,7 @@ class _NodeSharedL2Index:
         self._meta_mm: Optional[mmap.mmap] = meta_mm
         self._status_mm: Optional[mmap.mmap] = status_mm
         self._status_arr: Optional[np.ndarray] = None
+        self._status_bloom: Optional[np.ndarray] = None
         self.rank = int(rank)
         self.num_ranks = int(num_ranks)
         self.num_pages = int(num_pages)
@@ -761,8 +842,15 @@ class _NodeSharedL2Index:
             self._ht_mask = ht_cap - 1
 
             self._bind_views(meta_mm, offsets)
-            if status_mm is not None and len(status_mm) >= _STATUS_BEACON_BYTES:
+            if status_mm is not None and len(status_mm) >= _STATUS_BEACON_HEADER_BYTES:
                 self._status_arr = np.frombuffer(status_mm, dtype=np.int64, count=8, offset=0)
+                if len(status_mm) >= _STATUS_BEACON_BYTES:
+                    self._status_bloom = np.frombuffer(
+                        status_mm,
+                        dtype=np.uint64,
+                        count=_STATUS_BLOOM_WORDS,
+                        offset=_STATUS_BEACON_HEADER_BYTES,
+                    )
 
             if (
                 int(self._header[_HDR_MAGIC]) != _NODE_SHARED_MAGIC
@@ -781,6 +869,7 @@ class _NodeSharedL2Index:
         except Exception:
             # Release all views and relinquish fd/mm ownership so caller cleans them up once (no double-close).
             self._clear_views()
+            self._status_bloom = None
             self._status_arr = None
             self._status_mm = None
             self._meta_mm = None
@@ -804,6 +893,30 @@ class _NodeSharedL2Index:
         if self._status_arr is not None and self._header is not None:
             self._status_arr[_STAT_READY_PAGES] = int(self._header[_HDR_READY_COUNT])
             self._status_arr[_STAT_GENERATION] = int(self._header[_HDR_GENERATION])
+
+    def _status_bloom_add_locked(self, h_lo: int, h_hi: int, pe: int) -> None:
+        bloom = self._status_bloom
+        if bloom is None:
+            return
+        b0, b1, b2 = _status_bloom_bit_positions(h_lo, h_hi, pe)
+        bloom[b0 >> 6] = np.uint64(int(bloom[b0 >> 6]) | (1 << (b0 & 63)))
+        bloom[b1 >> 6] = np.uint64(int(bloom[b1 >> 6]) | (1 << (b1 & 63)))
+        bloom[b2 >> 6] = np.uint64(int(bloom[b2 >> 6]) | (1 << (b2 & 63)))
+
+    def _status_bloom_rebuild_locked(self) -> None:
+        bloom = self._status_bloom
+        if bloom is None or self._header is None:
+            return
+        bloom.fill(0)
+        gen = int(self._header[_HDR_GENERATION])
+        ready_slots = np.nonzero((self._slot_state == _SLOT_READY) & (self._slot_generation == gen))[0]
+        for s in ready_slots:
+            idx = int(s)
+            self._status_bloom_add_locked(
+                int(self._slot_hash_lo[idx]),
+                int(self._slot_hash_hi[idx]),
+                int(self._slot_prefix_end[idx]),
+            )
 
     def _bind_views(self, mm: mmap.mmap, offsets: Dict[str, int]) -> None:
         n = self.num_pages
@@ -1188,6 +1301,8 @@ class _NodeSharedL2Index:
         self._slot_writer_rank[best_slot] = -1
         self._slot_restore_hits[best_slot] = 0
         self._slot_version[best_slot] += 1
+        if int(self._header[_HDR_EVICTIONS_TOTAL]) % _STATUS_BLOOM_REBUILD_EVICT_INTERVAL == 0:
+            self._status_bloom_rebuild_locked()
         self._sync_status_beacon_locked()
         return best_slot
 
@@ -1251,6 +1366,8 @@ class _NodeSharedL2Index:
             self._slot_free_next[idxs[-1]] = -1
             self._header[_HDR_FREE_HEAD] = int(idxs[0])
             self._header[_HDR_FREE_COUNT] = int(idxs.size)
+        if self._status_bloom is not None:
+            self._status_bloom.fill(0)
         self._sync_status_beacon_locked()
         return gen
 
@@ -1456,6 +1573,11 @@ class _NodeSharedL2Index:
                 self._header[_HDR_READY_COUNT] += 1
                 self._lru_push_tail_locked(s, _TIER_COLD)
                 self._header[_HDR_SPILLS_COMPLETED_TOTAL] += 1
+                self._status_bloom_add_locked(
+                    int(self._slot_hash_lo[s]),
+                    int(self._slot_hash_hi[s]),
+                    int(self._slot_prefix_end[s]),
+                )
                 self._sync_status_beacon_locked()
                 committed = True
             else:
@@ -1648,6 +1770,7 @@ class _NodeSharedL2Index:
             # Drop all NumPy buffer views BEFORE closing mmap to avoid BufferError,
             # and run finalizer inside _thread_lock so no unlocked header read can race with mm.close().
             self._clear_views()
+            self._status_bloom = None
             self._status_arr = None
             self._status_mm = None
             self._meta_mm = None
@@ -1859,6 +1982,14 @@ class _NodeSharedShmBundle:
                     s_arr[_STAT_BIG_PAGE_TOKENS] = int(big_page_tokens)
                     s_arr[_STAT_INCARNATION] = int(nonce)
                     del s_arr
+                    s_bloom = np.frombuffer(
+                        status_mm,
+                        dtype=np.uint64,
+                        count=_STATUS_BLOOM_WORDS,
+                        offset=_STATUS_BEACON_HEADER_BYTES,
+                    )
+                    s_bloom.fill(0)
+                    del s_bloom
                     size_ok[0] = 1
                     size_ok[1] = status_inode[0]
                     size_ok[2] = status_inode[1]
@@ -2050,6 +2181,7 @@ class HostPrefixL2Config:
     node_shared: bool = False
     node_budget_bytes: int = 0  # If > 0, total node-wide shared slab bytes; 0 => falls back to budget_bytes
     node_shared_eager_spill: bool = False  # Opt-in eager spill on cold HBM (default OFF)
+    spill_policy: str = "hot_mru"  # "hot_mru" (MRU + parent-first + eviction-frontier hot rescue) or "fifo"
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.spill_start_free_frac <= 1.0:
@@ -2062,6 +2194,8 @@ class HostPrefixL2Config:
             raise ValueError(f"hot_evict_max_fraction must be in [0, 1], got {self.hot_evict_max_fraction}")
         if self.node_budget_bytes < 0:
             raise ValueError(f"node_budget_bytes must be >= 0, got {self.node_budget_bytes}")
+        if self.spill_policy not in ("hot_mru", "fifo"):
+            raise ValueError(f"spill_policy must be 'hot_mru' or 'fifo', got {self.spill_policy!r}")
 
     @property
     def effective_node_budget_bytes(self) -> int:
@@ -2125,6 +2259,11 @@ class HostPrefixL2Config:
             raw_eager = os.getenv(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, "").strip()
             if raw_eager:
                 node_shared_eager_spill = _read_bool_env(HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV, False)
+        raw_spill_policy = os.getenv("LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY", "hot_mru").strip().lower() or "hot_mru"
+        if raw_spill_policy not in ("hot_mru", "fifo"):
+            raise ValueError(
+                f"LIGHTLLM_HOST_PREFIX_L2_SPILL_POLICY must be 'hot_mru' or 'fifo', got {raw_spill_policy!r}"
+            )
         return cls(
             enabled=enabled,
             min_tokens=min_tokens,
@@ -2147,6 +2286,7 @@ class HostPrefixL2Config:
             node_shared=node_shared,
             node_budget_bytes=node_budget_bytes,
             node_shared_eager_spill=node_shared_eager_spill,
+            spill_policy=raw_spill_policy,
         )
 
 
@@ -3669,7 +3809,8 @@ class HostPrefixL2Manager:
             self.radix_cache.unregister_flush_callback(self.on_flush_cache)
             while self.radix_cache._l2_spill_candidates:
                 queued = self.radix_cache._l2_spill_candidates.popleft()
-                queued._l2_pending = False
+                if queued is not None:
+                    queued._l2_pending = False
             try:
                 if self._is_node_shared:
                     # Drain only this rank's transfers & pins without invalidating live sibling ranks' READY entries.
@@ -5077,22 +5218,224 @@ class HostPrefixL2Manager:
             return None
         return (int(parent.page_hash), int(parent.node_prefix_total_len))
 
+    def _collect_pending_ancestor_chain(self, node, *, include_eligible_ancestors: bool = False) -> List[Any]:
+        """Return contiguous big-page ancestors from shallowest down to ``node``.
+
+        When ``include_eligible_ancestors`` is False (MRU queue pop), includes only live big-page
+        ancestors that are currently queued (``_l2_pending=True``) so manual leaf-only enqueues
+        keep exact single-node semantics while multi-page inserts always spill parent-before-child.
+        When True (HBM eviction-frontier hot rescue), includes all live ``_l2_eligible`` big-page
+        ancestors so the rescued hot prefix stays contiguous from root for L2 restore.
+        """
+        root = self.radix_cache.root_node
+        chain = [node]
+        cur = getattr(node, "parent", None)
+        while cur is not None and cur is not root:
+            if cur.parent is None or not cur.is_big_page_node() or cur.big_page_buffer_idx is None:
+                break
+            if include_eligible_ancestors:
+                if not getattr(cur, "_l2_eligible", False):
+                    break
+            elif not getattr(cur, "_l2_pending", False):
+                break
+            chain.append(cur)
+            cur = cur.parent
+        chain.reverse()
+        return chain
+
+    def _collect_eviction_frontier_candidates(self, inflight_keys: set, max_candidates: int = 8) -> List[Any]:
+        """Inspect HBM's LRU eviction frontier for proven-hot (``hit_count > 0``) L2-eligible big pages."""
+        evict_set = getattr(self.radix_cache, "_evict_tree_set", None)
+        if not evict_set:
+            return []
+        root = self.radix_cache.root_node
+        rescued = []
+        scanned = 0
+        for cand in evict_set:
+            if scanned >= max_candidates * 4 or len(rescued) >= max_candidates:
+                break
+            scanned += 1
+            if cand is None or cand is root or cand.parent is None:
+                continue
+            if getattr(cand, "ref_counter", 0) > 0:
+                break
+            if not cand.is_big_page_node() or cand.big_page_buffer_idx is None:
+                continue
+            if not getattr(cand, "_l2_eligible", False) or getattr(cand, "hit_count", 0) <= 0:
+                continue
+            key = (int(cand.page_hash), int(cand.node_prefix_total_len))
+            if key in inflight_keys:
+                continue
+            if self._is_node_shared and key in self._known_spilled_keys:
+                continue
+            rescued.append(cand)
+        return rescued
+
+    def _try_launch_single_spill(
+        self,
+        node,
+        g_infer_context,
+        overlap_stream,
+        inflight_keys: set,
+        queue,
+        deferred_nodes: List[Any],
+    ) -> Tuple[bool, bool, bool]:
+        """Attempt to launch one big-page spill.
+
+        Returns ``(launched, counted_work, stop_ring_full)``.
+        """
+        if (
+            node is None
+            or node is self.radix_cache.root_node
+            or node.parent is None
+            or not node.is_big_page_node()
+            or node.big_page_buffer_idx is None
+        ):
+            return False, True, False
+        key = (int(node.page_hash), int(node.node_prefix_total_len))
+        if key in inflight_keys:
+            return False, False, False
+        # F1: lock-free local filter BEFORE acquiring fcntl.flock!
+        if self._is_node_shared and key in self._known_spilled_keys:
+            return False, False, False
+        present, is_foreign, is_ready, stamp_gen, stamp_evict = self.store.contains_or_touch_key_ex(key)
+        if present:
+            if self._is_node_shared:
+                self.spill_dedup_skips += 1
+                if is_foreign:
+                    self.spill_foreign_dedup_skips += 1
+                else:
+                    self.spill_same_rank_dedup_skips += 1
+                # R2-07: memoize ONLY confirmed READY keys under the exact (gen, evict) sampled under flock.
+                if is_ready:
+                    self._remember_spilled_key(key, gen=stamp_gen, evictions_total=stamp_evict)
+            return False, False, False
+
+        # Must-Fix #4 + #9: enforce exact union spill-pin cap across shared & disjoint paths + headroom.
+        newly_pinned, union_spill_pinned = self._compute_spill_pinned_union_tokens(node)
+        can_alloc = int(g_infer_context.get_can_alloc_token_num())
+        if (can_alloc - newly_pinned) < self.config.spill_headroom_tokens:
+            self.spills_dropped += 1
+            return False, True, False
+        if union_spill_pinned > self.config.max_spill_pin_tokens:
+            has_active_spill_pins = any(not sp.hbm_ref_released for sp in self._inflight_spills)
+            if has_active_spill_pins and newly_pinned <= self.config.max_spill_pin_tokens:
+                # Transient contention with another active spill's HBM ref: defer once
+                # instead of permanently discarding the page.
+                deferred_nodes.append(node)
+                return False, True, False
+            self.spills_dropped += 1
+            return False, True, False
+
+        ring_slot = self.store.acquire_ring_slot()
+        if ring_slot is None:
+            self.spills_dropped += 1
+            return False, True, True
+        parent_key = self._big_page_parent_key(node, self.radix_cache.root_node)
+        slab_slot, gen, is_dedup, is_foreign, is_ready, stamp_evict = self.store.reserve_write_slot_info(
+            key, parent_key=parent_key
+        )
+        if slab_slot is None:
+            self.store.release_ring_slot(ring_slot)
+            if is_dedup:
+                if self._is_node_shared:
+                    self.spill_dedup_skips += 1
+                    if is_foreign:
+                        self.spill_foreign_dedup_skips += 1
+                    else:
+                        self.spill_same_rank_dedup_skips += 1
+                    if is_ready:
+                        self._remember_spilled_key(key, gen=gen, evictions_total=stamp_evict)
+            else:
+                self.spills_dropped += 1
+            return False, True, False
+
+        # Pin HBM node & register spill ownership BEFORE any fallible transfer submission!
+        self.radix_cache.add_node_ref_counter(node)
+        sp = _InflightSpill(
+            node=node,
+            key=key,
+            slab_slot=slab_slot,
+            ring_slot=ring_slot,
+            generation=gen,
+            d2h_event=None,
+            newly_pinned_tokens=newly_pinned,
+        )
+        self._inflight_spills.append(sp)
+        inflight_keys.add(key)
+
+        try:
+            if self.use_cuda and self._d2h_stream is not None:
+                cur_stream = torch.cuda.current_stream()
+                with torch.cuda.stream(self._d2h_stream):
+                    self._d2h_stream.wait_stream(cur_stream)
+                    if overlap_stream is not None and overlap_stream != cur_stream:
+                        self._d2h_stream.wait_stream(overlap_stream)
+                    sp.cuda_submitted = True
+                    tok_idx = self._stage_indices(ring_slot, node.token_mem_index_value)
+                    for state, layout in self.layout.full_layouts:
+                        state.write_to_cpu(
+                            token_indices=tok_idx,
+                            cpu_page_buffers=self.store.ring_buffer,
+                            cpu_page_indices=[ring_slot],
+                            layout=layout,
+                        )
+                    d2h_event = torch.cuda.Event()
+                    d2h_event.record(self._d2h_stream)
+                    sp.d2h_event = d2h_event
+            else:
+                for state, layout in self.layout.full_layouts:
+                    state.write_to_cpu(
+                        token_indices=node.token_mem_index_value,
+                        cpu_page_buffers=self.store.ring_buffer,
+                        cpu_page_indices=[ring_slot],
+                        layout=layout,
+                    )
+        except Exception as exc:
+            logger.warning("HostPrefixL2 spill D2H submit failed: %s", exc)
+            sp.failed = True
+            fenced_async = False
+            if sp.cuda_submitted and self._d2h_stream is not None:
+                # Keep ownership until the event or transfer stream reports completion.
+                try:
+                    d2h_event = torch.cuda.Event()
+                    d2h_event.record(self._d2h_stream)
+                    sp.d2h_event = d2h_event
+                    fenced_async = True
+                except Exception:
+                    sp.d2h_event = None
+                    fenced_async = True
+            if not fenced_async:
+                self._inflight_spills.pop()
+                inflight_keys.discard(key)
+                self.radix_cache.dec_node_ref_counter(node)
+                sp.hbm_ref_released = True
+                self.store.finish_write_slot(slab_slot, gen, success=False)
+                self.store.release_ring_slot(ring_slot)
+                self.spills_dropped += 1
+                return False, True, False
+        return True, True, False
+
     def _maybe_launch_spills(self, g_infer_context) -> None:
         queue = getattr(self.radix_cache, "_l2_spill_candidates", None)
-        if not queue:
+        use_hot_mru = self.config.spill_policy == "hot_mru"
+        if queue is None:
             return
         free_frac = min(
             self.att_state_manager.full_att_allocator.can_use_mem_size / self._kv_capacity,
             self.att_state_manager.bounded_att_big_page_allocator.free_count / self._big_capacity,
         )
+        under_pressure = free_frac <= self.config.spill_start_free_frac
         eager_spill = self._is_node_shared and self.config.effective_node_shared_eager_spill
-        if free_frac > self.config.spill_start_free_frac:
-            if not eager_spill:
+        if not under_pressure:
+            if not eager_spill or not queue:
                 return
             # Under cold/lightly-loaded eager sharing (HBM not under eviction pressure), yield PCIe
             # completely to active foreground restores so H2D restore latency never suffers.
             if self._inflight_restores:
                 return
+        elif not queue and not use_hot_mru:
+            return
         if self._is_node_shared:
             self._sync_known_spilled_cache()
         overlap_stream = g_infer_context.get_overlap_stream() if self.use_cuda else None
@@ -5101,11 +5444,49 @@ class HostPrefixL2Manager:
         reserved_restore_slots = sum(
             1 for tx in self._inflight_restores if not tx.aborted for p in tx.pages if p.stage == "queued"
         )
+        launches = 0
+        work_checked = 0
+        inflight_keys = {sp.key for sp in self._inflight_spills}
+        deferred_nodes: List[Any] = []
+
+        if use_hot_mru and under_pressure:
+            # Rescue proven-hot (hit_count > 0) L2-eligible prefixes sitting at the HBM eviction
+            # frontier before HBM evicts them, spilling their eligible ancestor chain parent-first.
+            evict_candidates = self._collect_eviction_frontier_candidates(inflight_keys)
+            for evict_leaf in evict_candidates:
+                if (
+                    launches >= self.config.max_spills_per_step
+                    or work_checked >= self.config.max_spill_scan_per_step
+                    or self.store.free_ring_slot_count <= reserved_restore_slots
+                ):
+                    break
+                chain = self._collect_pending_ancestor_chain(evict_leaf, include_eligible_ancestors=True)
+                for target in chain:
+                    if (
+                        launches >= self.config.max_spills_per_step
+                        or work_checked >= self.config.max_spill_scan_per_step
+                        or self.store.free_ring_slot_count <= reserved_restore_slots
+                    ):
+                        break
+                    if getattr(target, "_l2_pending", False):
+                        try:
+                            queue.remove(target)
+                        except ValueError:
+                            pass
+                        target._l2_pending = False
+                    launched, counted_work, stop_ring = self._try_launch_single_spill(
+                        target, g_infer_context, overlap_stream, inflight_keys, queue, deferred_nodes
+                    )
+                    if counted_work:
+                        work_checked += 1
+                    if launched:
+                        launches += 1
+                    if stop_ring:
+                        break
+
         # Bounded launches per step to avoid monopolizing staging slots.
         # Allow a larger O(1) skip budget for dead/already-in-L2 ancestor pages so deep prefixes
         # (e.g. 37 already-resident pages on a 300K prompt) do not starve new tail pages.
-        launches = 0
-        work_checked = 0
         scan_budget = min(self.config.max_spill_scan_per_step, len(queue))
         skip_budget = min(max(self.config.max_spill_scan_per_step * 8, 256), len(queue))
         for _ in range(skip_budget):
@@ -5116,7 +5497,7 @@ class HostPrefixL2Manager:
                 or self.store.free_ring_slot_count <= reserved_restore_slots
             ):
                 break
-            node = queue.popleft()
+            node = queue.pop() if use_hot_mru else queue.popleft()
             if node is not None:
                 node._l2_pending = False
             if (
@@ -5128,126 +5509,58 @@ class HostPrefixL2Manager:
             ):
                 work_checked += 1
                 continue
-            key = (int(node.page_hash), int(node.node_prefix_total_len))
-            # F1: lock-free local filter BEFORE acquiring fcntl.flock!
-            if self._is_node_shared and key in self._known_spilled_keys:
-                continue
-            present, is_foreign, is_ready, stamp_gen, stamp_evict = self.store.contains_or_touch_key_ex(key)
-            if present:
-                if self._is_node_shared:
-                    self.spill_dedup_skips += 1
-                    if is_foreign:
-                        self.spill_foreign_dedup_skips += 1
-                    else:
-                        self.spill_same_rank_dedup_skips += 1
-                    # R2-07: memoize ONLY confirmed READY keys under the exact (gen, evict) sampled under flock.
-                    if is_ready:
-                        self._remember_spilled_key(key, gen=stamp_gen, evictions_total=stamp_evict)
-                continue
-            work_checked += 1
-
-            # Must-Fix #4 + #9: enforce exact union spill-pin cap across shared & disjoint paths + headroom.
-            newly_pinned, union_spill_pinned = self._compute_spill_pinned_union_tokens(node)
-            can_alloc = int(g_infer_context.get_can_alloc_token_num())
-            if (can_alloc - newly_pinned) < self.config.spill_headroom_tokens:
-                self.spills_dropped += 1
-                continue
-            if union_spill_pinned > self.config.max_spill_pin_tokens:
-                has_active_spill_pins = any(not sp.hbm_ref_released for sp in self._inflight_spills)
-                if has_active_spill_pins and newly_pinned <= self.config.max_spill_pin_tokens:
-                    # Transient contention with another active spill's HBM ref: defer once to tail
-                    # instead of permanently discarding the page.
-                    node._l2_pending = True
-                    queue.append(node)
+            if use_hot_mru:
+                # Lock-free fast-path skip for already-known-spilled tail pages (zero flock!).
+                tail_key = (int(node.page_hash), int(node.node_prefix_total_len))
+                if self._is_node_shared and tail_key in self._known_spilled_keys:
                     continue
-                self.spills_dropped += 1
-                continue
+                chain = self._collect_pending_ancestor_chain(node, include_eligible_ancestors=False)
+                chain_stop_ring = False
+                for idx, target in enumerate(chain):
+                    if (
+                        launches >= self.config.max_spills_per_step
+                        or work_checked >= scan_budget
+                        or self.store.free_ring_slot_count <= reserved_restore_slots
+                    ):
+                        # Keep remaining unlaunched tail at the top of the MRU stack for next step.
+                        deferred_nodes.append(node)
+                        break
+                    if target is not node and getattr(target, "_l2_pending", False):
+                        try:
+                            queue.remove(target)
+                        except ValueError:
+                            pass
+                        target._l2_pending = False
+                    launched, counted_work, stop_ring = self._try_launch_single_spill(
+                        target, g_infer_context, overlap_stream, inflight_keys, queue, deferred_nodes
+                    )
+                    if counted_work:
+                        work_checked += 1
+                    if launched:
+                        launches += 1
+                    if stop_ring:
+                        chain_stop_ring = True
+                        break
+                if chain_stop_ring:
+                    break
+            else:
+                launched, counted_work, stop_ring = self._try_launch_single_spill(
+                    node, g_infer_context, overlap_stream, inflight_keys, queue, deferred_nodes
+                )
+                if counted_work:
+                    work_checked += 1
+                if launched:
+                    launches += 1
+                if stop_ring:
+                    break
 
-            ring_slot = self.store.acquire_ring_slot()
-            if ring_slot is None:
-                self.spills_dropped += 1
-                break
-            parent_key = self._big_page_parent_key(node, self.radix_cache.root_node)
-            slab_slot, gen, is_dedup, is_foreign, is_ready, stamp_evict = self.store.reserve_write_slot_info(
-                key, parent_key=parent_key
-            )
-            if slab_slot is None:
-                self.store.release_ring_slot(ring_slot)
-                if is_dedup:
-                    if self._is_node_shared:
-                        self.spill_dedup_skips += 1
-                        if is_foreign:
-                            self.spill_foreign_dedup_skips += 1
-                        else:
-                            self.spill_same_rank_dedup_skips += 1
-                        if is_ready:
-                            self._remember_spilled_key(key, gen=gen, evictions_total=stamp_evict)
-                else:
-                    self.spills_dropped += 1
-                continue
-
-            # Pin HBM node & register spill ownership BEFORE any fallible transfer submission!
-            self.radix_cache.add_node_ref_counter(node)
-            sp = _InflightSpill(
-                node=node,
-                key=key,
-                slab_slot=slab_slot,
-                ring_slot=ring_slot,
-                generation=gen,
-                d2h_event=None,
-                newly_pinned_tokens=newly_pinned,
-            )
-            self._inflight_spills.append(sp)
-            launches += 1
-
-            try:
-                if self.use_cuda and self._d2h_stream is not None:
-                    cur_stream = torch.cuda.current_stream()
-                    with torch.cuda.stream(self._d2h_stream):
-                        self._d2h_stream.wait_stream(cur_stream)
-                        if overlap_stream is not None and overlap_stream != cur_stream:
-                            self._d2h_stream.wait_stream(overlap_stream)
-                        sp.cuda_submitted = True
-                        tok_idx = self._stage_indices(ring_slot, node.token_mem_index_value)
-                        for state, layout in self.layout.full_layouts:
-                            state.write_to_cpu(
-                                token_indices=tok_idx,
-                                cpu_page_buffers=self.store.ring_buffer,
-                                cpu_page_indices=[ring_slot],
-                                layout=layout,
-                            )
-                        d2h_event = torch.cuda.Event()
-                        d2h_event.record(self._d2h_stream)
-                        sp.d2h_event = d2h_event
-                else:
-                    for state, layout in self.layout.full_layouts:
-                        state.write_to_cpu(
-                            token_indices=node.token_mem_index_value,
-                            cpu_page_buffers=self.store.ring_buffer,
-                            cpu_page_indices=[ring_slot],
-                            layout=layout,
-                        )
-            except Exception as exc:
-                logger.warning("HostPrefixL2 spill D2H submit failed: %s", exc)
-                sp.failed = True
-                fenced_async = False
-                if sp.cuda_submitted and self._d2h_stream is not None:
-                    # Keep ownership until the event or transfer stream reports completion.
-                    try:
-                        d2h_event = torch.cuda.Event()
-                        d2h_event.record(self._d2h_stream)
-                        sp.d2h_event = d2h_event
-                        fenced_async = True
-                    except Exception:
-                        sp.d2h_event = None
-                        fenced_async = True
-                if not fenced_async:
-                    self._inflight_spills.pop()
-                    self.radix_cache.dec_node_ref_counter(node)
-                    sp.hbm_ref_released = True
-                    self.store.finish_write_slot(slab_slot, gen, success=False)
-                    self.store.release_ring_slot(ring_slot)
-                    self.spills_dropped += 1
+        for deferred in reversed(deferred_nodes):
+            if deferred is not None and not getattr(deferred, "_l2_pending", False):
+                if queue.maxlen is not None and len(queue) >= queue.maxlen:
+                    dropped = queue.popleft()
+                    dropped._l2_pending = False
+                deferred._l2_pending = True
+                queue.append(deferred)
 
     # ------------------------------------------------------------------
     # CP-Safe Lockstep Collective Protocol (Phase 1 PROGRESS + Phase 2 ADMIT)

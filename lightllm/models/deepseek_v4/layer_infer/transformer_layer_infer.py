@@ -693,8 +693,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             return self._ffn_mega_moe(x, infer_state, layer_weight, topk_weights, topk_indices)
         split_kwargs = {}
         if (
-            not infer_state.is_prefill
-            and "_ffn_shared_expert" not in self.__dict__
+            "_ffn_shared_expert" not in self.__dict__
             and getattr(layer_weight, "gate_up_proj", None) is not None
             and getattr(layer_weight, "down_proj", None) is not None
         ):
