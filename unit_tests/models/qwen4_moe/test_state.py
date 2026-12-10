@@ -16,6 +16,7 @@ from lightllm.common.attention_state.full_att.qsa import (
 from lightllm.common.attention_state.types import StateTransferLayout
 from lightllm.models.qwen4_moe.infer_struct import PackedBatchMetadata
 from lightllm.models.qwen4_moe.model import Qwen4MoeTpPartModel
+from lightllm.models.qwen4_moe.triton_kernel.ple import add_ple_convolution_, update_ple_history
 from lightllm.utils.envs_utils import get_env_start_args
 
 from .helpers import qwen4_config, write_kv_calibration
@@ -258,8 +259,35 @@ def test_ple_prefill_updates_only_active_histories():
     query_lengths = torch.tensor([1, 4, 1, 1], device="cuda", dtype=torch.int32)
     meta = PackedBatchMetadata.prepare(requests, lengths, query_lengths, 7, 4, segment_capacity=6)
     inputs = torch.randn(7, 128, device="cuda", dtype=torch.bfloat16)
-    conv_input_history = state.gather_histories(meta, reset_empty_prefix=True)[2]
-    state.update_history(2, meta, conv_input_history, inputs, speculative=False)
+    weight = torch.zeros((128, 4), device="cuda", dtype=torch.bfloat16)
+    weight[:, 0] = 1.0
+    gated = torch.zeros_like(inputs)
+    add_ple_convolution_(
+        conv_inputs=inputs,
+        weight=weight,
+        b1_cu_q_seq_len=meta.b1_cu_q_seq_len,
+        active_req_idx=meta.active_rows,
+        active_kv_seq_len=meta.key_lengths,
+        request_conv_history=state.get_layer_view(2),
+        mtp_state_index=None,
+        reset_empty_prefix=True,
+        dilation=1,
+        gated=gated,
+    )
+    # Segment 0 (req=2, cached prefix) uses stored history row 0; segment 2 (req=1, empty prefix) reads 0.
+    torch.testing.assert_close(gated[0], torch.nn.functional.silu(expected_conv[1, 2, 0]), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(gated[5], torch.zeros_like(gated[5]), atol=0, rtol=0)
+    update_ple_history(
+        inputs=inputs,
+        b1_cu_q_seq_len=meta.b1_cu_q_seq_len,
+        active_requests=meta.active_rows,
+        active_kv_seq_lengths=meta.key_lengths,
+        request_history=state.get_layer_view(2),
+        history_len=state.config.conv_history_len,
+        mtp_state_index=None,
+        reset_empty_prefix=True,
+        speculative=False,
+    )
 
     expected_conv[1, 2] = torch.cat((expected_conv[1, 2, 1:], inputs[:1]))
     expected_conv[1, 0] = inputs[2:5]
@@ -282,26 +310,58 @@ def test_ple_graph_stages_then_commits_only_accepted_tokens():
     counts = tensor([3, 2, 1])
     meta = PackedBatchMetadata.prepare(requests, tensor([7, 8, 9, 11, 12, 1]), None, 6, 3, decode=True)
     inputs = torch.randn(6, 8, device="cuda", dtype=dtype)
+    weight = torch.zeros((8, 4), device="cuda", dtype=dtype)
+    weight[:, 0] = 1.0
+    gated = torch.zeros_like(inputs)
 
     def stage():
-        conv_input_history = state.gather_histories(meta)[0]
-        state.update_history(0, meta, conv_input_history, inputs, speculative=True)
+        gated.zero_()
+        add_ple_convolution_(
+            conv_inputs=inputs,
+            weight=weight,
+            b1_cu_q_seq_len=meta.b1_cu_q_seq_len,
+            active_req_idx=meta.active_rows,
+            active_kv_seq_len=meta.key_lengths,
+            request_conv_history=state.get_layer_view(0),
+            mtp_state_index=state.mtp_state_index,
+            reset_empty_prefix=False,
+            dilation=1,
+            gated=gated,
+        )
+        update_ple_history(
+            inputs=inputs,
+            b1_cu_q_seq_len=meta.b1_cu_q_seq_len,
+            active_requests=meta.active_rows,
+            active_kv_seq_lengths=meta.key_lengths,
+            request_history=state.get_layer_view(0),
+            history_len=state.config.conv_history_len,
+            mtp_state_index=state.mtp_state_index,
+            reset_empty_prefix=False,
+            speculative=True,
+        )
 
     stage()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         stage()
     request_conv_history.copy_(before_conv)
+    state.mtp_state_index.zero_()
     request_ids, accepted_steps = tensor([2, 0, 3]), tensor([2, 1, 1])
     window_req2, window_req0 = before_conv[2], before_conv[0]
+    history_view = state.get_layer_view(0)
     for _ in range(2):
         inputs.add_(0.125)
+        expected_gate_req2_tok0 = torch.nn.functional.silu(window_req2[0])
+        expected_gate_req0_tok0 = torch.nn.functional.silu(window_req0[0])
         graph.replay()
+        torch.testing.assert_close(gated[0], expected_gate_req2_tok0, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(gated[3], expected_gate_req0_tok0, atol=1e-2, rtol=1e-2)
         state.commit_bounded_att_state(request_ids, accepted_steps, counts)
         window_req2 = torch.cat((window_req2[-1:], inputs[:2]))
         window_req0 = torch.cat((window_req0[-2:], inputs[3:4]))
-        histories = state.gather_histories(meta)[0]
-        torch.testing.assert_close(histories[2], window_req2)
-        torch.testing.assert_close(histories[4], window_req0)
+        offset2 = int(state.mtp_state_index[2].item())
+        offset0 = int(state.mtp_state_index[0].item())
+        torch.testing.assert_close(history_view[2, offset2 : offset2 + 3], window_req2, atol=0, rtol=0)
+        torch.testing.assert_close(history_view[0, offset0 : offset0 + 3], window_req0, atol=0, rtol=0)
     torch.testing.assert_close(request_conv_history[1::2], before_conv[1::2])
     graph.reset()

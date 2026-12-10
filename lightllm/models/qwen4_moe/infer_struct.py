@@ -9,12 +9,19 @@ from .triton_kernel.input_metadata import build_qwen4_decode_metadata, build_qwe
 
 @dataclass(frozen=True)
 class PackedBatchMetadata:
-    # Each pair of adjacent offsets delimits a segment of packed query tokens.
+    """Qwen4-MoE 单步按请求分段打包后的批级位置与长度元数据。"""
+
+    # 每段有效 query token 在打包输入中的起止偏移（[num_segments + 1]）。
     b1_cu_q_seq_len: torch.Tensor
+    # 每段对应的请求槽位索引，无效/HOLD 填充段为 -1（[num_segments]）。
     active_rows: torch.Tensor
+    # 每段最后一个 query token 的可见 KV 总长度（[num_segments]）。
     key_lengths: torch.Tensor
+    # 每个 query token 对应的请求槽位索引，HOLD 位置为 HOLD_REQUEST_ID（[num_tokens]）。
     query_rows: torch.Tensor
+    # 每个 query token 当前步的因果可见 KV 长度（[num_tokens]）。
     visible_lengths: torch.Tensor
+    # 每个 query token 是否为有效非填充 token 的掩码（[num_tokens]）。
     token_mask: torch.Tensor
 
     @classmethod
@@ -71,7 +78,6 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
             config["rope_scaling"]["mrope_section"],
         )
 
-        self.qwen4_moe_ple_histories = {}
         hasher = model.engram_hasher
         if hasher is not None:
             metadata = self.qwen4_moe_metadata
@@ -83,17 +89,10 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
                 metadata.query_rows,
                 self.req_manager.req_to_token_indexs,
             )
-            self.qwen4_moe_ple_state = self.att_state_manager.main_qwen4_ple_state
-            self.qwen4_moe_ple_histories = self.qwen4_moe_ple_state.gather_histories(
-                metadata, reset_empty_prefix=self.is_prefill
-            )
         self._share_cuda_graph_tensors()
 
     def _share_cuda_graph_tensors(self) -> None:
-        """把这一步的张量挂到 infer state 上，供基类拷进已捕获的 buffer。
-
-        metadata 和 QSABatch 持有同一块存储。回放时基类按张量字段 copy_，图里的 kernel 读到新数据。
-        """
+        """把这一步的元数据张量挂到 infer state 上，供基类在 CUDA graph 回放时拷入已捕获缓冲。"""
         metadata = self.qwen4_moe_metadata
         self.qwen4_packed_b1_cu_q_seq_len = metadata.b1_cu_q_seq_len
         self.qwen4_active_rows = metadata.active_rows
@@ -101,9 +100,3 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
         self.qwen4_query_rows = metadata.query_rows
         self.qwen4_visible_lengths = metadata.visible_lengths
         self.qwen4_token_mask = metadata.token_mask
-        histories = self.qwen4_moe_ple_histories
-        if not histories:
-            self.qwen4_ple_history = None
-            return
-        self.qwen4_ple_history = torch.stack(tuple(histories.values()))
-        self.qwen4_moe_ple_histories = {layer: self.qwen4_ple_history[index] for index, layer in enumerate(histories)}

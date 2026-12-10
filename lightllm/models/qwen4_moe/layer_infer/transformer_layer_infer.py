@@ -2,6 +2,7 @@ import json
 
 import torch
 
+from lightllm.common.attention_state.bounded_att.ple import PLEState
 from lightllm.common.attention_state.bounded_att.window_compressor.qsa_compressor_state import QSACompressorState
 from lightllm.common.attention_state.full_att import FullAttentionState
 from lightllm.common.attention_state.full_att.qsa import (
@@ -21,7 +22,7 @@ from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import grouped_gemma_r
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import Qwen35TransformerLayerInfer
 from ..triton_kernel.hyper_connection import inject_and_norm, project_and_mix
-from ..triton_kernel.ple import add_ple_convolution_, ple_gate
+from ..triton_kernel.ple import add_ple_convolution_, ple_gate, update_ple_history
 from .indexer import Qwen4QSAIndexer
 
 
@@ -106,9 +107,15 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
 
     def _apply_ple(self, residual, infer_state, layer_weight):
         residual = self._tpsp_allgather(residual, infer_state)
-        ple_state = infer_state.qwen4_moe_ple_state
+        ple_state = infer_state.att_state_manager.get_state(
+            model_role=infer_state.att_state_role,
+            state_type_filter="qwen4_ple",
+            logical_layer_id=self.layer_num_,
+            state_class=PLEState,
+        )
         metadata = infer_state.qwen4_moe_metadata
-        conv_input_history = infer_state.qwen4_moe_ple_histories[self.layer_num_]
+        request_conv_history = ple_state.get_layer_view(logical_layer_id=self.layer_num_)
+        mtp_state_index = None if infer_state.is_prefill else ple_state.mtp_state_index
         engram_weight = layer_weight.ngram_embedding
         engram_prefetch = infer_state.engram_prefetch
         prefetched_shard = engram_prefetch.take_shard(self.layer_num_) if engram_prefetch is not None else None
@@ -116,18 +123,44 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         embeddings = engram_weight.lookup(row_ids, infer_state.dist_group, prefetched_shard=prefetched_shard)
 
         ple_output, conv_inputs = self._ple_forward(
-            residual, embeddings, conv_input_history, metadata.b1_cu_q_seq_len, metadata.token_mask, layer_weight
+            residual=residual,
+            embeddings=embeddings,
+            request_conv_history=request_conv_history,
+            mtp_state_index=mtp_state_index,
+            b1_cu_q_seq_len=metadata.b1_cu_q_seq_len,
+            active_req_idx=metadata.active_rows,
+            active_kv_seq_len=metadata.key_lengths,
+            token_mask=metadata.token_mask,
+            reset_empty_prefix=infer_state.is_prefill,
+            layer_weight=layer_weight,
         )
-        ple_state.update_history(
-            self.layer_num_,
-            metadata,
-            conv_input_history,
-            conv_inputs,
+        update_ple_history(
+            inputs=conv_inputs,
+            b1_cu_q_seq_len=metadata.b1_cu_q_seq_len,
+            active_requests=metadata.active_rows,
+            active_kv_seq_lengths=metadata.key_lengths,
+            request_history=request_conv_history,
+            history_len=ple_state.config.conv_history_len,
+            mtp_state_index=mtp_state_index,
+            reset_empty_prefix=infer_state.is_prefill,
             speculative=infer_state.qwen4_moe_speculative,
         )
         return self._tpsp_sp_split(ple_output, infer_state)
 
-    def _ple_forward(self, residual, embeddings, conv_input_history, b1_cu_q_seq_len, token_mask, layer_weight):
+    def _ple_forward(
+        self,
+        *,
+        residual,
+        embeddings,
+        request_conv_history,
+        mtp_state_index,
+        b1_cu_q_seq_len,
+        active_req_idx,
+        active_kv_seq_len,
+        token_mask,
+        reset_empty_prefix,
+        layer_weight,
+    ):
         key = layer_weight.ple_key_proj.mm(embeddings, use_custom_tensor_mananger=False)
         key = grouped_gemma_rmsnorm(key, layer_weight.ple_key_norm.weight, self.hc_count, self.eps_)
         query = grouped_gemma_rmsnorm(residual, layer_weight.ple_query_norm.weight, self.hc_count, self.eps_)
@@ -136,12 +169,16 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         del key, query, value
         conv_inputs = grouped_gemma_rmsnorm(gated, layer_weight.ple_conv_norm.weight, self.hc_count, self.eps_)
         add_ple_convolution_(
-            conv_inputs,
-            layer_weight.ple_conv.weight.squeeze(1),
-            b1_cu_q_seq_len,
-            conv_input_history,
-            self.ple_dilation,
-            gated,
+            conv_inputs=conv_inputs,
+            weight=layer_weight.ple_conv.weight.squeeze(1),
+            b1_cu_q_seq_len=b1_cu_q_seq_len,
+            active_req_idx=active_req_idx,
+            active_kv_seq_len=active_kv_seq_len,
+            request_conv_history=request_conv_history,
+            mtp_state_index=mtp_state_index,
+            reset_empty_prefix=reset_empty_prefix,
+            dilation=self.ple_dilation,
+            gated=gated,
         )
         return gated, conv_inputs
 
