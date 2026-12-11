@@ -520,9 +520,13 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 "request_forwarded",
             )
 
+            # Req.init has copied the prompt to shared memory. Retain only the
+            # final input length while the response streams.
+            prompt_tokens = len(prompt_ids)
+            del prompt, prompt_ids
             results_generator = self._wait_to_token_package(
                 start_time,
-                prompt_ids,
+                prompt_tokens,
                 group_request_id,
                 sampling_params,
                 req_status,
@@ -531,7 +535,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
             # 计算输入 token 使用量统计
             image_tokens, audio_tokens = self._count_multimodal_tokens(multimodal_params)
-            text_tokens = len(prompt_ids) - (image_tokens + audio_tokens)
+            text_tokens = prompt_tokens - (image_tokens + audio_tokens)
             input_usage = {
                 "input_text_tokens": text_tokens,
                 "input_audio_tokens": audio_tokens,
@@ -832,13 +836,12 @@ class HttpServerManager(HttpRlManagerHelper, object):
     async def _wait_to_token_package(
         self,
         start_time,
-        prompt_ids: Union[Sequence[int], np.ndarray],
+        prompt_tokens: int,
         group_request_id: int,
         sampling_params: SamplingParams,
         req_status: "ReqStatus",
         request: Request,
     ):
-
         event = req_status.event
         unfinished_count = sampling_params.best_of
         out_token_counter = 0
@@ -846,7 +849,6 @@ class HttpServerManager(HttpRlManagerHelper, object):
         sub_req_id_to_mtp_verify_token_num: Dict[int, int] = {}
         sub_req_id_to_mtp_verify_step_num: Dict[int, int] = {}
         first_token_cost_ms = sys.float_info.max
-        prompt_tokens = len(prompt_ids)
         is_first_token = True
 
         while True:

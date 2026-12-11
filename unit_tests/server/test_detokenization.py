@@ -46,6 +46,11 @@ class TestDetokenization(unittest.TestCase):
             pieces.append(decode_token(self.tokenizer, decode_req, token_id, []))
         return pieces
 
+    def test_initialization_does_not_copy_the_prompt(self):
+        req = SimpleNamespace(request_id=1, group_req_id=1, input_len=128000)
+        decode_req = DecodeReq(req)
+        assert (decode_req.prefix_offset, decode_req.read_offset) == (127995, 128000)
+
     def test_virtual_prompt_ids_at_boundary_and_large_values(self):
         output_ids = self.tokenizer.encode("hello world", add_special_tokens=False)
         for virtual_id in (MULTIMODAL_TOKEN_ID_START, 2 ** 31, 2 ** 32, 2 ** 63 - 2):
