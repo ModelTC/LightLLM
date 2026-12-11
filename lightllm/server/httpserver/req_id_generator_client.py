@@ -11,7 +11,7 @@ from .req_id_generator_server import (
     get_req_id_generator_socket_address,
 )
 
-RPC_TIMEOUT_SECONDS = 5
+RPC_TIMEOUT_SECONDS = 60
 
 
 class ReqIDGenerator:
