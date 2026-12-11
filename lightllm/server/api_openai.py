@@ -978,7 +978,7 @@ async def completions_impl(request: CompletionRequest, raw_request: Request) -> 
         "top_k": request.top_k,
         "ignore_eos": request.ignore_eos,
         "n": request.n,
-        "best_of": request.best_of,
+        "best_of": request.best_of if request.best_of is not None else request.n,
         "add_special_tokens": False,
         "seed": request.seed,
         "include_stop_str_in_output": request.include_stop_str_in_output,

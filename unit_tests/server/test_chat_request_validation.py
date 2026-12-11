@@ -127,3 +127,37 @@ def test_max_choices_with_replayed_tool_call(chat_service):
     assert response.json()["model"] == "test"
     assert [choice["index"] for choice in response.json()["choices"]] == list(range(8))
     assert encoder.call_args.args[0][1]["tool_calls"][0]["function"]["name"] == "f"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"prompt": "Hi", "n": 2},
+        {"prompt": ["a", "b"], "n": 2},
+        {"prompt": "Hi", "n": 2, "best_of": 2},
+    ],
+)
+def test_completions_n_without_best_of(chat_service, body):
+    client, _, generate = chat_service
+    response = client.post("/v1/completions", json={"model": "test", **body})
+    assert response.status_code == 200, response.text
+    indexes = [choice["index"] for choice in response.json()["choices"]]
+    assert indexes == list(range(len(indexes)))
+    assert len(indexes) == 2 * len(body["prompt"] if isinstance(body["prompt"], list) else [0])
+    for call in generate.call_args_list:
+        assert (call.args[1].n, call.args[1].best_of) == (2, 2)
+
+
+def test_completions_stream_n_without_best_of(chat_service):
+    client, _, _ = chat_service
+    response = client.post("/v1/completions", json={"model": "test", "prompt": "Hi", "stream": True, "n": 2})
+    assert response.status_code == 200, response.text
+    chunks = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: {")]
+    assert sorted(chunk["choices"][0]["index"] for chunk in chunks if chunk["choices"]) == [0, 1]
+
+
+def test_completions_n_best_of_mismatch_is_rejected(chat_service):
+    client, _, generate = chat_service
+    response = client.post("/v1/completions", json={"model": "test", "prompt": "Hi", "n": 2, "best_of": 1})
+    assert response.status_code == 400, response.text
+    generate.assert_not_called()
