@@ -8,10 +8,8 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from lightllm.common.attention.backend.backend import AttentionBuildInfo, PrefillAttentionBackend
-from lightllm.utils.log_utils import init_logger
 from .. import KDAAttConfig, KDAAttInputs
-
-logger = init_logger(__name__)
+from ..utils import check_flashkda_prefill_available
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -108,75 +106,6 @@ class FlashKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, FlashKDAPrefi
     # --- 机器检查 ---
     @classmethod
     def check_runtime_available(cls, role: str, att_config: KDAAttConfig, build_info: AttentionBuildInfo) -> None:
-        """Run one short sequence through FlashKDA and compare it with the Triton chunk kernel."""
-        from lightllm.common.attention.backend.kernels.kda.kda_prefill import flash_kda_prefill, triton_kda_prefill
-
-        if att_config.dtype != torch.bfloat16 or att_config.ssm_dtype != torch.bfloat16:
-            raise RuntimeError("FlashKDA requires a BF16 model and a BF16 SSM state")
-        if torch.version.hip is not None or not torch.cuda.is_available():
-            raise RuntimeError("FlashKDA requires CUDA")
-        if torch.cuda.get_device_capability() != (9, 0):
-            raise RuntimeError("FlashKDA requires an SM90 GPU")
-        try:
-            from flash_kda import fwd as flash_kda_fwd
-        except (ImportError, OSError) as exc:
-            message = (
-                "The flashkda prefill backend requires FlashKDA. Install it with "
-                "`pip install --no-build-isolation git+https://github.com/MoonshotAI/FlashKDA.git` "
-                "and build it for the current GPU and PyTorch/CUDA versions."
-            )
-            logger.error(message)
-            raise ImportError(message) from exc
-
-        tokens, heads, dim = 4, att_config.num_heads, att_config.head_dim
-        q = torch.randn(1, tokens, heads, dim, dtype=att_config.dtype, device="cuda") * 0.1
-        k = torch.randn_like(q)
-        v = torch.randn_like(q)
-        raw_g = torch.randn_like(q)
-        raw_beta = torch.randn(1, tokens, heads, dtype=att_config.dtype, device="cuda") * 0.1
-        A_log = torch.randn(heads, dtype=att_config.dtype, device="cuda") * 0.1
-        g_bias = torch.randn(heads * dim, dtype=att_config.dtype, device="cuda") * 0.1
-        initial_state = torch.randn(1, heads, dim, dim, dtype=att_config.ssm_dtype, device="cuda") * 0.1
-        b1_cu_q_seq_len = torch.tensor(data=[0, tokens], dtype=torch.int32, device="cuda")
-        state_indices = torch.zeros(1, dtype=torch.int32, device="cuda")
-        triton_state = initial_state.clone()
-        flash_state = initial_state.clone()
-        triton_out = triton_kda_prefill(
-            q=q,
-            k=k,
-            v=v,
-            raw_g=raw_g,
-            raw_beta=raw_beta,
-            A_log=A_log,
-            g_bias=g_bias,
-            ssm_states=triton_state,
-            state_indices=state_indices,
-            cu_seqlens=b1_cu_q_seq_len,
-            lower_bound=att_config.gate_lower_bound,
-            qk_normalized=False,
-            # The chunk kernel reuses v when out is omitted. FlashKDA still needs the original v.
-            out=torch.empty_like(v),
-        )
-        flash_out = flash_kda_prefill(
-            q=q,
-            k=k,
-            v=v,
-            raw_g=raw_g,
-            raw_beta=raw_beta,
-            A_log=A_log,
-            g_bias=g_bias,
-            ssm_states=flash_state,
-            state_indices=state_indices,
-            cu_seqlens=b1_cu_q_seq_len.to(dtype=torch.int64),
-            lower_bound=att_config.gate_lower_bound,
-            flash_kda_fwd=flash_kda_fwd,
-            qk_normalized=False,
-        )
-        torch.cuda.synchronize()
-        for name, actual, expected, atol in (
-            ("output", flash_out, triton_out, 4e-3),
-            ("final state", flash_state, triton_state, 8e-3),
-        ):
-            if not torch.allclose(actual.float(), expected.float(), atol=atol, rtol=3e-2):
-                diff = (actual.float() - expected.float()).abs().max().item()
-                raise RuntimeError(f"{cls.__name__} runtime check {name} mismatch: max diff {diff:.6f}")
+        """在子进程中实跑一次短序列，校验 FlashKDA 可用性。"""
+        del role, build_info
+        check_flashkda_prefill_available(backend_name=cls.__name__, att_config=att_config)

@@ -115,3 +115,85 @@ def mtp_conv(
         num_accepted_tokens=att_metadata.b_num_accepted_tokens,
         query_start_loc=att_metadata.b1_cu_q_seq_len,
     )
+
+
+def check_flashqla_prefill_available(backend_name: str, att_config: GDNAttConfig) -> None:
+    """用固定随机种子的短序列实跑一次 FlashQLA，校验库可用性及与参考 chunk kernel 的大致一致性。"""
+    from flash_qla import chunk_gated_delta_rule as flashqla_chunk_gated_delta_rule
+
+    from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.chunk import (
+        chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
+    )
+
+    tokens = 4
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    q = torch.randn(
+        (1, tokens, att_config.num_k_heads, att_config.k_head_dim),
+        dtype=att_config.dtype,
+        device="cuda",
+        generator=generator,
+    )
+    k = torch.randn(q.shape, dtype=att_config.dtype, device="cuda", generator=generator)
+    v = (
+        torch.randn(
+            (1, tokens, att_config.num_v_heads, att_config.v_head_dim),
+            dtype=att_config.dtype,
+            device="cuda",
+            generator=generator,
+        )
+        * 0.1
+    )
+    g = -torch.rand(
+        (1, tokens, att_config.num_v_heads),
+        dtype=torch.float32,
+        device="cuda",
+        generator=generator,
+    )
+    beta = torch.rand(
+        (1, tokens, att_config.num_v_heads),
+        dtype=torch.float32,
+        device="cuda",
+        generator=generator,
+    )
+    initial_state = (
+        torch.randn(
+            (1, att_config.num_v_heads, att_config.k_head_dim, att_config.v_head_dim),
+            dtype=torch.float32,
+            device="cuda",
+            generator=generator,
+        )
+        * 0.1
+    )
+    b1_cu_q_seq_len = torch.tensor(data=[0, tokens], dtype=torch.int32, device="cuda")
+    expected_out, expected_state = fla_chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=b1_cu_q_seq_len,
+        use_qk_l2norm_in_kernel=True,
+    )
+    out, final_state = flashqla_chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=b1_cu_q_seq_len,
+        use_qk_l2norm_in_kernel=True,
+    )
+    torch.cuda.synchronize()
+    for name, actual, expected in (
+        ("output", out, expected_out),
+        ("final state", final_state, expected_state),
+    ):
+        if not torch.isfinite(actual).all():
+            raise RuntimeError(f"{backend_name} runtime check produced non-finite {name}")
+        if not torch.allclose(actual.float(), expected.float(), rtol=5e-2, atol=5e-2):
+            diff = (actual.float() - expected.float()).abs().max().item()
+            raise RuntimeError(f"{backend_name} runtime check {name} mismatch: max diff {diff:.6f}")

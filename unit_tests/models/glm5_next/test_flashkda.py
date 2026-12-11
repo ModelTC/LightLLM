@@ -652,3 +652,63 @@ def test_kda_state_io_preserves_empty_and_unselected_slots(cuda_flashkda, state_
     torch.testing.assert_close(states, expected, atol=0, rtol=0)
     if strided:
         torch.testing.assert_close(pool[1::2], before[1::2], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_flashkda_runtime_probe_tolerance_and_guards(monkeypatch, flash_module, replay):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for FlashKDA runtime probe test")
+
+    from lightllm.common.attention.backend.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+    from lightllm.common.attention.backend.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
+    from lightllm.common.attention.backend.kernels.kda import kda_prefill
+    from unit_tests.common.attention.build_info import build_info
+
+    backend_cls = ReplayFlashKDAPrefillBackend if replay else FlashKDAPrefillBackend
+    model = make_model("flashkda")
+    model.args.linear_att_ssm_data_type = "bfloat16"
+    model.args.ssm_state_mode = "replay" if replay else "native"
+    cfg = att_config(model)
+    captured_q = []
+
+    def fake_flash_kda_prefill(**kwargs):
+        captured_q.append(kwargs["q"].clone())
+        state_copy = kwargs["ssm_states"].clone()
+        out = triton_kda_prefill(
+            q=kwargs["q"],
+            k=kwargs["k"],
+            v=kwargs["v"],
+            raw_g=kwargs["raw_g"],
+            raw_beta=kwargs["raw_beta"],
+            A_log=kwargs["A_log"],
+            g_bias=kwargs["g_bias"],
+            ssm_states=state_copy,
+            state_indices=kwargs["state_indices"],
+            cu_seqlens=kwargs["cu_seqlens"].to(torch.int32),
+            lower_bound=kwargs["lower_bound"],
+            qk_normalized=False,
+            out=torch.empty_like(kwargs["v"]),
+        )
+        if fake_mode == "nan":
+            out = out.clone()
+            out[0, 0, 0, 0] = float("nan")
+        elif fake_mode != 0.0:
+            out = (out.float() + fake_mode).to(out.dtype)
+            state_copy = (state_copy.float() + fake_mode).to(state_copy.dtype)
+        kwargs["ssm_states"].copy_(state_copy)
+        return out
+
+    monkeypatch.setattr(kda_prefill, "flash_kda_prefill", fake_flash_kda_prefill)
+
+    fake_mode = 0.01
+    backend_cls.check_runtime_available("main", cfg, build_info())
+    backend_cls.check_runtime_available("main", cfg, build_info())
+    torch.testing.assert_close(captured_q[0], captured_q[1], rtol=0, atol=0)
+
+    fake_mode = "nan"
+    with pytest.raises(RuntimeError, match="non-finite"):
+        backend_cls.check_runtime_available("main", cfg, build_info())
+
+    fake_mode = 0.2
+    with pytest.raises(RuntimeError, match="mismatch"):
+        backend_cls.check_runtime_available("main", cfg, build_info())

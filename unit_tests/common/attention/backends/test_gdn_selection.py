@@ -281,3 +281,49 @@ def test_cli_accepts_family_phase_backends():
         "gqa.decode": "flashinfer",
         "gdn.decode": "triton",
     }
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_flashqla_runtime_probe_tolerance_and_guards(monkeypatch, replay):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for FlashQLA runtime probe test")
+
+    from lightllm.common.attention.backend.backends.gdn import ReplayGDNAttConfig
+    from lightllm.common.attention.backend.backends.gdn.native.flashqla_prefill import FlashQLAGDNPrefillBackend
+    from lightllm.common.attention.backend.backends.gdn.replay.flashqla_prefill import (
+        ReplayFlashQLAGDNPrefillBackend,
+    )
+    from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.chunk import (
+        chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
+    )
+
+    backend_cls = ReplayFlashQLAGDNPrefillBackend if replay else FlashQLAGDNPrefillBackend
+    config = ReplayGDNAttConfig(2, 4, 64, 64, 4, "silu", torch.bfloat16) if replay else gdn_config()
+    captured_q = []
+
+    def fake_chunk_gated_delta_rule(**kwargs):
+        out, state = fla_chunk_gated_delta_rule(**kwargs)
+        captured_q.append(kwargs["q"].clone())
+        if fake_mode == "nan":
+            out = out.clone()
+            out[0, 0, 0, 0] = float("nan")
+        elif fake_mode != 0.0:
+            out = (out.float() + fake_mode).to(out.dtype)
+            state = state + fake_mode
+        return out, state
+
+    monkeypatch.setitem(sys.modules, "flash_qla", SimpleNamespace(chunk_gated_delta_rule=fake_chunk_gated_delta_rule))
+
+    fake_mode = 0.025
+    backend_cls.check_runtime_available("main", config, build_info())
+    backend_cls.check_runtime_available("main", config, build_info())
+    # 固定随机种子后，两次探针生成的输入应完全一致，且容忍正常 BF16 偏差。
+    torch.testing.assert_close(captured_q[0], captured_q[1], rtol=0, atol=0)
+
+    fake_mode = "nan"
+    with pytest.raises(RuntimeError, match="non-finite"):
+        backend_cls.check_runtime_available("main", config, build_info())
+
+    fake_mode = 0.5
+    with pytest.raises(RuntimeError, match="mismatch"):
+        backend_cls.check_runtime_available("main", config, build_info())
