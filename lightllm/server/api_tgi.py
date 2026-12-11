@@ -52,7 +52,6 @@ def format_tgi_params(params, num_beam: int = 1):
     params.pop("watermark", False)
     params.pop("details", False)
     params.pop("decoder_input_details", False)
-    params.pop("seed", 0)
     return params
 
 
