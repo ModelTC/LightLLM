@@ -213,7 +213,6 @@ class AttentionBackendManager:
         self._workspace_initialized = True
 
     # --- 查询 ---
-    @lru_cache(maxsize=8192)
     def get_backend(
         self, model_role: str, phase: str, logical_layer_id: int, microbatch_index: int
     ) -> AttentionBackend:
