@@ -132,37 +132,6 @@ def decode_inputs(monkeypatch, model, layer, weights):
     return inputs
 
 
-def test_bloom_alibi_uses_triton_and_rejects_an_explicit_fa3_backend(runtime_start_args, monkeypatch):
-    from lightllm.models.bloom.layer_infer.transformer_layer_infer import (
-        BloomTransformerLayerInfer,
-    )
-
-    network = {"num_attention_heads": H, "n_embed": H * D, "layer_norm_epsilon": 1e-5}
-    layer = BloomTransformerLayerInfer(0, network)
-    model = make_model(FakeState(H), backend="triton")
-    bind_layers(model, layer)
-    rejected = make_model(FakeState(H), backend="fa3")
-    with pytest.raises(ValueError, match="does not support"):
-        bind_layers(rejected, BloomTransformerLayerInfer(0, network))
-    assert att_configs(model, layer) == (config(num_kv_heads=H, has_alibi=True),) * 2
-    assert type(layer_backend(model, layer, "decode")).__name__ == "TritonGQADecodeBackend"
-    slopes = torch.ones(H)
-    assert decode_inputs(monkeypatch, model, layer, SimpleNamespace(tp_alibi=slopes)).alibi_slopes is slopes
-
-
-def test_starcoder_layers_run_multi_query_attention_without_alibi(runtime_start_args, monkeypatch):
-    from lightllm.models.starcoder.layer_infer.transformer_layer_infer import (
-        StarcoderTransformerLayerInfer,
-    )
-
-    layer = StarcoderTransformerLayerInfer(0, {"num_attention_heads": H, "n_embed": H * D, "layer_norm_epsilon": 1e-5})
-    model = make_model(FakeState(1))
-    bind_layers(model, layer)
-    assert att_configs(model, layer) == (config(num_kv_heads=1),) * 2
-    assert type(layer_backend(model, layer, "decode")).__name__ == "FA3GQADecodeBackend"
-    assert decode_inputs(monkeypatch, model, layer, SimpleNamespace()).alibi_slopes is None
-
-
 def test_gemma4_sliding_and_full_layers_share_one_triton_group(runtime_start_args):
     from lightllm.models.gemma4.layer_infer.transformer_layer_infer import (
         Gemma4TransformerLayerInfer,

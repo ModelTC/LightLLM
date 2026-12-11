@@ -16,16 +16,12 @@ from unit_tests.common.att_resources.model_helpers import prepare_model_states
 import pytest
 import torch
 
-from lightllm.models.bloom.model import BloomTpPartModel
 from lightllm.models.deepseek2.model import Deepseek2TpPartModel
 from lightllm.models.deepseek3_2.model import Deepseek3_2TpPartModel
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.qwen2.model import Qwen2TpPartModel
-from lightllm.models.starcoder.model import StarcoderTpPartModel
-from lightllm.models.starcoder2.model import Starcoder2TpPartModel
 from lightllm.models.mistral.model import MistralTpPartModel
 from lightllm.models.mixtral.model import MixtralTpPartModel
-from lightllm.models.gemma_2b.model import Gemma_2bTpPartModel
 from lightllm.models.gemma3.model import Gemma3TpPartModel
 from lightllm.models.gemma4.model import Gemma4TpPartModel
 from lightllm.server.core.objs.start_args_type import StartArgs
@@ -79,14 +75,10 @@ def test_deepseek_mla_kv_type_is_resolved_before_allocation(model, kv_type):
 
 
 CASES = [
-    (BloomTpPartModel, {}, 8, 16, 2),
     (LlamaTpPartModel, {"num_key_value_heads": 4, "head_dim": 32}, 4, 32, 1),
     (Qwen2TpPartModel, {"num_key_value_heads": 2}, 2, 16, 1),
-    (StarcoderTpPartModel, {}, 1, 16, 1),
-    (Starcoder2TpPartModel, {"num_key_value_heads": 4}, 4, 16, 1),
     (MistralTpPartModel, {"num_key_value_heads": 4, "head_dim": 32}, 4, 32, 1),
     (MixtralTpPartModel, {"num_key_value_heads": 4}, 4, 16, 1),
-    (Gemma_2bTpPartModel, {"num_key_value_heads": 2}, 2, 16, 2),
     (Gemma3TpPartModel, {"num_key_value_heads": 4}, 4, 256, 1),
     (
         Gemma4TpPartModel,

@@ -5,15 +5,6 @@ import json
 import threading
 
 QUESTION_TEMPLATES = {
-    "llava": (
-        "<|im_start|>system\n"
-        "A chat between a curious human and an artificial intelligence assistant."
-        "The assistant gives helpful, detailed, and polite answers to the human's questions."
-        "<|im_end|><|im_start|>user\n"
-        "<image>\n"
-        "Please describe it.\n"
-        "<|im_end|><|im_start|>assistant\n"
-    ),
     "internvl-internlm2": (
         "<|im_start|>system\n"
         "You are an AI assistant whose name is InternLM(书生·浦语).\n"
