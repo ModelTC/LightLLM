@@ -22,7 +22,6 @@ def _build_decode_metadata(
     b1_cu_q_seq_len_ptr,
     active_req_idx_ptr,
     active_kv_seq_len_ptr,
-    q_req_idx_ptr,
     q_kv_seq_len_ptr,
     token_mask_ptr,
     BATCH_SIZE: tl.constexpr,
@@ -45,7 +44,6 @@ def _build_decode_metadata(
     tl.store(b1_cu_q_seq_len_ptr + BATCH_SIZE, BATCH_SIZE)
     tl.store(active_req_idx_ptr + row, tl.where(active, request, -1), valid)
     tl.store(active_kv_seq_len_ptr + row, tl.where(active, length, 0), valid)
-    tl.store(q_req_idx_ptr + row, request, valid)
     tl.store(q_kv_seq_len_ptr + row, tl.where(request != HOLD_REQUEST_ID, last_length - end + row, 0), valid)
     tl.store(token_mask_ptr + row, request != HOLD_REQUEST_ID, valid)
 
@@ -83,7 +81,7 @@ def _build_prefill_metadata(
 def build_qwen4_decode_metadata(requests, lengths, hold_request):
     batch = requests.numel()
     b1_cu_q_seq_len = requests.new_empty((batch + 1,), dtype=torch.int32)
-    active, key_lengths, query_rows, visible = (torch.empty_like(requests) for _ in range(4))
+    active, key_lengths, visible = (torch.empty_like(requests) for _ in range(3))
     token_mask = requests.new_empty((batch,), dtype=torch.bool)
     _build_decode_metadata[(1,)](
         b_req_idx_ptr=requests,
@@ -91,14 +89,13 @@ def build_qwen4_decode_metadata(requests, lengths, hold_request):
         b1_cu_q_seq_len_ptr=b1_cu_q_seq_len,
         active_req_idx_ptr=active,
         active_kv_seq_len_ptr=key_lengths,
-        q_req_idx_ptr=query_rows,
         q_kv_seq_len_ptr=visible,
         token_mask_ptr=token_mask,
         BATCH_SIZE=batch,
         HOLD_REQUEST_ID=hold_request,
         BLOCK_TOKENS=triton.next_power_of_2(batch),
     )
-    return b1_cu_q_seq_len, active, key_lengths, query_rows, visible, token_mask
+    return b1_cu_q_seq_len, active, key_lengths, requests, visible, token_mask
 
 
 def build_qwen4_prefill_metadata(requests, lengths, query_lengths, token_count, hold_request, segment_capacity):
@@ -149,7 +146,7 @@ def _combine_mrope(
     BLOCK_ELEMENTS: tl.constexpr,
 ):
     index = tl.program_id(0) * BLOCK_ELEMENTS + tl.arange(0, BLOCK_ELEMENTS)
-    row, col = index // (2 * HALF_ROTARY_DIM), index % HALF_ROTARY_DIM
+    row, col = index // HALF_ROTARY_DIM, index % HALF_ROTARY_DIM
     axis = tl.full((BLOCK_ELEMENTS,), 0, tl.int32)
     if HAS_MROPE_AXES:
         height = (col % 3 == 1) & (col <= 3 * HEIGHT_SECTION)
@@ -167,10 +164,10 @@ def _combine_mrope(
 
 def combine_mrope(cos: torch.Tensor, sin: torch.Tensor, sections):
     num_tokens, half_rotary_dim = cos.shape[-2:]
-    out_cos = cos.new_empty((num_tokens, 2 * half_rotary_dim))
+    out_cos = cos.new_empty((num_tokens, half_rotary_dim))
     out_sin = torch.empty_like(out_cos)
     has_axes = cos.ndim == 3
-    _combine_mrope[(triton.cdiv(num_tokens * 2 * half_rotary_dim, 256),)](
+    _combine_mrope[(triton.cdiv(num_tokens * half_rotary_dim, 256),)](
         cos,
         sin,
         out_cos,

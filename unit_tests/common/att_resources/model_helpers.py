@@ -8,9 +8,9 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
-from lightllm.common.attention_state.types import TensorField
-from lightllm.common.attention_state.bounded_att import GDNState, KDAState, WindowCompressorState
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.types import TensorField
+from lightllm.common.attention.state.bounded_att import GDNState, KDAState, WindowCompressorState
+from lightllm.common.attention.state.full_att import (
     FullAttentionState,
     GQAAttentionConfig,
     MLAConfig,
@@ -29,9 +29,9 @@ from lightllm.common.attention_state.full_att import (
 
 if TYPE_CHECKING:
     from lightllm.models.qwen3next.config import Qwen3NextResourceConfig
-    from lightllm.common.attention_state.allocators import FullAttKVAllocator
+    from lightllm.common.attention.state.allocators import FullAttKVAllocator
     from collections.abc import Mapping, Sequence
-    from lightllm.common.attention_state.manager import AttentionStateManager
+    from lightllm.common.attention.state.manager import AttentionStateManager
     from lightllm.common.basemodel.basemodel import TpPartBaseModel
 
 
@@ -138,12 +138,26 @@ def main_linear_state(resources: AttentionStateManager):
 
 
 def prepare_model_states(model: TpPartBaseModel, logical_layer_ids: Sequence[int] | None = None):
+    from lightllm.common.attention.backend.manager import AttentionBackendManager
+    from lightllm.common.attention.state import AttentionStateManager
+
     config = model.config.get("text_config", model.config)
     if logical_layer_ids is None:
         logical_layer_ids = range(config.get("num_hidden_layers", config.get("n_layer")))
     model.layers_infer = [SimpleNamespace(layer_num_=i) for i in logical_layer_ids]
     if not hasattr(model, "torch_memory_saver"):
         model.torch_memory_saver = SimpleNamespace(region=lambda **_: nullcontext())
+    if getattr(model, "att_state_manager", None) is None:
+        if getattr(model, "is_mtp_draft_model", False):
+            att_state_manager = model.main_model.att_state_manager
+            attention_backend_manager = model.main_model.attention_backend_manager
+        else:
+            att_state_manager = AttentionStateManager(request_capacity=model.max_req_num + 1)
+            attention_backend_manager = AttentionBackendManager()
+        model.bind_att_manager(
+            att_state_manager=att_state_manager,
+            attention_backend_manager=attention_backend_manager,
+        )
     model.prepare_attention_states()
 
 
@@ -257,10 +271,10 @@ def build_hybrid_resources(
     ssm_replay_config: dict | None = None,
 ) -> AttentionStateManager:
     """测试按既定几何参数组装通用管理器，不依赖旧模型管理器的构造/绑定流程。"""
-    from lightllm.common.attention_state import AttentionStateManager
-    from lightllm.common.attention_state.allocators import StatePageAllocator
-    from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, create_gdn_state, create_kda_state
-    from lightllm.common.attention_state.bounded_att import WindowCompressorStateConfig, create_window_compressor_state
+    from lightllm.common.attention.state import AttentionStateManager
+    from lightllm.common.attention.state.allocators import StatePageAllocator
+    from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig, create_gdn_state, create_kda_state
+    from lightllm.common.attention.state.bounded_att import WindowCompressorStateConfig, create_window_compressor_state
     from lightllm.models.glm5_next.config import Glm5NextResourceConfig
 
     manager = AttentionStateManager(request_capacity=request_capacity)

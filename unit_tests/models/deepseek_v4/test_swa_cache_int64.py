@@ -6,7 +6,7 @@ import pytest
 import torch
 import triton
 
-from lightllm.common.attention_state.bounded_att import create_sliding_window_state
+from lightllm.common.attention.state.bounded_att import create_sliding_window_state
 from lightllm.models.deepseek_v4.config import create_swa_config
 from lightllm.models.deepseek_v4.triton_kernel.swa_cache import (
     _copy_swa_prefix_to_workspace_kernel,

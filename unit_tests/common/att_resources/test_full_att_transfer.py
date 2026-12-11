@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from lightllm.common.attention_state.full_att import StaticFP8FullAttentionState
-from lightllm.common.attention_state.types import StateTransferLayout
+from lightllm.common.attention.state.full_att import StaticFP8FullAttentionState
+from lightllm.common.attention.state.types import StateTransferLayout
 from unit_tests.common.att_resources.model_helpers import (
     full_state_test_buffers,
     full_state_test_fields,

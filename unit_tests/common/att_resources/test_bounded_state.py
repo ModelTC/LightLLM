@@ -6,22 +6,22 @@ from dataclasses import replace
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.bounded_att import (
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.bounded_att import (
     GDNPagesPool,
     GDNState,
     KDAPagesPool,
     KDAState,
     ConvSSMStateConfig,
 )
-from lightllm.common.attention_state.types import (
+from lightllm.common.attention.state.types import (
     AxisMapping,
     StateTransferLayout,
     TransferRegion,
 )
 
 if TYPE_CHECKING:
-    from lightllm.common.attention_state.types import PageKind
+    from lightllm.common.attention.state.types import PageKind
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for aggregated copies")

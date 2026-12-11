@@ -135,11 +135,10 @@ def test_overlap_decode_cuda_pads_empty_side_and_unpads_outputs(monkeypatch):
             b_req_idx=model_input.b_req_idx,
             b_seq_len=model_input.b_seq_len,
             mem_index=torch.empty((model_input.batch_size,), dtype=torch.int32, device="cuda"),
-            init_some_extra_state=lambda _: None,
-            init_att_state=lambda: None,
         )
 
     model._create_inferstate = fake_create_inferstate
+    model._attach_microbatch_overlap_att_metadata = lambda infer_state, infer_state1: None
     model._overlap_tpsp_token_forward = lambda infer_state0, infer_state1: (
         ModelOutput(logits=torch.zeros((infer_state0.b_req_idx.shape[0], 1), device="cuda")),
         ModelOutput(logits=torch.zeros((infer_state1.b_req_idx.shape[0], 1), device="cuda")),

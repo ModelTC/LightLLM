@@ -18,13 +18,13 @@ from math import prod
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.utils import deepcopy_result
-from lightllm.common.attention_state.allocators import StatePageAllocator, FullAttKVAllocator
-from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState, KDAState
-from lightllm.common.attention_state.bounded_att import WindowCompressorState, WindowCompressorStateConfig
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.utils import deepcopy_result
+from lightllm.common.attention.state.allocators import StatePageAllocator, FullAttKVAllocator
+from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig, GDNState, KDAState
+from lightllm.common.attention.state.bounded_att import WindowCompressorState, WindowCompressorStateConfig
 from lightllm.server.core.objs.start_args_type import StartArgs
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.full_att import (
     FullAttentionState,
     GQAFullAttentionState,
     GQAAttentionConfig,
@@ -50,7 +50,7 @@ def definition(kind: str):
             device="meta",
         )
     if kind.startswith("packed"):
-        from lightllm.common.attention_state.full_att import PackedMLALogicalConfig, create_packed_mla_state
+        from lightllm.common.attention.state.full_att import PackedMLALogicalConfig, create_packed_mla_state
 
         return create_packed_mla_state(
             config=PackedMLALogicalConfig(
@@ -146,9 +146,9 @@ def test_budget_matches_token_stores_including_hold_and_padding(
     reserve = manager.get_pd_operator().get_page_bytes() * args.pd_kv_page_num
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    monkeypatch.setattr("lightllm.common.attention_state.manager.get_current_device_id", lambda: 0)
+    monkeypatch.setattr("lightllm.common.attention.state.manager.get_current_device_id", lambda: 0)
     monkeypatch.setattr(
-        "lightllm.common.attention_state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
+        "lightllm.common.attention.state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
     )
     for budget, expected in ((actual, 20), (actual - 1, 16), (minimum, 0), (minimum - 1, None)):
         resources = AttentionStateManager(request_capacity=1)
@@ -327,7 +327,7 @@ def test_pd_layout_reserves_aligned_storage_for_mixed_token_formats(
     # 无页头；三个 State 的 3-token 区域分别由 6/36/24 字节对齐到 8/40/24。
     assert manager.get_pd_operator().get_page_bytes() == 72
     monkeypatch.setattr(
-        "lightllm.common.attention_state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
+        "lightllm.common.attention.state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
     )
     manager.allocate_storage(
         token_capacity=4,
@@ -543,7 +543,7 @@ def test_pd_runtime_capacity_includes_field_padding(
     assert layout.byte_end == 80 and layout.tokens_per_page is None
     assert layout.regions[-1].byte_start == 72
     warnings = []
-    monkeypatch.setattr("lightllm.common.attention_state.pd_operator.logger.warning", warnings.append)
+    monkeypatch.setattr("lightllm.common.attention.state.pd_operator.logger.warning", warnings.append)
     expected = max(80, (full_page_tokens or 0) * 8)
     assert manager.get_pd_operator().get_page_bytes() == expected
     assert manager.get_pd_operator().get_pd_bounded_att_page_layouts() is layouts
@@ -613,7 +613,7 @@ def test_page_bytes_refresh_with_storage_dependent_layout(
     )
     assert get_page_bytes() == 48
     monkeypatch.setattr(
-        "lightllm.common.attention_state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
+        "lightllm.common.attention.state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
     )
     manager.allocate_storage(
         token_capacity=8,
@@ -978,7 +978,7 @@ def test_transfer_layouts_are_lazy_cached_and_refreshed_after_storage_allocation
     state = manager.main_gdn_conv_bf16_ssm_bf16_state if transfer == "pd_runtime" else manager.main_gqa_bf16_h1_d3_state
     before_layout = before[state.state_name]
     monkeypatch.setattr(
-        "lightllm.common.attention_state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
+        "lightllm.common.attention.state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
     )
     manager.allocate_storage(
         token_capacity=8,

@@ -32,7 +32,9 @@ def test_qwen3_eagle_projects_concatenated_target_hiddens_before_inferstate(monk
     monkeypatch.setattr(
         LlamaTpPartModel,
         "_create_inferstate",
-        lambda self, model_input, microbatch_index=0: parent_calls.append((model_input, microbatch_index))
+        lambda self, model_input, microbatch_index=0, graph_mode=None: parent_calls.append(
+            (model_input, microbatch_index)
+        )
         or SimpleNamespace(model_input=model_input),
     )
     projected_hiddens = torch.empty((3, 4))
@@ -66,7 +68,7 @@ def test_qwen3_eagle_keeps_recursive_draft_hiddens_without_projection(monkeypatc
     monkeypatch.setattr(
         LlamaTpPartModel,
         "_create_inferstate",
-        lambda self, model_input, microbatch_index=0: model_input,
+        lambda self, model_input, microbatch_index=0, graph_mode=None: model_input,
     )
     model = Qwen3EagleModel.__new__(Qwen3EagleModel)
     model.config = {"hidden_size": 4}

@@ -1,15 +1,46 @@
+from importlib import import_module
 from types import SimpleNamespace
-import weakref
 
 import torch
 import pytest
 
 from lightllm.common.basemodel import basemodel
-from lightllm.common.basemodel.attention.flashinfer.fp import FlashInferDecodeAttState
-from lightllm.common.basemodel.attention.flashinfer.utils import should_init_decode_wrapper
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelMtpOutputCollector, ModelOutput
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
+
+
+@pytest.mark.parametrize(
+    "module_name,class_name",
+    [
+        ("qwen4_moe", "Qwen4MoeTpPartModel"),
+        ("deepseek_v41", "DeepseekV41TpPartModel"),
+    ],
+)
+@pytest.mark.parametrize("graph_mode", tuple(GraphMode))
+def test_engram_inferstate_overrides_forward_decode_graph_mode(monkeypatch, module_name, class_name, graph_mode):
+    model_cls = getattr(import_module(f"lightllm.models.{module_name}.model"), class_name)
+    model = model_cls.__new__(model_cls)
+    model_input = SimpleNamespace(token_lookback=[(0, 0, 17)])
+    slots = object()
+    model.req_manager = SimpleNamespace(req_to_token_indexs=slots)
+    restored = []
+
+    def restore_token_history(history, indexes):
+        restored.append((history, indexes))
+
+    model.engram_hasher = SimpleNamespace(restore_token_history=restore_token_history)
+    state = SimpleNamespace(graph_mode=graph_mode)
+
+    def create_inferstate(self, received_input, microbatch_index=0, graph_mode=GraphMode.EAGER):
+        assert self is model and received_input is model_input
+        assert restored == [(model_input.token_lookback, slots)]
+        assert microbatch_index == 1
+        assert graph_mode is state.graph_mode
+        return state
+
+    monkeypatch.setattr(TpPartBaseModel, "_create_inferstate", create_inferstate)
+    assert model._create_inferstate(model_input, microbatch_index=1, graph_mode=graph_mode) is state
 
 
 def test_decode_unpad_slices_spec_output_with_logits():
@@ -114,25 +145,25 @@ def test_decode_pads_only_once_after_selecting_execution_path(monkeypatch):
 
         model._create_padded_decode_model_input = pad_once
 
-        graph_modes_at_att_init = []
+        created_modes = []
         executions = []
 
-        def create_infer_state(model_input):
-            infer_state = SimpleNamespace(
+        def create_infer_state(model_input, microbatch_index=0, graph_mode=GraphMode.EAGER):
+            # The step's attention state is built with the state, so it must know how the step runs.
+            created_modes.append(graph_mode)
+            return SimpleNamespace(
                 b_req_idx=model_input.b_req_idx,
                 b_seq_len=model_input.b_seq_len,
                 mem_index=torch.empty((model_input.batch_size,), dtype=torch.int32),
-                init_some_extra_state=lambda _: None,
-                graph_mode=GraphMode.EAGER,
+                graph_mode=graph_mode,
             )
-            infer_state.init_att_state = lambda: graph_modes_at_att_init.append(infer_state.graph_mode)
-            return infer_state
 
         def execute(mode, infer_state):
             executions.append((mode, infer_state.graph_mode))
             return ModelOutput(logits=torch.ones((infer_state.b_req_idx.shape[0], 4)))
 
         model._create_inferstate = create_infer_state
+        model.attention_backend_manager = SimpleNamespace(create_att_metadata_by_group=lambda _: {})
         model._token_forward = lambda infer_state: execute("eager", infer_state)
 
         graph = None
@@ -151,7 +182,7 @@ def test_decode_pads_only_once_after_selecting_execution_path(monkeypatch):
         if graph_batch_size is not None:
             expected_mode = "capture" if need_capture else "replay"
         assert pad_batch_sizes == [expected_batch_size]
-        assert graph_modes_at_att_init == [GraphMode(expected_mode)]
+        assert created_modes == [GraphMode(expected_mode)]
         assert executions == [(expected_mode, GraphMode(expected_mode))]
         assert output.logits.shape == (0, 4)
 
@@ -176,18 +207,7 @@ def test_overlap_decode_initializes_attention_for_the_selected_execution_mode(le
     initializations = []
     executions = []
 
-    class DecodeState(FlashInferDecodeAttState):
-        def init_state(self):
-            infer_state = self.infer_state
-            # Replace the external GPU wrapper allocation while preserving the
-            # production decision and InferStateInfo's initialization entry point.
-            if should_init_decode_wrapper(infer_state):
-                self.decode_wrapper = object()
-            initializations.append(
-                (infer_state.microbatch_index, infer_state.graph_mode, self.decode_wrapper is not None)
-            )
-
-    def create_state(model_input, microbatch_index=0):
+    def create_state(model_input, microbatch_index=0, graph_mode=GraphMode.EAGER):
         state = InferStateInfo()
         state.is_prefill = False
         state.input_ids = model_input.input_ids
@@ -196,17 +216,25 @@ def test_overlap_decode_initializes_attention_for_the_selected_execution_mode(le
         state.b_req_idx = model_input.b_req_idx
         state.b_seq_len = model_input.b_seq_len
         state.microbatch_index = microbatch_index
-        state.decode_att_state = DecodeState(_infer_state_weak_ref=weakref.ref(state))
-        state.init_some_extra_state = lambda _: None
+        state.graph_mode = graph_mode
         return state
+
+    def create_overlap_metadata(infer_state, infer_state1):
+        metadata = []
+        for item in (infer_state, infer_state1):
+            # A backend whose replay reuses graph-owned wrappers prepares none for replay steps.
+            decode_wrapper = None if item.graph_mode is GraphMode.REPLAY else object()
+            initializations.append((item.microbatch_index, item.graph_mode, decode_wrapper is not None))
+            metadata.append({"group": SimpleNamespace(decode_wrapper=decode_wrapper)})
+        return metadata
 
     def outputs(state, state1):
         return tuple(ModelOutput(logits=torch.stack((s.b_req_idx, s.b_seq_len), dim=1)) for s in (state, state1))
 
     def forward(state, infer_state1):
         # Eager and capture execute attention using these newly prepared states.
-        assert state.decode_att_state.decode_wrapper is not None
-        assert infer_state1.decode_att_state.decode_wrapper is not None
+        assert state.att_metadata["group"].decode_wrapper is not None
+        assert infer_state1.att_metadata["group"].decode_wrapper is not None
         executions.append(("forward", state.graph_mode, infer_state1.graph_mode))
         return outputs(state, infer_state1)
 
@@ -216,12 +244,13 @@ def test_overlap_decode_initializes_attention_for_the_selected_execution_mode(le
 
     def replay(state, infer_state1):
         # Replay uses graph-owned wrappers, so temporary states need none.
-        assert state.decode_att_state.decode_wrapper is None
-        assert infer_state1.decode_att_state.decode_wrapper is None
+        assert state.att_metadata["group"].decode_wrapper is None
+        assert infer_state1.att_metadata["group"].decode_wrapper is None
         executions.append(("replay", state.graph_mode, infer_state1.graph_mode))
         return outputs(state, infer_state1)
 
     model._create_inferstate = create_state
+    model.attention_backend_manager = SimpleNamespace(create_microbatch_overlap_att_metadata=create_overlap_metadata)
     model._overlap_tpsp_token_forward = forward
     model.graph = None
     if graph_mode is not None:
@@ -265,24 +294,25 @@ def test_mtp_decode_preserves_groups_and_real_rows(overlap, dynamic, graph_mode,
     model.req_manager = SimpleNamespace(HOLD_REQUEST_ID=88)
     seen_sizes = []
 
-    def create_state(model_input, microbatch_index=0):
-        def check_layout():
-            if not dynamic:
-                assert model_input.batch_size % 3 == 0
-            assert model_input.batch_size % 8 == 0
-            seen_sizes.append(model_input.batch_size)
-
+    def create_state(model_input, microbatch_index=0, graph_mode=GraphMode.EAGER):
+        if not dynamic:
+            assert model_input.batch_size % 3 == 0
+        assert model_input.batch_size % 8 == 0
+        seen_sizes.append(model_input.batch_size)
         return SimpleNamespace(
+            batch_size=model_input.batch_size,
             b_req_idx=model_input.b_req_idx,
             b_seq_len=model_input.b_seq_len,
-            init_some_extra_state=lambda _: None,
-            init_att_state=check_layout,
         )
 
     def forward(state):
         return ModelOutput(logits=torch.stack((state.b_req_idx, state.b_seq_len), dim=1))
 
     model._create_inferstate = create_state
+    model.attention_backend_manager = SimpleNamespace(
+        create_att_metadata_by_group=lambda _: {},
+        create_microbatch_overlap_att_metadata=lambda **_: ({}, {}),
+    )
     model._token_forward = forward
     model._overlap_tpsp_token_forward = lambda state, infer_state1: (forward(state), forward(infer_state1))
     model.graph = None

@@ -4,13 +4,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.bounded_att import WindowCompressorState, WindowCompressorStateConfig
-from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_state import (
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.bounded_att import WindowCompressorState, WindowCompressorStateConfig
+from lightllm.common.attention.state.full_att.packed_mla.fp8_e8m0_packed_mla_state import (
     FP8E8M0PackedMLAConfig,
     FP8E8M0PackedMLAState,
 )
-from lightllm.common.attention_state.full_att.packed_mla.packed_mla_state import (
+from lightllm.common.attention.state.full_att.packed_mla.packed_mla_state import (
     PackedMLAAttentionConfig,
     PackedMLAFullAttentionState,
     PackedMLALogicalConfig,
@@ -89,7 +89,13 @@ def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
     model.att_state_manager = object()
     model.hidden_collector_prototype = FinalHiddenCollector()
     model.return_all_prompt_logics = False
-    model.prefill_att_backend = model.prefill_att_backend1 = None
+    # The cache-only layer still uses the query-row metadata to write the indexer pools.
+    attention_config = object()
+    query_rows = object()
+    model.attention_backend_manager = SimpleNamespace(
+        create_att_metadata_by_group=lambda infer_state: {attention_config: SimpleNamespace(query_rows=query_rows)},
+        get_backend=lambda **kwargs: SimpleNamespace(att_config=attention_config),
+    )
     model._select_mem_indexes = lambda model_input: torch.zeros_like(model_input.input_ids)
     batch = int(tokens > 0)
     model_input = ModelInput(
@@ -157,7 +163,7 @@ def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
         placeholder = model.post_infer._tpsp_allgather.call_args.kwargs["input"]
         assert placeholder.shape == (0, layer.embed_dim_)
         assert placeholder.untyped_storage().nbytes() == 0
-        layer.indexer.write_k_pools.assert_called_once()
+        assert layer.indexer.write_k_pools.call_args.kwargs["nsa_metadata"] is query_rows
     else:
         writer.assert_called_once()
         layer.context_attention_forward.assert_not_called()
@@ -260,16 +266,22 @@ def test_cache_only_matches_full_prefill_cache_writes(monkeypatch, kv_type, requ
         b1_cu_q_seq_len=torch.tensor([0, *q_lengths], device="cuda", dtype=torch.int32).cumsum(0).int(),
         max_q_seq_len=max(q_lengths),
         max_kv_seq_len=2048,
-        prefill_att_state=SimpleNamespace(q_kv_seq_len=lengths, q_req_idx=None),
+        nsa_metadata=SimpleNamespace(q_kv_seq_len=lengths, q_req_idx=None),
         req_manager=SimpleNamespace(req_to_token_indexs=None),
     )
+    attention_config = object()
+    infer.microbatch_index = 0
+    infer.attention_backend_manager = SimpleNamespace(
+        get_backend=lambda **kwargs: SimpleNamespace(att_config=attention_config)
+    )
+    infer.att_metadata = {attention_config: SimpleNamespace(query_rows=infer.nsa_metadata)}
     # Top-k outputs are discarded here; run the normal projections and cache writers.
     monkeypatch.setattr(indexer_module, "expand_topk", Mock(return_value=(None, None)))
     hidden = torch.randn(tokens, 64, device="cuda", dtype=torch.bfloat16)
     _, kv = layer._get_qkv(layer._att_norm(hidden, infer, weights), infer, weights)
     layer._post_cache_kv(kv, infer, weights)
     layer.indexer._get_indices(
-        **infer.get_topk_indices_params, infer_state=infer, att_state=infer.prefill_att_state, layer_weight=weights
+        **infer.get_topk_indices_params, infer_state=infer, nsa_metadata=infer.nsa_metadata, layer_weight=weights
     )
     expected = [s.clone() for s in stores]
     assert not torch.equal(initial[2], expected[2])

@@ -1,9 +1,9 @@
 import pytest
 import torch
 
-from lightllm.common.attention_state.bounded_att import GDNState, ConvSSMStateConfig
+from lightllm.common.attention.state.bounded_att import GDNState, ConvSSMStateConfig
 
-from lightllm.common.attention.kernels.gdn.mtp_state_params import (
+from lightllm.common.attention.backend.kernels.gdn.mtp_state_params import (
     build_dynamic_mtp_linear_att_state_params,
 )
 

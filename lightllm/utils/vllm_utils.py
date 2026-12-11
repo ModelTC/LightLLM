@@ -19,3 +19,9 @@ except:
         "vllm is not installed, you can't use the api of it. \
                    You can solve it by running `pip install vllm`."
     )
+
+
+# Some vLLM releases expose row top-k only through the registered Torch operator.
+top_k_per_row_decode = getattr(vllm_ops, "top_k_per_row_decode", None)
+if top_k_per_row_decode is None and HAS_VLLM:
+    top_k_per_row_decode = getattr(torch.ops._C, "top_k_per_row_decode", None)

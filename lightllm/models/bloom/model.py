@@ -5,13 +5,12 @@ from lightllm.models.bloom.layer_infer.transformer_layer_infer import BloomTrans
 from lightllm.models.bloom.layer_weights.pre_and_post_layer_weight import BloomPreAndPostLayerWeight
 from lightllm.models.bloom.layer_weights.transformer_layer_weight import BloomTransformerLayerWeight
 from lightllm.common.basemodel import InferStateInfo, TpPartBaseModel
-from lightllm.common.basemodel.attention.triton.fp import TritonAttBackend
 
 
 if TYPE_CHECKING:
     from easydict import EasyDict
     from lightllm.server.core.objs.start_args_type import StartArgs
-    from lightllm.common.attention_state.full_att import FullAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState
 
 
 class BloomTpPartModel(TpPartBaseModel):
@@ -42,7 +41,7 @@ class BloomTpPartModel(TpPartBaseModel):
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
         """按本模型的全局逻辑层创建 GQA 布局，量化存储由算法入口选择。"""
-        from lightllm.common.attention_state.full_att import GQAAttentionConfig, create_gqa_state
+        from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
         from lightllm.utils.torch_dtype_utils import get_torch_dtype
 
         config = cls.normalize_model_config(model_config)
@@ -60,6 +59,7 @@ class BloomTpPartModel(TpPartBaseModel):
             ),
             kv_type=args.llm_kv_type,
             page_size=args.page_size,
+            group_size=args.llm_kv_quant_group_size,
             device="meta",
         )
         return [state]
@@ -73,9 +73,4 @@ class BloomTpPartModel(TpPartBaseModel):
 
     def _reset_num_key_value_heads(self):
         self.config["num_key_value_heads"] = self.config["num_attention_heads"]
-        return
-
-    def _init_att_backend(self):
-        self.prefill_att_backend = TritonAttBackend(self)
-        self.decode_att_backend = TritonAttBackend(self)
         return

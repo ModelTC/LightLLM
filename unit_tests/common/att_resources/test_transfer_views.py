@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from lightllm.common.attention_state.utils import merge_contiguous_tail_dims, view_max_copy_dtype
+from lightllm.common.attention.state.utils import merge_contiguous_tail_dims, view_max_copy_dtype
 
 
 @pytest.mark.parametrize(
@@ -210,7 +210,7 @@ def test_max_copy_dtype_keeps_strided_last_axis() -> None:
 
 def test_deepcopy_result_protects_cached_values_and_keeps_cache_controls() -> None:
     from functools import lru_cache
-    from lightllm.common.attention_state.utils import deepcopy_result
+    from lightllm.common.attention.state.utils import deepcopy_result
 
     calls = 0
 

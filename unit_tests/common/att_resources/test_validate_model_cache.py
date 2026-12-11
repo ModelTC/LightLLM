@@ -2,8 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.full_att import create_compressed_att_state
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.full_att import create_compressed_att_state
 from lightllm.models.deepseek_v4.config import DSV4AttentionConfig
 from test.att_resources import validate_model_cache
 

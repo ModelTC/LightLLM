@@ -19,14 +19,10 @@ from lightllm.models.deepseek_v4.layer_infer.post_layer_infer import (
 from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import (
     DeepseekV4TransformerLayerInfer,
 )
-from lightllm.common.basemodel.attention import get_nsa_prefill_att_backend_class, get_nsa_decode_att_backend_class
-from lightllm.common.basemodel.attention.nsa.dsv4_fp8_flashmla_sparse import (
-    DSV4_NSA_BACKENDS,
-    DeepseekV4FlashMlaFp8SparseAttBackend,
-)
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
 from lightllm.common.basemodel.triton_kernel.mhc import hc_contract, hc_post
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
+from lightllm.models.deepseek_v4.swa_prefill_workspace import SwaPrefillBuffer
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from lightllm.models.llama.yarn_rotary_utils import (
     find_correction_range,
@@ -39,8 +35,8 @@ from lightllm.distributed.communication_op import dist_group_manager
 if TYPE_CHECKING:
     from easydict import EasyDict
     from lightllm.server.core.objs.start_args_type import StartArgs
-    from lightllm.common.attention_state.full_att.base_state import FullAttentionState
-    from lightllm.common.attention_state.bounded_att.base_state import BoundedAttentionState
+    from lightllm.common.attention.state.full_att.base_state import FullAttentionState
+    from lightllm.common.attention.state.bounded_att.base_state import BoundedAttentionState
 
 logger = init_logger(__name__)
 
@@ -104,7 +100,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         tp_world_size: int = 1,
     ) -> list[FullAttentionState]:
         """分别创建 C4/C128 定义；逻辑索引保留原始 token 域，不提前分配存储。"""
-        from lightllm.common.attention_state.full_att.compressed_att.create_compressed_att_state import (
+        from lightllm.common.attention.state.full_att.compressed_att.create_compressed_att_state import (
             create_compressed_att_state,
         )
         from .config import create_attention_config
@@ -141,7 +137,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         device: str = "meta",
     ) -> list[BoundedAttentionState]:
         """创建本模型的 SWA/compressor 请求运行态，大小页容量由管理器后续确定。"""
-        from lightllm.common.attention_state.bounded_att import (
+        from lightllm.common.attention.state.bounded_att import (
             WindowCompressorStateConfig,
             create_window_compressor_state,
             create_sliding_window_state,
@@ -197,19 +193,6 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
                 )
         return states
 
-    def prepare_attention_states(self) -> None:
-        from .config import create_swa_config
-
-        super().prepare_attention_states()
-        swa_config = create_swa_config(
-            self.config,
-            tuple(layer.layer_num_ for layer in self.layers_infer),
-            self.tp_rank_,
-            self.tp_world_size_,
-        )
-        # 在统一容量规划前预留长 prefill 的 SWA 临时区，避免 KV 分配挤占计算所需空间。
-        DeepseekV4FlashMlaFp8SparseAttBackend.get_swa_prefill_workspace(self, swa_config)
-
     def _init_quant(self):
         if not self.is_mtp_draft_model:
             return super()._init_quant()
@@ -226,26 +209,19 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         # TODO: 支持其他 kv type
         if args.llm_kv_type != "fp8kv_dsa":
             raise RuntimeError("DeepSeek-V4 requires llm_kv_type=fp8kv_dsa for packed FlashMLA sparse attention")
-        self.prefill_att_backend = get_nsa_prefill_att_backend_class(index=0, backend_map=DSV4_NSA_BACKENDS)(model=self)
-        self.decode_att_backend = get_nsa_decode_att_backend_class(index=0, backend_map=DSV4_NSA_BACKENDS)(model=self)
-
-        tp_q_head_num = self.prefill_att_backend.tp_q_head_num
-        padded_q_head_num = self.prefill_att_backend.padded_q_head_num
         if not self.is_mtp_draft_model:
             # Drafts share this buffer after the main model has captured its CUDA graphs.
             self.dsv4_workspace.init_flashmla_prefill_q(
-                tp_q_head_num=tp_q_head_num,
-                padded_q_head_num=padded_q_head_num,
+                tp_q_head_num=self.config["num_attention_heads"] // self.tp_world_size_,
                 head_dim=self.config["head_dim"],
                 dtype=self.data_type,
             )
-        for layer_infer in self.layers_infer:
-            layer_infer.flashmla_q_head_num_ = padded_q_head_num
-        return
+        super()._init_att_backend()
 
     def _init_custom(self):
         self._init_to_get_rotary()
         self.dsv4_workspace = DeepseekV4Workspace(self)
+        self.swa_prefill_buffer = SwaPrefillBuffer(self)
         self.dsv4_workspace.init_c128_compress_scratch(self)
         if self.run_mode != "decode" and 4 in self.config["compress_ratios"]:
             self.dsv4_workspace.init_c4_prefill_aux(self)
@@ -265,12 +241,6 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             super()._init_hidden_collector()
             if isinstance(self.hidden_collector_prototype, LayerHiddenCollector):
                 self.hidden_collector_prototype = DeepseekV4LayerHiddenCollector(self)
-
-    def _init_cudagraph(self):
-        if self.args.run_mode == "prefill":
-            self.graph = None
-        else:
-            super()._init_cudagraph()
 
     def _init_prefill_cuda_graph(self):
         if self.args.run_mode == "decode":

@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 from transformers import PreTrainedTokenizerFast
 
+from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.common.basemodel.layer_weights.meta_weights.engram import EngramPrefetch
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.models.deepseek_v4.config import create_swa_config
@@ -11,6 +12,7 @@ from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
 from lightllm.common.basemodel.triton_kernel.mhc import hc_contract
 from lightllm.models.deepseek_v4.model import DeepseekV4LayerHiddenCollector, DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.layer_weights.pre_and_post_layer_weight import DeepseekV4EmbeddingAndHeadWeight
+from lightllm.models.deepseek_v4.swa_prefill_workspace import SwaPrefillBuffer
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from .config import create_compressed_configs, create_compressor_configs
 from .engram_hasher import EngramHasher
@@ -21,8 +23,8 @@ from .layer_weights.transformer_layer_weight import DeepseekV41TransformerLayerW
 
 if TYPE_CHECKING:
     from easydict import EasyDict
-    from lightllm.common.attention_state.bounded_att.base_state import BoundedAttentionState
-    from lightllm.common.attention_state.full_att.base_state import FullAttentionState
+    from lightllm.common.attention.state.bounded_att.base_state import BoundedAttentionState
+    from lightllm.common.attention.state.full_att.base_state import FullAttentionState
     from lightllm.server.core.objs.start_args_type import StartArgs
 
 
@@ -68,7 +70,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         tp_rank: int = 0,
         tp_world_size: int = 1,
     ) -> list[FullAttentionState]:
-        from lightllm.common.attention_state.full_att.compressed_att.create_compressed_att_state import (
+        from lightllm.common.attention.state.full_att.compressed_att.create_compressed_att_state import (
             create_compressed_att_state,
         )
 
@@ -89,7 +91,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         tp_world_size: int = 1,
         device: str = "meta",
     ) -> list[BoundedAttentionState]:
-        from lightllm.common.attention_state.bounded_att import (
+        from lightllm.common.attention.state.bounded_att import (
             create_sliding_window_state,
             create_window_compressor_state,
         )
@@ -143,6 +145,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         self._init_to_get_rotary()
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
+        self.swa_prefill_buffer = SwaPrefillBuffer(self)
         dist_group_manager.new_deepep_group(
             n_routed_experts=self.config["n_routed_experts"],
             hidden_size=self.config["hidden_size"],
@@ -173,10 +176,10 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         self.engram_prefetch = EngramPrefetch(layers) if layers else None
         super().init_runtime()
 
-    def _create_inferstate(self, model_input, microbatch_index=0):
+    def _create_inferstate(self, model_input, microbatch_index=0, graph_mode: GraphMode = GraphMode.EAGER):
         if not self.is_mtp_draft_model and model_input.token_lookback:
             self.engram_hasher.restore_token_history(model_input.token_lookback, self.req_manager.req_to_token_indexs)
-        return super()._create_inferstate(model_input, microbatch_index)
+        return super()._create_inferstate(model_input, microbatch_index, graph_mode=graph_mode)
 
 
 class DeepseekV41VisionTpPartModel(DeepseekV41TpPartModel):

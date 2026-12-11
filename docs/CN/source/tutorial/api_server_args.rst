@@ -530,47 +530,36 @@ PD 分离模式参数
 
     推理后端将为解码使用微批次重叠模式
 
-.. option:: --llm_prefill_att_backend
+.. option:: --att_backend
 
-    设置预填充（Prefill）阶段使用的注意力后端。对于 Qwen3.5 等混合线性注意力模型，
-    第一个值用于选择全注意力后端，可选的第二个值用于选择线性注意力后端。
-    如果省略第二个值，则默认按 ``auto`` 处理。
+    按算法族和阶段选择注意力实现，每项写作 ``FAMILY.PHASE=BACKEND``。算法族为 ``gqa``（MHA/MQA/GQA）、
+    ``mla``、``sparse_mla``、``cx_swa``、``qsa``、``gdn``（Qwen3.5 线性注意力）和 ``kda``（GLM-5.3-Flash 线性注意力），
+    阶段为 ``prefill`` 和 ``decode``。未指定的项按 ``auto`` 处理：选择支持该层且在当前 GPU 上通过验证的
+    最佳实现。支持 ``triton`` 的配置可以回退到该实现。
 
-    全注意力后端可选值：
+    * ``gqa.prefill``、``mla.prefill``：``auto``（fa3 > flashinfer > triton）、``fa3``、``flashinfer``、``triton``
+    * ``gqa.decode``、``mla.decode``：``auto``（flashinfer > fa3 > triton；``--mtp_step`` 大于 0 时 fa3 优先）、
+      ``fa3``、``flashinfer``、``triton``
+    * ``sparse_mla.prefill``、``sparse_mla.decode``：``auto``、``flashmla_sparse``、``flashmla``、``fa3``（取决于 KV 布局）
+    * ``cx_swa.prefill``、``cx_swa.decode``：``auto``、``flashmla``
+    * ``qsa.prefill``、``qsa.decode``：``auto``、``fa3``
+    * ``gdn.prefill``：``auto``（flashqla > triton）、``flashqla``、``triton``
+    * ``kda.prefill``：``auto``（Hopper、BF16 计算和 BF16 状态且 FlashKDA 可加载时使用，选中后每步都走 FlashKDA）、``triton``、``flashkda``
+    * ``gdn.decode``、``kda.decode``：``auto``、``triton``
 
-    * ``auto``: 自动选择最佳后端（默认值），优先级为 fa3 > flashinfer > triton
-    * ``fa3``: 使用 Flash-Attention 3 后端
-    * ``flashinfer``: 使用 FlashInfer 后端
-    * ``triton``: 使用 Triton 后端
+    示例：``--att_backend gqa.prefill=fa3 gqa.decode=flashinfer gdn.prefill=flashqla``。
 
-    Qwen3.5 线性注意力后端可选值：
+    Gemma 4 使用默认的未量化 KV 缓存时，建议在启动参数中显式指定 Triton。
+    全注意力层走 FlashInfer 时，规划器会在 prefill、eager decode 和 decode CUDA Graph 回放中将元数据
+    从 GPU 回读到 CPU 并同步 CUDA 流。指定 Triton 可避开这部分同步。
 
-    * ``auto``: 自动选择最佳后端（默认值），优先级为 flashqla > triton
-    * ``flashqla``: 使用 FlashQLA 后端
-    * ``triton``: 使用 Triton 后端
+    .. code-block:: bash
 
-    示例：``--llm_prefill_att_backend fa3 flashqla``。
+        python -m lightllm.server.api_server --model_dir /path/to/gemma-4 \
+            --att_backend gqa.prefill=triton gqa.decode=triton
 
-.. option:: --llm_decode_att_backend
+    请将旧配置中的 ``--llm_prefill_att_backend`` 和 ``--llm_decode_att_backend`` 替换为 ``--att_backend`` 的阶段配置。
 
-    设置解码（Decode）阶段使用的注意力后端。对于 Qwen3.5 等混合线性注意力模型，
-    第一个值用于选择全注意力后端，可选的第二个值用于选择线性注意力后端。
-    如果省略第二个值，则默认按 ``auto`` 处理。
-
-    全注意力后端可选值：
-
-    * ``auto``: 自动选择最佳后端（默认值），优先级为 fa3 > flashinfer > triton
-    * ``fa3``: 使用 Flash-Attention 3 后端
-    * ``flashinfer``: 使用 FlashInfer 后端
-    * ``triton``: 使用 Triton 后端
-
-    Qwen3.5 线性注意力后端可选值：
-
-    * ``auto``: 自动选择最佳后端（默认值，当前选择 triton）
-    * ``triton``: 使用 Triton 后端
-
-    示例：``--llm_decode_att_backend flashinfer triton``。
-    
 .. option:: --llm_kv_type
 
     推理后端使用什么类型的数据存储kv cache, 可选值为 "None", "int8kv", "int4kv", "fp8kv_sph", "fp8kv_spt"

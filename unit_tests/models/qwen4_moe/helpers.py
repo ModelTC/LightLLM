@@ -159,19 +159,24 @@ def load_checkpoint(target, source):
     target.verify_load()
 
 
-def write_kv_calibration(model_dir, config, scales):
+def write_kv_calibration(model_dir, config, scales, *, quant_type="per_tensor", q_scales=None):
     path = model_dir / "kv_cache_calib.json"
-    path.write_text(
-        json.dumps(
-            dict(
-                architectures=config["architectures"][0],
-                quant_type="per_tensor",
-                num_layers=len(scales),
-                scales_shape=[len(scales), 2],
-                scales=scales,
-            )
-        )
+    num_heads = len(scales[0]) // 2 if quant_type == "per_head" else 1
+    payload = dict(
+        architectures=config["architectures"][0],
+        quant_type=quant_type,
+        num_layers=len(scales),
+        num_head=num_heads,
+        scales_shape=[len(scales), len(scales[0])],
+        scales=scales,
     )
+    if q_scales is not None:
+        payload["q_calibration"] = dict(
+            num_head=len(q_scales[0]),
+            scales_shape=[len(q_scales), len(q_scales[0])],
+            scales=q_scales,
+        )
+    path.write_text(json.dumps(payload))
     return str(path)
 
 
@@ -181,13 +186,20 @@ def make_model(config, args, main=None):
     model = cls.__new__(cls)
     model.config, model.args = config, args
     model.tp_world_size_, model.tp_rank_ = 1, 0
+    model.is_mtp_draft_model = main is not None
     model.max_req_num, model.max_total_token_num = 4, 64
+    model.max_seq_length = 64
+    model.graph_max_batch_size = 4
+    model.graph_max_len_in_batch = 64
     model.num_kv_heads = config["num_key_value_heads"]
     model.data_type = torch.bfloat16
     model.quant_cfg = Quantcfg(config)
     model.prefill_graph = None
     model.torch_memory_saver = SimpleNamespace(region=lambda **kwargs: nullcontext())
-    model.mtp_manager = SimpleNamespace(get_decode_draft_step=lambda is_draft: 0)
+    model.mtp_manager = SimpleNamespace(
+        get_decode_draft_step=lambda is_draft: 0,
+        get_decode_tokens_per_request=lambda is_draft: getattr(args, "mtp_step", 0) + 1,
+    )
     if main is not None:
         model.main_model, model.mtp_previous_draft_models = main, []
     model._init_weights()
@@ -211,7 +223,12 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     (tmp_path / "config.json").write_text(json.dumps(dict(config, model_type="qwen4_moe_text")))
     args.model_dir = str(tmp_path)
     args.data_type = "bfloat16"
-    args.llm_prefill_att_backend = args.llm_decode_att_backend = ["fa3", "triton"]
+    args.att_backend = {
+        "qsa.prefill": "fa3",
+        "qsa.decode": "fa3",
+        "gdn.prefill": "triton",
+        "gdn.decode": "triton",
+    }
     args.linear_att_ssm_data_type = "float32"
     args.cpu_cache_token_page_size = args.linear_att_hash_page_size * args.linear_att_page_block_num
     for name, value in getattr(request, "param", {}).items():
@@ -224,8 +241,17 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     for layer, weight in enumerate(model.trans_layers_weight):
         load_checkpoint(weight, checkpoint(config, layer))
 
+    from lightllm.common.attention.backend.manager import AttentionBackendManager
+    from lightllm.common.attention.state import AttentionStateManager
+
     req = ReqManager(model.max_req_num, 16)
+    att_state_manager = AttentionStateManager(request_capacity=model.max_req_num + 1)
+    attention_backends = AttentionBackendManager()
     model.bind_req_manager(req)
+    model.bind_att_manager(
+        att_state_manager=att_state_manager,
+        attention_backend_manager=attention_backends,
+    )
     model.prepare_attention_states()
     angle = torch.randn(16, 2, device="cuda")
     model._cos_cached, model._sin_cached = angle.cos().bfloat16(), angle.sin().bfloat16()
@@ -233,6 +259,10 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     if args.mtp_step:
         draft = make_model(config, args, model)
         draft.bind_req_manager(req)
+        draft.bind_att_manager(
+            att_state_manager=att_state_manager,
+            attention_backend_manager=attention_backends,
+        )
         draft.prepare_attention_states()
         draft._init_custom()
         source = {
@@ -256,6 +286,16 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
         args.kv_quant_calibration_config_path = write_kv_calibration(
             tmp_path, config, [[0.125, 0.03125], [0.0625, 0.015625]]
         )
+    elif args.llm_kv_type == "fp8kv_sph":
+        heads = config["num_key_value_heads"]
+        layer_scales = [[0.125] * heads + [0.03125] * heads, [0.0625] * heads + [0.015625] * heads]
+        args.kv_quant_calibration_config_path = write_kv_calibration(
+            tmp_path,
+            config,
+            layer_scales,
+            quant_type="per_head",
+            q_scales=[[0.0625] * heads, [0.03125] * heads],
+        )
     manager.load_full_att_calibration(args)
     manager.allocate_storage(64, args.page_size, 8, device="cuda")
     req.bind_hold_page(manager.full_att_allocator.hold_token_indices)
@@ -263,8 +303,10 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
     req.req_to_token_indexs[:4, :16] = torch.arange(64, device="cuda", dtype=torch.int32).view(4, 16)
     for item in models:
         item._init_engram()
+        item.bind_shared_workspace()
         item._init_att_backend()
-        item._init_att_backend1()
+    attention_backends.finish_backend_registration()
+    attention_backends.init_shared_workspace()
     yield models
     manager.get_state.cache_clear()
 
@@ -272,6 +314,7 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
 def make_state(model, requests, lengths, tokens, *, prefix=None, mode=GraphMode.EAGER, hidden=None):
     state = model.infer_state_class()
     state.graph_mode = mode
+    state.microbatch_index = 0
     state.req_manager = model.req_manager
     state.att_state_manager = model.att_state_manager
     state.att_state_role = model.att_state_role
@@ -291,14 +334,8 @@ def make_state(model, requests, lengths, tokens, *, prefix=None, mode=GraphMode.
     state.multimodal_params = []
     state.mtp_draft_input_hiddens = hidden
     state.hidden_collector = FinalHiddenCollector() if hidden is not None else NoopHiddenCollector()
+    state.attention_backend_manager = model.attention_backend_manager
     state.init_some_extra_state(model)
-    if state.is_prefill:
-        state.prefill_att_state = model.prefill_att_backend.create_att_prefill_state(state)
-        if model.prefill_att_backend1 is not None:
-            state.prefill_att_state1 = model.prefill_att_backend1.create_att_prefill_state(state)
-    else:
-        state.decode_att_state = model.decode_att_backend.create_att_decode_state(state)
-        if model.decode_att_backend1 is not None:
-            state.decode_att_state1 = model.decode_att_backend1.create_att_decode_state(state)
-    state.init_att_state()
+    if model.attention_backend_manager.has_attention(state.att_state_role):
+        state.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(state)
     return state

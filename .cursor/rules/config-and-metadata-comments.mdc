@@ -1,0 +1,12 @@
+---
+description: Config、Metadata、Inputs 等结构定义对象的每个属性成员都需要中文注释说明其含义和用途
+alwaysApply: true
+---
+
+# Config、Metadata 与 Inputs 成员必须有中文注释
+
+在定义或修改 `*Config`、`*Metadata`、`*Inputs`（以及同类的 `*BuildInfo`、状态配置类、`dataclass` 等结构定义对象）时，每个属性成员都必须配备清晰的中文注释，说明其含义和用途：
+
+- 每个字段单独写注释，不要把多个字段合并写在一条模糊注释下。
+- 注释需说明字段代表的业务/算法含义、在何处/由谁消费，以及必要的单位、边界或张量形状/dtype 约定（例如是 `[batch_size]` 还是 `[num_tokens]`、是否包含 padding 或 tail 等）。
+- 已有字段发生语义或命名变化时，同步更新对应的中文注释。

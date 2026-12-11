@@ -1,15 +1,13 @@
-from lightllm.common.attention_state.full_att import FullAttentionState
+from lightllm.common.attention.state.full_att import FullAttentionState
 import math
 import torch
 import torch.nn as nn
 
-from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.common.attention.backend.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
 from lightllm.models.gemma4.layer_weights.transformer_layer_weight import Gemma4TransformerLayerWeight
-from lightllm.models.gemma4.triton_kernel.context_attention_fwd_gemma4_mm import (
-    context_attention_fwd_gemma4_mm,
-)
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
@@ -93,12 +91,38 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
 
         self.ple_static_buffer = None
 
-    def _rope_cos_sin(self, infer_state):
-        # Tables are built in the model dtype (Gemma4TpPartModel._init_to_get_rotary_gemma4),
-        # so they already match q/k dtype — no cast needed.
-        if self.is_sliding:
-            return infer_state.position_cos_sliding, infer_state.position_sin_sliding
-        return infer_state.position_cos_full, infer_state.position_sin_full
+    def attention_config(self, model) -> LayerAttentionConfig:
+        # FlashInfer's GQA planner can synchronize the CUDA stream to read metadata back to the host
+        # for full-attention layers, including during decode graph replay. For latency-sensitive serving,
+        # prefer --att_backend gqa.prefill=triton gqa.decode=triton.
+        window = (self.sliding_window_ - 1, 0) if self.is_sliding and self.sliding_window_ > 0 else (-1, -1)
+        args = model.args
+        has_q_scale = gqa_has_q_scale(
+            llm_kv_type=args.llm_kv_type,
+            calibration_config_path=args.kv_quant_calibration_config_path,
+        )
+        decode = gqa_att_config(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=has_q_scale,
+            sliding_window=window,
+        )
+        prefill = gqa_att_config(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=has_q_scale,
+            sliding_window=window,
+            bidirectional_image_spans=self.is_sliding,
+        )
+        return LayerAttentionConfig(prefill=prefill, decode=decode)
 
     def _get_qkv(self, input, infer_state: InferStateInfo, layer_weight: Gemma4TransformerLayerWeight) -> torch.Tensor:
         input = self._tpsp_allgather(input=input, infer_state=infer_state)
@@ -110,7 +134,11 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
         q = layer_weight.q_proj.mm(input).view(-1, q_heads, head_dim)
         q = layer_weight.q_norm_weight_(input=q, eps=self.eps_, alloc_func=self.alloc_tensor)
 
-        cos, sin = self._rope_cos_sin(infer_state)
+        # Tables are built in the model dtype, so they already match q/k dtype.
+        if self.is_sliding:
+            cos, sin = infer_state.position_cos_sliding, infer_state.position_sin_sliding
+        else:
+            cos, sin = infer_state.position_cos_full, infer_state.position_sin_full
 
         if self.is_kv_shared_:
             # K/V come from target layer's already-rotated, already-normed cache.
@@ -176,88 +204,48 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
 
     # ----- Attention kernels (sliding window + per-layer KV reshape) ---
 
-    def _att_control(self):
-        if self.is_sliding and self.sliding_window_ > 0:
-            w = self.sliding_window_ - 1
-            return AttControl(use_sliding_window=True, sliding_window=(w, 0), logical_layer_id=self.layer_num_)
-        return AttControl(use_sliding_window=False, sliding_window=(-1, -1), logical_layer_id=self.layer_num_)
-
-    def _get_layer_kv(self, infer_state: InferStateInfo):
-        # 直接用当前逻辑层号访问；共享层由 State 的 logical_layer_groups 映射到生产层的物理 KV。
+    def _gqa_attention(self, phase: str, q: torch.Tensor, infer_state: InferStateInfo, layer_weight) -> torch.Tensor:
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase=phase,
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
         state = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role,
             state_type_filter="gqa",
             logical_layer_id=self.layer_num_,
             state_class=FullAttentionState,
         )
-        _k_raw, _v_raw = state.get_layer_view(logical_layer_id=self.layer_num_)
-        # _k_raw / _v_raw shape (S, cache_slot_num, cache_slot_dim). Use .view
-        # (not .reshape) so any non-contiguous layout from a future mem_manager
-        # backend fails loudly instead of silently copying — slice + view is
-        # O(1) on the standard MemoryManager layout (inner (kv_heads, head_dim)
-        # span is contiguous).
+        # 共享层由 State 的 logical_layer_groups 映射到生产层的物理 KV。
+        # 存储形状是 (S, cache_slot_num, cache_slot_dim)。用 view，布局不连续时直接失败。
+        keys, values = state.get_layer_view(logical_layer_id=self.layer_num_)
         kv_heads = self.tp_k_head_num_
         head_dim = self.head_dim_
-        cache_slot_dim = self.kv_cache_slot_dim_
-        used_cache_slots = kv_heads * head_dim // cache_slot_dim
-        if used_cache_slots == _k_raw.shape[1]:
-            # Layout already matches this layer's natural shape.
-            return _k_raw.view(-1, kv_heads, head_dim), _v_raw.view(-1, kv_heads, head_dim)
-        # Otherwise the K/V live in the first used_cache_slots; the rest is zero pad.
-        _k = _k_raw[:, :used_cache_slots, :].view(-1, kv_heads, head_dim)
-        _v = _v_raw[:, :used_cache_slots, :].view(-1, kv_heads, head_dim)
-        return _k, _v
-
-    def _context_attention_kernel(
-        self,
-        q: torch.Tensor,
-        kv,
-        infer_state: InferStateInfo,
-        layer_weight: Gemma4TransformerLayerWeight,
-        out=None,
-    ) -> torch.Tensor:
-        _k, _v = self._get_layer_kv(infer_state)
-        _q = q.view(-1, self.tp_q_head_num_, self.head_dim_)
-        if self.is_sliding:
-            # Sliding layers always go through the gemma4_mm Triton kernel: it
-            # handles SWA + image bidirectional masking in one pass.
-            o_tensor = self.alloc_tensor(_q.shape, q.dtype)
-            sw = (self.sliding_window_ - 1, 0) if self.sliding_window_ > 0 else (-1, -1)
-            context_attention_fwd_gemma4_mm(
-                _q,
-                _k,
-                _v,
-                o_tensor,
-                infer_state.b_req_idx,
-                infer_state.b_q_start_loc,
-                infer_state.b_seq_len,
-                infer_state.b_ready_cache_len,
-                infer_state.max_q_seq_len,
-                infer_state.req_manager.req_to_token_indexs,
-                infer_state.b_image_token_end,
-                sliding_window=sw,
-            )
-            return o_tensor.view(q.shape)
-
-        # Full-attn layers: head_dim=512, no SWA, no image bidi — standard
-        # triton via backend1.
-        o_tensor = infer_state.prefill_att_state1.prefill_att(
-            q=_q, k=_k, v=_v, att_control=self._att_control(), alloc_func=self.alloc_tensor
+        used_cache_slots = kv_heads * head_dim // self.kv_cache_slot_dim_
+        if used_cache_slots != keys.shape[1]:
+            keys = keys[:, :used_cache_slots, :]
+            values = values[:, :used_cache_slots, :]
+        keys = keys.view(-1, kv_heads, head_dim)
+        values = values.view(-1, kv_heads, head_dim)
+        config = backend.att_config
+        query = q.view(-1, config.num_heads, config.head_dim)
+        inputs = gqa_att_inputs(
+            q=query,
+            k_cache=keys,
+            v_cache=values,
+            kv_scales=state.get_layer_kv_scales(logical_layer_id=self.layer_num_),
+            sink_logits=None,
+            alibi_slopes=None,
         )
-        return o_tensor.view(q.shape)
-
-    def _token_attention_kernel(
-        self,
-        q: torch.Tensor,
-        infer_state: InferStateInfo,
-        layer_weight: Gemma4TransformerLayerWeight,
-        out=None,
-    ) -> torch.Tensor:
-        _k, _v = self._get_layer_kv(infer_state)
-        _q = q.view(-1, self.tp_q_head_num_, self.head_dim_)
-        att_state = infer_state.decode_att_state if self.is_sliding else infer_state.decode_att_state1
-        o_tensor = att_state.decode_att(q=_q, k=_k, v=_v, att_control=self._att_control(), alloc_func=self.alloc_tensor)
-        return o_tensor.view(q.shape)
+        output = backend.forward(
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=inputs,
+            out=self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device),
+            alloc_func=self.alloc_tensor,
+        )
+        return output.view(q.shape)
 
     # ----- FFN (Gemma gelu-tanh, fused gate_up + down) -----------------
 

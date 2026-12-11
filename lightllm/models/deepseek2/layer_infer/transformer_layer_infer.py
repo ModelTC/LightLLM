@@ -1,9 +1,15 @@
-from lightllm.common.attention_state.full_att import FullAttentionState
+from lightllm.common.attention.state.full_att import FullAttentionState
 import os
 import torch
 import triton
 from lightllm.models.deepseek2.layer_weights.transformer_layer_weight import Deepseek2TransformerLayerWeight
-from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.common.attention.backend.backends.mla import (
+    MLADecodeAttConfig,
+    MLADecodeAttInputs,
+    MLAPrefillAttConfig,
+    MLAPrefillAttInputs,
+)
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.models.deepseek2.triton_kernel.sample_kv import sample_kv
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.models.deepseek2.triton_kernel.rotary_emb import rotary_emb_fwd
@@ -58,6 +64,20 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.num_kv_heads = network_config["num_key_value_heads"]
         return
 
+    def attention_config(self, model) -> LayerAttentionConfig:
+        # Prefill attends over keys and values expanded from the latent cache; decode over the
+        # latent cache with absorbed queries.
+        common = dict(
+            num_heads=self.tp_q_head_num_,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            softmax_scale=self.softmax_scale,
+            dtype=model.data_type,
+        )
+        return LayerAttentionConfig(
+            MLAPrefillAttConfig(qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, **common),
+            MLADecodeAttConfig(kv_lora_rank=self.kv_lora_rank, **common),
+        )
+
     def _bind_func(self):
         super()._bind_func()
         self._bind_ffn()
@@ -85,15 +105,16 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             infer_state=infer_state,
             layer_weight=layer_weight,
         )
-
-        o_tensor = infer_state.prefill_att_state.prefill_att(
-            q=q,
-            k=(k_nope, k_rope),
-            v=v,
-            att_control=AttControl(mla_prefill=True, mla_prefill_dict={"softmax_scale": self.softmax_scale}),
+        backend = infer_state.attention_backend_manager.get_backend(
+            infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
+        )
+        return backend.forward(
+            infer_state,
+            infer_state.att_metadata[backend.att_config],
+            MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
+            out=self.alloc_tensor((q.shape[0], q.shape[1], v.shape[-1]), dtype=q.dtype, device=q.device),
             alloc_func=self.alloc_tensor,
         )
-        return o_tensor
 
     def _token_attention_kernel(
         self,
@@ -111,15 +132,16 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             state_class=FullAttentionState,
         )
         kv = state.get_layer_view(logical_layer_id=self.layer_num_)
-
-        out = infer_state.decode_att_state.decode_att(
-            q=(q_nope, q_rope),
-            k=kv,
-            v=None,
-            att_control=AttControl(mla_decode=True, mla_decode_dict={"softmax_scale": self.softmax_scale}),
+        backend = infer_state.attention_backend_manager.get_backend(
+            infer_state.att_state_role, "decode", self.layer_num_, microbatch_index=infer_state.microbatch_index
+        )
+        return backend.forward(
+            infer_state,
+            infer_state.att_metadata[backend.att_config],
+            MLADecodeAttInputs(q_nope=q_nope, q_rope=q_rope, kv_cache=kv),
+            out=self.alloc_tensor(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device),
             alloc_func=self.alloc_tensor,
         )
-        return out
 
     def _decompress_kv(
         self,
@@ -418,7 +440,6 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
 
         def _1_hook_post():
             _1_hook()
-            nonlocal _1_ffn_out
             if self.n_shared_experts is not None:
                 _1_ffn_out.add_(_1_shared_output)
             input_embdings1.add_(_1_ffn_out.view(-1, self.embed_dim_))
@@ -581,7 +602,6 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
 
         def _1_hook_post():
             _1_hook()
-            nonlocal _1_ffn_out
             if self.n_shared_experts is not None:
                 _1_ffn_out.add_(_1_shared_output)
             input_embdings1.add_(_1_ffn_out.view(-1, self.embed_dim_))

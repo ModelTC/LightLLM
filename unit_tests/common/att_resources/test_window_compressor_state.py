@@ -7,11 +7,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from lightllm.common.attention_state.bounded_att import WindowCompressorState, WindowCompressorStateConfig
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
-from lightllm.common.attention_state.full_att import GQAAttentionConfig, GQAFullAttentionState
-from lightllm.common.attention_state.types import StateTransferLayout
+from lightllm.common.attention.state.bounded_att import WindowCompressorState, WindowCompressorStateConfig
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state.full_att import GQAAttentionConfig, GQAFullAttentionState
+from lightllm.common.attention.state.types import StateTransferLayout
 from lightllm.server.core.objs.start_args_type import StartArgs
 
 
@@ -119,7 +119,7 @@ def test_manager_allocates_page_tensors_only_for_snapshot_states(
     initialize_pools = Mock(wraps=state.initialize_page_pools)
     monkeypatch.setattr(state, "initialize_page_pools", initialize_pools)
     monkeypatch.setattr(
-        "lightllm.common.attention_state.manager.FullAttKVAllocator",
+        "lightllm.common.attention.state.manager.FullAttKVAllocator",
         partial(FullAttKVAllocator, pin_memory=False),
     )
     manager = AttentionStateManager(request_capacity=3)

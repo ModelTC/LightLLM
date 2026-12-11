@@ -3,8 +3,8 @@ from copy import deepcopy
 import torch
 
 from lightllm.common.basemodel import TpPartBaseModel
-from lightllm.common.basemodel.attention.nsa.glm5_next import Glm5NextSparseAttBackend
-from lightllm.common.basemodel.attention.nsa.fp8_glm5_next import Fp8Glm5NextSparseAttBackend
+from lightllm.common.basemodel.batch_objs import ModelInput
+from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.models.glm5_next.layer_weights.transformer_layer_weight import Glm5NextTransformerLayerWeight
 from .layer_infer.post_layer_infer import Glm5NextMTPPostLayerInfer
 from .layer_infer.pre_layer_infer import Glm5NextMTPPreLayerInfer
@@ -15,8 +15,8 @@ from .layer_weights.pre_and_post_layer_weight import Glm5NextMTPPreAndPostLayerW
 if TYPE_CHECKING:
     from easydict import EasyDict
     from lightllm.server.core.objs.start_args_type import StartArgs
-    from lightllm.common.attention_state.full_att import FullAttentionState
-    from lightllm.common.attention_state.bounded_att import BoundedAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState
+    from lightllm.common.attention.state.bounded_att import BoundedAttentionState
 
 
 class Glm5NextMTPModel(TpPartBaseModel):
@@ -39,8 +39,17 @@ class Glm5NextMTPModel(TpPartBaseModel):
         # preceding draft output.
         return args.mtp_mode == "eagle_with_att" or (args.mtp_mode == "vanilla_with_att" and args.mtp_step == 1)
 
-    def _create_inferstate(self, model_input, microbatch_index=0):
-        infer_state = super()._create_inferstate(model_input, microbatch_index=microbatch_index)
+    def _create_inferstate(
+        self,
+        model_input: ModelInput,
+        microbatch_index: int = 0,
+        graph_mode: GraphMode = GraphMode.EAGER,
+    ) -> InferStateInfo:
+        infer_state = super()._create_inferstate(
+            model_input=model_input,
+            microbatch_index=microbatch_index,
+            graph_mode=graph_mode,
+        )
         # Keep the mode-specific marker on this model's infer state so the
         # generic BaseModel pipeline remains unchanged.
         infer_state.prefill_kv_only = infer_state.is_prefill and self._supports_prefill_kv_only()
@@ -96,7 +105,7 @@ class Glm5NextMTPModel(TpPartBaseModel):
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
         """原生 GLM draft 的自有层采用 NoPE packed MLA，与 main 分别持有存储。"""
-        from lightllm.common.attention_state.full_att import PackedMLALogicalConfig, create_packed_mla_state
+        from lightllm.common.attention.state.full_att import PackedMLALogicalConfig, create_packed_mla_state
         from lightllm.utils.torch_dtype_utils import get_torch_dtype
 
         config = cls.normalize_model_config(model_config)
@@ -130,7 +139,7 @@ class Glm5NextMTPModel(TpPartBaseModel):
         device: str = "meta",
     ) -> list["BoundedAttentionState"]:
         """直接选择本模型的 K-pool 窗口层，不依赖 full State 创建过程。"""
-        from lightllm.common.attention_state.bounded_att import (
+        from lightllm.common.attention.state.bounded_att import (
             create_window_compressor_state,
             WindowCompressorStateConfig,
         )
@@ -168,21 +177,6 @@ class Glm5NextMTPModel(TpPartBaseModel):
         config.setdefault("mtp_checkpoint_layer_start", config["num_hidden_layers"])
         config.update(num_hidden_layers=1, n_layer=1, mhc=False)
         return config
-
-    def prepare_attention_states(self) -> None:
-        super().prepare_attention_states()
-        if self.args.llm_kv_type == "fp8kv_dsa" and self.att_state_manager.get_full_attention_states(
-            self.att_state_role
-        ):
-            # Reserve fixed scratch space before the shared KV capacity is profiled.
-            Fp8Glm5NextSparseAttBackend.allocate_prefill_workspaces(self)
-
-    def _init_att_backend(self):
-        backend_class = (
-            Fp8Glm5NextSparseAttBackend if self.args.llm_kv_type == "fp8kv_dsa" else Glm5NextSparseAttBackend
-        )
-        self.prefill_att_backend = backend_class(model=self)
-        self.decode_att_backend = self.prefill_att_backend
 
     def autotune_layers(self):
         return 1

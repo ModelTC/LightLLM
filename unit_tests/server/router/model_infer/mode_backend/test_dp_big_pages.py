@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from lightllm.server.router.model_infer.mode_backend import generic_pre_process  # noqa: F401
-from lightllm.common.attention_state.allocators import StatePageAllocator
+from lightllm.common.attention.state.allocators import StatePageAllocator
 from lightllm.server.router.model_infer.mode_backend.dp_backend import dp_shared_kv_trans
 
 
@@ -230,7 +230,7 @@ def _build_fixture(monkeypatch: pytest.MonkeyPatch, capacity: int, src_kv_len: i
 @pytest.mark.parametrize("prefix_len", [8, 16])
 def test_build_evicts_cached_state_pages(monkeypatch, kv_allocator_environment, prefix_len):
     from sortedcontainers import SortedDict
-    from lightllm.common.attention_state.allocators import FullAttKVAllocator
+    from lightllm.common.attention.state.allocators import FullAttKVAllocator
     from lightllm.server.router.dynamic_prompt import hybrid_att_radix_cache
     from lightllm.server.router.model_infer.infer_batch import InferenceContext
     from lightllm.server.router.model_infer.mode_backend import base_backend

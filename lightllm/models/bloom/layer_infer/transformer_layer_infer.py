@@ -1,10 +1,13 @@
-from lightllm.common.attention_state.full_att import FullAttentionState
 import torch
 from typing import Tuple
-from lightllm.common.basemodel import TransformerLayerInferTpl
+
+# basemodel 要先导入。attention.manager 会拉到 FA3，FA3 再导入 basemodel；包还没开始初始化时两边会循环。
+from lightllm.common.basemodel import InferStateInfo, TransformerLayerInferTpl
+from lightllm.common.basemodel.basemodel import TpPartBaseModel
+from lightllm.common.attention.backend.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
+from lightllm.common.attention.state.full_att import FullAttentionState
 from lightllm.models.bloom.layer_weights.transformer_layer_weight import BloomTransformerLayerWeight
-from lightllm.common.basemodel import InferStateInfo
-from lightllm.common.basemodel.attention.base_att import AttControl
 
 
 class BloomTransformerLayerInfer(TransformerLayerInferTpl):
@@ -21,51 +24,62 @@ class BloomTransformerLayerInfer(TransformerLayerInferTpl):
         self.embed_dim_ = network_config["n_embed"]
         return
 
-    def _context_attention_kernel(
-        self,
-        q: torch.Tensor,
-        kv: torch.Tensor,
-        infer_state: InferStateInfo,
-        layer_weight: BloomTransformerLayerWeight,
-        out=None,
-    ) -> torch.Tensor:
-        state = infer_state.att_state_manager.get_state(
-            model_role=infer_state.att_state_role,
-            state_type_filter="gqa",
-            logical_layer_id=self.layer_num_,
-            state_class=FullAttentionState,
+    def attention_config(self, model: TpPartBaseModel) -> LayerAttentionConfig:
+        # Only the Triton backend implements ALiBi.
+        args = model.args
+        config = gqa_att_config(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=gqa_has_q_scale(
+                llm_kv_type=args.llm_kv_type,
+                calibration_config_path=args.kv_quant_calibration_config_path,
+            ),
+            has_alibi=True,
         )
-        _k, _v = state.get_layer_view(logical_layer_id=self.layer_num_)
-        _q = q.view(-1, self.tp_q_head_num_, self.head_dim_)
-        o_tensor = infer_state.prefill_att_state.prefill_att(
-            q=_q,
-            k=_k,
-            v=_v,
-            att_control=AttControl(use_alibi=True, tp_alibi=layer_weight.tp_alibi),
-            alloc_func=self.alloc_tensor,
-        )
-        o_tensor = o_tensor.view(q.shape)
-        return o_tensor
+        return LayerAttentionConfig(prefill=config, decode=config)
 
-    def _token_attention_kernel(
-        self, q: torch.Tensor, infer_state: InferStateInfo, layer_weight: BloomTransformerLayerWeight, out=None
-    ) -> torch.Tensor:
+    def _gqa_attention(self, phase: str, q: torch.Tensor, infer_state: InferStateInfo, layer_weight) -> torch.Tensor:
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase=phase,
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
         state = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role,
             state_type_filter="gqa",
             logical_layer_id=self.layer_num_,
             state_class=FullAttentionState,
         )
-        _k, _v = state.get_layer_view(logical_layer_id=self.layer_num_)
-        _q = q.view(-1, self.tp_q_head_num_, self.head_dim_)
-        o_tensor = infer_state.decode_att_state.decode_att(
-            q=_q,
-            k=_k,
-            v=_v,
-            att_control=AttControl(use_alibi=True, tp_alibi=layer_weight.tp_alibi),
+        keys, values = state.get_layer_view(logical_layer_id=self.layer_num_)
+        config = backend.att_config
+        query = q.view(-1, config.num_heads, config.head_dim)
+        inputs = gqa_att_inputs(
+            q=query,
+            k_cache=keys,
+            v_cache=values,
+            kv_scales=state.get_layer_kv_scales(logical_layer_id=self.layer_num_),
+            sink_logits=None,
+            alibi_slopes=layer_weight.tp_alibi,
+        )
+        output = backend.forward(
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=inputs,
+            out=self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device),
             alloc_func=self.alloc_tensor,
         )
-        return o_tensor.view(q.shape)
+        return output.view(q.shape)
+
+    def _context_attention_kernel(self, q, kv, infer_state: InferStateInfo, layer_weight, out=None) -> torch.Tensor:
+        return self._gqa_attention(phase="prefill", q=q, infer_state=infer_state, layer_weight=layer_weight)
+
+    def _token_attention_kernel(self, q, infer_state: InferStateInfo, layer_weight, out=None) -> torch.Tensor:
+        return self._gqa_attention(phase="decode", q=q, infer_state=infer_state, layer_weight=layer_weight)
 
     def _att_norm(
         self, input: torch.Tensor, infer_state: InferStateInfo, layer_weight: BloomTransformerLayerWeight

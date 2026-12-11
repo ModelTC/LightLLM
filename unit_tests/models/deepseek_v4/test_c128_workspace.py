@@ -158,8 +158,8 @@ def test_prefill_arena_keeps_its_own_capacity():
     w = DeepseekV4Workspace(m)
     w.init_c128_compress_scratch(m)
     assert w.c128_compress_scratch.shape == (2, 4104, 512)
-    w.init_flashmla_prefill_q(2, 4, 512, torch.bfloat16)
-    assert w.get_flashmla_prefill_q(4104).shape == (4104, 4, 512)
+    w.init_flashmla_prefill_q(tp_q_head_num=2, head_dim=512, dtype=torch.bfloat16)
+    assert w.get_flashmla_prefill_q(4104).shape == (4104, 64, 512)
     with pytest.raises(ValueError, match="capacity"):
         w.get_flashmla_prefill_q(4105)
 

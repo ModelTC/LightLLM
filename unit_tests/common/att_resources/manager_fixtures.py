@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from dataclasses import replace
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import StatePageAllocator, FullAttKVAllocator
-from lightllm.common.attention_state.full_att import MLAConfig, MLAFullAttentionState
-from lightllm.common.attention_state.bounded_att import GDNState
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import StatePageAllocator, FullAttKVAllocator
+from lightllm.common.attention.state.full_att import MLAConfig, MLAFullAttentionState
+from lightllm.common.attention.state.bounded_att import GDNState
 from unit_tests.common.att_resources.test_full_state import full_state
 from unit_tests.common.att_resources.test_bounded_state import make_state
 

@@ -1,7 +1,7 @@
 """DeepSeek V4.1 cache layouts and compressor state configuration."""
 
-from lightllm.common.attention_state.bounded_att import WindowCompressorStateConfig
-from lightllm.common.attention_state.full_att.compressed_att.compressed_att_state import CompressedAttentionConfig
+from lightllm.common.attention.state.bounded_att import WindowCompressorStateConfig
+from lightllm.common.attention.state.full_att.compressed_att.compressed_att_state import CompressedAttentionConfig
 
 
 def _validated_layer_ratios(model_config, model_logical_layer_ids, tp_rank, tp_world_size):
