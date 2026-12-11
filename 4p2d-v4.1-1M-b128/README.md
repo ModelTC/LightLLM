@@ -1,28 +1,50 @@
 # 4P2D · 1M · FP8 B128
 
-六台 H100，每台 8 卡。两组 Prefill（P）各跨两台，一组 Decode（D）跨两台，各组 TP16、DP16。PD Master 和 P0 部署在同一台，各用一个终端。服务上下文上限为 1,048,576 tokens。
+六台 H100，每台 8 卡。两组 Prefill（P）各跨两台，一组 Decode（D）跨两台，各组 TP16、DP16。上下文上限为 1,048,576 tokens。默认使用 v56 step927 主模型、1017 draft、动态 DSpark5 和 `last_chunk`。
 
 ## 启动
 
-在各台运行容器内进入 `/mtc/wanzihao/lightllm-ds4-v41/4p2d-v4.1-1M-b128`。源码默认取此目录的上一级；可设置 `SOURCE_DIR` 指定其他 checkout，设置 `DEPS_DIR` 指定依赖目录。用 `git -C "${SOURCE_DIR:-..}" rev-parse HEAD` 核对实际版本。脚本使用服务镜像的 `/opt/conda/bin/python`。
+每个进程单独在前台运行。在容器内进入本目录，默认使用上一级的 LightLLM 源码和 `/opt/conda/bin/python`。只挂载脚本到镜像时，先设 `export SOURCE_DIR=/lightllm`。可通过 `DEPS_DIR` 指定额外依赖。
 
-| 角色 | 模板默认地址 | 本轮系列实测地址 | 容器内命令 |
-|---|---|---|---|
-| Master | 10.119.26.73 | 10.119.26.73 | `bash launch_pd_master.sh` |
-| P0 | 10.119.26.73 | 10.119.26.73 | `bash launch_prefill.sh 0 1` |
-| P1 | 10.119.26.69 | 10.119.26.69 | `bash launch_prefill.sh 1 1` |
-| P2 | 10.119.26.66 | 10.119.26.50 | `bash launch_prefill.sh 0 2` |
-| P3 | 10.119.26.63 | 10.119.26.63 | `bash launch_prefill.sh 1 2` |
-| D0 | 10.119.26.58 | 10.119.26.58 | `bash launch_decode.sh 0` |
-| D1 | 10.119.26.50 | 10.119.26.66 | `bash launch_decode.sh 1` |
+1. 在 P0 启动 `bash launch_config_server.sh`。确认 `curl -fsS http://10.119.26.73:60088/health` 成功。
+2. 在四个终端分别执行下表中的 Master 命令。每个 Master 使用一个 HTTP worker 和 512 个请求槽，总计 2048 个槽。Master 和 P/D 都连接同一个 Config Server。各组 NCCL 仍由组内 rank 0 初始化。
+3. 按表启动六台 P/D。每组的两个 rank 需同时在线。P 的第二个参数是组号。
+4. 将业务网关指向四个 Master。若四个 Master 同机，可在该机执行 `bash launch_gateway.sh`，用镜像内的 HAProxy 按最少连接数分发请求，继续使用 `http://10.119.26.73:60011`。已有网关可跳过此脚本。Config Server 只负责内部协调，不接收推理流量。
 
-P 命令的第一个参数是组内 rank，第二个是组号。按实测地址复现时，需要在部署副本的 `config.txt` 中同步修改第二组 `PREFILL_NCCL_HOST` 为 `10.119.26.50`，并将 Master 的 `LIGHTLLM_FIXED_DECODE_HOSTS` 设为 `10.119.26.58,10.119.26.66`。先启动 Master，待 `curl -fsS http://10.119.26.73:60011/get_server_info` 成功后，启动六个 P/D 进程。确认 Master 看见 4P2D，并验证两组 P 均可处理请求，再向 `http://10.119.26.73:60011` 发流量。
+| 角色 | 默认地址 | 命令 |
+|---|---|---|
+| Config Server | 10.119.26.73:60088 | `bash launch_config_server.sh` |
+| Master 0 | 10.119.26.73:62211 | `bash launch_pd_master.sh 0` |
+| Master 1 | 10.119.26.73:62212 | `bash launch_pd_master.sh 1` |
+| Master 2 | 10.119.26.73:62213 | `bash launch_pd_master.sh 2` |
+| Master 3 | 10.119.26.73:62214 | `bash launch_pd_master.sh 3` |
+| P0 | 10.119.26.73 | `bash launch_prefill.sh 0 1` |
+| P1 | 10.119.26.69 | `bash launch_prefill.sh 1 1` |
+| P2 | 10.119.26.50 | `bash launch_prefill.sh 0 2` |
+| P3 | 10.119.26.63 | `bash launch_prefill.sh 1 2` |
+| D0 | 10.119.26.58 | `bash launch_decode.sh 0` |
+| D1 | 10.119.26.66 | `bash launch_decode.sh 1` |
+
+换机器时同步调整 `config.txt` 中的 Config Server 地址及各组 NCCL 地址。若使用代理，将集群 IP 加入 NO_PROXY。每个 Master 注册的 IP 和端口都要能从六台机器访问。只在内部网络开放注册和节点通信端口。
+
+发流前逐一检查四个 Master。每个响应都应为 HTTP 200，且 `registered_prefill_nodes=4`、`registered_decode_nodes=2`。网关会跳过不健康的后端，单查网关无法确认全部就绪。
+
+```bash
+for port in 62211 62212 62213 62214; do
+    curl -fsS "http://10.119.26.73:$port/health" || exit 1
+    echo
+done
+```
+
+当前模板在 Master 上显式设置 `LIGHTLLM_PD_NODE_BUSY_RETRY_TIMEOUT_SECONDS=0`。P/D 返回繁忙时，Master 直接向客户端返回错误。此前 1.1× 动态 DSpark5 回放使用 120 秒重试窗口。Master 本地 512 个槽已满时，两种设置均直接拒绝。
+
+下方历史回放使用单入口的多 worker Master。切换到 Config Server 后的性能需单独对照。
 
 ## 复现条件
 
 - Master、P、D 使用 `last_chunk`，P/D 使用 DSpark 5 步。P 使用 8192-token chunk、512 请求槽、`mem_fraction=0.75`、512 GiB CPU 缓存与 4608 GiB 磁盘缓存。D 使用 1024 请求槽、768 batch tokens、最大 graph batch 128、动态验证和 `mem_fraction=0.77`。
 - 每轮重启都在四台 P 的旧进程退出后确认该实例的磁盘前缀缓存已清空，再启动服务。磁盘缓存功能在回放期间保持开启。模型权重和算子编译缓存保留。
-- 1017 主模型和所有轮次的 draft 均使用 `/mnt/openrouter/model-weights/DeepSeek-V4.1-Flash-1017-FP8`。v56 主模型使用 `/mnt/vqa/hongjiawei/delivery/sensenova-flash-763b-v56-all-step927-fp8-b128`。模板中 `MTP_DRAFT_MODEL_DIR` 默认等于 `MODEL_DIR`；复现 v56 时须在部署副本中把 draft 显式固定为上述 1017 路径。回放 API 的模型名保持 `DeepSeek-V4.1-Flash-FP8`。
+- 1017 主模型和所有轮次的 draft 均使用 `/mnt/openrouter/model-weights/DeepSeek-V4.1-Flash-1017-FP8`。v56 主模型使用 `/mnt/vqa/hongjiawei/delivery/sensenova-flash-763b-v56-all-step927-fp8-b128`。模板可分别覆盖 `MODEL_DIR` 和 `MTP_DRAFT_MODEL_DIR`，复现 1017 主模型时只需覆盖 `MODEL_DIR`。回放 API 的模型名保持 `DeepSeek-V4.1-Flash-FP8`。
 - LLM Bench 使用 [SenseNova 数据集](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/data/datasets/368b6c48-4a8b-413a-ba54-11de96133d3a?tab=all&region=ms-01-tech-cci)，全量 211,050 行、90,944 个会话，seed `w75jN`，发送端生效并发上限 2048。平台按 2h 限时发流；全量指选中全部数据，到时仍未发送的行不计入成功请求。
 - 表中为实测提交号。`de590651` 包含 prompt 线程池及心跳保护，`103d13dd` 只保留心跳保护。本分支的 `a61e15186` 与 `103d13dd` 的心跳补丁 patch-id 相同，但两者完整源码树不同。LightMem `5900baf` 是原版，`9501f98` 是移植 PR #6 的 P 端磁盘缓存工作线程版本。
 
