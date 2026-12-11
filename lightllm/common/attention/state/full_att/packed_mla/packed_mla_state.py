@@ -31,7 +31,7 @@ class PackedMLALogicalConfig:
     # 编码前的完整 latent 宽度；具体分块、scale 和 padding 由工厂转换。
     latent_dim: int
     # packed MLA 的逻辑格式；所有选项都包含 indexer。
-    format: Literal["packed_fp16", "packed_bf16", "packed_group128_fp8", "packed_group64_e8m0"]
+    format: Literal["packed_fp16", "packed_bf16", "packed_group128_fp8", "packed_group64_e8m0", "packed_nvfp4"]
     # indexer key 的逻辑宽度。
     indexer_dim: int = 128
     # latent 中保留原始 RoPE 精度的宽度；NoPE 宽度由 latent_dim - rope_dim 得到。
@@ -54,6 +54,7 @@ class PackedMLALogicalConfig:
             "packed_bf16",
             "packed_group128_fp8",
             "packed_group64_e8m0",
+            "packed_nvfp4",
         ), "unknown packed MLA logical format"
 
 

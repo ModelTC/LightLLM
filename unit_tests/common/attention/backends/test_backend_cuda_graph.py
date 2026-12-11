@@ -170,6 +170,14 @@ def fa3_sparse_mla():
     return ready(RopeFA3SparseMLADecodeBackend, RopeSparseMLAAttConfig(**MLA_DECODE, topk=64))
 
 
+def nvfp4_nope_mla():
+    from lightllm.common.attention.backend.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.nvfp4_decode import NopeNVFP4SparseMLADecodeBackend
+
+    config = NopeSparseMLAAttConfig(16, 512, 0.0625, torch.bfloat16, "nvfp4", 64, 4)
+    return ready(NopeNVFP4SparseMLADecodeBackend, config)
+
+
 def recurrent(replay):
     def factory():
         from lightllm.common.attention.backend.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
@@ -200,6 +208,7 @@ def recurrent(replay):
 # Hints select kernel configs or bound nothing a replay reads: kernels read actual lengths on the GPU.
 # FlashInfer page-index buffers are valid only up to their indptr's last entry.
 CASES = {
+    "nvfp4_nope_mla": (nvfp4_nope_mla, ["one_row", "fixed_rows", "dynamic_rows"], no_extra, set()),
     "triton_gqa": (
         triton_gqa,
         ["one_row", "fixed_rows", "dynamic_rows"],

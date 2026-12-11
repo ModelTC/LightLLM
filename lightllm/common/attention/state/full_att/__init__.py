@@ -54,6 +54,7 @@ __all__ += [
     "CompressedAttentionLayerView",
 ]
 
+from .packed_mla.nvfp4_packed_mla_state import NVFP4PackedMLAConfig, NVFP4PackedMLAState
 from .packed_mla.fp8_e8m0_packed_mla_state import FP8E8M0PackedMLAConfig, FP8E8M0PackedMLAState
 
-__all__ += ["FP8E8M0PackedMLAConfig", "FP8E8M0PackedMLAState"]
+__all__ += ["NVFP4PackedMLAConfig", "NVFP4PackedMLAState", "FP8E8M0PackedMLAConfig", "FP8E8M0PackedMLAState"]

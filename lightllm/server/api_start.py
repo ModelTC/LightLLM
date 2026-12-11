@@ -785,6 +785,8 @@ def _validate_and_normalize_ssm_config(args: StartArgs):
     from lightllm.utils.config_utils import get_model_type
 
     model_type = get_model_type(args.model_dir)
+    if args.llm_kv_type == "nvfp4kv" and model_type not in ("glm5_next", "glm5_next_text"):
+        raise ValueError("nvfp4kv requires a GLM-5.3 Flash model")
     is_gdn_or_kda = model_type in (
         "glm5_next",
         "glm5_next_text",

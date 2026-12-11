@@ -12,6 +12,7 @@ import torch
 from lightllm.common.attention.state.full_att import (
     FP8E8M0PackedMLAConfig,
     FP8E8M0PackedMLAState,
+    NVFP4PackedMLAState,
     PackedMLALogicalConfig,
     FullAttentionState,
     PackedMLAFullAttentionState,
@@ -24,12 +25,15 @@ if TYPE_CHECKING:
     from easydict import EasyDict
 
 
-def make_state(device: str = "meta", capacity: int = 16, tp_rank: int = 0) -> FP8E8M0PackedMLAState:
+def make_state(
+    device: str = "meta", capacity: int = 16, tp_rank: int = 0, fp4: bool = False
+) -> FP8E8M0PackedMLAState | NVFP4PackedMLAState:
     state = create_packed_mla_state(
         config=PackedMLALogicalConfig(
             logical_layer_groups=((0, 4), (8,)),
             latent_dim=512,
-            format="packed_group64_e8m0",
+            format="packed_nvfp4" if fp4 else "packed_group64_e8m0",
+            rope_dim=0,
             tp_rank=tp_rank,
             tp_world_size=2,
         ),
@@ -44,10 +48,12 @@ def test_factory_selects_independent_encoding_and_meta_geometry(pd_args: EasyDic
     pd_args.cpu_cache_token_page_size = 4
     state = make_state()
     assert type(state) is FP8E8M0PackedMLAState
-    assert FP8E8M0PackedMLAState.__bases__ == (FullAttentionState,)
+    assert isinstance(state, FullAttentionState)
+    assert not issubclass(NVFP4PackedMLAState, FP8E8M0PackedMLAState)
+    assert not issubclass(FP8E8M0PackedMLAState, NVFP4PackedMLAState)
     assert not isinstance(state, PackedMLAFullAttentionState)
     assert isinstance(state.config, FP8E8M0PackedMLAConfig)
-    assert type(state.config).__bases__ == (object,)
+    assert state.config.KV_BYTES == 584
     assert not hasattr(state.config, "head_dim")
     assert state.get_state_type() == "mla_packed_fp8_group64_e8m0"
     assert state.storage.shape == (2, 20, 1, 720) and state.storage.is_meta
@@ -80,8 +86,9 @@ def test_factory_selects_independent_encoding_and_meta_geometry(pd_args: EasyDic
 
 
 @pytest.mark.parametrize("draft", [False, True])
-@pytest.mark.parametrize("kv_type", ["None", "fp8kv_dsa"])
-def test_glm_main_and_draft_explicitly_select_encoding(draft: bool, kv_type: str) -> None:
+@pytest.mark.parametrize("kv_type", ["None", "fp8kv_dsa", "nvfp4kv"])
+@pytest.mark.parametrize("page_size", [1, 4])
+def test_glm_main_and_draft_explicitly_select_encoding(draft: bool, kv_type: str, page_size: int) -> None:
     from lightllm.models.glm5_next.model import Glm5NextTpPartModel
     from lightllm.models.glm5_next_mtp.model import Glm5NextMTPModel
 
@@ -96,7 +103,7 @@ def test_glm_main_and_draft_explicitly_select_encoding(draft: bool, kv_type: str
         linear_attn_config=dict(num_heads=4, head_dim=128, short_conv_kernel_size=4),
     )
     args = SimpleNamespace(
-        tp=2, dp=1, llm_kv_type=kv_type, page_size=4, data_type="bfloat16", linear_att_ssm_data_type="float32"
+        tp=2, dp=1, llm_kv_type=kv_type, page_size=page_size, data_type="bfloat16", linear_att_ssm_data_type="float32"
     )
     model_class = Glm5NextMTPModel if draft else Glm5NextTpPartModel
     logical_ids = (14,) if draft else (10, 11, 12, 13)
@@ -107,7 +114,11 @@ def test_glm_main_and_draft_explicitly_select_encoding(draft: bool, kv_type: str
         tp_rank=1,
         tp_world_size=2,
     )
-    assert type(state) is (FP8E8M0PackedMLAState if kv_type == "fp8kv_dsa" else PackedMLAFullAttentionState)
+    assert type(state) is {
+        "None": PackedMLAFullAttentionState,
+        "fp8kv_dsa": FP8E8M0PackedMLAState,
+        "nvfp4kv": NVFP4PackedMLAState,
+    }[kv_type]
     assert state.config.logical_layer_groups == ((logical_ids[-1],),)
     assert state.storage is None
 
@@ -134,15 +145,17 @@ def test_fixed_quantizer_preserves_indexer_and_other_rows() -> None:
 @pytest.mark.parametrize("transfer", ["cpu", "pd"])
 @pytest.mark.parametrize("tp_rank", [0, 1])
 @pytest.mark.parametrize("reorder_axes", [False, True])
+@pytest.mark.parametrize("fp4", [False, True])
 def test_full_payload_roundtrip_skips_padding(
+    fp4: bool,
     transfer: str,
     tp_rank: int,
     reorder_axes: bool,
     pd_args: EasyDict,
 ) -> None:
     pd_args.cpu_cache_token_page_size, pd_args.pd_kv_page_size = 4, 16
-    source = make_state(device="cuda")
-    target = make_state(device="cuda", tp_rank=tp_rank)
+    source = make_state(device="cuda", fp4=fp4)
+    target = make_state(device="cuda", tp_rank=tp_rank, fp4=fp4)
     source.storage.random_(0, 256)
     target.storage.fill_(173)
     regions = source.get_cpu_transfer_regions() if transfer == "cpu" else source.get_pd_transfer_regions()
@@ -187,17 +200,21 @@ def test_full_payload_roundtrip_skips_padding(
             source.write_to_pd_page(token_indices=src_ids, pd_page_buffers=page_view, pd_page_index=3, layout=layout)
             target.read_from_pd_page(pd_page_buffers=page_view, token_indices=dst_ids, pd_page_index=3, layout=layout)
     stream.synchronize()
-    torch.testing.assert_close(target.storage[:, dst_ids, :, :716], source.storage[:, src_ids, :, :716], rtol=0, atol=0)
-    assert target.storage[..., 716:].eq(173).all()
+    payload = 420 if fp4 else 716
+    torch.testing.assert_close(
+        target.storage[:, dst_ids, :, :payload], source.storage[:, src_ids, :, :payload], rtol=0, atol=0
+    )
+    assert target.storage[..., payload:].eq(173).all()
     assert target.storage[:, 16:].eq(173).all()
     assert pages[:, :16].eq(99).all() and pages[:, -16:].eq(99).all()
     assert pages[1].eq(99).all() and pages[2].eq(99).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_cpu_ready_pages_remain_unchanged(pd_args: EasyDict) -> None:
+@pytest.mark.parametrize("fp4", [False, True])
+def test_cpu_ready_pages_remain_unchanged(pd_args: EasyDict, fp4) -> None:
     pd_args.cpu_cache_token_page_size = 4
-    source = make_state(device="cuda")
+    source = make_state(device="cuda", fp4=fp4)
     source.storage.fill_(7)
     regions = source.get_cpu_transfer_regions()
     layout = StateTransferLayout(
@@ -214,15 +231,16 @@ def test_cpu_ready_pages_remain_unchanged(pd_args: EasyDict) -> None:
     torch.cuda.synchronize()
     assert pages[0].eq(99).all()
     assert pages[2].eq(7).all()
-    partial_page = pages[1].view(2, 4, 1, 716)
+    partial_page = pages[1].view(2, 4, 1, source.config.payload_bytes)
     assert partial_page[:, 0].eq(7).all()
     assert partial_page[:, 1:].eq(99).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_local_and_dp_copy_include_entire_physical_row() -> None:
-    source = make_state(device="cuda")
-    target = make_state(device="cuda", capacity=32)
+@pytest.mark.parametrize("fp4", [False, True])
+def test_local_and_dp_copy_include_entire_physical_row(fp4) -> None:
+    source = make_state(device="cuda", fp4=fp4)
+    target = make_state(device="cuda", capacity=32, fp4=fp4)
     source.storage.random_(0, 256)
     target.storage.fill_(173)
     src_ids = torch.tensor([0, 3, 11], dtype=torch.int32, device="cuda")

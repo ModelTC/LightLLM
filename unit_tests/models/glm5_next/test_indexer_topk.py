@@ -159,3 +159,10 @@ def test_paged_decode_matches_nonpaged_with_graph_and_mtp(indexer, monkeypatch, 
         assert (actual[-mtp_size:] == -1).all()
         # Exercise request-slot reuse and speculative rollback on the same graph.
         req_idx.copy_(req_idx.roll(mtp_size))
+
+
+@pytest.mark.parametrize("topk,pool", [(0, 4), (5, 4), (2046, 4), (2048, 8)])
+def test_invalid_indexer_layout_is_rejected_before_launch(topk, pool):
+    config = dict(index_topk=topk, index_kpool=pool, index_n_heads=32, index_head_dim=128, rms_norm_eps=1e-5)
+    with pytest.raises(ValueError, match="index_topk"):
+        Glm5NextNsaInfer(0, config, 1)

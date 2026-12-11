@@ -315,6 +315,7 @@ class _PrefillCase:
     [
         ("None", ("NopeFlashMLASparsePrefillBackend", "NopeFA3SparseMLADecodeBackend")),
         ("fp8kv_dsa", ("NopeFA3SparseMLAPrefillBackend", "NopeFP8SparseMLADecodeBackend")),
+        ("nvfp4kv", ("NopeFA3SparseMLAPrefillBackend", "NopeNVFP4SparseMLADecodeBackend")),
     ],
 )
 def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_type, expected):
@@ -373,7 +374,9 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     attention.finish_backend_registration()
     role = model.att_state_role
     decode = attention.get_backend(role, "decode", 0, microbatch_index=0)
-    assert decode.att_config.kv_cache_format == ("fp8_group64_e8m0" if kv_type == "fp8kv_dsa" else "bf16")
+    assert decode.att_config.kv_cache_format == {"fp8kv_dsa": "fp8_group64_e8m0", "nvfp4kv": "nvfp4"}.get(
+        kv_type, "bf16"
+    )
     for phase, name in zip(("prefill", "decode"), expected):
         (configs,) = attention.group_backends[role][phase].values()
         (group,) = configs.values()
@@ -1271,7 +1274,7 @@ def test_fp8_state_preserves_kv_and_indexer_across_cpu_and_pd(monkeypatch):
     )
     monkeypatch.setattr("lightllm.common.attention.state.pd_operator.get_env_start_args", lambda: args)
     monkeypatch.setattr(
-        "lightllm.common.attention.state.full_att.packed_mla.fp8_e8m0_packed_mla_state.get_env_start_args",
+        "lightllm.common.attention.state.full_att.packed_mla.quantized_packed_mla_state.get_env_start_args",
         lambda: args,
     )
     config = PackedMLALogicalConfig(

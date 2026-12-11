@@ -12,9 +12,11 @@ from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.common.attention.backend.backends.kda import KDAAttInputs, NativeKDAAttConfig, ReplayKDAAttConfig
 from lightllm.common.attention.backend.backends.sparse_mla.nope import (
     NopeSparseMLADecodeAttInputs,
+    NopeProjectedPrefillAttInputs,
     NopeSparseMLAAttConfig,
     NopeSparseMLAPrefillAttInputs,
 )
+from lightllm.common.attention.backend.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
     silu_and_mul_fwd,
@@ -28,10 +30,36 @@ from lightllm.common.basemodel.triton_kernel.mhc import (
 )
 from lightllm.common.triton_utils.autotuner import Autotuner
 from lightllm.models.glm5_next.indexer import Glm5NextNsaInfer
+from lightllm.utils.device_utils import is_hopper
 from lightllm.utils.config_utils import get_running_max_req_size_per_dp
 from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
+
+
+def _prefer_projected_kv(rows, visible, batch, heads, config, workspace_elements):
+    """Compare projection work with a lower bound on the attention work saved.
+
+    With T queries, V visible keys and latent width L, expanding K and V
+    costs (V-T)*2*D*L extra MACs per head. It saves 2*(L-D) per causal
+    pair. Even ignoring the prefix, sum(q*(q+1)/2) >= T*(T/batch+1)/2.
+    Use host metadata only: there is no device sync in the decision.
+    """
+    dim = config.get("qk_nope_head_dim")
+    if not dim or dim != config.get("v_head_dim") or dim > 256 or dim % 8:
+        return False  # The standard FA3 path requires supported Q/K/V widths.
+    # Very short sequences underfill the FA3 query tile and cannot amortize
+    # the extra per-head K/V writes. Keep the absorbed path through 32 rows
+    # per sequence, the measured crossover on Hopper.
+    if batch < 1 or rows <= 32 * batch:
+        return False
+    latent = config["kv_lora_rank"]
+    extra = (visible - rows) * 2 * dim * latent
+    saved = rows * (rows + batch) * (latent - dim)
+    # The front of the workspace holds the unpacked prefix and current KV.
+    staged = visible * latent if visible > rows else 0
+    required = staged + 2 * visible * heads * dim
+    return rows > 0 and saved > extra * batch and required <= workspace_elements
 
 
 class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
@@ -102,7 +130,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             kv_lora_rank=self.kv_lora_rank,
             softmax_scale=self.softmax_scale,
             dtype=model.data_type,
-            kv_cache_format="fp8_group64_e8m0" if model.args.llm_kv_type == "fp8kv_dsa" else "bf16",
+            kv_cache_format={"fp8kv_dsa": "fp8_group64_e8m0", "nvfp4kv": "nvfp4"}.get(model.args.llm_kv_type, "bf16"),
             topk=self.network_config_["index_topk"],
             kpool=self.network_config_["index_kpool"],
         )
@@ -358,6 +386,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             q_nope=q_nope,
             kv_cache=kv_state.get_layer_view(logical_layer_id=self.layer_num_).kv,
             topk_cache_indices=topk_cache_indices,
+            compact_prefix=True,
         )
         return backend.forward(
             infer_state,
@@ -568,17 +597,17 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         return self._forward_mhc(input_embeddings, infer_state, layer_weight, prefill=False)
 
     def get_fp8_sparse_prefill_workspace(self, microbatch_index: int) -> dict[str, torch.Tensor] | None:
-        """这一路 microbatch 的 FP8 prefill gather buffer。bf16 没有这块 buffer。"""
+        """本 microbatch 的量化 prefill 工作区。兼容原有 FP8 接口。"""
         if not hasattr(Glm5NextTransformerLayerInfer, "fp8_sparse_prefill_workspaces"):
             return None
         return Glm5NextTransformerLayerInfer.fp8_sparse_prefill_workspaces[microbatch_index]
 
     def _ensure_fp8_sparse_prefill_workspaces(self) -> None:
-        """FP8 sparse prefill gathers keys into one buffer shared by every sparse layer."""
+        """FP8 and NVFP4 prefill share the same BF16 scratch across sparse layers."""
         if hasattr(Glm5NextTransformerLayerInfer, "fp8_sparse_prefill_workspaces"):
             return
         args = get_env_start_args()
-        if args.llm_kv_type != "fp8kv_dsa" or not args.batch_max_tokens:
+        if args.llm_kv_type not in ("fp8kv_dsa", "nvfp4kv") or not args.batch_max_tokens:
             return
         q_token_capacity = args.batch_max_tokens
         # 每个 microbatch 的 BF16 gather buffer 最多 2 GiB（2097152 × 512 × 2 字节）。
@@ -588,6 +617,9 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         if args.run_mode == "decode":
             kv_token_capacity = min(kv_token_capacity, q_token_capacity)
         topk_size = triton.cdiv(int(self.network_config_["index_topk"]) + 3, 128) * 128
+        if args.llm_kv_type == "nvfp4kv":
+            # A single selected row must fit even on a decode-only worker.
+            kv_token_capacity = max(kv_token_capacity, topk_size)
         device = get_current_device_id()
         cu_seqlens_q = torch.arange(q_token_capacity + 1, dtype=torch.int32, device=device)
         Glm5NextTransformerLayerInfer.fp8_sparse_prefill_workspaces = [

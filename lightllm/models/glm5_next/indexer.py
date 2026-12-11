@@ -21,6 +21,8 @@ class Glm5NextNsaInfer:
         self.index_head_dim = network_config["index_head_dim"]
         self.rms_norm_eps = network_config["rms_norm_eps"]
         self.index_kpool = network_config["index_kpool"]
+        if self.index_kpool != 4 or self.index_topk <= 0 or self.index_topk % self.index_kpool:
+            raise ValueError("GLM K-pool indexing requires index_kpool=4 and a positive multiple of 4 for index_topk")
 
     def select_topk_indices(self, logits, q_pool_seq_len, topk_pool_indices):
         """Select row-relative indices, with valid entries before -1 padding."""

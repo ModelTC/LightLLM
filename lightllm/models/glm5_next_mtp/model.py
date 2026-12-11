@@ -118,9 +118,11 @@ class Glm5NextMTPModel(TpPartBaseModel):
                 latent_dim=config["kv_lora_rank"],
                 tp_rank=tp_rank,
                 tp_world_size=tp_world_size,
-                format="packed_group64_e8m0"
-                if args.llm_kv_type == "fp8kv_dsa"
-                else ("packed_fp16" if get_torch_dtype(args.data_type) == torch.float16 else "packed_bf16"),
+                format={"fp8kv_dsa": "packed_group64_e8m0", "nvfp4kv": "packed_nvfp4"}.get(
+                    args.llm_kv_type,
+                    "packed_fp16" if get_torch_dtype(args.data_type) == torch.float16 else "packed_bf16",
+                ),
+                rope_dim=0,
             ),
             page_size=args.page_size,
             device="meta",
