@@ -57,7 +57,7 @@ class NopeFP8SparseMLADecodeBackend(
     def create_att_metadata(self, infer_state: InferStateInfo) -> NopeFP8SparseMLADecodeMetadata:
         """CUDA graph 步按 batch 大小保留捕获的 scheduler metadata。"""
         import flash_mla
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         if infer_state.graph_mode is not GraphMode.EAGER:
             key = infer_state.batch_size
@@ -90,7 +90,7 @@ class NopeFP8SparseMLADecodeBackend(
 
         from lightllm.common.attention_backend.kernels.sparse_mla import fp8_group64_decode
         from lightllm.common.attention_backend.kernels.sparse_mla.pad_query_heads import pad_query_heads
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         is_cuda_graph_capture = infer_state.graph_mode is GraphMode.CAPTURE
         if fp8_group64_decode.can_use_fp8_sparse_direct_decode(
@@ -148,7 +148,7 @@ class NopeFP8SparseMLADecodeBackend(
 
         import flash_mla
         from types import SimpleNamespace
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         heads, rank = att_config.num_heads, att_config.kv_lora_rank
         backend = cls(role=role, att_config=att_config, build_info=build_info, microbatch_index=0)

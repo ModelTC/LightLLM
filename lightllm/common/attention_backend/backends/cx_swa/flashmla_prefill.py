@@ -36,7 +36,7 @@ class FlashMLACxSWAPrefillBackend(
     def create_att_metadata(self, infer_state: InferStateInfo) -> FlashMLACxSWAPrefillMetadata:
         """准备 scheduler 对象。GPU 上的 plan 在第一次 kernel 调用时跑。"""
         import flash_mla
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         will_capture = infer_state.graph_mode is GraphMode.CAPTURE
         return FlashMLACxSWAPrefillMetadata(

@@ -43,7 +43,7 @@ def build_dsv32_indexer_tensors(
         slot = flat.view(dtype=torch.int32)
         # 图捕获发生在 metadata 之后，捕获时会把 total_token_num 改成 graph 容量。
         # 图里记下的是这块 view 的长度，所以 capture/replay 按 batch * graph KV 上限切，eager 才用当步 token 数。
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         if infer_state.graph_mode is GraphMode.EAGER:
             visible = infer_state.total_token_num

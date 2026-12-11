@@ -58,7 +58,7 @@ class TritonQuantGQADecodeBackend(
 
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonQuantGQADecodeMetadata:
         """CUDA graph 步用图的容量给长度封顶。"""
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         b_shared_seq_len = b_mark_shared_group = None
         if self.diverse:

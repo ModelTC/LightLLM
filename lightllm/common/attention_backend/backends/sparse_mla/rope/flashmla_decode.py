@@ -68,7 +68,7 @@ class RopeFP8SparseMLADecodeBackend(
     def create_att_metadata(self, infer_state: InferStateInfo) -> RopeFP8SparseMLADecodeMetadata:
         """CUDA graph 步按 batch 大小保留捕获的 scheduler metadata。"""
         import flash_mla
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         if infer_state.graph_mode is not GraphMode.EAGER:
             key = infer_state.batch_size
@@ -154,7 +154,7 @@ class RopeFP8SparseMLADecodeBackend(
         """用这份 AttConfig 跑一行 query 的 FlashMLA 稀疏 decode。"""
         import flash_mla
         from types import SimpleNamespace
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         heads, rank, rope = (
             att_config.num_heads,

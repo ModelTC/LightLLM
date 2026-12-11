@@ -62,7 +62,7 @@ class TritonGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, TritonGQADecod
     # --- 功能函数 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> TritonGQADecodeMetadata:
         """kernel 直接读请求张量。CUDA graph 步用图的容量给长度封顶。"""
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         if infer_state.graph_mode is not GraphMode.EAGER:
             kv_seq_len_bound = self.graph_max_kv_seq_len

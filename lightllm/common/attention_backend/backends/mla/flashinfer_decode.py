@@ -94,7 +94,7 @@ class FlashInferMLADecodeBackend(
         CUDA graph 步按 batch 大小保留一个 wrapper。另一个 microbatch 是另一个实例。
         第一次在 host 上 plan。回放时把这一步的 indptr 拷进 wrapper 捕获的缓冲，再在 GPU 上重填 plan 表。
         """
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         # 另一个 microbatch 稍后在同一条 stream 上跑，所以复用这份 workspace。
         infer_state.attention_backend_manager.reset_scratch()

@@ -103,7 +103,7 @@ class FP8FlashInferGQADecodeBackend(
         # 另一个 microbatch 稍后在同一条 stream 上跑，所以复用这份 workspace。
         infer_state.attention_backend_manager.reset_scratch()
         workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
         import flashinfer
         from flashinfer.decode import fast_decode_plan
 

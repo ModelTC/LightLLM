@@ -9,7 +9,8 @@ from lightllm.common.attention_backend.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import write_fp8_e8m0_packed_kv
 from unit_tests.models.glm5_next.test_fp8_kv import _Fp8SparseAttention
-from lightllm.models.glm5_next.triton_kernel.kpool import expand_topk, prefill_nsa_params
+from lightllm.common.attention_backend.kernels.sparse_mla.prefill_nsa_params import prefill_nsa_params
+from lightllm.models.glm5_next.triton_kernel.kpool import expand_topk
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

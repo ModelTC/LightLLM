@@ -23,7 +23,7 @@ class PrefillQueryRows:
 def build_prefill_query_rows(infer_state: InferStateInfo) -> PrefillQueryRows:
     """按 position 把这一步的 prefill query 铺成每个 token 一行。"""
     assert infer_state.is_prefill, "PrefillQueryRows is built for a prefill step"
-    from lightllm.models.glm5_next.triton_kernel.kpool import prefill_nsa_params
+    from lightllm.common.attention_backend.kernels.sparse_mla.prefill_nsa_params import prefill_nsa_params
 
     q_kv_seq_len, q_req_idx, q_kv_start_loc = prefill_nsa_params(
         position_ids=infer_state.position_ids,

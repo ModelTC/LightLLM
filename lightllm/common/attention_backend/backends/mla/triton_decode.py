@@ -64,7 +64,7 @@ class TritonMLADecodeBackend(DecodeAttentionBackend[MLADecodeAttConfig, TritonML
             plan_mla_decode_schedule,
             update_mla_decode_schedule,
         )
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
 
         key = infer_state.batch_size
         schedule = self._graph_schedules.get(key) if infer_state.graph_mode is not GraphMode.EAGER else None

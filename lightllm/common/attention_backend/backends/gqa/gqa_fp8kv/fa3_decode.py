@@ -89,7 +89,7 @@ class FP8FA3GQADecodeBackend(DecodeAttentionBackend[FP8KVAttConfig, FP8FA3GQADec
 
     def create_att_metadata(self, infer_state: InferStateInfo) -> FP8FA3GQADecodeMetadata:
         """按请求把 decode 行分组，并填好这一步的页表。"""
-        from lightllm.common.basemodel.infer_struct import GraphMode
+        from lightllm.common.types import GraphMode
         from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
 
         infer_page_size = self.infer_page_size

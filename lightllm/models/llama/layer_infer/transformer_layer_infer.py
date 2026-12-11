@@ -3,7 +3,6 @@ import triton
 import torch.distributed as dist
 from functools import partial
 
-# basemodel 要先导入。attention.manager 会拉到 FA3，FA3 再导入 basemodel；包还没开始初始化时两边会循环。
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.infer_struct import InferStateInfo
