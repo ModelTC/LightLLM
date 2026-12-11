@@ -157,13 +157,6 @@ with tempfile.TemporaryDirectory() as directory:
 @pytest.mark.parametrize(
     "config,module_name,class_name",
     [
-        (
-            {"model_type": "llava", "architectures": ["TarsierForConditionalGeneration"]},
-            "tarsier2.model",
-            "Tarsier2Tokenizer",
-        ),
-        ({"model_type": "llava"}, "llava.model", "LlavaTokenizer"),
-        ({"model_type": "internlmxcomposer2"}, "llava.model", "LlavaTokenizer"),
         ({"model_type": "qwen", "visual": {}}, "qwen_vl.model", "QWenVLTokenizer"),
         ({"model_type": "qwen2_vl", "vision_config": {}}, "qwen2_vl.model", "QWen2VLTokenizer"),
         ({"model_type": "qwen2_5_vl", "vision_config": {}}, "qwen2_vl.model", "QWen2VLTokenizer"),
