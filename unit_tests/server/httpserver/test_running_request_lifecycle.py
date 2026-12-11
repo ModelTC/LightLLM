@@ -434,7 +434,7 @@ def test_pd_node_returns_busy_while_first_token_request_waits_in_router(mode):
             req.router_arrival_time = 1.0
             output_generator = manager._wait_to_token_package(
                 start_time=0,
-                prompt_ids=[],
+                prompt_tokens=0,
                 group_request_id=123,
                 sampling_params=sampling_params,
                 req_status=req_status,
@@ -464,7 +464,7 @@ def test_multinode_tp_slave_does_not_apply_router_wait_timeout():
             assert req_status.has_timed_out_waiting_for_inference() is True
             output_generator = manager._wait_to_token_package(
                 start_time=0,
-                prompt_ids=[],
+                prompt_tokens=0,
                 group_request_id=123,
                 sampling_params=_sampling_params(),
                 req_status=req_status,
@@ -626,7 +626,7 @@ def test_wait_to_token_package_releases_lock_while_consumer_is_suspended():
         req_status.event.set()
         output_generator = manager._wait_to_token_package(
             start_time=0,
-            prompt_ids=[1, 2, 3],
+            prompt_tokens=3,
             group_request_id=123,
             sampling_params=sampling_params,
             req_status=req_status,
@@ -663,7 +663,7 @@ def test_decode_capacity_failure_before_first_token_uses_busy_channel(mode, coun
         req_status.event.set()
         params = _sampling_params()
         params.best_of = 1
-        output = manager._wait_to_token_package(0, [1, 2, 3], 123, params, req_status, None)
+        output = manager._wait_to_token_package(0, 3, 123, params, req_status, None)
         try:
             if busy:
                 with pytest.raises(ServerBusyError, match="before the first token"):

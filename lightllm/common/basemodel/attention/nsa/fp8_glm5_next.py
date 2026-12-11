@@ -6,7 +6,7 @@ import triton
 
 from lightllm.common.basemodel.infer_struct import GraphMode
 
-from .glm5_next import Glm5NextSparsePrefillState, Glm5NextSparseDecodeState
+from .glm5_next import Glm5NextPackedPrefillState, Glm5NextSparseDecodeState
 from ..base_att import BaseAttBackend
 
 
@@ -77,26 +77,62 @@ class Fp8Glm5NextSparseAttBackend(BaseAttBackend):
 
 
 @dataclasses.dataclass
-class Fp8Glm5NextSparsePrefillState(Glm5NextSparsePrefillState):
+class Fp8Glm5NextSparsePrefillState(Glm5NextPackedPrefillState):
+    def init_state(self):
+        super().init_state()
+        if self.infer_state.max_kv_seq_len is not None:
+            self._plan_packed_prefill()
+
+    def _gather_chunk(self, packed, current, output, start, count):
+        from lightllm.models.glm5_next.triton_kernel.fp8_prefill import _gather_prefill_kv_kernel
+
+        infer = self.infer_state
+        table = infer.req_manager.req_to_token_indexs
+        batch = infer.b_req_idx.numel()
+        _gather_prefill_kv_kernel[(count // 2 + batch,)](
+            packed,
+            current,
+            output,
+            table,
+            infer.b_req_idx,
+            infer.b1_cu_kv_seq_len,
+            infer.b1_cu_q_seq_len,
+            start,
+            count,
+            packed.stride(0),
+            current.stride(0),
+            current.stride(2),
+            req_to_token_indexs_stride_b=table.stride(0),
+            req_to_token_indexs_stride_s=table.stride(1),
+            batch_size=batch,
+            BLOCK_ROWS=2,
+            num_warps=2,
+        )
+        return output[:count]
+
+    def prefill_values(self, packed, current):
+        infer = self.infer_state
+        if not infer.max_cache_len:
+            return current if current.stride(-1) == 1 else current.contiguous()
+        output = self.backend._prefill_workspaces[infer.microbatch_index]["gathered_kv"]
+        return self._gather_chunk(packed, current, output, 0, infer.total_token_num)
+
     @torch.no_grad()
     def _nsa_prefill_att(self, q, packed_kv, att_control):
         from sgl_kernel.flash_attn import flash_attn_with_kvcache
         from lightllm.models.glm5_next.triton_kernel.fp8_prefill import (
-            _gather_prefill_kv_kernel,
             _compact_topk_indices_kernel,
             _merge_att_output_kernel,
         )
 
         nsa_prefill_dict = att_control.nsa_prefill_dict
+        if self.topk_kv_starts is not None:
+            return self._packed_prefill(q, packed_kv, nsa_prefill_dict)
         infer_state = self.infer_state
         q_token_num, q_head_num, _ = q.shape
         prefill_cache_kv = nsa_prefill_dict["prefill_cache_kv"]
         topk_indices = nsa_prefill_dict["topk_indices"]
         softmax_scale = nsa_prefill_dict["softmax_scale"]
-        req_to_token_indexs = infer_state.req_manager.req_to_token_indexs
-        b_req_idx = infer_state.b_req_idx
-        b1_cu_kv_seq_len = infer_state.b1_cu_kv_seq_len
-        b1_cu_q_seq_len = infer_state.b1_cu_q_seq_len
         total_token_num = infer_state.total_token_num
         workspace = self.backend.get_prefill_workspace(infer_state, topk_indices)
         gathered_kv = workspace["gathered_kv"]
@@ -111,26 +147,9 @@ class Fp8Glm5NextSparsePrefillState(Glm5NextSparsePrefillState):
         for chunk_start in range(0, total_token_num, gather_chunk_size):
             chunk_token_num = min(gather_chunk_size, total_token_num - chunk_start)
             if has_history:
-                _gather_prefill_kv_kernel[(chunk_token_num // 2 + b_req_idx.numel(),)](
-                    packed_kv,
-                    prefill_cache_kv,
-                    gathered_kv,
-                    req_to_token_indexs,
-                    b_req_idx,
-                    b1_cu_kv_seq_len,
-                    b1_cu_q_seq_len,
-                    chunk_start,
-                    chunk_token_num,
-                    packed_kv.stride(0),
-                    prefill_cache_kv.stride(0),
-                    prefill_cache_kv.stride(2),
-                    req_to_token_indexs_stride_b=req_to_token_indexs.stride(0),
-                    req_to_token_indexs_stride_s=req_to_token_indexs.stride(1),
-                    batch_size=b_req_idx.numel(),
-                    BLOCK_ROWS=2,
-                    num_warps=2,
-                )
-                chunk_kv = gathered_kv[:chunk_token_num].view(-1, 1, 1, 512)
+                chunk_kv = self._gather_chunk(
+                    packed_kv, prefill_cache_kv, gathered_kv, chunk_start, chunk_token_num
+                ).view(-1, 1, 1, 512)
             else:
                 # Current BF16 KV already has the complete request layout.
                 chunk_kv = prefill_cache_kv[chunk_start : chunk_start + chunk_token_num].view(-1, 1, 1, 512)

@@ -1,7 +1,6 @@
 import weakref
 import dataclasses
 import json
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -163,9 +162,12 @@ def test_mla_loading_preserves_replicated_qkv_and_sharded_bmm(config, monkeypatc
     torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.parametrize("prefix", [0, 183])
-def test_nvfp4_dense_prefill_projects_per_head_kv_and_writes_cache(config, prefix):
+@pytest.mark.parametrize("prefix", [0, 31])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_dense_prefill_projects_per_head_kv_and_writes_cache(config, prefix, fp8):
     from lightllm.common.basemodel.attention.nsa.nvfp4_glm5_next import NVFP4Glm5NextSparsePrefillState
+    from lightllm.common.basemodel.attention.nsa.fp8_glm5_next import Fp8Glm5NextSparsePrefillState
+    from unit_tests.models.glm5_next.test_fp8_kv import _dequantize_kv_cache, write_fp8_e8m0_packed_kv
     from lightllm.common.basemodel.triton_kernel.kv_copy.nvfp4_mla import quantize_nvfp4_mla
     from unit_tests.common.att_resources.test_nvfp4_mla import dequantize
 
@@ -188,30 +190,60 @@ def test_nvfp4_dense_prefill_projects_per_head_kv_and_writes_cache(config, prefi
     bounds = torch.tensor([0, lengths[0], rows], device="cuda", dtype=torch.int32)
     kv_lengths = [lengths[0] + prefix, lengths[1]]
     expected_latent = latent
-    packed = ragged = None
+    packed = None
+    table = torch.zeros((2, max(kv_lengths)), dtype=torch.int32, device=q.device)
     if prefix:
         history = torch.randn(prefix, 1, latent_dim, device="cuda", dtype=q.dtype)
         slots = torch.randperm(prefix, device="cuda", dtype=torch.int32)
-        packed = torch.empty((prefix, 1, 288), dtype=torch.uint8, device="cuda")
-        quantize_nvfp4_mla(history, slots, packed)
-        ragged = torch.cat([slots, ~torch.arange(rows, dtype=torch.int32, device="cuda")])
-        expected_latent = torch.cat([dequantize(packed)[slots.long()], latent])
-    att_state = SimpleNamespace(
-        project_dense_kv=True,
-        ragged_mem_index=ragged,
-        backend=SimpleNamespace(_prefill_workspaces=[{"gathered_kv": torch.empty_like(expected_latent)}]),
-        infer_state=SimpleNamespace(microbatch_index=0),
+        table[0, :prefix] = slots
+        if fp8:
+            packed = torch.empty((prefix, 1, 720), dtype=torch.uint8, device="cuda")
+            write_fp8_e8m0_packed_kv(history, slots, packed)
+            decoded = _dequantize_kv_cache(packed)
+        else:
+            packed = torch.empty((prefix, 1, 288), dtype=torch.uint8, device="cuda")
+            quantize_nvfp4_mla(history, slots, packed)
+            decoded = dequantize(packed)
+        expected_latent = torch.cat([decoded[slots.long()], latent])
+
+    # Leave exactly enough room for the history (when present) and both projections.
+    workspace = torch.empty(
+        (rows + prefix) * (int(bool(prefix)) + heads), 1, latent_dim, device=q.device, dtype=q.dtype
     )
-    att_state.prefill_values = partial(NVFP4Glm5NextSparsePrefillState.prefill_values, att_state)
-    state = SimpleNamespace(
-        need_dp_prefill_balance=False,
-        prefill_att_state=att_state,
-        b1_cu_q_seq_len=bounds,
-        b1_cu_kv_seq_len=torch.tensor([0, kv_lengths[0], rows + prefix], device="cuda", dtype=torch.int32),
-        max_q_seq_len=max(lengths),
-        max_kv_seq_len=max(kv_lengths),
-        get_topk_indices_params={"hidden_states": q},
+    model_config = dict(
+        index_topk=2048,
+        index_kpool=4,
+        num_attention_heads=heads,
+        kv_lora_rank=latent_dim,
+        qk_nope_head_dim=dim,
+        v_head_dim=dim,
     )
+    backend = SimpleNamespace(
+        model=SimpleNamespace(config=model_config, tp_world_size_=1),
+        selected_page_table=torch.empty((1, 2176), device=q.device),
+        _prefill_workspaces=[{"gathered_kv": workspace}],
+    )
+    state = InferStateInfo()
+    state.need_dp_prefill_balance = False
+    state.b1_cu_q_seq_len = bounds
+    state.b1_cu_kv_seq_len = torch.tensor([0, kv_lengths[0], rows + prefix], device="cuda", dtype=torch.int32)
+    state.b_req_idx = torch.arange(2, device=q.device, dtype=torch.int32)
+    state.position_ids = torch.cat([torch.arange(prefix, kv_lengths[0]), torch.arange(kv_lengths[1])]).int().cuda()
+    state.max_cache_len = prefix
+    state.max_q_seq_len = max(lengths)
+    state.max_kv_seq_len = max(kv_lengths)
+    state.total_token_num = rows + prefix
+    state.req_manager = SimpleNamespace(req_to_token_indexs=table)
+    state.get_topk_indices_params = {"hidden_states": q}
+    state_cls = Fp8Glm5NextSparsePrefillState if fp8 else NVFP4Glm5NextSparsePrefillState
+    backend._prefill_workspaces[0]["gathered_kv"] = workspace[:-1]
+    fallback = state_cls(backend=backend, _infer_state_weak_ref=weakref.ref(state))
+    fallback.init_state()
+    assert not fallback.project_dense_kv
+    backend._prefill_workspaces[0]["gathered_kv"] = workspace
+    state.prefill_att_state = state_cls(backend=backend, _infer_state_weak_ref=weakref.ref(state))
+    state.prefill_att_state.init_state()
+    assert state.prefill_att_state.project_dense_kv
     layer.tp_q_head_num_, layer.v_head_dim, layer.softmax_scale = heads, dim, dim ** -0.5
     layer._get_qkv = Mock(return_value=(q, latent))
     layer._post_cache_kv = Mock()
@@ -469,7 +501,7 @@ def test_mtp_pre_layer_applies_main_norm_before_hidden_fusion(config, monkeypatc
         main_norm_weight_=norms[0],
         enorm_weight_=norms[1],
         hnorm_weight_=norms[2],
-        eh_proj_weight_=SimpleNamespace(mm=lambda x: x @ projection),
+        eh_proj_weight_=SimpleNamespace(mm=lambda input_tensor: input_tensor @ projection),
     )
     state = SimpleNamespace(mtp_draft_input_hiddens=hidden.clone())
     monkeypatch.setattr(LlamaMultimodalPreLayerInfer, method, lambda self, ids, state, weight: embeddings.clone())

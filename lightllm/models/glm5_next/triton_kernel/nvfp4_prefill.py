@@ -4,11 +4,12 @@ import torch
 import triton
 import triton.language as tl
 
-from lightllm.common.basemodel.triton_kernel.kv_copy.nvfp4 import decode_e2m1
 from .fp8_prefill import _merge_att_output_kernel
 from .kpool import _get_query_block
 
 MAX_STAGED_TOKENS = 2 * 1024 * 1024
+# One warp unpacks two 256-byte rows, i.e. one 16-byte vector per lane.
+GATHER_ROWS = 2
 
 
 def prefill_uses_selected(rows, tokens, width):
@@ -16,11 +17,11 @@ def prefill_uses_selected(rows, tokens, width):
 
 
 @triton.jit
-def _prefill_slots(Table, Requests, Bounds, QBounds, Slots, STRIDE: tl.constexpr, batch_size, BLOCK: tl.constexpr):
+def _prefill_slots(Table, Requests, Bounds, QBounds, Slots, STRIDES: tl.constexpr, batch_size, BLOCK: tl.constexpr):
     batch, start, end, block = _get_query_block(Bounds, batch_size, BLOCK)
     row = start + block * BLOCK + tl.arange(0, BLOCK)
     req = tl.load(Requests + batch).to(tl.int64)
-    slot = tl.load(Table + req * STRIDE + row - start, row < end, 0)
+    slot = tl.load(Table + req * STRIDES[0] + (row - start) * STRIDES[1], row < end, 0)
     if QBounds is not None:
         # Negative entries address the current BF16 chunk, others the FP4 cache.
         q_start = tl.load(QBounds + batch)
@@ -39,7 +40,7 @@ def prefill_slots(req_to_token_indexs, b_req_idx, b1_cu_kv_seq_len, total_tokens
         b1_cu_kv_seq_len,
         q_bounds,
         slots,
-        req_to_token_indexs.stride(0),
+        req_to_token_indexs.stride(),
         b_req_idx.numel(),
         256,
     )
@@ -114,6 +115,56 @@ def current_chunk_indices(relative, starts, tokens):
     return indices
 
 
+@triton.jit
+def _decode_e2m1_pair(packed):
+    # Each nibble indexes the same eight BF16 magnitudes:
+    # 0000, 3f00, 3f80, 3fc0, 4000, 4040, 4080, 40c0.
+    # PRMT selects the low and high bytes separately. Interleave them in
+    # little-endian order, then restore both signs (including negative zero).
+    magnitude = tl.inline_asm_elementwise(
+        """{
+            .reg .b32 lo, hi;
+            prmt.b32 lo, 0xc0800000, 0xc0804000, $1;
+            prmt.b32 hi, 0x3f3f3f00, 0x40404040, $1;
+            prmt.b32 $0, lo, hi, 0x5140;
+        }""",
+        constraints="=r,r",
+        args=[packed & 0x77],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    return magnitude | ((packed & 0x08) << 12) | ((packed & 0x80) << 24)
+
+
+@triton.jit
+def _load_latent_pairs(Packed, Current, slot, current, valid, pair, KS: tl.constexpr, CS: tl.constexpr):
+    # One byte contains two E2M1 codes with a shared scale. BF16x2 keeps
+    # them paired from the cache read to the aligned staging write.
+    cached = valid & (current < 0)
+    base = Packed + slot[:, None] * KS
+    packed = tl.load(base + pair[None, :], cached[:, None], 0).to(tl.uint32)
+    scale = tl.load(base + 256 + pair[None, :] // 8, cached[:, None], 0).to(tl.float8e4nv, bitcast=True)
+    scale_bits = scale.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
+    # E2M1 x E4M3 has at most six significant bits and fits BF16 exactly.
+    # Decode/store two elements per lane without expanding them to FP32.
+    value = tl.inline_asm_elementwise(
+        "mul.rn.bf16x2 $0, $1, $2;",
+        constraints="=r,r,r",
+        args=[_decode_e2m1_pair(packed), scale_bits | (scale_bits << 16)],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    if Current is not None:
+        raw_base = Current + current[:, None] * CS[0] + 2 * pair[None, :] * CS[2]
+        raw_mask = valid[:, None] & (current >= 0)[:, None]
+        raw_low = tl.load(raw_base, raw_mask, 0).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
+        raw_high = tl.load(raw_base + CS[2], raw_mask, 0).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
+        value = tl.where((current >= 0)[:, None], raw_low | (raw_high << 16), value)
+    return value
+
+
 @triton.jit(do_not_specialize=["TOKENS"])
 def _gather(
     Packed,
@@ -129,31 +180,21 @@ def _gather(
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    dim = tl.arange(0, 512)
+    pair = tl.arange(0, 256)
     slot = tl.load(Slots + row * SS, row < TOKENS, 0).to(tl.int64)
     if HAS_CURRENT and RowTable is None:
         current = ~slot
     else:
         current = tl.load(RowTable + slot, row < TOKENS, -1).to(tl.int64) if HAS_CURRENT else -1
-    cached = (row < TOKENS) & (current < 0)
-    base = Packed + slot[:, None] * KS
-    packed = tl.load(base + dim[None, :] // 2, cached[:, None], 0)
-    scales = tl.load(base + 256 + dim[None, :] // 16, cached[:, None], 0).to(tl.float8e4nv, bitcast=True)
-    value = decode_e2m1(packed, dim[None, :]).to(tl.float32) * scales.to(tl.float32)
-    if HAS_CURRENT:
-        raw = tl.load(
-            Current + current[:, None] * CS[0] + dim[None, :] * CS[2],
-            (row < TOKENS)[:, None] & (current >= 0)[:, None],
-            0,
-        )
-        value = tl.where((current >= 0)[:, None], raw, value)
-    tl.store(Out + row[:, None] * 512 + dim[None, :], value, (row < TOKENS)[:, None])
+    value = _load_latent_pairs(Packed, Current, slot, current, row < TOKENS, pair, KS, CS)
+    words = Out.to(tl.pointer_type(tl.uint32))
+    tl.store(words + row[:, None] * 256 + pair[None, :], value, (row < TOKENS)[:, None])
 
 
 def gather_prefill_kv(packed, slots, current, workspace):
     tokens = slots.numel()
     staged = workspace[:tokens]
-    _gather[(triton.cdiv(tokens, 4),)](
+    _gather[(triton.cdiv(tokens, GATHER_ROWS),)](
         packed,
         slots,
         None,
@@ -164,8 +205,8 @@ def gather_prefill_kv(packed, slots, current, workspace):
         slots.stride(0),
         current.stride(),
         True,
-        4,
-        num_warps=4,
+        GATHER_ROWS,
+        num_warps=1,
     )
     return staged
 
@@ -218,7 +259,7 @@ def nvfp4_sparse_prefill(
     output = lse = None
     for begin in range(0, ragged.numel(), chunk_size):
         count = min(chunk_size, ragged.numel() - begin)
-        _gather[(triton.cdiv(count, 4),)](
+        _gather[(triton.cdiv(count, GATHER_ROWS),)](
             packed_kv,
             ragged[begin : begin + count],
             row_table,
@@ -229,8 +270,8 @@ def nvfp4_sparse_prefill(
             ragged.stride(0),
             current_kv.stride(),
             True,
-            4,
-            num_warps=4,
+            GATHER_ROWS,
+            num_warps=1,
         )
         single_chunk = ragged.numel() <= chunk_size
         _compact_topk_indices_kernel[(rows,)](

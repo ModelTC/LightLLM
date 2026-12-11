@@ -17,9 +17,13 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 
 @pytest.mark.parametrize("cached", [False, True])
-@pytest.mark.parametrize("rows", [5, 17])
+@pytest.mark.parametrize("rows", [5, 13, 15, 17])
+@pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("heads,topk", [(64, 2048), (64, 8), (16, 2048), (16, 8)])
-def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, rows, heads, topk):
+def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, rows, heads, topk, fp8):
+    from lightllm.common.basemodel.attention.nsa.fp8_glm5_next import Fp8Glm5NextSparseAttBackend
+    from unit_tests.models.glm5_next.test_fp8_kv import _dequantize_kv_cache, write_fp8_e8m0_packed_kv
+
     torch.manual_seed(53)
     q_counts = [rows // 2, rows - rows // 2]
     prefixes = [0, 7 if cached else 0]
@@ -27,9 +31,13 @@ def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, 
     total = sum(kv_counts)
     q = torch.randn(rows, heads, 512, device="cuda", dtype=torch.bfloat16)
     raw = torch.randn(total, 1, 512, device="cuda", dtype=q.dtype)
-    packed = torch.zeros(64, 1, 432, device="cuda", dtype=torch.uint8)
+    packed = torch.zeros(64, 1, 720 if fp8 else 432, device="cuda", dtype=torch.uint8)
     mem = torch.randperm(64, device="cuda", dtype=torch.int32)[:total]
-    quantize_nvfp4_mla(raw, mem, packed[..., :288])
+    if fp8:
+        write_fp8_e8m0_packed_kv(raw, mem, packed)
+    else:
+        quantize_nvfp4_mla(raw, mem, packed[..., :288])
+    packed_view = packed[..., : 584 if fp8 else 288]
     table = torch.zeros(5, 64, device="cuda", dtype=torch.int32)
     table[3, : kv_counts[0]] = mem[: kv_counts[0]]
     table[1, : kv_counts[1]] = mem[kv_counts[0] :]
@@ -56,7 +64,7 @@ def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, 
         "Model",
         (),
         {
-            "config": {"index_topk": topk, "num_attention_heads": 64},
+            "config": {"index_topk": topk, "index_kpool": 4, "num_attention_heads": 64},
             "tp_world_size_": 64 // heads,
             "args": SimpleNamespace(enable_prefill_microbatch_overlap=False, run_mode="normal"),
             "batch_max_tokens": rows,
@@ -65,7 +73,7 @@ def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, 
             "att_state_role": "main",
         },
     )()
-    backend = NVFP4Glm5NextSparseAttBackend(model)
+    backend = (Fp8Glm5NextSparseAttBackend if fp8 else NVFP4Glm5NextSparseAttBackend)(model)
     backend_state = backend.create_att_prefill_state(state)
     backend_state.init_state()
     dense = max(kv_counts) <= topk
@@ -114,19 +122,25 @@ def test_fresh_and_cached_prefill_use_physical_indices_and_current_bf16(cached, 
             kv_lora_rank=512,
         ),
     )
-    out = backend_state.prefill_att(q, packed[..., :288], None, control)
-    values = dequantize(packed)
+    out = backend_state.prefill_att(q, packed_view, None, control)
+    values = _dequantize_kv_cache(packed) if fp8 else dequantize(packed)
     values[state.mem_index.long()] = current
     expected = reference(q, values, physical, 0.0625)
     torch.testing.assert_close(out, expected, atol=0.016, rtol=0.02)
-    if cached:
+    # A later layer reuses the same state and scratch but supplies different current KV.
+    current.add_(0.375)
+    values[state.mem_index.long()] = current
+    expected = reference(q, values, physical, 0.0625)
+    out = backend_state.prefill_att(q, packed_view, None, control)
+    torch.testing.assert_close(out, expected, atol=0.016, rtol=0.02)
+    if cached and not fp8:
         backend_state.current_row_table = None
         torch.cuda.synchronize()
         # Match the layer template's shape-only graph, which is never replayed.
         with torch.cuda.graph(torch.cuda.CUDAGraph()):
             backend_state.prefill_att(q, packed[..., :288], None, control)
         assert backend_state.current_row_table is None
-        out = backend_state.prefill_att(q, packed[..., :288], None, control)
+        out = backend_state.prefill_att(q, packed_view, None, control)
         torch.testing.assert_close(out, expected, atol=0.016, rtol=0.02)
 
 

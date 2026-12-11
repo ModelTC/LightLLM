@@ -491,15 +491,26 @@ def _expand_topk(
         tl.store(topk_mem_indices + row * WIDTH + lane, mem, lane < WIDTH)
     else:
         token += tl.load(kv_starts + row)
-    tl.store(topk_indices + row * WIDTH + lane, tl.where(valid, token, -1), lane < WIDTH)
+    if topk_indices is not None:
+        tl.store(topk_indices + row * WIDTH + lane, tl.where(valid, token, -1), lane < WIDTH)
 
 
 def expand_topk(
-    topk_pool_indices, q_kv_seq_len, q_req_idx, req_to_token_indexs, index_topk, dense=False, kv_starts=None
+    topk_pool_indices,
+    q_kv_seq_len,
+    q_req_idx,
+    req_to_token_indexs,
+    index_topk,
+    dense=False,
+    kv_starts=None,
+    return_logical=True,
 ):
+    """Materialize only the index spaces consumed by the attention backend."""
+    assert kv_starts is None or return_logical, "packed KV requires logical indices"
     width = triton.cdiv(index_topk + 3, 128) * 128
-    topk_indices = torch.empty((q_kv_seq_len.numel(), width), dtype=torch.int32, device=q_kv_seq_len.device)
-    topk_mem_indices = torch.empty_like(topk_indices) if kv_starts is None else None
+    shape = (q_kv_seq_len.numel(), width)
+    topk_indices = q_kv_seq_len.new_empty(shape, dtype=torch.int32) if return_logical else None
+    topk_mem_indices = q_kv_seq_len.new_empty(shape, dtype=torch.int32) if kv_starts is None else None
     _expand_topk[(q_kv_seq_len.numel(),)](
         topk_pool_indices,
         q_kv_seq_len,

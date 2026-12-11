@@ -267,16 +267,16 @@ def chunked_expanded_moe_forward(
         dtype=hidden_dtype,
         device=recv_x[0].device,
     )
-    # Hopper GLM prefill fuses clamp SwiGLU with the configured FP8 scale format.
-    # 只匹配 GLM expert（hidden 4096、intermediate 2048、block 128）和它的 clamp SwiGLU
-    # （alpha=1、limit=10、不做 up+1）。warmup 以及其他模型继续走原来的两步。
+    # Fuse the clamped SwiGLU only when each scale covers a whole FP8 block.
+    # Warmup must issue the same autotune collectives on empty and active ranks.
     fuse_activation = (
         not is_autotune_warmup
         and hidden_dtype == torch.bfloat16
         and w2.dtype == torch.float8_e4m3fn
-        and (hidden_size, intermediate_size, block_size_k) == (4096, 2048, 128)
-        and alpha == 1.0
-        and limit == 10.0
+        and block_size_k == 128
+        and intermediate_size % block_size_k == 0
+        and alpha is not None
+        and limit is not None
         and not clamp_up_add_one
         and is_hopper()
     )
@@ -298,8 +298,7 @@ def chunked_expanded_moe_forward(
                 gemm_out_a,
                 m_indices[chunk_start:chunk_end],
             )
-            # GLM 这条融合路径只在 896～32768 行更快；更短的尾 chunk 仍先激活再量化。
-            if fuse_activation and 896 <= chunk_rows <= 32768:
+            if fuse_activation:
                 qsilu_out, qsilu_out_scale = silu_and_mul_quant_fp8(
                     input=gemm_out_a,
                     group_size=block_size_k,

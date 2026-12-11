@@ -16,7 +16,7 @@ def test_prefill_slots_maps_request_boundaries_and_replays_changed_pages(lengths
 
     torch.manual_seed(53)
     requests = torch.randperm(len(lengths), device="cuda", dtype=torch.int32)
-    table = torch.randint(0, 4096, (len(lengths), max(lengths)), device="cuda", dtype=torch.int32)
+    table = torch.randint(0, 4096, (len(lengths), 2 * max(lengths)), device="cuda", dtype=torch.int32)[:, ::2]
     bounds = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
     total = sum(lengths)
     prefill_slots(table, requests, bounds, total)
@@ -29,18 +29,22 @@ def test_prefill_slots_maps_request_boundaries_and_replays_changed_pages(lengths
     assert torch.equal(actual, expected)
 
 
-def test_paired_decode_all_fp4_codes_and_positive_fp8_scales():
+@pytest.mark.parametrize("row_bytes", [288, 432])
+def test_paired_decode_all_fp4_codes_and_positive_fp8_scales(row_bytes):
+    from lightllm.models.glm5_next.triton_kernel.nvfp4_prefill import GATHER_ROWS
     from lightllm.models.glm5_next.triton_kernel.nvfp4_selected import _gather_selected
 
     # All 256 packed bytes cover every pair of FP4 codes. Positive finite
     # E4M3 encodings are 0..126, including zero and subnormal scales.
-    packed = torch.empty((127, 1, 288), dtype=torch.uint8, device="cuda")
+    packed = torch.empty((127, 1, row_bytes), dtype=torch.uint8, device="cuda")[..., :288]
     packed[..., :256] = torch.arange(256, device="cuda").to(torch.uint8)
     packed[..., 256:] = torch.arange(127, device="cuda").to(torch.uint8).view(-1, 1, 1)
     indices = torch.arange(128, dtype=torch.int32, device="cuda").view(1, -1)
     lengths = torch.tensor([127], dtype=torch.int32, device="cuda")
     output = torch.empty((128, 1, 512), dtype=torch.bfloat16, device="cuda")
-    _gather_selected[(1, 32)](packed, indices, lengths, None, None, output, 288, (0, 0, 0), 128, False, 4)
+    _gather_selected[(1, 128 // GATHER_ROWS)](
+        packed, indices, lengths, None, None, output, packed.stride(0), (0, 0, 0), 128, False, GATHER_ROWS, num_warps=1
+    )
     assert torch.equal(output[:127].view(torch.int16), dequantize(packed).view(torch.int16))
 
 

@@ -4,8 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from lightllm.common.basemodel.triton_kernel.kv_copy.nvfp4 import decode_e2m1
-from .nvfp4_prefill import _compact_topk_indices_kernel
+from .nvfp4_prefill import GATHER_ROWS, _compact_topk_indices_kernel, _load_latent_pairs
 
 
 def _query_tile_size(rows):
@@ -68,29 +67,7 @@ def _gather_selected(
     valid = row < length
     slot = tl.load(Indices + query * WIDTH + row, valid, 0).to(tl.int64)
     current = tl.load(RowTable + slot, valid, -1).to(tl.int64) if HAS_CURRENT else -1
-    cached = valid & (current < 0)
-    base = Packed + slot[:, None] * KS
-    packed = tl.load(base + pair[None, :], cached[:, None], 0).to(tl.uint32)
-    scale = tl.load(base + 256 + pair[None, :] // 8, cached[:, None], 0).to(tl.float8e4nv, bitcast=True)
-    scale_bits = scale.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
-    low = decode_e2m1(packed, 0).to(tl.uint16, bitcast=True).to(tl.uint32)
-    high = decode_e2m1(packed, 1).to(tl.uint16, bitcast=True).to(tl.uint32)
-    # E2M1 x E4M3 has at most six significant bits and fits BF16 exactly.
-    # Decode/store two elements per lane without expanding them to FP32.
-    value = tl.inline_asm_elementwise(
-        "mul.rn.bf16x2 $0, $1, $2;",
-        constraints="=r,r,r",
-        args=[low | (high << 16), scale_bits | (scale_bits << 16)],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    )
-    if HAS_CURRENT:
-        raw_base = Current + current[:, None] * CS[0] + 2 * pair[None, :] * CS[2]
-        raw_mask = valid[:, None] & (current >= 0)[:, None]
-        raw_low = tl.load(raw_base, raw_mask, 0).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
-        raw_high = tl.load(raw_base + CS[2], raw_mask, 0).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
-        value = tl.where((current >= 0)[:, None], raw_low | (raw_high << 16), value)
+    value = _load_latent_pairs(Packed, Current, slot, current, valid, pair, KS, CS)
     words = Output.to(tl.pointer_type(tl.uint32))
     tl.store(words + (query.to(tl.int64) * WIDTH + row[:, None]) * 256 + pair[None, :], value, valid[:, None])
 
@@ -170,7 +147,7 @@ def nvfp4_selected_attention(
         else:
             selected = physical_indices[begin : begin + count]
             selected_lengths = cache_lengths[begin : begin + count]
-        _gather_selected[(count, triton.cdiv(width, 4))](
+        _gather_selected[(count, triton.cdiv(width, GATHER_ROWS))](
             packed_kv,
             selected,
             selected_lengths,
@@ -181,8 +158,8 @@ def nvfp4_selected_attention(
             current_kv.stride() if current_kv is not None else (0, 0, 0),
             width,
             current_kv is not None,
-            4,
-            num_warps=4,
+            GATHER_ROWS,
+            num_warps=1,
         )
         flash_attn_with_kvcache(
             q=None,

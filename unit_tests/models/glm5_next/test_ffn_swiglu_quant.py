@@ -40,6 +40,8 @@ def make_weight(values: torch.Tensor, quantized: bool, ue8m0: bool) -> MMWeightT
         (33, 2048, None),
         (256, 2048, None),
         (129, 12288, None),
+        (127, 1408, True),
+        (511, 3072, False),
         (512, 2048, True),
         (512, 2048, False),
     ],
@@ -80,7 +82,7 @@ def test_ffn_matches_main_and_preserves_quantization(
     state = None if prefill is None else SimpleNamespace(is_prefill=prefill)
     actual = layer._ffn_tp(input=x, infer_state=state, layer_weight=weights)
     torch.testing.assert_close(actual=actual, expected=expected, atol=0, rtol=0)
-    assert len(seen) == int(quantized and (ue8m0 or bool(prefill) and rows >= 512))
+    assert len(seen) == int(quantized)
     if seen:
         q, s = per_token_group_quant_fp8(
             x=activated, group_size=128, column_major_scales=True, scale_tma_aligned=True, use_ue8m0_scales=ue8m0
@@ -89,7 +91,8 @@ def test_ffn_matches_main_and_preserves_quantization(
         torch.testing.assert_close(actual=seen[0][1], expected=s, atol=0, rtol=0)
 
 
-def test_ffn_cuda_graph_reads_changed_inputs() -> None:
+@pytest.mark.parametrize("ue8m0", [True, False])
+def test_ffn_cuda_graph_reads_changed_inputs(ue8m0) -> None:
     torch.manual_seed(seed=5513)
     hidden, intermediate, rows = 256, 2048, 7
     x = torch.randn(size=(rows, hidden), device="cuda", dtype=torch.bfloat16)
@@ -99,12 +102,12 @@ def test_ffn_cuda_graph_reads_changed_inputs() -> None:
         gate_up_proj=make_weight(
             values=torch.randn(size=(2 * intermediate, hidden), device="cuda", dtype=x.dtype) * 0.1,
             quantized=True,
-            ue8m0=True,
+            ue8m0=ue8m0,
         ),
         down_proj=make_weight(
             values=torch.randn(size=(hidden, intermediate), device="cuda", dtype=x.dtype) * 0.05,
             quantized=True,
-            ue8m0=True,
+            ue8m0=ue8m0,
         ),
     )
     layer._ffn_tp(input=x, infer_state=None, layer_weight=weights)

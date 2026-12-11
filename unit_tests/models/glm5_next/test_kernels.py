@@ -122,11 +122,12 @@ def test_kda_chunk_continues_cached_nonzero_state_across_unaligned_split():
     torch.testing.assert_close(cached[0], state, atol=8e-3, rtol=3e-2)
 
 
-def test_raw_unnormalized_qk_uses_generic_scores(monkeypatch):
+@pytest.mark.parametrize("normalize,lower_bound,scale", [(False, -5.0, 1.0), (True, -5.1, 1.0), (True, -5.0, 1.1)])
+def test_kda_outside_bounded_domain_uses_generic_scores(monkeypatch, normalize, lower_bound, scale):
     import lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda as kda
 
     def reject_fast_scores(*args, **kwargs):
-        raise AssertionError("unnormalized inputs require the generic score kernels")
+        raise AssertionError("inputs outside the bounded domain require the generic score kernels")
 
     monkeypatch.setattr(kda, "_bounded_kda_chunk_scores", reject_fast_scores)
     q = torch.full((1, 2, 1, 128), 16.0, device="cuda", dtype=torch.bfloat16)
@@ -140,16 +141,20 @@ def test_raw_unnormalized_qk_uses_generic_scores(monkeypatch):
         g_bias=None,
         cu_seqlens=torch.tensor([0, 2], device="cuda", dtype=torch.int32),
         safe_gate=True,
+        use_qk_l2norm_in_kernel=normalize,
+        lower_bound=lower_bound,
+        scale=scale,
     )
     assert torch.isfinite(out).all()
 
 
-@pytest.mark.parametrize("gate", [-5.0, -0.0001])
-def test_bounded_chunk_scores_at_request_and_chunk_boundaries(gate):
+@pytest.mark.parametrize("gate,constant", [(-5.0, False), (-0.0001, False), (-5.0, True), (0.0, True)])
+@pytest.mark.parametrize("dim", [16, 32, 64, 128, 256])
+def test_bounded_chunk_scores_at_request_and_chunk_boundaries(gate, constant, dim):
     if torch.version.hip is not None or torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("Hopper-specific packed score kernel")
     lengths = [0, 3, 17, 0, 65]
-    total, heads, dim = sum(lengths), 3, 128
+    total, heads = sum(lengths), 3
     boundaries = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
     q, k = [
         torch.nn.functional.normalize(torch.randn(1, total, heads, dim, device="cuda"), dim=-1).bfloat16()
@@ -167,7 +172,8 @@ def test_bounded_chunk_scores_at_request_and_chunk_boundaries(gate):
             rows = slice(start + offset, start + offset + n)
             pos = torch.arange(n, device="cuda")
             # Reference scores use the direct channelwise difference in FP64.
-            g = (torch.rand(n, heads, dim, device="cuda") * gate).cumsum(0) / math.log(2)
+            decay = torch.ones if constant else torch.rand
+            g = (decay(n, heads, dim, device="cuda") * gate).cumsum(0) / math.log(2)
             prefix[0, rows] = g
             causal = pos[:, None] >= pos[None, :]
             structural_zeros[rows, :n] = ~causal
@@ -183,6 +189,20 @@ def test_bounded_chunk_scores_at_request_and_chunk_boundaries(gate):
     for actual, expected in ((kk, expected_kk), (qk, expected_qk)):
         torch.testing.assert_close(actual, expected, rtol=0.003, atol=0.0003)
         assert torch.count_nonzero(actual[0].transpose(1, 2)[structural_zeros]) == 0
+
+
+@pytest.mark.parametrize("bounded,dim", [(True, 96), (False, 128)])
+def test_chunk_score_fallback_preserves_output_dtype(bounded, dim):
+    lengths = torch.tensor([0, 19], dtype=torch.int32, device="cuda")
+    q = torch.randn((1, 19, 2, dim), dtype=torch.bfloat16, device="cuda")
+    prefix = -torch.rand_like(q, dtype=torch.float32).cumsum(1)
+    beta = torch.rand(q.shape[:-1], device="cuda")
+    args = q, q, prefix, beta, dim ** -0.5, lengths
+    expected = chunk_kda_scaled_dot_kkt_fwd(*args)
+    actual = chunk_kda_scaled_dot_kkt_fwd(*args, bounded_gate=bounded, qk_dtype=torch.bfloat16)
+    for x, y in zip(actual, expected):
+        assert x.dtype == torch.float32
+        torch.testing.assert_close(x, y, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("seq_lens", [(65,), (3, 65, 129)])
@@ -665,7 +685,8 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
 
 
 @pytest.mark.parametrize("max_kv_seq_len", [2065, 1 << 20])
-def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len):
+@pytest.mark.parametrize("stride", [1, 4])
+def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len, stride):
     from lightllm.models.glm5_next.indexer import Glm5NextNsaInfer
 
     tokens, heads, dim = 2065, 32, 128
@@ -682,10 +703,12 @@ def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len):
     )
     storage = torch.zeros(tokens + 9, 1, 584, device="cuda", dtype=torch.bfloat16)
     tail = torch.zeros(2, 4, 256, device="cuda", dtype=torch.bfloat16)
-    ragged = torch.randperm(tokens + 9, device="cuda", dtype=torch.int32)[:tokens]
+    # Permute complete pages so a closed pool maps to one physical indexer row.
+    pages = torch.randperm((tokens + 3) // 4, device="cuda", dtype=torch.int32)
+    ragged = (pages[:, None] * 4 + torch.arange(4, device="cuda", dtype=torch.int32)).flatten()[:tokens]
     full_att_state = SimpleNamespace(
         get_layer_view=lambda logical_layer_id: SimpleNamespace(
-            indexer_k=storage.view(torch.uint8)[:, :, -132:], indexer_token_stride=1
+            indexer_k=storage.view(torch.uint8)[:, :, -132:], indexer_token_stride=stride
         ),
     )
     infer = SimpleNamespace(
@@ -728,7 +751,7 @@ def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len):
     # next pool boundary. Stale window data is irrelevant at a complete group boundary.
     prefix = 2060
     storage = storage.clone()
-    storage[ragged[prefix:].long()] = 0
+    storage[ragged[prefix:].long() // stride] = 0
     tail.fill_(19)
     infer.is_prefill = False
     infer.b1_cu_q_seq_len[1] = 1

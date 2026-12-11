@@ -97,8 +97,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         ue8m0 = getattr(quant_method, "use_ue8m0_scales", False)
         fuse_float_scales = (
             getattr(quant_method, "method_name", None) == "fp8w8a8-b128-deepgemm"
-            and getattr(infer_state, "is_prefill", False)
-            and input.shape[0] >= 512
+            and up_gate_out.size(1) % (2 * quant_method.block_size) == 0
             and is_hopper()
         )
         if (
@@ -313,6 +312,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             infer_state=infer_state,
             att_state=infer_state.decode_att_state,
             layer_weight=layer_weight,
+            return_logical=False,
         )
         del infer_state.get_topk_indices_params
         q_rope = q_nope[..., :0]
@@ -462,9 +462,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         # q @ (Wk @ latent) = q @ K and (P @ latent) @ Wv = P @ V.
         # Both projections reuse the existing per-head weight and token layout.
         latent = latent[:, 0].expand(self.tp_q_head_num_, -1, -1)
-        shape = (latent.shape[1], self.tp_q_head_num_, self.v_head_dim)
-        k = self.alloc_tensor(shape, dtype=q.dtype, device=q.device)
-        v = self.alloc_tensor(shape, dtype=q.dtype, device=q.device)
+        k, v = infer_state.prefill_att_state.projection_buffers(latent.shape[1], self.tp_q_head_num_, self.v_head_dim)
         torch.bmm(latent, layer_weight.k_b_proj_.weight.transpose(1, 2), out=k.transpose(0, 1))
         layer_weight.v_b_proj_.bmm(latent, out=v.transpose(0, 1))
         values = flash_attn_varlen_func(

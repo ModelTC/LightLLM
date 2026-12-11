@@ -74,7 +74,10 @@ class ReplayKDAPrefillAttState(BasePrefillAttState):
 
     def init_state(self):
         reqs = self.infer_state.b_req_idx
-        self.b_conv_buffer_idx = reqs
+        # An empty segment has no convolution update. Passing a valid slot
+        # to the native convolution would overwrite its cached history.
+        bounds = self.infer_state.b1_cu_q_seq_len
+        self.b_conv_buffer_idx = reqs.masked_fill(bounds[1:] == bounds[:-1], -1)
         self.b_ssm_buffer_idx = reqs
         self.flash_kda_fwd = select_kda_prefill(self.backend, self.infer_state.max_q_seq_len)
         self.cu_seqlens = self.infer_state.b1_cu_q_seq_len

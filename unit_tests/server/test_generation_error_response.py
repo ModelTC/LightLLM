@@ -59,7 +59,11 @@ def test_chat_first_result_sets_http_status(monkeypatch, early_headers, finish_s
     monkeypatch.setattr(api_openai, "get_env_start_args", lambda: args)
     monkeypatch.setattr(api_stream_obj, "get_env_start_args", lambda: args)
     monkeypatch.setattr(api_openai, "build_prompt", AsyncMock(return_value="prompt"))
-    monkeypatch.setattr(SamplingParams, "init", lambda *_args, **_kwargs: None)
+
+    def init_sampling(params, *_args, **_kwargs):
+        params.constraint_out_params.thinking_token_budget = -1
+
+    monkeypatch.setattr(SamplingParams, "init", init_sampling)
     app = FastAPI()
     app.add_exception_handler(GenerationError, generation_exception_handler)
 

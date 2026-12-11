@@ -479,6 +479,10 @@ def chunk_kda_scaled_dot_kkt_fwd(
     Entries outside the respective causal masks are zero. solve_tril computes R=(I+Akk)^-1;
     Aqk is retained for O = scale * (Q * exp2(G)) @ S_in + Aqk @ E.
     The two subtile kernels have separate LightLLM autotune configurations.
+
+    Set bounded_gate only for contiguous inputs with normalized q/k, |scale| <= 1
+    and gk accumulated within each chunk from natural log-decays in [-5, 0].
+    The fused gate caller checks these conditions before enabling TF32 scores.
     """
     _, total_tokens, head_num, head_dim = k.shape
     assert head_dim <= 256
@@ -486,8 +490,9 @@ def chunk_kda_scaled_dot_kkt_fwd(
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     if (
         bounded_gate
-        and head_dim == 128
-        and chunk_size == 64
+        and 16 <= head_dim <= 256
+        and (head_dim & (head_dim - 1)) == 0
+        and chunk_size == FLA_CHUNK_SIZE
         and k.dtype == torch.bfloat16
         and torch.version.hip is None
         and torch.cuda.get_device_capability(k.device)[0] == 9
@@ -513,7 +518,7 @@ def chunk_kda_scaled_dot_kkt_fwd(
         )
         return Akk, Aqk
     Akk = torch.zeros(1, total_tokens, head_num, chunk_size, device=k.device, dtype=output_dtype)
-    Aqk = torch.zeros(1, total_tokens, head_num, chunk_size, device=k.device, dtype=qk_dtype or output_dtype)
+    Aqk = torch.zeros(1, total_tokens, head_num, chunk_size, device=k.device, dtype=output_dtype)
     _chunk_kda_scaled_dot_kkt_sub_inter(
         q=q,
         k=k,

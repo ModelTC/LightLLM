@@ -405,6 +405,7 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, backend_cls, s
     ssm = torch.randn(15, heads, dim, dim, device="cuda", dtype=state_dtype) * 0.1
     conv_ref, ssm_ref = conv.clone(), ssm.clone()
     before = ssm.clone()
+    before_conv = conv.clone()
 
     def create_att(att_backend, conv_states, ssm_states):
         infer = type("InferState", (), {})()
@@ -444,6 +445,11 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, backend_cls, s
         )
         assert isinstance(actual, torch.Tensor)
         torch.testing.assert_close(actual.float(), expected.float(), atol=4e-3, rtol=3e-2)
+        # Request 1 already has history and is empty on the first step.
+        # Check the original state independently of the reference backend.
+        if lengths[1] == 0:
+            torch.testing.assert_close(conv[1], before_conv[1], atol=0, rtol=0)
+            torch.testing.assert_close(ssm[att.b_ssm_buffer_idx[1]], before[att.b_ssm_buffer_idx[1]], atol=0, rtol=0)
         torch.testing.assert_close(conv, conv_ref, atol=0, rtol=0)
         torch.testing.assert_close(ssm.float(), ssm_ref.float(), atol=8e-3, rtol=3e-2)
         for current in (infer, infer_ref):

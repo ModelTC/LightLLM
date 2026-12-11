@@ -7,6 +7,7 @@ from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep impo
 
 def test_compact_layout_uses_dispatch_capacity_and_supported_formats(monkeypatch):
     monkeypatch.setattr(decode_fp8, "is_hopper", lambda: True)
+    monkeypatch.setattr(decode_fp8, "enable_env_vars", lambda name: name == "LIGHTLLM_ENABLE_COMPACT_EP_DECODE")
     with torch.device("meta"):
         x = torch.empty((1, 4096), dtype=torch.bfloat16)
         w1 = torch.empty((72, 4096, 4096), dtype=torch.float8_e4m3fn)
@@ -18,6 +19,10 @@ def test_compact_layout_uses_dispatch_capacity_and_supported_formats(monkeypatch
     assert not decode_fp8.use_compact_decode(x, w1, s1, w2, s2, 8192)
     assert not decode_fp8.use_compact_decode(x, w1, s1.int(), w2, s2, 2560)
     assert not decode_fp8.use_compact_decode(x, w1, s1.transpose(1, 2), w2, s2, 2560)
+    with monkeypatch.context() as disabled:
+        disabled.setattr(decode_fp8, "enable_env_vars", lambda name: False)
+        assert not decode_fp8.use_compact_decode(x, w1, s1, w2, s2, 2560)
+        assert not decode_fp8.use_compact_decode(x[:0], w1, s1, w2, s2, 2560)
     monkeypatch.setattr(decode_fp8, "is_hopper", lambda: False)
     assert not decode_fp8.use_compact_decode(x, w1, s1, w2, s2, 2560)
 
@@ -34,7 +39,8 @@ def test_compact_decode_graph_handles_empty_experts_and_partial_tiles():
     w = torch.randn((experts, n, k), device="cuda", dtype=torch.bfloat16).to(fp8)
     sw = torch.rand((experts, n // 128, k // 128), device="cuda")
     ends = torch.zeros(experts, dtype=torch.int32, device="cuda")
-    x = torch.empty((1024, k), device="cuda", dtype=fp8)
+    # An odd tile count also covers the final unpaired CTA.
+    x = torch.empty((31 * block, k), device="cuda", dtype=fp8)
     sx = torch.empty((k // 128, x.shape[0] + 4), device="cuda")[:, : x.shape[0]].T
     out = torch.empty((x.shape[0], n), device="cuda", dtype=torch.bfloat16)
     stream = torch.cuda.Stream()
@@ -45,7 +51,13 @@ def test_compact_decode_graph_handles_empty_experts_and_partial_tiles():
         with torch.cuda.graph(graph, stream=stream):
             decode_fp8.compact_decode_gemm((x, sx), (w, sw), out, ends)
     torch.cuda.current_stream().wait_stream(stream)
-    for counts in ([0, 1, 0, 0, block, block + 1, 0], [129, 0, block - 1, 64, 0, 0, 3], [0] * experts):
+    for counts in (
+        [0, 1, 0, 0, block, block + 1, 0],
+        [129, 0, block - 1, 64, 0, 0, 3],
+        [1, 33, 65, 97, 129, 0, 191],
+        [0, 32, 64, 96, 128, 0, 192],
+        [0] * experts,
+    ):
         x.fill_(float("nan"))
         sx.fill_(float("nan"))
         out.fill_(float("nan"))
@@ -77,3 +89,21 @@ def test_compact_decode_graph_handles_empty_experts_and_partial_tiles():
         graph.replay()
         assert torch.isnan(out[~valid]).all()
         torch.testing.assert_close(out[valid], expected[valid], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("experts,hidden,intermediate", [(24, 1024, 512), (64, 2048, 1408), (144, 6144, 3072)])
+def test_compact_capacity_bound_is_rank_independent(monkeypatch, experts, hidden, intermediate):
+    monkeypatch.setattr(decode_fp8, "is_hopper", lambda: True)
+    monkeypatch.setattr(decode_fp8, "enable_env_vars", lambda name: name == "LIGHTLLM_ENABLE_COMPACT_EP_DECODE")
+    with torch.device("meta"):
+        x = torch.empty((13, hidden), dtype=torch.bfloat16)
+        w1 = torch.empty((experts, 2 * intermediate, hidden), dtype=torch.float8_e4m3fn)
+        w2 = torch.empty((experts, hidden, intermediate), dtype=torch.float8_e4m3fn)
+        s1 = torch.empty((experts, 2 * intermediate // 128, hidden // 128))
+        s2 = torch.empty((experts, hidden // 128, intermediate // 128))
+    capacity = experts * (128 - decode_fp8.DECODE_BLOCK_M)
+    for rows in [x, x[:0]]:
+        assert decode_fp8.use_compact_decode(rows, w1, s1, w2, s2, capacity)
+        assert not decode_fp8.use_compact_decode(rows, w1, s1, w2, s2, capacity + 1)
+        assert not decode_fp8.use_compact_decode(rows, w1, s1, w2, s2[:, :, :-1], capacity)
+        assert not decode_fp8.use_compact_decode(rows, w1, None, w2, s2, capacity)

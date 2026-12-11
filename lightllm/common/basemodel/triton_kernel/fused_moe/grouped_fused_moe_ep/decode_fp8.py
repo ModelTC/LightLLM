@@ -1,32 +1,52 @@
-"""Small-batch FP8 expert GEMMs for the expanded DeepEP decode layout."""
+"""Small-batch FP8 expert GEMMs for the expanded DeepEP decode layout.
+
+DeepGEMM remains the default. For workloads with broadly distributed
+routes, set LIGHTLLM_ENABLE_COMPACT_EP_DECODE=1 on every EP rank before
+initialization. Concentrated routing can be slower with narrower M tiles.
+"""
 
 import torch
 import triton
 import triton.language as tl
 
 from lightllm.utils.device_utils import is_hopper
+from lightllm.utils.envs_utils import enable_env_vars
 
 
 DECODE_BLOCK_M = 32
+FP8_BLOCK = 128
 
 
 def use_compact_decode(hidden_states, w1, w1_scale, w2, w2_scale, max_routes: int) -> bool:
-    # All ranks must choose the same dispatch layout, including idle ranks.
-    # Bound the fixed launch grid by dispatch capacity, not the local batch.
-    experts = w1.shape[0]
+    """Choose the layout before dispatch, identically even on idle EP ranks.
+
+    At most max_routes rows can arrive on *one* rank. Rounding each expert
+    up to one M tile adds at most experts * (M - 1) rows to the graph grid.
+    Keep DeepGEMM once the compact grid can reach the cost of one 128-row
+    tile per expert. This is a bound on capacity, not an assumption that
+    experts receive equal numbers of tokens.
+    """
+    if w1.ndim != 3 or w2.ndim != 3 or w1_scale is None or w2_scale is None:
+        return False
+    experts, gate_up, hidden = w1.shape
+    intermediate = gate_up // 2
     return (
-        32 <= experts <= 128
-        and max_routes <= 4096
-        and w1.shape[1:] == (4096, 4096)
-        and w2.shape == (experts, 4096, 2048)
+        0 < max_routes <= experts * (FP8_BLOCK - DECODE_BLOCK_M)
+        and gate_up == 2 * intermediate
+        and hidden % FP8_BLOCK == intermediate % FP8_BLOCK == 0
+        and hidden_states.shape[1] == hidden
+        and w2.shape == (experts, hidden, intermediate)
+        and w1.is_contiguous()
+        and w2.is_contiguous()
         and hidden_states.dtype == torch.bfloat16
         and w1.dtype == w2.dtype == torch.float8_e4m3fn
         and w1_scale.dtype == w2_scale.dtype == torch.float32
-        and w1_scale.shape == (experts, 32, 32)
-        and w2_scale.shape == (experts, 32, 16)
+        and w1_scale.shape == (experts, gate_up // FP8_BLOCK, hidden // FP8_BLOCK)
+        and w2_scale.shape == (experts, hidden // FP8_BLOCK, intermediate // FP8_BLOCK)
         and w1_scale.is_contiguous()
         and w2_scale.is_contiguous()
         and is_hopper()
+        and enable_env_vars("LIGHTLLM_ENABLE_COMPACT_EP_DECODE")
     )
 
 
@@ -48,23 +68,28 @@ def _decode_fp8_gemm(
     # Each aligned tile belongs to exactly one expert. The final end is the
     # actual number of rows including intermediate padding, available on GPU.
     pid = tl.program_id(0)
-    first = pid // (N // 128) * BLOCK_M
+    # Schedule adjacent row tiles at the same column back-to-back. When an
+    # expert spans both tiles they immediately reuse the same weight block.
+    n_tiles: tl.constexpr = N // 128
+    first = (pid // (2 * n_tiles) * 2 + pid % 2) * BLOCK_M
     if first >= tl.load(ExpertEnds + EXPERTS - 1):
         return
-    n = pid % (N // 128)
+    n = pid // 2 % n_tiles
     experts = tl.arange(0, BLOCK_E)
     ends = tl.load(ExpertEnds + experts, mask=experts < EXPERTS, other=0x7FFFFFFF)
     # Upper bound skips empty experts, including consecutive equal endpoints.
     expert = tl.sum((ends <= first).to(tl.int32), axis=0)
     end = tl.load(ExpertEnds + expert)
-    rows = first + tl.arange(0, BLOCK_M)
+    rows = first.to(tl.int64) + tl.arange(0, BLOCK_M)
     cols = n * 128 + tl.arange(0, 128)
     valid = rows < end
     acc = tl.full((128, BLOCK_M), 0.0, tl.float32)
+    # A rank's expert bank can span more than 2 GiB.
+    weight_base = W + expert.to(tl.int64) * (N * K)
     for group in tl.range(K // 128, num_stages=3):
         k = group * 128 + tl.arange(0, 128)
         x = tl.load(X + rows[:, None] * K + k[None, :], mask=valid[:, None], other=0.0)
-        weight = tl.load(W + expert * N * K + cols[:, None] * K + k[None, :])
+        weight = tl.load(weight_base + cols[:, None] * K + k[None, :])
         sx = tl.load(XScale + rows + group * stride_scale_k, mask=valid, other=0.0)
         sw = tl.load(WScale + (expert * (N // 128) + n) * (K // 128) + group)
         # Put the wide dimension first for Hopper WGMMA. Promote each
@@ -81,7 +106,8 @@ def compact_decode_gemm(inputs, weights, out, expert_ends):
     assert x.is_contiguous() and w.is_contiguous() and out.is_contiguous()
     assert x_scale.dtype == torch.float32 and x_scale.stride(0) == 1
     assert x.shape[0] % DECODE_BLOCK_M == 0
-    grid = (x.shape[0] // DECODE_BLOCK_M * (n // 128),)
+    # The final partner exits on the GPU before accessing X or Out.
+    grid = (triton.cdiv(x.shape[0], 2 * DECODE_BLOCK_M) * 2 * (n // 128),)
     _decode_fp8_gemm[grid](
         x,
         x_scale,

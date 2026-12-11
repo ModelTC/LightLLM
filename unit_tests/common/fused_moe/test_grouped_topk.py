@@ -140,5 +140,71 @@ def test_single_group_top8_preserves_sort_and_scaled_weights(monkeypatch, rows, 
     torch.testing.assert_close(weights, ref_weights * 2.5, rtol=0, atol=0, equal_nan=True)
 
 
+@pytest.mark.parametrize("experts,k", [(48, 3), (96, 6), (160, 4), (257, 7), (512, 8), (128, 12)])
+@pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])
+@pytest.mark.parametrize("has_bias", [True, False])
+def test_single_group_strided_matches_full_sort(monkeypatch, experts, k, scoring_func, has_bias):
+    from lightllm.common.basemodel.triton_kernel.fused_moe import grouped_topk as routing
+
+    torch.manual_seed(871)
+    logits = torch.randn((65, 2 * experts), device="cuda")[:, ::2]
+    bias = torch.randn(2 * experts, device="cuda")[::2] if has_bias else None
+    logits[0] = 0
+    logits[1, : k + 1] = 10
+    if has_bias:
+        bias[: k + 1] = 2
+
+    def route(x, b):
+        return triton_grouped_topk(None, x, b, k, True, 1, 1, scoring_func, routed_scaling_factor=1.75)
+
+    monkeypatch.setattr(routing, "is_hopper", lambda: False)
+    contiguous, contiguous_ids = route(logits.contiguous(), bias.contiguous() if has_bias else None)
+    expected, ids = route(logits, bias)
+    # Coalescing the loads can change FP32 reduction order. With identical
+    # strides, partial selection must match the full sort bit for bit.
+    assert torch.equal(ids, contiguous_ids)
+    torch.testing.assert_close(expected, contiguous, rtol=1e-6, atol=1e-7)
+    monkeypatch.setattr(routing, "is_hopper", lambda: True)
+    actual, selected = route(logits, bias[None] if has_bias else None)
+    assert torch.equal(selected, ids)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [17, 513])
+@pytest.mark.parametrize("partial", [False, True])
+def test_single_group_padding_cannot_outrank_negative_bias(monkeypatch, rows, partial):
+    from lightllm.common.basemodel.triton_kernel.fused_moe import grouped_topk as routing
+
+    monkeypatch.setattr(routing, "is_hopper", lambda: partial)
+    logits = torch.zeros((rows, 63), device="cuda")
+    bias = torch.full((63,), -2e7, device="cuda")
+    bias[0], bias[1] = 0, -1.5e7
+    weights, ids = triton_grouped_topk(None, logits, bias, 2, True, 1, 1, "sigmoid")
+    assert torch.equal(ids, torch.arange(2, device="cuda").expand(rows, 2))
+    torch.testing.assert_close(weights, torch.full_like(weights, 0.5))
+
+
+@pytest.mark.parametrize("experts", [3, 63])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("negative_inf", [False, True])
+def test_single_group_padding_is_strictly_last(experts, dtype, negative_inf):
+    logits = torch.zeros((5, experts), device="cuda", dtype=dtype)
+    floor = -float("inf") if negative_inf else torch.finfo(dtype).min
+    bias = torch.full((experts,), floor, device="cuda", dtype=dtype)
+    bias[0] = 0
+    weights, ids = triton_grouped_topk(None, logits, bias, 2, True, 1, 1, "sigmoid")
+    assert torch.all(ids[:, 0] == 0)
+    assert torch.all((ids[:, 1] > 0) & (ids[:, 1] < experts))
+    torch.testing.assert_close(weights, torch.full_like(weights, 0.5))
+
+
 if __name__ == "__main__":
     pytest.main()
+
+
+@pytest.mark.parametrize("renormalize", [True, False])
+def test_softmax_excludes_padding_before_normalization(renormalize):
+    logits = torch.full((5, 3), -2e7, device="cuda")
+    weights, ids = triton_grouped_topk(None, logits, None, 2, renormalize, 1, 1, "softmax")
+    assert (ids < logits.size(1)).all()
+    torch.testing.assert_close(weights, torch.full_like(weights, 0.5 if renormalize else 1 / 3))

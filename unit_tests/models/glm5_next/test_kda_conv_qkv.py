@@ -25,7 +25,9 @@ def reference(x, weight, states, starts, slots, warm, heads, use_qk_l2norm=True)
         x.clone().T,
         weight,
         query_start_loc=starts,
-        cache_indices=slots,
+        # Native convolution clears history for empty segments with a valid
+        # slot. An empty segment must leave the slot untouched.
+        cache_indices=slots.masked_fill(starts[:-1] == starts[1:], -1),
         has_initial_state=warm,
         conv_states=states,
     ).T
@@ -179,7 +181,10 @@ def test_backend_fused_conv_output_and_state(lengths):
         g_bias=layer_weight.linear_dt_bias.weight,
         initial_state=ssm_states[att.b_ssm_buffer_idx].contiguous(),
         output_final_state=True,
+        # reference() already normalized Q and K. Compare the two convolution
+        # implementations with the same downstream attention dispatch.
         use_qk_l2norm_in_kernel=False,
+        qk_normalized=True,
         cu_seqlens=infer_state.b1_cu_q_seq_len,
         safe_gate=True,
         lower_bound=-5.0,
@@ -189,3 +194,23 @@ def test_backend_fused_conv_output_and_state(lengths):
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(conv_states, expected_conv)
     assert torch.equal(ssm_states, expected_ssm)
+
+
+@pytest.mark.parametrize("use_norm", [False, True])
+def test_empty_cached_request_keeps_its_convolution_history(use_norm):
+    torch.manual_seed(846)
+    channels = 3 * 128
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    kernel = torch.randn(channels, 4, **opts)
+    cache = torch.randn(4, channels, 5, **opts)
+    expected = cache.clone()
+    slots = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
+    cached = torch.tensor([5, 7], device="cuda", dtype=torch.int32)
+    for first, second in [(1, 0), (0, 2), (4, 1)]:
+        x = torch.randn((first + second, channels), **opts)
+        bounds = torch.tensor([0, first, first + second], device="cuda", dtype=torch.int32)
+        causal_conv1d_qkv(x, kernel, cache[..., :3], bounds, slots, cached, max(first, second), use_norm)
+        for slot, new_rows in zip((2, 1), x.split([first, second])):
+            history = torch.cat((expected[slot, :, :3], new_rows.T), dim=1)
+            expected[slot, :, :3] = history[:, -3:]
+        torch.testing.assert_close(cache, expected, rtol=0, atol=0)

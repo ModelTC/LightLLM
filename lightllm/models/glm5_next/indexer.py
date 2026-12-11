@@ -18,6 +18,8 @@ class Glm5NextNsaInfer:
         self.index_head_dim = network_config["index_head_dim"]
         self.rms_norm_eps = network_config["rms_norm_eps"]
         self.index_kpool = network_config["index_kpool"]
+        if self.index_kpool != 4 or self.index_topk <= 0 or self.index_topk % self.index_kpool:
+            raise ValueError("GLM K-pool indexing requires index_kpool=4 and a positive multiple of 4 for index_topk")
 
     def select_topk_indices(self, logits, q_pool_seq_len, topk_pool_indices):
         """Select row-relative indices, with valid entries before -1 padding."""
@@ -75,7 +77,7 @@ class Glm5NextNsaInfer:
         )
         return view
 
-    def _get_indices(self, hidden_states, q_lora, infer_state, att_state, layer_weight):
+    def _get_indices(self, hidden_states, q_lora, infer_state, att_state, layer_weight, *, return_logical=True):
         view = self.write_k_pools(hidden_states, infer_state, att_state, layer_weight)
 
         kv_starts = getattr(att_state, "topk_kv_starts", None)
@@ -90,6 +92,7 @@ class Glm5NextNsaInfer:
                 infer_state.req_manager.req_to_token_indexs,
                 self.index_topk,
                 dense=True,
+                return_logical=return_logical,
             )
 
         # The small indexer is replicated: no all-gather of query heads and
@@ -116,6 +119,7 @@ class Glm5NextNsaInfer:
             infer_state.req_manager.req_to_token_indexs,
             self.index_topk,
             kv_starts=kv_starts,
+            return_logical=return_logical,
         )
 
     def _get_prefill_chunk_size(self, max_pools):
