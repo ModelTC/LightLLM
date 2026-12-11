@@ -58,6 +58,14 @@ def test_ipc_address_uses_the_launcher_ipc_name(monkeypatch):
     assert client.socket_path != get_abstract_unix_socket_address("pd_node_stats", "deployment-b")
 
 
+def test_remote_client_uses_150s_rpc_timeout(monkeypatch):
+    connect = Mock()
+    monkeypatch.setattr(pd_node_stats_client, "unix_connect", connect)
+    _remote_client("deployment-timeout")
+    assert pd_node_stats_client.RPC_TIMEOUT_SECONDS == 150
+    assert connect.call_args.kwargs["config"]["sync_request_timeout"] == 150
+
+
 def test_local_client_updates_node_objects_without_rpc(monkeypatch):
     monkeypatch.setattr(
         pd_node_stats_client,

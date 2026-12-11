@@ -83,6 +83,14 @@ def test_remote_client_uses_symmetric_sampled_operations(monkeypatch):
     tree._insert_sampled.assert_called_once_with(_key(prompt), "prefill", SAMPLE_STRIDE)
 
 
+def test_remote_tree_client_uses_150s_rpc_timeout(monkeypatch):
+    connect = Mock()
+    monkeypatch.setattr(prompt_cache_tree_client, "unix_connect", connect)
+    _remote_tree("test-prompt-cache-timeout")
+    assert prompt_cache_tree_client.RPC_TIMEOUT_SECONDS == 150
+    assert connect.call_args.kwargs["config"]["sync_request_timeout"] == 150
+
+
 def test_cancelled_tree_operation_waits_for_the_client_lock_and_still_executes(monkeypatch):
     monkeypatch.setattr(prompt_cache_tree_client, "unix_connect", Mock())
     tree = _remote_tree("test-prompt-cache-cancellation")
