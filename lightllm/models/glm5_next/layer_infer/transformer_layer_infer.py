@@ -160,8 +160,14 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         input = input.view(-1, self.embed_dim_)
         up_gate_out = layer_weight.gate_up_proj.mm(input)
         quant_method = layer_weight.down_proj.quant_method
+        ue8m0 = getattr(quant_method, "use_ue8m0_scales", False)
+        fuse_float_scales = (
+            getattr(quant_method, "method_name", None) == "fp8w8a8-b128-deepgemm"
+            and up_gate_out.size(1) % (2 * quant_method.block_size) == 0
+            and is_hopper()
+        )
         if (
-            getattr(quant_method, "use_ue8m0_scales", False)
+            (ue8m0 or fuse_float_scales)
             and not getattr(quant_method, "use_packed_ue8m0", False)
             and up_gate_out.dtype == torch.bfloat16
         ):
@@ -172,6 +178,8 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
                 limit=self.swiglu_limit,
                 alpha=1.0,
                 alloc_func=self.alloc_tensor,
+                use_ue8m0_scales=ue8m0,
+                run_config=None if ue8m0 else {"GROUPS_PER_CTA": 4, "num_warps": 1},
             )
             activated.scale = scale
             del up_gate_out
@@ -189,7 +197,12 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
 
     def _select_experts(self, input, layer_weight):
         experts = layer_weight.experts
-        router_logits = layer_weight.moe_gate.mm(input.to(layer_weight.moe_gate.data_type_))
+        gate = layer_weight.moe_gate
+        if gate.data_type_ == torch.bfloat16:
+            logits = self.alloc_tensor((input.shape[0], gate.out_dims[0]), torch.float32, device=input.device)
+            router_logits = gate.mm(input.to(gate.data_type_), out=logits)
+        else:
+            router_logits = gate.mm(input.to(gate.data_type_))
         topk_weights, topk_ids = select_experts(
             hidden_states=input,
             router_logits=router_logits,
@@ -200,9 +213,8 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             topk_group=self.topk_group,
             num_expert_group=self.n_group,
             scoring_func=experts.scoring_func,
+            routed_scaling_factor=experts.routed_scaling_factor,
         )
-        if experts.routed_scaling_factor != 1.0:
-            topk_weights.mul_(experts.routed_scaling_factor)
         return topk_weights, topk_ids
 
     def _moe_ffn_tp(self, input, infer_state, layer_weight, topk_weights, topk_ids):
