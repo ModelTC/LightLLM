@@ -213,8 +213,8 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
     # --- 机器检查 ---
     # 选择器在构造成功之后调用，确认当前机器上的库和 GPU 能跑这个实现。rank 0 在子进程里执行，结果广播
     # 到其余 rank。子类用 AttConfig 组一个短输入，跑自己的 kernel，失败就抛异常。auto 跳过并试下一个；
-    # 显式指定的名字在加载时报错。Triton 保持基类的空实现，不启动子进程。选择器不缓存结果，manager
-    # 每要一份实例就再检查一次，overlap 的第二份实例也会再进子进程。
+    # 显式指定的名字在加载时报错。Triton 保持基类的空实现，不启动子进程。_spawn_check 会对子进程检查结果
+    # 做缓存，overlap 的第二份实例不会重复启动子进程。
     @classmethod
     def check_runtime_available(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
         """Raise when this class cannot run att_config for role on the current machine.
@@ -222,8 +222,8 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         The selector calls this after a successful construction. Rank 0 runs it in a child process
         and broadcasts the result. Build a short input from att_config and run this backend's own
         kernel; raise on a missing library, an unsupported GPU, or a non-finite result. The base
-        implementation does nothing, so Triton does not start a child process. The selector does not
-        cache the result. Each instance the manager asks for is checked, including the overlap one.
+        implementation does nothing, so Triton does not start a child process. _spawn_check caches
+        probe results so duplicate checks such as overlap microbatches do not respawn the process.
         """
 
 

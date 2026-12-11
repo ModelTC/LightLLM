@@ -1,5 +1,6 @@
 """选择实现时，在子进程里跑 backend 的机器检查。"""
 
+from functools import lru_cache
 import multiprocessing as mp
 import os
 import sys
@@ -53,6 +54,7 @@ def runtime_is_available(backend_cls: type, role: str, att_config, build_info) -
 _CHECK_TIMEOUT_SECONDS = 30 * 60
 
 
+@lru_cache(maxsize=1024)
 def _spawn_check(backend_cls: type, role: str, att_config, build_info) -> bool:
     """在子进程里跑一次检查。日志用 backend_cls.__name__，其余参数含义与 runtime_is_available 相同。"""
     label = backend_cls.__name__
