@@ -205,9 +205,6 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
                 infer_state.position_cos,
                 infer_state.position_sin,
             )
-            if infer_state.need_dp_prefill_balance:
-                q = infer_state._all_to_all_unbalance_get(data=q)
-                cache_kv = infer_state._all_to_all_unbalance_get(data=cache_kv)
 
             return q, cache_kv
         else:
@@ -215,9 +212,6 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             qkv = layer_weight.qkv_a_proj_with_mqa_.mm(input)
             # 在 lora rank 之后，进行通信，可以减少通信量。
             qkv = self._tpsp_allgather(input=qkv, infer_state=infer_state)
-
-            if infer_state.need_dp_prefill_balance:
-                qkv = infer_state._all_to_all_unbalance_get(data=qkv)
 
             q, cache_kv = qkv.split([self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1)
             q = layer_weight.q_a_layernorm_(input=q, eps=self.eps_, alloc_func=self.alloc_tensor)
@@ -239,9 +233,6 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
     def _get_o(
         self, input: torch.Tensor, infer_state: Deepseek2InferStateInfo, layer_weight: Deepseek2TransformerLayerWeight
     ) -> torch.Tensor:
-        if infer_state.need_dp_prefill_balance:
-            input = infer_state._all_to_all_balance_get(data=input)
-
         if input.shape[2] == self.kv_lora_rank:
             input = layer_weight.v_b_proj_.bmm(input.transpose(0, 1)).transpose(0, 1)
         o_tensor = layer_weight.o_weight_.mm(input.reshape(-1, self.tp_q_head_num_ * self.v_head_dim))

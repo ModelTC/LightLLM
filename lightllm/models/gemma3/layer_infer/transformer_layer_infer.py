@@ -57,9 +57,6 @@ class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
                 infer_state.position_cos_global.to(q.dtype),
                 infer_state.position_sin_global.to(q.dtype),
             )
-        if infer_state.need_dp_prefill_balance:
-            q = infer_state._all_to_all_unbalance_get(data=q)
-            cache_kv = infer_state._all_to_all_unbalance_get(data=cache_kv)
         return q, cache_kv
 
     def _ffn(self, input, infer_state: LlamaInferStateInfo, layer_weight: Gemma3TransformerLayerWeight) -> torch.Tensor:

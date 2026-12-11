@@ -257,7 +257,6 @@ def test_cache_only_matches_full_prefill_cache_writes(monkeypatch, kv_type, requ
         is_prefill=True,
         is_draft_model=True,
         prefill_kv_only=True,
-        need_dp_prefill_balance=False,
         att_state_role="draft0",
         att_state_manager=resources,
         mem_index=2 * torch.arange(tokens, device="cuda", dtype=torch.int32) + 1,

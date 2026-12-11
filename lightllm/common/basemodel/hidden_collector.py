@@ -233,6 +233,4 @@ class LayerHiddenCollector(HiddenCollector):
         local_hidden = self._local_hidden()
         self.layer_hiddens.clear()
         hidden = self.model.pre_infer._tpsp_allgather(input=local_hidden, infer_state=infer_state)
-        if infer_state.need_dp_prefill_balance:
-            hidden = infer_state._all_to_all_unbalance_get(data=hidden)
         return ModelMtpOutputCollector(spec_hidden=hidden.contiguous())

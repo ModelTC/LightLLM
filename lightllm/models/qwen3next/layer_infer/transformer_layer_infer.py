@@ -234,9 +234,6 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             infer_state.position_sin,
             partial_rotary_factor=self.partial_rotary_factor,
         )
-        if infer_state.need_dp_prefill_balance:
-            q = infer_state._all_to_all_unbalance_get(data=q)
-            cache_kv = infer_state._all_to_all_unbalance_get(data=cache_kv)
         return q, cache_kv
 
     def _get_o(
@@ -246,8 +243,6 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         layer_weight: Qwen3NextTransformerLayerWeight,
     ) -> torch.Tensor:
         """Output projection with gating (in-place multiply to save one allocation)."""
-        if infer_state.need_dp_prefill_balance:
-            input = infer_state._all_to_all_balance_get(data=input)
         input = input.view(-1, self.tp_o_head_num_ * self.head_dim_)
         sigmoid_mul_(input, infer_state.gate_logics_value)
         infer_state.gate_logics_value = None

@@ -79,10 +79,6 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         assert self.config["num_attention_heads"] % self.tp_world_size_ == 0
         assert self.config["o_groups"] % self.tp_world_size_ == 0
         assert self.config["index_n_heads"] % self.tp_world_size_ == 0
-        if self.args.enable_dp_prefill_balance:
-            raise ValueError(
-                "DeepSeek-V4 does not support --enable_dp_prefill_balance: KV slots remain in request order"
-            )
         if self.args.enable_ep_moe:
             if self.args.enable_tpsp_mix_mode and self.tp_world_size_ > 1:
                 raise ValueError("DeepSeek-V4 EP with TP-SP is not supported: FFN and mHC token layouts differ")

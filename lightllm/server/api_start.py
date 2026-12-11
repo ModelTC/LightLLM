@@ -185,9 +185,6 @@ def _launch_subprocesses(args: StartArgs):
     if args.enable_prefill_decode_mixed:
         assert args.run_mode == "normal", "--enable_prefill_decode_mixed only supports run_mode normal"
 
-    if args.enable_dp_prefill_balance:
-        assert args.enable_tpsp_mix_mode and args.dp > 1, "need set --enable_tpsp_mix_mode firstly and --dp > 1"
-
     if args.enable_ep_moe and "flashinfer" in args.att_backend.values():
         raise ValueError("When --enable_ep_moe is enabled, flashinfer attention is not supported.")
 
