@@ -1,4 +1,4 @@
-"""Register each model role's layer backends at load time and prepare their shared metadata each step."""
+"""在模型加载期按角色登记各层 Attention 后端，并在每步前向时按配置组生成共享 metadata。"""
 
 from __future__ import annotations
 
@@ -23,80 +23,76 @@ logger = init_logger(__name__)
 
 @dataclass(frozen=True)
 class LayerAttentionConfig:
-    """A layer's prefill and decode configuration, as returned by attention_config(model)."""
+    """单个模型层在 prefill 与 decode 阶段的静态配置对，由 layer.attention_config(model) 返回。"""
 
-    # The AttConfigs of each phase; None for a phase the model layer does not attend in.
+    # prefill 阶段使用的静态 AttConfig；该层不参与 prefill（如仅做 decode 的草稿层）时为 None。
     prefill: Any
+    # decode 阶段使用的静态 AttConfig；该层不参与 decode 时为 None。
     decode: Any
 
 
 class AttentionBackendManager:
-    """Register each model role's layer backends and prepare their shared metadata each step.
+    """按模型角色管理各层 Attention 后端实例、共享工作区与步级 metadata。
 
-    The main model creates one manager and its drafts share it, as with AttentionStateManager. Roles
-    (main, draft0 .. draft35) keep their own backends: identical AttConfigs share an instance within
-    a role, never across roles, because each instance owns its role's cross-step storage. Each phase's
-    groups hold the one backend built for each AttConfig.
+    主模型创建一个管理器并与草稿模型（draft0 .. draft35）共用，与 AttentionStateManager 对称。
+    同一角色内相同 (phase, microbatch_index, AttConfig) 的层共享同一个后端实例；不同角色始终使用
+    各自独立的实例，因为实例会保存所属角色的跨步缓冲与 CUDA Graph 捕获状态。
     """
 
     # --- 构造函数 ---
     def __init__(self):
-        # Scratch is one tensor, the max of get_scratch_buffer_bytes. Reused is a separate tensor.
+        # 全部角色共享的一块临时 workspace（按各后端 get_scratch_buffer_bytes 最大值分配，例如 FlashInfer workspace）。
         self._scratch: Optional[torch.Tensor] = None
-        # Next alloc_scratch_bytes offset. The caller returns it to 0 with reset_scratch.
-        self._scratch_cursor = 0
+        # 步内顺序切片复用缓冲，按所有 (role, phase) 所需总量的最大值分配一次。
         self._reused: Optional[torch.Tensor] = None
-        # Next alloc_reused_bytes offset. A step's metadata build resets it to 0.
+        # 下一次 alloc_reused_bytes 的字节游标，每次建步级 metadata 前重置为 0。
         self._reused_cursor = 0
-        # Set by finish_backend_registration. Lookup and allocation require it.
+        # finish_backend_registration() 置位；之后的查表、工作区分配和建步才会放行。
         self._backend_registration_finished = False
-        # Set once init_shared_workspace has allocated the two tensors.
+        # init_shared_workspace() 分配完 _scratch 与 _reused 后置位，防止重复分配。
         self._workspace_initialized = False
-        # role → phase → microbatch_index → AttConfig → the one backend for that config.
+        # 嵌套索引结构：role → phase → microbatch_index → AttConfig → 对应的后端实例。
         #
         # group_backends
         # ├── "main"
         # │   ├── "prefill"
         # │   │   ├── 0 → AttConfig → AttentionBackend
-        # │   │   └── 1 → AttConfig → AttentionBackend   # only when this phase overlaps
+        # │   │   └── 1 → AttConfig → AttentionBackend   # 仅开启 prefill microbatch overlap 时存在
         # │   └── "decode"
         # │       └── 0 → AttConfig → AttentionBackend
         # └── "draft0"
         #     ├── "prefill" → {}
         #     └── "decode"
         #         ├── 0 → AttConfig → AttentionBackend
-        #         └── 1 → AttConfig → AttentionBackend   # when this phase overlaps
+        #         └── 1 → AttConfig → AttentionBackend   # 仅开启 decode microbatch overlap 时存在
         #
-        # Layers with the same AttConfig in one role, phase and microbatch share that backend.
-        # Main and draft roles both get index 1 when that phase's overlap flag is on.
-        # A None AttConfig is not registered. A role with no attention states keeps both phase dicts empty.
+        # 同角色、同阶段、同 microbatch 下 AttConfig 相同的层共享同一个后端实例；
+        # AttConfig 为 None 的层不登记；没有任何 attention state 的纯 FFN 角色两个阶段均为空字典。
         self.group_backends: dict[str, dict[str, dict[int, dict[Any, AttentionBackend]]]] = {}
-        # (role, phase, microbatch_index, logical_layer_id) → the backend that layer runs.
-        # get_backend reads this map. Layers that share an AttConfig in one role, phase and
-        # microbatch store the same instance that group_backends holds for that config.
+        # 扁平查找表：(role, phase, microbatch_index, logical_layer_id) → 该层运行使用的后端实例，
+        # 供 get_backend() 快速读取，并与 group_backends 中对应配置指向同一个实例。
         self._layer_backends: dict[tuple[str, str, int, int], AttentionBackend] = {}
 
     # --- 属性 ---
     @property
     def requires_cpu_cache_sync(self) -> bool:
-        """Whether some registered backend must not overlap CPU cache copies on the GPU."""
+        """任一已登记后端在 GPU 上要求禁止与 CPU cache 异步拷贝流重叠时返回 True。"""
         self._require_backend_registration()
         return any(backend.requires_cpu_cache_sync for backend in self._layer_backends.values())
 
     # --- 登记 ---
     def register_backends(self, model: TpPartBaseModel) -> None:
-        """Select the backends of the model's layers from their attention_config and register them.
+        """遍历模型各层的 attention_config(model)，为当前角色选定并登记各配置组的后端实例。
 
-        Runs once per role before KV capacity is profiled and before warmup, so unsupported
-        AttConfigs fail at load time. A role without attention states (FFN-only drafts) registers
-        no backends.
+        必须在 KV 容量估算与 warmup 之前完成，确保不支持的 AttConfig 在加载期直接失败。
+        没有任何 attention state 的纯 FFN 角色（如纯前馈草稿模型）直接跳过登记。
         """
         if self._backend_registration_finished:
             raise RuntimeError("attention backend registration is already finished")
         role = model.att_state_role
         if role in self.group_backends:
             raise RuntimeError(f"attention backends of {role} are already registered")
-        # Scratch size is cached per manager. A new role changes it.
+        # 新增角色会改变全局最大 scratch 需求，先清缓存以便后续重算。
         AttentionBackendManager._max_backend_scratch_bytes.cache_clear()
         args = model.args
         states = model.att_state_manager
@@ -156,58 +152,34 @@ class AttentionBackendManager:
                 logger.info(f"{role} {phase} microbatch {microbatch_index} attention backends: {backend_names}")
 
     def finish_backend_registration(self) -> None:
-        """Mark that every role has registered its backends.
+        """锁定后端登记状态，表示全部模型角色均已登记完毕。
 
-        register_backends fails after this. Allocating the workspace and serving a step require it.
+        调用之后不可再调用 register_backends；共享工作区分配、后端查询和步级元数据构建均依赖此状态。
         """
         if self._backend_registration_finished:
             raise RuntimeError("attention backend registration is already finished")
         self._backend_registration_finished = True
 
     # --- 层间复用 ---
-    def scratch_tensor(self) -> torch.Tensor:
-        """The whole scratch tensor. Cuts come from alloc_scratch_bytes."""
+    def scratch_tensor(self, nbytes: Optional[int] = None) -> torch.Tensor:
+        """返回全局共享的 scratch workspace；传入 nbytes 时做边界校验并返回对应长度的前缀切片。"""
         self._require_backend_registration()
         if self._scratch is None:
             raise RuntimeError("scratch workspace is not initialized")
-        return self._scratch
-
-    def alloc_scratch_bytes(self, nbytes: int) -> torch.Tensor:
-        """Cut nbytes from the scratch cursor. Call after init_shared_workspace.
-
-        The returned slice has the requested length. The cursor then rounds up to 256 bytes so the
-        next cut stays aligned. The tensor is the max report plus 256KB, which holds that padding.
-        Leave the cursor where it is while several cuts are still in use. reset_scratch returns it
-        to the start once every outstanding cut is unused, including by another stream.
-        """
-        self._require_backend_registration()
-        if not self._workspace_initialized or self._scratch is None:
-            raise RuntimeError("scratch workspace is not initialized")
+        if nbytes is None:
+            return self._scratch
         if nbytes <= 0:
             raise ValueError(f"scratch bytes must be positive, got {nbytes}")
-        offset = self._scratch_cursor
-        # Round up to 256 so an int32 or bf16 view of the next slice stays aligned.
-        end = (offset + nbytes + 255) // 256 * 256
-        if end > self._scratch.numel():
-            raise RuntimeError(f"scratch allocation needs {end} bytes but the workspace has {self._scratch.numel()}")
-        self._scratch_cursor = end
-        return self._scratch[offset : offset + nbytes]
-
-    def reset_scratch(self) -> None:
-        """Return the scratch cursor to the start so the next alloc reuses the tensor.
-
-        Call only after every cut from this cursor is unused. A cut still read by another stream
-        is overwritten by the next alloc.
-        """
-        self._require_backend_registration()
-        self._scratch_cursor = 0
+        if nbytes > self._scratch.numel():
+            raise RuntimeError(f"scratch allocation needs {nbytes} bytes but the workspace has {self._scratch.numel()}")
+        return self._scratch[:nbytes]
 
     def alloc_reused_bytes(self, nbytes: int) -> torch.Tensor:
-        """Cut nbytes from the reused cursor. Call after init_shared_workspace, when the backend uses it.
+        """从 reused 共享缓冲的当前游标切出 nbytes 字节并推进游标（需在 init_shared_workspace 之后调用）。
 
-        A role phase resets the cursor when its metadata is built, then its backends cut forward
-        from the start. Role phases do not run at the same time, so they share this one cursor. The
-        cut has to fit in the reused tensor allocated for the largest (role, phase) sum.
+        每次建步时重置游标，同一步内各配置组与 overlap 两个 microbatch 顺序往下切分互不重叠；
+        游标每次向上对齐到 256 字节，保证后续切片做 int32/bf16 视图时的地址对齐。不同角色与不同阶段不并发执行，
+        共用同一游标，总大小已在初始化时按最大 (role, phase) 需求总和预留。
         """
         self._require_backend_registration()
         if not self._workspace_initialized or self._reused is None:
@@ -215,7 +187,7 @@ class AttentionBackendManager:
         if nbytes <= 0:
             raise ValueError(f"reused bytes must be positive, got {nbytes}")
         offset = self._reused_cursor
-        # Round up to 256 so an int32 or bf16 view of the next slice stays aligned.
+        # 向上对齐到 256 字节，保证下一段切片转为 int32/bf16 视图时满足对齐要求。
         end = (offset + nbytes + 255) // 256 * 256
         if end > self._reused.numel():
             raise RuntimeError(f"reused allocation needs {end} bytes but the workspace has {self._reused.numel()}")
@@ -223,21 +195,17 @@ class AttentionBackendManager:
         return self._reused[offset : offset + nbytes]
 
     def init_shared_workspace(self) -> None:
-        """Allocate the scratch tensor and the reused tensor.
+        """一次性分配全管理器共享的 scratch 与 reused 两块显存张量。
 
-        Scratch is the max of get_scratch_buffer_bytes plus 256KB. Each report is that backend's total
-        and already includes overlap; index 1 is not added again here. alloc_scratch_bytes rounds each
-        cut up to 256, and the extra 256KB holds that padding.
-        Reused is a separate tensor. Its size is the biggest (role, phase) sum of get_reused_buffer_bytes
-        across the microbatch instances registered for that phase. A prefill node disables the decode
-        CUDA graph and does not build decode metadata, so that phase is left out of the sum.
-        Called once after every role has registered. Warmup and CUDA graph capture keep these addresses.
+        - scratch：取全部已登记实例 get_scratch_buffer_bytes() 的最大值，各后端按前缀复用。
+        - reused：对每个 (role, phase) 累加其下所有 microbatch 实例的对齐需求，取最大值分配；
+          prefill-only 节点不跑 decode 图与 metadata，统计时会跳过 decode 阶段。
+        必须在全部角色登记完成后调用一次；分配后的固定地址会在 warmup 与 CUDA Graph 捕获中长期保持不变。
         """
         self._require_backend_registration()
         if self._workspace_initialized:
             raise RuntimeError("shared workspace is already initialized")
-        scratch_report = self._max_backend_scratch_bytes()
-        scratch_size = scratch_report + 256 * 1024 if scratch_report else 0
+        scratch_size = self._max_backend_scratch_bytes()
         reused_size = self._max_role_phase_reused_bytes()
         device = get_current_device_id()
         self._scratch = torch.empty(scratch_size, dtype=torch.int8, device=device) if scratch_size else None
@@ -249,13 +217,13 @@ class AttentionBackendManager:
     def get_backend(
         self, model_role: str, phase: str, logical_layer_id: int, microbatch_index: int
     ) -> AttentionBackend:
-        """The backend that runs the layer in this phase and microbatch."""
+        """查询指定模型角色、阶段、microbatch 序号与逻辑层号绑定的后端实例。"""
         self._require_backend_registration()
         return self._layer_backends[model_role, phase, microbatch_index, logical_layer_id]
 
     @lru_cache(maxsize=64)
     def has_attention(self, model_role: str) -> bool:
-        """Whether this role registered any backend. Stable after finish_backend_registration."""
+        """判断该角色是否登记过任意 attention 后端（登记锁定后结果固定）。"""
         self._require_backend_registration()
         return any(
             configs for phase_groups in self.group_backends[model_role].values() for configs in phase_groups.values()
@@ -263,7 +231,7 @@ class AttentionBackendManager:
 
     # --- 每步 ---
     def create_att_metadata_by_group(self, infer_state: InferStateInfo) -> dict[Any, Any]:
-        """Build this microbatch's metadata, one entry per AttConfig of its role and phase."""
+        """重置 reused 游标，并为单个非 overlap 步构造所属角色与阶段各 AttConfig 组的 metadata。"""
         self._require_backend_registration()
         self._reset_reused_bytes()
         return self._create_att_metadata(infer_state)
@@ -273,10 +241,10 @@ class AttentionBackendManager:
         infer_state: InferStateInfo,
         infer_state1: InferStateInfo,
     ) -> tuple[dict[Any, Any], dict[Any, Any]]:
-        """Build both microbatches of one role phase before the reused cursor returns to the start.
+        """在同一个 reused 游标周期内连续构造 overlap 两个 microbatch（0 和 1）的 metadata。
 
-        The two states share a role and a phase. Their microbatch indexes are 0 and 1. Backends
-        that cut reused bytes while building the second state continue after the first state.
+        两个 infer_state 必须属于同一角色与同一阶段且 microbatch_index 分别为 0 和 1；
+        仅在最开始重置一次游标，保证 microbatch 1 切出的 reused 区间排在 microbatch 0 之后互不覆盖。
         """
         self._require_backend_registration()
         assert infer_state.att_state_role == infer_state1.att_state_role, "overlap microbatches must share one role"
@@ -290,7 +258,7 @@ class AttentionBackendManager:
 
     @lru_cache(maxsize=1)
     def _max_backend_scratch_bytes(self) -> int:
-        """Largest get_scratch_buffer_bytes among the registered backends."""
+        """计算全部已登记后端实例声明的 get_scratch_buffer_bytes() 最大值。"""
         scratch_bytes = 0
         for role_groups in self.group_backends.values():
             for phase_groups in role_groups.values():
@@ -300,7 +268,7 @@ class AttentionBackendManager:
         return scratch_bytes
 
     def _max_role_phase_reused_bytes(self) -> int:
-        """Sum get_reused_buffer_bytes inside one role and phase, then keep the largest group."""
+        """按 (role, phase) 累加其中各实例 256 字节对齐后的 reused 需求，返回所有组中的最大值。"""
         phases = ("prefill",) if get_env_start_args().run_mode == "prefill" else ("prefill", "decode")
         high = 0
         for role_groups in self.group_backends.values():
@@ -310,19 +278,18 @@ class AttentionBackendManager:
                     for backend in configs.values():
                         nbytes = backend.get_reused_buffer_bytes()
                         if nbytes > 0:
-                            # Round up to 256 so an int32 or bf16 view of the next slice stays aligned.
+                            # 每次切片按 256 字节对齐累加，与 alloc_reused_bytes 运行期推进规则一致。
                             cursor = (cursor + nbytes + 255) // 256 * 256
                 high = max(high, cursor)
         return high
 
     def _create_att_metadata(self, infer_state: InferStateInfo) -> dict[Any, Any]:
-        """Metadata for this microbatch, one entry per AttConfig registered for its role and phase.
+        """按当前 infer_state 的 (role, phase, microbatch_index)，为该组每个 AttConfig 构造一份 metadata。
 
-        The key is the AttConfig. The value is that config's backend.create_att_metadata for this
-        infer_state. A layer reads it with infer_state.att_metadata[backend.att_config]. A phase that
-        registered no backends returns {}.
+        返回映射以 AttConfig 为键、以对应 backend.create_att_metadata(infer_state) 的结果为值，
+        层代码通过 infer_state.att_metadata[backend.att_config] 取用；未登记后端的阶段返回 {}。
 
-        A main-model decode step whose microbatch 0 has GQA and GDN:
+        例如主模型在 decode microbatch 0 同时包含 GQA 与 GDN 混合层时返回：
 
         {
             GQAAttConfig(...): FA3DecodeMetadata(...),
@@ -347,12 +314,11 @@ class AttentionBackendManager:
             raise RuntimeError("attention backend registration is not finished")
 
     # --- 辅助函数 ---
-    # 从 register_backends 抽出的计算，只在登记时使用。
+    # 以下辅助方法从 register_backends 抽出，仅在模型加载登记期使用。
     def _microbatch_indexes(self, model: TpPartBaseModel, phase: str) -> tuple[int, ...]:
-        """The microbatches this role builds for the phase.
+        """返回该模型角色在指定阶段需要登记的 microbatch 序号元组。
 
-        Index 0 is the unsplit batch. Overlap adds index 1 for that phase only. A draft model uses the
-        same phase flags as the main model.
+        0 为未拆分的常规批；对应阶段开启 microbatch overlap 时追加 1（草稿模型沿用与主模型相同的阶段开关）。
         """
         enabled = (
             getattr(model.args, "enable_prefill_microbatch_overlap", False)
@@ -369,10 +335,10 @@ class AttentionBackendManager:
         enable_tpsp_mix_mode: bool,
         graph_max_batch_size: int,
     ) -> int:
-        """The most decode rows one step can hold.
+        """计算单步 decode 最多可能容纳的 query 行数上限（供 AttentionBuildInfo 固定容量）。
 
-        Registration stores this on AttentionBuildInfo. Each step writes the same number onto infer_state,
-        so eager and CUDA graph steps share one buffer. A graph batch is a prefix of it.
+        由 running_max_req_size * (mtp_step + 1) 算得后按 TPSP 与图最大 batch 对齐，保证 eager 与 CUDA Graph
+        步可共用同一套预分配页索引缓冲，小 batch 图只需取该容量前缀即可。
         """
         rows = running_max_req_size * (mtp_step + 1)
         if enable_tpsp_mix_mode:

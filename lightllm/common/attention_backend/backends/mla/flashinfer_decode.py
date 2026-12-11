@@ -69,7 +69,7 @@ class FlashInferMLADecodeBackend(
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
-        """一份 workspace。overlap 的另一个 microbatch 在 reset 之后复用它，所以不再另算一份。"""
+        """共享 workspace 所需字节数。所有实例共用同一个 scratch_tensor，只计最大值不累加。"""
         configure_flashinfer_jit_arch()
         return _WORKSPACE_BYTES
 
@@ -96,9 +96,8 @@ class FlashInferMLADecodeBackend(
         """
         from lightllm.common.types import GraphMode
 
-        # 另一个 microbatch 稍后在同一条 stream 上跑，所以复用这份 workspace。
-        infer_state.attention_backend_manager.reset_scratch()
-        workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())
+        # 同一条 CUDA stream 上顺序执行，直接借用共享 workspace 前缀。
+        workspace = infer_state.attention_backend_manager.scratch_tensor(nbytes=self.get_scratch_buffer_bytes())
         import flashinfer
         from lightllm.common.basemodel.triton_kernel.flashinfer_mla_plan import (
             fill_mla_decode_plan_for_cuda_graph,

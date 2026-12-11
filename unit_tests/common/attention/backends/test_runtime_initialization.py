@@ -81,10 +81,10 @@ def test_manager_allocates_one_workspace_of_the_largest_request(monkeypatch):
     manager.finish_backend_registration()
     manager.init_shared_workspace()
     scratch = manager.scratch_tensor()
-    assert scratch.numel() == 512 * 1024 * 1024 + 256 * 1024
+    assert scratch.numel() == 512 * 1024 * 1024
     assert scratch is manager.scratch_tensor()
     assert manager._reused is None
-    assert [allocation[0] for allocation in allocations] == [512 * 1024 * 1024 + 256 * 1024]
+    assert [allocation[0] for allocation in allocations] == [512 * 1024 * 1024]
     with pytest.raises(RuntimeError, match="already initialized"):
         manager.init_shared_workspace()
 
@@ -166,7 +166,7 @@ def test_scratch_takes_the_max_and_readonly_regions_are_added(monkeypatch):
     page = manager.alloc_reused_bytes(nbytes=128)
 
     scratch = manager.scratch_tensor()
-    assert scratch.numel() == 8000 + 256 * 1024
+    assert scratch.numel() == 8000
     assert cu.numel() == 64 and page.numel() == 128
     assert cu.data_ptr() != scratch.data_ptr()
     assert page.data_ptr() - cu.data_ptr() == 256
@@ -174,7 +174,7 @@ def test_scratch_takes_the_max_and_readonly_regions_are_added(monkeypatch):
     assert manager._scratch is scratch
 
 
-def test_scratch_alloc_reuses_the_prefix_after_reset(monkeypatch):
+def test_scratch_tensor_returns_shared_prefix_and_validates_bounds(monkeypatch):
     monkeypatch.setattr(attention_backend_manager, "get_current_device_id", lambda: 0)
     monkeypatch.setattr(
         attention_backend_manager.torch,
@@ -182,7 +182,6 @@ def test_scratch_alloc_reuses_the_prefix_after_reset(monkeypatch):
         lambda size, dtype, device: torch.zeros(size, dtype=dtype),
     )
     manager = AttentionBackendManager()
-    # 100 + 200 stays live until reset, so the reported high water is 300.
     manager.group_backends["main"] = {
         "prefill": {
             0: {
@@ -196,23 +195,18 @@ def test_scratch_alloc_reuses_the_prefix_after_reset(monkeypatch):
     }
     manager.finish_backend_registration()
     with pytest.raises(RuntimeError, match="scratch workspace is not initialized"):
-        manager.alloc_scratch_bytes(nbytes=16)
+        manager.scratch_tensor(nbytes=16)
     manager.init_shared_workspace()
 
-    assert manager.scratch_tensor().numel() == 300 + 256 * 1024
-    first = manager.alloc_scratch_bytes(nbytes=100)
-    second = manager.alloc_scratch_bytes(nbytes=200)
+    assert manager.scratch_tensor().numel() == 300
+    first = manager.scratch_tensor(nbytes=100)
+    second = manager.scratch_tensor(nbytes=200)
     assert first.numel() == 100 and second.numel() == 200
-    # 100 rounds up to 256, then 200 rounds up to another 256.
-    assert second.data_ptr() - first.data_ptr() == 256
-    assert manager._scratch_cursor == 512
+    assert first.data_ptr() == second.data_ptr() == manager.scratch_tensor().data_ptr()
+    with pytest.raises(ValueError, match="must be positive"):
+        manager.scratch_tensor(nbytes=0)
     with pytest.raises(RuntimeError, match="scratch allocation"):
-        manager.alloc_scratch_bytes(nbytes=manager.scratch_tensor().numel())
-
-    manager.reset_scratch()
-    again = manager.alloc_scratch_bytes(nbytes=100)
-    assert again.data_ptr() == first.data_ptr()
-    assert manager._scratch_cursor == 256
+        manager.scratch_tensor(nbytes=301)
 
 
 def test_backend_readonly_takes_the_max_across_role_phases(monkeypatch):

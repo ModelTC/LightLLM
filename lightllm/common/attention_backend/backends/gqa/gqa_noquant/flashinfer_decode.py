@@ -74,7 +74,7 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
 
     # --- 缓冲 ---
     def get_scratch_buffer_bytes(self) -> int:
-        """一份 workspace。另一个 microbatch 在 reset 之后接着用，所以不重复计入。"""
+        """共享 workspace 所需字节数。所有实例共用同一个 scratch_tensor，只计最大值不累加。"""
         workspace_bytes = get_env_start_args().flashinfer_workspace_size * 1024 * 1024
         if workspace_bytes <= 0:
             raise ValueError("the FlashInfer workspace size (--flashinfer_workspace_size) must be positive")
@@ -106,9 +106,8 @@ class FlashInferGQADecodeBackend(DecodeAttentionBackend[GQAAttConfig, FlashInfer
         """
         from lightllm.common.types import GraphMode
 
-        # 另一个 microbatch 稍后在同一条 stream 上跑，所以复用这份 workspace。
-        infer_state.attention_backend_manager.reset_scratch()
-        workspace = infer_state.attention_backend_manager.alloc_scratch_bytes(nbytes=self.get_scratch_buffer_bytes())
+        # 同一条 CUDA stream 上顺序执行，直接借用共享 workspace 前缀。
+        workspace = infer_state.attention_backend_manager.scratch_tensor(nbytes=self.get_scratch_buffer_bytes())
         import flashinfer
         from flashinfer.decode import fast_decode_plan
 

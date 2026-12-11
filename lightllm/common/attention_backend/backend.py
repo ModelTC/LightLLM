@@ -1,29 +1,20 @@
-"""Attention backends and the inputs to create_att_metadata and forward.
+"""Attention 后端基类以及建步与前向计算的数据契约。
 
-Family configuration and one call's tensors use Att. The AttConfig type parameter is implemented
-by GQAAttConfig, GDNAttConfig, and the other *AttConfig classes; AttInputs by the matching
-*AttInputs classes. A backend holds att_config, and forward receives att_inputs. The object shared
-by compatible model layers for one step stays AttentionMetadata; its field is att_metadata.
-LayerAttentionConfig is the model layer's prefill and decode pair of AttConfigs, not an AttConfig.
+命名按生命周期与作用域区分：
+- AttConfig：单个 attention 算子族的静态配置，模型加载时确定，由 AttentionBackend 实例持有；
+  具体子类如 GQAAttConfig、GDNAttConfig、QSAAttConfig 等。
+- LayerAttentionConfig：模型单层返回给 manager 的 (prefill, decode) 配置对，本身不是 AttConfig。
+- AttentionBuildInfo：登记该角色后端时已固定的容量上限（页大小、最大序列长度、CUDA Graph 上限等）。
+- InferStateInfo：单步前向的请求布局、KV 页表/状态索引等步级上下文。
+- AttentionMetadata：单步内同一 (role, phase, microbatch_index, AttConfig) 共享的步级元数据，
+  由 backend.create_att_metadata() 生成并写入 infer_state.att_metadata[att_config]。
+- AttInputs：单层单次 forward() 借用的输入张量（q、KV cache 视图、scale、稀疏索引或线性状态视图等）。
 
-Each type is named for how long it lives:
-
-- AttConfig: the static configuration of one attention, fixed when the model loads. An
-  AttentionBackend instance holds this config.
-- InferStateInfo: request layout and KV cache indices for one forward step.
-- AttentionMetadata: the attention metadata shared by compatible model layers in one microbatch.
-  Backends that prepare page tables, recurrent indices or wrappers keep them in their metadata.
-- AttInputs: the tensors of one attention call.
-
-In each phase, layers with the same AttConfig and microbatch share one backend. A prefill backend is a
-PrefillAttentionBackend and a decode backend is a DecodeAttentionBackend; the class is the phase.
-AttentionBuildInfo is the information already fixed when that instance is built. The constructor also
-records the model role and the microbatch index this instance serves. A backend copies the build
-values it uses and does not keep the object. The instance creates the step's metadata and keeps the
-storage CUDA graphs read.
-
-Attention metadata is built every step, including CUDA graph replay steps. The caller writes the KV cache
-before attention and passes the attention metadata explicitly rather than through a global forward context.
+分阶段与实例共享约定：
+- PrefillAttentionBackend 与 DecodeAttentionBackend 分别代表 prefill 与 decode 两个阶段。
+- 在同一 (role, phase, microbatch_index) 下，AttConfig 相同的模型层共用同一个 AttentionBackend 实例。
+- backend 实例会保存本角色跨步复用的 CUDA Graph 缓冲，但不长期持有 InferStateInfo。
+- 步级 metadata 在每步首层执行前（CUDA Graph 捕获区域之外）统一构造，KV cache 由调用方在 attention 之前写入。
 """
 
 from __future__ import annotations
@@ -44,36 +35,34 @@ AttInputs = TypeVar("AttInputs")
 
 @dataclass(frozen=True)
 class AttentionBuildInfo:
-    """Values already fixed when an attention backend is built.
+    """构建 AttentionBackend 实例时已固定的模型与启动期容量配置。
 
-    page_size and diverse_mode come from the startup args. max_seq_len, the CUDA graph limits and the
-    speculative decode layout belong to this model instance: a draft model can differ from the main model.
-    A backend copies the fields it uses and does not keep this object.
+    main 与 draft 模型各自构造自己的 AttentionBuildInfo（例如 draft 模型的 decode 行数与图上限可能不同于 main）。
+    各 backend 在 __init__ 中按需读取所需字段，不长期持有本对象。
     """
 
+    # KV cache 的物理页大小（来自启动参数 --page_size）。
     page_size: int
+    # 该模型实例允许的最大序列总长度（用于预计算页表列数、最大页数等容量）。
     max_seq_len: int
+    # decode CUDA Graph 支持的最大 batch size（非图模式也用于容量估算）。
     graph_max_batch_size: int
+    # 是否启用 diverse decode 模式（影响分块并行与分组逻辑）。
     diverse_mode: bool
-    # Decode rows a step may contain: requests times MTP rows, TP-aligned, and at least the CUDA graph batch.
+    # 单步 decode 最多容纳的 query 行数：已按 MTP 步数展开、TP/SP 对齐，且不小于 graph_max_batch_size。
     max_decode_rows: int
-    # KV length a CUDA graph step may reach. None when this model has no decode graph.
+    # decode CUDA Graph 允许达到的最大 KV 长度；未启用 decode 图时为 None。
     graph_max_kv_seq_len: Optional[int]
-    # Query rows one request contributes during decode.
+    # 单个请求在 decode 阶段贡献的 query 行数（非投机为 1，投机/MTP 时主模型为 mtp_step + 1）。
     max_decode_rows_per_request: int
-    # The main model accepts a variable number of draft tokens per request.
+    # 主模型是否启用动态投机验证（每个请求每步可接受变长草稿 token）。
     dynamic_verify: bool
 
 
 class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
-    """Prepare shared metadata once per step and run one attention call."""
+    """负责单组层的步级 metadata 构造与单层前向计算。"""
 
     # --- 构造函数 ---
-    # 模型登记时由 BackendSelector 调用一次，之后不再调用。身份是
-    # (role, microbatch_index, AttConfig)：同一角色、同一阶段、同一 microbatch、同一份配置的层共用这一份实例。
-    # 阶段写在子类上，PrefillAttentionBackend 或 DecodeAttentionBackend，没有单独的 phase 字段。
-    # 从 AttentionBuildInfo 抄走本实现用到的容量（page size、decode 行数、graph 上限），不保留那份对象，
-    # 也不保存 InferStateInfo。配置检查和机器检查均由选择器在类上分别前置/后置执行，构造里不再隐式调用。
     def __init__(
         self,
         role: str,
@@ -81,90 +70,61 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         att_config: AttConfig,
         build_info: AttentionBuildInfo,
     ) -> None:
-        """Bind this instance to one role, one microbatch and one AttConfig.
+        """将当前后端实例绑定到指定的模型角色、microbatch 序号与静态 AttConfig。
 
-        role is "main" or "draft0" .. "draft35". microbatch_index 0 is the unsplit batch; overlap
-        builds a second instance at 1. att_config is the static configuration shared by the layers
-        this instance serves. build_info carries capacities already fixed for this model; copy the
-        fields this backend needs and drop the object. BackendSelector validates att_config through
-        check_att_config_supported before calling this constructor.
+        由 BackendSelector 在模型加载登记阶段调用一次：先执行 check_att_config_supported，再构造实例。
+        子类的 __init__ 应只拷贝需要的容量值，不要持有 build_info 或 InferStateInfo。
         """
+        # 本实例服务的静态 attention 配置，同一角色同阶段同 microbatch 下配置相同的层共享此实例。
         self.att_config = att_config
-        # main, or draft0 .. draft35. One instance serves one model role.
+        # 所属模型角色："main" 或 "draft0" .. "draft35"，用于区分不同角色的跨步状态与图缓冲。
         self.role = role
-        # 0 is the unsplit batch. Overlap builds a second instance at 1.
+        # 所属 microbatch 序号：普通模式为 0；开启对应阶段 microbatch overlap 时，第二路会建序号为 1 的实例。
         self.microbatch_index = microbatch_index
 
     # --- 属性 ---
-    # 登记结束后 manager.requires_cpu_cache_sync 对所有实例取或。为真时，这一步的 CPU cache
-    # 搬运不能和该 backend 的 kernel 在 GPU 上重叠。默认不需要同步；FA3 由环境变量打开。
     @property
     def requires_cpu_cache_sync(self) -> bool:
-        """Whether its kernels must not overlap CPU cache copies on the GPU.
+        """当前实现的 kernel 在 GPU 上是否禁止与 CPU cache 异步搬运流重叠。
 
-        The manager ORs this across every registered instance after registration finishes. A true
-        result makes the step wait for CPU cache copies before these kernels run. The default is
-        false. An implementation that cannot overlap those copies overrides this with a fixed value.
+        全部角色登记完成后，manager 对所有实例取逻辑或；若任一实例为 True，调用步需等待 CPU cache
+        拷贝完成后再发射 attention kernel。默认返回 False（例如 FA3 在开启对应环境变量时覆写）。
         """
         return False
 
     # --- 缓冲 ---
-    # init_shared_workspace 在全部角色登记后调用一次，用来决定两块共享 tensor 的大小，不是每步调用。
-    # scratch 用 alloc_scratch_bytes 从游标往下切。调用方确认切出去的片段不再被任何 stream 读之后，
-    # 调用 reset_scratch 把游标拨回开头。get_scratch_buffer_bytes 报的是这个 backend 自己的总量估计，
-    # overlap 已经算在里面：第二个 microbatch 要单独留一段，就加进这个数；reset 之后能复用，就不要再加一份。
-    # manager 在所有实例里取最大，再加 256KB，只分配一次，不会因为 index 1 再乘一份。
-    # alloc_scratch_bytes 每一刀按 256 字节对齐，补齐的空隙算在这 256KB 里，上报的总量不用包含它。
-    # reused 一步写一次、同组各层再读。每个实例只报自己这一次 alloc_reused_bytes 的字节数；
-    # manager 把同一角色、同一阶段里登记出来的实例（含 overlap 的 index 0 和 1）相加，每刀按 256 字节对齐，
-    # 再在这些和里取最大的一块。返回 0 表示这个实例不用这块缓冲。
     def get_scratch_buffer_bytes(self) -> int:
-        """This backend's total scratch estimate, overlap included, or 0 when it allocates none.
+        """声明当前实例运行期需要的共享临时 scratch workspace 字节数；不需要时返回 0。
 
-        The number already contains overlap. A second microbatch that keeps its own cut is part of
-        the total. A second microbatch that reuses the cut after reset_scratch is not added again.
-        The manager takes the maximum across roles, phases and microbatches, adds 256KB, and allocates
-        that once. It does not add another copy for index 1. alloc_scratch_bytes cuts forward from the
-        cursor and rounds each cut up to 256. That padding fits in the 256KB and is not part of this
-        report.
-        reset_scratch returns the cursor to the start after every outstanding cut is unused. The
-        size is fixed at registration and is not a per-step value.
+        所有角色与阶段共用同一块 scratch（例如 FlashInfer split-k 临时区），manager 在全部登记实例里取最大值
+        于 init_shared_workspace() 分配一次。假设各实例（含 overlap 的 microbatch 0/1）在同一条 CUDA stream 上
+        顺序执行 wrapper.run()，因此无需为 overlap 乘倍，也不重复累加。返回值为加载期固定值。
         """
         return 0
 
     def get_reused_buffer_bytes(self) -> int:
-        """Bytes of the one alloc_reused_bytes cut this instance takes while building a step, or 0.
+        """声明当前实例在单次 create_att_metadata() 中向 reused 游标申请的字节数；不需要时返回 0。
 
-        Report the nbytes passed to that single call, not a second microbatch and not the 256-byte
-        padding. The manager adds the reports of every instance registered for one role and phase,
-        rounding each cut up to 256, then keeps the largest of those sums. Overlap contributes a
-        second instance, so two cuts are reserved only when index 1 was registered. A prefill node
-        leaves the decode phase out of the sum. The cut is taken from the shared cursor the first
-        time create_att_metadata runs for this step.
+        reused 用于保存一步写一次、同组各层后续都会读取的数据（如页表、页索引等），在同一角色同一阶段的
+        (microbatch 0/1 与不同 AttConfig) 之间必须互不重叠。只需返回单次 alloc_reused_bytes(nbytes) 的大小，
+        manager 会对同一 (role, phase) 内所有实例的申请按 256 字节对齐后求和，再在不同 (role, phase) 间取最大值。
+        prefill 节点不开启 decode 图，统计时会忽略 decode 阶段。
         """
         return 0
 
     # --- 每步 ---
-    # 每步在第一层之前调用 create_att_metadata 一次，CUDA graph 的捕获和 replay 也走这里，并且发生在
-    # 捕获区域之外。返回值放进 infer_state.att_metadata[att_config]，同组各层共用。forward 是每一层的
-    # 一次调用，只读这份 metadata 和本层的 AttInputs，把结果写入调用方的 out。backend 不写 KV cache。
     @abstractmethod
     def create_att_metadata(self, infer_state: "InferStateInfo") -> AttentionMetadata:
-        """Build this AttConfig's metadata for infer_state's microbatch.
+        """为 infer_state 所属的 microbatch 构造本组共享的步级 metadata。
 
-        Runs once per step before the first layer, including CUDA graph capture and replay, and
-        outside the captured region. Do not keep infer_state. Page tables, plans and wrappers that
-        later layers read belong in the returned metadata.
+        每步在首层执行前（且位于 CUDA Graph 捕获区域之外）调用一次，返回值存入 infer_state.att_metadata[att_config]。
+        禁止保存 infer_state 引用；页表、调度计划、FlashInfer wrapper 等各层共享信息都应放进返回的 metadata。
 
-        Graph storage stays on this instance, keyed by batch size; the microbatch is already this
-        instance. Replay updates those tensors in place and sizes launches for the graph capacity,
-        not the capture step's actual length. Host values baked into the graph stay as captured.
-        A field that only picks a kernel config, which the kernel then rereads on the GPU, is a hint
-        and may take the step's actual value; name it in the backend's docstring.
-
-        A scratch cut comes from alloc_scratch_bytes. Reset the cursor with reset_scratch once those
-        cuts are unused. A reused cut comes from alloc_reused_bytes, once per build, for exactly
-        get_reused_buffer_bytes bytes.
+        关于 CUDA Graph：
+        - 捕获用到的固定地址张量由后端实例按 batch_size 持有（microbatch 已由实例本身隔离）。
+        - replay 时就地改写捕获缓冲，kernel 发射规模应按捕获容量（而非当步真实长度）设置，以免读旧值或越界；
+          若某参数仅作为 kernel 选核提示且 kernel 实际长度在 GPU 张量上读取，可取当步真实值（需在子类注释说明）。
+        - scratch 临时 workspace 前缀通过 scratch_tensor(nbytes) 获取；reused 切片通过 alloc_reused_bytes(nbytes) 获取。
         """
 
     @abstractmethod
@@ -176,60 +136,44 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
         out: torch.Tensor,
         alloc_func=torch.empty,
     ) -> torch.Tensor:
-        """Run one layer and return out itself.
+        """执行单层 attention，把结果写入 out 并返回 out 本身。
 
-        infer_state is this step. att_metadata is the object create_att_metadata returned for it.
-        att_inputs holds this layer's tensors: query, cache views, scales, sparse indices, or the
-        linear state views.
-        out is the caller's buffer and must not alias those inputs or the metadata. Fill it and
-        return that same tensor.
+        参数说明：
+        - infer_state：当步推理状态。
+        - att_metadata：本步 create_att_metadata() 返回的共享元数据。
+        - att_inputs：当前层的输入张量（query、KV cache 视图、scale、稀疏索引或线性状态视图等）。
+        - out：调用方预分配的输出张量，不得与输入或 metadata 别名；除算子无 out 参数、需头维 padding
+          或需高精度规约再写回外，kernel 应直接原地写入 out。
+        - alloc_func：层内临时张量分配器，后端不得长期持有由此分配的临时张量，以兼容图内存池与复用。
 
-        Kernels write out directly. Copy into it only when a kernel has no out argument, needs
-        padded heads, or merges partial results at higher precision first. Temporaries go through
-        alloc_func(shape, dtype=, device=); this backend does not keep them. The caller's allocator
-        owns reuse and the CUDA graph lifetime.
-
-        On replay, kernels read the addresses captured earlier. create_att_metadata has already
-        updated those addresses. Linear attention updates the caller's conv and SSM views in place,
-        once per layer per step. This method does not write the KV cache.
+        注意：replay 时 kernel 读此前捕获的地址（已由 create_att_metadata 就地刷新）；线性注意力原地更新调用方传入的
+        conv/SSM 视图；本接口不负责写 KV cache。
         """
 
     # --- 配置检查 ---
-    # 选择器在构造实例前于服务进程里调用。子类读 AttConfig、role 和 AttentionBuildInfo，判断形状、dtype、滑窗、
-    # 因果、sinks、KV 量化和已经固定的容量。不支持就抛 NotImplementedError。auto 会跳过这个实现再试
-    # 下一个名字；命令行显式指定的名字则在加载时变成 ValueError。基类接受任何配置。这里不启动子进程，
-    # 也不跑 kernel。
     @classmethod
     def check_att_config_supported(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
-        """Raise NotImplementedError when this class cannot run att_config for role.
+        """校验静态 AttConfig 与启动容量是否被当前后端支持，不支持时抛出 NotImplementedError。
 
-        Called by BackendSelector in the server process before constructing an instance. Inspect the
-        static configuration, the role and the build info: head counts, dtypes, windows, the causal
-        mask, sinks, KV quantization and the capacities already fixed for this model. Do not read
-        the machine, import an optional library, or launch a kernel; that belongs to
-        check_runtime_available. The base implementation accepts every configuration.
+        由 BackendSelector 在服务主进程构建实例前调用，仅做纯配置判断（头数、dtype、滑窗、causal、sinks、
+        量化方式、固定容量上限等）。禁止在此探测硬件、导入可选第三方算子库或发射 CUDA kernel。
+        auto 模式下抛出任意异常会跳过该候选，显式指定则直接报错；基类默认接受所有配置。
         """
 
     # --- 机器检查 ---
-    # 选择器在构造成功之后调用，确认当前机器上的库和 GPU 能跑这个实现。rank 0 在子进程里执行，结果广播
-    # 到其余 rank。子类用 AttConfig 组一个短输入，跑自己的 kernel，失败就抛异常。auto 跳过并试下一个；
-    # 显式指定的名字在加载时报错。Triton 保持基类的空实现，不启动子进程。_spawn_check 会对子进程检查结果
-    # 做缓存，overlap 的第二份实例不会重复启动子进程。
     @classmethod
     def check_runtime_available(cls, role: str, att_config: AttConfig, build_info: AttentionBuildInfo) -> None:
-        """Raise when this class cannot run att_config for role on the current machine.
+        """在子进程中实跑一次短探针，确认当前机器环境（第三方库、GPU 架构、数值有限性）可运行该后端。
 
-        The selector calls this after a successful construction. Rank 0 runs it in a child process
-        and broadcasts the result. Build a short input from att_config and run this backend's own
-        kernel; raise on a missing library, an unsupported GPU, or a non-finite result. The base
-        implementation does nothing, so Triton does not start a child process. _spawn_check caches
-        probe results so duplicate checks such as overlap microbatches do not respawn the process.
+        由 BackendSelector 在构造实例后通过 runtime_is_available() 调用：仅 rank 0 在子进程执行并广播结果；
+        Triton 等无需子进程探测的后端直接沿用基类空实现。_spawn_check 已启用 @lru_cache 缓存探测结果，
+        同一参数的重复检查（例如 overlap 的第二个 microbatch）不会重复起子进程。
         """
 
 
 class PrefillAttentionBackend(AttentionBackend[AttConfig, AttentionMetadata, AttInputs]):
-    """A backend that runs prefill. Subclassing this, not a phase field, says so."""
+    """Prefill 阶段后端基类。通过继承区分阶段，而非额外保存 phase 字段。"""
 
 
 class DecodeAttentionBackend(AttentionBackend[AttConfig, AttentionMetadata, AttInputs]):
-    """A backend that runs decode. Subclassing this, not a phase field, says so."""
+    """Decode 阶段后端基类。通过继承区分阶段，而非额外保存 phase 字段。"""
