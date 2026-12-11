@@ -277,8 +277,8 @@ class ExponentialDecayLengthPenalty(ctypes.Structure):
 
     def initialize(self, inputs: Tuple[int, float]):
         assert len(inputs) == 2, "ExponentialDecayLengthPenalty must be Tuple[int, float]"
+        assert 0 <= inputs[0] < 2 ** 31, "ExponentialDecayLengthPenalty item0 must be int in [0, 2**31)"
         self.item0 = inputs[0]
-        assert self.item0 >= 0, "ExponentialDecayLengthPenalty item0 must be int >= 0"
         self.item1 = inputs[1]
         if not math.isfinite(self.item1):
             raise ValueError("exponential_decay_length_penalty[1] must be finite")
@@ -381,6 +381,8 @@ class SamplingParams(ctypes.Structure):
     def init(self, tokenizer, **kwargs):
         """Initialize and validate sampling parameters synchronously."""
         super().__init__()
+        for name in _C_INT_KWARGS:
+            _check_c_int(name, kwargs.get(name))
         self.best_of = kwargs.get("best_of", 1)
         self.n = kwargs.get("n", self.best_of)
         self.do_sample = kwargs.get("do_sample", SamplingParams._do_sample)
@@ -645,6 +647,33 @@ class SamplingParams(ctypes.Structure):
         ret["group_request_id"] = self.group_request_id
         ret["suggested_dp_index"] = self.suggested_dp_index
         return ret
+
+
+# SamplingParams fields stored as 32-bit c_int that are read from the request kwargs.
+_C_INT_KWARGS = (
+    "best_of",
+    "n",
+    "top_k",
+    "image_max_patch_num",
+    "min_pixels",
+    "max_pixels",
+    "max_new_tokens",
+    "min_new_tokens",
+    "suggested_dp_index",
+    "prompt_logprobs",
+    "output_top_logprobs",
+    "_initial_reasoning_state",
+)
+
+
+def _check_c_int(name: str, value) -> None:
+    """Reject an int outside the 32-bit signed range before it is assigned to a ``c_int`` field.
+
+    ctypes silently wraps such values (``2**32 + 5`` would be stored as ``5``), so without this check an
+    out-of-range request value is replaced by an unrelated in-range one instead of being rejected.
+    """
+    if isinstance(value, int) and not -(2 ** 31) <= value < 2 ** 31:
+        raise ValueError(f"{name} must be a 32-bit signed integer, got {value}")
 
 
 def _check_and_store_int_token_ids(dst, ids: List[int], max_length: int, name: str) -> int:

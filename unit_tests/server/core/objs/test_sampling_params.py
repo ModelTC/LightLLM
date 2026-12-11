@@ -187,6 +187,31 @@ def test_sampling_params_initialization():
     assert params.pd_master_node_id.get() == pd_master_node_id
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_new_tokens": 2 ** 32 + 5},
+        {"max_new_tokens": 2 ** 31},
+        {"min_new_tokens": 2 ** 32 + 1},
+        {"top_k": 2 ** 32 + 5},
+        {"top_k": -(2 ** 31) - 1},
+        {"best_of": 2 ** 32 + 1, "n": 2 ** 32 + 1},
+        {"output_top_logprobs": 2 ** 32 + 2},
+        {"image_max_patch_num": 2 ** 32 + 7},
+    ],
+)
+def test_sampling_params_rejects_int_outside_c_int_range(kwargs):
+    params = SamplingParams()
+    with pytest.raises(ValueError, match="32-bit"):
+        params.init(None, **kwargs)
+
+
+def test_exponential_decay_length_penalty_rejects_index_outside_c_int_range():
+    penalty = ExponentialDecayLengthPenalty()
+    with pytest.raises(AssertionError):
+        penalty.initialize((2 ** 32 + 3, 1.5))
+
+
 def test_client_cannot_set_pd_kv_trans_params():
     params = SamplingParams()
     params.init(None, pd_kv_trans_params="AAAAdeadbeefBBBB")
