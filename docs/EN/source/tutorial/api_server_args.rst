@@ -624,6 +624,12 @@ Performance Optimization Parameters
     * ``int4kv``: INT4 KV quantization
     * ``fp8kv_sph``: FP8 static per-head quantization, uses fa3 backend
     * ``fp8kv_spt``: FP8 static per-tensor quantization, uses flashinfer backend
+    * ``fp8kv_dsa`` supports sparse attention in DeepSeek-V3.2 and GLM-5.3 Flash.
+    * ``nvfp4kv`` stores the NoPE latent for GLM-5.3 Flash. It requires BF16 computation, a 512-channel latent and FA3 support. Each group of 16 E2M1 values shares one E4M3 scale computed at write time. No calibration file is needed. With a 128-channel indexer each layer uses 432 bytes per token including the index and alignment padding. Linear-attention state precision is configured separately.
+
+    For FP8 DeepEP on Hopper, set ``LIGHTLLM_ENABLE_COMPACT_EP_DECODE=1`` on every rank before startup
+    to allow smaller expert GEMM tiles on eligible batches. All ranks must use the same setting.
+    DeepGEMM is the default. Concentrated routing can make smaller tiles slower, so measure the tradeoff on your workload.
 
 .. option:: --linear_att_hash_page_size
 

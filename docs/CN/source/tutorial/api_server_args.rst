@@ -562,10 +562,16 @@ PD 分离模式参数
 
 .. option:: --llm_kv_type
 
-    推理后端使用什么类型的数据存储kv cache, 可选值为 "None", "int8kv", "int4kv", "fp8kv_sph", "fp8kv_spt"
+    选择 KV cache 的存储格式。除 ``None``、``int8kv``、``int4kv`` 外，还可以使用以下格式。
 
     - ``fp8kv_sph``: FP8 静态按 head 量化，对应 fa3 后端
     - ``fp8kv_spt``: FP8 静态按 tensor 量化，对应 flashinfer 后端
+    - ``fp8kv_dsa`` 用于 DeepSeek-V3.2 或 GLM-5.3 Flash 的稀疏注意力。
+    - ``nvfp4kv`` 用于 GLM-5.3 Flash 的 NoPE 稀疏注意力。要求 BF16 计算、512 维 latent 和支持 FA3 的设备。每 16 个 E2M1 值共享一个 E4M3 scale，写入时动态量化，无需校准文件。128 维索引下每层每 token 占 432 字节，包含索引和对齐填充。线性注意力状态的精度由原有参数单独控制。
+
+    Hopper 上的 FP8 DeepEP 可在所有 rank 启动前设置 ``LIGHTLLM_ENABLE_COMPACT_EP_DECODE=1``，
+    允许兼容的小批次使用较窄的专家矩阵分块。所有 rank 必须使用相同设置。默认使用 DeepGEMM。
+    路由集中在少数专家时较窄分块可能更慢，建议先用实际负载对比。
 
 .. option:: --linear_att_hash_page_size
 
