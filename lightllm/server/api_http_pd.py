@@ -17,14 +17,11 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from lightllm.server.pd_io_struct import ObjType
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.websocket_utils import set_pd_websocket_write_buffer
+from lightllm.utils.websocket_utils import PD_HEARTBEAT_TIMEOUT_SECONDS, set_pd_websocket_write_buffer
 
 logger = init_logger(__name__)
 
 router = APIRouter()
-
-PD_HEARTBEAT_TIMEOUT_SECONDS = 30
-PD_HEARTBEAT_CHECK_INTERVAL_SECONDS = 1
 
 
 @router.websocket("/pd_register")
@@ -40,22 +37,9 @@ async def register_and_keep_alive(websocket: WebSocket):
     logger.info(f"received regist_json {regist_json}")
     pd_client = await g_objs.httpserver_manager.register_pd(regist_json, websocket)
 
-    loop = asyncio.get_running_loop()
-    recv_task = asyncio.ensure_future(websocket.receive_bytes())
     try:
-        silent_seconds = 0.0
         while True:
-            wait_start = loop.time()
-            done, _ = await asyncio.wait({recv_task}, timeout=PD_HEARTBEAT_CHECK_INTERVAL_SECONDS)
-            if not done:
-                # 本地 event loop 被阻塞的时间不计入对端静默时间，否则卡顿结束时超时会先于已到达的心跳被处理。
-                silent_seconds += min(loop.time() - wait_start, 2 * PD_HEARTBEAT_CHECK_INTERVAL_SECONDS)
-                if silent_seconds >= PD_HEARTBEAT_TIMEOUT_SECONDS:
-                    raise asyncio.TimeoutError()
-                continue
-            data = recv_task.result()
-            recv_task = asyncio.ensure_future(websocket.receive_bytes())
-            silent_seconds = 0.0
+            data = await asyncio.wait_for(websocket.receive_bytes(), timeout=PD_HEARTBEAT_TIMEOUT_SECONDS)
             obj = pickle.loads(data)
             if isinstance(obj, tuple) and obj and obj[0] == ObjType.HEARTBEAT:
                 continue
@@ -73,7 +57,6 @@ async def register_and_keep_alive(websocket: WebSocket):
         logger.error(f"client {regist_json} has error {str(e)}")
         logger.exception(str(e))
     finally:
-        recv_task.cancel()
         logger.error(f"client {regist_json} removed")
         await g_objs.httpserver_manager.remove_pd(pd_client=pd_client, websocket=websocket)
     return

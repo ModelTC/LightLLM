@@ -11,6 +11,11 @@ from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 # without waiting for the socket, and the 32 KiB gap keeps a full buffer from
 # holding token traffic for megabytes.
 PD_WEBSOCKET_WRITE_LIMIT = (256 * 1024, 256 * 1024 - 32 * 1024)
+# PD control-plane WebSocket heartbeat and protocol keepalive timings (seconds).
+PD_HEARTBEAT_INTERVAL_SECONDS = 15
+PD_HEARTBEAT_TIMEOUT_SECONDS = 60
+PD_REPORT_PING_INTERVAL_SECONDS = 60
+PD_REPORT_PING_TIMEOUT_SECONDS = 60
 
 
 def websocket_message_exceeds_limit(payload: bytes) -> bool:

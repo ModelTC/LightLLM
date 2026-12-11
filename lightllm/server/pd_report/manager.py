@@ -29,7 +29,11 @@ from lightllm.utils.graceful_utils import graceful_registry
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_pd_report_ipc_address
 from lightllm.utils.process_check import start_parent_check_thread
-from lightllm.utils.websocket_utils import PD_WEBSOCKET_WRITE_LIMIT
+from lightllm.utils.websocket_utils import (
+    PD_REPORT_PING_INTERVAL_SECONDS,
+    PD_REPORT_PING_TIMEOUT_SECONDS,
+    PD_WEBSOCKET_WRITE_LIMIT,
+)
 
 logger = init_logger(__name__)
 
@@ -204,8 +208,8 @@ class PdReportManager:
                     async with websockets.connect(
                         uri=uri,
                         compression=None,
-                        ping_interval=60,
-                        ping_timeout=60,
+                        ping_interval=PD_REPORT_PING_INTERVAL_SECONDS,
+                        ping_timeout=PD_REPORT_PING_TIMEOUT_SECONDS,
                         max_size=get_lightllm_websocket_max_message_size(),
                         write_limit=PD_WEBSOCKET_WRITE_LIMIT,
                     ) as websocket:
