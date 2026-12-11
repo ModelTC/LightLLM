@@ -1,0 +1,66 @@
+{
+  "136": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "144": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "152": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "160": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "168": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "176": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "184": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "192": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "200": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "208": {
+    "num_warps": 8,
+    "unroll_sinkhorn": false
+  },
+  "216": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "224": {
+    "num_warps": 8,
+    "unroll_sinkhorn": false
+  },
+  "232": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "240": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "248": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "256": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  }
+}

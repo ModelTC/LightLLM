@@ -1,0 +1,6 @@
+{
+  "2048": {
+    "num_warps": 1,
+    "unroll_sinkhorn": true
+  }
+}

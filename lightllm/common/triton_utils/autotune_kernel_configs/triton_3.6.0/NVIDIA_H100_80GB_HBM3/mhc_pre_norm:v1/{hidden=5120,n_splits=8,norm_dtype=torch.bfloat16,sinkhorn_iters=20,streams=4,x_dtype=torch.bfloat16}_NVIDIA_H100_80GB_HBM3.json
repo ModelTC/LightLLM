@@ -1,0 +1,22 @@
+{
+  "1024": {
+    "num_warps": 1,
+    "unroll_sinkhorn": true
+  },
+  "712": {
+    "num_warps": 2,
+    "unroll_sinkhorn": true
+  },
+  "720": {
+    "num_warps": 4,
+    "unroll_sinkhorn": false
+  },
+  "728": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "736": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  }
+}

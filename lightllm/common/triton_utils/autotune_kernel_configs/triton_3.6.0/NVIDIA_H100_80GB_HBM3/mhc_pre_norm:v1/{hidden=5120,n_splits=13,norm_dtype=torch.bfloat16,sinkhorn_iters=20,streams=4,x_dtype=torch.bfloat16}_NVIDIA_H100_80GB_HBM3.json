@@ -1,0 +1,34 @@
+{
+  "584": {
+    "num_warps": 2,
+    "unroll_sinkhorn": true
+  },
+  "592": {
+    "num_warps": 4,
+    "unroll_sinkhorn": false
+  },
+  "600": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "608": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "616": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "624": {
+    "num_warps": 2,
+    "unroll_sinkhorn": true
+  },
+  "632": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "640": {
+    "num_warps": 4,
+    "unroll_sinkhorn": false
+  }
+}

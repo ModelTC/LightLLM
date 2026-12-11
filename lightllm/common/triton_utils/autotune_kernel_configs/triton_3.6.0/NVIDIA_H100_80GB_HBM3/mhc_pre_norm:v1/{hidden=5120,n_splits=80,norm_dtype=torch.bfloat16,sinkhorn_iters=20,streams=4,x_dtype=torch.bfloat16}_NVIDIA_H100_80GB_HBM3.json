@@ -1,0 +1,258 @@
+{
+  "1": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "10": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "11": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "12": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "13": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "14": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "15": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "16": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "17": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "18": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "19": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "2": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "20": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "21": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "22": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "23": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "24": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "25": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "26": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "27": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "28": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "29": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "3": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "30": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "31": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "32": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "33": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "34": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "35": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "36": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "37": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "38": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "39": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "4": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "40": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "41": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "42": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "43": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "44": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "45": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "46": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "47": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "48": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "49": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "5": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "50": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "51": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "52": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "53": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "54": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "55": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "56": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "57": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "58": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "59": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "6": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "60": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "61": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "62": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "63": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "64": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "7": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  },
+  "8": {
+    "num_warps": 4,
+    "unroll_sinkhorn": true
+  },
+  "9": {
+    "num_warps": 8,
+    "unroll_sinkhorn": true
+  }
+}

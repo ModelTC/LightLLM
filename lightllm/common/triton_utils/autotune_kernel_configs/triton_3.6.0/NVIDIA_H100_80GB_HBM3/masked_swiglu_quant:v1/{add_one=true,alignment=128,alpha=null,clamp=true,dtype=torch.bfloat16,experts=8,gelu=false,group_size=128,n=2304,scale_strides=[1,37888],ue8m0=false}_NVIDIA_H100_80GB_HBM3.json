@@ -1,0 +1,212 @@
+{
+  "10": {
+    "BLOCK_M": 1,
+    "GROUPS": 1,
+    "NUM_STAGES": 3,
+    "num_warps": 1,
+    "row_programs": 8
+  },
+  "105": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "12": {
+    "BLOCK_M": 1,
+    "GROUPS": 1,
+    "NUM_STAGES": 3,
+    "num_warps": 1,
+    "row_programs": 8
+  },
+  "120": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "135": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "14": {
+    "BLOCK_M": 4,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "15": {
+    "BLOCK_M": 1,
+    "GROUPS": 1,
+    "NUM_STAGES": 3,
+    "num_warps": 1,
+    "row_programs": 8
+  },
+  "150": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "165": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "17": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "180": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "19": {
+    "BLOCK_M": 4,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "195": {
+    "BLOCK_M": 1,
+    "GROUPS": 1,
+    "NUM_STAGES": 6,
+    "num_warps": 1,
+    "row_programs": 32
+  },
+  "2": {
+    "BLOCK_M": 2,
+    "GROUPS": 2,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "21": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "210": {
+    "BLOCK_M": 1,
+    "GROUPS": 1,
+    "NUM_STAGES": 6,
+    "num_warps": 1,
+    "row_programs": 32
+  },
+  "225": {
+    "BLOCK_M": 1,
+    "GROUPS": 1,
+    "NUM_STAGES": 6,
+    "num_warps": 1,
+    "row_programs": 32
+  },
+  "23": {
+    "BLOCK_M": 4,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "240": {
+    "BLOCK_M": 1,
+    "GROUPS": 1,
+    "NUM_STAGES": 6,
+    "num_warps": 1,
+    "row_programs": 32
+  },
+  "25": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "27": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "29": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "30": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "4": {
+    "BLOCK_M": 4,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "45": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "6": {
+    "BLOCK_M": 1,
+    "GROUPS": 1,
+    "NUM_STAGES": 3,
+    "num_warps": 1,
+    "row_programs": 8
+  },
+  "60": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "75": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "8": {
+    "BLOCK_M": 4,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  },
+  "90": {
+    "BLOCK_M": 8,
+    "GROUPS": 1,
+    "NUM_STAGES": 2,
+    "num_warps": 4,
+    "row_programs": 4
+  }
+}
