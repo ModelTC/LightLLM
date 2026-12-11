@@ -209,9 +209,7 @@ def test_openai_direct_dict_sse_parity_with_pydantic():
                 created=created,
                 model=model,
                 choices=[
-                    ChatCompletionStreamResponseChoice(
-                        index=0, delta=DeltaMessage(reasoning="think", reasoning_content="think")
-                    )
+                    ChatCompletionStreamResponseChoice(index=0, delta=DeltaMessage(reasoning="think"))
                 ],
             ),
             choice_nulls,
@@ -222,7 +220,7 @@ def test_openai_direct_dict_sse_parity_with_pydantic():
         created_time=created,
         model=model,
         choice_index=0,
-        delta={"reasoning": "think", "reasoning_content": "think"},
+        delta={"reasoning": "think"},
         choice_nulls=choice_nulls,
     )
     assert fast_reason == ref_reason

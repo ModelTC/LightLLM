@@ -715,7 +715,6 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                 content=text if text else "",
                 tool_calls=tool_calls,
                 reasoning=reasoning_text if reasoning_text else "",
-                reasoning_content=reasoning_text if reasoning_text else None,
             )
             choice = ChatCompletionResponseChoice(
                 index=i,
@@ -905,7 +904,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                             created_time=created_time,
                             model=model_name,
                             choice_index=choice_index,
-                            delta={"reasoning": reasoning_text, "reasoning_content": reasoning_text},
+                            delta={"reasoning": reasoning_text},
                             choice_nulls=_choice_nulls,
                             logprobs=choice_logprobs,
                         )

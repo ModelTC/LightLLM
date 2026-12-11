@@ -1,7 +1,7 @@
 """Tests for DeepSeek-V4.1 protocol/thinking/DSML alignment with deepseek-recipe.
 
 Covers:
-1. OpenAI Chat Completions emitting both ``reasoning`` and ``reasoning_content`` (streaming & non-streaming).
+1. OpenAI Chat Completions emitting only ``reasoning`` (without duplicate ``reasoning_content``) in streaming & non-streaming.
 2. Anthropic Messages filtering ``defer_loading=True``, preserving user-defined ``web_search`` function tools,
    and preserving mid-conversation ``role="system"`` messages.
 3. OpenAI Responses preserving mid-conversation ``role="system"``/``"developer"`` messages when
@@ -175,7 +175,7 @@ def test_post_think_plain_dsml_prose_does_not_spawn_fake_tool_call(monkeypatch):
     assert content == 'Example: <｜DSML｜ calls><｜DSML｜ invoke name="run_cmd"></｜DSML｜ invoke></｜DSML｜ calls>'
 
 
-def test_chat_completions_emits_both_reasoning_and_reasoning_content(monkeypatch):
+def test_chat_completions_emits_only_reasoning_without_reasoning_content(monkeypatch):
     token_map = {"</think>": 128822, "｜DSML｜": 128825}
     monkeypatch.setattr("lightllm.server.reasoning_parser.get_token_id", lambda t: token_map.get(t))
     monkeypatch.setattr("lightllm.utils.config_utils.get_token_id", lambda t: token_map.get(t))
@@ -206,7 +206,7 @@ def test_chat_completions_emits_both_reasoning_and_reasoning_content(monkeypatch
     resp = asyncio.run(api_openai.chat_completions_impl(req_non_stream, None))
     msg = resp.choices[0].message
     assert msg.reasoning == "step 1"
-    assert msg.reasoning_content == "step 1"
+    assert msg.reasoning_content is None
     assert msg.content == "42"
 
     # Streaming
@@ -228,12 +228,9 @@ def test_chat_completions_emits_both_reasoning_and_reasoning_content(monkeypatch
 
     chunks = asyncio.run(collect())
     reasoning = "".join((c["choices"][0]["delta"].get("reasoning") or "") for c in chunks if c.get("choices"))
-    reasoning_content = "".join(
-        (c["choices"][0]["delta"].get("reasoning_content") or "") for c in chunks if c.get("choices")
-    )
+    assert all("reasoning_content" not in c["choices"][0]["delta"] for c in chunks if c.get("choices"))
     content = "".join((c["choices"][0]["delta"].get("content") or "") for c in chunks if c.get("choices"))
     assert reasoning == "step 1"
-    assert reasoning_content == "step 1"
     assert content == "42"
 
 
