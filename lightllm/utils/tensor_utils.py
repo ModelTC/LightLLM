@@ -19,6 +19,9 @@ def tensor_to_no_ref_tensor(origin_tensor: torch.Tensor) -> torch.Tensor:
         torch.Tensor: 无引用计数的tensor
     """
     assert origin_tensor.is_contiguous(), "Only support contiguous tensor"
+    if origin_tensor.numel() == 0:
+        # Empty graph outputs have no address for CuPy to wrap.
+        return origin_tensor.new_empty(origin_tensor.shape)
     device_ptr = origin_tensor.data_ptr()
     nbytes = origin_tensor.numel() * origin_tensor.element_size()
     no_ref_tensor = ptr_to_tensor(device_ptr, nbytes).view(dtype=origin_tensor.dtype).view(size=origin_tensor.shape)

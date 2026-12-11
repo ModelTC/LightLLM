@@ -78,39 +78,6 @@ def test_unsplit_reconnection_ignores_old_connection_id_cleanup(mode):
     assert key not in manager.url_to_pd_nodes
 
 
-@pytest.mark.parametrize("change", ["disconnect", "reregister", "replace_socket", "drop_subconnection"])
-def test_fixed_health_rechecks_registrations_after_probe(monkeypatch, change):
-    from lightllm.server import api_http
-
-    args = StartArgs(run_mode="pd_master", pd_master_mode="1p1d")
-    pd = PDManager(args)
-    pd.register_pd(_registration(args), object())
-    info = _registration(args, mode="decode")
-    old_socket = object()
-    node = pd.register_pd(info, old_socket)
-    if change == "drop_subconnection":
-        pd.register_pd(dict(info, connection_id="second"), object())
-
-    async def probe():
-        if change != "replace_socket":
-            pd.remove_pd(node, old_socket)
-        if change in ("reregister", "replace_socket"):
-            replacement = pd.register_pd(info, object())
-            if change == "replace_socket":
-                assert replacement is node
-        return True
-
-    monkeypatch.setattr(pd, "check_pd_nodes_health", probe)
-    manager = SimpleNamespace(pd_manager=pd, is_healthy=lambda: True)
-    monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(args=args, httpserver_manager=manager))
-    response = asyncio.run(api_http.healthcheck(None))
-    data = json.loads(response.body)
-    assert response.status_code == 503
-    assert data["pd_nodes_ready"] is (change != "disconnect")
-    assert not data["pd_nodes_healthy"]
-    assert data["registered_decode_nodes"] == int(change != "disconnect")
-
-
 def test_master_picks_one_live_websocket(monkeypatch):
     import lightllm.server.pd_io_struct as pd_io_struct
 
@@ -203,7 +170,6 @@ def test_connection_registers_rank_binds_requests_and_reports_rank_load(monkeypa
         manager = SimpleNamespace(
             args=args,
             host_ip="p",
-            abort=AsyncMock(),
             pd_mode=pd_loop.NodeRole.P,
         )
         monkeypatch.setattr(
@@ -327,12 +293,11 @@ def test_reported_load_key_matches_registered_connection_without_rewriting(monke
         api_http,
         "g_objs",
         SimpleNamespace(
-            pd_heartbeat_monitor=api_http_pd.PDHeartbeatMonitor(),
             httpserver_manager=SimpleNamespace(
                 register_pd=AsyncMock(side_effect=manager.register_pd),
                 remove_pd=AsyncMock(side_effect=manager.remove_pd),
                 put_to_handle_queue=handle,
-            ),
+            )
         ),
     )
     asyncio.run(api_http_pd.register_and_keep_alive(websocket))

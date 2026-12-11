@@ -1,8 +1,8 @@
 import pytest
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.attention_state.bounded_att import BoundedAttentionState
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.full_att import FullAttentionState
+from lightllm.common.attention.state.bounded_att import BoundedAttentionState
 from lightllm.models.qwen3next.config import Qwen3NextResourceConfig
 from lightllm.models.qwen3next.model import Qwen3NextTpPartModel
 from lightllm.models.qwen3_5_mtp.model import Qwen3_5MTPModel

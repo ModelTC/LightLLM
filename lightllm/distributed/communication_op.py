@@ -34,7 +34,6 @@ from lightllm.utils.dist_utils import (
     get_global_world_size,
     get_dp_world_size,
     create_new_group_for_current_dp,
-    create_dp_special_inter_group,
 )
 from lightllm.utils.device_utils import get_device_sm_count, is_sm100_gpu
 from lightllm.utils.torch_dtype_utils import get_torch_dtype
@@ -57,10 +56,6 @@ class CustomProcessGroup:
         self.flashinfer_reduce = None
         self.dp_world_size = get_dp_world_size()
         self.device_group = create_new_group_for_current_dp("nccl")
-        if get_env_start_args().enable_dp_prefill_balance:
-            self.dp_prefill_balance_group = create_dp_special_inter_group("nccl")
-        else:
-            self.dp_prefill_balance_group = None
 
         self.autotune_group = dist.new_group([i for i in range(get_global_world_size())], backend="gloo")
 
@@ -204,7 +199,7 @@ class DistributeGroupManager:
             num_max_tokens_per_rank=self.ll_num_tokens,
             hidden=self.ll_hidden,
             num_topk=num_experts_per_tok,
-            use_fp8_dispatch=True,
+            use_fp8_dispatch="none" not in expert_quant_method_names,
             allow_multiple_reduction=True,
         )
         self.ep_mega_moe_buffer = None

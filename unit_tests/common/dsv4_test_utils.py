@@ -11,17 +11,17 @@ import torch
 import triton
 
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.common.attention_state import AttentionStateManager
+from lightllm.common.attention.state import AttentionStateManager
 from lightllm.models.deepseek_v4.config import DSV4AttentionConfig
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
-from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowState, WindowCompressorState
-from lightllm.common.attention_state.bounded_att.window_pages_pool import WindowPagesPool
-from lightllm.common.attention_state.bounded_att.utils import create_page_pool_tensor
-from lightllm.common.attention_state.full_att.compressed_att.compressed_att_state import (
+from lightllm.common.attention.state.bounded_att import FP8E8M0SlidingWindowState, WindowCompressorState
+from lightllm.common.attention.state.bounded_att.window_pages_pool import WindowPagesPool
+from lightllm.common.attention.state.bounded_att.utils import create_page_pool_tensor
+from lightllm.common.attention.state.full_att.compressed_att.compressed_att_state import (
     CompressedAttentionConfig,
     CompressedAttentionState,
 )
-from lightllm.common.attention_state.allocators import FullAttKVAllocator, StatePageAllocator
+from lightllm.common.attention.state.allocators import FullAttKVAllocator, StatePageAllocator
 from lightllm.common.req_manager import ReqManager
 
 DSV4_COMPRESSED_KV_TOKEN_ALIGNMENT = 256

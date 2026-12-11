@@ -1,3 +1,4 @@
+import dataclasses
 import weakref
 from types import SimpleNamespace
 
@@ -5,27 +6,32 @@ import pytest
 import torch
 import triton
 
-from lightllm.common.basemodel.attention.base_att import AttControl
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
-from lightllm.common.basemodel.attention.nsa.glm5_next import (
-    Glm5NextSparsePrefillState,
-    Glm5NextSparseDecodeState,
+from lightllm.common.attention.backend.manager import AttentionBackendManager
+from lightllm.common.attention.backend.backends.sparse_mla.nope.flashmla_decode import (
+    NopeFP8SparseMLADecodeBackend,
+    NopeFP8SparseMLADecodeMetadata,
 )
-from lightllm.common.basemodel.attention.nsa.fp8_glm5_next import (
-    Fp8Glm5NextSparseAttBackend,
-    Fp8Glm5NextSparsePrefillState,
-    Fp8Glm5NextSparseDecodeState,
+from lightllm.common.attention.backend.backends.sparse_mla.nope import (
+    NopeSparseMLADecodeAttInputs,
+    NopeSparseMLAAttConfig,
+    NopeSparseMLAPrefillAttInputs,
 )
-from lightllm.models.glm5_next.triton_kernel.fp8_sparse_decode import (
+from lightllm.common.attention.backend.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
+from lightllm.common.attention.backend.kernels.sparse_mla.fp8_group64_decode import (
     can_use_fp8_sparse_direct_decode,
     fp8_sparse_direct_decode,
 )
-from lightllm.models.glm5_next.triton_kernel.pad_query_heads import _fused_strided_qpad_kernel
-from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import write_fp8_e8m0_packed_kv
-from lightllm.common.basemodel.attention.nsa import fp8_glm5_next
-from lightllm.models.glm5_next.triton_kernel.fp8_prefill import (
+from lightllm.common.attention.backend.kernels.sparse_mla.pad_query_heads import (
+    _fused_strided_qpad_kernel,
+)
+from lightllm.common.attention.state.full_att.packed_mla.fp8_e8m0_packed_mla_write import (
+    write_fp8_e8m0_packed_kv,
+)
+from lightllm.common.attention.backend.kernels.sparse_mla.fp8_group64_prefill import (
     _gather_prefill_kv_kernel,
 )
+from unit_tests.common.attention.build_info import build_info
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -42,23 +48,165 @@ def _make_infer_state(**attributes):
     return state
 
 
+def _att_config(q, softmax_scale):
+    """A GLM-5 sparse layer's attention config over the packed FP8 cache."""
+    return NopeSparseMLAAttConfig(
+        num_heads=q.shape[1],
+        kv_lora_rank=512,
+        softmax_scale=softmax_scale,
+        dtype=q.dtype,
+        kv_cache_format="fp8_group64_e8m0",
+        topk=2048,
+        kpool=4,
+    )
+
+
+def _decode(infer_state, att_metadata, q, kv, params, direct_decode_topk_bound=2051):
+    """Run a GLM-5 layer's FP8 decode; params holds the indexer's topk_mem_indices and the softmax_scale.
+
+    direct_decode_topk_bound overrides the bound the backend takes from the AttConfig (2051 for topk 2048, kpool 4).
+    """
+    q_nope, _q_rope = q
+    backend = NopeFP8SparseMLADecodeBackend(
+        role="main",
+        att_config=_att_config(q_nope, params["softmax_scale"]),
+        build_info=build_info(),
+        microbatch_index=0,
+    )
+    backend.direct_decode_topk_bound = direct_decode_topk_bound
+    inputs = NopeSparseMLADecodeAttInputs(
+        q_nope=q_nope,
+        kv_cache=kv,
+        topk_cache_indices=params["topk_mem_indices"],
+    )
+    return backend.forward(
+        infer_state,
+        att_metadata,
+        inputs,
+        out=torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device),
+    )
+
+
+class _Fp8PrefillState:
+    """One prefill step's attention: its attention state and the model's indexer metadata."""
+
+    def __init__(self, att_metadata, workspace):
+        self.att_metadata = att_metadata
+        self.workspace = workspace
+
+    def prefill_att(self, q, kv, params):
+        backend = NopeFA3SparseMLAPrefillBackend(
+            role="main",
+            att_config=_att_config(q, params["softmax_scale"]),
+            build_info=build_info(),
+            microbatch_index=0,
+        )
+        inputs = NopeSparseMLAPrefillAttInputs(
+            q=q,
+            kv_cache=kv,
+            topk_cache_indices=params["topk_mem_indices"],
+            topk_token_positions=params.get("topk_indices"),
+            current_kv=params.get("prefill_cache_kv"),
+            fp8_workspace=self.workspace,
+        )
+        out = torch.empty((q.shape[0], q.shape[1], 512), dtype=q.dtype, device=q.device)
+        return backend.forward(InferStateInfo(), self.att_metadata, inputs, out=out)
+
+
+class _Fp8DecodeState:
+    """GLM-5 FP8 decode. forward reads the owner's graph_mode, so a test can toggle it around a capture.
+
+    bound is the backend's direct decode bound.
+    """
+
+    def __init__(self, owner, sched_meta=None, bound=None):
+        import flash_mla
+
+        self.owner = owner
+        self.sched_meta = flash_mla.get_mla_metadata()[0] if sched_meta is None else sched_meta
+        self.bound = bound
+
+    @property
+    def infer_state(self):
+        return self.owner
+
+    def decode_att(self, q, kv, params):
+        att_metadata = NopeFP8SparseMLADecodeMetadata(sched_meta=self.sched_meta)
+        return _decode(self.owner, att_metadata, q, kv, params, direct_decode_topk_bound=self.bound)
+
+
+# 测试把这个上限改小，让 FA3 prefill 按块 gather。
+_KV_GATHER_CHUNK_TOKENS = 2097152
+
+
+def _fp8_prefill_workspaces(model):
+    q_token_capacity = model.batch_max_tokens
+    kv_token_capacity = min(_KV_GATHER_CHUNK_TOKENS, model.max_req_num * model.max_seq_length + q_token_capacity)
+    if model.args.run_mode == "decode":
+        kv_token_capacity = min(kv_token_capacity, q_token_capacity)
+    topk_size = triton.cdiv(model.config["index_topk"] + 3, 128) * 128
+    cu_seqlens_q = torch.arange(q_token_capacity + 1, dtype=torch.int32, device="cuda")
+    return [
+        {
+            "gathered_kv": torch.empty((kv_token_capacity, 1, 512), dtype=torch.bfloat16, device="cuda"),
+            "chunk_topk_indices": torch.empty((q_token_capacity, topk_size), dtype=torch.int32, device="cuda"),
+            "chunk_cache_seqlens": torch.empty((q_token_capacity,), dtype=torch.int32, device="cuda"),
+            "cu_seqlens_q": cu_seqlens_q,
+        }
+        for _region in range(1 + int(model.args.enable_prefill_microbatch_overlap))
+    ]
+
+
+class _Fp8SparseAttention:
+    """GLM-5 sparse attention over the FP8 cache as a model runs it: FA3 chunked prefill over the
+    workspace the model reserves, FlashMLA decode."""
+
+    def __init__(self, model):
+        self.model = model
+        self._prefill_workspaces = _fp8_prefill_workspaces(model)
+        config = _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), 1.0)
+        self.prefill_backend = NopeFA3SparseMLAPrefillBackend(
+            role="main", att_config=config, build_info=build_info(), microbatch_index=0
+        )
+        self.decode_backend = NopeFP8SparseMLADecodeBackend(
+            role="main", att_config=config, build_info=build_info(), microbatch_index=0
+        )
+
+    def create_att_prefill_state(self, infer):
+        att_metadata = self.prefill_backend.create_att_metadata(infer)
+        return _Fp8PrefillState(att_metadata, self._prefill_workspaces[infer.microbatch_index])
+
+    def create_att_decode_state(self, infer):
+        att_metadata = self.decode_backend.create_att_metadata(infer)
+        return SimpleNamespace(decode_att=lambda q, kv, params: _decode(infer, att_metadata, q, kv, params))
+
+
 def _make_workspace_backend(batch_max_tokens, overlap=False):
-    backend = object.__new__(Fp8Glm5NextSparseAttBackend)
-    backend.model = SimpleNamespace(
+    model = SimpleNamespace(
         batch_max_tokens=batch_max_tokens,
         prefill_graph=None,
         config={"index_topk": 2048, "index_kpool": 4},
         max_req_num=1,
-        max_seq_length=fp8_glm5_next.KV_GATHER_CHUNK_SIZE,
+        max_seq_length=_KV_GATHER_CHUNK_TOKENS,
+        graph_max_len_in_batch=_KV_GATHER_CHUNK_TOKENS,
         att_state_role="unit_test",
+        attention_backend_manager=AttentionBackendManager(),
         args=SimpleNamespace(enable_prefill_microbatch_overlap=overlap, run_mode="normal"),
     )
-    backend._prefill_workspaces = backend.allocate_prefill_workspaces(backend.model)
-    return backend
+    return _Fp8SparseAttention(model)
 
 
 class _PrefillCase:
-    def __init__(self, seq_lens, q_lens, heads, width=2176, capacity=None, backend=None, softmax_scale=0.0625):
+    def __init__(
+        self,
+        seq_lens,
+        q_lens,
+        heads,
+        width=2176,
+        capacity=None,
+        backend=None,
+        softmax_scale=0.0625,
+    ):
         device = "cuda"
         tensor = lambda values: torch.tensor(values, device=device, dtype=torch.int32)
         self.seq_lens, self.q_lens = seq_lens, q_lens
@@ -66,7 +214,10 @@ class _PrefillCase:
         total, queries = sum(seq_lens), sum(q_lens)
         capacity = capacity or total + 17
         self.req_to_token_indexs = torch.full(
-            (2 * len(seq_lens) + 1, max(seq_lens) + 7), -1, device=device, dtype=torch.int32
+            (2 * len(seq_lens) + 1, max(seq_lens) + 7),
+            -1,
+            device=device,
+            dtype=torch.int32,
         )
         slots = torch.randperm(capacity, device=device, dtype=torch.int32)[:total]
         cu_q, cu_kv, q_req_idx, positions = [0], [0], [], []
@@ -76,7 +227,10 @@ class _PrefillCase:
             positions.extend(range(length - count, length))
             cu_q.append(cu_q[-1] + count)
             cu_kv.append(cu_kv[-1] + length)
-        self.q_req_idx, self.position_ids = tensor(q_req_idx).long(), tensor(positions).long()
+        self.q_req_idx, self.position_ids = (
+            tensor(q_req_idx).long(),
+            tensor(positions).long(),
+        )
         self.q = torch.randn(queries, heads, 512, device=device, dtype=torch.bfloat16)
         self.source_kv = torch.randn(capacity, 1, 512, device=device, dtype=torch.bfloat16)
         self.packed_kv = torch.zeros(capacity, 1, 720, device=device, dtype=torch.uint8)
@@ -87,7 +241,8 @@ class _PrefillCase:
         self.topk_indices = torch.randint(max(seq_lens), (queries, width), device=device, dtype=torch.int32)
         self.topk_indices.remainder_(visible[:, None])
         self.topk_indices.masked_fill_(
-            torch.arange(width, device=device)[None, :] >= visible.clamp_max(2048)[:, None], -1
+            torch.arange(width, device=device)[None, :] >= visible.clamp_max(2048)[:, None],
+            -1,
         )
         self.topk_indices[:, ::19] = -1
         self.topk_indices[:, 0] = visible - 1
@@ -105,17 +260,13 @@ class _PrefillCase:
             mem_index=torch.empty(queries, device=device, dtype=torch.int32),
         )
         self.backend = backend or _make_workspace_backend(queries)
-        _, self.att_state = self.new_state()
-        self.control = AttControl(
-            nsa_prefill=True,
-            nsa_prefill_dict={
-                "topk_indices": self.topk_indices,
-                "topk_mem_indices": self.topk_mem_indices,
-                "prefill_cache_kv": self.prefill_cache_kv,
-                "softmax_scale": softmax_scale,
-                "kv_lora_rank": 512,
-            },
-        )
+        _, self.att_metadata = self.new_state()
+        self.control = {
+            "topk_indices": self.topk_indices,
+            "topk_mem_indices": self.topk_mem_indices,
+            "prefill_cache_kv": self.prefill_cache_kv,
+            "softmax_scale": softmax_scale,
+        }
 
     def new_state(self, **overrides):
         if overrides:
@@ -124,7 +275,6 @@ class _PrefillCase:
         else:
             infer = self.infer_state
         state = self.backend.create_att_prefill_state(infer)
-        state.init_state()
         return infer, state
 
     def refresh(self):
@@ -133,12 +283,12 @@ class _PrefillCase:
             self.req_to_token_indexs[self.q_req_idx[:, None], self.topk_indices.clamp_min(0).long()]
         )
         self.topk_mem_indices.masked_fill_(self.topk_indices < 0, -1)
-        self.control.nsa_prefill_dict["topk_indices"] = self.topk_indices
+        self.control["topk_indices"] = self.topk_indices
 
     def run(self, state=None):
         self.refresh()
-        active = self.att_state if state is None else state
-        return active.prefill_att(self.q, self.packed_kv[..., :584], None, self.control)
+        active = self.att_metadata if state is None else state
+        return active.prefill_att(self.q, self.packed_kv[..., :584], self.control)
 
     def check(self, actual):
         values = _dequantize_kv_cache(self.packed_kv)
@@ -146,7 +296,7 @@ class _PrefillCase:
         physical = self.req_to_token_indexs[self.q_req_idx[:, None], self.topk_indices.clamp_min(0).long()].masked_fill(
             self.topk_indices < 0, -1
         )
-        expected = _torch_sparse_attention(self.q, values, physical, self.control.nsa_prefill_dict["softmax_scale"])
+        expected = _torch_sparse_attention(self.q, values, physical, self.control["softmax_scale"])
         torch.testing.assert_close(actual.float(), expected, atol=0.012, rtol=0.015)
 
     def mutate(self):
@@ -160,38 +310,74 @@ class _PrefillCase:
 
 
 @pytest.mark.parametrize("draft", [False, True])
-@pytest.mark.parametrize("kv_type", ["None", "fp8kv_dsa"])
-def test_main_and_native_mtp_backend_selection(monkeypatch, draft, kv_type):
+@pytest.mark.parametrize(
+    "kv_type, expected",
+    [
+        ("None", ("NopeFlashMLASparsePrefillBackend", "NopeFA3SparseMLADecodeBackend")),
+        ("fp8kv_dsa", ("NopeFA3SparseMLAPrefillBackend", "NopeFP8SparseMLADecodeBackend")),
+    ],
+)
+def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_type, expected):
+    from lightllm.common.attention.backend.manager import AttentionBackendManager
     from lightllm.models.glm5_next.model import Glm5NextTpPartModel
     from lightllm.models.glm5_next_mtp.model import Glm5NextMTPModel
 
     monkeypatch.setenv("LIGHTLLM_CURRENT_DEVICE_ID", "0")
-    model = object.__new__(Glm5NextMTPModel if draft else Glm5NextTpPartModel)
-    model.args = SimpleNamespace(llm_kv_type=kv_type, enable_prefill_microbatch_overlap=False, run_mode="normal")
+    model_class = Glm5NextMTPModel if draft else Glm5NextTpPartModel
+    model = object.__new__(model_class)
+    # Full-attention overrides do not change the sparse attention defaults.
+    model.args = SimpleNamespace(
+        llm_kv_type=kv_type,
+        att_backend={
+            "gqa.prefill": "fa3",
+            "gqa.decode": "triton",
+        },
+        enable_prefill_microbatch_overlap=False,
+        enable_decode_microbatch_overlap=False,
+        enable_tpsp_mix_mode=False,
+        enable_ep_moe=False,
+        run_mode="normal",
+        mtp_step=0,
+        page_size=1,
+        running_max_req_size=2,
+        flashinfer_workspace_size=512,
+        diverse_mode=False,
+    )
     model.config = {"index_topk": 2048, "index_kpool": 4}
+    model.tp_world_size_ = 1
+    model.data_type = torch.bfloat16
     model.graph_max_batch_size = 4
-    model.max_seq_length = 128
+    model.graph_max_len_in_batch = model.max_seq_length = 128
+    model.mtp_manager = SimpleNamespace(
+        get_decode_draft_step=lambda is_draft: 0,
+        get_decode_tokens_per_request=lambda is_draft: 1,
+    )
+    model.att_state_manager = SimpleNamespace(
+        get_full_attention_states=lambda role: (object(),),
+        get_bounded_attention_states=lambda role: (),
+    )
     model.max_req_num = 2
     model.batch_max_tokens = 4
     model.mtp_previous_draft_models = []
-    model._init_att_backend()
-    infer_state = InferStateInfo()
-    prefill = model.prefill_att_backend.create_att_prefill_state(infer_state)
-    decode = model.decode_att_backend.create_att_decode_state(infer_state)
-    assert type(prefill) is (Fp8Glm5NextSparsePrefillState if kv_type == "fp8kv_dsa" else Glm5NextSparsePrefillState)
-    assert type(decode) is (Fp8Glm5NextSparseDecodeState if kv_type == "fp8kv_dsa" else Glm5NextSparseDecodeState)
-    infer_state.prefill_att_state = prefill
-    infer_state.decode_att_state = decode
-    infer_state.check_att_states()
-    assert prefill.infer_state is infer_state
-    assert decode.infer_state is infer_state
-    owner_ref = weakref.ref(infer_state)
-    del infer_state
-    assert owner_ref() is None
-    with pytest.raises(ReferenceError):
-        prefill.infer_state
-    with pytest.raises(ReferenceError):
-        decode.infer_state
+    layer = SimpleNamespace(
+        is_linear_attention_layer=False,
+        tp_q_head_num_=64,
+        kv_lora_rank=512,
+        softmax_scale=0.0625,
+        network_config_=model.config,
+    )
+    spec = model_class.transformer_layer_infer_class.attention_config(layer, model)
+    model.layers_infer = [SimpleNamespace(layer_num_=0, attention_config=lambda model: spec)]
+    attention = AttentionBackendManager()
+    attention.register_backends(model)
+    attention.finish_backend_registration()
+    role = model.att_state_role
+    decode = attention.get_backend(role, "decode", 0, microbatch_index=0)
+    assert decode.att_config.kv_cache_format == ("fp8_group64_e8m0" if kv_type == "fp8kv_dsa" else "bf16")
+    for phase, name in zip(("prefill", "decode"), expected):
+        (configs,) = attention.group_backends[role][phase].values()
+        (group,) = configs.values()
+        assert type(group).__name__ == name
 
 
 def _dequantize_kv_cache(packed_kv):
@@ -256,7 +442,10 @@ def test_fp8_scatter_quantization_and_gather_prefill(index_dtype, source_d_strid
     changed_groups = source[..., :448].float().reshape(11, 1, 7, 64)
     changed_scales = torch.exp2(torch.ceil(torch.log2((changed_groups.abs().amax(-1) / 448).clamp_min(1e-4))))
     changed_values = (changed_groups / changed_scales.unsqueeze(-1)).to(torch.float8_e4m3fn)
-    assert torch.equal(packed_kv[mem_index, :, :448], changed_values.view(torch.uint8).reshape(11, 1, 448))
+    assert torch.equal(
+        packed_kv[mem_index, :, :448],
+        changed_values.view(torch.uint8).reshape(11, 1, 448),
+    )
 
     prefill_kv = source[8:].clone().add_(0.25)
     gathered_kv = torch.empty((8, 1, 512), device="cuda", dtype=torch.bfloat16)
@@ -300,16 +489,16 @@ def test_fp8_nope_decode_and_cuda_graph(num_heads):
     indices = torch.randint(0, 4096, (9, 2176), device="cuda", dtype=torch.int32)
     lanes = torch.arange(2176, device="cuda")
     indices.masked_fill_(lanes[None, :] >= lengths[:, None], -1)
-    control = AttControl(
-        nsa_decode=True, nsa_decode_dict={"topk_mem_indices": indices, "softmax_scale": 0.0625, "kv_lora_rank": 512}
-    )
+    control = {
+        "topk_mem_indices": indices,
+        "softmax_scale": 0.0625,
+        "kv_lora_rank": 512,
+    }
     infer_state = _make_infer_state()
-    state = Fp8Glm5NextSparseDecodeState(
-        _infer_state_weak_ref=weakref.ref(infer_state), flashmla_sched_meta=flash_mla.get_mla_metadata()[0]
-    )
+    state = _Fp8DecodeState(infer_state, sched_meta=flash_mla.get_mla_metadata()[0])
 
     def run():
-        return state.decode_att((q, q[..., :0]), packed_kv[..., :584], None, control)
+        return state.decode_att((q, q[..., :0]), packed_kv[..., :584], control)
 
     def check(actual):
         expected = _torch_sparse_attention(q, _dequantize_kv_cache(packed_kv), indices)
@@ -333,10 +522,17 @@ def test_fp8_nope_decode_and_cuda_graph(num_heads):
 @pytest.mark.parametrize("num_heads", [8, 16, 64, 128])
 @pytest.mark.parametrize("chunk_size", [3, 7, 32768])
 def test_fp8_nope_batched_prefill_and_graph(monkeypatch, cached, num_heads, chunk_size):
-    monkeypatch.setattr(fp8_glm5_next, "KV_GATHER_CHUNK_SIZE", chunk_size)
+    monkeypatch.setattr("unit_tests.models.glm5_next.test_fp8_kv._KV_GATHER_CHUNK_TOKENS", chunk_size)
     torch.manual_seed(53)
     prefix = 4 if cached else 0
-    case = _PrefillCase([prefix + 3] * 2, [3, 3], num_heads, width=128, capacity=64, softmax_scale=512 ** -0.5)
+    case = _PrefillCase(
+        [prefix + 3] * 2,
+        [3, 3],
+        num_heads,
+        width=128,
+        capacity=64,
+        softmax_scale=512 ** -0.5,
+    )
     case.q = torch.randn(num_heads, 6, 512, device="cuda", dtype=torch.bfloat16).transpose(0, 1)
     case.topk_indices[0].fill_(-1)
     case.topk_indices[1, :2] = prefix
@@ -356,10 +552,10 @@ def test_fp8_nope_batched_prefill_and_graph(monkeypatch, cached, num_heads, chun
 def test_fp8_uncached_prefill_reuses_current_kv(monkeypatch, num_heads, chunk_size):
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
-    monkeypatch.setattr(fp8_glm5_next, "KV_GATHER_CHUNK_SIZE", chunk_size)
+    monkeypatch.setattr("unit_tests.models.glm5_next.test_fp8_kv._KV_GATHER_CHUNK_TOKENS", chunk_size)
     case = _PrefillCase([3, 3], [3, 3], num_heads, width=128)
     case.prefill_cache_kv = torch.randn(6, 1, 1536, device="cuda", dtype=torch.bfloat16)[..., :512]
-    case.control.nsa_prefill_dict["prefill_cache_kv"] = case.prefill_cache_kv
+    case.control["prefill_cache_kv"] = case.prefill_cache_kv
 
     def check_kv_storage(*args, **kwargs):
         assert kwargs["v_cache"].untyped_storage().data_ptr() == case.prefill_cache_kv.untyped_storage().data_ptr()
@@ -376,7 +572,7 @@ def test_fp8_uncached_prefill_reuses_current_kv(monkeypatch, num_heads, chunk_si
 @pytest.mark.parametrize("num_heads", [8, 16, 64, 128])
 @pytest.mark.parametrize("softmax_scale", [0.0625, 512 ** -0.5])
 def test_fp8_chunked_prefill_sparse_rows_and_graph(monkeypatch, num_heads, softmax_scale):
-    monkeypatch.setattr(fp8_glm5_next, "KV_GATHER_CHUNK_SIZE", 129)
+    monkeypatch.setattr("unit_tests.models.glm5_next.test_fp8_kv._KV_GATHER_CHUNK_TOKENS", 129)
     torch.manual_seed(53)
     case = _PrefillCase([1025], [9], num_heads, capacity=2048, softmax_scale=softmax_scale)
     lengths = torch.tensor([0, 1, 3, 127, 128, 511, 2048, 2049, 2051], device="cuda")
@@ -424,7 +620,19 @@ def test_fp8_prefill_uses_flashattention_and_request_table_graph(monkeypatch, nu
 
 @pytest.mark.parametrize(
     "num_q,num_heads",
-    [(1, 8), (2, 8), (8, 8), (1, 64), (2, 64), (3, 64), (4, 64), (5, 64), (6, 64), (7, 64), (8, 64)],
+    [
+        (1, 8),
+        (2, 8),
+        (8, 8),
+        (1, 64),
+        (2, 64),
+        (3, 64),
+        (4, 64),
+        (5, 64),
+        (6, 64),
+        (7, 64),
+        (8, 64),
+    ],
 )
 def test_fp8_cached_prefill_strided_holes_and_current(num_q, num_heads):
     torch.manual_seed(53016 + num_q)
@@ -483,7 +691,9 @@ def test_fp8_prefill_graph_with_empty_requests_and_changing_boundaries():
     case.infer_state.b1_cu_q_seq_len.copy_(replacement.infer_state.b1_cu_q_seq_len)
     case.infer_state.position_ids.copy_(replacement.infer_state.position_ids)
     for name in ("q_kv_seq_len", "q_req_idx", "q_kv_start_loc"):
-        getattr(case.att_state, name).copy_(getattr(replacement.att_state, name))
+        getattr(case.att_metadata.att_metadata.query_rows, name).copy_(
+            getattr(replacement.att_metadata.att_metadata.query_rows, name)
+        )
     graph.replay()
     case.check(output)
 
@@ -500,20 +710,17 @@ def test_fp8_one_query_prefill_and_decode_read_their_own_kv_sources():
     decode_infer = _make_infer_state(**vars(case.infer_state))
     decode_infer.is_prefill = False
     decode_infer.graph_mode = GraphMode.CAPTURE
+    decode_infer.cuda_graph_max_kv_seq_len = case.backend.model.graph_max_len_in_batch
     decode_state = case.backend.create_att_decode_state(decode_infer)
-    decode_state.init_state()
-    control = AttControl(
-        nsa_decode=True,
-        nsa_decode_dict={
-            "topk_mem_indices": case.topk_mem_indices,
-            "softmax_scale": 0.0625,
-            "kv_lora_rank": 512,
-        },
-    )
+    control = {
+        "topk_mem_indices": case.topk_mem_indices,
+        "softmax_scale": 0.0625,
+        "kv_lora_rank": 512,
+    }
 
     def run():
         prefill = case.run()
-        decode = decode_state.decode_att((case.q, case.q[..., :0]), case.packed_kv[..., :584], None, control)
+        decode = decode_state.decode_att((case.q, case.q[..., :0]), case.packed_kv[..., :584], control)
         return prefill, decode
 
     prefill, decode = run()
@@ -542,18 +749,16 @@ def test_fp8_h64_b1_decode_uses_native_eager_and_direct_graph():
     q = torch.randn(64, 1, 512, device="cuda", dtype=torch.bfloat16).transpose(0, 1)
     indices = torch.full((1, 2176), -1, device="cuda", dtype=torch.int32)
     indices[:, :2049] = torch.randint(0, capacity, (1, 2049), device="cuda", dtype=torch.int32)
-    control = AttControl(
-        nsa_decode=True, nsa_decode_dict={"topk_mem_indices": indices, "softmax_scale": 0.0625, "kv_lora_rank": 512}
-    )
+    control = {
+        "topk_mem_indices": indices,
+        "softmax_scale": 0.0625,
+        "kv_lora_rank": 512,
+    }
     infer = _make_infer_state(graph_mode=GraphMode.EAGER)
-    state = Fp8Glm5NextSparseDecodeState(
-        _infer_state_weak_ref=weakref.ref(infer),
-        decode_topk_bound=2051,
-        flashmla_sched_meta=flash_mla.get_mla_metadata()[0],
-    )
+    state = _Fp8DecodeState(infer, sched_meta=flash_mla.get_mla_metadata()[0], bound=2051)
 
     def run():
-        return state.decode_att((q, q[..., :0]), packed[..., :584], None, control)
+        return state.decode_att((q, q[..., :0]), packed[..., :584], control)
 
     expected = _torch_sparse_attention(q, _dequantize_kv_cache(packed), indices)
     eager = run()
@@ -610,17 +815,16 @@ def test_fp8_decode_infer_state_graph_qpad_and_mutation(num_heads):
     q = torch.randn(num_heads, batch, 1024, device="cuda", dtype=torch.bfloat16)[..., ::2].transpose(0, 1)
     indices = torch.full((batch, 2176), -1, device="cuda", dtype=torch.int32)
     indices[:, :2049] = torch.randint(0, capacity, (batch, 2049), device="cuda", dtype=torch.int32)
-    control = AttControl(
-        nsa_decode=True,
-        nsa_decode_dict={"topk_mem_indices": indices, "softmax_scale": 0.0625, "kv_lora_rank": 512},
-    )
+    control = {
+        "topk_mem_indices": indices,
+        "softmax_scale": 0.0625,
+        "kv_lora_rank": 512,
+    }
     infer_state = _make_infer_state(graph_mode=GraphMode.EAGER)
-    state = Fp8Glm5NextSparseDecodeState(
-        _infer_state_weak_ref=weakref.ref(infer_state), flashmla_sched_meta=flash_mla.get_mla_metadata()[0]
-    )
+    state = _Fp8DecodeState(infer_state, sched_meta=flash_mla.get_mla_metadata()[0])
 
     def run():
-        return state.decode_att((q, q[..., :0]), packed[..., :584], None, control)
+        return state.decode_att((q, q[..., :0]), packed[..., :584], control)
 
     def reference():
         return _torch_sparse_attention(q, _dequantize_kv_cache(packed), indices)
@@ -642,14 +846,19 @@ def test_fp8_decode_infer_state_graph_qpad_and_mutation(num_heads):
 
 
 def test_fp8_sparse_direct_decode_factory_bound_guard():
-    backend = object.__new__(Fp8Glm5NextSparseAttBackend)
-    backend.model = SimpleNamespace(config={"index_topk": 2048, "index_kpool": 4})
-    infer_state = InferStateInfo()
-    assert backend.create_att_decode_state(infer_state).decode_topk_bound == 2051
-    backend.model = SimpleNamespace(config={"index_topk": 2048, "index_kpool": 8})
-    assert backend.create_att_decode_state(infer_state).decode_topk_bound is None
-    backend.model = SimpleNamespace(config={"index_topk": 2047, "index_kpool": 4})
-    assert backend.create_att_decode_state(infer_state).decode_topk_bound is None
+    def bound(index_topk, index_kpool):
+        config = dataclasses.replace(
+            _att_config(torch.empty(1, 64, 512, dtype=torch.bfloat16), 0.0625),
+            topk=index_topk,
+            kpool=index_kpool,
+        )
+        return NopeFP8SparseMLADecodeBackend(
+            role="main", att_config=config, build_info=build_info(), microbatch_index=0
+        ).direct_decode_topk_bound
+
+    assert bound(index_topk=2048, index_kpool=4) == 2051
+    assert bound(index_topk=2048, index_kpool=8) is None
+    assert bound(index_topk=2047, index_kpool=4) is None
 
 
 @pytest.mark.parametrize("batch", [1, 8])
@@ -675,21 +884,19 @@ def test_fp8_sparse_direct_decode_actual_entry_edges_and_graph(monkeypatch, batc
         indices[5, :64] = -1  # holes
         indices[6, 64:128] = indices[6, :64]  # duplicates
     assert torch.equal(indices[:, 2051:], torch.full_like(indices[:, 2051:], -1))
-    control = AttControl(
-        nsa_decode=True, nsa_decode_dict={"topk_mem_indices": indices, "softmax_scale": 0.0625, "kv_lora_rank": 512}
-    )
+    control = {
+        "topk_mem_indices": indices,
+        "softmax_scale": 0.0625,
+        "kv_lora_rank": 512,
+    }
     state_owner = _make_infer_state(graph_mode=GraphMode.EAGER)
-    state = Fp8Glm5NextSparseDecodeState(
-        _infer_state_weak_ref=weakref.ref(state_owner),
-        flashmla_sched_meta=flash_mla.get_mla_metadata()[0],
-        decode_topk_bound=2051,
-    )
+    state = _Fp8DecodeState(state_owner, sched_meta=flash_mla.get_mla_metadata()[0], bound=2051)
 
     def native_must_not_run(*args, **kwargs):
         raise AssertionError("supported GLM-5.3 decode took native FlashMLA fallback")
 
     def run():
-        return state.decode_att((q, q[..., :0]), packed[..., :584], None, control)
+        return state.decode_att((q, q[..., :0]), packed[..., :584], control)
 
     assert not can_use_fp8_sparse_direct_decode(q, packed, indices.unsqueeze(1), 512, 2051)
     expected = _torch_sparse_attention(q, _dequantize_kv_cache(packed), indices)
@@ -765,25 +972,27 @@ def test_fp8_sparse_direct_decode_general_graph_factory_entry(monkeypatch, num_h
     if batch >= 4:
         indices[3, 64:128] = indices[3, :64]  # duplicates
     assert torch.equal(indices[:, 2051:], torch.full_like(indices[:, 2051:], -1))
-    control = AttControl(
-        nsa_decode=True,
-        nsa_decode_dict={"topk_mem_indices": indices, "softmax_scale": 0.0625, "kv_lora_rank": 512},
+    control = {
+        "topk_mem_indices": indices,
+        "softmax_scale": 0.0625,
+        "kv_lora_rank": 512,
+    }
+    assert (
+        NopeFP8SparseMLADecodeBackend(
+            role="main",
+            att_config=_att_config(q, 0.0625),
+            build_info=build_info(),
+            microbatch_index=0,
+        ).direct_decode_topk_bound
+        == 2051
     )
-    backend = object.__new__(Fp8Glm5NextSparseAttBackend)
-    backend.model = SimpleNamespace(config={"index_topk": 2048, "index_kpool": 4})
     infer_state = _make_infer_state(graph_mode=GraphMode.EAGER)
-    state = backend.create_att_decode_state(infer_state)
-    state.flashmla_sched_meta = flash_mla.get_mla_metadata()[0]
-    assert state.decode_topk_bound == 2051
+    state = _Fp8DecodeState(infer_state, sched_meta=flash_mla.get_mla_metadata()[0], bound=2051)
     native_state_owner = _make_infer_state(graph_mode=GraphMode.EAGER)
-    native_state = Fp8Glm5NextSparseDecodeState(
-        _infer_state_weak_ref=weakref.ref(native_state_owner),
-        flashmla_sched_meta=flash_mla.get_mla_metadata()[0],
-        decode_topk_bound=None,
-    )
+    native_state = _Fp8DecodeState(native_state_owner, sched_meta=flash_mla.get_mla_metadata()[0], bound=None)
 
     def run(current_state):
-        return current_state.decode_att((q, q[..., :0]), packed[..., :584], None, control)
+        return current_state.decode_att((q, q[..., :0]), packed[..., :584], control)
 
     native_calls = []
     original_native = flash_mla.flash_mla_with_kvcache
@@ -817,7 +1026,10 @@ def test_fp8_sparse_direct_decode_general_graph_factory_entry(monkeypatch, num_h
     assert torch.equal(indices[:, 2051:], saved[:, 2051:])
     graph.replay()
     torch.testing.assert_close(
-        output.float(), _torch_sparse_attention(q, _dequantize_kv_cache(packed), indices), atol=0.02, rtol=0.02
+        output.float(),
+        _torch_sparse_attention(q, _dequantize_kv_cache(packed), indices),
+        atol=0.02,
+        rtol=0.02,
     )
     indices.fill_(-1)
     graph.replay()
@@ -838,24 +1050,24 @@ def test_fp8_sparse_direct_decode_unknown_bound_fallback_and_strided_q(monkeypat
     q = torch.randn(1, 8, 512, device="cuda", dtype=torch.bfloat16)
     late = torch.full((1, 2176), -1, device="cuda", dtype=torch.int32)
     late[:, 2175] = 17
-    control = AttControl(
-        nsa_decode=True, nsa_decode_dict={"topk_mem_indices": late, "softmax_scale": 0.0625, "kv_lora_rank": 512}
-    )
+    control = {"topk_mem_indices": late, "softmax_scale": 0.0625, "kv_lora_rank": 512}
     calls = []
     original = flash_mla.flash_mla_with_kvcache
 
     def native(*args, **kwargs):
+        assert "out" not in kwargs
         calls.append(True)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(flash_mla, "flash_mla_with_kvcache", native)
     unknown_owner = _make_infer_state(graph_mode=GraphMode.EAGER)
-    unknown = Fp8Glm5NextSparseDecodeState(
-        _infer_state_weak_ref=weakref.ref(unknown_owner), flashmla_sched_meta=flash_mla.get_mla_metadata()[0]
-    )
-    actual = unknown.decode_att((q, q[..., :0]), packed[..., :584], None, control)
+    unknown = _Fp8DecodeState(unknown_owner, sched_meta=flash_mla.get_mla_metadata()[0])
+    actual = unknown.decode_att((q, q[..., :0]), packed[..., :584], control)
     torch.testing.assert_close(
-        actual.float(), _torch_sparse_attention(q, _dequantize_kv_cache(packed), late), atol=0.02, rtol=0.02
+        actual.float(),
+        _torch_sparse_attention(q, _dequantize_kv_cache(packed), late),
+        atol=0.02,
+        rtol=0.02,
     )
     assert calls and not can_use_fp8_sparse_direct_decode(
         q, packed[..., :584], late.unsqueeze(1), 512, None, is_cuda_graph_capture=True
@@ -864,7 +1076,12 @@ def test_fp8_sparse_direct_decode_unknown_bound_fallback_and_strided_q(monkeypat
     good = torch.full((1, 2176), -1, device="cuda", dtype=torch.int32)
     good[:, :2051] = torch.randint(0, capacity, (1, 2051), device="cuda", dtype=torch.int32)
     assert can_use_fp8_sparse_direct_decode(
-        q_d2, packed[..., :584], good.unsqueeze(1), 512, 2051, is_cuda_graph_capture=True
+        q_d2,
+        packed[..., :584],
+        good.unsqueeze(1),
+        512,
+        2051,
+        is_cuda_graph_capture=True,
     )
     assert not can_use_fp8_sparse_direct_decode(
         q, packed[..., :584], good.unsqueeze(1), 256, 2051, is_cuda_graph_capture=True
@@ -891,9 +1108,14 @@ def test_fp8_sparse_direct_decode_strided_inputs_and_packed_row_padding(monkeypa
     def expected():
         return _torch_sparse_attention(q, _dequantize_kv_cache(packed), indices[:, 0])
 
+    # Writing into the caller's out gives the same output.
+    out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    assert fp8_sparse_direct_decode(q, packed, indices, 0.0625, out=out) is out
+    assert torch.equal(out, run())
+
     if (num_heads, batch) in ((1, 3), (7, 5)):
         infer = _make_infer_state(graph_mode=GraphMode.CAPTURE)
-        state = Fp8Glm5NextSparseDecodeState(_infer_state_weak_ref=weakref.ref(infer), decode_topk_bound=2051)
+        state = _Fp8DecodeState(infer, bound=2051)
 
         def native_must_not_run(*args, **kwargs):
             raise AssertionError("supported strided decode took native fallback")
@@ -903,11 +1125,11 @@ def test_fp8_sparse_direct_decode_strided_inputs_and_packed_row_padding(monkeypa
             state.decode_att(
                 (q, q[..., :0]),
                 packed,
-                None,
-                AttControl(
-                    nsa_decode=True,
-                    nsa_decode_dict={"topk_mem_indices": indices, "softmax_scale": 0.0625, "kv_lora_rank": 512},
-                ),
+                {
+                    "topk_mem_indices": indices,
+                    "softmax_scale": 0.0625,
+                    "kv_lora_rank": 512,
+                },
             ).float(),
             expected(),
             atol=0.02,
@@ -925,7 +1147,9 @@ def test_fp8_sparse_direct_decode_strided_inputs_and_packed_row_padding(monkeypa
 
 
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
-def test_fp8_sparse_direct_decode_central_predicate_accepts_strides_and_rejects_unaligned_kv(index_dtype):
+def test_fp8_sparse_direct_decode_central_predicate_accepts_strides_and_rejects_unaligned_kv(
+    index_dtype,
+):
     q = torch.empty(1, 8, 1024, device="cuda", dtype=torch.bfloat16)[..., ::2]
     packed = torch.empty(8, 1, 720, device="cuda", dtype=torch.uint8)
     topk = torch.empty(1, 1, 4352, device="cuda", dtype=index_dtype)[..., ::2]
@@ -984,18 +1208,13 @@ def test_fp8_sparse_direct_decode_large_workload_retains_native_graph(monkeypatc
         raise AssertionError("larger workload took the slower direct path")
 
     monkeypatch.setattr(
-        "lightllm.models.glm5_next.triton_kernel.fp8_sparse_decode.fp8_sparse_direct_decode", direct_must_not_run
+        "lightllm.common.attention.backend.kernels.sparse_mla.fp8_group64_decode.fp8_sparse_direct_decode",
+        direct_must_not_run,
     )
     infer = _make_infer_state(graph_mode=GraphMode.CAPTURE)
-    state = Fp8Glm5NextSparseDecodeState(
-        _infer_state_weak_ref=weakref.ref(infer),
-        decode_topk_bound=2051,
-        flashmla_sched_meta=flash_mla.get_mla_metadata()[0],
-    )
-    control = AttControl(
-        nsa_decode=True, nsa_decode_dict={"topk_mem_indices": topk, "softmax_scale": 0.0625, "kv_lora_rank": 512}
-    )
-    run = lambda: state.decode_att((q, q[..., :0]), packed[..., :584], None, control)
+    state = _Fp8DecodeState(infer, sched_meta=flash_mla.get_mla_metadata()[0], bound=2051)
+    control = {"topk_mem_indices": topk, "softmax_scale": 0.0625, "kv_lora_rank": 512}
+    run = lambda: state.decode_att((q, q[..., :0]), packed[..., :584], control)
     expected = _torch_sparse_attention(q, _dequantize_kv_cache(packed), topk[:, 0])
     torch.testing.assert_close(run().float(), expected, atol=0.02, rtol=0.02)
     graph, output = _capture_cuda_graph(run)
@@ -1010,7 +1229,12 @@ def test_fp8_prefill_workspace_reuse_mutable_inputs_and_graph_replay(num_heads):
     case = _PrefillCase([32768, 16384, 16384], [11, 11, 11], num_heads, backend=backend)
     case.check(case.run())
     workspace = backend._prefill_workspaces[0]
-    assert set(workspace) == {"gathered_kv", "chunk_topk_indices", "chunk_cache_seqlens", "cu_seqlens_q"}
+    assert set(workspace) == {
+        "gathered_kv",
+        "chunk_topk_indices",
+        "chunk_cache_seqlens",
+        "cu_seqlens_q",
+    }
     pointers = {name: value.data_ptr() for name, value in workspace.items()}
     for _ in range(10):
         infer, state = case.new_state()
@@ -1020,7 +1244,10 @@ def test_fp8_prefill_workspace_reuse_mutable_inputs_and_graph_replay(num_heads):
     fresh = _PrefillCase([16384, 32768, 16384], [9, 11, 13], num_heads, capacity=131072, backend=backend)
     fresh.check(fresh.run())
     assert {name: value.data_ptr() for name, value in backend._prefill_workspaces[0].items()} == pointers
-    for overrides in ({"prefill_cuda_graph_exe_list": []}, {"graph_mode": GraphMode.CAPTURE}):
+    for overrides in (
+        {"prefill_cuda_graph_exe_list": []},
+        {"graph_mode": GraphMode.CAPTURE},
+    ):
         infer, state = case.new_state(**overrides)
         case.check(case.run(state))
     graph, output = _capture_cuda_graph(case.run)
@@ -1030,15 +1257,22 @@ def test_fp8_prefill_workspace_reuse_mutable_inputs_and_graph_replay(num_heads):
 
 
 def test_fp8_state_preserves_kv_and_indexer_across_cpu_and_pd(monkeypatch):
-    from lightllm.common.attention_state import AttentionStateManager
-    from lightllm.common.attention_state.full_att import PackedMLALogicalConfig, create_packed_mla_state
+    from lightllm.common.attention.state import AttentionStateManager
+    from lightllm.common.attention.state.full_att import (
+        PackedMLALogicalConfig,
+        create_packed_mla_state,
+    )
 
-    args = SimpleNamespace(cpu_cache_token_page_size=4, pd_kv_page_size=4)
-    monkeypatch.setattr("lightllm.common.attention_state.manager.get_env_start_args", lambda: args)
-    monkeypatch.setattr("lightllm.common.attention_state.cpu_cache_operator.get_env_start_args", lambda: args)
-    monkeypatch.setattr("lightllm.common.attention_state.pd_operator.get_env_start_args", lambda: args)
+    args = SimpleNamespace(cpu_cache_token_page_size=4, pd_kv_page_size=4, run_mode="normal")
+    monkeypatch.setattr("lightllm.common.attention.state.manager.get_env_start_args", lambda: args)
     monkeypatch.setattr(
-        "lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_state.get_env_start_args", lambda: args
+        "lightllm.common.attention.state.cpu_cache_operator.get_env_start_args",
+        lambda: args,
+    )
+    monkeypatch.setattr("lightllm.common.attention.state.pd_operator.get_env_start_args", lambda: args)
+    monkeypatch.setattr(
+        "lightllm.common.attention.state.full_att.packed_mla.fp8_e8m0_packed_mla_state.get_env_start_args",
+        lambda: args,
     )
     config = PackedMLALogicalConfig(
         logical_layer_groups=((3,),),
@@ -1059,15 +1293,89 @@ def test_fp8_state_preserves_kv_and_indexer_across_cpu_and_pd(monkeypatch):
     torch.testing.assert_close(state.get_layer_view(logical_layer_id=3).kv[:4], expected, rtol=0, atol=0)
     state.get_layer_view(logical_layer_id=3).indexer_k[:4].random_(0, 256)
     cpu_layout = manager.get_cpu_cache_operator().get_page_layouts()[state.state_name]
-    cpu_pages = torch.empty((1, manager.get_cpu_cache_operator().get_page_bytes()), dtype=torch.uint8, pin_memory=True)
-    state.write_to_cpu(token_indices=indices, cpu_page_buffers=cpu_pages, cpu_page_indices=[0], layout=cpu_layout)
-    state.read_from_cpu(cpu_page_buffers=cpu_pages, cpu_page_indices=[0], token_indices=indices + 4, layout=cpu_layout)
+    cpu_pages = torch.empty(
+        (1, manager.get_cpu_cache_operator().get_page_bytes()),
+        dtype=torch.uint8,
+        pin_memory=True,
+    )
+    state.write_to_cpu(
+        token_indices=indices,
+        cpu_page_buffers=cpu_pages,
+        cpu_page_indices=[0],
+        layout=cpu_layout,
+    )
+    state.read_from_cpu(
+        cpu_page_buffers=cpu_pages,
+        cpu_page_indices=[0],
+        token_indices=indices + 4,
+        layout=cpu_layout,
+    )
     pd_layout = manager.get_pd_operator().get_pd_full_att_page_layouts()[state.state_name]
-    pd_pages = torch.empty((1, manager.get_pd_operator().get_page_bytes()), dtype=torch.uint8, device="cuda")
-    state.write_to_pd_page(token_indices=indices, pd_page_buffers=pd_pages, pd_page_index=0, layout=pd_layout)
-    state.read_from_pd_page(pd_page_buffers=pd_pages, token_indices=indices + 8, pd_page_index=0, layout=pd_layout)
+    pd_pages = torch.empty(
+        (1, manager.get_pd_operator().get_page_bytes()),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    state.write_to_pd_page(
+        token_indices=indices,
+        pd_page_buffers=pd_pages,
+        pd_page_index=0,
+        layout=pd_layout,
+    )
+    state.read_from_pd_page(
+        pd_page_buffers=pd_pages,
+        token_indices=indices + 8,
+        pd_page_index=0,
+        layout=pd_layout,
+    )
     torch.cuda.synchronize()
     for begin in (4, 8):
         actual = state.get_layer_view(logical_layer_id=3)
         torch.testing.assert_close(actual.kv[begin : begin + 4], actual.kv[:4], rtol=0, atol=0)
         torch.testing.assert_close(actual.indexer_k[begin : begin + 4], actual.indexer_k[:4], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("prefill", [False, True])
+def test_indexer_metadata_is_built_with_the_step_attention(prefill):
+    from lightllm.common.attention.backend.backend import AttentionBuildInfo
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.utils import build_prefill_query_rows
+
+    state = InferStateInfo()
+    state.is_prefill = prefill
+    state.b_req_idx = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
+    state.b_seq_len = torch.tensor([3, 2], device="cuda", dtype=torch.int32)
+    state.input_ids = torch.arange(5 if prefill else 2, device="cuda")
+    state.b_ready_cache_len = torch.zeros_like(state.b_seq_len)
+    state.batch_size = 2
+    state.b_q_seq_len = torch.tensor([3, 2] if prefill else [1, 1], device="cuda", dtype=torch.int32)
+    state.b1_cu_q_seq_len = torch.tensor([0, 3, 5] if prefill else [0, 1, 2], device="cuda", dtype=torch.int32)
+    state.b1_cu_kv_seq_len = torch.tensor([0, 3, 5], device="cuda", dtype=torch.int32)
+    state.position_ids = torch.tensor([0, 1, 2, 0, 1] if prefill else [2, 1], device="cuda", dtype=torch.int32)
+    state.total_token_num = int(state.b_seq_len.sum())
+    state.max_kv_seq_len = 3
+    state.max_q_seq_len = 3 if prefill else 1
+    state.req_manager = SimpleNamespace(
+        req_to_token_indexs=torch.arange(8, device="cuda", dtype=torch.int32).view(1, -1),
+        HOLD_REQUEST_ID=0,
+    )
+    state.graph_mode = GraphMode.EAGER
+    config = _att_config(torch.empty(1, 8, 512, dtype=torch.bfloat16), 1.0)
+    info = AttentionBuildInfo(
+        page_size=1,
+        max_seq_len=8,
+        graph_max_batch_size=2,
+        diverse_mode=False,
+        max_decode_rows=2,
+        graph_max_kv_seq_len=8,
+        max_decode_rows_per_request=1,
+        dynamic_verify=False,
+    )
+    if prefill:
+        backend = NopeFA3SparseMLAPrefillBackend(role="main", microbatch_index=0, att_config=config, build_info=info)
+        rows = backend.create_att_metadata(state).query_rows
+        assert torch.equal(rows.q_req_idx, torch.tensor([1, 1, 1, 0, 0], device="cuda", dtype=torch.int32))
+        assert rows.q_kv_start_loc.tolist() == [0, 0, 0, 3, 3]
+        return
+    with pytest.raises(AssertionError, match="prefill"):
+        build_prefill_query_rows(state)

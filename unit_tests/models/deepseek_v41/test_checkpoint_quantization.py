@@ -24,8 +24,19 @@ def test_v41_workspace_skips_v4_compressor_scratch(monkeypatch):
         _init_to_get_rotary=init_rotary,
         tp_world_size_=2,
         batch_max_tokens=129,
+        max_req_num=8,
+        layers_infer=[None],
+        args=SimpleNamespace(run_mode="normal", enable_prefill_microbatch_overlap=False),
         trans_layers_weight=[],
-        config=dict(n_routed_experts=8, hidden_size=512, num_experts_per_tok=2, moe_intermediate_size=256),
+        config=dict(
+            n_routed_experts=8,
+            hidden_size=512,
+            num_experts_per_tok=2,
+            moe_intermediate_size=256,
+            sliding_window=128,
+            head_dim=512,
+            qk_rope_head_dim=64,
+        ),
     )
 
     DeepseekV41TpPartModel._init_custom(model)

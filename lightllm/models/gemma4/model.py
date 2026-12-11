@@ -2,7 +2,6 @@ from typing import TYPE_CHECKING
 import os
 import json
 import torch
-from lightllm.common.basemodel.attention.triton.fp import TritonAttBackend
 from lightllm.common.build_utils import repair_config
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.gemma4.infer_struct import Gemma4InferStateInfo
@@ -21,7 +20,7 @@ logger = init_logger(__name__)
 if TYPE_CHECKING:
     from easydict import EasyDict
     from lightllm.server.core.objs.start_args_type import StartArgs
-    from lightllm.common.attention_state.full_att import FullAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState
 
 
 class Gemma4TpPartModel(LlamaTpPartModel):
@@ -96,7 +95,7 @@ class Gemma4TpPartModel(LlamaTpPartModel):
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
         """按 Gemma4 的 attention 宽度和共享关系创建物理 KV 层。"""
-        from lightllm.common.attention_state.full_att import GQAAttentionConfig, create_gqa_state
+        from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
         from lightllm.utils.torch_dtype_utils import get_torch_dtype
 
         config = cls.normalize_model_config(model_config)
@@ -134,28 +133,10 @@ class Gemma4TpPartModel(LlamaTpPartModel):
             ),
             kv_type=args.llm_kv_type,
             page_size=args.page_size,
+            group_size=args.llm_kv_quant_group_size,
             device="meta",
         )
         return [state]
-
-    def _init_att_backend(self):
-        # Gemma-4 has per-layer heterogeneous attention: sliding layers use
-        # (head_dim=256, kv_heads=16); full-attn layers use (head_dim=512,
-        # kv_heads=4, k_eq_v). FA3 caps head_dim at 256 and flashinfer plans
-        # once per infer_state on a single shape — both unworkable for the
-        # heterogeneous layout. Both layer kinds go through triton.
-        #
-        # Primary backend = sliding layers. Sliding prefill bypasses the
-        # backend and calls gemma4_mm directly (SWA + image bidi in one
-        # pass); the prefill_att_state created here is unused but the
-        # framework requires prefill_att_backend to be non-None.
-        self.prefill_att_backend = TritonAttBackend(model=self)
-        self.decode_att_backend = TritonAttBackend(model=self)
-
-    def _init_att_backend1(self):
-        # Secondary backend = full-attn layers (head_dim=512, plain causal).
-        self.prefill_att_backend1 = TritonAttBackend(model=self)
-        self.decode_att_backend1 = TritonAttBackend(model=self)
 
     def _init_custom(self):
         self._init_to_get_rotary_gemma4()
@@ -191,9 +172,6 @@ class Gemma4TpPartModel(LlamaTpPartModel):
         )
 
     def _init_to_get_rotary_gemma4(self):
-        # gemma4 当前不支持 dp prefill balance
-        assert self.args.enable_dp_prefill_balance is False, "Gemma-4 does not support dp prefill balance"
-
         rope_params = self.config["rope_parameters"]
 
         # Cap the rotary table at something we can fit in memory — Gemma-4's

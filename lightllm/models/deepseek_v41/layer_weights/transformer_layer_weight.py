@@ -1,10 +1,12 @@
+import torch
+
 from lightllm.common.basemodel.layer_weights.meta_weights import (
     ROWMMWeight,
     RMSNormWeight,
     ParameterWeight,
 )
 from lightllm.models.deepseek_v4.layer_weights.transformer_layer_weight import DeepseekV4TransformerLayerWeight
-from ..engram import EngramEmbeddingWeight
+from .engram_weight import DeepseekV41EngramWeight
 
 
 class DeepseekV41TransformerLayerWeight(DeepseekV4TransformerLayerWeight):
@@ -20,10 +22,13 @@ class DeepseekV41TransformerLayerWeight(DeepseekV4TransformerLayerWeight):
             cfg = self.network_config_
             prefix = f"{self.prefix}.engram"
             index = cfg["engram_layer_ids"].index(self.layer_num_)
-            self.engram_embed_ = EngramEmbeddingWeight(
-                f"{prefix}.embed",
-                cfg["engram_num_embeddings"][index],
-                cfg["engram_head_dim"],
+            self.engram_embed_ = DeepseekV41EngramWeight(
+                weight_name=f"{prefix}.embed.weight",
+                scale_name=f"{prefix}.embed.scale",
+                table_rows=cfg["engram_num_embeddings"][index],
+                dim=cfg["engram_head_dim"],
+                output_dtype=torch.bfloat16,
+                offload=True,
             )
             self.engram_wkv_ = ROWMMWeight(
                 in_dim=(cfg["engram_max_ngram_size"] - 1) * cfg["engram_n_heads"] * cfg["engram_head_dim"],

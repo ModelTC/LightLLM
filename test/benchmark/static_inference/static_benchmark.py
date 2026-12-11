@@ -1169,8 +1169,7 @@ def build_model_kvargs(args: SimpleNamespace, rank_id: int) -> Dict:
         "run_mode": "normal",
         "max_seq_length": args.max_req_total_len,
         "disable_cudagraph": args.disable_cudagraph,
-        "llm_prefill_att_backend": args.llm_prefill_att_backend,
-        "llm_decode_att_backend": args.llm_decode_att_backend,
+        "att_backend": args.att_backend,
         "vit_att_backend": args.vit_att_backend,
         "llm_kv_type": args.llm_kv_type,
         "llm_kv_quant_group_size": args.llm_kv_quant_group_size,
@@ -1231,10 +1230,7 @@ def init_deferred_cudagraph(args: SimpleNamespace, cases: Sequence[BenchmarkCase
             flush=True,
         )
     model.disable_cudagraph = False
-    # Attention backends may size persistent graph buffers during construction.
-    # Rebuild them after replacing the temporary profile-time batch limit.
-    model._init_att_backend()
-    model._init_att_backend1()
+    # Graph buffers are sized from the model capacities on first use. The backends are already registered.
     torch.cuda.empty_cache()
     model._init_cudagraph()
 
@@ -1272,7 +1268,8 @@ def run_worker(args_dict: Dict, case_dicts: List[Dict], rank_id: int, ans_queue)
         draft_models = init_mtp_draft_models(args, model_kvargs, model)
         from lightllm.utils.envs_utils import set_model_init_status
         from lightllm.utils.torch_memory_saver_utils import MemoryTag
-        from lightllm.common.attention_state import AttentionStateManager
+        from lightllm.common.attention.backend.manager import AttentionBackendManager
+        from lightllm.common.attention.state import AttentionStateManager
         from lightllm.common.req_manager import ReqManager
 
         models = (model, *draft_models)
@@ -1284,16 +1281,29 @@ def run_worker(args_dict: Dict, case_dicts: List[Dict], rank_id: int, ans_queue)
             req_manager = ReqManager(max_request_num=model.max_req_num, max_sequence_length=max_seq_len)
         for item in models:
             item.bind_req_manager(req_manager=req_manager)
+        att_state_manager = AttentionStateManager(request_capacity=model.max_req_num + 1)
+        attention_backend_manager = AttentionBackendManager()
+        for item in models:
+            item.bind_att_manager(
+                att_state_manager=att_state_manager,
+                attention_backend_manager=attention_backend_manager,
+            )
         for item in models:
             item.prepare_attention_states()
         manager: AttentionStateManager = model.att_state_manager
         assert all(item.att_state_manager is manager for item in models), "models must share one resource manager"
+        manager.finish_state_registration()
+        manager.load_full_att_calibration(args=model.args)
+        for item in models:
+            item._init_att_backend()
+        model.attention_backend_manager.finish_backend_registration()
+        model.attention_backend_manager.init_shared_workspace()
         with model.torch_memory_saver.region(tag=MemoryTag.KV_CACHE):
-            manager.finish_state_registration()
-            manager.load_full_att_calibration(args=model.args)
             manager.initialize_storage(
                 model.args, token_capacity=model.max_total_token_num, mem_fraction=model.mem_fraction
             )
+        for item in models:
+            item.bind_shared_workspace()
         for item in models:
             item.init_runtime()
         torch.cuda.empty_cache()
@@ -1309,8 +1319,6 @@ def run_worker(args_dict: Dict, case_dicts: List[Dict], rank_id: int, ans_queue)
                 batch_size *= draft.mtp_manager.get_decode_tokens_per_request(True)
                 draft.graph_max_batch_size = draft._align_decode_batch_size(batch_size)
                 draft.disable_cudagraph = False
-                draft._init_att_backend()
-                draft._init_att_backend1()
                 draft._init_cudagraph()
         token_source = TokenSource(args)
         executor = StaticBenchmarkExecutor(args, model, draft_models, token_source)

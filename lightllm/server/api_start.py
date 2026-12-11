@@ -61,6 +61,11 @@ def _launch_subprocesses(args: StartArgs):
             not args.disable_cudagraph or args.run_mode == "prefill"
         ), "--disable_cudagraph is only supported on Prefill nodes when --mtp_mode is enabled"
 
+    # Prefill 节点不跑 decode。关掉 decode CUDA graph，后面的模型初始化不会构造和 warmup 它。
+    if args.run_mode == "prefill" and not args.disable_cudagraph:
+        args.disable_cudagraph = True
+        logger.info("run_mode=prefill, decode CUDA graph is disabled")
+
     auto_set_max_req_total_len(args)
     auto_set_fused_shared_experts(args)
     set_unique_server_name(args)
@@ -180,22 +185,8 @@ def _launch_subprocesses(args: StartArgs):
     if args.enable_prefill_decode_mixed:
         assert args.run_mode == "normal", "--enable_prefill_decode_mixed only supports run_mode normal"
 
-    if args.enable_dp_prefill_balance:
-        assert args.enable_tpsp_mix_mode and args.dp > 1, "need set --enable_tpsp_mix_mode firstly and --dp > 1"
-
-    if args.enable_ep_moe:
-        allowed_ep_prefill_att_backends = {"auto", "fa3", "triton", "flashqla", "flashkda"}
-        for backend in args.llm_prefill_att_backend:
-            assert backend in allowed_ep_prefill_att_backends, (
-                "When --enable_ep_moe is enabled, --llm_prefill_att_backend must be one of "
-                f"{sorted(allowed_ep_prefill_att_backends)}; flashinfer is not supported."
-            )
-        allowed_ep_decode_att_backends = {"auto", "fa3", "triton"}
-        for backend in args.llm_decode_att_backend:
-            assert backend in allowed_ep_decode_att_backends, (
-                "When --enable_ep_moe is enabled, --llm_decode_att_backend must be one of "
-                f"{sorted(allowed_ep_decode_att_backends)}; flashinfer is not supported."
-            )
+    if args.enable_ep_moe and "flashinfer" in args.att_backend.values():
+        raise ValueError("When --enable_ep_moe is enabled, flashinfer attention is not supported.")
 
     if args.page_size < 1:
         raise ValueError(f"--page_size must be >= 1, got {args.page_size}")
@@ -802,6 +793,10 @@ def _validate_and_normalize_ssm_config(args: StartArgs):
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",
+        "qwen4_moe",
+        "qwen4_exp",
+        "qwen4_moe_text",
+        "qwen4_exp_text",
         "sensenova_loop",
     )
     if is_gdn_or_kda:

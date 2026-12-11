@@ -15,9 +15,9 @@ from dataclasses import replace
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
-from lightllm.common.attention_state.full_att import StaticFP8FullAttentionState
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state.full_att import StaticFP8FullAttentionState
 from unit_tests.common.att_resources.model_helpers import create_full_attention_roles
 from unit_tests.common.att_resources.test_capacity import definition
 
@@ -30,7 +30,7 @@ KINDS = ["gqa", "int4", "int8", "static_head", "static_tensor", "mla", "packed",
 
 @pytest.mark.parametrize("kind", [*KINDS, "compressed", "kda", "gdn", "swa", "compressor"])
 def test_pd_region_cache_returns_independent_snapshots(kind: str, pd_args: EasyDict) -> None:
-    from lightllm.common.attention_state.bounded_att import GDNState, KDAState
+    from lightllm.common.attention.state.bounded_att import GDNState, KDAState
     from unit_tests.common.att_resources.test_bounded_state import make_state
     from unit_tests.common.att_resources.test_dsv4_state import make_atomic_state, make_full
 
@@ -105,7 +105,7 @@ def test_numbered_drafts_keep_state_name_order_and_unique_members():
 
 def test_custom_state_type_controls_registered_resource_name():
     from unit_tests.common.att_resources.test_full_state import full_state
-    from lightllm.common.attention_state.full_att import GQAFullAttentionState
+    from lightllm.common.attention.state.full_att import GQAFullAttentionState
 
     class CustomGQAState(GQAFullAttentionState):
         def get_state_type(self) -> str:

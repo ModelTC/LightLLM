@@ -167,7 +167,8 @@ def test_budget_unavailable_service_returns_bad_request(monkeypatch, enabled, pa
         api_http,
         "g_objs",
         SimpleNamespace(
-            httpserver_manager=SimpleNamespace(), metric_client=SimpleNamespace(counter_inc=lambda *_: None)
+            httpserver_manager=SimpleNamespace(tokenizer=None),
+            metric_client=SimpleNamespace(counter_inc=lambda *_: None),
         ),
     )
     request = ChatCompletionRequest(messages=[], thinking_token_budget=1)

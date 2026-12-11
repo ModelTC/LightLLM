@@ -13,9 +13,9 @@ from functools import partial
 import pytest
 from easydict import EasyDict
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
-from lightllm.common.attention_state.full_att import FullAttentionState
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state.full_att import FullAttentionState
 from lightllm.server.core.objs.start_args_type import StartArgs
 from unit_tests.common.att_resources.manager_fixtures import MainDraftTestResourceManager
 from unit_tests.common.att_resources.test_capacity import definition
@@ -54,7 +54,7 @@ def test_created_state_queries_keep_the_same_objects_through_storage_initializat
 
     monkeypatch.setattr(AttentionStateManager, "allocate_storage", check_created_before_allocation)
     monkeypatch.setattr(
-        "lightllm.common.attention_state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
+        "lightllm.common.attention.state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
     )
     manager.finish_state_registration()
     manager.initialize_storage(

@@ -1,6 +1,9 @@
-from lightllm.common.attention_state.full_att import FullAttentionState
 import torch
 import triton
+
+from lightllm.common.attention.backend.backends.sparse_mla.nope.utils import PrefillQueryRows
+from lightllm.common.attention.state.full_att import FullAttentionState
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 from lightllm.utils.vllm_utils import HAS_VLLM, vllm_ops
 
@@ -41,7 +44,7 @@ class Glm5NextNsaInfer:
             selected = torch.topk(logits, topk_pool_indices.shape[1], dim=-1, sorted=True).indices
             topk_pool_indices.copy_(selected.masked_fill(selected >= q_pool_seq_len[:, None], -1))
 
-    def write_k_pools(self, hidden_states, infer_state, att_state, layer_weight):
+    def write_k_pools(self, hidden_states, infer_state, layer_weight, nsa_metadata=None):
         k = layer_weight.k_norm_(layer_weight.wk_proj_.mm(hidden_states), eps=self.rms_norm_eps)
         gate = layer_weight.index_kpool_compress_gate.mm(hidden_states)
         k_and_gate = torch.cat((k, gate), -1)
@@ -58,12 +61,13 @@ class Glm5NextNsaInfer:
             state_class=FullAttentionState,
         )
         indexer_k = full_att_state.get_layer_view(logical_layer_id=self.layer_idx).indexer_k
+        q_kv_seq_len, _ = self._query_row_tensors(infer_state=infer_state, nsa_metadata=nsa_metadata)
         compress_pools(
             k_and_gate=k_and_gate,
             indexer_tail=indexer_tail,
             indexer_k=indexer_k,
             index_kpool_compress_ape=layer_weight.index_kpool_compress_ape.weight,
-            q_kv_seq_len=att_state.q_kv_seq_len,
+            q_kv_seq_len=q_kv_seq_len,
             mem_index=infer_state.mem_index,
             b_req_idx=infer_state.b_req_idx,
             b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len,
@@ -73,14 +77,20 @@ class Glm5NextNsaInfer:
         )
         return indexer_k
 
-    def _get_indices(self, hidden_states, q_lora, infer_state, att_state, layer_weight):
-        indexer_k = self.write_k_pools(hidden_states, infer_state, att_state, layer_weight)
+    def _get_indices(self, hidden_states, q_lora, infer_state, layer_weight, nsa_metadata=None):
+        indexer_k = self.write_k_pools(
+            hidden_states=hidden_states,
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+            nsa_metadata=nsa_metadata,
+        )
+        q_kv_seq_len, q_req_idx = self._query_row_tensors(infer_state=infer_state, nsa_metadata=nsa_metadata)
 
         if infer_state.max_kv_seq_len <= self.index_topk:
             return expand_topk(
                 None,
-                att_state.q_kv_seq_len,
-                att_state.q_req_idx,
+                q_kv_seq_len,
+                q_req_idx,
                 infer_state.req_manager.req_to_token_indexs,
                 self.index_topk,
                 dense=True,
@@ -96,13 +106,21 @@ class Glm5NextNsaInfer:
         # Prefill usually has many queries: parallelize over Q and reuse K within each query tile.
         # Decode has few queries, so paged MQA also splits K across SMs for parallelism.
         if infer_state.is_prefill:
-            topk_pool_indices = self._get_prefill_indices(q_fp8, weights, indexer_k, infer_state, att_state, max_pools)
+            topk_pool_indices = self._get_prefill_indices(
+                q_fp8, weights, indexer_k, infer_state, nsa_metadata, max_pools
+            )
         else:
-            topk_pool_indices = self._get_decode_indices(q_fp8, weights, indexer_k, infer_state, att_state, max_pools)
+            topk_pool_indices = self._get_decode_indices(
+                q_fp8=q_fp8,
+                weights=weights,
+                indexer_k=indexer_k,
+                infer_state=infer_state,
+                max_pools=max_pools,
+            )
         return expand_topk(
             topk_pool_indices,
-            att_state.q_kv_seq_len,
-            att_state.q_req_idx,
+            q_kv_seq_len,
+            q_req_idx,
             infer_state.req_manager.req_to_token_indexs,
             self.index_topk,
         )
@@ -114,7 +132,7 @@ class Glm5NextNsaInfer:
         query_tiles = max(1, 512 * 1024 ** 2 // (query_tile * logits_row_bytes))
         return query_tiles * query_tile
 
-    def _get_prefill_indices(self, q_fp8, weights, indexer_k, infer_state, att_state, max_pools):
+    def _get_prefill_indices(self, q_fp8, weights, indexer_k, infer_state, nsa_metadata, max_pools):
         k_fp8_and_scale = gather_pools(
             indexer_k,
             infer_state.req_manager.req_to_token_indexs,
@@ -123,7 +141,7 @@ class Glm5NextNsaInfer:
             max_pools,
         )
         ks, ke, q_pool_seq_len = get_pool_ranges(
-            att_state.q_kv_seq_len, infer_state.b1_cu_q_seq_len, infer_state.max_q_seq_len, max_pools
+            nsa_metadata.q_kv_seq_len, infer_state.b1_cu_q_seq_len, infer_state.max_q_seq_len, max_pools
         )
         topk_pool_indices = torch.empty((q_fp8.shape[0], self.index_topk // 4), dtype=torch.int32, device=q_fp8.device)
         chunk_size = self._get_prefill_chunk_size(max_pools)
@@ -145,10 +163,10 @@ class Glm5NextNsaInfer:
             del logits
         return topk_pool_indices
 
-    def _get_decode_indices(self, q_fp8, weights, indexer_k, infer_state, att_state, max_pools):
+    def _get_decode_indices(self, q_fp8, weights, indexer_k, infer_state, max_pools):
         import deep_gemm
 
-        q_pool_seq_len = (att_state.q_kv_seq_len // 4).view(-1, 1)
+        q_pool_seq_len = (infer_state.b_seq_len // 4).view(-1, 1)
         indexer_k_pages, block_table = gather_paged_pools(
             indexer_k,
             infer_state.req_manager.req_to_token_indexs,
@@ -173,3 +191,12 @@ class Glm5NextNsaInfer:
         topk_pool_indices = torch.empty((q_fp8.shape[0], self.index_topk // 4), dtype=torch.int32, device=q_fp8.device)
         self.select_topk_indices(logits, q_pool_seq_len.view(-1), topk_pool_indices)
         return topk_pool_indices
+
+    def _query_row_tensors(
+        self, infer_state: InferStateInfo, nsa_metadata: PrefillQueryRows | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prefill 用按 token 铺开的行。Decode 一行就是请求上的长度和槽。"""
+        if infer_state.is_prefill:
+            assert nsa_metadata is not None
+            return nsa_metadata.q_kv_seq_len, nsa_metadata.q_req_idx
+        return infer_state.b_seq_len, infer_state.b_req_idx

@@ -4,17 +4,7 @@ from .registry import ModelRegistry, is_reward_model, llm_model_type_is
 from .draft_registry import DraftModelRegistry
 
 
-def _is_tarsier(model_cfg):
-    # Match the primary architecture used by the tokenizer and vision server.
-    return (model_cfg.get("architectures") or [])[:1] == ["TarsierForConditionalGeneration"]
-
-
-def _tarsier_text_model_is(model_type):
-    return lambda cfg: (_is_tarsier(cfg) and (cfg.get("text_config") or {}).get("model_type") == model_type)
-
-
 # Target models. Conditional registrations override the default for a model type.
-ModelRegistry.register("bloom", "lightllm.models.bloom.model:BloomTpPartModel")
 ModelRegistry.register(["deepseek_v2", "deepseek_v3"], "lightllm.models.deepseek2.model:Deepseek2TpPartModel")
 ModelRegistry.register(["deepseek_v32"], "lightllm.models.deepseek3_2.model:Deepseek3_2TpPartModel")
 ModelRegistry.register("deepseek_v4", "lightllm.models.deepseek_v4.model:DeepseekV4TpPartModel")
@@ -33,7 +23,6 @@ ModelRegistry.register(
 )
 ModelRegistry.register("gemma3", "lightllm.models.gemma3.model:Gemma3TpPartModel")
 ModelRegistry.register("gemma4", "lightllm.models.gemma4.model:Gemma4TpPartModel", is_multimodal=True)
-ModelRegistry.register("gemma", "lightllm.models.gemma_2b.model:Gemma_2bTpPartModel")
 ModelRegistry.register("glm4_moe_lite", "lightllm.models.glm4_moe_lite.model:Glm4MoeLiteTpPartModel")
 ModelRegistry.register("glm5_next", "lightllm.models.glm5_next.model:Glm5NextTpPartModel", is_multimodal=True)
 ModelRegistry.register("glm5_next_text", "lightllm.models.glm5_next.model:Glm5NextTpPartModel")
@@ -88,14 +77,6 @@ ModelRegistry.register(
     condition=llm_model_type_is("qwen3_moe"),
 )
 ModelRegistry.register("llama", "lightllm.models.llama.model:LlamaTpPartModel")
-ModelRegistry.register(
-    "llava",
-    "lightllm.models.llava.model:LlavaTpPartModel",
-    is_multimodal=True,
-    condition=lambda cfg: not _is_tarsier(cfg),
-    is_fallback=True,
-)
-ModelRegistry.register("minicpm", "lightllm.models.minicpm.model:MiniCPMTpPartModel")
 ModelRegistry.register("mistral", "lightllm.models.mistral.model:MistralTpPartModel")
 ModelRegistry.register("mixtral", "lightllm.models.mixtral.model:MixtralTpPartModel")
 ModelRegistry.register(
@@ -135,31 +116,14 @@ ModelRegistry.register(["qwen3_vl"], "lightllm.models.qwen3_vl.model:Qwen3VLTpPa
 ModelRegistry.register(["qwen3_vl_moe"], "lightllm.models.qwen3_vl_moe.model:Qwen3VLMOETpPartModel", is_multimodal=True)
 ModelRegistry.register("qwen3_next", "lightllm.models.qwen3next.model:Qwen3NextTpPartModel")
 ModelRegistry.register(
+    ["qwen4_moe", "qwen4_exp"], "lightllm.models.qwen4_moe.model:Qwen4MoeTpPartModel", is_multimodal=True
+)
+ModelRegistry.register(["qwen4_moe_text", "qwen4_exp_text"], "lightllm.models.qwen4_moe.model:Qwen4MoeTpPartModel")
+ModelRegistry.register(
     "qwen",
     "lightllm.models.qwen_vl.model:QWenVLTpPartModel",
     is_multimodal=True,
     condition=lambda cfg: "visual" in cfg,
-)
-ModelRegistry.register("stablelm", "lightllm.models.stablelm.model:StablelmTpPartModel")
-ModelRegistry.register("gpt_bigcode", "lightllm.models.starcoder.model:StarcoderTpPartModel")
-ModelRegistry.register("starcoder2", "lightllm.models.starcoder2.model:Starcoder2TpPartModel")
-ModelRegistry.register(
-    "llava",
-    "lightllm.models.tarsier2.model:Tarsier2Qwen2TpPartModel",
-    is_multimodal=True,
-    condition=_tarsier_text_model_is("qwen2"),
-)
-ModelRegistry.register(
-    "llava",
-    "lightllm.models.tarsier2.model:Tarsier2Qwen2VLTpPartModel",
-    is_multimodal=True,
-    condition=_tarsier_text_model_is("qwen2_vl"),
-)
-ModelRegistry.register(
-    "llava",
-    "lightllm.models.tarsier2.model:Tarsier2LlamaTpPartModel",
-    is_multimodal=True,
-    condition=_tarsier_text_model_is("llama"),
 )
 
 
@@ -209,6 +173,11 @@ DraftModelRegistry.register("qwen3", "dspark", "lightllm.models.qwen3_dspark.mod
 DraftModelRegistry.register("qwen3", "eagle3", "lightllm.models.qwen3_eagle.model:Qwen3EagleModel")
 DraftModelRegistry.register(
     "qwen3_moe", ("vanilla_no_att", "eagle_no_att"), "lightllm.models.qwen3_moe_mtp.model:Qwen3MOEMTPModel"
+)
+DraftModelRegistry.register(
+    ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"),
+    "eagle_with_att",
+    "lightllm.models.qwen4_moe_mtp.model:Qwen4MoeMTPModel",
 )
 
 

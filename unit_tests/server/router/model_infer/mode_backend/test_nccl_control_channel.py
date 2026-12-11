@@ -14,7 +14,11 @@ from lightllm.server.router.model_infer.mode_backend.pd import nccl_kv_transport
 
 def test_page_events_are_recorded_after_send_and_receive(monkeypatch: pytest.MonkeyPatch):
     page_buffers = module.torch.empty(size=(2, 8), dtype=module.torch.uint8, device="cpu")
-    transporter = SimpleNamespace(kv_move_buffer=page_buffers, args=SimpleNamespace(pd_detail_log=False))
+    transporter = SimpleNamespace(
+        kv_move_buffer=page_buffers,
+        pd_page_kind_payload_bytes={"kv": 6},
+        args=SimpleNamespace(pd_detail_log=False),
+    )
     peer = module._NcclPeer(transporter, "remote")
     stream = object()
     operations = []
@@ -27,10 +31,10 @@ def test_page_events_are_recorded_after_send_and_receive(monkeypatch: pytest.Mon
     event = Mock()
     event.record.side_effect = lambda stream: operations.append(("record", stream))
     monkeypatch.setattr(module.torch.cuda, "Event", lambda: event)
-    task = SimpleNamespace(src_page_index=1, dst_page_index=0)
+    task = SimpleNamespace(src_page_index=1, dst_page_index=0, page_kind="kv")
 
     handle = peer.send_page(task)
-    assert operations == [("send", 8, 1, stream), ("record", stream)]
+    assert operations == [("send", 6, 1, stream), ("record", stream)]
     assert handle.mode == "send"
     assert handle.finish_cuda_event is event
     event.query.return_value = True
@@ -45,7 +49,7 @@ def test_page_events_are_recorded_after_send_and_receive(monkeypatch: pytest.Mon
     assert task.xfer_handle.mode == "recv"
     assert task.xfer_handle.finish_cuda_event is None
     peer._recv_page(queued_task)
-    assert operations == [("recv", 8, 0, stream), ("record", stream)]
+    assert operations == [("recv", 6, 0, stream), ("record", stream)]
     assert task.xfer_handle.finish_cuda_event is event
     assert task.xfer_handle.check_status() == "DONE"
     assert event.query.call_count == 2
@@ -64,13 +68,14 @@ def test_receive_waits_for_record_to_return(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(module.torch.cuda, "Event", lambda: event)
     transporter = SimpleNamespace(
         kv_move_buffer=module.torch.empty(size=(1, 8), dtype=module.torch.uint8),
+        pd_page_kind_payload_bytes={"kv": 8},
         args=SimpleNamespace(pd_detail_log=False),
     )
     peer = module._NcclPeer(transporter, "remote")
     monkeypatch.setattr(peer, "_ensure_comm", lambda is_server: SimpleNamespace(recv=Mock()))
     monkeypatch.setattr(peer, "_get_stream", object)
     handle = module._NcclXferHandle(peer_name="remote", mode="recv")
-    task = SimpleNamespace(dst_page_index=0, xfer_handle=handle)
+    task = SimpleNamespace(dst_page_index=0, page_kind="kv", xfer_handle=handle)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         receive = executor.submit(peer._recv_page, task)
@@ -90,6 +95,7 @@ def test_receive_waits_for_record_to_return(monkeypatch: pytest.MonkeyPatch):
 def test_receive_submission_failure_wakes_waiter(monkeypatch: pytest.MonkeyPatch):
     transporter = SimpleNamespace(
         kv_move_buffer=module.torch.empty(size=(1, 8), dtype=module.torch.uint8),
+        pd_page_kind_payload_bytes={"kv": 8},
         send_error_info_to_prefill_node=Mock(),
     )
     peer = module._NcclPeer(transporter, "remote")
@@ -98,7 +104,7 @@ def test_receive_submission_failure_wakes_waiter(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(peer, "_get_stream", object)
     monkeypatch.setattr(peer, "_drop_comm", Mock())
     handle = module._NcclXferHandle(peer_name="remote", mode="recv")
-    task = SimpleNamespace(dst_page_index=0, xfer_handle=handle)
+    task = SimpleNamespace(dst_page_index=0, page_kind="kv", xfer_handle=handle)
 
     peer._recv_page(task)
 

@@ -220,6 +220,10 @@ def auto_set_fused_shared_experts(args) -> None:
         "qwen3_5_text",
         "qwen3_5_moe",
         "qwen3_5_moe_text",
+        "qwen4_moe",
+        "qwen4_exp",
+        "qwen4_moe_text",
+        "qwen4_exp_text",
     }
     if model_type not in supported_model_types:
         logger.info(f"do not enable fused shared experts: unsupported model_type={model_type}")
@@ -261,22 +265,18 @@ def get_hidden_size(model_path: str) -> Optional[int]:
 
 
 def get_eos_token_ids(model_path: str) -> Optional[List[int]]:
-    # gemma4 special eos_token_id
-    try:
-        model_type = get_model_type(model_path)
-        assert model_type == "gemma4"
-
-        generation_config_path = os.path.join(model_path, "generation_config.json")
-        with open(generation_config_path, "r") as file:
-            eos_token_id = json.load(file).get("eos_token_id")
-
-        assert eos_token_id is not None
-        if isinstance(eos_token_id, int):
-            return [eos_token_id]
-        elif isinstance(eos_token_id, list):
-            return list(eos_token_id)
-    except:
-        pass
+    # Gemma4 and Qwen4 publish their stop IDs in generation_config.json.
+    if get_model_type(model_path) in ("gemma4", "qwen4_moe", "qwen4_exp", "qwen4_moe_text", "qwen4_exp_text"):
+        try:
+            generation_config_path = os.path.join(model_path, "generation_config.json")
+            with open(generation_config_path, "r") as file:
+                eos_token_id = json.load(file).get("eos_token_id")
+            if isinstance(eos_token_id, int):
+                return [eos_token_id]
+            if isinstance(eos_token_id, list):
+                return eos_token_id
+        except Exception:
+            pass
 
     try:
         # qwen3-omini special eos_token_id
@@ -404,12 +404,6 @@ def has_vision_module(model_path: str) -> bool:
             return (model_cfg.get("vision_config") or {}).get("num_hidden_layers", 0) > 0
         elif model_type == "deepseek_v4":
             return model_cfg.get("vision_n_layers", 0) > 0
-        elif model_cfg["architectures"][0] == "TarsierForConditionalGeneration":
-            # TarsierVisionTransformerPretrainedModel
-            return True
-        elif model_type == "llava":
-            # LlavaVisionModel
-            return True
         elif model_type == "internvl_chat":
             return True
         elif model_type == "gemma3":
@@ -425,6 +419,8 @@ def has_vision_module(model_path: str) -> bool:
             return True
         elif model_type == "neo_chat":
             return True
+        elif model_type in ("qwen4_moe", "qwen4_exp"):
+            return model_cfg.get("vision_config") is not None
         elif model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe"]:
             return True
         else:
@@ -471,6 +467,10 @@ def is_linear_att_mixed_model(model_path: str) -> bool:
             "qwen3_5_moe",
             "qwen3_5_text",
             "qwen3_5_moe_text",
+            "qwen4_moe",
+            "qwen4_exp",
+            "qwen4_moe_text",
+            "qwen4_exp_text",
             "glm5_next",
             "glm5_next_text",
         ]
@@ -511,8 +511,18 @@ def get_tool_call_parser_for_model(model_path: str) -> Optional[str]:
     if model_type is None:
         return None
 
-    # Qwen3.5 series
-    if model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"]:
+    # Qwen3.5 and Qwen4 series
+    if model_type in [
+        "qwen3_5",
+        "sensenova_loop",
+        "qwen3_5_moe",
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+        "qwen4_moe",
+        "qwen4_exp",
+        "qwen4_moe_text",
+        "qwen4_exp_text",
+    ]:
         return "qwen3_coder"
 
     # Qwen3 series
@@ -554,7 +564,7 @@ def get_reasoning_parser_for_model(model_path: str) -> Optional[str]:
     if model_type is None:
         return None
 
-    # Qwen3.5 and Qwen3 series
+    # Qwen3, Qwen3.5 and Qwen4 series
     if model_type in [
         "qwen3",
         "qwen3_moe",
@@ -568,6 +578,10 @@ def get_reasoning_parser_for_model(model_path: str) -> Optional[str]:
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",
+        "qwen4_moe",
+        "qwen4_exp",
+        "qwen4_moe_text",
+        "qwen4_exp_text",
     ]:
         return "qwen3"
 

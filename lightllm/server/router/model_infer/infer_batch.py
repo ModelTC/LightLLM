@@ -7,7 +7,7 @@ from sortedcontainers import SortedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Dict, Tuple, Optional, Callable, Any, Union, Sequence
 from lightllm.common.req_manager import ReqManager
-from lightllm.common.attention_state import AttentionStateManager
+from lightllm.common.attention.state import AttentionStateManager
 from lightllm.utils.infer_utils import mark_start, mark_end
 from lightllm.server.core.objs import Req, SamplingParams, FinishStatus, ShmReqManager
 from lightllm.server.router.dynamic_prompt.radix_cache import RadixCache, TreeNode

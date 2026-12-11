@@ -1,5 +1,7 @@
 import torch
 
+from lightllm.common.attention.backend.backends.gqa import gqa_att_config, gqa_has_q_scale
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.common.basemodel.triton_kernel.norm.qk_norm import qk_rmsnorm_forward
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
@@ -13,12 +15,31 @@ class Qwen3DFlashTransformerLayerInfer(LlamaTransformerLayerInfer):
     The model path is built from two explicit layer primitives:
     - commit accepted target hidden rows into draft KV
     - run one non-causal draft block over prefix KV + scratch KV
+
+    Only decode attends; its attention is non-causal, which only FA3 supports so far.
     """
 
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)
         self.head_dim_ = network_config["head_dim"]
         self.partial_rotary_factor = network_config.get("partial_rotary_factor", 1.0)
+
+    def attention_config(self, model) -> LayerAttentionConfig:
+        args = model.args
+        decode = gqa_att_config(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=gqa_has_q_scale(
+                llm_kv_type=args.llm_kv_type,
+                calibration_config_path=args.kv_quant_calibration_config_path,
+            ),
+            causal=False,
+        )
+        return LayerAttentionConfig(prefill=None, decode=decode)
 
     def context_forward(
         self,

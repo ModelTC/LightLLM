@@ -97,7 +97,9 @@ class DeepseekV4Workspace:
             index_head_dim=model.config["index_head_dim"],
         )
 
-    def init_flashmla_prefill_q(self, tp_q_head_num: int, padded_q_head_num: int, head_dim: int, dtype: torch.dtype):
+    def init_flashmla_prefill_q(self, tp_q_head_num: int, head_dim: int, dtype: torch.dtype):
+        # Sparse FlashMLA 按 64 头分块。TP 切完后的本地头数可能不足一块，缓冲按整块分配，多出来的头保持 0。
+        padded_q_head_num = ((tp_q_head_num + 63) // 64) * 64
         self.flashmla_prefill_q = torch.empty(
             (self.token_capacity, padded_q_head_num, head_dim), dtype=dtype, device="cuda"
         )

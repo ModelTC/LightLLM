@@ -20,8 +20,8 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
 from lightllm.server.router.model_infer import shared_att_resources_utils
 from lightllm.server.router.model_infer.mode_backend.pd.resource_io import allocate_transfer_buffer, copy_page
 from unit_tests.common.att_resources.test_model_resources import make_resources
@@ -364,8 +364,8 @@ def test_actual_rank_storage_ipc_separates_pd_and_dp_exports(
         assert error is None, error
         assert (read_kv_storage(full)[:, 4] == 9).all()
         window = resources.main_compressor_indexer_w4_s4_bf16_state
-        assert not window.buffer[:, 1, :, : window.config.candidate_dim].any()
-        assert torch.isneginf(window.buffer[:, 1, :, window.config.candidate_dim :]).all()
+        assert not window.buffer[:, 1, :, : window.config.gate_offset].any()
+        assert torch.isneginf(window.buffer[:, 1, :, window.config.gate_offset :]).all()
         assert (main_linear_state(resources).conv_state == 11).all()
         assert (main_linear_state(resources).big_pages_pool.conv_state[slot[0]] == 11).all()
         assert not main_linear_state(resources).big_pages_pool.ssm_state[slot[0]].any()

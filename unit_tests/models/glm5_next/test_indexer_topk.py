@@ -133,7 +133,7 @@ def test_paged_decode_matches_nonpaged_with_graph_and_mtp(indexer, monkeypatch, 
     monkeypatch.setattr(indexer, "select_topk_indices", capture_logits)
 
     def run():
-        return indexer._get_decode_indices(q, weights, packed, infer_state, att_state, max_pools)
+        return indexer._get_decode_indices(q, weights, packed, infer_state, max_pools)
 
     # Match startup capture with only empty HOLD rows, then replay real work.
     run()

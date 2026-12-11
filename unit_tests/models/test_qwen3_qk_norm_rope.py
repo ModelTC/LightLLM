@@ -73,7 +73,7 @@ def test_initialization_reads_opt_in_flag(qwen3_module, monkeypatch, value, expe
     assert layer.use_fused_qk_norm_rope is expected
 
 
-def make_case(module, monkeypatch, dtype=torch.float16, head_dim=64, enabled=True, balance=False):
+def make_case(module, monkeypatch, dtype=torch.float16, head_dim=64, enabled=True):
     monkeypatch.setenv(FLAG, "1" if enabled else "0")
     module.enable_env_vars.cache_clear()
     layer = module.Qwen3TransformerLayerInfer(0, {"head_dim": head_dim})
@@ -132,7 +132,6 @@ def make_case(module, monkeypatch, dtype=torch.float16, head_dim=64, enabled=Tru
     state = SimpleNamespace(
         position_cos=torch.ones((tokens, head_dim // 2), dtype=dtype),
         position_sin=torch.zeros((tokens, head_dim // 2), dtype=dtype),
-        need_dp_prefill_balance=balance,
     )
 
     def rotary(q_arg, k_arg, cos, sin):
@@ -155,12 +154,6 @@ def make_case(module, monkeypatch, dtype=torch.float16, head_dim=64, enabled=Tru
         k_arg.add_(20)
         return q_arg, k_arg
 
-    def unbalance(data):
-        events.append("unbalance_q" if data.ndim == 2 else "unbalance_kv")
-        assert "fused" in events or "rotary" in events
-        return data.flip(0)
-
-    state._all_to_all_unbalance_get = unbalance
     monkeypatch.setattr(module, "rotary_emb_fwd", rotary)
     monkeypatch.setattr(module, "qk_rmsnorm_rope_forward", fused)
     weights = SimpleNamespace(q_proj=Projection("q_proj", q), kv_proj=Projection("kv_proj", kv), qk_norm_weight_=norm)
@@ -177,18 +170,15 @@ def make_case(module, monkeypatch, dtype=torch.float16, head_dim=64, enabled=Tru
     )
 
 
-def assert_result(case, q_out, kv_out, fused, balance=False):
+def assert_result(case, q_out, kv_out, fused):
     dim = case.layer.head_dim_
     expected_q = case.original_q + 10 if fused else (case.original_q + 1) * 2
     expected_kv = case.original_kv.clone()
     expected_kv[:, : 2 * dim] = (
         case.original_kv[:, : 2 * dim] + 20 if fused else (case.original_kv[:, : 2 * dim] + 2) * 3
     )
-    if balance:
-        expected_q, expected_kv = expected_q.flip(0), expected_kv.flip(0)
-    else:
-        assert q_out is case.q
-        assert kv_out.data_ptr() == case.kv.data_ptr()
+    assert q_out is case.q
+    assert kv_out.data_ptr() == case.kv.data_ptr()
     assert q_out.shape == (3, 4 * dim)
     assert kv_out.shape == (3, 4, dim)
     assert torch.equal(q_out, expected_q)
@@ -205,15 +195,11 @@ def test_disabled_fusion_preserves_original_pipeline(qwen3_module, monkeypatch):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("balance", [False, True])
-def test_fusion_updates_q_and_strided_k_before_dp_reordering(qwen3_module, monkeypatch, dtype, head_dim, balance):
-    case = make_case(qwen3_module, monkeypatch, dtype=dtype, head_dim=head_dim, balance=balance)
+def test_fusion_updates_q_and_strided_k(qwen3_module, monkeypatch, dtype, head_dim):
+    case = make_case(qwen3_module, monkeypatch, dtype=dtype, head_dim=head_dim)
     q_out, kv_out = case.layer._get_qkv(case.input, case.state, case.weights)
-    expected_events = ["gather", "q_proj", "kv_proj", "fused"]
-    if balance:
-        expected_events += ["unbalance_q", "unbalance_kv"]
-    assert case.events == expected_events
-    assert_result(case, q_out, kv_out, fused=True, balance=balance)
+    assert case.events == ["gather", "q_proj", "kv_proj", "fused"]
+    assert_result(case, q_out, kv_out, fused=True)
 
 
 @pytest.mark.parametrize(

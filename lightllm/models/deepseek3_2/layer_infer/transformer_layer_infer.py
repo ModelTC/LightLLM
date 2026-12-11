@@ -1,4 +1,5 @@
-from lightllm.common.attention_state.full_att import FullAttentionState
+from lightllm.common.attention.state.full_att import FullAttentionState
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
 import torch
 from typing import Any
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
@@ -6,7 +7,11 @@ from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepse
 from lightllm.models.deepseek3_2.layer_weights.transformer_layer_weight import Deepseek3_2TransformerLayerWeight
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
 from lightllm.models.deepseek2.triton_kernel.rotary_emb import rotary_emb_fwd
-from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.common.attention.backend.backends.sparse_mla.rope import (
+    RopeSparseMLADecodeAttInputs,
+    RopeSparseMLAAttConfig,
+    RopeSparseMLAPrefillAttInputs,
+)
 from lightllm.models.deepseek3_2.triton_kernel.act_quant import act_quant
 from lightllm.models.deepseek3_2.triton_kernel.destindex_copy_indexer_ks import destindex_copy_indexer_ks
 from lightllm.models.deepseek3_2.triton_kernel.extract_indexer_ks import extract_indexer_ks
@@ -24,6 +29,19 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
         )
         return
 
+    def attention_config(self, model) -> LayerAttentionConfig:
+        # Absorbed queries attend to the indexer's top-k slots of the latent cache in both phases.
+        config = RopeSparseMLAAttConfig(
+            num_heads=self.tp_q_head_num_,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            softmax_scale=self.softmax_scale,
+            dtype=model.data_type,
+            kv_cache_format="fp8_ds_mla" if model.args.llm_kv_type == "fp8kv_dsa" else "bf16",
+            topk=self.index_topk,
+        )
+        return LayerAttentionConfig(config, config)
+
     def _get_qkv(
         self,
         input: torch.Tensor,
@@ -32,8 +50,6 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
     ) -> torch.Tensor:
         input = input.view(-1, self.embed_dim_)
         input = self._tpsp_allgather(input=input, infer_state=infer_state)
-        if infer_state.need_dp_prefill_balance:
-            input = infer_state._all_to_all_unbalance_get(data=input)
 
         q, cache_kv = layer_weight.qkv_a_proj_with_mqa_.mm(input).split(
             [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
@@ -78,27 +94,13 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
         q_all = torch.cat([q_nope, q_rope], dim=-1)
 
         # 计算 topk indices
-        att_state = infer_state.prefill_att_state
-        topk_mem_indices, topk_indices = self.indexer._get_indices(
+        topk_cache_indices, topk_ragged_indices = self.indexer._get_indices(
             hidden_states=infer_state.get_topk_indices_params["hidden_states"],
             q_lora=infer_state.get_topk_indices_params["q_lora"],
             infer_state=infer_state,
-            att_state=att_state,
             layer_weight=layer_weight,
         )
         del infer_state.get_topk_indices_params
-
-        # Use NSA backend for attention computation
-        att_control = AttControl(
-            nsa_prefill=True,
-            nsa_prefill_dict={
-                "topk_mem_indices": topk_mem_indices,
-                "topk_indices": topk_indices,
-                "prefill_cache_kv": kv,
-                "softmax_scale": self.softmax_scale,
-                "kv_lora_rank": self.kv_lora_rank,
-            },
-        )
 
         state = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role,
@@ -106,13 +108,22 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             logical_layer_id=self.layer_num_,
             state_class=FullAttentionState,
         )
-        mla_out = infer_state.prefill_att_state.prefill_att(
+        inputs = RopeSparseMLAPrefillAttInputs(
             q=q_all,
-            k=state.get_layer_view(logical_layer_id=self.layer_num_).kv,
-            v=None,
-            att_control=att_control,
+            kv_cache=state.get_layer_view(logical_layer_id=self.layer_num_).kv,
+            topk_cache_indices=topk_cache_indices,
+            topk_ragged_indices=topk_ragged_indices,
+            current_kv=kv,
         )
-        return mla_out
+        backend = infer_state.attention_backend_manager.get_backend(
+            infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
+        )
+        return backend.forward(
+            infer_state,
+            infer_state.att_metadata[backend.att_config],
+            inputs,
+            out=out,
+        )
 
     def _token_attention_kernel(
         self,
@@ -126,27 +137,13 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
         q_nope = layer_weight.k_b_proj_.bmm(q_nope.transpose(0, 1)).transpose(0, 1)
 
         # 计算 topk mem indices
-        att_state = infer_state.decode_att_state
-        topk_mem_indices, _ = self.indexer._get_indices(
+        topk_cache_indices, _ = self.indexer._get_indices(
             hidden_states=infer_state.get_topk_indices_params["hidden_states"],
             q_lora=infer_state.get_topk_indices_params["q_lora"],
             infer_state=infer_state,
-            att_state=att_state,
             layer_weight=layer_weight,
         )
         del infer_state.get_topk_indices_params
-
-        # Use NSA backend for attention computation
-        att_control = AttControl(
-            nsa_decode=True,
-            nsa_decode_dict={
-                "layer_index": self.layer_num_,
-                "topk_mem_indices": topk_mem_indices,
-                "softmax_scale": self.softmax_scale,
-                "kv_lora_rank": self.kv_lora_rank,
-                "qk_rope_head_dim": self.qk_rope_head_dim,
-            },
-        )
 
         state = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role,
@@ -154,13 +151,21 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             logical_layer_id=self.layer_num_,
             state_class=FullAttentionState,
         )
-        o_tensor = infer_state.decode_att_state.decode_att(
-            q=(q_nope, q_rope),
-            k=state.get_layer_view(logical_layer_id=self.layer_num_).kv,
-            v=None,
-            att_control=att_control,
+        inputs = RopeSparseMLADecodeAttInputs(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv_cache=state.get_layer_view(logical_layer_id=self.layer_num_).kv,
+            topk_cache_indices=topk_cache_indices,
         )
-        return o_tensor
+        backend = infer_state.attention_backend_manager.get_backend(
+            infer_state.att_state_role, "decode", self.layer_num_, microbatch_index=infer_state.microbatch_index
+        )
+        return backend.forward(
+            infer_state,
+            infer_state.att_metadata[backend.att_config],
+            inputs,
+            out=torch.empty(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device),
+        )
 
 
 class NsaInfer:
@@ -186,10 +191,8 @@ class NsaInfer:
         hidden_states: torch.Tensor,
         q_lora: torch.Tensor,
         infer_state: Deepseek2InferStateInfo,
-        att_state: Any,
         layer_weight: Deepseek3_2TransformerLayerWeight,
     ):
-
         q, k = self._get_q_k_bf16(hidden_states, q_lora, infer_state, layer_weight)
 
         if self.tp_world_size_ > 1:
@@ -225,9 +228,17 @@ class NsaInfer:
         weights = layer_weight.weights_proj_.mm(hidden_states) * self.index_n_heads_scale
         weights = weights.unsqueeze(-1) * q_scale
 
-        ks = att_state.ks
-        ke = att_state.ke
-        lengths = att_state.lengths
+        phase = "prefill" if infer_state.is_prefill else "decode"
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase=phase,
+            logical_layer_id=self.layer_idx_,
+            microbatch_index=infer_state.microbatch_index,
+        )
+        step = infer_state.att_metadata[backend.att_config]
+        ks = step.ks
+        ke = step.ke
+        lengths = step.lengths
 
         if infer_state.is_prefill:
             mtp_step = 0
@@ -269,7 +280,7 @@ class NsaInfer:
 
         b_topk_mem_index = trans_topk_index_to_mem_index(
             topk_index=b_topk_index,
-            ragged_mem_index=att_state.ragged_mem_index,
+            ragged_mem_index=step.ragged_mem_index,
         )
 
         return b_topk_mem_index, b_topk_index

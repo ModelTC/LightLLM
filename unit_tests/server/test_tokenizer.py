@@ -14,6 +14,19 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_qwen4_eos_uses_generation_config(tmp_path):
+    from lightllm.utils.config_utils import get_eos_token_ids
+
+    config = {"model_type": "qwen4_moe", "text_config": {"eos_token_id": 248044}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    generation = tmp_path / "generation_config.json"
+    generation.write_text(json.dumps({"eos_token_id": [248046, 248044]}))
+    assert get_eos_token_ids(str(tmp_path)) == [248046, 248044]
+
+    generation.unlink()
+    assert get_eos_token_ids(str(tmp_path)) == [248044]
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_chat_template_uses_existing_tokenizer(monkeypatch, tmp_path, wrapped):
     from lightllm.server import build_prompt
@@ -144,18 +157,13 @@ with tempfile.TemporaryDirectory() as directory:
 @pytest.mark.parametrize(
     "config,module_name,class_name",
     [
-        (
-            {"model_type": "llava", "architectures": ["TarsierForConditionalGeneration"]},
-            "tarsier2.model",
-            "Tarsier2Tokenizer",
-        ),
-        ({"model_type": "llava"}, "llava.model", "LlavaTokenizer"),
-        ({"model_type": "internlmxcomposer2"}, "llava.model", "LlavaTokenizer"),
         ({"model_type": "qwen", "visual": {}}, "qwen_vl.model", "QWenVLTokenizer"),
         ({"model_type": "qwen2_vl", "vision_config": {}}, "qwen2_vl.model", "QWen2VLTokenizer"),
         ({"model_type": "qwen2_5_vl", "vision_config": {}}, "qwen2_vl.model", "QWen2VLTokenizer"),
         ({"model_type": "qwen3_vl", "vision_config": {}}, "qwen3_vl.model", "QWen3VLTokenizer"),
         ({"model_type": "qwen3_vl_moe", "vision_config": {}}, "qwen3_vl.model", "QWen3VLTokenizer"),
+        ({"model_type": "qwen4_moe", "vision_config": {}}, "qwen4_moe.tokenizer", "Qwen4MoeTokenizer"),
+        ({"model_type": "qwen4_moe_text"}, "qwen4_moe.tokenizer", "Qwen4MoeTokenizer"),
         ({"model_type": "qwen3_5", "vision_config": {}}, "qwen3_5.model", "QWen3_5Tokenizer"),
         ({"model_type": "sensenova_loop", "vision_config": {}}, "qwen3_5.model", "QWen3_5Tokenizer"),
         ({"model_type": "qwen3_5_moe", "vision_config": {}}, "qwen3_5.model", "QWen3_5Tokenizer"),
@@ -167,7 +175,7 @@ with tempfile.TemporaryDirectory() as directory:
         ({"model_type": "neo_chat"}, "neo_chat_moe.model", "NeoChatTokenizer"),
     ],
 )
-def test_selected_multimodal_tokenizer_is_loaded(monkeypatch, config, module_name, class_name):
+def test_selected_tokenizer_wrapper_is_loaded(monkeypatch, config, module_name, class_name):
     import transformers
     from lightllm.server import tokenizer as module
 

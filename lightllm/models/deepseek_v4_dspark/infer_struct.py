@@ -9,7 +9,7 @@ from lightllm.models.deepseek_v4.triton_kernel.build_dspark_swa_indices import (
 class DeepseekV4DSparkInferStateInfo(DeepseekV4InferStateInfo):
     """DeepSeek-V4 metadata with non-causal visibility across one DSpark block."""
 
-    # Produced by the first context layer after DP rebalance, consumed per stage.
+    # Produced by the first context layer, consumed per stage.
     context_kv: tuple
 
     def _init_swa_metadata(self, model):

@@ -501,11 +501,6 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         only llama and deepseek v3 model supported now.""",
     )
     parser.add_argument(
-        "--enable_dp_prefill_balance",
-        action="store_true",
-        help="inference backend will use dp balance, need set --enable_tpsp_mix_mode first",
-    )
-    parser.add_argument(
         "--enable_prefill_microbatch_overlap",
         action="store_true",
         help="""inference backend will use microbatch overlap mode for prefill.
@@ -518,31 +513,18 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         only deepseekv3 model supported now.""",
     )
     parser.add_argument(
-        "--llm_prefill_att_backend",
-        type=str,
+        "--att_backend",
         nargs="+",
-        choices=["auto", "triton", "fa3", "flashinfer", "flashqla", "flashkda"],
-        default=["auto"],
-        help="""prefill attention kernel used in llm.
-                auto: automatically select best backend based on GPU and available packages
-                (priority: fa3 > flashinfer > triton)
-                for hybrid linear-attention models, the second value selects the linear-attention backend
-                (GDN priority: flashqla > triton; KDA auto: shape-dependent FlashKDA on Hopper with
-                BF16 state, otherwise Triton; explicit flashkda requires a compatible installation);
-                when omitted, it defaults to auto""",
-    )
-    parser.add_argument(
-        "--llm_decode_att_backend",
-        type=str,
-        nargs="+",
-        choices=["auto", "triton", "fa3", "flashinfer"],
-        default=["auto"],
-        help="""decode attention kernel used in llm.
-                auto: automatically select best backend based on GPU and available packages
-                (priority when mtp_step > 0: fa3 > flashinfer > triton;
-                otherwise: flashinfer > fa3 > triton)
-                for hybrid linear-attention models, the second value selects the linear-attention backend
-                (currently triton only); when omitted, it defaults to auto""",
+        action=_AttentionBackendOverrides,
+        default={},
+        metavar="FAMILY.PHASE=BACKEND",
+        help="""attention implementation per algorithm family and phase, for example
+                gqa.prefill=fa3 gqa.decode=flashinfer gdn.prefill=flashqla kda.prefill=flashkda.
+                Families: gqa, mla, sparse_mla, cx_swa, gdn, kda, qsa; phases: prefill, decode. Entries that are
+                omitted use auto, which picks the best validated implementation for the GPU
+                (full attention prefill: fa3 > flashinfer > triton; decode: flashinfer > fa3 > triton,
+                or fa3 first when mtp_step > 0; GDN prefill: flashqla > triton; KDA auto runs
+                FlashKDA on Hopper with a BF16 state for the step lengths it was validated on).""",
     )
     parser.add_argument(
         "--flashinfer_workspace_size",
@@ -591,7 +573,7 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                 for DeepSeek-V3.2 or GLM-5.3 Flash.
                 fp8kv_sph and fp8kv_spt requires --kv_quant_calibration_config_path
                 to load pre-computed FP8 scales.
-                Note: fp8kv_spt requires flashinfer-python>=0.6.5 (default is 0.6.3,
+                Note: the FlashInfer fp8kv_spt backend requires flashinfer-python>=0.6.5 (default is 0.6.3,
                 may cause runtime issues). Install with: pip install flashinfer-python==0.6.5""",
     )
     parser.add_argument(
@@ -710,7 +692,11 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         "--enable_monitor_auth", action="store_true", help="Whether to open authentication for push_gateway"
     )
-    parser.add_argument("--disable_cudagraph", action="store_true", help="Disable the cudagraph of the decoding stage")
+    parser.add_argument(
+        "--disable_cudagraph",
+        action="store_true",
+        help="Disable the cudagraph of the decoding stage. Prefill nodes force this on.",
+    )
     parser.add_argument(
         "--enable_prefill_cudagraph",
         action="store_true",
@@ -991,6 +977,11 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )
     parser.add_argument("--enable_weight_cpu_backup", action="store_true", help="""enable weight cpu backup.""")
     parser.add_argument(
+        "--offload_ngram_embedding",
+        action="store_true",
+        help="Keep supported n-gram embedding tables in pinned CPU memory; gather requested rows onto CUDA.",
+    )
+    parser.add_argument(
         "--disk_cache_dir",
         type=str,
         default=None,
@@ -1105,3 +1096,40 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 def make_argument_parser() -> argparse.ArgumentParser:
     return add_cli_args(argparse.ArgumentParser())
+
+
+class _AttentionBackendOverrides(argparse.Action):
+    """把重复出现的 --att_backend FAMILY.PHASE=NAME 收成字典，并对照登记表检查。
+
+    --att_backend gqa.prefill=fa3 gdn.prefill=flashqla
+        得到 {"gqa.prefill": "fa3", "gdn.prefill": "flashqla"}。
+        没写的项，例如 gqa.decode，之后按 auto 选。
+        未量化、分组整数和 FP8 都读 gqa。分组整数只登记了 triton，写 fa3 会在加载时拒绝。
+    --att_backend gqa.prefill=fa3 --att_backend kda.prefill=flashkda
+        两次参数接进同一个字典。
+    --att_backend gqa.prefill
+        没有等号，解析失败。
+    --att_backend gqa.prefill=fa3 --att_backend gqa.prefill=triton
+        同一个键写了两次，解析失败。
+    --att_backend gqa.prefill=flashqla
+        flashqla 不属于 gqa.prefill，解析失败。gqa.prefill 可以写 fa3、flashinfer、triton、auto。
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from lightllm.common.attention.backend.selector import validate_backend_overrides
+
+        # 命令行上可以写多次 --att_backend，后一次接在已经收下的字典后面。
+        collected = dict(getattr(namespace, self.dest) or {})
+        for entry in values:
+            family_phase, separator, name = entry.partition("=")
+            # partition 在没有等号时分隔符是空串。等号两边也都要有内容。
+            if separator == "" or family_phase == "" or name == "":
+                raise argparse.ArgumentError(self, f"expected FAMILY.PHASE=BACKEND, got {entry!r}")
+            if family_phase in collected:
+                raise argparse.ArgumentError(self, f"duplicate attention backend key {family_phase!r}")
+            collected[family_phase] = name
+        try:
+            validate_backend_overrides(collected)
+        except ValueError as error:
+            raise argparse.ArgumentError(self, str(error)) from error
+        setattr(namespace, self.dest, collected)

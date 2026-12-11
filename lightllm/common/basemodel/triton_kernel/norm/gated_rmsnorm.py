@@ -28,6 +28,7 @@ def gated_rmsnorm_forward_kernel(
     NORM_BEFORE_GATE: tl.constexpr,
     SIGMOID_GATE: tl.constexpr,
     Z_HEADS: tl.constexpr,
+    ROUND_BEFORE_GATE: tl.constexpr,
 ):
     # Map the program id to the row of X and Y it should compute.
     row = tl.program_id(0)
@@ -51,7 +52,7 @@ def gated_rmsnorm_forward_kernel(
     # RMS norm: compute variance directly without mean subtraction
     xbar = tl.where(cols < N, x, 0.0)
     var = tl.sum(xbar * xbar, axis=0) / N
-    rstd = 1 / tl.sqrt(var + eps)
+    rstd = tl.rsqrt(var + eps) if ROUND_BEFORE_GATE else 1 / tl.sqrt(var + eps)
     # Normalize and apply linear transformation
     mask = cols < N
     w = tl.load(W + cols, mask=mask).to(tl.float32)
@@ -59,8 +60,13 @@ def gated_rmsnorm_forward_kernel(
         b = tl.load(B + cols, mask=mask).to(tl.float32)
     # RMS norm: normalize without mean subtraction
     x_hat = x * rstd
+    if ROUND_BEFORE_GATE:
+        # Qwen4 rounds the normalized value and its weighting before applying the gate.
+        x_hat = x_hat.to(X.dtype.element_ty).to(tl.float32)
     y = x_hat * w + b if HAS_BIAS else x_hat * w
     if NORM_BEFORE_GATE:
+        if ROUND_BEFORE_GATE:
+            y = y.to(X.dtype.element_ty).to(tl.float32)
         z = tl.load(Z + cols, mask=mask).to(tl.float32)
         y *= tl.sigmoid(z) if SIGMOID_GATE else z * tl.sigmoid(z)
     # Write output
@@ -83,15 +89,20 @@ def _get_gated_rmsnorm_configs():
     return configs
 
 
-def _get_gated_rmsnorm_static_key(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor):
+def _get_gated_rmsnorm_static_key(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, round_before_gate: bool = False
+):
     """Generate static key for caching autotuned configurations."""
     M, N = x.shape
-    return {
+    key = {
         "x_dtype": str(x.dtype),
         "weight_dtype": str(weight.dtype),
         "N": N,
         "has_bias": bias is not None,
     }
+    if round_before_gate:
+        key["round_before_gate"] = True
+    return key
 
 
 @autotune(
@@ -111,6 +122,7 @@ def gated_rmsnorm_forward(
     norm_before_gate: bool = True,
     run_config: dict = None,
     gate_type: str = "silu",
+    round_before_gate: bool = False,
 ):
     M, N = x.shape
     if group_size is None:
@@ -186,6 +198,7 @@ def gated_rmsnorm_forward(
         NORM_BEFORE_GATE=norm_before_gate,
         SIGMOID_GATE=gate_type == "sigmoid",
         Z_HEADS=z_heads,
+        ROUND_BEFORE_GATE=round_before_gate,
         num_warps=num_warps,
     )
     return out

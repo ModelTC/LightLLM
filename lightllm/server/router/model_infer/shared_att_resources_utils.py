@@ -14,7 +14,7 @@ from lightllm.utils.shm_utils import create_or_link_shm, get_service_shm_name
 
 if TYPE_CHECKING:
     import torch
-    from lightllm.common.attention_state.manager import AttentionStateManager
+    from lightllm.common.attention.state.manager import AttentionStateManager
 
 
 def publish_att_resources(

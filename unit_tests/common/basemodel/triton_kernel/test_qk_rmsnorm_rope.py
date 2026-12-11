@@ -51,9 +51,8 @@ def _legacy_reference(q, k, w_q, w_k, cos, sin, eps):
     q, k = q.contiguous().clone(), k.contiguous().clone()
     qk_rmsnorm_fused_forward(q, k, w_q, w_k, eps=eps, fp32_multiply=False)
     head_dim = w_q.numel()
-    # The old RoPE kernel addresses both tables with cos's strides. Supply
-    # value-equivalent contiguous tables so it remains a valid reference when
-    # the fused kernel is being tested with independently strided cos and sin.
+    # Use value-equivalent contiguous tables as a reference for the fused
+    # kernel's independently strided cos and sin inputs.
     rotary_emb_fwd(
         q.view(q.shape[0], -1, head_dim),
         k.view(k.shape[0], -1, head_dim),

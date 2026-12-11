@@ -3,7 +3,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_state.allocators import full_att_kv_allocator as allocator_module
+from lightllm.common.attention.state.allocators import full_att_kv_allocator as allocator_module
 from lightllm.common.req_manager import base as req_module
 from lightllm.common.req_manager import req_sampling_params
 from lightllm.server.router.model_infer import infer_batch

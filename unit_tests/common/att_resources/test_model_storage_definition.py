@@ -16,21 +16,19 @@ from unit_tests.common.att_resources.model_helpers import prepare_model_states
 import pytest
 import torch
 
-from lightllm.models.bloom.model import BloomTpPartModel
+from lightllm.models.deepseek2.model import Deepseek2TpPartModel
+from lightllm.models.deepseek3_2.model import Deepseek3_2TpPartModel
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.qwen2.model import Qwen2TpPartModel
-from lightllm.models.starcoder.model import StarcoderTpPartModel
-from lightllm.models.starcoder2.model import Starcoder2TpPartModel
 from lightllm.models.mistral.model import MistralTpPartModel
 from lightllm.models.mixtral.model import MixtralTpPartModel
-from lightllm.models.gemma_2b.model import Gemma_2bTpPartModel
 from lightllm.models.gemma3.model import Gemma3TpPartModel
 from lightllm.models.gemma4.model import Gemma4TpPartModel
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.cpu_cache_layout import build_cpu_cache_layouts
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
 from unit_tests.common.att_resources.test_quantized_full_state import KINDS, make_quant_state
 
 if TYPE_CHECKING:
@@ -58,15 +56,29 @@ def args(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     get_env_start_args.cache_clear()
 
 
+@pytest.mark.parametrize("model", [Deepseek2TpPartModel, Deepseek3_2TpPartModel])
+@pytest.mark.parametrize("kv_type", ["None", "fp8kv_dsa", "int8kv", "int4kv", "fp8kv_sph", "fp8kv_spt"])
+def test_deepseek_mla_kv_type_is_resolved_before_allocation(model, kv_type):
+    args = StartArgs(llm_kv_type=kv_type, page_size=1, data_type="bfloat16")
+    config = dict(num_attention_heads=64, num_hidden_layers=1, hidden_size=8192, kv_lora_rank=512, qk_rope_head_dim=64)
+    allowed = (
+        {"None": "mla_bf16"}
+        if model is Deepseek2TpPartModel
+        else {"None": "mla_packed_bf16", "fp8kv_dsa": "mla_packed_fp8_group128"}
+    )
+    if kv_type in allowed:
+        (state,) = model.create_full_att_states(config, args, model_logical_layer_ids=(0,))
+        assert state.get_state_type() == allowed[kv_type]
+    else:
+        with pytest.raises(ValueError, match=f"--llm_kv_type .*{kv_type}"):
+            model.create_full_att_states(config, args, model_logical_layer_ids=(0,))
+
+
 CASES = [
-    (BloomTpPartModel, {}, 8, 16, 2),
     (LlamaTpPartModel, {"num_key_value_heads": 4, "head_dim": 32}, 4, 32, 1),
     (Qwen2TpPartModel, {"num_key_value_heads": 2}, 2, 16, 1),
-    (StarcoderTpPartModel, {}, 1, 16, 1),
-    (Starcoder2TpPartModel, {"num_key_value_heads": 4}, 4, 16, 1),
     (MistralTpPartModel, {"num_key_value_heads": 4, "head_dim": 32}, 4, 32, 1),
     (MixtralTpPartModel, {"num_key_value_heads": 4}, 4, 16, 1),
-    (Gemma_2bTpPartModel, {"num_key_value_heads": 2}, 2, 16, 2),
     (Gemma3TpPartModel, {"num_key_value_heads": 4}, 4, 256, 1),
     (
         Gemma4TpPartModel,
@@ -187,9 +199,9 @@ def test_gpu_profile_counts_token_fields_hold_and_transfer_reserve(
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", memory_info)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    monkeypatch.setattr("lightllm.common.attention_state.manager.get_current_device_id", lambda: 3)
+    monkeypatch.setattr("lightllm.common.attention.state.manager.get_current_device_id", lambda: 3)
     monkeypatch.setattr(
-        "lightllm.common.attention_state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
+        "lightllm.common.attention.state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
     )
     template = rebuild_full_state(
         template=state,
@@ -217,7 +229,7 @@ def test_cpu_layout_uses_all_model_factory_states(
     tmp_path: Path,
 ):
     """同一模型返回多种方案和共享层时，CPU 页采用实际 State 列表。"""
-    from lightllm.common.attention_state.full_att import FullAttentionState, GQAFullAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState, GQAFullAttentionState
 
     class MixedStorageModel(LlamaTpPartModel):
         @classmethod

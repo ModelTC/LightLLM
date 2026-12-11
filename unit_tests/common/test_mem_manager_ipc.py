@@ -4,9 +4,9 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import full_att_kv_allocator as allocator_module
-from lightllm.common.attention_state.full_att import GQAAttentionConfig, GQAFullAttentionState
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import full_att_kv_allocator as allocator_module
+from lightllm.common.attention.state.full_att import GQAAttentionConfig, GQAFullAttentionState
 
 
 class _Counter:

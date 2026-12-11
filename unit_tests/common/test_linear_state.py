@@ -4,8 +4,8 @@ from importlib import import_module
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState, KDAState
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig, GDNState, KDAState
 
 
 def make_state(cls=GDNState, mode="native", step=2, dtype=torch.float32, device="cuda", config=None):
@@ -20,8 +20,8 @@ def make_state(cls=GDNState, mode="native", step=2, dtype=torch.float32, device=
         ssm_dtype=dtype,
     )
     if mode == "replay":
-        from lightllm.common.attention_state.bounded_att.gdn.replay_gdn_state import ReplayGDNState
-        from lightllm.common.attention_state.bounded_att.kda.replay_kda_state import ReplayKDAState
+        from lightllm.common.attention.state.bounded_att.gdn.replay_gdn_state import ReplayGDNState
+        from lightllm.common.attention.state.bounded_att.kda.replay_kda_state import ReplayKDAState
 
         cls = ReplayKDAState if cls is KDAState else ReplayGDNState
         state = cls(config, 4, mtp_step=step, device=device, ssm_replay_config={"cache_len": 4})
@@ -203,7 +203,7 @@ def test_native_checkpoint_scratch_is_bounded(runtime_start_args):
 def test_pd_block_roundtrip_preserves_replicated_heads_and_accepted_mtp_state(monkeypatch):
     # Exercise layout and accepted-state selection independently of the CUDA copy kernel.
     monkeypatch.setattr(
-        import_module("lightllm.common.attention_state.bounded_att.gdn.gdn_state"),
+        import_module("lightllm.common.attention.state.bounded_att.gdn.gdn_state"),
         "copy_bounded_att_tensors",
         copy_on_cpu,
     )

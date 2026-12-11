@@ -155,7 +155,8 @@ class ModeBackend:
             self.init_mtp_draft_model(model_kvargs)
         from lightllm.utils.envs_utils import set_model_init_status
         from lightllm.utils.torch_memory_saver_utils import MemoryTag
-        from lightllm.common.attention_state import AttentionStateManager
+        from lightllm.common.attention.backend.manager import AttentionBackendManager
+        from lightllm.common.attention.state import AttentionStateManager
         from lightllm.common.req_manager import ReqManager
 
         models = (self.model, *self.draft_models)
@@ -169,16 +170,32 @@ class ModeBackend:
             req_manager = ReqManager(max_request_num=self.model.max_req_num, max_sequence_length=max_seq_len)
         for item in models:
             item.bind_req_manager(req_manager=req_manager)
+        att_state_manager = AttentionStateManager(request_capacity=self.model.max_req_num + 1)
+        attention_backend_manager = AttentionBackendManager()
+        for item in models:
+            item.bind_att_manager(
+                att_state_manager=att_state_manager,
+                attention_backend_manager=attention_backend_manager,
+            )
         for item in models:
             item.prepare_attention_states()
         manager: AttentionStateManager = self.model.att_state_manager
         assert all(item.att_state_manager is manager for item in models), "models must share one resource manager"
+        manager.finish_state_registration()
+        manager.load_full_att_calibration(args=self.model.args)
+        # 计算暂存和共享 workspace 先占上，例如 DeepSeek-V4 的 flashmla_prefill_q。
+        # max_total_token_num 为空时，后面按剩余显存估算的 KV 容量会把这块扣掉。
+        for item in models:
+            item._init_att_backend()
+        # 全部角色登记后分配一次。warmup 和 CUDA graph 会记下这块地址。
+        self.model.attention_backend_manager.finish_backend_registration()
+        self.model.attention_backend_manager.init_shared_workspace()
         with self.model.torch_memory_saver.region(tag=MemoryTag.KV_CACHE):
-            manager.finish_state_registration()
-            manager.load_full_att_calibration(args=self.model.args)
             manager.initialize_storage(
                 self.model.args, token_capacity=self.model.max_total_token_num, mem_fraction=self.model.mem_fraction
             )
+        for item in models:
+            item.bind_shared_workspace()
         for item in models:
             item.init_runtime()
         torch.cuda.empty_cache()
@@ -364,7 +381,7 @@ class ModeBackend:
         is_chained_draft = spec_mode in ("vanilla_with_att", "vanilla_no_att")
 
         draft_model_count = self.max_draft_step if is_chained_draft else 1
-        from lightllm.common.attention_state.utils import MAX_DRAFT_MODELS
+        from lightllm.common.attention.state.utils import MAX_DRAFT_MODELS
 
         assert 0 < draft_model_count <= MAX_DRAFT_MODELS, "at most 36 draft models are supported"
         draft_model_dirs = self.args.mtp_draft_model_dir
