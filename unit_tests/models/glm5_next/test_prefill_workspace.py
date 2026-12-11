@@ -195,3 +195,19 @@ def test_sparse_layer_passes_each_microbatch_its_reserved_workspace():
             Glm5NextTransformerLayerInfer.fp8_sparse_prefill_workspaces = previous
         else:
             delattr(Glm5NextTransformerLayerInfer, "fp8_sparse_prefill_workspaces")
+
+
+@pytest.mark.parametrize(
+    "rows,visible,batch,expected",
+    [(0, 0, 1, False), (128, 128, 16, False), (128, 512, 1, False), (1024, 1024, 2, True), (1024, 1536, 1, True)],
+)
+def test_dense_projection_requires_sufficient_work_and_scratch(rows, visible, batch, expected):
+    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import _prefer_projected_kv
+
+    config = dict(qk_nope_head_dim=256, v_head_dim=256, kv_lora_rank=512)
+    heads = 16
+    required = visible * (2 * heads * 256 + 512 * int(visible > rows))
+    assert _prefer_projected_kv(rows, visible, batch, heads, config, required) == expected
+    assert not _prefer_projected_kv(rows, visible, batch, heads, config, required - 1)
+    config["v_head_dim"] = 128
+    assert not _prefer_projected_kv(rows, visible, batch, heads, config, required)

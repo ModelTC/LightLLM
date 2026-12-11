@@ -401,6 +401,9 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         )
         # Token-major output lets prefill and decode flatten the heads without copying.
         layer_weight.v_b_proj_.bmm(input.transpose(0, 1), out=values.transpose(0, 1))
+        return self._output_projection(values, infer_state, layer_weight)
+
+    def _output_projection(self, values, infer_state, layer_weight):
         output = layer_weight.o_weight_.mm(values.view(-1, self.tp_q_head_num_ * self.v_head_dim))
         return self._tpsp_reduce(input=output, infer_state=infer_state)
 
@@ -521,8 +524,72 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         )
         return output
 
+    def _projected_prefill(self, embeddings, infer_state, layer_weight, backend, metadata, scratch):
+        """Move the two latent projections outside the causal attention product."""
+        q, current = self._get_qkv(embeddings, infer_state, layer_weight)
+        self._post_cache_kv(current, infer_state, layer_weight)
+        self.indexer.write_k_pools(
+            infer_state.get_topk_indices_params["hidden_states"], infer_state, layer_weight, metadata.query_rows
+        )
+        del infer_state.get_topk_indices_params
+        tokens = metadata.total_token_num
+        heads, dim = self.tp_q_head_num_, self.v_head_dim
+        if tokens == current.shape[0]:
+            latent, offset = current, 0
+        else:
+            state = infer_state.att_state_manager.get_state(
+                model_role=infer_state.att_state_role,
+                state_type_filter="mla",
+                logical_layer_id=self.layer_num_,
+                state_class=FullAttentionState,
+            )
+            packed = state.get_layer_view(logical_layer_id=self.layer_num_).kv
+            latent = backend.gather_window(metadata, packed, current, scratch, 0, tokens)
+            offset = tokens
+        # All three regions are dead after this backend call. Overlapping
+        # microbatches have separate workspaces.
+        buffers = scratch[offset:].view(-1)[: 2 * tokens * heads * dim]
+        k, v = buffers.view(2, tokens, heads, dim).unbind(0)
+        latent = latent[:, 0].expand(heads, -1, -1)
+        torch.bmm(latent, layer_weight.k_b_proj_.weight.transpose(1, 2), out=k.transpose(0, 1))
+        layer_weight.v_b_proj_.bmm(latent, out=v.transpose(0, 1))
+        values = backend.forward(infer_state, metadata, NopeProjectedPrefillAttInputs(q, k, v), out=torch.empty_like(q))
+        return self._output_projection(values, infer_state, layer_weight)
+
+    def _projection_plan(self, infer_state):
+        # Full visibility is a property of the indexer's top-k coverage.
+        # A captured graph keeps its original latent output layout.
+        if infer_state.max_kv_seq_len > self.indexer.index_topk or torch.cuda.is_current_stream_capturing():
+            return None
+        workspace = self.get_fp8_sparse_prefill_workspace(infer_state.microbatch_index)
+        if workspace is None or not is_hopper():
+            return None
+        scratch = workspace["gathered_kv"]
+        if not _prefer_projected_kv(
+            infer_state.position_ids.numel(),
+            infer_state.total_token_num,
+            infer_state.b_req_idx.numel(),
+            self.tp_q_head_num_,
+            self.network_config_,
+            scratch.numel(),
+        ):
+            return None
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase="prefill",
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
+        if not isinstance(backend, NopeFA3SparseMLAPrefillBackend):
+            return None
+        metadata = infer_state.att_metadata[backend.att_config]
+        return None if metadata.stage_selected else (backend, metadata, scratch)
+
     def context_attention_forward(self, input_embeddings, infer_state, layer_weight):
         if not self.is_linear_attention_layer:
+            plan = self._projection_plan(infer_state)
+            if plan is not None:
+                return self._projected_prefill(input_embeddings, infer_state, layer_weight, *plan)
             return super().context_attention_forward(input_embeddings, infer_state, layer_weight)
         qkv, raw_decay_gate, beta_logits, raw_output_gate = self._kda_projections(
             input_embeddings, infer_state, layer_weight

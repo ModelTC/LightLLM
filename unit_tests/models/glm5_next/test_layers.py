@@ -576,3 +576,103 @@ def test_native_drafts_share_weights_and_prepare_their_own_state(config):
             state.position_ids,
             torch.arange(2, 5, device="cuda", dtype=state.position_ids.dtype),
         )
+
+
+@pytest.mark.parametrize("prefix", [0, 31])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_dense_prefill_projects_per_head_kv_and_writes_cache(config, prefix, fp8):
+    from unittest.mock import Mock
+    from lightllm.common.attention.backend.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
+    from unit_tests.common.attention.build_info import build_info
+    from unit_tests.models.glm5_next.test_fp8_kv import _dequantize_kv_cache, write_fp8_e8m0_packed_kv
+    from unit_tests.models.glm5_next.test_nvfp4_kv import dequantize, write_nvfp4_packed_kv
+
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("GLM prefill kernels require Hopper")
+    torch.manual_seed(7204)
+    config.update(qk_nope_head_dim=256, v_head_dim=256)
+    layer = Glm5NextTransformerLayerInfer(3, config)
+    heads, dim, latent_dim = 4, 256, 512
+    lengths = [51, 256]
+    rows = sum(lengths)
+    q = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
+    latent = torch.randn(rows, 1024, device="cuda", dtype=q.dtype)[:, -latent_dim:].unsqueeze(1)
+    wk = torch.randn(heads, dim, latent_dim, device="cuda", dtype=q.dtype) * latent_dim ** -0.5
+    wv = torch.randn(heads, latent_dim, dim, device="cuda", dtype=q.dtype) * latent_dim ** -0.5
+    weights = SimpleNamespace(
+        k_b_proj_=SimpleNamespace(weight=wk),
+        v_b_proj_=SimpleNamespace(bmm=lambda x, out: torch.bmm(x, wv, out=out)),
+        o_weight_=SimpleNamespace(mm=lambda x: x),
+    )
+    bounds = torch.tensor([0, lengths[0], rows], device="cuda", dtype=torch.int32)
+    kv_lengths = [lengths[0] + prefix, lengths[1]]
+    expected_latent = latent
+    packed = None
+    table = torch.zeros((2, max(kv_lengths)), dtype=torch.int32, device=q.device)
+    if prefix:
+        history = torch.randn(prefix, 1, latent_dim, device="cuda", dtype=q.dtype)
+        slots = torch.randperm(prefix, device="cuda", dtype=torch.int32)
+        table[0, :prefix] = slots
+        if fp8:
+            packed = torch.empty((prefix, 1, 720), dtype=torch.uint8, device="cuda")
+            write_fp8_e8m0_packed_kv(history, slots, packed)
+            decoded = _dequantize_kv_cache(packed)
+        else:
+            packed = torch.empty((prefix, 1, 288), dtype=torch.uint8, device="cuda")
+            write_nvfp4_packed_kv(history, slots, packed)
+            decoded = dequantize(packed)
+        expected_latent = torch.cat([decoded[slots.long()], latent])
+
+    # Leave exactly enough room for the history (when present) and both projections.
+    workspace = torch.empty(
+        (rows + prefix) * (int(bool(prefix)) + heads), 1, latent_dim, device=q.device, dtype=q.dtype
+    )
+    fmt = "fp8_group64_e8m0" if fp8 else "nvfp4"
+    spec = NopeSparseMLAAttConfig(heads, 512, dim ** -0.5, q.dtype, fmt, 2048, 4)
+    backend = NopeFA3SparseMLAPrefillBackend("main", 0, spec, build_info())
+    state = InferStateInfo()
+    state.is_prefill = True
+    state.microbatch_index = 0
+    state.att_state_role = "main"
+    state.attention_backend_manager = SimpleNamespace(get_backend=lambda **kwargs: backend)
+    kv_state = SimpleNamespace(get_layer_view=lambda **kwargs: SimpleNamespace(kv=packed))
+    state.att_state_manager = SimpleNamespace(get_state=lambda **kwargs: kv_state)
+    state.b1_cu_q_seq_len = bounds
+    state.b1_cu_kv_seq_len = torch.tensor([0, kv_lengths[0], rows + prefix], device="cuda", dtype=torch.int32)
+    state.b_req_idx = torch.arange(2, device=q.device, dtype=torch.int32)
+    state.position_ids = torch.cat([torch.arange(prefix, kv_lengths[0]), torch.arange(kv_lengths[1])]).int().cuda()
+    state.max_cache_len = prefix
+    state.max_q_seq_len = max(lengths)
+    state.max_kv_seq_len = max(kv_lengths)
+    state.total_token_num = rows + prefix
+    state.req_manager = SimpleNamespace(req_to_token_indexs=table)
+    state.get_topk_indices_params = {"hidden_states": q}
+    metadata = backend.create_att_metadata(state)
+    state.att_metadata = {spec: metadata}
+    layer.get_fp8_sparse_prefill_workspace = Mock(return_value={"gathered_kv": workspace[:-1]})
+    assert layer._projection_plan(state) is None
+    layer.get_fp8_sparse_prefill_workspace.return_value = {"gathered_kv": workspace}
+    assert layer._projection_plan(state) is not None
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        assert layer._projection_plan(state) is None
+    state.max_kv_seq_len = layer.indexer.index_topk + 1
+    assert layer._projection_plan(state) is None
+    state.max_kv_seq_len = max(kv_lengths)
+    layer._get_qkv = Mock(return_value=(q, latent))
+    layer._post_cache_kv = Mock()
+    layer.indexer.write_k_pools = Mock()
+    layer._tpsp_reduce = lambda input, infer_state: input
+    output = layer.context_attention_forward(q, state, weights).view(rows, heads, dim)
+    layer._post_cache_kv.assert_called_once_with(latent, state, weights)
+    layer.indexer.write_k_pools.assert_called_once_with(q, state, weights, metadata.query_rows)
+    assert not hasattr(state, "get_topk_indices_params")
+    for queries, keys, actual in zip(q.split(lengths), expected_latent.split(kv_lengths), output.split(lengths)):
+        # Independent absorbed MLA reference with FP32 logits and value reduction.
+        projected_q = torch.bmm(queries.float().transpose(0, 1), wk.float())
+        scores = projected_q @ keys[:, 0].float().T * layer.softmax_scale
+        mask = torch.ones_like(scores[0], dtype=torch.bool).triu(1 + keys.size(0) - queries.size(0))
+        prob = scores.masked_fill(mask, -torch.inf).softmax(-1)
+        expected = torch.bmm(prob @ keys[:, 0].float(), wv.float()).transpose(0, 1)
+        torch.testing.assert_close(actual.float(), expected, atol=0.025, rtol=0.025)
