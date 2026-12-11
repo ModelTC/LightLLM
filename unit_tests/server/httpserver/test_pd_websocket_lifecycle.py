@@ -64,7 +64,7 @@ def test_heartbeat_wait_is_bounded(monkeypatch):
         monkeypatch.setattr(api_http_pd.asyncio, "wait_for", short_heartbeat_wait)
         websocket = _websocket(receive_bytes=wait_forever)
         await original_wait_for(api_http_pd.register_and_keep_alive(websocket), timeout=1)
-        assert timeouts == [30]
+        assert timeouts == [60]
         assert websocket.close.await_args.kwargs["code"] == 1011
         manager.remove_pd.assert_awaited_once()
 

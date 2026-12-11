@@ -17,7 +17,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from lightllm.server.pd_io_struct import ObjType
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.websocket_utils import set_pd_websocket_write_buffer
+from lightllm.utils.websocket_utils import PD_HEARTBEAT_TIMEOUT_SECONDS, set_pd_websocket_write_buffer
 
 logger = init_logger(__name__)
 
@@ -38,16 +38,15 @@ async def register_and_keep_alive(websocket: WebSocket):
     pd_client = await g_objs.httpserver_manager.register_pd(regist_json, websocket)
 
     try:
-        heartbeat_timeout_seconds = 30
         while True:
-            data = await asyncio.wait_for(websocket.receive_bytes(), timeout=heartbeat_timeout_seconds)
+            data = await asyncio.wait_for(websocket.receive_bytes(), timeout=PD_HEARTBEAT_TIMEOUT_SECONDS)
             obj = pickle.loads(data)
             if isinstance(obj, tuple) and obj and obj[0] == ObjType.HEARTBEAT:
                 continue
             await g_objs.httpserver_manager.put_to_handle_queue(obj)
 
     except asyncio.TimeoutError:
-        logger.warning(f"client {regist_json} heartbeat timed out after {heartbeat_timeout_seconds} seconds")
+        logger.warning(f"client {regist_json} heartbeat timed out after {PD_HEARTBEAT_TIMEOUT_SECONDS} seconds")
         try:
             await websocket.close(code=1011, reason="PD heartbeat timed out")
         except BaseException:
