@@ -1,4 +1,4 @@
-"""Model code reaches attention kernels only through lightllm.common.attention_backend.backends."""
+"""Model code reaches attention kernels only through lightllm.common.attention.backend.backends."""
 
 import ast
 import pathlib
@@ -13,14 +13,14 @@ CALLER_GLOBS = (
     "lightllm/models/*/layer_infer/**/*.py",
     "lightllm/models/*/infer_struct.py",
     "lightllm/models/*/model.py",
-    "lightllm/common/attention_backend/manager.py",
+    "lightllm/common/attention/backend/manager.py",
     "lightllm/common/basemodel/layer_infer/**/*.py",
 )
 
 # Modules that compute attention over the KV cache.
 ATTENTION_KERNEL_MODULES = re.compile(
     r"^("
-    r"lightllm\.common\.attention_backend\.kernels(\..*)?"
+    r"lightllm\.common\.attention\.backend\.kernels(\..*)?"
     r"|lightllm\.models\.[a-z0-9_]+\.triton_kernel\."
     r"(context_flashattention\w*|token_attention\w*|token_flashattention\w*|\w*flash_decoding\w*)"
     r"|flash_attn_interface|sgl_kernel\.flash_attn|flashinfer\.(decode|prefill|mla)|flash_mla|flash_kda|fla\.ops.*"
@@ -82,7 +82,7 @@ def test_caller_globs_find_the_attention_callers():
         "lightllm/models/llama/layer_infer/transformer_layer_infer.py",
         "lightllm/models/deepseek2/layer_infer/transformer_layer_infer.py",
         "lightllm/models/qwen3next/layer_infer/transformer_layer_infer.py",
-        "lightllm/common/attention_backend/manager.py",
+        "lightllm/common/attention/backend/manager.py",
         "lightllm/common/basemodel/layer_infer/template/transformer_layer_infer_template.py",
         "lightllm/models/bloom/layer_infer/transformer_layer_infer.py",
     ):
@@ -92,8 +92,8 @@ def test_caller_globs_find_the_attention_callers():
 @pytest.mark.parametrize(
     "module,is_kernel",
     [
-        ("lightllm.common.attention_backend.kernels.gqa.bf16.decode.flash_decoding", True),
-        ("lightllm.common.attention_backend.backends.gqa.gqa_noquant.triton_prefill", False),
+        ("lightllm.common.attention.backend.kernels.gqa.bf16.decode.flash_decoding", True),
+        ("lightllm.common.attention.backend.backends.gqa.gqa_noquant.triton_prefill", False),
         ("lightllm.models.llama.triton_kernel.token_attention_nopad_att1", True),
         ("lightllm.models.llama.triton_kernel.rotary_emb", False),
         ("lightllm.common.basemodel.triton_kernel.destindex_copy_kv", False),
@@ -112,7 +112,7 @@ def test_models_do_not_import_attention_kernels():
         for lineno, module in imported_modules(path)
         if ATTENTION_KERNEL_MODULES.match(module)
     ]
-    assert not offenders, "call attention through lightllm.common.attention_backend.backends:\n" + "\n".join(offenders)
+    assert not offenders, "call attention through lightllm.common.attention.backend.backends:\n" + "\n".join(offenders)
 
 
 # The backend layer knows nothing about models at runtime: models and lightllm.common.basemodel import it, not
@@ -128,9 +128,9 @@ MODEL_SIDE_MODULES = re.compile(r"^lightllm\.(models|common\.basemodel)(\.|$)(?!
         ("lightllm.common.basemodel", True),
         ("lightllm.common.basemodel.infer_struct", True),
         ("lightllm.common.basemodel.basemodel", True),
-        ("lightllm.common.attention_backend.manager", False),
+        ("lightllm.common.attention.backend.manager", False),
         ("lightllm.common.basemodel.triton_kernel.fa3_utils", False),
-        ("lightllm.common.attention_backend.backend", False),
+        ("lightllm.common.attention.backend.backend", False),
     ],
 )
 def test_model_side_module_pattern(module, is_model_side):
@@ -141,7 +141,7 @@ ALLOWED_MODEL_SIDE_IMPORTS: set[tuple[str, str]] = set()
 
 
 def test_backend_layer_does_not_import_model_side_code():
-    files = sorted(ROOT.glob("lightllm/common/attention_backend/**/*.py"))
+    files = sorted(ROOT.glob("lightllm/common/attention/backend/**/*.py"))
     assert any(path.name == "selector.py" for path in files)
     offenders = [
         f"{path.relative_to(ROOT)}:{lineno} imports {module}"
@@ -150,7 +150,7 @@ def test_backend_layer_does_not_import_model_side_code():
         if MODEL_SIDE_MODULES.match(module)
         and (path.relative_to(ROOT).as_posix(), module) not in ALLOWED_MODEL_SIDE_IMPORTS
     ]
-    assert not offenders, "lightllm.common.attention_backend must not depend on models:\n" + "\n".join(offenders)
+    assert not offenders, "lightllm.common.attention.backend must not depend on models:\n" + "\n".join(offenders)
 
 
 def test_type_checking_imports_are_not_runtime_dependencies():

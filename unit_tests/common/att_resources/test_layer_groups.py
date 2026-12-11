@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch.utils._pytree import tree_leaves
 
-from lightllm.common.attention_state import AttentionStateManager
+from lightllm.common.attention.state import AttentionStateManager
 from lightllm.models.gemma4.model import Gemma4TpPartModel
 from unit_tests.common.att_resources.model_helpers import (
     full_state_test_buffers,

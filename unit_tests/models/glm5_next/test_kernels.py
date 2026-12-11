@@ -10,11 +10,11 @@ import triton
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import set_env_start_args
-from lightllm.common.attention_backend.kernels.gdn.third_party_fla.ops.kda import (
+from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.kda import (
     chunk_kda_with_fused_gate,
     fused_kda_gate_chunk_cumsum,
 )
-from lightllm.common.attention_backend.kernels.gdn.third_party_fla.ops.kda_decode import (
+from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.kda_decode import (
     fused_recurrent_kda,
 )
 from lightllm.models.glm5_next.triton_kernel.kpool import (
@@ -530,7 +530,7 @@ def test_mhc_keeps_streams_through_decode_autotuning(monkeypatch, tp_world_size)
 
 
 def test_shared_chunk_kernel_preserves_gdn_natural_log_decay():
-    from lightllm.common.attention_backend.kernels.gdn.third_party_fla.ops.chunk import (
+    from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.chunk import (
         chunk_gated_delta_rule,
     )
 
@@ -564,20 +564,20 @@ def test_shared_chunk_kernel_preserves_gdn_natural_log_decay():
 
 @pytest.mark.parametrize("heads", [16, 64, 128])
 def test_nope_attention_native_512_and_cuda_graph(heads):
-    from lightllm.common.attention_backend.backends.sparse_mla.nope import (
+    from lightllm.common.attention.backend.backends.sparse_mla.nope import (
         NopeSparseMLADecodeAttInputs,
         NopeSparseMLAAttConfig,
         NopeSparseMLAPrefillAttInputs,
     )
-    from lightllm.common.attention_backend.backends.sparse_mla.nope.fa3_decode import (
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.fa3_decode import (
         NopeFA3SparseMLADecodeBackend,
         NopeFA3SparseMLADecodeMetadata,
     )
-    from lightllm.common.attention_backend.backends.sparse_mla.nope.flashmla_prefill import (
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.flashmla_prefill import (
         NopeFlashMLASparsePrefillBackend,
         NopeFlashMLASparsePrefillMetadata,
     )
-    from lightllm.common.attention_backend.backends.sparse_mla.nope.utils import PrefillQueryRows
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.utils import PrefillQueryRows
 
     if torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("FA3 NoPE requires Hopper")

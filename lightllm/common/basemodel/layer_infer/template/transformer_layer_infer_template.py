@@ -1,5 +1,5 @@
-from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.attention_backend.manager import LayerAttentionConfig
+from lightllm.common.attention.state.full_att import FullAttentionState
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
 import os
 import torch
 import torch.distributed as dist

@@ -1,7 +1,7 @@
 import torch
 import time
 import pytest
-from lightllm.common.attention_backend.kernels.gqa.bf16.prefill.context_flashattention_nopad import (
+from lightllm.common.attention.backend.kernels.gqa.bf16.prefill.context_flashattention_nopad import (
     context_attention_fwd_contiguous_kv,
 )
 from lightllm.utils.log_utils import init_logger

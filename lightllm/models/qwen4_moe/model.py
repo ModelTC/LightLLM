@@ -1,6 +1,6 @@
 import torch
 
-from lightllm.common.attention_state.bounded_att.ple import PLEState, PLEStateConfig
+from lightllm.common.attention.state.bounded_att.ple import PLEState, PLEStateConfig
 from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.common.basemodel.layer_weights.meta_weights.engram import EngramPrefetch
 from lightllm.models.qwen3_5_moe.model import Qwen3_5MOETpPartModel
@@ -60,7 +60,7 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
 
     @classmethod
     def create_full_att_states(cls, model_config, args, model_logical_layer_ids, tp_rank=0, tp_world_size=1):
-        from lightllm.common.attention_state.full_att.qsa import (
+        from lightllm.common.attention.state.full_att.qsa import (
             FP8PerHeadQSAAttentionConfig,
             FP8PerHeadQSAFullAttentionState,
             FP8PerTensorQSAAttentionConfig,
@@ -142,7 +142,7 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
             layer for layer, kind in zip(model_logical_layer_ids, config["layer_types"]) if kind == "full_attention"
         )
         if qsa_layers:
-            from lightllm.common.attention_state.bounded_att.window_compressor import (
+            from lightllm.common.attention.state.bounded_att.window_compressor import (
                 WindowCompressorStateConfig,
                 create_window_compressor_state,
             )

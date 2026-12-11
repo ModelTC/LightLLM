@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig
-from lightllm.common.attention_backend import manager as attention_backend_manager
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
+from lightllm.common.attention.backend import manager as attention_backend_manager
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 
 H, D = 8, 64
@@ -24,7 +24,7 @@ class FakeState:
 
 
 def make_model(state, backend="fa3", draft=False):
-    from lightllm.common.attention_backend import selector
+    from lightllm.common.attention.backend import selector
 
     offered: dict[str, set[str]] = {}
     for family in selector._REGISTRY.values():
@@ -292,7 +292,7 @@ def test_dflash_decode_needs_an_implementation_of_non_causal_attention():
 def test_deepseek2_layers_attend_over_expanded_keys_in_prefill_and_the_latent_cache_in_decode(
     runtime_start_args, rope_scaling
 ):
-    from lightllm.common.attention_backend.backends.mla import (
+    from lightllm.common.attention.backend.backends.mla import (
         MLADecodeAttConfig,
         MLAPrefillAttConfig,
     )
@@ -336,7 +336,7 @@ def test_deepseek2_layers_attend_over_expanded_keys_in_prefill_and_the_latent_ca
 
 @pytest.mark.parametrize("kv_type, kv_cache_format", [("None", "bf16"), ("fp8kv_dsa", "fp8_ds_mla")])
 def test_deepseek_v32_layers_attend_to_the_indexer_selection(runtime_start_args, kv_type, kv_cache_format):
-    from lightllm.common.attention_backend.backends.sparse_mla.rope import RopeSparseMLAAttConfig
+    from lightllm.common.attention.backend.backends.sparse_mla.rope import RopeSparseMLAAttConfig
     from lightllm.models.deepseek3_2.layer_infer.transformer_layer_infer import (
         Deepseek3_2TransformerLayerInfer,
     )
@@ -385,8 +385,8 @@ def test_glm5_sparse_spec_describes_the_cache_without_a_workspace(kv_type, expec
 def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
     runtime_start_args, monkeypatch, prefill_backends, prefill_kernel, ssm_state_mode
 ):
-    from lightllm.common.attention_backend import selector
-    from lightllm.common.attention_backend.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
+    from lightllm.common.attention.backend import selector
+    from lightllm.common.attention.backend.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
     from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import (
         Glm5NextTransformerLayerInfer,
     )

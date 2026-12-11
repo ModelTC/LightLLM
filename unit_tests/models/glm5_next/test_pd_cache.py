@@ -7,10 +7,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
 from unit_tests.common.att_resources.model_helpers import create_full_attention_roles
 
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.full_att import (
     PackedMLAFullAttentionState,
     PackedMLAAttentionConfig,
     PackedMLALogicalConfig,
@@ -321,8 +321,8 @@ def test_pd_page_capacity_includes_tail_without_resizing(make_mems, monkeypatch,
 @pytest.mark.parametrize("prefix", [1, 3, 4, 5, 11, 12])
 def test_pd_prefill_tail_continues_mtp_after_rejection(source_step, target_step, prefix):
     """真实 prefill 导出后，在不同大小的 ring 上验证、拒绝回退并再次验证。"""
-    from lightllm.common.attention_state.bounded_att import WindowCompressorStateConfig, create_window_compressor_state
-    from lightllm.common.attention_state.types import StateTransferLayout
+    from lightllm.common.attention.state.bounded_att import WindowCompressorStateConfig, create_window_compressor_state
+    from lightllm.common.attention.state.types import StateTransferLayout
 
     torch.manual_seed(53)
     config = WindowCompressorStateConfig(

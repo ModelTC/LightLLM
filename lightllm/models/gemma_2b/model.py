@@ -11,7 +11,7 @@ from lightllm.models.llama.model import LlamaTpPartModel
 if TYPE_CHECKING:
     from easydict import EasyDict
     from lightllm.server.core.objs.start_args_type import StartArgs
-    from lightllm.common.attention_state.full_att import FullAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState
 
 
 class Gemma_2bTpPartModel(LlamaTpPartModel):
@@ -52,7 +52,7 @@ class Gemma_2bTpPartModel(LlamaTpPartModel):
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
         """Gemma 2B 保留复制 KV 的布局及本模型定义的 head 维度。"""
-        from lightllm.common.attention_state.full_att import GQAAttentionConfig, create_gqa_state
+        from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
         from lightllm.utils.torch_dtype_utils import get_torch_dtype
 
         config = cls.normalize_model_config(model_config)

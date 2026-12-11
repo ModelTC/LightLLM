@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from lightllm.common.attention_state.full_att import GQAAttentionConfig, GQAFullAttentionState
-from lightllm.common.attention_state.types import StateTransferLayout
+from lightllm.common.attention.state.full_att import GQAAttentionConfig, GQAFullAttentionState
+from lightllm.common.attention.state.types import StateTransferLayout
 
 if TYPE_CHECKING:
     from easydict import EasyDict

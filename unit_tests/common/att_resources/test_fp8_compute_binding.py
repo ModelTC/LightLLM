@@ -15,8 +15,8 @@ import weakref
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
 from unit_tests.common.att_resources.fp8_attention_helpers import fp8_attention
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from unit_tests.common.att_resources.test_capacity import definition
@@ -114,7 +114,7 @@ def test_fp8_kernel_receives_calibration_for_role_and_physical_layer(
 @pytest.mark.parametrize("head_num", [1, 3])
 @pytest.mark.parametrize("scale_mode", ["per_tensor", "per_head"])
 def test_fp8_split_storage_matches_calibrated_values_and_combined_kernel(head_num: int, scale_mode: str):
-    from lightllm.common.attention_state.full_att import StaticFP8AttentionConfig, StaticFP8FullAttentionState
+    from lightllm.common.attention.state.full_att import StaticFP8AttentionConfig, StaticFP8FullAttentionState
     from lightllm.common.basemodel.triton_kernel.destindex_copy_kv_fp8 import destindex_copy_kv_fp8
 
     scale_count = 2 if scale_mode == "per_tensor" else 2 * head_num

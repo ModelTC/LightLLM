@@ -5,8 +5,8 @@ from typing import Optional
 import torch
 import triton
 
-from lightllm.common.attention_backend.kernels.qsa.compress import pool_with_ring
-from lightllm.common.attention_backend.kernels.qsa.indexer import (
+from lightllm.common.attention.backend.kernels.qsa.compress import pool_with_ring
+from lightllm.common.attention.backend.kernels.qsa.indexer import (
     QSA_QUERY_TILE,
     qsa_compute_scores,
     qsa_expand_indices,

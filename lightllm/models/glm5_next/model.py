@@ -18,8 +18,8 @@ from .layer_weights.transformer_layer_weight import Glm5NextTransformerLayerWeig
 if TYPE_CHECKING:
     from easydict import EasyDict
     from lightllm.server.core.objs.start_args_type import StartArgs
-    from lightllm.common.attention_state.full_att import FullAttentionState
-    from lightllm.common.attention_state.bounded_att import BoundedAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState
+    from lightllm.common.attention.state.bounded_att import BoundedAttentionState
 
 
 class Glm5NextTpPartModel(TpPartBaseModel):
@@ -42,7 +42,7 @@ class Glm5NextTpPartModel(TpPartBaseModel):
         device: str = "meta",
     ) -> list["BoundedAttentionState"]:
         """分别创建 KDA 运行态和索引 key 的无重叠池化窗口，不分配大小页。"""
-        from lightllm.common.attention_state.bounded_att import (
+        from lightllm.common.attention.state.bounded_att import (
             ConvSSMStateConfig,
             WindowCompressorStateConfig,
             create_kda_state,
@@ -130,7 +130,7 @@ class Glm5NextTpPartModel(TpPartBaseModel):
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
         """GLM full-attention 层采用 NoPE packed MLA，并保存压缩 indexer 字段。"""
-        from lightllm.common.attention_state.full_att import (
+        from lightllm.common.attention.state.full_att import (
             PackedMLALogicalConfig,
             create_packed_mla_state,
         )

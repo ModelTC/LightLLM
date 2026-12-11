@@ -6,18 +6,18 @@ import pytest
 import torch
 
 from lightllm.models.deepseek_v4.config import DSV4AttentionConfig, create_swa_config
-from lightllm.common.attention_state.full_att.compressed_att.compressed_att_state import (
+from lightllm.common.attention.state.full_att.compressed_att.compressed_att_state import (
     CompressedAttentionConfig,
     CompressedAttentionState,
 )
-from lightllm.common.attention_state.bounded_att import (
+from lightllm.common.attention.state.bounded_att import (
     BoundedAttentionState,
     FP8E8M0SlidingWindowConfig,
     FP8E8M0SlidingWindowState,
     WindowCompressorStateConfig,
     WindowCompressorState,
 )
-from lightllm.common.attention_state.types import StateTransferLayout
+from lightllm.common.attention.state.types import StateTransferLayout
 
 
 def make_config() -> DSV4AttentionConfig:
@@ -101,7 +101,7 @@ def test_compressed_meta_geometry() -> None:
 
 
 def test_compressed_factory_uses_independent_config() -> None:
-    from lightllm.common.attention_state.full_att import create_compressed_att_state
+    from lightllm.common.attention.state.full_att import create_compressed_att_state
 
     definition = make_full(ratio=4)
     assert type(definition.config).__bases__ == (object,)
@@ -183,7 +183,7 @@ def test_atomic_compressed_config_controls_layout(
     slot_bytes: int,
 ) -> None:
     """无需模型配置即可创建 State；indexer 是否存在独立于压缩比例。"""
-    from lightllm.common.attention_state.full_att import create_compressed_att_state
+    from lightllm.common.attention.state.full_att import create_compressed_att_state
 
     config = CompressedAttentionConfig(
         logical_layer_groups=((0, 4), (8,)),
@@ -436,7 +436,7 @@ def test_atomic_page_cpu_and_dp_roundtrip(kind: str) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_manager_joint_cpu_page_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
-    from lightllm.common.attention_state import AttentionStateManager
+    from lightllm.common.attention.state import AttentionStateManager
     from lightllm.utils.envs_utils import get_env_start_args
 
     args = get_env_start_args()
@@ -487,7 +487,7 @@ def test_manager_joint_cpu_page_roundtrip(monkeypatch: pytest.MonkeyPatch) -> No
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_atomic_dp_ipc_preserves_shared_pools(monkeypatch: pytest.MonkeyPatch) -> None:
     import json
-    from lightllm.common.attention_state import AttentionStateManager
+    from lightllm.common.attention.state import AttentionStateManager
     from lightllm.utils.envs_utils import get_env_start_args
 
     monkeypatch.setenv("LIGHTLLM_START_ARGS", json.dumps({"enable_dp_prompt_cache_fetch": True}))

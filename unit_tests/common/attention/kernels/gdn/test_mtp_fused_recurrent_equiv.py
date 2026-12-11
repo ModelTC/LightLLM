@@ -1,10 +1,10 @@
 import pytest
 import torch
 
-from lightllm.common.attention_backend.kernels.gdn.third_party_fla.ops.fused_recurrent import (
+from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.fused_recurrent import (
     fused_recurrent_gated_delta_rule,
 )
-from lightllm.common.attention_backend.kernels.gdn.mtp_fused_recurrent import (
+from lightllm.common.attention.backend.kernels.gdn.mtp_fused_recurrent import (
     mtp_fused_recurrent_gated_delta_rule,
 )
 

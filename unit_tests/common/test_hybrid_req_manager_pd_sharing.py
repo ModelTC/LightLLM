@@ -5,7 +5,7 @@ from multiprocessing.reduction import ForkingPickler
 import pytest
 import torch
 
-from lightllm.common.attention_state.bounded_att import GDNState, KDAState
+from lightllm.common.attention.state.bounded_att import GDNState, KDAState
 from lightllm.server.router.model_infer.mode_backend.pd.p2p_fix import reduce_tensor
 from unit_tests.common.test_linear_state import make_state
 

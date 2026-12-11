@@ -63,7 +63,7 @@ class SwaPrefillBuffer:
     """
 
     def __init__(self, model):
-        from lightllm.common.attention_state.bounded_att.sliding_window.fp8_e8m0_swa_state import (
+        from lightllm.common.attention.state.bounded_att.sliding_window.fp8_e8m0_swa_state import (
             FP8E8M0SlidingWindowConfig,
         )
 

@@ -155,8 +155,8 @@ class ModeBackend:
             self.init_mtp_draft_model(model_kvargs)
         from lightllm.utils.envs_utils import set_model_init_status
         from lightllm.utils.torch_memory_saver_utils import MemoryTag
-        from lightllm.common.attention_backend.manager import AttentionBackendManager
-        from lightllm.common.attention_state import AttentionStateManager
+        from lightllm.common.attention.backend.manager import AttentionBackendManager
+        from lightllm.common.attention.state import AttentionStateManager
         from lightllm.common.req_manager import ReqManager
 
         models = (self.model, *self.draft_models)
@@ -381,7 +381,7 @@ class ModeBackend:
         is_chained_draft = spec_mode in ("vanilla_with_att", "vanilla_no_att")
 
         draft_model_count = self.max_draft_step if is_chained_draft else 1
-        from lightllm.common.attention_state.utils import MAX_DRAFT_MODELS
+        from lightllm.common.attention.state.utils import MAX_DRAFT_MODELS
 
         assert 0 < draft_model_count <= MAX_DRAFT_MODELS, "at most 36 draft models are supported"
         draft_model_dirs = self.args.mtp_draft_model_dir

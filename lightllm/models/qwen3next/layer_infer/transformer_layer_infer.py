@@ -8,8 +8,8 @@ from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTrans
 from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
-from lightllm.common.attention_backend.backends.gdn import GDNAttInputs, NativeGDNAttConfig, ReplayGDNAttConfig
-from lightllm.common.attention_backend.manager import LayerAttentionConfig
+from lightllm.common.attention.backend.backends.gdn import GDNAttInputs, NativeGDNAttConfig, ReplayGDNAttConfig
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from typing import Optional, Tuple
 from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
 from lightllm.distributed import all_reduce

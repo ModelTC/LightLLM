@@ -10,9 +10,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
 
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.full_att import (
     GQAFullAttentionState,
     GQAAttentionConfig,
 )

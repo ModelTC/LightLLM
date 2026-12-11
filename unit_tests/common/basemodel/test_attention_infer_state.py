@@ -5,13 +5,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_backend.backends.gdn import NativeGDNAttConfig
-from lightllm.common.attention_backend.backends.gdn.native.triton_decode import TritonGDNDecodeBackend
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
+from lightllm.common.attention.backend.backends.gdn import NativeGDNAttConfig
+from lightllm.common.attention.backend.backends.gdn.native.triton_decode import TritonGDNDecodeBackend
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig, GDNState
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
-from lightllm.common.attention_backend.backend import AttentionBuildInfo
-from lightllm.common.attention_backend.manager import AttentionBackendManager
+from lightllm.common.attention.backend.backend import AttentionBuildInfo
+from lightllm.common.attention.backend.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.mtp_manager import MtpManager
 from lightllm.server.core.objs.start_args_type import StartArgs
@@ -37,7 +37,7 @@ def make_model(monkeypatch):
         built.append(info)
         return info
 
-    monkeypatch.setattr("lightllm.common.attention_backend.manager.AttentionBuildInfo", capturing)
+    monkeypatch.setattr("lightllm.common.attention.backend.manager.AttentionBuildInfo", capturing)
 
     def create(*, role="main", mode="dflash2", mtp_step=2, dynamic=False, states=None, manager=None, finish=True):
         model = TpPartBaseModel.__new__(TpPartBaseModel)

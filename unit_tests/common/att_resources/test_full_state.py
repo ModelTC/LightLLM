@@ -12,14 +12,14 @@ from dataclasses import replace
 import pytest
 import torch
 
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.full_att import (
     FullAttentionState,
     GQAFullAttentionState,
     MLAFullAttentionState,
     GQAAttentionConfig,
     MLAConfig,
 )
-from lightllm.common.attention_state.types import (
+from lightllm.common.attention.state.types import (
     AxisMapping,
     StateTransferLayout,
     TransferRegion,

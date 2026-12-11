@@ -31,8 +31,8 @@ from lightllm.models.gemma4.model import Gemma4TpPartModel
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.cpu_cache_layout import build_cpu_cache_layouts
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
 from unit_tests.common.att_resources.test_quantized_full_state import KINDS, make_quant_state
 
 if TYPE_CHECKING:
@@ -207,9 +207,9 @@ def test_gpu_profile_counts_token_fields_hold_and_transfer_reserve(
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", memory_info)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    monkeypatch.setattr("lightllm.common.attention_state.manager.get_current_device_id", lambda: 3)
+    monkeypatch.setattr("lightllm.common.attention.state.manager.get_current_device_id", lambda: 3)
     monkeypatch.setattr(
-        "lightllm.common.attention_state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
+        "lightllm.common.attention.state.manager.FullAttKVAllocator", partial(FullAttKVAllocator, pin_memory=False)
     )
     template = rebuild_full_state(
         template=state,
@@ -237,7 +237,7 @@ def test_cpu_layout_uses_all_model_factory_states(
     tmp_path: Path,
 ):
     """同一模型返回多种方案和共享层时，CPU 页采用实际 State 列表。"""
-    from lightllm.common.attention_state.full_att import FullAttentionState, GQAFullAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState, GQAFullAttentionState
 
     class MixedStorageModel(LlamaTpPartModel):
         @classmethod

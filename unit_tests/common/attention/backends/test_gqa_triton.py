@@ -6,9 +6,9 @@ import pytest
 import torch
 
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from unit_tests.common.attention.build_info import build_info, select_backend
 
@@ -470,8 +470,8 @@ def test_alibi_prefill_and_decode_match_reference():
 
 
 def test_alibi_is_supported_only_for_triton_mha_without_window():
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.flashinfer_prefill import (
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.flashinfer_prefill import (
         FlashInferGQAPrefillBackend,
     )
 

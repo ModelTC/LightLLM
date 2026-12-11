@@ -6,13 +6,13 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_backend import selector
+from lightllm.common.attention.backend import selector
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention_backend.backends.gdn import GDNAttConfig, NativeGDNAttConfig, ReplayGDNAttConfig
-from lightllm.common.attention_backend.backends.gdn.native.triton_decode import TritonGDNDecodeBackend
-from lightllm.common.attention_backend.backends.gdn.native.triton_prefill import TritonGDNPrefillBackend
-from lightllm.common.attention_backend.backends.gdn.replay.triton_decode import ReplayGDNDecodeBackend
-import lightllm.common.attention_backend.kernels.gdn.third_party_fla.ops.chunk as fla_chunk
+from lightllm.common.attention.backend.backends.gdn import GDNAttConfig, NativeGDNAttConfig, ReplayGDNAttConfig
+from lightllm.common.attention.backend.backends.gdn.native.triton_decode import TritonGDNDecodeBackend
+from lightllm.common.attention.backend.backends.gdn.native.triton_prefill import TritonGDNPrefillBackend
+from lightllm.common.attention.backend.backends.gdn.replay.triton_decode import ReplayGDNDecodeBackend
+import lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.chunk as fla_chunk
 from lightllm.server.api_cli import make_argument_parser
 from unit_tests.common.attention.build_info import build_info, select_backend
 
@@ -20,9 +20,9 @@ from unit_tests.common.attention.build_info import build_info, select_backend
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("use_out", [False, True])
 def test_prefill_output_storage_and_final_state_dtype(monkeypatch, cache_dtype, use_out):
-    from lightllm.common.attention_backend.backends.gdn import GDNAttInputs
-    from lightllm.common.attention_backend.backends.gdn.native.triton_prefill import TritonGDNPrefillMetadata
-    from lightllm.common.attention_backend.kernels.gdn import causal_conv1d, fused_gdn_gating
+    from lightllm.common.attention.backend.backends.gdn import GDNAttInputs
+    from lightllm.common.attention.backend.backends.gdn.native.triton_prefill import TritonGDNPrefillMetadata
+    from lightllm.common.attention.backend.kernels.gdn import causal_conv1d, fused_gdn_gating
 
     ssm_states = torch.zeros((1, 1, 2, 2), dtype=cache_dtype)
     final_state = torch.ones((1, 1, 2, 2), dtype=torch.float32)
@@ -143,7 +143,7 @@ def test_decode_groups_fixed_speculative_rows():
 
 
 def test_decode_groups_dynamic_speculative_rows(monkeypatch):
-    from lightllm.common.attention_backend.kernels.gdn import mtp_state_params
+    from lightllm.common.attention.backend.kernels.gdn import mtp_state_params
 
     b_req_idx = torch.tensor([2, 2, 4, 4, 4], dtype=torch.int32)
     req_to_mtp_state_index = torch.tensor([0, 0, 1, 0, 2, 0], dtype=torch.int32)
@@ -229,7 +229,7 @@ def test_auto_selection_falls_back_to_triton_when_flashqla_fails_validation(
     ],
 )
 def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decode):
-    from lightllm.common.attention_backend.backends.gdn import ReplayGDNAttConfig
+    from lightllm.common.attention.backend.backends.gdn import ReplayGDNAttConfig
 
     monkeypatch.setitem(sys.modules, "flash_qla", SimpleNamespace(chunk_gated_delta_rule=None))
     monkeypatch.setattr(

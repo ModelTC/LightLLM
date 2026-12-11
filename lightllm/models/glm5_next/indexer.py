@@ -1,8 +1,8 @@
 import torch
 import triton
 
-from lightllm.common.attention_backend.backends.sparse_mla.nope.utils import PrefillQueryRows
-from lightllm.common.attention_state.full_att import FullAttentionState
+from lightllm.common.attention.backend.backends.sparse_mla.nope.utils import PrefillQueryRows
+from lightllm.common.attention.state.full_att import FullAttentionState
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 from lightllm.utils.vllm_utils import HAS_VLLM, vllm_ops

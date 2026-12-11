@@ -128,7 +128,7 @@ def test_backend_allocates_all_roles_before_warmup(
     mapping = SimpleNamespace(bind_hold_page=lambda indices: None)
     request_allocations = []
     manager_creations = []
-    from lightllm.common.attention_state import AttentionStateManager
+    from lightllm.common.attention.state import AttentionStateManager
 
     def create_empty_manager(request_capacity: int):
         manager = AttentionStateManager(request_capacity=request_capacity)
@@ -137,7 +137,7 @@ def test_backend_allocates_all_roles_before_warmup(
         manager_creations.append(request_capacity)
         return manager
 
-    monkeypatch.setattr("lightllm.common.attention_state.AttentionStateManager", create_empty_manager)
+    monkeypatch.setattr("lightllm.common.attention.state.AttentionStateManager", create_empty_manager)
 
     def create_req_manager(max_request_num: int, max_sequence_length: int):
         assert len(models) == 1 + draft_count
@@ -266,8 +266,8 @@ def test_backend_allocates_all_roles_before_warmup(
             )
             for item in models:
                 item.bind_req_manager(req_manager=req_manager)
-            from lightllm.common.attention_backend.manager import AttentionBackendManager
-            from lightllm.common.attention_state import AttentionStateManager
+            from lightllm.common.attention.backend.manager import AttentionBackendManager
+            from lightllm.common.attention.state import AttentionStateManager
 
             att_state_manager = AttentionStateManager(request_capacity=models[0].max_req_num + 1)
             attention_backend_manager = AttentionBackendManager()

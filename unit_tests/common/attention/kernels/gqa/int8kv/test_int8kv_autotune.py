@@ -9,16 +9,16 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from lightllm.common.attention_backend.backends.gqa import gqa_att_inputs
-from lightllm.common.attention_backend.backends.gqa.gqa_intxkv import IntXKVScales
+from lightllm.common.attention.backend.backends.gqa import gqa_att_inputs
+from lightllm.common.attention.backend.backends.gqa.gqa_intxkv import IntXKVScales
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention_backend.backends.gqa.gqa_intxkv import IntXKVAttConfig
-from lightllm.common.attention_backend.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
-from lightllm.common.attention_backend.kernels.gqa.int8kv import (
+from lightllm.common.attention.backend.backends.gqa.gqa_intxkv import IntXKVAttConfig
+from lightllm.common.attention.backend.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
+from lightllm.common.attention.backend.kernels.gqa.int8kv import (
     int8kv_flash_decoding_stage1 as stage1_module,
     int8kv_flash_decoding as decode_module,
 )
-from lightllm.common.attention_backend.kernels.gqa.int8kv.int8kv_flash_decoding_stage2 import (
+from lightllm.common.attention.backend.kernels.gqa.int8kv.int8kv_flash_decoding_stage2 import (
     flash_decode_stage2,
 )
 from lightllm.common.triton_utils import autotuner as autotuner_module

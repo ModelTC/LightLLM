@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_backend.backends.sparse_mla.nope.flashmla_decode import NopeFP8SparseMLADecodeBackend
-from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import (
+from lightllm.common.attention.backend.backends.sparse_mla.nope.flashmla_decode import NopeFP8SparseMLADecodeBackend
+from lightllm.common.attention.state.full_att.packed_mla.fp8_e8m0_packed_mla_write import (
     write_fp8_e8m0_packed_kv,
 )
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
@@ -133,7 +133,7 @@ def capture(run):
     ids=["flashmla_graph", "direct_graph"],
 )
 def test_fp8_decode_graph_replays_steps_built_by_the_backend(monkeypatch, batch, heads, direct):
-    from lightllm.common.attention_backend.kernels.sparse_mla import fp8_group64_decode
+    from lightllm.common.attention.backend.kernels.sparse_mla import fp8_group64_decode
 
     backend = make_backend()
     direct_calls = []

@@ -20,8 +20,8 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
 from lightllm.server.router.model_infer import shared_att_resources_utils
 from lightllm.server.router.model_infer.mode_backend.pd.resource_io import allocate_transfer_buffer, copy_page
 from unit_tests.common.att_resources.test_model_resources import make_resources

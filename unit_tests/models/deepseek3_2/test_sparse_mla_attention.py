@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_backend.backends.sparse_mla.rope import (
+from lightllm.common.attention.backend.backends.sparse_mla.rope import (
     RopeSparseMLADecodeAttInputs,
     RopeSparseMLAAttConfig,
     RopeSparseMLAPrefillAttInputs,
@@ -189,7 +189,7 @@ def test_bf16_fa3_decode_with_rope_matches_reference_and_cuda_graph_replay():
     "heads, strided, legacy", [(64, False, False), (8, False, False), (64, True, False), (64, False, True)]
 )
 def test_bf16_flashmla_prefill_output_and_peak(heads, strided, legacy, monkeypatch, record_property):
-    from lightllm.common.attention_backend.backends.sparse_mla.rope import flashmla_prefill as flashmla
+    from lightllm.common.attention.backend.backends.sparse_mla.rope import flashmla_prefill as flashmla
 
     if legacy:
         monkeypatch.setattr(

@@ -2,24 +2,24 @@ import json
 
 import torch
 
-from lightllm.common.attention_state.bounded_att.ple import PLEState
-from lightllm.common.attention_state.bounded_att.window_compressor import WindowCompressorState
-from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.attention_state.full_att.qsa import (
+from lightllm.common.attention.state.bounded_att.ple import PLEState
+from lightllm.common.attention.state.bounded_att.window_compressor import WindowCompressorState
+from lightllm.common.attention.state.full_att import FullAttentionState
+from lightllm.common.attention.state.full_att.qsa import (
     FP8PerHeadQSAFullAttentionState,
     FP8PerTensorQSAFullAttentionState,
     QSAFullAttentionState,
 )
-from lightllm.common.attention_backend.backends.qsa.qsa_fp8_per_head import (
+from lightllm.common.attention.backend.backends.qsa.qsa_fp8_per_head import (
     FP8PerHeadQSAAttConfig,
     FP8PerHeadQSAAttInputs,
 )
-from lightllm.common.attention_backend.backends.qsa.qsa_fp8_per_tensor import (
+from lightllm.common.attention.backend.backends.qsa.qsa_fp8_per_tensor import (
     FP8PerTensorQSAAttConfig,
     FP8PerTensorQSAAttInputs,
 )
-from lightllm.common.attention_backend.backends.qsa.qsa_noquant import QSAAttConfig, QSAAttInputs
-from lightllm.common.attention_backend.manager import LayerAttentionConfig
+from lightllm.common.attention.backend.backends.qsa.qsa_noquant import QSAAttConfig, QSAAttInputs
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import grouped_gemma_rmsnorm
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor

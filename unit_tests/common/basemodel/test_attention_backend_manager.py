@@ -6,18 +6,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_backend import selector
-from lightllm.common.attention_backend.backend import (
+from lightllm.common.attention.backend import selector
+from lightllm.common.attention.backend.backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig
-from lightllm.common.attention_backend import manager as attention_backend_manager
-from lightllm.common.attention_backend.manager import (
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
+from lightllm.common.attention.backend import manager as attention_backend_manager
+from lightllm.common.attention.backend.manager import (
     AttentionBackendManager,
     LayerAttentionConfig,
 )
-from lightllm.common.attention_backend.backends.gqa import gqa_has_q_scale, gqa_kv_quant_fields
+from lightllm.common.attention.backend.backends.gqa import gqa_has_q_scale, gqa_kv_quant_fields
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from unit_tests.common.attention.backends.attention_runner import init_backend
 from unit_tests.common.attention.build_info import build_info
@@ -200,7 +200,7 @@ def test_flashinfer_layers_with_different_head_dims_form_separate_groups():
 
 @pytest.mark.parametrize("backend", ["flashinfer", "fa3", "triton"])
 def test_mla_layers_with_different_scales_form_separate_groups(backend):
-    from lightllm.common.attention_backend.backends.mla import (
+    from lightllm.common.attention.backend.backends.mla import (
         MLADecodeAttConfig,
         MLAPrefillAttConfig,
     )
@@ -218,9 +218,9 @@ def test_mla_layers_with_different_scales_form_separate_groups(backend):
 
 
 def test_sparse_mla_metadata_follow_the_layer_selection():
-    from lightllm.common.attention_backend.backends.sparse_mla.nope import NopeSparseMLAAttConfig
-    from lightllm.common.attention_backend.backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
-    from lightllm.common.attention_backend.backends.sparse_mla.nope.flashmla_decode import NopeFP8SparseMLADecodeBackend
+    from lightllm.common.attention.backend.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.flashmla_decode import NopeFP8SparseMLADecodeBackend
 
     def config(**fields):
         fields = {
@@ -256,7 +256,7 @@ def test_sparse_mla_metadata_follow_the_layer_selection():
 
 
 def test_layer_family_selects_its_command_line_argument():
-    from lightllm.common.attention_backend.backends.gdn import NativeGDNAttConfig
+    from lightllm.common.attention.backend.backends.gdn import NativeGDNAttConfig
 
     model = fake_model(att_backend={"gqa.prefill": "fa3", "gdn.prefill": "flashqla"})
 
@@ -273,11 +273,11 @@ def test_layer_family_selects_its_command_line_argument():
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("prefill_kernel", ["triton", "flashkda", "auto"])
 def test_kda_prefill_metadata_follows_the_att_config(replay, prefill_kernel):
-    from lightllm.common.attention_backend.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
-    from lightllm.common.attention_backend.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
-    from lightllm.common.attention_backend.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
-    from lightllm.common.attention_backend.backends.kda.native.triton_prefill import KDAPrefillBackend
-    from lightllm.common.attention_backend.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
+    from lightllm.common.attention.backend.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
+    from lightllm.common.attention.backend.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+    from lightllm.common.attention.backend.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
+    from lightllm.common.attention.backend.backends.kda.native.triton_prefill import KDAPrefillBackend
+    from lightllm.common.attention.backend.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
 
     config_cls = ReplayKDAAttConfig if replay else NativeKDAAttConfig
     config = config_cls(
@@ -630,8 +630,8 @@ def test_per_head_q_scale_comes_from_the_calibration_file(tmp_path):
 
 
 def test_decode_page_table_is_a_view_of_the_reused_buffer():
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
 
     manager = AttentionBackendManager()
     manager.finish_backend_registration()
@@ -657,7 +657,7 @@ def test_decode_page_table_is_a_view_of_the_reused_buffer():
 
 
 def test_fa3_decode_page_tables_are_cut_from_the_reused_buffer(monkeypatch):
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
     from lightllm.common.basemodel.triton_kernel import fa3_utils
 
     monkeypatch.setattr(fa3_utils, "page_table_copy", lambda **kwargs: None)
@@ -823,7 +823,7 @@ def test_models_with_attention_states_create_their_layers_attention():
     [("native", "TritonGDNDecodeBackend"), ("replay", "ReplayGDNDecodeBackend")],
 )
 def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_start_args, ssm_state_mode, decode):
-    from lightllm.common.attention_backend.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
+    from lightllm.common.attention.backend.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
     from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
         Qwen3NextTransformerLayerInfer,
     )

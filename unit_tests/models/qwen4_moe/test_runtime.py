@@ -165,7 +165,7 @@ def test_mtp_draft_cached_graph_matches_fresh_prefill(runtime):
         calib_data = json.load(calibration)
     scales = calib_data["scales"]
     q_calib_scales = calib_data.get("q_calibration", {}).get("scales")
-    from lightllm.common.attention_state.full_att import FullAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState
 
     for layer_idx, (model, layer_scales) in enumerate(zip(runtime, scales)):
         (qsa_layer,) = tuple(layer for layer in model.layers_infer if not layer.is_linear_attention_layer)

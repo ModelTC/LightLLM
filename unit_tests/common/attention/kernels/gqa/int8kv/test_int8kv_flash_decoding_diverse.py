@@ -17,10 +17,10 @@ def test_token_decode_attention_flash_decoding_diverse_matches_normal_decode(sha
     diverse：int8kv_flash_decoding_diverse；对照：int8kv/normal token_decode_attention_flash_decoding。
     """
 
-    from lightllm.common.attention_backend.kernels.gqa.int8kv.int8kv_flash_decoding_diverse import (
+    from lightllm.common.attention.backend.kernels.gqa.int8kv.int8kv_flash_decoding_diverse import (
         token_decode_attention_flash_decoding as diverse_attention,
     )
-    from lightllm.common.attention_backend.kernels.gqa.int8kv.int8kv_flash_decoding import (
+    from lightllm.common.attention.backend.kernels.gqa.int8kv.int8kv_flash_decoding import (
         token_decode_attention_flash_decoding as normal_decode,
     )
 

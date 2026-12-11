@@ -3,28 +3,28 @@
 import pytest
 import torch
 
-from lightllm.common.attention_backend.manager import AttentionBackendManager
+from lightllm.common.attention.backend.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 
 from unit_tests.common.attention.backends.step_fixture import (
     configure_infer_state,
     make_infer_state,
 )
-from lightllm.common.attention_backend.backends.gqa import gqa_att_inputs
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttInputs
-from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv import FP8KVScales
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_intxkv.triton_prefill import TritonQuantGQAPrefillBackend
+from lightllm.common.attention.backend.backends.gqa import gqa_att_inputs
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttInputs
+from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv import FP8KVScales
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_intxkv.triton_prefill import TritonQuantGQAPrefillBackend
 from unit_tests.common.attention.backends.attention_runner import (
     init_backend,
     shared_workspace,
@@ -180,7 +180,7 @@ def queries(prefill, seed=3):
 
 def group_cache(bits):
     """Return (k, v, kv_scales, dequantized k, dequantized v) written through the real cache state."""
-    from lightllm.common.attention_state.full_att.gqa.group_quantized_state import (
+    from lightllm.common.attention.state.full_att.gqa.group_quantized_state import (
         GroupQuantizedAttentionConfig,
         GroupQuantizedFullAttentionState,
     )

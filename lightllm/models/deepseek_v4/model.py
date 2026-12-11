@@ -35,8 +35,8 @@ from lightllm.distributed.communication_op import dist_group_manager
 if TYPE_CHECKING:
     from easydict import EasyDict
     from lightllm.server.core.objs.start_args_type import StartArgs
-    from lightllm.common.attention_state.full_att.base_state import FullAttentionState
-    from lightllm.common.attention_state.bounded_att.base_state import BoundedAttentionState
+    from lightllm.common.attention.state.full_att.base_state import FullAttentionState
+    from lightllm.common.attention.state.bounded_att.base_state import BoundedAttentionState
 
 logger = init_logger(__name__)
 
@@ -100,7 +100,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         tp_world_size: int = 1,
     ) -> list[FullAttentionState]:
         """分别创建 C4/C128 定义；逻辑索引保留原始 token 域，不提前分配存储。"""
-        from lightllm.common.attention_state.full_att.compressed_att.create_compressed_att_state import (
+        from lightllm.common.attention.state.full_att.compressed_att.create_compressed_att_state import (
             create_compressed_att_state,
         )
         from .config import create_attention_config
@@ -137,7 +137,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         device: str = "meta",
     ) -> list[BoundedAttentionState]:
         """创建本模型的 SWA/compressor 请求运行态，大小页容量由管理器后续确定。"""
-        from lightllm.common.attention_state.bounded_att import (
+        from lightllm.common.attention.state.bounded_att import (
             WindowCompressorStateConfig,
             create_window_compressor_state,
             create_sliding_window_state,

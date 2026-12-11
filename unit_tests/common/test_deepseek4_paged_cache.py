@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from lightllm.common.attention_backend.manager import AttentionBackendManager
+from lightllm.common.attention.backend.manager import AttentionBackendManager
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 
 from unit_tests.common.dsv4_test_utils import (
@@ -1072,11 +1072,11 @@ def test_swa_index_cuda_graph_reads_updated_private_pages(cache):
     indirect=["cache"],
 )
 def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, dspark):
-    from lightllm.common.attention_backend.backends.cx_swa import (
+    from lightllm.common.attention.backend.backends.cx_swa import (
         CxSWAAttConfig,
         CxSWAAttInputs,
     )
-    from lightllm.common.attention_backend.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
+    from lightllm.common.attention.backend.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
     from lightllm.common.basemodel.infer_struct import GraphMode
     from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import (
         build_swa_indices,

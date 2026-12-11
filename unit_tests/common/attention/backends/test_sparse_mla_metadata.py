@@ -7,10 +7,10 @@ import pytest
 import torch
 
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
-from lightllm.common.attention_backend.backends.sparse_mla.nope import NopeSparseMLAAttConfig
-from lightllm.common.attention_backend.backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
-from lightllm.common.attention_backend.backends.cx_swa import CxSWAAttConfig
-from lightllm.common.attention_backend.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
+from lightllm.common.attention.backend.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+from lightllm.common.attention.backend.backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
+from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttConfig
+from lightllm.common.attention.backend.backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
 from lightllm.common.basemodel.infer_struct import GraphMode
 from unit_tests.common.attention.build_info import build_info
 

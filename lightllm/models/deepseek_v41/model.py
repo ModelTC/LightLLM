@@ -23,8 +23,8 @@ from .layer_weights.transformer_layer_weight import DeepseekV41TransformerLayerW
 
 if TYPE_CHECKING:
     from easydict import EasyDict
-    from lightllm.common.attention_state.bounded_att.base_state import BoundedAttentionState
-    from lightllm.common.attention_state.full_att.base_state import FullAttentionState
+    from lightllm.common.attention.state.bounded_att.base_state import BoundedAttentionState
+    from lightllm.common.attention.state.full_att.base_state import FullAttentionState
     from lightllm.server.core.objs.start_args_type import StartArgs
 
 
@@ -70,7 +70,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         tp_rank: int = 0,
         tp_world_size: int = 1,
     ) -> list[FullAttentionState]:
-        from lightllm.common.attention_state.full_att.compressed_att.create_compressed_att_state import (
+        from lightllm.common.attention.state.full_att.compressed_att.create_compressed_att_state import (
             create_compressed_att_state,
         )
 
@@ -91,7 +91,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         tp_world_size: int = 1,
         device: str = "meta",
     ) -> list[BoundedAttentionState]:
-        from lightllm.common.attention_state.bounded_att import (
+        from lightllm.common.attention.state.bounded_att import (
             create_sliding_window_state,
             create_window_compressor_state,
         )

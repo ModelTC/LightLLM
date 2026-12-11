@@ -4,7 +4,7 @@ import os
 import torch.multiprocessing as mp
 from typing import List
 from lightllm.utils.log_utils import init_logger
-from lightllm.common.attention_backend.kernels.gqa.int8kv.int8kv_flash_decoding_diverse_stage2 import (
+from lightllm.common.attention.backend.kernels.gqa.int8kv.int8kv_flash_decoding_diverse_stage2 import (
     flash_decode_stage1,
     GQADiverseDecodeStage1KernelConfig,
 )

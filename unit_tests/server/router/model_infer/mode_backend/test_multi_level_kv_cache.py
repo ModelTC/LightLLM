@@ -590,11 +590,11 @@ def test_async_load_notifies_every_rank_before_deref(monkeypatch, master):
 
 
 def test_fa3_cpu_cache_sync_defaults_off():
-    from lightllm.common.attention_backend.backend import AttentionBackend
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
-    from lightllm.common.attention_backend.backends.mla.fa3_decode import FA3MLADecodeBackend
-    from lightllm.common.attention_backend.backends.mla.fa3_prefill import FA3MLAPrefillBackend
+    from lightllm.common.attention.backend.backend import AttentionBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
+    from lightllm.common.attention.backend.backends.mla.fa3_decode import FA3MLADecodeBackend
+    from lightllm.common.attention.backend.backends.mla.fa3_prefill import FA3MLAPrefillBackend
 
     assert AttentionBackend.requires_cpu_cache_sync.fget(None) is False
     assert not any(

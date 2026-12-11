@@ -3,9 +3,9 @@
 import pytest
 import torch
 
-from lightllm.common.attention_backend import runtime_check
-from lightllm.common.attention_backend.backend import AttentionBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig
+from lightllm.common.attention.backend import runtime_check
+from lightllm.common.attention.backend.backend import AttentionBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
 from unit_tests.common.attention.build_info import build_info
 
 

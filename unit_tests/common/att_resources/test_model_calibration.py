@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.full_att.qsa import FP8PerHeadQSAAttentionConfig, FP8PerHeadQSAFullAttentionState
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.full_att.qsa import FP8PerHeadQSAAttentionConfig, FP8PerHeadQSAFullAttentionState
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.qwen3_5_mtp.model import Qwen3_5MTPModel
 from lightllm.models.qwen3next.model import Qwen3NextTpPartModel
@@ -137,7 +137,7 @@ def test_calibration_reads_once_and_handles_shared_layers_numeric_roles_and_tp(
     tp_world_size: int,
 ):
     from builtins import open as original_open
-    from lightllm.common.attention_state.full_att import GQAAttentionConfig, create_gqa_state
+    from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
 
     # 第 0 行属于普通精度的共享层；其余行分别属于 main、draft2、draft10 的 FP8 State。
     scales = torch.arange(1, 17, dtype=torch.float32).reshape(4, 4)
@@ -279,7 +279,7 @@ def test_cpu_layout_does_not_require_calibration_file(
 
 @pytest.mark.parametrize("encoding", ["fp8kv_spt", "fp8kv_sph"])
 def test_deferred_calibration_keeps_unit_scale_policy(encoding: str):
-    from lightllm.common.attention_state.full_att import GQAAttentionConfig, create_gqa_state
+    from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
 
     state = create_gqa_state(
         config=GQAAttentionConfig(

@@ -7,25 +7,25 @@ import weakref
 import pytest
 import torch
 
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant import flashinfer_decode as gqa_flashinfer_decode
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant import flashinfer_prefill as gqa_flashinfer_prefill
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
-from lightllm.common.attention_backend.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
-from lightllm.common.attention_backend.backends.mla import (
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant import flashinfer_decode as gqa_flashinfer_decode
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant import flashinfer_prefill as gqa_flashinfer_prefill
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
+from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
+from lightllm.common.attention.backend.backends.mla import (
     MLADecodeAttConfig,
     MLAPrefillAttConfig,
 )
-from lightllm.common.attention_backend.backends.mla.fa3_decode import FA3MLADecodeBackend
-from lightllm.common.attention_backend.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
-from lightllm.common.attention_backend.backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
-from lightllm.common.attention_backend import manager as attention_backend_manager
-from lightllm.common.attention_backend.manager import AttentionBackendManager
+from lightllm.common.attention.backend.backends.mla.fa3_decode import FA3MLADecodeBackend
+from lightllm.common.attention.backend.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
+from lightllm.common.attention.backend.backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
+from lightllm.common.attention.backend import manager as attention_backend_manager
+from lightllm.common.attention.backend.manager import AttentionBackendManager
 from unit_tests.common.attention.backends.attention_runner import init_backend
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 

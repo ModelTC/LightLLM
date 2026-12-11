@@ -2,7 +2,7 @@ import torch
 import triton
 import collections
 from lightllm.common.types import GraphMode
-from lightllm.common.attention_state.manager import AttentionStateManager
+from lightllm.common.attention.state.manager import AttentionStateManager
 from lightllm.common.req_manager import ReqManager
 from lightllm.distributed import CustomProcessGroup
 from typing import TYPE_CHECKING, Tuple, Any, Optional, List
@@ -14,7 +14,7 @@ from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.dist_utils import get_global_dp_rank, get_dp_world_size
 
 if TYPE_CHECKING:
-    from lightllm.common.attention_backend.manager import AttentionBackendManager
+    from lightllm.common.attention.backend.manager import AttentionBackendManager
 
 
 class InferStateInfo:

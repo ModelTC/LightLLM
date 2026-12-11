@@ -5,7 +5,7 @@ import numpy as np
 import torch.nn.functional as F
 import flashinfer
 from lightllm.utils.log_utils import init_logger
-from lightllm.common.attention_backend.kernels.gqa.bf16.prefill.context_flashattention_nopad import (
+from lightllm.common.attention.backend.kernels.gqa.bf16.prefill.context_flashattention_nopad import (
     context_attention_fwd,
     context_attention_fwd_no_prompt_cache,
 )

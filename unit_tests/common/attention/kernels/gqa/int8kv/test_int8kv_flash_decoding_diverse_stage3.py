@@ -1,6 +1,6 @@
 import pytest
 import torch
-from lightllm.common.attention_backend.kernels.gqa.int8kv.int8kv_flash_decoding_diverse_stage3 import (
+from lightllm.common.attention.backend.kernels.gqa.int8kv.int8kv_flash_decoding_diverse_stage3 import (
     flash_diverse_decode_stage3,
 )
 
@@ -26,7 +26,7 @@ def test_flash_diverse_decode_stage3(batch, head_num, seq_len, shared_seq_len, b
 
     true_out = torch.zeros_like(out)
 
-    from lightllm.common.attention_backend.kernels.gqa.bf16.decode.flash_decoding_stage2 import (
+    from lightllm.common.attention.backend.kernels.gqa.bf16.decode.flash_decoding_stage2 import (
         flash_decode_stage2,
     )
 

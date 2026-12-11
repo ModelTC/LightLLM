@@ -55,8 +55,8 @@ def runtime_start_args(monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture
 def kv_allocator_environment(monkeypatch: pytest.MonkeyPatch):
     """Provide a service identity and reclaim the allocator's real shared counters."""
-    from lightllm.common.attention_state import AttentionStateManager
-    from lightllm.common.attention_state.allocators import full_att_kv_allocator
+    from lightllm.common.attention.state import AttentionStateManager
+    from lightllm.common.attention.state.allocators import full_att_kv_allocator
     from lightllm.utils.envs_utils import get_unique_server_name
 
     monkeypatch.setenv("LIGHTLLM_CURRENT_RANK_IN_NODE", "0")

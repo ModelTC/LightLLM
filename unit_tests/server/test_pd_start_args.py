@@ -247,7 +247,7 @@ def test_disabled_cpu_cache_keeps_page_size_unset(startup_args):
 
 def test_default_attention_factory_uses_gqa():
     import torch
-    from lightllm.common.attention_state.full_att import GQAAttentionConfig, GQAFullAttentionState, create_gqa_state
+    from lightllm.common.attention.state.full_att import GQAAttentionConfig, GQAFullAttentionState, create_gqa_state
 
     state = create_gqa_state(
         config=GQAAttentionConfig(

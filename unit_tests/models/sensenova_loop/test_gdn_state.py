@@ -3,9 +3,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_backend.backends.gdn import NativeGDNAttConfig
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
+from lightllm.common.attention.backend.backends.gdn import NativeGDNAttConfig
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig, GDNState
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
     Qwen3NextTransformerLayerInfer,
@@ -106,20 +106,20 @@ def test_gdn_decode_keeps_logical_layer_state(
             return out, None
 
         monkeypatch.setattr(
-            "lightllm.common.attention_backend.kernels.gdn.gdn_decode_pack.conv_pack_gdn_decode_inputs",
+            "lightllm.common.attention.backend.kernels.gdn.gdn_decode_pack.conv_pack_gdn_decode_inputs",
             conv_pack,
         )
         monkeypatch.setattr(
-            "lightllm.common.attention_backend.kernels.gdn.causal_conv1d_mtp.causal_conv1d_update",
+            "lightllm.common.attention.backend.kernels.gdn.causal_conv1d_mtp.causal_conv1d_update",
             conv_mtp,
         )
         monkeypatch.setattr(
-            "lightllm.common.attention_backend.kernels.gdn.third_party_fla.ops.fused_recurrent."
+            "lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.fused_recurrent."
             "fused_recurrent_gated_delta_rule",
             recurrent,
         )
         monkeypatch.setattr(
-            "lightllm.common.attention_backend.kernels.gdn.mtp_fused_recurrent.mtp_fused_recurrent_gated_delta_rule",
+            "lightllm.common.attention.backend.kernels.gdn.mtp_fused_recurrent.mtp_fused_recurrent_gated_delta_rule",
             recurrent,
         )
 

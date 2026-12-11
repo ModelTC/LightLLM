@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.full_att import GQAAttentionConfig, create_gqa_state
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
 
 
 @pytest.mark.parametrize("kv_type", ["None", "int4kv", "int8kv", "fp8kv_spt", "fp8kv_sph"])

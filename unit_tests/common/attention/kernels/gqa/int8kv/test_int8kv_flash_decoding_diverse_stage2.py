@@ -1,6 +1,6 @@
 import pytest
 import torch
-from lightllm.common.attention_backend.kernels.gqa.int8kv.int8kv_flash_decoding_diverse_stage2 import (
+from lightllm.common.attention.backend.kernels.gqa.int8kv.int8kv_flash_decoding_diverse_stage2 import (
     flash_decode_stage2,
 )
 
@@ -104,7 +104,7 @@ def test_flash_decode_stage2_execution(shared_seq_len):
     b_seq_len = setup_tensors["b_seq_len"] - setup_tensors["b_shared_seq_len"]
     req_to_tokens = setup_tensors["Req_to_tokens"][:, setup_tensors["b_shared_seq_len"][0].item() :]
 
-    from lightllm.common.attention_backend.kernels.gqa.bf16.decode.gqa_flash_decoding_stage1 import (
+    from lightllm.common.attention.backend.kernels.gqa.bf16.decode.gqa_flash_decoding_stage1 import (
         flash_decode_stage1 as gqa_flash_decode_stage1,
     )
 

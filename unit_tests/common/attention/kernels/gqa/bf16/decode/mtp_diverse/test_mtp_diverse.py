@@ -142,7 +142,7 @@ def mtp_diverse_attention(
     """
     MTP Diverse Attention 调用入口
     """
-    from lightllm.common.attention_backend.kernels.gqa.bf16.decode.mtp_diverse import (
+    from lightllm.common.attention.backend.kernels.gqa.bf16.decode.mtp_diverse import (
         token_decode_attention_mtp_diverse_single_token,
     )
 

@@ -9,7 +9,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.full_att import (
     GQAAttentionConfig,
     MLAConfig,
     FullAttentionState,
@@ -23,13 +23,13 @@ from lightllm.common.attention_state.full_att import (
     create_mla_state,
     create_packed_mla_state,
 )
-from lightllm.common.attention_state.bounded_att import (
+from lightllm.common.attention.state.bounded_att import (
     BoundedAttentionState,
     ConvSSMStateConfig,
     create_gdn_state,
     create_kda_state,
 )
-from lightllm.common.attention_state.bounded_att import WindowCompressorStateConfig, create_window_compressor_state
+from lightllm.common.attention.state.bounded_att import WindowCompressorStateConfig, create_window_compressor_state
 
 
 @pytest.mark.parametrize(

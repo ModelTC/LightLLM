@@ -124,8 +124,8 @@ def test_fa3_runtime_matches_cached_config_by_actual_length(monkeypatch):
 @pytest.mark.usefixtures("runtime_start_args")
 @pytest.mark.parametrize("page_size, actual_kv_len", [(1, 8192), (16, 8191), (256, 8192)])
 def test_fa3_decode_preserves_actual_length_before_graph_capture(monkeypatch, page_size, actual_kv_len):
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
     from lightllm.common.basemodel.triton_kernel import fa3_utils
     from lightllm.utils import sgl_utils
 

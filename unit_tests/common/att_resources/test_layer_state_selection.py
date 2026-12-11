@@ -6,15 +6,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.full_att import GQAAttentionConfig, FullAttentionState, GQAFullAttentionState
-from lightllm.common.attention_state.bounded_att import KDAState, GDNState
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.full_att import GQAAttentionConfig, FullAttentionState, GQAFullAttentionState
+from lightllm.common.attention.state.bounded_att import KDAState, GDNState
 from unit_tests.common.att_resources.test_bounded_state import make_state
 from unit_tests.common.att_resources.test_window_compressor_state import make_window
 from unit_tests.common.att_resources.test_capacity import definition
 from unit_tests.common.att_resources.model_helpers import replace_logical_layer_groups
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
-from lightllm.common.attention_backend.manager import AttentionBackendManager
+from lightllm.common.attention.backend.manager import AttentionBackendManager
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.common.basemodel.layer_infer.transformer_layer_infer import TransformerLayerInfer
 

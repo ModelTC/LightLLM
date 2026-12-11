@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowConfig, create_sliding_window_state
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.bounded_att import FP8E8M0SlidingWindowConfig, create_sliding_window_state
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.workspace import DeepseekV4C4PrefillWorkspace, DeepseekV4Workspace

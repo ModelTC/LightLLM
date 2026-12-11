@@ -7,7 +7,7 @@ import torch
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from lightllm.common.attention_state.manager import AttentionStateManager
+    from lightllm.common.attention.state.manager import AttentionStateManager
     from typing import Literal
 
 

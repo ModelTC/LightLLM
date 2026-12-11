@@ -344,8 +344,8 @@ def main():
         draft_models = init_mtp_draft_models(args, kvargs, model)
         from lightllm.utils.envs_utils import set_model_init_status
         from lightllm.utils.torch_memory_saver_utils import MemoryTag
-        from lightllm.common.attention_backend.manager import AttentionBackendManager
-        from lightllm.common.attention_state import AttentionStateManager
+        from lightllm.common.attention.backend.manager import AttentionBackendManager
+        from lightllm.common.attention.state import AttentionStateManager
         from lightllm.common.req_manager import ReqManager
 
         models = (model, *draft_models)

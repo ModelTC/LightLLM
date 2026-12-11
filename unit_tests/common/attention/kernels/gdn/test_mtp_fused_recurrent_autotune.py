@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from lightllm.common.attention_backend.kernels.gdn import (
+from lightllm.common.attention.backend.kernels.gdn import (
     mtp_fused_recurrent as kernel_module,
 )
 from lightllm.common.triton_utils import autotuner as autotuner_module

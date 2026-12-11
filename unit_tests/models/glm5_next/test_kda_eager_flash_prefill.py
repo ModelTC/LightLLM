@@ -92,9 +92,9 @@ def _layer():
 
 
 def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False):
-    from lightllm.common.attention_state import AttentionStateManager
-    from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig
-    from lightllm.common.attention_state.bounded_att.kda.create_kda_state import (
+    from lightllm.common.attention.state import AttentionStateManager
+    from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig
+    from lightllm.common.attention.state.bounded_att.kda.create_kda_state import (
         create_kda_state,
     )
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -125,8 +125,8 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
     # The attention state the layer's group prepares for this step.
     att_metadata = backend.create_att_metadata(infer)
     infer.att_metadata = {backend.att_config: att_metadata}
-    from lightllm.common.attention_backend.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
-    from lightllm.common.attention_backend.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
+    from lightllm.common.attention.backend.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+    from lightllm.common.attention.backend.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
 
     assert isinstance(backend, (FlashKDAPrefillBackend, ReplayFlashKDAPrefillBackend)) == (requested == "flashkda")
     if graph:

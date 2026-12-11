@@ -77,7 +77,7 @@ def kda_att_config(
     dtype=torch.bfloat16,
 ):
     """The config for the linear attention branch of a GLM-5 layer."""
-    from lightllm.common.attention_backend.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
+    from lightllm.common.attention.backend.backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
 
     config_cls = ReplayKDAAttConfig if replay else NativeKDAAttConfig
     return config_cls(
@@ -103,15 +103,15 @@ class KDAAttention:
         max_decode_rows_per_request: int = 1,
         dynamic_verify: bool = False,
     ):
-        from lightllm.common.attention_backend.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
-        from lightllm.common.attention_backend.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
-        from lightllm.common.attention_backend.backends.kda.native.triton_prefill import KDAPrefillBackend
-        from lightllm.common.attention_backend.backends.kda.native.triton_decode import TritonKDADecodeBackend
-        from lightllm.common.attention_backend.backends.kda.replay.triton_decode import ReplayKDADecodeBackend
-        from lightllm.common.attention_backend.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
+        from lightllm.common.attention.backend.backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
+        from lightllm.common.attention.backend.backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
+        from lightllm.common.attention.backend.backends.kda.native.triton_prefill import KDAPrefillBackend
+        from lightllm.common.attention.backend.backends.kda.native.triton_decode import TritonKDADecodeBackend
+        from lightllm.common.attention.backend.backends.kda.replay.triton_decode import ReplayKDADecodeBackend
+        from lightllm.common.attention.backend.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
 
         self.att_config = att_config
-        from lightllm.common.attention_backend.backends.kda import ReplayKDAAttConfig
+        from lightllm.common.attention.backend.backends.kda import ReplayKDAAttConfig
 
         replay = isinstance(att_config, ReplayKDAAttConfig)
         triton_cls = ReplayKDAPrefillBackend if replay else KDAPrefillBackend
@@ -171,7 +171,7 @@ class KDAStep:
 
     def run(self, params, alloc_func=torch.empty):
         """params is kda_params(...); returns [rows, num_heads, head_dim]."""
-        from lightllm.common.attention_backend.backends.kda import KDAAttInputs, ReplayKDAAttConfig
+        from lightllm.common.attention.backend.backends.kda import KDAAttInputs, ReplayKDAAttConfig
 
         config = self.attention.att_config
         inputs = KDAAttInputs(

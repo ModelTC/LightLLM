@@ -178,7 +178,7 @@ def accepted_ssm(state, replay, reqs):
     if not replay:
         width = ssm.shape[0] // CAPACITY
         return ssm[req_t.long() * width + state.mtp_state_index[req_t.long()].long()]
-    from lightllm.common.attention_backend.kernels.gdn.replayssm.replayssm_fold import fold_prefix
+    from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_fold import fold_prefix
 
     saved, folded = state.ssm_state, state.ssm_state.clone()
     state.ssm_state = folded

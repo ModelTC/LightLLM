@@ -16,9 +16,9 @@ from dataclasses import replace
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig, GDNState
+from lightllm.common.attention.state.full_att import (
     GQAAttentionConfig,
     MLAConfig,
     GQAFullAttentionState,
@@ -28,8 +28,8 @@ from lightllm.common.attention_state.full_att import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from easydict import EasyDict
-    from lightllm.common.attention_state.bounded_att.base_state import BoundedAttentionState
-    from lightllm.common.attention_state.full_att.base_state import FullAttentionState
+    from lightllm.common.attention.state.bounded_att.base_state import BoundedAttentionState
+    from lightllm.common.attention.state.full_att.base_state import FullAttentionState
 
 
 def cpu_layout(state: FullAttentionState | BoundedAttentionState):

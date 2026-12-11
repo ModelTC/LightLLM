@@ -1,12 +1,12 @@
 import pytest
 import torch
 
-from lightllm.common.attention_state.bounded_att import KDAState
+from lightllm.common.attention.state.bounded_att import KDAState
 from unit_tests.common.test_linear_state import make_state
-from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNState
-from lightllm.common.attention_backend.kernels.gdn.replayssm.replayssm_cursor import advance_cursor
-from lightllm.common.attention_state.bounded_att.gdn.replay_gdn_state import ReplayGDNState
-from lightllm.common.attention_state.bounded_att.kda.replay_kda_state import ReplayKDAState
+from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig, GDNState
+from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_cursor import advance_cursor
+from lightllm.common.attention.state.bounded_att.gdn.replay_gdn_state import ReplayGDNState
+from lightllm.common.attention.state.bounded_att.kda.replay_kda_state import ReplayKDAState
 from lightllm.models.glm5_next.config import Glm5NextResourceConfig
 from lightllm.server.core.objs.start_args_type import StartArgs
 
@@ -118,7 +118,7 @@ class _CaptureKernel:
 def test_mtp0_precompute_reaches_replay_kernel(monkeypatch, linear_config, module_name, cls, bv, precompute):
     import importlib
 
-    decode = importlib.import_module(f"lightllm.common.attention_backend.kernels.{module_name}")
+    decode = importlib.import_module(f"lightllm.common.attention.backend.kernels.{module_name}")
     captured = _CaptureKernel()
     monkeypatch.setattr(decode, "_decode_replay", captured)
     owner = cls(

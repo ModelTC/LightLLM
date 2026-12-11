@@ -4,19 +4,19 @@ import json
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.bounded_att.ple import PLEState, PLEStateConfig
-from lightllm.common.attention_state.bounded_att.window_compressor import (
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.bounded_att.ple import PLEState, PLEStateConfig
+from lightllm.common.attention.state.bounded_att.window_compressor import (
     WindowCompressorStateConfig,
     create_window_compressor_state,
 )
-from lightllm.common.attention_state.full_att.qsa import (
+from lightllm.common.attention.state.full_att.qsa import (
     FP8PerHeadQSAAttentionConfig,
     FP8PerHeadQSAFullAttentionState,
     FP8PerTensorQSAFullAttentionState,
     QSAFullAttentionState,
 )
-from lightllm.common.attention_state.types import StateTransferLayout
+from lightllm.common.attention.state.types import StateTransferLayout
 from lightllm.models.qwen4_moe.infer_struct import PackedBatchMetadata
 from lightllm.models.qwen4_moe.model import Qwen4MoeTpPartModel
 from lightllm.models.qwen4_moe.triton_kernel.ple import add_ple_convolution_, update_ple_history

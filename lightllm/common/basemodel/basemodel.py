@@ -14,7 +14,7 @@ from tqdm import tqdm
 from lightllm.common.basemodel.layer_weights.hf_load_utils import load_hf_weights
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.req_manager import ReqManager
-from lightllm.common.attention_state import AttentionStateManager
+from lightllm.common.attention.state import AttentionStateManager
 from lightllm.common.basemodel.triton_kernel.copy_kv_index_to_req import (
     select_kv_index_from_req,
     select_kv_index_from_req_prefill,
@@ -43,13 +43,13 @@ from lightllm.utils.torch_memory_saver_utils import (
     TorchMemorySaverWrapper,
     MemoryTag,
 )
-from lightllm.common.attention_backend.manager import AttentionBackendManager
+from lightllm.common.attention.backend.manager import AttentionBackendManager
 
 if TYPE_CHECKING:
     from easydict import EasyDict
     from lightllm.server.core.objs.start_args_type import StartArgs
-    from lightllm.common.attention_state.full_att import FullAttentionState
-    from lightllm.common.attention_state.bounded_att import BoundedAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState
+    from lightllm.common.attention.state.bounded_att import BoundedAttentionState
 
 logger = init_logger(__name__)
 
@@ -127,7 +127,7 @@ class TpPartBaseModel:
     @property
     def att_state_role(self) -> str:
         """当前模型的资源前缀；每个 draft 独立拥有 State。"""
-        from lightllm.common.attention_state.utils import MAX_DRAFT_MODELS
+        from lightllm.common.attention.state.utils import MAX_DRAFT_MODELS
 
         if not self.is_mtp_draft_model:
             return "main"

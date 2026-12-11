@@ -1,8 +1,8 @@
 import torch
 
-from lightllm.common.attention_backend.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
-from lightllm.common.attention_backend.manager import LayerAttentionConfig
-from lightllm.common.attention_state.full_att import FullAttentionState
+from lightllm.common.attention.backend.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
+from lightllm.common.attention.state.full_att import FullAttentionState
 from lightllm.models.qwen3_dflash.layer_infer.transformer_layer_infer import Qwen3DFlashTransformerLayerInfer
 from lightllm.models.qwen3_dflash2.triton_kernel import grouped_dynamic_conv
 

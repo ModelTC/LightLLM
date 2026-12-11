@@ -17,10 +17,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_backend.backends.gqa.gqa_noquant import GQAAttConfig
-from lightllm.common.attention_backend.backends.mla import MLADecodeAttConfig
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
+from lightllm.common.attention.backend.backends.mla import MLADecodeAttConfig
 from unit_tests.common.attention.backends.attention_runner import init_backend
-from lightllm.common.attention_backend.manager import AttentionBackendManager
+from lightllm.common.attention.backend.manager import AttentionBackendManager
 from unit_tests.common.attention.backends.step_fixture import make_infer_state
 
 pytestmark = [
@@ -123,21 +123,21 @@ MLA_DECODE = dict(
 
 def flashinfer_gqa():
     pytest.importorskip("flashinfer")
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
 
     return ready(FlashInferGQADecodeBackend, gqa_config(), page_size=1)
 
 
 def flashinfer_mla():
     pytest.importorskip("flashinfer")
-    from lightllm.common.attention_backend.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
+    from lightllm.common.attention.backend.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
 
     return ready(FlashInferMLADecodeBackend, MLADecodeAttConfig(**MLA_DECODE), page_size=1)
 
 
 def fa3_gqa(page_size):
     def factory():
-        from lightllm.common.attention_backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+        from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
 
         return ready(FA3GQADecodeBackend, gqa_config(), page_size=page_size)
 
@@ -145,38 +145,38 @@ def fa3_gqa(page_size):
 
 
 def triton_gqa():
-    from lightllm.common.attention_backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
 
     return ready(TritonGQADecodeBackend, gqa_config())
 
 
 def triton_quant_gqa_diverse():
-    from lightllm.common.attention_backend.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
 
     config = gqa_config(kv_quant="int8_group", kv_quant_group_size=8)
     return ready(TritonQuantGQADecodeBackend, config, diverse_decode=True)
 
 
 def triton_mla():
-    from lightllm.common.attention_backend.backends.mla.triton_decode import TritonMLADecodeBackend
+    from lightllm.common.attention.backend.backends.mla.triton_decode import TritonMLADecodeBackend
 
     return ready(TritonMLADecodeBackend, MLADecodeAttConfig(**MLA_DECODE))
 
 
 def fa3_sparse_mla():
-    from lightllm.common.attention_backend.backends.sparse_mla.rope import RopeSparseMLAAttConfig
-    from lightllm.common.attention_backend.backends.sparse_mla.rope.fa3_decode import RopeFA3SparseMLADecodeBackend
+    from lightllm.common.attention.backend.backends.sparse_mla.rope import RopeSparseMLAAttConfig
+    from lightllm.common.attention.backend.backends.sparse_mla.rope.fa3_decode import RopeFA3SparseMLADecodeBackend
 
     return ready(RopeFA3SparseMLADecodeBackend, RopeSparseMLAAttConfig(**MLA_DECODE, topk=64))
 
 
 def recurrent(replay):
     def factory():
-        from lightllm.common.attention_backend.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
-        from lightllm.common.attention_backend.backends.gdn.native.triton_decode import (
+        from lightllm.common.attention.backend.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
+        from lightllm.common.attention.backend.backends.gdn.native.triton_decode import (
             TritonGDNDecodeBackend,
         )
-        from lightllm.common.attention_backend.backends.gdn.replay.triton_decode import (
+        from lightllm.common.attention.backend.backends.gdn.replay.triton_decode import (
             ReplayGDNDecodeBackend,
         )
 

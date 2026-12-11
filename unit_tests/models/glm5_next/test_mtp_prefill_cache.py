@@ -4,13 +4,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.bounded_att import WindowCompressorState, WindowCompressorStateConfig
-from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_state import (
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.bounded_att import WindowCompressorState, WindowCompressorStateConfig
+from lightllm.common.attention.state.full_att.packed_mla.fp8_e8m0_packed_mla_state import (
     FP8E8M0PackedMLAConfig,
     FP8E8M0PackedMLAState,
 )
-from lightllm.common.attention_state.full_att.packed_mla.packed_mla_state import (
+from lightllm.common.attention.state.full_att.packed_mla.packed_mla_state import (
     PackedMLAAttentionConfig,
     PackedMLAFullAttentionState,
     PackedMLALogicalConfig,

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_backend.backends.sparse_mla.rope.dsv32_indexer import (
+from lightllm.common.attention.backend.backends.sparse_mla.rope.dsv32_indexer import (
     build_dsv32_indexer_tensors,
     dsv32_ragged_reused_bytes,
 )

@@ -8,11 +8,11 @@ import torch
 import torch.nn.functional as F
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention_backend.backends.sparse_mla.nope.fa3_decode import (
+from lightllm.common.attention.backend.backends.sparse_mla.nope.fa3_decode import (
     NopeFA3SparseMLADecodeBackend,
     NopeFA3SparseMLADecodeMetadata,
 )
-from lightllm.common.attention_backend.backends.sparse_mla.nope.flashmla_prefill import (
+from lightllm.common.attention.backend.backends.sparse_mla.nope.flashmla_prefill import (
     NopeFlashMLASparsePrefillBackend,
     NopeFlashMLASparsePrefillMetadata,
 )
@@ -536,8 +536,8 @@ def test_native_drafts_share_weights_and_prepare_their_own_state(config):
 
     for model in (main, *drafts):
         model.torch_memory_saver = SimpleNamespace(region=lambda **_: nullcontext())
-    from lightllm.common.attention_backend.manager import AttentionBackendManager
-    from lightllm.common.attention_state import AttentionStateManager
+    from lightllm.common.attention.backend.manager import AttentionBackendManager
+    from lightllm.common.attention.state import AttentionStateManager
 
     att_state_manager = AttentionStateManager(request_capacity=main.max_req_num + 1)
     attention_backend_manager = AttentionBackendManager()
