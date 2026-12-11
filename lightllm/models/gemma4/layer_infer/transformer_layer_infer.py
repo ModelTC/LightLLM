@@ -144,8 +144,6 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
             # K/V come from target layer's already-rotated, already-normed cache.
             rotary_emb_fwd(q, None, cos, sin, partial_rotary_factor=self.partial_rotary_factor_)
             q = q * math.sqrt(head_dim)
-            if infer_state.need_dp_prefill_balance:
-                q = infer_state._all_to_all_unbalance_get(data=q)
             return q, None
 
         # ---- non-shared: full K/V path ----
@@ -190,10 +188,6 @@ class Gemma4TransformerLayerInfer(LlamaTransformerLayerInfer):
             cache_kv.zero_()
             cache_kv[:, :used_cache_slots, :] = k_packed
             cache_kv[:, cache_slot_num : cache_slot_num + used_cache_slots, :] = v_packed
-
-        if infer_state.need_dp_prefill_balance:
-            q = infer_state._all_to_all_unbalance_get(data=q)
-            cache_kv = infer_state._all_to_all_unbalance_get(data=cache_kv)
 
         return q, cache_kv
 

@@ -101,11 +101,9 @@ class BloomTransformerLayerInfer(TransformerLayerInferTpl):
         input = self._tpsp_allgather(input, infer_state)
         q = layer_weight.q_proj.mm(input.view(-1, self.embed_dim_))
         cache_kv = layer_weight.kv_proj.mm(input).view(-1, (self.tp_k_head_num_ + self.tp_v_head_num_), self.head_dim_)
-        assert infer_state.need_dp_prefill_balance is False, "bloom does not support dp prefill balance"
         return q, cache_kv
 
     def _get_o(self, input, infer_state: InferStateInfo, layer_weight: BloomTransformerLayerWeight) -> torch.Tensor:
-        assert infer_state.need_dp_prefill_balance is False, "bloom does not support dp prefill balance"
         o_tensor = layer_weight.o_proj.mm(input.view(-1, self.tp_o_head_num_ * self.head_dim_))
         o_tensor = self._tpsp_reduce(o_tensor, infer_state)
         return o_tensor

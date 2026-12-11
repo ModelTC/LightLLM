@@ -83,7 +83,7 @@ class HiddenCollector(ABC):
         引用，随后在 :meth:`finish_output` 中消费和清理。
 
         Args:
-            final_hidden: 已完成 TP/SP all-gather 和 DP unbalance 的最终层 hidden。
+            final_hidden: 已完成 TP/SP all-gather 的最终层 hidden。
         """
         return
 
@@ -105,12 +105,12 @@ class HiddenCollector(ABC):
     def finish_output(self, infer_state) -> ModelMtpOutputCollector:
         """结束当前 microbatch 的收集并生成统一的 MTP 输出。
 
-        子类应在此完成必要的拼接、TP/SP all-gather、DP unbalance 和 contiguous
+        子类应在此完成必要的拼接、TP/SP all-gather 和 contiguous
         转换，将结果封装为 :class:`ModelMtpOutputCollector`，并在返回前清理当前
         实例的临时状态。不需要提供额外 MTP 输出的实现应返回一个空 collector。
 
         Args:
-            infer_state: 当前 forward 的推理状态，包含通信拓扑、DP balance 等信息。
+            infer_state: 当前 forward 的推理状态，包含通信拓扑等信息。
 
         Returns:
             本次 forward 的 MTP 辅助输出；未启用 MTP 时返回内容为空的 collector。
@@ -233,6 +233,4 @@ class LayerHiddenCollector(HiddenCollector):
         local_hidden = self._local_hidden()
         self.layer_hiddens.clear()
         hidden = self.model.pre_infer._tpsp_allgather(input=local_hidden, infer_state=infer_state)
-        if infer_state.need_dp_prefill_balance:
-            hidden = infer_state._all_to_all_unbalance_get(data=hidden)
         return ModelMtpOutputCollector(spec_hidden=hidden.contiguous())

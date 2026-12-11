@@ -39,7 +39,7 @@ def make_projection(layer, heads: int, inner: int, cols: int, dtype: torch.dtype
     else:
         layer.v_head_dim = cols
         layer._tpsp_reduce = lambda input, infer_state: input
-        state = SimpleNamespace(is_prefill=False, need_dp_prefill_balance=False)
+        state = SimpleNamespace(is_prefill=False)
         weight = SimpleNamespace(v_b_proj_=projection, o_weight_=SimpleNamespace(mm=lambda x: x))
 
         def run(x):

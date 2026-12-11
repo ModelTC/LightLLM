@@ -42,9 +42,6 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
         super()._verify_params()
         args = self.args
         compress_ratio = self.config["indexer_compress_ratio"]
-        assert (
-            not args.enable_dp_prefill_balance
-        ), "Qwen4-MoE does not support --enable_dp_prefill_balance because QSA and PLE use request order"
         assert self.data_type in (torch.float16, torch.bfloat16), "Qwen4-MoE requires FP16 or BF16 model dtype"
         assert args.llm_kv_type in (
             "None",

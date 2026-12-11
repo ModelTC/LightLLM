@@ -6,23 +6,23 @@ description: >-
   api_server process log under that tree (per-variant subdirectories recommended),
   write the consolidated summary to summary.txt in that same log directory, and keep artifacts
   separated from other test runs. Use when running DeepSeek-R1 MTP EP accuracy workflows
-  or when the user asks to run these four server configurations one-by-one with logged results.
+  or when the user asks to run these three server configurations one-by-one with logged results.
 ---
 
 # DeepSeek-R1 MTP + EP MoE 串行评测流程
 
-按固定顺序依次启动四种 `api_server` 配置；每次待服务就绪后执行 `lm_eval`。整轮评测须落在**同一日志目录**内归档日志与最终结论（见「日志目录」）；具体操作见「启动说明」。
+按固定顺序依次启动三种 `api_server` 配置；每次待服务就绪后执行 `lm_eval`。整轮评测须落在**同一日志目录**内归档日志与最终结论（见「日志目录」）；具体操作见「启动说明」。
 
 ## 日志目录（含 `summary.txt`）
 
-- 每次完整评测（四种变体串行）先选定或新建**一个日志目录**（例如带时间戳或任务名），与其它测试轮次分开，便于区分管理。
+- 每次完整评测（三种变体串行）先选定或新建**一个日志目录**（例如带时间戳或任务名），与其它测试轮次分开，便于区分管理。
 - **所有 `api_server` 进程的标准输出/错误**须写入该目录下文件（建议每种变体单独子目录，如 `variant_01_baseline/`、`variant_02_tpsp_mix/`；或同级命名 `server_01_baseline.log` 等，团队任选其一，保持可追溯）。
 - **`summary.txt` 固定放在该日志目录下**，汇总整轮测试：各变体启动参数摘要、`lm_eval` 关键结果、失败原因与最终对比；**不再**把「最终总结」散落在当前工作目录或其它路径。
 - `lm_eval` 终端输出也要有单独的日志文件（如 `eval_gsm8k.log`），**`summary.txt`** 仍承担**总览结论**角色。
 
 ## 启动说明
 
-本节包含：启动前检查 → 启动服务的命令模板（可变项说明）→ 四种完整 server 命令 → 评测命令。
+本节包含：启动前检查 → 启动服务的命令模板（可变项说明）→ 三种完整 server 命令 → 评测命令。
 
 ### 启动前检查
 
@@ -52,7 +52,7 @@ export MTP_DRAFT_DIR='〈MTP 草稿目录，对应 --mtp_draft_model_dir〉'
 
 首次试跑可用的**默认路径组合**见「执行约定」；与当前环境不符时再改为用户提供的目录。
 
-### 四种 server 启动命令（按顺序逐个测）
+### 三种 server 启动命令（按顺序逐个测）
 
 每条 **单独** 跑完「启动 → 等就绪 → 评测 → 写入日志目录下的日志 → 停服务」再进入下一条，不要并行多个 server。以下为**可直接执行**的后台启动形式（已含 `nohup` 与日志重定向）；若暂时不需落盘，可自行去掉 `nohup`、`>> … 2>&1 &` 并在前台调试。命令中 **`${MODEL_DIR}`、`${MTP_DRAFT_DIR}`** 须已由上文 `export` 赋值。
 
@@ -94,20 +94,6 @@ nohup python -m lightllm.server.api_server \
   >> "${LOG_DIR}/server_03_overlap.log" 2>&1 &
 ```
 
-#### 变体 4：overlap + `--enable_dp_prefill_balance`
-
-```bash
-LOADWORKER=18 NUM_MAX_DISPATCH_TOKENS_PER_RANK=256 \
-nohup python -m lightllm.server.api_server \
-  --enable_ep_moe --model_dir "${MODEL_DIR}" --tp 8 --dp 8 --port 8089 \
-  --max_total_token_num 60000 --graph_max_batch_size 16 --batch_max_tokens 6000 \
-  --max_req_total_len 56000 \
-  --mtp_mode eagle_with_att --mtp_draft_model_dir "${MTP_DRAFT_DIR}" --mtp_step 2 \
-  --enable_prefill_microbatch_overlap --enable_decode_microbatch_overlap \
-  --enable_dp_prefill_balance \
-  >> "${LOG_DIR}/server_04_overlap_dp_balance.log" 2>&1 &
-```
-
 ### 评测命令（每个变体各执行一次）
 
 服务就绪后执行（本地回环走代理时用 `no_proxy` / `NO_PROXY` 排除本机）。**`model_args` 中 `tokenizer` 必须与本次 server 的 `--model_dir`（即 **`${MODEL_DIR}`**）为同一字符串路径**。以下为带日志落盘的**完整命令**（`--model_args` 使用双引号以便展开 **`${MODEL_DIR}`**）：
@@ -145,5 +131,5 @@ export MTP_DRAFT_DIR=/mtc/models/DeepSeek-R1-NextN
 
 ## 输出文件
 
-- **`summary.txt`**：仅位于**本轮日志目录**，作为整次四变体测试的**最终总结**文档。
+- **`summary.txt`**：仅位于**本轮日志目录**，作为整次三变体测试的**最终总结**文档。
 - **服务与评测日志**：全部落在**同一日志目录**（建议按变体分子目录或分文件名），不得与未指定目录混写。

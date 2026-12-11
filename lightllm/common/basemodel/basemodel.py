@@ -703,10 +703,6 @@ class TpPartBaseModel:
     @final
     def _context_forward(self, infer_state: InferStateInfo):
         input_embs = self.pre_infer.context_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
-        if self.args.enable_dp_prefill_balance:
-            assert not self.args.enable_prefill_cudagraph, "not support now"
-            infer_state.prepare_prefill_dp_balance()
-            input_embs = infer_state._all_to_all_balance_get(data=input_embs)
 
         input_embs = self.pre_infer._tpsp_sp_split(input=input_embs, infer_state=infer_state)
         input_tensors = [input_embs]
@@ -752,8 +748,6 @@ class TpPartBaseModel:
         input_embs = output_tensors[0]
 
         last_input_embs = self.post_infer._tpsp_allgather(input=input_embs, infer_state=infer_state)
-        if infer_state.need_dp_prefill_balance:
-            last_input_embs = infer_state._all_to_all_unbalance_get(data=last_input_embs)
 
         post_output = self.post_infer.token_forward(last_input_embs, infer_state, self.pre_post_weight)
         hidden_collector = infer_state.hidden_collector
@@ -935,14 +929,6 @@ class TpPartBaseModel:
             infer_state.input_ids, infer_state1.input_ids, infer_state, infer_state1, self.pre_post_weight
         )
 
-        # 决定是否进行 dp balance 优化，可以提升dp > 1 时的 prefill 效率。
-        if get_env_start_args().enable_dp_prefill_balance:
-            assert not self.args.enable_prefill_cudagraph, "not support now"
-            infer_state.prepare_prefill_dp_balance()
-            infer_state1.prepare_prefill_dp_balance()
-            input_embs = infer_state._all_to_all_balance_get(data=input_embs)
-            input_embs1 = infer_state1._all_to_all_balance_get(data=input_embs1)
-
         input_embs = self.pre_infer._tpsp_sp_split(input=input_embs, infer_state=infer_state)
         input_embs1 = self.pre_infer._tpsp_sp_split(input=input_embs1, infer_state=infer_state1)
 
@@ -965,9 +951,6 @@ class TpPartBaseModel:
 
         last_input_embs = self.post_infer._tpsp_allgather(input=input_embs, infer_state=infer_state)
         last_input_embs1 = self.post_infer._tpsp_allgather(input=input_embs1, infer_state=infer_state1)
-        if infer_state.need_dp_prefill_balance:
-            last_input_embs = infer_state._all_to_all_unbalance_get(data=last_input_embs)
-            last_input_embs1 = infer_state1._all_to_all_unbalance_get(data=last_input_embs1)
 
         post_output, post_output1 = self.post_infer.overlap_tpsp_token_forward(
             last_input_embs, last_input_embs1, infer_state, infer_state1, self.pre_post_weight

@@ -218,8 +218,6 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
 
         input = input.view(-1, self.embed_dim_)
         input = self._tpsp_allgather(input=input, infer_state=infer_state)
-        if infer_state.need_dp_prefill_balance:
-            input = infer_state._all_to_all_unbalance_get(data=input)
 
         q, cache_kv = layer_weight.qkv_a_proj_with_mqa_.mm(input).split([self.q_lora_rank, self.kv_lora_rank], dim=-1)
         return input, q, cache_kv
@@ -369,8 +367,6 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         )
 
     def _get_o(self, input, infer_state, layer_weight):
-        if infer_state.need_dp_prefill_balance:
-            input = infer_state._all_to_all_balance_get(data=input)
         values = self.alloc_tensor(
             (input.shape[0], self.tp_q_head_num_, self.v_head_dim), dtype=input.dtype, device=input.device
         )

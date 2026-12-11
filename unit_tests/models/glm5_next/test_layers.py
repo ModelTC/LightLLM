@@ -170,7 +170,7 @@ def test_mla_loading_preserves_replicated_qkv_and_sharded_bmm(config, monkeypatc
         {f"model.language_model.layers.3.self_attn.{name}": value for name, value in tensors.items()}
     )
     hidden = random_weight(3, 128)
-    state = SimpleNamespace(is_prefill=is_prefill, need_dp_prefill_balance=False)
+    state = SimpleNamespace(is_prefill=is_prefill)
     q, kv = layer._get_qkv(hidden, state, weight)
     q_lora = rmsnorm(F.linear(hidden, q_a), config["rms_norm_eps"])
     expected_q = F.linear(q_lora, q_b).view(3, 4, 128)[:, rank * 2 : (rank + 1) * 2]

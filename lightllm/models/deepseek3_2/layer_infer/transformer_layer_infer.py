@@ -50,8 +50,6 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
     ) -> torch.Tensor:
         input = input.view(-1, self.embed_dim_)
         input = self._tpsp_allgather(input=input, infer_state=infer_state)
-        if infer_state.need_dp_prefill_balance:
-            input = infer_state._all_to_all_unbalance_get(data=input)
 
         q, cache_kv = layer_weight.qkv_a_proj_with_mqa_.mm(input).split(
             [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
