@@ -6,6 +6,7 @@ import setproctitle
 import torch.multiprocessing as mp
 import queue
 import pickle
+import uuid
 from typing import List, Dict, Union, Optional
 from lightllm.utils.log_utils import init_logger
 from lightllm.common.attention.state import AttentionStateManager
@@ -150,6 +151,9 @@ class _DecodeTransModule:
         self.recv_task_group_queue = queue.Queue()
         self.waiting_dict_lock = threading.Lock()
         self.waiting_dict: Dict[str, PDChunckedTransTask] = {}
+        self.use_write_quiescence = args.pd_trans_mode == "nixl"
+        self.quarantined_tasks: Dict[str, PDChunckedTransTask] = {}
+        self.last_stop_retry_time = 0.0
         self.request_page_task_queue = queue.Queue()
         self.ready_page_task_queue = queue.Queue()
         self.success_queue = queue.Queue()
@@ -202,11 +206,43 @@ class _DecodeTransModule:
             else:
                 assert False, f"recv error obj {obj}"
 
+    def _fail_waiting_task_locked(self, task: PDChunckedTransTask, error_info: str):
+        if self.waiting_dict.get(task.get_key()) is not task:
+            return
+        self.waiting_dict.pop(task.get_key())
+        task.error_info = error_info
+        if task.dst_page_index is not None:
+            assert task.write_id is not None
+            # 与移出 waiting_dict 原子交接，DONE/STOPPED 不能落在两张表之间。
+            self.quarantined_tasks[task.write_id] = task
+        self.failed_queue.put(task)
+
+    def _confirm_write_quiesced(self, notify: PDChunckedTransTask):
+        if not notify.write_quiesced:
+            return False
+        with self.waiting_dict_lock:
+            task = self.quarantined_tasks.get(notify.write_id)
+            if (
+                task is None
+                or task.get_key() != notify.get_key()
+                or task.dst_page_index != notify.dst_page_index
+                or task.prefill_agent_name != notify.prefill_agent_name
+            ):
+                return False
+            self.quarantined_tasks.pop(notify.write_id)
+            task.write_quiesced = True
+            page = task.dst_page_index
+            task.dst_page_index = None
+            self.page_index_queue.put(page)
+        return True
+
     def _abort(self, request_id: int, error_info: str = "aborted req"):
         aborted_tasks = []
         with self.waiting_dict_lock:
             for key, trans_task in list(self.waiting_dict.items()):
-                if trans_task.request_id == request_id and trans_task.dst_page_index is None:
+                if self.use_write_quiescence and trans_task.request_id == request_id:
+                    self._fail_waiting_task_locked(trans_task, error_info)
+                elif trans_task.request_id == request_id and trans_task.dst_page_index is None:
                     # 对于 已经分配了page index 的任务，不能直接失败，需要两边走完正常流程再失败，不然可能
                     # 出现复杂的异步协同问题。
                     aborted_tasks.append(self.waiting_dict.pop(key))
@@ -279,12 +315,26 @@ class _DecodeTransModule:
                         if not isinstance(notify_obj, PDChunckedTransTask):
                             continue
 
+                        if self.use_write_quiescence:
+                            if self._confirm_write_quiesced(notify_obj):
+                                continue
                         # 请求有错误
                         if notify_obj.error_info is not None:
-                            # 直接清理掉所有的相关请求。
                             with self.waiting_dict_lock:
-                                local_trans_task = self.waiting_dict.pop(notify_obj.get_key(), None)
-                                if local_trans_task is not None:
+                                if self.use_write_quiescence:
+                                    local_trans_task = self.waiting_dict.get(notify_obj.get_key())
+                                    if local_trans_task is None:
+                                        continue
+                                    if notify_obj.write_id is not None and (
+                                        notify_obj.write_id != local_trans_task.write_id
+                                        or notify_obj.dst_page_index != local_trans_task.dst_page_index
+                                        or notify_obj.prefill_agent_name != local_trans_task.prefill_agent_name
+                                    ):
+                                        continue
+                                    self._fail_waiting_task_locked(local_trans_task, notify_obj.error_info)
+                                else:
+                                    local_trans_task = self.waiting_dict.pop(notify_obj.get_key(), None)
+                                if local_trans_task is not None and not self.use_write_quiescence:
                                     local_trans_task.error_info = notify_obj.error_info
                                     # TODO: 这里设置 12 秒超时后会立即将任务放入 failed_queue，
                                     # fail_loop 会直接归还任务占用的 page，因此该超时时间实际不会再被检查。
@@ -293,6 +343,8 @@ class _DecodeTransModule:
                                     local_trans_task.transfer_time_out_secs = 12
                                     self.failed_queue.put(local_trans_task)
 
+                            if self.use_write_quiescence:
+                                self._confirm_write_quiesced(notify_obj)
                             self._abort(
                                 request_id=notify_obj.request_id,
                                 error_info=notify_obj.error_info,
@@ -303,6 +355,13 @@ class _DecodeTransModule:
                         remote_trans_task = notify_obj
                         if remote_trans_task.write_stage == "request":
                             with self.waiting_dict_lock:
+                                local_trans_task = self.waiting_dict.get(remote_trans_task.get_key())
+                                if (
+                                    self.use_write_quiescence
+                                    and local_trans_task
+                                    and local_trans_task.dst_page_index is not None
+                                ):
+                                    continue
                                 local_trans_task = self.waiting_dict.pop(remote_trans_task.get_key(), None)
                             if local_trans_task is not None:
                                 local_trans_task.shared_time_out_mark.update()
@@ -334,6 +393,17 @@ class _DecodeTransModule:
                         # prefill 写完数据到了 done 阶段
                         if remote_trans_task.write_stage == "done":
                             with self.waiting_dict_lock:
+                                if self.use_write_quiescence:
+                                    task = self.waiting_dict.get(remote_trans_task.get_key())
+                                    if (
+                                        task is None
+                                        or task.write_id is None
+                                        or task.write_id != remote_trans_task.write_id
+                                        or task.dst_page_index != remote_trans_task.dst_page_index
+                                        or not remote_trans_task.write_quiesced
+                                        or task.prefill_agent_name != remote_trans_task.prefill_agent_name
+                                    ):
+                                        continue
                                 local_trans_task = self.waiting_dict.pop(remote_trans_task.get_key(), None)
                             if local_trans_task is not None:
                                 local_trans_task.shared_time_out_mark.update()
@@ -362,24 +432,49 @@ class _DecodeTransModule:
                 time.sleep(0.001)
 
     def _check_tasks_time_out(self):
+        now = time.time()
         with self.waiting_dict_lock:
             timeout_tasks = []
             for key, trans_task in list(self.waiting_dict.items()):
                 if trans_task.shared_time_out_mark.time_out(trans_task):
-                    timeout_tasks.append(self.waiting_dict.pop(key))
+                    if self.use_write_quiescence:
+                        self._fail_waiting_task_locked(trans_task, "time out in accept_peer_task_loop")
+                    else:
+                        timeout_tasks.append(self.waiting_dict.pop(key))
 
         for trans_task in timeout_tasks:
             trans_task.error_info = "time out in accept_peer_task_loop"
             self.failed_queue.put(trans_task)
+        if self.use_write_quiescence and self.quarantined_tasks and now - self.last_stop_retry_time >= 1.0:
+            self.last_stop_retry_time = now
+            with self.waiting_dict_lock:
+                stopped_tasks = list(self.quarantined_tasks.values())
+            for task in stopped_tasks:
+                self.transporter.send_error_info_to_prefill_node(trans_task=task)
         return
 
     @log_exception
     def request_page_loop(self):
         torch.cuda.set_device(self.device_id)
         while True:
-            dst_page_index = self.page_index_queue.get()
             trans_task: PDChunckedTransTask = self.request_page_task_queue.get()
+            if self.use_write_quiescence:
+                dst_page_index = None
+                while len(self.quarantined_tasks) < self.args.pd_kv_page_num:
+                    try:
+                        dst_page_index = self.page_index_queue.get(timeout=1.0)
+                        break
+                    except queue.Empty:
+                        pass
+                if dst_page_index is None:
+                    trans_task.error_info = "all destination transfer pages quarantined; transport recovery required"
+                    self.failed_queue.put(trans_task)
+                    continue
+            else:
+                dst_page_index = self.page_index_queue.get()
             trans_task.dst_page_index = dst_page_index
+            if self.use_write_quiescence:
+                trans_task.write_id = uuid.uuid4().hex
             trans_task.start_trans_time = time.time()
             key = trans_task.get_key()
             try:
@@ -388,7 +483,12 @@ class _DecodeTransModule:
                 self.transporter.send_write_ready_task_to_prefill_node(trans_task=trans_task)
             except BaseException as e:
                 with self.waiting_dict_lock:
-                    self.waiting_dict.pop(key, None)
+                    if self.waiting_dict.get(key) is not trans_task:
+                        continue
+                    if self.use_write_quiescence:
+                        self._fail_waiting_task_locked(trans_task, f"send write ready failed: {e}")
+                        continue
+                    self.waiting_dict.pop(key)
                 logger.error(f"send write ready task to prefill node failed: {trans_task.to_str()}")
                 logger.exception(str(e))
                 self.transporter.remove_remote_agent(peer_name=trans_task.prefill_agent_name)
@@ -481,9 +581,12 @@ class _DecodeTransModule:
         while True:
             trans_task: PDChunckedTransTask = self.failed_queue.get()
 
-            # 回收页面
+            # NIXL WRITE 的 handle 在 P；本地失败不能证明目的页已无人写入。
             if trans_task.dst_page_index is not None:
-                self.page_index_queue.put(trans_task.dst_page_index)
+                if not self.use_write_quiescence:
+                    self.page_index_queue.put(trans_task.dst_page_index)
+                else:
+                    logger.error(f"quarantine destination page; waiting for P confirmation: {trans_task.to_str()}")
 
             if trans_task.xfer_handle is not None:
                 self.transporter.release_xfer_handle(trans_task.xfer_handle)
