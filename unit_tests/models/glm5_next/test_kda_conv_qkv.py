@@ -203,6 +203,7 @@ def test_backend_fused_conv_output_and_state(lengths):
         initial_state=ssm_states[slots].contiguous(),
         output_final_state=True,
         use_qk_l2norm_in_kernel=False,
+        qk_normalized=True,
         cu_seqlens=b1_cu_q_seq_len,
         safe_gate=True,
         lower_bound=-5.0,

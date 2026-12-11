@@ -11,6 +11,7 @@ from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import set_env_start_args
 from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.kda import (
+    chunk_kda_scaled_dot_kkt_fwd,
     chunk_kda_with_fused_gate,
     fused_kda_gate_chunk_cumsum,
 )
@@ -112,6 +113,123 @@ def test_kda_chunk_and_decode_match_recurrence(tokens):
     out = torch.empty_like(v[:, :1])
     assert fused_recurrent_kda(*step, out_states, index, out=out)[0] is out
     assert torch.equal(out, own) and torch.equal(out_states, own_states)
+
+
+def test_kda_chunk_continues_cached_nonzero_state_across_unaligned_split():
+    tokens, heads, dim = 129, 2, 128
+    q, k, v, gate = torch.randn(4, 1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16).unbind()
+    beta = torch.randn(1, tokens, heads, device="cuda")
+    a = torch.randn(heads, device="cuda")
+    bias = torch.randn(heads, dim, device="cuda")
+    initial = torch.randn(1, heads, dim, dim, device="cuda") * 0.1
+    state = initial[0]
+    expected = []
+    for i in range(tokens):
+        y, state = _reference_kda(q[0, i], k[0, i], v[0, i], gate[0, i], beta[0, i], a, bias, state)
+        expected.append(y)
+    actual = []
+    cached = initial
+    for start, end in ((0, 63), (63, tokens)):
+        out, cached = chunk_kda_with_fused_gate(
+            q=q[:, start:end],
+            k=k[:, start:end],
+            v=v[:, start:end].clone(),
+            raw_g=gate[:, start:end],
+            beta=beta[:, start:end].sigmoid(),
+            A_log=a,
+            g_bias=bias.flatten(),
+            initial_state=cached,
+            cu_seqlens=torch.tensor([0, end - start], device="cuda", dtype=torch.int32),
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            safe_gate=True,
+        )
+        actual.append(out[0].float())
+    torch.testing.assert_close(torch.cat(actual), torch.stack(expected), atol=4e-3, rtol=3e-2)
+    torch.testing.assert_close(cached[0], state, atol=8e-3, rtol=3e-2)
+
+
+@pytest.mark.parametrize("normalize,lower_bound,scale", [(False, -5.0, 1.0), (True, -5.1, 1.0), (True, -5.0, 1.1)])
+def test_kda_outside_bounded_domain_uses_generic_scores(monkeypatch, normalize, lower_bound, scale):
+    import lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.kda as kda
+
+    def reject_fast_scores(*args, **kwargs):
+        raise AssertionError("inputs outside the bounded domain require the generic score kernels")
+
+    monkeypatch.setattr(kda, "_bounded_kda_chunk_scores", reject_fast_scores)
+    q = torch.full((1, 2, 1, 128), 16.0, device="cuda", dtype=torch.bfloat16)
+    out, _ = chunk_kda_with_fused_gate(
+        q=q,
+        k=torch.ones_like(q),
+        v=torch.ones_like(q),
+        raw_g=torch.zeros_like(q),
+        beta=torch.full(q.shape[:-1], 0.5, device="cuda"),
+        A_log=torch.zeros(1, device="cuda"),
+        g_bias=None,
+        cu_seqlens=torch.tensor([0, 2], device="cuda", dtype=torch.int32),
+        safe_gate=True,
+        use_qk_l2norm_in_kernel=normalize,
+        lower_bound=lower_bound,
+        scale=scale,
+    )
+    assert torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize("gate,constant", [(-5.0, False), (-0.0001, False), (-5.0, True), (0.0, True)])
+@pytest.mark.parametrize("dim", [16, 32, 64, 128, 256])
+def test_bounded_chunk_scores_at_request_and_chunk_boundaries(gate, constant, dim):
+    if torch.version.hip is not None or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("Hopper-specific packed score kernel")
+    lengths = [0, 3, 17, 0, 65]
+    total, heads = sum(lengths), 3
+    boundaries = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    q, k = [
+        torch.nn.functional.normalize(torch.randn(1, total, heads, dim, device="cuda"), dim=-1).bfloat16()
+        for _ in range(2)
+    ]
+    beta = torch.rand((1, total, heads), device="cuda")
+    prefix = torch.empty(q.shape, dtype=torch.float32, device="cuda")
+    expected_kk = torch.zeros(1, total, heads, 64, device="cuda")
+    expected_qk = torch.zeros_like(expected_kk)
+    structural_zeros = torch.ones(total, 64, device="cuda", dtype=torch.bool)
+    start = 0
+    for length in lengths:
+        for offset in range(0, length, 64):
+            n = min(64, length - offset)
+            rows = slice(start + offset, start + offset + n)
+            pos = torch.arange(n, device="cuda")
+            # Reference scores use the direct channelwise difference in FP64.
+            decay = torch.ones if constant else torch.rand
+            g = (decay(n, heads, dim, device="cuda") * gate).cumsum(0) / math.log(2)
+            prefix[0, rows] = g
+            causal = pos[:, None] >= pos[None, :]
+            structural_zeros[rows, :n] = ~causal
+            diff = g.double()[:, None] - g.double()[None, :]
+            factor = diff.masked_fill(~causal[:, :, None, None], -torch.inf).exp2()
+            keys = k[0, rows].double()
+            kk = (keys[:, None] * keys[None, :] * factor).sum(-1).transpose(1, 2)
+            expected_kk[0, rows, :, :n] = kk * beta[0, rows, :, None] * (pos[:, None] > pos[None, :])[:, None]
+            qk = (q[0, rows].double()[:, None] * keys[None, :] * factor).sum(-1).transpose(1, 2)
+            expected_qk[0, rows, :, :n] = qk * dim ** -0.5
+        start += length
+    kk, qk = chunk_kda_scaled_dot_kkt_fwd(q, k, prefix, beta, dim ** -0.5, boundaries, bounded_gate=True)
+    for actual, expected in ((kk, expected_kk), (qk, expected_qk)):
+        torch.testing.assert_close(actual, expected, rtol=0.003, atol=0.0003)
+        assert torch.count_nonzero(actual[0].transpose(1, 2)[structural_zeros]) == 0
+
+
+@pytest.mark.parametrize("bounded,dim", [(True, 96), (False, 128)])
+def test_chunk_score_fallback_preserves_output_dtype(bounded, dim):
+    lengths = torch.tensor([0, 19], dtype=torch.int32, device="cuda")
+    q = torch.randn((1, 19, 2, dim), dtype=torch.bfloat16, device="cuda")
+    prefix = -torch.rand_like(q, dtype=torch.float32).cumsum(1)
+    beta = torch.rand(q.shape[:-1], device="cuda")
+    args = q, q, prefix, beta, dim ** -0.5, lengths
+    expected = chunk_kda_scaled_dot_kkt_fwd(*args)
+    actual = chunk_kda_scaled_dot_kkt_fwd(*args, bounded_gate=bounded, qk_dtype=torch.bfloat16)
+    for x, y in zip(actual, expected):
+        assert x.dtype == torch.float32
+        torch.testing.assert_close(x, y, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("seq_lens", [(65,), (3, 65, 129)])

@@ -122,7 +122,7 @@ def flash_module(monkeypatch):
     module.fwd = flash_kda_fwd_matching_triton
     monkeypatch.setitem(sys.modules, "flash_kda", module)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     return module
 
 
