@@ -239,6 +239,10 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
                     query[rows], cache, weights[rows], pages, candidates, valid, page_rows=page_rows
                 )
             elif dense:
+                # SM90 DeepGEMM already pads the row stride to 256 scores. Request
+                # that physical width so ragged top-k can consume it without a
+                # full logits copy. `valid` still bounds each request's keys.
+                score_width = triton.cdiv(capacity, 256) * 256 if deterministic_topk else capacity
                 logits = deep_gemm.fp8_mqa_logits(
                     query[rows],
                     keys,
@@ -246,8 +250,8 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
                     starts[rows],
                     ends[rows],
                     clean_logits=False,
-                    max_seqlen_k=capacity,
-                )[:, :capacity]
+                    max_seqlen_k=score_width,
+                )[:, :score_width]
             elif getattr(meta, "next_n", 1) == 2:
                 chunk_len = rows.stop - rows.start
                 gather_idx = meta.gather_indices[2 * rows.start : 2 * rows.stop]
