@@ -33,7 +33,7 @@ from lightllm.utils.dist_utils import init_distributed_env
 from lightllm.server.core.objs import ShmReqManager, StartArgs
 from lightllm.server.core.objs.io_objs import AbortedReqCmd, PdPfDecodeKvReadyCmd
 from lightllm.server.embed_cache.utils import MULTIMODAL_TOKEN_ID_START
-from lightllm.server.pd_io_struct import PdPfPrefillPromptIdsRef
+from lightllm.server.pd_io_struct import PdPfPrefillPromptIdsRef, SwitchRole
 from lightllm.server.pd_report.ipc import ReportIpc
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
@@ -222,7 +222,7 @@ class ModeBackend:
             "quant_type": kvargs.get("quant_type", None),
             "quant_cfg": kvargs.get("quant_cfg", None),
             "expert_dtype": kvargs.get("expert_dtype", None),
-            "run_mode": self.run_mode,
+            "run_mode": "normal" if os.getenv("LIGHTLLM_PD_SWING") == "1" else self.run_mode,
         }
         self.model, self.is_multimodal = get_model(model_cfg, model_kvargs)
         self.model: TpPartBaseModel = self.model  # for easy typing
@@ -325,6 +325,17 @@ class ModeBackend:
             self._init_single_dp_tp_sched_shm()
 
         self.host_prefix_l2 = HostPrefixL2Manager.maybe_create(self)
+        self.decode_delta = None
+        delta_enabled = os.getenv("LIGHTLLM_CLUSTER_L2_DECODE_DELTA") == "1" and self.is_pd_decode_mode
+        if os.getenv("LIGHTLLM_CLUSTER_L2_NODES") and (not self.is_pd_decode_mode or delta_enabled):
+            if not getattr(self.host_prefix_l2, "cluster", None):
+                raise RuntimeError("Cluster L2 requires an active node-shared HostPrefixL2 manager on every rank")
+            if self.host_prefix_l2.big_page_tokens != int(os.getenv("LIGHTLLM_CLUSTER_L2_PAGE_TOKENS", "8192")):
+                raise ValueError("Inconsistent cluster L2 and hybrid page sizes")
+        if delta_enabled:
+            from lightllm.common.kv_cache.decode_delta import DecodeDelta
+
+            self.decode_delta = DecodeDelta(self.host_prefix_l2)
 
         prefill_timelog_every = int(os.getenv("LIGHTLLM_P_PREFILL_TIMELOG_EVERY", "0"))
         if prefill_timelog_every > 0 and self.run_mode in ("prefill", "normal"):
@@ -356,7 +367,7 @@ class ModeBackend:
                     self.model.att_state_manager,
                     self.model.req_manager.req_to_token_indexs,
                     kind="pd",
-                    reader_count=self.node_world_size,
+                    reader_count=self.node_world_size * (2 if os.getenv("LIGHTLLM_PD_SWING") == "1" else 1),
                 )
             if self.args.enable_dp_prompt_cache_fetch:
                 publish_att_resources(
@@ -780,6 +791,8 @@ class ModeBackend:
                         req.infer_aborted = True
                 elif isinstance(obj, PdPfDecodeKvReadyCmd):
                     self._on_pf_decode_kv_ready(req_id=obj.req_id)
+                elif isinstance(obj, SwitchRole):
+                    self.switch_role(obj.mode, obj.epoch)
                 elif isinstance(obj, ProfilerCmd):
                     if self.profiler is not None:
                         self.profiler.cmd(obj)
@@ -2594,6 +2607,9 @@ class ModeBackend:
             req_obj.cur_output_len += 1
             pack = InferReqUpdatePack(req_obj=req_obj, output_len=req_obj.cur_output_len)
             update_func_objs.append(pack)
+        delta = getattr(self, "decode_delta", None)
+        if delta is not None and not is_chuncked_mode:
+            delta.capture(update_func_objs, g_infer_context.get_overlap_stream())
         return update_func_objs
 
     # 一些可以复用的通用功能函数
@@ -2639,6 +2655,8 @@ class ModeBackend:
                 pd_prefill_chunked_handle_func=pd_prefill_chunked_handle_func,
                 output_top_logprobs=output_top_logprobs,
             )
+            if hasattr(pack, "delta_snapshot"):
+                self.decode_delta.publish(pack)
 
         g_infer_context.req_manager.req_sampling_params_manager.update_reqs_token_counter(
             req_objs=run_reqs, next_token_ids=next_token_ids

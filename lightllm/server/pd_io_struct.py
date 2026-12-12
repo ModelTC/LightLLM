@@ -97,6 +97,13 @@ class ObjType(enum.Enum):
     PD_PF_PREFILL_REQ = 10  # PD 分离的 Prefill 先推理模式：Master 让 prefill 先算，不等 decode 端点。
     PD_PF_PREFILL_PROMPT_IDS = 11  # 最后一段被调度时 Prefill 上报 prompt ids。Master 据此把请求下发给 decode 占页，此时仍在计算。
     PD_PF_DECODE_KV_READY = 12  # Decode 的 KV 页已备好，master 把端点交给 prefill，可以开始传输。
+    PD_SWITCH_ROLE = 13
+
+
+@dataclass(frozen=True)
+class SwitchRole:
+    mode: str
+    epoch: int
 
 
 @dataclass

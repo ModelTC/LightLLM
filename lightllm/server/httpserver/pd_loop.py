@@ -12,7 +12,7 @@ import sys
 import uuid
 from typing import Dict, Optional, Union, List
 from websockets import ClientConnection
-from lightllm.server.pd_io_struct import NodeRole, ObjType
+from lightllm.server.pd_io_struct import NodeRole, ObjType, SwitchRole
 from lightllm.server.httpserver.async_queue import AsyncQueue
 from lightllm.utils.net_utils import get_hostname_ip, format_host_port
 from lightllm.utils.log_utils import init_logger
@@ -112,6 +112,7 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
         forwarding_tokens_task = None
         heartbeat_task = None
         generation_tasks: Dict[int, asyncio.Task] = {}
+        switching = False
         try:
             uri = f"ws://{pd_master_obj.host_ip_port}/pd_register"
             async with websockets.connect(
@@ -132,6 +133,8 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                 args_dict = vars(manager.args).copy()
                 args_dict.pop("api_key", None)
                 args_dict["host"] = manager.host_ip
+                if os.getenv("LIGHTLLM_PD_SWING") == "1":
+                    args_dict.update(pd_swing=True, pd_role_epoch=getattr(manager, "role_epoch", 0))
                 if manager.pd_mode.is_P():
                     args_dict["pd_prefill_accepts_int64_array"] = True
                     args_dict["pd_prefill_supports_pure_text_pretokenized_forward"] = bool(
@@ -175,6 +178,25 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                 while True:
                     recv_bytes = await websocket.recv()
                     obj = pd_wire_loads(recv_bytes)
+                    if obj[0] == ObjType.PD_SWITCH_ROLE:
+                        _, role, epoch = obj
+                        if (not args_dict.get("pd_swing") or epoch != args_dict["pd_role_epoch"] + 1
+                                or role not in ("prefill", "decode") or role == manager.pd_mode.value):
+                            continue
+                        switching = True
+                        for _ in range(500):
+                            if not generation_tasks and manager.shm_req_manager.is_idle():
+                                manager.send_to_router.send_pyobj(SwitchRole(role, epoch))
+                                manager.role_epoch = epoch
+                                manager.pd_mode = NodeRole(role)
+                                manager.args.run_mode = role
+                                from lightllm.utils.envs_utils import get_env_start_args
+
+                                get_env_start_args().run_mode = role
+                                break
+                            await asyncio.sleep(0.01)
+                        # Re-register the actual role, including after a failed drain.
+                        break
                     if obj[0] == ObjType.PD_PF_PREFILL_REQ:
                         from lightllm.server.httpserver.pd_pf_prefill_node import (
                             run_pd_pf_prefill_request,
@@ -299,7 +321,7 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
             for request_id in request_ids:
                 await manager.abort(request_id)
 
-        await asyncio.sleep(10)
+        await asyncio.sleep(0.2 if switching else 10)
         await forwarding_queue.get_all_data()
         logger.info("reconnection to pd_master")
 

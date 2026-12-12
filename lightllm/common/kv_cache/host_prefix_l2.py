@@ -58,7 +58,7 @@ HOST_PREFIX_L2_NODE_SHARED_EAGER_SPILL_ENV = "LIGHTLLM_HOST_PREFIX_L2_NODE_SHARE
 
 # Node-shared inter-process SHM metadata layout constants.
 _NODE_SHARED_MAGIC = 0x4C4C4D4C32534831  # "LLML2SH1"
-_NODE_SHARED_VERSION = 1
+_NODE_SHARED_VERSION = 2
 _NODE_SHARED_MAX_RANKS = 64
 _NODE_SHARED_EVICT_WINDOW = 128
 
@@ -539,6 +539,7 @@ def _compute_node_shared_meta_layout(num_pages: int, num_ranks: int) -> Tuple[in
     _alloc("slot_owner_rank", n * 2)
     _alloc("slot_pin_count", n * 4)
     _alloc("slot_restore_hits", n * 4)
+    _alloc("slot_retention", n)
     _alloc("slot_lru_prev", n * 4)
     _alloc("slot_lru_next", n * 4)
     _alloc("slot_free_next", n * 4)
@@ -938,6 +939,7 @@ class _NodeSharedL2Index:
         self._slot_owner_rank = np.frombuffer(mm, dtype=np.int16, count=n, offset=offsets["slot_owner_rank"])
         self._slot_pin_count = np.frombuffer(mm, dtype=np.uint32, count=n, offset=offsets["slot_pin_count"])
         self._slot_restore_hits = np.frombuffer(mm, dtype=np.uint32, count=n, offset=offsets["slot_restore_hits"])
+        self._slot_retention = np.frombuffer(mm, dtype=np.int8, count=n, offset=offsets["slot_retention"])
         self._slot_lru_prev = np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_lru_prev"])
         self._slot_lru_next = np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_lru_next"])
         self._slot_free_next = np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_free_next"])
@@ -963,6 +965,7 @@ class _NodeSharedL2Index:
         self._slot_owner_rank = None
         self._slot_pin_count = None
         self._slot_restore_hits = None
+        self._slot_retention = None
         self._slot_lru_prev = None
         self._slot_lru_next = None
         self._slot_free_next = None
@@ -1015,6 +1018,7 @@ class _NodeSharedL2Index:
         np.frombuffer(mm, dtype=np.int16, count=n, offset=offsets["slot_owner_rank"]).fill(-1)
         np.frombuffer(mm, dtype=np.uint32, count=n, offset=offsets["slot_pin_count"]).fill(0)
         np.frombuffer(mm, dtype=np.uint32, count=n, offset=offsets["slot_restore_hits"]).fill(0)
+        np.frombuffer(mm, dtype=np.int8, count=n, offset=offsets["slot_retention"]).fill(0)
         np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_lru_prev"]).fill(-1)
         np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_lru_next"]).fill(-1)
         free_next = np.frombuffer(mm, dtype=np.int32, count=n, offset=offsets["slot_free_next"])
@@ -1273,19 +1277,40 @@ class _NodeSharedL2Index:
                 reclaimed += 1
         return reclaimed
 
+    def resident_key_chunks(self):
+        for start in range(0, self.num_pages, 128):
+            with self._locked(mutating=False):
+                keys = [
+                    (int(self._slot_hash_lo[s]) | (int(self._slot_hash_hi[s]) << 64), int(self._slot_prefix_end[s]))
+                    for s in range(start, min(self.num_pages, start + 128))
+                    if self._slot_state[s] == _SLOT_READY and self._slot_retention[s] != 1
+                ]
+            yield keys
+
+    def update_retention(self, priorities):
+        """A lease influences victim selection only. It never pins memory or authorizes a hit."""
+        with self._locked(mutating=True):
+            for key, priority in priorities.items():
+                slot = self._ht_find_locked(*_key_to_u64_triple(key))
+                if slot >= 0:
+                    self._slot_retention[slot] = priority
+
     def _evict_from_tier_locked(self, tier: int, window: int = _NODE_SHARED_EVICT_WINDOW) -> int:
         """Prefix-safe SLRU eviction: never evict pinned or WRITING slots; prefer deepest tail among oldest window."""
         head_idx, _, _ = self._tier_header_indices(tier)
         cur = int(self._header[head_idx])
         best_slot = -1
         best_prefix_end = -1
+        best_retention = 2
         unpinned_seen = 0
         while cur >= 0 and unpinned_seen < window:
             nxt = int(self._slot_lru_next[cur])
             if int(self._slot_state[cur]) == _SLOT_READY and int(self._slot_pin_count[cur]) == 0:
                 unpinned_seen += 1
                 pe = int(self._slot_prefix_end[cur])
-                if pe > best_prefix_end:
+                retention = int(self._slot_retention[cur])
+                if retention < best_retention or (retention == best_retention and pe > best_prefix_end):
+                    best_retention = retention
                     best_prefix_end = pe
                     best_slot = cur
             cur = nxt
@@ -1579,6 +1604,7 @@ class _NodeSharedL2Index:
             self._slot_writer_rank[s] = self.rank
             self._slot_owner_rank[s] = self.rank
             self._slot_restore_hits[s] = 0
+            self._slot_retention[s] = 0
             # R2-02: insert into HT BEFORE incrementing self.rank's pin so any exception during
             # HT insert cannot leave a leaked writer pin preserved across recovery.
             self._ht_insert_slot_locked(s)
@@ -3355,6 +3381,14 @@ class HostPrefixL2Manager:
         self._known_spilled_keys: Dict[Tuple[int, int], Tuple[int, int, int]] = {}
         self._known_spilled_max_entries: int = max(4096, int(self.store.num_pages) * 2)
 
+        self.cluster = None
+        if self._is_node_shared and os.getenv("LIGHTLLM_CLUSTER_L2_NODES"):
+            from lightllm.common.kv_cache.cluster_l2 import ClusterConfig, ClusterL2
+
+            self.cluster = ClusterL2(
+                self.store, ClusterConfig.from_env(), os.environ["LIGHTLLM_CLUSTER_L2_NODE"], self._dp_rank_in_node == 0
+            )
+
         # Hook flush_cache on radix_cache so cache flushes invalidate host L2 immediately.
         self.radix_cache.register_flush_callback(self.on_flush_cache)
 
@@ -3424,6 +3458,9 @@ class HostPrefixL2Manager:
             snap["l2_shared_same_rank_dedup_skips_total"] = 0
             snap["l2_shared_cross_rank_restore_hits_total"] = 0
             snap["l2_shared_dead_rank_reclaims_total"] = 0
+        if self.cluster is not None:
+            snap.update(l2_cluster_imported=self.cluster.imported, l2_cluster_exported=self.cluster.exported,
+                        l2_cluster_failures=self.cluster.failures, l2_cluster_misses=self.cluster.misses)
         return snap
 
     @property
@@ -3436,7 +3473,8 @@ class HostPrefixL2Manager:
 
     @classmethod
     def _check_common_eligibility(cls, backend, args) -> Tuple[bool, int, str]:
-        if getattr(args, "run_mode", "") not in ("prefill", "normal"):
+        decode_export = getattr(args, "run_mode", "") == "decode" and os.getenv("LIGHTLLM_CLUSTER_L2_DECODE_DELTA") == "1"
+        if getattr(args, "run_mode", "") not in ("prefill", "normal") and not decode_export:
             return False, 0, f"unsupported run_mode={getattr(args, 'run_mode', None)!r}"
         if not getattr(backend, "is_hybrid_att_model", False) or backend.radix_cache is None:
             return False, 0, "requires HybridAttPagedRadixCache"
@@ -3900,6 +3938,8 @@ class HostPrefixL2Manager:
             except Exception as exc:
                 logger.warning("HostPrefixL2 close flush failed: %s", exc)
         self._executor.shutdown(wait=True)
+        if self.cluster is not None:
+            self.cluster.close()
         # Drop slab tensor & index views before closing shared mmaps to avoid BufferError.
         if self._shared_slab is not None:
             self.store.slab = None
@@ -4113,7 +4153,7 @@ class HostPrefixL2Manager:
                 if self._closed:
                     return 0
                 return self._maybe_start_restores_cp(ready_reqs, g_infer_context, leased_req_indices)
-        if (not self.store.has_ready_entries() and not self._inflight_restores) or not ready_reqs:
+        if (self.cluster is None and not self.store.has_ready_entries() and not self._inflight_restores) or not ready_reqs:
             if self._deferred_restore_waiters:
                 with self._op_lock:
                     if self._deferred_restore_waiters:
@@ -4263,7 +4303,7 @@ class HostPrefixL2Manager:
                 self._deferred_restore_waiters
                 and not self._inflight_restores
                 and (
-                    not self.store.has_ready_entries()
+                    (self.cluster is None and not self.store.has_ready_entries())
                     or self.config.max_restores_per_step <= 0
                     or self.store.ring_slots <= 0
                 )
@@ -4517,6 +4557,13 @@ class HostPrefixL2Manager:
         if big_alloc is None:
             return False
 
+        if self.cluster is not None and self.store.ready_prefix_end(probe_keys) < probe_keys[-1][1]:
+            # No live request or GPU allocation crosses into the IO pool. Keep the original
+            # waiter deadline across retries and leave time for the ordinary slab -> GPU restore.
+            deadline = wait_started_at + min(1.0, self.config.max_restore_wait_s / 2)
+            if self.cluster.defer(req, probe_keys, now, deadline):
+                self._deferred_restore_waiters[req.req_id] = (wait_started_at, probe_keys[-1][1])
+                return False
         pinned = self.store.lookup_and_pin_prefix_ex(probe_keys)
         if not pinned:
             return False

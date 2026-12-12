@@ -2137,6 +2137,9 @@ class DPChunkedPrefillBackend(ModeBackend):
         allocations = []
         if self.extra_post_req_handle_func is not None:
             return None, "post_handle"
+        delta = getattr(self, "decode_delta", None)
+        if delta is not None and any(delta.crosses(req, 2 * width) for req in decode_reqs):
+            return None, "post_handle"
         for req in decode_reqs:
             if req.mtp_step + 1 != width:
                 return None, "verify_width"

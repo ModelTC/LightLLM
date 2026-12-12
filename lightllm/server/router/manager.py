@@ -1,4 +1,7 @@
 import time
+import os
+import copy
+from lightllm.server.pd_io_struct import SwitchRole
 import uvloop
 import asyncio
 import pickle
@@ -119,7 +122,8 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
         # 初始化模型
         self.model_rpc_servers = []
         # 用于 kv move 管理进程 和 推理进程进行task信息的交互。
-        self.info_queue: mp.Queue = mp.Queue()
+        self.elastic = os.getenv("LIGHTLLM_PD_SWING") == "1"
+        self.info_queue = {role: mp.Queue() for role in ("prefill", "decode")} if self.elastic else mp.Queue()
 
         assert (self.world_size % self.nnodes) == 0
         node_world_size = self.world_size // self.nnodes
@@ -209,14 +213,19 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
                 start_prefill_kv_move_manager_process,
             )
 
-            start_prefill_kv_move_manager_process(self.args, self.info_queue)
+            start_prefill_kv_move_manager_process(self.args, self.info_queue["prefill"] if self.elastic else self.info_queue)
 
-        if self.args.run_mode == "decode":
+        if self.args.run_mode == "decode" or self.elastic:
             from lightllm.server.router.model_infer.mode_backend.pd.decode_node_impl import (
                 start_decode_kv_move_manager_process,
             )
 
-            start_decode_kv_move_manager_process(self.args, self.info_queue)
+            decode_args = copy.copy(self.args)
+            decode_args.run_mode = "decode"
+            start_decode_kv_move_manager_process(decode_args, self.info_queue["decode"] if self.elastic else self.info_queue)
+        if self.elastic:
+            self.role_queues = {"prefill": self.req_queue, "decode": build_req_queue(decode_args, self, self.dp_size_in_node)}
+            self.role_epoch = 0
 
         return
 
@@ -436,6 +445,16 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
                 recv_req: GroupReqIndexes = self.zmq_recv_socket.recv_pyobj(zmq.NOBLOCK)
                 if isinstance(recv_req, GroupReqIndexes):
                     self._add_req(recv_req)
+                elif self.elastic and isinstance(recv_req, SwitchRole):
+                    if recv_req.epoch <= self.role_epoch:
+                        continue
+                    self.role_epoch = recv_req.epoch
+                    self.req_queue = self.role_queues[recv_req.mode]
+                    self.is_pd_decode_mode = recv_req.mode == "decode"
+                    while not self.shm_reqs_io_buffer.is_empty():
+                        await asyncio.sleep(0.001)
+                    self.shm_reqs_io_buffer.write_obj([recv_req])
+                    self.shm_reqs_io_buffer.set_ready()
                 else:
                     raise ValueError(f"Unknown request type: {type(recv_req)}")
 

@@ -46,6 +46,12 @@ def _set_envs_and_config(args: StartArgs):
 
 
 def _launch_subprocesses(args: StartArgs):
+    if os.getenv("LIGHTLLM_PD_SWING") == "1":
+        if (args.run_mode != "prefill" or args.nnodes != 1 or args.dp != args.tp or args.dp < 2
+                or args.httpserver_workers != 1 or args.use_dp_split_mode_connect_pd_master
+                or args.pd_trans_mode != "nixl" or args.enable_cpu_cache or args.enable_prefill_eplb
+                or args.config_server_host or os.getenv("LIGHTLLM_PREFILL_SWA_RING_MTP_ZERO") == "1"):
+            raise ValueError("PD swing needs a single-node TP1/DP prefill worker with NIXL, full SWA and one Master")
     _validate_pd_features(args)
     configure_decode_open_file_limit(args)
     _set_envs_and_config(args)
@@ -367,7 +373,19 @@ def _launch_subprocesses(args: StartArgs):
         # PD Decode 节点只接收 prompt 末尾位置的 hybrid checkpoint，不具备
         # 中间大页边界对应的 state。因此 Decode 节点必须使用默认值关闭大页功能，
         # 避免请求释放时将不完整的大页 state 写入 radix cache 并触发断言。
-        args.linear_att_page_block_num = 10000000
+        if os.getenv("LIGHTLLM_CLUSTER_L2_DECODE_DELTA") == "1":
+            from lightllm.server.core.objs.req import should_skip_decode_hybrid_prefix_cache
+
+            if not os.getenv("LIGHTLLM_CLUSTER_L2_NODES") or not should_skip_decode_hybrid_prefix_cache(
+                args, is_hybrid_model
+            ):
+                raise ValueError("Decode delta requires cluster L2 and hybrid Decode radix bypass")
+            page = int(os.getenv("LIGHTLLM_CLUSTER_L2_PAGE_TOKENS", "8192"))
+            if page <= 0 or page % args.linear_att_hash_page_size:
+                raise ValueError("Cluster page size must be a multiple of linear_att_hash_page_size")
+            args.linear_att_page_block_num = page // args.linear_att_hash_page_size
+        else:
+            args.linear_att_page_block_num = 10000000
 
     auto_set_cpu_cache_token_page_size(args, is_hybrid_model)
     if args.enable_cpu_cache:

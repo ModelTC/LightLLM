@@ -235,7 +235,11 @@ class ModelRpcServer(rpyc.Service):
         is_prefill_node = self.args.run_mode == "prefill"
         is_decode_node = self.args.run_mode == "decode"
 
-        if is_prefill_node:
+        if os.getenv("LIGHTLLM_PD_SWING") == "1":
+            from lightllm.server.router.model_infer.mode_backend.pd.elastic import ElasticDPBackend
+
+            self.backend = ElasticDPBackend(self.info_queue)
+        elif is_prefill_node:
             if self.args.dp > 1:
                 self.backend = PDDPChunkedForPrefillNode(self.info_queue)
             else:

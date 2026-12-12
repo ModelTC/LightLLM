@@ -429,6 +429,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         ``_generate_one``，由外层决定是否重新选择节点并发起下一次尝试。
         """
         block_group_request_id = origin_request_id
+        claimed = ()
         p_node = None
         d_node = None
         pending_prefill_load_chars = None
@@ -461,6 +462,12 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 if isinstance(prefetched_cache, tuple) and len(prefetched_cache) == 3
                 else None
             )
+            cluster_router = getattr(self.pd_manager.selector, "cluster_router", None)
+            if (cluster_router and cached_sampled_key is not None and pretokenized_prompt_ids is not None
+                    and not getattr(origin_sampling_params, "disable_prompt_cache", False)):
+                prefetched_cache = await cluster_router.lookup(
+                    pretokenized_prompt_ids, getattr(request, "headers", {}), prefetched_cache
+                )
             should_reserve_inflight = False
             async with self.pd_manager.selector.selection_lock:
                 pass_input_token_num = track_decode_load or bool(
@@ -484,6 +491,10 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 if not p_node or not d_node:
                     logger.error(f"{origin_request_id}: No p_node or d_node found")
                     raise Exception(f"{origin_request_id}: No p_node or d_node found")
+                if getattr(self.pd_manager, "elastic_controller", None):
+                    claimed = (p_node, d_node)
+                    for node in claimed:
+                        node.role_claims = getattr(node, "role_claims", 0) + 1
 
                 if selection_extra_info.effective_prefill_load_chars is not None:
                     prefill_load_chars = selection_extra_info.effective_prefill_load_chars
@@ -961,6 +972,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     )
                 await self.remove_req(block_group_request_id)
 
+            for node in claimed:
+                node.role_claims -= 1
             cleanup_task = self._track_bg_task(_finalize_generate())
             with anyio.CancelScope(shield=True):
                 await asyncio.shield(cleanup_task)
@@ -1335,6 +1348,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def handle_loop(self):
         self.infos_queues = AsyncQueue()
         asyncio.create_task(self.timer_log())
+        if getattr(self.pd_manager, "elastic_controller", None):
+            self._track_bg_task(self.pd_manager.elastic_controller.run())
 
         use_config_server = self.args.config_server_host and self.args.config_server_port
 
@@ -1577,6 +1592,14 @@ class PDManager:
         self.decode_nodes: List[PD_Client_Obj] = []
         self.url_to_pd_nodes: Dict[str, PD_Client_Obj] = {}
         self.selector = create_selector(args.select_p_d_node_strategy, self)
+        self.elastic_controller = None
+        if os.getenv("LIGHTLLM_PD_ELASTIC") == "1":
+            from .elastic import ElasticController
+
+            if (args.httpserver_workers != 1 or args.pd_master_mode != "elastic" or args.pd_prefill_first
+                    or args.select_p_d_node_strategy != "cache_aware"):
+                raise ValueError("Elastic PD requires a single cache_aware elastic Master with normal PD handoff")
+            self.elastic_controller = ElasticController(self)
         return
 
     def is_pd_nodes_ready(self):

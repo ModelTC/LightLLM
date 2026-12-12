@@ -1,4 +1,5 @@
 import asyncio
+import os
 import random
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -40,8 +41,8 @@ class PDSelector:
         self.decode_selection_lock = nullcontext()
 
     def update_nodes(self, prefill_nodes, decode_nodes):
-        self.prefill_nodes = prefill_nodes
-        self.decode_nodes = decode_nodes
+        self.prefill_nodes = [n for n in prefill_nodes if not getattr(n, "draining", False)]
+        self.decode_nodes = [n for n in decode_nodes if not getattr(n, "draining", False)]
 
     def _check_available_nodes(self):
         if not self.prefill_nodes or not self.decode_nodes:
@@ -215,6 +216,11 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
             config=config,
         )
         self.decode_balancer = build_decode_balancer_from_env()
+        self.cluster_router = None
+        if os.getenv("LIGHTLLM_CLUSTER_L2_NODES"):
+            from .cluster_cache import ClusterRouter, ClusterConfig
+
+            self.cluster_router = ClusterRouter(ClusterConfig.from_env())
         if self.decode_balancer is not None:
             self.decode_selection_lock = asyncio.Lock()
 
@@ -274,12 +280,17 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
             else self.prefill_nodes
         )
         await self.pd_node_stats.update_dispatched_info(p_nodes=stats_nodes)
-        p_node, selection_extra_info = await self.policy.select_worker(
-            self.prefill_nodes,
-            request_text=prompt,
-            prefetched_cache=prefetched_cache,
-            input_token_num=input_token_num,
-        )
+        if getattr(self, "cluster_router", None) and hasattr(prefetched_cache, "locations") and input_token_num:
+            p_node, selection_extra_info = self.cluster_router.select(
+                prefetched_cache, self.prefill_nodes, self.policy, len(prompt), input_token_num
+            )
+        else:
+            p_node, selection_extra_info = await self.policy.select_worker(
+                self.prefill_nodes,
+                request_text=prompt,
+                prefetched_cache=prefetched_cache,
+                input_token_num=input_token_num,
+            )
         # 前缀查询期间 P 节点可能已经重连；即使 connection_key 相同，旧对象持有的 WebSocket 也已失效。
         # 必须按对象身份确认选中节点仍是当前连接，让上层通过 ServerBusyError 重新选点。
         if not any(node is p_node for node in self.prefill_nodes):
