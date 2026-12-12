@@ -690,3 +690,19 @@ def test_basemodel_autotune_and_eager_cache_env_exception_safety(monkeypatch):
     with pytest.raises(RuntimeError, match="layer boom"):
         m2._context_forward(infer_state)
     assert env_events == ["in", "out"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_deterministic_topk_padded_logits():
+    from lightllm.models.deepseek_v41.triton_kernel.attention import select_paged_topk
+
+    # DeepGEMM can return rows wider than the requested 64-aligned capacity.
+    logits = torch.arange(1024, device="cuda", dtype=torch.float32).repeat(3, 1)[:, :960]
+    assert not logits.is_contiguous()
+    valid = torch.tensor([960, 701, 0], device="cuda", dtype=torch.int32)
+    pages = torch.arange(15, dtype=torch.int32, device="cuda").repeat(3, 1)
+    slots = torch.empty((3, 512), dtype=torch.int32, device="cuda")
+    lengths = torch.empty_like(valid)
+    select_paged_topk(logits, valid, pages, slots, lengths, deterministic=True)
+    assert lengths.tolist() == [512, 512, 0]
+    assert slots.tolist() == [list(range(448, 960)), list(range(189, 701)), [-1] * 512]

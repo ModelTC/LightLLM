@@ -604,7 +604,7 @@ def select_paged_topk(
         from flashinfer.topk import TopKTieBreak, top_k_ragged_transform
 
         raw = top_k_ragged_transform(
-            logits, torch.zeros_like(effective_lengths), effective_lengths, topk,
+            logits.contiguous(), torch.zeros_like(effective_lengths), effective_lengths, topk,
             deterministic=True, tie_break=TopKTieBreak.SMALL,
         )
     else:
