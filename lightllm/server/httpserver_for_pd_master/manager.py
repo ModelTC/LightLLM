@@ -463,9 +463,10 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 else None
             )
             cluster_router = getattr(self.pd_manager.selector, "cluster_router", None)
+            cluster_miss = False
             if (cluster_router and cached_sampled_key is not None and pretokenized_prompt_ids is not None
                     and not getattr(origin_sampling_params, "disable_prompt_cache", False)):
-                prefetched_cache = await cluster_router.lookup(
+                prefetched_cache, cluster_miss = await cluster_router.lookup(
                     pretokenized_prompt_ids, getattr(request, "headers", {}), prefetched_cache
                 )
             should_reserve_inflight = False
@@ -635,6 +636,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             # PD Master 吞掉该内部分段 marker，并用剩余 token 限额在同一组 P/D 节点上继续。
             while remaining_max_new_tokens > 0:
                 sampling_params = SamplingParams.from_buffer_copy(origin_sampling_params)
+                sampling_params.pd_cluster_l2_miss = cluster_miss and segment_index == 0
                 block_group_request_id = self.id_gen.generate_id()
                 sampling_params.group_request_id = block_group_request_id
                 sampling_params.max_new_tokens = remaining_max_new_tokens

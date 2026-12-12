@@ -372,6 +372,8 @@ class SamplingParams(ctypes.Structure):
         # for OpenAI/Responses/Anthropic endpoints that never read metadata['logprobs'].
         # Occupies 1 tail-padding byte after pd_prefill_first, keeping sizeof(SamplingParams) unchanged.
         ("skip_output_logprobs_metadata", ctypes.c_bool),
+        # Internal first-segment hint in tail padding. The local host cache is still checked.
+        ("pd_cluster_l2_miss", ctypes.c_bool),
     ]
 
     _do_sample: bool = False
@@ -407,6 +409,7 @@ class SamplingParams(ctypes.Structure):
         self.infer_high_priority = 0
         self.pd_node_resource_wait_timeout_seconds = -1
         self.pd_prefill_first = False
+        self.pd_cluster_l2_miss = False
         self.skip_output_logprobs_metadata = False
         self.suggested_dp_index = kwargs.get("suggested_dp_index", -1)
 

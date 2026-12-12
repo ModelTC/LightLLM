@@ -39,10 +39,11 @@ class ClusterRouter:
         ]
 
     async def lookup(self, ids, headers, local):
+        """Return placement data and whether every peer ruled out a remote restore."""
         session = headers.get("X-Session-Id", "")
         ended = headers.get("X-Agent-Event", "") == "end"
         if self.capacity.locked() or (not session and len(ids) < self.min_tokens):
-            return local
+            return local, False
         start = time.monotonic()
         lease = None
         if session:
@@ -61,8 +62,10 @@ class ClusterRouter:
             results = await asyncio.gather(*(probe(h) for h in self.config.nodes))
         locations = {host: r for host, r in zip(self.config.nodes, results) if r and len(r["ready"]) == len(keys)}
         if not any(any(r["ready"]) for r in locations.values()):
-            return local
-        return ClusterMatch(local, keys, locations, (time.monotonic() - start) * 1000)
+            # Missing replies and truncated probes leave the worker free to retry.
+            complete = len(locations) == len(self.config.nodes) and len(keys) == (len(ids) - self.tail) // self.page
+            return local, bool(keys) and complete
+        return ClusterMatch(local, keys, locations, (time.monotonic() - start) * 1000), False
 
     def select(self, snapshot, workers, policy, chars, tokens):
         match, rpc_ms, _ = snapshot.local

@@ -139,6 +139,26 @@ def test_retention_across_ranks_and_compaction(tmp_path):
         a.close()
 
 
+def test_only_complete_negative_snapshot_skips_worker_probe(cluster, monkeypatch):
+    import asyncio
+    from lightllm.server.httpserver_for_pd_master.pd_selector.cluster_cache import ClusterRouter
+
+    router = ClusterRouter(cluster[0].config)
+    ids = list(range(24000))
+    local = (None, 0, b"key")
+    assert asyncio.run(router.lookup(ids, {}, local)) == (local, True)
+    assert asyncio.run(router.lookup(ids[:40], {}, local)) == (local, False)
+    probe = ClusterConfig.probe
+
+    def partial(self, host, *args):
+        if host == cluster[1].node:
+            raise TimeoutError()
+        return probe(self, host, *args)
+
+    monkeypatch.setattr(ClusterConfig, "probe", partial)
+    assert asyncio.run(router.lookup(ids, {}, local)) == (local, False)
+
+
 def test_remote_cost_can_outweigh_locality(cluster):
     import asyncio
     from lightllm.server.httpserver_for_pd_master.pd_selector.cluster_cache import ClusterRouter
@@ -157,7 +177,8 @@ def test_remote_cost_can_outweigh_locality(cluster):
         config=CacheAwareConfig(), _find_worker_match_info=CacheAwarePolicy._find_worker_match_info
     )
     local = (SimpleNamespace(prefill_node=None), 1, b"key")
-    match = asyncio.run(router.lookup(ids, {}, local))
+    match, miss = asyncio.run(router.lookup(ids, {}, local))
+    assert not miss
     workers = [
         SimpleNamespace(
             client_ip_port=f"{w.node}:8000", connection_key=w.node, dispatched_req_num=0, dispatched_prompt_chars=0

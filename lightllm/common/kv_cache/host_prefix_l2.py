@@ -4557,7 +4557,11 @@ class HostPrefixL2Manager:
         if big_alloc is None:
             return False
 
-        if self.cluster is not None and self.store.ready_prefix_end(probe_keys) < probe_keys[-1][1]:
+        if (
+            self.cluster is not None
+            and not req.shm_req.sample_params.pd_cluster_l2_miss
+            and self.store.ready_prefix_end(probe_keys) < probe_keys[-1][1]
+        ):
             # No live request or GPU allocation crosses into the IO pool. Keep the original
             # waiter deadline across retries and leave time for the ordinary slab -> GPU restore.
             deadline = wait_started_at + min(1.0, self.config.max_restore_wait_s / 2)
