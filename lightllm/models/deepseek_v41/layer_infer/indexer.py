@@ -132,11 +132,16 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             and max(1, infer_state.total_token_num // ratio) * (self.index_head_dim + 4) <= 256 * 1024 * 1024
         )
         align_cp = False
+        deterministic_topk = False
         if dense and multi_req:
             cp_plan = getattr(infer_state, "cp_plan", None)
             if cp_plan is not None:
-                align_cp = dense = (
-                    self.layer_idx_ < self.candidate_source
+                mode = os.getenv("LIGHTLLM_CP_DENSE_INDEXER", "0")
+                deterministic_topk = (
+                    mode in ("1", "paged")
+                    and self.index_topk == 512
+                    and self.index_n_heads == 32
+                    and self.layer_idx_ < self.candidate_source
                     and ratio == 2
                     and block_q == 4
                     # Short batches lose more to packing than they save in MQA.
@@ -144,8 +149,8 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
                     and x.shape[0] >= 4096
                     and cp_plan.local_real_tokens >= 512 * indexer_b_req_idx.numel()
                     and infer_state.total_token_num * 4 >= 5 * infer_state.max_kv_seq_len
-                    and os.getenv("LIGHTLLM_CP_DENSE_INDEXER", "0") == "1"
                 )
+                align_cp = dense = deterministic_topk and mode == "1"
             else:
                 aligned_hint = getattr(infer_state, "prefill_q_len_mod4_aligned", None)
                 if block_q == 4 and aligned_hint is not None:
@@ -309,6 +314,10 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             if self.index_topk != 512 and candidates is None:
                 row_pages = pages if page_rows is None else pages[page_rows.long()]
                 select_indexer_topk_slots(logits, valid, row_pages, slots[rows], lengths[rows], 64, None, None)
+            elif deterministic_topk:
+                select_paged_topk(
+                    logits, valid, pages, slots[rows], lengths[rows], page_rows=page_rows, deterministic=True
+                )
             else:
                 select_paged_topk(logits, valid, pages, slots[rows], lengths[rows], candidates, page_rows=page_rows)
             del logits

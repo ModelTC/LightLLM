@@ -592,13 +592,24 @@ def select_indexer_candidates(logits, lengths, indices):
     )
 
 
-def select_paged_topk(logits, lengths, pages, slots, selected_lengths, candidate_blocks=None, *, page_rows=None):
+def select_paged_topk(
+    logits, lengths, pages, slots, selected_lengths, candidate_blocks=None, *, page_rows=None, deterministic=False
+):
     from lightllm.utils.vllm_utils import vllm_ops
 
-    raw = torch.empty_like(slots)
     topk = slots.shape[1]
     effective_lengths = lengths if candidate_blocks is None else lengths.clamp_max(logits.shape[1])
-    _run_vllm_top_k_per_row(vllm_ops, logits, effective_lengths, raw, topk, page_rows=page_rows)
+    if deterministic:
+        # Keep equal-score keys in the same order across different CP tile layouts.
+        from flashinfer.topk import TopKTieBreak, top_k_ragged_transform
+
+        raw = top_k_ragged_transform(
+            logits, torch.zeros_like(effective_lengths), effective_lengths, topk,
+            deterministic=True, tie_break=TopKTieBreak.SMALL,
+        )
+    else:
+        raw = torch.empty_like(slots)
+        _run_vllm_top_k_per_row(vllm_ops, logits, effective_lengths, raw, topk, page_rows=page_rows)
     _paged_topk_transform[(logits.shape[0],)](
         logits,
         raw,

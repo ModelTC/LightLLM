@@ -79,12 +79,12 @@ def run(m, n, layer, divisor=2):
         return z, l, getattr(s, "candidate_block_indices", None)
 
     timings = []
-    for flag in ["0", "1"]:
+    for flag in ["paged", "1"]:
         os.environ["LIGHTLLM_CP_DENSE_INDEXER"] = flag
         out = call()
         torch.cuda.synchronize()
         print(m, n, layer, flag, s.indexer_metadata.dense_mqa, s.indexer_metadata.rows_per_chunk)
-        if flag == "0":
+        if flag == "paged":
             ref = out
         else:
             for x, y in zip(ref, out):
