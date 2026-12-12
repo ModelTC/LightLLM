@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
@@ -45,6 +45,24 @@ class TestDetokenization(unittest.TestCase):
             decode_req.output_ids.append(token_id)
             pieces.append(decode_token(self.tokenizer, decode_req, token_id, []))
         return pieces
+
+    def test_init_leaves_long_prompt_in_shared_memory(self):
+        prompt_len = 128_000
+        tokens = np.arange(prompt_len + 1, dtype=np.int64)
+        tracked_tokens = MagicMock()
+        tracked_tokens.__getitem__.side_effect = tokens.__getitem__
+        req = SimpleNamespace(
+            request_id=1,
+            group_req_id=1,
+            input_len=prompt_len,
+            shm_prompt_ids=SimpleNamespace(arr=tracked_tokens),
+        )
+
+        decode_req = DecodeReq(req)
+
+        tracked_tokens.__getitem__.assert_not_called()
+        self.assertEqual((decode_req.prefix_offset, decode_req.read_offset), (prompt_len - 5, prompt_len))
+        self.assertEqual(decode_req.get_next_token_id_and_index(), (prompt_len, prompt_len))
 
     def test_virtual_prompt_ids_at_boundary_and_large_values(self):
         output_ids = self.tokenizer.encode("hello world", add_special_tokens=False)
