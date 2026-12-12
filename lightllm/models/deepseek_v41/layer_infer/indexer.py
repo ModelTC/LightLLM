@@ -1,3 +1,5 @@
+import os
+
 import deep_gemm
 import torch
 import triton
@@ -14,6 +16,27 @@ from ..triton_kernel.attention import (
 from ..triton_kernel.indexer import rotate_and_cache_indexer_keys, rotate_and_quantize_indexer_queries
 
 
+def _align_cp_queries(page_rows, real_rows, num_requests, block_q):
+    """Return gather and restore indices for request-aligned SM90 query tiles.
+
+    Interleave CP preserves request order except for the trailing HOLD rows.
+    Charge those rows to the last local request (their valid lengths stay zero).
+    Pad each run by repeating its final query. A static upper bound on padding
+    avoids reading a GPU scalar to size the output.
+    """
+    rows = torch.arange(page_rows.numel(), device=page_rows.device)
+    owners = page_rows[:real_rows]
+    starts = torch.searchsorted(owners, owners, side="left")
+    # Up to block_q - 1 extra rows per preceding request. Rounding down
+    # keeps the start aligned and leaves enough room even after skipped IDs.
+    aligned = (starts + owners.long() * (block_q - 1)) // block_q * block_q
+    shift = aligned - starts
+    restore = rows + shift[rows.clamp_max(real_rows - 1)]
+    size = page_rows.numel() + (num_requests - 1) * (block_q - 1)
+    gather = torch.searchsorted(restore, torch.arange(size, device=rows.device), side="right") - 1
+    return gather.clamp_min_(0), restore
+
+
 class DeepseekV41IndexInfer(BaseLayerInfer):
     def __init__(self, layer_idx, network_config):
         self.layer_idx_ = layer_idx
@@ -21,7 +44,7 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         self.index_topk = network_config["index_topk"]
         self.index_n_heads = network_config["index_n_heads"]
         self.index_head_dim = network_config["index_head_dim"]
-        self.indexer_weight_scale = self.index_head_dim ** -0.5 * self.index_n_heads ** -0.5
+        self.indexer_weight_scale = self.index_head_dim**-0.5 * self.index_n_heads**-0.5
         self.eps = network_config["rms_norm_eps"]
         self.is_index_source = layer_idx in network_config["index_source_layer_ids"]
         self.candidate_source = network_config["candidate_source_layer_id"]
@@ -97,7 +120,7 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         indexer_b_req_idx = getattr(infer_state, "indexer_b_req_idx", None)
         if indexer_b_req_idx is None:
             indexer_b_req_idx = infer_state.b_req_idx
-        # DeepGEMM SM90 fp8_mqa_logits (compressed logits mode) lacks an upper-bound
+        # Older DeepGEMM SM90 fp8_mqa_logits (compressed logits mode) lacks an upper-bound
         # guard on per-row writes when a BLOCK_Q tile spans multiple requests with
         # different starts. Check dense-prefill eligibility first so Decode (including
         # CUDA graph capture) never evaluates alignment or touches GPU scalars.
@@ -108,9 +131,21 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             and infer_state.max_q_seq_len > 1
             and max(1, infer_state.total_token_num // ratio) * (self.index_head_dim + 4) <= 256 * 1024 * 1024
         )
+        align_cp = False
         if dense and multi_req:
-            if getattr(infer_state, "cp_plan", None) is not None:
-                dense = False
+            cp_plan = getattr(infer_state, "cp_plan", None)
+            if cp_plan is not None:
+                align_cp = dense = (
+                    self.layer_idx_ < self.candidate_source
+                    and ratio == 2
+                    and block_q == 4
+                    # Short batches lose more to packing than they save in MQA.
+                    and x.shape[0] * capacity >= 256 * 1024 * 1024
+                    and x.shape[0] >= 4096
+                    and cp_plan.local_real_tokens >= 512 * indexer_b_req_idx.numel()
+                    and infer_state.total_token_num * 4 >= 5 * infer_state.max_kv_seq_len
+                    and os.getenv("LIGHTLLM_CP_DENSE_INDEXER", "0") == "1"
+                )
             else:
                 aligned_hint = getattr(infer_state, "prefill_q_len_mod4_aligned", None)
                 if block_q == 4 and aligned_hint is not None:
@@ -133,7 +168,7 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         )
         # Ensure dense multi-request chunking starts each chunk on a BLOCK_Q boundary.
         loop_rows_per_chunk = meta.rows_per_chunk
-        if dense and not sparse and multi_req and loop_rows_per_chunk < x.shape[0]:
+        if dense and not sparse and multi_req and (align_cp or loop_rows_per_chunk < x.shape[0]):
             if loop_rows_per_chunk < block_q:
                 dense = False
                 meta = infer_state.get_indexer_metadata(
@@ -156,8 +191,6 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             key_lengths = (indexer_b_seq_len // ratio).to(torch.int32)
             key_lengths.masked_fill_(indexer_b_req_idx == infer_state.req_manager.HOLD_REQUEST_ID, 0)
             offsets = key_lengths.cumsum(0, dtype=torch.int32) - key_lengths
-            starts = offsets[meta.page_rows.long()]
-            ends = starts + meta.valid_lengths
             keys = gather_indexer_k(
                 packed,
                 ratio,
@@ -168,15 +201,32 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
                 max(1, infer_state.total_token_num // ratio),
                 capacity,
             )
+        valid_lengths, page_indices = meta.valid_lengths, meta.page_rows
+        if align_cp and dense:
+            gather, restore = _align_cp_queries(
+                page_indices, cp_plan.local_real_tokens, indexer_b_req_idx.numel(), block_q
+            )
+            query = query.view(torch.uint8).index_select(0, gather).view(query.dtype)
+            weights = weights.index_select(0, gather)
+            valid_lengths = valid_lengths.index_select(0, gather)
+            # HOLD rows map to batch 0 in the CP state. Keep zero valid lengths
+            # but use the last real start so even the final tile has one owner.
+            page_indices = page_indices.index_select(0, gather.clamp_max(cp_plan.local_real_tokens - 1))
+            original_slots, original_lengths = slots, lengths
+            slots = slots.new_empty((query.shape[0], self.index_topk))
+            lengths = lengths.new_empty(query.shape[0])
+        if dense and not sparse:
+            starts = offsets[page_indices.long()]
+            ends = starts + valid_lengths
         if build:
             infer_state.candidate_block_indices = torch.empty(
                 (x.shape[0], min(self.candidate_topk_blocks, capacity // 8)), dtype=torch.int32, device=x.device
             )
-        for start in range(0, x.shape[0], loop_rows_per_chunk):
-            rows = slice(start, min(start + loop_rows_per_chunk, x.shape[0]))
+        for start in range(0, query.shape[0], loop_rows_per_chunk):
+            rows = slice(start, min(start + loop_rows_per_chunk, query.shape[0]))
             chunk_idx = start // loop_rows_per_chunk
-            valid = meta.valid_lengths[rows]
-            page_rows = meta.page_rows[rows] if meta.page_rows is not None else None
+            valid = valid_lengths[rows]
+            page_rows = page_indices[rows] if page_indices is not None else None
             pages = meta.row_page_table if page_rows is not None else meta.row_page_table[rows]
             candidates = infer_state.candidate_block_indices[rows] if sparse else None
             if sparse:
@@ -196,8 +246,8 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             elif getattr(meta, "next_n", 1) == 2:
                 chunk_len = rows.stop - rows.start
                 gather_idx = meta.gather_indices[2 * rows.start : 2 * rows.stop]
-                grouped_q = query[rows].index_select(0, gather_idx).view(
-                    chunk_len, 2, self.index_n_heads, self.index_head_dim
+                grouped_q = (
+                    query[rows].index_select(0, gather_idx).view(chunk_len, 2, self.index_n_heads, self.index_head_dim)
                 )
                 grouped_w = weights[rows].index_select(0, gather_idx)
                 chunk_pages = meta.row_page_table[rows]
@@ -262,4 +312,8 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             else:
                 select_paged_topk(logits, valid, pages, slots[rows], lengths[rows], candidates, page_rows=page_rows)
             del logits
+        if align_cp and dense:
+            torch.index_select(slots, 0, restore, out=original_slots)
+            torch.index_select(lengths, 0, restore, out=original_lengths)
+            slots, lengths = original_slots, original_lengths
         return slots.unsqueeze(1), lengths

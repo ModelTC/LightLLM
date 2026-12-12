@@ -882,3 +882,17 @@ def test_dspark_collector_and_skip_decoder_cp_sync(monkeypatch):
         ("write_global_kv", torch.Size([2, 8])),
         ("all_reduce", torch.Size([1]), fake_group),
     ]
+
+
+@pytest.mark.parametrize("lengths", [(1, 1, 1, 1), (0, 5, 0, 3), (7, 0, 11, 15), (4, 8, 12, 0)])
+@pytest.mark.parametrize("pad", [0, 1, 3])
+def test_indexer_align_cp_queries(lengths, pad):
+    from lightllm.models.deepseek_v41.layer_infer.indexer import _align_cp_queries
+
+    owners = [i for i, length in enumerate(lengths) for _ in range(length)]
+    page_rows = torch.tensor(owners + [0] * pad, dtype=torch.int32)
+    gather, restore = _align_cp_queries(page_rows, len(owners), len(lengths), 4)
+    assert torch.equal(gather[restore], torch.arange(len(page_rows)))
+    padded = page_rows[gather.clamp_max(len(owners) - 1)]
+    for tile in padded.split(4):
+        assert torch.all(tile == tile[0])
