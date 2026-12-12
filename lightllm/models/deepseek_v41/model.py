@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -351,6 +352,22 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
     def init_runtime(self):
         if self.is_mtp_draft_model:
             return super().init_runtime()
+        if self.enable_prefill_cp and os.getenv("LIGHTLLM_CP_DENSE_INDEXER") in ("1", "paged"):
+            # Ordinary startup batches miss the large mixed-request path. Compile
+            # in the serving process so the JIT build flags match the first replay.
+            from flashinfer.topk import TopKTieBreak, top_k_ragged_transform
+
+            lengths = torch.full((4,), 1024, dtype=torch.int32, device="cuda")
+            top_k_ragged_transform(
+                torch.zeros((4, 1024), dtype=torch.float32, device="cuda"),
+                torch.zeros_like(lengths),
+                lengths,
+                512,
+                deterministic=True,
+                tie_break=TopKTieBreak.SMALL,
+            )
+            torch.cuda.current_stream().synchronize()
+            logger.info("CP deterministic indexer ready")
         # History uses the same physical token slots as full attention, including the HOLD page.
         allocator = self.att_state_manager.full_att_allocator
         tokenizer = PreTrainedTokenizerFast.from_pretrained(self.weight_dir_)
