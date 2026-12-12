@@ -89,3 +89,13 @@ python3 "$EXP_ROOT/srpt/free.py"
 ```
 
 See `234911`, `234914`, `234957`, `235000` and `data/a-rc-srpt-full/full65/`. For reproduction, the launcher now accepts `STEP927_CP4_SRPT=1` on all roles. The original default remains intact. `235238` compared rendered arguments and LightLLM variables for all roles in both modes against the two archived scripts. The later wrapper itself was checked locally. The GPU runs used the exact source archives listed above.
+
+## Experimental package
+
+After the GPU runs, `46f67780dbf58ebdb32f7469ef9375107d9f8ca8` added the opt-in launcher and this record. The application code is identical to `435f5943638345e5bc3706f3fe3ae7bfb9540e18`. The clean archive SHA-256 is `7b17e2f870744113ec2f7138f14b7d6c2e98c2eb03a22d959deff184cb29bc37`. The local image ID is `sha256:7119c18900a167891eddfc97526f0628f546846ca3d0ebf6d0791f4a7906cfc5`. Build `235339` and check `235343` verified the launcher SHA-256 `157028b38d05d2161c8c0f14816f40524f4bcb746f663e7245dadf816e676d66`, shell syntax and 13 routing tests. The image remains local.
+
+```bash
+git archive --format=tar.gz 46f67780dbf58ebdb32f7469ef9375107d9f8ca8 > "$EXP_ROOT/package/source.tar.gz"
+exp -m 'Package experimental Step927 CP4 SRPT launcher 46f67780d immutable source' docker build --network=none -t local/step927:46f67780d "$EXP_ROOT/package"
+exp -m 'Verify in-image profile syntax, revision and routing' docker run --rm --entrypoint bash local/step927:46f67780d -c 'bash -n docs/deepseek41/scripts/step927_cp4.sh && sha256sum docs/deepseek41/scripts/step927_cp4.sh && /opt/conda/bin/python -m unittest unit_tests.server.test_pd_cache_aware_uncached_cost'
+```
