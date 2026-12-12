@@ -48,3 +48,43 @@ Both arms kept the existing path for the two small cases, the 8:1 context skew a
 ## Release gate
 
 The Shanghai allocation ended on December 12 Beijing time under the documented schedule. The local host has four free H200s and lacks a full accessible Step927 checkpoint. A new allocation with the checkpoint and working LLM Bench connectivity is required. Verify model accuracy and tool calls first. Compare default, deterministic paged and deterministic dense on identical cold all-protocol sessions, count eligible batches and measure prefill time. Benchmark the largest passing ratio with the [serving SLA](SLA.md) and repeat the final platform run with the same window and cache state as the reference. The 2× target remains open.
+
+## How large a gain does the full service need?
+
+The [446-second overload run](2026-12-12-step927-prefix-credit.md) used five CP4 prefill nodes. To estimate busy throughput, discard each node's first 50 steps and keep 50-step windows averaging at least 95% of the 32,768-token limit per DP group. Multiply the mean tokens by two groups per node and divide by elapsed step time. The CP ranks replicate these counts. Multiplying by eight would overstate throughput by 4×.
+
+| Node | Busy windows | Input tokens/s | Forward time / step time |
+| --- | ---: | ---: | ---: |
+| 36 | 26 | 191,021 | 96.85% |
+| 37 | 19 | 199,157 | 96.50% |
+| 40 | 27 | 193,865 | 96.73% |
+| 41 | 25 | 195,157 | 95.95% |
+| 42 | 25 | 190,881 | 95.52% |
+
+The sum of those rates is 970,081 tokens/s. The windows can occur at different times. Use this as an estimate of compute capacity under the recorded mix. It includes no allowance for spikes, queueing, failed requests or the long-prompt TTFT deadline.
+
+| Cold arrival interval | Successful uncached demand/s | Required rate multiplier at the same hit rate | Observed token cache hit | Hit rate needed at unchanged speed |
+| --- | ---: | ---: | ---: | ---: |
+| 0–120 s | 1,654,340 | 1.71× | 42.37% | 66.21% |
+| 0–446 s | 1,357,141 | 1.40× | 56.28% | 68.75% |
+
+The estimates assume all work from each interval completes within that interval. A server can carry some work past the boundary. For the full trace, requests over 32K with zero reported prefix hits accounted for 71.00% of uncached work. Those over 512K including partial cache hits accounted for only 9.40%. Optimizing just the very longest context lengths would leave most of the gap. Measure repeated prefixes in the 32K–512K range before taking on extra distributed cache transfers. Distinguish truly unique prefixes from avoidable misses and duplicate in-flight work. Matching token counts alone cannot establish prefix identity.
+
+Experiment `261213-003047` read the archived worker logs and request results on the controller. It used `$EXP_ROOT/scripts/service_bound.py` (SHA-256 `77752119290fd86d415ba9b729d62f360ec2ff054c2816e8661ebaa4e76717a0`).
+
+```bash
+exp -m 'Step927 435f59436 56 H200 446s full65 offline estimate from 5 P busy windows and successful cold traffic, no deployment' python3 "$EXP_ROOT/scripts/service_bound.py"
+```
+
+## Larger mixed batches
+
+Experiment `261213-003130` used the same immutable image and m39 GPU 6. The driver `$EXP_ROOT/kernels/more.py` (SHA-256 `d5082b58ef806d2535a1cb35fd19ce1c4b94b9d05f685406104e364653c18d47`) extends the synthetic two-request case to four and eight requests with uneven boundaries, a final HOLD row and 8,192 local queries. The first request has nearly the maximum context and the others have approximately half that length. All eight cases matched every selected slot and length between the deterministic arms. Each cell gives median paged / dense milliseconds over 13 samples. The comparison covers selection only and runs paged first.
+
+| Requests | 65,536 | 131,072 | 262,144 | 524,288 |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 3.092 / 2.518 | 6.078 / 4.668 | 12.075 / 8.824 | 24.508 / 17.380 |
+| 8 | 2.978 / 2.440 | 5.703 / 4.255 | 11.125 / 8.157 | 22.527 / 16.185 |
+
+```bash
+exp -m 'Step927 d04248418 m39 H200 GPU6 4-8 request dense CP4 mixed stress at 64-512K with actual checkpoint head dimensions' docker run --rm -i --gpus device=6 --network none --entrypoint /opt/conda/bin/python -e PYTHONPATH=/lightllm:/opt/lightllm-1017/deps "$image" -u - < "$EXP_ROOT/kernels/more.py"
+```
