@@ -5,6 +5,20 @@ if [[ $# != 3 || ! -f lightllm/server/api_server.py ]]; then
     echo 'Usage from archive root: bash step927_cp4.sh {pd_master|prefill|decode} HOST_IP MASTER_IP' >&2
     exit 2
 fi
+# Experimental 5P2D profile from the December 12 overload comparison.
+# Set STEP927_CP4_SRPT=1 consistently on the master and all workers.
+master_flags=()
+worker_slots=256
+if [[ ${STEP927_CP4_SRPT:-0} == 1 ]]; then
+    ulimit -Sn 262144
+    unset LIGHTLLM_PD_CACHE_AWARE_PREFIX_CREDIT
+    master_flags+=(--pd_prefill_first)
+    worker_slots=512
+    if [[ $1 == prefill ]]; then
+        export LIGHTLLM_PREFILL_QUEUE_STRATEGY=cache_srpt
+        export LIGHTLLM_CACHE_SRPT_MAX_WAIT_S=45 LIGHTLLM_CACHE_SRPT_MAX_WAIT_INTERVAL_BATCHES=4
+    fi
+fi
 role=$1
 node=$2
 master=$3
@@ -34,14 +48,14 @@ if [[ $role == pd_master ]]; then
     export LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST=1 LIGHTLLM_PD_CACHE_AWARE_THRESHOLD=0.05
     export LIGHTLLM_PD_CACHE_AWARE_REL_THRESHOLD=2.5 LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS=4096
     export LIGHTLLM_PD_CACHE_INFLIGHT_RESERVE=1 LIGHTLLM_PD_CACHE_TREE_MAX_NODES=32000000
-    args+=(--httpserver_workers 8 --pd_master_mode elastic --select_p_d_node_strategy cache_aware
+    args+=(--httpserver_workers 8 "${master_flags[@]}" --pd_master_mode elastic --select_p_d_node_strategy cache_aware
            --disable_pd_cache_high_priority --port 18191 --running_max_req_size 512)
 else
     args+=(--httpserver_workers 1 --pd_master_ip "$master" --pd_master_port 18191 --pd_kv_page_size 8192
            --pd_kv_page_num 8 --tp 8 --nnodes 1 --node_rank 0 --nccl_host "$node" --nccl_port 29793
            --enable_ep_moe --ep_moe_backend deepep_v2_humming --data_type bfloat16 --port 8129
            --mtp_mode dspark --mtp_step 5 --mtp_draft_model_dir "$model/dpark_drafter" --disable_audio
-           --running_max_req_size 256 --mem_fraction 0.88 --linear_att_page_block_num 16 --sampling_backend flashinfer)
+           --running_max_req_size "$worker_slots" --mem_fraction 0.88 --linear_att_page_block_num 16 --sampling_backend flashinfer)
     case $role in
         prefill)
             export LIGHTLLM_PREFILL_STATIC_EPLB_PATH=/data/step927-pd-logs/decode_eplb_fullperm_40x8x0_b9.json
