@@ -20,7 +20,7 @@ PD Master 的 cache-aware prefill 选点策略。
 from __future__ import annotations
 
 import asyncio
-
+import math
 import os
 import random
 import time
@@ -62,6 +62,8 @@ class CacheAwareConfig:
     # compares projected uncached work (queue + uncached_req) vs cold work (cold_queue + full_req)
     # without unconditionally bouncing warm cache hits onto idle cold P nodes.
     uncached_cost_routing: bool = False
+    # Optional maximum queued work per reusable prefix character.
+    prefix_credit: Optional[float] = field(default=None, kw_only=True)
     # Absolute matched-token floor (LIGHTLLM_CACHE_AWARE_MIN_MATCHED_TOKENS): routes to a cache
     # hit when match_rate > cache_threshold OR estimated matched tokens >= min_matched_tokens
     # (0 disables the absolute token floor; recovers e.g. 45K shared prefixes on 200K prompts).
@@ -128,6 +130,12 @@ def build_cache_aware_config_from_env() -> CacheAwareConfig:
         if threshold_raw:
             kwargs["cache_threshold"] = float(threshold_raw)
         return CacheAwareConfig(**kwargs)
+    credit = os.getenv("LIGHTLLM_PD_CACHE_AWARE_PREFIX_CREDIT", "").strip()
+    if credit:
+        value = float(credit)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("LIGHTLLM_PD_CACHE_AWARE_PREFIX_CREDIT must be finite and positive")
+        kwargs["prefix_credit"] = value
     cache_threshold = float(os.getenv("LIGHTLLM_PD_CACHE_AWARE_THRESHOLD", "0.05"))
     if "min_matched_tokens" not in kwargs:
         kwargs["min_matched_tokens"] = 4096
@@ -362,6 +370,9 @@ class CacheAwarePolicy:
                 input_token_num=input_token_num,
                 sampled_key=sampled_key,
             )
+        if self.config.uncached_cost_routing and self.config.prefix_credit is not None:
+            return self._select_by_prefix_credit(workers, loads, cache_match, cache_rpc_ms, input_token_num)
+
         cache_worker, matched_chars, matched_insert_time = self._resolve_best_cache_candidate(
             workers, cache_match, loads=loads, request_load=len(request_text), input_token_num=input_token_num
         )
@@ -606,6 +617,35 @@ class CacheAwarePolicy:
             selected_worker = cache_worker
 
         return selected_worker
+
+    def _select_by_prefix_credit(self, workers, loads, result, cache_rpc_ms, input_token_num):
+        """Compare queued work minus saved prefill across all live owners, including cold workers."""
+        ttl = self.config.owner_stale_ttl_s
+        cutoff = time.monotonic() - ttl if ttl > 0 else None
+        best = None
+        choices = []
+        for worker in workers:
+            requests, queued = loads[worker.connection_key]
+            match = self._find_worker_match_info(result, worker)
+            saved, timestamp = match if match else (0, None)
+            if (cutoff is not None and timestamp is not None and timestamp < cutoff) or not self._qualifies_cache_match(
+                saved, result.input_char_count, input_token_num
+            ):
+                saved, timestamp = 0, None
+            saved = min(saved, result.input_char_count)
+            # The full prompt cost is constant across workers. Only discount the reusable part.
+            rank = (queued - saved * self.config.prefix_credit, -saved, requests)
+            if best is None or rank < best:
+                best = rank
+                choices.clear()
+            if rank == best:
+                choices.append((worker, saved, timestamp))
+        selected, saved, timestamp = random.choice(choices)
+        return selected, PDSelectionExtraInfo(
+            estimated_cache_hit_rate=saved / max(1, result.input_char_count),
+            cache_last_insert_time=timestamp,
+            cache_rpc_ms=cache_rpc_ms,
+        )
 
     def _select_worker_by_uncached_cost(
         self,

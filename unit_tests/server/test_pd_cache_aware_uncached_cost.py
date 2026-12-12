@@ -328,5 +328,40 @@ class TestCacheAwareUncachedCost(unittest.TestCase):
         self.assertLess(extra_multi.effective_prefill_load_chars, len(prompt) * 0.25)
 
 
+class TestPrefixCredit(unittest.TestCase):
+    def choose(self, hit, queued, *, credit='1.25', age=0, ttl=0):
+        from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import PromptCacheMatchResult
+        import time
+
+        env = {'LIGHTLLM_PD_CACHE_AWARE_UNCACHED_COST': '1',
+               'LIGHTLLM_PD_CACHE_AWARE_PREFIX_CREDIT': credit,
+               'LIGHTLLM_PD_CACHE_AWARE_OWNER_STALE_TTL_S': str(ttl)}
+        with patch.dict(os.environ, env):
+            cfg = build_cache_aware_config_from_env()
+        policy = CacheAwarePolicy(_LocalTreeAdapter(cfg), cfg)
+        owner = _worker('owner', chars=queued, reqs=1)
+        idle = _worker('idle')
+        match = PromptCacheMatchResult(prefill_node='owner', matched_char_count=hit,
+                                       input_char_count=100000, last_insert_time=time.monotonic() - age)
+        selected, info = asyncio.run(policy.select_worker([owner, idle], 'x' * 100000, prefetched_cache=(match, 0)))
+        return selected.connection_key, info.estimated_cache_hit_rate
+
+    def test_small_hit_cannot_justify_large_queue(self):
+        self.assertEqual(self.choose(6000, 80000), ('idle', 0))
+        self.assertEqual(self.choose(6000, 80000, credit=''), ('owner', 0.06))
+
+    def test_large_hit_justifies_wait(self):
+        self.assertEqual(self.choose(90000, 100000), ('owner', 0.9))
+        self.assertEqual(self.choose(90000, 115000), ('idle', 0))
+
+    def test_expired_owner_gets_no_credit(self):
+        self.assertEqual(self.choose(90000, 1000, age=61, ttl=60), ('idle', 0))
+
+    def test_invalid_credit(self):
+        for value in ('-1', 'nan', 'inf', '0'):
+            with self.assertRaises(ValueError):
+                self.choose(6000, 80000, credit=value)
+
+
 if __name__ == "__main__":
     unittest.main()
