@@ -154,6 +154,9 @@ class _DecodeTransModule:
         self.ready_page_task_queue = queue.Queue()
         self.success_queue = queue.Queue()
         self.failed_queue = queue.Queue()
+        # 如果在 fail_loop 里等 12 秒才还页，后面的失败请求也得跟着等。
+        # 让 fail_loop 立即上报失败，所有需要延迟归还的页共用一个回收线程。
+        self.delayed_free_queue = queue.Queue()
 
         self.page_index_queue = queue.Queue()
         for page_index in range(self.args.pd_kv_page_num):
@@ -170,6 +173,7 @@ class _DecodeTransModule:
             self.read_page_to_mems_loop,
             self.success_loop,
             self.fail_loop,
+            self.delayed_free_page_loop,
         ]:
             threading.Thread(target=func, daemon=True).start()
         return
@@ -286,11 +290,6 @@ class _DecodeTransModule:
                                 local_trans_task = self.waiting_dict.pop(notify_obj.get_key(), None)
                                 if local_trans_task is not None:
                                     local_trans_task.error_info = notify_obj.error_info
-                                    # TODO: 这里设置 12 秒超时后会立即将任务放入 failed_queue，
-                                    # fail_loop 会直接归还任务占用的 page，因此该超时时间实际不会再被检查。
-                                    # 如果底层异步传输尚未结束，page 可能被新任务提前复用，导致脏数据。
-                                    # 后续需要在确认传输已经静默（DONE/ERR）后再回收 page。
-                                    local_trans_task.transfer_time_out_secs = 12
                                     self.failed_queue.put(local_trans_task)
 
                             self._abort(
@@ -387,14 +386,17 @@ class _DecodeTransModule:
                     self.waiting_dict[key] = trans_task
                 self.transporter.send_write_ready_task_to_prefill_node(trans_task=trans_task)
             except BaseException as e:
+                # 发送 READY 期间，另一个线程可能已经处理了超时或收到了 Prefill 的回复。
+                # 如果 pop 返回 None，仍要记录发送异常、清理连接，但不能再把任务放进失败队列。
+                # 否则同一页会被归还两次，之后两个请求可能同时拿到它。
                 with self.waiting_dict_lock:
-                    self.waiting_dict.pop(key, None)
+                    waiting_task = self.waiting_dict.pop(key, None)
                 logger.error(f"send write ready task to prefill node failed: {trans_task.to_str()}")
                 logger.exception(str(e))
                 self.transporter.remove_remote_agent(peer_name=trans_task.prefill_agent_name)
-                trans_task.error_info = f"send write ready task to prefill node failed: {str(e)}"
-                self.failed_queue.put(trans_task)
-                continue
+                if waiting_task is not None:
+                    waiting_task.error_info = f"send write ready task to prefill node failed: {str(e)}"
+                    self.failed_queue.put(waiting_task)
 
         return
 
@@ -476,6 +478,19 @@ class _DecodeTransModule:
                     logger.debug(f"trans task ret success:{ret}")
 
     @log_exception
+    def delayed_free_page_loop(self):
+        # 每页都从入队时开始等 12 秒，先入队的页先到期。
+        # 例如两页相隔 1 秒入队，归还第一页后，第二页只需再等约 1 秒。
+        # 队列里存的是每页的归还时间，取出后只等剩下的时间。
+        # 入队和出队都用 time.monotonic() 计时，避免系统校时影响等待时长。
+        while True:
+            deadline, page_index = self.delayed_free_queue.get()
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            self.page_index_queue.put(page_index)
+
+    @log_exception
     def fail_loop(self):
         torch.cuda.set_device(self.device_id)
         while True:
@@ -483,7 +498,16 @@ class _DecodeTransModule:
 
             # 回收页面
             if trans_task.dst_page_index is not None:
-                self.page_index_queue.put(trans_task.dst_page_index)
+                # Decode 判定请求失败时，旧请求仍可能往这页写数据。
+                # NIXL 下，Prefill 收到 READY 后可以直接写入这页，Decode 超时不会取消远端 WRITE。
+                # NCCL 下，Decode 在发送 READY 前就把 recv 放进了接收队列。超时或报错时，
+                # 任务可能直接进入 fail_loop，跳过了正常路径中等待 recv 完成的步骤。
+                #
+                # 例如请求 A 超时后，请求 B 马上拿到了同一页。B 的数据刚写完，A 的数据
+                # 才到，就可能覆盖 B 的数据，导致 Decode 把 A 的数据拷进 B 的缓存。
+                # 因此两种模式都把这页多留 12 秒。这个经验值只能降低风险，
+                # 如果旧请求在页面复用后才写入，仍有可能覆盖新请求的数据。
+                self.delayed_free_queue.put((time.monotonic() + 12, trans_task.dst_page_index))
 
             if trans_task.xfer_handle is not None:
                 self.transporter.release_xfer_handle(trans_task.xfer_handle)
