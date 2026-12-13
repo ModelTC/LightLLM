@@ -136,7 +136,7 @@ class MetricClient(threading.Thread):
         try:
             self.task_queue.put_nowait(task_func)
         except queue.Full:
-            if log_time_ready("metric_client_queue_full", 60):
+            if log_time_ready("metric_client_queue_full", 30):
                 logger.warning("monitor task queue is full")
 
     def run(self):

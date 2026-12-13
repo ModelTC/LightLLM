@@ -16,14 +16,14 @@ def test_queue_full_warning_rate_limit(monkeypatch):
         clock.time.return_value = 0
         client.counter_inc("queued")
         client.counter_inc("dropped")
-        clock.time.return_value = 59.9
+        clock.time.return_value = 29.9
         client.counter_inc("dropped")
         warn.assert_not_called()
-        clock.time.return_value = 60
+        clock.time.return_value = 30
         client.counter_inc("dropped")
         client.counter_inc("dropped")
         warn.assert_called_once_with("monitor task queue is full")
-        clock.time.return_value = 120
+        clock.time.return_value = 60
         client.counter_inc("dropped")
         assert warn.call_count == 2
         client.task_queue.get_nowait()()
