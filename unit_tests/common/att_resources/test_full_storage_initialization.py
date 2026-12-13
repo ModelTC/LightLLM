@@ -16,7 +16,7 @@ from unit_tests.common.att_resources.model_helpers import prepare_model_states
 import pytest
 import torch
 
-from lightllm.common.attention_state.full_att import MLAFullAttentionState, PackedMLAFullAttentionState
+from lightllm.common.attention.state.full_att import MLAFullAttentionState, PackedMLAFullAttentionState
 from lightllm.utils.envs_utils import get_env_start_args
 from unit_tests.common.att_resources.test_capacity import allocated_bytes
 from unit_tests.server.router.model_infer.test_cpu_resource_layout import CASES, make_runtime, runtime

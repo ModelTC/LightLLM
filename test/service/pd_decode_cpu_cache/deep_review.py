@@ -90,12 +90,17 @@ def serve(args):
         "--linear_att_cache_size",
         "64",
         "--disable_cudagraph",
-        "--llm_prefill_att_backend",
-        "triton",
-        "triton",
-        "--llm_decode_att_backend",
-        "triton",
-        "triton",
+        "--att_backend",
+        "gqa.prefill=triton",
+        "gqa.decode=triton",
+        "mla.prefill=triton",
+        "mla.decode=triton",
+        "sparse_mla.prefill=triton",
+        "sparse_mla.decode=triton",
+        "gdn.prefill=triton",
+        "gdn.decode=triton",
+        "kda.prefill=triton",
+        "kda.decode=triton",
     ]
     if "graph" in args.profile or "mtp" in args.profile:
         common.remove("--disable_cudagraph")

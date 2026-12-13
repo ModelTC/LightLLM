@@ -55,6 +55,7 @@ class DeepseekV4MTPModel(DeepseekV4TpPartModel):
         self._cos_cached_compress = self.main_model._cos_cached_compress
         self._sin_cached_compress = self.main_model._sin_cached_compress
         self.dsv4_workspace = self.main_model.dsv4_workspace
+        self.swa_prefill_buffer = self.main_model.swa_prefill_buffer
         for layer in self.layers_infer:
             layer.freqs_cis = self._freqs_cis_compress if layer.compress_ratio else self._freqs_cis_sliding
             layer.cos_compress_table = self._cos_cached_compress

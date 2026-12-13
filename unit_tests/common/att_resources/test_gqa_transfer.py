@@ -5,9 +5,9 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from lightllm.common.attention_state.full_att import GQAAttentionConfig, GQAFullAttentionState
-from lightllm.common.attention_state.full_att.gqa.gqa_transfer import transfer_gqa_pages
-from lightllm.common.attention_state.types import StateTransferLayout
+from lightllm.common.attention.state.full_att import GQAAttentionConfig, GQAFullAttentionState
+from lightllm.common.attention.state.full_att.gqa.gqa_transfer import transfer_gqa_pages
+from lightllm.common.attention.state.types import StateTransferLayout
 
 if TYPE_CHECKING:
     from easydict import EasyDict
@@ -112,7 +112,7 @@ def test_wide_transfer_preserves_unaligned_pages_and_strided_fields(
     pd_args: "EasyDict",
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from lightllm.common.attention_state.full_att import gqa_transfer
+    from lightllm.common.attention.state.full_att import gqa_transfer
 
     pd_args.pd_kv_page_size = 2
     config = GQAAttentionConfig(

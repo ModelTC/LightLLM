@@ -559,40 +559,43 @@ Performance Optimization Parameters
 
     The inference backend will use microbatch overlap mode for decoding
 
-.. option:: --llm_prefill_att_backend
+.. option:: --att_backend
 
-    Set the attention backend for the prefill phase. For hybrid linear-attention models such as Qwen3.5,
-    the first value selects the full-attention backend and the optional second value selects the
-    linear-attention backend. If the second value is omitted, it defaults to ``auto``.
+    Choose the attention implementation per algorithm family and phase, as ``FAMILY.PHASE=BACKEND``
+    entries. Families are ``gqa`` (MHA/MQA/GQA), ``mla``, ``sparse_mla``, ``cx_swa``, ``qsa``, ``gdn`` (Qwen3.5 linear
+    attention) and ``kda`` (GLM-5.3-Flash linear attention); phases are ``prefill`` and ``decode``.
+    Entries that are omitted use ``auto``, which picks the best implementation that supports the layer
+    and passes validation on the GPU. Configurations with Triton support can fall back to ``triton``.
 
-    Full-attention options:
+    * ``gqa.prefill``, ``mla.prefill``: ``auto`` (fa3 > flashinfer > triton), ``fa3``, ``flashinfer``, ``triton``
+    * ``gqa.decode``, ``mla.decode``: ``auto`` (flashinfer > fa3 > triton; fa3 first when ``--mtp_step`` > 0),
+      ``fa3``, ``flashinfer``, ``triton``
+    * ``sparse_mla.prefill``, ``sparse_mla.decode``: ``auto``, ``flashmla_sparse``, ``flashmla``, ``fa3`` (subject to KV layout)
+    * ``cx_swa.prefill``, ``cx_swa.decode``: ``auto``, ``flashmla``
+    * ``qsa.prefill``, ``qsa.decode``: ``auto``, ``fa3``
+    * ``gdn.prefill``: ``auto`` (flashqla > triton), ``flashqla``, ``triton``
+    * ``gdn.decode``, ``kda.decode``: ``auto``, ``triton``
 
-    * ``auto``: Automatically select the best backend (default), with priority fa3 > flashinfer > triton
-    * ``fa3``: Use Flash-Attention 3 backend
-    * ``flashinfer``: Use FlashInfer backend
-    * ``triton``: Use Triton backend
+    Example: ``--att_backend gqa.prefill=fa3 gqa.decode=flashinfer gdn.prefill=flashqla``.
 
-    Linear-attention options for Qwen3.5:
+    For Gemma 4 with the default unquantized KV cache, explicitly select Triton when launching the server.
+    FlashInfer planning for full-attention layers copies metadata from the GPU to the CPU and synchronizes
+    the CUDA stream during prefill, eager decode, and decode CUDA Graph replay. Triton avoids those planner waits.
 
-    * ``auto``: Automatically select the best backend (default), with priority flashqla > triton
-    * ``flashqla``: Use FlashQLA backend
-    * ``triton``: Use Triton backend
+    .. code-block:: bash
 
-    Example: ``--llm_prefill_att_backend fa3 flashqla``.
+        python -m lightllm.server.api_server --model_dir /path/to/gemma-4 \
+            --att_backend gqa.prefill=triton gqa.decode=triton
 
-    Linear-attention options for GLM-5.3-Flash:
+    ``kda.prefill`` (GLM-5.3-Flash linear attention):
 
     * ``auto`` (default): On Hopper with BF16 computation and BF16 recurrent state, use FlashKDA
-      when installed and compatible. Select it for query chunks up to 8192 tokens with at least
-      16 local KDA heads, or up to 2048 tokens with fewer heads. The longest query chunk in the
-      batch determines selection, before Q/K normalization. Other cases use Triton.
-      These conservative limits reflect measured H100/H200 performance; explicit selection
-      can override them for other workloads.
+      when installed and compatible. Once selected, every prefill step runs FlashKDA. Other cases use Triton.
     * ``triton``: Always use Triton, without importing FlashKDA.
     * ``flashkda``: Use the optional FlashKDA prefill kernel, in both native and replay SSM modes.
       The FlashKDA installation must support the current GPU and model inputs. Explicit selection
-      bypasses the automatic length policy; decode and MTP verification continue to use the selected
-      SSM mode's existing kernels.
+      runs the same machine check and reports an error when FlashKDA cannot load. Decode and MTP
+      verification continue to use the selected SSM mode's existing kernels.
 
     Install FlashKDA with CUDA 12.9 or newer:
 
@@ -600,7 +603,7 @@ Performance Optimization Parameters
 
         pip install --no-build-isolation git+https://github.com/MoonshotAI/FlashKDA.git
 
-    Select it with ``--llm_prefill_att_backend auto flashkda``. A missing or unloadable optional
+    Select it with ``--att_backend kda.prefill=flashkda``. A missing or unloadable optional
     package falls back to Triton in ``auto`` mode, and reports an installation error in explicit mode.
     FlashKDA uses BF16 internal recurrent updates even with FP32 state storage.
     Automatic selection therefore keeps FP32 state configurations on Triton.
@@ -610,25 +613,7 @@ Performance Optimization Parameters
     with FlashKDA. It does not quantize KDA inputs or recurrent state to FP8. KDA's persistent
     state layout is unchanged for decode, MTP, prefix-cache restore and PD transfer.
 
-.. option:: --llm_decode_att_backend
-
-    Set the attention backend for the decode phase. For hybrid linear-attention models such as Qwen3.5,
-    the first value selects the full-attention backend and the optional second value selects the
-    linear-attention backend. If the second value is omitted, it defaults to ``auto``.
-
-    Full-attention options:
-
-    * ``auto``: Automatically select the best backend (default), with priority fa3 > flashinfer > triton
-    * ``fa3``: Use Flash-Attention 3 backend
-    * ``flashinfer``: Use FlashInfer backend
-    * ``triton``: Use Triton backend
-
-    Linear-attention options for Qwen3.5:
-
-    * ``auto``: Automatically select the best backend (default; currently selects triton)
-    * ``triton``: Use Triton backend
-
-    Example: ``--llm_decode_att_backend flashinfer triton``.
+    Migrate existing ``--llm_prefill_att_backend`` and ``--llm_decode_att_backend`` settings to phase entries under ``--att_backend``.
 
 .. option:: --llm_kv_type
 

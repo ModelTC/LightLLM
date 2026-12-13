@@ -1,7 +1,7 @@
 """DeepSeek V4.1 cache layouts and compressor state configuration."""
 
-from lightllm.common.attention_state.bounded_att import WindowCompressorStateConfig
-from lightllm.common.attention_state.full_att.compressed_att.compressed_att_state import CompressedAttentionConfig
+from lightllm.common.attention.state.bounded_att import WindowCompressorStateConfig
+from lightllm.common.attention.state.full_att.compressed_att.compressed_att_state import CompressedAttentionConfig
 
 
 def _validated_layer_ratios(model_config, model_logical_layer_ids, tp_rank, tp_world_size):
@@ -64,11 +64,13 @@ def create_compressor_configs(
     c2_source_layers = tuple(layer for layer, ratio in layer_ratios if ratio == 2 and layer in kv_source_layers)
     if not c2_source_layers:
         return ()
+    head_dim = model_config["head_dim"]
     config = WindowCompressorStateConfig(
         logical_layer_ids=c2_source_layers,
         window_size=2,
         compress_stride=2,
-        candidate_dim=model_config["head_dim"],
+        state_dim=2 * head_dim,
+        gate_offset=head_dim,
         target="kv",
         tp_rank=tp_rank,
         tp_world_size=tp_world_size,

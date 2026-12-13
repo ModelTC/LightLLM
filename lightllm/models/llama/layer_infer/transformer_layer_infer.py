@@ -1,15 +1,19 @@
-from lightllm.common.attention_state.full_att import FullAttentionState
-from lightllm.common.basemodel.attention import AttControl
 import torch
 import triton
 import torch.distributed as dist
 from functools import partial
+
+from lightllm.common.basemodel import TransformerLayerInferTpl
+from lightllm.common.basemodel.basemodel import TpPartBaseModel
+from lightllm.common.basemodel.infer_struct import InferStateInfo
+from lightllm.common.attention.backend.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
+from lightllm.common.attention.state.full_att import FullAttentionState
+from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
+from lightllm.distributed.communication_op import all_gather_into_tensor, reduce_scatter_tensor
+from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.llama.layer_weights.transformer_layer_weight import LlamaTransformerLayerWeight
 from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
-from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
-from lightllm.models.llama.infer_struct import LlamaInferStateInfo
-from lightllm.common.basemodel import TransformerLayerInferTpl
-from lightllm.distributed.communication_op import all_gather_into_tensor, reduce_scatter_tensor
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -30,6 +34,22 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
         self._bind_func()
         return
 
+    def attention_config(self, model: TpPartBaseModel) -> LayerAttentionConfig:
+        args = model.args
+        config = gqa_att_config(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=gqa_has_q_scale(
+                llm_kv_type=args.llm_kv_type,
+                calibration_config_path=args.kv_quant_calibration_config_path,
+            ),
+        )
+        return LayerAttentionConfig(prefill=config, decode=config)
+
     def _bind_func(self):
         self._bind_norm()
         return
@@ -39,53 +59,44 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
         self._ffn_norm = partial(LlamaTransformerLayerInfer._ffn_norm, self)
         return
 
-    def _context_attention_kernel(
-        self,
-        q: torch.Tensor,
-        kv: torch.Tensor,
-        infer_state: LlamaInferStateInfo,
-        layer_weight: LlamaTransformerLayerWeight,
-    ) -> torch.Tensor:
+    def _gqa_attention(self, phase: str, q: torch.Tensor, infer_state: InferStateInfo, layer_weight) -> torch.Tensor:
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase=phase,
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
         state = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role,
             state_type_filter="gqa",
             logical_layer_id=self.layer_num_,
             state_class=FullAttentionState,
         )
-        _k, _v = state.get_layer_view(logical_layer_id=self.layer_num_)
-        _q = q.view(-1, self.tp_q_head_num_, self.head_dim_)
-        o_tensor = infer_state.prefill_att_state.prefill_att(
-            q=_q,
-            k=_k,
-            v=_v,
-            att_control=AttControl(logical_layer_id=self.layer_num_),
+        keys, values = state.get_layer_view(logical_layer_id=self.layer_num_)
+        config = backend.att_config
+        query = q.view(-1, config.num_heads, config.head_dim)
+        inputs = gqa_att_inputs(
+            q=query,
+            k_cache=keys,
+            v_cache=values,
+            kv_scales=state.get_layer_kv_scales(logical_layer_id=self.layer_num_),
+            sink_logits=None,
+            alibi_slopes=None,
+        )
+        output = backend.forward(
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=inputs,
+            out=self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device),
             alloc_func=self.alloc_tensor,
         )
-        o_tensor = o_tensor.view(q.shape)
-        return o_tensor
+        return output.view(q.shape)
 
-    def _token_attention_kernel(
-        self,
-        q: torch.Tensor,
-        infer_state: LlamaInferStateInfo,
-        layer_weight: LlamaTransformerLayerWeight,
-    ) -> torch.Tensor:
-        state = infer_state.att_state_manager.get_state(
-            model_role=infer_state.att_state_role,
-            state_type_filter="gqa",
-            logical_layer_id=self.layer_num_,
-            state_class=FullAttentionState,
-        )
-        _k, _v = state.get_layer_view(logical_layer_id=self.layer_num_)
-        _q = q.view(-1, self.tp_q_head_num_, self.head_dim_)
-        o_tensor = infer_state.decode_att_state.decode_att(
-            q=_q,
-            k=_k,
-            v=_v,
-            att_control=AttControl(logical_layer_id=self.layer_num_),
-            alloc_func=self.alloc_tensor,
-        )
-        return o_tensor.view(q.shape)
+    def _context_attention_kernel(self, q, kv, infer_state: InferStateInfo, layer_weight, out=None) -> torch.Tensor:
+        return self._gqa_attention(phase="prefill", q=q, infer_state=infer_state, layer_weight=layer_weight)
+
+    def _token_attention_kernel(self, q, infer_state: InferStateInfo, layer_weight, out=None) -> torch.Tensor:
+        return self._gqa_attention(phase="decode", q=q, infer_state=infer_state, layer_weight=layer_weight)
 
     def _att_norm(
         self, input, infer_state: LlamaInferStateInfo, layer_weight: LlamaTransformerLayerWeight
@@ -111,18 +122,11 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
             infer_state.position_sin,
         )
 
-        if infer_state.need_dp_prefill_balance:
-            q = infer_state._all_to_all_unbalance_get(data=q)
-            cache_kv = infer_state._all_to_all_unbalance_get(data=cache_kv)
-
         return q, cache_kv
 
     def _get_o(
         self, input, infer_state: LlamaInferStateInfo, layer_weight: LlamaTransformerLayerWeight
     ) -> torch.Tensor:
-        if infer_state.need_dp_prefill_balance:
-            input = infer_state._all_to_all_balance_get(data=input)
-
         input = input.view(-1, self.tp_o_head_num_ * self.head_dim_)
         o_tensor = layer_weight.o_proj.mm(input)
 

@@ -6,7 +6,6 @@ import torch
 import triton
 
 from lightllm.common.basemodel import TpPartBaseModel
-from lightllm.common.basemodel.attention.nsa.glm5_next import Glm5NextSparseAttBackend
 from lightllm.models.glm5_next.config import Glm5NextResourceConfig
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.models.llama.layer_infer.post_layer_infer import LlamaPostLayerInfer
@@ -19,8 +18,8 @@ from .layer_weights.transformer_layer_weight import Glm5NextTransformerLayerWeig
 if TYPE_CHECKING:
     from easydict import EasyDict
     from lightllm.server.core.objs.start_args_type import StartArgs
-    from lightllm.common.attention_state.full_att import FullAttentionState
-    from lightllm.common.attention_state.bounded_att import BoundedAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState
+    from lightllm.common.attention.state.bounded_att import BoundedAttentionState
 
 
 class Glm5NextTpPartModel(TpPartBaseModel):
@@ -43,7 +42,7 @@ class Glm5NextTpPartModel(TpPartBaseModel):
         device: str = "meta",
     ) -> list["BoundedAttentionState"]:
         """分别创建 KDA 运行态和索引 key 的无重叠池化窗口，不分配大小页。"""
-        from lightllm.common.attention_state.bounded_att import (
+        from lightllm.common.attention.state.bounded_att import (
             ConvSSMStateConfig,
             WindowCompressorStateConfig,
             create_kda_state,
@@ -88,13 +87,15 @@ class Glm5NextTpPartModel(TpPartBaseModel):
             assert (
                 args.linear_att_hash_page_size % config["index_kpool"] == 0
             ), "GLM cache pages must align to index_kpool"
+            index_head_dim = config["index_head_dim"]
             states.append(
                 create_window_compressor_state(
                     config=WindowCompressorStateConfig(
                         logical_layer_ids=full_layers,
                         window_size=config["index_kpool"],
                         compress_stride=config["index_kpool"],
-                        candidate_dim=config["index_head_dim"],
+                        state_dim=2 * index_head_dim,
+                        gate_offset=index_head_dim,
                         target="indexer",
                         dtype=get_torch_dtype(args.data_type),
                         tp_rank=tp_rank,
@@ -129,7 +130,7 @@ class Glm5NextTpPartModel(TpPartBaseModel):
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
         """GLM full-attention 层采用 NoPE packed MLA，并保存压缩 indexer 字段。"""
-        from lightllm.common.attention_state.full_att import (
+        from lightllm.common.attention.state.full_att import (
             PackedMLALogicalConfig,
             create_packed_mla_state,
         )
@@ -154,16 +155,6 @@ class Glm5NextTpPartModel(TpPartBaseModel):
             device="meta",
         )
         return [state]
-
-    def prepare_attention_states(self) -> None:
-        super().prepare_attention_states()
-        if self.args.llm_kv_type == "fp8kv_dsa" and self.att_state_manager.get_full_attention_states(
-            self.att_state_role
-        ):
-            from lightllm.common.basemodel.attention.nsa.fp8_glm5_next import Fp8Glm5NextSparseAttBackend
-
-            # Reserve fixed scratch space before the shared KV capacity is profiled.
-            Fp8Glm5NextSparseAttBackend.allocate_prefill_workspaces(self)
 
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json")) as f:
@@ -192,26 +183,6 @@ class Glm5NextTpPartModel(TpPartBaseModel):
         self.kv_lora_rank = self.config["kv_lora_rank"]
         self.v_head_dim = self.config.get("v_head_dim", self.qk_nope_head_dim)
         self.head_dim_ = self.kv_lora_rank + self.qk_rope_head_dim
-
-    def _init_att_backend(self):
-        from lightllm.common.basemodel.attention.nsa.fp8_glm5_next import (
-            Fp8Glm5NextSparseAttBackend,
-        )
-
-        backend_class = (
-            Fp8Glm5NextSparseAttBackend if self.args.llm_kv_type == "fp8kv_dsa" else Glm5NextSparseAttBackend
-        )
-        self.prefill_att_backend = backend_class(model=self)
-        self.decode_att_backend = self.prefill_att_backend
-
-    def _init_att_backend1(self):
-        from lightllm.common.basemodel.attention.create_linear_utils import (
-            get_kda_linear_att_backend_class,
-        )
-
-        backend_cls = get_kda_linear_att_backend_class()
-        self.prefill_att_backend1 = backend_cls(model=self)
-        self.decode_att_backend1 = self.prefill_att_backend1
 
     def _init_custom(self):
         triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device="cuda", dtype=torch.int8))

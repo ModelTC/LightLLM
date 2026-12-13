@@ -10,11 +10,13 @@ import triton
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import set_env_start_args
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda import (
+from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.kda import (
     chunk_kda_with_fused_gate,
     fused_kda_gate_chunk_cumsum,
 )
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.kda_decode import fused_recurrent_kda
+from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.kda_decode import (
+    fused_recurrent_kda,
+)
 from lightllm.models.glm5_next.triton_kernel.kpool import (
     compress_pools,
     gather_pools,
@@ -22,7 +24,10 @@ from lightllm.models.glm5_next.triton_kernel.kpool import (
     get_pool_ranges,
     expand_topk,
 )
-from lightllm.models.glm5_next.triton_kernel.index_quant import hadamard_transform_quant_fp8
+from lightllm.models.glm5_next.triton_kernel.index_quant import (
+    hadamard_transform_quant_fp8,
+)
+from unit_tests.common.attention.build_info import build_info
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -50,10 +55,12 @@ def test_kda_chunk_and_decode_match_recurrence(tokens):
         out, state = _reference_kda(q[0, i], k[0, i], v[0, i], gate[0, i], beta[0, i], a, bias, state)
         expected.append(out)
     expected = torch.stack(expected).unsqueeze(0)
+    values = v.clone()
+    destination = torch.empty_like(values) if tokens > 64 else None
     actual, final = chunk_kda_with_fused_gate(
         q=q,
         k=k,
-        v=v.clone(),
+        v=values,
         raw_g=gate,
         beta=beta.float().sigmoid(),
         A_log=a,
@@ -63,7 +70,11 @@ def test_kda_chunk_and_decode_match_recurrence(tokens):
         use_qk_l2norm_in_kernel=True,
         cu_seqlens=torch.tensor([0, tokens], dtype=torch.int32, device="cuda"),
         safe_gate=True,
+        out=destination,
     )
+    assert actual is (values if destination is None else destination)
+    if destination is not None:
+        assert torch.equal(values, v)
     torch.testing.assert_close(actual.float(), expected, atol=4e-3, rtol=3e-2)
     torch.testing.assert_close(final[0], state, atol=8e-3, rtol=3e-2)
     # Reuse a nonzero request slot; the neighboring requests must stay intact.
@@ -85,6 +96,22 @@ def test_kda_chunk_and_decode_match_recurrence(tokens):
         torch.testing.assert_close(out[0, 0].float(), expected[0, i], atol=2e-3, rtol=1e-2)
     torch.testing.assert_close(states[2], state, atol=2e-5, rtol=2e-4)
     assert torch.equal(states[[0, 1, 3]], unchanged)
+    # Writing into the caller's out gives the same output and state.
+    step = (
+        q[:, :1],
+        k[:, :1],
+        v[:, :1],
+        gate[:, :1].reshape(1, 1, -1),
+        beta[:, :1],
+        a,
+        bias.flatten(),
+    )
+    index = torch.tensor([2], device="cuda", dtype=torch.int32)
+    own_states, out_states = states.clone(), states.clone()
+    own, _ = fused_recurrent_kda(*step, own_states, index)
+    out = torch.empty_like(v[:, :1])
+    assert fused_recurrent_kda(*step, out_states, index, out=out)[0] is out
+    assert torch.equal(out, own) and torch.equal(out_states, own_states)
 
 
 @pytest.mark.parametrize("seq_lens", [(65,), (3, 65, 129)])
@@ -273,7 +300,18 @@ def test_kpool_decode_cuda_graph_and_padding():
     cu_q_lens = torch.arange(5, device="cuda", dtype=torch.int32)
 
     def run():
-        compress_pools(raw, tail, packed, ape, lengths, mem_index, req_idx, cu_q_lens, lengths, max_q_seq_len=1)
+        compress_pools(
+            raw,
+            tail,
+            packed,
+            ape,
+            lengths,
+            mem_index,
+            req_idx,
+            cu_q_lens,
+            lengths,
+            max_q_seq_len=1,
+        )
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -402,7 +440,18 @@ def test_kpool_packed_kv_above_two_gib():
     zero = torch.zeros(4, device="cuda", dtype=torch.int32)
     ragged = torch.tensor([0, 1, 2, loc], device="cuda", dtype=torch.int32)
     cu_q_lens = torch.tensor([0, 4], device="cuda", dtype=torch.int32)
-    compress_pools(raw, tail, packed, ape, lengths, ragged, zero[:1], cu_q_lens, lengths[-1:], max_q_seq_len=4)
+    compress_pools(
+        raw,
+        tail,
+        packed,
+        ape,
+        lengths,
+        ragged,
+        zero[:1],
+        cu_q_lens,
+        lengths[-1:],
+        max_q_seq_len=4,
+    )
     keys, scales = gather_pools(packed, ragged[None], zero[:1], lengths[-1:], 1)
     pooled = (raw[:, :128].float() * (raw[:, 128:].float() + ape).softmax(0)).sum(0).bfloat16()
     expected_key, expected_scale = hadamard_transform_quant_fp8(pooled[None], scale=128 ** -0.5)
@@ -413,7 +462,9 @@ def test_kpool_packed_kv_above_two_gib():
 @pytest.mark.parametrize("tp_world_size", [1, 4])
 def test_mhc_keeps_streams_through_decode_autotuning(monkeypatch, tp_world_size):
     from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
-    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
+    from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import (
+        Glm5NextTransformerLayerInfer,
+    )
     from lightllm.models.glm5_next.model import Glm5NextTpPartModel
 
     hidden = 4096
@@ -441,9 +492,21 @@ def test_mhc_keeps_streams_through_decode_autotuning(monkeypatch, tp_world_size)
         ffn_norm_weight_=SimpleNamespace(weight=torch.ones(hidden, device="cuda", dtype=torch.bfloat16)),
     )
     for prefix in ("attn", "ffn"):
-        setattr(weight, f"hc_{prefix}_fn", SimpleNamespace(weight=torch.randn(24, 4 * hidden, device="cuda") * 0.005))
-        setattr(weight, f"hc_{prefix}_base", SimpleNamespace(weight=torch.zeros(24, device="cuda")))
-        setattr(weight, f"hc_{prefix}_scale", SimpleNamespace(weight=torch.ones(3, device="cuda")))
+        setattr(
+            weight,
+            f"hc_{prefix}_fn",
+            SimpleNamespace(weight=torch.randn(24, 4 * hidden, device="cuda") * 0.005),
+        )
+        setattr(
+            weight,
+            f"hc_{prefix}_base",
+            SimpleNamespace(weight=torch.zeros(24, device="cuda")),
+        )
+        setattr(
+            weight,
+            f"hc_{prefix}_scale",
+            SimpleNamespace(weight=torch.ones(3, device="cuda")),
+        )
     layer = object.__new__(Glm5NextTransformerLayerInfer)
     layer.use_mhc = True
     layer.embed_dim_, layer.mhc_streams = hidden, 4
@@ -467,7 +530,9 @@ def test_mhc_keeps_streams_through_decode_autotuning(monkeypatch, tp_world_size)
 
 
 def test_shared_chunk_kernel_preserves_gdn_natural_log_decay():
-    from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import chunk_gated_delta_rule
+    from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.chunk import (
+        chunk_gated_delta_rule,
+    )
 
     tokens, heads, dim = 67, 2, 128
     q, k, v = [torch.randn(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
@@ -499,8 +564,20 @@ def test_shared_chunk_kernel_preserves_gdn_natural_log_decay():
 
 @pytest.mark.parametrize("heads", [16, 64, 128])
 def test_nope_attention_native_512_and_cuda_graph(heads):
-    from lightllm.common.basemodel.attention.base_att import AttControl
-    from lightllm.common.basemodel.attention.nsa.glm5_next import Glm5NextSparsePrefillState, Glm5NextSparseDecodeState
+    from lightllm.common.attention.backend.backends.sparse_mla.nope import (
+        NopeSparseMLADecodeAttInputs,
+        NopeSparseMLAAttConfig,
+        NopeSparseMLAPrefillAttInputs,
+    )
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.fa3_decode import (
+        NopeFA3SparseMLADecodeBackend,
+        NopeFA3SparseMLADecodeMetadata,
+    )
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.flashmla_prefill import (
+        NopeFlashMLASparsePrefillBackend,
+        NopeFlashMLASparsePrefillMetadata,
+    )
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.utils import PrefillQueryRows
 
     if torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("FA3 NoPE requires Hopper")
@@ -522,34 +599,53 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
         return torch.stack(expected)
 
     expected = reference()
-    control = AttControl(
-        nsa_prefill_dict={"topk_mem_indices": indexes, "softmax_scale": 0.0625, "kv_lora_rank": kv.shape[-1]}
+    att_config = NopeSparseMLAAttConfig(
+        num_heads=heads,
+        kv_lora_rank=512,
+        softmax_scale=0.0625,
+        dtype=torch.bfloat16,
+        topk=indexes.shape[1],
     )
-    prefill_state = Glm5NextSparsePrefillState()
-    prefill = prefill_state._nsa_prefill_att(q, kv, control)
-    torch.testing.assert_close(prefill.float(), expected, atol=0.012, rtol=0.015)
-    infer_state = InferStateInfo()
-    infer_state.b1_cu_q_seq_len = torch.arange(10, dtype=torch.int32, device="cuda")
-    infer_state.max_q_seq_len = 1
-    decode = Glm5NextSparseDecodeState(
-        _infer_state_weak_ref=weakref.ref(infer_state),
+    prefill_backend = NopeFlashMLASparsePrefillBackend(
+        role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
+    )
+    rows = PrefillQueryRows(
+        q_kv_seq_len=lengths,
+        q_req_idx=torch.arange(lengths.shape[0], dtype=torch.int32, device="cuda"),
+    )
+    prefill_args = NopeFlashMLASparsePrefillMetadata(query_rows=rows)
+    prefill_inputs = NopeSparseMLAPrefillAttInputs(q=q, kv_cache=kv, topk_cache_indices=indexes)
+    decode_backend = NopeFA3SparseMLADecodeBackend(
+        role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
+    )
+    cu_seqlens_k = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+    decode_args = NopeFA3SparseMLADecodeMetadata(
         nsa_cache_seqlens=lengths,
-        nsa_cu_seqlens_k_new=torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)),
+        b1_cu_q_seq_len=torch.arange(10, dtype=torch.int32, device="cuda"),
+        b1_cu_nsa_seq_len=cu_seqlens_k,
+        max_q_seq_len=1,
     )
-    control.nsa_decode_dict = control.nsa_prefill_dict
-    out = decode._nsa_decode_att((q, q[..., :0]), kv, control)
-    torch.testing.assert_close(out.float(), expected, atol=0.012, rtol=0.015)
+    decode_inputs = NopeSparseMLADecodeAttInputs(q_nope=q, kv_cache=kv, topk_cache_indices=indexes)
+
+    def prefill():
+        return prefill_backend.forward(InferStateInfo(), prefill_args, prefill_inputs, out=torch.empty_like(q))
+
+    def decode():
+        return decode_backend.forward(InferStateInfo(), decode_args, decode_inputs, out=torch.empty_like(q))
+
+    torch.testing.assert_close(prefill().float(), expected, atol=0.012, rtol=0.015)
+    torch.testing.assert_close(decode().float(), expected, atol=0.012, rtol=0.015)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        prefill_state._nsa_prefill_att(q, kv, control)
-        decode._nsa_decode_att((q, q[..., :0]), kv, control)
+        prefill()
+        decode()
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        graph_prefill = prefill_state._nsa_prefill_att(q, kv, control)
-        graph_decode = decode._nsa_decode_att((q, q[..., :0]), kv, control)
+        graph_prefill = prefill()
+        graph_decode = decode()
     graph.replay()
     torch.testing.assert_close(graph_prefill.float(), expected, atol=0.012, rtol=0.015)
     torch.testing.assert_close(graph_decode.float(), expected, atol=0.012, rtol=0.015)
@@ -557,7 +653,7 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
     q.normal_()
     packed.normal_()
     lengths.copy_(lengths.roll(1))
-    decode.nsa_cu_seqlens_k_new[1:].copy_(lengths.cumsum(0, dtype=torch.int32))
+    cu_seqlens_k[1:].copy_(lengths.cumsum(0, dtype=torch.int32))
     indexes.random_(0, 4096)
     indexes.masked_fill_(offsets[None, :] >= lengths[:, None], -1)
     graph.replay()
@@ -616,10 +712,22 @@ def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len):
     )
     indexer = Glm5NextNsaInfer(
         0,
-        {"index_topk": 2048, "index_n_heads": heads, "index_head_dim": dim, "rms_norm_eps": 1e-5, "index_kpool": 4},
+        {
+            "index_topk": 2048,
+            "index_n_heads": heads,
+            "index_head_dim": dim,
+            "rms_norm_eps": 1e-5,
+            "index_kpool": 4,
+        },
         1,
     )
-    _, full = indexer._get_indices(hidden, hidden, infer, state, weights)
+    _, full = indexer._get_indices(
+        hidden_states=hidden,
+        q_lora=hidden,
+        infer_state=infer,
+        layer_weight=weights,
+        nsa_metadata=state,
+    )
     assert full[-1, 2048].item() == tokens - 1  # Always-selected incomplete tail.
     assert full[0, 0].item() == 0 and (full[0, 1:] == -1).all()
     assert full[-1, :2049].unique().numel() == 2049
@@ -637,9 +745,12 @@ def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len):
         infer.mem_index = ragged[pos : pos + 1]
         infer.max_kv_seq_len = pos + 1
         infer.b_seq_len.fill_(pos + 1)
-        state.q_kv_seq_len = torch.tensor([pos + 1], device="cuda", dtype=torch.int32)
-        state.q_req_idx = infer.b_req_idx
-        _, decoded = indexer._get_indices(hidden[pos : pos + 1], hidden[pos : pos + 1], infer, state, weights)
+        _, decoded = indexer._get_indices(
+            hidden_states=hidden[pos : pos + 1],
+            q_lora=hidden[pos : pos + 1],
+            infer_state=infer,
+            layer_weight=weights,
+        )
         valid = 2048 + (pos + 1) % 4
         assert set(decoded[0, :valid].tolist()) == set(full[pos, :valid].tolist())
 

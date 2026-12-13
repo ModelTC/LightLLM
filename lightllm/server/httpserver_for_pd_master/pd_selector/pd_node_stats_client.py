@@ -14,7 +14,7 @@ from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_pd_master_unix_socket_address
 from ..async_utils import await_cancellation_safe
 
-RPC_TIMEOUT_SECONDS = 5
+RPC_TIMEOUT_SECONDS = 150
 logger = init_logger(__name__)
 
 

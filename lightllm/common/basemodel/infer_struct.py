@@ -1,26 +1,17 @@
-import enum
 import torch
 import triton
-import collections
-from lightllm.common.attention_state.manager import AttentionStateManager
+from lightllm.common.types import GraphMode
+from lightllm.common.attention.state.manager import AttentionStateManager
 from lightllm.common.req_manager import ReqManager
 from lightllm.distributed import CustomProcessGroup
-from typing import Tuple, Any, Optional, List
+from typing import TYPE_CHECKING, Tuple, Any, Optional, List
 from .triton_kernel.gen_prefill_params import gen_prefill_params
 from .triton_kernel.gen_decode_params import gen_decode_params
 from .triton_kernel.multimodal_emb import mark_multimodal_obj
 from .batch_objs import ModelInput
-from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.utils.dist_utils import get_global_dp_rank, get_dp_world_size
-from .attention import BasePrefillAttState, BaseDecodeAttState
 
-
-class GraphMode(enum.Enum):
-    """How a decode step runs: eagerly, capturing a CUDA graph, or replaying one."""
-
-    EAGER = "eager"
-    CAPTURE = "capture"
-    REPLAY = "replay"
+if TYPE_CHECKING:
+    from lightllm.common.attention.backend.manager import AttentionBackendManager
 
 
 class InferStateInfo:
@@ -29,13 +20,9 @@ class InferStateInfo:
     """
 
     def __init__(self):
-        # prefill 和 decode 使用的 att 状态对象
-        self.prefill_att_state: BasePrefillAttState = None
-        self.decode_att_state: BaseDecodeAttState = None
-
-        # 保留的扩展, 支持线性att与标准att混合使用时使用
-        self.prefill_att_state1: BasePrefillAttState = None
-        self.decode_att_state1: BaseDecodeAttState = None
+        # AttConfig → 这一步该配置的 metadata。create_att_metadata_by_group 填入，
+        # 层用 att_metadata[backend.att_config] 读取。metadata 不持有 InferStateInfo。
+        self.att_metadata: dict = {}
 
         self.input_ids: torch.Tensor = None
         self.batch_size: int = None
@@ -57,7 +44,9 @@ class InferStateInfo:
         self.is_draft_model: bool = False
 
         self.att_state_manager: AttentionStateManager = None
-        self.att_state_role: str = "main"  # main 或 draft0 .. draft35，区分共享管理器中的 State。
+        # main 和 draft 共用的那一个 AttentionBackendManager。
+        self.attention_backend_manager: "AttentionBackendManager" = None
+        self.att_state_role: str = "main"  # main 或 draft0 .. draft35，区分共享管理器中的 State 与 backend。
         self.req_manager: ReqManager = None
 
         self.mem_index: torch.Tensor = None
@@ -68,6 +57,7 @@ class InferStateInfo:
         # 仅在 prefill 阶段且需要返回 prompt logprobs 时才会被填充。
         self.prompt_logics: Optional[torch.Tensor] = None
         self.multimodal_params: dict = None
+        # 本步的执行方式：eager、捕获 decode CUDA Graph，或为回放准备输入。
         self.graph_mode: GraphMode = GraphMode.EAGER
         self.dist_group: CustomProcessGroup = None
 
@@ -105,18 +95,6 @@ class InferStateInfo:
         # 的输入会用到，其他模型和场景都不会用到
         self.mtp_draft_input_hiddens: Optional[torch.Tensor] = None
 
-        # 在单节点多dp的运行模式下，在进行prefill的阶段，如果出现了dp之间数据不平衡的现象，
-        # 可以将推理的数据，进行重新分配到各个dp，在做 att 之前，重新 all to all 到各自的
-        # dp，计算完成后，再 all to all 回去，这样可以使，各个dp 间处理的数据比较均衡，提升
-        # prefill时候的计算效率。下面的变量，都是在这种场景下才会被使用的变量，普通情况下
-        # 下面的变量不会被使用。
-        self.need_dp_prefill_balance: bool = False
-        self.dp_origin_lens: List[int] = None
-        self.dp_handle_lens: List[int] = None
-        # self.dp_input_lens: torch.Tensor = None
-        self.dp_output_split_sizes: List[List[int]] = None
-        self.dp_input_split_sizes: List[List[int]] = None
-
     def init_some_extra_state(self, model):
         if self.is_prefill:
             (
@@ -141,46 +119,8 @@ class InferStateInfo:
             ) = gen_decode_params(self.b_seq_len)
             self.b_kv_start_loc = self.b1_cu_kv_seq_len[0:-1]
 
-    def init_att_state(self):
-        if self.is_prefill:
-            if self.prefill_att_state is not None:
-                self.prefill_att_state.init_state()
-            if self.prefill_att_state1 is not None:
-                self.prefill_att_state1.init_state()
-        else:
-            if self.decode_att_state is not None:
-                self.decode_att_state.init_state()
-            if self.decode_att_state1 is not None:
-                self.decode_att_state1.init_state()
-        self.check_att_states()
-
-    def check_att_states(self) -> None:
-        """检查 attention state，防止其强引用 InferStateInfo 而形成循环引用。
-
-        InferStateInfo 已经通过下列四个属性强引用主、辅 attention state。
-        如果 attention state 再把 infer_state 存到普通属性中，就会形成
-        infer_state -> attention state -> infer_state 的强引用闭环。
-        即使一次推理结束、外部引用全部释放，引用计数也无法立即回收这两个对象，
-        必须等待 Python 的循环 GC。循环 GC 主要由 Python 对象分配和阈值驱动，
-        不能保证在 GPU 显存紧张时及时运行。
-
-        这些对象还持有本次推理的 Tensor。对象延迟回收会使相关 Tensor 的显存
-        继续被占用，无法及时交还给 PyTorch 分配器复用；多次推理累积后可能抬高
-        显存峰值，甚至触发 OOM。集中进行循环 GC 还可能造成推理延迟抖动。
-        因此，即使循环最终能够被 GC 回收，也不能依赖它管理推理临时状态的生命周期。
-
-        InferStateInfo 的生命周期应由推理调用方或 CUDA Graph 缓存负责：
-        调用方使用期间、图仍需回放期间保留强引用，结束使用后即可释放。
-        attention state 只通过 _infer_state_weak_ref 和 infer_state 属性访问它，
-        不应额外延长其生命周期。这里在 attention state 初始化完成后统一检查，
-        尽早发现新后端或后续修改误存的 InferStateInfo 强引用。
-
-        注意：检查仅扫描非空 attention state 的第一层实例属性，不递归检查容器或
-        回调闭包；实现后端时也应避免通过这些位置间接保存 infer_state 的强引用。
-        """
-        for state in (self.prefill_att_state, self.prefill_att_state1, self.decode_att_state, self.decode_att_state1):
-            if state is not None:
-                state.check_no_infer_state()
+    def prepare_decode(self):
+        """Prepare model metadata inside the decode forward and its CUDA Graph."""
 
     def copy_for_cuda_graph(self, new_infer_state: "InferStateInfo"):
         for attr_name, attr_value in vars(new_infer_state).items():
@@ -188,12 +128,32 @@ class InferStateInfo:
                 attr_ = getattr(self, attr_name, None)
                 if attr_ is not None and attr_.data_ptr() != attr_value.data_ptr():
                     attr_.copy_(attr_value, non_blocking=True)
-
-        if self.decode_att_state is not None:
-            self.decode_att_state.copy_for_decode_cuda_graph(new_infer_state.decode_att_state)
-        if self.decode_att_state1 is not None:
-            self.decode_att_state1.copy_for_decode_cuda_graph(new_infer_state.decode_att_state1)
+            elif attr_name == "att_metadata":
+                self._copy_att_metadata(attr_value)
         return
+
+    def _copy_att_metadata(self, new_metadata: dict) -> None:
+        """Copy attention-metadata tensors into the buffers the captured graph reads.
+
+        A replay builds a new metadata, the same way a decode state is initialized on main, then this
+        copies each tensor field into the captured metadata.
+        """
+        old_metadata = getattr(self, "att_metadata", None)
+        if not isinstance(old_metadata, dict) or not isinstance(new_metadata, dict):
+            return
+        for key, new_state in new_metadata.items():
+            old_state = old_metadata.get(key)
+            if old_state is None or new_state is None or old_state is new_state:
+                continue
+            new_fields = getattr(new_state, "__dict__", None)
+            if not isinstance(new_fields, dict):
+                continue
+            for name, value in new_fields.items():
+                if not isinstance(value, torch.Tensor):
+                    continue
+                kept = getattr(old_state, name, None)
+                if isinstance(kept, torch.Tensor) and kept.data_ptr() != value.data_ptr():
+                    kept.copy_(value, non_blocking=True)
 
     def call_overlap_hook(self):
         """
@@ -204,194 +164,6 @@ class InferStateInfo:
             self.hook()
             self.hook = None
         return
-
-    ##### prefill dp balance 相关的函数 #####
-
-    def prepare_prefill_dp_balance(self):
-        """
-        在prefill的时候, 对于处于 dp 模式下的时候，对输入的数据进行重新的调整和分配，降低各个dp处理数据量过于不一致的时候,导致
-        的prefill 推理性能下降
-        """
-        assert self.is_prefill
-        import torch.distributed as dist
-
-        input_ids = self.input_ids  # 原始输入的input_ids
-
-        self.need_dp_prefill_balance = True
-
-        args = get_env_start_args()
-
-        dp_input_lens = torch.empty(size=(args.dp,), device="cuda", dtype=torch.int32)
-        input_len = torch.empty(size=(1,), device="cuda", dtype=torch.int32)
-        input_len.fill_(len(input_ids))
-        dist.all_gather_into_tensor(
-            output_tensor=dp_input_lens,
-            input_tensor=input_len,
-            group=self.dist_group.dp_prefill_balance_group,
-            async_op=False,
-        )
-        dp_input_lens = dp_input_lens.detach().cpu().tolist()
-        self.dp_origin_lens = dp_input_lens.copy()
-        sum_input_len = sum(dp_input_lens)
-        if not args.enable_tpsp_mix_mode:
-            dp_handle_lens = [sum_input_len // args.dp for _ in range(args.dp)]
-            for i in range(sum_input_len % args.dp):
-                dp_handle_lens[i] += 1
-        else:
-            # tpsp mix mode 需要让每个dp 的处理长度是 tp_world_size 的整数倍
-            tp_world_size = get_dp_world_size()
-            assert all(e % tp_world_size == 0 for e in dp_input_lens)
-            _dp_input_lens = [e // tp_world_size for e in dp_input_lens]
-            _sum_input_len = sum(_dp_input_lens)
-            _dp_input_lens = [_sum_input_len // args.dp for _ in range(args.dp)]
-            for i in range(_sum_input_len % args.dp):
-                _dp_input_lens[i] += 1
-            dp_handle_lens = [_dp_input_len * tp_world_size for _dp_input_len in _dp_input_lens]
-            assert sum(dp_handle_lens) == sum_input_len
-
-        self.dp_handle_lens = dp_handle_lens.copy()
-
-        dest_dp_inputs = [[] for _ in range(args.dp)]
-        # 分配每个dp 的原始输入和分配后的原始输入
-        origin_datas = collections.deque()
-        for origin_dp_index, origin_dp_input_len in enumerate(dp_input_lens):
-            handle_len = dp_handle_lens[origin_dp_index]
-            if origin_dp_input_len > handle_len:
-                origin_datas.append((origin_dp_index, handle_len, origin_dp_input_len))
-                dp_handle_lens[origin_dp_index] = 0
-                dest_dp_inputs[origin_dp_index].append((origin_dp_index, 0, handle_len))
-            else:
-                dp_handle_lens[origin_dp_index] -= origin_dp_input_len
-                dest_dp_inputs[origin_dp_index].append((origin_dp_index, 0, origin_dp_input_len))
-
-        for dest_dp_index in range(args.dp):
-            need_size = dp_handle_lens[dest_dp_index]
-            if need_size == 0:
-                continue
-            while len(origin_datas) != 0:
-                origin_data = origin_datas.popleft()
-                origin_dp_index, start, end = origin_data
-                if end - start > need_size:
-                    dest_dp_inputs[dest_dp_index].append((origin_dp_index, start, start + need_size))
-                    origin_datas.appendleft((origin_dp_index, start + need_size, end))
-                    break
-                else:
-                    dest_dp_inputs[dest_dp_index].append((origin_dp_index, start, end))
-                    need_size -= end - start
-                    if need_size == 0:
-                        break
-
-        dp_output_split_sizes = [[0 for _ in range(args.dp)] for _ in range(args.dp)]
-        for dest_dp_index, dest_dp_data in enumerate(dest_dp_inputs):
-            for origin_dp_index, start, end in dest_dp_data:
-                dp_output_split_sizes[dest_dp_index][origin_dp_index] += end - start
-        dp_input_split_sizes = [[0 for _ in range(args.dp)] for _ in range(args.dp)]
-        for dest_dp_index, dest_dp_data in enumerate(dest_dp_inputs):
-            for origin_dp_index, start, end in dest_dp_data:
-                dp_input_split_sizes[origin_dp_index][dest_dp_index] += end - start
-
-        self.dp_input_split_sizes = dp_input_split_sizes
-        self.dp_output_split_sizes = dp_output_split_sizes
-
-        if hasattr(self, "position_ids") and self.position_ids is not None:
-            # deepseekv2 mla 特殊模型需要保留原始的 position_ids, 用于减少通信量
-            self._unbalance_position_ids = self.position_ids
-            self._balance_position_ids = self._all_to_all_balance_get(self.position_ids, change_state=False)
-
-        if hasattr(self, "position_cos") and self.position_cos is not None:
-            # deepseekv2 mla 特殊模型需要保留原始的 position_cos, 用于减少通信量
-            self._unbalance_position_cos = self.position_cos
-            self._balance_position_cos = self._all_to_all_balance_get(self.position_cos, change_state=False)
-
-        if hasattr(self, "position_sin") and self.position_sin is not None:
-            # deepseekv2 mla 特殊模型需要保留原始的 position_sin, 用于减少通信量
-            self._unbalance_position_sin = self.position_sin
-            self._balance_position_sin = self._all_to_all_balance_get(self.position_sin, change_state=False)
-
-        self._unbalance_input_ids = self.input_ids
-        self._balance_input_ids = self._all_to_all_balance_get(input_ids, change_state=False)
-
-        return
-
-    def __change_to_unbalance(self):
-        self.input_ids = self._unbalance_input_ids
-        if hasattr(self, "position_ids"):
-            self.position_ids = self._unbalance_position_ids
-        if hasattr(self, "position_cos"):
-            self.position_cos = self._unbalance_position_cos
-        if hasattr(self, "position_sin"):
-            self.position_sin = self._unbalance_position_sin
-        return
-
-    def __change_to_balance(self):
-        self.input_ids = self._balance_input_ids
-        if hasattr(self, "position_ids"):
-            self.position_ids = self._balance_position_ids
-        if hasattr(self, "position_cos"):
-            self.position_cos = self._balance_position_cos
-        if hasattr(self, "position_sin"):
-            self.position_sin = self._balance_position_sin
-        return
-
-    def _all_to_all_balance_get(self, data: torch.Tensor, change_state: bool = True):
-        if change_state:
-            self.__change_to_balance()
-        dp_rank = get_global_dp_rank()
-        import torch.distributed as dist
-        from lightllm.common.basemodel.layer_infer.cache_tensor_manager import g_cache_manager
-
-        old_shape = data.shape
-        data = data.view(-1)
-
-        origin_len = self.dp_origin_lens[dp_rank]
-        assert data.shape[0] % origin_len == 0
-        scale_size = data.shape[0] // origin_len
-        handle_len = self.dp_handle_lens[dp_rank]
-
-        dest_data = g_cache_manager.alloc_tensor(
-            shape=(handle_len * scale_size,),
-            data_type=data.dtype,
-            device="cuda",
-        )
-        dist.all_to_all_single(
-            output=dest_data.view(-1),
-            input=data.view(-1),
-            output_split_sizes=[e * scale_size for e in self.dp_output_split_sizes[dp_rank]],
-            input_split_sizes=[e * scale_size for e in self.dp_input_split_sizes[dp_rank]],
-            group=self.dist_group.dp_prefill_balance_group,
-            async_op=False,
-        )
-        return dest_data.view(-1, *old_shape[1:])
-
-    def _all_to_all_unbalance_get(self, data: torch.Tensor, change_state: bool = True):
-        if change_state:
-            self.__change_to_unbalance()
-
-        dp_rank = get_global_dp_rank()
-        import torch.distributed as dist
-        from lightllm.common.basemodel.layer_infer.cache_tensor_manager import g_cache_manager
-
-        old_shape = data.shape
-        data = data.view(-1)
-
-        handle_len = self.dp_handle_lens[dp_rank]
-        scale_size = data.shape[0] // handle_len
-        assert data.shape[0] % handle_len == 0
-        origin_len = self.dp_origin_lens[dp_rank]
-        origin_data = g_cache_manager.alloc_tensor(
-            shape=(origin_len * scale_size,),
-            data_type=data.dtype,
-            device="cuda",
-        )
-        dist.all_to_all_single(
-            output=origin_data.view(-1),
-            input=data,
-            output_split_sizes=[e * scale_size for e in self.dp_input_split_sizes[dp_rank]],
-            input_split_sizes=[e * scale_size for e in self.dp_output_split_sizes[dp_rank]],
-            group=self.dist_group.dp_prefill_balance_group,
-            async_op=False,
-        )
-        return origin_data.view(-1, *old_shape[1:])
 
     # 用于 prefill cuda graph 的专用功能接口
     def prefill_cuda_graph_create_graph_obj(self):

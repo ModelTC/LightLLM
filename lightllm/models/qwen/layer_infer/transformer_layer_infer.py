@@ -27,7 +27,4 @@ class QwenTransformerLayerInfer(LlamaTransformerLayerInfer):
         )
         if infer_state.logn_values is not None:
             q.mul_(infer_state.logn_values.view(-1, 1))
-        if infer_state.need_dp_prefill_balance:
-            q = infer_state._all_to_all_unbalance_get(data=q)
-            cache_kv = infer_state._all_to_all_unbalance_get(data=cache_kv)
         return q, cache_kv

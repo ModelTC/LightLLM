@@ -5,10 +5,8 @@ import pytest
 
 from lightllm.models.gemma3.model import Gemma3Tokenizer
 from lightllm.models.internvl.model import InternvlTokenizer
-from lightllm.models.llava.model import LlavaTokenizer
 from lightllm.models.qwen3_omni_moe_thinker.model import QWen3OmniTokenizer
 from lightllm.models.qwen_vl.model import QWenVLTokenizer
-from lightllm.models.tarsier2.model import Tarsier2Tokenizer
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.utils.multimodal_chunk_utils import get_mm_input_spans
 
@@ -33,9 +31,7 @@ def make_tokenizer(tokenizer_class, origin_ids):
     return tokenizer
 
 
-@pytest.mark.parametrize(
-    "tokenizer_class", [LlavaTokenizer, Gemma3Tokenizer, QWenVLTokenizer, Tarsier2Tokenizer, InternvlTokenizer]
-)
+@pytest.mark.parametrize("tokenizer_class", [Gemma3Tokenizer, QWenVLTokenizer, InternvlTokenizer])
 def test_images_record_positions_even_when_embeddings_are_reused(tokenizer_class):
     tokenizer = make_tokenizer(tokenizer_class, [1, 10, 11, 2, 10, 11, 3])
     tokenizer.tokenizer.side_effect = [SimpleNamespace(input_ids=[token]) for token in (1, 2, 3)]
@@ -51,12 +47,8 @@ def test_images_record_positions_even_when_embeddings_are_reused(tokenizer_class
     kwargs = {"add_special_tokens": False} if tokenizer_class is InternvlTokenizer else {}
     input_ids = tokenizer.encode(prompt, params, **kwargs)
 
-    if tokenizer_class is LlavaTokenizer:
-        assert input_ids == [1, 100, 101, 2, 100, 101, 3]
-        expected_spans = [(1, 3), (4, 6)]
-    else:
-        assert input_ids == [1, 10, 100, 101, 11, 2, 10, 100, 101, 11, 3]
-        expected_spans = [(2, 4), (7, 9)]
+    assert input_ids == [1, 10, 100, 101, 11, 2, 10, 100, 101, 11, 3]
+    expected_spans = [(2, 4), (7, 9)]
     assert get_mm_input_spans(input_ids, params.to_dict()) == expected_spans
 
 

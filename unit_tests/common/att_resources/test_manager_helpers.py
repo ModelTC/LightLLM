@@ -10,9 +10,9 @@ from dataclasses import replace
 import pytest
 import torch
 
-from lightllm.common.attention_state.allocators import FullAttKVAllocator, StatePageAllocator
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.types import PageKind, StateTransferLayout
+from lightllm.common.attention.state.allocators import FullAttKVAllocator, StatePageAllocator
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.types import PageKind, StateTransferLayout
 from unit_tests.common.att_resources.manager_fixtures import MainDraftTestResourceManager
 from unit_tests.common.att_resources.test_full_state import full_state, layout_for
 from unit_tests.common.att_resources.test_bounded_state import page_layout

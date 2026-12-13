@@ -2,7 +2,7 @@ import dataclasses
 
 import torch
 
-from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
+from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo, paged_mqa_metadata_row_limit
 from lightllm.models.deepseek_v4.triton_kernel.build_c4_indexer_page_table import build_c4_indexer_page_table
 from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import build_swa_indices
 
@@ -23,33 +23,29 @@ class PagedIndexerMetadata:
 class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
     def __init__(self):
         super().__init__()
-        self.engram_prefetch = None
         self.indexer_metadata: PagedIndexerMetadata | None = None
+        self.engram_prefetch = None
 
     def init_some_extra_state(self, model):
         self.indexer_metadata = None
         super().init_some_extra_state(model)
+        self._engram_prefetcher = model.engram_prefetch
+        self._engram_layers = model.config["engram_layer_ids"]
         self.v41_sparse_selection = None
         self.candidate_block_indices = None
-        self.engram_embedding_row_ids = model.engram_hasher.compute_embedding_row_ids(self)
+        self.engram_embedding_row_ids = model.engram_hasher.compute_embedding_row_ids(
+            self.input_ids,
+            self.mem_index,
+            self.position_ids,
+            self.dsv4_sparse_req_idx,
+            self.req_manager.req_to_token_indexs,
+        )
 
-    def prefetch_engram(self, layer_weight, index):
-        rows = self.engram_embedding_row_ids
-        stream = self.engram_stream
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            embedded = layer_weight.engram_embed_.gather_local(rows[:, index])
-            rows.record_stream(stream)
-            ready = stream.record_event()
-        self.engram_prefetch = embedded, ready
-
-    def take_engram_embedding(self):
-        embedded, ready = self.engram_prefetch
-        self.engram_prefetch = None
-        current = torch.cuda.current_stream()
-        current.wait_event(ready)
-        embedded.record_stream(current)
-        return embedded
+    def prepare_decode(self):
+        if self._engram_prefetcher is not None:
+            rows = self.engram_embedding_row_ids
+            layers = self._engram_layers
+            self.engram_prefetch = self._engram_prefetcher.start(lambda layer: rows[layers.index(layer)])
 
     def _init_swa_metadata(self, model):
         """Build causal sliding-window metadata for both text and image tokens."""
@@ -70,7 +66,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             swa_lengths=self.dsv4_swa_lengths,
             swa_write_slots=self.dsv4_swa_write_slots,
             sliding_window=window_size,
-            prefill_state=self.prefill_att_state if self.is_prefill else None,
+            prefill_state=self.swa_prefill_workspace,
             swa_runtime_write_slots=self.dsv4_swa_runtime_write_slots,
             token_to_batch_idx=self._dsv4_token_to_batch_idx,
             b_seq_len=self.b_seq_len,
@@ -109,6 +105,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         schedulers = ()
         if not request_pages:
             num_sms = deep_gemm.get_num_sms()
+            rows_per_chunk = min(rows_per_chunk, paged_mqa_metadata_row_limit(device=context_lengths.device))
             schedulers = tuple(
                 deep_gemm.get_paged_mqa_logits_metadata(
                     context_lengths[start : start + rows_per_chunk], page_size, num_sms

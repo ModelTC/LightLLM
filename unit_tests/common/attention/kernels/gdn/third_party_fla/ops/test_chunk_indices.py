@@ -1,8 +1,8 @@
 import pytest
 import torch
 
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.chunk import chunk_gated_delta_rule
-from lightllm.common.attention.kernels.gdn.third_party_fla.ops.index import prepare_chunk_indices
+from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.chunk import chunk_gated_delta_rule
+from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.index import prepare_chunk_indices
 
 
 @pytest.mark.parametrize("boundaries", [[0], [0, 0, 0], [0, 0, 3, 3, 132, 132]])

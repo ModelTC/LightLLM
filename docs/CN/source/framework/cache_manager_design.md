@@ -4,7 +4,7 @@
 
 ## 1. 设计目标
 
-`lightllm/common/attention_state/` 提供可组合的 attention 状态资源。资源层负责状态存储、布局描述、快照和跨设备数据操作；请求调度、radix cache、CPU cache、通信队列和页面生命周期由调用方负责。
+`lightllm/common/attention/state/` 提供可组合的 attention 状态资源。资源层负责状态存储、布局描述、快照和跨设备数据操作；请求调度、radix cache、CPU cache、通信队列和页面生命周期由调用方负责。
 
 设计必须满足：
 
@@ -319,7 +319,7 @@ CPU、DP、PD 使用同一套布局语义，但入口不同：
 ## 7. 目录和代码组织
 
 ```text
-lightllm/common/attention_state/
+lightllm/common/attention/state/
 ├── manager.py
 ├── types.py
 ├── utils.py

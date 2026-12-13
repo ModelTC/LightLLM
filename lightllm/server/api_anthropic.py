@@ -1325,7 +1325,6 @@ async def anthropic_count_tokens_impl(raw_request: Request) -> Response:
     from .api_openai import _build_multimodal_params, _select_chat_template_tools
     from .build_prompt import build_prompt
     from .core.objs.sampling_params import SamplingParams
-    from .httpserver_for_pd_master.prompt_processing import run_prompt_work
 
     raw_body = await raw_request.json()
     # LiteLLM validates the body as a Messages creation request, where
@@ -1335,14 +1334,13 @@ async def anthropic_count_tokens_impl(raw_request: Request) -> Response:
     chat_dict, _ = await asyncio.to_thread(_anthropic_to_chat_request, raw_body)
     chat_request = ChatCompletionRequest(**chat_dict)
 
-    prompt = await build_prompt(chat_request, _select_chat_template_tools(chat_request))
     multimodal_params = _build_multimodal_params(chat_request)
+    prompt = await build_prompt(chat_request, _select_chat_template_tools(chat_request))
     await multimodal_params.verify_and_preload(raw_request)
 
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=g_objs.httpserver_manager.tokenizer, add_special_tokens=False)
-    input_tokens = await run_prompt_work(
-        g_objs.httpserver_manager.tokens,
+    input_tokens = g_objs.httpserver_manager.tokens(
         prompt,
         multimodal_params,
         sampling_params,

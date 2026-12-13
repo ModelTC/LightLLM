@@ -284,7 +284,7 @@ def test_common_cpu_cache_load_never_splits_an_image(monkeypatch, loaded_start, 
 
     module = common.MultiLevelKvCacheModule.__new__(common.MultiLevelKvCacheModule)
     module.load_tasks = deque()
-    module.args = SimpleNamespace(page_size=256)
+    module.args = SimpleNamespace(page_size=256, run_mode="normal")
     module.backend = SimpleNamespace(
         is_master_in_dp=True,
         dp_world_size=1,

@@ -1,10 +1,11 @@
 import dataclasses
+import functools
 from typing import Literal
 
 import torch
 from lightllm.common.basemodel import InferStateInfo
-from lightllm.common.attention_state.bounded_att import FP8E8M0SlidingWindowState, WindowCompressorState
-from lightllm.common.attention_state.full_att.compressed_att.compressed_att_state import (
+from lightllm.common.attention.state.bounded_att import FP8E8M0SlidingWindowState, WindowCompressorState
+from lightllm.common.attention.state.full_att.compressed_att.compressed_att_state import (
     CompressedAttentionState,
     CompressedAttentionLayerView,
 )
@@ -62,6 +63,20 @@ class DeepseekV4InferStateInfo(InferStateInfo):
     def get_compressed_kv_view(self, logical_layer_id: int) -> CompressedAttentionLayerView:
         return self.get_compressed_kv_state(logical_layer_id).get_layer_view(logical_layer_id)
 
+    def get_att_kv(self, logical_layer_id: int):
+        """返回这一层打包后的 SWA。prefill 读临时区，decode 读运行时的环。有压缩的层再带上压缩 KV。"""
+        state = self.swa_state
+        config = state.config
+        row_bytes = config.get_packed_kv_bytes(config.page_token_size)
+        if self.is_prefill:
+            swa = self.swa_prefill_workspace.swa_buffer[config.logical_layer_ids.index(logical_layer_id)]
+        else:
+            swa = state.get_layer_view(logical_layer_id=logical_layer_id)
+        compressed_kv = None
+        if self.dsv4_layer_compress_ratios[logical_layer_id]:
+            compressed_kv = self.get_compressed_kv_view(logical_layer_id=logical_layer_id).kv
+        return swa.view(-1, row_bytes), compressed_kv
+
     def __init__(self):
         super().__init__()
         self.position_cos_sliding = None
@@ -81,6 +96,9 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         self.dsv4_c4_indices = None
         self.dsv4_c4_lengths = None
         self.dsv4_workspace = None
+        self.dsv4_layer_compress_ratios: dict[int, int] = {}
+        # 只在 prefill 使用：这一步写进 SWA 临时区的下标，见 swa_prefill_workspace.py。
+        self.swa_prefill_workspace = None
         # token -> batch-position map for the compressor; built per prefill forward in init_some_extra_state.
         self._dsv4_token_to_batch_idx = None
         # The first C4 layer builds metadata and later layers reuse it within this forward.
@@ -93,8 +111,10 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         self.first_c4_logical_layer_id = None
         has_c128_layer = False
         ratios = model.config["compress_ratios"]
+        self.dsv4_layer_compress_ratios = {}
         for layer in model.layers_infer:
             compress_ratio = ratios[layer.layer_num_] if layer.layer_num_ < len(ratios) else 0
+            self.dsv4_layer_compress_ratios[layer.layer_num_] = compress_ratio
             if compress_ratio == 4 and self.first_c4_logical_layer_id is None:
                 self.first_c4_logical_layer_id = layer.layer_num_
             if compress_ratio == 128:
@@ -105,8 +125,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         self.dsv4_c128_indices = None
         self.dsv4_c128_lengths = None
         super().init_some_extra_state(model)  # sets position_ids, b_q_seq_len, b_q_start_loc (prefill)
-        if self.is_prefill:
-            self.prefill_att_state.prepare_swa_workspace(self)
+        self.swa_prefill_workspace = model.swa_prefill_buffer.prepare(infer_state=self) if self.is_prefill else None
         pos = self.position_ids
         (
             self.position_cos_sliding,
@@ -207,7 +226,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
             sliding_window=self.swa_state.config.window_size,
             image_left=self.dsv4_image_left,
             image_right=self.dsv4_image_right,
-            prefill_state=self.prefill_att_state if self.is_prefill else None,
+            prefill_state=self.swa_prefill_workspace,
             swa_runtime_write_slots=self.dsv4_swa_runtime_write_slots,
             token_to_batch_idx=self._dsv4_token_to_batch_idx,
             b_seq_len=self.b_seq_len,
@@ -245,6 +264,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
             # DeepGEMM rounds the logits width to a multiple of 256.
             aligned_c4_cap = ((c4_cap + 255) // 256) * 256
             rows_per_chunk = max(1, C4_PREFILL_LOGITS_BUDGET_BYTES // (aligned_c4_cap * 4))
+        rows_per_chunk = min(rows_per_chunk, paged_mqa_metadata_row_limit(device=ctx_lens.device))
         num_sms = deep_gemm.get_num_sms()
         schedulers = tuple(
             deep_gemm.get_paged_mqa_logits_metadata(ctx_lens[start : start + rows_per_chunk], page_size, num_sms)
@@ -258,3 +278,21 @@ class DeepseekV4InferStateInfo(InferStateInfo):
             schedulers=schedulers,
         )
         return self.c4_indexer_metadata
+
+
+# --- DeepGEMM paged MQA metadata 的 shared memory 上限 ---
+@functools.lru_cache(maxsize=8)
+def paged_mqa_metadata_row_limit(device: torch.device) -> int:
+    """一次 get_paged_mqa_logits_metadata 能接受的最大行数。
+
+    DeepGEMM 把行数对齐到 32。非 varlen kernel 的静态 shared memory 是 prefix_sum，
+    每个对齐行 4 字节；host 另外申请 (3 * aligned + 1) 个 int32 的 dynamic shared memory。
+    cuFuncSetAttribute 要求两者之和不超过 device opt-in。只检查动态部分时，16384 行
+    的 196612 字节能通过，加上 65536 字节的 prefix_sum 后 H200（opt-in 232448）返回
+    CUDA_ERROR_INVALID_VALUE。调用方按这个上限切行，每段单独要一份 scheduler。
+    """
+    device_index = device.index if device.index is not None else torch.cuda.current_device()
+    # (4 * aligned + 1) * 4 字节 = prefix_sum + host 申请的 dynamic shared memory。
+    max_smem = torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+    max_aligned = (max_smem // 4 - 1) // 4
+    return max(32, (max_aligned // 32) * 32)

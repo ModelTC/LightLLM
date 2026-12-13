@@ -7,8 +7,8 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig, GDNPagesPool, KDAPagesPool
-from lightllm.common.attention_state.bounded_att import utils
+from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig, GDNPagesPool, KDAPagesPool
+from lightllm.common.attention.state.bounded_att import utils
 from lightllm.utils import cuda_host_memory
 
 if TYPE_CHECKING:

@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.fused_moe_weight import FusedMoeWeight
+from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl.deepgemm_impl import FuseMoeDeepGEMM
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl.triton_impl import FuseMoeTriton
 from lightllm.common.basemodel.triton_kernel.fused_moe.append_shared_expert_topk import (
     append_fused_shared_experts,
@@ -86,11 +87,55 @@ def test_capture_observes_logical_ids_before_execution_mapping():
     assert torch.equal(executed["topk_ids"], torch.tensor([[0, 2, 4]], device="cuda"))
 
 
-def test_redundancy_repair_does_not_overwrite_logical_ids(monkeypatch):
-    from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl.deepgemm_impl import (
-        FuseMoeDeepGEMM,
-    )
+def test_deepgemm_padding_mask_preserves_captured_routes_and_replays():
+    index_dtype = torch.int32
+    logical_ids = torch.tensor([[0, 2], [1, 3]], dtype=index_dtype, device="cuda")
+    logical_weights = torch.tensor([[0.2, 0.8], [0.4, 0.6]], device="cuda")
+    impl = FuseMoeDeepGEMM.__new__(FuseMoeDeepGEMM)
+    impl.redundancy_expert_num = 0
+    expected_ids = logical_ids.to(torch.long)
+    impl._select_experts = lambda **kwargs: (logical_weights, logical_ids)
+    impl._fused_experts = lambda **kwargs: (kwargs["topk_weights"], kwargs["topk_ids"])
+    hidden = torch.ones(2, 4, device="cuda")
+    mask = torch.tensor([True, False], device="cuda")
+    captured = {}
 
+    def run():
+        return impl(
+            input_tensor=hidden,
+            router_logits=hidden,
+            w13=None,
+            w2=None,
+            correction_bias=None,
+            scoring_func="softmax",
+            top_k=2,
+            renormalize=False,
+            use_grouped_topk=False,
+            topk_group=0,
+            num_expert_group=0,
+            is_prefill=False,
+            moe_capture_callback=lambda ids: captured.setdefault("ids", ids),
+            token_mask=mask,
+        )
+
+    for _ in range(3):
+        run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        weights, ids = run()
+    for values in ([True, False], [False, True], [False, False], [True, True]):
+        mask.copy_(torch.tensor(values, device="cuda"))
+        graph.replay()
+        torch.testing.assert_close(ids, expected_ids.masked_fill(~mask[:, None], -1), atol=0, rtol=0)
+        torch.testing.assert_close(weights, logical_weights.masked_fill(~mask[:, None], 0), atol=0, rtol=0)
+    assert captured["ids"] is logical_ids
+    torch.testing.assert_close(
+        logical_ids, torch.tensor([[0, 2], [1, 3]], dtype=index_dtype, device="cuda"), atol=0, rtol=0
+    )
+    torch.testing.assert_close(logical_weights, torch.tensor([[0.2, 0.8], [0.4, 0.6]], device="cuda"))
+
+
+def test_redundancy_repair_does_not_overwrite_logical_ids(monkeypatch):
     logical_ids = torch.tensor([[1, 3]], dtype=torch.int64, device="cuda")
     seen = {}
 
@@ -115,7 +160,6 @@ def test_redundancy_repair_does_not_overwrite_logical_ids(monkeypatch):
         impl,
         torch.ones(1, 2, device="cuda"),
         logical_ids,
-        is_prefill=False,
     )
     assert seen["ptr"] != logical_ids.data_ptr()
     assert torch.equal(logical_ids, torch.tensor([[1, 3]], device="cuda"))

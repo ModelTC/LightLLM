@@ -42,9 +42,6 @@ class Qwen3VLMOETransformerLayerInfer(Qwen3MOETransformerLayerInfer):
             self.mrope_section,
             is_interleaved=True,
         )
-        if infer_state.need_dp_prefill_balance:
-            q = infer_state._all_to_all_unbalance_get(data=q)
-            cache_kv = infer_state._all_to_all_unbalance_get(data=cache_kv)
         return q, cache_kv
 
     def context_forward(self, input_embdings, infer_state: Qwen3VLInferStateInfo, layer_weight):

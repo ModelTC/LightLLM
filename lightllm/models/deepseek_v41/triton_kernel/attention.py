@@ -508,7 +508,7 @@ def _paged_topk_transform(
 
 
 def select_indexer_candidates(logits, lengths, indices):
-    from lightllm.utils.vllm_utils import vllm_ops
+    from lightllm.utils.vllm_utils import top_k_per_row_decode
 
     topk = indices.shape[1]
     scores = torch.empty((logits.shape[0], triton.cdiv(logits.shape[1], 8)), dtype=torch.float32, device=logits.device)
@@ -525,7 +525,7 @@ def select_indexer_candidates(logits, lengths, indices):
         topk,
         128,
     )
-    vllm_ops.top_k_per_row_decode(
+    top_k_per_row_decode(
         scores,
         1,
         topk_lengths,
@@ -544,11 +544,11 @@ def select_indexer_candidates(logits, lengths, indices):
 
 
 def select_paged_topk(logits, lengths, pages, slots, selected_lengths, candidate_blocks=None, *, page_rows=None):
-    from lightllm.utils.vllm_utils import vllm_ops
+    from lightllm.utils.vllm_utils import top_k_per_row_decode
 
     raw = torch.empty_like(slots)
     topk = slots.shape[1]
-    vllm_ops.top_k_per_row_decode(
+    top_k_per_row_decode(
         logits,
         1,
         lengths if candidate_blocks is None else lengths.clamp_max(logits.shape[1]),

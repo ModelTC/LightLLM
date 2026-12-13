@@ -3,7 +3,7 @@ from __future__ import annotations
 from unit_tests.common.att_resources.model_helpers import read_kv_storage
 
 from unit_tests.common.att_resources.model_helpers import main_linear_state, prepare_model_states
-from lightllm.common.attention_state.full_att import FullAttentionState
+from lightllm.common.attention.state.full_att import FullAttentionState
 from unit_tests.common.att_resources.model_helpers import owned_states
 import dataclasses
 

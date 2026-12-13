@@ -2,7 +2,7 @@ from unit_tests.common.att_resources.model_helpers import full_state_test_buffer
 
 import torch
 
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.full_att import (
     GroupQuantizedAttentionConfig,
     GroupQuantizedFullAttentionState,
 )

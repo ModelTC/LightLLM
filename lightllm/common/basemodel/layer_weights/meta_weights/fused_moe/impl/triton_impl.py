@@ -42,15 +42,14 @@ class FuseMoeTriton(FuseMoeBaseImpl):
         self,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-        is_prefill: bool,
         shared_expert_gate: Optional[torch.Tensor] = None,
+        token_mask: Optional[torch.Tensor] = None,
     ):
         """把逻辑路由结果转换成 kernel 使用的执行布局。
 
         普通路径原样返回。融合 shared expert 时追加新的权重和 ID 行，不修改
         传入的逻辑 ``topk_ids``。
         """
-        assert is_prefill is not None, "is_prefill must be explicitly specified for fused MoE execution"
         if self.num_fused_shared_experts > 0:
             from lightllm.common.basemodel.triton_kernel.fused_moe.append_shared_expert_topk import (
                 append_fused_shared_experts,

@@ -9,7 +9,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.full_att import (
     GQAAttentionConfig,
     MLAConfig,
     FullAttentionState,
@@ -23,13 +23,13 @@ from lightllm.common.attention_state.full_att import (
     create_mla_state,
     create_packed_mla_state,
 )
-from lightllm.common.attention_state.bounded_att import (
+from lightllm.common.attention.state.bounded_att import (
     BoundedAttentionState,
     ConvSSMStateConfig,
     create_gdn_state,
     create_kda_state,
 )
-from lightllm.common.attention_state.bounded_att import WindowCompressorStateConfig, create_window_compressor_state
+from lightllm.common.attention.state.bounded_att import WindowCompressorStateConfig, create_window_compressor_state
 
 
 @pytest.mark.parametrize(
@@ -180,8 +180,9 @@ def test_kpool_creation_preserves_pool_and_mtp_dimensions():
         logical_layer_ids=(3, 7),
         window_size=4,
         compress_stride=4,
+        state_dim=256,
+        gate_offset=128,
         target="indexer",
-        candidate_dim=128,
         dtype=torch.bfloat16,
     )
     state = create_window_compressor_state(

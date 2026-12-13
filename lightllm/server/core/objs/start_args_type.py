@@ -131,7 +131,6 @@ class StartArgs:
     disable_symm_mem_allreduce: bool = field(default=False)
     disable_flashinfer_allreduce: bool = field(default=False)
     enable_tpsp_mix_mode: bool = field(default=False)
-    enable_dp_prefill_balance: bool = field(default=False)
     enable_decode_microbatch_overlap: bool = field(default=False)
     enable_prefill_microbatch_overlap: bool = field(default=False)
     cache_capacity: int = field(default=200)
@@ -179,13 +178,8 @@ class StartArgs:
     vit_quant_type: Optional[str] = field(default="none")
     vit_quant_cfg: Optional[str] = field(default=None)
     expert_dtype: Optional[str] = field(default=None, metadata={"choices": ["fp8", "fp4"]})
-    llm_prefill_att_backend: List[str] = field(
-        default_factory=lambda: ["auto"],
-        metadata={"choices": ["auto", "triton", "fa3", "flashinfer", "flashqla", "flashkda"]},
-    )
-    llm_decode_att_backend: List[str] = field(
-        default_factory=lambda: ["auto"], metadata={"choices": ["auto", "triton", "fa3", "flashinfer"]}
-    )
+    # --att_backend: "family.phase" -> implementation name; omitted keys use auto.
+    att_backend: dict[str, str] = field(default_factory=dict)
     flashinfer_workspace_size: int = field(default=512)
     page_size: int = field(default=1)
     req_token_index_mode: str = field(
@@ -251,6 +245,7 @@ class StartArgs:
     enable_rl: bool = field(default=False)
     enable_torch_memory_saver: bool = field(default=False)
     enable_weight_cpu_backup: bool = field(default=False)
+    offload_ngram_embedding: bool = field(default=False)
     hardware_platform: str = field(default="cuda", metadata={"choices": ["cuda", "musa"]})
     enable_torch_fallback: bool = field(default=False)
     enable_triton_fallback: bool = field(default=False)

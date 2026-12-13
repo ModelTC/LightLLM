@@ -35,7 +35,7 @@ def test_pd_decode_reserves_model_pages_but_transfers_only_logical_kv(monkeypatc
             (
                 kwargs["kv_start_index"],
                 kwargs["kv_end_index"],
-                kwargs["mem_indexes"],
+                list(kwargs["mem_indexes"]),
                 kwargs.get("page_kind", "kv"),
             )
         )

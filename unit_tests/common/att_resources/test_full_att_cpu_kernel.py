@@ -10,14 +10,14 @@ import torch
 from unit_tests.common.att_resources.model_helpers import full_state_test_buffers
 from unit_tests.common.att_resources.test_state_identity import allocated_state
 from unit_tests.common.att_resources.test_quantized_full_state import transfer_layout
-from lightllm.common.attention_state.types import AxisMapping
-from lightllm.common.attention_state.full_att import GQAAttentionConfig, GQAFullAttentionState
+from lightllm.common.attention.state.types import AxisMapping
+from lightllm.common.attention.state.full_att import GQAAttentionConfig, GQAFullAttentionState
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("page_device", ["cpu", "cuda"])
 def test_narrow_head_fields_merge_before_page_transfer(page_device: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    from lightllm.common.attention_state.full_att import gqa_transfer
+    from lightllm.common.attention.state.full_att import gqa_transfer
 
     config = GQAAttentionConfig(
         logical_layer_groups=((0,), (1,)),

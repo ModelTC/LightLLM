@@ -94,20 +94,10 @@ def get_tokenizer(
             "slowdown. Consider using a fast tokenizer instead."
         )
 
-    if model_cfg["architectures"][0] == "TarsierForConditionalGeneration":
-        from ..models.tarsier2.model import Tarsier2Tokenizer
-        from ..models.qwen2_vl.vision_process import Qwen2VLImageProcessor
-
-        image_processor = Qwen2VLImageProcessor.from_pretrained(tokenizer_name)
-        tokenizer = Tarsier2Tokenizer(tokenizer=tokenizer, image_processor=image_processor, model_cfg=model_cfg)
-    elif model_type == "glm5_next" and model_cfg.get("vision_config") is not None:
+    if model_type == "glm5_next" and model_cfg.get("vision_config") is not None:
         from ..models.glm5_next.tokenizer import Glm5NextTokenizer
 
         tokenizer = Glm5NextTokenizer(tokenizer, model_cfg, tokenizer_name)
-    elif model_type == "llava" or model_type == "internlmxcomposer2":
-        from ..models.llava.model import LlavaTokenizer
-
-        tokenizer = LlavaTokenizer(tokenizer, model_cfg)
     elif model_type == "qwen" and "visual" in model_cfg:
         from ..models.qwen_vl.model import QWenVLTokenizer
 
@@ -128,6 +118,10 @@ def get_tokenizer(
         tokenizer = QWen3VLTokenizer(
             tokenizer=tokenizer, image_processor=processor.image_processor, model_cfg=model_cfg
         )
+    elif model_type in ("qwen4_moe", "qwen4_exp", "qwen4_moe_text", "qwen4_exp_text"):
+        from ..models.qwen4_moe.tokenizer import Qwen4MoeTokenizer
+
+        tokenizer = Qwen4MoeTokenizer(tokenizer=tokenizer, model_path=tokenizer_name, model_cfg=model_cfg)
     elif model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe"] and "vision_config" in model_cfg:
         from ..models.qwen3_5.model import QWen3_5Tokenizer
         from transformers import AutoImageProcessor

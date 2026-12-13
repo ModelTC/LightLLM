@@ -119,8 +119,8 @@ def test_dflash_commits_verify_kv_and_builds_parallel_block(monkeypatch):
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_dflash_hidden_commit_uses_draft_state(device, monkeypatch):
-    from lightllm.common.attention_state import AttentionStateManager
-    from lightllm.common.attention_state.full_att import GQAFullAttentionState, GQAAttentionConfig
+    from lightllm.common.attention.state import AttentionStateManager
+    from lightllm.common.attention.state.full_att import GQAFullAttentionState, GQAAttentionConfig
     from lightllm.common.basemodel.infer_struct import InferStateInfo
     from lightllm.common.basemodel.layer_infer.template.transformer_layer_infer_template import TransformerLayerInferTpl
     from lightllm.models.qwen3_dflash.model import Qwen3DFlashModel

@@ -247,7 +247,7 @@ def test_case9():
 
 
 def test_flush_cache_requires_released_references_and_returns_allocator_pages():
-    from lightllm.common.attention_state.allocators import FullAttKVAllocator
+    from lightllm.common.attention.state.allocators import FullAttKVAllocator
 
     allocator = FullAttKVAllocator(100, pin_memory=False)
     tree = RadixCache(100, 0, att_state_manager=SimpleNamespace(full_att_allocator=allocator))
@@ -273,7 +273,7 @@ def test_hybrid_flush_releases_shared_kv_and_state_slots(monkeypatch):
     from unit_tests.common.att_resources.test_manager_helpers import composition
 
     monkeypatch.setattr(
-        "lightllm.common.attention_state.bounded_att.utils.get_env_start_args",
+        "lightllm.common.attention.state.bounded_att.utils.get_env_start_args",
         lambda: SimpleNamespace(enable_dp_prompt_cache_fetch=False),
     )
     resources = composition(device="cuda")

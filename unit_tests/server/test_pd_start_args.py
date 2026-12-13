@@ -8,6 +8,25 @@ from lightllm.server.api_start import _launch_subprocesses
 from lightllm.server.core.objs.start_args_type import StartArgs
 
 
+class _StartupStopped(Exception):
+    pass
+
+
+def test_prefill_node_disables_decode_cuda_graph(monkeypatch):
+    monkeypatch.setattr("lightllm.server.api_start._set_envs_and_config", lambda args: None)
+
+    def stop(args):
+        raise _StartupStopped
+
+    monkeypatch.setattr("lightllm.server.api_start.auto_set_max_req_total_len", stop)
+    args = StartArgs(run_mode="prefill", output_constraint_mode="none")
+
+    with pytest.raises(_StartupStopped):
+        _launch_subprocesses(args)
+
+    assert args.disable_cudagraph is True
+
+
 @pytest.mark.parametrize("role", ["normal", "prefill", "decode"])
 @pytest.mark.parametrize("dp", [1, 2])
 @pytest.mark.parametrize("cpu_cache", [False, True])
@@ -228,7 +247,7 @@ def test_disabled_cpu_cache_keeps_page_size_unset(startup_args):
 
 def test_default_attention_factory_uses_gqa():
     import torch
-    from lightllm.common.attention_state.full_att import GQAAttentionConfig, GQAFullAttentionState, create_gqa_state
+    from lightllm.common.attention.state.full_att import GQAAttentionConfig, GQAFullAttentionState, create_gqa_state
 
     state = create_gqa_state(
         config=GQAAttentionConfig(

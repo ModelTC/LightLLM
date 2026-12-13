@@ -1,4 +1,3 @@
-import weakref
 import collections
 import inspect
 import json
@@ -12,15 +11,22 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.basemodel import cuda_graph as graph_module
-from lightllm.common.basemodel.attention.triton import fp as state_module
-from lightllm.common.attention.kernels.gqa.bf16.decode.mtp_diverse import (
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
+from lightllm.common.basemodel.triton_kernel import mtp_utils
+from lightllm.common.attention.backend.kernels.gqa.bf16.decode.mtp_diverse import (
     mtp_diverse_attn as decode_module,
     stage1_single_token as stage1_module,
     stage2_single_token as stage2_module,
 )
 from lightllm.common.triton_utils import autotuner as autotuner_module
-from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType, AutotuneLevel
+from lightllm.common.triton_utils.autotuner import (
+    Autotuner,
+    AutotuneKernelType,
+    AutotuneLevel,
+)
 from lightllm.utils.envs_utils import get_decode_attn_autotune_seq_len
+from unit_tests.common.attention.build_info import build_info
 
 
 @pytest.fixture(autouse=True)
@@ -28,9 +34,21 @@ def autotune_environment(monkeypatch):
     torch.manual_seed(42)
     monkeypatch.delenv("LIGHTLLM_DECODE_ATTN_AUTOTUNE_SEQ_LEN", raising=False)
     monkeypatch.setattr(Autotuner, "_autotune_warmup_kernel_type", None)
-    monkeypatch.setattr(stage1_module, "get_triton_autotune_level", lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE)
-    monkeypatch.setattr(stage2_module, "get_triton_autotune_level", lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE)
-    monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE)
+    monkeypatch.setattr(
+        stage1_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE,
+    )
+    monkeypatch.setattr(
+        stage2_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE,
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE,
+    )
     get_decode_attn_autotune_seq_len.cache_clear()
     yield
     get_decode_attn_autotune_seq_len.cache_clear()
@@ -59,11 +77,25 @@ def test_lookup_uses_actual_length(monkeypatch, phase, level):
     monkeypatch.setenv("LIGHTLLM_DECODE_ATTN_AUTOTUNE_SEQ_LEN", "invalid")
     monkeypatch.setattr(Autotuner, "_autotune_warmup_kernel_type", phase)
     monkeypatch.setattr(stage1_module, "get_triton_autotune_level", lambda: level)
-    for actual, expected in [(2, 512), (511, 512), (512, 512), (513, 1024), (8193, 8704)]:
+    for actual, expected in [
+        (2, 512),
+        (511, 512),
+        (512, 512),
+        (513, 1024),
+        (8193, 8704),
+    ]:
         assert stage1_module.get_run_key(torch.empty(7, 8, 64), actual) == 7_000_000_000 + expected
 
 
-def make_inputs(device="cpu", batch=7, block_batch=3, head_dim=128, token_count=17, table_width=16, block_num=2):
+def make_inputs(
+    device="cpu",
+    batch=7,
+    block_batch=3,
+    head_dim=128,
+    token_count=17,
+    table_width=16,
+    block_num=2,
+):
     kv = torch.randn(token_count, 4, head_dim, dtype=torch.bfloat16, device=device)
     return dict(
         q=torch.randn(batch, 8, head_dim, dtype=kv.dtype, device=device),
@@ -90,7 +122,14 @@ def rebuild(inputs):
 @pytest.mark.parametrize(
     "batch, block_batch, length, req_ids, lengths, marks",
     [
-        (7, 3, 17, [0, 0, 0, 1, 1, 1, 2], [15, 16, 17, 15, 16, 17, 17], [0, 0, 3, 0, 0, 3, 1]),
+        (
+            7,
+            3,
+            17,
+            [0, 0, 0, 1, 1, 1, 2],
+            [15, 16, 17, 15, 16, 17, 17],
+            [0, 0, 3, 0, 0, 3, 1],
+        ),
         (5, 4, 4, [0, 0, 0, 0, 1], [1, 2, 3, 4, 4], [0, 0, 0, 4, 1]),
         (1, 4, 1, [0], [1], [1]),
     ],
@@ -134,20 +173,33 @@ def test_rebuild_rejects_empty_or_mismatched_cache():
 def test_decode_passes_saved_length_and_selected_block_n(monkeypatch):
     inputs = make_inputs()
     infer_state = InferStateInfo()
+    infer_state.is_prefill = False
     infer_state.max_kv_seq_len = 8193
     infer_state.b_req_idx = inputs["B_req_idx"]
     infer_state.b_seq_len = inputs["b_seq_len"]
-    infer_state.req_manager = SimpleNamespace(req_to_token_indexs=inputs["Req_to_tokens"])
-    model = SimpleNamespace(
-        is_mtp_draft_model=False,
-        mtp_manager=SimpleNamespace(get_decode_draft_step=lambda _: 2),
-        req_manager=SimpleNamespace(HOLD_REQUEST_ID=-1),
+    infer_state.batch_size = inputs["b_seq_len"].shape[0]
+    infer_state.total_token_num = int(inputs["b_seq_len"].sum())
+    infer_state.req_manager = SimpleNamespace(req_to_token_indexs=inputs["Req_to_tokens"], HOLD_REQUEST_ID=-1)
+    monkeypatch.setattr(
+        mtp_utils,
+        "build_mtp_shared_group_markers",
+        lambda *a, **kw: inputs["b_mark_shared_group"],
     )
-    monkeypatch.setattr(state_module, "build_mtp_shared_group_markers", lambda *a, **kw: inputs["b_mark_shared_group"])
-    state = state_module.TritonDecodeAttState(
-        backend=SimpleNamespace(model=model), _infer_state_weak_ref=weakref.ref(infer_state)
+    # Fixed-layout speculative decode: three rows per request.
+    q, k = inputs["q"], inputs["k"]
+    att_config = GQAAttConfig(
+        num_heads=q.shape[1],
+        num_kv_heads=k.shape[1],
+        head_dim=q.shape[2],
+        dtype=q.dtype,
     )
-    state.init_state()
+    backend = TritonGQADecodeBackend(
+        role="main",
+        att_config=att_config,
+        build_info=build_info(max_decode_rows_per_request=3),
+        microbatch_index=0,
+    )
+    att_state = backend.create_att_metadata(infer_state)
     infer_state.max_kv_seq_len = 32768
     calls = []
 
@@ -156,8 +208,13 @@ def test_decode_passes_saved_length_and_selected_block_n(monkeypatch):
         return 32
 
     monkeypatch.setattr(decode_module, "mtp_diverse_stage1_single_token", stage1)
-    monkeypatch.setattr(decode_module, "mtp_diverse_stage2_single_token", lambda **kwargs: calls.append(kwargs))
-    state.decode_att(q=inputs["q"], k=inputs["k"], v=inputs["v"])
+    monkeypatch.setattr(
+        decode_module,
+        "mtp_diverse_stage2_single_token",
+        lambda **kwargs: calls.append(kwargs),
+    )
+    att_inputs = GQAAttInputs(q=q, k_cache=k, v_cache=inputs["v"])
+    backend.forward(InferStateInfo(), att_state, att_inputs, out=torch.empty_like(q))
     assert calls[0]["max_kv_len"] == 8193
     assert calls[0]["b_mark_shared_group"] is inputs["b_mark_shared_group"]
     assert calls[1]["block_n"] == 32
@@ -193,10 +250,20 @@ def test_shared_groups_match_fp32_reference(monkeypatch, kv_len, block_batch, he
     for block_n in [16, 32, 64]:
         selected_block_n = stage1_module.mtp_diverse_stage1_single_token.fn(
             **inputs,
-            run_config={"BLOCK_N": block_n, "num_warps": 4, "num_stages": 2, "warp_specialize": False},
+            run_config={
+                "BLOCK_N": block_n,
+                "num_warps": 4,
+                "num_stages": 2,
+                "warp_specialize": False,
+            },
         )
         stage2_module.mtp_diverse_stage2_single_token.fn(
-            inputs["mid_out"], inputs["mid_out_logsumexp"], inputs["b_seq_len"], out, selected_block_n, kv_len
+            inputs["mid_out"],
+            inputs["mid_out_logsumexp"],
+            inputs["b_seq_len"],
+            out,
+            selected_block_n,
+            kv_len,
         )
         torch.testing.assert_close(out.float(), reference, atol=2e-3, rtol=2e-2)
 
@@ -206,7 +273,11 @@ def test_shared_groups_match_fp32_reference(monkeypatch, kv_len, block_batch, he
 def test_full_autotune_before_graph_and_cached_reuse(tmp_path, monkeypatch, kv_len):
     monkeypatch.setenv("LIGHTLLM_DECODE_ATTN_AUTOTUNE_SEQ_LEN", str(kv_len))
     monkeypatch.setattr(autotuner_module.dist, "is_initialized", lambda: False)
-    monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: AutotuneLevel.FORCE_AUTOTUNE)
+    monkeypatch.setattr(
+        autotuner_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.FORCE_AUTOTUNE,
+    )
     monkeypatch.setattr(stage1_module, "get_triton_autotune_level", lambda: AutotuneLevel.FORCE_AUTOTUNE)
     kernel = stage1_module.mtp_diverse_stage1_single_token
     monkeypatch.setattr(kernel, "_cache_dir", str(tmp_path), raising=False)
@@ -253,14 +324,23 @@ def test_full_autotune_before_graph_and_cached_reuse(tmp_path, monkeypatch, kv_l
         graph_module,
         "get_env_start_args",
         lambda: SimpleNamespace(
-            enable_decode_microbatch_overlap=False, enable_tpsp_mix_mode=False, enable_torch_memory_saver=False
+            enable_decode_microbatch_overlap=False,
+            enable_tpsp_mix_mode=False,
+            enable_torch_memory_saver=False,
         ),
     )
     out = torch.empty_like(inputs["q"])
 
     def decode(state):
         block_n = kernel(**inputs)
-        stage2(inputs["mid_out"], inputs["mid_out_logsumexp"], inputs["b_seq_len"], out, block_n, inputs["max_kv_len"])
+        stage2(
+            inputs["mid_out"],
+            inputs["mid_out_logsumexp"],
+            inputs["b_seq_len"],
+            out,
+            block_n,
+            inputs["max_kv_len"],
+        )
         return out
 
     graph = graph_module.CudaGraph(1, 7, 1, max_batch_size=7, max_len_in_batch=32768)
@@ -294,7 +374,11 @@ def test_full_autotune_before_graph_and_cached_reuse(tmp_path, monkeypatch, kv_l
     inputs["B_req_idx"].copy_(torch.tensor([1, 1, 1, 3, 3, 3, 2], device="cuda", dtype=torch.int32))
     inputs["b_mark_shared_group"].copy_(torch.tensor([0, 0, 3, 0, 0, 3, 1], device="cuda", dtype=torch.int32))
     inputs["b_seq_len"].copy_(
-        torch.tensor([kv_len - 2, kv_len - 1, kv_len] * 2 + [kv_len], device="cuda", dtype=torch.int32)
+        torch.tensor(
+            [kv_len - 2, kv_len - 1, kv_len] * 2 + [kv_len],
+            device="cuda",
+            dtype=torch.int32,
+        )
     )
     graph.graph[7][0].replay()
     torch.cuda.synchronize()

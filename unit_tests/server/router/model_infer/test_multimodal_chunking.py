@@ -39,7 +39,7 @@ def test_bounded_cache_miss_resets_runtime_and_preserves_pages(monkeypatch):
     from unit_tests.common.att_resources.test_manager_helpers import composition, init_source
 
     monkeypatch.setattr(
-        "lightllm.common.attention_state.bounded_att.utils.get_env_start_args",
+        "lightllm.common.attention.state.bounded_att.utils.get_env_start_args",
         lambda: SimpleNamespace(enable_dp_prompt_cache_fetch=False),
     )
     resources = composition(device="cuda")
