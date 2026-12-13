@@ -6,7 +6,6 @@ import setproctitle
 import torch.multiprocessing as mp
 import queue
 import pickle
-from collections import deque
 from typing import List, Dict, Union, Optional
 from lightllm.utils.log_utils import init_logger
 from lightllm.common.attention_state import AttentionStateManager
@@ -28,8 +27,6 @@ from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.process_check import install_fatal_thread_excepthook, start_parent_check_thread
 
 logger = init_logger(__name__)
-
-_NIXL_FAILED_PAGE_DELAY_SECS = 12
 
 
 def start_decode_trans_process(
@@ -153,11 +150,13 @@ class _DecodeTransModule:
         self.recv_task_group_queue = queue.Queue()
         self.waiting_dict_lock = threading.Lock()
         self.waiting_dict: Dict[str, PDChunckedTransTask] = {}
-        self.delayed_pages: deque[tuple[float, int]] = deque()
         self.request_page_task_queue = queue.Queue()
         self.ready_page_task_queue = queue.Queue()
         self.success_queue = queue.Queue()
         self.failed_queue = queue.Queue()
+        # 如果在 fail_loop 里等 12 秒才还页，后面的失败请求也得跟着等。
+        # 让 fail_loop 立即上报失败，所有需要延迟归还的页共用一个回收线程。
+        self.delayed_free_queue = queue.Queue()
 
         self.page_index_queue = queue.Queue()
         for page_index in range(self.args.pd_kv_page_num):
@@ -174,6 +173,7 @@ class _DecodeTransModule:
             self.read_page_to_mems_loop,
             self.success_loop,
             self.fail_loop,
+            self.delayed_free_page_loop,
         ]:
             threading.Thread(target=func, daemon=True).start()
         return
@@ -362,11 +362,6 @@ class _DecodeTransModule:
 
     def _check_tasks_time_out(self):
         with self.waiting_dict_lock:
-            # 失败页的延迟固定，按入队顺序到期。
-            while self.delayed_pages and self.delayed_pages[0][0] <= time.monotonic():
-                _, page_index = self.delayed_pages.popleft()
-                self.page_index_queue.put(page_index)
-
             timeout_tasks = []
             for key, trans_task in list(self.waiting_dict.items()):
                 if trans_task.shared_time_out_mark.time_out(trans_task):
@@ -391,17 +386,17 @@ class _DecodeTransModule:
                     self.waiting_dict[key] = trans_task
                 self.transporter.send_write_ready_task_to_prefill_node(trans_task=trans_task)
             except BaseException as e:
+                # 发送 READY 期间，另一个线程可能已经处理了超时或收到了 Prefill 的回复。
+                # 如果 pop 返回 None，仍要记录发送异常、清理连接，但不能再把任务放进失败队列。
+                # 否则同一页会被归还两次，之后两个请求可能同时拿到它。
                 with self.waiting_dict_lock:
-                    # 发送 READY 期间任务可能已超时或完成，避免重复归还同一页。
-                    if self.waiting_dict.get(key) is not trans_task:
-                        continue
-                    self.waiting_dict.pop(key)
+                    waiting_task = self.waiting_dict.pop(key, None)
                 logger.error(f"send write ready task to prefill node failed: {trans_task.to_str()}")
                 logger.exception(str(e))
                 self.transporter.remove_remote_agent(peer_name=trans_task.prefill_agent_name)
-                trans_task.error_info = f"send write ready task to prefill node failed: {str(e)}"
-                self.failed_queue.put(trans_task)
-                continue
+                if waiting_task is not None:
+                    waiting_task.error_info = f"send write ready task to prefill node failed: {str(e)}"
+                    self.failed_queue.put(waiting_task)
 
         return
 
@@ -483,19 +478,36 @@ class _DecodeTransModule:
                     logger.debug(f"trans task ret success:{ret}")
 
     @log_exception
+    def delayed_free_page_loop(self):
+        # 每页都从入队时开始等 12 秒，先入队的页先到期。
+        # 例如两页相隔 1 秒入队，归还第一页后，第二页只需再等约 1 秒。
+        # 队列里存的是每页的归还时间，取出后只等剩下的时间。
+        # 入队和出队都用 time.monotonic() 计时，避免系统校时影响等待时长。
+        while True:
+            deadline, page_index = self.delayed_free_queue.get()
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            self.page_index_queue.put(page_index)
+
+    @log_exception
     def fail_loop(self):
         torch.cuda.set_device(self.device_id)
         while True:
             trans_task: PDChunckedTransTask = self.failed_queue.get()
 
+            # 回收页面
             if trans_task.dst_page_index is not None:
-                if self.args.pd_trans_mode == "nixl":
-                    # 远端 WRITE 可能仍在途。延迟复用只能降低串写概率，失败结果照常上报。
-                    with self.waiting_dict_lock:
-                        deadline = time.monotonic() + _NIXL_FAILED_PAGE_DELAY_SECS
-                        self.delayed_pages.append((deadline, trans_task.dst_page_index))
-                else:
-                    self.page_index_queue.put(trans_task.dst_page_index)
+                # Decode 判定请求失败时，旧请求仍可能往这页写数据。
+                # NIXL 下，Prefill 收到 READY 后可以直接写入这页，Decode 超时不会取消远端 WRITE。
+                # NCCL 下，Decode 在发送 READY 前就把 recv 放进了接收队列。超时或报错时，
+                # 任务可能直接进入 fail_loop，跳过了正常路径中等待 recv 完成的步骤。
+                #
+                # 例如请求 A 超时后，请求 B 马上拿到了同一页。B 的数据刚写完，A 的数据
+                # 才到，就可能覆盖 B 的数据，导致 Decode 把 A 的数据拷进 B 的缓存。
+                # 因此两种模式都把这页多留 12 秒。这个经验值只能降低风险，
+                # 如果旧请求在页面复用后才写入，仍有可能覆盖新请求的数据。
+                self.delayed_free_queue.put((time.monotonic() + 12, trans_task.dst_page_index))
 
             if trans_task.xfer_handle is not None:
                 self.transporter.release_xfer_handle(trans_task.xfer_handle)
