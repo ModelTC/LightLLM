@@ -45,9 +45,16 @@ jobs:
 
       - name: Set up swap space
         if: runner.os == 'Linux'
-        uses: pierotofy/set-swap-space@v1.0
-        with:
-          swap-size-gb: 10
+        shell: bash
+        run: |
+          # Leave the runner's existing swap intact, including /dev/zram0.
+          swap_file=$(sudo mktemp /swapfile.XXXXXX)
+          sudo fallocate -l 10G "$swap_file"
+          sudo chmod 600 "$swap_file"
+          sudo mkswap "$swap_file"
+          sudo swapon "$swap_file"
+          swapon --show
+          free -h
 
       # clean cache image
       - name: Clean up Docker space
