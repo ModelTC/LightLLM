@@ -12,15 +12,13 @@ class DecodeReq:
     ) -> None:
         self.request_id = req.request_id
         self.group_req_id = req.group_req_id
-        self.req = req
-        self.input_len = req.input_len
         self.output_ids = []
-        self.prefix_offset = max(self.input_len - LIGHTLLM_DECODE_PREFIX_LENGTH, 0)
-        self.read_offset = self.input_len
+        self.prefix_offset = max(req.input_len - LIGHTLLM_DECODE_PREFIX_LENGTH, 0)
 
-    @property
-    def prompt_ids(self):
-        return self.req.shm_prompt_ids.arr[: self.input_len].tolist()
+        self.read_offset = req.input_len
+
+        self.req = req
+        self.input_len = self.req.input_len
 
     def need_detoken(self):
         return len(self.output_ids) < self.req.candetoken_out_len

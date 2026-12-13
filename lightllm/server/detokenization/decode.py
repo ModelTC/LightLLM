@@ -24,7 +24,7 @@ def decode_token(
     # 起分配，不属于文本词表，且可能超过底层 tokenizer 接受的整数范围，直接解码可能报错。
     # 因此，prefix_tokens 和 read_tokens 都要按同一规则过滤，保证两次解码使用一致的文本上下文。
     # 注意：
-    # 1. 只过滤本次传给 tokenizer 的局部列表，不修改共享内存、prompt_ids 或 output_ids。
+    # 1. 只过滤本次传给 tokenizer 的局部列表，不修改共享内存或 output_ids。
     #    prefix_offset/read_offset 和 input_len 都基于原始 token 序列（包含虚拟 ID）；
     #    不能用过滤后的 token 数推进 offset，否则后续会读取错误的位置，导致输出丢失或重复。
     # 2. 只移除预留范围内的虚拟 ID，普通文本、added token 和 special token 应保留，

@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
@@ -48,20 +48,12 @@ class TestDetokenization(unittest.TestCase):
 
     def test_init_leaves_long_prompt_in_shared_memory(self):
         prompt_len = 128_000
-        tokens = np.arange(prompt_len + 1, dtype=np.int64)
-        tracked_tokens = MagicMock()
-        tracked_tokens.__getitem__.side_effect = tokens.__getitem__
-        req = SimpleNamespace(
-            request_id=1,
-            group_req_id=1,
-            input_len=prompt_len,
-            shm_prompt_ids=SimpleNamespace(arr=tracked_tokens),
-        )
-
+        # Only attach the token array after initialization to catch eager reads.
+        req = SimpleNamespace(request_id=1, group_req_id=1, input_len=prompt_len)
         decode_req = DecodeReq(req)
-
-        tracked_tokens.__getitem__.assert_not_called()
         self.assertEqual((decode_req.prefix_offset, decode_req.read_offset), (prompt_len - 5, prompt_len))
+
+        req.shm_prompt_ids = SimpleNamespace(arr=np.arange(prompt_len + 1, dtype=np.int64))
         self.assertEqual(decode_req.get_next_token_id_and_index(), (prompt_len, prompt_len))
 
     def test_virtual_prompt_ids_at_boundary_and_large_values(self):
@@ -96,7 +88,6 @@ class TestDetokenization(unittest.TestCase):
 
         self.assertEqual(pieces[:2], ["", ""])
         self.assertEqual("".join(pieces), "你 world")
-        self.assertEqual(decode_req.prompt_ids, prompt_ids)
         self.assertEqual(decode_req.output_ids, output_ids)
         np.testing.assert_array_equal(decode_req.req.shm_prompt_ids.arr, original_tokens)
         self.assertEqual(decode_req.read_offset, len(original_tokens))
