@@ -302,14 +302,13 @@ async def healthcheck(request: Request):
 @app.get("/token_load", summary="Get the current server's load of tokens")
 async def token_load(request: Request):
     load = g_objs.shared_token_load
-    local_ranks = range(load.dp_size_in_node)
     ans_dict = {
         # 当前使用 token 量，估计的负载
-        "current_load": [float(load.get_current_load(dp_index)) for dp_index in local_ranks],
+        "current_load": [float(load.get_current_load(dp_index)) for dp_index in range(load.dp_size_in_node)],
         # 朴素估计的负载，简单将当前请求的输入和输出长度想加得到,目前已未使用，其值与 dynamic_max_load 一样。
-        "logical_max_load": [float(load.get_logical_max_load(dp_index)) for dp_index in local_ranks],
+        "logical_max_load": [float(load.get_logical_max_load(dp_index)) for dp_index in range(load.dp_size_in_node)],
         # 动态估计的最大负载，考虑请求中途退出的情况的负载
-        "dynamic_max_load": [float(load.get_dynamic_max_load(dp_index)) for dp_index in local_ranks],
+        "dynamic_max_load": [float(load.get_dynamic_max_load(dp_index)) for dp_index in range(load.dp_size_in_node)],
     }
 
     if g_objs.args.dp == 1:
