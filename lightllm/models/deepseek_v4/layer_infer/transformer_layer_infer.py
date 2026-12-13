@@ -427,7 +427,10 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             o = layer_weight.wo_a_.mm(o.reshape(T, -1))  # [T, o_lora]
         else:
             o = o.reshape(T, self.tp_groups, -1).transpose(0, 1)  # [groups, T, per_group_in]
-            o = layer_weight.wo_a_.bmm(o).transpose(0, 1).reshape(T, -1)  # [T, groups*o_lora]
+            o_lora_rank = layer_weight.wo_a_.weight.shape[2]
+            output = self.alloc_tensor((T, self.tp_groups, o_lora_rank), dtype=o.dtype)
+            layer_weight.wo_a_.bmm(o, out=output.transpose(0, 1))
+            o = output.view(T, self.tp_groups * o_lora_rank)
         o = layer_weight.wo_b_.mm(o)
         return self._tpsp_reduce(input=o, infer_state=infer_state)
 
