@@ -40,12 +40,12 @@ def _hc_post_values(layer_value, residual_0, residual_1, residual_2, residual_3,
 
 
 @triton.jit
-def _hc_post_4stream_kernel(
+def _hc_post_kernel(
     layer_output,  # 输入 [T, H]，激活 dtype。
-    residual,  # 输入 [T, 4 * H]，激活 dtype；当前子层 pre-mixing 前的残差。
-    residual_mix,  # 输入 [T, 4, 4]，fp32；最后两维为输入、输出 stream。
-    post_mix,  # 输入 [T, 4]，fp32。
-    output,  # 输出 [T, 4 * H]，与 layer_output 相同 dtype。
+    residual,  # [T, S * H] 原始残差。
+    residual_mix,  # [T, 4, 4] fp32 稠密混合矩阵，或者 None。
+    post_mix,  # [T, S] 门控系数。
+    output,  # [T, S * H] 新残差。
     hidden: tl.constexpr,
     layer_stride_m: tl.constexpr,
     residual_stride_m: tl.constexpr,
@@ -54,41 +54,39 @@ def _hc_post_4stream_kernel(
     out_stride_m: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    """将子层输出和原始残差混合为四条新 stream：[T, H] + [T, 4, H] -> [T, 4, H]。
-
-    T = tokens，H = hidden。每个 program 同时计算四条 stream 的 BLOCK_H 个
-    hidden 元素，沿 residual_mix 的输入 stream 维归约；fp32 累加后写入 output。
-    输出按 [T, 4 * H] 展平存储，不返回 Tensor。
-    """
     token = tl.program_id(0)
     hidden_block = tl.program_id(1)
     hidden_offsets = hidden_block * BLOCK_H + tl.arange(0, BLOCK_H)
     hidden_mask = hidden_offsets < hidden
 
-    # Compute all four outputs in one program so the layer output and
-    # residual streams are read only once, reducing prefill memory traffic.
     layer_value = tl.load(
         layer_output + token * layer_stride_m + hidden_offsets,
         mask=hidden_mask,
         other=0.0,
     ).to(tl.float32)
     residual_base = residual + token * residual_stride_m + hidden_offsets
-    residual_0 = tl.load(residual_base, mask=hidden_mask, other=0.0).to(tl.float32)
-    residual_1 = tl.load(residual_base + hidden, mask=hidden_mask, other=0.0).to(tl.float32)
-    residual_2 = tl.load(residual_base + 2 * hidden, mask=hidden_mask, other=0.0).to(tl.float32)
-    residual_3 = tl.load(residual_base + 3 * hidden, mask=hidden_mask, other=0.0).to(tl.float32)
-
     post_base = post_mix + token * post_stride_m
-    mix_base = residual_mix + token * mix_stride_m
-    accumulator_0, accumulator_1, accumulator_2, accumulator_3 = _hc_post_values(
-        layer_value, residual_0, residual_1, residual_2, residual_3, mix_base, post_base
-    )
-
     output_base = output + token * out_stride_m + hidden_offsets
-    tl.store(output_base, accumulator_0, mask=hidden_mask)
-    tl.store(output_base + hidden, accumulator_1, mask=hidden_mask)
-    tl.store(output_base + 2 * hidden, accumulator_2, mask=hidden_mask)
-    tl.store(output_base + 3 * hidden, accumulator_3, mask=hidden_mask)
+    if residual_mix is None:
+        stream = tl.program_id(2)
+        value = tl.load(residual_base + stream * hidden, mask=hidden_mask, other=0).to(tl.float32)
+        # Round the gated update before adding it to the stream.
+        update = (layer_value * tl.load(post_base + stream)).to(residual.dtype.element_ty).to(tl.float32)
+        tl.store(output_base + stream * hidden, value + update, mask=hidden_mask)
+    else:
+        # Load all four residual streams once for the dense mix.
+        residual_0 = tl.load(residual_base, mask=hidden_mask, other=0.0).to(tl.float32)
+        residual_1 = tl.load(residual_base + hidden, mask=hidden_mask, other=0.0).to(tl.float32)
+        residual_2 = tl.load(residual_base + 2 * hidden, mask=hidden_mask, other=0.0).to(tl.float32)
+        residual_3 = tl.load(residual_base + 3 * hidden, mask=hidden_mask, other=0.0).to(tl.float32)
+        mix_base = residual_mix + token * mix_stride_m
+        accumulator_0, accumulator_1, accumulator_2, accumulator_3 = _hc_post_values(
+            layer_value, residual_0, residual_1, residual_2, residual_3, mix_base, post_base
+        )
+        tl.store(output_base, accumulator_0, mask=hidden_mask)
+        tl.store(output_base + hidden, accumulator_1, mask=hidden_mask)
+        tl.store(output_base + 2 * hidden, accumulator_2, mask=hidden_mask)
+        tl.store(output_base + 3 * hidden, accumulator_3, mask=hidden_mask)
 
 
 @autotune(
@@ -102,7 +100,7 @@ def _hc_post_4stream_kernel(
 def hc_post(
     layer_output: torch.Tensor,
     residual: torch.Tensor,
-    residual_mix: torch.Tensor,
+    residual_mix: torch.Tensor | None,
     post_mix: torch.Tensor,
     streams: int,
     run_config: dict = None,
@@ -114,9 +112,9 @@ def hc_post(
     Args:
         layer_output: [T, H]，连续的 attention / FFN 子层输出。
         residual: [T, S * H]，连续的、该子层 pre-mixing 前保存的原始残差。
-        residual_mix: [T, S, S]，fp32；来自 hc_pre_norm。
-        post_mix: [T, S]，fp32；来自同一次 pre 调用。
-        streams: 残差 stream 数 S；当前 Triton 入口要求 S = 4。
+        residual_mix: [T, S, S]，fp32；来自 hc_pre_norm。None 表示各残差 stream 独立相加。
+        post_mix: [T, S]，每条 stream 的子层输出门控。
+        streams: 残差 stream 数 S；稠密混合要求 S = 4。
 
     Returns:
         新残差 [T, S * H]，dtype 与 layer_output 相同；输入张量保持不变。
@@ -127,16 +125,21 @@ def hc_post(
     """
 
     tokens, hidden = layer_output.shape
-    assert streams == 4, "the fused mHC kernel is specialized for four streams"
+    identity_residual = residual_mix is None
+    assert identity_residual or streams == 4, "dense mHC post-mixing requires four streams"
     output = torch.empty(
         (tokens, streams * hidden),
         dtype=layer_output.dtype,
         device=layer_output.device,
     )
+    if not tokens:
+        return output
     if run_config is None:
-        run_config = {"BLOCK_H": 512 if tokens <= 32 else 1024, "num_warps": 4}
+        block_h = 256 if identity_residual else (512 if tokens <= 32 else 1024)
+        run_config = {"BLOCK_H": block_h, "num_warps": 4}
     block_h = min(triton.next_power_of_2(hidden), run_config["BLOCK_H"])
-    _hc_post_4stream_kernel[(tokens, triton.cdiv(hidden, block_h))](
+    grid = (tokens, triton.cdiv(hidden, block_h), streams if identity_residual else 1)
+    _hc_post_kernel[grid](
         layer_output,
         residual,
         residual_mix,
@@ -145,10 +148,11 @@ def hc_post(
         hidden=hidden,
         layer_stride_m=layer_output.stride(0),
         residual_stride_m=residual.stride(0),
-        mix_stride_m=residual_mix.stride(0),
+        mix_stride_m=0 if identity_residual else residual_mix.stride(0),
         post_stride_m=post_mix.stride(0),
         out_stride_m=output.stride(0),
         BLOCK_H=block_h,
         num_warps=run_config["num_warps"],
+        enable_fp_fusion=not identity_residual,
     )
     return output

@@ -2,15 +2,15 @@ import os
 import torch
 from functools import partial
 from typing import Tuple
+from lightllm.common.attention.backend.backends.gqa import gqa_att_config, gqa_has_q_scale
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
 from lightllm.models.neo_chat_moe.infer_struct import NeoChatInferStateInfo
-from lightllm.models.llama.triton_kernel.token_attention_nopad_att1 import token_att_fwd
 from lightllm.models.qwen3.layer_infer.transformer_layer_infer import Qwen3TransformerLayerInfer
 from lightllm.models.neo_chat.layer_weights.transformer_layer_weight import NeoChatTransformerLayerWeight
 from lightllm.distributed import all_reduce
 import torch.distributed as dist
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.common.basemodel.attention.base_att import AttControl
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -20,6 +20,33 @@ class NeoChatTransformerLayerInfer(Qwen3TransformerLayerInfer):
     def __init__(self, data_type, network_config):
         super().__init__(data_type, network_config)
         return
+
+    def attention_config(self, model) -> LayerAttentionConfig:
+        args = model.args
+        has_q_scale = gqa_has_q_scale(
+            llm_kv_type=args.llm_kv_type,
+            calibration_config_path=args.kv_quant_calibration_config_path,
+        )
+        decode = gqa_att_config(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=has_q_scale,
+        )
+        prefill = gqa_att_config(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=has_q_scale,
+            bidirectional_image_spans=True,
+        )
+        return LayerAttentionConfig(prefill=prefill, decode=decode)
 
     def _get_qkv(self, input, infer_state: NeoChatInferStateInfo, layer_weight: NeoChatTransformerLayerWeight):
         input = input.view(-1, self.embed_dim_)

@@ -146,6 +146,7 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
         self._cos_cached_compress = self.main_model._cos_cached_compress
         self._sin_cached_compress = self.main_model._sin_cached_compress
         self.dsv4_workspace = self.main_model.dsv4_workspace
+        self.swa_prefill_buffer = self.main_model.swa_prefill_buffer
         self.block_size = int(self.config["block_size"])
         self.mask_token_id = self.config["dspark_noise_token_id"]
         for layer in self.layers_infer:
@@ -163,8 +164,8 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
             return ModelOutput(logits=model_input.mtp_draft_input_hiddens.new_empty((0, 1)))
 
         assert model_input.mtp_draft_input_hiddens.shape[0] == model_input.batch_size
+        # The stages only write their KV cache here, so this step does not ask for attention metadata.
         infer_state = self._create_inferstate(model_input)
-        infer_state.init_some_extra_state(self)
 
         hidden = self.pre_infer.context_forward(None, infer_state, self.pre_post_weight)
         for layer, layer_weight in zip(self.layers_infer, self.trans_layers_weight):

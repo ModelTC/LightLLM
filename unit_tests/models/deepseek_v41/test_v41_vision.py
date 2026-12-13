@@ -111,7 +111,7 @@ def test_vision_config_registry_and_tokenizer_preserve_row_major_positions(confi
 
 
 @pytest.mark.parametrize(
-    "effort,expected_effort", [("medium", "low"), ("minimal", "high"), ("xhigh", "high"), (42, 42)]
+    "effort,expected_effort", [("medium", "high"), ("minimal", "low"), ("xhigh", "high"), (42, 42)]
 )
 def test_chat_template_keeps_blocks_and_adapts_effort(config, tmp_path, monkeypatch, effort, expected_effort):
     encode_tokens = Mock(return_value=[10, 63, 11])

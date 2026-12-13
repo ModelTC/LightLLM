@@ -15,7 +15,9 @@ from math import prod
 import pytest
 import torch
 
-from lightllm.common.attention_state.full_att import (
+from unit_tests.common.attention.build_info import build_info
+
+from lightllm.common.attention.state.full_att import (
     GroupQuantizedAttentionConfig,
     GroupQuantizedFullAttentionState,
     StaticFP8AttentionConfig,
@@ -24,7 +26,7 @@ from lightllm.common.attention_state.full_att import (
     PackedMLALogicalConfig,
     PackedMLAFullAttentionState,
 )
-from lightllm.common.attention_state.types import (
+from lightllm.common.attention.state.types import (
     AxisMapping,
     StateTransferLayout,
     TransferRegion,
@@ -32,7 +34,7 @@ from lightllm.common.attention_state.types import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from lightllm.common.attention_state.full_att.base_state import FullAttentionState
+    from lightllm.common.attention.state.full_att.base_state import FullAttentionState
 
 
 KINDS = ("int4", "int8", "fp8_tensor", "fp8_head", "packed", "packed_fp8")
@@ -154,7 +156,8 @@ def test_quantized_cpu_pd_dp_and_token_copy_include_every_field(
         field.tensor[:, 0].fill_(i + 11)
     if device == "cuda":
         source.copy_full_att_tokens(
-            torch.tensor([0, 2], dtype=torch.long, device=device), torch.tensor([4, 5], dtype=torch.long, device=device)
+            torch.tensor([0, 2], dtype=torch.long, device=device),
+            torch.tensor([4, 5], dtype=torch.long, device=device),
         )
         assert_token_fields_equal(
             source=source,
@@ -333,12 +336,14 @@ def test_deferred_storage_preserves_real_fp8_calibration(kind: str):
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_int4_prefill_with_separate_storage(device, monkeypatch):
-    import weakref
     from types import SimpleNamespace
-    from lightllm.common.basemodel.attention.triton.int4kv import Int4kvTritonPrefillAttState
+    from lightllm.common.attention.backend.backends.gqa import gqa_att_config, gqa_att_inputs
+    from lightllm.common.attention.backend.backends.gqa.gqa_intxkv.triton_prefill import TritonQuantGQAPrefillBackend
     from lightllm.common.basemodel.infer_struct import InferStateInfo
     from lightllm.common.basemodel.triton_kernel.kv_copy import ppl_int4kv_copy_kv
-    from lightllm.common.attention.kernels.gqa.bf16.prefill import context_flashattention_nopad
+    from lightllm.common.attention.backend.kernels.gqa.bf16.prefill import (
+        context_flashattention_nopad,
+    )
 
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
@@ -353,7 +358,9 @@ def test_int4_prefill_with_separate_storage(device, monkeypatch):
         device=device,
     )
     state.allocate_storage(8)
-    (k, k_scale), (v, v_scale) = state.get_layer_view(0)
+    k, v = state.get_layer_view(0)
+    kv_scales = state.get_layer_kv_scales(0)
+    k_scale, v_scale = kv_scales.k_scale, kv_scales.v_scale
     k.view(torch.uint8).fill_(0x88)
     v.view(torch.uint8).fill_(0x99)
     k_scale.fill_(0.25)
@@ -366,10 +373,21 @@ def test_int4_prefill_with_separate_storage(device, monkeypatch):
     owner.b_req_idx = torch.tensor([0], dtype=torch.int32, device=device)
     owner.b_ready_cache_len = owner.b_q_start_loc = torch.zeros(1, dtype=torch.int32, device=device)
     owner.req_manager = SimpleNamespace(req_to_token_indexs=torch.arange(8, device=device).view(1, -1))
-    prefill = Int4kvTritonPrefillAttState(
-        backend=SimpleNamespace(quant_group_size=8), _infer_state_weak_ref=weakref.ref(owner)
+    owner.is_prefill, owner.batch_size = True, 1
+    owner.b1_cu_q_seq_len = owner.b1_cu_kv_seq_len = torch.tensor([0, 2], dtype=torch.int32, device=device)
+    # The AttConfig a layer creates from the int4 startup quant, and the attention state of its group.
+    att_config = gqa_att_config(
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=64,
+        dtype=torch.float32,
+        llm_kv_type="int4kv",
+        kv_quant_group_size=state.config.group_size,
     )
-    prefill.init_state()
+    backend = TritonQuantGQAPrefillBackend(
+        role="main", att_config=att_config, build_info=build_info(), microbatch_index=0
+    )
+    att_metadata = backend.create_att_metadata(owner)
     if device == "cpu":
 
         def dequantize(**kwargs):
@@ -382,7 +400,12 @@ def test_int4_prefill_with_separate_storage(device, monkeypatch):
             kwargs["o"].copy_(kwargs["v"].expand(-1, 2, -1))
 
         monkeypatch.setattr(ppl_int4kv_copy_kv, "dequantize_int4kv", dequantize)
-        monkeypatch.setattr(context_flashattention_nopad, "context_attention_fwd_contiguous_kv", attention)
+        monkeypatch.setattr(
+            context_flashattention_nopad,
+            "context_attention_fwd_contiguous_kv",
+            attention,
+        )
     q = torch.randn(2, 2, 64, device=device)
-    output = prefill.prefill_att(q, (k, k_scale), (v, v_scale))
+    inputs = gqa_att_inputs(q=q, k_cache=k, v_cache=v, kv_scales=kv_scales)
+    output = backend.forward(InferStateInfo(), att_metadata, inputs, out=torch.empty_like(q))
     torch.testing.assert_close(output, torch.ones_like(q))

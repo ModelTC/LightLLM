@@ -1,4 +1,3 @@
-import weakref
 import collections
 import inspect
 import math
@@ -10,18 +9,27 @@ import torch.nn.functional as F
 from frozendict import frozendict
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.basemodel.attention.triton.fp import TritonDecodeAttState
-from lightllm.common.attention.kernels.gqa.bf16.decode import (
+from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig, GQAAttInputs
+from lightllm.common.attention.backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
+from lightllm.common.attention.backend.kernels.gqa.bf16.decode import (
     gqa_flash_decoding as decode_module,
     gqa_flash_decoding_stage1 as stage1_module,
 )
-from lightllm.common.attention.kernels.gqa.bf16.decode.gqa_flash_decoding_stage2 import (
+from lightllm.common.attention.backend.kernels.gqa.bf16.decode.gqa_flash_decoding_stage2 import (
     flash_decode_stage2,
 )
+from lightllm.common.attention.backend.kernels.gqa.bf16.decode import (
+    flash_decoding as mha_decode_module,
+)
 from lightllm.common.triton_utils import autotuner as autotuner_module
-from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType, AutotuneLevel
+from lightllm.common.triton_utils.autotuner import (
+    Autotuner,
+    AutotuneKernelType,
+    AutotuneLevel,
+)
 from lightllm.utils.envs_utils import get_decode_attn_autotune_seq_len
+from unit_tests.common.attention.build_info import build_info
 
 
 @pytest.fixture(autouse=True)
@@ -29,8 +37,16 @@ def autotune_environment(monkeypatch):
     torch.manual_seed(42)
     monkeypatch.delenv("LIGHTLLM_DECODE_ATTN_AUTOTUNE_SEQ_LEN", raising=False)
     monkeypatch.setattr(Autotuner, "_autotune_warmup_kernel_type", None)
-    monkeypatch.setattr(stage1_module, "get_triton_autotune_level", lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE)
-    monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE)
+    monkeypatch.setattr(
+        stage1_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE,
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.ADAPTIVE_AUTOTUNE,
+    )
     get_decode_attn_autotune_seq_len.cache_clear()
     yield
     get_decode_attn_autotune_seq_len.cache_clear()
@@ -124,30 +140,48 @@ def test_rebuild_preserves_layout_and_bounds_indices(monkeypatch, num_tokens):
         torch.testing.assert_close(inputs[name], value)
 
 
-def test_state_retains_actual_length_before_graph_capture(monkeypatch):
+@pytest.mark.parametrize("q_heads", [2, 8])
+def test_state_retains_actual_length_before_graph_capture(monkeypatch, q_heads):
     infer_state = InferStateInfo()
-    infer_state.max_kv_seq_len = 8193
-    state = TritonDecodeAttState(
-        backend=SimpleNamespace(
-            model=SimpleNamespace(
-                is_mtp_draft_model=False, mtp_manager=SimpleNamespace(get_decode_draft_step=lambda _: 0)
-            )
-        ),
-        _infer_state_weak_ref=weakref.ref(infer_state),
+    infer_state.graph_mode = GraphMode.CAPTURE
+    infer_state.batch_size, infer_state.max_kv_seq_len, infer_state.total_token_num = (
+        2,
+        8193,
+        2 * 8193,
     )
-    state.init_state()
-    state.infer_state.max_kv_seq_len = 32768
+    infer_state.req_manager = SimpleNamespace(req_to_token_indexs=torch.empty(2, 32768, dtype=torch.int32))
+    infer_state.b_req_idx = torch.arange(2, dtype=torch.int32)
+    infer_state.b_seq_len = torch.full((2,), 8193, dtype=torch.int32)
+    att_config = GQAAttConfig(num_heads=q_heads, num_kv_heads=2, head_dim=64, dtype=torch.float32)
+    backend = TritonGQADecodeBackend(
+        role="main",
+        att_config=att_config,
+        build_info=build_info(graph_max_kv_seq_len=32768),
+        microbatch_index=0,
+    )
+    att_state = backend.create_att_metadata(infer_state)
+    # Graph capture raises max_kv_seq_len only after the attention state are built.
+    infer_state.max_kv_seq_len = 32768
     calls = []
-    monkeypatch.setattr(
-        decode_module, "gqa_token_decode_attention_flash_decoding", lambda **kwargs: calls.append(kwargs)
-    )
-    state.decode_att(
-        q=torch.empty(2, 8, 64),
-        k=torch.empty(16, 2, 64),
-        v=torch.empty(16, 2, 64),
-        alloc_func=lambda shape, dtype: torch.empty(shape, dtype=dtype),
-    )
-    assert calls[0]["max_len_in_batch"] == 8193
+    if q_heads == 2:
+        monkeypatch.setattr(
+            mha_decode_module,
+            "token_decode_attention_flash_decoding",
+            lambda **kwargs: calls.append(kwargs),
+        )
+    else:
+        monkeypatch.setattr(
+            decode_module,
+            "gqa_token_decode_attention_flash_decoding",
+            lambda **kwargs: calls.append(kwargs),
+        )
+    q = torch.empty(2, q_heads, 64)
+    inputs = GQAAttInputs(q=q, k_cache=torch.empty(16, 2, 64), v_cache=torch.empty(16, 2, 64))
+    backend.forward(InferStateInfo(), att_state, inputs, out=torch.empty_like(q))
+    if q_heads == 2:
+        assert calls[0]["max_kv_seq_len"] == 32768
+    else:
+        assert calls[0]["max_len_in_batch"] == 8193
 
 
 def reference_attention(inputs):
@@ -242,7 +276,11 @@ def test_autotune_rebuilds_once_and_graph_uses_original_inputs(tmp_path, monkeyp
     assert rebuild_count == 1 and benchmark_count == 3
     assert all(list(configs) == [str(2_000_000_000 + kv_len)] for configs in kernel.cached_configs.values())
     # FORCE 在 decode 阶段仍复用缓存，不因模型层重复调用而再次调优。
-    monkeypatch.setattr(autotuner_module, "get_triton_autotune_level", lambda: AutotuneLevel.FORCE_AUTOTUNE)
+    monkeypatch.setattr(
+        autotuner_module,
+        "get_triton_autotune_level",
+        lambda: AutotuneLevel.FORCE_AUTOTUNE,
+    )
     monkeypatch.setattr(stage1_module, "get_triton_autotune_level", lambda: AutotuneLevel.FORCE_AUTOTUNE)
     with Autotuner.autotune_warmup(AutotuneKernelType.DECODE_ATTENTION):
         kernel(**inputs)
@@ -253,7 +291,11 @@ def test_autotune_rebuilds_once_and_graph_uses_original_inputs(tmp_path, monkeyp
     def decode():
         kernel(**inputs)
         flash_decode_stage2(
-            inputs["mid_out"], inputs["mid_out_logsumexp"], inputs["B_Seqlen"], output, inputs["block_seq"]
+            inputs["mid_out"],
+            inputs["mid_out_logsumexp"],
+            inputs["B_Seqlen"],
+            output,
+            inputs["block_seq"],
         )
 
     decode()

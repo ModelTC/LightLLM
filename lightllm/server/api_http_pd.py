@@ -2,7 +2,7 @@
 
 供 prefill / decode 节点与 pd_master 通信：
   - ``/pd_register``：P/D 节点注册，接收请求，回传 token 和 prompt id。
-  - ``/pd_report``：只接收 Decode 的 KV 握手上报。不注册节点，不下发请求。
+  - ``/pd_report``：接收 Decode 的 KV 握手，以及 Prefill 最后一段被调度时的 prompt 上报。不注册节点，不下发请求。
 
 路由在模块级 ``router`` 上注册，由 ``api_http`` ``include_router`` 挂载。
 ``g_objs`` 在 handler 内懒导入，避免与 api_http 循环依赖。
@@ -17,7 +17,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from lightllm.server.pd_io_struct import ObjType
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.websocket_utils import set_pd_websocket_write_buffer
+from lightllm.utils.websocket_utils import PD_HEARTBEAT_TIMEOUT_SECONDS, set_pd_websocket_write_buffer
 
 logger = init_logger(__name__)
 
@@ -38,16 +38,15 @@ async def register_and_keep_alive(websocket: WebSocket):
     pd_client = await g_objs.httpserver_manager.register_pd(regist_json, websocket)
 
     try:
-        heartbeat_timeout_seconds = 30
         while True:
-            data = await asyncio.wait_for(websocket.receive_bytes(), timeout=heartbeat_timeout_seconds)
+            data = await asyncio.wait_for(websocket.receive_bytes(), timeout=PD_HEARTBEAT_TIMEOUT_SECONDS)
             obj = pickle.loads(data)
             if isinstance(obj, tuple) and obj and obj[0] == ObjType.HEARTBEAT:
                 continue
             await g_objs.httpserver_manager.put_to_handle_queue(obj)
 
     except asyncio.TimeoutError:
-        logger.warning(f"client {regist_json} heartbeat timed out after {heartbeat_timeout_seconds} seconds")
+        logger.warning(f"client {regist_json} heartbeat timed out after {PD_HEARTBEAT_TIMEOUT_SECONDS} seconds")
         try:
             await websocket.close(code=1011, reason="PD heartbeat timed out")
         except BaseException:
@@ -65,7 +64,7 @@ async def register_and_keep_alive(websocket: WebSocket):
 
 @router.websocket("/pd_report")
 async def receive_pd_report(websocket: WebSocket):
-    """Decode 的 pd_report 进程上报 KV 握手。这条连接不注册节点，也不下发请求。"""
+    """pd_report 进程上报 KV 握手、prefill 最后一段的 prompt ids，或读槽失败时的生成错误。这条连接不注册节点，也不下发请求。"""
     from .api_http import g_objs
 
     await websocket.accept()
@@ -80,6 +79,12 @@ async def receive_pd_report(websocket: WebSocket):
             obj = pickle.loads(data)
             if isinstance(obj, tuple) and obj and obj[0] == ObjType.PD_UPLOAD_KV_STATUS:
                 await g_objs.httpserver_manager.update_req_status(obj[1])
+                continue
+            if isinstance(obj, tuple) and obj and obj[0] == ObjType.PD_PF_PREFILL_PROMPT_IDS:
+                g_objs.httpserver_manager.record_pf_prefill_prompt_ids(reported=obj[1])
+                continue
+            if isinstance(obj, tuple) and obj and obj[0] == ObjType.PD_UPLOAD_GENERATE_ERROR:
+                await g_objs.httpserver_manager.put_to_handle_queue(obj=obj)
                 continue
             logger.error(f"pd report {(client_ip, client_port)} dropped unexpected object {obj}")
     except WebSocketDisconnect as exc:

@@ -1,14 +1,14 @@
 import torch
 
 from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
-from lightllm.common.basemodel.triton_kernel.mhc import hc_post, shifted_hc_pre_norm
+from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, shifted_hc_pre_norm
 from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
 from lightllm.common.quantization.w8a8 import FP8w8a8B128TritonQuantizationMethod
 from .indexer import DeepseekV41IndexInfer
-from ..engram import apply_engram_to_streams
 from ..infer_struct import DeepseekV41InferStateInfo
 from ..layer_weights.transformer_layer_weight import DeepseekV41TransformerLayerWeight
 from ..triton_kernel.attention import compress_and_normalize_kv_pairs, rotate_and_cache_compressed_kv
+from ..triton_kernel.engram_gate import add_gated_engram_value
 from ..triton_kernel.q_rope import apply_attention_query_rope
 
 
@@ -41,8 +41,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         from lightllm.models.deepseek_v4.triton_kernel.norm_rope import fused_kv_norm_rope_to_swa
 
         state = infer_state.swa_state
-        att_state = infer_state.prefill_att_state if infer_state.is_prefill else infer_state.decode_att_state
-        swa, _ = att_state.backend.get_att_input_params(infer_state, self.layer_num_)
+        swa, _ = infer_state.get_att_kv(self.layer_num_)
         fused_kv_norm_rope_to_swa(
             kv=kv,
             kv_norm_weight=layer_weight.kv_norm_.weight,
@@ -87,13 +86,20 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             pre_mix[:, 0] = 1
         if self.engram_layer_index is not None:
             streams = streams.view(-1, self.hc_mult, self.embed_dim_)
-            streams = apply_engram_to_streams(
+            text_token_mask = infer_state.input_ids < self.vocab_size if self.has_vision else None
+            engram_weight = layer_weight.engram_embed_
+            engram_prefetch = infer_state.engram_prefetch
+            prefetched_shard = engram_prefetch.take_shard(self.layer_num_) if engram_prefetch is not None else None
+            row_ids = infer_state.engram_embedding_row_ids[self.engram_layer_index]
+            embeddings = engram_weight.lookup(row_ids, infer_state.dist_group, prefetched_shard=prefetched_shard)
+            projected_key_value = layer_weight.engram_wkv_.mm(embeddings)
+            streams = add_gated_engram_value(
                 streams,
-                infer_state.engram_embedding_row_ids[:, self.engram_layer_index],
-                layer_weight,
+                projected_key_value,
+                layer_weight.engram_q_.weight,
+                layer_weight.engram_k_.weight,
                 self.eps_,
-                infer_state.dist_group,
-                text_token_mask=infer_state.input_ids < self.vocab_size if self.has_vision else None,
+                text_token_mask,
             ).flatten(1)
         x, res_mix, post_mix, attn_pre = shifted_hc_pre_norm(
             streams,
@@ -111,9 +117,11 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         return x, streams, res_mix, post_mix, attn_pre
 
     def _hc_ffn_in(self, x, residual, res_mix, post_mix, attn_pre, layer_weight):
-        streams = hc_post(x, residual, res_mix, post_mix, streams=self.hc_mult)
-        x, res_mix, post_mix, ffn_pre = shifted_hc_pre_norm(
-            streams,
+        x, streams, res_mix, post_mix, ffn_pre = hc_post_pre_norm(
+            x,
+            residual,
+            res_mix,
+            post_mix,
             layer_weight.hc_ffn_fn_.weight,
             layer_weight.hc_ffn_scale_.weight,
             layer_weight.hc_ffn_base_.weight,

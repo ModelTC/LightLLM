@@ -4,6 +4,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
+import numpy as np
 import pytest
 
 from lightllm.server.pd_io_struct import PDChunckedTransTask
@@ -22,14 +23,14 @@ def make_task(page_kind):
     task = PDChunckedTransTask(
         request_id=123,
         start_kv_index=4,
-        end_kv_index=5 if page_kind == "kv" else 4,
+        end_kv_index=7 if page_kind == "kv" else 4,
         time_out_secs=10,
         pd_master_node_id=2,
         prefill_dp_index=0,
         decode_dp_index=1,
         src_device_id=0,
         dst_device_id=1,
-        mem_indexes=[7] if page_kind == "kv" else [],
+        mem_indexes=np.array([7, 3, 5] if page_kind == "kv" else [], dtype=np.int32),
         prefill_agent_name="prefill",
         prefill_agent_metadata=b"prefill metadata",
         prefill_num_pages=8,
@@ -57,7 +58,7 @@ def test_copy_for_notify_preserves_local_task(page_kind, with_mark):
         task.shared_time_out_mark = _SharedTimeOutMark()
         time_mark = task.shared_time_out_mark.time_mark
     original = vars(task).copy()
-    mem_indexes = list(task.mem_indexes)
+    mem_indexes = task.mem_indexes.copy()
 
     notify = task.copy_for_notify()
 
@@ -72,9 +73,16 @@ def test_copy_for_notify_preserves_local_task(page_kind, with_mark):
     }
     assert vars(task) == original
     assert all(vars(task)[key] is value for key, value in original.items())
-    assert task.mem_indexes == mem_indexes
+    np.testing.assert_array_equal(task.mem_indexes, mem_indexes, strict=True)
     if with_mark:
         assert task.shared_time_out_mark.time_mark == time_mark
+
+
+def test_local_task_pickle_preserves_index_values():
+    task = make_task("kv")
+    restored = pickle.loads(pickle.dumps(task))
+    assert isinstance(restored.mem_indexes, np.ndarray)
+    np.testing.assert_array_equal(restored.mem_indexes, task.mem_indexes, strict=True)
 
 
 _UNPICKLE_WITHOUT_DECODE = """

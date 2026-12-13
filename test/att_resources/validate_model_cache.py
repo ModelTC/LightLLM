@@ -309,8 +309,18 @@ def main():
         linear_att_hash_page_size=64,
         linear_att_page_block_num=1,
         linear_att_cache_size=16,
-        llm_prefill_att_backend=["fa3", "triton"],
-        llm_decode_att_backend=["fa3", "triton"],
+        att_backend={
+            "gqa.prefill": "fa3",
+            "gqa.decode": "fa3",
+            "mla.prefill": "fa3",
+            "mla.decode": "fa3",
+            "sparse_mla.prefill": "fa3",
+            "sparse_mla.decode": "fa3",
+            "gdn.prefill": "triton",
+            "gdn.decode": "triton",
+            "kda.prefill": "triton",
+            "kda.decode": "triton",
+        },
         disable_cudagraph=False,
         pd_kv_page_size=2048,
     )
@@ -334,7 +344,8 @@ def main():
         draft_models = init_mtp_draft_models(args, kvargs, model)
         from lightllm.utils.envs_utils import set_model_init_status
         from lightllm.utils.torch_memory_saver_utils import MemoryTag
-        from lightllm.common.attention_state import AttentionStateManager
+        from lightllm.common.attention.backend.manager import AttentionBackendManager
+        from lightllm.common.attention.state import AttentionStateManager
         from lightllm.common.req_manager import ReqManager
 
         models = (model, *draft_models)
@@ -346,16 +357,29 @@ def main():
             req_manager = ReqManager(max_request_num=model.max_req_num, max_sequence_length=max_seq_len)
         for item in models:
             item.bind_req_manager(req_manager=req_manager)
+        att_state_manager = AttentionStateManager(request_capacity=model.max_req_num + 1)
+        attention_backend_manager = AttentionBackendManager()
+        for item in models:
+            item.bind_att_manager(
+                att_state_manager=att_state_manager,
+                attention_backend_manager=attention_backend_manager,
+            )
         for item in models:
             item.prepare_attention_states()
         manager: AttentionStateManager = model.att_state_manager
         assert all(item.att_state_manager is manager for item in models), "models must share one resource manager"
+        manager.finish_state_registration()
+        manager.load_full_att_calibration(args=model.args)
+        for item in models:
+            item._init_att_backend()
+        model.attention_backend_manager.finish_backend_registration()
+        model.attention_backend_manager.init_shared_workspace()
         with model.torch_memory_saver.region(tag=MemoryTag.KV_CACHE):
-            manager.finish_state_registration()
-            manager.load_full_att_calibration(args=model.args)
             manager.initialize_storage(
                 model.args, token_capacity=model.max_total_token_num, mem_fraction=model.mem_fraction
             )
+        for item in models:
+            item.bind_shared_workspace()
         for item in models:
             item.init_runtime()
         torch.cuda.empty_cache()

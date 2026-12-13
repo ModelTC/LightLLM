@@ -30,8 +30,8 @@ from unit_tests.common.att_resources.test_model_resources import make_resources
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from lightllm.common.attention_state.manager import AttentionStateManager
-    from lightllm.common.attention_state.full_att.packed_mla.packed_mla_state import PackedMLAFullAttentionState
+    from lightllm.common.attention.state.manager import AttentionStateManager
+    from lightllm.common.attention.state.full_att.packed_mla.packed_mla_state import PackedMLAFullAttentionState
     from lightllm.server.router.model_infer.mode_backend.pd.nccl_kv_transporter import NcclKVTransporter
     from lightllm.server.router.model_infer.mode_backend.pd.nixl_kv_transporter import NixlKVTransporter
     from multiprocessing.connection import Connection
@@ -111,7 +111,7 @@ def _task(peer: PDAgentMetadata, kind: str):
         decode_dp_index=0,
         src_device_id=0,
         dst_device_id=1,
-        mem_indexes=[3, 0, 7, 1, 9] if kind == "kv" else [],
+        mem_indexes=np.array([3, 0, 7, 1, 9] if kind == "kv" else [], dtype=np.int32),
         prefill_agent_name=None,
         prefill_agent_metadata=None,
         prefill_num_pages=None,

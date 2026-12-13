@@ -508,7 +508,7 @@
       <li id="src-start"><a href="../../../../lightllm/server/api_start.py">服务启动</a><br>93 起：D 关闭视觉 / 音频；348：关闭 hybrid 大页；473：启动 CPU 缓存服务。</li>
       <li id="src-config"><a href="../../../../lightllm/utils/config_utils.py">配置工具</a><br>32：CPU 页长与 hybrid checkpoint 页长的绑定。</li>
       <li><a href="../../../../lightllm/server/core/objs/req.py">共享请求对象</a><br>215 起：CPU 哈希初始化；243：hybrid CPU 页列表；265：普通 CPU token 哈希。</li>
-      <li><a href="../../../../lightllm/common/attention_state/cpu_cache_operator.py">CPU Cache Operator</a><br>31：布局；64：写入 KV 与快照；128：读回并恢复 bounded 运行态。</li>
+      <li><a href="../../../../lightllm/common/attention/state/cpu_cache_operator.py">CPU Cache Operator</a><br>31：布局；64：写入 KV 与快照；128：读回并恢复 bounded 运行态。</li>
       <li><a href="../../../../lightllm/utils/cpu_cache_layout.py">CPU 服务 meta 布局</a><br>14：按 main/draft 配置创建 State；59 起：hybrid 页边界校验。</li>
       <li><a href="../../../../lightllm/server/multi_level_kv_cache/manager.py">CPU / Disk 匹配服务</a><br>141：匹配和路由；207 起：等待页面 READY。</li>
       <li id="src-trans"><a href="../../../../lightllm/server/router/model_infer/mode_backend/pd/decode_node_impl/decode_trans_process.py">Decode 传输进程</a><br>220：先入等待表再上报；402：本地接收与复制；448：成功事件确认。</li>
@@ -519,7 +519,7 @@
       <li><a href="../../../../lightllm/server/multi_level_kv_cache/cache_placement_controller.py">缓存放置控制器</a> 与 <a href="../../../../lightllm/server/multi_level_kv_cache/disk_cache_worker.py">磁盘缓存 Worker</a><br>legacy / adaptive 放置；默认服务独立目录与显式目录的兼容边界。</li>
       <li id="src-dp-decode"><a href="../../../../lightllm/server/router/model_infer/mode_backend/pd/decode_node_impl/decode_impl_for_dp.py">D 的 DP 适配后端</a> 与 <a href="../../../../lightllm/server/router/model_infer/model_rpc.py">后端选择</a><br>D 的 DP 类第 21 行初始化直接转发至 PD；RPC 第 70 行起为多 DP Decode 选择该类。</li>
       <li><a href="../../../../lightllm/server/router/model_infer/mode_backend/dp_backend/impl.py">普通 DP 后端</a> 与 <a href="../../../../lightllm/server/router/model_infer/mode_backend/dp_backend/dp_shared_kv_trans.py">DP shared 前缀复制</a><br>90：DP 初始化入口；共享模块按同批请求发布长度、索引和大页 ID，再经节点屏障复制和释放。</li>
-      <li><a href="../../../../lightllm/common/attention_state/dp_shared_operator.py">DP Shared Operator</a> 与 <a href="../../../../lightllm/server/router/model_infer/shared_att_resources_utils.py">PD / DP IPC 导出</a><br>DP 复制覆盖 token、checkpoint 页和请求运行态；PD / DP 导出用途已经分离，不能把所有共享存储误认为 DP fetch。</li>
+      <li><a href="../../../../lightllm/common/attention/state/dp_shared_operator.py">DP Shared Operator</a> 与 <a href="../../../../lightllm/server/router/model_infer/shared_att_resources_utils.py">PD / DP IPC 导出</a><br>DP 复制覆盖 token、checkpoint 页和请求运行态；PD / DP 导出用途已经分离，不能把所有共享存储误认为 DP fetch。</li>
       <li><a href="../../../../lightllm/server/api_start.py">启动组合校验与归一化</a><br>47：启动早期调用功能校验；394：dp ≤ 1 自动关闭 fetch；750：现有 _validate_pd_features，适合加入 D 的精确组合限制。</li>
     </ol>
     </details>

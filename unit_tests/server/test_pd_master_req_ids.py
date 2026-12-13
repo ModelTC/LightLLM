@@ -57,8 +57,12 @@ def test_server_allocates_aligned_request_id_ranges():
 def test_client_generates_locally_until_its_range_is_exhausted(monkeypatch):
     connection = Mock()
     connection.root.allocate_id_range.side_effect = [(8, 8200), (8200, 16392)]
-    monkeypatch.setattr(req_id_generator_client, "unix_connect", Mock(return_value=connection))
+    connect = Mock(return_value=connection)
+    monkeypatch.setattr(req_id_generator_client, "unix_connect", connect)
     client = _remote_client("request-id-client")
+
+    assert req_id_generator_client.RPC_TIMEOUT_SECONDS == 60
+    assert connect.call_args.kwargs["config"]["sync_request_timeout"] == 60
 
     first_range = [client.generate_id() for _ in range(CLIENT_REQUEST_ID_RANGE_SIZE)]
 

@@ -26,7 +26,7 @@ description: >-
 | 1 | 基线 | **`--tp 2`**，无额外开关 | 1 次 |
 | 2 | FP8 量化 | **`--quant_type fp8w8a8`**（在场景 1 基础上） | 1 次 |
 | 3 | TP-SP 混合 | **`--enable_tpsp_mix_mode`**（**`--tp 2`**，无 **`--dp`**） | 1 次 |
-| 4 | TP-SP + DP2 + DP prefill 均衡 | **`--tp 2 --dp 2`**、**`--enable_tpsp_mix_mode`**、**`--enable_dp_prefill_balance`** | 1 次 |
+| 4 | TP-SP + DP2 | **`--tp 2 --dp 2`**、**`--enable_tpsp_mix_mode`** | 1 次 |
 | 5 | CPU Cache | **`--tp 2 --dp 2`**，**`--max_total_token_num 200000`**，**`--enable_cpu_cache`**，**`--cpu_cache_storage_size 128`**，**`--cpu_cache_token_page_size 128`** | **2 次** |
 | 6 | CPU Cache + INT8 KV | 在场景 5 基础上增加 **`--llm_kv_type int8kv`** | **2 次** |
 | 7 | Disk Cache | **`LIGHTLLM_DISK_CACHE_PROMPT_LIMIT_LENGTH=128`**；**`--tp 2 --dp 2`**，**`--max_total_token_num 200000`**，CPU cache 与 **disk cache** 一组参数（见命令块） | **2 次** |
@@ -127,7 +127,7 @@ python -m lightllm.server.api_server \
   --enable_tpsp_mix_mode
 ```
 
-### 场景 4：TP-SP + DP2 + DP prefill 均衡
+### 场景 4：TP-SP + DP2
 
 ```bash
 python -m lightllm.server.api_server \
@@ -135,8 +135,7 @@ python -m lightllm.server.api_server \
   --tp 2 \
   --dp 2 \
   --port 8089 \
-  --enable_tpsp_mix_mode \
-  --enable_dp_prefill_balance
+  --enable_tpsp_mix_mode
 ```
 
 ### 场景 5：CPU Cache（`lm_eval` 两次）

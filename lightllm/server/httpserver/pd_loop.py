@@ -17,7 +17,11 @@ from lightllm.server.httpserver.async_queue import AsyncQueue
 from lightllm.utils.net_utils import get_hostname_ip, format_host_port
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
-from lightllm.utils.websocket_utils import PD_WEBSOCKET_WRITE_LIMIT, websocket_message_exceeds_limit
+from lightllm.utils.websocket_utils import (
+    PD_HEARTBEAT_INTERVAL_SECONDS,
+    PD_WEBSOCKET_WRITE_LIMIT,
+    websocket_message_exceeds_limit,
+)
 from lightllm.server.httpserver.manager import HttpServerManager
 from ..pd_io_struct import PD_Client_Obj, PD_Master_Obj
 from lightllm.server.core.objs import StartArgs
@@ -160,7 +164,16 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
 
                         generation_task.add_done_callback(remove_prefill_first_task)
                     elif obj[0] == ObjType.PD_PF_DECODE_KV_READY:
+                        from lightllm.server.httpserver.pd_pf_prefill_node import (
+                            write_prefill_first_decode_node_info,
+                        )
+
                         _, ready_group_req_id, decode_node_info = obj
+                        write_prefill_first_decode_node_info(
+                            manager=manager,
+                            group_request_id=ready_group_req_id,
+                            decode_node_info=decode_node_info,
+                        )
                         decode_kv_ready_event = decode_kv_ready_events.pop(ready_group_req_id, None)
                         if decode_kv_ready_event is None:
                             logger.error(f"error in find decode_kv_ready_event, info: {obj}")
@@ -373,10 +386,9 @@ async def _send_token_packs(websocket: ClientConnection, handle_list: list, load
 
 
 async def _send_heartbeat_to_pd_master(websocket: ClientConnection):
-    heartbeat_interval_seconds = 15
     while True:
         await websocket.send(pickle.dumps((ObjType.HEARTBEAT,)))
-        await asyncio.sleep(heartbeat_interval_seconds)
+        await asyncio.sleep(PD_HEARTBEAT_INTERVAL_SECONDS)
 
 
 # 获取节点负载信息

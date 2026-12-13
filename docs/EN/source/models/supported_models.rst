@@ -18,14 +18,10 @@ Large Language Models
 
   * - Model
     - Notes
-  * - `BLOOM <https://huggingface.co/bigscience/bloom>`_
-    -  
   * - `LLaMA <https://github.com/facebookresearch/llama>`_
     -  
   * - `LLaMA V2 <https://huggingface.co/meta-llama>`_
     -   
-  * - `StarCoder <https://github.com/bigcode-project/starcoder>`_
-    -  
   * - `Qwen-7b <https://github.com/QwenLM/Qwen-7B>`_
     - :code:`--eos_id 151643 --trust_remote_code`
   * - `ChatGLM2-6b <https://github.com/THUDM/ChatGLM2-6B>`_
@@ -35,10 +31,6 @@ Large Language Models
   * - `Yi-34b <https://huggingface.co/01-ai/Yi-34B>`_
     -   
   * - `Mixtral <https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1>`_
-    -   
-  * - `Stablelm <https://huggingface.co/stabilityai/stablelm-2-1_6b>`_
-    - :code:`--trust_remote_code`
-  * - `MiniCPM <https://huggingface.co/openbmb/MiniCPM-2B-sft-bf16>`_
     -   
   * - `Phi-3 <https://huggingface.co/collections/microsoft/phi-3-6626e15e9585a200d2d761e3>`_
     -  Only supports Mini and Small.
@@ -70,10 +62,6 @@ Multimodal Models
     -  :code:`--trust_remote_code`
   * - `Qwen-VL-Chat <https://huggingface.co/Qwen/Qwen-VL-Chat>`_
     -  :code:`--trust_remote_code`
-  * - `Llava-7b <https://huggingface.co/liuhaotian/llava-v1.5-7b>`_
-    - 
-  * - `Llava-13b <https://huggingface.co/liuhaotian/llava-v1.5-13b>`_
-    - 
   * - `Qwen2-VL <https://huggingface.co/Qwen/Qwen2-VL-7B-Instruct>`_
     - 
   * - `Google Gemma3 <https://huggingface.co/google/gemma-3-12b-it>`_

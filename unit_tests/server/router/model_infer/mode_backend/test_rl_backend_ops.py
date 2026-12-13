@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
 from lightllm.common.req_manager import ReqManager
 from lightllm.common.req_manager.base import _ReqIndexPool
 from lightllm.server.router.model_infer.mode_backend.rl_backend_ops import RlBackendOps

@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from lightllm.common.attention_state import AttentionStateManager
+from lightllm.common.attention.state import AttentionStateManager
 from lightllm.utils.envs_utils import get_env_start_args
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from lightllm.common.attention_state.types import StateTransferLayout
+    from lightllm.common.attention.state.types import StateTransferLayout
 
 
 def build_cpu_cache_layouts() -> Mapping[str, StateTransferLayout]:
     """使用启动流程相同的 meta State 定义，由管理器统一生成 CPU 服务页布局。"""
     from transformers.configuration_utils import PretrainedConfig
     from lightllm.models import get_draft_model_class
-    from lightllm.common.attention_state.utils import MAX_DRAFT_MODELS
+    from lightllm.common.attention.state.utils import MAX_DRAFT_MODELS
     from lightllm.utils.llm_utils import get_llm_model_class
 
     # 阶段一：读取 main 和启用 attention 的 draft 配置，不构造实际模型。

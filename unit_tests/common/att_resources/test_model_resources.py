@@ -13,13 +13,13 @@ import json
 import pytest
 import torch
 
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
 from unit_tests.common.att_resources.model_helpers import create_full_attention_roles
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.full_att import (
     GQAFullAttentionState,
     GQAAttentionConfig,
 )
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.full_att import (
     PackedMLAFullAttentionState,
     PackedMLAAttentionConfig,
     PackedMLALogicalConfig,

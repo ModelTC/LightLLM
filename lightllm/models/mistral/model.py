@@ -13,7 +13,7 @@ from lightllm.utils.envs_utils import get_env_start_args
 if TYPE_CHECKING:
     from easydict import EasyDict
     from lightllm.server.core.objs.start_args_type import StartArgs
-    from lightllm.common.attention_state.full_att import FullAttentionState
+    from lightllm.common.attention.state.full_att import FullAttentionState
 
 
 class MistralTpPartModel(TpPartBaseModel):
@@ -44,7 +44,7 @@ class MistralTpPartModel(TpPartBaseModel):
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
         """按本模型的全局逻辑层创建 GQA 布局，量化存储由算法入口选择。"""
-        from lightllm.common.attention_state.full_att import GQAAttentionConfig, create_gqa_state
+        from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
         from lightllm.utils.torch_dtype_utils import get_torch_dtype
 
         config = cls.normalize_model_config(model_config)
@@ -62,6 +62,7 @@ class MistralTpPartModel(TpPartBaseModel):
             ),
             kv_type=args.llm_kv_type,
             page_size=args.page_size,
+            group_size=args.llm_kv_quant_group_size,
             device="meta",
         )
         return [state]

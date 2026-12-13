@@ -1,8 +1,11 @@
-from lightllm.common.attention_state.full_att import FullAttentionState
 import torch
+
+from lightllm.common.attention.backend.backends.gqa import gqa_att_config, gqa_att_inputs, gqa_has_q_scale
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
+from lightllm.common.attention.state.full_att import FullAttentionState
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.models.gpt_oss.layer_weights.transformer_layer_weight import GptOssTransformerLayerWeight
-from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer, LlamaInferStateInfo
-from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -17,6 +20,26 @@ class GptOssTransformerLayerInfer(LlamaTransformerLayerInfer):
         self.top_k = network_config["num_experts_per_tok"]
         self.sliding_window = network_config["sliding_window"]
         self.head_dim_ = network_config["head_dim"]
+
+    def attention_config(self, model) -> LayerAttentionConfig:
+        is_sliding = self.network_config_["layer_types"][self.layer_num_] == "sliding_attention"
+        window = (self.sliding_window - 1, 0) if is_sliding else (-1, -1)
+        args = model.args
+        config = gqa_att_config(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=gqa_has_q_scale(
+                llm_kv_type=args.llm_kv_type,
+                calibration_config_path=args.kv_quant_calibration_config_path,
+            ),
+            sliding_window=window,
+            has_sinks=True,
+        )
+        return LayerAttentionConfig(prefill=config, decode=config)
 
     def _bind_norm(self):
         self._att_norm = self._att_norm
@@ -59,73 +82,41 @@ class GptOssTransformerLayerInfer(LlamaTransformerLayerInfer):
         hidden_states = hidden_states.view(num_tokens, hidden_dim)
         return self._tpsp_reduce(input=hidden_states, infer_state=infer_state)
 
-    def _context_attention_kernel(
+    def _gqa_attention(
         self,
+        phase: str,
         q: torch.Tensor,
-        kv,
-        infer_state: LlamaInferStateInfo,
+        infer_state: InferStateInfo,
         layer_weight: GptOssTransformerLayerWeight,
-        out=None,
-    ):
-        if self.network_config_["layer_types"][self.layer_num_] == "sliding_attention":
-            window_size = (self.sliding_window - 1, 0)
-            use_sliding_window = True
-        else:
-            window_size = (-1, -1)
-            use_sliding_window = False
-
+    ) -> torch.Tensor:
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase=phase,
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
         state = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role,
             state_type_filter="gqa",
             logical_layer_id=self.layer_num_,
             state_class=FullAttentionState,
         )
-        _k, _v = state.get_layer_view(logical_layer_id=self.layer_num_)
-        _q = q.view(-1, self.tp_q_head_num_, self.head_dim_)
-        o_tensor = infer_state.prefill_att_state.prefill_att(
-            q=_q,
-            k=_k,
-            v=_v,
-            att_control=AttControl(
-                use_sliding_window=use_sliding_window,
-                sliding_window=window_size,
-                use_att_sink=True,
-                sink_weight=layer_weight.attn_sinks.weight,
-            ),
+        keys, values = state.get_layer_view(logical_layer_id=self.layer_num_)
+        config = backend.att_config
+        query = q.view(-1, config.num_heads, config.head_dim)
+        inputs = gqa_att_inputs(
+            q=query,
+            k_cache=keys,
+            v_cache=values,
+            kv_scales=state.get_layer_kv_scales(logical_layer_id=self.layer_num_),
+            sink_logits=layer_weight.attn_sinks.weight,
+            alibi_slopes=None,
+        )
+        output = backend.forward(
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=inputs,
+            out=self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device),
             alloc_func=self.alloc_tensor,
         )
-        o_tensor = o_tensor.view(q.shape)
-        return o_tensor
-
-    def _token_attention_kernel(
-        self, q: torch.Tensor, infer_state: LlamaInferStateInfo, layer_weight: GptOssTransformerLayerWeight, out=None
-    ):
-        if self.network_config_["layer_types"][self.layer_num_] == "sliding_attention":
-            window_size = (self.sliding_window - 1, 0)
-            use_sliding_window = True
-        else:
-            window_size = (-1, -1)
-            use_sliding_window = False
-
-        state = infer_state.att_state_manager.get_state(
-            model_role=infer_state.att_state_role,
-            state_type_filter="gqa",
-            logical_layer_id=self.layer_num_,
-            state_class=FullAttentionState,
-        )
-        _k, _v = state.get_layer_view(logical_layer_id=self.layer_num_)
-        _q = q.view(-1, self.tp_q_head_num_, self.head_dim_)
-        o_tensor = infer_state.decode_att_state.decode_att(
-            q=_q,
-            k=_k,
-            v=_v,
-            att_control=AttControl(
-                use_sliding_window=use_sliding_window,
-                sliding_window=window_size,
-                use_att_sink=True,
-                sink_weight=layer_weight.attn_sinks.weight,
-            ),
-            alloc_func=self.alloc_tensor,
-        )
-        o_tensor = o_tensor.view(q.shape)
-        return o_tensor
+        return output.view(q.shape)

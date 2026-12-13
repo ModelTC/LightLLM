@@ -4,6 +4,7 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from lightllm.server.pd_io_struct import PDChunckedTransTask, PDChunckedTransTaskGroup
@@ -35,7 +36,7 @@ def make_task(request_id, page, empty=False):
         decode_dp_index=0,
         src_device_id=0,
         dst_device_id=0,
-        mem_indexes=[] if empty else [page],
+        mem_indexes=np.array([] if empty else [page], dtype=np.int32),
         prefill_agent_name="prefill",
         prefill_agent_metadata=b"prefill metadata",
         prefill_num_pages=1,

@@ -60,22 +60,21 @@ def test_rotary_cache_keeps_unscaled_swa_and_yarn_compression():
 
 
 @pytest.mark.parametrize(
-    "balance,ep,tpsp,tp,redundancy,error",
+    "ep,tpsp,tp,redundancy,error",
     [
-        (True, False, False, 2, 0, "enable_dp_prefill_balance"),
-        (False, True, True, 2, 0, "FFN and mHC token layouts"),
-        (False, True, False, 2, 2, "redundant experts"),
-        (False, True, True, 1, 0, None),
-        (False, True, False, 2, 0, None),
-        (False, False, True, 2, 0, None),
+        (True, True, 2, 0, "FFN and mHC token layouts"),
+        (True, False, 2, 2, "redundant experts"),
+        (True, True, 1, 0, None),
+        (True, False, 2, 0, None),
+        (False, True, 2, 0, None),
     ],
 )
-def test_unsupported_parallel_layouts_fail_before_inference(monkeypatch, balance, ep, tpsp, tp, redundancy, error):
+def test_unsupported_parallel_layouts_fail_before_inference(monkeypatch, ep, tpsp, tp, redundancy, error):
     monkeypatch.setattr("lightllm.models.deepseek_v4.model.get_redundancy_expert_num", lambda: redundancy)
     model = DeepseekV4TpPartModel.__new__(DeepseekV4TpPartModel)
     model.load_way, model.tp_world_size_ = "HF", tp
     model.config = {"num_attention_heads": 64, "o_groups": 8, "index_n_heads": 64}
-    model.args = SimpleNamespace(enable_dp_prefill_balance=balance, enable_ep_moe=ep, enable_tpsp_mix_mode=tpsp)
+    model.args = SimpleNamespace(enable_ep_moe=ep, enable_tpsp_mix_mode=tpsp)
     if error:
         with pytest.raises(ValueError, match=error):
             model._verify_params()
@@ -136,7 +135,7 @@ def test_draft_hidden_collector_materializes_mhc_streams(monkeypatch, deferred):
 
     collector.add(layer_index=1, hidden=None)
     collector.add(layer_index=0, hidden=hidden)
-    actual = collector.finish_output(SimpleNamespace(need_dp_prefill_balance=False)).spec_hidden
+    actual = collector.finish_output(SimpleNamespace()).spec_hidden
     torch.testing.assert_close(actual, streams.mean(dim=1), rtol=0.02, atol=0.02)
     assert not model.hidden_collector_prototype.layer_hiddens
 

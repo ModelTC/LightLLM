@@ -10,8 +10,8 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from lightllm.common.attention_state.full_att import StaticFP8FullAttentionState
-from lightllm.common.attention_state.full_att.dp_transfer import copy_gqa_tokens
+from lightllm.common.attention.state.full_att import StaticFP8FullAttentionState
+from lightllm.common.attention.state.full_att.dp_transfer import copy_gqa_tokens
 from unit_tests.common.att_resources.model_helpers import full_state_test_buffers, rebuild_full_state
 from unit_tests.common.att_resources.test_capacity import definition
 
@@ -21,7 +21,7 @@ SCHEMES = ("gqa", "int4", "int8", "static_head", "static_tensor", "mla", "packed
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_dp_narrow_head_fields_merge_before_copy(monkeypatch: pytest.MonkeyPatch) -> None:
-    from lightllm.common.attention_state.full_att import dp_transfer
+    from lightllm.common.attention.state.full_att import dp_transfer
 
     source = torch.empty(size=(2, 17, 4, 1), dtype=torch.bfloat16, device="cuda")
     target = torch.empty(size=(2, 23, 4, 1), dtype=torch.bfloat16, device="cuda")

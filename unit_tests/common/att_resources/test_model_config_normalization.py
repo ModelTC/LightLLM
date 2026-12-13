@@ -182,7 +182,7 @@ def test_native_mtp_weights_keep_checkpoint_layer_start(
 )
 def test_multimodal_cpu_layout_matches_runtime(model_type, text_model_type, wrapper, tmp_path, monkeypatch):
     from dataclasses import asdict
-    from lightllm.common.attention_state import AttentionStateManager
+    from lightllm.common.attention.state import AttentionStateManager
     from lightllm.models import get_model_class
     from lightllm.utils.cpu_cache_layout import build_cpu_cache_layouts
     from lightllm.utils.envs_utils import get_env_start_args

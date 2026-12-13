@@ -106,7 +106,9 @@ def test_invalid_reasoning_end_returns_400_before_generation(
 def test_gpt_oss_chat_budget_returns_400_before_generation(http_client, monkeypatch, stream, budget):
     configure(monkeypatch, reasoning_parser="gpt-oss")
     error = assert_bad_request(
-        http_client, "/v1/chat/completions", {"messages": [], "stream": stream, "thinking_token_budget": budget}
+        http_client,
+        "/v1/chat/completions",
+        {"messages": [{"role": "user", "content": "test"}], "stream": stream, "thinking_token_budget": budget},
     )
     assert "thinking_token_budget is not supported by the gpt-oss" in error
 
@@ -139,7 +141,7 @@ def test_openai_grammar_failures_return_400(compiler, http_client, monkeypatch, 
         "stream": stream,
         "response_format": {"type": "json_schema", "json_schema": {"name": "test", "schema": schema}},
     }
-    body.update({"messages": []} if "chat" in path else {"prompt": "test"})
+    body.update({"messages": [{"role": "user", "content": "test"}]} if "chat" in path else {"prompt": "test"})
     assert_bad_request(http_client, path, body)
 
 

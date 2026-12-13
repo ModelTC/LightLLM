@@ -287,6 +287,14 @@ Configuration
   Support for non-``none`` levels depends on the model's chat template.
   ``none`` automatically disables thinking for compatible chat templates. Explicit
   ``thinking`` or ``enable_thinking`` values in ``chat_template_kwargs`` take priority.
+  DeepSeek V4.1 maps ``minimal`` to ``low`` and both ``medium`` and ``xhigh`` to ``high``.
+  It also accepts an integer from 1 through 100.
+
+**thinking** (object, optional)
+  On ``/v1/chat/completions``, use ``{"type": "enabled"}`` or ``{"type": "disabled"}``
+  for models with switchable thinking. In the OpenAI SDK, pass it via
+  ``extra_body={"thinking": {"type": "disabled"}}``. If you also set a thinking switch
+  in ``chat_template_kwargs``, both settings must agree.
 
 **chat_template_kwargs** (object)
   - ``enable_thinking``: Enable reasoning (Qwen3, GLM45)

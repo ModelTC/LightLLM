@@ -4,6 +4,7 @@ import queue
 from collections import deque
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -80,6 +81,29 @@ def decode_request(request, monkeypatch):
     module.load_cpu_cache_to_reqs = load
     backend.multi_level_cache_module = module
     return backend, req
+
+
+@pytest.mark.parametrize("prefill_first", [False, True])
+def test_receive_tasks_snapshot_only_used_indices(decode_request, prefill_first):
+    backend, req = decode_request
+    req.sampling_param.shm_param.pd_prefill_first = prefill_first
+    start = req.cur_kv_len
+    allocated = torch.arange(260, 128, -1, dtype=torch.int32)
+    expected = allocated.numpy().copy()
+
+    def allocate(count):
+        assert count == len(allocated)
+        req.hold_kv_len += count
+        return allocated
+
+    req.alloc_kv_mem = allocate
+    backend._init_pd_receive_tasks(req)
+    tasks = backend.info_queue.get_nowait().task_list
+    allocated.fill_(-1)
+    assert [len(task.mem_indexes) for task in tasks] == [64, 64, 1, 0]
+    for task in tasks:
+        indices = expected[task.start_kv_index - start : task.end_kv_index - start]
+        np.testing.assert_array_equal(task.mem_indexes, indices, strict=True)
 
 
 def test_init_waits_for_load_then_submits_receive_once(decode_request, monkeypatch):
@@ -169,6 +193,7 @@ def test_dense_cpu_full_match_waits_for_h2d_before_zero_length_handshake(decode_
     assert backend._filter_not_ready_reqs([17]) == []
     tasks = backend.info_queue.get_nowait().task_list
     assert [(task.page_kind, task.start_kv_index, task.end_kv_index) for task in tasks] == [("kv", 256, 256)]
+    np.testing.assert_array_equal(tasks[0].mem_indexes, np.empty(shape=0, dtype=np.int32), strict=True)
     assert req.cur_kv_len == req.hold_kv_len == 256
     req.pd_task_success_num = 1
     assert backend._filter_not_ready_reqs([17]) == [req]

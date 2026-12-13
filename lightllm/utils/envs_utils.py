@@ -288,20 +288,6 @@ def get_diverse_max_batch_shared_group_size() -> int:
 
 
 @lru_cache(maxsize=None)
-def enable_diverse_mode_gqa_decode_fast_kernel() -> bool:
-    return get_env_start_args().diverse_mode and "int8kv" == get_env_start_args().llm_kv_type
-
-
-@lru_cache(maxsize=None)
-def enable_triton_mtp_kernel() -> bool:
-    """
-    启用 Triton MTP 解码专用 kernel
-    通过启动参数 --mtp_step > 0 和 --llm_decode_att_backend=triton 控制
-    """
-    return (get_env_start_args().mtp_step > 0) and ("triton" in get_env_start_args().llm_decode_att_backend)
-
-
-@lru_cache(maxsize=None)
 def get_disk_cache_prompt_limit_length():
     return int(os.getenv("LIGHTLLM_DISK_CACHE_PROMPT_LIMIT_LENGTH", 2048))
 
@@ -386,8 +372,9 @@ def _get_mtp_draft_backbone_layer_num(draft_model_dir: str) -> int:
     with open(os.path.join(draft_model_dir, "config.json"), "r") as json_file:
         draft_config = json.load(json_file)
 
-    if draft_config.get("model_type") == "deepseek_v4":
-        return len(draft_config["dspark_target_layer_ids"])
+    if draft_config.get("model_type") in ("deepseek_v4", "deepseek_v41"):
+        text_config = draft_config.get("text_config", draft_config)
+        return len(text_config["dspark_target_layer_ids"])
 
     # Use the effective draft backbone config when the checkpoint stores it nested.
     draft_config.update(draft_config.get("dflash_config", {}))

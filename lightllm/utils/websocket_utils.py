@@ -7,10 +7,17 @@ from starlette.websockets import WebSocket
 
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 
-# One 12k control message is about 100 KiB. 256 KiB lets that send return
-# without waiting for the socket, and the 32 KiB gap keeps a full buffer from
-# holding token traffic for megabytes.
+# 单条 12k 长度控制消息约 100 KiB。高水位设为 256 KiB 可让发送操作无需等待 socket 排空即可返回，
+# 保留 32 KiB 的高低水位差值可避免缓冲区写满后长期积压数 MB 的 token 流量。
 PD_WEBSOCKET_WRITE_LIMIT = (256 * 1024, 256 * 1024 - 32 * 1024)
+# /pd_register 连接上 P/D 节点向 pd_master 发送应用层心跳的间隔（秒）。
+PD_HEARTBEAT_INTERVAL_SECONDS = 15
+# /pd_register 连接上 pd_master 等待对端心跳或业务消息的超时时间（秒），超时后主动断开连接。
+PD_HEARTBEAT_TIMEOUT_SECONDS = 60
+# /pd_report 连接上 pd_report 进程向 pd_master 发送 WebSocket 协议层 Ping 帧的间隔（秒）。
+PD_REPORT_PING_INTERVAL_SECONDS = 60
+# /pd_report 连接上等待 pd_master 回复协议层 Pong 帧的超时时间（秒），超时后断开并重连。
+PD_REPORT_PING_TIMEOUT_SECONDS = 60
 
 
 def websocket_message_exceeds_limit(payload: bytes) -> bool:

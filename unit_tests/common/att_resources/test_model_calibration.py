@@ -12,7 +12,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention_state import AttentionStateManager
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.full_att.qsa import FP8PerHeadQSAAttentionConfig, FP8PerHeadQSAFullAttentionState
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.qwen3_5_mtp.model import Qwen3_5MTPModel
 from lightllm.models.qwen3next.model import Qwen3NextTpPartModel
@@ -136,7 +137,7 @@ def test_calibration_reads_once_and_handles_shared_layers_numeric_roles_and_tp(
     tp_world_size: int,
 ):
     from builtins import open as original_open
-    from lightllm.common.attention_state.full_att import GQAAttentionConfig, create_gqa_state
+    from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
 
     # 第 0 行属于普通精度的共享层；其余行分别属于 main、draft2、draft10 的 FP8 State。
     scales = torch.arange(1, 17, dtype=torch.float32).reshape(4, 4)
@@ -204,6 +205,50 @@ def test_calibration_reads_once_and_handles_shared_layers_numeric_roles_and_tp(
     assert len(reads) == tp_world_size  # 每个管理器只读取一次，不随 State 数量增加。
 
 
+@pytest.mark.parametrize("calibrated_heads", [0, 1, 2, 4, 8])
+def test_qsa_kv_calibration_uses_logical_heads_with_tp_replicas(tmp_path: Path, calibrated_heads: int):
+    scales = torch.arange(1, 2 * calibrated_heads + 1, dtype=torch.float32)
+    q_scales = torch.arange(1, 9, dtype=torch.float32)
+    calibration_path = tmp_path / "calibration.json"
+    calibration_path.write_text(
+        json.dumps(
+            dict(
+                num_layers=1,
+                num_head=calibrated_heads,
+                scales_shape=[1, 2 * calibrated_heads],
+                scales=[scales.tolist()],
+                q_calibration=dict(num_head=8, scales_shape=[1, 8], scales=[q_scales.tolist()]),
+            )
+        )
+    )
+    args = StartArgs(kv_quant_calibration_config_path=str(calibration_path))
+    for tp_rank in range(8):
+        state = FP8PerHeadQSAFullAttentionState(
+            layout_config=FP8PerHeadQSAAttentionConfig(
+                logical_layer_groups=((0,),),
+                global_head_num=2,
+                head_dim=16,
+                indexer_dtype=torch.bfloat16,
+                indexer_dim=16,
+                tp_rank=tp_rank,
+                tp_world_size=8,
+            )
+        )
+        manager = AttentionStateManager(request_capacity=1)
+        manager.register_state("main", state)
+        manager.finish_state_registration()
+        if calibrated_heads not in (1, 2):
+            with pytest.raises(AssertionError, match=r"K/V calibration num_head=.*model's 2 KV heads"):
+                manager.load_full_att_calibration(args)
+            assert state.scales is None
+        else:
+            manager.load_full_att_calibration(args)
+            calibrated_head = tp_rank * calibrated_heads // 8
+            expected = scales.view(1, 2, calibrated_heads)[:, :, calibrated_head]
+            torch.testing.assert_close(state.scales, expected)
+            torch.testing.assert_close(state.q_scales, q_scales[tp_rank : tp_rank + 1].reshape(1, 1))
+
+
 @pytest.mark.parametrize("encoding", ["fp8kv_spt", "fp8kv_sph"])
 def test_cpu_layout_does_not_require_calibration_file(
     tmp_path: Path,
@@ -234,7 +279,7 @@ def test_cpu_layout_does_not_require_calibration_file(
 
 @pytest.mark.parametrize("encoding", ["fp8kv_spt", "fp8kv_sph"])
 def test_deferred_calibration_keeps_unit_scale_policy(encoding: str):
-    from lightllm.common.attention_state.full_att import GQAAttentionConfig, create_gqa_state
+    from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
 
     state = create_gqa_state(
         config=GQAAttentionConfig(

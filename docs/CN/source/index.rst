@@ -68,6 +68,7 @@ Lightllm 整合了众多的开源方案的优点，包括但不限于 FasterTran
 
    GLM-4.7-Flash 部署 <cookbook/glm4_deployment>
    Qwen3.5 部署 <cookbook/qwen35_deployment>
+   Qwen4-35B-A3B 部署 <cookbook/qwen4_deployment>
    SenseNova Loop 部署 <cookbook/sensenova_loop_deployment>
 
 .. toctree::
@@ -83,6 +84,7 @@ Lightllm 整合了众多的开源方案的优点，包括但不限于 FasterTran
 
    架构介绍 <framework/framework>
    Attention Resources 架构设计 <framework/cache_manager_design>
+   Attention Backend 架构设计 <framework/attention_backend_design>
    token attention介绍 <framework/token_attention>
    峰值显存调度器介绍 <framework/router>
    

@@ -1,3 +1,4 @@
+import numpy as np
 import torch.multiprocessing as mp
 from lightllm.server.pd_io_struct import PDChunckedTransTask, PDChunckedTransTaskGroup, PDAbortReq
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
@@ -140,7 +141,8 @@ class PDDecodeNode(ChunkedPrefillBackend):
             mem_indexes = req_obj.alloc_kv_mem(need_mem_size)
             assert mem_indexes is not None
             # 传输只覆盖真实 KV；最后一个模型页面中尚未使用的部分继续留在请求索引里。
-            mem_indexes = mem_indexes[: input_len - req_obj.cur_kv_len]
+            # 各传输页共享本请求的快照，异步队列无需持有分配器的整块 pinned 内存。
+            mem_indexes = mem_indexes.numpy()[: input_len - req_obj.cur_kv_len].copy()
 
             while req_obj.pd_trans_kv_start_index < input_len:
                 cur_page_size = min(trans_page_size, input_len - req_obj.pd_trans_kv_start_index)
@@ -150,7 +152,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
                 page_mem_indexes = mem_indexes[start_index - req_obj.cur_kv_len : end_index - req_obj.cur_kv_len]
                 self._create_pd_trans_task(
                     req_obj=req_obj,
-                    mem_indexes=page_mem_indexes.tolist(),
+                    mem_indexes=page_mem_indexes,
                     kv_start_index=start_index,
                     kv_end_index=end_index,
                     group=group,
@@ -166,7 +168,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
             if g_infer_context.is_hybrid_att_model:
                 self._create_pd_trans_task(
                     req_obj=req_obj,
-                    mem_indexes=[],
+                    mem_indexes=np.empty(shape=0, dtype=np.int32),
                     kv_start_index=input_len,
                     kv_end_index=input_len,
                     group=group,
@@ -181,7 +183,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
             # 缺了这个任务，握手不会发出，推理流程走不完。
             self._create_pd_trans_task(
                 req_obj=req_obj,
-                mem_indexes=[],
+                mem_indexes=np.empty(shape=0, dtype=np.int32),
                 kv_start_index=req_obj.cur_kv_len,
                 kv_end_index=req_obj.cur_kv_len,
                 group=group,
@@ -217,14 +219,14 @@ class PDDecodeNode(ChunkedPrefillBackend):
         need_mem_size = req_obj.kv_cache_alloc_need(input_len)
         mem_indexes = req_obj.alloc_kv_mem(need_mem_size)
         assert mem_indexes is not None, f"prefill-first decode failed to allocate kv, request_id={req_obj.req_id}"
-        mem_indexes = mem_indexes[: input_len - ready_kv_len]
+        mem_indexes = mem_indexes.numpy()[: input_len - ready_kv_len].copy()
 
         group = PDChunckedTransTaskGroup()
         for span_start, span_end in iter_kv_spans(start=ready_kv_len, end=input_len, page_size=page_size):
             page_mem_indexes = mem_indexes[span_start - ready_kv_len : span_end - ready_kv_len]
             self._create_pd_trans_task(
                 req_obj=req_obj,
-                mem_indexes=page_mem_indexes.tolist(),
+                mem_indexes=page_mem_indexes,
                 kv_start_index=span_start,
                 kv_end_index=span_end,
                 group=group,
@@ -239,7 +241,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
         if g_infer_context.is_hybrid_att_model:
             self._create_pd_trans_task(
                 req_obj=req_obj,
-                mem_indexes=[],
+                mem_indexes=np.empty(shape=0, dtype=np.int32),
                 kv_start_index=input_len,
                 kv_end_index=input_len,
                 group=group,
@@ -253,7 +255,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
     def _create_pd_trans_task(
         self,
         req_obj: InferReq,
-        mem_indexes: List[int],
+        mem_indexes: np.ndarray,
         kv_start_index: int,
         kv_end_index: int,
         group: PDChunckedTransTaskGroup,

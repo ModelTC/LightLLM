@@ -11,15 +11,15 @@ import time
 
 import torch
 
-from lightllm.common.attention_state.allocators import FullAttKVAllocator
-from lightllm.common.attention_state.full_att import (
+from lightllm.common.attention.state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state.full_att import (
     GQAFullAttentionState,
     GQAAttentionConfig,
 )
 from lightllm.models.qwen3next.config import Qwen3NextResourceConfig
-from lightllm.common.attention_state import AttentionStateManager
-from lightllm.common.attention_state.allocators import StatePageAllocator
-from lightllm.common.attention_state.bounded_att import create_gdn_state, ConvSSMStateConfig
+from lightllm.common.attention.state import AttentionStateManager
+from lightllm.common.attention.state.allocators import StatePageAllocator
+from lightllm.common.attention.state.bounded_att import create_gdn_state, ConvSSMStateConfig
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import set_env_start_args
 

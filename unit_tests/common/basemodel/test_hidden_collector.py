@@ -47,7 +47,7 @@ def test_final_hidden_collectors_are_independent_instances():
     collector1 = prototype.new_instance()
     hidden0 = torch.randn(2, 3)
     hidden1 = torch.randn(2, 3)
-    infer_state = SimpleNamespace(need_dp_prefill_balance=False)
+    infer_state = SimpleNamespace()
 
     collector0.add_final_hidden(hidden0)
     collected = collector0.finish_output(infer_state=infer_state).spec_hidden
@@ -70,7 +70,7 @@ def test_layer_hidden_collector_keeps_microbatch_state_separate(monkeypatch):
     collector1 = prototype.new_instance()
     hidden0 = torch.full((2, 3), 1.0)
     hidden1 = torch.full((2, 3), 2.0)
-    infer_state = SimpleNamespace(need_dp_prefill_balance=False)
+    infer_state = SimpleNamespace()
 
     collector0.add(layer_index=0, hidden=hidden0)
     collector1.add(layer_index=0, hidden=hidden1)
@@ -140,14 +140,14 @@ def test_layer_collector_preserves_selected_layers_in_model_order(monkeypatch):
     collector.add(layer_index=2, hidden=layer2)
     layer0.fill_(9.0)
 
-    collected = collector.finish_output(infer_state=SimpleNamespace(need_dp_prefill_balance=False)).spec_hidden
+    collected = collector.finish_output(infer_state=SimpleNamespace()).spec_hidden
 
     assert torch.equal(collected, torch.cat([torch.full((2, 2), 1.0), layer2], dim=-1))
     assert not collector.layer_hiddens
 
     collector.add(layer_index=0, hidden=layer0)
     collector.add(layer_index=2, hidden=layer2)
-    collected = collector.finish_output(infer_state=SimpleNamespace(need_dp_prefill_balance=False)).spec_hidden
+    collected = collector.finish_output(infer_state=SimpleNamespace()).spec_hidden
 
     assert torch.equal(collected, torch.cat([layer0, layer2], dim=-1))
     assert not collector.layer_hiddens
@@ -158,7 +158,7 @@ def test_layer_collector_restores_graph_state_without_sharing_runtime_container(
     model = SimpleNamespace(layers_num=2, pre_infer=_IdentityPreInfer())
     graph_collector = LayerHiddenCollector(model=model)
     collector = graph_collector.new_instance()
-    infer_state = SimpleNamespace(need_dp_prefill_balance=False)
+    infer_state = SimpleNamespace()
     graph_collector.add(layer_index=0, hidden=torch.full((2, 3), 1.0))
     collector.restore_graph_state(graph_collector)
 

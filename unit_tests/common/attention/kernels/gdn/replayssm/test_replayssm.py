@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from lightllm.common.basemodel.attention.linear.replay_gdn_decode import get_configs
+from lightllm.common.attention.backend.kernels.gdn.replayssm.replay_gdn import get_configs
 from unit_tests.common.attention.kernels.gdn.replayssm.replay_history import (
     accept_replay_window,
     attach_replay_history as ReplaySSMExecutor,
@@ -22,9 +22,9 @@ def ssm_snapshot(backend, req):
     return clone[:, req]
 
 
-from lightllm.common.attention.kernels.gdn.replayssm.replayssm_cursor import advance_cursor
-from lightllm.common.attention.kernels.gdn.replayssm.replayssm_fold import fold_prefix
-from lightllm.common.attention.kernels.gdn.replayssm.ssm_acceptance import commit_ssm_prefix
+from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_cursor import advance_cursor
+from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_fold import fold_prefix
+from lightllm.common.attention.backend.kernels.gdn.replayssm.ssm_acceptance import commit_ssm_prefix
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -768,7 +768,7 @@ def test_autotune_candidates_match_recurrence(dtype, run_config):
 @pytest.mark.parametrize("save_big", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_checkpoint_restores_pending_history_and_accepted_conv(runtime_start_args, save_big, dtype):
-    from lightllm.common.attention_state.bounded_att import ConvSSMStateConfig
+    from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig
     from unit_tests.common.test_linear_state import make_state
 
     torch.manual_seed(42)
