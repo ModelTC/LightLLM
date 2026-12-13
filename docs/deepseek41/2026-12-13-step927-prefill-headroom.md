@@ -79,3 +79,13 @@ Use `bash "$s/slots/test.sh"` or `bash "$s/wide/test.sh"`. Each script uses `exp
 | a-pad-cp4-slots | warm46extended | 4073 94 90 22 2 | 50752.2 | 171.413 (+4828.587) | 105.044 (+4894.956) | 5290.949 (-290.949) | 9499.112 (+500.888) | 78691.778 (-48691.778) | 37.852 (-7.852) | 97.791 (-2.109) | 0.000 (+0.000) | 307.44 |
 | a-pad-cp4-wide | profile36extended | 3308 2 71 3 1 | 76146.2 | 12.627 (+4987.373) | 12.199 (+4987.801) | 3819.593 (+1180.407) | 8438.716 (+1561.284) | 111622.827 (-81622.827) | 20.902 (+9.098) | 99.970 (+0.070) | 0.000 (+0.000) | 274.01 |
 | a-pad-cp4-wide | warm46extended | 4174 10 90 5 2 | 61425.3 | 24.798 (+4975.202) | 24.257 (+4975.743) | 4046.720 (+953.280) | 7633.084 (+2366.916) | 78922.136 (-48922.136) | 25.977 (+4.023) | 99.809 (-0.091) | 0.000 (+0.000) | 331.48 |
+
+## Full cold replays with wider decode
+
+Set `STEP927_CP4_WIDE_DECODE=1` alongside `STEP927_CP4_SRPT=1` to reproduce the wide profile with the [launcher](scripts/step927_cp4.sh). `125925` compared rendered arguments and dispatch limits for all three roles in the original, SRPT and wide modes against the archived profiles. The GPU trials use the external launch configuration with the same clean `df954bf839f08786b3e890484b729cc20165ba22` archive as above. These are 446-second local replays at offset 0 with a 1,810 s drain. All protocols, 1,000 VUs, timeout 1,800 s, natural completions. Each controller uses `exp` for each operation and stores commands under `servers/<arm>` and `data/<arm>/<trial>`.
+
+`bash "$s/wfive/test.sh"` adds .41 to the four prefill workers, serving the same 11,728 requests as the earlier 5P1D 32% run. Deployment `121734`, readiness `121747`, effective settings `122128`, traffic `122139`, collection `125643`, `grade.py` `125704`, `errors.py` `125714`, stop `125724`, idle `125734`. No decode slot timeouts. Compared with 512 slots, token latency fell from 50.015 to 28.946 ms and unsent requests fell from 229 to zero. Reliability was the only failing gate, with 15 eligible failures (nine empty streams, two HTTP 400s and four timeouts), four above the allowance. `122815` checked earlier empty streams. Most reported one token. They remain failures.
+
+| Arm | Trial | Counts | Raw p99 | Turn 0 p99 | Net p99 | Short p90 | Medium p90 | Long p90 | TPOT p90 | Reliability % | Invalid tools | Qualified |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a-pad-cp4-wfive | load32extended | 11704 24 0 0 9 | 57873.4 | 16.746 (+4983.254) | 9.943 (+4990.057) | 3335.714 (+1664.286) | 6337.780 (+3662.220) | 24337.106 (+5662.894) | 28.946 (+1.054) | 99.872 (-0.028) | 0.000 (+0.000) | 353.75 |

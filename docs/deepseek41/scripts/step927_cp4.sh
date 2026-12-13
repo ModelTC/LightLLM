@@ -40,7 +40,13 @@ export no_proxy=$NO_PROXY
 unset LIGHTLLM_CLUSTER_L2_NODES LIGHTLLM_CLUSTER_L2_DECODE_DELTA LIGHTLLM_PD_ELASTIC LIGHTLLM_PD_SWING
 export LIGHTLLM_ENABLE_HOST_PREFIX_L2=0 LIGHTLLM_PD_DECODE_BALANCER=least_reqs
 export LIGHTLLM_YOCO_ENCODER_ONLY_SWA_CHECKPOINT=1 LIGHTLLM_PD_KV_WAIT_TIMEOUT_SECS=600
-export NUM_MAX_DISPATCH_TOKENS_PER_RANK_DECODE=384
+decode_graph_size=64
+if [[ $role == decode && ${STEP927_CP4_WIDE_DECODE:-0} == 1 ]]; then
+    worker_slots=768
+    decode_graph_size=96
+fi
+# Each of the eight ranks dispatches a target plus five draft tokens per slot.
+export NUM_MAX_DISPATCH_TOKENS_PER_RANK_DECODE=$((decode_graph_size * 6))
 args=(--model_dir "$model" --model_name deepseek-v4.1-flash --max_req_total_len 1048576
       --pd_trans_mode nixl --host "$node" --run_mode "$role")
 if [[ $role == pd_master ]]; then
@@ -78,7 +84,7 @@ else
             export LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET=1 LIGHTLLM_DECODE_MOE_B128=1 LIGHTLLM_DSPARK_MOE_B128=1
             export LIGHTLLM_DSPARK_MOE_NATIVE_FP4=0 LIGHTLLM_DSPARK_DENSE_B128=1
             export LIGHTLLM_DSPARK_AFFINE_COST=1 LIGHTLLM_DSPARK_DP_MAX_FREE_FILL=1
-            args+=(--dp 8 --batch_max_tokens 8192 --chunked_prefill_size 8192 --graph_max_batch_size 64
+            args+=(--dp 8 --batch_max_tokens 8192 --chunked_prefill_size 8192 --graph_max_batch_size "$decode_graph_size"
                    --graph_split_batch_size 2 --graph_grow_step_size 4 --linear_att_cache_size 256 --dp_balancer least_reqs)
             ;;
         *) echo "Unknown role $role" >&2; exit 2 ;;
