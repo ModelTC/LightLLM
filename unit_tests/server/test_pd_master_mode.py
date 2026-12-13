@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -224,7 +225,7 @@ def test_pd_manager_checks_all_connected_node_health(monkeypatch):
 
     class FakeAsyncClient:
         def __init__(self, **kwargs):
-            assert kwargs == {"timeout": 8, "trust_env": False}
+            assert kwargs == {"timeout": 20, "trust_env": False}
 
         async def __aenter__(self):
             return self
@@ -319,23 +320,65 @@ def test_prefill_reconnection_preserves_other_nodes_inflight_prompt_chars():
     assert [node.dispatched_req_num for node in manager.prefill_nodes] == [1, 2]
 
 
+def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work():
+    manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+    release = threading.Event()
+    started = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        ready = asyncio.Queue()
+
+        def count(prompt, *_):
+            started.append(prompt)
+            loop.call_soon_threadsafe(ready.put_nowait, prompt)
+            assert release.wait(timeout=10)
+            return len(prompt)
+
+        manager.tokens = count
+        tasks = [asyncio.create_task(manager._count_prompt_tokens(s, None, None)) for s in ("a", "bb", "ccc")]
+        try:
+            first = await asyncio.wait_for(ready.get(), timeout=5)
+            second = await asyncio.wait_for(ready.get(), timeout=5)
+            assert {first, second} == {"a", "bb"}
+            # 分词占满专用线程池时，其他默认线程池任务仍可执行。
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: True), timeout=2)
+            tasks[2].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[2]
+        finally:
+            release.set()
+        assert await asyncio.gather(*tasks[:2]) == [1, 2]
+
+    with manager._tokenizer_pool:
+        asyncio.run(run())
+    assert sorted(started) == ["a", "bb"]
+
+
 def test_pd_master_inference_health_matches_normal_node_semantics(monkeypatch):
-    monkeypatch.setattr("lightllm.server.httpserver_for_pd_master.manager.time.time", lambda: 1000)
-    manager = SimpleNamespace(
-        health_timeout=200,
-        latest_success_infer_time=900,
-        running_request_count=1,
-        req_id_to_out_inf={1: object()},
-    )
+    now = 900
+    monkeypatch.setattr("lightllm.server.httpserver_for_pd_master.manager.time.monotonic", lambda: now)
+    manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+    manager.health_timeout = 200
+    manager._busy_since = 700
+    manager.running_request_count = 1
+    manager.req_id_to_out_inf = {1: object()}
+    manager._record_inference_progress(FinishStatus())
 
-    assert HttpServerManagerForPDMaster.is_healthy(manager) is True
-
-    manager.latest_success_infer_time = 700
-    assert HttpServerManagerForPDMaster.is_healthy(manager) is False
+    now = 1100
+    assert manager.is_healthy() is True
+    now += 1
+    for status in (
+        FinishStatus.FINISHED_ERROR,
+        FinishStatus.FINISHED_ABORTED,
+        FinishStatus.FINISHED_PD_DECODE_CAPACITY,
+    ):
+        manager._record_inference_progress(FinishStatus(status))
+    assert manager.is_healthy() is False
 
     manager.running_request_count = 0
     manager.req_id_to_out_inf.clear()
-    assert HttpServerManagerForPDMaster.is_healthy(manager) is True
+    assert manager.is_healthy() is True
 
 
 def test_pd_master_restores_request_count_when_preload_fails():

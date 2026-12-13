@@ -149,7 +149,7 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
     for name, interval, timeout, success_body, failure_body in (
         ("liveness", "6s", "6s", {"status": "ok"}, {"status": "not alive"}),
         ("readiness", "6s", "6s", {"status": "ok"}, {"status": "not ready"}),
-        ("health", "10s", "12s", {"message": "Ok"}, {"message": "Error"}),
+        ("health", "16s", "30s", {"message": "Ok"}, {"message": "Error"}),
     ):
         backend_name = f"pd_master_{name}"
         success_json = json.dumps(success_body, separators=(",", ":"))
@@ -163,7 +163,8 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
                 f"    option httpchk GET /{name}",
                 "    http-check expect status 200",
                 f"    timeout check {timeout}",
-                f"    default-server check inter {interval} fall 1 rise 1",
+                # 连续两次失败才下线，避免单次探测超时导致整个入口返回 503。
+                f"    default-server check inter {interval} fall 2 rise 1",
                 (
                     "    http-request return status 503 content-type application/json "
                     f"string '{failure_json}' unless {{ nbsrv({backend_name}) eq {worker_count} }}"

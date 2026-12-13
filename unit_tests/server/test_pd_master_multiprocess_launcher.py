@@ -156,6 +156,8 @@ def test_haproxy_config_streams_without_request_replay():
     assert "fd-hard-limit 131072" in config
     assert f"server-state-file {state_path}" in config
     assert config.count("load-server-state-from-file global") == 3
+    assert config.count("default-server check inter 6s fall 2 rise 1") == 2
+    assert "timeout check 30s\n    default-server check inter 16s fall 2 rise 1" in config
     assert "maxconn 65536" not in config
     assert "server worker_0 10.0.0.1:8100" in config
     assert "server worker_1 10.0.0.1:8101" in config
