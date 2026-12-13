@@ -72,10 +72,11 @@ def _input_items_to_messages(items: List[Any]) -> List[Dict[str, Any]]:
             raise ValueError("input items must be objects")
         itype = item.get("type")
         if itype == "function_call":
-            if assistant_message is None:
+            # Responses output emits assistant text before calls from the same turn.
+            if not messages or messages[-1]["role"] != "assistant":
                 assistant_message = {"role": "assistant", "content": ""}
                 messages.append(assistant_message)
-            assistant_message.setdefault("tool_calls", []).append(
+            messages[-1].setdefault("tool_calls", []).append(
                 {
                     "id": item.get("call_id") or item.get("id"),
                     "type": "function",
