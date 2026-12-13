@@ -10,7 +10,7 @@ from .metrics import Monitor
 from prometheus_client import generate_latest
 from lightllm.server.core.objs import StartArgs
 from rpyc import SocketStream
-from lightllm.utils.log_utils import init_logger
+from lightllm.utils.log_utils import init_logger, log_time_ready
 from lightllm.utils.graceful_utils import graceful_registry
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.process_check import start_parent_check_thread
@@ -79,8 +79,6 @@ class MetricServer(rpyc.Service):
 
 
 class MetricClient(threading.Thread):
-    QUEUE_FULL_WARN_INTERVAL_S = 60.0
-
     def __init__(self, port):
         super().__init__()
         self.port = port
@@ -99,9 +97,6 @@ class MetricClient(threading.Thread):
         self._generate_latest = async_wrap(self.conn.root.generate_latest)
 
         self.task_queue = queue.Queue(maxsize=4096)
-        self._queue_full_lock = threading.Lock()
-        self._queue_full_dropped = 0
-        self._queue_full_last_warn = float("-inf")
         self.daemon = True
         self.start()
 
@@ -141,15 +136,8 @@ class MetricClient(threading.Thread):
         try:
             self.task_queue.put_nowait(task_func)
         except queue.Full:
-            with self._queue_full_lock:
-                self._queue_full_dropped += 1
-                now = time.monotonic()
-                if now - self._queue_full_last_warn < self.QUEUE_FULL_WARN_INTERVAL_S:
-                    return
-                dropped = self._queue_full_dropped
-                self._queue_full_dropped = 0
-                self._queue_full_last_warn = now
-            logger.warning("monitor task queue is full (dropped=%d)", dropped)
+            if log_time_ready("metric_client_queue_full", 60):
+                logger.warning("monitor task queue is full")
 
     def run(self):
         while True:
