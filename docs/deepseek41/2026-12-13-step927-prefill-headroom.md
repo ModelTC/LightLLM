@@ -34,3 +34,48 @@ exp -m 'Stop placement pairs' python3 "$s/ep/cluster.py" stop "${arms[@]}"
 | b-row-cp4-online | mixed7 | 670 1 2 0 0 | 14487.8 | 2.465 (+4997.535) | 2.387 (+4997.613) | 3306.725 (+1693.275) | 8022.708 (+1977.292) | 79087.924 (-49087.924) | 10.395 (+19.605) | 99.851 (-0.049) | 0.000 (+0.000) | 171.88 |
 | c-row-cp4-native | mixed10 | 924 1 27 3 1 | 60106.1 | 3.230 (+4996.770) | 3.205 (+4996.795) | 4057.781 (+942.219) | 10339.142 (-339.142) | 116937.933 (-86937.933) | 11.805 (+18.195) | 100.000 (+0.100) | 0.000 (+0.000) | 228.12 |
 | c-row-cp4-native | mixed7 | 669 0 4 0 0 | 8850.7 | 2.615 (+4997.385) | 2.540 (+4997.460) | 3602.658 (+1397.342) | 9164.085 (+835.915) | 79041.583 (-49041.583) | 10.292 (+19.708) | 100.000 (+0.100) | 0.000 (+0.000) | 187.08 |
+
+## Production trace and disjoint warm screen
+
+`113326` confirmed idle GPUs by direct SSH to .42, .35, .36, .37, .39, .40 and .41. Node .38 remained excluded. Use the 40-GPU configuration in the linked run record, `df954bf839f08786b3e890484b729cc20165ba22`, clean archive SHA256 `4cc4b8b3093af4e387dcf94d755d0b9030327c01a81435dcc1c76160118ecea7`. `a-pad-cp4-real` adds `--enable_profiling torch_profiler` on prefill workers. Profile SHA256 `e44944d299d734668950b45287d53556f456374dfc98684bef47e8fdfedbee9d`. Commands and runtime receipts are in `servers/a-pad-cp4-real`, with `prewarm/` for the first log set.
+
+```bash
+arm=a-pad-cp4-real
+exp -m 'Step927 production trace' python3 "$s/real/cluster.py" deploy "$arm"
+exp -m 'Generation readiness' python3 "$s/real/ready.py" "$arm"
+bash "$s/real/screen.sh" # runs exp for replay, trace and collection
+exp -m 'Summarize GPU timeline' python3 "$s/real/account.py"
+CACHE=warm exp -m 'Disjoint 46.67 percent' python3 "$s/real/traffic.py" warm46extended 46.67 0.5 120 90 0 0 "$arm"
+exp -m 'Compare samples and SLA' python3 "$s/real/grade.py"
+exp -m 'Collect warm logs' python3 "$s/real/cluster.py" collect "$arm"
+exp -m 'Stop trace group' python3 "$s/real/cluster.py" stop "$arm"
+exp -m 'Verify idle' python3 "$s/real/free.py"
+exp -m 'Identify streaming errors' python3 "$s/real/errors.py"
+```
+
+Deployment `113336`, readiness `113348`, cold replay `113734`, capture `113829`, transfer `113841`, analysis `113855`, collection `114134`. Both screens used all protocols, 1,000 VUs, 120 seconds of arrivals, 1,800 s request timeout and 90 s drain. `screen.sh` runs `python3 "$s/real/traffic.py" profile36extended 36 0 120 90 0 0 "$arm"` and after 55 seconds runs `probe.py`, issuing GET `/profiler_start` and `/profiler_stop` 1.6 seconds apart on .42 port 8129. `trace.py` stores the eight traces in `$s/real/trace`. On a 1,685 ms GPU timeline the union of kernel and memory events occupied 1,622–1,631 ms per rank. On rank zero, assigning overlap to the first event to start, DeepEP combine and dispatch accounted for 16.0% and 8.6% of busy time. The two main routed GEMMs accounted for 19.2% and packed sparse FlashMLA for 15.2%. This attribution includes collective waits and cannot predict the benefit of removing a kernel. The backend uses `flash_mla_with_kvcache` with FP8 packed pages and sparse lengths even in prefill. The model explicitly rejects microbatch overlap.
+
+Warm replay `114150`, grading `114608`, collection `114617`, stop `114627`, idle `114636`, failure analysis `114715` and `114820`. The warm sample had 3,682 sessions, disjoint from 2,844 in the profiled run. Caches persisted across the two runs. Both failed and both had unfinished requests. The 46.67% arm had 141,629,323 uncached input tokens among successes alone, equivalent to 295,061 tokens/s per prefill host if processed during arrivals. Three empty streams, three HTTP 400s and 86 stream errors accounted for the failures. Decode recorded exactly 86 shared request slot allocation timeouts at 20 seconds, with matching busy reports to the master. Counts and units follow the preceding table.
+
+| Arm | Trial | Counts | Raw p99 | Turn 0 p99 | Net p99 | Short p90 | Medium p90 | Long p90 | TPOT p90 | Reliability % | Invalid tools | Qualified |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a-pad-cp4-real | profile36extended | 3296 5 78 5 1 | 64867.4 | 21.559 (+4978.441) | 21.364 (+4978.636) | 3733.522 (+1266.478) | 8853.743 (+1146.257) | 104789.224 (-74789.224) | 20.923 (+9.077) | 99.879 (-0.021) | 0.000 (+0.000) | 266.57 |
+| a-pad-cp4-real | warm46extended | 4088 92 78 21 2 | 60119.6 | 307.661 (+4692.339) | 295.863 (+4704.137) | 5579.241 (-579.241) | 9932.952 (+67.048) | 89925.691 (-59925.691) | 32.586 (-2.586) | 97.846 (-2.054) | 0.000 (+0.000) | 300.24 |
+
+## Decode capacity
+
+In the same clean `df954bf839f08786b3e890484b729cc20165ba22` 4P1D deployment, remove the profiler and repeat both traffic commands. The first attempt `a-pad-cp4-slots` assigned `worker_slots=768` after building the argument array. The live server used 512 and clamped the graph to 64 despite a 576-token dispatch limit. Exclude it from 768-slot results. The corrected `a-pad-cp4-wide` assigns 768 **before** assembling arguments on decode alone and sets `NUM_MAX_DISPATCH_TOKENS_PER_RANK_DECODE=576` and `--graph_max_batch_size 96`. Its live startup receipt confirmed 768 global slots, 96 per GPU, graph size 96 and 576 decode tokens. Profile hashes are `046658a9f617371182fbf41fe4aeb39d79f3c406a511da43e1dffc5f9a4c0f03` and `0a3d82731bb6a95d028bda43a24c8805b645a924a67d4d1c986a7f852ed2bfc7` respectively.
+
+Use `bash "$s/slots/test.sh"` or `bash "$s/wide/test.sh"`. Each script uses `exp` to deploy, check readiness, run both replays and collect. The corrected script checks effective capacity with `verify.py` before replay. Run `grade.py`, `errors.py` and `cluster.py stop <arm>` through `exp` in the corresponding controller directory. The initial arm recorded 83 slot allocation timeouts. The corrected arm recorded zero. Seven HTTP 200 streams were empty and three requests returned HTTP 400, two over context. Long TTFT and reliability still missed. These screens all failed and have unfinished requests.
+
+| Arm | Deploy / ready / verify | Cold / warm / collect | Grade / errors / stop / idle |
+|---|---|---|---|
+| slots | 114843 / 114855 / absent | 115227 / 115627 / 120033 | 120050 / 120100 / 120110 / 120120 |
+| wide | 120231 / 120244 / 120625 | 120635 / 121036 / 121442 | 121500 / 121510 / 121520 / 121530 |
+
+| Arm | Trial | Counts | Raw p99 | Turn 0 p99 | Net p99 | Short p90 | Medium p90 | Long p90 | TPOT p90 | Reliability % | Invalid tools | Qualified |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a-pad-cp4-slots | profile36extended | 3308 4 68 4 1 | 65322.6 | 23.390 (+4976.610) | 20.655 (+4979.345) | 3947.405 (+1052.595) | 8360.257 (+1639.743) | 107162.397 (-77162.397) | 20.815 (+9.185) | 99.909 (+0.009) | 0.000 (+0.000) | 276.34 |
+| a-pad-cp4-slots | warm46extended | 4073 94 90 22 2 | 50752.2 | 171.413 (+4828.587) | 105.044 (+4894.956) | 5290.949 (-290.949) | 9499.112 (+500.888) | 78691.778 (-48691.778) | 37.852 (-7.852) | 97.791 (-2.109) | 0.000 (+0.000) | 307.44 |
+| a-pad-cp4-wide | profile36extended | 3308 2 71 3 1 | 76146.2 | 12.627 (+4987.373) | 12.199 (+4987.801) | 3819.593 (+1180.407) | 8438.716 (+1561.284) | 111622.827 (-81622.827) | 20.902 (+9.098) | 99.970 (+0.070) | 0.000 (+0.000) | 274.01 |
+| a-pad-cp4-wide | warm46extended | 4174 10 90 5 2 | 61425.3 | 24.798 (+4975.202) | 24.257 (+4975.743) | 4046.720 (+953.280) | 7633.084 (+2366.916) | 78922.136 (-48922.136) | 25.977 (+4.023) | 99.809 (-0.091) | 0.000 (+0.000) | 331.48 |
