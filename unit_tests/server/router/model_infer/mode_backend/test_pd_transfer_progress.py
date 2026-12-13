@@ -1,6 +1,7 @@
 import pickle
 import queue
 import threading
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -52,10 +53,10 @@ def make_task(request_id, page, empty=False):
 def make_module(*tasks):
     module = decode_trans_process._DecodeTransModule.__new__(decode_trans_process._DecodeTransModule)
     module.device_id = 0
-    module.use_write_quiescence = False
     module.args = SimpleNamespace(pd_node_id=2, pd_detail_log=False)
     module.waiting_dict_lock = threading.Lock()
     module.waiting_dict = {task.get_key(): task for task in tasks}
+    module.delayed_pages = deque()
     module.transporter = SimpleNamespace(
         agent_name="decode",
         agent_metadata=b"decode metadata",
@@ -69,6 +70,7 @@ def make_module(*tasks):
         "ready_page_task_queue",
         "success_queue",
         "failed_queue",
+        "task_out_queue",
     ):
         setattr(module, name, queue.Queue())
     return module
@@ -175,3 +177,41 @@ def test_started_transfer_keeps_real_per_page_timeout(monkeypatch):
     assert module.failed_queue.get_nowait() is task
     assert task.error_info == "time out in accept_peer_task_loop"
     assert not module.waiting_dict
+
+
+@pytest.mark.parametrize("mode", ["nixl", "nccl"])
+def test_failed_page_reuse_after_ready_timeout(monkeypatch, mode):
+    monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _: None)
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(decode_trans_process.time, "monotonic", clock)
+    module = make_module()
+    module.args.pd_trans_mode = mode
+    task = make_task(1, 0)
+    task.shared_time_out_mark = decode_trans_process._SharedTimeOutMark()
+    task.transfer_time_out_secs = -1
+    module.request_page_task_queue = _SequenceQueue(task)
+    module.page_index_queue = _SequenceQueue(0)
+
+    def send_ready(trans_task):
+        module._check_tasks_time_out()
+        raise RuntimeError("READY failed after timeout")
+
+    module.transporter.send_write_ready_task_to_prefill_node = send_ready
+    with pytest.raises(_StopLoop):
+        module.request_page_loop()
+    assert module.failed_queue.qsize() == 1
+    module.failed_queue = _SequenceQueue(module.failed_queue.get_nowait())
+    module.page_index_queue = queue.Queue()
+    with pytest.raises(_StopLoop):
+        module.fail_loop()
+    assert module.task_out_queue.get_nowait().has_error
+    module.transporter.send_error_info_to_prefill_node.assert_called_once_with(trans_task=task)
+
+    if mode == "nixl":
+        clock.return_value = 111.99
+        module._check_tasks_time_out()
+        assert module.page_index_queue.empty()
+        clock.return_value = 112.0
+        module._check_tasks_time_out()
+    assert module.page_index_queue.get_nowait() == 0
+    assert not module.delayed_pages
