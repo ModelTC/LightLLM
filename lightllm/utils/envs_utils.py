@@ -422,5 +422,14 @@ def get_pd_long_prefix_affinity_max_age_seconds() -> int:
 
 
 @lru_cache(maxsize=None)
+def get_pd_master_tokenizer_workers() -> int:
+    """每个 PD Master worker 用于分词的专用线程池并发数，默认 4。"""
+    workers = int(os.getenv("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS", "4"))
+    if workers <= 0:
+        raise ValueError("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS must be a positive integer")
+    return workers
+
+
+@lru_cache(maxsize=None)
 def get_lightllm_url_pool_maxsize() -> int:
     return int(os.getenv("LIGHTLLM_URL_POOL_MAXSIZE", 512))

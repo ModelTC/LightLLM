@@ -320,10 +320,15 @@ def test_prefill_reconnection_preserves_other_nodes_inflight_prompt_chars():
     assert [node.dispatched_req_num for node in manager.prefill_nodes] == [1, 2]
 
 
-def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work():
+def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work(monkeypatch):
+    from lightllm.utils.envs_utils import get_pd_master_tokenizer_workers
+
+    monkeypatch.delenv("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS", raising=False)
+    get_pd_master_tokenizer_workers.cache_clear()
     manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
     release = threading.Event()
     started = []
+    prompts = ("a", "bb", "ccc", "dddd", "eeeee")
 
     async def run():
         loop = asyncio.get_running_loop()
@@ -336,23 +341,27 @@ def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work():
             return len(prompt)
 
         manager.tokens = count
-        tasks = [asyncio.create_task(manager._count_prompt_tokens(s, None, None)) for s in ("a", "bb", "ccc")]
+        tasks = [asyncio.create_task(manager._count_prompt_tokens(s, None, None)) for s in prompts]
         try:
-            first = await asyncio.wait_for(ready.get(), timeout=5)
-            second = await asyncio.wait_for(ready.get(), timeout=5)
-            assert {first, second} == {"a", "bb"}
+            active = {await asyncio.wait_for(ready.get(), timeout=5) for _ in range(4)}
+            assert active == set(prompts[:4])
             # 分词占满专用线程池时，其他默认线程池任务仍可执行。
             assert await asyncio.wait_for(asyncio.to_thread(lambda: True), timeout=2)
-            tasks[2].cancel()
+            tasks[4].cancel()
             with pytest.raises(asyncio.CancelledError):
-                await tasks[2]
+                await tasks[4]
         finally:
             release.set()
-        assert await asyncio.gather(*tasks[:2]) == [1, 2]
+        assert await asyncio.gather(*tasks[:4]) == [1, 2, 3, 4]
 
-    with manager._tokenizer_pool:
+    try:
         asyncio.run(run())
-    assert sorted(started) == ["a", "bb"]
+    finally:
+        get_pd_master_tokenizer_workers.cache_clear()
+        pool = getattr(manager, "_tokenizer_pool", None)
+        if pool is not None:
+            pool.shutdown()
+    assert sorted(started) == list(prompts[:4])
 
 
 def test_pd_master_inference_health_matches_normal_node_semantics(monkeypatch):
@@ -361,6 +370,8 @@ def test_pd_master_inference_health_matches_normal_node_semantics(monkeypatch):
     manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
     manager.health_timeout = 200
     manager._busy_since = 700
+    manager._local_success_time = 0.0
+    manager._worker_success_times = None
     manager.running_request_count = 1
     manager.req_id_to_out_inf = {1: object()}
     manager._record_inference_progress(FinishStatus())

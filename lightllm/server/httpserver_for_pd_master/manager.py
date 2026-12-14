@@ -11,7 +11,6 @@ import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from contextvars import copy_context
-from functools import cached_property
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 from typing import Union, List, Tuple, Dict, Optional
@@ -35,6 +34,7 @@ from lightllm.utils.envs_utils import (
     get_lightllm_websocket_max_message_size,
     get_pd_cache_high_priority_max_age_seconds,
     get_pd_cache_high_priority_min_prompt_tokens,
+    get_pd_master_tokenizer_workers,
     get_pd_node_busy_retry_timeout_seconds,
     get_pd_node_continuation_resource_wait_timeout_seconds,
     get_pd_node_resource_wait_timeout_seconds,
@@ -49,8 +49,6 @@ logger = init_logger(__name__)
 
 
 class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirstManagerHelper, object):
-    _worker_success_times: Optional[SharedArray] = None
-
     def __init__(
         self,
         args: StartArgs,
@@ -72,6 +70,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         self.health_timeout = int(os.getenv("HEALTH_TIMEOUT", "200"))
         self._busy_since = time.monotonic()
         self._local_success_time = 0.0
+        self._worker_success_times: Optional[SharedArray] = None
         if args.httpserver_workers > 1:
             # 同一服务的 worker 共享 P/D。每个进程只写自己的槽，探活时再取最大值，
             # 避免逐 token 加锁或多个 worker 用旧时间覆盖新进度。
@@ -152,16 +151,19 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             pass
         return
 
-    @cached_property
-    def _tokenizer_pool(self) -> ThreadPoolExecutor:
-        # 每个 PD Master worker 独立限制分词并行度，避免长输入占满事件循环的默认线程池。
-        return ThreadPoolExecutor(max_workers=2, thread_name_prefix="pd-tokenizer")
-
     async def _count_prompt_tokens(
         self, prompt: str, multimodal_params: MultimodalParams, sampling_params: SamplingParams
     ) -> int:
+        pool = getattr(self, "_tokenizer_pool", None)
+        if pool is None:
+            # 每个 PD Master worker 独立限制分词并行度，避免长输入占满事件循环的默认线程池。
+            pool = ThreadPoolExecutor(
+                max_workers=get_pd_master_tokenizer_workers(),
+                thread_name_prefix="pd-tokenizer",
+            )
+            self._tokenizer_pool = pool
         return await asyncio.get_running_loop().run_in_executor(
-            self._tokenizer_pool, copy_context().run, self.tokens, prompt, multimodal_params, sampling_params
+            pool, copy_context().run, self.tokens, prompt, multimodal_params, sampling_params
         )
 
     def tokens(self, prompt, multimodal_params, sampling_params: SamplingParams, kwargs=None):
