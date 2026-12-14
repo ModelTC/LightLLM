@@ -8,6 +8,7 @@ logger = init_logger(__name__)
 
 def launch_server(args: StartArgs):
     _configure_httpserver_workers(args=args)
+    configure_detokenization_workers(args=args)
     if args.use_dp_split_mode_connect_pd_master and args.run_mode != "prefill":
         raise ValueError("--use_dp_split_mode_connect_pd_master only supports prefill")
     set_log_node_role(args.run_mode)
@@ -60,6 +61,17 @@ def _configure_httpserver_workers(args: StartArgs) -> None:
     else:
         args.httpserver_workers = 1
     logger.info(f"run_mode={args.run_mode}, set httpserver_workers to {args.httpserver_workers}")
+
+
+def configure_detokenization_workers(args: StartArgs) -> None:
+    """设置 detokenization worker 数；normal/prefill 默认为 1，decode 默认为 2。"""
+    if args.run_mode not in ("normal", "prefill", "decode"):
+        return
+    if args.detokenization_workers is None:
+        args.detokenization_workers = 2 if args.run_mode == "decode" else 1
+        logger.info(f"run_mode={args.run_mode}, set detokenization_workers to {args.detokenization_workers}")
+    if args.detokenization_workers < 1:
+        raise ValueError("--detokenization_workers must be at least 1")
 
 
 if __name__ == "__main__":

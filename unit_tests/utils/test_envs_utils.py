@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -10,6 +11,7 @@ from lightllm.utils.envs_utils import (
     is_stop_matching_in_reasoning_enabled,
     get_pd_cache_high_priority_max_age_seconds,
     get_pd_cache_high_priority_min_prompt_tokens,
+    get_pd_decode_token_batch_wait_ms,
     get_pd_long_prefix_affinity_max_age_seconds,
     get_pd_master_tokenizer_threads,
     get_pd_node_busy_retry_timeout_seconds,
@@ -31,6 +33,51 @@ def test_stop_in_reasoning_reads_environment(monkeypatch):
         is_stop_matching_in_reasoning_enabled.cache_clear()
         assert is_stop_matching_in_reasoning_enabled() is expected
     is_stop_matching_in_reasoning_enabled.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "disable, value, expected, should_warn",
+    [
+        (None, None, 2, False),
+        (None, "0", 0, False),
+        (None, "7", 7, False),
+        (None, "-1", 2, True),
+        (None, "2ms", 2, True),
+        (None, "", 2, True),
+        ("0", "7", 7, False),
+        ("1", None, 0, False),
+        ("true", "7", 0, False),
+        ("ON", "abc", 0, False),
+    ],
+)
+def test_pd_decode_token_batch_wait_ms(monkeypatch, disable, value, expected, should_warn):
+    warning = Mock()
+    monkeypatch.setattr(envs_utils.logger, "warning", warning)
+    disable_name = "LIGHTLLM_DISABLE_PD_DECODE_TOKEN_BATCHING"
+    if disable is None:
+        monkeypatch.delenv(disable_name, raising=False)
+    else:
+        monkeypatch.setenv(disable_name, disable)
+    name = "LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    envs_utils.enable_env_vars.cache_clear()
+    get_pd_decode_token_batch_wait_ms.cache_clear()
+    try:
+        assert get_pd_decode_token_batch_wait_ms() == expected
+        # 同一进程再次读取缓存值，不应重复告警。
+        assert get_pd_decode_token_batch_wait_ms() == expected
+        if should_warn:
+            warning.assert_called_once()
+            message = warning.call_args.args[0]
+            assert name in message and repr(value) in message and "2 ms" in message
+        else:
+            warning.assert_not_called()
+    finally:
+        get_pd_decode_token_batch_wait_ms.cache_clear()
+        envs_utils.enable_env_vars.cache_clear()
 
 
 def test_pd_cache_high_priority_max_age_defaults_to_180_seconds(monkeypatch):
