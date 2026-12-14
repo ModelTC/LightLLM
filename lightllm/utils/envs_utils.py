@@ -386,6 +386,22 @@ def _get_mtp_draft_backbone_layer_num(draft_model_dir: str) -> int:
 
 
 @lru_cache(maxsize=None)
+def get_pd_decode_token_batch_wait_ms() -> int:
+    """返回 Decode 向 PD Master 转发每批 token 前的等待时间，单位为毫秒。
+
+    LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS 取非负整数，默认 2。短暂等待可以合并
+    高并发下相近时间到达的 token，减少 WebSocket 消息数。低并发时可合并的 token
+    较少，等待可能增加流式输出延迟。设为 0 可直接发送队列中已有的 token。
+
+    首次读取后会缓存结果，修改环境变量后需重启 Decode 进程才能生效。
+    """
+    value = os.getenv("LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS", "2").strip()
+    if not value.isdecimal():
+        raise ValueError("LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS must be a non-negative integer")
+    return int(value)
+
+
+@lru_cache(maxsize=None)
 def get_pd_node_resource_wait_timeout_seconds() -> int:
     """P/D 节点的资源等待超时，单位为秒；负数表示永久等待。"""
     return int(os.getenv("LIGHTLLM_PD_NODE_RESOURCE_WAIT_TIMEOUT_SECONDS", 20))

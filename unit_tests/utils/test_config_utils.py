@@ -1,6 +1,22 @@
+from unittest.mock import Mock
+
 import pytest
 
 from lightllm.utils import config_utils
+
+
+def test_hybrid_attention_is_cached_per_model_path(monkeypatch):
+    read_config = Mock(side_effect=[{"model_type": "llama"}, {"model_type": "deepseek_v4"}])
+    monkeypatch.setattr(config_utils, "get_config_json", read_config)
+    monkeypatch.setattr(config_utils, "is_linear_att_mixed_model", lambda _: False)
+    config_utils.is_hybrid_att_model.cache_clear()
+    try:
+        for _ in range(2):
+            assert not config_utils.is_hybrid_att_model("model-a")
+            assert config_utils.is_hybrid_att_model("model-b")
+        assert read_config.call_count == 2
+    finally:
+        config_utils.is_hybrid_att_model.cache_clear()
 
 
 @pytest.fixture

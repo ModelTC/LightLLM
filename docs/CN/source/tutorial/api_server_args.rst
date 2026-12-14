@@ -106,6 +106,11 @@ APIServer 参数详解
 PD 分离模式参数
 ---------------
 
+在 Decode 节点设置环境变量 ``LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS``，可调整向 PD Master
+转发 token 时的合并等待时间。每批首个 token 到达后默认等待 2 毫秒，再按顺序发送期间积累的
+token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 ``0`` 可立即转发。
+该设置不影响 Prefill 节点的首 token 转发。
+
 .. option:: --pd_master_ip
 
     PD 主节点 IP 地址，默认为 ``0.0.0.0``

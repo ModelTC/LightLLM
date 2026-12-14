@@ -114,6 +114,12 @@ Basic Configuration Parameters
 PD disaggregation Mode Parameters
 ----------------------------------
 
+Set ``LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS`` on Decode nodes to control how long they collect
+tokens before forwarding a batch to PD Master. By default, the first token in each batch starts
+a 2 ms window. Tokens are sent in order when the window ends, reducing the number of small WebSocket
+messages under high concurrency. Use a non-negative integer in milliseconds. Set it to ``0`` for
+immediate forwarding. Prefill nodes still forward the first token immediately.
+
 .. option:: --pd_master_ip
 
     PD master node IP address, default is ``0.0.0.0``

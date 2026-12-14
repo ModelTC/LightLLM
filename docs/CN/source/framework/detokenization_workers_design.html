@@ -446,16 +446,31 @@ self.zmq_recv_socket.setsockopt(zmq.SUBSCRIBE, b<span class="str">""</span>)</pr
 
       <h3>合并唤醒通知</h3>
       <p><code>handle_loop()</code> 等待首条通知，超时 50 毫秒也会扫描请求。
-        当 N 大于 1 时，收到首条通知后最多再读取 <code>5 × N</code> 条已到达的通知，然后执行一次扫描。
+        当 N 大于 1 时，收到首条通知后最多再读取 <code>5 × N</code> 条已到达的通知，随即扫描请求。
         例如，两个 Detoken 进程时，一轮最多合并 11 条通知。</p>
       <pre><span class="kw">if</span> self.args.detokenization_workers &gt; 1:
     <span class="kw">for</span> _ <span class="kw">in</span> range(self.args.detokenization_workers * 5):
         <span class="kw">if not</span> (self.zmq_recv_socket.getsockopt(zmq.EVENTS) &amp; zmq.POLLIN):
             <span class="kw">break</span>
         <span class="kw">await</span> self.zmq_recv_socket.recv_pyobj(zmq.NOBLOCK)</pre>
-      <p>每次扫描时，HTTP 进程从每个未满的输出队列中最多读取一个 token。
-        队列已满时，最多读取 <code>LIGHTLLM_OUT_TOKEN_QUEUE_SIZE</code> 个 token。
-        队列中的剩余内容在下一次通知或超时扫描时继续读取。</p>
+      <h3>按输出队列长度读取 token</h3>
+      <p>普通服务和 Decode 节点使用多个 Detoken 进程时，每次扫描到一个子请求，HTTP 进程会先记录其输出队列长度，
+        再按入队顺序取出这些 token。即使多条通知合并成一次扫描，也能取走当时已入队的全部输出。
+        读取期间新到的 token 留到下一轮处理。</p>
+      <p>使用单个 Detoken 进程时，或在 Prefill 节点上，每次从未满的队列中最多读取
+        一个 token。队列已满时，最多读取 <code>LIGHTLLM_OUT_TOKEN_QUEUE_SIZE</code> 个 token。</p>
+
+      <h3>缓存模型类型判断</h3>
+      <p><code>Req.init()</code> 初始化请求时需要判断模型是否使用混合注意力。
+        <code>is_hybrid_att_model()</code> 按模型目录在进程内缓存判断结果，减少 HTTP 事件循环中
+        对 <code>config.json</code> 的同步读取。原地更新模型配置后，需要重启服务刷新缓存。</p>
+
+      <h3>Decode 向 PD Master 批量转发 token</h3>
+      <p>HTTP 进程从共享内存读取 token 后，按顺序放入转发队列。
+        每个 Decode 转发队列收到本批第一条数据后，默认等待 2 毫秒，再按入队顺序取出并发送
+        这段时间积累的 token，减少多个 Detoken 进程产生的 WebSocket 小包。后续 token 不会重置计时。
+        在 Decode 节点设置 <code>LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS</code> 可调整等待时间，
+        设为 <code>0</code> 立即转发。Prefill 仍立即转发首 token。</p>
 
       <h3>归还共享内存引用</h3>
       <p>每个子请求的输出队列由负责该组的 Detoken 进程写入，由持有该请求的 HTTP 进程读取。
