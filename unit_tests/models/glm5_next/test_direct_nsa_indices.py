@@ -13,7 +13,8 @@ from lightllm.common.basemodel.attention.nsa.fp8_glm5_next import (
     Fp8Glm5NextSparseAttBackend,
     Fp8Glm5NextSparseDecodeState,
 )
-from lightllm.common.basemodel.infer_struct import InferStateInfo
+from lightllm.common.basemodel.attention.nsa.nvfp4_glm5_next import NVFP4Glm5NextSparseDecodeState
+from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.attention_state.full_att.packed_mla.fp8_e8m0_packed_mla_write import write_fp8_e8m0_packed_kv
 from lightllm.common.basemodel.attention.nsa import fp8_glm5_next
 from lightllm.models.glm5_next.triton_kernel.kpool import expand_topk, prefill_nsa_params
@@ -140,6 +141,40 @@ def test_decode_aliases_infer_state_without_ragged_allocation(monkeypatch, fp8):
     infer.b_req_idx[:3].copy_(tensor([0, 0, 1]))
     graph.replay()
     assert state.q_kv_seq_len is infer.b_seq_len and state.q_req_idx is infer.b_req_idx
+
+
+def test_nvfp4_decode_init_prepares_and_reuses_indexer_metadata(monkeypatch):
+    """NVFP4 calls _init_sparse_lengths directly; graph-owned buffers must refresh in place."""
+    pytest.importorskip("deep_gemm")
+    from lightllm.models.glm5_next.triton_kernel import nvfp4_selected
+
+    monkeypatch.setattr(nvfp4_selected, "prepare_selected_metadata", lambda *args: (torch.empty(0, device="cuda"), ()))
+    backend = SimpleNamespace(
+        model=SimpleNamespace(config={"index_kpool": 4, "index_topk": 2048, "num_attention_heads": 32}, tp_world_size_=1),
+        selected_page_table=torch.empty((1, 1), device="cuda", dtype=torch.int32),
+        selected_cu_q=torch.arange(2, device="cuda", dtype=torch.int32),
+    )
+
+    def make_state(lengths, graph_mode):
+        infer = InferStateInfo()
+        infer.b_req_idx = torch.arange(len(lengths), device="cuda", dtype=torch.int32)
+        infer.b_seq_len = tensor(lengths)
+        infer.max_kv_seq_len = max(lengths)
+        infer.graph_mode = graph_mode
+        state = NVFP4Glm5NextSparseDecodeState(backend=backend, _infer_state_weak_ref=weakref.ref(infer))
+        state.init_state()
+        return state
+
+    captured = make_state([4097, 8193], GraphMode.CAPTURE)
+    q_pool_ptr = captured.indexer_q_pool_seq_len.data_ptr()
+    metadata_ptr = captured.indexer_mqa_logits_metadata.data_ptr()
+    for lengths in ([12289, 1], [3, 1024]):
+        runtime = make_state(lengths, GraphMode.REPLAY)
+        captured.copy_for_decode_cuda_graph(runtime)
+        assert captured.indexer_q_pool_seq_len.data_ptr() == q_pool_ptr
+        assert captured.indexer_mqa_logits_metadata.data_ptr() == metadata_ptr
+        torch.testing.assert_close(captured.indexer_q_pool_seq_len, runtime.indexer_q_pool_seq_len, rtol=0, atol=0)
+        torch.testing.assert_close(captured.indexer_mqa_logits_metadata, runtime.indexer_mqa_logits_metadata, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(

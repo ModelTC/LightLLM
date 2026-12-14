@@ -14,6 +14,7 @@ from lightllm.server.core.objs import FinishStatus, SamplingParams
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PDUpKVStatus, PD_Client_Obj
 from lightllm.utils.error_utils import ClientDisconnected, RequestStopped, ServerBusyError
+from lightllm.utils.websocket_utils import websocket_message_exceeds_limit
 
 if TYPE_CHECKING:
     from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster, ReqStatus
@@ -31,6 +32,7 @@ class HttpPdNormalManagerHelper:
         multimodal_params: MultimodalParams,
         request: Request,
         origin_request_id: int,
+        pretokenized_fallback_prompt: str | None = None,
     ):
         from lightllm.server.httpserver_for_pd_master.manager import ReqStatus, logger
 
@@ -49,6 +51,11 @@ class HttpPdNormalManagerHelper:
         old_max_new_tokens = sampling_params.max_new_tokens
         sampling_params.max_new_tokens = 1
         prefill_payload = pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params)))
+        if pretokenized_fallback_prompt is not None and websocket_message_exceeds_limit(payload=prefill_payload):
+            # Keep the exact size test next to the actual wire serialization.
+            # The temporary List[int] payload is released immediately; only the
+            # legacy raw-string payload remains while the websocket sends it.
+            prefill_payload = pickle.dumps((ObjType.REQ, (pretokenized_fallback_prompt, sampling_params, multimodal_params)))
         self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
         await p_websocket.send_bytes(prefill_payload)
 

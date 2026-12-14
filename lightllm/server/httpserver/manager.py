@@ -1104,9 +1104,12 @@ class HttpServerManager(HttpRlManagerHelper, object):
                     token_list = []
                     for req in req_status.group_req_objs.shm_req_objs:
                         req_id = req.request_id
-                        read_token_count = 1
-                        if req.out_tokens_queue.is_full():
-                            read_token_count = LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
+                        # Keep this loop bounded to the ring contents observed
+                        # at its start.  Decode can add a token while this
+                        # process is forwarding one; using a fresh emptiness
+                        # check as the loop bound would let one busy request
+                        # monopolize an HTTP-loop turn indefinitely.
+                        read_token_count = req.out_tokens_queue.get_length()
 
                         for _ in range(read_token_count):
                             if not req.out_tokens_queue.is_empty():
@@ -1169,9 +1172,15 @@ class HttpServerManager(HttpRlManagerHelper, object):
                             else:
                                 break
 
-                    async with req_status.lock:
-                        req_status.out_token_info_list.extend(token_list)
-                        req_status.event.set()
+                    # Empty polling packets are common when the detokenizer
+                    # wakes HTTP before it has produced a visible token.  Do
+                    # not contend on every request lock or wake every
+                    # consumer for such packets.  _wait_to_token_package has
+                    # its bounded timeout path for disconnect/resource checks.
+                    if token_list:
+                        async with req_status.lock:
+                            req_status.out_token_info_list.extend(token_list)
+                            req_status.event.set()
             except BaseException as e:
                 logger.exception(str(e))
                 raise e

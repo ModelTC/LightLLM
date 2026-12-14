@@ -166,7 +166,17 @@ class Glm5NextNsaInfer:
     def _get_decode_indices(self, q_fp8, weights, indexer_k, infer_state, att_state, max_pools, indexer_token_stride=1):
         import deep_gemm
 
-        q_pool_seq_len = (att_state.q_kv_seq_len // 4).view(-1, 1)
+        # Decode has one GLM sparse-attention state per forward.  Its init
+        # path prepares these once; CUDA graph replay copies their current
+        # values. Keep the fallback for direct kernel callers and test
+        # doubles that do not construct the full attention state.
+        q_pool_seq_len = getattr(att_state, "indexer_q_pool_seq_len", None)
+        mqa_logits_metadata = getattr(att_state, "indexer_mqa_logits_metadata", None)
+        if q_pool_seq_len is None or mqa_logits_metadata is None:
+            q_pool_seq_len = (att_state.q_kv_seq_len // 4).view(-1, 1)
+            mqa_logits_metadata = deep_gemm.get_paged_mqa_logits_metadata(
+                q_pool_seq_len, 64, deep_gemm.get_num_sms()
+            )
         indexer_k_pages, block_table = gather_paged_pools(
             indexer_k,
             infer_state.req_manager.req_to_token_indexs,
@@ -175,7 +185,6 @@ class Glm5NextNsaInfer:
             max_pools,
             indexer_token_stride=indexer_token_stride,
         )
-        mqa_logits_metadata = deep_gemm.get_paged_mqa_logits_metadata(q_pool_seq_len, 64, deep_gemm.get_num_sms())
         # Each MTP position has its own pool length; HOLD rows have no valid pools.
         # Fixed-width mtp_step=2 gives Q=[3 * num_requests, 1, heads, dim], so next_n stays 1.
         # All three verify positions are preserved despite the SM90 kernel's native next_n limit of 2.

@@ -1,0 +1,10 @@
+{
+  "1": {"num_warps": 4},
+  "64": {"num_warps": 4},
+  "256": {"num_warps": 4},
+  "512": {"num_warps": 4},
+  "1024": {"num_warps": 1},
+  "4096": {"num_warps": 1},
+  "8192": {"num_warps": 1},
+  "9216": {"num_warps": 4}
+}

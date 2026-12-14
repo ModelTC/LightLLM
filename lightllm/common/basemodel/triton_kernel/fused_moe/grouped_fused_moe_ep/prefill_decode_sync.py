@@ -294,11 +294,17 @@ def _combine_with_optional_shared_expert(
 
         previous_event = ElasticBuffer.capture()
         allocate_on_comm_stream = True
+    # DeepEP elastic's explicit SM reservation is incompatible with the
+    # cross-node event handoff used by the two-node P/D deployment (the
+    # dispatch-side event identity assertion fires during model init).
+    # Keep the default automatic reservation for that topology; retain the
+    # tuned single-node overlap reservation unchanged.
+    num_sms = 0 if get_env_start_args().nnodes > 1 else get_ep_num_sms(overlap_with_compute=overlap)
     combined_x, _, event = buffer.combine(
         expert_output,
         handle,
         topk_weights=None,
-        num_sms=get_ep_num_sms(overlap_with_compute=overlap),
+        num_sms=num_sms,
         previous_event=previous_event,
         async_with_compute_stream=overlap,
         allocate_on_comm_stream=allocate_on_comm_stream,

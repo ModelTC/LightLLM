@@ -122,7 +122,19 @@ def test_paged_decode_matches_nonpaged_with_graph_and_mtp(indexer, monkeypatch, 
         max_q_seq_len=1,
         req_manager=SimpleNamespace(req_to_token_indexs=table),
     )
-    att_state = SimpleNamespace(q_kv_seq_len=lengths)
+    # Production Decode builds these once in att_state.init_state, then the
+    # graph input copy refreshes their contents before replay.  Simulate both
+    # the first capture and subsequent variable-length replays here.
+    import deep_gemm
+
+    q_pool_seq_len = torch.empty((rows, 1), device="cuda", dtype=torch.int32)
+    q_pool_seq_len.copy_((lengths // 4).view(-1, 1))
+    mqa_metadata = deep_gemm.get_paged_mqa_logits_metadata(q_pool_seq_len, 64, deep_gemm.get_num_sms())
+    att_state = SimpleNamespace(
+        q_kv_seq_len=lengths,
+        indexer_q_pool_seq_len=q_pool_seq_len,
+        indexer_mqa_logits_metadata=mqa_metadata,
+    )
     logits_outputs = []
     select_topk = indexer.select_topk_indices
 
@@ -147,6 +159,8 @@ def test_paged_decode_matches_nonpaged_with_graph_and_mtp(indexer, monkeypatch, 
         seqs = seqs + torch.arange(mtp_size, device="cuda", dtype=torch.int32)[None, :]
         seqs[-1].zero_()
         lengths.copy_(seqs.flatten())
+        q_pool_seq_len.copy_((lengths // 4).view(-1, 1))
+        mqa_metadata.copy_(deep_gemm.get_paged_mqa_logits_metadata(q_pool_seq_len, 64, deep_gemm.get_num_sms()))
         graph.replay()
         indexer._get_prefill_indices(q, weights, packed, infer_state, att_state, max_pools)
         reference_logits = logits_outputs.pop()

@@ -855,35 +855,23 @@ class InferReq:
         return [(self.req_idx, position, token_id) for position, token_id in enumerate(token_ids, start)]
 
     def get_chuncked_input_token_ids(self):
-        chunked_start = self.cur_kv_len
-        chunked_end = min(self.get_cur_total_len(), chunked_start + self.args.chunked_prefill_size)
-        chunked_end = adjust_mm_chunk_end(chunked_start, chunked_end, self.mm_input_spans)
-        return self.shm_req.shm_prompt_ids.arr[0:chunked_end]
+        return self.shm_req.shm_prompt_ids.arr[0 : self.get_chuncked_input_token_len()]
 
     def get_chuncked_input_token_ids_for_hybrid_att(self):
-        big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
-
-        chunked_start = self.cur_kv_len
-        chunked_end = chunked_start + self.args.chunked_prefill_size
-        big_page_end = ((chunked_start // big_page_token_num) + 1) * big_page_token_num
-        total_end = self.get_cur_total_len()
-        end = min(total_end, chunked_end, big_page_end)
-
-        if chunked_start < self.hybrid_cache_len < end and not any(
-            start < self.hybrid_cache_len < stop for start, stop in self.mm_input_spans
-        ):
-            # 多模态块内部不会保存 checkpoint，不能为它额外切分。
-            end = self.hybrid_cache_len
-
-        end = adjust_mm_chunk_end(chunked_start, end, self.mm_input_spans)
-        return self.shm_req.shm_prompt_ids.arr[0:end]
+        return self.shm_req.shm_prompt_ids.arr[0 : self.get_chuncked_input_token_len_for_hybrid_att()]
 
     def get_chuncked_input_token_len(self):
+        scheduled_end = getattr(self, "_scheduled_chunked_end", None)
+        if scheduled_end is not None:
+            return scheduled_end
         chunked_start = self.cur_kv_len
         chunked_end = min(self.get_cur_total_len(), chunked_start + self.args.chunked_prefill_size)
         return adjust_mm_chunk_end(chunked_start, chunked_end, self.mm_input_spans)
 
     def get_chuncked_input_token_len_for_hybrid_att(self):
+        scheduled_end = getattr(self, "_scheduled_chunked_end", None)
+        if scheduled_end is not None:
+            return scheduled_end
         big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
         chunked_start = self.cur_kv_len
         chunked_end = chunked_start + self.args.chunked_prefill_size
@@ -895,6 +883,25 @@ class InferReq:
         ):
             end = self.hybrid_cache_len
         return adjust_mm_chunk_end(chunked_start, end, self.mm_input_spans)
+
+    def try_schedule_chunked_prefill_end(self, max_token_num: int) -> bool:
+        """Restrict this accepted chunk to the remaining batch budget without splitting MM blocks."""
+        self.clear_scheduled_chunked_prefill_end()
+        chunked_start = self.cur_kv_len
+        if max_token_num <= 0:
+            return False
+        nominal_end = self.get_chuncked_input_token_len()
+        capped_end = min(nominal_end, chunked_start + max_token_num)
+        capped_end = adjust_mm_chunk_end(chunked_start, capped_end, self.mm_input_spans)
+        # A chunk that starts at a multimodal block may only grow to that block's end.
+        # Do not exceed the current batch budget in that case.
+        if capped_end <= chunked_start or capped_end > nominal_end or capped_end > chunked_start + max_token_num:
+            return False
+        self._scheduled_chunked_end = capped_end
+        return True
+
+    def clear_scheduled_chunked_prefill_end(self) -> None:
+        self.__dict__.pop("_scheduled_chunked_end", None)
 
     def set_next_gen_token_id(self, next_token_id: int, logprob: float, output_len: int, rank: int = -1):
         index = self.shm_req.input_len + output_len

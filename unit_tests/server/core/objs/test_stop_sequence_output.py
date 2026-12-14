@@ -105,10 +105,11 @@ def _http_manager():
     return manager
 
 
-async def _read_http_tokens(manager, req):
+async def _read_http_tokens(manager, req, reqs=None):
     """运行一轮实际 HTTP 读取循环，随后停止循环并取出打包结果。"""
+    reqs = [req] if reqs is None else reqs
     status = SimpleNamespace(
-        group_req_objs=SimpleNamespace(shm_req_objs=[req]),
+        group_req_objs=SimpleNamespace(shm_req_objs=reqs),
         out_token_info_list=[],
         lock=asyncio.Lock(),
         event=asyncio.Event(),
@@ -661,6 +662,74 @@ def test_http_uses_request_finish_index():
         assert last[0][2]["id"] is None
         assert last[0][3].status == FinishStatus.FINISHED_ABORTED
         req.merge_final_token_metadata.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_http_snapshot_drains_a_wrapped_ring_once_and_skips_empty_wakeups():
+    """The normal handle loop drains only the queue length it observed.
+
+    A four-token MTP burst is normally smaller than the eight-slot ring.  The
+    old fullness heuristic forwarded one token per loop in that case.  Cover a
+    wrapped, nearly-full queue as well as an empty wakeup through the actual
+    handle-loop entry point.
+    """
+
+    async def run():
+        manager = _http_manager()
+        req = _req(list(range(10, 24)))
+        for index in range(7):
+            req.out_tokens_queue.push(f"t{index}", 2 + index, False, index + 1)
+        # Move head past the physical end, then refill so the snapshot crosses
+        # the ring boundary.  Items t0/t1 represent already-forwarded tokens.
+        req.out_tokens_queue.pop_no_ret()
+        req.out_tokens_queue.pop_no_ret()
+        req.out_tokens_queue.push("t7", 9, False, 8)
+        req.out_tokens_queue.push("t8", 10, False, 9)
+        assert req.out_tokens_queue.get_length() == 7
+
+        forwarded = await _read_http_tokens(manager, req)
+        assert [entry[1] for entry in forwarded] == [f"t{index}" for index in range(2, 9)]
+        assert req.out_tokens_queue.is_empty()
+
+        # An otherwise identical detokenizer wakeup with no visible token
+        # neither takes the output event nor leaves a stale notification.
+        empty = _req([31])
+        status = SimpleNamespace(
+            group_req_objs=SimpleNamespace(shm_req_objs=[empty]),
+            out_token_info_list=[],
+            lock=asyncio.Lock(),
+            event=asyncio.Event(),
+        )
+        manager.req_id_to_out_inf = {convert_sub_id_to_group_id(empty.request_id): status}
+        manager.recycle_resource_loop = AsyncMock()
+        manager.pd_mode.is_P_or_D = lambda: False
+        manager.zmq_recv_socket = SimpleNamespace(recv_pyobj=AsyncMock(side_effect=[None, StopAsyncIteration()]))
+        with pytest.raises(StopAsyncIteration):
+            await manager.handle_loop()
+        assert status.out_token_info_list == []
+        assert not status.event.is_set()
+
+    asyncio.run(run())
+
+
+def test_http_snapshot_preserves_multichoice_finish_metadata():
+    async def run():
+        manager = _http_manager()
+        params = _params()
+        params.n = params.best_of = 2
+        first = _req([10], FinishStatus.FINISHED_STOP, params=params, request_id=80)
+        second = _req([20], FinishStatus.FINISHED_LENGTH, params=params, request_id=81)
+        first.out_tokens_queue.push("a", 2, False, 1)
+        second.out_tokens_queue.push("b", 2, False, 1)
+
+        forwarded = await _read_http_tokens(manager, first, [first, second])
+        assert [(entry[0], entry[1], entry[3].get_finish_reason()) for entry in forwarded] == [
+            (80, "a", "stop"),
+            (81, "b", "length"),
+        ]
+        assert first.merge_final_token_metadata.await_count == 1
+        assert second.merge_final_token_metadata.await_count == 1
 
     asyncio.run(run())
 

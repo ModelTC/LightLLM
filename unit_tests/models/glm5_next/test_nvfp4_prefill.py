@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+import triton
 
 from lightllm.common.basemodel.triton_kernel.kv_copy.nvfp4_mla import quantize_nvfp4_mla
 from lightllm.models.glm5_next.triton_kernel.nvfp4_prefill import nvfp4_cached_prefill, nvfp4_sparse_prefill
@@ -46,6 +47,84 @@ def test_paired_decode_all_fp4_codes_and_positive_fp8_scales(row_bytes):
         packed, indices, lengths, None, None, output, packed.stride(0), (0, 0, 0), 128, False, GATHER_ROWS, num_warps=1
     )
     assert torch.equal(output[:127].view(torch.int16), dequantize(packed).view(torch.int16))
+
+
+def test_nonselected_gather_bf16x2_is_byte_exact_for_cached_and_current_rows():
+    """The long-prefill staging path must preserve BF16 bits under graph replay."""
+    from lightllm.models.glm5_next.triton_kernel.nvfp4_prefill import GATHER_ROWS, _gather
+
+    physical, tokens = 127, 113
+    packed = torch.empty((physical, 1, 288), dtype=torch.uint8, device="cuda")
+    packed[..., :256] = torch.arange(256, device="cuda", dtype=torch.uint8)
+    packed[..., 256:] = torch.arange(127, device="cuda", dtype=torch.uint8).view(-1, 1, 1)
+    slots = torch.randperm(physical, device="cuda", dtype=torch.int32)[:tokens]
+    row_table = torch.full((physical,), -1, dtype=torch.int32, device="cuda")
+    current_slots = slots[torch.tensor([3, 57, 112], device="cuda")].long()
+    current = torch.randn(3, 1, 512, dtype=torch.bfloat16, device="cuda")
+    row_table[current_slots] = torch.arange(3, dtype=torch.int32, device="cuda")
+    output = torch.empty((tokens, 1, 512), dtype=torch.bfloat16, device="cuda")
+
+    def run():
+        _gather[(triton.cdiv(tokens, GATHER_ROWS),)](
+            packed,
+            slots,
+            row_table,
+            current,
+            output,
+            tokens,
+            packed.stride(0),
+            slots.stride(0),
+            current.stride(),
+            True,
+            GATHER_ROWS,
+            num_warps=1,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for shift in (0, 7):
+        slots.copy_(slots.roll(shift))
+        graph.replay()
+        expected = dequantize(packed)[slots.long()]
+        selected_current = row_table[slots.long()]
+        current_mask = selected_current >= 0
+        expected[current_mask] = current[selected_current[current_mask].long()]
+        assert torch.equal(output.view(torch.uint16), expected.view(torch.uint16))
+
+
+def test_gather_prefill_kv_implicit_current_slots_handles_scale_range_stride_and_tail():
+    """Exercise the RowTable=None `~current_row` staging contract directly."""
+    from lightllm.models.glm5_next.triton_kernel.nvfp4_prefill import gather_prefill_kv
+
+    physical, tokens = 127, 113  # tail is not divisible by the four-row block.
+    packed = torch.empty((physical, 1, 288), dtype=torch.uint8, device="cuda")
+    packed[..., :256] = torch.arange(256, device="cuda", dtype=torch.uint8)
+    # Every finite positive E4M3 encoding, including zero/subnormals.
+    packed[..., 256:] = torch.arange(127, device="cuda", dtype=torch.uint8).view(-1, 1, 1)
+    backing = torch.randn(4, 2, 512, dtype=torch.bfloat16, device="cuda")
+    current = backing[:, 1:2]  # non-contiguous token stride
+    cached = torch.randperm(physical, device="cuda", dtype=torch.int32)[:tokens]
+    slots = cached.clone()
+    slots[torch.tensor([0, 4, 112], device="cuda")] = torch.tensor([-1, -2, -4], device="cuda", dtype=torch.int32)
+    workspace = torch.empty((tokens, 1, 512), dtype=torch.bfloat16, device="cuda")
+
+    def run():
+        return gather_prefill_kv(packed, slots, current, workspace)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = run()
+    for shift in (0, 9):
+        slots.copy_(slots.roll(shift))
+        graph.replay()
+        expected = dequantize(packed)[slots.clamp_min(0).long()]
+        current_rows = ~slots
+        current_mask = slots < 0
+        expected[current_mask] = current[current_rows[current_mask].long()]
+        assert torch.equal(output.view(torch.uint16), expected.view(torch.uint16))
 
 
 @pytest.mark.parametrize("heads", [8, 16, 64])

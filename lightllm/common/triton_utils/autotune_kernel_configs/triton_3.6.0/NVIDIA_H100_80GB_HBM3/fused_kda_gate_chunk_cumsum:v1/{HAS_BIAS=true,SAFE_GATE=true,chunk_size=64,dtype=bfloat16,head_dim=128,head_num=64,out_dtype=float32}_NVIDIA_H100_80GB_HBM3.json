@@ -1,0 +1,10 @@
+{
+  "1": {"head_block_size": 32, "num_warps": 4},
+  "64": {"head_block_size": 32, "num_warps": 4},
+  "256": {"head_block_size": 32, "num_warps": 4},
+  "512": {"head_block_size": 32, "num_warps": 4},
+  "1024": {"head_block_size": 64, "num_warps": 4},
+  "4096": {"head_block_size": 64, "num_warps": 4},
+  "8192": {"head_block_size": 64, "num_warps": 4},
+  "9216": {"head_block_size": 32, "num_warps": 4}
+}

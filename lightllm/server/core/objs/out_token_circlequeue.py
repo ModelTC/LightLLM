@@ -114,3 +114,15 @@ class CircularQueue(ctypes.Structure):
     def __len__(self):
         # 计算当前元素数量
         return (self.tail - self.head + LIGHTLLM_OUT_TOKEN_QUEUE_SIZE) % LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
+
+    def get_length(self):
+        """Return one bounded snapshot of the currently queued items.
+
+        The producer owns ``tail`` and the HTTP process owns ``head``.  The
+        ring deliberately has no cross-process lock, so callers must still
+        tolerate a producer adding an item after this read.  A snapshot is
+        nevertheless important for consumers: draining only this many items
+        keeps one HTTP-loop turn bounded under a continuously producing
+        Decode stream.
+        """
+        return len(self)

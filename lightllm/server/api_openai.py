@@ -533,7 +533,10 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     parser = FunctionCallParser(tools, tool_parser)
                     text, call_info_list = parser.parse_non_stream(text)
                     tool_calls = []
-                    history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
+                    # Only Kimi-K2 IDs include a history-relative counter.
+                    # GLM and other parsers use UUID-style IDs, so scanning a
+                    # large chat history is pure overhead for them.
+                    history_tool_calls_cnt = _get_history_tool_calls_cnt(request) if tool_parser == "kimi_k2" else 0
                     for call_info in call_info_list:
                         tool_id = _process_tool_call_id(tool_parser, call_info, history_tool_calls_cnt)
                         tool_calls.append(
@@ -595,9 +598,12 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
     _first_choice_nulls = ("logprobs", "finish_reason")
     _final_choice_nulls = ("logprobs", "token_ids", "stop_reason")
     _first_resp_nulls = ("prompt_token_ids",)
+    stream_tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
+    stream_history_tool_calls_cnt = None
 
     # Streaming case
     async def stream_results() -> AsyncGenerator[bytes, None]:
+        nonlocal stream_history_tool_calls_cnt
         has_emitted_tool_calls: Dict[int, bool] = collections.defaultdict(bool)
         has_emitted_first_chunk: Dict[int, bool] = collections.defaultdict(bool)
         stream_tool_call_ids: Dict[Tuple[int, int], str] = {}
@@ -686,7 +692,9 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     yield f"data: {_serialize_sse_chunk(chunk, _choice_nulls, logprobs=choice_logprobs)}\n\n"
 
                 # 2) if we found calls, we output them as separate chunk(s)
-                history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
+                if calls and stream_tool_parser == "kimi_k2" and stream_history_tool_calls_cnt is None:
+                    stream_history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
+                history_tool_calls_cnt = stream_history_tool_calls_cnt or 0
                 fc_parser = parser_dict[choice_index]
                 for call_item in calls:
                     has_emitted_tool_calls[sub_req_id] = True
@@ -709,7 +717,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                             remaining_call = expected_call.replace(actual_call, "", 1)
                             call_item.parameters = remaining_call
 
-                    tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
+                    tool_parser = stream_tool_parser
                     stream_index = getattr(call_item, "tool_index", None)
                     id_key = (choice_index, stream_index)
                     if call_item.name:

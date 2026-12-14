@@ -28,6 +28,13 @@ from lightllm.utils.shm_port_args import get_shm_port_args
 logger = init_logger(__name__)
 
 
+# A single Decode connection carries tokens for many requests.  Keeping each
+# TOKEN_PACKS payload bounded prevents one temporary socket backpressure event
+# from turning the next drain of its unbounded forwarding queue into one large
+# synchronous pickle/send operation.
+PD_TOKEN_PACK_MAX_ITEMS = 256
+
+
 async def timer_log(manager: HttpServerManager):
     while True:
         await asyncio.sleep(30)
@@ -368,7 +375,20 @@ async def _up_tokens_to_pd_master(
 
         if handle_list:
             load_info: dict = _get_load_info(dp_index)
-            await _send_token_packs(websocket=websocket, handle_list=handle_list, load_info=load_info)
+            if len(handle_list) <= PD_TOKEN_PACK_MAX_ITEMS:
+                await _send_token_packs(websocket=websocket, handle_list=handle_list, load_info=load_info)
+                continue
+
+            # Slice before pickle.  The existing byte-size split remains in
+            # _send_token_packs for an individual item or a 256-item slice
+            # that exceeds the wire limit.
+            for begin in range(0, len(handle_list), PD_TOKEN_PACK_MAX_ITEMS):
+                token_pack = handle_list[begin : begin + PD_TOKEN_PACK_MAX_ITEMS]
+                await _send_token_packs(websocket=websocket, handle_list=token_pack, load_info=load_info)
+                if begin + PD_TOKEN_PACK_MAX_ITEMS < len(handle_list):
+                    # This path only runs after a backlog.  Give receives,
+                    # heartbeats, and other producers a scheduling point.
+                    await asyncio.sleep(0)
 
 
 async def _send_token_packs(websocket: ClientConnection, handle_list: list, load_info: dict) -> None:

@@ -763,6 +763,12 @@ class ModeBackend:
         prefill_tokens = 0
 
         can_alloc_token_num = g_infer_context.get_can_alloc_token_num()
+        is_pd_chunked_prefill = (
+            self.args.run_mode == "prefill"
+            and not self.disable_chunked_prefill
+            and not self.support_overlap
+            and self.pd_prefill_chunked_handle_func is not None
+        )
 
         for req_obj in ready_reqs:
             if req_obj.filter_mark:
@@ -825,12 +831,18 @@ class ModeBackend:
                 if self.args.run_mode == "prefill" and req_obj.cur_kv_len == req_obj.shm_req.input_len:
                     continue
 
+                # 上一轮接受的临时 chunk 端点只在该轮 PD prefill forward 中有效。
+                if is_pd_chunked_prefill:
+                    req_obj.clear_scheduled_chunked_prefill_end()
                 # 计算预算按本轮实际处理的 token 数累计，KV 预算按需要额外分配的页容量扣减。
                 token_num, alloc_token_num = req_obj.prefill_need_token_num(
                     is_chuncked_prefill=not self.disable_chunked_prefill
                 )
                 if prefill_tokens + token_num > self.batch_max_tokens:
-                    continue
+                    remaining_batch_tokens = self.batch_max_tokens - prefill_tokens
+                    if not is_pd_chunked_prefill or not req_obj.try_schedule_chunked_prefill_end(remaining_batch_tokens):
+                        continue
+                    token_num, alloc_token_num = req_obj.prefill_need_token_num(is_chuncked_prefill=True)
                 if alloc_token_num <= can_alloc_token_num:
                     req_obj.alloc_kv_mem(alloc_token_num)
                     prefill_tokens += token_num
@@ -838,9 +850,12 @@ class ModeBackend:
                     can_alloc_token_num -= alloc_token_num
                     # 已经选进本轮 prefill，后面一定会执行。最后一段在这里上报。
                     self._report_prefill_first_last_chunk(req_obj=req_obj)
-                elif wait_pause_count < pause_max_req_num:
-                    req_obj.wait_pause = True
-                    wait_pause_count += 1
+                else:
+                    if is_pd_chunked_prefill:
+                        req_obj.clear_scheduled_chunked_prefill_end()
+                    if wait_pause_count < pause_max_req_num:
+                        req_obj.wait_pause = True
+                        wait_pause_count += 1
 
         # 所有接纳请求的必需容量均已计入预算，额外预留不能挤占后续 decode 或 prefill。
         # page_size 较小时，decode 频繁分配会增加 CPU overhead；因此在剩余预算允许时，
@@ -949,6 +964,8 @@ class ModeBackend:
             else:
                 new_kv_len = req_obj.get_cur_total_len()
             req_obj.cur_kv_len = new_kv_len
+            if hasattr(req_obj, "_scheduled_chunked_end"):
+                req_obj.clear_scheduled_chunked_prefill_end()
             if is_master_in_dp:
                 req_obj.shm_req.shm_cur_kv_len = req_obj.cur_kv_len
 

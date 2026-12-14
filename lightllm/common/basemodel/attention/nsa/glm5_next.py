@@ -168,11 +168,38 @@ class Glm5NextSparseDecodeState(BaseDecodeAttState):
     q_req_idx: torch.Tensor = None
     nsa_cache_seqlens: torch.Tensor = None
     nsa_cu_seqlens_k_new: torch.Tensor = None
+    # The 11 sparse GLM layers share these per-forward Decode quantities.
+    # They are tensors, so BaseDecodeAttState copies fresh values into a
+    # captured CUDA graph before replay.
+    indexer_q_pool_seq_len: torch.Tensor = None
+    indexer_mqa_logits_metadata: torch.Tensor = None
 
     def _init_sparse_lengths(self):
         self.q_kv_seq_len = self.infer_state.b_seq_len
         self.q_req_idx = self.infer_state.b_req_idx
         self.nsa_cache_seqlens = _selected_lengths(self.q_kv_seq_len, self.backend.model.config)
+        # CPU-only state tests do not load DeepGEMM. Short-circuit before
+        # accessing graph/max-KV fields, which lightweight CPU mocks omit.
+        if not self.q_kv_seq_len.is_cuda:
+            return
+
+        # FP4 and the base state share this entry point; FP4 bypasses this
+        # class's init_state() and calls the helper directly.
+        from lightllm.common.basemodel.infer_struct import GraphMode
+
+        max_kv_seq_len = getattr(self.infer_state, "max_kv_seq_len", None)
+        if max_kv_seq_len is None:
+            return
+        needs_sparse_indexer = max_kv_seq_len > self.backend.model.config["index_topk"]
+        if not needs_sparse_indexer and getattr(self.infer_state, "graph_mode", GraphMode.EAGER) is GraphMode.EAGER:
+            return
+
+        import deep_gemm
+
+        self.indexer_q_pool_seq_len = (self.q_kv_seq_len // 4).view(-1, 1)
+        self.indexer_mqa_logits_metadata = deep_gemm.get_paged_mqa_logits_metadata(
+            self.indexer_q_pool_seq_len, 64, deep_gemm.get_num_sms()
+        )
 
     def init_state(self):
         self._init_sparse_lengths()

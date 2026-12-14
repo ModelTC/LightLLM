@@ -91,7 +91,9 @@ def test_compact_decode_graph_handles_empty_experts_and_partial_tiles():
         torch.testing.assert_close(out[valid], expected[valid], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("experts,hidden,intermediate", [(24, 1024, 512), (64, 2048, 1408), (144, 6144, 3072)])
+@pytest.mark.parametrize(
+    "experts,hidden,intermediate", [(18, 4096, 2048), (24, 1024, 512), (64, 2048, 1408), (144, 6144, 3072)]
+)
 def test_compact_capacity_bound_is_rank_independent(monkeypatch, experts, hidden, intermediate):
     monkeypatch.setattr(decode_fp8, "is_hopper", lambda: True)
     monkeypatch.setattr(decode_fp8, "enable_env_vars", lambda name: name == "LIGHTLLM_ENABLE_COMPACT_EP_DECODE")
@@ -105,5 +107,6 @@ def test_compact_capacity_bound_is_rank_independent(monkeypatch, experts, hidden
     for rows in [x, x[:0]]:
         assert decode_fp8.use_compact_decode(rows, w1, s1, w2, s2, capacity)
         assert not decode_fp8.use_compact_decode(rows, w1, s1, w2, s2, capacity + 1)
+        assert not decode_fp8.use_compact_decode(rows, w1, s1, w2, s2, 26624)
         assert not decode_fp8.use_compact_decode(rows, w1, s1, w2, s2[:, :, :-1], capacity)
         assert not decode_fp8.use_compact_decode(rows, w1, None, w2, s2, capacity)

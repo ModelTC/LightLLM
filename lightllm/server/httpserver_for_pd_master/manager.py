@@ -36,11 +36,20 @@ from lightllm.utils.envs_utils import (
 )
 from lightllm.utils.shm_port_args import get_shm_port_args
 from lightllm.utils.websocket_utils import websocket_message_exceeds_limit
+from lightllm.utils.config_utils import get_model_type_v1
 from .pd_normal_master import HttpPdNormalManagerHelper
 from .pd_pf_master import HttpPdPrefillFirstManagerHelper
 from .pd_selector import PDSelectionExtraInfo, create_selector
 
 logger = init_logger(__name__)
+
+
+# TOKEN_PACKS from older Decode nodes are allowed to contain arbitrarily many
+# entries.  Bound the time spent transferring their entries into per-request
+# queues so the sole Master event loop can continue receiving all PD sockets.
+PD_MASTER_TOKEN_PACK_YIELD_ITEMS = 256
+PD_MASTER_DISCONNECT_CHECK_INTERVAL_S = 0.05
+PD_MASTER_TOKEN_COOPERATIVE_YIELD_ITEMS = 16
 
 
 class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirstManagerHelper, object):
@@ -199,9 +208,45 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         assert isinstance(prompt, str), "prompt must be str"
         start_time = time.time()
         await multimodal_params.verify_and_preload(request)
-        # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
-        # sampling_params 的参数进行修正。
-        input_token_num = await asyncio.to_thread(self.tokens, prompt, multimodal_params, sampling_params)
+        # Cache-aware selection and continuation still require the original
+        # string.  For the first, plain-text GLM5Next segment only, reuse the
+        # exact IDs already needed for admission when sending to Prefill.
+        initial_prefill_prompt = None
+        can_reuse_initial_ids = (
+            not self.args.pd_prefill_first
+            and get_model_type_v1() == "glm5_next"
+            and not multimodal_params.images
+            and not multimodal_params.audios
+        )
+        if can_reuse_initial_ids:
+            max_prompt_chars = self.max_req_total_len * 8
+            if len(prompt) > max_prompt_chars:
+                raise InvalidRequestError(
+                    f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
+                    "the request is rejected before tokenization."
+                )
+            prompt_ids = await asyncio.to_thread(
+                self.tokenizer.encode, prompt, add_special_tokens=sampling_params.add_special_tokens
+            )
+            input_token_num = len(prompt_ids)
+            # A textual image placeholder is invalid without a corresponding
+            # image, and the Prefill tokenizer is responsible for preserving
+            # that legacy validation.  Do not turn such a raw-text failure
+            # into a successful pre-tokenized request.
+            image_marker_ids = {
+                marker
+                for marker in (
+                    getattr(self.tokenizer, "image_start_id", None),
+                    getattr(self.tokenizer, "image_end_id", None),
+                )
+                if marker is not None
+            }
+            if not image_marker_ids.intersection(prompt_ids):
+                initial_prefill_prompt = prompt_ids
+        else:
+            # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
+            # sampling_params 的参数进行修正。
+            input_token_num = await asyncio.to_thread(self.tokens, prompt, multimodal_params, sampling_params)
         # Length validation only checks emptiness and len(); no token list is needed.
         fake_prompt_ids = range(input_token_num)
         from lightllm.server.httpserver.manager import HttpServerManager
@@ -226,17 +271,22 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             choice_sampling_params = SamplingParams.from_buffer_copy(origin_sampling_params)
             choice_sampling_params.n = 1
             choice_sampling_params.best_of = 1
-            generators.append(
-                self._generate_one(
-                    prompt,
-                    choice_sampling_params,
-                    multimodal_params,
-                    request,
-                    start_time,
-                    origin_group_request_id + choice_index,
-                    input_token_num,
-                )
+            generate_args = (
+                prompt,
+                choice_sampling_params,
+                multimodal_params,
+                request,
+                start_time,
+                origin_group_request_id + choice_index,
+                input_token_num,
             )
+            if initial_prefill_prompt is None:
+                generators.append(self._generate_one(*generate_args))
+            else:
+                generators.append(self._generate_one(*generate_args, initial_prefill_prompt))
+        # Each generator owns its first-segment reference. Do not retain a
+        # second master-level reference for the request lifetime.
+        initial_prefill_prompt = None
 
         request_finished_successfully = True
         async with aclosing(self._merge_choice_generators(generators)) as generator:
@@ -258,6 +308,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         start_time: float,
         origin_request_id: int,
         input_token_num: int,
+        initial_prefill_prompt: Optional[List[int]] = None,
     ):
         """处理节点繁忙错误；配置正数探测周期时重新选择 P/D 节点并重试。"""
         retry_start_time = time.monotonic()
@@ -265,7 +316,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
         while True:
             try:
-                generator = self._generate_one_attempt(
+                attempt_args = (
                     prompt,
                     origin_sampling_params,
                     multimodal_params,
@@ -274,10 +325,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     origin_request_id,
                     input_token_num,
                 )
+                if initial_prefill_prompt is None:
+                    generator = self._generate_one_attempt(*attempt_args)
+                else:
+                    generator = self._generate_one_attempt(*attempt_args, initial_prefill_prompt)
                 async with aclosing(generator):
                     async for result in generator:
                         has_yielded_result = True
                         yield result
+                initial_prefill_prompt = None
                 return
             except ServerBusyError:
                 # 关闭节点自限流时，不启用与该策略配套的 busy 重试，直接透传异常。
@@ -312,6 +368,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         start_time: float,
         origin_request_id: int,
         input_token_num: int,
+        initial_prefill_prompt: Optional[List[int]] = None,
     ):
         """执行一次完整的单 choice 生成尝试。
 
@@ -415,7 +472,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     sampling_params.constraint_out_params.pd_previous_output_len = max(
                         0, block_token_num - input_token_num
                     )
-                results_generator = self._wait_to_token_package(
+                wait_args = (
                     p_node,
                     d_node,
                     start_time,
@@ -425,6 +482,12 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     request,
                     origin_request_id,
                 )
+                if segment_index == 0 and initial_prefill_prompt is not None:
+                    results_generator = self._wait_to_token_package(*wait_args, initial_prefill_prompt)
+                else:
+                    # Preserve the original call shape for retry/continuation
+                    # and existing integrations that replace this method.
+                    results_generator = self._wait_to_token_package(*wait_args)
                 raw_finish_status = FinishStatus()
                 async for sub_req_id, request_output, metadata, raw_finish_status in results_generator:
                     # 应用侧匹配到 stop 后，stop_request 会移除该子请求 ID。
@@ -470,6 +533,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     metadata["prompt_cache_len"] = origin_prompt_cache_len or 0
                     yield origin_request_id, request_output, metadata, raw_finish_status
 
+                # The pretokenized list is only valid for this initial segment.
+                initial_prefill_prompt = None
                 await self.remove_req(group_request_id=block_group_request_id)
                 segment_index += 1
                 # 只有 PD Decode 容量不足产生的内部分段需要续跑；其他状态都结束整个请求。
@@ -499,6 +564,17 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
     async def _merge_choice_generators(self, generators):
         """Merge independent n=1 PD generators into one multi-choice stream."""
+        # The overwhelmingly common OpenAI case is n=1.  It does not need a
+        # forwarding task plus an asyncio.Queue per output token: consuming
+        # the sole generator directly retains cancellation/exception behavior
+        # while avoiding that extra event-loop hop.  Multi-choice still uses
+        # the queue to preserve concurrent interleaving.
+        if len(generators) == 1:
+            async with aclosing(generators[0]) as generator:
+                async for result in generator:
+                    yield result
+            return
+
         result_queue = asyncio.Queue()
         generator_done = object()
 
@@ -594,6 +670,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         multimodal_params: MultimodalParams,
         request: Request,
         origin_request_id: int,
+        initial_prefill_prompt: Optional[List[int]] = None,
     ):
         if sampling_params.disable_prompt_cache:
             assert False, "pd mode dont support set disable_prompt_cache to True"
@@ -604,10 +681,19 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         group_request_id = sampling_params.group_request_id
         unfinished_count = sampling_params.best_of
         is_first_token = True
+        # fetch_pd_stream/fetch_prefill_first_stream retain their per-batch and
+        # control-phase liveness checks.  Repeating Starlette's receive probe
+        # for every item here is expensive when Decode reports a backlog, so
+        # bound this additional, shared-stream check without weakening first
+        # token or terminal cancellation latency.
+        loop = asyncio.get_running_loop()
+        disconnect_check_deadline = 0.0
+        tokens_since_cooperative_yield = 0
         sub_req_id_to_mtp_accepted_token_num: Dict[int, int] = {}
         sub_req_id_to_mtp_verify_step_num: Dict[int, int] = {}
 
         try:
+            prefill_prompt = initial_prefill_prompt
             if self.args.pd_prefill_first:
                 token_stream = self.fetch_prefill_first_stream(
                     p_node=p_node,
@@ -618,20 +704,29 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     origin_request_id=origin_request_id,
                 )
             else:
-                token_stream = self.fetch_pd_stream(
+                fetch_args = dict(
                     p_node=p_node,
                     d_node=d_node,
-                    prompt=prompt,
+                    prompt=prefill_prompt if prefill_prompt is not None else prompt,
                     sampling_params=sampling_params,
                     multimodal_params=multimodal_params,
                     request=request,
                     origin_request_id=origin_request_id,
                 )
+                if prefill_prompt is not None:
+                    fetch_args["pretokenized_fallback_prompt"] = prompt
+                token_stream = self.fetch_pd_stream(**fetch_args)
             async for sub_req_id, out_str, metadata, finish_status in token_stream:
-                if await request.is_disconnected():
+                loop_time = loop.time()
+                should_check_disconnect = (
+                    is_first_token or finish_status.is_finished() or loop_time >= disconnect_check_deadline
+                )
+                if should_check_disconnect and await request.is_disconnected():
                     raise ClientDisconnected(
                         group_request_id=group_request_id, reason="_wait_to_token_package check network disconnected"
                     )
+                if should_check_disconnect:
+                    disconnect_check_deadline = loop_time + PD_MASTER_DISCONNECT_CHECK_INTERVAL_S
 
                 prompt_tokens = metadata["prompt_tokens"]
                 out_token_counter += 1
@@ -645,6 +740,10 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
                 self.latest_success_infer_time = time.time()
                 yield sub_req_id, out_str, metadata, finish_status
+                tokens_since_cooperative_yield += 1
+                if tokens_since_cooperative_yield >= PD_MASTER_TOKEN_COOPERATIVE_YIELD_ITEMS:
+                    tokens_since_cooperative_yield = 0
+                    await asyncio.sleep(0)
                 if finish_status.is_finished():
                     unfinished_count -= 1
                 if unfinished_count == 0:
@@ -733,6 +832,43 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def put_to_handle_queue(self, obj):
         await self.infos_queues.put(obj)
 
+    async def _handle_token_packs(self, token_list, node_load_info, token_items_since_yield: int) -> int:
+        """Move a Decode packet into request queues without monopolizing the loop.
+
+        ``token_items_since_yield`` is carried across packets from one queue
+        drain.  This keeps legacy large packets and many small packets equally
+        fair, while ordinary packets below the budget have no extra yield.
+        """
+        self.pd_manager.update_node_load_info(node_load_info)
+
+        start = 0
+        while start < len(token_list):
+            # Do not add a scheduling hop to a packet that merely reaches the
+            # budget.  Yield immediately before the next token work instead;
+            # this makes the ordinary <=256-entry path identical to today.
+            if token_items_since_yield == PD_MASTER_TOKEN_PACK_YIELD_ITEMS:
+                await asyncio.sleep(0)
+                token_items_since_yield = 0
+            remaining_until_yield = PD_MASTER_TOKEN_PACK_YIELD_ITEMS - token_items_since_yield
+            end = min(start + remaining_until_yield, len(token_list))
+            # The ordinary packet path keeps the original list.  A legacy
+            # oversized packet copies at most one bounded batch of references.
+            batch = token_list if start == 0 and end == len(token_list) else token_list[start:end]
+            for sub_req_id, text, metadata, finish_status in batch:
+                finish_status: FinishStatus = finish_status
+                group_req_id = convert_sub_id_to_group_id(sub_req_id)
+                req_status: Optional[ReqStatus] = self.req_id_to_out_inf.get(group_req_id)
+                if req_status is None:
+                    continue
+                async with req_status.lock:
+                    req_status.out_token_info_list.append((sub_req_id, text, metadata, finish_status))
+                    req_status.event.set()
+
+            token_items_since_yield += end - start
+            start = end
+
+        return token_items_since_yield
+
     async def handle_loop(self):
         self.infos_queues = AsyncQueue()
         asyncio.create_task(self.timer_log())
@@ -746,23 +882,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
         while True:
             objs = await self.infos_queues.wait_to_get_all_data()
+            token_items_since_yield = 0
 
             try:
                 for obj in objs:
                     if obj[0] == ObjType.TOKEN_PACKS:
                         token_list, node_load_info = obj[1], obj[2]
-                        self.pd_manager.update_node_load_info(node_load_info)
-
-                        for sub_req_id, text, metadata, finish_status in token_list:
-                            finish_status: FinishStatus = finish_status
-                            group_req_id = convert_sub_id_to_group_id(sub_req_id)
-                            try:
-                                req_status: ReqStatus = self.req_id_to_out_inf[group_req_id]
-                                async with req_status.lock:
-                                    req_status.out_token_info_list.append((sub_req_id, text, metadata, finish_status))
-                                    req_status.event.set()
-                            except:
-                                pass
+                        token_items_since_yield = await self._handle_token_packs(
+                            token_list, node_load_info, token_items_since_yield
+                        )
                     elif obj[0] == ObjType.PD_PF_PREFILL_PROMPT_IDS:
                         self.record_pf_prefill_prompt_ids(reported=obj[1])
                     elif obj[0] == ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS:

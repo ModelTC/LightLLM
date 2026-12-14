@@ -1,0 +1,10 @@
+{
+  "1": {"head_block_size": 64, "num_warps": 4, "num_stages": 2},
+  "64": {"head_block_size": 64, "num_warps": 4, "num_stages": 2},
+  "256": {"head_block_size": 64, "num_warps": 4, "num_stages": 2},
+  "512": {"head_block_size": 64, "num_warps": 4, "num_stages": 2},
+  "1024": {"head_block_size": 64, "num_warps": 1, "num_stages": 2},
+  "4096": {"head_block_size": 64, "num_warps": 1, "num_stages": 2},
+  "8192": {"head_block_size": 64, "num_warps": 1, "num_stages": 2},
+  "9216": {"head_block_size": 64, "num_warps": 4, "num_stages": 2}
+}
