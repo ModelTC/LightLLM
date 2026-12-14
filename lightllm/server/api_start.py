@@ -78,6 +78,9 @@ def _launch_subprocesses(args: StartArgs):
     if args.run_mode not in ["normal", "prefill", "decode", "visual_only"]:
         return
 
+    from .api_server import configure_detokenization_workers
+
+    configure_detokenization_workers(args)
     _auto_set_prefill_queue_strategy(args)
     auto_set_page_size(args)
 
@@ -490,12 +493,10 @@ def _launch_subprocesses(args: StartArgs):
             start_args=[(args,)],
         )
 
-    router_process, _ = process_manager.start_submodule_processes(
-        start_funcs=[start_router_process, start_detokenization_process],
-        start_args=[
-            (args,),
-            (args,),
-        ],
+    detoken_workers = int(args.detokenization_workers)
+    router_process, *_ = process_manager.start_submodule_processes(
+        start_funcs=[start_router_process] + [start_detokenization_process] * detoken_workers,
+        start_args=[(args,)] + [(args, worker_id) for worker_id in range(detoken_workers)],
     )
     process_manager.register_process_tree(router_process)
 

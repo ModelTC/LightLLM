@@ -97,7 +97,11 @@ def _http_manager():
     manager = HttpServerManager.__new__(HttpServerManager)
     manager.tokenizer = _ReasoningTokenizer()
     manager.args = SimpleNamespace(
-        use_reward_model=False, enable_rl=False, enable_return_routed_experts=False, reasoning_parser=None
+        use_reward_model=False,
+        enable_rl=False,
+        enable_return_routed_experts=False,
+        reasoning_parser=None,
+        detokenization_workers=1,
     )
     manager.pd_mode = SimpleNamespace(is_normal=lambda: True)
     manager.is_multinode_tp_slave = False

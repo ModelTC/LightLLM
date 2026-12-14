@@ -112,7 +112,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         # recv from detokenization
         self.zmq_recv_socket = context.socket(zmq.SUB)
-        self.zmq_recv_socket.connect(f"{args.zmq_mode}127.0.0.1:{ports.http_server_port}")
+        for port in ports.http_server_ports:
+            self.zmq_recv_socket.connect(f"{args.zmq_mode}127.0.0.1:{port}")
         self.zmq_recv_socket.setsockopt(zmq.SUBSCRIBE, b"")
 
         self.tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
@@ -1090,7 +1091,13 @@ class HttpServerManager(HttpRlManagerHelper, object):
         while True:
             try:
                 await asyncio.wait_for(self.zmq_recv_socket.recv_pyobj(), timeout=0.05)
-            except asyncio.TimeoutError:
+                # 多 detoken 进程下合并同一时间片投递的唤醒信号，限制单轮最多排空次数防止饥饿
+                if self.args.detokenization_workers > 1:
+                    for _ in range(self.args.detokenization_workers * 5):
+                        if not (self.zmq_recv_socket.getsockopt(zmq.EVENTS) & zmq.POLLIN):
+                            break
+                        await self.zmq_recv_socket.recv_pyobj(zmq.NOBLOCK)
+            except (asyncio.TimeoutError, zmq.ZMQError):
                 pass
 
             try:

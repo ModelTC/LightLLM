@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LightLLM 多进程反分词实现</title>
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --surface-alt: #f0f4ff;
+      --text: #182230;
+      --text-muted: #526075;
+      --border: #dce4f0;
+      --primary: #2563eb;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+      --radius: 14px;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.7;
+    }
+
+    .layout {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 32px 24px 80px;
+    }
+
+    /* Hero */
+    .hero {
+      background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 55%, #0f766e 100%);
+      color: #ffffff;
+      border-radius: 20px;
+      padding: 36px 40px;
+      box-shadow: var(--shadow);
+      margin-bottom: 28px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero::after {
+      content: "";
+      position: absolute;
+      right: -80px;
+      top: -80px;
+      width: 280px;
+      height: 280px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0) 70%);
+      pointer-events: none;
+    }
+
+    .hero-badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.16);
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      margin-bottom: 12px;
+    }
+
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: 30px;
+      line-height: 1.25;
+      font-weight: 700;
+    }
+
+    .hero p {
+      margin: 0;
+      color: rgba(255, 255, 255, 0.88);
+      max-width: 860px;
+      font-size: 15px;
+    }
+
+    /* TOC */
+    .toc {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 24px;
+      margin-bottom: 28px;
+      box-shadow: var(--shadow);
+    }
+
+    .toc-title {
+      font-size: 14px;
+      font-weight: 700;
+      margin: 0 0 10px;
+      color: var(--text-muted);
+    }
+
+    .toc-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .toc-links a {
+      text-decoration: none;
+      color: var(--primary);
+      background: var(--surface-alt);
+      border: 1px solid #d7e3ff;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      transition: all 0.15s ease;
+    }
+
+    .toc-links a:hover {
+      background: var(--primary);
+      color: #ffffff;
+      border-color: var(--primary);
+    }
+
+    /* Sections */
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px 30px;
+      margin-bottom: 24px;
+      box-shadow: var(--shadow);
+    }
+
+    h2 {
+      margin: 0 0 16px;
+      font-size: 21px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      border-bottom: 2px solid var(--surface-alt);
+      padding-bottom: 10px;
+    }
+
+    .sec-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    h3 {
+      margin: 22px 0 10px;
+      font-size: 16px;
+      color: #0f172a;
+    }
+
+    p {
+      margin: 0 0 12px;
+      font-size: 14.5px;
+    }
+
+    ul, ol {
+      margin: 8px 0 14px;
+      padding-left: 22px;
+      font-size: 14.5px;
+    }
+
+    li {
+      margin-bottom: 6px;
+    }
+
+    code {
+      font-family: "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+      font-size: 12.8px;
+      background: #eef2ff;
+      color: #1e40af;
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+
+    pre {
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 16px 18px;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-size: 12.8px;
+      line-height: 1.55;
+      margin: 12px 0 16px;
+      font-family: "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+    }
+
+    pre .kw { color: #93c5fd; }
+    pre .str { color: #fde68a; }
+
+    /* Callouts */
+    .callout {
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin: 14px 0;
+      font-size: 14px;
+      border-left: 4px solid;
+    }
+
+    .callout-info {
+      background: #eff6ff;
+      border-color: var(--primary);
+    }
+
+    .callout strong {
+      display: block;
+      margin-bottom: 4px;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0 18px;
+      font-size: 13.8px;
+    }
+
+    th, td {
+      border: 1px solid var(--border);
+      padding: 10px 12px;
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      background: #f8fafc;
+      font-weight: 700;
+      color: #0f172a;
+    }
+
+    tr:nth-child(even) td {
+      background: #fcfdff;
+    }
+
+    /* Diagrams */
+    .diagram-box {
+      background: #fbfcff;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin: 16px 0;
+      overflow-x: auto;
+    }
+
+    .diagram-caption {
+      text-align: center;
+      font-size: 13px;
+      color: var(--text-muted);
+      margin-top: 8px;
+      font-weight: 500;
+    }
+
+    svg {
+      min-width: 740px;
+      display: block;
+      margin: 0 auto;
+      max-width: 100%;
+      height: auto;
+    }
+
+    p, li, td, th {
+      overflow-wrap: anywhere;
+    }
+
+    @media (max-width: 640px) {
+      .layout { padding: 14px 10px; }
+      .hero, section, .toc { padding: 18px 16px; }
+      .hero h1 { font-size: 24px; }
+      h2 { font-size: 19px; }
+      .diagram-box { padding: 8px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="layout">
+    <header class="hero">
+      <div class="hero-badge">LightLLM · Detokenization</div>
+      <h1>多进程反分词</h1>
+      <p>Router 按请求组分发任务。每组由一个 Detoken 进程持续解码，文本写入共享内存。
+        HTTP 进程收到通知后，读取自己负责的请求。</p>
+    </header>
+
+    <nav class="toc" aria-label="目录">
+      <div class="toc-title">目录</div>
+      <div class="toc-links">
+        <a href="#sec1">1. 进程配置与启动</a>
+        <a href="#sec2">2. 端口分配与请求分发</a>
+        <a href="#sec3">3. 增量反分词</a>
+        <a href="#sec4">4. HTTP 唤醒与请求回收</a>
+      </div>
+    </nav>
+
+    <section id="sec1">
+      <h2><span class="sec-num">1</span>进程配置与启动</h2>
+      <p><code>--detokenization_workers</code> 指定本节点的反分词进程数，独立于
+        <code>--httpserver_workers</code>。命令行和 <code>StartArgs</code> 的初始值均为
+        <code>None</code>，启动时按运行模式确定进程数。</p>
+      <table>
+        <thead>
+          <tr><th scope="col">运行模式</th><th scope="col">默认进程数</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>normal</code>、<code>prefill</code></td><td>1</td></tr>
+          <tr><td><code>decode</code></td><td>2</td></tr>
+          <tr><td><code>pd_master</code>、<code>config_server</code>、<code>visual_only</code></td><td>不启动反分词进程</td></tr>
+        </tbody>
+      </table>
+      <p><code>launch_server()</code> 和 <code>_launch_subprocesses()</code> 都调用
+        <code>api_server.py</code> 中的 <code>configure_detokenization_workers(args)</code>。
+        在启用反分词的模式下，显式指定的正整数优先，传入小于 1 的值会抛出 <code>ValueError</code>。
+        多机 TP 从节点也遵循相同规则。</p>
+
+      <h3>进程编号与管理</h3>
+      <p><code>api_start.py</code> 同时启动 Router 和 N 个 Detoken 进程，N 为配置的反分词进程数。每个 Detoken 进程接收一个从
+        <code>0</code> 到 <code>N - 1</code> 的 <code>worker_id</code>，用于选择端口和标识进程。</p>
+      <pre>detoken_workers = int(args.detokenization_workers)
+router_process, *_ = process_manager.start_submodule_processes(
+    start_funcs=[start_router_process] + [start_detokenization_process] * detoken_workers,
+    start_args=[(args,)] + [(args, worker_id) <span class="kw">for</span> worker_id <span class="kw">in</span> range(detoken_workers)],
+)
+process_manager.register_process_tree(router_process)</pre>
+      <p><code>SubmoduleManager</code> 将 <code>pipe_writer</code> 追加到启动参数末尾。
+        所有子进程返回 <code>init ok</code> 后，启动器再启动 HTTP 服务。每个 Detoken 进程都纳入进程监督，
+        进程名为 <code>lightllm::{service_name}::detokenization_server_{worker_id}</code>。</p>
+    </section>
+
+    <section id="sec2">
+      <h2><span class="sec-num">2</span>端口分配与请求分发</h2>
+      <p><code>ShmPortArgs</code> 在共享端口表中维护两个长度为 N 的列表。编号为
+        <code>i</code> 的 Detoken 进程将 <code>PULL</code> 绑定到 <code>detokenization_ports[i]</code>，
+        将 <code>PUB</code> 绑定到 <code>http_server_ports[i]</code>。单进程时两个列表各有一个元素。
+        通信支持本机 IPC 和 TCP。</p>
+
+      <figure class="diagram-box">
+        <svg viewBox="0 0 960 306" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="topology-title topology-desc">
+          <title id="topology-title">两个 Detoken 进程和两个 HTTP 进程的通信关系</title>
+          <desc id="topology-desc">Router 轮询发送请求组，每组只交给一个 Detoken 进程。两个 HTTP 进程都订阅两个 Detoken 进程的唤醒通知。反分词文本通过共享内存传递。</desc>
+          <defs>
+            <marker id="push" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+              <path d="M0 1 L10 5 L0 9 Z" fill="#7c3aed"/>
+            </marker>
+            <marker id="pub" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+              <path d="M0 1 L10 5 L0 9 Z" fill="#0f766e"/>
+            </marker>
+          </defs>
+          <g text-anchor="middle" font-size="14" font-weight="600">
+            <text x="264" y="25" fill="#5b21b6">请求组 · 轮询分发</text>
+            <text x="655" y="25" fill="#0f766e">唤醒通知 · 广播</text>
+          </g>
+          <g fill="none" stroke-width="2">
+            <g stroke="#7c3aed" marker-end="url(#push)">
+              <path d="M190 117 L338 78"/>
+              <path d="M190 147 L338 186"/>
+            </g>
+            <g stroke="#0f766e" stroke-dasharray="6 4" marker-end="url(#pub)">
+              <path d="M560 68 H748"/>
+              <path d="M560 196 H748"/>
+              <path d="M560 88 L748 176"/>
+              <path d="M560 176 L748 88"/>
+            </g>
+          </g>
+          <g stroke-width="1.5">
+            <rect x="10" y="94" width="180" height="76" rx="10" fill="#ede9fe" stroke="#7c3aed"/>
+            <rect x="340" y="40" width="220" height="76" rx="10" fill="#ccfbf1" stroke="#0f766e"/>
+            <rect x="340" y="148" width="220" height="76" rx="10" fill="#ccfbf1" stroke="#0f766e"/>
+            <rect x="750" y="40" width="200" height="76" rx="10" fill="#dbeafe" stroke="#2563eb"/>
+            <rect x="750" y="148" width="200" height="76" rx="10" fill="#dbeafe" stroke="#2563eb"/>
+          </g>
+          <g font-size="16" font-weight="700" text-anchor="middle">
+            <text x="100" y="126" fill="#4c1d95">Router</text>
+            <text x="450" y="72" fill="#115e59">Detoken #0</text>
+            <text x="450" y="180" fill="#115e59">Detoken #1</text>
+            <text x="850" y="72" fill="#1e3a8a">HTTP #0</text>
+            <text x="850" y="180" fill="#1e3a8a">HTTP #1</text>
+          </g>
+          <g font-size="13" text-anchor="middle">
+            <text x="100" y="150" fill="#5b21b6">PUSH · connect</text>
+            <text x="450" y="96" fill="#0f766e">PULL / PUB · bind</text>
+            <text x="450" y="204" fill="#0f766e">PULL / PUB · bind</text>
+            <text x="850" y="96" fill="#1d4ed8">SUB · connect</text>
+            <text x="850" y="204" fill="#1d4ed8">SUB · connect</text>
+          </g>
+          <rect x="10" y="248" width="940" height="48" rx="10" fill="#fef3c7" stroke="#d97706"/>
+          <text x="480" y="278" text-anchor="middle" font-size="15" fill="#92400e">文本传递　　Detoken 写入　→　共享内存中的 out_tokens_queue　→　所属 HTTP 进程读取</text>
+        </svg>
+        <figcaption class="diagram-caption">两个 Detoken 进程和两个 HTTP 进程的通信示例</figcaption>
+      </figure>
+
+      <h3>Router 按请求组轮询分发</h3>
+      <p><code>RouterManager</code> 用一个 <code>PUSH</code> 套接字连接所有 Detoken 进程的接收端口。</p>
+      <pre>self.send_to_detokenization = context.socket(zmq.PUSH)
+<span class="kw">for</span> port <span class="kw">in</span> ports.detokenization_ports:
+    self.send_to_detokenization.connect(<span class="str">f"{args.zmq_mode}127.0.0.1:{port}"</span>)</pre>
+      <p><code>_add_req()</code> 将整个 <code>GroupReqIndexes</code> 作为一条消息发送。
+        ZMQ 在可用连接间轮询，每条消息交给一个 Detoken 进程。即使 <code>n &gt; 1</code>，
+        同组的所有子请求也由该进程处理直到结束。</p>
+    </section>
+
+    <section id="sec3">
+      <h2><span class="sec-num">3</span>增量反分词</h2>
+      <div class="callout callout-info">
+        <strong>在 Detoken 子进程中关闭 Tokenizer 内部并行</strong>
+        <code>start_detokenization_process(args, worker_id, pipe_writer)</code> 在创建
+        <code>DeTokenizationManager</code> 前执行 <code>os.environ["TOKENIZERS_PARALLELISM"] = "false"</code>，
+        覆盖子进程继承的同名设置。各进程并行处理不同请求组，进程内按请求逐条调用
+        <code>tokenizer.decode()</code>。该设置仅作用于 Detoken 子进程。
+      </div>
+      <ol>
+        <li>收到请求组后，进程按 <code>shm_req_indexes</code> 获取共享请求对象，关联 token ID 和
+          logprob 数组，并为每个子请求在本地 <code>req_id_to_out</code> 中保存一个 <code>DecodeReq</code>。</li>
+        <li><code>gen_token_out()</code> 遍历本进程的请求。当 <code>candetoken_out_len</code>
+          表明有新 token 且输出队列未满时，每轮为该请求处理一个 token。
+          <code>decode_token()</code> 通过比较前缀和加入新 token 后的解码结果，提取新增文本。</li>
+        <li>进程将文本、源位置、特殊 token 标记和输出计数写入该请求的 <code>out_tokens_queue</code>。
+          本轮有输出时，进程通过 <code>PUB</code> 发送一次 <code>None</code>，通知 HTTP 进程读取共享内存。</li>
+      </ol>
+    </section>
+
+    <section id="sec4">
+      <h2><span class="sec-num">4</span>HTTP 唤醒与请求回收</h2>
+      <p>每个 <code>HttpServerManager</code> 用一个 <code>SUB</code> 套接字订阅全部 Detoken 进程，
+        收到通知后只扫描本地 <code>req_id_to_out_inf</code> 中的请求。</p>
+      <pre>self.zmq_recv_socket = context.socket(zmq.SUB)
+<span class="kw">for</span> port <span class="kw">in</span> ports.http_server_ports:
+    self.zmq_recv_socket.connect(<span class="str">f"{args.zmq_mode}127.0.0.1:{port}"</span>)
+self.zmq_recv_socket.setsockopt(zmq.SUBSCRIBE, b<span class="str">""</span>)</pre>
+
+      <h3>合并唤醒通知</h3>
+      <p><code>handle_loop()</code> 等待首条通知，超时 50 毫秒也会扫描请求。
+        当 N 大于 1 时，收到首条通知后最多再读取 <code>5 × N</code> 条已到达的通知，然后执行一次扫描。
+        例如，两个 Detoken 进程时，一轮最多合并 11 条通知。</p>
+      <pre><span class="kw">if</span> self.args.detokenization_workers &gt; 1:
+    <span class="kw">for</span> _ <span class="kw">in</span> range(self.args.detokenization_workers * 5):
+        <span class="kw">if not</span> (self.zmq_recv_socket.getsockopt(zmq.EVENTS) &amp; zmq.POLLIN):
+            <span class="kw">break</span>
+        <span class="kw">await</span> self.zmq_recv_socket.recv_pyobj(zmq.NOBLOCK)</pre>
+      <p>每次扫描时，HTTP 进程从每个未满的输出队列中最多读取一个 token。
+        队列已满时，最多读取 <code>LIGHTLLM_OUT_TOKEN_QUEUE_SIZE</code> 个 token。
+        队列中的剩余内容在下一次通知或超时扫描时继续读取。</p>
+
+      <h3>归还共享内存引用</h3>
+      <p>每个子请求的输出队列由负责该组的 Detoken 进程写入，由持有该请求的 HTTP 进程读取。
+        <code>ShmReqManager</code> 按槽位加锁更新引用计数。反分词完成后，Detoken 进程将
+        <code>can_released_mark</code> 设为 <code>True</code>，归还引用并移除本地解码状态。</p>
+      <p>当组内所有子请求都已结束、已标记可释放、仅剩 HTTP 进程的引用
+        （<code>ref_count == 1</code>）且输出队列为空时，<code>recycle_resource_loop()</code>
+        归还最后的引用并释放各子请求的槽位。</p>
+    </section>
+  </main>
+</body>
+</html>
