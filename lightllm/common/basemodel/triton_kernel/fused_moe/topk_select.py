@@ -134,6 +134,7 @@ def select_experts(
     num_expert_group: Optional[int] = None,
     scoring_func: str = "softmax",
     custom_routing_function: Optional[Callable] = None,
+    routed_scaling_factor: float = 1.0,
 ):
     from lightllm.common.basemodel.triton_kernel.fused_moe.topk_select import fused_topk
     from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_topk import triton_grouped_topk
@@ -157,6 +158,7 @@ def select_experts(
             topk_group=topk_group,
             scoring_func=scoring_func,
             group_score_used_topk_num=group_score_topk_num,
+            routed_scaling_factor=routed_scaling_factor,
         )
 
     elif custom_routing_function is None:
@@ -167,6 +169,9 @@ def select_experts(
         topk_weights, topk_ids = custom_routing_function(
             hidden_states=hidden_states, gating_output=router_logits, topk=top_k, renormalize=renormalize
         )
+
+    if not use_grouped_topk and routed_scaling_factor != 1.0:
+        topk_weights.mul_(routed_scaling_factor)
 
     ######################################## warning ##################################################
     # here is used to match autotune feature, make topk_ids more random
