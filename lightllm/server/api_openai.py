@@ -140,26 +140,29 @@ def _serialize_sse_chunk(chunk, choice_nulls=(), response_nulls=(), logprobs: Op
 def _process_tool_call_id(
     tool_call_parser,
     call_item: ToolCallItem,
-    history_tool_calls_cnt: int,
-) -> str:
-    """Process for generating a new and unique `tool_call_id`"""
+    request: ChatCompletionRequest,
+    history_tool_calls_cnt: Optional[int],
+) -> Tuple[str, Optional[int]]:
+    """Return a tool ID and the request-local Kimi history count, computed on first use."""
     if tool_call_parser != "kimi_k2":
         # A simple uuid is sufficient for all models except for Kimi-K2.
         tool_call_id = f"call_{uuid.uuid4().hex[:24]}"
-        return tool_call_id
+        return tool_call_id, history_tool_calls_cnt
     else:
         # Align with Kimi-K2 format: functions.{name}:{index}
         # Kimi-K2 allows multiple tool_calls in one message;
         # SGLang sets call_item.tool_index to the *local* position inside that message.
         # Therefore, the index must be corrected by using
         # `history_tool_calls_cnt + call_item.tool_index` to ensure globally unique and properly ordered.
+        if history_tool_calls_cnt is None:
+            history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
         tool_call_id = f"functions.{call_item.name}:{history_tool_calls_cnt + call_item.tool_index}"
         logger.debug(
             f"Process tool call idx, parser: {tool_call_parser}, \
             tool_call_id: {tool_call_id}, \
             history_cnt: {history_tool_calls_cnt}"
         )
-        return tool_call_id
+        return tool_call_id, history_tool_calls_cnt
 
 
 def _get_history_tool_calls_cnt(request: ChatCompletionRequest) -> int:
@@ -179,7 +182,7 @@ def _get_history_tool_calls_cnt(request: ChatCompletionRequest) -> int:
     for msg in messages:
         if msg.role == "assistant":
             tool_calls = getattr(msg, "tool_calls", None)
-            idx += len(list(tool_calls)) if tool_calls is not None else 0  # noqa
+            idx += len(tool_calls) if tool_calls is not None else 0  # noqa
     return idx
 
 
@@ -460,6 +463,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
     if not request.stream:
         reasoning_parser = get_env_start_args().reasoning_parser
         request_enable_reasoning = _is_force_thinking_mode(request) if reasoning_parser else False
+        history_tool_calls_cnt = None
         final_output_dict = collections.defaultdict(list)
         count_output_tokens_dict = collections.defaultdict(lambda: 0)
         finish_reason_dict = {}
@@ -533,9 +537,10 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     parser = FunctionCallParser(tools, tool_parser)
                     text, call_info_list = parser.parse_non_stream(text)
                     tool_calls = []
-                    history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
                     for call_info in call_info_list:
-                        tool_id = _process_tool_call_id(tool_parser, call_info, history_tool_calls_cnt)
+                        tool_id, history_tool_calls_cnt = _process_tool_call_id(
+                            tool_parser, call_info, request, history_tool_calls_cnt
+                        )
                         tool_calls.append(
                             ToolCall(
                                 id=tool_id,
@@ -601,6 +606,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         has_emitted_tool_calls: Dict[int, bool] = collections.defaultdict(bool)
         has_emitted_first_chunk: Dict[int, bool] = collections.defaultdict(bool)
         stream_tool_call_ids: Dict[Tuple[int, int], str] = {}
+        history_tool_calls_cnt = None
         from .httpserver.req_id_generator_server import convert_sub_id_to_group_id
 
         prompt_tokens = 0
@@ -686,7 +692,6 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     yield f"data: {_serialize_sse_chunk(chunk, _choice_nulls, logprobs=choice_logprobs)}\n\n"
 
                 # 2) if we found calls, we output them as separate chunk(s)
-                history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
                 fc_parser = parser_dict[choice_index]
                 for call_item in calls:
                     has_emitted_tool_calls[sub_req_id] = True
@@ -709,13 +714,13 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                             remaining_call = expected_call.replace(actual_call, "", 1)
                             call_item.parameters = remaining_call
 
-                    tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
                     stream_index = getattr(call_item, "tool_index", None)
                     id_key = (choice_index, stream_index)
                     if call_item.name:
                         if id_key not in stream_tool_call_ids:
-                            stream_tool_call_ids[id_key] = _process_tool_call_id(
-                                tool_parser, call_item, history_tool_calls_cnt
+                            tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
+                            stream_tool_call_ids[id_key], history_tool_calls_cnt = _process_tool_call_id(
+                                tool_parser, call_item, request, history_tool_calls_cnt
                             )
                         tool_call_id = stream_tool_call_ids[id_key]
                         function_name = call_item.name
