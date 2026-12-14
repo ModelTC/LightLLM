@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -35,20 +36,23 @@ def test_stop_in_reasoning_reads_environment(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "disable, value, expected",
+    "disable, value, expected, should_warn",
     [
-        (None, None, 2),
-        (None, "0", 0),
-        (None, "7", 7),
-        (None, "-1", None),
-        (None, "abc", None),
-        ("0", "7", 7),
-        ("1", None, 0),
-        ("true", "7", 0),
-        ("ON", "abc", 0),
+        (None, None, 2, False),
+        (None, "0", 0, False),
+        (None, "7", 7, False),
+        (None, "-1", 2, True),
+        (None, "2ms", 2, True),
+        (None, "", 2, True),
+        ("0", "7", 7, False),
+        ("1", None, 0, False),
+        ("true", "7", 0, False),
+        ("ON", "abc", 0, False),
     ],
 )
-def test_pd_decode_token_batch_wait_ms(monkeypatch, disable, value, expected):
+def test_pd_decode_token_batch_wait_ms(monkeypatch, disable, value, expected, should_warn):
+    warning = Mock()
+    monkeypatch.setattr(envs_utils.logger, "warning", warning)
     disable_name = "LIGHTLLM_DISABLE_PD_DECODE_TOKEN_BATCHING"
     if disable is None:
         monkeypatch.delenv(disable_name, raising=False)
@@ -62,11 +66,15 @@ def test_pd_decode_token_batch_wait_ms(monkeypatch, disable, value, expected):
     envs_utils.enable_env_vars.cache_clear()
     get_pd_decode_token_batch_wait_ms.cache_clear()
     try:
-        if expected is None:
-            with pytest.raises(ValueError, match=name):
-                get_pd_decode_token_batch_wait_ms()
+        assert get_pd_decode_token_batch_wait_ms() == expected
+        # 同一进程再次读取缓存值，不应重复告警。
+        assert get_pd_decode_token_batch_wait_ms() == expected
+        if should_warn:
+            warning.assert_called_once()
+            message = warning.call_args.args[0]
+            assert name in message and repr(value) in message and "2 ms" in message
         else:
-            assert get_pd_decode_token_batch_wait_ms() == expected
+            warning.assert_not_called()
     finally:
         get_pd_decode_token_batch_wait_ms.cache_clear()
         envs_utils.enable_env_vars.cache_clear()

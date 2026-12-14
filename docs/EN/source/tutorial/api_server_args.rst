@@ -118,7 +118,7 @@ Set ``LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS`` on Decode nodes to control how lo
 tokens before forwarding a batch to PD Master. By default, the first token in each batch starts
 a 2 ms window. Tokens are sent in order when the window ends, reducing the number of small WebSocket
 messages under high concurrency. Use a non-negative integer in milliseconds. Set it to ``0`` for
-immediate forwarding.
+immediate forwarding. If the value is invalid, the Decode node logs a warning and uses the default of 2 ms.
 
 Keep batching enabled by default for high concurrency. With low concurrency and short outputs, such
 as one request at a time streaming 8 tokens, few tokens arrive together. Waiting can increase latency

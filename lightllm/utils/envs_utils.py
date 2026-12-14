@@ -396,13 +396,18 @@ def get_pd_decode_token_batch_wait_ms() -> int:
     LIGHTLLM_DISABLE_PD_DECODE_TOKEN_BATCHING=1 优先于等待时间配置，直接返回 0，
     使转发协程立即发送队列中已有的全部 token。
 
+    等待时间配置无效时记录警告并回退到 2 毫秒，避免转发协程退出。
     首次读取后会缓存结果，修改环境变量后需重启 Decode 进程才能生效。
     """
     if enable_env_vars("LIGHTLLM_DISABLE_PD_DECODE_TOKEN_BATCHING"):
         return 0
     value = os.getenv("LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS", "2").strip()
     if not value.isdecimal():
-        raise ValueError("LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS must be a non-negative integer")
+        logger.warning(
+            f"Invalid LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS={value!r}, "
+            "expected a non-negative integer, falling back to 2 ms"
+        )
+        return 2
     return int(value)
 
 

@@ -109,6 +109,7 @@ PD 分离模式参数
 在 Decode 节点设置环境变量 ``LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS``，可调整向 PD Master
 转发 token 时的合并等待时间。每批首个 token 到达后默认等待 2 毫秒，再按顺序发送期间积累的
 token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 ``0`` 可立即转发。
+配置值无效时，Decode 节点会记录警告并使用默认值 2 毫秒。
 
 高并发场景建议保留默认合包设置。低并发、短输出时（例如单并发流式输出 8 个 token），
 每批可合并的 token 很少，额外等待可能增加延迟并降低 QPS。此时可在 Decode 节点设置

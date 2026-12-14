@@ -4,10 +4,34 @@ from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
+import zmq
 
 from lightllm.server.core.objs import FinishStatus, Req
 from lightllm.server.httpserver.manager import HttpServerManager, ReqStatus
 from lightllm.server.pd_io_struct import NodeRole
+
+
+def test_http_scan_ignores_empty_drain_but_propagates_socket_errors():
+    async def run():
+        manager = HttpServerManager.__new__(HttpServerManager)
+        manager.args = SimpleNamespace(detokenization_workers=2)
+        manager.is_multinode_tp_slave = False
+        manager.pd_mode = NodeRole.NORMAL
+        manager.recycle_resource_loop = AsyncMock()
+        manager.req_id_to_out_inf = Mock()
+        manager.req_id_to_out_inf.keys.return_value = []
+        # 首次唤醒后，非阻塞读取遇到空队列仍需扫描一次。下轮 socket 失效时应直接报错。
+        socket_error = zmq.ZMQError(zmq.ENOTSOCK)
+        manager.zmq_recv_socket = SimpleNamespace(
+            recv_pyobj=AsyncMock(side_effect=[None, zmq.Again(), socket_error]),
+            getsockopt=lambda _: zmq.POLLIN,
+        )
+        with pytest.raises(zmq.ZMQError) as exc:
+            await manager.handle_loop()
+        assert exc.value is socket_error
+        manager.req_id_to_out_inf.keys.assert_called_once()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

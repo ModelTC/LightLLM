@@ -1101,7 +1101,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
                         if not (self.zmq_recv_socket.getsockopt(zmq.EVENTS) & zmq.POLLIN):
                             break
                         await self.zmq_recv_socket.recv_pyobj(zmq.NOBLOCK)
-            except (asyncio.TimeoutError, zmq.ZMQError):
+            except (asyncio.TimeoutError, zmq.Again):
                 pass
 
             try:
