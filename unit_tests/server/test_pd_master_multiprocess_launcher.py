@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 from pathlib import Path
 import signal
 import sys
@@ -399,3 +400,53 @@ def test_launcher_uses_process_manager_before_releasing_runtime_and_ports(monkey
     ports.close.assert_called_once_with()
     if failure_stage != "backend":
         assert config_check.call_args.args[0][0:3] == ["/bundled/haproxy", "-c", "-f"]
+
+
+def test_pd_master_launch_forces_tokenizers_parallelism_false(monkeypatch, tmp_path):
+    from lightllm.server import api_start
+
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "true")
+    seen_env = []
+    manager = SimpleNamespace(
+        processes=[],
+        process_names={},
+        terminate_all_processes=Mock(),
+        setup_signal_handlers=Mock(),
+        setup_exit_controller=Mock(),
+        start_submodule_processes=Mock(),
+        supervise_processes=Mock(),
+    )
+    monkeypatch.setattr(multiprocess, "process_manager", manager)
+    monkeypatch.setattr(multiprocess, "get_unique_server_name", lambda: "test-tok-env")
+    create_runtime = multiprocess.tempfile.TemporaryDirectory
+    monkeypatch.setattr(
+        multiprocess.tempfile,
+        "TemporaryDirectory",
+        lambda **kwargs: create_runtime(dir=tmp_path, **kwargs),
+    )
+    monkeypatch.setattr(multiprocess, "_start_backends", lambda _n: seen_env.append(os.environ.get("TOKENIZERS_PARALLELISM")))
+    monkeypatch.setattr(multiprocess.subprocess, "run", Mock())
+    monkeypatch.setattr(multiprocess.psutil, "Process", Mock(return_value=object()))
+    monkeypatch.setattr(multiprocess.subprocess, "Popen", Mock(return_value=Mock(pid=3103)))
+
+    multiprocess.start_multiprocess_pd_master(_args(), ports=_ports(close=Mock()), haproxy_binary="/bundled/haproxy")
+    assert seen_env == ["false"]
+
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "true")
+    monkeypatch.setattr(api_start, "_validate_pd_features", Mock())
+    monkeypatch.setattr(api_start, "_set_envs_and_config", Mock())
+    monkeypatch.setattr(api_start, "set_unique_server_name", Mock())
+    monkeypatch.setattr(api_start, "auto_set_max_req_total_len", Mock())
+    monkeypatch.setattr(api_start, "auto_set_response_parsers", Mock())
+    monkeypatch.setattr(api_start, "validate_ports", Mock())
+    monkeypatch.setattr(api_start, "set_env_start_args", Mock())
+    monkeypatch.setattr(api_start, "process_manager", manager)
+    monkeypatch.setattr(api_start, "get_shm_port_args", lambda **kwargs: SimpleNamespace(port=8000))
+    monkeypatch.setattr(
+        api_start.subprocess,
+        "Popen",
+        lambda cmd: seen_env.append(os.environ.get("TOKENIZERS_PARALLELISM")) or Mock(pid=3104),
+    )
+
+    api_start.pd_master_start(_args(httpserver_workers=1))
+    assert seen_env == ["false", "false"]

@@ -62,6 +62,9 @@ def start_multiprocess_pd_master(
         )
         # 启动中途失败时也通过统一进程管理器清理已经注册的子进程。
         resources.callback(process_manager.terminate_all_processes)
+        # PD Master 仅做单条 prompt 分词并由专用线程池控制并发；关闭 tokenizers 的 rayon 线程池，
+        # 避免每个 worker 进程按宿主机核数拉起大量多余 OS 线程。
+        os.environ["TOKENIZERS_PARALLELISM"] = "false"
         worker_ports = ports.pd_master_multi_ports
         _start_backends(len(worker_ports))
 
