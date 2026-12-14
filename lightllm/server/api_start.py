@@ -10,6 +10,7 @@ from .embed_cache.manager import start_cache_manager
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import (
     get_env_start_args,
+    get_pd_kv_transfer_timeout_seconds,
     get_unique_server_name,
     set_env_start_args,
     set_unique_server_name,
@@ -744,6 +745,8 @@ def config_server_start(args):
 
 
 def _validate_pd_features(args: StartArgs):
+    if args.run_mode in ("prefill", "decode"):
+        get_pd_kv_transfer_timeout_seconds()
     if args.run_mode == "decode" and args.enable_cpu_cache and args.enable_dp_prompt_cache_fetch and args.dp > 1:
         raise ValueError("Decode CPU cache does not support --enable_dp_prompt_cache_fetch with dp > 1")
     if args.run_mode in ("pd_master", "prefill", "decode") and args.hypercorn_config is not None:

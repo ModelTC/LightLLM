@@ -418,6 +418,19 @@ def get_pd_node_resource_wait_timeout_seconds() -> int:
 
 
 @lru_cache(maxsize=None)
+def get_pd_kv_transfer_timeout_seconds() -> int:
+    """P/D KV 页面到达或进展的等待超时，单位为秒。"""
+    value = os.getenv("LIGHTLLM_PD_KV_TRANSFER_TIMEOUT_SECONDS", "180")
+    try:
+        timeout_seconds = int(value)
+    except ValueError as exc:
+        raise ValueError("LIGHTLLM_PD_KV_TRANSFER_TIMEOUT_SECONDS must be a positive integer") from exc
+    if timeout_seconds <= 0:
+        raise ValueError("LIGHTLLM_PD_KV_TRANSFER_TIMEOUT_SECONDS must be a positive integer")
+    return timeout_seconds
+
+
+@lru_cache(maxsize=None)
 def get_pd_node_continuation_resource_wait_timeout_seconds() -> int:
     """P/D 节点处理续跑分段时的资源等待超时，单位为秒。"""
     return max(0, int(os.getenv("LIGHTLLM_PD_NODE_CONTINUATION_RESOURCE_WAIT_TIMEOUT_SECONDS", 60)))
