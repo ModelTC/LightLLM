@@ -67,12 +67,21 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         if self.is_index_source:
             infer_state.v41_sparse_selection = self._select_indices(x, q_lora, infer_state, layer_weight)
         indices, lengths = infer_state.v41_sparse_selection if self.compress_ratio else (None, None)
-        return {
+        meta = {
             "swa_indices": infer_state.dsv4_swa_indices.unsqueeze(1),
             "swa_lengths": infer_state.dsv4_swa_lengths,
             "extra_indices": indices,
             "extra_lengths": lengths,
         }
+        if (
+            self.compress_ratio == 2
+            and infer_state.is_prefill
+            and getattr(infer_state, "cp_plan", None) is not None
+            and x.shape[0] >= 4096
+            and os.getenv("LIGHTLLM_CP_SPARSE_PREFILL") == "1"
+        ):
+            meta["cp_sparse_layer"] = self.layer_idx_
+        return meta
 
     def _project_indexer_q(self, x, q_lora, infer_state, layer_weight):
         tokens = q_lora.shape[0]

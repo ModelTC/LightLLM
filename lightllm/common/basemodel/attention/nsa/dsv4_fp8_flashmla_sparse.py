@@ -36,6 +36,7 @@ from lightllm.common.attention_state.full_att.compressed_att.compressed_att_stat
 from ..base_att import AttControl, BaseAttBackend, BaseDecodeAttState, BasePrefillAttState
 
 if TYPE_CHECKING:
+    from .compact_prefill import CompactPrefill
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
     from lightllm.common.basemodel.infer_struct import InferStateInfo
 
@@ -231,6 +232,7 @@ class DeepseekV4FlashMlaFp8SparseAttBackend(BaseAttBackend):
 
 @dataclasses.dataclass
 class _PrefillAttState(BasePrefillAttState):
+    _compact: Optional["CompactPrefill"] = None
     sched_meta_by_ratio: dict[int, "FlashMLASchedMeta"] | None = None
     _lazy_swa_state: object | None = None
     _lazy_b_req_idx: Optional[torch.Tensor] = None
@@ -280,7 +282,46 @@ class _PrefillAttState(BasePrefillAttState):
             )
 
     def init_state(self):
+        self._compact = None
         self.sched_meta_by_ratio = {ratio: flashmla.get_mla_metadata()[0] for ratio in self.backend.compress_ratios}
+
+    def _compact_attention(self, q, k, meta):
+        from .compact_prefill import CompactPrefill, unpack_pages
+
+        config = self.backend.compressed_configs[2]
+        layer = meta["cp_sparse_layer"]
+        group = next(group for group in config.logical_layer_groups if layer in group)
+        if layer == group[0]:
+            self._compact = None
+        if (
+            q.shape[1:] != (64, 512)
+            or q.dtype != torch.bfloat16
+            or not hasattr(flashmla, "flash_mla_sparse_fwd")
+            or torch.cuda.is_current_stream_capturing()
+            or torch.cuda.get_device_capability(q.device) != (9, 0)
+        ):
+            return None
+        swa = self.backend.swa_config.get_attention_view(k[0])
+        extra = config.get_attention_view(k[1])
+        if swa.shape[1:] != (128, 1, 584) or extra.shape[1:] != (64, 1, 584):
+            return None
+        if layer == group[0]:
+            self._compact = CompactPrefill.prepare(swa, extra, meta)
+        plan = self._compact
+        if layer == group[-1]:
+            self._compact = None
+        if plan is None or plan.source != extra.data_ptr() or plan.selection is not meta["extra_indices"]:
+            return None
+        # Compressed KV is shared across this group, but SWA is rewritten every layer.
+        unpack_pages(swa, plan.swa_pages, plan.kv[: plan.swa_rows])
+        if not getattr(self.backend, "_compact_logged", False):
+            from lightllm.utils.log_utils import init_logger
+
+            init_logger(__name__).info(f"CP sparse prefill active: layer={layer}, q={q.shape[0]}, kv={plan.kv.shape[0]}")
+            self.backend._compact_logged = True
+        return flashmla.flash_mla_sparse_fwd(
+            q, plan.kv, plan.indices, meta["softmax_scale"], attn_sink=meta["attn_sink"]
+        )[0]
 
     def prefill_att(
         self,
@@ -293,6 +334,12 @@ class _PrefillAttState(BasePrefillAttState):
         out: torch.Tensor = None,
     ) -> torch.Tensor:
         nsa_dict = att_control.nsa_prefill_dict
+        if "cp_sparse_layer" in nsa_dict:
+            result = self._compact_attention(q, k, nsa_dict)
+            if result is not None:
+                if out is not None:
+                    result = out.copy_(result)
+                return result[:, : self.backend.tp_q_head_num]
         if out is None and _FLASHMLA_SUPPORTS_OUT:
             out = alloc_func((q.shape[0], q.shape[1], nsa_dict["head_dim_v"]), dtype=q.dtype, device=q.device)
 
