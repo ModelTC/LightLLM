@@ -329,7 +329,7 @@ def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work(mo
     manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
     release = threading.Event()
     started = []
-    prompts = ("a", "bb", "ccc", "dddd", "eeeee")
+    prompts = ("a", "bb", "ccc", "dddd", "eeeee", "ffffff", "ggggggg")
 
     async def run():
         loop = asyncio.get_running_loop()
@@ -344,16 +344,16 @@ def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work(mo
         manager.tokens = count
         tasks = [asyncio.create_task(manager._count_prompt_tokens(s, None, None)) for s in prompts]
         try:
-            active = {await asyncio.wait_for(ready.get(), timeout=5) for _ in range(4)}
-            assert active == set(prompts[:4])
+            active = {await asyncio.wait_for(ready.get(), timeout=5) for _ in range(6)}
+            assert active == set(prompts[:6])
             # 分词占满专用线程池时，其他默认线程池任务仍可执行。
             assert await asyncio.wait_for(asyncio.to_thread(lambda: True), timeout=2)
-            tasks[4].cancel()
+            tasks[6].cancel()
             with pytest.raises(asyncio.CancelledError):
-                await tasks[4]
+                await tasks[6]
         finally:
             release.set()
-        assert await asyncio.gather(*tasks[:4]) == [1, 2, 3, 4]
+        assert await asyncio.gather(*tasks[:6]) == [1, 2, 3, 4, 5, 6]
 
     try:
         asyncio.run(run())
@@ -362,7 +362,7 @@ def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work(mo
         pool = getattr(manager, "_tokenizer_pool", None)
         if pool is not None:
             pool.shutdown()
-    assert sorted(started) == list(prompts[:4])
+    assert sorted(started) == list(prompts[:6])
 
 
 def test_pd_master_inference_health_matches_normal_node_semantics(monkeypatch):

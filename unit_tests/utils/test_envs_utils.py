@@ -141,11 +141,11 @@ def test_pd_node_busy_retry_timeout_reads_environment_variable(monkeypatch):
     get_pd_node_busy_retry_timeout_seconds.cache_clear()
 
 
-def test_pd_master_tokenizer_workers_defaults_to_4_and_validates(monkeypatch):
+def test_pd_master_tokenizer_workers_defaults_to_6_and_validates(monkeypatch):
     monkeypatch.delenv("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS", raising=False)
     get_pd_master_tokenizer_workers.cache_clear()
     try:
-        assert get_pd_master_tokenizer_workers() == 4
+        assert get_pd_master_tokenizer_workers() == 6
 
         monkeypatch.setenv("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS", "2")
         get_pd_master_tokenizer_workers.cache_clear()
