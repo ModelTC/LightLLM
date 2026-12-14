@@ -585,8 +585,12 @@ PD 分离模式参数
     如果负载较高，小块数量不足叠加内部 LRU 淘汰机制，可能导致 cache 命中率下降。
 
     Hybrid 模型在 Normal / Prefill 角色开启 ``--enable_cpu_cache`` 时，CPU 页同时保存
-    full-attention KV 和有界注意力状态快照，页大小会被强制设置为
-    ``linear_att_page_block_num * linear_att_hash_page_size``，以对齐状态 checkpoint。
+    full-attention KV 和有界注意力状态快照。若块数为默认值 ``10000000``，系统将
+    ``--cpu_cache_token_page_size`` （默认 8192 tokens）向上取整到 ``--linear_att_hash_page_size``
+    的整数倍，并据此设置块数。例如每个哈希页有 512 tokens 时，默认每 16 页保存一次 GPU 状态快照。
+    这会影响显存占用。指定其他块数时，CPU 页大小和 GPU 快照间隔均由
+    ``linear_att_page_block_num * linear_att_hash_page_size`` 决定。
+
     PD Decode 的 CPU 页只保存 full-attention KV，不保存 linear-attention 状态快照，
     因此页大小由 ``--cpu_cache_token_page_size`` 独立配置，须为 ``--page_size`` 的整数倍；
     未指定时从 2048 tokens 按 ``--page_size`` 向上对齐。较大的页减少长前缀的逐页哈希和元数据处理，

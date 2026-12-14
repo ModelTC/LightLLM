@@ -644,8 +644,13 @@ Performance Optimization Parameters
     Under high load, limited small-page capacity plus internal LRU eviction can reduce cache hit rate.
 
     For hybrid models in the Normal / Prefill roles, enabling ``--enable_cpu_cache`` stores
-    full-attention KV together with bounded-attention state checkpoints. CPU page size is forced to
-    ``linear_att_page_block_num * linear_att_hash_page_size`` to align with those checkpoints.
+    full-attention KV together with bounded-attention state checkpoints. With the default block count
+    of ``10000000``, LightLLM rounds ``--cpu_cache_token_page_size`` (default 8192 tokens) up to a
+    multiple of ``--linear_att_hash_page_size`` and sets the block count accordingly. For example,
+    with 512 tokens per hash page, the GPU saves a checkpoint every 16 hash pages by default.
+    This can affect GPU memory usage. Any other block count sets both the CPU page size and the GPU
+    checkpoint interval to ``linear_att_page_block_num * linear_att_hash_page_size``.
+
     PD Decode CPU pages store full-attention KV without linear-attention state checkpoints.
     Their size is configured independently with ``--cpu_cache_token_page_size`` and must be divisible
     by ``--page_size``. If unspecified, 2048 tokens is rounded up to a multiple of ``--page_size``.

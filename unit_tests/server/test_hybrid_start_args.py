@@ -136,3 +136,31 @@ def test_s3_configuration_is_prepared_before_ssm_validation(launch_args, monkeyp
             "cache_len": 16,
             "compute_mode": expected_compute_mode,
         }
+
+
+@pytest.mark.parametrize(
+    "model_type,role,options,blocks,tokens",
+    [
+        ("deepseek_v41", "normal", {}, 16, 8192),
+        ("deepseek_v41", "prefill", {"cpu_cache_token_page_size": 3000}, 6, 3072),
+        ("qwen3_5_text", "prefill", {"linear_att_hash_page_size": 768}, 11, 8448),
+        ("deepseek_v41", "normal", {"linear_att_page_block_num": 10_000_001}, 10_000_001, 5_120_000_512),
+        ("deepseek_v41", "normal", {"enable_cpu_cache": False}, 10000000, None),
+        ("deepseek_v41", "decode", {}, 10000000, 2048),
+    ],
+)
+def test_cpu_cache_checkpoint_interval(launch_args, model_type, role, options, blocks, tokens):
+    args = launch_args(model_type, run_mode=role, **{"enable_cpu_cache": True, **options})
+    with pytest.raises(RuntimeError, match="startup validation passed"):
+        _launch_subprocesses(args)
+    assert args.linear_att_page_block_num == blocks
+    assert args.cpu_cache_token_page_size == tokens
+
+
+@pytest.mark.parametrize(
+    "option", ["linear_att_hash_page_size", "linear_att_page_block_num", "cpu_cache_token_page_size"]
+)
+def test_hybrid_cpu_cache_rejects_nonpositive_sizes(launch_args, option):
+    args = launch_args("deepseek_v41", enable_cpu_cache=True, **{option: 0})
+    with pytest.raises(ValueError, match=option):
+        _launch_subprocesses(args)

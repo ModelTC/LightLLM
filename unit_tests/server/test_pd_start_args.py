@@ -185,20 +185,20 @@ def startup_args(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "model_type,block_num,cpu_page_size,expected",
+    "model_type,block_num,cpu_page_size,expected_blocks,expected_tokens",
     [
-        ("deepseek_v4", 8, None, 4096),
-        ("deepseek_v4", 8, 4096, 4096),
-        ("deepseek_v4", 10000000, None, 512 * 10000000),
-        ("deepseek_v4", 10000000, 4096, 512 * 10000000),
-        ("glm5_next", 8, None, 4096),
-        ("glm5_next", 8, 256, 4096),
-        ("llama", 8, None, 256),
-        ("llama", 8, 1024, 1024),
+        ("deepseek_v4", 8, None, 8, 4096),
+        ("deepseek_v4", 8, 4096, 8, 4096),
+        ("deepseek_v4", 10000000, None, 16, 8192),
+        ("deepseek_v4", 10000000, 4096, 8, 4096),
+        ("glm5_next", 8, None, 8, 4096),
+        ("glm5_next", 8, 256, 8, 4096),
+        ("llama", 8, None, 8, 256),
+        ("llama", 8, 1024, 8, 1024),
     ],
 )
 def test_cpu_cache_page_defaults_preserve_model_contracts(
-    startup_args, monkeypatch, model_type, block_num, cpu_page_size, expected
+    startup_args, monkeypatch, model_type, block_num, cpu_page_size, expected_blocks, expected_tokens
 ):
     monkeypatch.setattr("lightllm.utils.config_utils.get_model_type", lambda _: model_type)
     monkeypatch.setattr(
@@ -210,8 +210,8 @@ def test_cpu_cache_page_defaults_preserve_model_contracts(
     args.cpu_cache_token_page_size = cpu_page_size
     with pytest.raises(RuntimeError, match="startup validation complete"):
         _launch_subprocesses(args)
-    assert args.cpu_cache_token_page_size == expected
-    assert args.linear_att_page_block_num == block_num
+    assert args.cpu_cache_token_page_size == expected_tokens
+    assert args.linear_att_page_block_num == expected_blocks
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v4", "llama"])
@@ -261,7 +261,10 @@ def test_default_attention_factory_uses_gqa():
     assert isinstance(state, GQAFullAttentionState)
 
 
-def test_dsv4_cpu_cache_factory_resolves_packed_layout_without_overriding_kv_type(startup_args, monkeypatch, tmp_path):
+@pytest.mark.parametrize("block_num", [10000000, 8])
+def test_dsv4_cpu_cache_factory_resolves_packed_layout_without_overriding_kv_type(
+    startup_args, monkeypatch, tmp_path, block_num
+):
     from lightllm.utils.cpu_cache_layout import build_cpu_cache_layouts
     from lightllm.utils.envs_utils import get_env_start_args, get_added_mtp_kv_layer_num, get_llm_data_type
     from lightllm.utils.llm_utils import get_llm_model_class
@@ -283,7 +286,7 @@ def test_dsv4_cpu_cache_factory_resolves_packed_layout_without_overriding_kv_typ
     args = startup_args
     args.model_dir = str(tmp_path)
     args.enable_cpu_cache = True
-    args.linear_att_page_block_num = 8
+    args.linear_att_page_block_num = block_num
     args.data_type = "bf16"
     with pytest.raises(RuntimeError, match="startup validation complete"):
         _launch_subprocesses(args)

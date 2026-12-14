@@ -35,8 +35,27 @@ def auto_set_cpu_cache_token_page_size(args, is_hybrid_model: bool) -> None:
         return
 
     if is_hybrid_model and cpu_cache_need_store_bounded_state(args):
-        args.cpu_cache_token_page_size = args.linear_att_hash_page_size * args.linear_att_page_block_num
-        logger.info(f"set cpu_cache_token_page_size to {args.cpu_cache_token_page_size} for hybrid att model")
+        hash_size = args.linear_att_hash_page_size
+        if hash_size <= 0:
+            raise ValueError("--linear_att_hash_page_size must be positive")
+        if args.linear_att_page_block_num <= 0:
+            raise ValueError("--linear_att_page_block_num must be positive")
+
+        # The default disables intermediate GPU checkpoints. Each hybrid CPU page needs one.
+        if args.linear_att_page_block_num == 10_000_000:
+            target = args.cpu_cache_token_page_size
+            if target is None:
+                target = 8192
+            if target <= 0:
+                raise ValueError("--cpu_cache_token_page_size must be positive")
+            # Startup already requires hash pages to be aligned to KV pages.
+            args.linear_att_page_block_num = (target + hash_size - 1) // hash_size
+
+        args.cpu_cache_token_page_size = hash_size * args.linear_att_page_block_num
+        logger.info(
+            f"Hybrid CPU cache page and checkpoint interval: {args.cpu_cache_token_page_size} tokens "
+            f"({args.linear_att_page_block_num} hash pages)"
+        )
     elif args.cpu_cache_token_page_size is None:
         if args.run_mode == "decode":
             default_page_size = 2048

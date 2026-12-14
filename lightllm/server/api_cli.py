@@ -946,8 +946,9 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="""The token page size of cpu cache. Decode defaults to 2048 rounded up to a multiple of --page_size.
-        Normal/Prefill non-hybrid models default to 256. Normal/Prefill hybrid models use
-        linear_att_hash_page_size * linear_att_page_block_num; Decode KV-only pages are independent.""",
+        Normal/Prefill non-hybrid models default to 256. Hybrid models in these roles round the target
+        (default 8192) up to a multiple of --linear_att_hash_page_size for both CPU pages and GPU
+        checkpoints. A non-default --linear_att_page_block_num overrides this target.""",
     )
     parser.add_argument(
         "--cache_placement_strategy",
