@@ -390,11 +390,16 @@ def get_pd_decode_token_batch_wait_ms() -> int:
     """返回 Decode 向 PD Master 转发每批 token 前的等待时间，单位为毫秒。
 
     LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS 取非负整数，默认 2。短暂等待可以合并
-    高并发下相近时间到达的 token，减少 WebSocket 消息数。低并发时可合并的 token
-    较少，等待可能增加流式输出延迟。设为 0 可直接发送队列中已有的 token。
+    高并发下相近时间到达的 token，减少 WebSocket 消息数。
+
+    低并发、短输出时，可合并的 token 较少，额外等待可能降低 QPS。
+    LIGHTLLM_DISABLE_PD_DECODE_TOKEN_BATCHING=1 优先于等待时间配置，直接返回 0，
+    使转发协程立即发送队列中已有的全部 token。
 
     首次读取后会缓存结果，修改环境变量后需重启 Decode 进程才能生效。
     """
+    if enable_env_vars("LIGHTLLM_DISABLE_PD_DECODE_TOKEN_BATCHING"):
+        return 0
     value = os.getenv("LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS", "2").strip()
     if not value.isdecimal():
         raise ValueError("LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS must be a non-negative integer")

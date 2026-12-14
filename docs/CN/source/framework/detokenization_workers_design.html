@@ -471,6 +471,12 @@ self.zmq_recv_socket.setsockopt(zmq.SUBSCRIBE, b<span class="str">""</span>)</pr
         这段时间积累的 token，减少多个 Detoken 进程产生的 WebSocket 小包。后续 token 不会重置计时。
         在 Decode 节点设置 <code>LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS</code> 可调整等待时间，
         设为 <code>0</code> 立即转发。Prefill 仍立即转发首 token。</p>
+      <p><strong>低并发短输出的取舍。</strong>在 1P1D、单并发、流式输出 8 个 token 的复测中，
+        Decode 几乎每次只转发一条记录。等待 2 毫秒很少能减少消息数，却会拉长第一个和第二个
+        token 之间的间隔。串行请求还要等上一条输出结束才能发起，因而 QPS 可能下降。
+        这类场景可在 Decode 节点设置 <code>LIGHTLLM_DISABLE_PD_DECODE_TOKEN_BATCHING=1</code>
+        并重启，跳过合包等待，直接发送队列中已有的全部 token。该开关优先于等待时间配置。
+        高并发场景建议保留默认的 2 毫秒合包等待。</p>
 
       <h3>归还共享内存引用</h3>
       <p>每个子请求的输出队列由负责该组的 Detoken 进程写入，由持有该请求的 HTTP 进程读取。

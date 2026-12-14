@@ -34,13 +34,32 @@ def test_stop_in_reasoning_reads_environment(monkeypatch):
     is_stop_matching_in_reasoning_enabled.cache_clear()
 
 
-@pytest.mark.parametrize("value, expected", [(None, 2), ("0", 0), ("7", 7), ("-1", None), ("abc", None)])
-def test_pd_decode_token_batch_wait_ms(monkeypatch, value, expected):
+@pytest.mark.parametrize(
+    "disable, value, expected",
+    [
+        (None, None, 2),
+        (None, "0", 0),
+        (None, "7", 7),
+        (None, "-1", None),
+        (None, "abc", None),
+        ("0", "7", 7),
+        ("1", None, 0),
+        ("true", "7", 0),
+        ("ON", "abc", 0),
+    ],
+)
+def test_pd_decode_token_batch_wait_ms(monkeypatch, disable, value, expected):
+    disable_name = "LIGHTLLM_DISABLE_PD_DECODE_TOKEN_BATCHING"
+    if disable is None:
+        monkeypatch.delenv(disable_name, raising=False)
+    else:
+        monkeypatch.setenv(disable_name, disable)
     name = "LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS"
     if value is None:
         monkeypatch.delenv(name, raising=False)
     else:
         monkeypatch.setenv(name, value)
+    envs_utils.enable_env_vars.cache_clear()
     get_pd_decode_token_batch_wait_ms.cache_clear()
     try:
         if expected is None:
@@ -50,6 +69,7 @@ def test_pd_decode_token_batch_wait_ms(monkeypatch, value, expected):
             assert get_pd_decode_token_batch_wait_ms() == expected
     finally:
         get_pd_decode_token_batch_wait_ms.cache_clear()
+        envs_utils.enable_env_vars.cache_clear()
 
 
 def test_pd_cache_high_priority_max_age_defaults_to_180_seconds(monkeypatch):
