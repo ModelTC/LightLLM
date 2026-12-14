@@ -30,7 +30,7 @@ def _sample_kv_kernel(
     start_m = tl.program_id(1)
 
     cur_batch_seq_len = tl.load(b_seq_len + cur_batch)
-    cur_batch_req_idx = tl.load(b_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(b_req_idx + cur_batch).to(tl.int64)
     cur_batch_start_loc = tl.load(b_kv_start_loc + cur_batch)
 
     offs_nope_d = tl.arange(0, BLOCK_NOPE_DIM)
