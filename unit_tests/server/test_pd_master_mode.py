@@ -4,6 +4,7 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from easydict import EasyDict
 
@@ -370,8 +371,8 @@ def test_pd_master_inference_health_matches_normal_node_semantics(monkeypatch):
     manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
     manager.health_timeout = 200
     manager._busy_since = 700
-    manager._local_success_time = 0.0
-    manager._worker_success_times = None
+    manager._worker_index = 0
+    manager._worker_success_times = SimpleNamespace(arr=np.zeros((1,), dtype=np.float64))
     manager.running_request_count = 1
     manager.req_id_to_out_inf = {1: object()}
     manager._record_inference_progress(FinishStatus())

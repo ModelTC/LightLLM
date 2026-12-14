@@ -68,14 +68,13 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         self.active_req_ids: set[int] = set()
         self.infos_queues = None  # 这个需要延迟初始化，否则使用的loop不对
         self.health_timeout = int(os.getenv("HEALTH_TIMEOUT", "200"))
+        # 本 worker 最近一次从空闲进入忙碌状态的单调时间戳，用于计算新请求到达后的健康检查宽限期。
+        # 仅保存在本地进程，避免其他空闲 worker 刚接收请求就刷新共享的全局推理进度，掩盖已卡死 worker 的超时。
         self._busy_since = time.monotonic()
-        self._local_success_time = 0.0
-        self._worker_success_times: Optional[SharedArray] = None
-        if args.httpserver_workers > 1:
-            # 同一服务的 worker 共享 P/D。每个进程只写自己的槽，探活时再取最大值，
-            # 避免逐 token 加锁或多个 worker 用旧时间覆盖新进度。
-            self._worker_index = int(os.environ["LIGHTLLM_PD_MASTER_WORKER_INDEX"])
-            self._worker_success_times = SharedArray("pd_master_success_times", (args.httpserver_workers,), np.float64)
+        # 同一服务的 worker 共享 P/D。每个进程只写自己的槽，探活时再取最大值，
+        # 避免逐 token 加锁或多个 worker 用旧时间覆盖新进度；单 worker 也统一走共享数组。
+        self._worker_index = int(os.environ["LIGHTLLM_PD_MASTER_WORKER_INDEX"]) if args.httpserver_workers > 1 else 0
+        self._worker_success_times = SharedArray("pd_master_success_times", (args.httpserver_workers,), np.float64)
         self.running_request_count = 0
         # 限流开关只在 PD Master 生效；P/D 节点不读取本地开关或超时配置，只执行 Master 下发的值。
         self.enable_pd_node_self_request_limit = not args.disable_pd_node_self_request_limit
@@ -102,21 +101,16 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
     @property
     def latest_success_infer_time(self) -> float:
-        if self._worker_success_times is None:
-            return self._local_success_time
         return float(self._worker_success_times.arr.max())
 
     def _record_inference_progress(self, finish_status: FinishStatus) -> None:
         # 失败、取消和 Decode 容量不足的分段标记都不代表实际产出了 token。
         if finish_status.is_error_finished() or finish_status.is_finished_pd_decode_capacity():
             return
-        now = time.monotonic()
-        if self._worker_success_times is None:
-            self._local_success_time = now
-        else:
-            self._worker_success_times.arr[self._worker_index] = now
+        self._worker_success_times.arr[self._worker_index] = time.monotonic()
 
     def is_healthy(self):
+        # 只要本地从空闲转忙的宽限期或全局最近产出 token 时间仍在 health_timeout 内，即判定健康。
         time_since_last_success = time.monotonic() - max(self._busy_since, self.latest_success_infer_time)
         if time_since_last_success <= self.health_timeout:
             return True
