@@ -370,7 +370,7 @@ class Autotuner:
                 cache_file = bundled_file
                 found = True
         if found:
-            logger.info(f"Loading cached configs for {self.kernel_name} - {static_key}")
+            logger.debug(f"Loading cached configs for {self.kernel_name} - {static_key}")
             with open(cache_file, "rb") as f:
                 self.cached_configs[static_key] = orjson.loads(f.read())
         else:

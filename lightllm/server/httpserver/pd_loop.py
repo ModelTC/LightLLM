@@ -15,7 +15,7 @@ from websockets import ClientConnection
 from lightllm.server.pd_io_struct import NodeRole, ObjType, SwitchRole
 from lightllm.server.httpserver.async_queue import AsyncQueue
 from lightllm.utils.net_utils import get_hostname_ip, format_host_port
-from lightllm.utils.log_utils import init_logger
+from lightllm.utils.log_utils import LogThrottle, init_logger
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 from lightllm.utils.pd_wire_codec import (
     PDWirePayloadTooLargeError,
@@ -27,13 +27,32 @@ from lightllm.utils.pd_wire_codec import (
 )
 from lightllm.utils.websocket_utils import PD_WEBSOCKET_WRITE_LIMIT, websocket_message_exceeds_limit
 from lightllm.server.httpserver.manager import HttpServerManager
-from ..pd_io_struct import PD_Client_Obj, PD_Master_Obj
+from ..pd_io_struct import PD_Client_Obj, PD_Master_Obj, format_pd_regist_summary
 from lightllm.server.core.objs import StartArgs
 from lightllm.server.core.objs import SamplingParams
 from lightllm.utils.error_utils import PDPrefillNodeStopGenToken, ServerBusyError
 from lightllm.utils.shm_port_args import get_shm_port_args
 
 logger = init_logger(__name__)
+
+_TRANSIENT_WS_ERRORS = (OSError, TimeoutError, websockets.exceptions.WebSocketException)
+_TRANSIENT_HTTP_ERRORS = (OSError, TimeoutError, httpx.HTTPError)
+_PD_DISCOVERY_ERROR_THROTTLE = LogThrottle(interval_sec=60.0)
+
+
+def _summarize_master_objs(id_to_pd_master_obj: Optional[Dict[int, PD_Master_Obj]]) -> str:
+    if id_to_pd_master_obj is None:
+        return "None"
+    items = [obj.host_ip_port for _, obj in sorted(id_to_pd_master_obj.items())]
+    count = len(items)
+    if count <= 4:
+        return f"count={count} endpoints={items}"
+    return f"count={count} endpoints=[{items[0]}, {items[1]}, ..., {items[-1]}]"
+
+
+def _format_exc_brief(exc: BaseException) -> str:
+    msg = str(exc).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
 
 
 async def timer_log(manager: HttpServerManager):
@@ -57,13 +76,19 @@ async def pd_handle_loop(manager: HttpServerManager, dp_index: Optional[int] = N
         manager.host_ip = manager.args.host
 
     id_to_handle_task: Dict[int, asyncio.Task] = {}
+    last_master_endpoints: Optional[Dict[int, str]] = None
 
     while True:
         try:
             id_to_pd_master_obj = await _get_pd_master_objs(manager.args)
-            logger.info(f"get pd_master_objs {id_to_pd_master_obj}")
-
             if id_to_pd_master_obj is not None:
+                current_endpoints = {node_id: obj.host_ip_port for node_id, obj in id_to_pd_master_obj.items()}
+                if current_endpoints != last_master_endpoints:
+                    logger.info(f"pd_master_objs updated: {_summarize_master_objs(id_to_pd_master_obj)}")
+                    last_master_endpoints = current_endpoints
+                else:
+                    logger.debug(f"get pd_master_objs ({_summarize_master_objs(id_to_pd_master_obj)})")
+
                 for node_id, pd_master_obj in list(id_to_handle_task.items()):
                     if node_id not in id_to_pd_master_obj:
                         id_to_handle_task[node_id].cancel()
@@ -107,6 +132,8 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
     # 创建转发队列
     forwarding_queue = AsyncQueue()
     auth_kwargs = _ws_auth_connect_kwargs(_resolve_auth_api_key(manager.args))
+    err_throttle = LogThrottle(interval_sec=60.0)
+    consecutive_failures = 0
 
     while True:
         forwarding_tokens_task = None
@@ -151,7 +178,19 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                 }
 
                 await websocket.send(json.dumps(regist_json))
-                logger.info(f"Sent registration JSON: {regist_json}")
+                regist_summary = format_pd_regist_summary(regist_json)
+                if consecutive_failures > 0:
+                    logger.info(
+                        f"Reconnected to pd_master {pd_master_obj.host_ip_port} after {consecutive_failures} "
+                        f"failed attempt(s); sent registration ({regist_summary})"
+                    )
+                    consecutive_failures = 0
+                    err_throttle.clear()
+                else:
+                    logger.info(
+                        f"Connected to pd_master {pd_master_obj.host_ip_port}; sent registration ({regist_summary})"
+                    )
+                logger.debug(f"Sent registration JSON: {regist_json}")
 
                 # 转发任务
                 forwarding_tokens_task = asyncio.create_task(
@@ -306,8 +345,20 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
             logger.warning(f"pd_handle_task {pd_master_obj} cancelled")
             return
 
+        except _TRANSIENT_WS_ERRORS as e:
+            consecutive_failures += 1
+            err_brief = _format_exc_brief(e)
+            should_log, suppressed = err_throttle.allow(err_brief)
+            if should_log:
+                suffix = f" (suppressed {suppressed} similar retries)" if suppressed else ""
+                logger.warning(
+                    f"connection to pd_master {pd_master_obj.host_ip_port} failed "
+                    f"(attempt={consecutive_failures}): {err_brief}{suffix}"
+                )
+            logger.debug("connection to pd_master %s traceback", pd_master_obj.host_ip_port, exc_info=True)
         except Exception as e:
-            logger.error("connetion to pd_master has error")
+            consecutive_failures += 1
+            logger.error(f"connection to pd_master {pd_master_obj.host_ip_port} has unexpected error: {e}")
             logger.exception(str(e))
         finally:
             # 结束回调会把已完成的任务移出 generation_tasks，先记下还在跑的请求。
@@ -323,7 +374,7 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
 
         await asyncio.sleep(0.2 if switching else 10)
         await forwarding_queue.get_all_data()
-        logger.info("reconnection to pd_master")
+        logger.debug(f"reconnecting to pd_master {pd_master_obj.host_ip_port}")
 
 
 async def _get_pd_master_objs(args: StartArgs) -> Optional[Dict[int, PD_Master_Obj]]:
@@ -370,13 +421,28 @@ async def _get_pd_master_objs(args: StartArgs) -> Optional[Dict[int, PD_Master_O
 
         raise ValueError(f"{endpoint} returned invalid httpserver_workers={worker_count}")
 
+    endpoint = (
+        format_host_port(args.config_server_host, ports.config_server_port)
+        if use_config_server
+        else format_host_port(args.pd_master_ip, ports.pd_master_port)
+    )
     try:
         async with httpx.AsyncClient(trust_env=False) as client:
             if use_config_server:
-                endpoint = format_host_port(args.config_server_host, ports.config_server_port)
-                return await get_from_config_server(client, endpoint)
+                result = await get_from_config_server(client, endpoint)
             else:
-                return await get_from_pd_master(client)
+                result = await get_from_pd_master(client)
+        _PD_DISCOVERY_ERROR_THROTTLE.reset_prefix(endpoint)
+        return result
+    except _TRANSIENT_HTTP_ERRORS as e:
+        err_brief = _format_exc_brief(e)
+        should_log, suppressed = _PD_DISCOVERY_ERROR_THROTTLE.allow((endpoint, err_brief))
+        if should_log:
+            suffix = f" (suppressed {suppressed} similar retries)" if suppressed else ""
+            logger.warning(f"failed to fetch pd_master_objs from {endpoint}: {err_brief}{suffix}")
+        logger.debug("fetch pd_master_objs from %s traceback", endpoint, exc_info=True)
+        await asyncio.sleep(10)
+        return None
     except Exception as e:
         logger.exception(str(e))
         await asyncio.sleep(10)

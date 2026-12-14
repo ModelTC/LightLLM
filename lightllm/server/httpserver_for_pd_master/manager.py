@@ -21,7 +21,7 @@ from ..tokenizer import get_tokenizer
 from ..httpserver.req_id_generator_client import ReqIDGenerator
 from ..httpserver.req_id_generator_server import convert_sub_id_to_group_id
 from fastapi import Request
-from lightllm.utils.log_utils import init_logger
+from lightllm.utils.log_utils import LogThrottle, init_logger
 from lightllm.server.metrics.manager import MetricClient
 from lightllm.utils.statics_utils import MovingAverage
 from lightllm.server.httpserver.manager import (
@@ -1594,6 +1594,9 @@ class PDManager:
         self.decode_nodes: List[PD_Client_Obj] = []
         self.url_to_pd_nodes: Dict[str, PD_Client_Obj] = {}
         self.selector = create_selector(args.select_p_d_node_strategy, self)
+        self._last_not_ready_state: Optional[Tuple[int, int, int, int]] = None
+        self._not_ready_log_throttle = LogThrottle(interval_sec=30.0)
+        self._health_fail_log_throttle = LogThrottle(interval_sec=15.0)
         self.elastic_controller = None
         if os.getenv("LIGHTLLM_PD_ELASTIC") == "1":
             from .elastic import ElasticController
@@ -1621,11 +1624,35 @@ class PDManager:
             is_ready = (
                 prefill_node_count == expected_prefill_node_count and decode_node_count == expected_decode_node_count
             )
+            throttle = getattr(self, "_not_ready_log_throttle", None)
+            if throttle is None:
+                throttle = LogThrottle(interval_sec=30.0)
+                self._not_ready_log_throttle = throttle
             if not is_ready:
-                logger.warning(
-                    f"PD nodes are not ready: current_prefill={prefill_node_count}, "
-                    f"expected_prefill={expected_prefill_node_count}, current_decode={decode_node_count}, "
-                    f"expected_decode={expected_decode_node_count}"
+                cur_state = (
+                    prefill_node_count,
+                    expected_prefill_node_count,
+                    decode_node_count,
+                    expected_decode_node_count,
+                )
+                prev_state = getattr(self, "_last_not_ready_state", None)
+                if prev_state != cur_state:
+                    throttle.reset("not_ready")
+                    self._last_not_ready_state = cur_state
+                should_log, suppressed = throttle.allow("not_ready")
+                if should_log:
+                    suffix = f" (suppressed {suppressed} similar checks)" if suppressed else ""
+                    logger.warning(
+                        f"PD nodes are not ready: current_prefill={prefill_node_count}, "
+                        f"expected_prefill={expected_prefill_node_count}, current_decode={decode_node_count}, "
+                        f"expected_decode={expected_decode_node_count}{suffix}"
+                    )
+            elif getattr(self, "_last_not_ready_state", None) is not None:
+                self._last_not_ready_state = None
+                throttle.reset("not_ready")
+                logger.info(
+                    f"PD nodes are ready: prefill={prefill_node_count}/{expected_prefill_node_count}, "
+                    f"decode={decode_node_count}/{expected_decode_node_count}"
                 )
             return is_ready
         except ValueError:
@@ -1660,14 +1687,29 @@ class PDManager:
                 return_exceptions=True,
             )
 
+        health_throttle = getattr(self, "_health_fail_log_throttle", None)
+        if health_throttle is None:
+            health_throttle = LogThrottle(interval_sec=15.0)
+            self._health_fail_log_throttle = health_throttle
+
         for node, result in zip(pd_nodes, results):
             if isinstance(result, BaseException):
-                logger.warning(f"PD {node.mode} node {node.client_ip_port} health check failed: {str(result)}")
+                key = (node.mode, node.client_ip_port, type(result).__name__)
+                should_log, suppressed = health_throttle.allow(key)
+                if should_log:
+                    suffix = f" (suppressed {suppressed} similar failures)" if suppressed else ""
+                    logger.warning(
+                        f"PD {node.mode} node {node.client_ip_port} health check failed: {str(result)}{suffix}"
+                    )
                 return False
             if result.status_code != 200:
-                logger.warning(
-                    f"PD {node.mode} node {node.client_ip_port} health check returned HTTP {result.status_code}"
-                )
+                key = (node.mode, node.client_ip_port, result.status_code)
+                should_log, suppressed = health_throttle.allow(key)
+                if should_log:
+                    suffix = f" (suppressed {suppressed} similar failures)" if suppressed else ""
+                    logger.warning(
+                        f"PD {node.mode} node {node.client_ip_port} health check returned HTTP {result.status_code}{suffix}"
+                    )
                 return False
 
         return True

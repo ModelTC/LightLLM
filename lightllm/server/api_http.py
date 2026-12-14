@@ -49,7 +49,7 @@ from .httpserver.manager import HttpServerManager
 from .httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
 from .api_lightllm import lightllm_get_score
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.utils.log_utils import init_logger
+from lightllm.utils.log_utils import LogThrottle, init_logger
 from lightllm.utils.error_utils import (
     ClientDisconnected,
     GenerationError,
@@ -133,9 +133,13 @@ _ACCESS_LOG_STATUS_COLORS = {2: "\033[32m", 3: "\033[36m", 4: "\033[33m", 5: "\0
 _ACCESS_LOG_RESET = "\033[0m"
 
 
+_HEALTH_PROBE_PATHS = frozenset({"/liveness", "/readiness", "/health", "/healthz"})
+
+
 class _AccessLogMiddleware:
     def __init__(self, app):
         self.app = app
+        self._probe_error_throttle = LogThrottle(interval_sec=30.0)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] not in ("http", "websocket"):
@@ -155,17 +159,23 @@ class _AccessLogMiddleware:
             if scope["type"] == "http":
                 status = status_holder["status"]
                 if status >= 400:
-                    msg = f"{scope['method']} {scope['path']} {status}"
-                    color = _ACCESS_LOG_STATUS_COLORS.get(status // 100, "")
-                    if color:
-                        msg = color + msg + _ACCESS_LOG_RESET
-                    if status >= 500:
-                        logger.error(msg)
-                    else:
-                        logger.warning(msg)
-
-
-_HEALTH_PROBE_PATHS = frozenset({"/liveness", "/readiness", "/health", "/healthz"})
+                    method = scope["method"]
+                    path = scope["path"]
+                    should_log = True
+                    suffix = ""
+                    if path in _HEALTH_PROBE_PATHS:
+                        should_log, suppressed = self._probe_error_throttle.allow((method, path, status))
+                        if suppressed:
+                            suffix = f" (suppressed {suppressed} similar probe logs)"
+                    if should_log:
+                        msg = f"{method} {path} {status}{suffix}"
+                        color = _ACCESS_LOG_STATUS_COLORS.get(status // 100, "")
+                        if color:
+                            msg = color + msg + _ACCESS_LOG_RESET
+                        if status >= 500:
+                            logger.error(msg)
+                        else:
+                            logger.warning(msg)
 
 
 def _get_configured_api_key() -> str | None:

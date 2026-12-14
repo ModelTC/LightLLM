@@ -213,6 +213,32 @@ class PD_Master_Obj:
         return f"PD_MASTER host_ip_port: {self.host_ip_port} node_id: {self.node_id}"
 
 
+def format_pd_regist_summary(regist_json: object) -> str:
+    """Return a concise single-line summary of PD registration payload without dumping full start_args."""
+    if not isinstance(regist_json, dict):
+        return str(regist_json)
+    parts = [
+        f"mode={regist_json.get('mode')}",
+        f"client={regist_json.get('client_ip_port')}",
+        f"node_id={regist_json.get('node_id')}",
+    ]
+    dp_index = regist_json.get("dp_index")
+    if dp_index is not None:
+        parts.append(f"dp_index={dp_index}")
+    conn_id = regist_json.get("connection_id")
+    if conn_id is not None:
+        parts.append(f"conn={str(conn_id)[:8]}")
+    start_args = regist_json.get("start_args")
+    if isinstance(start_args, dict):
+        topo = []
+        for key in ("tp", "dp", "nnodes", "node_rank"):
+            if key in start_args:
+                topo.append(f"{key}={start_args[key]}")
+        if topo:
+            parts.extend(topo)
+    return " ".join(parts)
+
+
 ####### 下边是 pd kv 传输使用的对象 ########
 
 

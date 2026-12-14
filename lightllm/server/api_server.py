@@ -1,16 +1,30 @@
+import os
+import socket
 import torch
 from .api_cli import add_cli_args
 from lightllm.server.core.objs.start_args_type import StartArgs
-from lightllm.utils.log_utils import init_logger, set_log_node_role
+from lightllm.utils.log_utils import init_logger, set_log_node_role, set_log_node_tag
+from lightllm.utils.net_utils import format_host_port, get_hostname_ip
 
 logger = init_logger(__name__)
+
+
+def _configure_log_node_identity(args: StartArgs) -> None:
+    set_log_node_role(args.run_mode)
+    if os.environ.get("LIGHTLLM_LOG_NODE_TAG"):
+        return
+    if args.run_mode in ("prefill", "decode", "pd_master"):
+        host = args.host
+        if not host or host in ("0.0.0.0", "::"):
+            host = get_hostname_ip() or socket.gethostname()
+        set_log_node_tag(format_host_port(host, args.port))
 
 
 def launch_server(args: StartArgs):
     _configure_httpserver_workers(args=args)
     if args.use_dp_split_mode_connect_pd_master and args.run_mode != "prefill":
         raise ValueError("--use_dp_split_mode_connect_pd_master only supports prefill")
-    set_log_node_role(args.run_mode)
+    _configure_log_node_identity(args)
     from .api_start import (
         pd_master_start,
         pd_master_multi_worker_start,

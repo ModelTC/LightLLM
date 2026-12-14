@@ -12,7 +12,7 @@ import ujson as json
 from anyio import fail_after
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from lightllm.server.pd_io_struct import ObjType
+from lightllm.server.pd_io_struct import ObjType, format_pd_regist_summary
 from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.pd_wire_codec import (
@@ -45,9 +45,12 @@ async def register_and_keep_alive(websocket: WebSocket):
     regist_json = json.loads(await websocket.receive_text())
     if isinstance(regist_json, dict) and isinstance(regist_json.get("start_args"), dict):
         regist_json["start_args"].pop("api_key", None)
-    logger.info(f"received regist_json {regist_json}")
+    client_summary = format_pd_regist_summary(regist_json)
+    logger.info(f"received registration: {client_summary}")
+    logger.debug(f"received regist_json {regist_json}")
     pd_client = await g_objs.httpserver_manager.register_pd(regist_json, websocket)
 
+    clean_disconnect = False
     try:
         while True:
             # Avoid creating a new Task per message so queued PD token packs
@@ -101,18 +104,22 @@ async def register_and_keep_alive(websocket: WebSocket):
                 await g_objs.httpserver_manager.put_to_handle_queue(obj)
 
     except TimeoutError:
-        logger.warning(f"client {regist_json} heartbeat timed out after {_PD_READ_TIMEOUT} seconds")
+        logger.warning(f"client ({client_summary}) heartbeat timed out after {_PD_READ_TIMEOUT} seconds")
         try:
             await websocket.close(code=1011, reason="PD heartbeat timed out")
         except Exception:
-            logger.debug(f"failed to close timed-out client {regist_json}", exc_info=True)
+            logger.debug(f"failed to close timed-out client ({client_summary})", exc_info=True)
     except WebSocketDisconnect as e:
-        logger.info(f"client {regist_json} disconnected: {str(e)}")
+        clean_disconnect = True
+        logger.info(f"client ({client_summary}) disconnected: {str(e)}")
     except Exception as e:
-        logger.error(f"client {regist_json} has error {str(e)}")
+        logger.error(f"client ({client_summary}) has error {str(e)}")
         logger.exception(str(e))
     finally:
-        logger.error(f"client {regist_json} removed")
+        if clean_disconnect:
+            logger.info(f"client ({client_summary}) removed")
+        else:
+            logger.warning(f"client ({client_summary}) removed")
         await g_objs.httpserver_manager.remove_pd(pd_client=pd_client, websocket=websocket)
     return
 

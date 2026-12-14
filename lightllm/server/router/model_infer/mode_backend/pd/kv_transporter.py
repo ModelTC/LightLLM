@@ -21,11 +21,13 @@ def create_kv_transporter(
     if backend == "nixl":
         from .nixl_kv_transporter import NixlKVTransporter
 
+        host_ip = args.host if args.host and args.host not in ("0.0.0.0", "::") else get_hostname_ip()
         return NixlKVTransporter(
             node_id=node_id,
             tp_idx=tp_idx,
             kv_move_buffer=kv_move_buffer,
             pd_page_kind_payload_bytes=pd_page_kind_payload_bytes,
+            host_ip=host_ip,
         )
 
     if backend == "nccl":

@@ -141,9 +141,11 @@ class NixlKVTransporter:
         tp_idx: int,
         kv_move_buffer: Tensor,
         pd_page_kind_payload_bytes: dict[str, int],
+        host_ip: Optional[str] = None,
     ):
         self.node_id = node_id
         self.tp_idx = tp_idx
+        self.host_ip = str(host_ip).strip() if host_ip else None
         self.capture_telemetry = os.getenv("LIGHTLLM_NIXL_CAPTURE_TELEMETRY", "0").lower() in (
             "1",
             "true",
@@ -209,6 +211,9 @@ class NixlKVTransporter:
 
     @property
     def agent_name(self) -> str:
+        host_ip = getattr(self, "host_ip", None)
+        if host_ip:
+            return f"{host_ip}_{self.node_id}_{self.tp_idx}"
         return f"{self.node_id}_{self.tp_idx}"
 
     @property

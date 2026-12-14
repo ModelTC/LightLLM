@@ -7,13 +7,14 @@ import os
 import time
 from typing import Optional
 
-_FORMAT = "%(levelname)s %(asctime)s %(node_role)s[%(filename)s:%(lineno)d] %(message)s"
+_FORMAT = "%(levelname)s %(asctime)s %(node_role)s%(node_tag)s[%(filename)s:%(lineno)d] %(message)s"
 _DATE_FORMAT = "%m-%d %H:%M:%S"
 
 _LOG_LEVEL = os.environ.get("LIGHTLLM_LOG_LEVEL", "info")
 _LOG_LEVEL = getattr(logging, _LOG_LEVEL.upper(), 0)
 _LOG_DIR = os.environ.get("LIGHTLLM_LOG_DIR", None)
 _LOG_NODE_ROLE = os.environ.get("LIGHTLLM_LOG_NODE_ROLE", "")
+_LOG_NODE_TAG = os.environ.get("LIGHTLLM_LOG_NODE_TAG", "")
 
 _PD_NODE_ROLE_MARKERS = {
     "prefill": "P",
@@ -71,6 +72,17 @@ def set_log_node_role(run_mode: str):
         os.environ.pop("LIGHTLLM_LOG_NODE_ROLE", None)
 
 
+def set_log_node_tag(node_tag: Optional[str]):
+    """Add a node identity tag (e.g. host:port or pod name) to logs and propagate it to child processes."""
+    global _LOG_NODE_TAG
+    cleaned = str(node_tag).strip() if node_tag is not None else ""
+    _LOG_NODE_TAG = cleaned
+    if _LOG_NODE_TAG:
+        os.environ["LIGHTLLM_LOG_NODE_TAG"] = _LOG_NODE_TAG
+    else:
+        os.environ.pop("LIGHTLLM_LOG_NODE_TAG", None)
+
+
 class NewLineFormatter(logging.Formatter):
     """Adds logging prefix to newlines to align multi-line messages."""
 
@@ -79,6 +91,7 @@ class NewLineFormatter(logging.Formatter):
 
     def format(self, record):
         record.node_role = f"[{_LOG_NODE_ROLE}] " if _LOG_NODE_ROLE else ""
+        record.node_tag = f"[{_LOG_NODE_TAG}] " if _LOG_NODE_TAG else ""
         msg = logging.Formatter.format(self, record)
         if record.message != "":
             parts = msg.split(record.message)
@@ -173,3 +186,37 @@ def log_time_ready(mark_name, time_count: int):
         return True
     else:
         return False
+
+
+class LogThrottle:
+    """Rate-limit repetitive log messages per key while counting suppressed entries."""
+
+    def __init__(self, interval_sec: float = 30.0, max_keys: int = 256):
+        self.interval_sec = float(interval_sec)
+        self.max_keys = int(max_keys)
+        self._state: dict[object, tuple[float, int]] = {}
+
+    def allow(self, key: object, now: Optional[float] = None) -> tuple[bool, int]:
+        ts = time.monotonic() if now is None else float(now)
+        entry = self._state.get(key)
+        if entry is None:
+            if len(self._state) >= self.max_keys:
+                self._state.clear()
+            self._state[key] = (ts, 0)
+            return True, 0
+        last_ts, suppressed = entry
+        if ts - last_ts >= self.interval_sec:
+            self._state[key] = (ts, 0)
+            return True, suppressed
+        self._state[key] = (last_ts, suppressed + 1)
+        return False, 0
+
+    def reset(self, key: object) -> None:
+        self._state.pop(key, None)
+
+    def clear(self) -> None:
+        self._state.clear()
+
+    def reset_prefix(self, prefix: object) -> None:
+        for key in [k for k in self._state if k == prefix or (isinstance(k, tuple) and k and k[0] == prefix)]:
+            self._state.pop(key, None)
