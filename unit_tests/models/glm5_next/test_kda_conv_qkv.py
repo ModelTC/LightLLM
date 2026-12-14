@@ -120,6 +120,30 @@ def test_conv_norm_cuda_graph_changing_boundaries(lengths):
         assert torch.equal(states, expected_states)
 
 
+def test_conv_qkv_token_stride_above_int32_range():
+    if torch.cuda.mem_get_info()[0] < 6 * 1024 ** 3:
+        pytest.skip("Large-stride regression requires 6 GiB of available GPU memory")
+    heads, channels = 1, 3 * 128
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    projection = torch.empty_strided((3, channels), (2 ** 30, 1), **options)
+    projection[0].fill_(1)
+    projection[1].fill_(1)
+    projection[2].fill_(2)
+    weights = torch.zeros(channels, 4, **options)
+    weights[:, -1] = 1
+    states = torch.zeros(1, channels, 3, **options)
+    metadata = dict(device="cuda", dtype=torch.int32)
+    starts = torch.tensor([0, 2, 3], **metadata)
+    slots = torch.tensor([-1, 0], **metadata)
+    cached = torch.zeros(2, **metadata)
+    actual = causal_conv1d_qkv(projection, weights, states, starts, slots, cached, 2, use_qk_l2norm=False)
+    expected = torch.nn.functional.silu(torch.tensor(2.0)).to(torch.bfloat16).item()
+    for output in actual:
+        torch.testing.assert_close(output[0, 0], torch.ones((heads, 128), **options), atol=0, rtol=0)
+        torch.testing.assert_close(output[0, 2], torch.full((heads, 128), expected, **options), atol=0, rtol=0)
+    torch.testing.assert_close(states[0, :, -1], torch.full((channels,), 2, **options), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("heads", [2, 8])
 @pytest.mark.parametrize("state_width", [3, 7])
 def test_conv_norm_chained_prefills(heads, state_width):

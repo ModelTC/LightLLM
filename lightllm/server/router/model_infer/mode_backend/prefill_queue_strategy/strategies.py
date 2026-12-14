@@ -4,6 +4,7 @@ from .base import PrefillQueueStrategy
 
 if TYPE_CHECKING:
     from lightllm.server.router.model_infer.infer_batch import InferReq
+    from ..base_backend import ModeBackend
 
 
 def remaining_prefill_tokens(req: "InferReq") -> int:
@@ -28,16 +29,37 @@ class PromoteShortestPrefillStrategy(PrefillQueueStrategy):
     负优先级请求按原始相对顺序排在前面，非负优先级请求视为普通请求。
     除被提升的最短请求外，其他普通请求保持原始相对顺序。
     prompt 已处理完成的请求按零个剩余 token 计算。
+
+    PD Prefill 的 chunked 预算可能被提升的短请求连续占满。为避免同一个
+    常规队首在没有任何 KV 进展时被无限越过，该队首最多连续被越过一次；下一轮
+    将它排在普通请求首位。高优先级组的相对顺序不受影响。
     """
+
+    def __init__(self, backend: "ModeBackend") -> None:
+        super().__init__(backend)
+        self._bypassed_normal_head: tuple[int, int] | None = None
 
     def reorder_prefill(self, prefill_reqs: List["InferReq"]) -> List["InferReq"]:
         high_priority_reqs = [req for req in prefill_reqs if infer_priority(req) < 0]
         normal_reqs = [req for req in prefill_reqs if infer_priority(req) >= 0]
         if not normal_reqs:
+            self._bypassed_normal_head = None
+            return high_priority_reqs
+
+        use_starvation_guard = self.backend.allow_prefill_chunk_capping
+        normal_head = normal_reqs[0]
+        head_state = (normal_head.req_id, normal_head.cur_kv_len)
+        if use_starvation_guard and self._bypassed_normal_head == head_state:
+            self._bypassed_normal_head = None
+            high_priority_reqs.extend(normal_reqs)
             return high_priority_reqs
 
         shortest_req = min(normal_reqs, key=remaining_prefill_tokens)
         normal_reqs.remove(shortest_req)
+        if use_starvation_guard and shortest_req is not normal_head:
+            self._bypassed_normal_head = head_state
+        else:
+            self._bypassed_normal_head = None
         high_priority_reqs.append(shortest_req)
         high_priority_reqs.extend(normal_reqs)
         return high_priority_reqs

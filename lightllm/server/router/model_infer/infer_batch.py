@@ -502,6 +502,8 @@ class InferSamplingParams:
 
 
 class InferReq:
+    _scheduled_chunked_end: Optional[int] = None
+
     class _CpuCacheTaskStatus(enum.Enum):
         NOT_STARTED = 0
         RUNNING = 1
@@ -855,35 +857,23 @@ class InferReq:
         return [(self.req_idx, position, token_id) for position, token_id in enumerate(token_ids, start)]
 
     def get_chuncked_input_token_ids(self):
-        chunked_start = self.cur_kv_len
-        chunked_end = min(self.get_cur_total_len(), chunked_start + self.args.chunked_prefill_size)
-        chunked_end = adjust_mm_chunk_end(chunked_start, chunked_end, self.mm_input_spans)
-        return self.shm_req.shm_prompt_ids.arr[0:chunked_end]
+        return self.shm_req.shm_prompt_ids.arr[0 : self.get_chuncked_input_token_len()]
 
     def get_chuncked_input_token_ids_for_hybrid_att(self):
-        big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
-
-        chunked_start = self.cur_kv_len
-        chunked_end = chunked_start + self.args.chunked_prefill_size
-        big_page_end = ((chunked_start // big_page_token_num) + 1) * big_page_token_num
-        total_end = self.get_cur_total_len()
-        end = min(total_end, chunked_end, big_page_end)
-
-        if chunked_start < self.hybrid_cache_len < end and not any(
-            start < self.hybrid_cache_len < stop for start, stop in self.mm_input_spans
-        ):
-            # 多模态块内部不会保存 checkpoint，不能为它额外切分。
-            end = self.hybrid_cache_len
-
-        end = adjust_mm_chunk_end(chunked_start, end, self.mm_input_spans)
-        return self.shm_req.shm_prompt_ids.arr[0:end]
+        return self.shm_req.shm_prompt_ids.arr[0 : self.get_chuncked_input_token_len_for_hybrid_att()]
 
     def get_chuncked_input_token_len(self):
+        scheduled_end = self._scheduled_chunked_end
+        if scheduled_end is not None:
+            return scheduled_end
         chunked_start = self.cur_kv_len
         chunked_end = min(self.get_cur_total_len(), chunked_start + self.args.chunked_prefill_size)
         return adjust_mm_chunk_end(chunked_start, chunked_end, self.mm_input_spans)
 
     def get_chuncked_input_token_len_for_hybrid_att(self):
+        scheduled_end = self._scheduled_chunked_end
+        if scheduled_end is not None:
+            return scheduled_end
         big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
         chunked_start = self.cur_kv_len
         chunked_end = chunked_start + self.args.chunked_prefill_size
@@ -895,6 +885,35 @@ class InferReq:
         ):
             end = self.hybrid_cache_len
         return adjust_mm_chunk_end(chunked_start, end, self.mm_input_spans)
+
+    def plan_chunked_prefill(self, token_budget: int, kv_budget: int) -> Optional[Tuple[int, int]]:
+        """Size this chunk and retain a shortened end only if its KV pages fit."""
+        if self._scheduled_chunked_end is not None:
+            self._scheduled_chunked_end = None
+        start = self.cur_kv_len
+        nominal_end = self.get_chuncked_input_token_len()
+        end_limit = start + token_budget
+        if nominal_end <= end_limit:
+            return nominal_end - start, self.kv_cache_alloc_need(nominal_end)
+        if token_budget <= 0:
+            return None
+        end = adjust_mm_chunk_end(start, end_limit, self.mm_input_spans)
+        # The multimodal boundary can expand the chunk past the budget.
+        if not start < end <= end_limit:
+            return None
+        alloc_token_num = self.kv_cache_alloc_need(end)
+        if alloc_token_num > kv_budget:
+            # Filling the remainder is optional. The nominal chunk was
+            # already deferred, so this request should wait without pausing.
+            return None
+        self._scheduled_chunked_end = end
+        return end - start, alloc_token_num
+
+    def commit_chunked_prefill(self) -> None:
+        """Advance KV progress after forward and checkpoint consumers use the chunk end."""
+        self.cur_kv_len = self.get_chuncked_input_token_len()
+        if self._scheduled_chunked_end is not None:
+            self._scheduled_chunked_end = None
 
     def set_next_gen_token_id(self, next_token_id: int, logprob: float, output_len: int, rank: int = -1):
         index = self.shm_req.input_len + output_len

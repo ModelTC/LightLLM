@@ -104,6 +104,7 @@ def chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter(
     seq_start = tl.load(cu_seqlens + seq_id).to(tl.int32)
     seq_end = tl.load(cu_seqlens + seq_id + 1).to(tl.int32)
     seq_len = seq_end - seq_start
+    seq_start = seq_start.to(tl.int64)
     chunk_start = chunk_id_in_seq * chunk_size
     row_start = chunk_start + row_subtile_id * subchunk_size
     col_start = chunk_start + col_subtile_id * subchunk_size
@@ -175,7 +176,11 @@ def chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter(
         # Use the first row's G as a shared anchor: the two decay factors
         # multiply to exp2(G_i - G_j) without separately forming exp2(-G_j).
         # [head_block_size,]
-        g_anchor = tl.load(g + row_start * head_num * head_dim + channel_offsets, mask=valid_channels, other=0)
+        g_anchor = tl.load(
+            g + row_start.to(tl.int64) * head_num * head_dim + channel_offsets,
+            mask=valid_channels,
+            other=0,
+        )
         # [subchunk_size, head_block_size]
         g_rows = tl.load(p_g, boundary_check=(0, 1))
         gated_k_rows = tl.load(p_k, boundary_check=(0, 1)) * exp2(g_rows - g_anchor[None, :])
@@ -242,6 +247,7 @@ def chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra(
     seq_start = tl.load(cu_seqlens + seq_id).to(tl.int32)
     seq_end = tl.load(cu_seqlens + seq_id + 1).to(tl.int32)
     seq_len = seq_end - seq_start
+    seq_start = seq_start.to(tl.int64)
     chunk_start = chunk_id_in_seq * chunk_size
     row_start = chunk_start + subtile_id * subchunk_size
     if row_start >= seq_len:
@@ -492,6 +498,7 @@ def recompute_w_u_fwd_kernel(
     seq_start = tl.load(cu_seqlens + seq_id).to(tl.int32)
     seq_end = tl.load(cu_seqlens + seq_id + 1).to(tl.int32)
     seq_len = seq_end - seq_start
+    seq_start = seq_start.to(tl.int64)
     chunk_start = chunk_id_in_seq * chunk_size
     last_idx = min(chunk_start + chunk_size, seq_len) - 1
     p_beta = tl.make_block_ptr(
@@ -705,6 +712,7 @@ def chunk_gla_fwd_kernel_o(
     seq_start = tl.load(cu_seqlens + seq_id).to(tl.int32)
     seq_end = tl.load(cu_seqlens + seq_id + 1).to(tl.int32)
     seq_len = seq_end - seq_start
+    seq_start = seq_start.to(tl.int64)
     chunk_start = chunk_id_in_seq * chunk_size
 
     causal_mask = tl.arange(0, chunk_size)[:, None] >= tl.arange(0, chunk_size)[None, :]
@@ -728,7 +736,7 @@ def chunk_gla_fwd_kernel_o(
             order=(1, 0),
         )
         p_h = tl.make_block_ptr(
-            base=h + (global_chunk_id * head_num + head_id) * head_dim * value_head_dim,
+            base=h + (global_chunk_id.to(tl.int64) * head_num + head_id) * head_dim * value_head_dim,
             shape=(head_dim, value_head_dim),
             strides=(value_head_dim, 1),
             offsets=(key_block_id * head_block_size, value_block_id * value_block_size),
@@ -916,6 +924,7 @@ def kda_gate_cumsum_fwd_kernel(
     seq_start = tl.load(cu_seqlens + seq_id).to(tl.int32)
     seq_end = tl.load(cu_seqlens + seq_id + 1).to(tl.int32)
     seq_len = seq_end - seq_start
+    seq_start = seq_start.to(tl.int64)
     chunk_start = chunk_id_in_seq * chunk_size
     head_dim_start = head_block_id * head_block_size
 

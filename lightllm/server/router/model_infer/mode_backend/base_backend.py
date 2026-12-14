@@ -57,6 +57,8 @@ from lightllm.utils.profiler import ProcessProfiler, ProfilerCmd
 
 
 class ModeBackend:
+    allow_prefill_chunk_capping = False
+
     def __init__(self) -> None:
         self.shm_req_manager = ShmReqManager()
 
@@ -717,6 +719,11 @@ class ModeBackend:
 
         return True
 
+    def _plan_prefill(self, req: InferReq, token_budget: int, kv_budget: int) -> Optional[Tuple[int, int]]:
+        """Return compute and KV requirements of a chunk that fits the compute budget."""
+        requirements = req.prefill_need_token_num(is_chuncked_prefill=not self.disable_chunked_prefill)
+        return requirements if requirements[0] <= token_budget else None
+
     def _get_classed_reqs(
         self,
         req_ids: List[int] = None,
@@ -782,6 +789,7 @@ class ModeBackend:
         prefill_tokens = 0
 
         can_alloc_token_num = g_infer_context.get_can_alloc_token_num()
+        plan_prefill = self._plan_prefill
 
         for req_obj in ready_reqs:
             if req_obj.filter_mark:
@@ -845,11 +853,10 @@ class ModeBackend:
                     continue
 
                 # 计算预算按本轮实际处理的 token 数累计，KV 预算按需要额外分配的页容量扣减。
-                token_num, alloc_token_num = req_obj.prefill_need_token_num(
-                    is_chuncked_prefill=not self.disable_chunked_prefill
-                )
-                if prefill_tokens + token_num > self.batch_max_tokens:
+                plan = plan_prefill(req_obj, self.batch_max_tokens - prefill_tokens, can_alloc_token_num)
+                if plan is None:
                     continue
+                token_num, alloc_token_num = plan
                 if alloc_token_num <= can_alloc_token_num:
                     req_obj.alloc_kv_mem(alloc_token_num)
                     prefill_tokens += token_num
@@ -964,10 +971,9 @@ class ModeBackend:
         for req_obj in run_reqs:
             req_obj: InferReq = req_obj
             if is_chuncked_mode:
-                new_kv_len = req_obj.get_chuncked_input_token_len()
+                req_obj.commit_chunked_prefill()
             else:
-                new_kv_len = req_obj.get_cur_total_len()
-            req_obj.cur_kv_len = new_kv_len
+                req_obj.cur_kv_len = req_obj.get_cur_total_len()
             if is_master_in_dp:
                 req_obj.shm_req.shm_cur_kv_len = req_obj.cur_kv_len
 
