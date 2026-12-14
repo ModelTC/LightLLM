@@ -43,9 +43,7 @@ def test_detokenization_workers_cli_and_start_args_default_to_none():
         ("visual_only", None, 1, 1, 0, None),
     ],
 )
-def test_detokenization_workers_follow_run_mode(
-    monkeypatch, run_mode, workers, dp, nnodes, node_rank, expected
-):
+def test_detokenization_workers_follow_run_mode(monkeypatch, run_mode, workers, dp, nnodes, node_rank, expected):
     seen = {}
 
     def capture(args):
@@ -199,7 +197,9 @@ def test_launch_subprocesses_starts_configured_detoken_workers(monkeypatch, tmp_
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (model_dir / "config.json").write_text(
-        json.dumps({"model_type": "llama", "max_position_embeddings": 1024, "torch_dtype": "bfloat16", "eos_token_id": [2]}),
+        json.dumps(
+            {"model_type": "llama", "max_position_embeddings": 1024, "torch_dtype": "bfloat16", "eos_token_id": [2]}
+        ),
         encoding="utf-8",
     )
 
@@ -261,7 +261,9 @@ def test_launch_subprocesses_starts_configured_detoken_workers(monkeypatch, tmp_
         (2, 12, 1, True),
     ],
 )
-def test_httpserver_handle_loop_wakeup_coalescing(detoken_workers, burst_count, expected_scans, expect_remaining_pollin):
+def test_httpserver_handle_loop_wakeup_coalescing(
+    detoken_workers, burst_count, expected_scans, expect_remaining_pollin
+):
     from lightllm.server.httpserver.manager import HttpServerManager
     from lightllm.server.pd_io_struct import NodeRole
 
