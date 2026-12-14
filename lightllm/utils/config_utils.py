@@ -479,6 +479,7 @@ def is_linear_att_mixed_model(model_path: str) -> bool:
         return False
 
 
+@lru_cache(maxsize=None)
 def is_hybrid_att_model(model_path: str) -> bool:
     """Models whose non-full attention state follows hybrid checkpoint pages."""
     return get_model_type(model_path) in ("deepseek_v4", "deepseek_v41") or is_linear_att_mixed_model(model_path)

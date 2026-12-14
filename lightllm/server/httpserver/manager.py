@@ -112,7 +112,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         # recv from detokenization
         self.zmq_recv_socket = context.socket(zmq.SUB)
-        self.zmq_recv_socket.connect(f"{args.zmq_mode}127.0.0.1:{ports.http_server_port}")
+        for port in ports.http_server_ports:
+            self.zmq_recv_socket.connect(f"{args.zmq_mode}127.0.0.1:{port}")
         self.zmq_recv_socket.setsockopt(zmq.SUBSCRIBE, b"")
 
         self.tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
@@ -1087,10 +1088,20 @@ class HttpServerManager(HttpRlManagerHelper, object):
             else:
                 asyncio.create_task(pd_handle_loop(self))
 
+        # 普通服务和 Decode 都会连续输出 token。多个 Detoken 进程的唤醒通知合并后，
+        # 如果每个请求只读一个 token，剩余输出可能要等到下次唤醒或 50 ms 超时。
+        # 因此一次读完当前已入队的 token。Decode 的转发窗口只能合并已从共享内存取出的输出。
+        read_all_queued_tokens = self.pd_mode in (NodeRole.NORMAL, NodeRole.D) and self.args.detokenization_workers > 1
         while True:
             try:
                 await asyncio.wait_for(self.zmq_recv_socket.recv_pyobj(), timeout=0.05)
-            except asyncio.TimeoutError:
+                # 多 detoken 进程下合并同一时间片投递的唤醒信号，限制单轮最多排空次数防止饥饿
+                if self.args.detokenization_workers > 1:
+                    for _ in range(self.args.detokenization_workers * 5):
+                        if not (self.zmq_recv_socket.getsockopt(zmq.EVENTS) & zmq.POLLIN):
+                            break
+                        await self.zmq_recv_socket.recv_pyobj(zmq.NOBLOCK)
+            except (asyncio.TimeoutError, zmq.Again):
                 pass
 
             try:
@@ -1103,7 +1114,10 @@ class HttpServerManager(HttpRlManagerHelper, object):
                     for req in req_status.group_req_objs.shm_req_objs:
                         req_id = req.request_id
                         read_token_count = 1
-                        if req.out_tokens_queue.is_full():
+                        if read_all_queued_tokens:
+                            # 只取一次队列长度，读取期间新入队的 token 留到下一轮，避免拖延其他请求。
+                            read_token_count = len(req.out_tokens_queue)
+                        elif req.out_tokens_queue.is_full():
                             read_token_count = LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
 
                         for _ in range(read_token_count):

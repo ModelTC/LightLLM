@@ -10,7 +10,7 @@ from .metrics import Monitor
 from prometheus_client import generate_latest
 from lightllm.server.core.objs import StartArgs
 from rpyc import SocketStream
-from lightllm.utils.log_utils import init_logger
+from lightllm.utils.log_utils import init_logger, log_time_ready
 from lightllm.utils.graceful_utils import graceful_registry
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.process_check import start_parent_check_thread
@@ -135,9 +135,9 @@ class MetricClient(threading.Thread):
     def _append_task(self, task_func):
         try:
             self.task_queue.put_nowait(task_func)
-        except queue.Full as e:
-            logger.warning(f"monitor task queue is full, error {str(e)}")
-        return
+        except queue.Full:
+            if log_time_ready("metric_client_queue_full", 30):
+                logger.warning("monitor task queue is full")
 
     def run(self):
         while True:

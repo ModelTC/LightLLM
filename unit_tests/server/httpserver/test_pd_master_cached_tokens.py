@@ -42,6 +42,8 @@ def _make_manager(monkeypatch):
     mgr.pd_cache_high_priority_min_prompt_tokens = 8192
     mgr.disable_pd_cache_high_priority = False
     mgr.running_request_count = 0
+    mgr._worker_index = 0
+    mgr._worker_success_times = SimpleNamespace(arr=np.zeros((1,), dtype=np.float64))
     counter = [0]
 
     def gen_id():

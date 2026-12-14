@@ -351,6 +351,44 @@ def test_real_pd_master_generation_sse_busy_and_cancellation(tmp_path, monkeypat
             raise
 
 
+def test_waiting_worker_uses_other_workers_inference_progress(tmp_path, monkeypatch):
+    """An idle peer accepting work cannot mask a stall, but its first output can."""
+    monkeypatch.setenv("HEALTH_TIMEOUT", "2")
+
+    async def run(master):
+        waiting, producing = ["http://" + worker["host_ip_port"] for worker in master.workers]
+        payload = {"inputs": "hello world", "parameters": {"max_new_tokens": 2}}
+        async with FakePDPeers(master.workers) as peers, httpx.AsyncClient(trust_env=False, timeout=30) as client:
+            for url in (waiting, producing):
+                await _wait_http_status(client, url + "/health", 200)
+            peers.hold_prompt_ids = True
+            pending = [asyncio.create_task(client.post(waiting + "/generate", json=payload))]
+            try:
+                await _wait_until(lambda: len(peers.blocked_prefills) == 1)
+                stalled = await _wait_http_status(client, waiting + "/health", 503)
+                assert stalled.json()["inference_healthy"] is False
+                assert (await client.get(waiting + "/liveness")).status_code == 200
+
+                pending.append(asyncio.create_task(client.post(producing + "/generate", json=payload)))
+                await _wait_until(lambda: len(peers.blocked_prefills) == 2)
+                assert (await client.get(producing + "/health")).status_code == 200
+                assert (await client.get(waiting + "/health")).status_code == 503
+
+                peers.hold_prompt_ids = False
+                response = await client.post(producing + "/generate", json=payload)
+                assert response.status_code == 200, response.text
+                assert (await client.get(waiting + "/health")).status_code == 200
+                await _wait_http_status(client, waiting + "/health", 503)
+                assert all(not task.done() for task in pending)
+            finally:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    with running_pd_master(tmp_path) as master:
+        asyncio.run(run(master))
+
+
 def test_real_health_aggregation_and_private_channel_isolation(tmp_path):
     """Public health succeeds only while every real worker has usable P/D peers."""
 
@@ -368,7 +406,8 @@ def test_real_health_aggregation_and_private_channel_isolation(tmp_path):
                 assert health.json() == {"message": "Ok"}
 
             readiness = await _wait_http_status(client, master.public_url + "/readiness", 503)
-            health = await _wait_http_status(client, master.public_url + "/health", 503)
+            # Two failed checks at a 16s interval, plus scheduling slack.
+            health = await _wait_http_status(client, master.public_url + "/health", 503, timeout=37)
             assert readiness.json() == {"status": "not ready"}
             assert health.json() == {"message": "Error"}
 

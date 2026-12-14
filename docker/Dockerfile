@@ -62,6 +62,10 @@ RUN pip install -r /lightllm/requirements.txt --no-cache-dir \
     -i https://pypi.org/simple \
     --extra-index-url https://download.pytorch.org/whl/cu130
 RUN PIP_NO_INDEX=0 pip install --no-cache-dir "flash-qla==${FLASHQLA_VERSION}" -i https://pypi.org/simple
+
+# Use the image toolkit even when a pip dependency adds nvcc to /opt/conda/bin.
+ENV CUDA_HOME=/usr/local/cuda \
+    PATH=/usr/local/cuda/bin:$PATH
 RUN export CPATH=/usr/local/cuda/targets/x86_64-linux/include/cccl:/usr/local/cuda/targets/x86_64-linux/include${CPATH:+:${CPATH}} && \
     git clone ${FLASH_MLA_REPO} /root/FlashMLA && \
     cd /root/FlashMLA && \
@@ -72,8 +76,7 @@ RUN export CPATH=/usr/local/cuda/targets/x86_64-linux/include/cccl:/usr/local/cu
 
 RUN apt-get update && apt-get install -y libnuma-dev && rm -rf /var/lib/apt/lists/*
 
-ENV CUDA_HOME=/usr/local/cuda \
-    GDRCOPY_HOME=/usr/src/gdrdrv-2.4.4/
+ENV GDRCOPY_HOME=/usr/src/gdrdrv-2.4.4/
 
 RUN if [ "${ENABLE_CACHE}" = "1" ]; then \
       apt-get update && apt-get install -y libboost-dev zlib1g-dev && rm -rf /var/lib/apt/lists/*; \

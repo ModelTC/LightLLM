@@ -78,6 +78,9 @@ def _launch_subprocesses(args: StartArgs):
     if args.run_mode not in ["normal", "prefill", "decode", "visual_only"]:
         return
 
+    from .api_server import configure_detokenization_workers
+
+    configure_detokenization_workers(args)
     _auto_set_prefill_queue_strategy(args)
     auto_set_page_size(args)
 
@@ -490,12 +493,10 @@ def _launch_subprocesses(args: StartArgs):
             start_args=[(args,)],
         )
 
-    router_process, _ = process_manager.start_submodule_processes(
-        start_funcs=[start_router_process, start_detokenization_process],
-        start_args=[
-            (args,),
-            (args,),
-        ],
+    detoken_workers = int(args.detokenization_workers)
+    router_process, *_ = process_manager.start_submodule_processes(
+        start_funcs=[start_router_process] + [start_detokenization_process] * detoken_workers,
+        start_args=[(args,)] + [(args, worker_id) for worker_id in range(detoken_workers)],
     )
     process_manager.register_process_tree(router_process)
 
@@ -550,6 +551,10 @@ def pd_master_start(args: StartArgs):
     set_unique_server_name(args)
     if args.run_mode != "pd_master":
         return
+
+    # PD Master 仅做单条 prompt 分词并由专用线程池控制并发；关闭 tokenizers 的 rayon 线程池，
+    # 避免按宿主机核数拉起大量多余 OS 线程。
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
     auto_set_max_req_total_len(args)
     auto_set_response_parsers(args)

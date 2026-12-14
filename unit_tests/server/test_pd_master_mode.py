@@ -1,8 +1,10 @@
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from easydict import EasyDict
 
@@ -224,7 +226,7 @@ def test_pd_manager_checks_all_connected_node_health(monkeypatch):
 
     class FakeAsyncClient:
         def __init__(self, **kwargs):
-            assert kwargs == {"timeout": 8, "trust_env": False}
+            assert kwargs == {"timeout": 20, "trust_env": False}
 
         async def __aenter__(self):
             return self
@@ -319,23 +321,76 @@ def test_prefill_reconnection_preserves_other_nodes_inflight_prompt_chars():
     assert [node.dispatched_req_num for node in manager.prefill_nodes] == [1, 2]
 
 
+def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work(monkeypatch):
+    from lightllm.utils.envs_utils import get_pd_master_tokenizer_threads
+
+    monkeypatch.delenv("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS", raising=False)
+    get_pd_master_tokenizer_threads.cache_clear()
+    manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+    release = threading.Event()
+    started = []
+    prompts = ("a", "bb", "ccc", "dddd", "eeeee", "ffffff", "ggggggg")
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        ready = asyncio.Queue()
+
+        def count(prompt, *_):
+            started.append(prompt)
+            loop.call_soon_threadsafe(ready.put_nowait, prompt)
+            assert release.wait(timeout=10)
+            return len(prompt)
+
+        manager.tokens = count
+        tasks = [asyncio.create_task(manager._async_count_tokens(s, None, None)) for s in prompts]
+        try:
+            active = {await asyncio.wait_for(ready.get(), timeout=5) for _ in range(6)}
+            assert active == set(prompts[:6])
+            # 分词占满专用线程池时，其他默认线程池任务仍可执行。
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: True), timeout=2)
+            tasks[6].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[6]
+        finally:
+            release.set()
+        assert await asyncio.gather(*tasks[:6]) == [1, 2, 3, 4, 5, 6]
+
+    try:
+        asyncio.run(run())
+    finally:
+        get_pd_master_tokenizer_threads.cache_clear()
+        pool = getattr(manager, "_tokenizer_pool", None)
+        if pool is not None:
+            pool.shutdown()
+    assert sorted(started) == list(prompts[:6])
+
+
 def test_pd_master_inference_health_matches_normal_node_semantics(monkeypatch):
-    monkeypatch.setattr("lightllm.server.httpserver_for_pd_master.manager.time.time", lambda: 1000)
-    manager = SimpleNamespace(
-        health_timeout=200,
-        latest_success_infer_time=900,
-        running_request_count=1,
-        req_id_to_out_inf={1: object()},
-    )
+    now = 900
+    monkeypatch.setattr("lightllm.server.httpserver_for_pd_master.manager.time.monotonic", lambda: now)
+    manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+    manager.health_timeout = 200
+    manager._busy_since = 700
+    manager._worker_index = 0
+    manager._worker_success_times = SimpleNamespace(arr=np.zeros((1,), dtype=np.float64))
+    manager.running_request_count = 1
+    manager.req_id_to_out_inf = {1: object()}
+    manager._record_inference_progress(FinishStatus())
 
-    assert HttpServerManagerForPDMaster.is_healthy(manager) is True
-
-    manager.latest_success_infer_time = 700
-    assert HttpServerManagerForPDMaster.is_healthy(manager) is False
+    now = 1100
+    assert manager.is_healthy() is True
+    now += 1
+    for status in (
+        FinishStatus.FINISHED_ERROR,
+        FinishStatus.FINISHED_ABORTED,
+        FinishStatus.FINISHED_PD_DECODE_CAPACITY,
+    ):
+        manager._record_inference_progress(FinishStatus(status))
+    assert manager.is_healthy() is False
 
     manager.running_request_count = 0
     manager.req_id_to_out_inf.clear()
-    assert HttpServerManagerForPDMaster.is_healthy(manager) is True
+    assert manager.is_healthy() is True
 
 
 def test_pd_master_restores_request_count_when_preload_fails():
