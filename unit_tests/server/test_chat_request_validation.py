@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lightllm.models.deepseek_v41.tokenizer import DeepSeekV41Tokenizer
-from lightllm.server import api_http, build_prompt
+from lightllm.server import api_http, api_openai, build_prompt
 from lightllm.server.core.objs import FinishStatus, StartArgs
 from lightllm.utils.envs_utils import get_env_start_args
 
@@ -127,3 +127,13 @@ def test_max_choices_with_replayed_tool_call(chat_service):
     assert response.json()["model"] == "test"
     assert [choice["index"] for choice in response.json()["choices"]] == list(range(8))
     assert encoder.call_args.args[0][1]["tool_calls"][0]["function"]["name"] == "f"
+
+
+def test_tool_call_id_counts_history_only_for_kimi():
+    count_history = Mock(return_value=5)
+    call = SimpleNamespace(name="lookup", tool_index=2)
+
+    assert api_openai._process_tool_call_id("glm47", call, count_history).startswith("call_")
+    count_history.assert_not_called()
+    assert api_openai._process_tool_call_id("kimi_k2", call, count_history) == "functions.lookup:7"
+    count_history.assert_called_once_with()
