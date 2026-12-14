@@ -34,7 +34,7 @@ from lightllm.utils.envs_utils import (
     get_lightllm_websocket_max_message_size,
     get_pd_cache_high_priority_max_age_seconds,
     get_pd_cache_high_priority_min_prompt_tokens,
-    get_pd_master_tokenizer_workers,
+    get_pd_master_tokenizer_threads,
     get_pd_node_busy_retry_timeout_seconds,
     get_pd_node_continuation_resource_wait_timeout_seconds,
     get_pd_node_resource_wait_timeout_seconds,
@@ -145,14 +145,14 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             pass
         return
 
-    async def _count_prompt_tokens(
+    async def _async_count_tokens(
         self, prompt: str, multimodal_params: MultimodalParams, sampling_params: SamplingParams
     ) -> int:
         pool = getattr(self, "_tokenizer_pool", None)
         if pool is None:
             # 每个 PD Master worker 独立限制分词并行度，避免长输入占满事件循环的默认线程池。
             pool = ThreadPoolExecutor(
-                max_workers=get_pd_master_tokenizer_workers(),
+                max_workers=get_pd_master_tokenizer_threads(),
                 thread_name_prefix="pd-tokenizer",
             )
             self._tokenizer_pool = pool
@@ -239,7 +239,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
         # sampling_params 的参数进行修正。
-        input_token_num = await self._count_prompt_tokens(prompt, multimodal_params, sampling_params)
+        input_token_num = await self._async_count_tokens(prompt, multimodal_params, sampling_params)
         # Length validation only checks emptiness and len(); no token list is needed.
         fake_prompt_ids = range(input_token_num)
         from lightllm.server.httpserver.manager import HttpServerManager
@@ -438,7 +438,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     )
                 sampling_params.constraint_out_params.pd_previous_output_len = 0
                 if history_gen_token_strs and sampling_params.constraint_out_params.has_constraint():
-                    block_token_num = await self._count_prompt_tokens(block_prompt, multimodal_params, sampling_params)
+                    block_token_num = await self._async_count_tokens(block_prompt, multimodal_params, sampling_params)
                     # 原始输入长度已在准入时计算；长度差作为重新编码后的历史输出长度。
                     # TODO: 暂不处理 PD 分段续跑时的跨边界分词合并；该问题主要出现在 /generate
                     # 原始字符串 prompt 的极少数边界，例如末尾空格与历史 JSON 开头 {" 合并。

@@ -422,8 +422,8 @@ def get_pd_long_prefix_affinity_max_age_seconds() -> int:
 
 
 @lru_cache(maxsize=None)
-def get_pd_master_tokenizer_workers() -> int:
-    """每个 PD Master worker 用于分词的专用线程池并发数，默认 6。"""
+def get_pd_master_tokenizer_threads() -> int:
+    """每个 PD Master worker 用于分词的专用线程池线程数，默认 6。"""
     # 单 worker 1M tokens 压测（PreTrainedTokenizerFast, TOKENIZERS_PARALLELISM=false）显示
     # 6 线程是吞吐与事件循环抖动的最佳分割点：
     #   1 线程: 1.22M tok/s (1.00x), loop 抖动 p99=6.8ms / max=24ms
@@ -432,10 +432,10 @@ def get_pd_master_tokenizer_workers() -> int:
     #   8 线程: 7.33M tok/s (6.01x), loop 抖动 p99=31.9ms / max=192ms（边际收益减半，最大卡顿翻倍）
     #  20 线程: 10.25M tok/s (8.40x), loop 抖动 p99=210.6ms / max=954ms（单进程 GIL 吞吐上限）
     # 因此默认取 6；若多 worker 进程横向叠加较多或处于低核容器，可通过环境变量调低至 2~4。
-    workers = int(os.getenv("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS", "6"))
-    if workers <= 0:
-        raise ValueError("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS must be a positive integer")
-    return workers
+    threads = int(os.getenv("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS", "6"))
+    if threads <= 0:
+        raise ValueError("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS must be a positive integer")
+    return threads
 
 
 @lru_cache(maxsize=None)

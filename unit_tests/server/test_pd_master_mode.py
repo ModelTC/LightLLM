@@ -322,10 +322,10 @@ def test_prefill_reconnection_preserves_other_nodes_inflight_prompt_chars():
 
 
 def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work(monkeypatch):
-    from lightllm.utils.envs_utils import get_pd_master_tokenizer_workers
+    from lightllm.utils.envs_utils import get_pd_master_tokenizer_threads
 
-    monkeypatch.delenv("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS", raising=False)
-    get_pd_master_tokenizer_workers.cache_clear()
+    monkeypatch.delenv("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS", raising=False)
+    get_pd_master_tokenizer_threads.cache_clear()
     manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
     release = threading.Event()
     started = []
@@ -342,7 +342,7 @@ def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work(mo
             return len(prompt)
 
         manager.tokens = count
-        tasks = [asyncio.create_task(manager._count_prompt_tokens(s, None, None)) for s in prompts]
+        tasks = [asyncio.create_task(manager._async_count_tokens(s, None, None)) for s in prompts]
         try:
             active = {await asyncio.wait_for(ready.get(), timeout=5) for _ in range(6)}
             assert active == set(prompts[:6])
@@ -358,7 +358,7 @@ def test_pd_master_tokenizer_pool_limits_concurrency_and_skips_cancelled_work(mo
     try:
         asyncio.run(run())
     finally:
-        get_pd_master_tokenizer_workers.cache_clear()
+        get_pd_master_tokenizer_threads.cache_clear()
         pool = getattr(manager, "_tokenizer_pool", None)
         if pool is not None:
             pool.shutdown()

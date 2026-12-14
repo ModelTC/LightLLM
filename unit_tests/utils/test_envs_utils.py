@@ -11,7 +11,7 @@ from lightllm.utils.envs_utils import (
     get_pd_cache_high_priority_max_age_seconds,
     get_pd_cache_high_priority_min_prompt_tokens,
     get_pd_long_prefix_affinity_max_age_seconds,
-    get_pd_master_tokenizer_workers,
+    get_pd_master_tokenizer_threads,
     get_pd_node_busy_retry_timeout_seconds,
     get_pd_node_continuation_resource_wait_timeout_seconds,
     get_pd_node_resource_wait_timeout_seconds,
@@ -141,22 +141,22 @@ def test_pd_node_busy_retry_timeout_reads_environment_variable(monkeypatch):
     get_pd_node_busy_retry_timeout_seconds.cache_clear()
 
 
-def test_pd_master_tokenizer_workers_defaults_to_6_and_validates(monkeypatch):
-    monkeypatch.delenv("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS", raising=False)
-    get_pd_master_tokenizer_workers.cache_clear()
+def test_pd_master_tokenizer_threads_defaults_to_6_and_validates(monkeypatch):
+    monkeypatch.delenv("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS", raising=False)
+    get_pd_master_tokenizer_threads.cache_clear()
     try:
-        assert get_pd_master_tokenizer_workers() == 6
+        assert get_pd_master_tokenizer_threads() == 6
 
-        monkeypatch.setenv("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS", "2")
-        get_pd_master_tokenizer_workers.cache_clear()
-        assert get_pd_master_tokenizer_workers() == 2
+        monkeypatch.setenv("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS", "2")
+        get_pd_master_tokenizer_threads.cache_clear()
+        assert get_pd_master_tokenizer_threads() == 2
 
-        monkeypatch.setenv("LIGHTLLM_PD_MASTER_TOKENIZER_WORKERS", "0")
-        get_pd_master_tokenizer_workers.cache_clear()
+        monkeypatch.setenv("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS", "0")
+        get_pd_master_tokenizer_threads.cache_clear()
         with pytest.raises(ValueError, match="positive integer"):
-            get_pd_master_tokenizer_workers()
+            get_pd_master_tokenizer_threads()
     finally:
-        get_pd_master_tokenizer_workers.cache_clear()
+        get_pd_master_tokenizer_threads.cache_clear()
 
 
 def test_deepep_decode_buffer_capacity_covers_mtp_rows_and_safety_margin(monkeypatch):
