@@ -424,7 +424,9 @@ def test_pd_master_launch_forces_tokenizers_parallelism_false(monkeypatch, tmp_p
         "TemporaryDirectory",
         lambda **kwargs: create_runtime(dir=tmp_path, **kwargs),
     )
-    monkeypatch.setattr(multiprocess, "_start_backends", lambda _n: seen_env.append(os.environ.get("TOKENIZERS_PARALLELISM")))
+    monkeypatch.setattr(
+        multiprocess, "_start_backends", lambda _n: seen_env.append(os.environ.get("TOKENIZERS_PARALLELISM"))
+    )
     monkeypatch.setattr(multiprocess.subprocess, "run", Mock())
     monkeypatch.setattr(multiprocess.psutil, "Process", Mock(return_value=object()))
     monkeypatch.setattr(multiprocess.subprocess, "Popen", Mock(return_value=Mock(pid=3103)))
