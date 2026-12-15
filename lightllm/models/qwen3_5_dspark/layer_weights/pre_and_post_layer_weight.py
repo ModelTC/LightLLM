@@ -13,7 +13,6 @@ class Qwen35DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
 
     def __init__(self, data_type, network_config, quant_cfg: Quantcfg):
         super().__init__(data_type, network_config)
-        self.quant_cfg = quant_cfg
 
         hidden_size = network_config["hidden_size"]
         vocab_size = network_config["vocab_size"]
@@ -30,7 +29,7 @@ class Qwen35DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
             out_dims=[hidden_size],
             weight_names="fc.weight",
             data_type=self.data_type_,
-            quant_method=self.quant_cfg.get_quant_method(0, "fc"),
+            quant_method=quant_cfg.get_quant_method(0, "fc"),
             tp_rank=0,
             tp_world_size=1,
         )
@@ -62,9 +61,8 @@ class Qwen35DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
         self.markov_w2_weight_ = None
         self.markov_gate_proj_weight_ = None
         self.markov_joint_proj_weight_ = None
-        self.markov_rank = markov_rank
-        self.markov_head_type = str(network_config.get("markov_head_type", "")).lower()
         if markov_rank > 0:
+            markov_head_type = str(network_config.get("markov_head_type", "")).lower()
             # W1 is read once per Markov step; replication avoids a sequential TP collective on every lookup.
             self.markov_w1_weight_ = EmbeddingWeight(
                 dim=markov_rank,
@@ -80,7 +78,7 @@ class Qwen35DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
                 weight_name="markov_head.markov_w2.weight",
                 data_type=self.data_type_,
             )
-            if self.markov_head_type == "gated":
+            if markov_head_type == "gated":
                 self.markov_gate_proj_weight_ = ROWMMWeight(
                     in_dim=hidden_size + markov_rank,
                     out_dims=[markov_rank],
@@ -92,7 +90,7 @@ class Qwen35DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
                     tp_rank=0,
                     tp_world_size=1,
                 )
-            elif self.markov_head_type == "rnn":
+            elif markov_head_type == "rnn":
                 self.markov_joint_proj_weight_ = ROWMMWeight(
                     in_dim=hidden_size + 2 * markov_rank,
                     out_dims=[3 * markov_rank],
@@ -104,7 +102,7 @@ class Qwen35DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
                     tp_world_size=1,
                 )
             else:
-                assert self.markov_head_type == "vanilla", f"unsupported DSpark markov head {self.markov_head_type}"
+                assert markov_head_type == "vanilla", f"unsupported DSpark markov head {markov_head_type}"
 
         self.confidence_head_weight_ = None
         if enable_confidence_head:

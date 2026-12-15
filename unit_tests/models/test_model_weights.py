@@ -94,6 +94,40 @@ def test_mla_kv_projections(model_name, expand_kv):
 
 
 @cuda
+@pytest.mark.parametrize(
+    "model_type,w1,w2",
+    [("deepseek_v4", "markov_w1", "markov_w2"), ("deepseek_v41", "embed", "head")],
+)
+def test_deepseek_dspark_last_stage_heads(model_type, w1, w2):
+    cfg = dict(
+        model_type=model_type,
+        n_layer=3,
+        draft_layer_start_id=40,
+        dspark_target_layer_ids=[1, 20, 40],
+        dspark_markov_rank=4,
+        hidden_size=16,
+        vocab_size=32,
+        hc_mult=2,
+    )
+    model = models.get_draft_model_class(cfg, "dspark")
+    pre = model.pre_and_post_weight_class(torch.float32, cfg, Quantcfg(cfg))
+    embed, head = torch.randn(2, 32, 4)
+    weights = {f"mtp.2.markov_head.{w1}.weight": embed, f"mtp.2.markov_head.{w2}.weight": head}
+    if model_type == "deepseek_v4":
+        weights["mtp.2.hc_head_fn"] = torch.randn(2, 32)
+        weights["mtp.2.hc_head_base"] = torch.randn(2)
+        weights["mtp.2.hc_head_scale"] = torch.randn(1)
+    pre.load_hf_weights(weights)
+    torch.testing.assert_close(pre.markov_w1_weight_.weight.cpu(), embed)
+    torch.testing.assert_close(pre.markov_w2_weight_.weight.cpu(), head)
+    for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+        if model_type == "deepseek_v4":
+            torch.testing.assert_close(getattr(pre, name + "_").weight.cpu(), weights[f"mtp.2.{name}"])
+        else:
+            assert not hasattr(pre, name + "_")
+
+
+@cuda
 @pytest.mark.parametrize("rank", [0, 1])
 def test_qwen2_and_qwen3_attention_weights(monkeypatch, rank):
     monkeypatch.setenv("LIGHTLLM_DP_WORLD_SIZE", "2")

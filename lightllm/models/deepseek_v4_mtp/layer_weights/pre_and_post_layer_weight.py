@@ -16,7 +16,6 @@ from .quant_utils import prepare_fp8_weights
 class DeepseekV4MTPPreAndPostLayerWeight(PreAndPostLayerWeight):
     def __init__(self, data_type, network_config, quant_cfg: Quantcfg):
         super().__init__(data_type, network_config)
-        self.quant_cfg: Quantcfg = quant_cfg
 
         hidden = network_config["hidden_size"]
         vocab = network_config["vocab_size"]
@@ -47,7 +46,7 @@ class DeepseekV4MTPPreAndPostLayerWeight(PreAndPostLayerWeight):
             out_dims=[hidden],
             weight_names=f"{prefix}.e_proj.weight",
             data_type=self.data_type_,
-            quant_method=self.quant_cfg.get_quant_method(layer_idx, "e_proj"),
+            quant_method=quant_cfg.get_quant_method(layer_idx, "e_proj"),
             tp_rank=0,
             tp_world_size=1,
         )
@@ -56,7 +55,7 @@ class DeepseekV4MTPPreAndPostLayerWeight(PreAndPostLayerWeight):
             out_dims=[hidden],
             weight_names=f"{prefix}.h_proj.weight",
             data_type=self.data_type_,
-            quant_method=self.quant_cfg.get_quant_method(layer_idx, "h_proj"),
+            quant_method=quant_cfg.get_quant_method(layer_idx, "h_proj"),
             tp_rank=0,
             tp_world_size=1,
         )

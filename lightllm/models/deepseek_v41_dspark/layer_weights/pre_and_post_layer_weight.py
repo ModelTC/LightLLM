@@ -15,13 +15,8 @@ from .quant_utils import prepare_fp8_weights
 class DeepseekV41DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
     """Shared vocabulary weights plus the first/last DSpark stage heads."""
 
-    has_hc_head = False
-    markov_w1_name = "embed"
-    markov_w2_name = "head"
-
     def __init__(self, data_type, network_config, quant_cfg: Quantcfg):
         super().__init__(data_type, network_config)
-        self.quant_cfg = quant_cfg
 
         hidden = network_config["hidden_size"]
         vocab = network_config["vocab_size"]
@@ -50,7 +45,7 @@ class DeepseekV41DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
             out_dims=[hidden],
             weight_names="mtp.0.main_proj.weight",
             data_type=self.data_type_,
-            quant_method=self.quant_cfg.get_quant_method(first_layer_idx, "main_proj"),
+            quant_method=quant_cfg.get_quant_method(first_layer_idx, "main_proj"),
             tp_rank=0,
             tp_world_size=1,
         )
@@ -70,7 +65,7 @@ class DeepseekV41DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
         self.markov_w1_weight_ = EmbeddingWeight(
             dim=markov_rank,
             vocab_size=vocab,
-            weight_name=f"{last_prefix}.markov_head.{self.markov_w1_name}.weight",
+            weight_name=f"{last_prefix}.markov_head.embed.weight",
             data_type=self.data_type_,
             tp_rank=0,
             tp_world_size=1,
@@ -78,7 +73,7 @@ class DeepseekV41DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
         self.markov_w2_weight_ = LMHeadWeight(
             dim=markov_rank,
             vocab_size=vocab,
-            weight_name=f"{last_prefix}.markov_head.{self.markov_w2_name}.weight",
+            weight_name=f"{last_prefix}.markov_head.head.weight",
             data_type=self.data_type_,
         )
         self.confidence_head_weight_ = ROWMMWeight(
@@ -91,10 +86,6 @@ class DeepseekV41DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
             tp_rank=0,
             tp_world_size=1,
         )
-
-        # Reused by the generic DSpark Markov implementation.
-        self.markov_rank = markov_rank
-        self.markov_head_type = "vanilla"
 
     def load_hf_weights(self, weights):
         prepare_fp8_weights(weights, (self.main_proj_weight_,), self.data_type_)
