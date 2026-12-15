@@ -52,6 +52,48 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
 @cuda
+@pytest.mark.parametrize(
+    "model_name,expand_kv",
+    [
+        ("Deepseek2TpPartModel", True),
+        ("Deepseek3MTPModel", True),
+        ("Glm4MoeLiteTpPartModel", True),
+        ("Glm4MoeLiteMTPModel", True),
+        ("InternVLDeepSeek2TpPartModel", True),
+        ("Deepseek3_2TpPartModel", False),
+    ],
+)
+def test_mla_kv_projections(model_name, expand_kv):
+    cfg = dict(
+        n_layer=1,
+        hidden_size=16,
+        intermediate_size=32,
+        n_routed_experts=None,
+        num_attention_heads=2,
+        q_lora_rank=8,
+        kv_lora_rank=8,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=4,
+        v_head_dim=6,
+        index_n_heads=2,
+        index_head_dim=4,
+    )
+    layer = getattr(models, model_name).transformer_weight_class(0, torch.float32, cfg, Quantcfg(cfg))
+    kv = torch.arange(160, dtype=torch.float32).view(20, 8)
+    layer.load_hf_weights({"model.layers.0.self_attn.kv_b_proj.weight": kv})
+    k, v = kv.view(2, 10, 8).split([4, 6], dim=1)
+    torch.testing.assert_close(layer.k_b_proj_.weight.cpu(), k)
+    torch.testing.assert_close(layer.v_b_proj_.weight.cpu(), v.transpose(1, 2))
+    # Sparse MLA uses the split projections in both phases.
+    if expand_kv:
+        x = torch.eye(8, device="cuda")
+        projected = layer.cc_kv_b_proj_.mm(x, use_custom_tensor_mananger=False)
+        torch.testing.assert_close(projected.cpu(), kv.T)
+    else:
+        assert not hasattr(layer, "cc_kv_b_proj_")
+
+
+@cuda
 @pytest.mark.parametrize("rank", [0, 1])
 def test_qwen2_and_qwen3_attention_weights(monkeypatch, rank):
     monkeypatch.setenv("LIGHTLLM_DP_WORLD_SIZE", "2")

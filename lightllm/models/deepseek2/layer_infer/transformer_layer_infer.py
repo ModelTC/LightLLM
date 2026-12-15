@@ -1,5 +1,4 @@
 from lightllm.common.attention.state.full_att import FullAttentionState
-import os
 import torch
 import triton
 from lightllm.models.deepseek2.layer_weights.transformer_layer_weight import Deepseek2TransformerLayerWeight
@@ -50,7 +49,6 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.n_group = network_config["n_group"]
         self.topk_group = network_config["topk_group"]
 
-        self.enable_cc_method = not os.getenv("DISABLE_CC_METHOD", "False").upper() in ["ON", "TRUE", "1"]
         super().__init__(layer_num, network_config)
         self.num_heads = network_config["num_attention_heads"]
         self.num_kv_heads = network_config["num_key_value_heads"]

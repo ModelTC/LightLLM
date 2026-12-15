@@ -1,5 +1,3 @@
-import os
-
 import torch
 
 from lightllm.common.basemodel import TransformerLayerWeight
@@ -16,9 +14,7 @@ from lightllm.utils.envs_utils import get_env_start_args
 
 class InternVLDeepSeek2TransformerLayerWeight(TransformerLayerWeight):
     def __init__(self, layer_num, data_type, network_config, quant_cfg=None):
-        self.enable_cc_method = os.getenv("DISABLE_CC_METHOD", "False").upper() not in ["ON", "TRUE", "1"]
         super().__init__(layer_num, data_type, network_config, quant_cfg)
-        return
 
     def _parse_config(self):
         self.is_moe = (
@@ -167,14 +163,13 @@ class InternVLDeepSeek2TransformerLayerWeight(TransformerLayerWeight):
             data_type=self.data_type_,
             quant_method=None,
         )
-        if self.enable_cc_method:
-            self.cc_kv_b_proj_ = ROWMMWeight(
-                in_dim=self.kv_lora_rank,
-                out_dims=[self.kv_b_out_dim],
-                weight_names=f"model.layers.{self.layer_num_}.self_attn.kv_b_proj.weight",
-                data_type=self.data_type_,
-                quant_method=self.get_quant_method("cc_kv_b_proj"),
-            )
+        self.cc_kv_b_proj_ = ROWMMWeight(
+            in_dim=self.kv_lora_rank,
+            out_dims=[self.kv_b_out_dim],
+            weight_names=f"model.layers.{self.layer_num_}.self_attn.kv_b_proj.weight",
+            data_type=self.data_type_,
+            quant_method=self.get_quant_method("cc_kv_b_proj"),
+        )
 
         self.o_weight_ = COLMMWeight(
             in_dim=self.o_in_dim,

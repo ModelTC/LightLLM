@@ -1,5 +1,3 @@
-import os
-
 import torch
 
 from lightllm.common.basemodel import TransformerLayerWeight
@@ -17,9 +15,7 @@ from lightllm.utils.envs_utils import get_env_start_args
 
 class Deepseek3_2TransformerLayerWeight(TransformerLayerWeight):
     def __init__(self, layer_num, data_type, network_config, quant_cfg=None):
-        self.enable_cc_method = os.getenv("DISABLE_CC_METHOD", "False").upper() not in ["ON", "TRUE", "1"]
         super().__init__(layer_num, data_type, network_config, quant_cfg)
-        return
 
     def _parse_config(self):
         self.is_moe = (
@@ -46,7 +42,6 @@ class Deepseek3_2TransformerLayerWeight(TransformerLayerWeight):
         self.moe_inter = self.network_config_.get("moe_intermediate_size", self.n_inter)
         self.q_out_dim = self.num_attention_heads * (self.qk_nope_head_dim + self.qk_rope_head_dim)
         self.kv_a_out_dim = self.kv_lora_rank + self.qk_rope_head_dim
-        self.kv_b_out_dim = self.num_attention_heads * (self.qk_nope_head_dim + self.v_head_dim)
         self.o_in_dim = self.num_attention_heads * self.v_head_dim
 
         self.index_n_heads = self.network_config_["index_n_heads"]
@@ -173,14 +168,6 @@ class Deepseek3_2TransformerLayerWeight(TransformerLayerWeight):
             data_type=self.data_type_,
             quant_method=None,
         )
-        if self.enable_cc_method:
-            self.cc_kv_b_proj_ = ROWMMWeight(
-                in_dim=self.kv_lora_rank,
-                out_dims=[self.kv_b_out_dim],
-                weight_names=f"model.layers.{self.layer_num_}.self_attn.kv_b_proj.weight",
-                data_type=self.data_type_,
-                quant_method=self.get_quant_method("cc_kv_b_proj"),
-            )
 
         self.o_weight_ = COLMMWeight(
             in_dim=self.o_in_dim,
