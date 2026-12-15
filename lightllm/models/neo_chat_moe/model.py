@@ -4,7 +4,6 @@ from lightllm.common.build_utils import repair_config
 from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
 from lightllm.models.qwen3_vl.layer_infer.pre_layer_infer import Qwen3VLMultimodalPreLayerInfer
 from lightllm.models.qwen3_vl.layer_infer.transformer_layer_infer import Qwen3VLTransformerLayerInfer
-from lightllm.models.qwen3_vl.layer_weights.pre_and_post_layer_weight import Qwen3VLPreAndPostLayerWeight
 from lightllm.models.qwen2_vl.model import QWen2VLTokenizer
 from lightllm.models.qwen3.model import Qwen3TpPartModel
 from lightllm.server.core.objs import SamplingParams

@@ -35,7 +35,7 @@ As shown above, the current model inference architecture mainly consists of two 
 
 ### Weights
 
-Under the layer_weights directory is the weight-related code. Theoretically, for a newly added model, you need to inherit and implement the PreAndPostLayerWeight and TransformerLayerWeight classes in pre_and_post_layer_weight.py and transformer_layer_weight.py to implement weight loading.
+Define both weight classes in each target or draft model’s own `layer_weights` package. Inherit directly from the framework classes `PreAndPostLayerWeight` and `TransformerLayerWeight`, and set `pre_and_post_weight_class` and `transformer_weight_class` explicitly on the model. Keep weight definitions and loading logic local even when another model has the same checkpoint layout. Use `lightllm.common.basemodel.layer_weights.meta_weights` for low-level components such as matrix and normalization weights.
 
 | Weight Base Class            | Responsibilities                                             |
 | ---------------------------- | ------------------------------------------------------------ |

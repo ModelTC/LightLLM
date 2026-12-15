@@ -1,8 +1,15 @@
-from lightllm.models.qwen3.layer_weights.transformer_layer_weight import Qwen3TransformerLayerWeight
-from lightllm.common.basemodel.layer_weights.meta_weights import ROWMMWeight, FusedMoeWeight, QKVROWNMMWeight
+from lightllm.common.basemodel import TransformerLayerWeight
+from lightllm.common.basemodel.layer_weights.meta_weights import (
+    COLMMWeight,
+    FusedMoeWeight,
+    QKRMSNORMWeight,
+    QKVROWNMMWeight,
+    RMSNormWeight,
+    ROWMMWeight,
+)
 
 
-class Qwen3MOETransformerLayerWeight(Qwen3TransformerLayerWeight):
+class Qwen3MOETransformerLayerWeight(TransformerLayerWeight):
     def __init__(self, layer_num, data_type, network_config, quant_cfg=None):
         self.n_routed_experts = network_config.get("num_experts", 0)
         self.is_moe = (
@@ -13,14 +20,25 @@ class Qwen3MOETransformerLayerWeight(Qwen3TransformerLayerWeight):
         super().__init__(layer_num, data_type, network_config, quant_cfg)
         return
 
-    def load_hf_weights(self, weights):
+    def _init_weight(self):
+        self._init_qkv()
+        self._init_o()
         if self.is_moe:
-            split_fused_expert_weights(
-                weights,
-                self.layer_num_,
-                self.network_config_["moe_intermediate_size"],
-            )
-        return super().load_hf_weights(weights)
+            self._init_moe()
+        else:
+            self._init_ffn()
+        self._init_norm()
+
+    def _parse_config(self):
+        self.n_head = self.network_config_["num_attention_heads"]
+        self.q_head_num_ = self.network_config_["num_attention_heads"]
+        self.k_head_num_ = self.network_config_["num_key_value_heads"]
+        self.v_head_num_ = self.k_head_num_
+        self.o_head_num_ = self.q_head_num_
+        head_dim = self.network_config_["hidden_size"] // self.network_config_["num_attention_heads"]
+        self.head_dim = self.network_config_.get("head_dim", head_dim)
+        self.n_embed = self.network_config_["hidden_size"]
+        self.n_inter = self.network_config_.get("intermediate_size", -1)
 
     def _init_weight_names(self):
         self._q_weight_name = f"model.layers.{self.layer_num_}.self_attn.q_proj.weight"
@@ -39,15 +57,86 @@ class Qwen3MOETransformerLayerWeight(Qwen3TransformerLayerWeight):
         self._att_norm_bias_name = None
         self._ffn_norm_weight_name = f"model.layers.{self.layer_num_}.post_attention_layernorm.weight"
         self._ffn_norm_bias_name = None
+        if not self.is_moe:
+            self._gate_weight_name = f"model.layers.{self.layer_num_}.mlp.gate_proj.weight"
+            self._gate_bias_name = None
+            self._up_weight_name = f"model.layers.{self.layer_num_}.mlp.up_proj.weight"
+            self._up_bias_name = None
+            self._gate_up_weight_name = f"model.layers.{self.layer_num_}.mlp.gate_up_proj.weight"
+            self._gate_up_bias_name = None
+            self._down_weight_name = f"model.layers.{self.layer_num_}.mlp.down_proj.weight"
+            self._down_bias_name = None
 
-    def _init_weight(self):
-        self._init_qkv()
-        self._init_o()
+    def _init_qkv(self):
+        in_dim = self.n_embed
+        self.qkv_proj = QKVROWNMMWeight(
+            in_dim=in_dim,
+            q_head_num=self.q_head_num_,
+            kv_head_num=self.k_head_num_,
+            head_dim=self.head_dim,
+            weight_names=[self._q_weight_name, self._k_weight_name, self._v_weight_name],
+            data_type=self.data_type_,
+            bias_names=[self._q_bias_name, self._k_bias_name, self._v_bias_name],
+            quant_method=self.get_quant_method("qkv_proj"),
+        )
+
+    def _init_o(self):
+        in_dim = self.o_head_num_ * self.head_dim
+        out_dim = self.n_embed
+        self.o_proj = COLMMWeight(
+            in_dim=in_dim,
+            out_dims=[out_dim],
+            weight_names=self._o_weight_name,
+            data_type=self.data_type_,
+            bias_names=self._o_bias_name,
+            quant_method=self.get_quant_method("o_proj"),
+        )
+
+    def _init_ffn(self):
+        self.gate_up_proj = ROWMMWeight(
+            in_dim=self.n_embed,
+            out_dims=[self.n_inter, self.n_inter],
+            weight_names=[self._gate_weight_name, self._up_weight_name],
+            data_type=self.data_type_,
+            bias_names=[self._gate_bias_name, self._up_bias_name],
+            quant_method=self.get_quant_method("gate_up_proj"),
+        )
+        self.down_proj = COLMMWeight(
+            in_dim=self.n_inter,
+            out_dims=[self.n_embed],
+            weight_names=self._down_weight_name,
+            data_type=self.data_type_,
+            bias_names=self._down_bias_name,
+            quant_method=self.get_quant_method("down_proj"),
+        )
+
+    def _init_norm(self):
+        hidden_size = self.network_config_["hidden_size"]
+        self.att_norm_weight_ = RMSNormWeight(
+            dim=hidden_size,
+            weight_name=self._att_norm_weight_name,
+            data_type=self.data_type_,
+        )
+        self.ffn_norm_weight_ = RMSNormWeight(
+            dim=hidden_size,
+            weight_name=self._ffn_norm_weight_name,
+            data_type=self.data_type_,
+        )
+        self.qk_norm_weight_ = QKRMSNORMWeight(
+            dim=self.head_dim,
+            q_weight_name=self._q_norm_name,
+            k_weight_name=self._k_norm_name,
+            data_type=self.data_type_,
+        )
+
+    def load_hf_weights(self, weights):
         if self.is_moe:
-            self._init_moe()
-        else:
-            self._init_ffn()
-        self._init_norm()
+            split_fused_expert_weights(
+                weights,
+                self.layer_num_,
+                self.network_config_["moe_intermediate_size"],
+            )
+        return super().load_hf_weights(weights)
 
     def _init_moe(self):
         moe_intermediate_size = self.network_config_["moe_intermediate_size"]
@@ -73,19 +162,6 @@ class Qwen3MOETransformerLayerWeight(Qwen3TransformerLayerWeight):
             quant_method=self.quant_cfg.get_quant_method(self.layer_num_, "fused_moe"),
             layer_num=self.layer_num_,
             network_config=self.network_config_,
-        )
-
-    def _init_qkv(self):
-        in_dim = self.n_embed
-        self.qkv_proj = QKVROWNMMWeight(
-            in_dim=in_dim,
-            q_head_num=self.q_head_num_,
-            kv_head_num=self.k_head_num_,
-            head_dim=self.head_dim,
-            weight_names=[self._q_weight_name, self._k_weight_name, self._v_weight_name],
-            data_type=self.data_type_,
-            bias_names=[self._q_bias_name, self._k_bias_name, self._v_bias_name],
-            quant_method=self.get_quant_method("qkv_proj"),
         )
 
 

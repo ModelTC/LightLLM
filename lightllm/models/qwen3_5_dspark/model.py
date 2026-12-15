@@ -1,8 +1,13 @@
 from lightllm.models.qwen3_dspark.model import Qwen3DSparkModel
+from .layer_weights.pre_and_post_layer_weight import Qwen35DSparkPreAndPostLayerWeight
+from .layer_weights.transformer_layer_weight import Qwen35DSparkTransformerLayerWeight
 
 
 class Qwen3_5DSparkModel(Qwen3DSparkModel):
     """Adapter for the current Qwen3 DSpark checkpoint with a Qwen3.5 target."""
+
+    pre_and_post_weight_class = Qwen35DSparkPreAndPostLayerWeight
+    transformer_weight_class = Qwen35DSparkTransformerLayerWeight
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

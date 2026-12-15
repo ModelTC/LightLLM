@@ -1,16 +1,56 @@
-from lightllm.common.basemodel.layer_weights.meta_weights import EmbeddingWeight, LMHeadWeight, ROWMMWeight
+from lightllm.common.basemodel import PreAndPostLayerWeight
+from lightllm.common.basemodel.layer_weights.meta_weights import (
+    EmbeddingWeight,
+    LMHeadWeight,
+    RMSNormWeight,
+    ROWMMWeight,
+)
 from lightllm.common.quantization import Quantcfg
-from lightllm.models.qwen3_dflash.layer_weights.pre_and_post_layer_weight import Qwen3DFlashPreAndPostLayerWeight
 
 
-class Qwen3DSparkPreAndPostLayerWeight(Qwen3DFlashPreAndPostLayerWeight):
-    """DSpark heads on top of the shared DFlash block backbone weights."""
+class Qwen3DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
+    """DSpark projection, normalization, vocabulary, Markov and confidence heads."""
 
     def __init__(self, data_type, network_config, quant_cfg: Quantcfg):
-        super().__init__(data_type, network_config, quant_cfg)
+        super().__init__(data_type, network_config)
+        self.quant_cfg = quant_cfg
 
         hidden_size = network_config["hidden_size"]
         vocab_size = network_config["vocab_size"]
+        target_layer_num = len(network_config["target_layer_ids"])
+
+        self.wte_weight_ = EmbeddingWeight(
+            dim=hidden_size,
+            vocab_size=vocab_size,
+            weight_name="embed_tokens.weight",
+            data_type=self.data_type_,
+        )
+        self.fc_weight_ = ROWMMWeight(
+            in_dim=hidden_size * target_layer_num,
+            out_dims=[hidden_size],
+            weight_names="fc.weight",
+            data_type=self.data_type_,
+            quant_method=self.quant_cfg.get_quant_method(0, "fc"),
+            tp_rank=0,
+            tp_world_size=1,
+        )
+        self.hidden_norm_weight_ = RMSNormWeight(
+            dim=hidden_size,
+            weight_name="hidden_norm.weight",
+            data_type=self.data_type_,
+        )
+        self.final_norm_weight_ = RMSNormWeight(
+            dim=hidden_size,
+            weight_name="norm.weight",
+            data_type=self.data_type_,
+        )
+        self.lm_head_weight_ = LMHeadWeight(
+            dim=hidden_size,
+            vocab_size=vocab_size,
+            weight_name="lm_head.weight",
+            data_type=self.data_type_,
+        )
+
         markov_rank = int(network_config.get("markov_rank", 0))
         enable_confidence_head = bool(network_config.get("enable_confidence_head", False))
         confidence_head_with_markov = bool(network_config.get("confidence_head_with_markov", False))

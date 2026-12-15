@@ -5,11 +5,11 @@ import torch
 from lightllm.common.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.batch_objs import ModelInput
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
-from lightllm.models.glm5_next.layer_weights.transformer_layer_weight import Glm5NextTransformerLayerWeight
 from .layer_infer.post_layer_infer import Glm5NextMTPPostLayerInfer
 from .layer_infer.pre_layer_infer import Glm5NextMTPPreLayerInfer
 from .layer_infer.transformer_layer_infer import Glm5NextMTPTransformerLayerInfer
 from .layer_weights.pre_and_post_layer_weight import Glm5NextMTPPreAndPostLayerWeight
+from .layer_weights.transformer_layer_weight import Glm5NextMTPTransformerLayerWeight
 
 
 if TYPE_CHECKING:
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 class Glm5NextMTPModel(TpPartBaseModel):
     is_mtp_draft_model = True
     pre_and_post_weight_class = Glm5NextMTPPreAndPostLayerWeight
-    transformer_weight_class = Glm5NextTransformerLayerWeight
+    transformer_weight_class = Glm5NextMTPTransformerLayerWeight
     pre_layer_infer_class = Glm5NextMTPPreLayerInfer
     post_layer_infer_class = Glm5NextMTPPostLayerInfer
     transformer_layer_infer_class = Glm5NextMTPTransformerLayerInfer

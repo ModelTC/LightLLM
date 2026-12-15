@@ -1,11 +1,11 @@
 from typing import TYPE_CHECKING
 from lightllm.common.basemodel import TpPartBaseModel
-from lightllm.models.llama.layer_weights.transformer_layer_weight import LlamaTransformerLayerWeight
-from lightllm.models.llama.layer_weights.pre_and_post_layer_weight import LlamaPreAndPostLayerWeight
 from lightllm.models.llama.layer_infer.pre_layer_infer import LlamaPreLayerInfer
 from lightllm.models.llama.layer_infer.post_layer_infer import LlamaPostLayerInfer
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.mistral.layer_infer.transformer_layer_infer import MistralTransformerLayerInfer
+from .layer_weights.pre_and_post_layer_weight import MistralPreAndPostLayerWeight
+from .layer_weights.transformer_layer_weight import MistralTransformerLayerWeight
 
 
 if TYPE_CHECKING:
@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 
 class MistralTpPartModel(TpPartBaseModel):
     # weight class
-    pre_and_post_weight_class = LlamaPreAndPostLayerWeight
-    transformer_weight_class = LlamaTransformerLayerWeight
+    pre_and_post_weight_class = MistralPreAndPostLayerWeight
+    transformer_weight_class = MistralTransformerLayerWeight
 
     # infer class
     pre_layer_infer_class = LlamaPreLayerInfer

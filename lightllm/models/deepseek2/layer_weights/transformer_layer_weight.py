@@ -1,27 +1,26 @@
 import os
+
 import torch
-import math
-import numpy as np
+
 from lightllm.common.basemodel import TransformerLayerWeight
-from lightllm.utils.envs_utils import enable_env_vars, get_env_start_args
 from lightllm.common.basemodel.layer_weights.meta_weights import (
-    ROWMMWeight,
-    ROWBMMWeight,
     COLMMWeight,
-    RMSNormWeight,
     FusedMoeWeight,
+    RMSNormWeight,
+    ROWBMMWeight,
+    ROWMMWeight,
 )
-from ..triton_kernel.weight_dequant import weight_dequant
+from lightllm.common.basemodel.triton_kernel.weight_dequant import weight_dequant
+from lightllm.utils.envs_utils import get_env_start_args
 
 
 class Deepseek2TransformerLayerWeight(TransformerLayerWeight):
     def __init__(self, layer_num, data_type, network_config, quant_cfg=None):
-        self.enable_cc_method = not os.getenv("DISABLE_CC_METHOD", "False").upper() in ["ON", "TRUE", "1"]
+        self.enable_cc_method = os.getenv("DISABLE_CC_METHOD", "False").upper() not in ["ON", "TRUE", "1"]
         super().__init__(layer_num, data_type, network_config, quant_cfg)
         return
 
     def _parse_config(self):
-        super()._parse_config()
         self.is_moe = (
             self.network_config_["n_routed_experts"] is not None
             and self.layer_num_ >= self.network_config_["first_k_dense_replace"]

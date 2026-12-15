@@ -12,11 +12,22 @@ from lightllm.models.qwen3.model import Qwen3TpPartModel
 from lightllm.models.qwen3_moe.model import Qwen3MOEModel
 from lightllm.models.deepseek2.model import Deepseek2TpPartModel
 from lightllm.models.qwen_vl.layer_infer.pre_layer_infer import LlamaMultimodalPreLayerInfer
-from lightllm.models.internvl.layer_weights.pre_and_post_layer_weight import (
-    InternVLLlamaPreAndPostLayerWeight,
+from .layer_weights.pre_and_post_layer_weight import (
     InternVLPhi3PreAndPostLayerWeight,
+    InternVLInternlm2PreAndPostLayerWeight,
+    InternVLLlamaPreAndPostLayerWeight,
+    InternVLQwen2PreAndPostLayerWeight,
+    InternVLDeepSeek2PreAndPostLayerWeight,
+    InternVLQwen3PreAndPostLayerWeight,
+    InternVLQwen3MOEPreAndPostLayerWeight,
 )
-from lightllm.models.internvl.layer_weights.pre_and_post_layer_weight import InternVLInternlm2PreAndPostLayerWeight
+from .layer_weights.phi3_transformer_layer_weight import InternVLPhi3TransformerLayerWeight
+from .layer_weights.internlm2_transformer_layer_weight import InternVLInternlm2TransformerLayerWeight
+from .layer_weights.llama_transformer_layer_weight import InternVLLlamaTransformerLayerWeight
+from .layer_weights.qwen2_transformer_layer_weight import InternVLQwen2TransformerLayerWeight
+from .layer_weights.deepseek2_transformer_layer_weight import InternVLDeepSeek2TransformerLayerWeight
+from .layer_weights.qwen3_transformer_layer_weight import InternVLQwen3TransformerLayerWeight
+from .layer_weights.qwen3_moe_transformer_layer_weight import InternVLQwen3MOETransformerLayerWeight
 from lightllm.models.vit import get_image_patch_func
 from lightllm.models.whisper.defaults import MIN_AUDIO_LEN
 
@@ -106,7 +117,7 @@ class InternvlTokenizer(BaseMultiModalTokenizer):
             mel_len = chunk_len // 160
             dilation = 1
             L_in = mel_len
-            for (padding, kernel_size, stride) in eval("[(1,3,1)] + [(1,3,2)] "):
+            for padding, kernel_size, stride in eval("[(1,3,1)] + [(1,3,2)] "):
                 L_out = L_in + 2 * padding - dilation * (kernel_size - 1) - 1
                 L_out = 1 + L_out // stride
                 L_in = L_out
@@ -194,6 +205,7 @@ class InternvlTokenizer(BaseMultiModalTokenizer):
 class InternVLPhi3TpPartModel(Phi3TpPartModel):
     # weight class
     pre_and_post_weight_class = InternVLPhi3PreAndPostLayerWeight
+    transformer_weight_class = InternVLPhi3TransformerLayerWeight
 
     # infer class
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer
@@ -218,6 +230,7 @@ class InternVLPhi3TpPartModel(Phi3TpPartModel):
 class InternVLInternlm2TpPartModel(Internlm2TpPartModel):
     # weight class
     pre_and_post_weight_class = InternVLInternlm2PreAndPostLayerWeight
+    transformer_weight_class = InternVLInternlm2TransformerLayerWeight
 
     # infer class
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer
@@ -242,6 +255,7 @@ class InternVLInternlm2TpPartModel(Internlm2TpPartModel):
 class InternVLLlamaTpPartModel(LlamaTpPartModel):
     # weight class
     pre_and_post_weight_class = InternVLLlamaPreAndPostLayerWeight
+    transformer_weight_class = InternVLLlamaTransformerLayerWeight
 
     # infer class
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer
@@ -265,7 +279,8 @@ class InternVLLlamaTpPartModel(LlamaTpPartModel):
 
 class InternVLQwen2TpPartModel(Qwen2TpPartModel):
     # weight class
-    pre_and_post_weight_class = InternVLLlamaPreAndPostLayerWeight
+    pre_and_post_weight_class = InternVLQwen2PreAndPostLayerWeight
+    transformer_weight_class = InternVLQwen2TransformerLayerWeight
 
     # infer class
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer
@@ -290,7 +305,8 @@ class InternVLQwen2TpPartModel(Qwen2TpPartModel):
 class InternVLDeepSeek2TpPartModel(Deepseek2TpPartModel):
     # support Deepseek2,3,R1
     # weight class
-    pre_and_post_weight_class = InternVLLlamaPreAndPostLayerWeight
+    pre_and_post_weight_class = InternVLDeepSeek2PreAndPostLayerWeight
+    transformer_weight_class = InternVLDeepSeek2TransformerLayerWeight
 
     # infer class
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer
@@ -314,7 +330,8 @@ class InternVLDeepSeek2TpPartModel(Deepseek2TpPartModel):
 
 class InternVLQwen3TpPartModel(Qwen3TpPartModel):
     # weight class
-    pre_and_post_weight_class = InternVLLlamaPreAndPostLayerWeight
+    pre_and_post_weight_class = InternVLQwen3PreAndPostLayerWeight
+    transformer_weight_class = InternVLQwen3TransformerLayerWeight
 
     # infer class
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer
@@ -338,7 +355,8 @@ class InternVLQwen3TpPartModel(Qwen3TpPartModel):
 
 class InternVLQwen3MOETpPartModel(Qwen3MOEModel):
     # weight class
-    pre_and_post_weight_class = InternVLLlamaPreAndPostLayerWeight
+    pre_and_post_weight_class = InternVLQwen3MOEPreAndPostLayerWeight
+    transformer_weight_class = InternVLQwen3MOETransformerLayerWeight
 
     # infer class
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer

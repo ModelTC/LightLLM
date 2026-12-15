@@ -4,9 +4,9 @@ import torch
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.rope import MRope, RopeConfig, get_rope
+from ..layer_weights.transformer_layer_weight import Qwen3VLTransformerLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.models.qwen3.layer_weights.transformer_layer_weight import Qwen3TransformerLayerWeight
 from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
 from lightllm.models.qwen3_vl.triton_kernel.deepstack_multimodal_emb import apply_deepstack_features
 from lightllm.utils import envs_utils
@@ -29,7 +29,7 @@ class Qwen3VLTransformerLayerInfer(LlamaTransformerLayerInfer):
         self,
         input: torch.Tensor,
         infer_state: LlamaInferStateInfo,
-        layer_weight: Qwen3TransformerLayerWeight,
+        layer_weight: Qwen3VLTransformerLayerWeight,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         input = input.view(-1, self.embed_dim_)
         input = self._tpsp_allgather(input=input, infer_state=infer_state)

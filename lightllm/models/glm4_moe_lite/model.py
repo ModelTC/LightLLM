@@ -1,12 +1,13 @@
 from lightllm.models.deepseek2.model import Deepseek2TpPartModel
 from lightllm.models.glm4_moe_lite.layer_infer.transformer_layer_infer import Glm4MoeLiteTransformerLayerInfer
 from lightllm.models.glm4_moe_lite.layer_weights.transformer_layer_weight import Glm4MoeLiteTransformerLayerWeight
+from lightllm.models.glm4_moe_lite.layer_weights.pre_and_post_layer_weight import Glm4MoeLitePreAndPostLayerWeight
 from lightllm.models.glm4_moe_lite.infer_struct import Glm4MoeLiteInferStateInfo
 from lightllm.distributed.communication_op import dist_group_manager
 
 
 class Glm4MoeLiteTpPartModel(Deepseek2TpPartModel):
-
+    pre_and_post_weight_class = Glm4MoeLitePreAndPostLayerWeight
     transformer_weight_class = Glm4MoeLiteTransformerLayerWeight
     transformer_layer_infer_class = Glm4MoeLiteTransformerLayerInfer
     infer_state_class = Glm4MoeLiteInferStateInfo

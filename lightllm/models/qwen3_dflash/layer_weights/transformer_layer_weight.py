@@ -1,18 +1,35 @@
+from lightllm.common.basemodel import TransformerLayerWeight
 from lightllm.common.basemodel.layer_weights.meta_weights import (
     COLMMWeight,
     KVROWNMMWeight,
     QKRMSNORMWeight,
+    RMSNormWeight,
     ROWMMWeight,
 )
-from lightllm.models.llama.layer_weights.transformer_layer_weight import LlamaTransformerLayerWeight
 
 
-class Qwen3DFlashTransformerLayerWeight(LlamaTransformerLayerWeight):
-    """DFlash decoder layer weights.
+class Qwen3DFlashTransformerLayerWeight(TransformerLayerWeight):
+    """Draft decoder weights use the checkpoint prefix `layers.{i}`."""
 
-    The DSpark/DFlash Qwen3 layer uses Qwen3-style q/k RMSNorm, but its weight
-    prefix is `layers.{i}` rather than `model.layers.{i}`.
-    """
+    def __init__(self, layer_num, data_type, network_config, quant_cfg=None):
+        super().__init__(layer_num, data_type, network_config, quant_cfg)
+
+    def _init_weight(self):
+        self._init_qkv()
+        self._init_o()
+        self._init_ffn()
+        self._init_norm()
+
+    def _parse_config(self):
+        self.n_head = self.network_config_["num_attention_heads"]
+        self.q_head_num_ = self.network_config_["num_attention_heads"]
+        self.k_head_num_ = self.network_config_["num_key_value_heads"]
+        self.v_head_num_ = self.k_head_num_
+        self.o_head_num_ = self.q_head_num_
+        head_dim = self.network_config_["hidden_size"] // self.network_config_["num_attention_heads"]
+        self.head_dim = self.network_config_.get("head_dim", head_dim)
+        self.n_embed = self.network_config_["hidden_size"]
+        self.n_inter = self.network_config_.get("intermediate_size", -1)
 
     def _init_weight_names(self):
         weight_prefix = f"layers.{self.layer_num_}"
@@ -89,7 +106,17 @@ class Qwen3DFlashTransformerLayerWeight(LlamaTransformerLayerWeight):
         )
 
     def _init_norm(self):
-        super()._init_norm()
+        hidden_size = self.network_config_["hidden_size"]
+        self.att_norm_weight_ = RMSNormWeight(
+            dim=hidden_size,
+            weight_name=self._att_norm_weight_name,
+            data_type=self.data_type_,
+        )
+        self.ffn_norm_weight_ = RMSNormWeight(
+            dim=hidden_size,
+            weight_name=self._ffn_norm_weight_name,
+            data_type=self.data_type_,
+        )
         self.qk_norm_weight_ = QKRMSNORMWeight(
             dim=self.head_dim,
             q_weight_name=self._q_norm_name,

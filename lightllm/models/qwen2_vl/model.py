@@ -13,6 +13,9 @@ from lightllm.models.qwen2.model import Qwen2TpPartModel
 import os
 from typing import Union, List
 from lightllm.utils.error_utils import InvalidRequestError
+from .layer_weights.pre_and_post_layer_weight import Qwen2VLPreAndPostLayerWeight
+from .layer_weights.transformer_layer_weight import Qwen2VLTransformerLayerWeight
+
 
 # Warp of the origal tokenizer
 class QWen2VLTokenizer(BaseMultiModalTokenizer):
@@ -101,6 +104,8 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
 
 
 class Qwen2VLTpPartModel(Qwen2TpPartModel):
+    pre_and_post_weight_class = Qwen2VLPreAndPostLayerWeight
+    transformer_weight_class = Qwen2VLTransformerLayerWeight
 
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer
     transformer_layer_infer_class = Qwen2VLTransformerLayerInfer

@@ -252,10 +252,6 @@ def test_dspark_non_markov_head_does_not_treat_candidate_columns_as_token_ids():
 def test_biased_dspark_heads_do_not_inherit_model_quantization(monkeypatch, head_config):
     captured_kwargs = []
 
-    def init_base_weight(self, data_type, network_config, quant_cfg):
-        self.data_type_ = data_type
-        self.quant_cfg = quant_cfg
-
     class RecordingROWMMWeight:
         def __init__(self, **kwargs):
             captured_kwargs.append(kwargs)
@@ -264,11 +260,7 @@ def test_biased_dspark_heads_do_not_inherit_model_quantization(monkeypatch, head
         def __init__(self, **kwargs):
             pass
 
-    monkeypatch.setattr(
-        dspark_pre_post_weight.Qwen3DFlashPreAndPostLayerWeight,
-        "__init__",
-        init_base_weight,
-    )
+    monkeypatch.setattr(dspark_pre_post_weight, "RMSNormWeight", StubWeight)
     monkeypatch.setattr(dspark_pre_post_weight, "EmbeddingWeight", StubWeight)
     monkeypatch.setattr(dspark_pre_post_weight, "LMHeadWeight", StubWeight)
     monkeypatch.setattr(dspark_pre_post_weight, "ROWMMWeight", RecordingROWMMWeight)
@@ -278,6 +270,7 @@ def test_biased_dspark_heads_do_not_inherit_model_quantization(monkeypatch, head
     network_config = {
         "hidden_size": 16,
         "vocab_size": 32,
+        "target_layer_ids": [0, 1],
         **head_config,
     }
     dspark_pre_post_weight.Qwen3DSparkPreAndPostLayerWeight(
@@ -286,8 +279,10 @@ def test_biased_dspark_heads_do_not_inherit_model_quantization(monkeypatch, head
         quant_cfg=quant_cfg,
     )
 
-    assert captured_kwargs
-    assert all(kwargs["quant_method"] is None for kwargs in captured_kwargs)
+    projections = {kwargs["weight_names"]: kwargs["quant_method"] for kwargs in captured_kwargs}
+    assert projections.pop("fc.weight") is quant_method
+    assert projections
+    assert all(method is None for method in projections.values())
 
 
 def test_fixed_dspark_does_not_require_confidence_head(monkeypatch):

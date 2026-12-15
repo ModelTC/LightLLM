@@ -1,7 +1,7 @@
 import torch
 import torch.distributed as dist
 
-from lightllm.models.llama.layer_weights.pre_and_post_layer_weight import LlamaPreAndPostLayerWeight
+from ..layer_weights.pre_and_post_layer_weight import QwenVLPreAndPostLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.llama.layer_infer.pre_layer_infer import LlamaPreLayerInfer
 from lightllm.common.basemodel.triton_kernel.multimodal_emb import multimodal_emb
@@ -28,7 +28,7 @@ class LlamaMultimodalPreLayerInfer(LlamaPreLayerInfer):
         super().__init__(network_config)
         return
 
-    def context_forward(self, input_ids, infer_state: LlamaInferStateInfo, layer_weight: LlamaPreAndPostLayerWeight):
+    def context_forward(self, input_ids, infer_state: LlamaInferStateInfo, layer_weight: QwenVLPreAndPostLayerWeight):
         img_start_token_ids = []
         img_token_lens = []
         img_start_locs_in_cache = []
@@ -87,7 +87,7 @@ class LlamaMultimodalPreLayerInfer(LlamaPreLayerInfer):
         self,
         out: torch.Tensor,
         input_ids: torch.Tensor,
-        layer_weight: LlamaPreAndPostLayerWeight,
+        layer_weight: QwenVLPreAndPostLayerWeight,
         embed_cache: torch.Tensor,
         img_token_lens: torch.Tensor,
         img_start_token_ids: torch.Tensor,

@@ -35,7 +35,7 @@
 
 ### 权重
 
-layer_weights 目录下是权重相关的代码，理论上对于一个新添加的模型需要继承实现 pre_and_post_layer_weight.py 和 transformer_layer_weight.py 中的 PreAndPostLayerWeight 和 TransformerLayerWeight 类来实现权重的加载。
+每个主模型和草稿模型都在自己的 `layer_weights` 目录下实现前后层和 Transformer 层权重，分别直接继承框架的 `PreAndPostLayerWeight` 和 `TransformerLayerWeight`。在模型类中显式设置 `pre_and_post_weight_class` 与 `transformer_weight_class`。即使两个模型的权重布局相同，也要独立实现，避免从其他模型导入或继承权重类和加载逻辑。矩阵、归一化等底层权重组件可以使用 `lightllm.common.basemodel.layer_weights.meta_weights` 中的实现。
 
 | 权重基类               | 职责                                                         |
 | ---------------------- | ------------------------------------------------------------ |

@@ -1,14 +1,15 @@
 import torch
-from lightllm.common.basemodel.layer_weights.meta_weights.mm_weight import ROWMMWeight, COLMMWeight
-from lightllm.common.basemodel.layer_weights.meta_weights import RMSNormWeight, ParameterWeight
+
+from lightllm.common.basemodel import TransformerLayerWeight
+from lightllm.common.basemodel.layer_weights.meta_weights import ParameterWeight, RMSNormWeight
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.gemma4_packed_fused_moe_weight import (
     Gemma4PackedFusedMoeWeight,
 )
-from lightllm.models.llama.layer_weights.transformer_layer_weight import LlamaTransformerLayerWeight
+from lightllm.common.basemodel.layer_weights.meta_weights.mm_weight import COLMMWeight, ROWMMWeight
 from lightllm.utils.envs_utils import get_env_start_args
 
 
-class Gemma4TransformerLayerWeight(LlamaTransformerLayerWeight):
+class Gemma4TransformerLayerWeight(TransformerLayerWeight):
     def __init__(
         self,
         layer_num,
