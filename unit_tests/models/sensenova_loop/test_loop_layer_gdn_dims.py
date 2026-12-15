@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Qwen3.5 l
     ],
     ids=["unaligned-loop", "aligned-loop"],
 )
-def test_every_linear_execution_layer_can_split_its_gdn_projection(settings):
+def test_every_linear_execution_layer_can_split_its_gdn_projection(cpu_rope, settings):
     """Execution layers take their kind from the looped layer_types, not from full_attention_interval.
 
     An unaligned loop puts linear layers where (layer + 1) % full_attention_interval == 0; they still need the
@@ -31,6 +31,9 @@ def test_every_linear_execution_layer_can_split_its_gdn_projection(settings):
     kinds = get_loop_layer_types(settings, text)
     config = dict(
         num_hidden_layers=len(kinds),
+        max_seq_length=128,
+        rope_theta=10000.0,
+        rope_parameters={"mrope_section": [22, 21, 21], "mrope_interleaved": True},
         layer_types=list(kinds),
         loop_physical_indices=list(get_loop_layer_indices(settings, 32)),
         full_attention_interval=4,

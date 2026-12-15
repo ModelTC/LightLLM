@@ -7,33 +7,34 @@ from lightllm.models.deepseek_v4.triton_kernel.rotary_emb import inverse_rotary_
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
-def freqs_and_positions(batch, dtype=torch.int64):
+def rope_tables_and_positions(batch, dtype=torch.int64):
     torch.manual_seed(13)
     angles = torch.randn(128, 32, device="cuda")
-    freqs = torch.polar(torch.ones_like(angles), angles)
     positions = torch.randint(0, 128, (batch,), device="cuda", dtype=dtype)
-    return freqs, positions
+    return angles.cos(), angles.sin(), positions
 
 
-def rope_reference(x, freqs, positions):
+def rope_reference(x, cos, sin, positions):
     pairs = torch.view_as_complex(x[..., -64:].float().reshape(*x.shape[:-1], 32, 2).contiguous())
-    rotation = freqs[positions.long()]
+    rotation = torch.complex(cos, sin)[positions.long()]
     while rotation.ndim < pairs.ndim:
         rotation = rotation.unsqueeze(1)
     return torch.view_as_real(pairs * rotation).flatten(-2)
 
 
-@pytest.mark.parametrize("tokens,heads,dim_stride", [(0, 8, 1), (1, 3, 1), (7, 16, 2), (129, 64, 1)])
+@pytest.mark.parametrize("tokens,heads,dim_stride", [(0, 8, 1), (1, 3, 1), (7, 16, 2), (5, 19, 1), (129, 64, 1)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_inverse_rotary_emb_strides_and_unwritten_channels(tokens, heads, dim_stride, dtype):
-    freqs, positions = freqs_and_positions(tokens)
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
+def test_inverse_rotary_emb_strides_and_unwritten_channels(tokens, heads, dim_stride, dtype, position_dtype):
+    cos, sin, positions = rope_tables_and_positions(2 * tokens, dtype=position_dtype)
+    positions = positions[::2]
+    # Exercise independent strides for the two tables.
+    cos = torch.complex(cos, sin).real
     padded = torch.randn(tokens, heads + 2, 512 * dim_stride, device="cuda", dtype=dtype)
     before = padded.clone()
     attention = padded[:, :heads, ::dim_stride]
-    expected = rope_reference(attention, freqs.conj(), positions).to(dtype)
-    rotation = freqs[positions]
-    # Independent table strides: complex real view for cos, contiguous sin.
-    inverse_rotary_emb(attention[..., -64:], rotation.real, rotation.imag.contiguous())
+    expected = rope_reference(attention, cos, -sin, positions).to(dtype)
+    inverse_rotary_emb(attention[..., -64:], cos_table=cos, sin_table=sin, position_ids=positions)
     tolerance = 0.01 if dtype == torch.bfloat16 else 1e-5
     torch.testing.assert_close(attention[..., -64:], expected, rtol=tolerance, atol=tolerance)
     torch.testing.assert_close(attention[..., :-64], before[:, :heads, ::dim_stride][..., :-64], rtol=0, atol=0)
@@ -43,13 +44,12 @@ def test_inverse_rotary_emb_strides_and_unwritten_channels(tokens, heads, dim_st
 
 
 def test_inverse_rotary_emb_cuda_graph_replay():
-    freqs, positions = freqs_and_positions(7)
-    rotation = freqs[positions]
+    cos, sin, positions = rope_tables_and_positions(7, dtype=torch.int32)
     source = torch.randn(7, 5, 512, device="cuda", dtype=torch.bfloat16)
     output = torch.empty_like(source)
 
     def run():
-        inverse_rotary_emb(output[..., -64:], rotation.real, rotation.imag)
+        inverse_rotary_emb(output[..., -64:], cos_table=cos, sin_table=sin, position_ids=positions)
 
     output.copy_(source)
     run()
@@ -60,43 +60,52 @@ def test_inverse_rotary_emb_cuda_graph_replay():
     for _ in range(2):
         source.normal_()
         positions.random_(0, 128)
-        rotation.copy_(freqs[positions])
         output.copy_(source)
         graph.replay()
         expected = source.clone()
-        expected[..., -64:] = rope_reference(source, freqs.conj(), positions).bfloat16()
+        expected[..., -64:] = rope_reference(source, cos, -sin, positions).bfloat16()
         torch.testing.assert_close(output, expected, rtol=0.01, atol=0.01)
 
 
 @pytest.mark.parametrize("batch,heads", [(0, 8), (1, 8), (7, 16), (128, 16)])
 @pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
 def test_q_norm_rope_strided_and_bf16_rounding(batch, heads, position_dtype):
-    freqs, pos = freqs_and_positions(batch, position_dtype)
+    cos, sin, pos = rope_tables_and_positions(batch, dtype=position_dtype)
     q = torch.randn(batch, heads + 2, 512, device="cuda", dtype=torch.bfloat16)[:, :heads]
     padded = torch.full((batch, heads + 4, 512), 9, device="cuda", dtype=torch.bfloat16)
     out = padded[:, :heads]
-    norm_rope.fused_q_norm_rope(q, out, 1e-6, freqs, pos)
+    norm_rope.fused_q_norm_rope(q, out, eps=1e-6, cos_table=cos, sin_table=sin, position_ids=pos)
     normalized = (q.float() * torch.rsqrt(q.float().square().mean(-1, keepdim=True) + 1e-6)).bfloat16()
     expected = normalized.clone()
-    expected[..., -64:] = rope_reference(normalized, freqs, pos).bfloat16()
+    expected[..., -64:] = rope_reference(normalized, cos, sin, pos).bfloat16()
     torch.testing.assert_close(out, expected, rtol=0.01, atol=0.02)
     assert (padded[:, heads:] == 9).all()
     # In-place outputs must also work without changing the normalization input early.
     inplace = q.contiguous().clone()
-    norm_rope.fused_q_norm_rope(inplace, inplace, 1e-6, freqs, pos)
+    norm_rope.fused_q_norm_rope(inplace, inplace, eps=1e-6, cos_table=cos, sin_table=sin, position_ids=pos)
     torch.testing.assert_close(inplace, expected, rtol=0.01, atol=0.02)
 
 
 @pytest.mark.parametrize("batch", [1, 7, 129])
 @pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
 def test_k_norm_rope_cache_layout_and_unwritten_bytes(batch, position_dtype):
-    freqs, pos = freqs_and_positions(batch, position_dtype)
+    cos, sin, pos = rope_tables_and_positions(batch, dtype=position_dtype)
     kv = torch.randn(batch, 640, device="cuda", dtype=torch.bfloat16)[:, :512]
     kv[0].zero_()
     weight = torch.randn(512, device="cuda", dtype=torch.bfloat16)
     slots = torch.randperm(384, device="cuda")[:batch].int()
     cache = torch.full((3, 74880), 165, device="cuda", dtype=torch.uint8)
-    norm_rope.fused_kv_norm_rope_to_swa(kv, weight, 1e-6, freqs, pos, slots, cache, 128)
+    norm_rope.fused_kv_norm_rope_to_swa(
+        kv,
+        weight,
+        eps=1e-6,
+        cos_table=cos,
+        sin_table=sin,
+        position_ids=pos,
+        swa_write_slots=slots,
+        swa_kv_buffer=cache,
+        swa_page_token_num=128,
+    )
     values = kv.float() * torch.rsqrt(kv.float().square().mean(-1, keepdim=True) + 1e-6) * weight.float()
     grouped = values[:, :448].reshape(batch, 7, 64)
     scale_raw = grouped.abs().amax(-1).clamp_min(1e-4) / 448
@@ -104,7 +113,7 @@ def test_k_norm_rope_cache_layout_and_unwritten_bytes(batch, position_dtype):
     exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).int()
     scales = torch.ldexp(torch.ones_like(scale_raw), exponent - 127)
     expected_fp8 = (grouped / scales[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
-    expected_rope = rope_reference(values, freqs, pos).bfloat16()
+    expected_rope = rope_reference(values, cos, sin, pos).bfloat16()
     pages = slots.long() // 128
     offsets = slots.long() % 128
     data_offsets = offsets[:, None] * 576 + torch.arange(576, device="cuda")
@@ -124,19 +133,28 @@ def test_k_norm_rope_cache_layout_and_unwritten_bytes(batch, position_dtype):
     assert (cache[~written] == 165).all()
 
 
-@pytest.mark.parametrize("batch,heads", [(0, 64), (1, 3), (7, 64), (128, 64)])
+@pytest.mark.parametrize("batch,heads", [(0, 64), (1, 3), (7, 64), (128, 64), (701, 3)])
 def test_indexer_rope_hadamard_quant_and_preallocated_outputs(batch, heads):
-    freqs, pos = freqs_and_positions(batch)
+    cos, sin, pos = rope_tables_and_positions(batch)
     q = torch.randn(batch, heads, 128, device="cuda", dtype=torch.bfloat16)
     weights = torch.randn(batch, heads, device="cuda", dtype=torch.bfloat16)
     if batch:
         q[0, 0].zero_()
     output = torch.empty_like(q, dtype=torch.float8_e4m3fn)
     out_weights = torch.empty(batch, heads, 1, device="cuda")
-    got, got_weights = norm_rope.fused_q_indexer_rope_hadamard_quant(q, weights, 0.01, freqs, pos, output, out_weights)
+    got, got_weights = norm_rope.fused_q_indexer_rope_hadamard_quant(
+        q,
+        weights,
+        weight_scale=0.01,
+        cos_table=cos,
+        sin_table=sin,
+        position_ids=pos,
+        q_fp8=output,
+        weights_out=out_weights,
+    )
     assert got is output and got_weights is out_weights
     rotated = q.float()
-    rotated[..., -64:] = rope_reference(q, freqs, pos)
+    rotated[..., -64:] = rope_reference(q, cos, sin, pos)
     hadamard = torch.ones(1, 1, device="cuda")
     for _ in range(7):
         hadamard = torch.cat((torch.cat((hadamard, hadamard), 1), torch.cat((hadamard, -hadamard), 1)), 0)
@@ -282,14 +300,14 @@ def test_topk_cuda_graph_replay_changing_lengths(rows, width):
 
 
 def test_norm_cuda_graph_dependent_launch_and_replay():
-    freqs, positions = freqs_and_positions(7)
+    cos, sin, positions = rope_tables_and_positions(7)
     source = torch.randn(7, 8, 512, device="cuda", dtype=torch.bfloat16)
     first = torch.empty_like(source)
     second = torch.empty_like(source)
 
     def run():
-        norm_rope.fused_q_norm_rope(source, first, 1e-6, freqs, positions)
-        norm_rope.fused_q_norm_rope(first, second, 1e-6, freqs, positions)
+        norm_rope.fused_q_norm_rope(source, first, eps=1e-6, cos_table=cos, sin_table=sin, position_ids=positions)
+        norm_rope.fused_q_norm_rope(first, second, eps=1e-6, cos_table=cos, sin_table=sin, position_ids=positions)
 
     run()
     torch.cuda.synchronize()
@@ -305,7 +323,7 @@ def test_norm_cuda_graph_dependent_launch_and_replay():
             expected = (
                 expected.float() * torch.rsqrt(expected.float().square().mean(-1, keepdim=True) + 1e-6)
             ).bfloat16()
-            expected[..., -64:] = rope_reference(expected, freqs, positions).bfloat16()
+            expected[..., -64:] = rope_reference(expected, cos, sin, positions).bfloat16()
         torch.testing.assert_close(second, expected, rtol=0.02, atol=0.03)
 
 

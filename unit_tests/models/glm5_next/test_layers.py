@@ -511,6 +511,7 @@ def test_native_drafts_share_weights_and_prepare_their_own_state(config):
         draft.tp_world_size_, draft.tp_rank_, draft.data_type = 1, 0, torch.bfloat16
         draft.args = main.args
         draft.load_way = "HF"
+        draft.max_seq_length, draft.batch_max_tokens = 128, None
         draft._init_config()
         draft._verify_params()
         draft.quant_cfg = Quantcfg(draft.config)

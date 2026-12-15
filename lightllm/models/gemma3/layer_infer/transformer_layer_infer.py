@@ -1,23 +1,46 @@
 import torch
 import torch.nn as nn
+
+from lightllm.common.attention.backend.backends.gqa import gqa_att_config, gqa_has_q_scale
+from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.common.basemodel.infer_struct import InferStateInfo
+from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.models.gemma3.layer_weights.transformer_layer_weight import Gemma3TransformerLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
+from lightllm.utils import envs_utils
 
 
 class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
-    """ """
+    def init_rope(self):
+        config = self.network_config_
+        rope_config = RopeConfig.from_hf_config(
+            config,
+            head_dim=self.head_dim_,
+            max_position=config["max_seq_length"],
+            layer_type=config["layer_types"][self.layer_num_],
+        )
+        self.rope = get_rope(rope_config, dtype=envs_utils.get_llm_data_type())
 
-    def __init__(self, layer_num, network_config):
-        super().__init__(layer_num, network_config)
-        self.tp_k_head_num_ = network_config["num_key_value_heads"]
-        self.tp_v_head_num_ = network_config["num_key_value_heads"]
-        self.eps_ = 1e-6
-        self.head_dim_ = 256
-        self.sliding_window_pattern = 6
-        return
+    def attention_config(self, model) -> LayerAttentionConfig:
+        config = self.network_config_
+        is_sliding = config["layer_types"][self.layer_num_] == "sliding_attention"
+        args = model.args
+        attention = gqa_att_config(
+            num_heads=self.tp_q_head_num_,
+            num_kv_heads=self.tp_k_head_num_,
+            head_dim=self.head_dim_,
+            dtype=model.data_type,
+            llm_kv_type=args.llm_kv_type,
+            kv_quant_group_size=args.llm_kv_quant_group_size,
+            has_q_scale=gqa_has_q_scale(
+                llm_kv_type=args.llm_kv_type,
+                calibration_config_path=args.kv_quant_calibration_config_path,
+            ),
+            sliding_window=(config["sliding_window"] - 1, 0) if is_sliding else (-1, -1),
+            softmax_scale=config["query_pre_attn_scalar"] ** -0.5,
+        )
+        return LayerAttentionConfig(prefill=attention, decode=attention)
 
     def _get_qkv(
         self, input, infer_state: LlamaInferStateInfo, layer_weight: Gemma3TransformerLayerWeight
@@ -42,21 +65,11 @@ class Gemma3TransformerLayerInfer(LlamaTransformerLayerInfer):
             input=k.float(), eps=self.eps_, alloc_func=self.alloc_tensor
         ).to(cache_kv.dtype)
 
-        is_sliding = bool((self.layer_num_ + 1) % self.sliding_window_pattern)
-        if is_sliding:
-            rotary_emb_fwd(
-                q.view(-1, self.tp_q_head_num_, self.head_dim_),
-                cache_kv[:, 0 : self.tp_k_head_num_, :],
-                infer_state.position_cos_local.to(q.dtype),
-                infer_state.position_sin_local.to(q.dtype),
-            )
-        else:
-            rotary_emb_fwd(
-                q.view(-1, self.tp_q_head_num_, self.head_dim_),
-                cache_kv[:, 0 : self.tp_k_head_num_, :],
-                infer_state.position_cos_global.to(q.dtype),
-                infer_state.position_sin_global.to(q.dtype),
-            )
+        self.rope(
+            infer_state.position_ids,
+            q.view(-1, self.tp_q_head_num_, self.head_dim_),
+            cache_kv[:, 0 : self.tp_k_head_num_, :],
+        )
         return q, cache_kv
 
     def _ffn(self, input, infer_state: LlamaInferStateInfo, layer_weight: Gemma3TransformerLayerWeight) -> torch.Tensor:

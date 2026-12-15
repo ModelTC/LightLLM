@@ -35,7 +35,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         self.hc_count = network_config["hc_count"]
         self.ple_dilation = network_config.get("ngram_size")
         if not self.is_linear_attention_layer:
-            self.indexer = Qwen4QSAIndexer(network_config)
+            self.indexer = Qwen4QSAIndexer(network_config, rotary_dim=self.rope.config.rotary_dim)
 
     def attention_config(self, model) -> LayerAttentionConfig:
         if self.is_linear_attention_layer:

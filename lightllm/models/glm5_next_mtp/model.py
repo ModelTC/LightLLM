@@ -58,6 +58,7 @@ class Glm5NextMTPModel(TpPartBaseModel):
     def _init_config(self):
         # Reuse the validated target configuration without changing its mHC layout.
         self.config = self.normalize_model_config(deepcopy(self.main_model.config))
+        self.config["max_seq_length"] = self.get_req_manager_max_seq_len()
         assert self.config.get("num_nextn_predict_layers") == 1, "GLM NextN requires one native MTP block"
 
     def _init_weights(self, start_layer_index=None):

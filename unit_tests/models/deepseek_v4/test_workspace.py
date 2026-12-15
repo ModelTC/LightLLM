@@ -34,15 +34,6 @@ def test_draft_initialization_preserves_captured_prefill_buffer(monkeypatch, dra
     main.att_state_manager = manager
     main.dsv4_workspace = DeepseekV4Workspace(main)
     main.swa_prefill_buffer = object()
-    for name in (
-        "_freqs_cis_sliding",
-        "_freqs_cis_compress",
-        "_cos_cached_sliding",
-        "_sin_cached_sliding",
-        "_cos_cached_compress",
-        "_sin_cached_compress",
-    ):
-        setattr(main, name, torch.ones((1, 32), device="cuda"))
     main._init_att_backend()
     buffer = main.dsv4_workspace.flashmla_prefill_q
     buffer[:, :2].fill_(2)
@@ -86,9 +77,10 @@ def test_workspace_covers_tp_padding_and_checks_q_capacity(batch_max_tokens, tp,
     workspace.init_c4_prefill_aux(model)
     q = workspace.get_flashmla_prefill_q(capacity)
     q_input = torch.ones((capacity, 2, 512), dtype=torch.bfloat16, device="cuda")
-    freqs = torch.ones((1, 32), dtype=torch.complex64, device="cuda")
+    cos = torch.ones((1, 32), device="cuda")
+    sin = torch.zeros_like(cos)
     positions = torch.zeros(capacity, dtype=torch.int32, device="cuda")
-    fused_q_norm_rope(q_input, q[:, :2], 1e-6, freqs, positions)
+    fused_q_norm_rope(q_input, q[:, :2], eps=1e-6, cos_table=cos, sin_table=sin, position_ids=positions)
     torch.testing.assert_close(q[:, :2], q_input, rtol=0, atol=0)
     assert q[:, 2:].count_nonzero() == 0
     assert workspace.c4_prefill_aux.indexer_q_outputs(capacity)[0].shape[0] == capacity

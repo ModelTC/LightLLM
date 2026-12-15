@@ -1,7 +1,9 @@
+from copy import deepcopy
 from typing import TYPE_CHECKING
-import os
-import json
+
 import torch
+from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
+
 from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer
 from lightllm.models.gemma3.infer_struct import Gemma3InferStateInfo
 from lightllm.models.gemma3.layer_infer.post_layer_infer import Gemma3PostLayerInfer
@@ -12,8 +14,6 @@ from lightllm.models.gemma3.layer_weights.transformer_layer_weight import Gemma3
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.server.multimodal_params import AudioItem, MultimodalParams, ImageItem
 from lightllm.server.core.objs import SamplingParams
-from lightllm.common.build_utils import repair_config
-from transformers import AutoConfig
 from lightllm.utils.log_utils import init_logger
 
 if TYPE_CHECKING:
@@ -93,55 +93,11 @@ class Gemma3TpPartModel(LlamaTpPartModel):
 
     infer_state_class = Gemma3InferStateInfo
 
-    def __init__(self, kvargs):
-        self.head_dim_ = 256
-        super().__init__(kvargs)
-        return
-
-    def _init_to_get_rotary(self, default_base=10000.0):
-        partial_head_dim = int(self.config.get("partial_rotary_factor", 1) * self.head_dim_)
-        if self.config.get("rope_scaling", {}) is None:
-            rope_scaling_factor = 1.0
-        else:
-            rope_scaling_factor = self.config.get("rope_scaling", {}).get("factor", 1.0)
-
-        if "max_sequence_length" in self.config:
-            max_seq_len = self.config["max_sequence_length"]
-        else:
-            max_position_embeddings = self.config.get("max_position_embeddings", 16384)
-            max_seq_len = max_position_embeddings * rope_scaling_factor
-
-        inv_freq_local = 1.0 / (
-            10000.0 ** (torch.arange(0, partial_head_dim, 2, dtype=torch.int64).float().cuda() / partial_head_dim)
-        )
-        inv_freq_global = (
-            1.0
-            / (1000000.0 ** (torch.arange(0, partial_head_dim, 2, dtype=torch.int64).float().cuda() / partial_head_dim))
-            / rope_scaling_factor
-        )
-        # local default
-        # global linear
-        # print(inv_freq_local, inv_freq_global, partial_head_dim)
-        t = torch.arange(max(max_seq_len + 1024 * 128, self.max_seq_length), dtype=torch.float32).to(
-            inv_freq_local.device
-        )
-
-        freqs_global = torch.outer(t, inv_freq_global)
-        freqs_local = torch.outer(t, inv_freq_local)
-
-        self._cos_cached = torch.cos(freqs_global).to(torch.float32).cuda()
-        self._sin_cached = torch.sin(freqs_global).to(torch.float32).cuda()
-
-        self._cos_cached_global = torch.cos(freqs_global).to(torch.float32).cuda()
-        self._sin_cached_global = torch.sin(freqs_global).to(torch.float32).cuda()
-
-        self._cos_cached_local = torch.cos(freqs_local).to(torch.float32).cuda()
-        self._sin_cached_local = torch.sin(freqs_local).to(torch.float32).cuda()
-        return
-
-    def _init_custom(self):
-        self.head_dim_ = 256
-        self._init_to_get_rotary()
+    @classmethod
+    def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:
+        config = super().normalize_model_config(model_config)
+        # Transformers fills layer_types and updates nested RoPE parameters in place.
+        return Gemma3TextConfig.from_dict(deepcopy(config)).to_dict()
 
     @classmethod
     def create_full_att_states(
@@ -153,7 +109,7 @@ class Gemma3TpPartModel(LlamaTpPartModel):
         tp_rank: int = 0,
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
-        """Gemma3 使用固定 256 维 BF16 KV，不随权重精度改变。"""
+        """Keep the KV cache in BF16 regardless of weight dtype."""
         from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
 
         config = cls.normalize_model_config(model_config)
@@ -163,8 +119,8 @@ class Gemma3TpPartModel(LlamaTpPartModel):
         state = create_gqa_state(
             config=GQAAttentionConfig(
                 logical_layer_groups=logical_layer_groups,
-                global_head_num=config.get("num_key_value_heads", config["num_attention_heads"]),
-                head_dim=256,
+                global_head_num=config["num_key_value_heads"],
+                head_dim=config["head_dim"],
                 dtype=torch.bfloat16,
                 tp_rank=tp_rank,
                 tp_world_size=tp_world_size,
@@ -175,16 +131,3 @@ class Gemma3TpPartModel(LlamaTpPartModel):
             device="meta",
         )
         return [state]
-
-    def _init_config(self):
-        with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:
-            self.config = json.load(json_file)
-        # rename keys
-        if "text_config" in self.config:
-            config = AutoConfig.from_pretrained(self.weight_dir_, trust_remote_code=True)
-            self.config = config.text_config.to_dict()
-
-        repair_config(self.config, same_names=["num_attention_heads", "n_head"])
-        repair_config(self.config, same_names=["hidden_size", "n_embd", "n_embed"])
-        repair_config(self.config, same_names=["num_hidden_layers", "n_layer"])
-        return

@@ -12,7 +12,8 @@ def test_long_context_grouped_selection_keeps_visible_pools_and_tail():
     torch.manual_seed(337)
     context = 1048579
     indexer = Qwen4QSAIndexer(
-        dict(indexer_head_dim=128, indexer_n_heads=4, indexer_budget=2048, indexer_compress_ratio=4, rms_norm_eps=1e-6)
+        dict(indexer_head_dim=128, indexer_n_heads=4, indexer_budget=2048, indexer_compress_ratio=4, rms_norm_eps=1e-6),
+        rotary_dim=64,
     )
     cache = torch.rand(context // 4, 128, device="cuda", dtype=torch.bfloat16)
     slots = torch.arange(context, device="cuda", dtype=torch.int32)
@@ -97,7 +98,8 @@ def test_flashinfer_ragged_graph_respects_visible_length_and_tie_break():
         pytest.skip("FlashInfer graph-safe TopK on Hopper is required")
     torch.manual_seed(3987)
     indexer = Qwen4QSAIndexer(
-        dict(indexer_head_dim=128, indexer_n_heads=4, indexer_budget=2048, indexer_compress_ratio=4, rms_norm_eps=1e-6)
+        dict(indexer_head_dim=128, indexer_n_heads=4, indexer_budget=2048, indexer_compress_ratio=4, rms_norm_eps=1e-6),
+        rotary_dim=64,
     )
     cache = torch.zeros(4096, 128, dtype=torch.bfloat16, device="cuda")
     cache[:, 0] = torch.randint(8, (4096,), device="cuda")

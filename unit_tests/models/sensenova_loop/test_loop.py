@@ -118,12 +118,14 @@ def test_mhc_registry_and_embedded_mtp_reuse_existing_qwen_draft(tmp_path, strea
     target = object.__new__(SenseNovaLoopTpPartModel)
     target.weight_dir_, target.finetune_config, target.tp_world_size_ = str(tmp_path), None, 4
     target.args = SimpleNamespace(**dataclasses.asdict(StartArgs()))
+    target.max_seq_length, target.batch_max_tokens = 128, None
     target._init_config()
     assert target.config["n_layer"] == 32 + 24 * (count - 1)
     assert target.num_physical_layers == 32
 
     draft = object.__new__(Qwen3_5MTPModel)
     draft.weight_dir_, draft.finetune_config, draft.tp_world_size_ = str(tmp_path), None, 4
+    draft.max_seq_length, draft.batch_max_tokens = 128, None
     draft._init_config()
     assert draft.config["n_layer"] == draft.config["full_attention_interval"] == 1
     assert draft.config["layer_types"] == ["full_attention"]
@@ -319,7 +321,7 @@ def layer_runtime(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("mhc_enabled", [False, True])
-def test_loop_layer_types_are_local_to_sensenova(layer_runtime, tmp_path, mhc_enabled):
+def test_loop_layer_types_are_local_to_sensenova(cpu_rope, layer_runtime, tmp_path, mhc_enabled):
     from lightllm.common.quantization import Quantcfg
     from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import Qwen35TransformerLayerInfer
     from lightllm.models.qwen3_5.layer_weights.transformer_layer_weight import Qwen35TransformerLayerWeight
@@ -333,6 +335,9 @@ def test_loop_layer_types_are_local_to_sensenova(layer_runtime, tmp_path, mhc_en
     text = config["text_config"]
     text.update(
         n_layer=8,
+        max_seq_length=128,
+        rope_theta=10000.0,
+        rope_parameters={"mrope_section": [22, 21, 21], "mrope_interleaved": True},
         hidden_size=128,
         intermediate_size=256,
         num_attention_heads=1,
@@ -360,6 +365,7 @@ def test_loop_layer_types_are_local_to_sensenova(layer_runtime, tmp_path, mhc_en
         layer = SenseNovaLoopTransformerLayerInfer(execution, execution_config)
         expected_linear = text["layer_types"][physical] == "linear_attention"
         assert layer.is_linear_attention_layer == weights[physical].is_linear_attention_layer == expected_linear
+        assert (layer.rope is None) == expected_linear
         assert hasattr(weights[physical], "linear_in_proj") == expected_linear
         assert hasattr(weights[physical], "qkvo_gate_proj") != expected_linear
 
@@ -371,6 +377,7 @@ def test_loop_layer_types_are_local_to_sensenova(layer_runtime, tmp_path, mhc_en
     (tmp_path / "config.json").write_text(json.dumps(config))
     draft = object.__new__(Qwen3_5MTPModel)
     draft.weight_dir_, draft.finetune_config, draft.tp_world_size_ = str(tmp_path), None, 1
+    draft.max_seq_length, draft.batch_max_tokens = 128, None
     draft._init_config()
     for global_index in (len(indices), len(indices) + 1):
         assert not Qwen35TransformerLayerInfer(global_index, draft.config).is_linear_attention_layer

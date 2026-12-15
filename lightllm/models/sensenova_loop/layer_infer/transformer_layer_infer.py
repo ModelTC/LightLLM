@@ -1,14 +1,14 @@
 import torch
 
+from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import Qwen35TransformerLayerInfer
 from lightllm.models.sensenova_loop.triton_kernel.mhc import hc_contract, hc_expand, hc_post, hc_pre_norm
 from lightllm.models.sensenova_loop.triton_kernel.mhc.pre_norm import has_deepgemm_mhc
-from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import Qwen35TransformerLayerInfer
 
 
 class SenseNovaLoopTransformerLayerInfer(Qwen35TransformerLayerInfer):
     def __init__(self, layer_num, network_config):
-        super().__init__(layer_num, network_config)
         self.is_linear_attention_layer = network_config["layer_types"][layer_num] == "linear_attention"
+        super().__init__(layer_num, network_config)
         self.physical_layer_num = network_config["loop_physical_indices"][layer_num]
         self.mhc = network_config.get("mhc")
         self.use_mhc = self.mhc is not None and self.mhc["start"] <= self.physical_layer_num < self.mhc["end"]
