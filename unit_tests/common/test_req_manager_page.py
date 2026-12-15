@@ -315,6 +315,100 @@ def test_pd_prefill_defers_started_chunk_that_does_not_fit(monkeypatch, image_sp
     assert reqs[1].get_chuncked_input_token_len() == 16384
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    "age, policy, spans, kv_budget, resumed_end",
+    [
+        (32768, "last_chunk", [], 8192, 15360),
+        (32767, "last_chunk", [], 8192, None),
+        (None, "last_chunk", [], 8192, None),
+        (32768, "early", [], 8192, None),
+        (32768, "last_chunk", [], 4096, None),
+        (32768, "last_chunk", [(8192, 16384)], 8192, None),
+        (32768, "last_chunk", [(14336, 16384)], 8192, 14336),
+    ],
+)
+def test_pd_prefill_fits_overdue_resume_after_high_priority(
+    monkeypatch, enabled, age, policy, spans, kv_budget, resumed_end
+):
+    from lightllm.server.pd_io_struct import PDDecodeAllocationPolicy
+    from lightllm.server.router.model_infer.mode_backend.prefill_queue_strategy import create_prefill_queue_strategy
+
+    monkeypatch.setenv("LIGHTLLM_P_FIT_OVERDUE_RESUME", "1" if enabled else "0")
+    if not enabled:
+        resumed_end = None
+    context, backend, reqs = _make_pd_prefill_batch(monkeypatch, [(1024, 0, []), (24576, 8192, spans)])
+    high, resumed = reqs
+    backend.global_rank = 0
+    logs = []
+    backend.logger = SimpleNamespace(info=lambda *parts: logs.append(parts))
+    backend.args.prefill_queue_strategy = "hrrn_resume"
+    backend.args.pd_decode_allocation_policy = policy
+    backend.processed_prefill_tokens = age if age is not None else 32768
+    backend.prefill_queue_strategy = create_prefill_queue_strategy(backend)
+    context.get_can_alloc_token_num = lambda: kv_budget
+    for i, req in enumerate(reqs):
+        req.req_id = i
+        req.shm_req.sample_params = SimpleNamespace(
+            infer_high_priority=-1 if req is high else 0,
+            pd_decode_allocation_policy=PDDecodeAllocationPolicy[policy.upper()],
+        )
+    resumed.pd_resume_processed_tokens = None if age is None else 0
+    prefill, decode, tokens = backend._get_classed_reqs(req_ids=[0, 1], no_decode=True)
+    assert not decode
+    assert prefill == ([high, resumed] if resumed_end is not None else [high])
+    assert tokens == 1024 + (resumed_end - 8192 if resumed_end is not None else 0)
+    assert resumed.prefill_chunk_end == resumed_end
+    assert backend.prefill_queue_strategy.overdue_resume_fits == int(resumed_end is not None)
+    assert len(logs) == int(resumed_end is not None)
+    if logs:
+        backend.prefill_queue_strategy.record_overdue_resume_fit(resumed, resumed_end, tokens - 1024, 7168)
+        assert len(logs) == 1
+    model_input, run_reqs = generic_pre_process.prepare_prefill_inputs(prefill, is_chuncked_mode=True)
+    assert model_input.input_ids.numel() == tokens
+    backend._pre_post_handle(run_reqs, is_chuncked_mode=True)
+    assert resumed.cur_kv_len == (8192 if resumed_end is None else resumed_end)
+    assert resumed.prefill_chunk_end is None
+    if resumed_end is not None:
+        assert resumed.get_chuncked_input_token_len() == 16384  # next hybrid checkpoint
+
+
+def test_overdue_resume_can_create_short_replay_before_a_hybrid_checkpoint(monkeypatch):
+    from lightllm.server.pd_io_struct import PDDecodeAllocationPolicy
+    from lightllm.server.router.model_infer.mode_backend.prefill_queue_strategy import create_prefill_queue_strategy
+
+    monkeypatch.setenv("LIGHTLLM_P_FIT_OVERDUE_RESUME", "1")
+    context, backend, reqs = _make_pd_prefill_batch(monkeypatch, [(127, 0, []), (16385, 8192, [])])
+    high, resumed = reqs
+    backend.global_rank = 0
+    backend.logger = SimpleNamespace(info=lambda *parts: None)
+    backend._filter_not_ready_reqs = lambda ids: [reqs[i] for i in ids]
+    backend.args.prefill_queue_strategy = "hrrn_resume"
+    backend.args.pd_decode_allocation_policy = "last_chunk"
+    backend.processed_prefill_tokens = 32768
+    backend.prefill_queue_strategy = create_prefill_queue_strategy(backend)
+    context.get_can_alloc_token_num = lambda: 16384
+    for i, req in enumerate(reqs):
+        req.req_id = i
+        req.shm_req.sample_params = SimpleNamespace(
+            infer_high_priority=-1 if req is high else 0,
+            pd_decode_allocation_policy=PDDecodeAllocationPolicy.LAST_CHUNK,
+        )
+    resumed.pd_resume_processed_tokens = 0
+    high.pd_resume_processed_tokens = None
+    run, _, total = backend._get_classed_reqs(req_ids=[0, 1], no_decode=True)
+    assert run == [high, resumed] and total == 8192 and resumed.prefill_chunk_end == 16257
+    backend._pre_post_handle(run, is_chuncked_mode=True)
+    assert resumed.cur_kv_len == 16257 and resumed.prefill_chunk_end is None
+    next_run, _, total = backend._get_classed_reqs(req_ids=[1], no_decode=True)
+    assert next_run == [resumed] and total == 255
+    model_input, _ = generic_pre_process.prepare_prefill_inputs(next_run, is_chuncked_mode=True)
+    assert model_input.b_ready_cache_len.tolist() == [16129]
+    assert model_input.b_prefill_commit_start.tolist() == [16257]
+    assert model_input.b_seq_len.tolist() == [16384]
+    assert model_input.input_ids.tolist() == list(range(16129, 16384))
+
+
 @pytest.mark.parametrize(
     "image_spans, kv_budget, chunking, selected, first_chunk_end",
     [
@@ -663,3 +757,48 @@ def test_recover_paused_reqs_accounts_for_rematched_prefix(monkeypatch):
     assert req.paused is False
     assert req.shm_req.is_paused is False
     assert req.match_call_count == 1
+
+
+@pytest.mark.parametrize(
+    "short_len, length, progress, policy, spans, kv, fitted",
+    [
+        (1024, 24576, 0, "last_chunk", [], 8192, 7168),
+        (127, 24576, 0, "last_chunk", [], 8192, 0),  # 256 + 8192 KV capacity required
+        (127, 24576, 0, "last_chunk", [], 8448, 8064),  # preserve the 128-token replay window
+        (7168, 24576, 0, "last_chunk", [], 8192, 1024),
+        (7169, 24576, 0, "last_chunk", [], 8192, 0),
+        (1024, 24576, None, "last_chunk", [], 8192, 0),  # cache hit, no previous step
+        (1024, 16384, 0, "last_chunk", [], 8192, 0),  # preserve final block
+        (1024, 24576, 0, "early", [], 8192, 0),
+        (1024, 24576, 0, "last_chunk", [], 4096, 0),
+        (1024, 24576, 0, "last_chunk", [(8704, 16384)], 8192, 0),
+        (1024, 24576, 0, "last_chunk", [(14336, 16384)], 8192, 6144),
+    ],
+)
+def test_cache_srpt_packs_only_safe_continuations(monkeypatch, short_len, length, progress, policy, spans, kv, fitted):
+    from lightllm.server.pd_io_struct import PDDecodeAllocationPolicy
+    from lightllm.server.router.model_infer.mode_backend.prefill_queue_strategy import create_prefill_queue_strategy
+
+    context, backend, reqs = _make_pd_prefill_batch(monkeypatch, [(length, 8192, spans), (short_len, 0, [])])
+    resumed, short = reqs
+    backend.args.prefill_queue_strategy = "cache_srpt"
+    backend.args.pd_decode_allocation_policy = policy
+    backend.processed_prefill_tokens = 8192
+    backend.prefill_queue_strategy = create_prefill_queue_strategy(backend)
+    context.get_can_alloc_token_num = lambda: kv
+    for i, req in enumerate(reqs):
+        req.req_id = i
+        req.shm_req.sample_params = SimpleNamespace(
+            infer_high_priority=0,
+            pd_decode_allocation_policy=PDDecodeAllocationPolicy[policy.upper()],
+        )
+    resumed.pd_resume_processed_tokens = progress
+    run, decode, tokens = backend._get_classed_reqs(req_ids=[0, 1], no_decode=True)
+    assert run == ([short, resumed] if fitted else [short])
+    assert not decode and tokens == short_len + fitted <= 8192
+    assert resumed.prefill_chunk_end == (8192 + fitted if fitted else None)
+    model_input, running = generic_pre_process.prepare_prefill_inputs(run, is_chuncked_mode=True)
+    assert model_input.input_ids.numel() == tokens
+    backend._pre_post_handle(running, is_chuncked_mode=True)
+    assert resumed.cur_kv_len == 8192 + fitted and resumed.prefill_chunk_end is None
+    assert resumed.get_chuncked_input_token_len() == 16384

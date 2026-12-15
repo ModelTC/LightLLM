@@ -261,6 +261,7 @@ def _test_backend(requests, token_capacity=8192):
     model.has_vision = False
     model.has_bidirectional_image_attention = False
     model.args = SimpleNamespace(
+        enable_ep_moe=False,
         run_mode="normal",
         enable_prefill_microbatch_overlap=True,
         enable_decode_microbatch_overlap=False,

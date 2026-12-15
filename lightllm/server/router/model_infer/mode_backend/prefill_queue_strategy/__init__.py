@@ -1,7 +1,13 @@
 from typing import TYPE_CHECKING
 
 from .base import PrefillQueueStrategy
-from .strategies import FCFSStrategy, HRRNPrefillStrategy, HRRNResumePrefillStrategy, PromoteShortestPrefillStrategy
+from .strategies import (
+    CacheSRPTPrefillStrategy,
+    FCFSStrategy,
+    HRRNPrefillStrategy,
+    HRRNResumePrefillStrategy,
+    PromoteShortestPrefillStrategy,
+)
 
 if TYPE_CHECKING:
     from ..base_backend import ModeBackend
@@ -13,6 +19,7 @@ PREFILL_QUEUE_STRATEGIES = {
     "promote_shortest": PromoteShortestPrefillStrategy,
     "hrrn": HRRNPrefillStrategy,
     "hrrn_resume": HRRNResumePrefillStrategy,
+    "cache_srpt": CacheSRPTPrefillStrategy,
 }
 
 

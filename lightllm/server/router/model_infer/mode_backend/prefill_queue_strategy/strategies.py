@@ -1,3 +1,4 @@
+import os
 from typing import TYPE_CHECKING, List
 
 from lightllm.server.pd_io_struct import PDDecodeAllocationPolicy
@@ -103,6 +104,36 @@ class HRRNResumePrefillStrategy(HRRNPrefillStrategy):
         # 下次允许额外提权的累计 prefill token 门槛；初始为 0，首次检查无需等待冷却。
         # 提权后会更新为当前累计值加间隔，并不是一直为 0。
         self.next_resume_priority_tokens = 0
+        self.fit_overdue_resumes = self.rank_full_continuations and os.getenv("LIGHTLLM_P_FIT_OVERDUE_RESUME") == "1"
+        self.overdue_resume_fits = 0
+
+    @property
+    def resume_interval_tokens(self):
+        return 4 * self.backend.batch_max_tokens
+
+    def can_fit_overdue_resume(self, req):
+        # 高优先级续段可能每轮都先用掉部分预算。让超期的普通续块使用余量，保持两者顺序。
+        last_progress = req.pd_resume_processed_tokens
+        return (
+            self.fit_overdue_resumes
+            and last_progress is not None
+            and infer_priority(req) == 0
+            and req.shm_req.sample_params.pd_decode_allocation_policy == PDDecodeAllocationPolicy.LAST_CHUNK
+            and self.backend.processed_prefill_tokens - last_progress >= self.resume_interval_tokens
+        )
+
+    def record_overdue_resume_fit(self, req, chunk_end, tokens, remaining):
+        self.overdue_resume_fits += 1
+        if self.overdue_resume_fits == 1:
+            self.backend.logger.info(
+                "prefill_overdue_resume_fit rank=%s cur_kv=%s end=%s tokens=%s remaining=%s age_tokens=%s",
+                self.backend.global_rank,
+                req.cur_kv_len,
+                chunk_end,
+                tokens,
+                remaining,
+                self.backend.processed_prefill_tokens - req.pd_resume_processed_tokens,
+            )
 
     def _order_full_continuations(self, ordered, processed):
         # 只交换下一步计算量等于一个整块的续算请求。首块、短尾块、缓存边界和内部高优先级请求保留位置。
@@ -159,9 +190,85 @@ class HRRNResumePrefillStrategy(HRRNPrefillStrategy):
             last_progress_tokens, _, index = oldest
             # 用四个 batch token 上限的工作量同时限制请求等待门槛和相邻两次提权的间隔。
             # 这不等于固定经过四轮调度：每轮实际提交的 token 数可能不足 batch_max_tokens。
-            interval = 4 * self.backend.batch_max_tokens
+            interval = self.resume_interval_tokens
             if processed - last_progress_tokens >= interval:
                 ordered.insert(first_normal, ordered.pop(index))
                 # 本次调整顺序后就进入冷却，不等待请求实际执行；没有合格候选时不更新门槛。
                 self.next_resume_priority_tokens = processed + interval
         return ordered
+
+
+class CacheSRPTPrefillStrategy(PrefillQueueStrategy):
+    """Prefer short remaining work, accounting for the DS4 cached replay window.
+
+    Use the rank-consistent prefill token clock for fairness. Count both first
+    chunks and continuations. A blocked promotion does not consume its turn.
+    """
+
+    def __init__(self, backend):
+        super().__init__(backend)
+        self.next_promotion = 0
+        self.pending = None
+
+    def fit_continuation(self, req, remaining, kv_budget, replay_window):
+        # Keep a complete final chunk for LAST_CHUNK admission. Never split just
+        # because a fresh request has a prefix in cache, or cross a checkpoint.
+        minimum = max(1024, self.backend.args.page_size)
+        if (
+            remaining < minimum
+            or self.backend.args.run_mode != "prefill"
+            or self.backend.args.pd_decode_allocation_policy != "last_chunk"
+            or req.pd_resume_processed_tokens is None
+            or infer_priority(req) != 0
+            or req.shm_req.sample_params.pd_decode_allocation_policy != PDDecodeAllocationPolicy.LAST_CHUNK
+            or remaining_prefill_tokens(req) <= self.backend.args.chunked_prefill_size
+        ):
+            return None
+        # Leaving less than the SWA window before a checkpoint forces a replay.
+        budget = min(remaining, req.get_chuncked_input_token_len() - req.cur_kv_len - replay_window)
+        if budget < minimum:
+            return None
+        fitted = req.fit_prefill_chunk(budget, kv_budget)
+        if fitted is None or fitted[0] - req.cur_kv_len < minimum:
+            return None
+        return fitted
+
+    @staticmethod
+    def _cost(req):
+        end = req.shm_req.input_len
+        start = req.get_prefill_input_start(end) if req.cur_kv_len < end else end
+        return end - start, -req.cur_kv_len, req.req_id
+
+    def reorder_prefill(self, prefill_reqs: List["InferReq"]) -> List["InferReq"]:
+        processed = self.backend.processed_prefill_tokens
+        interval = 4 * self.backend.batch_max_tokens
+        high, normal = [], []
+        oldest = None
+        for req in prefill_reqs:
+            if infer_priority(req) < 0:
+                high.append(req)
+                continue
+            normal.append(req)
+            if not hasattr(req, "arrival_processed_prefill_tokens"):
+                req.arrival_processed_prefill_tokens = processed
+            last = req.pd_resume_processed_tokens
+            if last is None:
+                last = req.arrival_processed_prefill_tokens
+            if req.cur_kv_len < req.shm_req.input_len and processed - last >= interval:
+                if oldest is None or (last, req.req_id) < oldest[:2]:
+                    oldest = (last, req.req_id, req)
+
+        normal.sort(key=self._cost)
+        if self.pending is not None:
+            rid, previous = self.pending
+            current = next((req for req in normal if req.req_id == rid), None)
+            if current is None or current.cur_kv_len > previous:
+                self.next_promotion = processed + interval
+                self.pending = None
+        if oldest is not None and processed >= self.next_promotion:
+            promoted = oldest[2]
+            normal.remove(promoted)
+            high.append(promoted)
+            self.pending = (promoted.req_id, promoted.cur_kv_len)
+        high.extend(normal)
+        return high

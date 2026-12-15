@@ -51,6 +51,7 @@ from lightllm.server.pd_io_struct import PDChunckedTransTaskRet
 from lightllm.server.multi_level_kv_cache import create_cache_placement_controller
 from .multi_level_kv_cache import MultiLevelKvCacheModule
 from .prefill_queue_strategy import create_prefill_queue_strategy
+from .prefill_queue_strategy.strategies import CacheSRPTPrefillStrategy, HRRNResumePrefillStrategy
 from lightllm.utils.profiler import ProcessProfiler, ProfilerCmd, DecodeTimeLog
 
 
@@ -788,7 +789,7 @@ class ModeBackend:
         pause_max_req_num = 2
         wait_pause_count = 0
         prefill_tokens = 0
-        partial_first_chunk_scheduled = False
+        partial_chunk_scheduled = False
 
         can_alloc_token_num = g_infer_context.get_can_alloc_token_num()
 
@@ -875,12 +876,21 @@ class ModeBackend:
                         no_decode
                         and not self.disable_chunked_prefill
                         and remaining >= self.args.page_size
-                        and req_obj.cur_kv_len == 0
-                        and not partial_first_chunk_scheduled
+                        and not partial_chunk_scheduled
                         and req_obj.shm_req.input_len > self.args.chunked_prefill_size
                     ):
                         continue
-                    fitted = req_obj.fit_prefill_chunk(remaining, can_alloc_token_num)
+                    policy = self.prefill_queue_strategy
+                    if req_obj.cur_kv_len == 0:
+                        fitted = req_obj.fit_prefill_chunk(remaining, can_alloc_token_num)
+                    elif isinstance(policy, CacheSRPTPrefillStrategy):
+                        fitted = policy.fit_continuation(
+                            req_obj, remaining, can_alloc_token_num, g_infer_context.backend.model.prefill_replay_window
+                        )
+                    elif isinstance(policy, HRRNResumePrefillStrategy) and policy.can_fit_overdue_resume(req_obj):
+                        fitted = req_obj.fit_prefill_chunk(remaining, can_alloc_token_num)
+                    else:
+                        continue
                     if fitted is None:
                         continue
                     chunk_end, token_num, alloc_token_num = fitted
@@ -888,7 +898,9 @@ class ModeBackend:
                     self._alloc_req_kv_mem(req_obj, alloc_token_num, no_blcoking_copy=True)
                     if chunk_end is not None:
                         req_obj.prefill_chunk_end = chunk_end
-                        partial_first_chunk_scheduled = True
+                        partial_chunk_scheduled = True
+                        if req_obj.cur_kv_len > 0 and isinstance(policy, HRRNResumePrefillStrategy):
+                            policy.record_overdue_resume_fit(req_obj, chunk_end, token_num, remaining)
                     prefill_tokens += token_num
                     prefill_reqs.append(req_obj)
                     can_alloc_token_num -= alloc_token_num

@@ -60,6 +60,7 @@ def strategy(name="default", processed_prefill_tokens=0, **args):
     backend.args = SimpleNamespace(prefill_queue_strategy=name, **args)
     backend.disable_chunked_prefill = False
     backend.processed_prefill_tokens = processed_prefill_tokens
+    backend.batch_max_tokens = 8192
     return create_prefill_queue_strategy(backend)
 
 
@@ -500,7 +501,7 @@ def test_cli_default_and_invalid_strategy():
     parser = make_argument_parser()
     assert parser.parse_args([]).prefill_queue_strategy == "auto"
     assert parser.parse_args(["--prefill_queue_strategy", "auto"]).prefill_queue_strategy == "auto"
-    assert set(PREFILL_QUEUE_STRATEGIES) == {"default", "promote_shortest", "hrrn", "hrrn_resume"}
+    assert set(PREFILL_QUEUE_STRATEGIES) == {"default", "promote_shortest", "hrrn", "hrrn_resume", "cache_srpt"}
     for name in ("unknown", "none"):
         with pytest.raises(SystemExit):
             parser.parse_args(["--prefill_queue_strategy", name])
@@ -511,3 +512,34 @@ def test_cli_default_and_invalid_strategy():
 def test_strategy_base_is_abstract():
     with pytest.raises(TypeError):
         PrefillQueueStrategy(SimpleNamespace())
+
+
+def test_cache_srpt_counts_replay_and_breaks_equal_cost_by_prefix_then_id(prefill_model):
+    policy = strategy("cache_srpt")
+    prefill_model.prefill_replay_window = 128
+    warm = req(4, 8193, kv_len=8192)
+    cold = req(1, 100)
+    high = req(8, 30000, priority=-1)
+    same = req(2, 8193, kv_len=8192)
+    near = req(3, 4097, kv_len=4096)
+    far = req(0, 262144, kv_len=8192)
+    assert policy.reorder([far, warm, near, high, same, cold], no_decode=True) == [high, cold, same, warm, near, far]
+
+
+def test_cache_srpt_guards_first_and_continuation_without_charging_blocked_round():
+    policy = strategy("cache_srpt")
+    high = req(7, 999, priority=-1)
+    first = req(1, 100000)
+    ongoing = req(2, 98000, kv_len=8192)
+    ongoing.pd_resume_processed_tokens = 0
+    assert policy.reorder([first, ongoing], no_decode=True) == [ongoing, first]
+    policy.backend.processed_prefill_tokens = 4 * 8192
+    small = req(3, 128)
+    batch = [small, first, ongoing, high]
+    for _ in range(2):
+        assert policy.reorder(batch, no_decode=True) == [high, first, small, ongoing]
+    first.cur_kv_len = 8192
+    first.pd_resume_processed_tokens = policy.backend.processed_prefill_tokens
+    assert policy.reorder(batch, no_decode=True)[:2] == [high, small]
+    policy.backend.processed_prefill_tokens += 4 * 8192
+    assert policy.reorder(batch, no_decode=True)[:2] == [high, ongoing]

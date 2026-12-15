@@ -83,7 +83,7 @@ class PDPrefillQueue(BaseQueue):
             first_waiting < len(waiting_queue)
             and batch_req_num < self.running_max_req_size
             and self.args.enable_cpu_cache
-            and self.args.prefill_queue_strategy == "hrrn_resume"
+            and self.args.prefill_queue_strategy in ("hrrn_resume", "cache_srpt")
             and not self.args.diverse_mode
         ):
             blocked = waiting_queue[first_waiting]

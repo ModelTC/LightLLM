@@ -163,7 +163,13 @@ def test_cache_aware_prefill_respects_rank_request_slots(
 @pytest.mark.parametrize("cold_length", [8, 20])
 @pytest.mark.parametrize(
     "strategy,blocked_priority,expect_bypass",
-    [("hrrn_resume", False, True), ("hrrn_resume", True, False), ("default", False, False)],
+    [
+        ("hrrn_resume", False, True),
+        ("hrrn_resume", True, False),
+        ("cache_srpt", False, True),
+        ("cache_srpt", True, False),
+        ("default", False, False),
+    ],
 )
 def test_pd_prefill_bypasses_a_blocked_head_once_for_a_single_chunk(
     strategy, blocked_priority, expect_bypass, cold_length
