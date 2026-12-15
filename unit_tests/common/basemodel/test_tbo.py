@@ -1,0 +1,499 @@
+"""Exercise scheduling and layer completion without distributed workers."""
+
+import copy
+import sys
+from contextvars import ContextVar
+from threading import get_ident
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from lightllm.common import tbo
+from lightllm.common.basemodel import TpPartBaseModel
+from lightllm.common.basemodel import basemodel
+from lightllm.common.basemodel.batch_objs import PostLayerOutput
+from lightllm.common.basemodel.hidden_collector import NoopHiddenCollector
+from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
+from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe import fused_moe_weight
+from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl import deepgemm_impl
+from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import fp4_mega, prefill_decode_sync as ep
+from lightllm.common.tbo import (
+    COMBINE_INPUT_READY,
+    COMBINE_SUBMITTED,
+    DISPATCH_INPUT_READY,
+    DISPATCH_SUBMITTED,
+    is_two_batch,
+    run_single,
+    run_two_batch,
+)
+from lightllm.models.deepseek2.layer_infer import transformer_layer_infer as ds2
+from lightllm.models.deepseek_v4.layer_infer import transformer_layer_infer as v4
+from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
+from lightllm.models.mixtral.layer_infer.transformer_layer_infer import MixtralTransformerLayerInfer
+from lightllm.models.qwen3_moe.layer_infer import transformer_layer_infer as qwen3
+from lightllm.models.qwen3_moe_mtp.layer_infer.transformer_layer_infer import Qwen3MOEMTPTransformerLayerInfer
+from lightllm.models.qwen3_vl_moe.layer_infer.transformer_layer_infer import Qwen3VLMOETransformerLayerInfer
+from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import Qwen3NextTransformerLayerInfer
+
+
+@pytest.mark.parametrize("steps", [(0, 0), (0, 3), (3, 1), (2, 2)])
+def test_scheduler_preserves_order_and_drains_uneven_forwards(steps):
+    events = []
+
+    caller = get_ident()
+    label = ContextVar("request")
+    label.set("caller")
+
+    def forward(batch):
+        assert label.get() == "caller"
+        label.set(batch)
+        assert is_two_batch()
+        for _ in range(steps[batch]):
+            events.append(batch)
+            yield DISPATCH_SUBMITTED
+            assert get_ident() == caller and label.get() == batch
+        return batch
+
+    assert run_two_batch(forward(0), forward(1)) == (0, 1)
+    assert events == [batch for step in range(max(steps)) for batch in range(2) if step < steps[batch]]
+    assert label.get() == "caller" and not is_two_batch()
+
+
+def test_only_overlap_points_suspend_nested_generators():
+    trace = []
+
+    def dense(x):
+        return x + 1
+
+    def moe(x):
+        trace.append(("dispatch", x))
+        yield DISPATCH_SUBMITTED
+        trace.append(("combine", x))
+        yield COMBINE_SUBMITTED
+        return x * 2
+
+    def forward(x):
+        trace.append(("attention", x))
+        hidden = dense(x)
+        output = yield from moe(hidden)
+        return x + output
+
+    assert run_single(forward(0)) == 2
+    trace.clear()
+    assert run_two_batch(forward(0), forward(1)) == (2, 5)
+    assert trace == [
+        ("attention", 0),
+        ("dispatch", 1),
+        ("attention", 1),
+        ("dispatch", 2),
+        ("combine", 1),
+        ("combine", 2),
+    ]
+
+
+def test_unexpected_suspension_closes_both_forwards():
+    closed = []
+
+    def forward(batch):
+        try:
+            yield DISPATCH_SUBMITTED
+            yield None
+        finally:
+            closed.append(batch)
+
+    with pytest.raises(RuntimeError, match="Unexpected suspension"):
+        run_two_batch(forward(0), forward(1))
+    assert closed == [0, 1]
+    assert not is_two_batch()
+
+
+def _state(index, prefill):
+    state = InferStateInfo()
+    state.microbatch_index = index
+    state.is_prefill = prefill
+    state.input_ids = torch.full((index + 1, 4), float(index + 1))
+    state.hidden_collector = NoopHiddenCollector()
+    return state
+
+
+def _model(layers, weights):
+    model = TpPartBaseModel.__new__(TpPartBaseModel)
+    model.pre_post_weight = model.prefill_graph = None
+    model.pre_infer = SimpleNamespace(
+        context_forward=lambda ids, *_: ids.clone(),
+        token_forward=lambda ids, *_: ids.clone(),
+        _tpsp_sp_split=lambda input, infer_state: input,
+    )
+    model.layers_num = len(layers)
+    model.layers_infer = layers
+    model.trans_layers_weight = weights
+    model.post_infer = SimpleNamespace(
+        _tpsp_allgather=lambda input, infer_state: input,
+        token_forward=lambda hidden, *_: PostLayerOutput(hidden),
+    )
+    return model
+
+
+def test_prefill_error_closes_suspended_peer_before_leaving_cache(monkeypatch):
+    events = []
+    monkeypatch.setattr(basemodel.g_cache_manager, "cache_env_in", lambda: events.append("enter"))
+    monkeypatch.setattr(basemodel.g_cache_manager, "cache_env_out", lambda: events.append("exit"))
+
+    def fail(hidden, state, weight):
+        if state.microbatch_index:
+            raise ValueError("dispatch failed")
+        try:
+            yield DISPATCH_SUBMITTED
+        finally:
+            events.append("release")
+
+    model = _model([SimpleNamespace(context_forward=fail)], [None])
+    with pytest.raises(ValueError, match="dispatch failed"):
+        model._context_forward(_state(0, True), _state(1, True))
+    assert events == ["enter", "release", "exit"]
+    assert not is_two_batch()
+
+
+def _mock_experts(monkeypatch, events, prefill, is_v4):
+    # Simulate the Hopper backend even when this test runs without a CUDA device.
+    monkeypatch.setattr(fp4_mega, "is_sm100_gpu", lambda: False)
+    impl = deepgemm_impl.FuseMoeDeepGEMM.__new__(deepgemm_impl.FuseMoeDeepGEMM)
+    impl.n_routed_experts = 4
+    impl.total_expert_num_contain_redundancy = 8
+    impl.quant_method = SimpleNamespace(method_name="fp8w8a8-b128-deepgemm", block_size=128)
+    experts = fused_moe_weight.FusedMoeWeight.__new__(fused_moe_weight.FusedMoeWeight)
+    experts.fuse_moe_impl = impl
+    experts.enable_ep_moe = True
+    experts.w13 = experts.w2 = SimpleNamespace(weight=torch.ones(4, 4, 4), weight_scale=None)
+    experts.e_score_correction_bias = experts.per_expert_scale = None
+    experts.scoring_func, experts.layer_num_, experts.quant_method = "softmax", 0, impl.quant_method
+    impl._select_experts = lambda **kwargs: _routes(kwargs["input_tensor"])
+    impl._prepare_expert_execution = lambda topk_weights, topk_ids, **_: (topk_weights, topk_ids + 1)
+    captured = []
+    monkeypatch.setattr(fused_moe_weight, "get_moe_capture_callback", lambda *_: captured.append)
+    monkeypatch.setattr(ep, "per_token_group_quant_fp8", lambda x, *args, **kw: (x, None))
+    monkeypatch.setattr(ep, "get_mk_alignment_for_contiguous_layout", lambda: 128)
+    monkeypatch.setattr(ep, "get_deepep_num_max_dispatch_tokens_per_rank_prefill", lambda: 128)
+    monkeypatch.setattr(ep, "get_deepep_num_max_dispatch_tokens_per_rank_decode", lambda: 16)
+    captures = iter(range(8))
+    monkeypatch.setitem(
+        sys.modules, "deep_ep", SimpleNamespace(ElasticBuffer=SimpleNamespace(capture=captures.__next__))
+    )
+
+    def dispatch(x, **kw):
+        batch = len(x[0]) - 1
+        assert torch.all(kw["topk_idx"] == 1) and torch.all(captured[-1] == 0)
+        assert kw["do_cpu_sync"] == prefill and kw.get("do_zero_padding", False) != prefill
+        assert kw["async_with_compute_stream"] and kw["allocate_on_comm_stream"] == prefill
+        assert kw["num_experts"] == 8
+        if prefill:
+            assert kw["previous_event"] % 4 == batch
+        else:
+            assert kw.get("previous_event") is None
+        events.append(f"dispatch{batch}")
+        handle = SimpleNamespace(
+            expert_alignment=128,
+            num_recv_tokens_per_expert_list=[len(x[0])],
+            psum_num_recv_tokens_per_scaleup_rank=[len(x[0])],
+            psum_num_recv_tokens_per_expert=None,
+            topk_idx=None,
+            num_unaligned_recv_tokens_per_expert=None,
+            recv_src_metadata=None,
+            dst_buffer_slot_idx=None,
+            token_metadata_at_forward=None,
+            channel_linked_list=None,
+        )
+        event = SimpleNamespace(current_stream_wait=lambda: events.append(f"ready{batch}"))
+        return x, None, kw["topk_weights"], handle, event
+
+    def gemm(**kw):
+        x, _ = kw["recv_x"]
+        batch = len(x) - 1
+        assert events[-1] == f"ready{batch}"
+        assert kw["hidden_dtype" if prefill else "dtype"] == x.dtype
+        if not prefill:
+            assert kw["expected_m"] == len(x)
+        assert kw["alpha"] == (1.0 if is_v4 else None)
+        assert kw["limit"] == (7.0 if is_v4 else None)
+        assert kw["clamp_up_add_one"] != is_v4
+        events.append(f"gemm{batch}")
+        return x * 2
+
+    def combine(x, handle, **kw):
+        batch = len(x) - 1
+        assert kw["async_with_compute_stream"] and kw["allocate_on_comm_stream"] == prefill
+        if prefill:
+            assert kw["previous_event"] % 4 == batch + 2
+        else:
+            assert kw.get("previous_event") is None
+        events.append(f"combine{batch}")
+        result = torch.full_like(x, torch.nan)
+
+        def wait():
+            events.append(f"done{batch}")
+            result.copy_(x)
+
+        return result, None, SimpleNamespace(current_stream_wait=wait)
+
+    buffer = SimpleNamespace(dispatch=dispatch, combine=combine, num_ranks=4)
+    monkeypatch.setattr(ep.dist_group_manager, "ep_buffer", buffer, raising=False)
+    monkeypatch.setattr(ep, "decode_masked_group_gemm", gemm)
+    monkeypatch.setattr(ep, "chunked_expanded_moe_forward", gemm)
+    monkeypatch.setattr(ep, "ep_reduce_decode_output", lambda **kw: (kw["expert_output"], None))
+    return experts
+
+
+def _routes(x):
+    return torch.ones(len(x), 1), torch.zeros(len(x), 1, dtype=torch.int32)
+
+
+@pytest.mark.parametrize("prefill", [False, True])
+@pytest.mark.parametrize("is_v4", [False, True])
+def test_deepep_schedule_waits_before_collecting_and_crosses_layer_boundary(monkeypatch, prefill, is_v4):
+    events = []
+    points = []
+    advance = tbo._advance
+
+    def record(forward):
+        point = advance(forward)
+        points.append(point)
+        return point
+
+    monkeypatch.setattr(tbo, "_advance", record)
+    experts = _mock_experts(monkeypatch, events, prefill, is_v4)
+    weight = SimpleNamespace(
+        experts=experts, moe_gate=SimpleNamespace(mm=lambda x: x, data_type_=torch.float32), num_fused_shared_experts=0
+    )
+
+    def attention(x, state, _):
+        events.append(f"attn{state.microbatch_index}")
+        return x
+
+    def shared(x, *_):
+        events.append(f"shared{len(x) - 1}")
+        return x * 3
+
+    if is_v4:
+        layer = v4.DeepseekV4TransformerLayerInfer.__new__(v4.DeepseekV4TransformerLayerInfer)
+        layer.enable_ep_moe = True
+        layer.swiglu_limit = 7.0
+        layer._tpsp_allgather = lambda input, infer_state: input
+        layer._select_experts = lambda x, *_: _routes(x)
+        layer._ffn_shared_expert = shared
+        layer._hc_attn_in = lambda x, _: (x, x, None, None) if torch.is_tensor(x) else x
+        layer._hc_ffn_in = lambda x, residual, *args: (x, residual, None, None)
+        monkeypatch.setattr(v4, "hc_post", lambda x, residual, *_: x + residual)
+        layer.hc_mult = 4
+        layer.is_last_layer = False
+        last = copy.copy(layer)
+        last.is_last_layer = True
+    else:
+        monkeypatch.setattr(LlamaTransformerLayerInfer, "_ffn_tp", lambda self, x, *_: shared(x))
+        layer = ds2.Deepseek2TransformerLayerInfer.__new__(ds2.Deepseek2TransformerLayerInfer)
+        layer.n_shared_experts = layer.num_experts_per_tok = layer.n_group = layer.topk_group = 1
+        layer.norm_topk_prob = True
+        layer._att_norm = layer._ffn_norm = lambda x, *_: x
+        layer.is_moe = True
+        monkeypatch.setattr(ds2, "get_env_start_args", lambda: SimpleNamespace(enable_ep_moe=True))
+        layer._bind_ffn()
+        last = layer
+    for item in (layer, last):
+        item.embed_dim_ = 4
+        item.context_attention_forward = item.token_attention_forward = attention
+
+    states = [_state(i, prefill) for i in range(2)]
+
+    def collect(layer_index, hidden):
+        x = hidden[0] if isinstance(hidden, tuple) else hidden
+        assert torch.isfinite(x).all()
+        events.append(f"collect{len(x) - 1}")
+
+    for state in states:
+        state.hidden_collector.add = collect
+    model = _model([layer, last], [weight, weight])
+    forward = model._context_forward if prefill else model._token_forward
+    outputs = forward(*states)
+    for state, output in zip(states, outputs):
+        torch.testing.assert_close(output.logits, state.input_ids * (26 if is_v4 else 144))
+
+    if not prefill:
+        layer_order = "attn0 shared0 dispatch0 attn1 shared1 dispatch1 ready0 gemm0 combine0 ready1 gemm1 combine1"
+    elif is_v4:
+        layer_order = "attn0 attn1 dispatch0 shared0 ready0 gemm0 dispatch1 shared1 ready1 gemm1 combine0 combine1"
+    else:
+        layer_order = "attn0 shared0 attn1 shared1 dispatch0 ready0 gemm0 dispatch1 ready1 gemm1 combine0 combine1"
+    stages = [DISPATCH_INPUT_READY, COMBINE_INPUT_READY] if prefill else [DISPATCH_SUBMITTED]
+    assert points == [point for point in [*stages, COMBINE_SUBMITTED] for _ in range(2)] * 2
+    order = layer_order.split()
+    switch = order.index("attn1")
+    # The second combine remains in flight through the first batch's next attention.
+    assert events == [
+        *order,
+        "done0",
+        "collect0",
+        *order[:switch],
+        "done1",
+        "collect1",
+        *order[switch:],
+        "done0",
+        "collect0",
+        "done1",
+        "collect1",
+    ]
+
+
+@pytest.mark.parametrize("cls", [ds2.Deepseek2TransformerLayerInfer, qwen3.Qwen3MOETransformerLayerInfer])
+@pytest.mark.parametrize("is_moe", [False, True])
+def test_two_batch_forward_preserves_tp_and_dense_ffn(monkeypatch, cls, is_moe):
+    layer = cls.__new__(cls)
+    layer.is_moe = is_moe
+    layer.embed_dim_, layer.num_experts_per_tok, layer.norm_topk_prob = 4, 1, True
+    if cls is ds2.Deepseek2TransformerLayerInfer:
+        layer.n_shared_experts = layer.n_group = layer.topk_group = 1
+    layer._tpsp_allgather = lambda input, infer_state: input + 1
+    layer._tpsp_reduce = lambda input, infer_state: input + 7
+    monkeypatch.setattr(LlamaTransformerLayerInfer, "_ffn_tp", lambda self, input, infer_state, layer_weight: input * 3)
+    module = ds2 if cls is ds2.Deepseek2TransformerLayerInfer else qwen3
+    monkeypatch.setattr(module, "get_env_start_args", lambda: SimpleNamespace(enable_ep_moe=False))
+    layer._bind_ffn()
+
+    # TP can overwrite its input. The shared expert needs the original gathered tensor.
+    weight = SimpleNamespace(
+        moe_gate=SimpleNamespace(mm=lambda x: x, data_type_=torch.float32),
+        experts=SimpleNamespace(enable_ep_moe=False, experts=lambda x, **kwargs: x.mul_(2)),
+        num_fused_shared_experts=0,
+    )
+    states = [_state(i, False) for i in range(2)]
+    outputs = run_two_batch(*(layer.ffn(state.input_ids, state, weight) for state in states))
+    for output, state in zip(outputs, states):
+        gathered = state.input_ids + 1
+        expected = gathered * 2 if is_moe else gathered * 3
+        if is_moe and cls is ds2.Deepseek2TransformerLayerInfer:
+            expected += gathered * 3
+        torch.testing.assert_close(output, expected + 7)
+
+
+@pytest.mark.parametrize("cls", [MixtralTransformerLayerInfer, Qwen3NextTransformerLayerInfer])
+def test_routed_output_is_ready_before_ffn_postprocessing(monkeypatch, cls):
+    events = []
+    experts = _mock_experts(monkeypatch, events, False, False)
+    weight = SimpleNamespace(experts=experts, moe_gate=SimpleNamespace(mm=lambda x: x))
+    layer = cls.__new__(cls)
+    layer.embed_dim_, layer.num_experts_per_tok = 4, 1
+    if cls is MixtralTransformerLayerInfer:
+        layer._tpsp_allgather = lambda input, infer_state: input
+        layer.renormalize = True
+        scale = 2
+    else:
+        layer._ffn = layer._ffn_ep_impl
+        layer.norm_topk_prob = True
+        layer._compute_shared_expert = lambda x, *_: x * 3
+        scale = 5
+    states = [_state(i, False) for i in range(2)]
+    results = run_two_batch(*(layer.ffn(state.input_ids, state, weight) for state in states))
+    for result, state in zip(results, states):
+        torch.testing.assert_close(result, state.input_ids * scale)
+    assert events[-2:] == ["done0", "done1"]
+
+
+def test_token_forward_can_be_stepped_with_next():
+    layer = Qwen3MOEMTPTransformerLayerInfer.__new__(Qwen3MOEMTPTransformerLayerInfer)
+    layer.embed_dim_ = 4
+    layer._ffn_norm = lambda x, *_: x
+
+    def ffn(x, *_):
+        yield DISPATCH_SUBMITTED
+        yield COMBINE_SUBMITTED
+        return x * 2
+
+    layer._ffn = ffn
+    state = _state(0, False)
+    forward = layer.token_forward(state.input_ids.clone(), state, None)
+    assert next(forward) is DISPATCH_SUBMITTED
+    assert next(forward) is COMBINE_SUBMITTED
+    with pytest.raises(StopIteration) as done:
+        next(forward)
+    torch.testing.assert_close(done.value.value, state.input_ids * 3)
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_qwen_moe_subclass_finishes_its_own_forward_after_combine(draft):
+    cls = Qwen3MOEMTPTransformerLayerInfer if draft else Qwen3VLMOETransformerLayerInfer
+    layer = cls.__new__(cls)
+    layer.embed_dim_ = 4
+    layer._ffn_norm = lambda x, *_: x
+
+    def ffn(x, *_):
+        yield COMBINE_SUBMITTED
+        return x * 2
+
+    layer._ffn = ffn
+    if not draft:
+        layer._att_norm = lambda x, *_: x
+        layer._get_qkv = lambda x, *_: (x, None)
+        layer._post_cache_kv = lambda *_: None
+        layer._context_attention_wrapper_run = layer._get_o = lambda x, *_: x
+        layer.layer_num_ = 0
+        layer._tpsp_allgather = layer._tpsp_sp_split = lambda input, infer_state: input
+        layer._apply_deepstack_features_wrapper_run = lambda input_embeddings, **_: input_embeddings.add_(1)
+    states = [_state(i, True) for i in range(2)]
+    outputs = _model([layer], [None])._context_forward(*states)
+    for output, state in zip(outputs, states):
+        expected = state.input_ids * 3 if draft else state.input_ids * 6 + 1
+        torch.testing.assert_close(output.logits, expected)
+
+
+def test_mega_moe_bypasses_split_dispatch_and_returns_a_tensor(monkeypatch):
+    layer = qwen3.Qwen3MOETransformerLayerInfer.__new__(qwen3.Qwen3MOETransformerLayerInfer)
+    layer.embed_dim_, layer.num_experts_per_tok, layer.norm_topk_prob = 4, 1, True
+    layer.is_moe = True
+    monkeypatch.setattr(qwen3, "get_env_start_args", lambda: SimpleNamespace(enable_ep_moe=True))
+    layer._bind_ffn()
+    layer._att_norm = layer._ffn_norm = lambda x, *_: x
+    layer.token_attention_forward = lambda x, *_: x
+    events = []
+    experts = _mock_experts(monkeypatch, events, False, False)
+    weight = SimpleNamespace(moe_gate=SimpleNamespace(mm=lambda x: x, data_type_=torch.float32), experts=experts)
+    model = _model([layer], [weight])
+    states = [_state(i, False) for i in range(2)]
+    monkeypatch.setattr(ep, "use_sm100_mega_moe", lambda _: True)
+    monkeypatch.setattr(ep, "mega_moe_impl", lambda x, *_: events.append(len(x)) or x * 2)
+    results = model._token_forward(*states)
+    assert events == [1, 2]
+    for result, state in zip(results, states):
+        torch.testing.assert_close(result.logits, state.input_ids * 6)
+    assert not is_two_batch()
+    torch.testing.assert_close(model._token_forward(states[0]).logits, results[0].logits)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph requires a GPU")
+def test_decode_graph_replays_two_suspended_forwards_with_independent_outputs():
+    comm = torch.cuda.Stream()
+
+    def forward(hidden, state, weight):
+        compute = torch.cuda.current_stream()
+        comm.wait_stream(compute)
+        with torch.cuda.stream(comm):
+            received = hidden * 2
+        yield DISPATCH_SUBMITTED
+        compute.wait_stream(comm)
+        return hidden + received
+
+    layer = SimpleNamespace(token_forward=forward)
+    model = _model([layer, layer], [None, None])
+    states = [_state(i, False) for i in range(2)]
+    for state in states:
+        state.input_ids = torch.ones(2, 4, device="cuda")
+        state.graph_mode = GraphMode.CAPTURE
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = model._token_forward(*states)
+    assert outputs[0].logits.data_ptr() != outputs[1].logits.data_ptr()
+    for step in (1, 2):
+        for index, state in enumerate(states):
+            state.input_ids.fill_(step + index)
+        graph.replay()
+        for state, output in zip(states, outputs):
+            torch.testing.assert_close(output.logits, state.input_ids * 9)
+    graph.reset()

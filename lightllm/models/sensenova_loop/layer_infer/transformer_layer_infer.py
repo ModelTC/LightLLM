@@ -64,7 +64,8 @@ class SenseNovaLoopTransformerLayerInfer(Qwen35TransformerLayerInfer):
         branch = branch.view(-1, self.embed_dim_)
         hidden = self._mhc_post(hidden, branch, mix, post)
         branch, mix, post = self._mhc_pre(hidden, layer_weight.mhc_ffn, layer_weight.ffn_norm_weight_)
-        branch = self._ffn(branch, infer_state, layer_weight).view(-1, self.embed_dim_)
+        branch = yield from self.ffn(branch, infer_state, layer_weight)
+        branch = branch.view(-1, self.embed_dim_)
         hidden = self._mhc_post(hidden, branch, mix, post)
         if self.mhc_exit:
             return hc_contract(hidden, streams)

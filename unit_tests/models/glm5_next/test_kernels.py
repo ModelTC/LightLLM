@@ -8,6 +8,7 @@ import torch
 import triton
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
+from lightllm.common.tbo import run_single
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import set_env_start_args
 from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.kda import (
@@ -518,14 +519,14 @@ def test_mhc_keeps_streams_through_decode_autotuning(monkeypatch, tp_world_size)
         torch.testing.assert_close(x.view(1, 4, hidden), expected_streams, atol=0, rtol=0)
         for i in range(5):
             layer.layer_num_ = i
-            x = layer.token_forward(x, None, weight)
+            x = run_single(layer.token_forward(x, None, weight))
             assert x.shape == (1, hidden if i == 4 else 4 * hidden)
     with Autotuner.autotune_warmup():
         x = pre_infer.context_forward(input_ids, infer_state, pre_weight)
         torch.testing.assert_close(x.view(1, 4, hidden), expected_streams, atol=0, rtol=0)
         for i in range(4):
             layer.layer_num_ = i
-            x = layer.context_forward(x, None, weight)
+            x = run_single(layer.context_forward(x, None, weight))
             assert x.shape == (1, hidden if i == 3 else 4 * hidden)
 
 

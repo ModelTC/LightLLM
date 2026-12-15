@@ -6,6 +6,8 @@ import torch.distributed as dist
 from ..transformer_layer_infer import TransformerLayerInfer
 from ...infer_struct import InferStateInfo
 from lightllm.distributed import all_reduce
+from types import GeneratorType
+from lightllm.common.tbo import Forward
 from typing import Tuple
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 
@@ -61,8 +63,15 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
     def _get_o(self, input, infer_state: InferStateInfo, layer_weight) -> torch.Tensor:
         raise Exception("need to impl")
 
-    def _ffn(self, input, infer_state: InferStateInfo, layer_weight) -> torch.Tensor:
+    def _ffn(self, input, infer_state: InferStateInfo, layer_weight) -> torch.Tensor | Forward[torch.Tensor]:
         raise Exception("need to impl")
+
+    def ffn(self, hidden, infer_state, layer_weight) -> Forward[torch.Tensor]:
+        """Dense and TP finish inline. DeepEP may suspend at communication boundaries."""
+        output = self._ffn(hidden, infer_state, layer_weight)
+        if isinstance(output, GeneratorType):
+            return (yield from output)
+        return output
 
     def context_attention_forward(self, input_embdings, infer_state: InferStateInfo, layer_weight):
         q, cache_kv = self._get_qkv(input_embdings, infer_state, layer_weight)
@@ -82,7 +91,7 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
         o = None
 
         input1 = self._ffn_norm(input_embdings, infer_state, layer_weight)
-        ffn_out = self._ffn(input1, infer_state, layer_weight)
+        ffn_out = yield from self.ffn(input1, infer_state, layer_weight)
         input1 = None
 
         input_embdings.add_(ffn_out.view(-1, self.embed_dim_))
@@ -104,7 +113,7 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
         o = None
 
         input1 = self._ffn_norm(input_embdings, infer_state, layer_weight)
-        ffn_out = self._ffn(input1, infer_state, layer_weight)
+        ffn_out = yield from self.ffn(input1, infer_state, layer_weight)
 
         input_embdings.add_(ffn_out.view(-1, self.embed_dim_))
         return input_embdings

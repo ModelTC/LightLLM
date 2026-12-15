@@ -224,7 +224,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         else:
             update = self.token_attention_forward(mixed, infer_state, layer_weight)
         residual, mixed, gates = self._hc_ffn_in(residual, update, gates, layer_weight)
-        update = self._ffn(mixed, infer_state, layer_weight)
+        update = yield from self.ffn(mixed, infer_state, layer_weight)
         return self._hc_ffn_out(residual, update, gates)
 
     def context_forward(self, input_embdings, infer_state, layer_weight):

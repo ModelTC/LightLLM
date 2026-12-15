@@ -546,7 +546,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         streams = hc_post(layer_output, streams, residual_mix, post_mix, self.mhc_streams)
 
         layer_input, residual_mix, post_mix = self._hc_pre(streams, layer_weight, "ffn", layer_weight.ffn_norm_weight_)
-        layer_output = self._ffn(layer_input, infer_state, layer_weight)
+        layer_output = yield from self.ffn(layer_input, infer_state, layer_weight)
         streams = hc_post(layer_output, streams, residual_mix, post_mix, self.mhc_streams)
         # Only prefill autotuning truncates the model. Decode autotuning still
         # executes every layer and must keep all residual streams until the end.

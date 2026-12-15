@@ -164,27 +164,3 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
     #     ffn2_out = torch.mm(gate_out, layer_weight.down_proj)
     #     gate_out, up_out = None, None
     #     return ffn2_out
-
-    def overlap_tpsp_token_forward(
-        self,
-        input_embdings: torch.Tensor,
-        input_embdings1: torch.Tensor,
-        infer_state: LlamaInferStateInfo,
-        infer_state1: LlamaInferStateInfo,
-        layer_weight: LlamaTransformerLayerWeight,
-    ):
-        input_embdings = self.token_forward(input_embdings, infer_state, layer_weight=layer_weight)
-        input_embdings1 = self.token_forward(input_embdings1, infer_state1, layer_weight=layer_weight)
-        return input_embdings, input_embdings1
-
-    def overlap_tpsp_context_forward(
-        self,
-        input_embdings: torch.Tensor,
-        input_embdings1: torch.Tensor,
-        infer_state: LlamaInferStateInfo,
-        infer_state1: LlamaInferStateInfo,
-        layer_weight: LlamaTransformerLayerWeight,
-    ):
-        input_embdings = self.context_forward(input_embdings, infer_state, layer_weight=layer_weight)
-        input_embdings1 = self.context_forward(input_embdings1, infer_state1, layer_weight=layer_weight)
-        return input_embdings, input_embdings1

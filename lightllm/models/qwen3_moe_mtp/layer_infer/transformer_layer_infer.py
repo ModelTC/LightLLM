@@ -9,14 +9,14 @@ class Qwen3MOEMTPTransformerLayerInfer(Qwen3MOETransformerLayerInfer):
 
     def context_forward(self, input_embdings, infer_state: InferStateInfo, layer_weight):
         input1 = self._ffn_norm(input_embdings, infer_state, layer_weight)
-        ffn_out = self._ffn(input1, infer_state, layer_weight)
+        ffn_out = yield from self.ffn(input1, infer_state, layer_weight)
         input1 = None
         input_embdings.add_(ffn_out.view(-1, self.embed_dim_))
         return input_embdings
 
     def token_forward(self, input_embdings, infer_state: InferStateInfo, layer_weight):
         input1 = self._ffn_norm(input_embdings, infer_state, layer_weight)
-        ffn_out = self._ffn(input1, infer_state, layer_weight)
+        ffn_out = yield from self.ffn(input1, infer_state, layer_weight)
         input1 = None
         input_embdings.add_(ffn_out.view(-1, self.embed_dim_))
         return input_embdings

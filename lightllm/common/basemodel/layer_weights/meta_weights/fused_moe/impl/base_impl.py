@@ -1,6 +1,7 @@
 import torch
 from abc import ABC, abstractmethod
 from typing import Callable, Optional, Tuple
+from lightllm.common.tbo import Forward
 from lightllm.common.quantization.quantize_method import (
     WeightPack,
     QuantizationMethod,
@@ -74,7 +75,7 @@ class FuseMoeBaseImpl(ABC):
         clamp_up_add_one: bool = True,
         token_mask: Optional[torch.Tensor] = None,
         shared_expert_func=None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | Forward[torch.Tensor]:
         topk_weights, topk_ids = self._select_experts(
             input_tensor=input_tensor,
             router_logits=router_logits,
@@ -174,7 +175,7 @@ class FuseMoeBaseImpl(ABC):
         limit: Optional[float] = None,
         clamp_up_add_one: bool = True,
         shared_expert_func=None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | Forward[torch.Tensor]:
         """根据准备完成的路由结果执行融合 MoE 计算。
 
         这里的 ``topk_ids`` 已处于实际执行所需的 ID 空间：普通路径为 logical

@@ -155,16 +155,6 @@ class InferStateInfo:
                 if isinstance(kept, torch.Tensor) and kept.data_ptr() != value.data_ptr():
                     kept.copy_(value, non_blocking=True)
 
-    def call_overlap_hook(self):
-        """
-        overlap_hook 是在 microbatch overlap 的运行模式下，用于调用绑定在inferstate上的hook函数，用于
-        实现折叠通信和计算的效果，普通模式并不调用这个函数。这是个快速调用函数，用于减少重复代码。
-        """
-        if getattr(self, "hook", None) is not None:
-            self.hook()
-            self.hook = None
-        return
-
     # 用于 prefill cuda graph 的专用功能接口
     def prefill_cuda_graph_create_graph_obj(self):
         if not hasattr(self, "prefill_cuda_graph_exe_list"):

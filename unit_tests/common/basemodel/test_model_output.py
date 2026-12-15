@@ -251,7 +251,7 @@ def test_overlap_decode_initializes_attention_for_the_selected_execution_mode(le
 
     model._create_inferstate = create_state
     model.attention_backend_manager = SimpleNamespace(create_microbatch_overlap_att_metadata=create_overlap_metadata)
-    model._overlap_tpsp_token_forward = forward
+    model._token_forward = forward
     model.graph = None
     if graph_mode is not None:
         model.graph = SimpleNamespace(
@@ -313,8 +313,9 @@ def test_mtp_decode_preserves_groups_and_real_rows(overlap, dynamic, graph_mode,
         create_att_metadata_by_group=lambda _: {},
         create_microbatch_overlap_att_metadata=lambda **_: ({}, {}),
     )
-    model._token_forward = forward
-    model._overlap_tpsp_token_forward = lambda state, infer_state1: (forward(state), forward(infer_state1))
+    model._token_forward = lambda state, infer_state1=None: (
+        forward(state) if infer_state1 is None else (forward(state), forward(infer_state1))
+    )
     model.graph = None
     if graph_mode != "eager":
         model.graph = SimpleNamespace(

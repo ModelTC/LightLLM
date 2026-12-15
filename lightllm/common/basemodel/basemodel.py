@@ -8,12 +8,14 @@ import json
 import torch
 import torch.nn.functional as F
 import triton
-from typing import final, List, Optional, TYPE_CHECKING
+from types import GeneratorType
+from typing import final, Optional, TYPE_CHECKING
 from tqdm import tqdm
 
 from lightllm.common.basemodel.layer_weights.hf_load_utils import load_hf_weights
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.req_manager import ReqManager
+from lightllm.common.tbo import Forward, run_single, run_two_batch
 from lightllm.common.attention.state import AttentionStateManager
 from lightllm.common.basemodel.triton_kernel.copy_kv_index_to_req import (
     select_kv_index_from_req,
@@ -700,93 +702,80 @@ class TpPartBaseModel:
 
         return self._create_unpad_decode_model_output(model_output, origin_batch_size=origin_batch_size)
 
-    @final
-    def _context_forward(self, infer_state: InferStateInfo):
-        input_embs = self.pre_infer.context_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
-
-        input_embs = self.pre_infer._tpsp_sp_split(input=input_embs, infer_state=infer_state)
-        input_tensors = [input_embs]
-        if Autotuner.is_autotune_warmup():
-            infer_state.hidden_collector = NoopHiddenCollector()
-
-        def prefill_func(input_tensors, _infer_state):
-            hidden_collector = _infer_state.hidden_collector
-            _input_embs = input_tensors[0]
-            for i in range(self.layers_num):
-                layer = self.layers_infer[i]
-                _input_embs = layer.context_forward(_input_embs, _infer_state, self.trans_layers_weight[i])
-                hidden_collector.add(
-                    layer_index=i,
-                    hidden=_input_embs,
-                )
-
-            return [_input_embs]
-
-        handle_token_num = infer_state.input_ids.shape[0]
-
-        if self.prefill_graph is not None and self.prefill_graph.can_run(handle_token_num=handle_token_num):
-            finded_handle_token_num = self.prefill_graph.find_closest_graph_handle_token_num(
-                handle_token_num=handle_token_num
-            )
-            assert finded_handle_token_num == handle_token_num
-            if self.prefill_graph.need_capture(handle_token_num=finded_handle_token_num):
-                output_tensors: List[torch.Tensor] = self.prefill_graph.capture_prefill(
-                    prefill_func=prefill_func,
-                    input_tensors=input_tensors,
-                    infer_state=infer_state,
-                )
-            else:
-                output_tensors: List[torch.Tensor] = self.prefill_graph.replay(
-                    input_tensors=input_tensors, infer_state=infer_state
-                )
-
-        else:
-            g_cache_manager.cache_env_in()
-            output_tensors: List[torch.Tensor] = prefill_func(input_tensors, infer_state)
-            g_cache_manager.cache_env_out()
-
-        input_embs = output_tensors[0]
-
-        last_input_embs = self.post_infer._tpsp_allgather(input=input_embs, infer_state=infer_state)
-
-        post_output = self.post_infer.token_forward(last_input_embs, infer_state, self.pre_post_weight)
-        hidden_collector = infer_state.hidden_collector
-        hidden_collector.add_final_hidden(last_input_embs)
-        model_output = self._create_model_output(post_output, infer_state)
-        del post_output
-
-        # 在开启使用deepep的时候，需要调用clear_deepep_buffer做资源清理，没有启用的时候
-        # 该调用没有实际意义
-        dist_group_manager.clear_deepep_buffer()
-        return model_output
-
-    def _token_forward(self, infer_state: InferStateInfo):
-        infer_state.prepare_decode()
-        hidden_collector = infer_state.hidden_collector
-        input_ids = infer_state.input_ids
-        cuda_input_ids = input_ids
-        input_embs = self.pre_infer.token_forward(cuda_input_ids, infer_state, self.pre_post_weight)
-        input_embs = self.pre_infer._tpsp_sp_split(input=input_embs, infer_state=infer_state)
-
+    def _forward_layers(self, hidden, infer_state: InferStateInfo) -> Forward[torch.Tensor | tuple]:
         for i in range(self.layers_num):
             layer = self.layers_infer[i]
-            input_embs: torch.Tensor = layer.token_forward(input_embs, infer_state, self.trans_layers_weight[i])
-            hidden_collector.add(layer_index=i, hidden=input_embs)
+            forward = layer.context_forward if infer_state.is_prefill else layer.token_forward
+            hidden = forward(hidden, infer_state, self.trans_layers_weight[i])
+            # Models with their own synchronous layer forwards return the hidden state directly.
+            if isinstance(hidden, GeneratorType):
+                hidden = yield from hidden
+            infer_state.hidden_collector.add(layer_index=i, hidden=hidden)
+        return hidden
 
-        last_input_embs = self.post_infer._tpsp_allgather(input=input_embs, infer_state=infer_state)
-        post_output: PostLayerOutput = self.post_infer.token_forward(
-            last_input_embs, infer_state=infer_state, layer_weight=self.pre_post_weight
-        )
+    def _prefill_layers(self, hidden, infer_state: InferStateInfo) -> Forward[torch.Tensor | tuple]:
+        """Single-batch prefill captures just the transformer layers."""
+        handle_token_num = infer_state.input_ids.shape[0]
+        graph = self.prefill_graph
+        if graph is None or not graph.can_run(handle_token_num=handle_token_num):
+            g_cache_manager.cache_env_in()
+            try:
+                return (yield from self._forward_layers(hidden, infer_state))
+            finally:
+                g_cache_manager.cache_env_out()
 
-        hidden_collector.add_final_hidden(last_input_embs)
-        model_output = self._create_model_output(post_output, infer_state)
-        del post_output
+        assert graph.find_closest_graph_handle_token_num(handle_token_num=handle_token_num) == handle_token_num
+        if graph.need_capture(handle_token_num=handle_token_num):
 
-        # 在 cuda graph 模式下，输出需要转为 no ref tensor, 加强mem pool 的复用，降低显存的使用。
+            def prefill_func(input_tensors, state):
+                return [run_single(self._forward_layers(input_tensors[0], state))]
+
+            return graph.capture_prefill(prefill_func=prefill_func, input_tensors=[hidden], infer_state=infer_state)[0]
+        return graph.replay(input_tensors=[hidden], infer_state=infer_state)[0]
+
+    def _forward(self, infer_state: InferStateInfo, *, run_layers=None) -> Forward[ModelOutput]:
+        if infer_state.is_prefill:
+            pre_forward = self.pre_infer.context_forward
+            if Autotuner.is_autotune_warmup():
+                infer_state.hidden_collector = NoopHiddenCollector()
+        else:
+            infer_state.prepare_decode()
+            pre_forward = self.pre_infer.token_forward
+
+        hidden = pre_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
+        hidden = self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state)
+        layers = run_layers or self._forward_layers
+        hidden = yield from layers(hidden, infer_state)
+
+        hidden = self.post_infer._tpsp_allgather(input=hidden, infer_state=infer_state)
+        post_output = self.post_infer.token_forward(hidden, infer_state, self.pre_post_weight)
+        infer_state.hidden_collector.add_final_hidden(hidden)
+        return self._create_model_output(post_output, infer_state)
+
+    @final
+    def _context_forward(self, infer_state: InferStateInfo, infer_state1: Optional[InferStateInfo] = None):
+        if infer_state1 is None:
+            output = run_single(self._forward(infer_state, run_layers=self._prefill_layers))
+        else:
+            # Both suspended forwards share one cache lifetime. DeepEP prefill dispatch
+            # needs CPU token counts, so overlapping prefill continues to run eagerly.
+            g_cache_manager.cache_env_in()
+            try:
+                output = run_two_batch(self._forward(infer_state), self._forward(infer_state1))
+            finally:
+                g_cache_manager.cache_env_out()
+        dist_group_manager.clear_deepep_buffer()
+        return output
+
+    def _token_forward(self, infer_state: InferStateInfo, infer_state1: Optional[InferStateInfo] = None):
+        single = infer_state1 is None
+        first = self._forward(infer_state)
+        outputs = (run_single(first),) if single else run_two_batch(first, self._forward(infer_state1))
+        # Keep both outputs live through the last allocation in the captured forward.
         if infer_state.graph_mode is GraphMode.CAPTURE:
-            model_output.to_no_ref_tensor()
-
-        return model_output
+            for output in outputs:
+                output.to_no_ref_tensor()
+        return outputs[0] if single else outputs
 
     @torch.no_grad()
     def microbatch_overlap_prefill(self, model_input0: ModelInput, model_input1: ModelInput):
@@ -834,7 +823,7 @@ class TpPartBaseModel:
         prefill_mem_indexes_ready_event = torch.cuda.Event()
         prefill_mem_indexes_ready_event.record()
 
-        model_output0, model_output1 = self._overlap_tpsp_context_forward(infer_state0, infer_state1=infer_state1)
+        model_output0, model_output1 = self._context_forward(infer_state0, infer_state1=infer_state1)
 
         model_output0 = self._create_unpad_prefill_model_output(
             padded_model_output=model_output0,
@@ -846,9 +835,6 @@ class TpPartBaseModel:
             origin_handle_token_num=origin_handle_token_num1,
             origin_batch_size=origin_batch_size1,
         )
-        # 在开启使用deepep的时候，需要调用clear_deepep_buffer做资源清理，没有启用的时候
-        # 该调用没有实际意义
-        dist_group_manager.clear_deepep_buffer()
         model_output0.prefill_mem_indexes_ready_event = prefill_mem_indexes_ready_event
         model_output1.prefill_mem_indexes_ready_event = prefill_mem_indexes_ready_event
         return model_output0, model_output1
@@ -894,7 +880,7 @@ class TpPartBaseModel:
 
             if need_capture:
                 model_output0, model_output1 = self.graph.capture_decode(
-                    self._overlap_tpsp_token_forward,
+                    self._token_forward,
                     infer_state0,
                     infer_state1=infer_state1,
                 )
@@ -913,105 +899,11 @@ class TpPartBaseModel:
             infer_state1 = self._create_inferstate(model_input1, 1)
             self._attach_microbatch_overlap_att_metadata(infer_state=infer_state0, infer_state1=infer_state1)
 
-            model_output0, model_output1 = self._overlap_tpsp_token_forward(infer_state0, infer_state1=infer_state1)
+            model_output0, model_output1 = self._token_forward(infer_state0, infer_state1=infer_state1)
             model_output0 = self._create_unpad_decode_model_output(model_output0, origin_batch_size=origin_batch_size0)
             model_output1 = self._create_unpad_decode_model_output(model_output1, origin_batch_size=origin_batch_size1)
 
         return model_output0, model_output1
-
-    @final
-    def _overlap_tpsp_context_forward(self, infer_state: InferStateInfo, infer_state1: InferStateInfo):
-        g_cache_manager.cache_env_in()
-        hidden_collector0 = infer_state.hidden_collector
-        hidden_collector1 = infer_state1.hidden_collector
-
-        input_embs, input_embs1 = self.pre_infer.overlap_tpsp_context_forward(
-            infer_state.input_ids, infer_state1.input_ids, infer_state, infer_state1, self.pre_post_weight
-        )
-
-        input_embs = self.pre_infer._tpsp_sp_split(input=input_embs, infer_state=infer_state)
-        input_embs1 = self.pre_infer._tpsp_sp_split(input=input_embs1, infer_state=infer_state1)
-
-        for i in range(self.layers_num):
-            input_embs, input_embs1 = self.layers_infer[i].overlap_tpsp_context_forward(
-                input_embs, input_embs1, infer_state, infer_state1, self.trans_layers_weight[i]
-            )
-            hidden_collector0.add(
-                layer_index=i,
-                hidden=input_embs,
-            )
-            hidden_collector1.add(
-                layer_index=i,
-                hidden=input_embs1,
-            )
-
-        # 折叠模式调用完infer_state 和 infer_state1 上的hook函数后，input_embs 和 input_embs1 才具备正确的运算数据。
-        infer_state.call_overlap_hook()
-        infer_state1.call_overlap_hook()
-
-        last_input_embs = self.post_infer._tpsp_allgather(input=input_embs, infer_state=infer_state)
-        last_input_embs1 = self.post_infer._tpsp_allgather(input=input_embs1, infer_state=infer_state1)
-
-        post_output, post_output1 = self.post_infer.overlap_tpsp_token_forward(
-            last_input_embs, last_input_embs1, infer_state, infer_state1, self.pre_post_weight
-        )
-        g_cache_manager.cache_env_out()
-
-        hidden_collector0.add_final_hidden(last_input_embs)
-        hidden_collector1.add_final_hidden(last_input_embs1)
-        model_output = self._create_model_output(post_output, infer_state)
-        model_output1 = self._create_model_output(post_output1, infer_state1)
-        del post_output, post_output1
-
-        return model_output, model_output1
-
-    @final
-    def _overlap_tpsp_token_forward(self, infer_state: InferStateInfo, infer_state1: InferStateInfo):
-        infer_state.prepare_decode()
-        infer_state1.prepare_decode()
-        hidden_collector0 = infer_state.hidden_collector
-        hidden_collector1 = infer_state1.hidden_collector
-        input_embs, input_embs1 = self.pre_infer.overlap_tpsp_token_forward(
-            infer_state.input_ids, infer_state1.input_ids, infer_state, infer_state1, self.pre_post_weight
-        )
-        input_embs = self.pre_infer._tpsp_sp_split(input=input_embs, infer_state=infer_state)
-        input_embs1 = self.pre_infer._tpsp_sp_split(input=input_embs1, infer_state=infer_state1)
-
-        for i in range(self.layers_num):
-            input_embs, input_embs1 = self.layers_infer[i].overlap_tpsp_token_forward(
-                input_embs, input_embs1, infer_state, infer_state1, self.trans_layers_weight[i]
-            )
-            hidden_collector0.add(
-                layer_index=i,
-                hidden=input_embs,
-            )
-            hidden_collector1.add(
-                layer_index=i,
-                hidden=input_embs1,
-            )
-
-        # 折叠模式调用完infer_state 上的hook函数后，input_embs 和 input_embs 才具备正确的运算数据。
-        infer_state.call_overlap_hook()
-        infer_state1.call_overlap_hook()
-
-        last_input_embs = self.post_infer._tpsp_allgather(input=input_embs, infer_state=infer_state)
-        last_input_embs1 = self.post_infer._tpsp_allgather(input=input_embs1, infer_state=infer_state1)
-
-        post_output, post_output1 = self.post_infer.overlap_tpsp_token_forward(
-            last_input_embs, last_input_embs1, infer_state, infer_state1, self.pre_post_weight
-        )
-
-        hidden_collector0.add_final_hidden(last_input_embs)
-        hidden_collector1.add_final_hidden(last_input_embs1)
-        model_output = self._create_model_output(post_output, infer_state)
-        model_output1 = self._create_model_output(post_output1, infer_state1)
-        del post_output, post_output1
-
-        if infer_state.graph_mode is GraphMode.CAPTURE:
-            model_output.to_no_ref_tensor()
-            model_output1.to_no_ref_tensor()
-
-        return model_output, model_output1
 
     @final
     @torch.no_grad()

@@ -10,7 +10,7 @@ from lightllm.utils.log_utils import init_logger
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 from lightllm.common.attention.backend.backends.gdn import GDNAttInputs, NativeGDNAttConfig, ReplayGDNAttConfig
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
-from typing import Optional, Tuple
+from typing import Generator, Optional, Tuple
 from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
 from lightllm.distributed import all_reduce
 from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
@@ -139,7 +139,7 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
 
     def _ffn_ep_impl(
         self, input: torch.Tensor, infer_state: Qwen3NextInferStateInfo, layer_weight: Qwen3NextTransformerLayerWeight
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | Generator[object, None, torch.Tensor]:
         # ep 本身就是一种 sp 兼容，所以不需要再进行 allgather 和 reduce
         input = input.view(-1, self.embed_dim_)
         return self._moe_ffn_edp(input=input, infer_state=infer_state, layer_weight=layer_weight)
@@ -185,7 +185,7 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         hidden_states = input
         token_num, hidden_dim = hidden_states.shape
         router_logits = layer_weight.moe_gate.mm(hidden_states)
-        ep_output = layer_weight.experts.experts(
+        ep_output = yield from layer_weight.experts.forward(
             hidden_states,
             router_logits=router_logits,
             top_k=self.num_experts_per_tok,

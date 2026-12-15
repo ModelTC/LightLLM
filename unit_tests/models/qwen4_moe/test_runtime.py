@@ -66,7 +66,7 @@ def test_cached_decode_and_interleaved_graph_match_fresh_prefill(runtime):
     captured = step([43, 47], GraphMode.CAPTURE)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        outputs = model._overlap_tpsp_token_forward(*captured)
+        outputs = model._token_forward(*captured)
     graph.replay()
     if model.args.offload_ngram_embedding:
         assert model.trans_layers_weight[0].ngram_embedding.weight.is_pinned()

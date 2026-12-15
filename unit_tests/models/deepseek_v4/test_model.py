@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from lightllm.common.basemodel.infer_struct import GraphMode
+from lightllm.common.tbo import run_single
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
 
@@ -197,7 +198,7 @@ def test_mhc_layers_and_head_cuda_graph_replay(monkeypatch, tokens, prefill, tru
         state = residual
         for layer, weight in zip(layers, weights):
             forward = layer.context_forward if prefill else layer.token_forward
-            state = forward(state, None, weight)
+            state = run_single(forward(state, None, weight))
             if isinstance(state, tuple):
                 x, current_residual, residual_mix, post_mix = state
                 assert x.shape == (tokens, hidden)

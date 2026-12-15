@@ -2,6 +2,14 @@ import torch
 import triton
 from typing import Any, Callable, Optional
 
+from lightllm.common.tbo import (
+    COMBINE_INPUT_READY,
+    COMBINE_SUBMITTED,
+    DISPATCH_INPUT_READY,
+    DISPATCH_SUBMITTED,
+    is_two_batch,
+    run_single,
+)
 from lightllm.distributed import dist_group_manager
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
@@ -42,6 +50,7 @@ def fused_experts(
     limit: Optional[float] = None,
     clamp_up_add_one: bool = True,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
+    num_routed_experts: Optional[int] = None,
 ):
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
     check_ep_expert_dtype(quant_method)
@@ -60,6 +69,7 @@ def fused_experts(
         topk_weights=topk_weights,
         topk_idx=topk_idx,
         num_experts=num_experts,
+        num_routed_experts=num_routed_experts,
         block_size_k=quant_method.block_size,
         buffer=dist_group_manager.ep_buffer,
         is_prefill=is_prefill,
@@ -76,7 +86,13 @@ def fused_experts(
     )
 
 
-def fused_experts_impl(
+def fused_experts_impl(*args, **kwargs):
+    """Standalone kernel users expect a tensor. Only a pair can suspend inside DeepEP."""
+    forward = _fused_experts_impl(*args, **kwargs)
+    return forward if is_two_batch() else run_single(forward)
+
+
+def _fused_experts_impl(
     hidden_states: torch.Tensor,  # [M, K]
     w1: torch.Tensor,  # [group, N, K]
     w2: torch.Tensor,  # [group, K, N/2]
@@ -96,6 +112,7 @@ def fused_experts_impl(
     clamp_up_add_one: bool = True,
     block_size_k: int = 128,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
+    num_routed_experts: Optional[int] = None,
 ):
     # Check constraints.
     assert hidden_states.shape[1] == w1.shape[2], "Hidden size mismatch"
@@ -108,19 +125,23 @@ def fused_experts_impl(
     # qaunt hidden_states
     assert use_fp8_w8a8 and use_fp8_all2all, "use_fp8_w8a8 and use_fp8_all2all must be True"
     assert block_size_k == 128, "block_size_k must be 128"
-    # With serialized forward submissions and no microbatch overlap, routed GEMMs run
-    # after the dispatch wait and before combine, which can overlap the shared expert.
+    overlap = is_two_batch()
     args = get_env_start_args()
     use_full_sms = previous_event is None and not (
-        args.enable_prefill_microbatch_overlap or args.enable_decode_microbatch_overlap
+        overlap or args.enable_prefill_microbatch_overlap or args.enable_decode_microbatch_overlap
     )
-    # TODO: 共享专家目前整段只和 combine 重叠。可以拆开：dispatch 期间算 up，
-    # combine 期间算 down，把两段通信的空闲都盖住。
+    shared = None
 
     if is_prefill:
         qinput_tensor, input_scale = per_token_group_quant_fp8(
             hidden_states, block_size_k, dtype=w1.dtype, use_ue8m0_scales=get_env_use_ue8m0_scales()
         )
+        if overlap:
+            # Dispatch reads counts on the host. Queue the peer's attention before blocking.
+            from deep_ep import ElasticBuffer
+
+            previous_event = ElasticBuffer.capture()
+            yield DISPATCH_INPUT_READY
         allocate_on_comm_stream = previous_event is not None
         # Expanded dispatch directly produces expert-contiguous, alignment-padded inputs:
         #   recv_x[0]: [num_expanded_tokens, hidden]
@@ -135,27 +156,27 @@ def fused_experts_impl(
         #     token counts before alignment padding
         # handle.recv_src_metadata: [num_recv_tokens, topk + 2]; the last topk columns
         #     map each deduplicated receive token to rows in the expanded tensors
-        recv_x, _, recv_topk_weights, handle, _ = buffer.dispatch(
+        recv_x, recv_idx, recv_topk_weights, handle, event = buffer.dispatch(
             (qinput_tensor, input_scale),
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_experts=num_experts,
             num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_prefill(),
             expert_alignment=get_mk_alignment_for_contiguous_layout(),
-            # 当前 prefill 路径同步等待通信完成，不与 grouped GEMM 重叠，
-            # 因此使用非 overlap 配额，让通信可以占用更多 SM。
-            num_sms=get_ep_num_sms(overlap_with_compute=False),
+            num_sms=get_ep_num_sms(overlap_with_compute=overlap),
             previous_event=previous_event,
-            async_with_compute_stream=False,
+            async_with_compute_stream=overlap,
             allocate_on_comm_stream=allocate_on_comm_stream,
             do_cpu_sync=True,
             do_handle_copy=False,
             do_expand=True,
             use_tma_aligned_col_major_sf=True,
         )
-        # Dispatch is synchronous in this path.  Its FP8 source is no longer
-        # needed once the received tensors have been produced.
-        del qinput_tensor, input_scale
+        if overlap:
+            _record_dispatch_stream(recv_x, recv_idx, recv_topk_weights, handle)
+            shared = shared_expert_func() if shared_expert_func is not None else None
+            event.current_stream_wait()
+        del qinput_tensor, input_scale, recv_idx
 
         all_tokens = sum(handle.num_recv_tokens_per_expert_list)
         if all_tokens > 0:
@@ -198,35 +219,34 @@ def fused_experts_impl(
                     clamp_up_add_one=clamp_up_add_one,
                 )
                 _gemm_out_a, _silu_out = None, None
-        del recv_x
+        del recv_x, recv_topk_weights
 
-        combined_x = _combine_with_optional_shared_expert(
-            buffer,
-            gather_out,
-            handle,
-            previous_event,
-            allocate_on_comm_stream,
-            shared_expert_func,
+        if overlap:
+            # Let both dispatches reach the communication stream before the first combine.
+            ready = ElasticBuffer.capture()
+            yield COMBINE_INPUT_READY
+            return (yield from _combine_two_batch(buffer, gather_out, handle, shared, previous_event=ready))
+        return _combine_with_optional_shared_expert(
+            buffer, gather_out, handle, previous_event, allocate_on_comm_stream, shared_expert_func
         )
-        return combined_x
 
+    if overlap and shared_expert_func is not None:
+        shared = shared_expert_func()
     qinput_tensor, input_scale = per_token_group_quant_fp8(
         hidden_states, block_size_k, dtype=w1.dtype, use_ue8m0_scales=get_env_use_ue8m0_scales()
     )
     # 同一 token 命中目标 rank 上的多个 expert 时，hidden vector 只跨卡
     # 发送一次；接收端再将其展开成 expert 连续布局。这里的对齐值必须与
     # DeepGEMM contiguous grouped GEMM 的 M 对齐要求完全一致。
-    recv_x, _, recv_topk_weights, ep_handle, _ = buffer.dispatch(
+    recv_x, _, recv_topk_weights, ep_handle, event = buffer.dispatch(
         (qinput_tensor, input_scale),
         topk_idx=topk_idx,
         topk_weights=topk_weights,
         num_experts=num_experts,
         num_max_tokens_per_rank=get_deepep_num_max_dispatch_tokens_per_rank_decode(),
         expert_alignment=get_mk_alignment_for_contiguous_layout(),
-        # 串行 decode 会在 dispatch 内部等待通信完成，因此输出 tensor
-        # 直接归属计算流，并使用非 overlap SM 配额缩短通信时间。
-        num_sms=get_ep_num_sms(overlap_with_compute=False),
-        async_with_compute_stream=False,
+        num_sms=get_ep_num_sms(overlap_with_compute=overlap),
+        async_with_compute_stream=overlap,
         allocate_on_comm_stream=False,
         do_cpu_sync=False,
         do_handle_copy=False,
@@ -234,6 +254,12 @@ def fused_experts_impl(
         do_zero_padding=True,
         use_tma_aligned_col_major_sf=True,
     )
+    if overlap:
+        # Decode keeps counts on device, so dispatch itself is asynchronous.
+        yield DISPATCH_SUBMITTED
+        event.current_stream_wait()
+        # Redundant slots do not change the logical routing distribution.
+        num_experts = num_routed_experts or num_experts
     del qinput_tensor, input_scale
 
     expected_m = triton.cdiv(hidden_states.shape[0] * buffer.num_ranks * topk_idx.shape[1], num_experts)
@@ -261,6 +287,9 @@ def fused_experts_impl(
     )
     del expert_output
     ep_handle.recv_src_metadata = compact_metadata
+    del recv_x, recv_topk_weights
+    if overlap:
+        return (yield from _combine_two_batch(buffer, dense_output, ep_handle, shared))
 
     # compact metadata 的第一个 top-k 槽位指向同序 dense row，其余槽位置为 -1。
     return _combine_with_optional_shared_expert(
@@ -307,3 +336,51 @@ def _combine_with_optional_shared_expert(
         event.current_stream_wait()
         combined_x.add_(shared)
     return combined_x
+
+
+def _combine_two_batch(buffer, expert_output, handle, shared, previous_event=None):
+    combined, weights, event = buffer.combine(
+        expert_output,
+        handle,
+        topk_weights=None,
+        num_sms=get_ep_num_sms(overlap_with_compute=True),
+        previous_event=previous_event,
+        async_with_compute_stream=True,
+        allocate_on_comm_stream=previous_event is not None,
+    )
+    if previous_event is not None:
+        _record_compute_stream(combined, weights)
+    # The peer may start the next layer while this combine is in flight.
+    yield COMBINE_SUBMITTED
+    event.current_stream_wait()
+    return combined if shared is None else combined.add_(shared)
+
+
+def _record_dispatch_stream(recv_x, recv_idx, recv_weights, handle):
+    _record_compute_stream(
+        recv_x,
+        recv_idx,
+        recv_weights,
+        handle.topk_idx,
+        handle.psum_num_recv_tokens_per_scaleup_rank,
+        handle.psum_num_recv_tokens_per_expert,
+        handle.num_unaligned_recv_tokens_per_expert,
+        handle.recv_src_metadata,
+        handle.dst_buffer_slot_idx,
+        handle.token_metadata_at_forward,
+        handle.channel_linked_list,
+    )
+
+
+def _record_compute_stream(*values) -> None:
+    """Keep comm-stream allocations live through their use on the compute stream."""
+    stream = None
+    pending = list(values)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, torch.Tensor) and value.is_cuda:
+            if stream is None:
+                stream = torch.cuda.current_stream()
+            value.record_stream(stream)
+        elif isinstance(value, (tuple, list)):
+            pending.extend(value)
