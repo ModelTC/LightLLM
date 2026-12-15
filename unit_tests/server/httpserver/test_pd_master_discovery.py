@@ -11,11 +11,8 @@ from lightllm.server.httpserver import pd_loop
 from lightllm.server.pd_io_struct import PD_Master_Obj
 
 
-@pytest.mark.parametrize(
-    "host,compression",
-    [("127.0.0.1", None), ("[::1]", None), ("localhost", None), ("10.1.2.3", "deflate"), ("pd-master", "deflate")],
-)
-def test_pd_worker_negotiates_compression_only_off_loopback(monkeypatch, host, compression):
+@pytest.mark.parametrize("host", ["127.0.0.1", "[::1]", "localhost", "10.1.2.3", "pd-master"])
+def test_pd_worker_disables_websocket_compression(monkeypatch, host):
     calls = []
 
     def connect(uri, **kwargs):
@@ -24,7 +21,7 @@ def test_pd_worker_negotiates_compression_only_off_loopback(monkeypatch, host, c
 
     monkeypatch.setattr(pd_loop.websockets, "connect", connect)
     asyncio.run(pd_loop._pd_handle_task(None, PD_Master_Obj(node_id=1, host_ip_port=f"{host}:8000")))
-    assert calls == [(f"ws://{host}:8000/pd_register", compression)]
+    assert calls == [(f"ws://{host}:8000/pd_register", None)]
 
 
 def _registry_payload(masters):

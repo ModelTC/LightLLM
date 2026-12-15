@@ -46,7 +46,8 @@ def test_status_is_sent_directly_without_control_frames_or_reply(monkeypatch, st
         websocket = _websocket(send)
 
         @asynccontextmanager
-        async def connect(uri):
+        async def connect(uri, *, compression):
+            assert compression is None
             assert uri == "ws://master:8100/kv_move_status"
             yield websocket
 
@@ -80,7 +81,8 @@ def test_ready_survives_failed_send_until_reconnect(monkeypatch):
             delivered.set()
 
         @asynccontextmanager
-        async def connect(uri):
+        async def connect(uri, *, compression):
+            assert compression is None
             yield _websocket(send)
 
         monkeypatch.setattr(up_status.websockets, "connect", connect)
