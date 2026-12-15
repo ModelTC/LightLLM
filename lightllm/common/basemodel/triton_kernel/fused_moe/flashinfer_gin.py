@@ -33,9 +33,7 @@ class FlashInferGin:
         self.launched = False
         self.launch = hopper_fp8_mega_moe
         logger.info("FI_GIN init rank=%d role=%s cap=%d nccl=%s", self.rank, role, capacity, torch.cuda.nccl.version())
-        # Eager prefill runs alongside cache/transfer streams. Reserve SMs
-        # for these streams and order GIN launches on all sixteen ranks.
-        self.fence = torch.zeros(1, dtype=torch.int32, device="cuda") if role == "prefill" else None
+        # Leave SMs for cache and transfer streams during eager prefill.
         if os.getenv("LIGHTLLM_GIN_TRACE") == "1":
             self._trace_stages()
         self.buf = get_symm_buffer_for_hopper_fp8_mega_moe(
@@ -117,8 +115,6 @@ class FlashInferGin:
             b.topk_idx[n:].fill_(-1)
         out = alloc(x.shape, device=x.device, dtype=x.dtype)
         w1, w2 = w13._fi_gin_weights
-        if self.fence is not None:
-            dist.all_reduce(self.fence, op=dist.ReduceOp.MAX)
         # The public frontend skips n=0. An idle rank must still participate
         # in dispatch/combine for other ranks, with all local routes masked.
         if n:
