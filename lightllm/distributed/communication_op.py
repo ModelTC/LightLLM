@@ -172,6 +172,7 @@ class DistributeGroupManager:
         self.ep_prefill_moe_workspace = None
         self.ep_mega_moe_buffer = None
         self.ep_mega_moe_draft_buffer = None
+        self.fi_gin = None
         self.ep_mega_moe_mma_type = None
         self.ep_mega_moe_quant_method = None
         self.ep_triton_moe_buffer = None
@@ -247,6 +248,7 @@ class DistributeGroupManager:
         """
         args = get_env_start_args()
         self.ep_mega_moe_draft_buffer = None
+        self.fi_gin = None
         enable_ep_moe = args.enable_ep_moe
         use_humming = args.ep_moe_backend == "deepep_v2_humming"
         self.ep_decode_use_v2 = args.ep_moe_backend == "deepep_v2" or use_humming
@@ -430,6 +432,20 @@ class DistributeGroupManager:
                 hidden_size=self.ll_hidden,
                 intermediate_size=moe_intermediate_size,
             )
+
+        if enable_env_vars("LIGHTLLM_FLASHINFER_GIN"):
+            if not (
+                is_sm90_gpu() and args.nnodes == 2 and global_world_size == 16 and args.tp == args.dp == 16
+                and args.run_mode in ("prefill", "decode") and args.ep_moe_backend == "deepep_v2"
+                and not args.enable_prefill_eplb and not args.enable_rl
+                and expert_quant_method_names == {FP8_MOE_QUANT_METHOD}
+                and (n_routed_experts, num_experts_per_tok, hidden_size, moe_intermediate_size) == (384, 6, 5120, 2304)
+            ):
+                raise RuntimeError(f"FI_GIN requires H100 2x8 EP16 FP8 B128 DSV41, got {expert_quant_method_names}")
+            from lightllm.common.basemodel.triton_kernel.fused_moe.flashinfer_gin import FlashInferGin
+
+            capacity = self.ll_decode_num_tokens if args.run_mode == "decode" else self.ll_num_tokens
+            self.fi_gin = FlashInferGin(capacity, args.run_mode)
 
         if enable_mega_moe_buffer:
             if moe_intermediate_size is None:
