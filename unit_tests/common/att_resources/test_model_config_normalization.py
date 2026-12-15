@@ -45,8 +45,9 @@ def test_dflash_runtime_and_cpu_state_use_overridden_config(
     model = model_class.__new__(model_class)
     model.weight_dir_ = str(tmp_path)
     model.finetune_config = None
+    model.max_seq_length, model.batch_max_tokens = 1024, 2048
     model._init_config()
-    assert model.config == cpu_config
+    assert model.config == {**cpu_config, "max_seq_length": 2048}
     assert cpu_config["num_hidden_layers"] == cpu_config["n_layer"] == 4
     assert cpu_config["num_attention_heads"] == cpu_config["n_head"] == 4
     assert cpu_config["hidden_size"] == cpu_config["n_embd"] == cpu_config["n_embed"] == 512
@@ -87,9 +88,10 @@ def test_native_mtp_runtime_matches_normalized_config(
     model.finetune_config = None
     model.tp_world_size_ = 1
     model.main_model = SimpleNamespace(config=text_config)
+    model.max_seq_length, model.batch_max_tokens = 1024, None
     model._init_config()
 
-    assert model.config == config
+    assert model.config == {**config, "max_seq_length": 1024}
     assert config["num_hidden_layers"] == config["n_layer"] == 1
     assert model_class.normalize_model_config(config) == config
     assert text_config == original
@@ -216,9 +218,10 @@ def test_multimodal_cpu_layout_matches_runtime(model_type, text_model_type, wrap
         cls = get_model_class(raw)
         model = cls.__new__(cls)
         model.weight_dir_, model.finetune_config = str(tmp_path), None
+        model.max_seq_length, model.batch_max_tokens = 2048, 1024
         model._init_config()
         normalized = cls.normalize_model_config(raw)
-        assert model.config == normalized
+        assert model.config == {**normalized, "max_seq_length": 2048}
         assert cls.normalize_model_config(normalized) == normalized
         assert raw == original
         manager = AttentionStateManager(request_capacity=0)

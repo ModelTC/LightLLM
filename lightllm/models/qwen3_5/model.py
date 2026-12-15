@@ -58,19 +58,11 @@ class Qwen3_5TpPartModel(Qwen3NextTpPartModel):
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:
-        """展开文本配置并补齐 Qwen3.5 的 rotary 与 MoE 默认值。"""
+        """Normalize text and MoE settings for Qwen3.5 and Qwen4."""
         config = super().normalize_model_config(model_config)
         quantization = model_config.get("quantization_config") or {}
         if quantization.get("quant_method") == "awq":
             config.setdefault("quantization_config", quantization)
-        rope_parameters = config.get("rope_parameters")
-        if isinstance(rope_parameters, dict):
-            if "rope_theta" in rope_parameters and "rope_theta" not in config:
-                config["rope_theta"] = rope_parameters["rope_theta"]
-            if "partial_rotary_factor" in rope_parameters and "partial_rotary_factor" not in config:
-                config["partial_rotary_factor"] = rope_parameters["partial_rotary_factor"]
-            if "rope_scaling" not in config:
-                config["rope_scaling"] = rope_parameters
 
         # MoE routing parameters - set defaults for Qwen3.5 compatibility
         if "norm_topk_prob" not in config:
@@ -90,6 +82,7 @@ class Qwen3_5TpPartModel(Qwen3NextTpPartModel):
             if self.vision_config is None:
                 logger.warning("No vision_config found in checkpoint. " "Multimodal features may not work correctly.")
 
+        self.config["max_seq_length"] = self.get_req_manager_max_seq_len()
         if self.finetune_config:
             self.config["vocab_size"] = self.finetune_config.vocab_size
         self.num_kv_heads = max(self.config["num_key_value_heads"] // self.tp_world_size_, 1)

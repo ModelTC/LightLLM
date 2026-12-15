@@ -19,7 +19,6 @@ from lightllm.models.neo_chat_moe.layer_weights.transformer_layer_weight import 
 from lightllm.models.neo_chat_moe.layer_weights.pre_and_post_layer_weight import NeoChatMOEPreAndPostLayerWeight
 from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer
 from lightllm.models.neo_chat_moe.infer_struct import NeoChatInferStateInfo
-from lightllm.models.neo_chat.model import NeoModelBase
 
 IMG_START_TOKEN = "<img>"
 IMG_END_TOKEN = "</img>"
@@ -160,7 +159,7 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
         return query_condition, query_uncondition
 
 
-class NeoTpMOEPartModel(NeoModelBase, Qwen3MOEModel):
+class NeoTpMOEPartModel(Qwen3MOEModel):
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer
     transformer_layer_infer_class = NeoChatMOETransformerLayerInfer
 
@@ -184,6 +183,7 @@ class NeoTpMOEPartModel(NeoModelBase, Qwen3MOEModel):
         repair_config(self.config, same_names=["num_attention_heads", "n_head"])
         repair_config(self.config, same_names=["hidden_size", "n_embd", "n_embed"])
         repair_config(self.config, same_names=["num_hidden_layers", "n_layer"])
+        self.config["max_seq_length"] = self.get_req_manager_max_seq_len()
         if self.finetune_config:
             self.config["vocab_size"] = self.finetune_config.vocab_size
         return

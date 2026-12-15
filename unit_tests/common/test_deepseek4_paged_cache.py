@@ -268,6 +268,15 @@ def _write_packed_rows(buffer, layer_index, slots, packed):
     layer[pages, scale_offsets[:, None] + torch.arange(scale_bytes, device=slots.device)] = packed[:, data_bytes:]
 
 
+def _init_compression_metadata(model):
+    cache = model.req_manager.cache_config
+    layer_ids = [layer.layer_num_ for layer in model.layers_infer]
+    model.first_logical_layer_id = layer_ids[0]
+    model.layer_compress_ratios = {i: cache.compress_ratios[i] for i in layer_ids}
+    model.first_c4_layer = next((i for i in layer_ids if i in cache.layer_to_c4_idx), None)
+    model.has_c128_layer = any(i in cache.layer_to_c128_idx for i in layer_ids)
+
+
 def _test_model(requests, token_capacity=8192):
     model = type("TestModel", (), {})()
     model.req_manager = requests
@@ -1516,9 +1525,7 @@ def test_forward_indices_are_isolated_and_graph_inputs_refresh(cache, is_prefill
     has_c128_layer = 1 in owned_layer_ids
     model.graph = SimpleNamespace(can_run=lambda *args: True, graph_max_len_in_batch=16384)
     model.dsv4_workspace = DeepseekV4Workspace(model)
-    rope = torch.zeros((1024, 32), device="cuda")
-    model._cos_cached_sliding = model._sin_cached_sliding = rope
-    model._cos_cached_compress = model._sin_cached_compress = rope
+    _init_compression_metadata(model)
 
     def make_state(lengths, microbatch_index):
         state = DeepseekV4InferStateInfo()
@@ -1526,8 +1533,6 @@ def test_forward_indices_are_isolated_and_graph_inputs_refresh(cache, is_prefill
         state.req_manager, state.mem_manager = requests, manager
         state.att_state_manager = requests.memory.manager
         state.att_state_role = "main"
-        state.first_logical_layer_id = 0
-        state.first_c4_logical_layer_id = 0
         state.batch_size = 2
         state.max_kv_seq_len = max(lengths)
         state.input_ids = torch.zeros(2, dtype=torch.int64, device="cuda")
@@ -1539,6 +1544,7 @@ def test_forward_indices_are_isolated_and_graph_inputs_refresh(cache, is_prefill
         return state
 
     captured_state = make_state([130, 258], 0)
+    assert captured_state.first_logical_layer_id == owned_layer_ids[0]
     other_state = make_state([130, 258], 1)
     swa_before = captured_state.dsv4_swa_indices.clone()
     other_state.dsv4_swa_indices.fill_(-7)
@@ -1626,17 +1632,13 @@ def test_dspark_swa_metadata_is_built_once(cache, monkeypatch, microbatch_index,
     model.block_size = 3
     model.dsv4_workspace = DeepseekV4Workspace(model)
     model.swa_prefill_buffer = SwaPrefillBuffer(model)
-    rope = torch.zeros((512, 32), device="cuda")
-    model._cos_cached_sliding = model._sin_cached_sliding = rope
-    model._cos_cached_compress = model._sin_cached_compress = rope
+    _init_compression_metadata(model)
     state = DeepseekV4DSparkInferStateInfo()
     state.is_prefill, state.microbatch_index = mode == "prefill", microbatch_index
     state.is_draft_model = True
     state.req_manager, state.mem_manager = requests, manager
     state.att_state_manager = requests.memory.manager
     state.att_state_role = "main"
-    state.first_logical_layer_id = 0
-    state.first_c4_logical_layer_id = 0
     if state.is_prefill:
         state.batch_size = 1
         state.input_ids = torch.ones(3, dtype=torch.int64, device="cuda")
@@ -1950,9 +1952,9 @@ def test_prefill_fused_writer_preserves_old_prefix_and_runtime_tail(cache):
     kv = torch.randn((2048, 512), dtype=torch.bfloat16, device="cuda")
     weight = torch.randn(512, dtype=torch.bfloat16, device="cuda")
     angles = torch.randn((2048, 32), device="cuda")
-    freqs = torch.complex(angles.cos(), angles.sin())
+    cos, sin = angles.cos(), angles.sin()
     layer = DeepseekV4TransformerLayerInfer.__new__(DeepseekV4TransformerLayerInfer)
-    layer.layer_num_, layer.eps_, layer.freqs_cis = 2, 1e-6, freqs
+    layer.layer_num_, layer.eps_, layer.rope = 2, 1e-6, SimpleNamespace(cos_cached=cos, sin_cached=sin)
     layer_weight = SimpleNamespace(kv_norm_=SimpleNamespace(weight=weight))
     for start, end in ((0, 255), (255, 641), (641, 1100), (1100, 2048)):
         _prepare_swa(requests, req, start, end)
@@ -1989,7 +1991,17 @@ def test_prefill_fused_writer_preserves_old_prefix_and_runtime_tail(cache):
         )
         state.get_att_kv = DeepseekV4InferStateInfo.get_att_kv.__get__(state)
         layer._norm_rope_and_cache_kv(kv[start:end], state, layer_weight)
-        fused_kv_norm_rope_to_swa(kv[start:end], weight, 1e-6, freqs, positions, positions, reference[0], 128)
+        fused_kv_norm_rope_to_swa(
+            kv[start:end],
+            weight,
+            eps=1e-6,
+            cos_table=cos,
+            sin_table=sin,
+            position_ids=positions,
+            swa_write_slots=positions,
+            swa_kv_buffer=reference[0],
+            swa_page_token_num=128,
+        )
         visible = torch.arange(max(0, start - 127), end, device="cuda")
         # 第八个 scale 字节仅用于对齐；workspace 复用时无需保持其初始值。
         torch.testing.assert_close(
@@ -2097,16 +2109,12 @@ def test_image_metadata_and_embeddings_preserve_canonical_cache(cache, prefix_le
     model.has_vision = True
     model.config["vision_max_n_token"] = 384
     model.dsv4_workspace = None
-    rope = torch.zeros((len(input_ids), 32), device="cuda")
-    model._cos_cached_sliding = model._sin_cached_sliding = rope
-    model._cos_cached_compress = model._sin_cached_compress = rope
+    _init_compression_metadata(model)
     state = DeepseekV4InferStateInfo()
     state.is_prefill = True
     state.req_manager, state.mem_manager = requests, manager
     state.att_state_manager = requests.memory.manager
     state.att_state_role = "main"
-    state.first_logical_layer_id = 0
-    state.first_c4_logical_layer_id = 0
     state.input_ids = torch.tensor(input_ids[ready:], dtype=torch.int64, device="cuda")
     state.b_req_idx = torch.tensor([req_idx], dtype=torch.int32, device="cuda")
     state.b_seq_len = torch.tensor([len(input_ids)], dtype=torch.int32, device="cuda")
@@ -2150,9 +2158,7 @@ def test_prefill_metadata_does_not_read_cuda_scalars(cache, padding_tokens):
     manager, requests = cache
     model = _test_model(requests)
     model.has_vision = False
-    rope = torch.zeros((8, 32), device="cuda")
-    model._cos_cached_sliding = model._sin_cached_sliding = rope
-    model._cos_cached_compress = model._sin_cached_compress = rope
+    _init_compression_metadata(model)
 
     model.dsv4_workspace = DeepseekV4Workspace(model)
     real_tokens = 5 - padding_tokens
@@ -2165,8 +2171,6 @@ def test_prefill_metadata_does_not_read_cuda_scalars(cache, padding_tokens):
     infer_state.req_manager = requests
     infer_state.att_state_manager = requests.memory.manager
     infer_state.att_state_role = "main"
-    infer_state.first_logical_layer_id = 0
-    infer_state.first_c4_logical_layer_id = 0
     infer_state.mem_manager = manager
     infer_state.input_ids = torch.ones(5, dtype=torch.int64, device="cuda")
     infer_state.b_req_idx = torch.tensor(req_ids, dtype=torch.int32, device="cuda")

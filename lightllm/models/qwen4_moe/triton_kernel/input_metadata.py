@@ -127,58 +127,77 @@ def build_qwen4_prefill_metadata(requests, lengths, query_lengths, token_count, 
 
 
 @triton.jit
-def _combine_mrope(
+def _gather_qsa_cos_sin_kernel(
     cos_ptr,
     sin_ptr,
-    output_cos_ptr,
-    output_sin_ptr,
-    NUM_TOKENS: tl.constexpr,
-    HALF_ROTARY_DIM: tl.constexpr,
-    COS_AXIS_STRIDE: tl.constexpr,
-    COS_TOKEN_STRIDE: tl.constexpr,
-    COS_DIM_STRIDE: tl.constexpr,
-    SIN_AXIS_STRIDE: tl.constexpr,
-    SIN_TOKEN_STRIDE: tl.constexpr,
-    SIN_DIM_STRIDE: tl.constexpr,
-    HEIGHT_SECTION: tl.constexpr,
-    WIDTH_SECTION: tl.constexpr,
-    HAS_MROPE_AXES: tl.constexpr,
+    pos_ptr,
+    out_cos_ptr,
+    out_sin_ptr,
+    num_tokens,
+    stride_cos_row,
+    stride_sin_row,
+    stride_pos_axis,
+    stride_cos_dim: tl.constexpr,
+    stride_sin_dim: tl.constexpr,
+    stride_pos_t: tl.constexpr,
+    HALF_DIM: tl.constexpr,
+    SECTION_T: tl.constexpr,
+    SECTION_H: tl.constexpr,
+    SECTION_W: tl.constexpr,
+    IS_INTERLEAVED: tl.constexpr,
     BLOCK_ELEMENTS: tl.constexpr,
 ):
     index = tl.program_id(0) * BLOCK_ELEMENTS + tl.arange(0, BLOCK_ELEMENTS)
-    row, col = index // HALF_ROTARY_DIM, index % HALF_ROTARY_DIM
-    axis = tl.full((BLOCK_ELEMENTS,), 0, tl.int32)
-    if HAS_MROPE_AXES:
-        height = (col % 3 == 1) & (col <= 3 * HEIGHT_SECTION)
-        width = (col % 3 == 2) & (col <= 3 * WIDTH_SECTION)
-        axis = tl.where(height, 1, tl.where(width, 2, 0))
-    cosine = tl.load(
-        cos_ptr + axis * COS_AXIS_STRIDE + row * COS_TOKEN_STRIDE + col * COS_DIM_STRIDE, row < NUM_TOKENS, 0
-    )
-    sine = tl.load(
-        sin_ptr + axis * SIN_AXIS_STRIDE + row * SIN_TOKEN_STRIDE + col * SIN_DIM_STRIDE, row < NUM_TOKENS, 0
-    )
-    tl.store(output_cos_ptr + index, cosine, row < NUM_TOKENS)
-    tl.store(output_sin_ptr + index, sine, row < NUM_TOKENS)
+    row = index // HALF_DIM
+    col = index % HALF_DIM
+    valid = row < num_tokens
+    if IS_INTERLEAVED:
+        height = (col % 3 == 1) & (col < 3 * SECTION_H)
+        width = (col % 3 == 2) & (col < 3 * SECTION_W)
+    else:
+        height = (SECTION_T <= col) & (col < SECTION_T + SECTION_H)
+        width = SECTION_T + SECTION_H <= col
+    axis = tl.where(height, 1, tl.where(width, 2, 0))
+    pos = tl.load(pos_ptr + axis * stride_pos_axis + row * stride_pos_t, mask=valid, other=0).to(tl.int64)
+    c = tl.load(cos_ptr + pos * stride_cos_row + col * stride_cos_dim, mask=valid, other=0)
+    s = tl.load(sin_ptr + pos * stride_sin_row + col * stride_sin_dim, mask=valid, other=0)
+    tl.store(out_cos_ptr + index, c, mask=valid)
+    tl.store(out_sin_ptr + index, s, mask=valid)
 
 
-def combine_mrope(cos: torch.Tensor, sin: torch.Tensor, sections):
-    num_tokens, half_rotary_dim = cos.shape[-2:]
-    out_cos = cos.new_empty((num_tokens, half_rotary_dim))
+@torch.no_grad()
+def gather_qsa_cos_sin(
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    positions: torch.Tensor,
+    mrope_section: tuple[int, int, int],
+    is_interleaved: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather QSA angles from [3, T] positions during image prefill."""
+    num_tokens = positions.shape[1]
+    half_dim = cos.shape[1]
+    out_cos = cos.new_empty((num_tokens, half_dim))
     out_sin = torch.empty_like(out_cos)
-    has_axes = cos.ndim == 3
-    _combine_mrope[(triton.cdiv(num_tokens * half_rotary_dim, 256),)](
+    if num_tokens == 0:
+        return out_cos, out_sin
+    _gather_qsa_cos_sin_kernel[(triton.cdiv(num_tokens * half_dim, 256),)](
         cos,
         sin,
+        positions,
         out_cos,
         out_sin,
         num_tokens,
-        half_rotary_dim,
-        *(cos.stride() if has_axes else (0, *cos.stride())),
-        *(sin.stride() if has_axes else (0, *sin.stride())),
-        sections[1] if has_axes else 0,
-        sections[2] if has_axes else 0,
-        has_axes,
-        256,
+        cos.stride(0),
+        sin.stride(0),
+        positions.stride(0),
+        stride_cos_dim=cos.stride(1),
+        stride_sin_dim=sin.stride(1),
+        stride_pos_t=positions.stride(1),
+        HALF_DIM=half_dim,
+        SECTION_T=mrope_section[0],
+        SECTION_H=mrope_section[1],
+        SECTION_W=mrope_section[2],
+        IS_INTERLEAVED=is_interleaved,
+        BLOCK_ELEMENTS=256,
     )
     return out_cos, out_sin

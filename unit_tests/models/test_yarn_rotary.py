@@ -5,12 +5,14 @@ import torch
 from transformers.modeling_rope_utils import _compute_yarn_parameters
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
-from lightllm.models.qwen2_vl.triton_kernel.mrope import mrope_triton_fused
+from lightllm.common.rope import MRope
+from lightllm.common.rope.scaling import DefaultRopeConfig, YarnRopeConfig
+from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import Qwen35TransformerLayerInfer
 from lightllm.models.qwen3_5.model import Qwen3_5TpPartModel
 
 
 @pytest.fixture
-def qwen35_model(tmp_path):
+def qwen35_model(tmp_path, monkeypatch):
     # Qwen3.5-27B with the documented 4x YaRN extension.
     text_config = {
         "hidden_size": 5120,
@@ -18,6 +20,8 @@ def qwen35_model(tmp_path):
         "num_attention_heads": 24,
         "num_key_value_heads": 4,
         "num_hidden_layers": 64,
+        "rms_norm_eps": 1e-6,
+        "full_attention_interval": 2,
         "max_position_embeddings": 262144,
         "rope_parameters": {
             "mrope_interleaved": True,
@@ -34,26 +38,33 @@ def qwen35_model(tmp_path):
     model.weight_dir_ = str(tmp_path)
     model.finetune_config = None
     model.tp_world_size_ = 1
+    model.max_seq_length, model.batch_max_tokens = 262148, None
     model._init_config()
     model.head_dim_ = model.config["head_dim"]
-    model.max_seq_length = 262148
     model.data_type = torch.float32
+    monkeypatch.setattr("lightllm.utils.envs_utils.get_llm_data_type", lambda: model.data_type)
     return model
 
 
 @pytest.mark.parametrize("type_key", ["rope_type", "type"])
-@pytest.mark.parametrize("rope_type,expected", [("default", "default"), ("mrope", "default"), ("yarn", "yarn")])
-def test_mrope_respects_explicit_scaling_type(qwen35_model, monkeypatch, type_key, rope_type, expected):
-    rope_scaling = qwen35_model.config["rope_scaling"]
-    rope_scaling.pop("rope_type")
-    rope_scaling[type_key] = rope_type
-    selected = []
-    monkeypatch.setattr(qwen35_model, "_init_to_get_rotary", lambda: selected.append("default"))
-    monkeypatch.setattr(qwen35_model, "_init_to_get_yarn_rotary", lambda: selected.append("yarn"))
+@pytest.mark.parametrize(
+    "rope_type,expected", [("default", DefaultRopeConfig), ("mrope", DefaultRopeConfig), ("yarn", YarnRopeConfig)]
+)
+def test_mrope_respects_explicit_scaling_type(cpu_rope, qwen35_model, type_key, rope_type, expected):
+    params = qwen35_model.config["rope_parameters"]
+    del params["rope_type"]
+    params[type_key] = rope_type
 
-    qwen35_model._init_custom()
+    cfg = Qwen35TransformerLayerInfer(1, qwen35_model.config).rope.config
 
-    assert selected == [expected]
+    assert isinstance(cfg, expected)
+    assert cfg.factor == 4.0
+    assert cfg.mrope_section == (11, 11, 10) and cfg.mrope_interleaved
+    assert cfg.rotary_dim == 64 and cfg.max_position == qwen35_model.max_seq_length
+
+
+def test_linear_attention_layers_have_no_rope(cpu_rope, qwen35_model):
+    assert Qwen35TransformerLayerInfer(0, qwen35_model.config).rope is None
 
 
 def _reference_yarn_cache(model, position_ids):
@@ -63,11 +74,13 @@ def _reference_yarn_cache(model, position_ids):
         num_attention_heads=model.config["num_attention_heads"],
         max_position_embeddings=model.config["max_position_embeddings"],
         rope_parameters=model.config["rope_parameters"].copy(),
-        partial_rotary_factor=model.config["partial_rotary_factor"],
+        partial_rotary_factor=model.config["rope_parameters"]["partial_rotary_factor"],
     )
-    inv_freq, attention_factor = _compute_yarn_parameters(config, position_ids.device)
-    freqs = position_ids.float().unsqueeze(-1) * inv_freq
-    return (freqs.cos() * attention_factor).to(model.data_type), (freqs.sin() * attention_factor).to(model.data_type)
+    # Match the CPU frequency calculation used by Transformers.
+    inv_freq, attention_factor = _compute_yarn_parameters(config, device="cpu")
+    freqs = position_ids.cpu().float().unsqueeze(-1) * inv_freq
+    cos, sin = freqs.cos() * attention_factor, freqs.sin() * attention_factor
+    return cos.to(position_ids.device, model.data_type), sin.to(position_ids.device, model.data_type)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for rotary caches")
@@ -77,20 +90,19 @@ def _reference_yarn_cache(model, position_ids):
 def test_yarn_cache_matches_transformers(qwen35_model, data_type, partial_rotary_factor, factor):
     model = qwen35_model
     model.data_type = data_type
-    model.config["partial_rotary_factor"] = partial_rotary_factor
-    model.config["rope_scaling"]["partial_rotary_factor"] = partial_rotary_factor
-    model.config["rope_scaling"]["factor"] = factor
+    model.config["rope_parameters"].update(partial_rotary_factor=partial_rotary_factor, factor=factor)
 
-    model._init_custom()
+    rope = Qwen35TransformerLayerInfer(1, model.config).rope
 
+    assert isinstance(rope, MRope)
     half_rotary_dim = int(model.head_dim_ * partial_rotary_factor) // 2
-    assert model._cos_cached.shape == (model.max_seq_length, half_rotary_dim)
-    assert model._sin_cached.shape == model._cos_cached.shape
+    assert rope.cos_cached.shape == (model.max_seq_length, half_rotary_dim)
+    assert rope.sin_cached.shape == rope.cos_cached.shape
     # Include both sides of the original context boundary.
     positions = torch.tensor([0, 1, 127, 8191, 262143, 262144, 262147], device="cuda")
     expected_cos, expected_sin = _reference_yarn_cache(model, positions)
-    torch.testing.assert_close(model._cos_cached[positions], expected_cos, rtol=1e-5, atol=1e-6)
-    torch.testing.assert_close(model._sin_cached[positions], expected_sin, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(rope.cos_cached[positions], expected_cos, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(rope.sin_cached[positions], expected_sin, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for the MRoPE kernel")
@@ -98,7 +110,7 @@ def test_yarn_cache_matches_transformers(qwen35_model, data_type, partial_rotary
 def test_qwen35_yarn_interleaved_mrope_matches_reference(qwen35_model, data_type):
     model = qwen35_model
     model.data_type = data_type
-    model._init_custom()
+    rope = Qwen35TransformerLayerInfer(1, model.config).rope
     position_ids = torch.tensor(
         [[0, 1, 127, 8191, 262143, 262147], [0, 7, 83, 8189, 262144, 262145], [0, 5, 61, 8190, 262145, 262146]],
         device="cuda",
@@ -125,15 +137,7 @@ def test_qwen35_yarn_interleaved_mrope_matches_reference(qwen35_model, data_type
     k = torch.randn((position_ids.shape[1], 4, 256), dtype=data_type, device="cuda")
     expected_q, expected_k = rotate_reference(q), rotate_reference(k)
 
-    mrope_triton_fused(
-        q,
-        k,
-        model._cos_cached[position_ids],
-        model._sin_cached[position_ids],
-        torch.tensor(model.config["rope_scaling"]["mrope_section"], dtype=torch.int32, device="cuda"),
-        is_interleaved=True,
-        partial_rotary_factor=model.config["partial_rotary_factor"],
-    )
+    rope(position_ids, q, k)
 
     tolerance = 1e-5 if data_type == torch.float32 else 2e-2
     torch.testing.assert_close(q, expected_q, rtol=tolerance, atol=tolerance)

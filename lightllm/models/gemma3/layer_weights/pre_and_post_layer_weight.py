@@ -20,6 +20,5 @@ class Gemma3PreAndPostLayerWeight(PreAndPostLayerWeight):
             dim=hidden_size,
             weight_name="language_model.model.norm.weight",
             data_type=self.data_type_,
-            bias_name=None,
         )
         return

@@ -24,7 +24,7 @@ def test_q_rope_preserves_nope_and_padded_heads(tokens, inplace):
     angles = torch.randn((32, 32), device="cuda")
     freqs = torch.polar(torch.ones_like(angles), angles)
 
-    apply_attention_query_rope(q if inplace else source, q, freqs, positions)
+    apply_attention_query_rope(q if inplace else source, q, angles.cos(), angles.sin(), positions)
 
     pairs = torch.view_as_complex(source[..., -64:].float().unflatten(-1, (32, 2)))
     expected = torch.view_as_real(pairs * freqs[positions.long(), None]).flatten(-2).bfloat16()
@@ -212,6 +212,36 @@ def test_reindex_restricts_to_candidates_and_always_keeps_latest_block():
     assert lengths.item() == 0
 
 
+@pytest.mark.parametrize("tokens,heads", [(128, 64), (701, 3)])
+def test_indexer_query_uses_each_tokens_position(tokens, heads):
+    from lightllm.models.deepseek_v41.triton_kernel.indexer import rotate_and_quantize_indexer_queries
+
+    positions = torch.arange(tokens, dtype=torch.int32, device="cuda") % 2
+    cos = torch.ones((2, 32), device="cuda")
+    cos[1].zero_()
+    sin = 1 - cos
+    queries = torch.linspace(-1.5, 1.5, 128, device="cuda", dtype=torch.bfloat16).repeat(tokens, heads, 1)
+    weights = torch.ones((tokens, heads), device="cuda")
+    output = torch.empty_like(queries, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((tokens, heads, 1), device="cuda")
+    rotate_and_quantize_indexer_queries(
+        queries,
+        weights,
+        head_weight_scale=1.0,
+        cos_table=cos,
+        sin_table=sin,
+        position_ids=positions,
+        query_fp8_out=output,
+        scaled_head_weights_out=scales,
+    )
+
+    expected = queries.float()
+    expected[1::2, :, 64::2] = -queries[1::2, :, 65::2]
+    expected[1::2, :, 65::2] = queries[1::2, :, 64::2]
+    torch.testing.assert_close(scales, torch.full_like(scales, 1 / 256), rtol=0, atol=0)
+    assert torch.equal(output.view(torch.uint8), (expected * 256).to(output.dtype).view(torch.uint8))
+
+
 @pytest.mark.parametrize("compress_ratio", [1, 2])
 def test_indexer_query_and_cached_key_use_the_same_fp8_scale(compress_ratio):
     from lightllm.models.deepseek_v41.triton_kernel.indexer import (
@@ -221,15 +251,32 @@ def test_indexer_query_and_cached_key_use_the_same_fp8_scale(compress_ratio):
 
     vectors = torch.linspace(-1.5, 1.5, 128, device="cuda", dtype=torch.bfloat16).view(1, 128)
     pos = torch.zeros(1, dtype=torch.int32, device="cuda")
-    freqs = torch.ones((1, 32), dtype=torch.complex64, device="cuda")
+    cos = torch.ones((1, 32), device="cuda")
+    sin = torch.zeros_like(cos)
     weights = torch.ones((1, 1), device="cuda")
     query = torch.empty((1, 1, 128), dtype=torch.float8_e4m3fn, device="cuda")
     scaled_head_weights = torch.empty((1, 1, 1), dtype=torch.float32, device="cuda")
     rotate_and_quantize_indexer_queries(
-        vectors.unsqueeze(1), weights, 1.0, freqs, pos, query_fp8_out=query, scaled_head_weights_out=scaled_head_weights
+        vectors.unsqueeze(1),
+        weights,
+        head_weight_scale=1.0,
+        cos_table=cos,
+        sin_table=sin,
+        position_ids=pos,
+        query_fp8_out=query,
+        scaled_head_weights_out=scaled_head_weights,
     )
     cache = torch.empty((1, 64 * (128 + 4)), dtype=torch.uint8, device="cuda")
-    rotate_and_cache_indexer_keys(vectors, freqs, pos, pos + compress_ratio - 1, cache, compress_ratio, 64)
+    rotate_and_cache_indexer_keys(
+        vectors,
+        cos,
+        sin,
+        full_kv_slots=pos,
+        position_ids=pos + compress_ratio - 1,
+        packed_key_cache=cache,
+        compression_ratio=compress_ratio,
+        keys_per_page=64,
+    )
     expected_scale = 1 / 256
     assert scaled_head_weights.item() == pytest.approx(expected_scale)
     assert cache[0, 64 * 128 :].view(torch.float32)[0].item() == pytest.approx(expected_scale)
@@ -335,12 +382,13 @@ def test_q_rope_in_place_matches_separate_output(heads, padded):
     active = storage[:, :heads]
     expected = torch.empty_like(active)
     pos = torch.randperm(tokens, device="cuda", dtype=torch.int32)
-    freqs = torch.polar(torch.ones(tokens, 32, device="cuda"), torch.randn(tokens, 32, device="cuda"))
-    apply_attention_query_rope(original[:, :heads], expected, freqs, pos)
-    apply_attention_query_rope(active, active, freqs, pos)
+    angles = torch.randn(tokens, 32, device="cuda")
+    cos, sin = angles.cos(), angles.sin()
+    apply_attention_query_rope(original[:, :heads], expected, cos, sin, pos)
+    apply_attention_query_rope(active, active, cos, sin, pos)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        apply_attention_query_rope(active, active, freqs, pos)
+        apply_attention_query_rope(active, active, cos, sin, pos)
     storage.copy_(original)
     graph.replay()
     torch.testing.assert_close(active, expected, rtol=0, atol=0)
@@ -433,31 +481,6 @@ def test_engram_restores_cached_tokens_to_shared_and_private_slots(vision):
     expected[8] = 0
     expected[10] = -1 if vision else 2
     torch.testing.assert_close(hasher.compressed_token_ids_by_slot, expected)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("rows", [0, 1, 385])
-def test_gather_rope_tables(rows):
-    from lightllm.models.deepseek_v4.triton_kernel.norm_rope import gather_rope_tables
-
-    sliding = torch.randn((512, 32), dtype=torch.complex64, device="cuda")
-    compress = torch.randn_like(sliding)
-    tables = (sliding.real, sliding.imag, compress.real.contiguous(), compress.imag)
-    positions = torch.arange(rows * 2, dtype=torch.int32, device="cuda").remainder_(512)[::2]
-
-    def check(outputs):
-        for output, table in zip(outputs, tables):
-            assert output.is_contiguous()
-            torch.testing.assert_close(output, table.index_select(0, positions), atol=0, rtol=0)
-
-    check(gather_rope_tables(positions, tables))
-    if rows:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            captured = gather_rope_tables(positions, tables)
-        positions.add_(3).remainder_(512)
-        graph.replay()
-        check(captured)
 
 
 @pytest.mark.parametrize("byte_offset", [0, 2 ** 31 + 4096, 2 ** 32 + 8192])

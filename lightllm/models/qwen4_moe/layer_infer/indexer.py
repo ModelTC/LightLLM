@@ -27,10 +27,9 @@ def _load_flashinfer_topk():
 
 
 class Qwen4QSAIndexer:
-    def __init__(self, config):
+    def __init__(self, config, rotary_dim: int):
         self.head_dim = config["indexer_head_dim"]
-        head_dim = config.get("head_dim")
-        self.rotary_dim = int(head_dim * config.get("partial_rotary_factor", 1.0)) if head_dim is not None else None
+        self.rotary_dim = rotary_dim
         self.query_heads = config["indexer_n_heads"]
         self.token_budget = config["indexer_budget"]
         self.compress_ratio = config["indexer_compress_ratio"]
