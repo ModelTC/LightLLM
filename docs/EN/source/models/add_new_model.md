@@ -182,9 +182,6 @@ from lightllm.common.basemodel import TransformerLayerWeight
 class BloomTransformerLayerWeight(TransformerLayerWeight):
     def __init__(self, layer_num, data_type, network_config, quant_cfg):
         super().__init__(layer_num, data_type, network_config, quant_cfg)
-        self.init_static_params()
-
-    def init_static_params(self):
         head_num = self.network_config_["num_attention_heads"]
         tp_head_num = head_num // self.tp_world_size_
         tmp_alibi = self._generate_alibi(head_num, dtype=torch.float32)

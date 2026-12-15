@@ -18,23 +18,14 @@ class DeepseekV4MTPPreAndPostLayerWeight(PreAndPostLayerWeight):
         super().__init__(data_type, network_config)
 
         hidden = network_config["hidden_size"]
-        vocab = network_config["vocab_size"]
         hc_mult = network_config["hc_mult"]
         layer_idx = network_config["draft_weight_layer_id"]
         prefix = "mtp.0"
 
-        self.wte_weight_ = EmbeddingWeight(
-            dim=hidden,
-            vocab_size=vocab,
-            weight_name=f"{prefix}.emb.tok_emb.weight",
-            data_type=self.data_type_,
-        )
-        self.lm_head_weight_ = LMHeadWeight(
-            dim=hidden,
-            vocab_size=vocab,
-            weight_name=f"{prefix}.head.weight",
-            data_type=self.data_type_,
-        )
+        # The draft model injects both weights from the target.
+        self.wte_weight_: EmbeddingWeight = None
+        self.lm_head_weight_: LMHeadWeight = None
+
         self.final_norm_weight_ = RMSNormWeight(
             dim=hidden,
             weight_name=f"{prefix}.norm.weight",

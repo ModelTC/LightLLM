@@ -111,6 +111,7 @@ def test_deepseek_dspark_last_stage_heads(model_type, w1, w2):
     )
     model = models.get_draft_model_class(cfg, "dspark")
     pre = model.pre_and_post_weight_class(torch.float32, cfg, Quantcfg(cfg))
+    assert pre.wte_weight_ is None and pre.lm_head_weight_ is None
     embed, head = torch.randn(2, 32, 4)
     weights = {f"mtp.2.markov_head.{w1}.weight": embed, f"mtp.2.markov_head.{w2}.weight": head}
     if model_type == "deepseek_v4":
@@ -125,6 +126,33 @@ def test_deepseek_dspark_last_stage_heads(model_type, w1, w2):
             torch.testing.assert_close(getattr(pre, name + "_").weight.cpu(), weights[f"mtp.2.{name}"])
         else:
             assert not hasattr(pre, name + "_")
+
+
+@cuda
+def test_deepseek_v4_mtp_defers_vocabulary_weights_to_target():
+    cfg = dict(model_type="deepseek_v4", n_layer=1, draft_weight_layer_id=40, hidden_size=16, hc_mult=2)
+    model = models.get_draft_model_class(cfg, "eagle_with_att")
+    pre = model.pre_and_post_weight_class(torch.float32, cfg, Quantcfg(cfg))
+    assert pre.wte_weight_ is None and pre.lm_head_weight_ is None
+
+
+@cuda
+@pytest.mark.parametrize("draft_vocab_size", [None, 16])
+def test_qwen3_eagle_vocabulary_weights(draft_vocab_size):
+    cfg = dict(model_type="qwen3", n_layer=1, hidden_size=8, vocab_size=32)
+    if draft_vocab_size is not None:
+        cfg.update(draft_vocab_size=draft_vocab_size, target_vocab_size=32, vocab_size=draft_vocab_size)
+    model = models.get_draft_model_class(cfg, "eagle3")
+    pre = model.pre_and_post_weight_class(torch.float32, cfg, Quantcfg(cfg))
+    head = torch.randn(cfg["vocab_size"], 8)
+    pre.load_hf_weights({"lm_head.weight": head})
+    torch.testing.assert_close(pre.lm_head_weight_.weight.cpu(), head)
+    if draft_vocab_size is None:
+        embedding = torch.randn(32, 8)
+        pre.load_hf_weights({"embed_tokens.weight": embedding})
+        torch.testing.assert_close(pre.wte_weight_.weight.cpu(), embedding)
+    else:
+        assert pre.wte_weight_ is None
 
 
 @cuda

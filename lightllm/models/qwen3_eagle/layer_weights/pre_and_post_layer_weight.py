@@ -58,9 +58,12 @@ class Qwen3EaglePreAndPostLayerWeight(PreAndPostLayerWeight):
             weight_name="lm_head.weight",
             data_type=self.data_type_,
         )
-        self.wte_weight_ = EmbeddingWeight(
-            dim=hidden_size,
-            vocab_size=vocab_size,
-            weight_name="embed_tokens.weight",
-            data_type=self.data_type_,
-        )
+        # Compressed-vocabulary drafts use the target embedding.
+        self.wte_weight_: EmbeddingWeight = None
+        if draft_vocab_size is None:
+            self.wte_weight_ = EmbeddingWeight(
+                dim=hidden_size,
+                vocab_size=vocab_size,
+                weight_name="embed_tokens.weight",
+                data_type=self.data_type_,
+            )

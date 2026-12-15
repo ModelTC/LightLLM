@@ -7,8 +7,6 @@ class PreAndPostLayerWeight(BaseLayerWeight):
         super().__init__()
         self.data_type_ = data_type
         self.network_config_ = network_config
-        self.init_static_params()
-        return
 
     def load_hf_weights(self, weights):
         """

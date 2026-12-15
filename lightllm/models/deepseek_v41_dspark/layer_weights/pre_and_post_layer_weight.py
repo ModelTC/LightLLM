@@ -26,19 +26,9 @@ class DeepseekV41DSparkPreAndPostLayerWeight(PreAndPostLayerWeight):
         last_stage = network_config["n_layer"] - 1
         last_prefix = f"mtp.{last_stage}"
 
-        # Replaced with the already-loaded target weights by the model.
-        self.wte_weight_ = EmbeddingWeight(
-            dim=hidden,
-            vocab_size=vocab,
-            weight_name="embed.weight",
-            data_type=self.data_type_,
-        )
-        self.lm_head_weight_ = LMHeadWeight(
-            dim=hidden,
-            vocab_size=vocab,
-            weight_name="head.weight",
-            data_type=self.data_type_,
-        )
+        # The draft model injects both weights from the target.
+        self.wte_weight_: EmbeddingWeight = None
+        self.lm_head_weight_: LMHeadWeight = None
 
         self.main_proj_weight_ = ROWMMWeight(
             in_dim=target_hidden_size,
