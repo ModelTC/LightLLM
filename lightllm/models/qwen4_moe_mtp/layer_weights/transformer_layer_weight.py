@@ -449,20 +449,16 @@ class Qwen4MoeMTPTransformerLayerWeight(TransformerLayerWeight):
             "model.layers.0." + name[len(prefix) :]: value for name, value in weights.items() if name.startswith(prefix)
         }
         normalize_text_weight_names(weights)
-        split_fused_expert_weights(
-            weights, self.layer_num_, self.network_config_["moe_intermediate_size"], split_gate_and_up=self.is_moe
-        )
         self._split_q_with_gate(weights)
         if self.is_moe:
+            split_fused_expert_weights(weights, self.layer_num_, self.network_config_["moe_intermediate_size"])
             self._rename_shared_expert_to_moe_expert(weights)
         if self.is_linear_attention_layer:
             self._preprocess_weight(weights)
         super().load_hf_weights(weights)
 
 
-def split_fused_expert_weights(
-    weights: dict, layer_num: int, moe_intermediate_size: int, *, split_gate_and_up: bool = False
-):
+def split_fused_expert_weights(weights: dict, layer_num: int, moe_intermediate_size: int):
     """将 HF 打包的 fused MoE expert 权重拆成按 expert 索引的独立权重。
 
     部分 checkpoint（如 Qwen3-MoE）把所有 expert 的 gate/up/down 压成
@@ -490,13 +486,13 @@ def split_fused_expert_weights(
                 weights[f"{prefix}.{expert_idx}.gate_proj.weight"] = gate_weight[expert_idx]
                 weights[f"{prefix}.{expert_idx}.up_proj.weight"] = up_weight[expert_idx]
 
-        elif split_gate_and_up and "mlp.experts.gate_proj" in k:
+        elif "mlp.experts.gate_proj" in k:
             gate_weight = weights.pop(k)
             prefix = k.rsplit(".gate_proj", 1)[0]
             for expert_idx in range(gate_weight.shape[0]):
                 weights[f"{prefix}.{expert_idx}.gate_proj.weight"] = gate_weight[expert_idx]
 
-        elif split_gate_and_up and "mlp.experts.up_proj" in k:
+        elif "mlp.experts.up_proj" in k:
             up_weight = weights.pop(k)
             prefix = k.rsplit(".up_proj", 1)[0]
             for expert_idx in range(up_weight.shape[0]):
