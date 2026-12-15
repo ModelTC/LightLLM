@@ -17,6 +17,7 @@ from lightllm.server.httpserver_for_pd_master.pd_selector import pd_node_stats_s
 from lightllm.server.httpserver_for_pd_master.pd_selector.pd_node_stats_client import (
     LocalPDNodeStats,
     RemotePDNodeStats,
+    ShmPDNodeStats,
     create_pd_node_stats_client,
 )
 from lightllm.server.httpserver_for_pd_master.pd_selector.pd_node_stats_server import PDNodeStatsState
@@ -319,3 +320,89 @@ def test_real_rpc_combined_updates_are_atomic(rpc_stats_cluster):
 
     asyncio.run(run())
     assert _query(state, node.connection_key)[node.connection_key] == (200, 200)
+
+
+@pytest.fixture
+def service_scope(monkeypatch):
+    from lightllm.utils.envs_utils import get_unique_server_name
+
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "test_pd_shm_" + uuid.uuid4().hex)
+    get_unique_server_name.cache_clear()
+    try:
+        yield
+    finally:
+        get_unique_server_name.cache_clear()
+
+
+def _increment_shared_counter():
+    stats = ShmPDNodeStats()
+    try:
+        for _ in range(100):
+            stats.add_dispatched_info_sync("shared", 250, 1)
+    finally:
+        stats.close()
+
+
+def test_four_workers_share_dispatch_counters(service_scope):
+    import multiprocessing
+
+    owner = ShmPDNodeStats(create=True)
+    try:
+        ctx = multiprocessing.get_context("fork")
+        workers = [ctx.Process(target=_increment_shared_counter) for _ in range(4)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=10)
+            assert worker.exitcode == 0
+        assert owner.get_dispatched_info(("shared",)) == ((100000, 400),)
+    finally:
+        owner.unlink()
+
+
+def test_shm_pd_node_stats_clamping_long_keys_and_table_full_graceful(service_scope):
+    stats = ShmPDNodeStats(shm_name="pd_node_stats_small", max_slots=3, create=True)
+    try:
+        # Invalid key raises ValueError.
+        with pytest.raises(ValueError, match="nonempty string"):
+            stats.add_dispatched_info_sync("", 10, 1)
+
+        # Clamping at zero works cleanly.
+        stats.add_dispatched_info_sync("p0", 100, 2)
+        stats.sub_dispatched_info_sync("p0", 500, 1)
+        assert stats.get_dispatched_info(("p0",)) == ((0, 1),)
+        stats.sub_dispatched_info_sync("p0", 0, 99)
+        assert stats.get_dispatched_info(("p0",)) == ((0, 0),)
+
+        # Long key (>224 bytes) hashes deterministically without raising.
+        long_key = "very-long-hostname-" + ("x" * 300)
+        stats.add_dispatched_info_sync(long_key, 777, 3)
+        assert stats.get_dispatched_info((long_key,)) == ((777, 3),)
+
+        # Fill 3rd slot, then 4th key degrades gracefully without raising.
+        stats.add_dispatched_info_sync("p2", 50, 1)
+        assert stats._used_slots_view.load() == 3
+        stats.add_dispatched_info_sync("p3_overflow", 123, 1)
+        assert stats.get_dispatched_info(("p3_overflow",)) == ((0, 0),)
+    finally:
+        stats.unlink()
+
+
+def test_rpc_fallback_and_direct_client_share_counters(service_scope):
+    from lightllm.server.httpserver_for_pd_master.pd_selector.pd_node_stats_server import PDNodeStatsState
+
+    owner = ShmPDNodeStats(create=True)
+    try:
+        state = PDNodeStatsState(owner)
+        direct = ShmPDNodeStats()
+        try:
+            direct.add_dispatched_info_sync("p0", 100, 1)
+            assert state.get_dispatched_info(("p0",)) == ((100, 1),)
+            state.add_dispatched_info("p0", 400, 1)
+            assert direct.get_dispatched_info(("p0",)) == ((500, 2),)
+            state.sub_dispatched_info("p0", 500, 2)
+            assert direct.get_dispatched_info(("p0",)) == ((0, 0),)
+        finally:
+            direct.close()
+    finally:
+        owner.unlink()

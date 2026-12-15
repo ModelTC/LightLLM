@@ -25,13 +25,16 @@ class NodeStats:
 class PDNodeStatsState(rpyc.Service):
     """RPyC service owning advisory dispatch counters."""
 
-    def __init__(self):
+    def __init__(self, shared=None):
+        self.shared = shared
         self.lock = threading.Lock()
         self.stats: OrderedDict[str, NodeStats] = OrderedDict()
 
     @rpyc.exposed
     def get_dispatched_info(self, connection_keys: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
         connection_keys = obtain(connection_keys)
+        if self.shared is not None:
+            return self.shared.get_dispatched_info(connection_keys)
         with self.lock:
             # tuple 可由 RPyC 的 brine 直接按值传输，避免 dict/list Netref 带来的额外远程访问。
             snapshot = []
@@ -43,6 +46,8 @@ class PDNodeStatsState(rpyc.Service):
     @rpyc.exposed
     def add_dispatched_info(self, connection_key, chars, req_num) -> None:
         connection_key, chars, req_num = obtain((connection_key, chars, req_num))
+        if self.shared is not None:
+            return self.shared.add_dispatched_info_sync(connection_key, int(chars), int(req_num))
         with self.lock:
             chars, req_num = int(chars), int(req_num)
             entry = self._get_stats(connection_key)
@@ -52,6 +57,8 @@ class PDNodeStatsState(rpyc.Service):
     @rpyc.exposed
     def sub_dispatched_info(self, connection_key, chars, req_num) -> None:
         connection_key, chars, req_num = obtain((connection_key, chars, req_num))
+        if self.shared is not None:
+            return self.shared.sub_dispatched_info_sync(connection_key, int(chars), int(req_num))
         with self.lock:
             chars, req_num = int(chars), int(req_num)
             entry = self._get_stats(connection_key)
@@ -93,10 +100,24 @@ def start_pd_node_stats_server(args, pipe_writer):
     start_parent_check_thread()
     graceful_registry("start_pd_node_stats_server")
     setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::pd_node_stats_server")
+    from .pd_node_stats_client import ShmPDNodeStats, _use_shm_pd_node_stats, logger
+
+    shared = None
+    if _use_shm_pd_node_stats():
+        try:
+            shared = ShmPDNodeStats(create=True)
+            logger.info("Initialized shared PD node statistics before HTTP workers")
+        except Exception:
+            logger.exception("Shared PD statistics unavailable, using RPC")
+    # RPC-only clients must still observe the same counters as SHM clients.
     server = ThreadedServer(
-        PDNodeStatsState(),
+        PDNodeStatsState(shared),
         socket_path=get_pd_master_unix_socket_address("pd_node_stats"),
         protocol_config={"allow_pickle": True},
     )
     pipe_writer.send("init ok")
-    server.start()
+    try:
+        server.start()
+    finally:
+        if shared is not None:
+            shared.unlink()
