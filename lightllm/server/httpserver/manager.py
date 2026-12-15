@@ -404,11 +404,11 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 "encode_done",
             )
 
-            prompt_tokens = len(prompt_ids)
+            original_prompt_tokens = len(prompt_ids)
             prompt_ids = await self._check_and_repair_length(prompt_ids, sampling_params)
             # 监控
             self.metric_client.counter_inc("lightllm_request_count")
-            self.metric_client.histogram_observe("lightllm_request_input_length", prompt_tokens)
+            self.metric_client.histogram_observe("lightllm_request_input_length", original_prompt_tokens)
             self.metric_client.histogram_observe("lightllm_request_max_new_tokens", sampling_params.max_new_tokens)
 
             self._log_stage_timing(
@@ -521,9 +521,12 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 "request_forwarded",
             )
 
+            # The shared-memory requests now own the input token IDs.
+            prompt_tokens = len(prompt_ids)
+            del prompt, prompt_ids
             results_generator = self._wait_to_token_package(
                 start_time,
-                prompt_ids,
+                prompt_tokens,
                 group_request_id,
                 sampling_params,
                 req_status,
@@ -532,7 +535,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
             # 计算输入 token 使用量统计
             image_tokens, audio_tokens = self._count_multimodal_tokens(multimodal_params)
-            text_tokens = len(prompt_ids) - (image_tokens + audio_tokens)
+            text_tokens = prompt_tokens - (image_tokens + audio_tokens)
             input_usage = {
                 "input_text_tokens": text_tokens,
                 "input_audio_tokens": audio_tokens,
@@ -833,7 +836,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
     async def _wait_to_token_package(
         self,
         start_time,
-        prompt_ids: Union[Sequence[int], np.ndarray],
+        prompt_tokens: int,
         group_request_id: int,
         sampling_params: SamplingParams,
         req_status: "ReqStatus",
@@ -847,7 +850,6 @@ class HttpServerManager(HttpRlManagerHelper, object):
         sub_req_id_to_mtp_verify_token_num: Dict[int, int] = {}
         sub_req_id_to_mtp_verify_step_num: Dict[int, int] = {}
         first_token_cost_ms = sys.float_info.max
-        prompt_tokens = len(prompt_ids)
         is_first_token = True
 
         while True:
@@ -1088,10 +1090,12 @@ class HttpServerManager(HttpRlManagerHelper, object):
             else:
                 asyncio.create_task(pd_handle_loop(self))
 
-        # 普通服务和 Decode 都会连续输出 token。多个 Detoken 进程的唤醒通知合并后，
-        # 如果每个请求只读一个 token，剩余输出可能要等到下次唤醒或 50 ms 超时。
-        # 因此一次读完当前已入队的 token。Decode 的转发窗口只能合并已从共享内存取出的输出。
-        read_all_queued_tokens = self.pd_mode in (NodeRole.NORMAL, NodeRole.D) and self.args.detokenization_workers > 1
+        streams_tokens = self.pd_mode in (NodeRole.NORMAL, NodeRole.D)
+        read_all_queued_tokens = streams_tokens and self.args.detokenization_workers > 1
+        # 多 worker 已经需要批量读取。单 worker 在不等待额外结束元数据时也直接
+        # 读取当前批次，避免把已入队的 token 留到下一条通知或 50 ms 扫描超时。
+        queue_capacity = LIGHTLLM_OUT_TOKEN_QUEUE_SIZE - 1
+        min_tokens_for_metadata_check = min(2, queue_capacity)
         while True:
             try:
                 await asyncio.wait_for(self.zmq_recv_socket.recv_pyobj(), timeout=0.05)
@@ -1114,9 +1118,19 @@ class HttpServerManager(HttpRlManagerHelper, object):
                     for req in req_status.group_req_objs.shm_req_objs:
                         req_id = req.request_id
                         read_token_count = 1
-                        if read_all_queued_tokens:
-                            # 只取一次队列长度，读取期间新入队的 token 留到下一轮，避免拖延其他请求。
+                        if streams_tokens:
+                            # 按队列快照批读，避免读入后续 token 拖延其他请求。
                             read_token_count = len(req.out_tokens_queue)
+                            if (
+                                read_token_count >= min_tokens_for_metadata_check
+                                and not read_all_queued_tokens
+                                and req.needs_final_token_metadata(self.args.enable_return_routed_experts)
+                            ):
+                                # 需要等待结束元数据时，保留原有的单 token 和满队列读取策略。
+                                if read_token_count == queue_capacity:
+                                    read_token_count = LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
+                                else:
+                                    read_token_count = 1
                         elif req.out_tokens_queue.is_full():
                             read_token_count = LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
 
