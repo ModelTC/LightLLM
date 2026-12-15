@@ -36,6 +36,8 @@ class FlashInferGin:
         # Eager prefill runs alongside cache/transfer streams. Reserve SMs
         # for these streams and order GIN launches on all sixteen ranks.
         self.fence = torch.zeros(1, dtype=torch.int32, device="cuda") if role == "prefill" else None
+        if os.getenv("LIGHTLLM_GIN_TRACE") == "1":
+            self._trace_stages()
         self.buf = get_symm_buffer_for_hopper_fp8_mega_moe(
             384, capacity, 6, 5120, 2304, self.rank, 16,
             kind="fp8_e4m3",
@@ -47,6 +49,28 @@ class FlashInferGin:
         )
         self.buf.topk_weights.zero_()
         logger.info("FI_GIN ready rank=%d role=%s cap=%d", self.rank, role, capacity)
+
+    def _trace_stages(self):
+        # FlashInfer records the GPU timer in pinned memory, indexed by CTA
+        # and phase. Snapshot only these timestamps, including during a stall.
+        import threading
+        import time
+        from pathlib import Path
+
+        stamps = torch.zeros((256, 64), dtype=torch.int32, pin_memory=True)
+        self._progress = stamps
+        os.environ["MEGA_GIN_DEBUG_ADDR"] = str(stamps.data_ptr())
+        dst = Path(os.environ["RUN_DIR"]) / f"gin-progress-{self.rank}.bin"
+
+        def record():
+            view = stamps.numpy()
+            while True:
+                time.sleep(3)
+                tmp = dst.with_suffix(".tmp")
+                tmp.write_bytes(view.tobytes())
+                tmp.replace(dst)
+
+        threading.Thread(target=record, name="gin-progress", daemon=True).start()
 
     @staticmethod
     @torch.no_grad()
