@@ -1437,6 +1437,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
     """
 
     dsml_token = "｜DSML｜"
+    validate_tool_names = True
 
     def __init__(self):
         super().__init__()
@@ -1497,14 +1498,15 @@ class DeepSeekV32Detector(BaseFormatDetector):
         for func_name, invoke_body in invoke_matches:
             if func_name not in tool_indices:
                 logger.warning(f"Model attempted to call undefined function: {func_name}")
-                continue
+                if self.validate_tool_names:
+                    continue
 
             param_matches = self.param_regex.findall(invoke_body)
             args_json = self._dsml_params_to_json(param_matches)
 
             calls.append(
                 ToolCallItem(
-                    tool_index=tool_indices[func_name],
+                    tool_index=tool_indices[func_name] if self.validate_tool_names else len(calls),
                     name=func_name,
                     parameters=args_json,
                 )
@@ -2012,6 +2014,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
 
     dsml_token = "｜DSML｜ "
     _RAW_DSML_TOKEN = "｜DSML｜"
+    validate_tool_names = ENABLE_TOOL_NAME_CHECK
 
     def __init__(self, *, starts_in_tool_calls: bool = False):
         super().__init__()
@@ -2239,7 +2242,9 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         *,
         allow_fallback_tags: bool = False,
     ) -> None:
-        if func_name in tool_indices:
+        if func_name not in tool_indices:
+            logger.warning(f"Model attempted to call undefined function: {func_name}")
+        if not self.validate_tool_names or func_name in tool_indices:
             params = self._extract_valid_params(
                 self._buffer, body_start, body_end, allow_fallback_tags=allow_fallback_tags
             )
@@ -2251,8 +2256,6 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                 )
             )
             self.current_tool_id += 1
-        else:
-            logger.warning(f"Model attempted to call undefined function: {func_name}")
         self.current_tool_name_sent = False
 
     def _dsml_params_to_json(self, params: List[tuple]) -> str:
@@ -2380,7 +2383,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                     self._advance_buffer(block_end + len(self.eot_token))
                     continue
 
-                if not self.current_tool_name_sent and func_name in tool_indices:
+                if not self.current_tool_name_sent and (not self.validate_tool_names or func_name in tool_indices):
                     calls.append(ToolCallItem(tool_index=self.current_tool_id, name=func_name, parameters=""))
                     self.current_tool_name_sent = True
                 if not self._track_dsml_offsets:

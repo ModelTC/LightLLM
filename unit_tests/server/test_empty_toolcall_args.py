@@ -160,6 +160,57 @@ def test_zero_arg_tool_call_stream_and_non_stream(chunk_size):
     assert json.loads(assembled[0]["arguments"]) == {}
 
 
+@pytest.mark.parametrize("stream", [True, False])
+def test_v41_unregistered_tool_reaches_chat_client(monkeypatch, stream):
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "\n\n<"),
+        (DSML_ID, DSML),
+        (2, " calls>\n<"),
+        (DSML_ID, DSML),
+        (3, ' invoke name="bash_output">\n<'),
+        (DSML_ID, DSML),
+        (4, ' parameter name="bash_id" string="true">99be529d</'),
+        (DSML_ID, DSML),
+        (5, " parameter>\n</"),
+        (DSML_ID, DSML),
+        (6, " invoke>\n</"),
+        (DSML_ID, DSML),
+        (7, " calls>"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    request = ChatCompletionRequest(
+        model="v41", messages=[{"role": "user", "content": "check"}], tools=TOOLS, tool_choice="auto", stream=stream
+    )
+    if stream:
+        finish, content, calls = _collect_chat_stream(request)
+    else:
+        response = asyncio.run(api_openai.chat_completions_impl(request, None))
+        choice = response.choices[0]
+        finish, content = choice.finish_reason, choice.message.content
+        calls = [call.function.model_dump() for call in choice.message.tool_calls or []]
+    assert finish == "tool_calls"
+    assert not content.strip()
+    assert len(calls) == 1
+    assert calls[0]["name"] == "bash_output"
+    assert json.loads(calls[0]["arguments"]) == {"bash_id": "99be529d"}
+
+
+def test_v41_unregistered_tool_preserves_parallel_call_order_and_flush():
+    first = f'<{DSML} invoke name="bash_kill"></{DSML} invoke>'
+    second = f'<{DSML} invoke name="ping"></{DSML} invoke>'
+    text = f"<{DSML} calls>\n{first}\n{second}\n</{DSML} calls>"
+    _, calls = FunctionCallParser(TOOLS, "deepseekv41").parse_non_stream(text)
+    assert [(call.tool_index, call.name) for call in calls] == [(0, "bash_kill"), (1, "ping")]
+
+    parser = FunctionCallParser(TOOLS, "deepseekv41")
+    _, heads = parser.parse_stream_chunk(f'<{DSML} calls>\n<{DSML} invoke name="bash_kill">')
+    assert [(call.tool_index, call.name) for call in heads] == [(0, "bash_kill")]
+    _, tails = parser.flush()
+    assert [(call.tool_index, call.name, call.parameters) for call in tails] == [(0, None, "{}")]
+
+
 def test_unclosed_invoke_before_calls_end_recovers_params(monkeypatch):
     # Model omits </｜DSML｜ invoke> and jumps directly to </｜DSML｜ calls>.
     pieces = [
