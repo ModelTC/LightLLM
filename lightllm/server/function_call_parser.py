@@ -1413,6 +1413,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
     """
 
     DSML_TOKEN = "｜DSML｜"
+    warn_on_unregistered = False
 
     def __init__(self, block_name: str = "function_calls"):
         super().__init__()
@@ -1464,6 +1465,13 @@ class DeepSeekV32Detector(BaseFormatDetector):
                     args[name] = value
         return json.dumps(args, ensure_ascii=False)
 
+    def _accept_invoke(self, name: str, tool_indices: Dict[str, int]) -> bool:
+        if name in tool_indices:
+            return True
+        if self.warn_on_unregistered or ENABLE_TOOL_NAME_CHECK:
+            logger.warning(f"Model attempted to call undefined function: {name}")
+        return not ENABLE_TOOL_NAME_CHECK
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """One-time parsing for DSML format tool calls."""
         first_block_start = text.find(self.bot_token)
@@ -1472,6 +1480,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
         normal_text = text[:first_block_start].removesuffix("\n\n")
         calls = []
+        tool_indices = self._get_tool_indices(tools)
         search_pos = first_block_start
 
         while True:
@@ -1490,13 +1499,8 @@ class DeepSeekV32Detector(BaseFormatDetector):
             for func_name, invoke_body in invoke_matches:
                 param_matches = self.param_regex.findall(invoke_body)
                 args_json = self._dsml_params_to_json(param_matches)
-                match_result = {
-                    "name": func_name,
-                    "parameters": json.loads(args_json),
-                }
-                for item in self.parse_base_json(match_result, tools):
-                    item.tool_index = len(calls)
-                    calls.append(item)
+                if self._accept_invoke(func_name, tool_indices):
+                    calls.append(ToolCallItem(tool_index=len(calls), name=func_name, parameters=args_json))
 
             search_pos = block_end + len(self.eot_token)
 
@@ -2014,6 +2018,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
     """V4.1 uses space-prefixed DSML tags inside a calls wrapper."""
 
     DSML_TOKEN = "｜DSML｜ "
+    warn_on_unregistered = True
 
     def __init__(self):
         super().__init__(block_name="calls")
@@ -2052,13 +2057,11 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                     self._in_function_calls = False
                     continue
                 self._in_invoke = True
-                if ENABLE_TOOL_NAME_CHECK and name not in self._get_tool_indices(tools):
-                    logger.warning(f"Model attempted to call undefined function: {name}")
+                if not self._accept_invoke(name, self._get_tool_indices(tools)):
                     continue
                 self.current_tool_id += 1
                 self.current_tool_name_sent = True
                 tool_name = name
-                arguments.append("{")
                 continue
 
             if self._parameter_name is None:
@@ -2069,7 +2072,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                 name, is_string = match.groups()
                 if name is None:
                     if self.current_tool_name_sent:
-                        arguments.append("}")
+                        arguments.append("}" if self._parameter_names else "{}")
                         events.append(
                             ToolCallItem(tool_index=self.current_tool_id, name=tool_name, parameters="".join(arguments))
                         )
@@ -2082,8 +2085,9 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                 self._parameter_name = name
                 self._parameter_is_string = is_string == "true"
                 if self.current_tool_name_sent:
-                    if self._parameter_names:
-                        arguments.append(", ")
+                    # Delay the opening brace until the first parameter so an empty
+                    # invoke can be finalized in one delta, including at normal EOS.
+                    arguments.append(", " if self._parameter_names else "{")
                     if self._parameter_is_string:
                         arguments.append(json.dumps(name, ensure_ascii=False) + ': "')
                 self._parameter_names.add(name)
@@ -2112,13 +2116,25 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
             self._buffer = self._buffer[end + len(self.param_end_token) :]
             self._parameter_name = None
 
-        if arguments:
+        if tool_name is not None or arguments:
             events.append(ToolCallItem(tool_index=self.current_tool_id, name=tool_name, parameters="".join(arguments)))
         return StreamingParseResult(
             normal_text="".join(event for event in events if isinstance(event, str)),
             calls=[event for event in events if isinstance(event, ToolCallItem)],
             events=events,
         )
+
+    def flush(self) -> List[ToolCallItem]:
+        """Close an emitted invoke at EOS only if no parameter or partial tag is pending."""
+        if not self.current_tool_name_sent or self._parameter_name is not None:
+            return []
+        if self._buffer.strip() not in ("", self.eot_token):
+            return []
+        tail = "}" if self._parameter_names else "{}"
+        self._buffer = ""
+        self._in_invoke = self._in_function_calls = self.current_tool_name_sent = False
+        self._parameter_names.clear()
+        return [ToolCallItem(tool_index=self.current_tool_id, parameters=tail)]
 
 
 class FunctionCallParser:
@@ -2206,6 +2222,12 @@ class FunctionCallParser:
         """
         result = self.parse_stream_result(chunk_text)
         return result.normal_text, result.calls
+
+    def flush(self) -> Tuple[str, list[ToolCallItem]]:
+        """Return any pending V4.1 tool deltas on normal stream completion."""
+        if isinstance(self.detector, DeepSeekV41Detector):
+            return "", self.detector.flush()
+        return "", []
 
     def parse_stream_result(self, chunk_text: str) -> StreamingParseResult:
         if not self.tools:

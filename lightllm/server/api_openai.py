@@ -666,6 +666,8 @@ async def chat_completions_impl(
         completion_tokens = 0
         cached_tokens = 0
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
+            # Check before the OpenAI compatibility mapping turns abort into stop.
+            is_normal_stop = finish_status.status == FinishStatus.FINISHED_STOP
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id, preserve_abort=preserve_abort)
             prompt_tokens = metadata["prompt_tokens"]
             cached_tokens = metadata.get("prompt_cache_len", 0)
@@ -723,6 +725,9 @@ async def chat_completions_impl(
                 events = _process_tools_stream(
                     index=choice_index, delta=delta, parser_dict=parser_dict, request=request, ordered=True
                 )
+                if is_normal_stop and tool_parser == "deepseekv41":
+                    _, tails = parser_dict[choice_index].flush()
+                    events.extend(tails)
                 for call_item in events:
                     if isinstance(call_item, str):
                         if call_item and (call_item.strip() or not has_emitted_tool_calls[sub_req_id]):
