@@ -74,7 +74,11 @@ class FP8E8M0SlidingWindowConfig:
     def get_attention_view(self, packed_kv: torch.Tensor) -> torch.Tensor:
         """将运行态或 workspace 解释为 [page, token, head, byte]，不复制或重排数据。"""
         pages = packed_kv.view(-1, self.get_packed_kv_bytes(self.page_token_size))
-        return pages[:, : self.page_token_size * self.kv_bytes].view(-1, self.page_token_size, 1, self.kv_bytes)
+        # Preserve packed page stride even when pages.shape[0] == 1 (SM100 FlashMLA TMA requires stride(0) % 576 == 0).
+        return pages.as_strided(
+            (pages.shape[0], self.page_token_size, 1, self.kv_bytes),
+            (pages.stride(0), self.kv_bytes, self.kv_bytes, 1),
+        )
 
     def __post_init__(self) -> None:
         assert self.window_size > 0 and self.page_token_size > 0

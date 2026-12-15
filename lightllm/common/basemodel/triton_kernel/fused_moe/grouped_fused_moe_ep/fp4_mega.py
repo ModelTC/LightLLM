@@ -1,5 +1,7 @@
 import os
 import torch
+import triton
+import triton.language as tl
 from typing import Any, Dict, Optional
 
 from lightllm.distributed import dist_group_manager
@@ -8,6 +10,93 @@ from lightllm.utils.device_utils import is_sm100_gpu
 from .deepgemm import HAS_DEEPGEMM, deep_gemm
 
 _MEGA_MOE_STATES: Dict[tuple, Dict[str, Any]] = {}
+
+
+@triton.jit
+def _quant_to_fp8_packed_ue8m0_kernel(
+    x_ptr,
+    out_x_ptr,
+    out_sf_ptr,
+    stride_x_m,
+    stride_x_k,
+    stride_ox_m,
+    stride_ox_k,
+    stride_sf_m,
+    stride_sf_k,
+    M,
+    K,
+    GRAN_K: tl.constexpr,
+    GROUPS_PER_PROG: tl.constexpr,
+):
+    # Each program processes one token row and GROUPS_PER_PROG*4 groups of GRAN_K elements
+    # (each 4 consecutive UE8M0 exponents pack into one int32).
+    pid_m = tl.program_id(0)
+    pid_b = tl.program_id(1)
+    if pid_m >= M:
+        return
+
+    base_pack = pid_b * GROUPS_PER_PROG
+    offs_pack = base_pack + tl.arange(0, GROUPS_PER_PROG)  # [P]
+    offs_sub = tl.arange(0, 4)  # [4]
+    offs_g = offs_pack[:, None] * 4 + offs_sub[None, :]  # [P, 4]
+    offs_elem = tl.arange(0, GRAN_K)  # [GRAN_K]
+    offs_k = offs_g[:, :, None] * GRAN_K + offs_elem[None, None, :]  # [P, 4, GRAN_K]
+
+    k_mask = offs_k < K
+    x_ptrs = x_ptr + pid_m * stride_x_m + offs_k * stride_x_k
+    x = tl.load(x_ptrs, mask=k_mask, other=0.0).to(tl.float32)
+
+    amax = tl.maximum(tl.max(tl.abs(x), axis=2), 1e-4)  # [P, 4]
+    sf = amax * (1.0 / 448.0)
+    bits = sf.to(tl.int32, bitcast=True)
+    exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    exp = tl.minimum(tl.maximum(exp, 1), 254)
+    sf_ue8m0 = (exp << 23).to(tl.float32, bitcast=True)
+    inv_sf = 1.0 / sf_ue8m0
+
+    x_q = (x * inv_sf[:, :, None]).to(tl.float8e4nv)
+    ox_ptrs = out_x_ptr + pid_m * stride_ox_m + offs_k * stride_ox_k
+    tl.store(ox_ptrs, x_q, mask=k_mask)
+
+    packed = tl.sum(exp << (offs_sub[None, :] * 8), axis=1)  # [P] int32
+    sf_mask = offs_pack < (K // (4 * GRAN_K))
+    sf_ptrs = out_sf_ptr + pid_m * stride_sf_m + offs_pack * stride_sf_k
+    tl.store(sf_ptrs, packed, mask=sf_mask)
+
+
+def quant_to_fp8_packed_ue8m0_into(
+    x: torch.Tensor,
+    out_x: torch.Tensor,
+    out_sf: torch.Tensor,
+    gran_k: int = 32,
+) -> None:
+    """CUDA-graph-safe fused quantization writing directly into Mega MoE SymmBuffer."""
+    m, k = x.shape
+    if m == 0:
+        return
+    pack_stride = 4 * gran_k
+    assert k % pack_stride == 0, f"hidden dim {k} must be divisible by {pack_stride}"
+    num_packs = k // pack_stride
+    # 4 packs = 512 elements per program for gran_k=32 (10 blocks/row for K=5120)
+    groups_per_prog = 4 if num_packs % 4 == 0 else (2 if num_packs % 2 == 0 else 1)
+    grid = (m, triton.cdiv(num_packs, groups_per_prog))
+    _quant_to_fp8_packed_ue8m0_kernel[grid](
+        x,
+        out_x,
+        out_sf,
+        x.stride(0),
+        x.stride(1),
+        out_x.stride(0),
+        out_x.stride(1),
+        out_sf.stride(0),
+        out_sf.stride(1),
+        m,
+        k,
+        GRAN_K=gran_k,
+        GROUPS_PER_PROG=groups_per_prog,
+        num_warps=4,
+    )
+
 
 
 def align_mega_moe_intermediate(intermediate_size: int) -> int:
@@ -109,8 +198,6 @@ def mega_moe_impl(
     if not (HAS_DEEPGEMM and hasattr(deep_gemm, "fp8_fp4_mega_moe")):
         raise RuntimeError("deep_gemm does not provide fp8-fp4 Mega MoE kernel")
 
-    from deep_gemm.utils import per_token_cast_to_fp8
-
     state = getattr(w13, "_mega_moe_state", None)
     if state is None:
         state = prepare_mega_moe_weights(w13, w2)
@@ -140,14 +227,12 @@ def mega_moe_impl(
     output = torch.empty_like(hidden_states)
 
     if num_tokens <= max_chunk:
-        qinput_tensor = per_token_cast_to_fp8(
+        quant_to_fp8_packed_ue8m0_into(
             hidden_states,
-            use_ue8m0=True,
+            buffer.x[:num_tokens],
+            buffer.x_sf[:num_tokens],
             gran_k=quant_method.block_size,
-            use_packed_ue8m0=True,
         )
-        buffer.x[:num_tokens].copy_(qinput_tensor[0])
-        buffer.x_sf[:num_tokens].copy_(qinput_tensor[1])
         buffer.topk_idx[:num_tokens].copy_(topk_ids)
         buffer.topk_weights[:num_tokens].copy_(topk_weights)
         deep_gemm.fp8_fp4_mega_moe(
@@ -163,14 +248,12 @@ def mega_moe_impl(
     for start in range(0, num_tokens, max_chunk):
         end = min(start + max_chunk, num_tokens)
         n = end - start
-        qinput_tensor = per_token_cast_to_fp8(
+        quant_to_fp8_packed_ue8m0_into(
             hidden_states[start:end],
-            use_ue8m0=True,
+            buffer.x[:n],
+            buffer.x_sf[:n],
             gran_k=quant_method.block_size,
-            use_packed_ue8m0=True,
         )
-        buffer.x[:n].copy_(qinput_tensor[0])
-        buffer.x_sf[:n].copy_(qinput_tensor[1])
         buffer.topk_idx[:n].copy_(topk_ids[start:end])
         buffer.topk_weights[:n].copy_(topk_weights[start:end])
         deep_gemm.fp8_fp4_mega_moe(

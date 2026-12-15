@@ -72,7 +72,12 @@ class CompressedAttentionConfig:
     def get_attention_view(self, packed_kv: torch.Tensor) -> torch.Tensor:
         """返回算子使用的 [block, entry, head, byte] 视图，保留数据/scale 分区和块 stride。"""
         entries = self.block_token_size // self.compress_ratio
-        return packed_kv[:, : entries * self.kv_entry_bytes].view(-1, entries, 1, self.kv_entry_bytes)
+        # Preserve physical block stride even when packed_kv.shape[0] == 1 (SM100 FlashMLA TMA alignment).
+        assert packed_kv.stride(1) == 1
+        return packed_kv.as_strided(
+            (packed_kv.shape[0], entries, 1, self.kv_entry_bytes),
+            (packed_kv.stride(0), self.kv_entry_bytes, self.kv_entry_bytes, 1),
+        )
 
     def __post_init__(self) -> None:
         assert (
