@@ -143,6 +143,9 @@ def test_deferred_prefill_retains_and_delivers_final_state(monkeypatch, mode, ou
     length = 9
     shm = SimpleNamespace(
         input_len=length,
+        prompt_cache_len=2,
+        cpu_prompt_cache_len=1,
+        disk_prompt_cache_len=1,
         sample_params=SimpleNamespace(
             pd_decode_allocation_policy=PDDecodeAllocationPolicy[mode],
             pd_ready_timeout_seconds=600,
@@ -157,6 +160,7 @@ def test_deferred_prefill_retains_and_delivers_final_state(monkeypatch, mode, ou
         shm_index=0,
         req_idx=0,
         shm_req=shm,
+        multimodal_params={"images": [{"token_num": 2}], "audios": [{"token_num": 1}]},
         cur_kv_len=0,
         cur_output_len=0,
         infer_aborted=False,
@@ -200,6 +204,7 @@ def test_deferred_prefill_retains_and_delivers_final_state(monkeypatch, mode, ou
     req.finish_status.set_status(FinishStatus.FINISHED_LENGTH)
     backend._prefill_chuncked_handle_func(req, 17, -0.125, 1)
     assert len(events) == 1 and isinstance(events[0], PDAllocationReady)
+    assert events[0].first_token_usage == ((4, length, 2, 1) if mode == "LAST_CHUNK" else None)
     assert (events[0].group_request_id, events[0].pd_master_node_id) == (32, 88)
     assert backend._filter_not_ready_reqs([32]) == []
     assert req.pd_task_num == shm.candetoken_out_len == 0

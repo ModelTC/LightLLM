@@ -454,6 +454,7 @@ def test_deferred_prefill_submits_decode_once_after_ready(policy):
         manager.metric_client = MagicMock()
         manager.next_request_queue_metric_time = 0.0
         manager.next_pd_handshake_metric_time = 0.0
+        manager.audit_first_token = manager.release_on_decode = False
         prompt_sent = asyncio.Event()
         req_id = 128
 
@@ -534,6 +535,7 @@ def test_deferred_prefill_submits_decode_once_after_ready(policy):
 def test_deferred_first_output_waits_for_delivery_and_uses_decode_stop_status(d_first, finish):
     async def run():
         manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+        manager.audit_first_token = manager.release_on_decode = False
         status = ReqStatus(128, None, None)
         p = (
             128,
@@ -565,10 +567,58 @@ def test_deferred_first_output_waits_for_delivery_and_uses_decode_stop_status(d_
     asyncio.run(asyncio.wait_for(run(), 2))
 
 
+@pytest.mark.parametrize("finish", [FinishStatus.NO_FINISH, FinishStatus.FINISHED_LENGTH, FinishStatus.FINISHED_STOP])
+@pytest.mark.parametrize("cached", [0, 7])
+def test_last_chunk_uses_decode_status_and_allocated_usage_without_waiting_for_prefill(finish, cached):
+    async def run():
+        manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+        manager.release_on_decode = True
+        manager.audit_first_token = False
+        status = ReqStatus(128, None, None)
+        manager.req_id_to_out_inf = {128: status}
+        ready = PDAllocationReady(128, 1, float("inf"), first_token_usage=(cached, 10, 3, 2))
+        await manager.update_req_status(pickle.loads(pickle.dumps(ready)))
+        assert status.allocation_ready_event.is_set()
+        token = (128, "first", {"node_mode": "decode", "count_output_tokens": 1}, FinishStatus(finish))
+        status.append_token(token)
+        request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+        result = await manager._wait_for_prefill_token_if_needed(status, request, 128, True, 9, deferred=True)
+        assert result == cached
+        assert status.pop_all_tokens() == [token]
+        assert token[3].status == finish
+        assert token[2]["input_usage"] == {"input_text_tokens": 5, "input_image_tokens": 3, "input_audio_tokens": 2}
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+@pytest.mark.parametrize("enabled, accounting", [(False, (4, 10, 0, 0)), (True, None)])
+def test_decode_handoff_requires_both_enablement_and_usage(enabled, accounting):
+    async def run():
+        manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+        manager.release_on_decode = enabled
+        manager.audit_first_token = True
+        status = ReqStatus(128, None, None)
+        status.first_token_usage = accounting
+        token = (128, "first", {"node_mode": "decode", "count_output_tokens": 1}, FinishStatus(FinishStatus.NO_FINISH))
+        status.append_token(token)
+        request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+        task = asyncio.create_task(manager._wait_for_prefill_token_if_needed(status, request, 128, True, 9, True))
+        while status.out_token_info_list and not task.done():
+            await asyncio.sleep(0)
+        assert not task.done()
+        status.append_token((128, "first", {"node_mode": "prefill", "prompt_cache_len": 4}, FinishStatus(0)))
+        assert await task == 4
+        assert status.pop_all_tokens() == [token]
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
 def test_deferred_source_failure_preempts_buffered_decode_success():
     async def run():
         manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+        manager.audit_first_token = manager.release_on_decode = True
         status = ReqStatus(128, None, None)
+        status.first_token_usage = (0, 128, 0, 0)
         status.append_token(
             (
                 128,

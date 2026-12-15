@@ -83,11 +83,24 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
 
     def _notify_pd_allocation_ready(self, req_obj: InferReq):
         if self.is_master_in_dp and not req_obj.pd_allocation_ready_sent:
+            shm = req_obj.shm_req
+            usage = None
+            if shm.sample_params.pd_decode_allocation_policy == PDDecodeAllocationPolicy.LAST_CHUNK:
+                # Cache hits are fixed before the last chunk. Match the HTTP usage
+                # breakdown without changing the prompt-ids wire format.
+                mm = req_obj.multimodal_params or {}
+                usage = (
+                    shm.prompt_cache_len + shm.cpu_prompt_cache_len + shm.disk_prompt_cache_len,
+                    shm.input_len,
+                    sum(img.get("token_num") or 0 for img in mm.get("images", ())),
+                    sum(audio.get("token_num") or 0 for audio in mm.get("audios", ())),
+                )
             self.info_queue.put(
                 PDAllocationReady(
                     req_obj.req_id,
                     req_obj.sampling_param.pd_master_node_id,
-                    time.monotonic() + req_obj.shm_req.sample_params.pd_ready_timeout_seconds,
+                    time.monotonic() + shm.sample_params.pd_ready_timeout_seconds,
+                    first_token_usage=usage,
                 )
             )
             req_obj.pd_allocation_ready_sent = True

@@ -318,6 +318,9 @@ class PDAllocationReady:
     group_request_id: int
     pd_master_node_id: int
     expires_at: float  # P-local monotonic deadline; never compared on the master.
+    # Optional LAST_CHUNK accounting. Older masters ignore this pickle field.
+    # Cached tokens, total prompt tokens, image tokens, audio tokens.
+    first_token_usage: Optional[Tuple[int, int, int, int]] = None
 
 
 @dataclass

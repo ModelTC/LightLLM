@@ -59,6 +59,8 @@ class HttpServerManagerForPDMaster:
         args: StartArgs,
     ):
         self.args = args
+        self.release_on_decode = os.environ.get("LIGHTLLM_PD_RELEASE_ON_DECODE", "0") == "1"
+        self.audit_first_token = os.environ.get("LIGHTLLM_PD_AUDIT_FIRST_TOKEN", "0") == "1"
         self.max_req_total_len = args.max_req_total_len
         assert self.max_req_total_len is not None
         self.metric_client = MetricClient(get_shm_port_args().metric_port)
@@ -131,6 +133,7 @@ class HttpServerManagerForPDMaster:
         if req_status is None:
             return  # A late message for an aborted or finished attempt.
         if isinstance(status, PDAllocationReady):
+            req_status.first_token_usage = getattr(status, "first_token_usage", None)
             req_status.allocation_ready_event.set()
         elif not req_status.up_status_event.is_set():
             req_status.up_status_event.upkv_status = status
@@ -691,6 +694,21 @@ class HttpServerManagerForPDMaster:
         req_status.awaiting_deferred_bind = False
         req_status.raise_if_error()
 
+        if policy == PDDecodeAllocationPolicy.LAST_CHUNK:
+            accounting = req_status.first_token_usage
+            if accounting is not None and not (
+                isinstance(accounting, tuple)
+                and len(accounting) == 4
+                and all(isinstance(n, int) for n in accounting)
+                and accounting[1] == len(prompt_ids)
+                and 0 <= accounting[0] <= accounting[1]
+                and min(accounting[2:]) >= 0
+                and accounting[2] + accounting[3] <= accounting[1]
+            ):
+                req_status.first_token_usage = None
+        else:
+            req_status.first_token_usage = None
+
         first_token_gen = False
         first_release_time = None
         needs_prefill_first_token = deferred or decode_node_info.ready_kv_len != len(prompt_ids) - 1
@@ -782,6 +800,7 @@ class HttpServerManagerForPDMaster:
 
         new_tokens = []
         prefill_metadata = decode_metadata = None
+        p_seen = d_seen = None
         while True:
             await req_status.wait_to_ready()
             req_status.raise_if_error()
@@ -804,11 +823,47 @@ class HttpServerManagerForPDMaster:
                         return ready_kv_len
                     if metadata.get("node_mode") == "prefill":
                         prefill_metadata = metadata
+                        if self.audit_first_token and p_seen is None:
+                            p_seen = time.monotonic()
                     else:
                         new_tokens.append(token)
                         if metadata.get("count_output_tokens") == 1:
                             decode_metadata = metadata
-                if prefill_metadata is not None and decode_metadata is not None:
+                            if self.audit_first_token and d_seen is None:
+                                d_seen = time.monotonic()
+                if decode_metadata is None:
+                    continue
+
+                # Decode echoes the real first sample after receiving KV and attention state.
+                # Process the entire batch (including transfer errors) before releasing it.
+                accounting = req_status.first_token_usage
+                if (
+                    prefill_metadata is None
+                    and self.release_on_decode
+                    and accounting is not None
+                    and decode_metadata.get("node_mode") == "decode"
+                ):
+                    cache, total, image, audio = accounting
+                    decode_metadata["input_usage"] = {
+                        "input_text_tokens": total - image - audio,
+                        "input_audio_tokens": audio,
+                        "input_image_tokens": image,
+                    }
+                    if self.audit_first_token:
+                        logger.info(f"pd_gate req={group_request_id} release=decode")
+                    req_status.put_tokens_to_front(new_tokens)
+                    return cache
+                if prefill_metadata is not None:
+                    if self.audit_first_token:
+                        wait_ms = max(0.0, (p_seen - d_seen) * 1000)
+                        usage = prefill_metadata.get("input_usage") or {}
+                        valid = accounting is not None and (
+                            accounting[0] == prefill_metadata.get("prompt_cache_len", 0)
+                            and accounting[2] == usage.get("input_image_tokens")
+                            and accounting[3] == usage.get("input_audio_tokens")
+                            and accounting[1] - sum(accounting[2:]) == usage.get("input_text_tokens")
+                        )
+                        logger.info(f"pd_gate req={group_request_id} release=both wait_ms={wait_ms:.3f} valid={valid}")
                     if "input_usage" in prefill_metadata:
                         decode_metadata["input_usage"] = prefill_metadata["input_usage"]
                     req_status.put_tokens_to_front(new_tokens)
@@ -1053,6 +1108,7 @@ class ReqStatus:
         self.event = asyncio.Event()
         self.up_status_event = asyncio.Event()
         self.allocation_ready_event = asyncio.Event()
+        self.first_token_usage = None
         self.prefill_prompt_ids_event = asyncio.Event()
         self.out_token_info_list: List[Tuple[int, str, dict, FinishStatus]] = []
         self.oldest_token_time = None
