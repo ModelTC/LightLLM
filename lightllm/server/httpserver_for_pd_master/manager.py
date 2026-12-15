@@ -165,8 +165,11 @@ class HttpServerManagerForPDMaster:
         return len(prompt_ids) + image_tokens + audio_tokens + audio_count
 
     async def select_p_d_node(
-        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams,
+        prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
+        if prefetched_cache is not None:
+            return await self.pd_manager.select_p_d_node(prompt, sampling_params, multimodal_params, prefetched_cache)
         return await self.pd_manager.select_p_d_node(prompt, sampling_params, multimodal_params)
 
     async def _wait_for_pd_master_request_slot(self) -> None:
@@ -347,13 +350,16 @@ class HttpServerManagerForPDMaster:
 
         try:
             remaining_max_new_tokens = origin_sampling_params.max_new_tokens
-            # cache-aware 会在读取共享统计和写入预占之间发生多次 await。同一 worker
-            # 内若不串行化，突发请求可能全部依据同一份旧快照选中同一 P 节点。
-            # 该锁只约束本 worker 的首次选点和预占，不覆盖后续网络转发与推理。
-            async with self.pd_manager.selector.selection_lock:
-                p_node, d_node, selection_extra_info = await self.select_p_d_node(
-                    prompt, origin_sampling_params, multimodal_params
-                )
+            # Only the prompt match is speculative. Read current loads, check
+            # connection identity and reserve the selected node under one lock.
+            selector = self.pd_manager.selector
+            prepare = getattr(selector, "prefetch_prompt_cache", None)
+            match = await prepare(prompt) if prepare is not None else None
+            args = (prompt, origin_sampling_params, multimodal_params)
+            if match is not None:
+                args += (match,)
+            async with selector.selection_lock:
+                p_node, d_node, selection_extra_info = await self.select_p_d_node(*args)
                 if not p_node or not d_node:
                     logger.error(f"{origin_request_id}: No p_node or d_node found")
                     raise Exception(f"{origin_request_id}: No p_node or d_node found")
@@ -1336,7 +1342,8 @@ class PDManager:
         return
 
     async def select_p_d_node(
-        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams,
+        prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         if not self.prefill_nodes or not self.decode_nodes:
             raise ServerBusyError(
@@ -1344,4 +1351,6 @@ class PDManager:
                 f"registered_prefill={len(self.prefill_nodes)}, registered_decode={len(self.decode_nodes)}",
                 status_code=503,
             )
+        if prefetched_cache is not None:
+            return await self.selector.select_p_d_node(prompt, sampling_params, multimodal_params, prefetched_cache)
         return await self.selector.select_p_d_node(prompt, sampling_params, multimodal_params)

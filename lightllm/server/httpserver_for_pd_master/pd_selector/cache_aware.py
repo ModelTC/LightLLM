@@ -111,7 +111,7 @@ class CacheAwarePolicy:
         self.balance_rel_threshold_controller = BalanceRelThresholdController()
 
     async def select_worker(
-        self, workers: List[PD_Client_Obj], request_text: str, loads=None
+        self, workers: List[PD_Client_Obj], request_text: str, loads=None, prefetched_cache=None
     ) -> tuple[Optional[PD_Client_Obj], PDSelectionExtraInfo]:
         """
         为一次请求选择 prefill worker。
@@ -142,7 +142,7 @@ class CacheAwarePolicy:
             loads = {
                 worker.connection_key: (worker.dispatched_req_num, worker.dispatched_prompt_chars) for worker in workers
             }
-        cache_worker, cache_match = await self._get_cache_worker(workers, request_text)
+        cache_worker, cache_match = await self._get_cache_worker(workers, request_text, prefetched_cache)
 
         # ---- 1. 空闲优先：避免有可用 GPU 闲置 ----
         if cache_worker is not None and loads[cache_worker.connection_key][0] == 0:
@@ -174,15 +174,17 @@ class CacheAwarePolicy:
         self.balance_rel_threshold_controller.append(cache_hit_rate)
         self.balance_rel_threshold_controller.update_config(self.config)
 
-    async def _get_cache_worker(
-        self, workers: List[PD_Client_Obj], request_text: str
-    ) -> tuple[Optional[PD_Client_Obj], PromptCacheMatchResult]:
-        """在指定候选节点中返回达到匹配阈值的 cache 节点。"""
-        result = await self.prompt_cache_tree.prefix_match_sampled(
+    async def lookup_prefix(self, request_text: str) -> PromptCacheMatchResult:
+        return await self.prompt_cache_tree.prefix_match_sampled(
             request_text[:: self.config.sample_stride],
             len(request_text),
             self.config.sample_stride,
         )
+
+    async def _get_cache_worker(
+        self, workers: List[PD_Client_Obj], request_text: str, prefetched_cache=None
+    ) -> tuple[Optional[PD_Client_Obj], PromptCacheMatchResult]:
+        result = prefetched_cache if prefetched_cache is not None else await self.lookup_prefix(request_text)
         match_rate = 0.0 if result.input_char_count == 0 else result.matched_char_count / result.input_char_count
 
         logger.debug(

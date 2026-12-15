@@ -131,14 +131,25 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
 
             self.shared_cache = SharedCacheState(self, pd_manager.args)
 
+    async def prefetch_prompt_cache(self, prompt):
+        if self.shared_cache is not None or not isinstance(prompt, str) or len(prompt) <= 1:
+            return None
+        if not self.prefill_nodes or not self.decode_nodes:
+            return None
+        return await self.policy.lookup_prefix(prompt)
+
     async def select_p_d_node(
-        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams,
+        prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         self._check_available_nodes()
         assert isinstance(prompt, str), "prompt must be a string for cache-aware selection"
         if self.shared_cache is None:
             await self.pd_node_stats.update_dispatched_info(p_nodes=self.prefill_nodes)
-            p_node, selection_extra_info = await self.policy.select_worker(self.prefill_nodes, request_text=prompt)
+            options = {} if prefetched_cache is None else {"prefetched_cache": prefetched_cache}
+            p_node, selection_extra_info = await self.policy.select_worker(
+                self.prefill_nodes, request_text=prompt, **options
+            )
         elif not self.shared_cache.enabled():
             return self.prefill_nodes[0], self._importance_sampling(self.decode_nodes), PDSelectionExtraInfo()
         else:

@@ -571,10 +571,14 @@ def test_cache_aware_selection_and_initial_reservation_are_serialized_per_worker
         cached = _node(100, "p1:8000")
         other = _node(101, "p2:8000")
         _set_nodes(manager, [cached, other], manager.pd_manager.decode_nodes)
-        manager.pd_manager.selector.policy.prompt_cache_tree.prefix_match_sampled = AsyncMock(
-            return_value=_match(cached)
-        )
+        selector = manager.pd_manager.selector
 
+        async def before_selection(*args):
+            assert not selector.selection_lock.locked()
+            await asyncio.sleep(0)
+            return _match(cached)
+
+        selector.policy.prompt_cache_tree.prefix_match_sampled = AsyncMock(side_effect=before_selection)
         active_selections = 0
         max_active_selections = 0
         original_select = manager.select_p_d_node
@@ -627,6 +631,7 @@ def test_cache_aware_selection_and_initial_reservation_are_serialized_per_worker
         tasks = [asyncio.create_task(consume(1000 + index * 8)) for index in range(request_count)]
         try:
             await asyncio.wait_for(all_reserved.wait(), timeout=5)
+            assert selector.policy.prompt_cache_tree.prefix_match_sampled.await_count == request_count
             assert max_active_selections == 1
             assert cached in selected_nodes
             assert other in selected_nodes
