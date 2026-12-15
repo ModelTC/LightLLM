@@ -213,6 +213,20 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
             layer.cos_compress_table = self._cos_cached_compress
             layer.sin_compress_table = self._sin_cached_compress
         self.layers_infer[0].context_wkv_weight = self.context_wkv_weight
+        if getattr(self.args, "enable_ep_moe", False) and self.trans_layers_weight:
+            from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_mega import (
+                use_sm100_mega_moe,
+            )
+            from lightllm.distributed.communication_op import dist_group_manager
+
+            experts = getattr(self.trans_layers_weight[0], "experts", None)
+            if use_sm100_mega_moe(getattr(experts, "quant_method", None)):
+                dist_group_manager.get_or_create_mega_moe_buffer(
+                    num_experts=int(self.config["n_routed_experts"]),
+                    num_topk=int(self.config["num_experts_per_tok"]),
+                    hidden=int(self.config["hidden_size"]),
+                    moe_intermediate_size=int(self.config["moe_intermediate_size"]),
+                )
 
     def _prefill(self, model_input: ModelInput) -> ModelOutput:
         if model_input.mtp_draft_input_hiddens is None:

@@ -282,7 +282,7 @@ class DeepGEMMFP8FP4B32QuantizationMethod(DeepGEMMBaseQuantizationMethod):
         self.block_size = 32
         self.weight_suffix = "weight"
         self.weight_zero_point_suffix = None
-        self.weight_scale_suffix = None
+        self.weight_scale_suffix = "scale"
         self.has_weight_scale = True
         self.has_weight_zero_point = False
 
@@ -312,7 +312,51 @@ class DeepGEMMFP8FP4B32QuantizationMethod(DeepGEMMBaseQuantizationMethod):
             )
         output.weight.copy_(packed_weight)
         output.weight_scale.copy_(weight_scale)
+        output.load_ok[0] = True
+        output.load_ok[1] = True
         return
+
+    def load_weight_scale(self, weight_scale: torch.Tensor, weight_pack: WeightPack) -> None:
+        if weight_scale is None:
+            return
+        device = weight_pack.weight.device
+        scale = weight_scale.cuda(device)
+        if scale.dtype in (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8)):
+            u8 = scale.view(torch.uint8)
+            rem = u8.shape[-1] % 4
+            if rem:
+                pad_shape = u8.shape[:-1] + (4 - rem,)
+                pad = torch.full(pad_shape, 127, dtype=torch.uint8, device=device)
+                u8 = torch.cat([u8, pad], dim=-1)
+            packed = u8.contiguous().view(torch.int32)
+            weight_pack.weight_scale.copy_(packed)
+        elif scale.dtype == torch.int32:
+            weight_pack.weight_scale.copy_(scale)
+        else:
+            n = weight_pack.weight.shape[-2]
+            k = weight_pack.weight.shape[-1] * 2
+            num_groups = scale.shape[0] if scale.ndim == 3 else None
+            packed = deep_gemm.transform_sf_into_required_layout(
+                scale.float(), n, k, (1, self.block_size), num_groups
+            )
+            weight_pack.weight_scale.copy_(packed)
+        weight_pack.load_ok[1] = True
+
+    def finalize_moe_weight(self, moe_weight) -> None:
+        if not is_sm100_gpu():
+            return
+        try:
+            from lightllm.utils.envs_utils import get_env_start_args
+
+            if not getattr(get_env_start_args(), "enable_ep_moe", False):
+                return
+        except Exception:
+            return
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_mega import (
+            prepare_mega_moe_weights,
+        )
+
+        prepare_mega_moe_weights(moe_weight.w13, moe_weight.w2)
 
     def apply(
         self,
@@ -332,9 +376,12 @@ class DeepGEMMFP8FP4B32QuantizationMethod(DeepGEMMBaseQuantizationMethod):
         assert in_dim % 2 == 0, "FP4 packed weight requires even input dimension"
         assert in_dim % self.block_size == 0, "FP4 scale dimension must be divisible by block_size"
         expert_prefix = (num_experts,) if num_experts > 1 else ()
-        weight = torch.empty(expert_prefix + (out_dim, in_dim // 2), dtype=torch.int8).cuda(device_id)
-        weight_scale = torch.empty(expert_prefix + (out_dim, in_dim // self.block_size), dtype=torch.int32).cuda(
-            device_id
+        packed_sf_k = (in_dim // self.block_size + 3) // 4
+        weight = torch.empty(expert_prefix + (out_dim, in_dim // 2), dtype=torch.int8, device=device_id)
+        # Allocate in MN-major layout matching deep_gemm.transform_sf_into_required_layout
+        weight_scale = (
+            torch.empty(expert_prefix + (packed_sf_k, out_dim), dtype=torch.int32, device=device_id)
+            .transpose(-2, -1)
         )
         mm_param = WeightPack(weight=weight, weight_scale=weight_scale)
         mm_param_list = self._split_weight_pack(

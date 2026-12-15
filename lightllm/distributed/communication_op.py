@@ -241,6 +241,8 @@ class DistributeGroupManager:
         self.ep_balance_monitor_group = None
         self.ep_buffer = None
         self.ep_mega_moe_buffer = None
+        self.ep_mega_moe_buffers = {}
+        self.deepep_group = None
         self.ep_num_sms = None
         self.ep_combine_num_sms = None
         self.ep_non_overlap_num_sms = None
@@ -336,6 +338,50 @@ class DistributeGroupManager:
                 quant_method_names.add(method_name)
         return quant_method_names
 
+    def get_or_create_mega_moe_buffer(
+        self,
+        num_experts: int,
+        num_topk: int,
+        hidden: int,
+        moe_intermediate_size: int,
+        num_max_tokens: Optional[int] = None,
+    ):
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_mega import (
+            align_mega_moe_intermediate,
+        )
+
+        padded_inter = align_mega_moe_intermediate(moe_intermediate_size)
+        key = (int(num_experts), int(num_topk), int(hidden), int(padded_inter))
+        buf = self.ep_mega_moe_buffers.get(key)
+        if buf is not None:
+            return buf
+        if self.deepep_group is None:
+            return None
+
+        import deep_gemm
+
+        if num_max_tokens is None:
+            cap = int(os.getenv("LIGHTLLM_MEGA_MOE_MAX_TOKENS", "0"))
+            num_max_tokens = min(int(self.ll_num_tokens), cap) if cap > 0 else int(self.ll_num_tokens)
+
+        buf = deep_gemm.get_symm_buffer_for_mega_moe(
+            self.deepep_group,
+            int(num_experts),
+            int(num_max_tokens),
+            int(num_topk),
+            int(hidden),
+            int(padded_inter),
+        )
+        self.ep_mega_moe_buffers[key] = buf
+        logger.info(
+            "Initialized Mega MoE SymmBuffer: key=%s, num_max_tokens=%s (aligned=%s, %.1f MB)",
+            key,
+            num_max_tokens,
+            buf.num_max_tokens_per_rank,
+            buf.buffer.numel() / 1e6,
+        )
+        return buf
+
     def new_deepep_group(
         self,
         n_routed_experts,
@@ -417,7 +463,9 @@ class DistributeGroupManager:
             )
         except TypeError:
             self.ep_buffer = deep_ep.ElasticBuffer(deepep_group, **elastic_kwargs)
+        self.deepep_group = deepep_group
         self.ep_mega_moe_buffer = None
+        self.ep_mega_moe_buffers = {}
 
         if not expert_quant_method_names:
             raise ValueError("No valid MoE quant method was found while initializing DeepEP buffers")
@@ -430,15 +478,11 @@ class DistributeGroupManager:
             if moe_intermediate_size is None:
                 raise ValueError("SM100 Mega MoE requires moe_intermediate_size or intermediate_size in model config")
 
-            import deep_gemm
-
-            self.ep_mega_moe_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
-                deepep_group,
-                self.ll_num_experts,
-                self.ll_num_tokens,
-                num_experts_per_tok,
-                self.ll_hidden,
-                moe_intermediate_size,
+            self.ep_mega_moe_buffer = self.get_or_create_mega_moe_buffer(
+                num_experts=self.ll_num_experts,
+                num_topk=num_experts_per_tok,
+                hidden=self.ll_hidden,
+                moe_intermediate_size=moe_intermediate_size,
             )
         logger.info(
             "Initialize DeepEP MoE buffers: elastic=True, mega_moe=%s, "

@@ -470,11 +470,20 @@ def fused_experts(
     )
     check_ep_expert_dtype(quant_method)
     if use_sm100_mega_moe(quant_method):
-        if limit is not None:
-            raise NotImplementedError("FP4 Mega MoE does not support clamped SwiGLU")
+        if limit is not None and clamp_up_add_one:
+            raise NotImplementedError("FP4 Mega MoE does not support clamp_up_add_one=True")
         # Mega MoE has no split combine, so the shared expert cannot overlap it.
         shared = effective_shared_expert_func() if effective_shared_expert_func is not None else None
-        routed = mega_moe_impl(hidden_states, w13, w2, topk_weights, topk_idx, quant_method)
+        routed = mega_moe_impl(
+            hidden_states,
+            w13,
+            w2,
+            topk_weights,
+            topk_idx,
+            quant_method,
+            num_experts=num_experts,
+            activation_clamp=limit,
+        )
         return routed if shared is None else routed + shared
 
     method_name = getattr(quant_method, "method_name", None)
