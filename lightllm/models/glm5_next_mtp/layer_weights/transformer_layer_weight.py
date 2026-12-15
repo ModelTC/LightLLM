@@ -73,40 +73,41 @@ class Glm5NextMTPMergedKdaProjection(MMWeightTpl):
 
 
 class Glm5NextMTPTransformerLayerWeight(TransformerLayerWeight):
-    def _parse_config(self):
-        self.n_embed = self.network_config_["hidden_size"]
-        self.n_inter = self.network_config_["intermediate_size"]
-        self.moe_inter = self.network_config_.get("moe_intermediate_size", self.n_inter)
-        self.n_routed_experts = self.network_config_["n_routed_experts"]
+    def __init__(self, layer_num, data_type, network_config, quant_cfg):
+        super().__init__(layer_num, data_type, network_config, quant_cfg)
+
+        self.n_embed = network_config["hidden_size"]
+        self.n_inter = network_config["intermediate_size"]
+        self.moe_inter = network_config.get("moe_intermediate_size", self.n_inter)
+        self.n_routed_experts = network_config["n_routed_experts"]
         self.is_moe = (
             self.n_routed_experts is not None
-            and self.layer_num_ >= self.network_config_["first_k_dense_replace"]
-            and self.layer_num_ % self.network_config_.get("moe_layer_freq", 1) == 0
+            and layer_num >= network_config["first_k_dense_replace"]
+            and layer_num % network_config.get("moe_layer_freq", 1) == 0
         )
         self.num_fused_shared_experts = 0
         args = get_env_start_args()
         if self.is_moe and args.enable_fused_shared_experts and not args.enable_ep_moe:
-            self.num_fused_shared_experts = self.network_config_.get("n_shared_experts", 0)
+            self.num_fused_shared_experts = network_config.get("n_shared_experts", 0)
         self.is_linear_attention_layer = (
-            self.layer_num_ < self.network_config_["num_hidden_layers"]
-            and self.network_config_["layer_types"][self.layer_num_] == "linear_attention"
+            layer_num < network_config["num_hidden_layers"]
+            and network_config["layer_types"][layer_num] == "linear_attention"
         )
-        linear = self.network_config_["linear_attn_config"]
+        linear = network_config["linear_attn_config"]
         self.linear_num_heads = linear["num_heads"]
         self.linear_head_dim = linear["head_dim"]
         self.linear_projection_size = self.linear_num_heads * self.linear_head_dim
         self.linear_conv_kernel_size = linear["short_conv_kernel_size"]
-        self.mhc_streams = self.network_config_.get("hc_mult", 4)
+        self.mhc_streams = network_config.get("hc_mult", 4)
         if not self.is_linear_attention_layer:
-            self.num_attention_heads = self.network_config_["num_attention_heads"]
-            self.q_lora_rank = self.network_config_["q_lora_rank"]
-            self.kv_lora_rank = self.network_config_["kv_lora_rank"]
-            self.qk_nope_head_dim = self.network_config_["qk_nope_head_dim"]
-            self.v_head_dim = self.network_config_["v_head_dim"]
-            self.index_n_heads = self.network_config_["index_n_heads"]
-            self.index_head_dim = self.network_config_["index_head_dim"]
+            self.num_attention_heads = network_config["num_attention_heads"]
+            self.q_lora_rank = network_config["q_lora_rank"]
+            self.kv_lora_rank = network_config["kv_lora_rank"]
+            self.qk_nope_head_dim = network_config["qk_nope_head_dim"]
+            self.v_head_dim = network_config["v_head_dim"]
+            self.index_n_heads = network_config["index_n_heads"]
+            self.index_head_dim = network_config["index_head_dim"]
 
-    def _init_weight(self):
         if self.is_linear_attention_layer:
             self._init_kda()
         else:
@@ -116,9 +117,9 @@ class Glm5NextMTPTransformerLayerWeight(TransformerLayerWeight):
         if self.is_moe:
             self._init_moe()
         else:
-            self._init_mlp(f"model.layers.{self.layer_num_}.mlp", self.n_inter)
+            self._init_mlp(f"model.layers.{layer_num}.mlp", self.n_inter)
         self._init_glm_norms()
-        if self.network_config_.get("mhc", True):
+        if network_config.get("mhc", True):
             self._init_mhc()
 
     def _init_mla(self):

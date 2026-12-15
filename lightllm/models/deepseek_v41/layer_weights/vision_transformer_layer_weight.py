@@ -19,8 +19,10 @@ from .vision_quant_utils import prepare_fp8_weights
 
 
 class DeepseekV41VisionTransformerLayerWeight(TransformerLayerWeight):
-    def _parse_config(self):
-        cfg = self.network_config_
+    def __init__(self, layer_num, data_type, network_config, quant_cfg):
+        super().__init__(layer_num, data_type, network_config, quant_cfg)
+
+        cfg = network_config
         self.hidden = cfg["hidden_size"]
         self.n_heads = cfg["num_attention_heads"]
         self.head_dim = cfg["head_dim"]
@@ -52,7 +54,6 @@ class DeepseekV41VisionTransformerLayerWeight(TransformerLayerWeight):
             if moe_quant.method_name != "fp4fp8-b32-deepgemm":
                 self.num_fused_shared_experts = int(cfg.get("n_shared_experts", 1))
 
-    def _init_weight(self):
         self._init_qkvo()
         if self.has_compressor:
             self._init_compressor()
@@ -62,28 +63,31 @@ class DeepseekV41VisionTransformerLayerWeight(TransformerLayerWeight):
         self._init_norm()
         self._init_hyper_connection()
         if self.has_engram:
-            cfg = self.network_config_
-            prefix = f"{self.prefix}.engram"
-            index = cfg["engram_layer_ids"].index(self.layer_num_)
-            self.engram_embed_ = DeepseekV41VisionEngramWeight(
-                weight_name=f"{prefix}.embed.weight",
-                scale_name=f"{prefix}.embed.scale",
-                table_rows=cfg["engram_num_embeddings"][index],
-                dim=cfg["engram_head_dim"],
-                output_dtype=torch.bfloat16,
-                offload=True,
-            )
-            self.engram_wkv_ = ROWMMWeight(
-                in_dim=(cfg["engram_max_ngram_size"] - 1) * cfg["engram_n_heads"] * cfg["engram_head_dim"],
-                out_dims=[(self.hc_mult + 1) * self.hidden],
-                weight_names=f"{prefix}.wkv.weight",
-                data_type=self.data_type_,
-                quant_method=self.get_quant_method("engram_wkv"),
-                tp_rank=0,
-                tp_world_size=1,
-            )
-            self.engram_q_ = ParameterWeight(f"{prefix}.q_weight", self.data_type_, (self.hc_mult, self.hidden))
-            self.engram_k_ = ParameterWeight(f"{prefix}.k_weight", self.data_type_, (self.hc_mult, self.hidden))
+            self._init_engram()
+
+    def _init_engram(self):
+        cfg = self.network_config_
+        prefix = f"{self.prefix}.engram"
+        index = cfg["engram_layer_ids"].index(self.layer_num_)
+        self.engram_embed_ = DeepseekV41VisionEngramWeight(
+            weight_name=f"{prefix}.embed.weight",
+            scale_name=f"{prefix}.embed.scale",
+            table_rows=cfg["engram_num_embeddings"][index],
+            dim=cfg["engram_head_dim"],
+            output_dtype=torch.bfloat16,
+            offload=True,
+        )
+        self.engram_wkv_ = ROWMMWeight(
+            in_dim=(cfg["engram_max_ngram_size"] - 1) * cfg["engram_n_heads"] * cfg["engram_head_dim"],
+            out_dims=[(self.hc_mult + 1) * self.hidden],
+            weight_names=f"{prefix}.wkv.weight",
+            data_type=self.data_type_,
+            quant_method=self.get_quant_method("engram_wkv"),
+            tp_rank=0,
+            tp_world_size=1,
+        )
+        self.engram_q_ = ParameterWeight(f"{prefix}.q_weight", self.data_type_, (self.hc_mult, self.hidden))
+        self.engram_k_ = ParameterWeight(f"{prefix}.k_weight", self.data_type_, (self.hc_mult, self.hidden))
 
     # ------------------------------------------------------------------ attention
     def _init_qkvo(self):

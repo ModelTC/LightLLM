@@ -18,8 +18,10 @@ from .quant_utils import prepare_fp8_weights
 
 
 class DeepseekV41DSparkTransformerLayerWeight(TransformerLayerWeight):
-    def _parse_config(self):
-        cfg = self.network_config_
+    def __init__(self, layer_num, data_type, network_config, quant_cfg):
+        super().__init__(layer_num, data_type, network_config, quant_cfg)
+
+        cfg = network_config
         self.hidden = cfg["hidden_size"]
         self.n_heads = cfg["num_attention_heads"]
         self.head_dim = cfg["head_dim"]
@@ -52,7 +54,6 @@ class DeepseekV41DSparkTransformerLayerWeight(TransformerLayerWeight):
             if moe_quant.method_name != "fp4fp8-b32-deepgemm":
                 self.num_fused_shared_experts = int(cfg.get("n_shared_experts", 1))
 
-    def _init_weight(self):
         self._init_qkvo()
         if self.has_compressor:
             self._init_compressor()
