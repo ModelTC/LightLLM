@@ -89,13 +89,13 @@ def test_cancelled_tree_operation_waits_for_the_client_lock_and_still_executes(m
     tree._insert_sampled = Mock()
 
     async def run():
-        await tree.async_lock.acquire()
+        await tree.write_async_lock.acquire()
         task = asyncio.create_task(tree.insert_sampled("key", "prefill", SAMPLE_STRIDE))
         await asyncio.sleep(0)
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done()
-        tree.async_lock.release()
+        tree.write_async_lock.release()
         with pytest.raises(asyncio.CancelledError):
             await task
 
@@ -142,12 +142,28 @@ def rpc_tree_cluster():
         yield state, clients
     finally:
         for client in clients:
+            client.write_connection.close()
             connection = client.connection
             if connection is not None:
                 connection.close()
         server.close()
         thread.join(timeout=5)
         assert not thread.is_alive()
+
+
+def test_read_while_writer_is_queued(rpc_tree_cluster):
+    _, clients = rpc_tree_cluster
+    tree = clients[0]
+    assert tree.connection is not tree.write_connection
+
+    async def run():
+        async with tree.write_async_lock:
+            task = asyncio.create_task(tree.insert_sampled("key", "prefill", SAMPLE_STRIDE))
+            await asyncio.wait_for(tree.prefix_match_sampled("key", 3 * SAMPLE_STRIDE, SAMPLE_STRIDE), 2)
+            assert not task.done()
+        await task
+
+    asyncio.run(run())
 
 
 def test_real_rpc_clients_share_prompt_cache(rpc_tree_cluster):
@@ -220,6 +236,7 @@ def test_tree_and_statistics_servers_use_independent_sockets_and_state():
         assert stats_thread.is_alive()
         assert stats_state.get_dispatched_info(("prefill",)) == ((0, 0),)
     finally:
+        tree.write_connection.close()
         if tree.connection is not None:
             tree.connection.close()
         tree_server.close()
