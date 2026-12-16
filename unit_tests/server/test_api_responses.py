@@ -311,3 +311,127 @@ def test_reasoning_effort_is_rejected(effort):
 def test_automatic_truncation_is_rejected():
     with pytest.raises(ValueError, match="truncation"):
         _responses_to_chat_request({"input": "hi", "truncation": "auto"})
+
+
+def test_replayed_custom_tool_call_and_output_translate_cleanly():
+    patch_text = "*** Begin Patch\n*** Update File: /tmp/foo.py\n@@\n-old\n+new\n*** End Patch\n"
+    request = _responses_to_chat_request(
+        {
+            "input": [
+                {
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "Need to patch foo.py."}],
+                },
+                {
+                    "type": "custom_tool_call",
+                    "id": "ctc_1",
+                    "call_id": "call_patch_1",
+                    "name": "apply_patch",
+                    "input": patch_text,
+                    "status": "completed",
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "id": "ctco_1",
+                    "call_id": "call_patch_1",
+                    "output": "Success. Updated /tmp/foo.py",
+                },
+            ]
+        }
+    )
+
+    assert len(request["messages"]) == 2
+    assistant_msg, tool_msg = request["messages"]
+    assert assistant_msg["role"] == "assistant"
+    assert assistant_msg["reasoning_content"] == "Need to patch foo.py."
+    assert len(assistant_msg["tool_calls"]) == 1
+    tc = assistant_msg["tool_calls"][0]
+    assert tc["id"] == "call_patch_1"
+    assert tc["type"] == "function"
+    assert tc["function"]["name"] == "apply_patch"
+    assert json.loads(tc["function"]["arguments"]) == {"input": patch_text}
+    assert tool_msg == {
+        "role": "tool",
+        "tool_call_id": "call_patch_1",
+        "content": "Success. Updated /tmp/foo.py",
+    }
+
+    chat_request = ChatCompletionRequest(**request)
+    assert len(chat_request.messages) == 2
+
+
+@pytest.mark.parametrize(
+    ("raw_input", "expected_input"),
+    [
+        (None, ""),
+        ("*** Begin Patch\n*** End Patch\n", "*** Begin Patch\n*** End Patch\n"),
+        ({"patch": "*** Begin Patch"}, {"patch": "*** Begin Patch"}),
+    ],
+)
+def test_custom_tool_call_input_variants_fall_back_to_id(raw_input, expected_input):
+    request = _responses_to_chat_request(
+        {
+            "input": [
+                {
+                    "type": "custom_tool_call",
+                    "id": "ctc_1",
+                    "name": "apply_patch",
+                    "input": raw_input,
+                }
+            ]
+        }
+    )
+
+    tool_call = request["messages"][0]["tool_calls"][0]
+    assert tool_call["id"] == "ctc_1"
+    assert tool_call["function"]["name"] == "apply_patch"
+    assert json.loads(tool_call["function"]["arguments"]) == {"input": expected_input}
+    ChatCompletionRequest(**request)
+
+
+def test_custom_tool_call_parallel_with_function_call_and_multimodal_output():
+    request = _responses_to_chat_request(
+        {
+            "input": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_fn",
+                    "name": "exec_command",
+                    "arguments": '{"cmd":"ls"}',
+                },
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_custom",
+                    "name": "apply_patch",
+                    "input": None,
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_fn",
+                    "output": "ok",
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_custom",
+                    "output": [
+                        {"type": "input_text", "text": "patched"},
+                        {"type": "input_image", "image_url": "https://example.com/diff.png"},
+                    ],
+                },
+            ]
+        }
+    )
+
+    assert len(request["messages"]) == 3
+    tool_calls = request["messages"][0]["tool_calls"]
+    assert [tc["id"] for tc in tool_calls] == ["call_fn", "call_custom"]
+    assert json.loads(tool_calls[1]["function"]["arguments"]) == {"input": ""}
+    assert request["messages"][2] == {
+        "role": "tool",
+        "tool_call_id": "call_custom",
+        "content": [
+            {"type": "text", "text": "patched"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/diff.png"}},
+        ],
+    }
+    ChatCompletionRequest(**request)
