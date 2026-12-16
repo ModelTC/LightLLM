@@ -63,16 +63,10 @@ class SwaPrefillBuffer:
     """
 
     def __init__(self, model):
-        from lightllm.common.attention.state.bounded_att.sliding_window.fp8_e8m0_swa_state import (
-            FP8E8M0SlidingWindowConfig,
-        )
+        from .config import create_swa_config
 
-        swa_config = FP8E8M0SlidingWindowConfig(
-            logical_layer_ids=(0,),
-            window_size=int(model.config["sliding_window"]),
-            kv_dim=int(model.config["head_dim"]),
-            rope_dim=int(model.config["qk_rope_head_dim"]),
-            tp_world_size=model.tp_world_size_,
+        swa_config = create_swa_config(
+            model.config, (0,), tp_world_size=model.tp_world_size_, kv_type=getattr(model.args, "llm_kv_type", "None")
         )
         page_token_num = swa_config.page_token_size
         batch_max_tokens = int(model.batch_max_tokens)

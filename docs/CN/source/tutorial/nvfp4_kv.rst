@@ -1,6 +1,8 @@
 NVFP4 KV 缓存
 ==============
 
+DeepSeek V4 的使用方法见 :doc:`fp8_kv_quantization`。
+
 ``--llm_kv_type nvfp4kv`` 使用 vLLM/FlashInfer 的 NVFP4 量化配方：
 K/V 使用 E2M1，每 token、每 KV head、每 16 个特征值共享一个动态 E4M3 scale。
 全局 K/V scale 固定为 1，对齐 checkpoint 未提供全局校准 scale 时的行为。
