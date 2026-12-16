@@ -6,6 +6,7 @@ import time
 import datetime
 import ujson as json
 import pickle
+from array import array
 import httpx
 from contextlib import aclosing
 from anyio import CancelScope
@@ -211,6 +212,17 @@ class HttpServerManagerForPDMaster:
         finally:
             self.running_request_count -= 1
 
+    def _encode_pure_text_for_prefill(self, prompt, add_special_tokens):
+        ids = self.tokenizer.encode(prompt, None, add_special_tokens=add_special_tokens)
+        return array("q", ids)
+
+    def _can_forward_ids(self, p_node):
+        args = getattr(p_node, "start_args", None) or {}
+        return args.get("supports_pure_text_pretokenized_forward", False) and all(
+            args.get(key) == getattr(self.args, key)
+            for key in ("model_dir", "tokenizer_mode", "trust_remote_code")
+        )
+
     async def _generate_choices(
         self,
         prompt: Union[str, List[int]],
@@ -223,7 +235,20 @@ class HttpServerManagerForPDMaster:
         await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
         # sampling_params 的参数进行修正。
-        input_token_num = await asyncio.to_thread(self.tokens, prompt, multimodal_params, sampling_params)
+        prompt_ids_for_p = None
+        if (
+            isinstance(prompt, str)
+            and getattr(getattr(self, "tokenizer", None), "supports_pure_text_pretokenized_forward", False)
+            and not multimodal_params.images
+            and not multimodal_params.audios
+            and len(prompt) <= self.args.max_req_total_len * 8
+        ):
+            prompt_ids_for_p = await asyncio.to_thread(
+                self._encode_pure_text_for_prefill, prompt, sampling_params.add_special_tokens
+            )
+            input_token_num = len(prompt_ids_for_p)
+        else:
+            input_token_num = await asyncio.to_thread(self.tokens, prompt, multimodal_params, sampling_params)
         from lightllm.server.httpserver.manager import HttpServerManager
 
         HttpServerManager._check_and_repair_length(self, prompt_tokens=input_token_num, sampling_params=sampling_params)
@@ -256,6 +281,7 @@ class HttpServerManagerForPDMaster:
                     start_time,
                     origin_group_request_id + choice_index,
                     input_token_num,
+                    prompt_ids_for_p=prompt_ids_for_p,
                 )
             )
 
@@ -279,6 +305,7 @@ class HttpServerManagerForPDMaster:
         start_time: float,
         origin_request_id: int,
         input_token_num: int,
+        prompt_ids_for_p: Optional[array] = None,
     ):
         """处理节点繁忙错误；配置正数探测周期时重新选择 P/D 节点并重试。"""
         retry_start_time = time.monotonic()
@@ -294,6 +321,7 @@ class HttpServerManagerForPDMaster:
                     start_time,
                     origin_request_id,
                     input_token_num,
+                    prompt_ids_for_p=prompt_ids_for_p,
                 )
                 async with aclosing(generator):
                     async for result in generator:
@@ -335,6 +363,7 @@ class HttpServerManagerForPDMaster:
         start_time: float,
         origin_request_id: int,
         input_token_num: int,
+        prompt_ids_for_p: Optional[array] = None,
     ):
         """执行一次完整的单 choice 生成尝试。
 
@@ -442,11 +471,19 @@ class HttpServerManagerForPDMaster:
                     sampling_params.constraint_out_params.pd_previous_output_len = max(
                         0, block_token_num - input_token_num
                     )
+                # Keep text for cache routing, load accounting and continuation
+                # boundaries. Only the exact first segment can reuse these IDs.
+                wire_prompt = block_prompt
+                if segment_index == 0 and prompt_ids_for_p is not None and self._can_forward_ids(p_node):
+                    wire_prompt = prompt_ids_for_p
+                    if not getattr(self, "_logged_pretokenized_forward", False):
+                        logger.info("Forwarding pretokenized pure text to Prefill")
+                        self._logged_pretokenized_forward = True
                 results_generator = self._wait_to_token_package(
                     p_node,
                     d_node,
                     start_time if segment_index == 0 else time.time(),
-                    block_prompt,
+                    wire_prompt,
                     sampling_params,
                     multimodal_params,
                     request,

@@ -1,6 +1,7 @@
 """Worker-side access to the local or shared prompt cache tree."""
 
 import asyncio
+from collections import deque
 import os
 import signal
 import threading
@@ -44,6 +45,10 @@ class RemotePromptCacheTreeClient:
         self.async_lock = asyncio.Lock()
         self.write_lock = threading.Lock()
         self.write_async_lock = asyncio.Lock()
+        self._reads = deque()
+        self._reader = None
+        self._writes = deque()
+        self._writer = None
         self.connection = self._connect()
         try:
             self.write_connection = self._connect()
@@ -61,13 +66,62 @@ class RemotePromptCacheTreeClient:
         )
 
     async def prefix_match_sampled(self, key: str, input_char_count: int, sample_stride: int) -> PromptCacheMatchResult:
-        return await self._run_rpc(
-            self.async_lock,
-            self._prefix_match_sampled,
-            key,
-            input_char_count,
-            sample_stride,
-        )
+        future = asyncio.get_running_loop().create_future()
+        self._reads.append((future, (key, input_char_count, sample_stride)))
+        if self._reader is None or self._reader.done():
+            self._reader = asyncio.create_task(self._drain_reads())
+        return await future
+
+    async def _drain_reads(self):
+        # Coalesce only already queued lookups. Never wait to fill a batch.
+        while self._reads:
+            group = [self._reads.popleft() for _ in range(min(64, len(self._reads)))]
+            active = [(f, args) for f, args in group if not f.done()]
+            if not active:
+                continue
+            try:
+                if len(active) == 1:
+                    rows = [await self._run_rpc(self.async_lock, self._prefix_match_sampled, *active[0][1])]
+                else:
+                    rows = await self._run_rpc(
+                        self.async_lock, self._read_batch, tuple(args for _, args in active)
+                    )
+            except BaseException as exc:
+                for future, _ in active + list(self._reads):
+                    if not future.done():
+                        future.set_exception(exc)
+                self._reads.clear()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return
+            for (future, _), row in zip(active, rows):
+                if not future.done():
+                    future.set_result(row)
+
+    def _read_batch(self, items):
+        with self.lock:
+            rows = obtain(self.connection.root.prefix_match_sampled_batch(items))
+        if len(rows) != len(items):
+            raise RuntimeError("Incomplete prefix-match batch")
+        return [PromptCacheMatchResult(*row) for row in rows]
+
+    def enqueue_hint(self, key, prefill_node, sample_stride):
+        # Retain only the sampled key. Overload may discard an old routing hint,
+        # never a generation result or a KV transfer acknowledgement.
+        if len(self._writes) >= 512:
+            self._writes.popleft()
+            logger.warning("Prompt cache hint queue full, dropped oldest hint")
+        self._writes.append((key, prefill_node, sample_stride))
+        if self._writer is None or self._writer.done():
+            self._writer = asyncio.create_task(self._drain_writes())
+
+    async def _drain_writes(self):
+        while self._writes:
+            try:
+                await self.insert_sampled(*self._writes.popleft())
+            except Exception:
+                logger.exception("Asynchronous prompt cache hint failed")
+                return
 
     async def insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
         await self._run_rpc(

@@ -243,3 +243,44 @@ def test_tree_and_statistics_servers_use_independent_sockets_and_state():
         stats_server.close()
         tree_thread.join(timeout=5)
         stats_thread.join(timeout=5)
+
+
+def test_queued_reads_batch_and_keep_order_during_slow_write(rpc_tree_cluster):
+    _, clients = rpc_tree_cluster
+    tree = clients[0]
+
+    async def run():
+        for i in range(3):
+            await tree.insert_sampled(str(i), f"node-{i}", SAMPLE_STRIDE)
+        async with tree.write_async_lock:
+            tree.enqueue_hint("p", "node-p", SAMPLE_STRIDE)
+            with patch.object(tree, "_read_batch", wraps=tree._read_batch) as batched:
+                rows = await asyncio.gather(
+                    *(tree.prefix_match_sampled(str(i % 3), 4, SAMPLE_STRIDE) for i in range(130))
+                )
+                assert [r.prefill_node for r in rows] == [f"node-{i % 3}" for i in range(130)]
+                assert [len(c.args[0]) for c in batched.call_args_list] == [64, 64, 2]
+            assert not tree._writer.done()
+        await asyncio.wait_for(tree._writer, 2)
+        assert (await tree.prefix_match_sampled("p", 1, SAMPLE_STRIDE)).prefill_node == "node-p"
+
+    asyncio.run(run())
+
+
+def test_bounded_eviction_preserves_relay_epoch_and_leaf_order():
+    from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree import PromptCacheTree
+
+    tree = PromptCacheTree(sample_stride=1, max_node_count=8, evict_node_batch=3, max_evict_per_insert=1)
+    tree.insert_key("abc", "old", 2, 3)
+    tree.insert_key("xyz", "other", 3, 4)
+    tree.insert_key("abcd", "new", 5, 6)
+    tree.insert_key("abcdef", "new", 7, 8)
+    assert tree._node_count == 8 and tree.has_pending_eviction()
+    while tree.has_pending_eviction():
+        assert tree.drain_eviction(max_nodes=1) == 1
+    result = tree.prefix_match_sampled("abcdef", 6, 1)
+    assert tree._node_count == 5 and result.matched_char_count == 5
+    assert result.last_insert_time == 7 and result.prefill_node_epoch == 8
+    assert tree.prefix_match_sampled("xyz", 3, 1).prefill_node is None
+    tree.clear()
+    assert not tree._leaf_lru and not tree.has_pending_eviction()

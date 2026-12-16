@@ -684,8 +684,17 @@ class HttpServerManager(HttpRlManagerHelper, object):
             return prompt_ids
 
         # P uploads encoded prompts as int64 arrays, including multimodal token IDs.
-        if self.pd_mode.is_D() and isinstance(prompt, array) and prompt.typecode == "q":
-            return prompt
+        if isinstance(prompt, array) and prompt.typecode == "q":
+            if self.pd_mode.is_D():
+                return prompt
+            if (
+                self.pd_mode.is_P()
+                and getattr(self.tokenizer, "supports_pure_text_pretokenized_forward", False)
+                and not multimodal_params.images
+                and not multimodal_params.audios
+            ):
+                # Internal, capability-negotiated Master -> P payload only.
+                return prompt
 
         # 这里的校验对多模态不是很充分, to do
         if all(isinstance(e, int) for e in prompt):

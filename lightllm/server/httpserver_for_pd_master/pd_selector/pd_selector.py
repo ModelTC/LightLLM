@@ -182,9 +182,12 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
             self.shared_cache.publish_hint(prompt, p_node)
             return
         sample_stride = self.policy.config.sample_stride
-        await self.policy.prompt_cache_tree.insert_sampled(
-            prompt[::sample_stride], p_node.connection_key, sample_stride
-        )
+        tree = self.policy.prompt_cache_tree
+        key = prompt[::sample_stride]
+        if hasattr(tree, "enqueue_hint"):
+            tree.enqueue_hint(key, p_node.connection_key, sample_stride)
+        else:
+            await tree.insert_sampled(key, p_node.connection_key, sample_stride)
 
     async def run_metadata_sync(self) -> None:
         if self.shared_cache is not None:

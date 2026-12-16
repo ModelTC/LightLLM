@@ -227,7 +227,8 @@ class PDDecodeNode(ChunkedPrefillBackend):
         # 确定传输设备
         if req_obj.pd_trans_device_id == -1:
             if not hasattr(self, "pd_iter_device_id"):
-                self.pd_iter_device_id = 0
+                # Start each local DP group at its first device, then keep round robin.
+                self.pd_iter_device_id = (self.dp_rank_in_node * self.dp_world_size) % self.node_world_size
             req_obj.pd_trans_device_id = self.pd_iter_device_id
             # only self.is_master_in_dp will be used.
             self.pd_iter_device_id = (self.pd_iter_device_id + 1) % self.node_world_size

@@ -533,7 +533,7 @@ class ModeBackend:
         # pd mode 从 shm_pd_trans_io_buffer 读取分块传输的完成进度。
         if self.is_pd_mode:
             if self.is_master_in_node:
-                self.pd_control_tensor[0] = int(self.shm_pd_trans_io_buffer.is_ready())
+                self.pd_control_tensor[0] = int(self.shm_pd_trans_io_buffer.claim_ready())
                 if self.pd_bind_snapshot is not None:
                     np.greater(self.pd_bind_lengths, 0, out=self.pd_bind_snapshot)
 

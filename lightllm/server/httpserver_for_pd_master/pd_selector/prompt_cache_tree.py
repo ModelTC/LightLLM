@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from threading import Lock, RLock
+from threading import RLock
 from typing import Dict, Optional
 
 from sortedcontainers import SortedDict
@@ -50,6 +50,7 @@ class PromptCacheTree:
         sample_stride: int = 512,
         max_node_count: int = 1_000_000,
         evict_node_batch: int = 10_000,
+        max_evict_per_insert: Optional[int] = None,
     ) -> None:
         """
         Args:
@@ -70,7 +71,14 @@ class PromptCacheTree:
         self._node_count = 0
         self._leaf_lru: SortedDict[int, _PromptCacheNode] = SortedDict()
         self._lock = RLock()
-        self._time_mark_lock = Lock()
+        self._time_mark = 0
+        if max_evict_per_insert is not None and max_evict_per_insert < 1:
+            raise ValueError("max_evict_per_insert must be positive")
+        self.max_evict_per_insert = max_evict_per_insert
+        self._pending_evict_target = None
+        self._hard_node_cap = (
+            max_node_count + max(evict_node_batch, 4096) if max_evict_per_insert is not None else None
+        )
 
     def insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
         """将抽稀后的 prompt key 写入树，并关联到 prefill_node。
@@ -97,6 +105,7 @@ class PromptCacheTree:
             self.root = _PromptCacheNode()
             self._node_count = 0
             self._leaf_lru.clear()
+            self._pending_evict_target = None
 
     def insert_key(
         self, key: str, prefill_node: str, last_insert_time: Optional[float], prefill_node_epoch: Optional[int] = None
@@ -104,44 +113,32 @@ class PromptCacheTree:
         """Insert a sampled relay hint without refreshing its age or worker incarnation."""
         if prefill_node is None:
             raise ValueError("prefill_node must not be None")
+        if self.max_node_count == 0:
+            return
         with self._lock:
-            # 使用循环沿 key 向下构建路径，避免 key 很长时递归层数超过 Python
-            # 调用栈上限。path 按访问顺序保存根节点和每个命中的子节点，后面
-            # 通过逆序遍历模拟原递归实现从终点逐层返回根节点的过程。
+            # Only an existing leaf and the final leaf can change LRU membership.
+            # Keep the timestamp order when an evicted leaf exposes its parent.
             node = self.root
-            path = [self.root]
+            mark = self._time_mark
             for ch in key:
                 child = node.children.get(ch)
                 if child is None:
-                    child = _PromptCacheNode(
-                        parent=node,
-                        edge_char=ch,
-                        last_insert_time=last_insert_time,
-                    )
-                    child.last_time_mark = self._gen_time_mark()
+                    if self._hard_node_cap is not None and self._node_count >= self._hard_node_cap:
+                        break
+                    child = _PromptCacheNode(parent=node, edge_char=ch)
                     node.children[ch] = child
                     self._node_count += 1
+                elif not child.children:
+                    self._leaf_lru.pop(child.last_time_mark, None)
+                mark += 1
+                child.last_time_mark = mark
+                child.last_prefill_node = prefill_node
+                child.last_insert_time = last_insert_time
+                child.prefill_node_epoch = prefill_node_epoch
                 node = child
-                path.append(node)
-
-            # 逆序遍历路径：终点叶节点先进入 LRU，祖先随后移除自己的旧叶节点
-            # 记录。该顺序与原递归 finally 块的回溯顺序一致，可以保证新增分支
-            # 后，已经变成非叶节点的父节点不会残留在 _leaf_lru 中。
-            for node in reversed(path):
-                if node is not self.root:
-                    node.last_prefill_node = prefill_node
-                    node.last_insert_time = last_insert_time
-                    node.prefill_node_epoch = prefill_node_epoch
-                if node.last_time_mark in self._leaf_lru:
-                    self._leaf_lru.pop(node.last_time_mark, None)
-                node.last_time_mark = self._gen_time_mark()
-                if self._is_leaf(node):
-                    self._leaf_lru[node.last_time_mark] = node
-
-            # 驱逐前释放临时路径和最后一个 child 持有的节点引用，使随后从树中
-            # 删除的节点可以立即回收，不必等到 insert_sampled 返回后再释放。
-            path.clear()
-            child = None
+            self._time_mark = mark
+            if self._is_leaf(node):
+                self._leaf_lru[mark] = node
             self._evict_if_needed()
 
     def prefix_match_sampled(self, key: str, input_char_count: int, sample_stride: int) -> PromptCacheMatchResult:
@@ -211,24 +208,63 @@ class PromptCacheTree:
                 removed += 1
             return removed
 
+    def has_pending_eviction(self) -> bool:
+        return self._pending_evict_target is not None or self._node_count > self.max_node_count
+
+    def drain_eviction(self, max_nodes: int = 64) -> int:
+        """Evict up to ``max_nodes`` LRU leaves under ``self._lock`` toward the pending target.
+
+        Called periodically by a background drain worker so excess eviction deferred
+        from ``insert_key`` never causes long lock-hold spikes.
+        """
+        if max_nodes < 1:
+            raise ValueError(f"max_nodes must be >= 1, got {max_nodes}")
+        with self._lock:
+            if self._node_count > self.max_node_count:
+                target = max(0, self.max_node_count - self.evict_node_batch)
+                if self._pending_evict_target is None or target < self._pending_evict_target:
+                    self._pending_evict_target = target
+            if self._pending_evict_target is None:
+                return 0
+            need = self._node_count - self._pending_evict_target
+            if need <= 0:
+                self._pending_evict_target = None
+                return 0
+            budget = min(need, max_nodes)
+            removed = 0
+            while removed < budget and self._leaf_lru:
+                _, node = self._leaf_lru.peekitem(0)
+                self._remove_leaf_node(node)
+                removed += 1
+            if self._node_count <= self._pending_evict_target or not self._leaf_lru:
+                self._pending_evict_target = None
+            return removed
+
     def _is_leaf(self, node: _PromptCacheNode) -> bool:
         return node is not self.root and not node.children
 
-    def _gen_time_mark(self) -> int:
-        with self._time_mark_lock:
-            time_mark = getattr(self, "_time_mark", -1) + 1
-            self._time_mark = time_mark
-            return time_mark
-
     def _evict_if_needed(self) -> None:
-        if self._node_count <= self.max_node_count:
+        if self._node_count > self.max_node_count:
+            target = max(0, self.max_node_count - self.evict_node_batch)
+            if self._pending_evict_target is None or target < self._pending_evict_target:
+                self._pending_evict_target = target
+        if self._pending_evict_target is None:
             return
-        need = self._node_count - self.max_node_count + self.evict_node_batch
+        need = self._node_count - self._pending_evict_target
+        if need <= 0:
+            self._pending_evict_target = None
+            return
+        if self.max_evict_per_insert is not None and self.max_node_count > 0:
+            # Strictly cap synchronous eviction per write so large prompts (e.g. klen=4000)
+            # never stall concurrent reads; excess eviction is drained asynchronously.
+            need = min(need, self.max_evict_per_insert)
         removed = 0
         while removed < need and self._leaf_lru:
             _, node = self._leaf_lru.peekitem(0)
             self._remove_leaf_node(node)
             removed += 1
+        if self._node_count <= self._pending_evict_target or not self._leaf_lru:
+            self._pending_evict_target = None
 
     def _remove_leaf_node(self, node: _PromptCacheNode) -> None:
         assert self._is_leaf(node)
@@ -237,6 +273,9 @@ class PromptCacheTree:
 
         self._leaf_lru.pop(node.last_time_mark, None)
         parent.children.pop(node.edge_char, None)
+        # 断开与父节点的双向引用，避免留下循环引用；即使关闭循环 GC 也能靠引用计数立即释放内存。
+        node.parent = None
+        node.children.clear()
         self._node_count -= 1
         if self._is_leaf(parent):
             self._leaf_lru[parent.last_time_mark] = parent
