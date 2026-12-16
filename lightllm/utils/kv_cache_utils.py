@@ -8,7 +8,7 @@ import concurrent.futures
 import numpy as np
 import triton
 from functools import lru_cache
-from lightllm.utils.cuda_host_memory import register_host_memory, unregister_host_memory
+from lightllm.utils.cuda_host_memory import HOST_REGISTER_CHUNK_BYTES, register_host_memory, unregister_host_memory
 from lightllm.utils.envs_utils import (
     get_env_start_args,
     enable_huge_page,
@@ -176,11 +176,10 @@ def create_shm_kv_cache_ptr(key: int, size: int) -> int:
 @lru_cache(maxsize=None)
 def register_shm_ptr_to_pin(shm_ptr: int, size: int) -> int:
     """Synchronously cudaHostRegister the given [shm_ptr, shm_ptr+size)."""
-    chunk_bytes = 128 * 1024 * 1024  # 128M性能最好
     tasks: list[tuple[int, int]] = []
     offset = 0
     while offset < size:
-        seg_len = min(chunk_bytes, size - offset)
+        seg_len = min(HOST_REGISTER_CHUNK_BYTES, size - offset)
         tasks.append((offset, seg_len))
         offset += seg_len
 

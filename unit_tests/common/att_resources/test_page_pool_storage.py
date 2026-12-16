@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import mmap
 from typing import TYPE_CHECKING
 
 import pytest
@@ -9,6 +10,7 @@ import torch.multiprocessing as mp
 
 from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig, GDNPagesPool, KDAPagesPool
 from lightllm.common.attention.state.bounded_att import utils
+from lightllm.common.attention.state.bounded_att.copy_kernel import copy_bounded_att_tensors
 from lightllm.utils import cuda_host_memory
 
 if TYPE_CHECKING:
@@ -51,29 +53,43 @@ def test_page_pool_allocation_strategy(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_shared_registration_lives_until_last_view(
+@pytest.mark.parametrize("shared", [False, True])
+def test_registration_lives_until_last_view(
     cpu_args: EasyDict,
     monkeypatch: pytest.MonkeyPatch,
+    shared: bool,
 ) -> None:
-    cpu_args.enable_dp_prompt_cache_fetch = True
+    cpu_args.enable_dp_prompt_cache_fetch = shared
+    page = mmap.PAGESIZE
+    monkeypatch.setattr(cuda_host_memory, "HOST_REGISTER_CHUNK_BYTES", page)
+    tensor = utils.create_page_pool_tensor(size=(2 * page + 13,), dtype=torch.uint8)
+    ptr = tensor.data_ptr()
+    end = ptr + tensor.nbytes
     unregistered = []
     unregister = cuda_host_memory.unregister_host_memory
 
-    def record_unregister(ptr: int) -> None:
-        unregistered.append(ptr)
-        unregister(ptr)
+    def record_unregister(address: int) -> None:
+        # gc.collect() 也会回收其他测试遗留的存储，只统计当前页池的注销操作。
+        if ptr <= address < end:
+            unregistered.append(address)
+        unregister(address)
 
     monkeypatch.setattr(cuda_host_memory, "unregister_host_memory", record_unregister)
-    tensor = utils.create_page_pool_tensor(size=(4096,), dtype=torch.float32)
-    ptr = tensor.data_ptr()
-    view = tensor[1:]
+    assert tensor.is_shared() == shared
+    view = tensor[page - 1 :]
+    cuda_host_memory.register_cpu_tensor_storage(view, chunked=True)
+    values = torch.full_like(view, 13, device="cuda")
+    copy_bounded_att_tensors([(values, view)])
+    result = torch.empty_like(values)
+    copy_bounded_att_tensors([(view, result)])
+    assert torch.equal(values, result)
     del tensor
     gc.collect()
     assert not unregistered
     assert view.is_pinned()
     del view
     gc.collect()
-    assert unregistered == [ptr]
+    assert unregistered == [ptr + 2 * page, ptr + page, ptr]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -84,19 +100,21 @@ def test_gpu_page_pool_keeps_device_allocation(cpu_args: EasyDict) -> None:
     assert not tensor.is_pinned()
 
 
-def test_empty_shared_pool_skips_cuda_registration(
+@pytest.mark.parametrize("shared", [False, True])
+def test_empty_pool_skips_cuda_registration(
     cpu_args: EasyDict,
     monkeypatch: pytest.MonkeyPatch,
+    shared: bool,
 ) -> None:
-    cpu_args.enable_dp_prompt_cache_fetch = True
+    cpu_args.enable_dp_prompt_cache_fetch = shared
 
     def unexpected_cuda_init() -> None:
-        pytest.fail("empty shared storage must not initialize CUDA")
+        pytest.fail("empty storage must not initialize CUDA")
 
     monkeypatch.setattr(torch.cuda, "current_device", unexpected_cuda_init)
     tensor = utils.create_page_pool_tensor(size=(0, 4), dtype=torch.float32)
     assert tensor.shape == (0, 4)
-    assert tensor.is_shared()
+    assert tensor.is_shared() == shared
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two CUDA devices required")

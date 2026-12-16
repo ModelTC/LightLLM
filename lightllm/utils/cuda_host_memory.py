@@ -1,40 +1,71 @@
-"""Register existing host memory for direct access from CUDA kernels."""
+"""注册已分配的主机内存，供 CUDA 内核直接访问。"""
 
+import logging
+import mmap
 from weakref import finalize
 
 import torch
 
 
-# Portable applies across CUDA contexts within this process. Each process registers its own mapping.
+# Portable 允许同一进程中的多个 CUDA 上下文使用已注册的内存。
+# 多个进程共享同一块内存时，各进程仍需分别注册自己的地址映射。
 CUDA_HOST_REGISTER_PORTABLE = 1
 CUDA_HOST_REGISTER_MAPPED = 2
+HOST_REGISTER_CHUNK_BYTES = 128 * 1024 * 1024
 
 
 def register_host_memory(address: int, size_bytes: int) -> None:
-    """Register an existing host address range in the current process."""
+    """在当前进程中注册指定的主机内存地址范围。"""
     flags = CUDA_HOST_REGISTER_PORTABLE | CUDA_HOST_REGISTER_MAPPED
     torch.cuda.check_error(torch.cuda.cudart().cudaHostRegister(address, size_bytes, flags))
 
 
 def unregister_host_memory(address: int) -> None:
-    """Unregister the host range starting at the registered address."""
+    """使用注册时的起始地址注销对应的主机内存区域。"""
     torch.cuda.check_error(torch.cuda.cudart().cudaHostUnregister(address))
 
 
-def register_cpu_tensor_storage(tensor: torch.Tensor) -> None:
-    """Pin the full backing storage in place and keep it registered while any local view is alive."""
+def register_cpu_tensor_storage(tensor: torch.Tensor, *, chunked: bool = False) -> None:
+    """锁定张量的底层存储，直到共享该存储的最后一个张量视图被释放。
+
+    分块注册仅适用于 CUDA 内核直接访问主机内存的场景。
+    单次 CUDA 内存拷贝不能跨越多个独立注册的主机内存区域。
+    """
     if tensor.device.type != "cpu" or tensor.numel() == 0 or tensor.is_pinned():
         return
 
     storage = tensor.untyped_storage()
     address = storage.data_ptr()
     device_id = torch.cuda.current_device()
-    register_host_memory(address, storage.nbytes())
-    cleanup = finalize(storage, _unregister_cpu_storage, address, device_id)
-    # Process teardown releases CUDA registrations after any remaining tensors.
+    # 内存碎片可能导致一次性注册大块内存失败。分块注册时，将块间边界
+    # 对齐到主机内存页边界，避免相邻两块重复注册同一页。
+    end = address + storage.nbytes()
+    registered = []
+    try:
+        while address < end:
+            size = end - address
+            if chunked:
+                size = min(size, HOST_REGISTER_CHUNK_BYTES - address % mmap.PAGESIZE)
+            register_host_memory(address, size)
+            registered.append(address)
+            address += size
+        cleanup = finalize(storage, _unregister_cpu_storage, registered, device_id)
+    except BaseException:
+        for address in reversed(registered):
+            try:
+                unregister_host_memory(address)
+            except RuntimeError:
+                logging.getLogger(__name__).exception("Failed to unregister host memory at %#x", address)
+        raise
+    # 解释器退出时可能仍有张量在使用这块内存，留给进程退出时统一解除注册。
     cleanup.atexit = False
 
 
-def _unregister_cpu_storage(address: int, device_id: int) -> None:
-    torch.cuda.synchronize(device=device_id)
-    unregister_host_memory(address)
+def _unregister_cpu_storage(addresses: list[int], device_id: int) -> None:
+    with torch.cuda.device(device_id):
+        torch.cuda.synchronize(device=device_id)
+        for address in reversed(addresses):
+            try:
+                unregister_host_memory(address)
+            except RuntimeError:
+                logging.getLogger(__name__).exception("Failed to unregister host memory at %#x", address)
