@@ -342,6 +342,23 @@ def test_sample_picks_highest_cumprod_rows():
     assert select[2].item() == 1
 
 
+@pytest.mark.parametrize("pre_draft_step,budget", [(0, 2), (2, 0), (2, 5), (3, 6)])
+def test_packed_scores_with_reordered_slots_and_short_drafts(pre_draft_step, budget):
+    scores = torch.tensor([[0.0, 0.6, 0.5, 0.2], [0.0, 0.7, 0.5, 0.4], [0.0, 0.9, 0.8, 0.7]], device="cuda")
+    slots = torch.tensor([2, 0], device="cuda", dtype=torch.int32)
+    expected = scores.clone()
+    expected[slots.long(), 0] = 1.0
+    expected[slots.long()] = expected[slots.long()].cumprod(1)
+    width = pre_draft_step + 1
+    compact = expected.index_select(0, slots.long())[:, :width].flatten().topk(budget).indices
+    mask = torch.zeros(8, dtype=torch.int32, device="cuda")
+    mask[(compact // width) * 4 + compact % width] = 1
+
+    actual = sample_dynamic_mtp_row_mask(budget, slots.repeat_interleave(4), scores, 3, pre_draft_step)
+    torch.testing.assert_close(scores, expected)
+    assert torch.equal(actual, mask)
+
+
 def test_sample_single_request():
     max_draft_step = 2
     scores, b_req_idx = _make_batch_scores(1, max_draft_step, rows=[[1.0, 0.5, 0.25]])
