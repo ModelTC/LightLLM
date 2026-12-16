@@ -9,8 +9,12 @@ from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
-from lightllm.server.core.objs import FinishStatus, SamplingParams, StartArgs
+from lightllm.server.core.objs import FinishStatus, Req, SamplingParams, StartArgs
+from lightllm.server.detokenization.decode import decode_token
+from lightllm.server.detokenization.decode_req import DecodeReq
 from lightllm.server.httpserver.pd_pf_prefill_node import (
     run_pd_pf_prefill_request,
     write_prefill_first_decode_node_info,
@@ -45,6 +49,7 @@ class _Session:
         self.params.init(None, max_new_tokens=4)
         self.params.group_request_id = GROUP_ID
         self.tokens = tokens
+        self.ready_kv_len = 0 if prefill_first else 1
         self.hold_handshake = False
         self.hold_prefill_prompt_ids = False
         self.failed_sends = set()
@@ -112,8 +117,7 @@ class _Session:
     async def _send_decode(self, payload):
         message = self._record("d", payload)
         if message[0] == ObjType.REQ:
-            ready_kv_len = 0 if self.manager.args.pd_prefill_first else 1
-            info = PDDecodeNodeInfo(2, 1, "decode", b"metadata", 1, b"pages", GROUP_ID, ready_kv_len)
+            info = PDDecodeNodeInfo(2, 1, "decode", b"metadata", 1, b"pages", GROUP_ID, self.ready_kv_len)
             if not self.hold_handshake:
                 await self.manager.update_req_status(PDUpKVStatus(GROUP_ID, 1, pickle.dumps(info)))
             self.status.out_token_info_list.extend(self.tokens)
@@ -129,6 +133,59 @@ class _Session:
         for side in ("p", "d"):
             expected = [(ObjType.ABORT, GROUP_ID)] if side == "p" or has_decode else []
             assert [message for message in self.messages[side] if message[0] == ObjType.ABORT] == expected
+
+
+@pytest.mark.parametrize("prefill_first", [False, True])
+@pytest.mark.parametrize("limit,expected", [(1, "\ufffd"), (2, "\ufffd"), (3, "你")])
+def test_pd_flushes_utf8_only_at_the_client_limit(prefill_first, limit, expected):
+    vocab = {char: i for i, char in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    ids = tokenizer.encode("你", add_special_tokens=False)
+
+    def tokens(params, mode):
+        count = params.max_new_tokens
+        req = Req(input_len=2, sample_params=params, candetoken_out_len=count, finish_token_index=1 + count)
+        req.shm_prompt_ids = SimpleNamespace(arr=np.array([1, 2] + ids[:count]))
+        req.finish_status = FinishStatus(FinishStatus.FINISHED_LENGTH)
+        decoder = DecodeReq(req)
+        for i, token_id in enumerate(ids[:count], 1):
+            decoder.output_ids.append(token_id)
+            text = decode_token(tokenizer, decoder, token_id, [])
+            yield _token(text, i, FinishStatus.FINISHED_LENGTH if i == count else FinishStatus.NO_FINISH, mode)
+        assert decoder.can_set_release_mark()
+
+    async def run():
+        session = _Session(prefill_first=prefill_first, wrap_default=False)
+        session.params.max_new_tokens = limit
+        session.ready_kv_len = 0
+
+        async def prefill(payload):
+            await session._send_prefill(payload)
+            message = session.messages["p"][-1]
+            if message[0] in (ObjType.REQ, ObjType.PD_PF_PREFILL_REQ):
+                session.status.out_token_info_list[:] = tokens(message[1][1], "prefill")
+                session.status.event.set()
+
+        async def decode(payload):
+            message = pickle.loads(payload)
+            if message[0] == ObjType.REQ:
+                session.tokens = list(tokens(message[1][1], "decode"))
+            await session._send_decode(payload)
+
+        session.p_ws.send_bytes.side_effect = prefill
+        session.d_ws.send_bytes.side_effect = decode
+        try:
+            output = [await anext(session.stream) for _ in range(limit)]
+            assert "".join(item[1] for item in output) == expected
+            assert all(not item[3].is_finished() for item in output[:-1])
+            assert output[-1][3].is_finished_length()
+        finally:
+            await session.stream.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=2))
 
 
 @pytest.mark.parametrize(

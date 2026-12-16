@@ -60,7 +60,6 @@ class HttpPdPrefillFirstManagerHelper:
         )
         self.req_id_to_out_inf[group_request_id] = req_status
         saved_max_new_tokens = sampling_params.max_new_tokens
-        sampling_params.max_new_tokens = 1
         wait_decode_node_kv_ready_task: Optional[asyncio.Task] = None
 
         async def _noop_close_wait_decode_node_kv_ready_task() -> None:
@@ -87,10 +86,13 @@ class HttpPdPrefillFirstManagerHelper:
                 f"negative resource_wait_seconds uses a 180s resource budget; otherwise two resource-wait budgets "
                 f"plus 15s margin, floored at 180s. another 180s is added for the prefill compute itself"
             )
+            sampling_params.pd_decode_continues = not only_gen_one_token
+            sampling_params.max_new_tokens = 1
             prefill_payload = pickle.dumps((ObjType.PD_PF_PREFILL_REQ, (prompt, sampling_params, multimodal_params)))
+            sampling_params.max_new_tokens = saved_max_new_tokens
+            sampling_params.pd_decode_continues = False
             self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
             await p_websocket.send_bytes(prefill_payload)
-            sampling_params.max_new_tokens = saved_max_new_tokens
             try:
                 await self._wait_for_event_or_disconnect(
                     event=req_status.pf_prefill_prompt_ids_event,
