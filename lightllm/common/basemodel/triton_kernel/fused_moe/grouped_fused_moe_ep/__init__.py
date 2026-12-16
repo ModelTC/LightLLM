@@ -21,6 +21,7 @@ from .deepgemm import (
     use_overlap_deepgemm_sms,
 )
 from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
+from .fp4_nvls_trtllm import nvls_trtllm_moe_impl, use_sm103_nvls_trtllm_moe
 from .humming import get_ep_expert_alignment
 from .prefill_decode_sync import fused_experts, fused_experts_impl, humming_prefill_experts
 

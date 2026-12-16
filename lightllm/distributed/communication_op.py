@@ -234,6 +234,7 @@ class DistributeGroupManager:
     def __init__(self):
         self.groups = []
         self.dp_control_group = None
+        self.nvls_dp_sync_group = None
         self.inter_node_dp_control_gloo_group = None
         self.inter_node_dp_control_nccl_group = None
         self.inter_node_dp_control_stream = None
@@ -262,6 +263,7 @@ class DistributeGroupManager:
         if getattr(args, "dp", 1) > 1:
             global_world_size = get_global_world_size()
             self.dp_control_group = dist.new_group(ranks=list(range(global_world_size)), backend="gloo")
+            self.nvls_dp_sync_group = dist.new_group(ranks=list(range(global_world_size)), backend="gloo")
             nnodes = int(getattr(args, "nnodes", 1) or 1)
             node_world_size = get_node_world_size()
             if nnodes > 1 and node_world_size > 0 and global_world_size == nnodes * node_world_size:
@@ -478,12 +480,32 @@ class DistributeGroupManager:
             if moe_intermediate_size is None:
                 raise ValueError("SM100 Mega MoE requires moe_intermediate_size or intermediate_size in model config")
 
-            self.ep_mega_moe_buffer = self.get_or_create_mega_moe_buffer(
-                num_experts=self.ll_num_experts,
-                num_topk=num_experts_per_tok,
-                hidden=self.ll_hidden,
-                moe_intermediate_size=moe_intermediate_size,
+            from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_nvls_trtllm import (
+                get_or_create_nvls_trtllm_buffer,
+                is_nvls_trtllm_moe_enabled,
             )
+
+            if (
+                getattr(args, "run_mode", None) == "decode"
+                and is_nvls_trtllm_moe_enabled()
+                and global_world_size == 4
+                and int(self.ll_num_experts) == 384
+                and int(num_experts_per_tok) == 6
+            ):
+                cap = int(os.getenv("LIGHTLLM_MEGA_MOE_MAX_TOKENS", "384") or "384")
+                nvls_max = min(int(self.ll_num_tokens), cap) if cap > 0 else int(self.ll_num_tokens)
+                get_or_create_nvls_trtllm_buffer(
+                    max_tokens_per_rank=nvls_max,
+                    hidden=int(self.ll_hidden),
+                    topk=int(num_experts_per_tok),
+                )
+            else:
+                self.ep_mega_moe_buffer = self.get_or_create_mega_moe_buffer(
+                    num_experts=self.ll_num_experts,
+                    num_topk=num_experts_per_tok,
+                    hidden=self.ll_hidden,
+                    moe_intermediate_size=moe_intermediate_size,
+                )
         logger.info(
             "Initialize DeepEP MoE buffers: elastic=True, mega_moe=%s, "
             "num_max_dispatch_tokens_per_rank=%s, ll_num_experts=%s, expert_quant_method_names=%s",

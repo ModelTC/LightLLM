@@ -966,6 +966,12 @@ def hc_post_pre_norm(
                 q_out = torch.empty((tokens, hidden), dtype=torch.float8_e4m3fn, device=layer_output.device)
                 aligned_m = triton.cdiv(tokens, 4) * 4
                 q_sf = torch.empty((hidden // 128, aligned_m), dtype=torch.int32, device=layer_output.device).T[:tokens, :]
+            moe_sf_i32 = None
+            if (
+                q_out is not None
+                and os.getenv("LIGHTLLM_TRTLLM_NVLS_MOE", "0").strip().lower() in ("1", "true", "yes", "on")
+            ):
+                moe_sf_i32 = torch.empty((tokens, hidden // 128), dtype=torch.int32, device=layer_output.device)
             mhc_post_combine_norm_sm103(
                 layer_output,
                 residual.view(tokens, streams, hidden),
@@ -977,13 +983,15 @@ def hc_post_pre_norm(
                 layer_input,
                 norm_eps,
                 moe_x=q_out,
-                moe_sf=None,
+                moe_sf=moe_sf_i32,
                 moe_shared_sf=q_sf,
                 moe_shared_block_m=0,
             )
             if q_out is not None:
                 q_out.scale = q_sf
                 layer_input._sm103_fp8_q = q_out
+                if moe_sf_i32 is not None:
+                    layer_input._sm103_moe_sf = moe_sf_i32.view(torch.uint8)
 
             use_overlap = overlap_stats and os.getenv("LIGHTLLM_MHC_STATS_OVERLAP", "1").strip() != "0"
             if use_overlap:

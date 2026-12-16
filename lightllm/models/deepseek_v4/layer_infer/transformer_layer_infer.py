@@ -741,9 +741,32 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             )
             main_stream.wait_event(ev_done)
             return routed.add_(shared)
-        # Mega MoE fuses combine, so the shared expert runs before the routed experts.
+        # Mega MoE / NVLS TRTLLM-Gen fuses combine, so the shared expert runs before the routed experts.
         shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight)
-        routed = layer_weight.experts.experts_with_topk(
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_nvls_trtllm import (
+            nvls_trtllm_moe_impl,
+            use_sm103_nvls_trtllm_moe,
+        )
+
+        experts = layer_weight.experts
+        if use_sm103_nvls_trtllm_moe(
+            getattr(experts, "quant_method", None),
+            is_prefill=bool(infer_state.is_prefill),
+            num_experts=layer_weight.n_routed_experts,
+            topk=self.num_experts_per_tok,
+        ):
+            return nvls_trtllm_moe_impl(
+                x,
+                experts.w13,
+                experts.w2,
+                topk_weights,
+                topk_indices,
+                layer_idx=self.layer_num_,
+                num_experts=layer_weight.n_routed_experts,
+                activation_clamp=self.swiglu_limit,
+                shared_out=shared,
+            )
+        routed = experts.experts_with_topk(
             input_tensor=x,
             topk_weights=topk_weights,
             topk_ids=topk_indices,
@@ -824,11 +847,14 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
 
     def _ffn(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
         q_in = getattr(x, "_sm103_fp8_q", None)
+        moe_sf = getattr(x, "_sm103_moe_sf", None)
         if x.ndim != 2 or x.shape[1] != self.embed_dim_:
             x = x.view(-1, self.embed_dim_)
         x = self._tpsp_allgather(input=x, infer_state=infer_state)
         if q_in is not None and x.shape[0] == q_in.shape[0] and getattr(x, "_sm103_fp8_q", None) is None:
             x._sm103_fp8_q = q_in
+        if moe_sf is not None and x.shape[0] == moe_sf.shape[0] and getattr(x, "_sm103_moe_sf", None) is None:
+            x._sm103_moe_sf = moe_sf
         experts = getattr(layer_weight, "experts", None)
         ep_state = getattr(experts, "expert_parallel_state", None)
         eplb = getattr(ep_state, "eplb", None)
@@ -857,7 +883,27 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
     ):
         num_tokens = x.shape[0]
         logits = self.alloc_tensor((num_tokens, layer_weight.n_routed_experts), dtype=torch.float32, device=x.device)
-        layer_weight.gate_weight_.mm(x, out=logits)
+        _used_dg_router = False
+        if (
+            not infer_state.is_prefill
+            and 1 <= num_tokens <= 512
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and getattr(layer_weight.gate_weight_, "weight", None) is not None
+            and layer_weight.gate_weight_.weight.dtype == torch.bfloat16
+        ):
+            w_nk = getattr(layer_weight.gate_weight_, "_dg_w_nk", None)
+            if w_nk is None and not torch.cuda.is_current_stream_capturing():
+                gw = layer_weight.gate_weight_.weight
+                w_nk = (gw.t() if gw.shape[0] == x.shape[1] else gw).contiguous()
+                layer_weight.gate_weight_._dg_w_nk = w_nk
+            if w_nk is not None and w_nk.shape == (layer_weight.n_routed_experts, x.shape[1]):
+                import deep_gemm
+
+                deep_gemm.bf16_gemm_nt(x, w_nk, logits)
+                _used_dg_router = True
+        if not _used_dg_router:
+            layer_weight.gate_weight_.mm(x, out=logits)
         correction_bias = None
         bias_vl = None
         input_ids = None

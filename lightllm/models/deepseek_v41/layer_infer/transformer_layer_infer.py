@@ -73,8 +73,27 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             layer_weight.wq_a_wkv_.mm(q_in, out=qkv)
         else:
             qkv = layer_weight.wq_a_wkv_.mm(input)
-        q_lora = layer_weight.q_norm_(qkv[:, : -self.head_dim_], eps=self.eps_)
-        q = self._project_q(q_lora, infer_state, layer_weight)
+        wq_b = layer_weight.wq_b_
+        wq_b_qm = getattr(wq_b, "quant_method", None)
+        if (
+            not infer_state.is_prefill
+            and 1 <= input.shape[0] <= 512
+            and self.tp_q_head_num_ == self.flashmla_q_head_num_
+            and wq_b_qm is not None
+            and getattr(wq_b_qm, "method_name", None) == "fp8w8a8-b32-deepgemm"
+            and hasattr(wq_b_qm, "apply_rmsnorm")
+        ):
+            q_lora, q_flat = wq_b_qm.apply_rmsnorm(
+                qkv[:, : -self.head_dim_].contiguous(),
+                wq_b.mm_param,
+                layer_weight.q_norm_,
+                self.eps_,
+            )
+            q = q_flat.view(input.shape[0], self.tp_q_head_num_, self.head_dim_)
+            apply_attention_query_rope(q, q, self.freqs_cis, infer_state.position_ids)
+        else:
+            q_lora = layer_weight.q_norm_(qkv[:, : -self.head_dim_], eps=self.eps_)
+            q = self._project_q(q_lora, infer_state, layer_weight)
         self._norm_rope_and_cache_kv(qkv[:, -self.head_dim_ :], infer_state, layer_weight)
         return q, q_lora, input
 

@@ -6,6 +6,7 @@ import copy
 import math
 import json
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 import triton
 from typing import final, List, TYPE_CHECKING
@@ -785,6 +786,28 @@ class TpPartBaseModel:
         graph_mode = GraphMode.EAGER
         if use_cuda_graph:
             infer_batch_size = self.graph.find_closest_graph_batch_size(batch_size=infer_batch_size)
+        if (
+            not self.is_mtp_draft_model
+            and getattr(self.args, "run_mode", None) == "decode"
+            and os.getenv("LIGHTLLM_TRTLLM_NVLS_MOE", "0").strip().lower() in ("1", "true", "yes", "on")
+        ):
+            _sync_group = getattr(dist_group_manager, "nvls_dp_sync_group", None)
+            if _sync_group is not None:
+                _sync_t = getattr(self, "_nvls_dp_sync_buf", None)
+                if _sync_t is None:
+                    _sync_t = torch.zeros(1, dtype=torch.int64)
+                    self._nvls_dp_sync_buf = _sync_t
+                _sync_t[0] = int(infer_batch_size)
+                dist.all_reduce(_sync_t, op=dist.ReduceOp.MAX, group=_sync_group)
+                infer_batch_size = int(_sync_t[0].item())
+                if use_cuda_graph and self.graph.can_run(
+                    batch_size=infer_batch_size,
+                    max_len_in_batch=infer_max_kv_seq_len,
+                ):
+                    infer_batch_size = self.graph.find_closest_graph_batch_size(batch_size=infer_batch_size)
+                else:
+                    use_cuda_graph = False
+        if use_cuda_graph:
             graph_mode = GraphMode.CAPTURE if self.graph.need_capture(infer_batch_size) else GraphMode.REPLAY
 
         model_input = self._create_padded_decode_model_input(model_input=model_input, new_batch_size=infer_batch_size)

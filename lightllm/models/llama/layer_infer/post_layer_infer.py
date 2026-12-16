@@ -151,6 +151,14 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
                 # Fuse the BF16/FP16 -> FP32 output cast directly into cuBLAS epilogue,
                 # eliminating the intermediate [T, V] BF16 buffer and copy kernel.
                 ans_logics = self.alloc_tensor((token_num, vocab_size), dtype=torch.float32)
+                if 1 <= token_num <= 512 and normed.dtype == torch.bfloat16 and vocab_size % 64 == 0:
+                    try:
+                        import deep_gemm
+
+                        deep_gemm.bf16_gemm_nt(normed, lm_head_weight, ans_logics)
+                        return PostLayerOutput(logits=ans_logics)
+                    except Exception:
+                        pass
                 torch.mm(normed, lm_head_weight.t(), out=ans_logics, out_dtype=torch.float32)
                 return PostLayerOutput(logits=ans_logics)
 

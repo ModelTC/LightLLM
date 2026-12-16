@@ -359,6 +359,22 @@ class DeepGEMMFP8FP4B32QuantizationMethod(DeepGEMMBaseQuantizationMethod):
                 return
         except Exception:
             return
+        args = get_env_start_args()
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_nvls_trtllm import (
+            is_nvls_trtllm_moe_enabled,
+            prepare_nvls_trtllm_weights,
+        )
+
+        if (
+            getattr(args, "run_mode", None) == "decode"
+            and is_nvls_trtllm_moe_enabled()
+            and getattr(args, "tp", 0) == 4
+            and int(moe_weight.w13.weight.shape[0]) == 96
+            and int(moe_weight.w13.weight.shape[1]) == 4608
+        ):
+            prepare_nvls_trtllm_weights(moe_weight.w13, moe_weight.w2)
+            return
+
         from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_mega import (
             prepare_mega_moe_weights,
         )
