@@ -331,6 +331,8 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         previous.__exit__(None, None, None)
 
         def get_o_shape_dtype_device():
+            import gc
+
             # 在临时图中试跑一次只为获取输出张量的形状、dtype 和设备，该临时图不保存不重放。
             with torch.cuda.graph(cuda_graph=torch.cuda.CUDAGraph()):
                 probe_output = self._qsa_attention_forward(captured_input, infer_state, layer_weight)
@@ -339,10 +341,9 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
                 device = probe_output.device
                 del probe_output
 
-                import gc
-
-                gc.collect()
-                torch.cuda.empty_cache()
+            # 在退出流捕获后再回收临时对象，避免 GC 析构同步 CUDA 破坏捕获状态。
+            gc.collect()
+            torch.cuda.empty_cache()
             return shape, dtype, device
 
         output_shape, output_dtype, output_device = get_o_shape_dtype_device()
