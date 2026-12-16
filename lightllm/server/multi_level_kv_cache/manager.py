@@ -4,6 +4,8 @@ import asyncio
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 import zmq
 import inspect
+import os
+import weakref
 import pickle
 import time
 import threading
@@ -46,6 +48,10 @@ class MultiLevelKVCacheManager:
         self.cpu_cache_time_out = 0.5
         self.recv_queue = Queue(maxsize=1024)
         self.send_to_router_queue = Queue(maxsize=args.running_max_req_size)
+        self.finished_req_fd = None
+        if hasattr(os, "eventfd"):
+            self.finished_req_fd = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+            weakref.finalize(self, os.close, self.finished_req_fd)
         self.cpu_cache_thread = threading.Thread(target=self.cpu_cache_hanle_loop, daemon=True)
         self.cpu_cache_thread.start()
 
@@ -145,7 +151,7 @@ class MultiLevelKVCacheManager:
         # 超时时，放弃进行 cache page 的匹配。
         current_time = time.time()
         if current_time - start_time >= self.cpu_cache_time_out:
-            self.send_to_router_queue.put(group_req_indexes)
+            self._queue_finished_group(group_req_indexes)
             logger.warning(
                 f"cache matching time out {current_time - start_time}s, "
                 f"group_req_id: {group_req_indexes.group_req_id}"
@@ -212,8 +218,14 @@ class MultiLevelKVCacheManager:
         for req in reqs:
             self.shm_req_manager.put_back_req_obj(req)
 
-        self.send_to_router_queue.put(group_req_indexes)
+        self._queue_finished_group(group_req_indexes)
         return
+
+    def _queue_finished_group(self, group_req_indexes: GroupReqIndexes):
+        # Publish before waking the single socket owner. One read can cover many workers.
+        self.send_to_router_queue.put(group_req_indexes)
+        if self.finished_req_fd is not None:
+            os.eventfd_write(self.finished_req_fd, 1)
 
     def _send_finished_groups(self):
         while True:
@@ -242,17 +254,24 @@ class MultiLevelKVCacheManager:
         return recv_objs
 
     def task_loop(self):
+        poller = zmq.Poller()
+        poller.register(self.zmq_recv_socket, zmq.POLLIN)
+        if self.finished_req_fd is not None:
+            poller.register(self.finished_req_fd, zmq.POLLIN)
+        # Keep bounded polling on platforms without eventfd.
+        timeout = None if self.finished_req_fd is not None else 5
         while True:
             try:
+                ready = dict(poller.poll(timeout))
+                if ready.get(self.finished_req_fd, 0) & zmq.POLLIN:
+                    os.eventfd_read(self.finished_req_fd)
                 self._send_finished_groups()
-                recv_objs = self._recv_groups()
-                for recv_obj in recv_objs:
-                    self.recv_queue.put(recv_obj)
-                if len(recv_objs) == 0:
-                    time.sleep(0.005)
+                if ready.get(self.zmq_recv_socket, 0) & zmq.POLLIN:
+                    for recv_obj in self._recv_groups():
+                        self.recv_queue.put(recv_obj)
             except Exception as e:
-                logger.exception(f"detoken process has exception {str(e)}")
-                raise e
+                logger.exception(f"multi-level cache manager failed: {e}")
+                raise
 
 
 def start_multi_level_kv_cache_manager(args, pipe_writer):

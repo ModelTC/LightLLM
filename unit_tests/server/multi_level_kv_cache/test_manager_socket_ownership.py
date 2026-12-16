@@ -1,3 +1,4 @@
+import os
 import pickle
 import threading
 import time
@@ -28,6 +29,11 @@ def manager(monkeypatch):
     send_socket = MagicMock()
     recv_socket = Mock()
     context = Mock()
+    test_context = zmq.Context()
+    receiver = test_context.socket(zmq.PULL)
+    receiver.bind("inproc://cache-test")
+    sender = test_context.socket(zmq.PUSH)
+    sender.connect("inproc://cache-test")
 
     def socket(kind):
         if kind == zmq.PULL:
@@ -56,14 +62,60 @@ def manager(monkeypatch):
     cache_manager = MultiLevelKVCacheManager(
         SimpleNamespace(zmq_mode="tcp://", enable_cpu_cache=True, enable_disk_cache=False, running_max_req_size=2)
     )
+    cache_manager.zmq_recv_socket = receiver
+    cache_manager.test_sender = sender
     try:
         yield cache_manager, sent, send_started, send_allowed, socket_threads
     finally:
+        sender.close(0)
+        receiver.close(0)
+        test_context.term()
         send_allowed.set()
         cache_manager.cpu_cache_thread.join(timeout=5)
         cache_manager.executor.shutdown(wait=False)
         assert set(socket_threads) == {threading.get_ident()}
         send_socket.connect.assert_called_once_with("tcp://127.0.0.1:2")
+
+
+def run_until_sent(cache_manager, sent, count):
+    # Use real poll events and fail promptly if a notification gets lost.
+    original = zmq.Poller.poll
+    deadline = time.monotonic() + 5
+
+    def poll(poller, timeout=None):
+        if sent.qsize() >= count:
+            raise StopLoop()
+        assert time.monotonic() < deadline
+        events = original(poller, 5000 if timeout is None else timeout)
+        if timeout is None:
+            assert events, "cache completion did not wake the poller"
+        return events
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(zmq.Poller, "poll", poll)
+        with pytest.raises(StopLoop):
+            cache_manager.task_loop()
+
+
+@pytest.mark.skipif(not hasattr(os, "eventfd"), reason="requires eventfd")
+def test_coalesced_completions(manager):
+    cache_manager, sent, *_ = manager
+    groups = [GroupReqIndexes(i, None, [], time.time()) for i in range(2)]
+    for group in groups:
+        cache_manager._queue_finished_group(group)
+    run_until_sent(cache_manager, sent, 2)
+    assert [sent.get_nowait() for _ in groups] == groups
+    with pytest.raises(BlockingIOError):
+        os.eventfd_read(cache_manager.finished_req_fd)
+
+
+def test_completion_without_eventfd(manager):
+    cache_manager, sent, *_ = manager
+    cache_manager.finished_req_fd = None
+    group = GroupReqIndexes(1, None, [], time.time())
+    cache_manager._queue_finished_group(group)
+    run_until_sent(cache_manager, sent, 1)
+    assert sent.get_nowait() is group
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -72,7 +124,6 @@ def test_concurrent_workers_send_on_task_loop_thread(manager, expired):
     groups = [GroupReqIndexes(i, None, [], time.time()) for i in range(100)]
     start_time = time.time() - 10 if expired else time.time()
     worker_threads = []
-    real_sleep = time.sleep
 
     def match(group):
         worker_threads.append(threading.get_ident())
@@ -82,20 +133,10 @@ def test_concurrent_workers_send_on_task_loop_thread(manager, expired):
         with ThreadPoolExecutor(max_workers=8) as executor:
             list(executor.map(match, groups))
 
-    def sleep(interval):
-        assert interval == 0.005
-        if sent.qsize() >= len(groups):
-            raise StopLoop()
-        real_sleep(0.001)
-
-    cache_manager.zmq_recv_socket.recv_pyobj.side_effect = zmq.Again
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(manager_impl.time, "sleep", sleep)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            workers = executor.submit(run_workers)
-            with pytest.raises(StopLoop):
-                cache_manager.task_loop()
-            workers.result(timeout=5)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        workers = executor.submit(run_workers)
+        run_until_sent(cache_manager, sent, len(groups))
+        workers.result(timeout=5)
     assert sorted(sent.get(timeout=5).group_req_id for _ in groups) == list(range(100))
     assert sent.empty()
     assert set(socket_threads).isdisjoint(worker_threads)
@@ -105,36 +146,17 @@ def test_send_before_recv(manager):
     cache_manager, sent, _, _, _ = manager
     pending = GroupReqIndexes(1, None, [], time.time())
     incoming = GroupReqIndexes(2, None, [], time.time())
-    cache_manager.send_to_router_queue.put(pending)
-    order = []
-    recv_count = {"n": 0}
+    cache_manager._queue_finished_group(pending)
+    cache_manager.test_sender.send_pyobj(incoming)
+    assert cache_manager.zmq_recv_socket.poll(1000, zmq.POLLIN)
 
     def send(group, protocol):
-        order.append(("send", group.group_req_id))
+        assert cache_manager.recv_queue.empty()
         sent.put(group)
 
-    def recv(*args, **kwargs):
-        order.append(("recv",))
-        recv_count["n"] += 1
-        if recv_count["n"] == 1:
-            return incoming
-        raise zmq.Again()
-
     cache_manager.send_to_router.send_pyobj.side_effect = send
-    cache_manager.zmq_recv_socket.recv_pyobj.side_effect = recv
-
-    def sleep(interval):
-        assert interval == 0.005
-        raise StopLoop()
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(manager_impl.time, "sleep", sleep)
-        with pytest.raises(StopLoop):
-            cache_manager.task_loop()
-    assert order[0] == ("send", 1)
-    assert ("recv",) in order
-    assert order.index(("send", 1)) < order.index(("recv",))
-    assert cache_manager.recv_queue.get_nowait() is incoming
+    run_until_sent(cache_manager, sent, 1)
+    assert cache_manager.recv_queue.get_nowait() == incoming
     assert sent.get_nowait() is pending
 
 
@@ -143,16 +165,9 @@ def test_blocked_send_holds_recv_on_the_same_thread(manager):
     groups = [GroupReqIndexes(i, None, [], time.time()) for i in range(4)]
     incoming = GroupReqIndexes(9, None, [], time.time())
     send_allowed.clear()
-    cache_manager.send_to_router_queue.put(groups[0])
-
-    def recv(*args, **kwargs):
-        if recv.calls == 0:
-            recv.calls += 1
-            return incoming
-        raise zmq.Again()
-
-    recv.calls = 0
-    cache_manager.zmq_recv_socket.recv_pyobj.side_effect = recv
+    cache_manager._queue_finished_group(groups[0])
+    cache_manager.test_sender.send_pyobj(incoming)
+    assert cache_manager.zmq_recv_socket.poll(1000, zmq.POLLIN)
     worker_blocked = threading.Event()
     put = cache_manager.send_to_router_queue.put
 
@@ -163,8 +178,8 @@ def test_blocked_send_holds_recv_on_the_same_thread(manager):
     def fill_queue():
         assert send_started.wait(5)
         assert cache_manager.recv_queue.empty()
-        cache_manager.send_to_router_queue.put(groups[1])
-        cache_manager.send_to_router_queue.put(groups[2])
+        cache_manager._queue_finished_group(groups[1])
+        cache_manager._queue_finished_group(groups[2])
         cache_manager.send_to_router_queue.put = publish
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(cache_manager._handle_group_req_multi_cache_match, groups[3], time.time() - 10)
@@ -177,19 +192,10 @@ def test_blocked_send_holds_recv_on_the_same_thread(manager):
                 send_allowed.set()
             future.result(timeout=5)
 
-    def sleep(interval):
-        assert interval == 0.005
-        if sent.qsize() < len(groups):
-            return
-        raise StopLoop()
-
     filler = threading.Thread(target=fill_queue)
     filler.start()
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(manager_impl.time, "sleep", sleep)
-        with pytest.raises(StopLoop):
-            cache_manager.task_loop()
+    run_until_sent(cache_manager, sent, len(groups))
     filler.join(timeout=5)
     assert not filler.is_alive()
     assert [sent.get(timeout=5).group_req_id for _ in range(4)] == list(range(4))
-    assert cache_manager.recv_queue.get_nowait() is incoming
+    assert cache_manager.recv_queue.get_nowait() == incoming
