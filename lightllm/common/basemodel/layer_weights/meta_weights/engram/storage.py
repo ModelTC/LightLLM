@@ -49,4 +49,4 @@ class EngramHostStorage:
         return buffer
 
     def register(self) -> None:
-        register_cpu_tensor_storage(self.buffer, chunked=True)
+        register_cpu_tensor_storage(self.buffer)

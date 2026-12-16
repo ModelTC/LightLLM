@@ -61,7 +61,6 @@ def test_registration_lives_until_last_view(
 ) -> None:
     cpu_args.enable_dp_prompt_cache_fetch = shared
     page = mmap.PAGESIZE
-    monkeypatch.setattr(cuda_host_memory, "HOST_REGISTER_CHUNK_BYTES", page)
     tensor = utils.create_page_pool_tensor(size=(2 * page + 13,), dtype=torch.uint8)
     ptr = tensor.data_ptr()
     end = ptr + tensor.nbytes
@@ -77,7 +76,7 @@ def test_registration_lives_until_last_view(
     monkeypatch.setattr(cuda_host_memory, "unregister_host_memory", record_unregister)
     assert tensor.is_shared() == shared
     view = tensor[page - 1 :]
-    cuda_host_memory.register_cpu_tensor_storage(view, chunked=True)
+    cuda_host_memory.register_cpu_tensor_storage(view)
     values = torch.full_like(view, 13, device="cuda")
     copy_bounded_att_tensors([(values, view)])
     result = torch.empty_like(values)
@@ -89,7 +88,7 @@ def test_registration_lives_until_last_view(
     assert view.is_pinned()
     del view
     gc.collect()
-    assert unregistered == [ptr + 2 * page, ptr + page, ptr]
+    assert unregistered == [ptr]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

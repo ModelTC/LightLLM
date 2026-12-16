@@ -7,7 +7,7 @@ from math import prod
 
 import torch
 
-from lightllm.utils import cuda_host_memory
+from lightllm.utils.cuda_host_memory import register_cpu_tensor_storage
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
@@ -30,23 +30,18 @@ def create_page_pool_tensor(
     CPU 页池在启用 DP fetch 时直接使用共享 Storage，避免普通 pinned Tensor
     经 Queue 导出时重新分配共享存储、复制整块页池，并丢失原地址的 CUDA 注册。
     接收进程仍需为自己的共享映射地址注册 CUDA；注册状态不随 Tensor 传递。
-
-    私有和共享 CPU 锁页池都可能分段注册。即使 Tensor 连续且 is_pinned() 为 True，
-    单个槽位也可能跨越多个 CUDA 注册区间。直接用 copy_() 或 .to("cuda") 搬运
-    跨段数据可能触发 cudaErrorInvalidValue。页池与 GPU 之间请使用
-    copy_bounded_att_tensors 或直接访问映射内存的专用内核。
     """
     device = torch.device(device)
     pin_memory = pin_memory and device.type == "cpu"
     shared = device.type == "cpu" and get_env_start_args().enable_dp_prompt_cache_fetch
     nbytes = prod(size) * dtype.itemsize
 
-    # 私有锁页池使用独立的匿名映射，跨段读写使用 copy_bounded_att_tensors。
+    # 私有锁页池使用独立的匿名映射，与共享页池一样整块注册。
     if not shared:
         if pin_memory and nbytes > 0:
             mapping = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
             tensor = torch.frombuffer(mapping, dtype=dtype).view(size)
-            cuda_host_memory.register_cpu_tensor_storage(tensor, chunked=True)
+            register_cpu_tensor_storage(tensor)
             allocator = "mmap"
         else:
             tensor = torch.empty(size=size, dtype=dtype, device=device)
@@ -67,7 +62,7 @@ def create_page_pool_tensor(
         size=size,
     )
 
-    # 阶段三：在当前进程原地分段注册，跨段读写使用 copy_bounded_att_tensors。
+    # 阶段三：在当前进程原地注册整个共享存储。
     # 不调用 tensor.pin_memory()，否则会另建私有 pinned 存储，破坏共享关系。
     # 空页池没有数据，无需注册；显式 pin_memory=False 时仅创建共享 CPU 存储。
     if pin_memory:
@@ -88,13 +83,12 @@ def create_page_pool_tensor(
 def register_page_pool_tensor(tensor: torch.Tensor) -> None:
     """将共享 CPU 存储注册到当前进程，已 pinned、空存储或 GPU Tensor 无需处理。
 
-    接收端必须先选定自己的 CUDA device。按底层 Storage 分段注册，避免多个视图重复注册
-    重叠区间；注册和注销信息只保存在本进程，不依赖发送方的对象属性或默认 GPU。
+    接收端必须先选定自己的 CUDA device。注册状态仅在本进程内有效，同一存储的多个视图共用一次注册。
     """
     if tensor.device.type != "cpu" or tensor.numel() == 0 or tensor.is_pinned():
         return
     assert tensor.is_shared(), "page pool registration requires shared CPU storage"
-    cuda_host_memory.register_cpu_tensor_storage(tensor, chunked=True)
+    register_cpu_tensor_storage(tensor)
     logger.info(
         f"Registered shared bounded attention page pool: bytes={tensor.untyped_storage().nbytes()}, "
         f"cuda_device={torch.cuda.current_device()}, "

@@ -1,4 +1,3 @@
-import mmap
 from uuid import uuid4
 
 import pytest
@@ -6,7 +5,6 @@ import torch
 
 from lightllm.common.basemodel.layer_weights.meta_weights.engram import storage
 from lightllm.models.qwen4_moe.layer_weights.engram_weight import Qwen4EngramWeight
-from lightllm.utils import cuda_host_memory
 from lightllm.utils.envs_utils import get_unique_server_name
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -15,12 +13,10 @@ SHARDS = [f"table.shard_{index}.weight" for index in range(4)]
 
 @pytest.mark.parametrize("offload,dtype", [(False, torch.float16), (True, torch.bfloat16)])
 def test_streamed_tp_shards_and_gather_replay(monkeypatch, runtime_start_args, offload, dtype):
-    # Exercise a lookup across two registrations (row 12 on a 4 KiB host).
-    monkeypatch.setattr(cuda_host_memory, "HOST_REGISTER_CHUNK_BYTES", mmap.PAGESIZE)
     monkeypatch.setenv("LIGHTLLM_DP_SIZE", "1")
     monkeypatch.setenv("LIGHTLLM_DP_WORLD_SIZE", "3")
     table = (torch.arange(1024 * 160).view(1024, 160) % 127 - 64).to(dtype)
-    ids = torch.tensor([[0, 12, 341], [511, 682, 1023]], device="cuda")
+    ids = torch.tensor([[0, 255, 341], [511, 682, 1023]], device="cuda")
     weights = []
     for rank in range(3):
         monkeypatch.setenv("LIGHTLLM_CURRENT_RANK_IN_DP", str(rank))
