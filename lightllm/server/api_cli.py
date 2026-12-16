@@ -624,6 +624,11 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )
 
     parser.add_argument("--use_reward_model", action="store_true", help="use reward model")
+    parser.add_argument(
+        "--use_decision_model",
+        action="store_true",
+        help="use prefill-only multimodal decision model (SenseNova-Decision)",
+    )
 
     parser.add_argument("--use_tgi_api", action="store_true", help="use tgi input and ouput format")
     parser.add_argument(

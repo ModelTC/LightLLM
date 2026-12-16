@@ -46,6 +46,8 @@ from .multimodal_params import MultimodalParams
 from .httpserver.manager import HttpServerManager
 from .httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
 from .api_lightllm import lightllm_get_score
+from .api_decision import lightllm_decision
+from .api_ams_score import lightllm_ams_score
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.error_utils import (
@@ -249,6 +251,7 @@ def get_weight_version():
     return {"weight_version": g_objs.args.weight_version}
 
 
+@app.get("/readyz", summary="Check server readiness")
 @app.get("/healthz", summary="Check server health")
 @app.get("/health", summary="Check server health")
 @app.head("/health", summary="Check server health")
@@ -378,6 +381,56 @@ async def get_score(request: Request) -> Response:
         return Response(status_code=499)
     except Exception as e:
         return create_error_response(HTTPStatus.EXPECTATION_FAILED, str(e))
+
+
+@app.post("/v1/decision")
+async def v1_decision(request: Request) -> Response:
+    if get_env_start_args().run_mode in ["prefill", "decode"]:
+        return create_error_response(
+            HTTPStatus.EXPECTATION_FAILED, "service in pd mode dont recv reqs from http interface"
+        )
+
+    try:
+        return await lightllm_decision(request, g_objs.httpserver_manager, force_jev_official=False)
+    except ServerBusyError as e:
+        logger.warning("Server busy detail: %s", e.message)
+        return create_server_busy_response(e)
+    except InvalidRequestError as e:
+        return create_error_response(HTTPStatus.BAD_REQUEST, str(e))
+    except ClientDisconnected as e:
+        logger.warning(str(e))
+        return Response(status_code=499)
+    except Exception as e:
+        logger.error("Decision inference error: %s", str(e), exc_info=True)
+        return create_error_response(HTTPStatus.EXPECTATION_FAILED, str(e))
+
+
+@app.post("/v1/systemone")
+async def v1_systemone(request: Request) -> Response:
+    if get_env_start_args().run_mode in ["prefill", "decode"]:
+        return create_error_response(
+            HTTPStatus.EXPECTATION_FAILED, "service in pd mode dont recv reqs from http interface"
+        )
+
+    try:
+        return await lightllm_decision(request, g_objs.httpserver_manager, force_jev_official=True)
+    except ServerBusyError as e:
+        logger.warning("Server busy detail: %s", e.message)
+        return create_server_busy_response(e)
+    except InvalidRequestError as e:
+        return create_error_response(HTTPStatus.BAD_REQUEST, str(e))
+    except ClientDisconnected as e:
+        logger.warning(str(e))
+        return Response(status_code=499)
+    except Exception as e:
+        logger.error("SystemOne (Jev 1.14) decision inference error: %s", str(e), exc_info=True)
+        return create_error_response(HTTPStatus.EXPECTATION_FAILED, str(e))
+
+
+@app.post("/v1/score")
+async def v1_score(request: Request) -> Response:
+    """AMS <-> LightLLM Decision (Jev 1.14) Engine Protocol v1 (application/msgpack)."""
+    return await lightllm_ams_score(request, g_objs.httpserver_manager)
 
 
 @app.post("/")

@@ -479,8 +479,20 @@ def is_linear_att_mixed_model(model_path: str) -> bool:
         return False
 
 
+@lru_cache(maxsize=None)
+def is_decision_model(model_path: str) -> bool:
+    """Whether the checkpoint is a prefill-only SenseNova-Decision model."""
+    try:
+        config_json = get_config_json(model_path)
+        return "decision_codebook" in config_json or "decision_attention_mode" in config_json
+    except Exception:
+        return False
+
+
 def is_hybrid_att_model(model_path: str) -> bool:
     """Models whose non-full attention state follows hybrid checkpoint pages."""
+    if is_decision_model(model_path):
+        return False
     return get_model_type(model_path) in ("deepseek_v4", "deepseek_v41") or is_linear_att_mixed_model(model_path)
 
 

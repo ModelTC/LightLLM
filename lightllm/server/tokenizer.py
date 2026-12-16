@@ -123,11 +123,23 @@ def get_tokenizer(
 
         tokenizer = Qwen4MoeTokenizer(tokenizer=tokenizer, model_path=tokenizer_name, model_cfg=model_cfg)
     elif model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe"] and "vision_config" in model_cfg:
-        from ..models.qwen3_5.model import QWen3_5Tokenizer
-        from transformers import AutoImageProcessor
+        from transformers import AutoImageProcessor, AutoProcessor
 
-        image_processor = AutoImageProcessor.from_pretrained(tokenizer_name)
-        tokenizer = QWen3_5Tokenizer(tokenizer=tokenizer, image_processor=image_processor, model_cfg=model_cfg)
+        try:
+            image_processor = AutoImageProcessor.from_pretrained(tokenizer_name)
+        except Exception:
+            image_processor = AutoProcessor.from_pretrained(tokenizer_name).image_processor
+
+        if "decision_codebook" in model_cfg or "decision_attention_mode" in model_cfg:
+            from ..models.sensenova_decision.model import SenseNovaDecisionTokenizer
+
+            tokenizer = SenseNovaDecisionTokenizer(
+                tokenizer=tokenizer, image_processor=image_processor, model_cfg=model_cfg
+            )
+        else:
+            from ..models.qwen3_5.model import QWen3_5Tokenizer
+
+            tokenizer = QWen3_5Tokenizer(tokenizer=tokenizer, image_processor=image_processor, model_cfg=model_cfg)
     elif model_cfg.get("thinker_config") is not None:
         from ..models.qwen3_omni_moe_thinker.model import QWen3OmniTokenizer
         from transformers import AutoProcessor

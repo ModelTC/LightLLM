@@ -262,7 +262,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
                         audio.token_id = None
                         audio.token_num = None
                         audio.start_index_in_embed_cache = None
-                if ids_to_release:
+                if ids_to_release and self.enable_multimodal:
                     self.cache_client.root.release(ids_to_release)
         return
 
@@ -660,6 +660,13 @@ class HttpServerManager(HttpRlManagerHelper, object):
             if self.enable_multimodal:
                 multimodal_params.verify_resource_limits()
                 await self._alloc_multimodal_resources(multimodal_params, sampling_params)
+                prompt_ids = await asyncio.to_thread(
+                    self.tokenizer.encode,
+                    prompt,
+                    multimodal_params,
+                    add_special_tokens=sampling_params.add_special_tokens,
+                )
+            elif self.args.use_decision_model and multimodal_params is not None and multimodal_params.images:
                 prompt_ids = await asyncio.to_thread(
                     self.tokenizer.encode,
                     prompt,
@@ -1127,6 +1134,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
                                 metadata["logprobs"] = req.get_output_logprobs_metadata(src_index, self.tokenizer)
                                 if self.args.use_reward_model:
                                     metadata["score"] = float(req.reward_score)
+                                if self.args.use_decision_model:
+                                    metadata["decision_scores"] = list(req.decision_scores)
 
                                 if req.finish_token_index != src_index:
                                     finish_status = FinishStatus(FinishStatus.NO_FINISH)

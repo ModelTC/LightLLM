@@ -16,6 +16,7 @@ from rpyc.utils.factory import unix_connect
 from lightllm.server.router.model_infer.mode_backend import (
     ChunkedPrefillBackend,
     RewardModelBackend,
+    DecisionModelBackend,
     DPChunkedPrefillBackend,
     DiversehBackend,
     PDChunkedPrefillForPrefillNode,
@@ -56,6 +57,7 @@ class ModelRpcServer(rpyc.Service):
         kvargs["rank_id"] = self.rank
         self.world_size = kvargs["world_size"]
         use_reward_model = self.args.use_reward_model
+        use_decision_model = self.args.use_decision_model
         diverse_mode = self.args.diverse_mode
 
         is_prefill_node = self.args.run_mode == "prefill"
@@ -75,6 +77,8 @@ class ModelRpcServer(rpyc.Service):
 
         elif self.args.dp > 1:
             self.backend = DPChunkedPrefillBackend()
+        elif use_decision_model:
+            self.backend = DecisionModelBackend()
         elif use_reward_model:
             self.backend = RewardModelBackend()
         elif diverse_mode:

@@ -15,7 +15,7 @@ def _sigmoid_mul_kernel(
     GATE_N: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_N)
     mask = offs < N
     x_ptrs = x + row * stride_x_m + offs * stride_x_n

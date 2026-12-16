@@ -1,5 +1,6 @@
 from .chunked_prefill.impl import ChunkedPrefillBackend
 from .chunked_prefill.impl_for_reward_model import RewardModelBackend
+from .chunked_prefill.impl_for_decision_model import DecisionModelBackend
 
 from .dp_backend.impl import DPChunkedPrefillBackend
 from .diverse_backend.impl import DiversehBackend

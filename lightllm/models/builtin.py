@@ -1,6 +1,6 @@
 """Built-in model registrations; keep implementation imports out of this file."""
 
-from .registry import ModelRegistry, is_reward_model, llm_model_type_is
+from .registry import ModelRegistry, is_reward_model, is_sensenova_decision_model, llm_model_type_is
 from .draft_registry import DraftModelRegistry
 
 
@@ -102,6 +102,12 @@ ModelRegistry.register(
 )
 ModelRegistry.register("qwen3", "lightllm.models.qwen3.model:Qwen3TpPartModel")
 ModelRegistry.register(["qwen3_5"], "lightllm.models.qwen3_5.model:Qwen3_5TpPartModel", is_multimodal=True)
+ModelRegistry.register(
+    ["qwen3_5"],
+    "lightllm.models.sensenova_decision.model:SenseNovaDecisionTpPartModel",
+    is_multimodal=True,
+    condition=is_sensenova_decision_model(),
+)
 ModelRegistry.register(
     "sensenova_loop", "lightllm.models.sensenova_loop.model:SenseNovaLoopTpPartModel", is_multimodal=True
 )

@@ -136,6 +136,8 @@ class Req(ctypes.Structure):
         ("can_released_mark", ctypes.c_bool),
         # reward_model 使用的变量
         ("reward_score", ctypes.c_float),
+        # decision_model (SenseNova-Decision) 输出的 256 维 float32 结果向量
+        ("decision_scores", ctypes.c_float * 256),
         # 请求回复累计概率和
         ("cumlogprob", ctypes.c_float),
         # mtp draft model 多输出命中接受的token数量

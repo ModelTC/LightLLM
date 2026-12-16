@@ -86,7 +86,7 @@ def _qk_rms_norm_fused_kernel(
     FP32_MULTIPLY: tl.constexpr,
 ):
     # PID 0: 处理第几个 Token (Row)
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
     # PID 1: 处理第几个 Head (Combo Index)
     # 范围是 [0, num_heads_q + num_heads_k)
     combo_head_idx = tl.program_id(1)

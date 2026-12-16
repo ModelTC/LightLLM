@@ -122,6 +122,11 @@ def is_reward_model() -> Callable[[Dict[str, any]], bool]:
     return lambda model_cfg: "RewardModel" in (model_cfg.get("architectures") or [""])[0]
 
 
+def is_sensenova_decision_model() -> Callable[[Dict[str, any]], bool]:
+    """Predicate: whether the model is a SenseNova-Decision model."""
+    return lambda model_cfg: "decision_codebook" in model_cfg or "decision_attention_mode" in model_cfg
+
+
 def llm_model_type_is(name: Union[str, List[str]]) -> Callable[[Dict[str, any]], bool]:
     """Predicate: matches model_cfg.get("llm_config").get("model_type") == name."""
     names = [name] if isinstance(name, str) else name

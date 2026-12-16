@@ -1,0 +1,18 @@
+{
+  "16384": {
+    "num_stages": 2,
+    "num_warps": 4
+  },
+  "4096": {
+    "num_stages": 4,
+    "num_warps": 2
+  },
+  "594": {
+    "num_stages": 3,
+    "num_warps": 4
+  },
+  "65536": {
+    "num_stages": 5,
+    "num_warps": 2
+  }
+}

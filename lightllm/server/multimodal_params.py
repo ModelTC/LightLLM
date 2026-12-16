@@ -39,10 +39,14 @@ class AudioItem:
         self.audio_length = None
 
         self._preload_data = None
+        self.preprocessed_patches = False
+        self.patch_dtype = None
+        self.feature_start = 0
+        self.grid_thw = None
         self.extra_params = {}
 
     async def preload(self, request: Request):
-        if self._preload_data is not None:
+        if self.preprocessed_patches or self._preload_data is not None:
             return
 
         try:
@@ -135,10 +139,14 @@ class ImageItem:
         self.image_h = 0
 
         self._preload_data = None
+        self.preprocessed_patches = False
+        self.patch_dtype = None
+        self.feature_start = 0
+        self.grid_thw = None
         self.extra_params = {}
 
     async def preload(self, request: Request):
-        if self._preload_data is not None:
+        if self.preprocessed_patches or self._preload_data is not None:
             return
 
         start_args = get_env_start_args()
@@ -221,6 +229,14 @@ class ImageItem:
         ret["grid_thwd"] = self.grid_thwd
         ret["start_idx"] = self.start_idx
         ret["md5"] = self.md5
+        if self.preprocessed_patches:
+            ret["preprocessed_patches"] = True
+        if self.patch_dtype:
+            ret["patch_dtype"] = self.patch_dtype
+        if self.feature_start:
+            ret["feature_start"] = self.feature_start
+        if self.grid_thw is not None:
+            ret["grid_thw"] = self.grid_thw
         return ret
 
     def to_origin_dict(self):

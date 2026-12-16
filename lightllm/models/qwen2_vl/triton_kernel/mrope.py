@@ -31,8 +31,8 @@ def _mrope_triton_fused_kernel(
     HEAD_K: tl.constexpr,
     BLOCK_DMODEL: tl.constexpr,
 ):
-    head_index = tl.program_id(0)
-    seq_index = tl.program_id(1)
+    seq_index = tl.program_id(0).to(tl.int64)
+    head_index = tl.program_id(1)
 
     dim_range0 = tl.arange(0, BLOCK_DMODEL // 2)
     dim_range1 = dim_range0 + BLOCK_DMODEL // 2
@@ -148,7 +148,7 @@ def mrope_triton_fused(
     num_stages = run_config["num_stages"]
     num_warps = run_config["num_warps"]
 
-    grid = (head_num_q + head_num_k, num_tokens)
+    grid = (num_tokens, head_num_q + head_num_k)
     _mrope_triton_fused_kernel[grid](
         q=q,
         k=k,

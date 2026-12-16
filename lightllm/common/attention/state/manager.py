@@ -227,9 +227,17 @@ class AttentionStateManager:
             # 按每页开销直接计算容量，预留一个 HOLD 页；静态量化参数占比较小，不单独扣减。
             assert args.page_size > 0, "capacity planning requires a positive page size"
             page_bytes = self.get_full_att_token_bytes() * args.page_size
-            if page_bytes > budget:
-                raise MemoryError("attention storage budget cannot fit HOLD pages")
-            token_capacity = (budget // page_bytes - 1) * args.page_size
+            if page_bytes == 0:
+                # Stateless prefill-only models allocate 0 bytes of KV cache; keep a virtual
+                # token-index domain large enough for both max_req_total_len and batching.
+                token_capacity = max(
+                    args.max_req_total_len + args.page_size,
+                    args.batch_max_tokens * 2,
+                )
+            else:
+                if page_bytes > budget:
+                    raise MemoryError("attention storage budget cannot fit HOLD pages")
+                token_capacity = (budget // page_bytes - 1) * args.page_size
 
             # 各 rank 的显存余量可能不同，统一采用最小容量。
             if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:

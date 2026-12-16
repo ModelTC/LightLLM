@@ -217,8 +217,31 @@ class Qwen3VisionTransformerPretrainedModel(nn.Module):
     def load_model(self, weight_dir):
 
         processor_config_path = os.path.join(weight_dir, "preprocessor_config.json")
-        with open(processor_config_path, "r") as f:
-            processor_config_dict = json.load(f)
+        if os.path.isfile(processor_config_path):
+            with open(processor_config_path, "r") as f:
+                processor_config_dict = json.load(f)
+        else:
+            alt_path = os.path.join(weight_dir, "processor_config.json")
+            with open(alt_path, "r") as f:
+                raw_cfg = json.load(f)
+            processor_config_dict = raw_cfg.get("image_processor", raw_cfg)
+
+        config_path = os.path.join(weight_dir, "config.json")
+        if os.path.isfile(config_path):
+            with open(config_path, "r") as f:
+                model_cfg = json.load(f)
+            decision_media = model_cfg.get("decision_media")
+            if isinstance(decision_media, dict):
+                size_cfg = dict(processor_config_dict.get("size") or {})
+                if "image_min_pixels" in decision_media:
+                    size_cfg["shortest_edge"] = int(decision_media["image_min_pixels"])
+                    processor_config_dict["min_pixels"] = int(decision_media["image_min_pixels"])
+                if "image_max_pixels" in decision_media:
+                    size_cfg["longest_edge"] = int(decision_media["image_max_pixels"])
+                    processor_config_dict["max_pixels"] = int(decision_media["image_max_pixels"])
+                if size_cfg:
+                    processor_config_dict["size"] = size_cfg
+
         self.processor = Qwen2VLImageProcessor(**processor_config_dict)
 
         bin_weight_files = [file_ for file_ in os.listdir(weight_dir) if file_.endswith(".bin")]
@@ -227,16 +250,16 @@ class Qwen3VisionTransformerPretrainedModel(nn.Module):
             for file_ in bin_weight_files:
                 f = torch.load(os.path.join(weight_dir, file_), "cpu")
                 for k, v in f.items():
-                    if "model.visual" in k:
-                        weight_dict[k[len("model.visual.") :]] = v
+                    if "model.visual." in k:
+                        weight_dict[k.split("model.visual.", 1)[1]] = v
         else:
             hf_weight_files = [file_ for file_ in os.listdir(weight_dir) if file_.endswith(".safetensors")]
             weight_dict = {}
             for file_ in hf_weight_files:
                 f = safe_open(os.path.join(weight_dir, file_), "pt", "cpu")
                 for k in f.keys():
-                    if "model.visual" in k:
-                        weight_dict[k[len("model.visual.") :]] = f.get_tensor(k)
+                    if "model.visual." in k:
+                        weight_dict[k.split("model.visual.", 1)[1]] = f.get_tensor(k)
 
         self.load_state_dict(weight_dict)
 

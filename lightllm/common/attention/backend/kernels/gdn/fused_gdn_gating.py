@@ -25,7 +25,8 @@ def fused_gdn_gating_kernel(
     threshold: tl.constexpr,
     BLK_HEADS: tl.constexpr,
 ):
-    i_b, i_d = tl.program_id(0), tl.program_id(1)
+    i_b = tl.program_id(0).to(tl.int64)
+    i_d = tl.program_id(1)
     head_off = i_d * BLK_HEADS + tl.arange(0, BLK_HEADS)
     off = i_b * NUM_HEADS + head_off
     off_a = i_b * stride_a_row + head_off

@@ -143,6 +143,7 @@ class StartArgs:
     )
     enable_prompt_logprobs: bool = field(default=False)
     use_reward_model: bool = field(default=False)
+    use_decision_model: bool = field(default=False)
     use_tgi_api: bool = field(default=False)
     health_monitor: bool = field(default=False)
     enable_profiling: Optional[str] = field(

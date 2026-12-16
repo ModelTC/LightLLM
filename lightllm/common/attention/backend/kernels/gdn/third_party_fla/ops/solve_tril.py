@@ -453,6 +453,8 @@ def solve_tril(
     output_dtype: torch.dtype = torch.float,
     *,
     split_diagonal: bool = False,
+    use_tma: Optional[bool] = None,
+    num_warps: Optional[int] = None,
 ) -> torch.Tensor:
     """
     Compute the inverse of the matrix I + A
@@ -481,11 +483,16 @@ def solve_tril(
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
 
     Ai = torch.zeros_like(A, dtype=output_dtype)
+    effective_use_tma = is_tma_supported if use_tma is None else use_tma
     # Ensure Triton allocator is set for TMA kernels that require scratch memory
-    if is_tma_supported:
+    if effective_use_tma:
         _ensure_triton_allocator()
 
     split_args = {}
+    launch_kwargs = {}
+    if num_warps is not None:
+        launch_kwargs["num_warps"] = num_warps
+
     if BT == 16:
         merge_fn = solve_tril_16x16_kernel
     elif BT == 32:
@@ -497,7 +504,9 @@ def solve_tril(
         if split_diagonal and T >= BT and diag_numel <= A.numel():
             # Keep diagonal inverses in FP32 until the final output conversion.
             diag = torch.empty((NT, B * H, 4, 16, 16), dtype=torch.float32, device=A.device)
-            _invert_64_diagonal_tiles[NT, B * H, 4](A, diag, cu_seqlens, chunk_indices, T, H=H, num_warps=4)
+            _invert_64_diagonal_tiles[NT, B * H, 4](
+                A, diag, cu_seqlens, chunk_indices, T, H=H, num_warps=num_warps or 4
+            )
             split_args = {"Diag": diag, "PREINVERTED": True}
 
     merge_fn[NT, B * H](
@@ -508,8 +517,9 @@ def solve_tril(
         T=T,
         H=H,
         BT=BT,
-        USE_TMA=is_tma_supported,
+        USE_TMA=effective_use_tma,
         DOT_PRECISION=FLA_TRIL_PRECISION,
         **split_args,
+        **launch_kwargs,
     )
     return Ai

@@ -82,6 +82,18 @@ def _launch_subprocesses(args: StartArgs):
     auto_set_page_size(args)
 
     # 通过模型的参数判断是否是多模态模型，包含哪几种模态, 并设置是否启动相应得模块
+    from lightllm.utils.config_utils import is_decision_model
+
+    if args.use_decision_model or is_decision_model(args.model_dir):
+        args.use_decision_model = True
+        # SenseNova-Decision co-locates its lightweight 334M ViT directly in the LLM process
+        # with an in-GPU MD5 LRU cache, so skip spawning external visualserver / cache_manager
+        # unless the user explicitly forced --disable_vision=False.
+        if args.disable_vision is None:
+            args.disable_vision = True
+        if args.disable_audio is None:
+            args.disable_audio = True
+
     if args.disable_vision is None:
         if has_vision_module(args.model_dir):
             args.disable_vision = False
@@ -167,6 +179,17 @@ def _launch_subprocesses(args: StartArgs):
     if args.use_reward_model:
         assert args.disable_dynamic_prompt_cache is True, "need add --disable_dynamic_prompt_cache"
         assert args.disable_chunked_prefill is True, "need add --disable_chunked_prefill"
+    if args.use_decision_model:
+        args.disable_dynamic_prompt_cache = True
+        args.disable_chunked_prefill = True
+        args.disable_cudagraph = True
+        if args.batch_max_tokens is None or args.batch_max_tokens < args.max_req_total_len:
+            args.batch_max_tokens = args.max_req_total_len
+        logger.info(
+            "Detected SenseNova-Decision model: enabled prefill-only DecisionModelBackend "
+            f"(disable_dynamic_prompt_cache=True, disable_chunked_prefill=True, "
+            f"disable_cudagraph=True, batch_max_tokens={args.batch_max_tokens})"
+        )
     # FP8 KV cache mode checks
     if args.llm_kv_type in ["fp8kv_sph", "fp8kv_spt"]:
         assert (
