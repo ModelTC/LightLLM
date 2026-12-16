@@ -125,6 +125,8 @@ def hc_post(
                        + sum_i residual_mix[t, i, j] * residual.view(T, S, H)[t, i, h]。
         矩阵第一个 stream 维 i 是输入，第二个 stream 维 j 是输出。
     """
+    from .pre_norm import join_hc_stats_stream
+    join_hc_stats_stream(residual.device)
 
     tokens, hidden = layer_output.shape
     assert streams == 4, "the fused mHC kernel is specialized for four streams"

@@ -61,7 +61,18 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         infer_state: DeepseekV41InferStateInfo,
         layer_weight: DeepseekV41TransformerLayerWeight,
     ):
-        qkv = layer_weight.wq_a_wkv_.mm(input)
+        q_in = getattr(input, "_sm103_fp8_q", None)
+        qm = getattr(layer_weight.wq_a_wkv_, "quant_method", None)
+        if (
+            q_in is not None
+            and isinstance(qm, DeepGEMMFP8w8a8B128QuantizationMethod)
+            and qm.use_packed_ue8m0
+            and qm.block_size == 32
+        ):
+            qkv = self.alloc_tensor((input.shape[0], layer_weight.wq_a_wkv_.mm_param.weight.shape[0]), dtype=input.dtype)
+            layer_weight.wq_a_wkv_.mm(q_in, out=qkv)
+        else:
+            qkv = layer_weight.wq_a_wkv_.mm(input)
         q_lora = layer_weight.q_norm_(qkv[:, : -self.head_dim_], eps=self.eps_)
         q = self._project_q(q_lora, infer_state, layer_weight)
         self._norm_rope_and_cache_kv(qkv[:, -self.head_dim_ :], infer_state, layer_weight)
@@ -123,6 +134,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         if isinstance(input_embdings, tuple) and len(input_embdings) == 5:
             layer_out, prev_residual, prev_res_mix, prev_post_mix, pre_mix = input_embdings
             if self.engram_layer_index is None:
+                is_decode = not infer_state.is_prefill
                 return hc_post_pre_norm(
                     layer_out,
                     prev_residual,
@@ -138,6 +150,8 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
                     self.hc_eps,
                     self.sinkhorn_iters,
                     previous_pre=pre_mix,
+                    return_fp8_quant=is_decode,
+                    overlap_stats=is_decode,
                 )
             streams = hc_post(layer_out, prev_residual, prev_res_mix, prev_post_mix, streams=self.hc_mult)
         elif isinstance(input_embdings, tuple):
@@ -173,7 +187,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         )
         return x, streams, res_mix, post_mix, attn_pre
 
-    def _hc_ffn_in(self, x, residual, res_mix, post_mix, attn_pre, layer_weight):
+    def _hc_ffn_in(self, x, residual, res_mix, post_mix, attn_pre, layer_weight, is_decode: bool = False):
         x, streams, res_mix, post_mix, ffn_pre = hc_post_pre_norm(
             x,
             residual,
@@ -189,6 +203,8 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             self.hc_eps,
             self.sinkhorn_iters,
             previous_pre=attn_pre,
+            return_fp8_quant=is_decode,
+            overlap_stats=is_decode,
         )
         return x, streams, res_mix, post_mix, ffn_pre
 
@@ -277,7 +293,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             infer_state.prefetch_engram(*self.next_engram)
         x = self.token_attention_forward(x, infer_state, layer_weight)
         x, residual, res_mix, post_mix, ffn_pre = self._hc_ffn_in(
-            x, residual, res_mix, post_mix, attn_pre, layer_weight
+            x, residual, res_mix, post_mix, attn_pre, layer_weight, is_decode=True
         )
         x = self._ffn(x, infer_state, layer_weight)
         return self._hc_ffn_out(x, residual, res_mix, post_mix, ffn_pre)

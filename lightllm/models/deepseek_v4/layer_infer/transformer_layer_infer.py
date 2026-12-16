@@ -427,7 +427,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         use_sm103_wo_a = (
             not infer_state.is_prefill
             and not layer_weight.o_proj_use_mm
-            and 1 <= T <= 64
+            and 1 <= T <= 32
             and self.tp_groups in (2, 4, 8)
             and self.head_dim_ == 512
             and self.qk_rope_head_dim == 64
@@ -621,26 +621,43 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
 
     # ------------------------------------------------------------------ moe
     def _ffn_shared_expert_prepare(
-        self, input, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight
+        self, input, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight,
+        *, use_custom_tm: bool = True,
     ):
-        input = input.view(-1, self.embed_dim_)
-        gate_up = layer_weight.gate_up_proj.mm(input)
+        alloc_fn = self.alloc_tensor if use_custom_tm else torch.empty
+        q_in = getattr(input, "_sm103_fp8_q", None)
+        if input.ndim != 2 or input.shape[1] != self.embed_dim_:
+            input = input.view(-1, self.embed_dim_)
+        qm_up = getattr(layer_weight.gate_up_proj, "quant_method", None)
         if (
-            isinstance(layer_weight.down_proj.quant_method, DeepGEMMFP8w8a8B128QuantizationMethod)
-            and layer_weight.down_proj.quant_method.use_ue8m0_scales
-            and not layer_weight.down_proj.quant_method.use_packed_ue8m0
+            q_in is not None
+            and isinstance(qm_up, DeepGEMMFP8w8a8B128QuantizationMethod)
+            and qm_up.use_packed_ue8m0
+            and qm_up.block_size == 32
         ):
+            gate_up = alloc_fn((input.shape[0], layer_weight.gate_up_proj.mm_param.weight.shape[0]), dtype=input.dtype, device=input.device)
+            layer_weight.gate_up_proj.mm(q_in, out=gate_up, use_custom_tensor_mananger=use_custom_tm)
+        else:
+            gate_up = layer_weight.gate_up_proj.mm(input, use_custom_tensor_mananger=use_custom_tm)
+        qm_down = layer_weight.down_proj.quant_method
+        if (
+            isinstance(qm_down, DeepGEMMFP8w8a8B128QuantizationMethod)
+            and qm_down.use_ue8m0_scales
+        ):
+            act_dtype = torch.float8_e4m3fn if layer_weight.down_proj.mm_param.weight.dtype == torch.uint8 else layer_weight.down_proj.mm_param.weight.dtype
             shared, scale = silu_and_mul_quant_fp8(
                 gate_up,
-                layer_weight.down_proj.quant_method.block_size,
-                layer_weight.down_proj.mm_param.weight.dtype,
+                qm_down.block_size,
+                act_dtype,
                 limit=self.swiglu_limit,
-                alloc_func=self.alloc_tensor,
+                alloc_func=alloc_fn,
+                use_ue8m0_scales=True,
+                use_packed_ue8m0=qm_down.use_packed_ue8m0,
             )
             shared.scale = scale
             del gate_up
             return shared, input.dtype, True
-        shared = self.alloc_tensor((input.size(0), gate_up.size(1) // 2), input.dtype)
+        shared = alloc_fn((input.size(0), gate_up.size(1) // 2), dtype=input.dtype, device=input.device)
         silu_and_mul_fwd(
             gate_up,
             shared,
@@ -655,19 +672,34 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self,
         shared_state,
         layer_weight: DeepseekV4TransformerLayerWeight,
+        *, use_custom_tm: bool = True,
     ):
+        alloc_fn = self.alloc_tensor if use_custom_tm else torch.empty
         shared, out_dtype, is_fp8 = shared_state
         if is_fp8:
             # FP8 输入不再携带原始激活 dtype，由调用方保留浮点输出类型。
-            out = self.alloc_tensor((shared.size(0), layer_weight.down_proj.mm_param.weight.shape[0]), out_dtype)
-            return layer_weight.down_proj.mm(shared, out=out)
-        return layer_weight.down_proj.mm(shared)
+            out = alloc_fn((shared.size(0), layer_weight.down_proj.mm_param.weight.shape[0]), dtype=out_dtype, device=shared.device)
+            return layer_weight.down_proj.mm(shared, out=out, use_custom_tensor_mananger=use_custom_tm)
+        return layer_weight.down_proj.mm(shared, use_custom_tensor_mananger=use_custom_tm)
 
     def _ffn_shared_expert(
-        self, input, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight
+        self, input, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight,
+        *, use_custom_tm: bool = True,
     ):
-        shared_state = self._ffn_shared_expert_prepare(input, infer_state, layer_weight)
-        return self._ffn_shared_expert_down(shared_state, layer_weight)
+        shared_state = self._ffn_shared_expert_prepare(input, infer_state, layer_weight, use_custom_tm=use_custom_tm)
+        return self._ffn_shared_expert_down(shared_state, layer_weight, use_custom_tm=use_custom_tm)
+
+    _SE_OVERLAP_STREAMS = {}
+
+    @classmethod
+    def _get_se_overlap_state(cls, device: torch.device):
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        st = cls._SE_OVERLAP_STREAMS.get(dev_idx)
+        if st is None:
+            with torch.cuda.device(dev_idx):
+                st = (torch.cuda.Stream(device=dev_idx), torch.cuda.Event(), torch.cuda.Event())
+            cls._SE_OVERLAP_STREAMS[dev_idx] = st
+        return st
 
     def _ffn_mega_moe(
         self,
@@ -677,6 +709,38 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         topk_weights,
         topk_indices,
     ):
+        import os
+        use_se_overlap = (
+            not infer_state.is_prefill
+            and os.getenv("LIGHTLLM_MEGA_MOE_SE_OVERLAP", "0").strip() != "0"
+        )
+        if use_se_overlap:
+            main_stream = torch.cuda.current_stream(x.device)
+            se_stream, ev_fork, ev_done = self._get_se_overlap_state(x.device)
+            ev_fork.record(main_stream)
+            se_stream.wait_event(ev_fork)
+            x.record_stream(se_stream)
+            q_in = getattr(x, "_sm103_fp8_q", None)
+            if q_in is not None:
+                q_in.record_stream(se_stream)
+                if getattr(q_in, "scale", None) is not None:
+                    q_in.scale.record_stream(se_stream)
+            with torch.cuda.stream(se_stream):
+                shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight, use_custom_tm=False)
+                ev_done.record(se_stream)
+            shared.record_stream(main_stream)
+            routed = layer_weight.experts.experts_with_topk(
+                input_tensor=x,
+                topk_weights=topk_weights,
+                topk_ids=topk_indices,
+                is_prefill=infer_state.is_prefill,
+                infer_state=infer_state,
+                alpha=1.0,
+                limit=self.swiglu_limit,
+                clamp_up_add_one=False,
+            )
+            main_stream.wait_event(ev_done)
+            return routed.add_(shared)
         # Mega MoE fuses combine, so the shared expert runs before the routed experts.
         shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight)
         routed = layer_weight.experts.experts_with_topk(
@@ -689,7 +753,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             limit=self.swiglu_limit,
             clamp_up_add_one=False,
         )
-        return routed + shared
+        return routed.add_(shared)
 
     def _ffn_tp(
         self,
@@ -759,8 +823,12 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         )
 
     def _ffn(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
-        x = x.view(-1, self.embed_dim_)
+        q_in = getattr(x, "_sm103_fp8_q", None)
+        if x.ndim != 2 or x.shape[1] != self.embed_dim_:
+            x = x.view(-1, self.embed_dim_)
         x = self._tpsp_allgather(input=x, infer_state=infer_state)
+        if q_in is not None and x.shape[0] == q_in.shape[0] and getattr(x, "_sm103_fp8_q", None) is None:
+            x._sm103_fp8_q = q_in
         experts = getattr(layer_weight, "experts", None)
         ep_state = getattr(experts, "expert_parallel_state", None)
         eplb = getattr(ep_state, "eplb", None)
