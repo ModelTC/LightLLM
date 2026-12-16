@@ -1,10 +1,12 @@
 from lightllm.common.basemodel import basemodel_utils
 from lightllm.models.internlm.layer_weights.transformer_layer_weight import InternlmTransformerLayerWeight
+from lightllm.models.internlm.layer_weights.pre_and_post_layer_weight import InternlmPreAndPostLayerWeight
 from lightllm.models.llama.model import LlamaTpPartModel
 
 
 class InternlmTpPartModel(LlamaTpPartModel):
     # weight class
+    pre_and_post_weight_class = InternlmPreAndPostLayerWeight
     transformer_weight_class = InternlmTransformerLayerWeight
 
     @classmethod

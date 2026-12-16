@@ -4,16 +4,20 @@ from lightllm.models.glm4_moe_lite.model import Glm4MoeLiteTpPartModel
 from lightllm.models.glm4_moe_lite_mtp.layer_weights.pre_and_post_layer_weight import (
     Glm4MoeLiteMTPPreAndPostLayerWeight,
 )
+from lightllm.models.glm4_moe_lite_mtp.layer_weights.transformer_layer_weight import (
+    Glm4MoeLiteMTPTransformerLayerWeight,
+)
 from lightllm.common.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.basemodel import load_hf_weights
+from lightllm.common.quantization import Quantcfg
 
 
 class Glm4MoeLiteMTPModel(Glm4MoeLiteTpPartModel):
-
     # MTP draft model marker (consumed by the decode CUDA-graph / padding paths).
     is_mtp_draft_model = True
 
     pre_and_post_weight_class = Glm4MoeLiteMTPPreAndPostLayerWeight
+    transformer_weight_class = Glm4MoeLiteMTPTransformerLayerWeight
     pre_layer_infer_class = Deepseek3MTPPreLayerInfer
 
     def __init__(self, kvargs: dict):
@@ -36,6 +40,11 @@ class Glm4MoeLiteMTPModel(Glm4MoeLiteTpPartModel):
     def _init_custom(self):
         # Skip the target's model-wide setup (e.g. the DeepEP group).
         return
+
+    def _init_quant(self):
+        # 量化配置按 checkpoint 层号查询，运行时仍只分配草稿层。
+        config = dict(self.config, n_layer=self.config["mtp_checkpoint_layer_start"] + self.config["n_layer"])
+        self.quant_cfg = Quantcfg(config, self.quant_type, self.quant_cfg_path, self.expert_dtype)
 
     def _init_weights(self, start_layer_index=None):
         assert start_layer_index is None

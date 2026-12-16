@@ -9,6 +9,12 @@ from lightllm.models.deepseek_v4.layer_weights.pre_and_post_layer_weight import 
 from lightllm.models.deepseek_v4.layer_weights.transformer_layer_weight import (
     DeepseekV4TransformerLayerWeight,
 )
+from lightllm.models.deepseek_v4.layer_weights.vision_pre_and_post_layer_weight import (
+    DeepseekV4VisionPreAndPostLayerWeight,
+)
+from lightllm.models.deepseek_v4.layer_weights.vision_transformer_layer_weight import (
+    DeepseekV4VisionTransformerLayerWeight,
+)
 from lightllm.models.deepseek_v4.layer_infer.pre_layer_infer import (
     DeepseekV4PreLayerInfer,
 )
@@ -255,4 +261,6 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
 
 
 class DeepseekV4VisionTpPartModel(DeepseekV4TpPartModel):
+    pre_and_post_weight_class = DeepseekV4VisionPreAndPostLayerWeight
+    transformer_weight_class = DeepseekV4VisionTransformerLayerWeight
     has_vision = True

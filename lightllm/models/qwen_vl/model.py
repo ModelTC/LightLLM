@@ -4,6 +4,8 @@ from lightllm.server.core.objs import SamplingParams
 from lightllm.models.qwen.model import QWenTpPartModel
 from .layer_infer.pre_layer_infer import LlamaMultimodalPreLayerInfer
 from lightllm.server.multimodal_params import AudioItem, MultimodalParams, ImageItem
+from .layer_weights.pre_and_post_layer_weight import QwenVLPreAndPostLayerWeight
+from .layer_weights.transformer_layer_weight import QwenVLTransformerLayerWeight
 
 
 # Warp of the origal tokenizer
@@ -92,6 +94,8 @@ class QWenVLTokenizer(BaseMultiModalTokenizer):
 
 
 class QWenVLTpPartModel(QWenTpPartModel):
+    pre_and_post_weight_class = QwenVLPreAndPostLayerWeight
+    transformer_weight_class = QwenVLTransformerLayerWeight
 
     # infer class
     pre_layer_infer_class = LlamaMultimodalPreLayerInfer

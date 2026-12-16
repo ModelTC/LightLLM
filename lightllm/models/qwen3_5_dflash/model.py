@@ -2,12 +2,14 @@ from lightllm.models.qwen3_dflash.model import Qwen3DFlashModel
 from lightllm.models.qwen3_5_dflash.layer_weights.pre_and_post_layer_weight import (
     Qwen35DFlashPreAndPostLayerWeight,
 )
+from lightllm.models.qwen3_5_dflash.layer_weights.transformer_layer_weight import Qwen35DFlashTransformerLayerWeight
 
 
 class Qwen3_5DFlashModel(Qwen3DFlashModel):
     """Adapter for a Qwen3 DFlash checkpoint paired with a Qwen3.5 target."""
 
     pre_and_post_weight_class = Qwen35DFlashPreAndPostLayerWeight
+    transformer_weight_class = Qwen35DFlashTransformerLayerWeight
 
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:

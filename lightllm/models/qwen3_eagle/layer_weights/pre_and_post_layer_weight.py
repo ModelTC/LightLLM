@@ -13,7 +13,6 @@ from lightllm.common.quantization import Quantcfg
 class Qwen3EaglePreAndPostLayerWeight(PreAndPostLayerWeight):
     def __init__(self, data_type, network_config, quant_cfg: Quantcfg):
         super().__init__(data_type, network_config)
-        self.quant_cfg: Quantcfg = quant_cfg
         hidden_size = network_config["hidden_size"]
         target_layer_num = len(network_config.get("target_layer_ids", [0, 1, 2]))
         draft_vocab_size = network_config.get("draft_vocab_size")
@@ -23,7 +22,7 @@ class Qwen3EaglePreAndPostLayerWeight(PreAndPostLayerWeight):
             in_dim=hidden_size * target_layer_num,
             out_dims=[hidden_size],
             weight_names="fc.weight",
-            quant_method=self.quant_cfg.get_quant_method(0, "fc"),
+            quant_method=quant_cfg.get_quant_method(0, "fc"),
             data_type=self.data_type_,
             tp_rank=0,
             tp_world_size=1,
@@ -59,9 +58,12 @@ class Qwen3EaglePreAndPostLayerWeight(PreAndPostLayerWeight):
             weight_name="lm_head.weight",
             data_type=self.data_type_,
         )
-        self.wte_weight_ = EmbeddingWeight(
-            dim=hidden_size,
-            vocab_size=vocab_size,
-            weight_name="embed_tokens.weight",
-            data_type=self.data_type_,
-        )
+        # Compressed-vocabulary drafts use the target embedding.
+        self.wte_weight_: EmbeddingWeight = None
+        if draft_vocab_size is None:
+            self.wte_weight_ = EmbeddingWeight(
+                dim=hidden_size,
+                vocab_size=vocab_size,
+                weight_name="embed_tokens.weight",
+                data_type=self.data_type_,
+            )

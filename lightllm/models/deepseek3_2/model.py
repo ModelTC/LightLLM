@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING
 import torch
 from lightllm.models.deepseek2.model import Deepseek2TpPartModel
 from lightllm.models.deepseek3_2.layer_weights.transformer_layer_weight import Deepseek3_2TransformerLayerWeight
+from lightllm.models.deepseek3_2.layer_weights.pre_and_post_layer_weight import Deepseek3_2PreAndPostLayerWeight
 from lightllm.models.deepseek3_2.layer_infer.transformer_layer_infer import Deepseek3_2TransformerLayerInfer
 
 
@@ -13,6 +14,7 @@ if TYPE_CHECKING:
 
 class Deepseek3_2TpPartModel(Deepseek2TpPartModel):
     # weight class
+    pre_and_post_weight_class = Deepseek3_2PreAndPostLayerWeight
     transformer_weight_class = Deepseek3_2TransformerLayerWeight
 
     # infer class

@@ -5,6 +5,7 @@ from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
 from lightllm.models.qwen3_vl.layer_infer.pre_layer_infer import Qwen3VLMultimodalPreLayerInfer
 from lightllm.models.qwen3_vl.layer_infer.transformer_layer_infer import Qwen3VLTransformerLayerInfer
 from lightllm.models.qwen3_vl.layer_weights.pre_and_post_layer_weight import Qwen3VLPreAndPostLayerWeight
+from lightllm.models.qwen3_vl.layer_weights.transformer_layer_weight import Qwen3VLTransformerLayerWeight
 from lightllm.models.qwen2_vl.model import QWen2VLTokenizer
 from lightllm.models.qwen3.model import Qwen3TpPartModel
 
@@ -23,11 +24,11 @@ class QWen3VLTokenizer(QWen2VLTokenizer):
 
 
 class Qwen3VLTpPartModel(Qwen3TpPartModel):
-
     pre_layer_infer_class = Qwen3VLMultimodalPreLayerInfer
     transformer_layer_infer_class = Qwen3VLTransformerLayerInfer
 
     pre_and_post_weight_class = Qwen3VLPreAndPostLayerWeight
+    transformer_weight_class = Qwen3VLTransformerLayerWeight
 
     infer_state_class = Qwen3VLInferStateInfo
 

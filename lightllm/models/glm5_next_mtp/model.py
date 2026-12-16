@@ -5,11 +5,12 @@ import torch
 from lightllm.common.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.batch_objs import ModelInput
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
-from lightllm.models.glm5_next.layer_weights.transformer_layer_weight import Glm5NextTransformerLayerWeight
+from lightllm.common.quantization import Quantcfg
 from .layer_infer.post_layer_infer import Glm5NextMTPPostLayerInfer
 from .layer_infer.pre_layer_infer import Glm5NextMTPPreLayerInfer
 from .layer_infer.transformer_layer_infer import Glm5NextMTPTransformerLayerInfer
 from .layer_weights.pre_and_post_layer_weight import Glm5NextMTPPreAndPostLayerWeight
+from .layer_weights.transformer_layer_weight import Glm5NextMTPTransformerLayerWeight
 
 
 if TYPE_CHECKING:
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
 class Glm5NextMTPModel(TpPartBaseModel):
     is_mtp_draft_model = True
     pre_and_post_weight_class = Glm5NextMTPPreAndPostLayerWeight
-    transformer_weight_class = Glm5NextTransformerLayerWeight
+    transformer_weight_class = Glm5NextMTPTransformerLayerWeight
     pre_layer_infer_class = Glm5NextMTPPreLayerInfer
     post_layer_infer_class = Glm5NextMTPPostLayerInfer
     transformer_layer_infer_class = Glm5NextMTPTransformerLayerInfer
@@ -60,6 +61,11 @@ class Glm5NextMTPModel(TpPartBaseModel):
         self.config = self.normalize_model_config(deepcopy(self.main_model.config))
         self.config["max_seq_length"] = self.get_req_manager_max_seq_len()
         assert self.config.get("num_nextn_predict_layers") == 1, "GLM NextN requires one native MTP block"
+
+    def _init_quant(self):
+        # 量化配置按 checkpoint 层号查询，运行时仍只分配草稿层。
+        config = dict(self.config, n_layer=self.config["mtp_checkpoint_layer_start"] + self.config["n_layer"])
+        self.quant_cfg = Quantcfg(config, self.quant_type, self.quant_cfg_path, self.expert_dtype)
 
     def _init_weights(self, start_layer_index=None):
         assert start_layer_index is None

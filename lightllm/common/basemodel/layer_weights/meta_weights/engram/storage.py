@@ -49,4 +49,6 @@ class EngramHostStorage:
         return buffer
 
     def register(self) -> None:
-        register_cpu_tensor_storage(self.buffer)
+        # TODO(cudaHostRegister-fragmentation): 临时启用 chunked=True 规避权重加载造成的内存碎片失败；
+        # 详见 lightllm/utils/cuda_host_memory.py 中的 TODO，解决加载碎片问题后恢复整块注册。
+        register_cpu_tensor_storage(self.buffer, chunked=True)

@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING
 from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepseek2TransformerLayerInfer
 from lightllm.models.deepseek2.layer_weights.transformer_layer_weight import Deepseek2TransformerLayerWeight
+from lightllm.models.deepseek2.layer_weights.pre_and_post_layer_weight import Deepseek2PreAndPostLayerWeight
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.utils.log_utils import init_logger
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 
 class Deepseek2TpPartModel(LlamaTpPartModel):
     # weight class
+    pre_and_post_weight_class = Deepseek2PreAndPostLayerWeight
     transformer_weight_class = Deepseek2TransformerLayerWeight
 
     # infer class

@@ -2,10 +2,10 @@ from typing import TYPE_CHECKING
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.models.llama.layer_infer.post_layer_infer import LlamaPostLayerInfer
 from lightllm.models.llama.layer_infer.pre_layer_infer import LlamaPreLayerInfer
-from lightllm.models.llama.layer_weights.pre_and_post_layer_weight import LlamaPreAndPostLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.mixtral.layer_infer.transformer_layer_infer import MixtralTransformerLayerInfer
 from lightllm.models.mixtral.layer_weights.transformer_layer_weight import MixtralTransformerLayerWeight
+from lightllm.models.mixtral.layer_weights.pre_and_post_layer_weight import MixtralPreAndPostLayerWeight
 
 from lightllm.utils.log_utils import init_logger
 
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 class MixtralTpPartModel(TpPartBaseModel):
     # weight class
-    pre_and_post_weight_class = LlamaPreAndPostLayerWeight
+    pre_and_post_weight_class = MixtralPreAndPostLayerWeight
     transformer_weight_class = MixtralTransformerLayerWeight
 
     # infer class

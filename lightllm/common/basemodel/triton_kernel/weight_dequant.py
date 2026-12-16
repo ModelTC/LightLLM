@@ -3,7 +3,6 @@
 import torch
 import triton
 import triton.language as tl
-from triton import Config
 
 
 def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> torch.Tensor:
