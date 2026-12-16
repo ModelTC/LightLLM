@@ -36,6 +36,8 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
         global_rank = get_global_rank()
         self.global_rank_ = global_rank
         self.global_world_size_ = world_size
+        # 仅在当前模型额外捕获小批量图时启用。常规图和 eager 均保留 DeepGEMM。
+        self.compact_decode = False
         self.ep_n_routed_experts = self.n_routed_experts // world_size
         self.redundancy_expert_num = get_redundancy_expert_num()
         self.auto_update_redundancy_expert = get_env_start_args().auto_update_redundancy_expert
@@ -137,6 +139,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
             shared_expert_func=shared_expert_func,
+            compact_decode=self.compact_decode,
         )
 
     def select_experts_and_quant_input(

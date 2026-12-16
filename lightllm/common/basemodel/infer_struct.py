@@ -26,6 +26,8 @@ class InferStateInfo:
 
         self.input_ids: torch.Tensor = None
         self.batch_size: int = None
+        # 该步各 DP 的最大原始请求数，供 decode 图选择使用。与本卡补齐后的 batch_size 区分。
+        self.dp_max_decode_requests: Optional[int] = None
         self.total_token_num: int = None
         self.b_req_idx: torch.Tensor = None
         self.b_ready_cache_len: torch.Tensor = None  # only for prefill prompt cache used.

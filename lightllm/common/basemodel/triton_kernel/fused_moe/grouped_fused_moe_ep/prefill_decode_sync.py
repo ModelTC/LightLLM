@@ -22,6 +22,7 @@ from .common import check_ep_expert_dtype, get_ep_num_sms
 from .deepgemm import (
     chunked_expanded_moe_forward,
     decode_masked_group_gemm,
+    decode_requires_zero_padding,
     get_mk_alignment_for_contiguous_layout,
     use_full_deepgemm_sms,
 )
@@ -42,6 +43,7 @@ def fused_experts(
     limit: Optional[float] = None,
     clamp_up_add_one: bool = True,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
+    compact_decode: bool = False,
 ):
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
     check_ep_expert_dtype(quant_method)
@@ -73,6 +75,7 @@ def fused_experts(
         limit=limit,
         clamp_up_add_one=clamp_up_add_one,
         shared_expert_func=shared_expert_func,
+        compact_decode=compact_decode,
     )
 
 
@@ -96,6 +99,7 @@ def fused_experts_impl(
     clamp_up_add_one: bool = True,
     block_size_k: int = 128,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
+    compact_decode: bool = False,
 ):
     # Check constraints.
     assert hidden_states.shape[1] == w1.shape[2], "Hidden size mismatch"
@@ -108,12 +112,7 @@ def fused_experts_impl(
     # qaunt hidden_states
     assert use_fp8_w8a8 and use_fp8_all2all, "use_fp8_w8a8 and use_fp8_all2all must be True"
     assert block_size_k == 128, "block_size_k must be 128"
-    # With serialized forward submissions and no microbatch overlap, routed GEMMs run
-    # after the dispatch wait and before combine, which can overlap the shared expert.
     args = get_env_start_args()
-    use_full_sms = previous_event is None and not (
-        args.enable_prefill_microbatch_overlap or args.enable_decode_microbatch_overlap
-    )
     # TODO: 共享专家目前整段只和 combine 重叠。可以拆开：dispatch 期间算 up，
     # combine 期间算 down，把两段通信的空闲都盖住。
 
@@ -159,7 +158,12 @@ def fused_experts_impl(
 
         all_tokens = sum(handle.num_recv_tokens_per_expert_list)
         if all_tokens > 0:
-            with use_full_deepgemm_sms(hidden_states.device, enabled=use_full_sms):
+            with use_full_deepgemm_sms(
+                device=hidden_states.device,
+                previous_event=previous_event,
+                prefill_overlap=args.enable_prefill_microbatch_overlap,
+                decode_overlap=args.enable_decode_microbatch_overlap,
+            ):
                 gather_out = chunked_expanded_moe_forward(
                     num_recv_tokens_per_expert_list=handle.num_recv_tokens_per_expert_list,
                     num_unaligned_recv_tokens_per_expert=handle.num_unaligned_recv_tokens_per_expert,
@@ -213,6 +217,7 @@ def fused_experts_impl(
     qinput_tensor, input_scale = per_token_group_quant_fp8(
         hidden_states, block_size_k, dtype=w1.dtype, use_ue8m0_scales=get_env_use_ue8m0_scales()
     )
+    device = hidden_states.device
     # 同一 token 命中目标 rank 上的多个 expert 时，hidden vector 只跨卡
     # 发送一次；接收端再将其展开成 expert 连续布局。这里的对齐值必须与
     # DeepGEMM contiguous grouped GEMM 的 M 对齐要求完全一致。
@@ -231,13 +236,19 @@ def fused_experts_impl(
         do_cpu_sync=False,
         do_handle_copy=False,
         do_expand=True,
-        do_zero_padding=True,
+        do_zero_padding=decode_requires_zero_padding(device=device),
         use_tma_aligned_col_major_sf=True,
     )
     del qinput_tensor, input_scale
 
     expected_m = triton.cdiv(hidden_states.shape[0] * buffer.num_ranks * topk_idx.shape[1], num_experts)
-    with use_full_deepgemm_sms(hidden_states.device, enabled=use_full_sms):
+    with use_full_deepgemm_sms(
+        device=device,
+        previous_event=previous_event,
+        prefill_overlap=args.enable_prefill_microbatch_overlap,
+        decode_overlap=args.enable_decode_microbatch_overlap,
+        compact_decode=compact_decode,
+    ):
         expert_output = decode_masked_group_gemm(
             recv_x=recv_x,
             expert_token_psum=ep_handle.psum_num_recv_tokens_per_expert,
@@ -248,6 +259,7 @@ def fused_experts_impl(
             w2=w2,
             w2_scale=w2_scale,
             expected_m=expected_m,
+            compact_decode=compact_decode,
             alpha=alpha,
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,

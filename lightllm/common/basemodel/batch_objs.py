@@ -55,6 +55,9 @@ class ModelInput:
     # (request slot, position, token ID) rows for cached predecessors of the first new token.
     token_lookback: list[tuple[int, int, int]] = field(default_factory=list)
 
+    # 当前普通 decode 步所有 DP rank 的最大请求数，不含补齐行。未调度时为 None，回放常规图。
+    dp_max_decode_requests: Optional[int] = None
+
     def to_cuda(self):
         self.check_input()
 

@@ -433,6 +433,7 @@ class TpPartBaseModel:
         infer_state.att_state_role = self.att_state_role
         infer_state.return_all_prompt_logics = self.return_all_prompt_logics
         infer_state.batch_size = model_input.batch_size
+        infer_state.dp_max_decode_requests = model_input.dp_max_decode_requests
         infer_state.total_token_num = model_input.total_token_num
         infer_state.max_q_seq_len = model_input.max_q_seq_len
         infer_state.max_kv_seq_len = model_input.max_kv_seq_len

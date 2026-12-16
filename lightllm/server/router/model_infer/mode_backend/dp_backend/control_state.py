@@ -15,6 +15,8 @@ class DPControlState:
         self.decode_max_step = max(0, get_env_start_args().router_max_wait_tokens)
         self.left_decode_num = self.decode_max_step
 
+        # 当前调度步各 DP 的最大 decode 请求数（未补齐），在交接下一次 forward 前写入模型输入。
+        self.max_decode_requests = 0
         self.step_count = 0
         return
 
@@ -55,8 +57,8 @@ class DPControlState:
         max_prefill_num = np.max(dp_prefill_req_nums)
         if max_prefill_num > 0:
             return RunWay.PREFILL
-        max_decode_num = np.max(dp_decode_req_nums)
-        if max_decode_num > 0:
+        self.max_decode_requests = int(dp_decode_req_nums.max())
+        if self.max_decode_requests > 0:
             return RunWay.DECODE
         return RunWay.PASS
 
@@ -68,10 +70,10 @@ class DPControlState:
         decode_reqs: List[InferReq],
     ):
         # use_ratio = np.count_nonzero(dp_prefill_req_nums) / dp_prefill_req_nums.shape[0]
-        max_decode_num = np.max(dp_decode_req_nums)
+        self.max_decode_requests = int(dp_decode_req_nums.max())
         max_prefill_num = np.max(dp_prefill_req_nums)
 
-        if self.left_decode_num > 0 and max_decode_num > 0:
+        if self.left_decode_num > 0 and self.max_decode_requests > 0:
             self.left_decode_num -= 1
             return RunWay.DECODE
 
@@ -80,7 +82,7 @@ class DPControlState:
             self.left_decode_num = self.decode_max_step
             return RunWay.PREFILL
         else:
-            if max_decode_num > 0:
+            if self.max_decode_requests > 0:
                 return RunWay.DECODE
             else:
                 return RunWay.PASS
