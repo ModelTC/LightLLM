@@ -5,6 +5,7 @@ import torch
 from lightllm.common.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.batch_objs import ModelInput
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
+from lightllm.common.quantization import Quantcfg
 from .layer_infer.post_layer_infer import Glm5NextMTPPostLayerInfer
 from .layer_infer.pre_layer_infer import Glm5NextMTPPreLayerInfer
 from .layer_infer.transformer_layer_infer import Glm5NextMTPTransformerLayerInfer
@@ -60,6 +61,11 @@ class Glm5NextMTPModel(TpPartBaseModel):
         self.config = self.normalize_model_config(deepcopy(self.main_model.config))
         self.config["max_seq_length"] = self.get_req_manager_max_seq_len()
         assert self.config.get("num_nextn_predict_layers") == 1, "GLM NextN requires one native MTP block"
+
+    def _init_quant(self):
+        # 量化配置按 checkpoint 层号查询，运行时仍只分配草稿层。
+        config = dict(self.config, n_layer=self.config["mtp_checkpoint_layer_start"] + self.config["n_layer"])
+        self.quant_cfg = Quantcfg(config, self.quant_type, self.quant_cfg_path, self.expert_dtype)
 
     def _init_weights(self, start_layer_index=None):
         assert start_layer_index is None
