@@ -916,6 +916,9 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             )
         else:
             rows_per_chunk = _resolve_decode_indexer_rows_per_chunk(num_rows, capacity, next_n)
+        if not request_pages:
+            # DeepGEMM smxx_paged_mqa_logits_metadata static smem exceeds 48 KiB at 16384 rows.
+            rows_per_chunk = min(rows_per_chunk, 8192)
 
         gather_indices = None
         grouped_valid_lengths = None
