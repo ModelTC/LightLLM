@@ -365,6 +365,8 @@ class DeepGEMMFP8FP4B32QuantizationMethod(DeepGEMMBaseQuantizationMethod):
             prepare_nvls_trtllm_weights,
         )
 
+        if os.getenv("LIGHTLLM_PREFILL_DISABLE_MEGA_MOE", "0").strip().lower() in ("1", "true", "yes", "on"):
+            return
         if (
             getattr(args, "run_mode", None) == "decode"
             and is_nvls_trtllm_moe_enabled()

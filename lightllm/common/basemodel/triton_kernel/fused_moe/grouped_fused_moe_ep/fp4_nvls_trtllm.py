@@ -51,8 +51,11 @@ def use_sm103_nvls_trtllm_moe(
     is_prefill: bool = False,
     num_experts: Optional[int] = None,
     topk: Optional[int] = None,
+    w13: Any = None,
 ) -> bool:
-    if is_prefill or not is_nvls_trtllm_moe_enabled():
+    if not is_nvls_trtllm_moe_enabled():
+        return False
+    if is_prefill and getattr(w13, "_nvls_trtllm_state", None) is None:
         return False
     if quant_method is None or not is_sm100_gpu():
         return False

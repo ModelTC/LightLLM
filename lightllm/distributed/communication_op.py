@@ -474,7 +474,11 @@ class DistributeGroupManager:
 
         mega_moe_quant_method = "fp4fp8-b32-deepgemm"
         # SM100 FP4 层额外通过 DeepGEMM Mega MoE 完成通信和计算。
-        enable_mega_moe_buffer = is_sm100_gpu() and mega_moe_quant_method in expert_quant_method_names
+        enable_mega_moe_buffer = (
+            is_sm100_gpu()
+            and mega_moe_quant_method in expert_quant_method_names
+            and os.getenv("LIGHTLLM_PREFILL_DISABLE_MEGA_MOE", "0").strip().lower() not in ("1", "true", "yes", "on")
+        )
 
         if enable_mega_moe_buffer:
             if moe_intermediate_size is None:

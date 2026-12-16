@@ -754,6 +754,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             is_prefill=bool(infer_state.is_prefill),
             num_experts=layer_weight.n_routed_experts,
             topk=self.num_experts_per_tok,
+            w13=getattr(experts, "w13", None),
         ):
             return nvls_trtllm_moe_impl(
                 x,
@@ -884,18 +885,19 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         num_tokens = x.shape[0]
         logits = self.alloc_tensor((num_tokens, layer_weight.n_routed_experts), dtype=torch.float32, device=x.device)
         _used_dg_router = False
+        _gw_param = getattr(layer_weight.gate_weight_, "mm_param", None)
+        _gw_tensor = getattr(_gw_param, "weight", None) if _gw_param is not None else getattr(layer_weight.gate_weight_, "weight", None)
         if (
             not infer_state.is_prefill
             and 1 <= num_tokens <= 512
             and x.dtype == torch.bfloat16
             and x.is_contiguous()
-            and getattr(layer_weight.gate_weight_, "weight", None) is not None
-            and layer_weight.gate_weight_.weight.dtype == torch.bfloat16
+            and _gw_tensor is not None
+            and _gw_tensor.dtype == torch.bfloat16
         ):
             w_nk = getattr(layer_weight.gate_weight_, "_dg_w_nk", None)
             if w_nk is None and not torch.cuda.is_current_stream_capturing():
-                gw = layer_weight.gate_weight_.weight
-                w_nk = (gw.t() if gw.shape[0] == x.shape[1] else gw).contiguous()
+                w_nk = (_gw_tensor.t() if _gw_tensor.shape[0] == x.shape[1] else _gw_tensor).contiguous()
                 layer_weight.gate_weight_._dg_w_nk = w_nk
             if w_nk is not None and w_nk.shape == (layer_weight.n_routed_experts, x.shape[1]):
                 import deep_gemm

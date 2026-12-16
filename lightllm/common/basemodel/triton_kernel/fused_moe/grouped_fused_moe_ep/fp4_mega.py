@@ -105,6 +105,8 @@ def align_mega_moe_intermediate(intermediate_size: int) -> int:
 
 
 def use_sm100_mega_moe(quant_method: Any) -> bool:
+    if os.getenv("LIGHTLLM_PREFILL_DISABLE_MEGA_MOE", "0").strip().lower() in ("1", "true", "yes", "on"):
+        return False
     return (
         quant_method is not None
         and is_sm100_gpu()
