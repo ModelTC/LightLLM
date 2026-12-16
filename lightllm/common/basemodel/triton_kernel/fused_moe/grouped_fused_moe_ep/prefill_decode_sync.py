@@ -553,7 +553,11 @@ def fused_experts_impl(
     shared_expert_combine_func: Optional[Callable[[Any], torch.Tensor]] = None,
 ):
     # Check constraints.
-    assert hidden_states.shape[1] == w1.shape[2] or humming_gemms is not None, "Hidden size mismatch"
+    assert (
+        hidden_states.shape[1] == w1.shape[2]
+        or (w1.dtype == torch.int8 and hidden_states.shape[1] == w1.shape[2] * 2)
+        or humming_gemms is not None
+    ), "Hidden size mismatch"
     assert topk_weights.shape == topk_idx.shape, "topk shape mismatch"
     assert hidden_states.is_contiguous(), "Hidden_states must be contiguous"
     assert w1.is_contiguous(), "Expert weights1 must be contiguous"
