@@ -10,7 +10,8 @@ from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs import FinishStatus, SamplingParams, StartArgs
 from lightllm.server.httpserver import pd_loop
 from lightllm.server.httpserver.manager import HttpServerManager
-from lightllm.server.httpserver_for_pd_master.manager import PDManager
+from lightllm.server.httpserver_for_pd_master import manager as pd_master_manager
+from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster, PDManager
 from lightllm.server.pd_io_struct import ObjType, PD_Master_Obj
 from lightllm.utils.websocket_utils import PD_WEBSOCKET_WRITE_LIMIT
 
@@ -383,6 +384,136 @@ def test_token_packs_split_before_they_exceed_the_websocket_limit(monkeypatch):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         assert [message[1] for message in sent] == [["a"], ["b"]]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("prefill_first", [False, True])
+def test_delayed_prefill_only_scans_new_decode_tokens(prefill_first):
+    class Metadata(dict):
+        visits = 0
+
+        def get(self, key, default=None):
+            if key == "node_mode":
+                self.visits += 1
+            return super().get(key, default)
+
+    async def run():
+        manager = object.__new__(HttpServerManagerForPDMaster)
+        manager.raise_if_request_stopped = lambda req_id: None
+        status = pd_master_manager.ReqStatus(8, None, None, None, None)
+        manager.req_id_to_out_inf = {8: status}
+        request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+        finish = FinishStatus(FinishStatus.NO_FINISH)
+        decode = [(8, str(i), Metadata(node_mode="decode"), finish) for i in range(1025)]
+        prefill = (8, "P", Metadata(node_mode="prefill", prompt_cache_len=13), finish)
+        batches = [decode[start : start + 256] for start in range(0, 1024, 256)]
+        batches.append([prefill, decode[-1]])
+
+        async def deliver():
+            await status.put_tokens_to_front(batches.pop(0))
+
+        status.wait_to_ready = deliver
+        if prefill_first:
+            assert await manager._wait_prefill_first_token(status, request, 8, 8) == prefill
+            assert await status.pop_all_tokens() == decode
+        else:
+            assert await manager._wait_for_prefill_token_if_needed(status, request, 8, True, 0) == 13
+            assert await status.pop_all_tokens() == [prefill, *decode]
+        assert not batches
+        assert all(token[2].visits == 1 for token in decode[:-1])
+        assert prefill[2].visits == 1
+
+    asyncio.run(run())
+
+
+def test_pd_master_token_packets_keep_order_and_yield_across_legacy_frames(monkeypatch):
+    """Master fairness applies to old large packets and consecutive small packets."""
+
+    fairness_yields = []
+    real_sleep = asyncio.sleep
+
+    async def fair_sleep(delay):
+        fairness_yields.append(delay)
+        await real_sleep(0)
+
+    async def run():
+        master = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+        load_updates = []
+        master.pd_manager = SimpleNamespace(update_node_load_info=load_updates.append)
+        request_status = SimpleNamespace(lock=asyncio.Lock(), out_token_info_list=[], event=asyncio.Event())
+        master.req_id_to_out_inf = {8: request_status}
+        status = FinishStatus(FinishStatus.FINISHED_STOP)
+
+        small = [(8, "first", {"index": 0}, FinishStatus()), (8, "last", {"index": 1}, status)]
+        remaining = await master._handle_token_packs(small, {"load": 1}, 0)
+        assert remaining == 2
+        assert fairness_yields == []
+        assert [item[1] for item in request_status.out_token_info_list] == ["first", "last"]
+        assert request_status.out_token_info_list[-1][3].is_stopped()
+
+        request_status.out_token_info_list.clear()
+        first_frame = [(8, str(index), {"index": index}, FinishStatus()) for index in range(255)]
+        second_frame = [(8, "terminal", {"index": 255}, status)]
+        third_frame = [(8, "after-boundary", {"index": 256}, FinishStatus())]
+        remaining = await master._handle_token_packs(first_frame, {"load": 2}, 0)
+        assert remaining == 255
+        remaining = await master._handle_token_packs(second_frame, {"load": 3}, remaining)
+        # Exactly reaching the budget remains a normal packet.  The first
+        # token work of the next frame is where Master yields fairly.
+        assert remaining == 256
+        assert fairness_yields == []
+        remaining = await master._handle_token_packs(third_frame, {"load": 4}, remaining)
+        assert remaining == 1
+        assert fairness_yields == [0]
+        assert [item[2]["index"] for item in request_status.out_token_info_list] == list(range(257))
+        assert request_status.out_token_info_list[255][3].is_stopped()
+        assert load_updates == [{"load": 1}, {"load": 2}, {"load": 3}, {"load": 4}]
+
+        request_status.out_token_info_list.clear()
+        fairness_yields.clear()
+        old_large_packet = [(8, str(index), {"index": index}, FinishStatus()) for index in range(257)]
+        remaining = await master._handle_token_packs(old_large_packet, {"load": 5}, 0)
+        assert remaining == 1
+        assert fairness_yields == [0]
+        assert [item[2]["index"] for item in request_status.out_token_info_list] == list(range(257))
+
+    monkeypatch.setattr(pd_master_manager.asyncio, "sleep", fair_sleep)
+    asyncio.run(run())
+
+
+def test_pd_master_cancels_during_backlog_yield(monkeypatch):
+    real_sleep = asyncio.sleep
+
+    async def run():
+        master = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+        master.args = SimpleNamespace(config_server_host=None, config_server_port=None)
+        master.timer_log = AsyncMock()
+        master.pd_manager = SimpleNamespace(update_node_load_info=lambda _: None)
+        status = SimpleNamespace(lock=asyncio.Lock(), out_token_info_list=[], event=asyncio.Event())
+        master.req_id_to_out_inf = {8: status}
+        yielding = asyncio.Event()
+
+        async def pause(_delay):
+            yielding.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(pd_master_manager.asyncio, "sleep", pause)
+        task = asyncio.create_task(master.handle_loop())
+        try:
+            await real_sleep(0)
+            budget = pd_master_manager.PD_MASTER_TOKEN_PACK_YIELD_ITEMS
+            packet = [(8, "token", {}, FinishStatus())] * (budget // 2)
+            for entries in (packet, packet, packet[:1]):
+                await master.put_to_handle_queue((ObjType.TOKEN_PACKS, entries, {}))
+            await asyncio.wait_for(yielding.wait(), timeout=1)
+            assert len(status.out_token_info_list) == budget
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
 
