@@ -37,8 +37,11 @@ class ReplayKDAPrefillBackend(PrefillAttentionBackend[KDAAttConfig, ReplayKDAPre
     def create_att_metadata(self, infer_state: InferStateInfo) -> ReplayKDAPrefillMetadata:
         """replay 状态每个请求一个 SSM 槽。"""
         req = infer_state.b_req_idx
+        # A native conv update with zero input can read from an adjacent
+        # sequence. Skip only that convolution, retaining the request's SSM.
+        bounds = infer_state.b1_cu_q_seq_len
         return ReplayKDAPrefillMetadata(
-            b_conv_buffer_idx=req,
+            b_conv_buffer_idx=req.masked_fill(bounds[1:] == bounds[:-1], -1),
             b_ssm_buffer_idx=req,
             b1_cu_q_seq_len=infer_state.b1_cu_q_seq_len,
             b_ready_cache_len=infer_state.b_ready_cache_len,

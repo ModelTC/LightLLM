@@ -6,7 +6,7 @@ import torch
 
 from lightllm.common.attention.backend.backends.kda import KDAAttConfig, KDAAttInputs
 from lightllm.common.attention.backend.backends.kda.native.triton_prefill import KDAPrefillBackend
-from lightllm.common.attention.backend.backends.kda.native.triton_prefill import KDAPrefillMetadata
+from lightllm.common.attention.backend.backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
 from unit_tests.models.glm5_next.kda_test_utils import kda_params
 from lightllm.common.attention.backend.kernels.gdn.causal_conv1d import causal_conv1d_fn
 from lightllm.common.attention.backend.kernels.kda.causal_conv1d_qkv import (
@@ -33,7 +33,9 @@ def reference(x, weight, states, starts, slots, warm, heads, use_qk_l2norm=True)
         x.clone().T,
         weight,
         query_start_loc=starts,
-        cache_indices=slots,
+        # Native convolution clears history for empty segments with a valid
+        # slot. An empty segment must leave the slot untouched.
+        cache_indices=slots.masked_fill(starts[:-1] == starts[1:], -1),
         has_initial_state=warm,
         conv_states=states,
     ).T
@@ -142,8 +144,9 @@ def test_conv_norm_chained_prefills(heads, state_width):
         cached += torch.tensor(lengths, device="cuda", dtype=torch.int32)
 
 
-@pytest.mark.parametrize("lengths", [(129, 2), (129, 1, 1), (1,)])
-def test_backend_fused_conv_output_and_state(lengths):
+@pytest.mark.parametrize("backend_type", [KDAPrefillBackend, ReplayKDAPrefillBackend])
+@pytest.mark.parametrize("lengths", [(129, 2), (129, 1, 1), (1,), (8, 0), (0, 5)])
+def test_backend_conv_output_and_state(lengths, backend_type):
     torch.manual_seed(42)
     heads, channels, tokens = 2, 3 * 2 * 128, sum(lengths)
     opts = dict(device="cuda", dtype=torch.bfloat16)
@@ -152,15 +155,13 @@ def test_backend_fused_conv_output_and_state(lengths):
     conv_states = torch.randn(4, channels, 4, **opts)
     ssm_states = torch.randn(4, heads, 128, 128, device="cuda") * 0.01
     b1_cu_q_seq_len = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
-    b_ready_cache_len = torch.arange(len(lengths), device="cuda", dtype=torch.int32) % 2 * 7
+    b_ready_cache_len = torch.full((len(lengths),), 7, device="cuda", dtype=torch.int32)
     slots = torch.arange(1, len(lengths) + 1, device="cuda", dtype=torch.int32)
-    att_metadata = KDAPrefillMetadata(
-        b_conv_buffer_idx=slots,
-        b_ssm_buffer_idx=slots,
-        b1_cu_q_seq_len=b1_cu_q_seq_len,
-        b_ready_cache_len=b_ready_cache_len,
-        max_q_seq_len=max(lengths),
-    )
+    infer_state = InferStateInfo()
+    infer_state.b_req_idx = slots
+    infer_state.b1_cu_q_seq_len = b1_cu_q_seq_len
+    infer_state.b_ready_cache_len = b_ready_cache_len
+    infer_state.max_q_seq_len = max(lengths)
     layer_weight = SimpleNamespace(
         get_merged_kda_conv_weight=lambda: weight,
         linear_A_log=SimpleNamespace(weight=torch.zeros(heads, device="cuda")),
@@ -174,7 +175,7 @@ def test_backend_fused_conv_output_and_state(lengths):
         torch.randn(tokens, heads * 128, **opts) * 0.1,
         torch.randn(tokens, heads, **opts),
     )
-    backend = KDAPrefillBackend(
+    backend = backend_type(
         role="main",
         att_config=KDAAttConfig(heads, 128, 4, -5.0, torch.bfloat16),
         build_info=build_info(),
@@ -208,11 +209,31 @@ def test_backend_fused_conv_output_and_state(lengths):
     expected_ssm[slots] = final_state.to(ssm_states.dtype)
     out = torch.empty(tokens, heads, 128, **opts)
     actual = backend.forward(
-        InferStateInfo(),
-        att_metadata,
+        infer_state,
+        backend.create_att_metadata(infer_state),
         KDAAttInputs(**{k: v for k, v in params.items() if k != "state"}),
         out=out,
     )
     assert torch.equal(actual.view(torch.uint8), expected.view(actual.shape).view(torch.uint8))
     assert torch.equal(conv_states, expected_conv)
     assert torch.equal(ssm_states, expected_ssm)
+
+
+@pytest.mark.parametrize("use_norm", [False, True])
+def test_empty_cached_request_keeps_its_convolution_history(use_norm):
+    torch.manual_seed(846)
+    channels = 3 * 128
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    kernel = torch.randn(channels, 4, **opts)
+    cache = torch.randn(4, channels, 5, **opts)
+    expected = cache.clone()
+    slots = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
+    cached = torch.tensor([5, 7], device="cuda", dtype=torch.int32)
+    for first, second in [(1, 0), (0, 2), (4, 1)]:
+        x = torch.randn((first + second, channels), **opts)
+        bounds = torch.tensor([0, first, first + second], device="cuda", dtype=torch.int32)
+        causal_conv1d_qkv(x, kernel, cache[..., :3], bounds, slots, cached, max(first, second), use_norm)
+        for slot, new_rows in zip((2, 1), x.split([first, second])):
+            history = torch.cat((expected[slot, :, :3], new_rows.T), dim=1)
+            expected[slot, :, :3] = history[:, -3:]
+        torch.testing.assert_close(cache, expected, rtol=0, atol=0)
