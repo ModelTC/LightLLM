@@ -324,7 +324,14 @@ class Qwen35TransformerLayerWeight(TransformerLayerWeight):
         return new_weight
 
     def _init_gdn_in_proj(self, out_dims, weight_names, quant_method):
-        self.linear_in_proj = ROWMMWeight(
+        # Offline FP8 checkpoints already carry scales for their own layout.
+        online_block_fp8 = (
+            quant_method.method_name == "fp8w8a8-b128-deepgemm"
+            and not self.quant_cfg.quantized_weight
+            and (out_dims[-1] // self.tp_world_size_) % quant_method.block_size != 0
+        )
+        weight_cls = _GdnBlockFP8InProj if online_block_fp8 else ROWMMWeight
+        self.linear_in_proj = weight_cls(
             in_dim=self.network_config_["hidden_size"],
             out_dims=out_dims,
             weight_names=weight_names,
@@ -418,3 +425,65 @@ def split_fused_expert_weights(weights: dict, layer_num: int, moe_intermediate_s
             prefix = k.rsplit(".down_proj", 1)[0]
             for expert_idx in range(down_weight.shape[0]):
                 weights[f"{prefix}.{expert_idx}.down_proj.weight"] = down_weight[expert_idx]
+
+
+class _GdnBlockFP8InProj(ROWMMWeight):
+    """在 DeepGEMM 在线 FP8 量化时，将 GDN 输入投影末尾的 B、A 合成一段量化。
+
+    以 Qwen3.5-27B 的 TP1 为例，Q、K、V、Z、B、A 的输出维度依次为
+    [2048, 2048, 6144, 6144, 48, 48]。DeepGEMM 按 128 × 128 的权重块计算
+    scale，前四段恰好对齐，B 和 A 的 96 行落在同一个输出分块内。若分别量化，
+    B 和 A 会各占一行 scale，而整个矩阵在此处只需要一行。因此创建权重时，
+    两个未对齐的分段会触发 DeepGEMM 的维度检查，导致模型启动失败。
+
+    将 B、A 合并为 96 行后，只有末段未对齐。每 128 个输入列对应的 B、A 权重
+    共用一个 scale，整个矩阵的 scale 行数从 130 降至正确的 129。
+
+    DeepGEMM 的 BF16 输出行宽还需按 16 字节对齐。TP8 下每个 rank 输出 2060 列，
+    末尾补 4 行零权重后可计算 2064 列。返回前裁掉补齐的列，保持 GDN 内核读取的
+    [Q, K, V, Z, B, A] 顺序和各段维度不变。
+    """
+
+    def __init__(self, in_dim, out_dims, weight_names, data_type, quant_method):
+        # in_proj_ba 仅供 ROWMMWeight 为合并后的末段分配权重和 scale。
+        # 加载时仍用 checkpoint 中原有的 in_proj_b 和 in_proj_a 两个名称。
+        self.ba_names = weight_names[-2:]
+        self.ba_parts = {}
+        super().__init__(
+            in_dim=in_dim,
+            out_dims=[*out_dims[:-2], sum(out_dims[-2:])],
+            weight_names=[*weight_names[:-2], weight_names[-2].replace("in_proj_b.", "in_proj_ba.")],
+            data_type=data_type,
+            quant_method=quant_method,
+        )
+
+    def _create_weight(self):
+        # ROWMMWeight 已完成 TP 切分，只需按本地输出宽度在 BA 末尾补齐。
+        self.pad_rows = -sum(self.out_dims) % 8
+        self.out_dims[-1] += self.pad_rows
+        super()._create_weight()
+
+    def _load_weight(self, param_name, weights, sub_child_index):
+        if sub_child_index != len(self.weight_names) - 1:
+            return super()._load_weight(param_name, weights, sub_child_index)
+
+        # B 和 A 可能来自不同的 checkpoint 分片，加载顺序也不固定。
+        # 先分别做 TP 切分，缓存当前 rank 的切片，等两者到齐后按 [B_rank, A_rank] 拼接。
+        # 若先拼接再切分，TP2 下 rank 0 会拿到全部 B，rank 1 会拿到全部 A。
+        for name in self.ba_names:
+            if name in weights:
+                self.ba_parts[name] = self.param_slicer._slice_weight(weights[name])
+        if len(self.ba_parts) == 2:
+            ba = torch.cat([self.ba_parts.pop(name) for name in self.ba_names], dim=0)
+            if self.pad_rows:
+                ba = torch.nn.functional.pad(ba, (0, 0, 0, self.pad_rows))
+            self.quant_method.load_weight(ba, self.mm_param_list[sub_child_index])
+
+    def mm(self, input_tensor, out=None, use_custom_tensor_mananger=True):
+        if not self.pad_rows:
+            return super().mm(input_tensor, out, use_custom_tensor_mananger)
+
+        # 调用方提供的 out 只有有效列，不能让 DeepGEMM 直接向其中写入补齐列。
+        padded_out = None if out is None else out.new_empty((input_tensor.shape[0], sum(self.out_dims)))
+        result = super().mm(input_tensor, padded_out, use_custom_tensor_mananger)[:, : -self.pad_rows]
+        return result if out is None else out.copy_(result)
