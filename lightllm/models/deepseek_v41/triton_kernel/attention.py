@@ -710,7 +710,7 @@ def _run_flashinfer_decode_topk(logits, lengths, out_indices, topk: int) -> bool
     global _FI_TOPK_MOD
     if (
         logits.dtype != torch.float32
-        or logits.shape[1] < 12288
+        or logits.shape[1] < 2048
         or logits.stride(1) != 1
         or out_indices.dtype != torch.int32
         or not out_indices.is_contiguous()
@@ -755,14 +755,14 @@ def _run_flashinfer_decode_topk(logits, lengths, out_indices, topk: int) -> bool
     nc = get_fast_topk_clusters(num_rows)
     ov_cols = 4 * (cols // nc) * nc
     ov_elems = num_rows * ov_cols
-    if ov_cols <= 0 or ov_elems > 67108864:  # > 256 MB int32 -> fallback to vllm
+    if ov_cols <= 0 or ov_elems > 134217728:  # > 256 MB int32 -> fallback to vllm
         return False
     ov_flat = _FI_TOPK_OV_BUFS.get(dev)
     if ov_flat is None or ov_flat.numel() < ov_elems:
         if capturing:
             ov = torch.empty((num_rows, ov_cols), dtype=torch.int32, device=dev)
         else:
-            ov_flat = torch.empty(max(ov_elems, 67108864), dtype=torch.int32, device=dev)
+            ov_flat = torch.empty(max(ov_elems, 134217728), dtype=torch.int32, device=dev)
             _FI_TOPK_OV_BUFS[dev] = ov_flat
             ov = ov_flat[:ov_elems].view(num_rows, ov_cols)
     else:
