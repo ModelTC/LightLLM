@@ -15,6 +15,7 @@ class SenseNovaDecisionInferStateInfo(Qwen35InferStateInfo):
         super().__init__()
         self.cu_seqlens_int32: torch.Tensor = None
         self.pending_residual_delta: torch.Tensor = None
+        self.decision_cpu_meta = None
 
     def init_some_extra_state(self, model):
         super().init_some_extra_state(model)

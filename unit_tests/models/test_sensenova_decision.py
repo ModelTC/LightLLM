@@ -300,6 +300,98 @@ class TestSenseNovaDecisionWeightsAndPostLayer(unittest.TestCase):
         self.assertLess((y_fused - y_norm_ref).abs().max().item(), 0.05)
         self.assertLess((y_single - y_norm_ref).abs().max().item(), 0.05)
 
+    def test_prefill_cudagraph_meta_layout_and_override(self):
+        import numpy as np
+        from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.index import (
+            override_chunk_meta,
+            prepare_chunk_indices,
+            prepare_chunk_offsets,
+        )
+        from lightllm.models.sensenova_decision.prefill_cudagraph import (
+            compute_bucket_layout,
+            fill_graph_varlen_meta_numpy,
+            parse_prefill_graph_buckets,
+        )
+
+        self.assertEqual(parse_prefill_graph_buckets("512, 256, 1024, 256"), (256, 512, 1024))
+
+        for bucket_tokens in (256, 512, 1024, 2048, 4096):
+            max_batch, nt_fixed = compute_bucket_layout(bucket_tokens)
+            # Worst-case fragmented batch: max_batch - 1 sequences totaling bucket_tokens
+            # with many non-aligned lengths (65, 1, 1, ...) maximizes sum(ceil(L_i / 64)).
+            b_real = max_batch - 1
+            lens = [1] * b_real
+            lens[0] += bucket_tokens - b_real
+            cu = np.zeros((max_batch + 1,), dtype=np.int32)
+            ci = np.zeros((nt_fixed, 2), dtype=np.int32)
+            co = np.zeros((max_batch + 1,), dtype=np.int32)
+
+            real_nt = fill_graph_varlen_meta_numpy(lens, max_batch, nt_fixed, cu, ci, co)
+            self.assertLess(real_nt, nt_fixed)
+            self.assertEqual(int(cu[0]), 0)
+            self.assertEqual(int(cu[b_real]), bucket_tokens)
+            self.assertEqual(int(cu[max_batch]), bucket_tokens)
+            # Dummy slot must be empty and its chunk_offset strictly < nt_fixed.
+            self.assertEqual(int(cu[max_batch] - cu[max_batch - 1]), 0)
+            self.assertEqual(int(co[max_batch - 1]), real_nt)
+            self.assertLess(int(co[max_batch - 1]), nt_fixed)
+            self.assertTrue(np.all(ci[real_nt:, 0] == max_batch - 1))
+            self.assertTrue(np.all(ci[real_nt:, 1] == 0))
+
+        # Verify thread-local override_chunk_meta intercepts matching (cu, chunk_size) and restores cleanly.
+        cu_t = torch.tensor([0, 100, 100], dtype=torch.int32)
+        ci_t = torch.tensor([[0, 0], [0, 1], [1, 0]], dtype=torch.int32)
+        co_t = torch.tensor([0, 2, 2], dtype=torch.int32)
+        with override_chunk_meta(cu_t, ci_t, co_t, chunk_size=64):
+            self.assertIs(prepare_chunk_indices(cu_t, 64), ci_t)
+            self.assertIs(prepare_chunk_offsets(cu_t, 64), co_t)
+            # Different chunk_size must fall back to regular computation.
+            ci_16 = prepare_chunk_indices(cu_t, 16)
+            self.assertIsNot(ci_16, ci_t)
+            self.assertEqual(ci_16.shape[0], 7)
+        # After context exit, override is cleared.
+        self.assertIsNot(prepare_chunk_indices(cu_t, 64), ci_t)
+
+    def test_build_decision_cpu_meta_matches_gpu_classifier(self):
+        from lightllm.models.sensenova_decision.layer_infer.post_layer_infer import (
+            DEFAULT_BBOX_MARKER_IDS,
+            SenseNovaDecisionPostLayerInfer,
+            build_decision_cpu_meta,
+        )
+
+        m = DEFAULT_BBOX_MARKER_IDS
+        seq0 = [10, 20, 30, 40]  # decision
+        seq1 = [10, 20, m[0], 198, m[1], 198, m[2], 198, m[3]]  # bbox
+        seq2 = [10, m[0], m[3]]  # too short for bbox -> decision
+        input_ids = torch.tensor(seq0 + seq1 + seq2, dtype=torch.int64)
+        seq_lens = [len(seq0), len(seq1), len(seq2)]
+        start_locs = [0, len(seq0), len(seq0) + len(seq1)]
+
+        meta = build_decision_cpu_meta(
+            input_ids_cpu=input_ids,
+            seq_lens=seq_lens,
+            start_locs=start_locs,
+            bbox_enabled=True,
+            bbox_marker_ids=m,
+        )
+        post = SenseNovaDecisionPostLayerInfer(
+            {"decision_bbox_marker_ids": list(m), "rms_norm_eps": 1e-6, "vocab_size": 256, "n_embed": 2560}
+        )
+        ends = torch.cumsum(torch.tensor(seq_lens, dtype=torch.long), dim=0)
+        d_rows, d_idx, b_rows, b_idx = post._classify_batch_tasks(
+            input_ids=input_ids,
+            ends=ends,
+            seq_lens=torch.tensor(seq_lens, dtype=torch.long),
+            bbox_enabled=True,
+        )
+        self.assertEqual(meta.decision_rows, d_rows)
+        self.assertEqual(meta.decision_token_indices, d_idx)
+        self.assertEqual(meta.bbox_rows, b_rows)
+        self.assertEqual(meta.bbox_token_indices, b_idx)
+        self.assertEqual(meta.decision_rows, [0, 2])
+        self.assertEqual(meta.bbox_rows, [1])
+        self.assertEqual(meta.bbox_token_indices, [4 + 2, 4 + 4, 4 + 6, 4 + 8])
+
 
 if __name__ == "__main__":
     unittest.main()

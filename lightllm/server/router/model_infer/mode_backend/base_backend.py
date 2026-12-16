@@ -74,6 +74,10 @@ class ModeBackend:
         # 控制 _get_classed_reqs 分类的参数变量，不同的 backend 具有可能需要不同的分类运行条件。
         self.classed_req_no_decode = False
         self.classed_req_strict_prefill = True
+        # Soft per-batch prefill token cap (0 = disabled). When > 0, allows a single request
+        # larger than the cap to run solo (B=1) while preventing additional requests from
+        # stacking onto it and inflating P50/P99 latency.
+        self.soft_prefill_batch_tokens: int = 0
 
         # pd mode callback func
         self.pd_prefill_chunked_handle_func: Optional[Callable[[InferReq, int, float, int], None]] = None
@@ -841,7 +845,9 @@ class ModeBackend:
                     continue
 
                 # 折叠时 KV 长度先更新，首 token 的后处理可能尚未完成。
-                if self.args.run_mode == "prefill" and req_obj.cur_kv_len == req_obj.shm_req.input_len:
+                if (
+                    self.args.run_mode == "prefill" or self.args.use_decision_model
+                ) and req_obj.cur_kv_len == req_obj.shm_req.input_len:
                     continue
 
                 # 计算预算按本轮实际处理的 token 数累计，KV 预算按需要额外分配的页容量扣减。
@@ -849,6 +855,12 @@ class ModeBackend:
                     is_chuncked_prefill=not self.disable_chunked_prefill
                 )
                 if prefill_tokens + token_num > self.batch_max_tokens:
+                    continue
+                if (
+                    self.soft_prefill_batch_tokens > 0
+                    and len(prefill_reqs) > 0
+                    and prefill_tokens + token_num > self.soft_prefill_batch_tokens
+                ):
                     continue
                 if alloc_token_num <= can_alloc_token_num:
                     req_obj.alloc_kv_mem(alloc_token_num)

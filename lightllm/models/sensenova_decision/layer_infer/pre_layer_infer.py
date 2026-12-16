@@ -59,7 +59,11 @@ class SenseNovaDecisionPreLayerInfer(Qwen3VLMultimodalPreLayerInfer):
         embeds_by_md5 = self.inprocess_vision_encoder.encode_batch_images(all_images)
 
         # Scatter GPU visual embeddings directly into each sequence's image span(s).
-        start_locs = infer_state.b_q_start_loc.tolist()
+        cpu_meta = getattr(infer_state, "decision_cpu_meta", None)
+        if cpu_meta is not None and cpu_meta.start_locs is not None:
+            start_locs = cpu_meta.start_locs
+        else:
+            start_locs = infer_state.b_q_start_loc.tolist()
         for batch_idx, p in enumerate(multimodal_params):
             imgs = p.get("images")
             if not imgs:

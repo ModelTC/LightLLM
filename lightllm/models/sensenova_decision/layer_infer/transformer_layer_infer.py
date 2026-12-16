@@ -136,6 +136,17 @@ class SenseNovaDecisionTransformerLayerInfer(Qwen35TransformerLayerInfer):
         # Zero KV cache: never persist K/V across forward steps.
         return
 
+    def _context_attention_wrapper_run(
+        self,
+        q: torch.Tensor,
+        cache_kv: torch.Tensor,
+        infer_state: SenseNovaDecisionInferStateInfo,
+        layer_weight: Qwen35TransformerLayerWeight,
+    ) -> torch.Tensor:
+        # Stateless bidirectional FA3 runs directly inside full 32-layer CUDA graph capture
+        # without splitting or exiting capture for paged-KV wrappers.
+        return self._context_attention_kernel(q, cache_kv, infer_state, layer_weight)
+
     def context_forward(self, input_embdings, infer_state: SenseNovaDecisionInferStateInfo, layer_weight):
         """Fused residual-add + single-pass RMSNorm across all 32 layers."""
         pending_delta = infer_state.pending_residual_delta

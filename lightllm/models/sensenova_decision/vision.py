@@ -213,6 +213,88 @@ class InProcessDecisionVisionEncoder:
             f"(cache={cache_mb} MiB, merge_size={self.spatial_merge_size})"
         )
 
+    def _read_shm_patches_cpu(self, img: dict, *, pin_memory: bool = False) -> Tuple[torch.Tensor, Tuple[int, int, int]]:
+        """Read one image's SHM buffer on CPU into a contiguous (optionally pinned) tensor."""
+        grid_thw = img.get("grid_thw")
+        if grid_thw is None:
+            thwd = img["grid_thwd"]
+            grid_thw = (
+                int(thwd[0]),
+                int(thwd[1]) * self.spatial_merge_size,
+                int(thwd[2]) * self.spatial_merge_size,
+            )
+        else:
+            grid_thw = (int(grid_thw[0]), int(grid_thw[1]), int(grid_thw[2]))
+
+        n_patches = grid_thw[0] * grid_thw[1] * grid_thw[2]
+        shm_uid = img.get("uuid")
+        if shm_uid is None or int(shm_uid) < 0:
+            raise RuntimeError(
+                f"Vision embedding cache miss for key={img.get('md5')!r} with no SHM patch buffer (uuid={shm_uid})"
+            )
+        raw = read_shm(get_shm_name_data(shm_uid))
+        if img.get("preprocessed_patches", False):
+            patch_dtype = img.get("patch_dtype", "f16")
+            if patch_dtype == "bf16":
+                src = torch.from_numpy(np.frombuffer(raw, dtype=np.uint16).reshape(n_patches, self.patch_dim)).view(
+                    torch.bfloat16
+                )
+                dst = torch.empty((n_patches, self.patch_dim), dtype=torch.bfloat16, pin_memory=pin_memory)
+                dst.copy_(src)
+                return dst, grid_thw
+            if patch_dtype == "f32":
+                src = torch.from_numpy(np.frombuffer(raw, dtype=np.float32).reshape(n_patches, self.patch_dim))
+                dst = torch.empty((n_patches, self.patch_dim), dtype=torch.float32, pin_memory=pin_memory)
+                dst.copy_(src)
+                return dst, grid_thw
+            src = torch.from_numpy(np.frombuffer(raw, dtype=np.float16).reshape(n_patches, self.patch_dim))
+            dst = torch.empty((n_patches, self.patch_dim), dtype=torch.float16, pin_memory=pin_memory)
+            dst.copy_(src)
+            return dst, grid_thw
+
+        # Fallback if raw image bytes were placed in SHM (e.g. standard visual path).
+        patches_fp16, grid_thw, _, _, _ = preprocess_image_bytes_cpu(
+            raw,
+            patch_size=self.patch_size,
+            merge_size=self.spatial_merge_size,
+            temporal_patch_size=self.temporal_patch_size,
+            min_pixels=self.vit.processor.min_pixels,
+            max_pixels=self.vit.processor.max_pixels,
+            image_mean=tuple(self.vit.processor.image_mean),
+            image_std=tuple(self.vit.processor.image_std),
+        )
+        src = torch.from_numpy(patches_fp16)
+        if pin_memory:
+            dst = torch.empty_like(src, pin_memory=True)
+            dst.copy_(src)
+            return dst, grid_thw
+        return src, grid_thw
+
+    def prefetch_batch_images(self, multimodal_params: Optional[List[dict]]) -> None:
+        """Read uncached SHM patch tensors into pinned CPU RAM prior to GPU stream dispatch.
+
+        Runs during Stage 1 of dual-thread overlap so CPU SHM reads and host copies execute
+        completely in parallel with the previous batch's GPU ViT + LLM forward pass.
+        """
+        if not multimodal_params:
+            return
+        seen_missing = set()
+        for p in multimodal_params:
+            imgs = p.get("images")
+            if not imgs:
+                continue
+            for img in imgs:
+                md5 = img.get("md5")
+                if not md5 or md5 in seen_missing:
+                    continue
+                if self.cache.get(md5) is not None:
+                    continue
+                seen_missing.add(md5)
+                if "_prefetched_patches" not in img:
+                    tensor_cpu, grid_thw = self._read_shm_patches_cpu(img, pin_memory=True)
+                    img["_prefetched_patches"] = tensor_cpu
+                    img["_prefetched_grid_thw"] = grid_thw
+
     @torch.inference_mode()
     def encode_batch_images(self, image_metas: List[dict]) -> Dict[str, torch.Tensor]:
         """Return ``{md5: [token_num, hidden_size]}`` GPU tensors for all unique images in batch.
@@ -246,52 +328,18 @@ class InProcessDecisionVisionEncoder:
         merge_sq = self.spatial_merge_size * self.spatial_merge_size
 
         for img in missing:
-            grid_thw = img.get("grid_thw")
-            if grid_thw is None:
-                thwd = img["grid_thwd"]
-                grid_thw = (
-                    int(thwd[0]),
-                    int(thwd[1]) * self.spatial_merge_size,
-                    int(thwd[2]) * self.spatial_merge_size,
-                )
+            prefetched = img.pop("_prefetched_patches", None)
+            grid_thw = img.pop("_prefetched_grid_thw", None)
+            if prefetched is not None and grid_thw is not None:
+                pixel_chunks.append(prefetched)
             else:
-                grid_thw = (int(grid_thw[0]), int(grid_thw[1]), int(grid_thw[2]))
-
-            n_patches = grid_thw[0] * grid_thw[1] * grid_thw[2]
-            shm_uid = img.get("uuid")
-            if shm_uid is None or int(shm_uid) < 0:
-                raise RuntimeError(
-                    f"Vision embedding cache miss for key={img.get('md5')!r} with no SHM patch buffer (uuid={shm_uid})"
-                )
-            raw = read_shm(get_shm_name_data(shm_uid))
-            if img.get("preprocessed_patches", False):
-                patch_dtype = img.get("patch_dtype", "f16")
-                if patch_dtype == "bf16":
-                    arr = np.frombuffer(raw, dtype=np.uint16).reshape(n_patches, self.patch_dim).copy()
-                    pixel_chunks.append(torch.from_numpy(arr).view(torch.bfloat16))
-                elif patch_dtype == "f32":
-                    arr = np.frombuffer(raw, dtype=np.float32).reshape(n_patches, self.patch_dim).copy()
-                    pixel_chunks.append(torch.from_numpy(arr))
-                else:
-                    arr = np.frombuffer(raw, dtype=np.float16).reshape(n_patches, self.patch_dim).copy()
-                    pixel_chunks.append(torch.from_numpy(arr))
-            else:
-                # Fallback if raw image bytes were placed in SHM (e.g. standard visual path).
-                patches_fp16, grid_thw, _, _, _ = preprocess_image_bytes_cpu(
-                    raw,
-                    patch_size=self.patch_size,
-                    merge_size=self.spatial_merge_size,
-                    temporal_patch_size=self.temporal_patch_size,
-                    min_pixels=self.vit.processor.min_pixels,
-                    max_pixels=self.vit.processor.max_pixels,
-                    image_mean=tuple(self.vit.processor.image_mean),
-                    image_std=tuple(self.vit.processor.image_std),
-                )
-                pixel_chunks.append(torch.from_numpy(patches_fp16))
+                tensor_cpu, grid_thw = self._read_shm_patches_cpu(img, pin_memory=False)
+                pixel_chunks.append(tensor_cpu)
             grid_list.append(grid_thw)
             token_counts.append((grid_thw[0] * grid_thw[1] * grid_thw[2]) // merge_sq)
 
-        pixel_values = torch.cat(pixel_chunks, dim=0).to(device="cuda", dtype=self.data_type, non_blocking=True)
+        cpu_pixels = pixel_chunks[0] if len(pixel_chunks) == 1 else torch.cat(pixel_chunks, dim=0)
+        pixel_values = cpu_pixels.to(device="cuda", dtype=self.data_type, non_blocking=True)
         grid_tensor = torch.tensor(grid_list, dtype=torch.long, device="cuda")
         img_embeds, _ = self.vit.forward(pixel_values, grid_thw=grid_tensor)
 

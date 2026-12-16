@@ -179,11 +179,40 @@ class SenseNovaDecisionTpPartModel(Qwen3_5TpPartModel):
         # Stateless prefill-only model never reads or writes paged KV cache indices.
         return None
 
+    def _create_inferstate(self, model_input, microbatch_index=0, graph_mode=None):
+        if graph_mode is None:
+            infer_state = super()._create_inferstate(model_input, microbatch_index=microbatch_index)
+        else:
+            infer_state = super()._create_inferstate(
+                model_input, microbatch_index=microbatch_index, graph_mode=graph_mode
+            )
+        infer_state.decision_cpu_meta = getattr(model_input, "decision_cpu_meta", None)
+        return infer_state
+
     def _init_cudagraph(self):
         # Prefill-only model never runs decode steps; disable decode CUDA graph capture.
         self.graph = None
         return
 
     def _init_prefill_cuda_graph(self):
+        # Keep BaseModel.prefill_graph=None so _prefill does not inject padded dummy requests;
+        # DecisionPrefillCudaGraphRunner captures and replays the 32 transformer layers directly.
         self.prefill_graph = None
-        return
+        self.decision_prefill_graph = None
+        if os.getenv("LIGHTLLM_DECISION_DISABLE_CUDAGRAPH", "0") == "1":
+            logger.info("SenseNova-Decision prefill CUDA graph disabled via LIGHTLLM_DECISION_DISABLE_CUDAGRAPH=1")
+            return
+        if self.tp_world_size_ != 1:
+            logger.info("SenseNova-Decision prefill CUDA graph skipped for tp_world_size=%d", self.tp_world_size_)
+            return
+        from lightllm.models.sensenova_decision.prefill_cudagraph import DecisionPrefillCudaGraphRunner
+
+        runner = DecisionPrefillCudaGraphRunner(self)
+        runner.capture_all()
+        self.decision_prefill_graph = runner
+
+    def _prefill_layers(self, hidden, infer_state):
+        runner = getattr(self, "decision_prefill_graph", None)
+        if runner is not None and runner.can_run(hidden, infer_state):
+            return runner.replay(hidden, infer_state)
+        return (yield from super()._prefill_layers(hidden, infer_state))
