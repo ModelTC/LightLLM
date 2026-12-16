@@ -8,7 +8,7 @@ from collections import deque
 from lightllm.server.multi_level_kv_cache import CacheTier
 from lightllm.server.multi_level_kv_cache.cpu_cache_client import CpuKvCacheClient
 from lightllm.utils.envs_utils import get_env_start_args, get_cpu_cache_min_load_tokens
-from ..infer_batch import InferReq
+from ..infer_batch import InferReq, get_yoco_decoder_tail_window
 from lightllm.utils.dist_utils import create_new_group_for_current_dp
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
 from lightllm.utils.log_utils import init_logger
@@ -104,6 +104,15 @@ class MultiLevelKvCacheModule(object):
 
             matched_page_num = len(page_list)
             original_match_tokens = page_len_list[matched_page_num - 1] if matched_page_num else 0
+            # YoCo / hybrid 模型必须保留尾部窗口，CPU/disk 恢复长度不得超过 hybrid_cache_len 或 input_len - yoco_tail_window。
+            yoco_tail_window = get_yoco_decoder_tail_window()
+            max_load_len = req.shm_req.input_len - 1
+            if yoco_tail_window > 0:
+                max_load_len = min(max_load_len, max(0, req.shm_req.input_len - yoco_tail_window))
+            if req.hybrid_cache_len is not None:
+                max_load_len = min(max_load_len, req.hybrid_cache_len)
+            if matched_page_num and page_len_list[matched_page_num - 1] > max_load_len:
+                matched_page_num = bisect.bisect_right(page_len_list, max_load_len, hi=matched_page_num)
             # CPU 和 disk 命中统一在恢复前裁剪；图片内部的 KV 可以保留，但不能作为恢复终点。
             while matched_page_num:
                 match_tokens = page_len_list[matched_page_num - 1]
@@ -295,7 +304,10 @@ class MultiLevelKvCacheModule(object):
 
             # 阶段一：确定本次可写出范围，申请 CPU 页。
             if self.backend.is_master_in_dp:
-                find_index = bisect.bisect_right(page_len_list, req.cur_kv_len)
+                max_offload_len = req.cur_kv_len
+                if req.hybrid_cache_len is not None:
+                    max_offload_len = min(max_offload_len, req.hybrid_cache_len)
+                find_index = bisect.bisect_right(page_len_list, max_offload_len)
                 move_block_size = find_index
 
                 # hybrid 模型的最后一个页面可能是碎页，需判断该碎页是否满足卸载条件。
@@ -412,7 +424,9 @@ class MultiLevelKvCacheModule(object):
                 if self.args.disable_linear_att_small_page_cpu_cache:
                     return move_block_size - 1
                 # 说明是碎页，碎页需要判定是否满足cpu cache 的offload条件。
-                if req.tail_small_page_buffer_id is None:
+                if req.tail_small_page_buffer_id is None or (
+                    req.hybrid_cache_len is not None and tail_len != req.hybrid_cache_len
+                ):
                     return move_block_size - 1
         return move_block_size
 
