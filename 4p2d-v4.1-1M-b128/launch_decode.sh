@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source "$(dirname -- "${BASH_SOURCE[0]}")/config.txt"
 [[ ${1:-} =~ ^[01]$ ]] || { echo "usage: $0 NODE_RANK (0|1)" >&2; exit 2; }
-NODE_RANK=$1
-export LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET=1
+export LIGHTLLM_EXPERIMENT_ROLE="D$1"
+source "$(dirname -- "${BASH_SOURCE[0]}")/config.txt"
+export NCCL_HOST="$DECODE_HOST"
+export NODE_RANK=$1
+export LIGHTLLM_DSPARK_QUEUE_NEXT_DYNAMIC_TARGET=1
+export LIGHTLLM_DSPARK_ASYNC_OUTPUT="${LIGHTLLM_DSPARK_ASYNC_OUTPUT:-1}"
+export LIGHTLLM_D_DECODE_TIMELOG_EVERY="${LIGHTLLM_D_DECODE_TIMELOG_EVERY:-128}"
 export PYTORCH_CUDA_ALLOC_CONF=graph_capture_record_stream_reuse:True
-exec python -m lightllm.server.api_server \
+export NUM_MAX_DISPATCH_TOKENS_PER_RANK_DECODE=768
+export LIGHTLLM_FLASHINFER_MOE_TREE="$GIN_ROOT/src-phase/flashinfer"
+run_lightllm lightllm.server.api_server \
     --model_dir "$MODEL_DIR" \
     --run_mode decode \
     --pd_trans_mode nixl \
@@ -14,8 +20,9 @@ exec python -m lightllm.server.api_server \
     --enable_ep_moe \
     --host 0.0.0.0 \
     --port 8121 \
-    --config_server_host "$CONFIG_SERVER_IP" \
-    --config_server_port "$CONFIG_SERVER_PORT" \
+    --pd_master_ip "$PD_MASTER_IP" \
+    --pd_master_port "$PD_MASTER_PORT" \
+    --httpserver_workers 4 \
     --batch_max_tokens 768 \
     --running_max_req_size 1024 \
     --mem_fraction 0.77 \
@@ -27,7 +34,6 @@ exec python -m lightllm.server.api_server \
     --model_name DeepSeek-V4.1-Flash-FP8 \
     --pd_decode_allocation_policy last_chunk \
     --nnodes 2 \
-    --httpserver_workers 4 \
     --pd_kv_page_size 2048 \
     --pd_kv_page_num 8 \
     --ep_moe_backend deepep_v2 \

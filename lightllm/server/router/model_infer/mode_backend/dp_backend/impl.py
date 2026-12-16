@@ -81,6 +81,7 @@ class DPChunkedPrefillBackend(ModeBackend):
 
         self.classed_req_strict_prefill = False
         self.queue_dspark_target = False
+        self.dspark_output_stream = None
         self.queue_dynamic_dspark_target = False
         self.queued_dspark_target: Optional[QueuedDSparkTarget] = None
         return
@@ -131,6 +132,8 @@ class DPChunkedPrefillBackend(ModeBackend):
             raise ValueError("Early target submission requires separate prefill and fixed expert placement")
         self.queue_dspark_target = True
         self.queue_dynamic_dspark_target = dynamic
+        if dynamic and os.getenv("LIGHTLLM_DSPARK_ASYNC_OUTPUT") == "1":
+            self.dspark_output_stream = torch.cuda.Stream()
         self.dspark_eos_ids = torch.tensor(self.eos_id, dtype=torch.int64, device="cuda")
 
     def _init_reqs(self, reqs: List[Tuple]):
@@ -939,6 +942,25 @@ class DPChunkedPrefillBackend(ModeBackend):
             verify_event = torch.cuda.Event()
             verify_event.record()
 
+            # Only overlap pure queued decode. Keep the drain/constraint fallbacks
+            # unchanged. Wait for verification, not the later draft, before D2H.
+            output_stream = getattr(self, "dspark_output_stream", None)
+            overlap_output = output_stream is not None and req_num > 0 and next_reqs is not None
+            if overlap_output:
+                with torch.cuda.stream(output_stream):
+                    output_stream.wait_event(verify_event)
+                    (
+                        next_token_ids_cpu,
+                        next_token_logprobs_cpu,
+                        next_token_ranks_cpu,
+                    ) = self._async_copy_next_token_infos_to_pin_mem(
+                        next_token_ids=next_token_ids,
+                        next_token_logprobs=next_token_logprobs,
+                        next_token_ranks=next_token_ranks,
+                    )
+                    output_ready = torch.cuda.Event()
+                    output_ready.record()
+
             proposal = spec_engine.propose_next(
                 target_model_input=model_input,
                 target_model_output=model_output,
@@ -956,20 +978,24 @@ class DPChunkedPrefillBackend(ModeBackend):
                     b_req_idx=model_input.b_req_idx,
                     mtp_accept_len=mtp_accept_len,
                 )
-                (
-                    next_token_ids_cpu,
-                    next_token_logprobs_cpu,
-                    next_token_ranks_cpu,
-                ) = self._async_copy_next_token_infos_to_pin_mem(
-                    next_token_ids=next_token_ids,
-                    next_token_logprobs=next_token_logprobs,
-                    next_token_ranks=next_token_ranks,
-                )
+                if not overlap_output:
+                    (
+                        next_token_ids_cpu,
+                        next_token_logprobs_cpu,
+                        next_token_ranks_cpu,
+                    ) = self._async_copy_next_token_infos_to_pin_mem(
+                        next_token_ids=next_token_ids,
+                        next_token_logprobs=next_token_logprobs,
+                        next_token_ranks=next_token_ranks,
+                    )
 
             if timelog is not None:
                 timelog.mark("round_end")
             sync_event = torch.cuda.Event()
             sync_event.record()
+            if overlap_output:
+                # Protect cached sampler storage before replay can reuse it.
+                torch.cuda.current_stream().wait_event(output_ready)
             if next_reqs is not None:
                 self.queued_dspark_target = self._queue_next_dspark_target(
                     next_input,
@@ -993,15 +1019,19 @@ class DPChunkedPrefillBackend(ModeBackend):
         # Control waits for publication on this path, even when the queue drains.
         # The original path can start control while this last GPU fence is pending.
         event_pack.notify_forward_and_wait_post_handle()
-        sync_event.synchronize()
+        if overlap_output:
+            output_ready.synchronize()
+        else:
+            sync_event.synchronize()
 
         if req_num > 0:
-            spec_engine.update_planner_statics(
-                plan=spec_plan,
-                proposal=proposal,
-                req_num=req_num,
-                accept_lengths_cpu=mtp_accept_len_cpu,
-            )
+            if not overlap_output:
+                spec_engine.update_planner_statics(
+                    plan=spec_plan,
+                    proposal=proposal,
+                    req_num=req_num,
+                    accept_lengths_cpu=mtp_accept_len_cpu,
+                )
             mtp_utils.record_request_mtp_metrics(
                 backend=self,
                 decode_reqs=decode_reqs,
@@ -1018,6 +1048,17 @@ class DPChunkedPrefillBackend(ModeBackend):
                 run_reqs_update_packs=update_packs,
                 extra_post_req_handle_func=self.extra_post_req_handle_func,
             )
+
+            # The next scheduling decision still depends on the confidence
+            # transfer and scatter. Do not release control until both finish.
+            if overlap_output:
+                sync_event.synchronize()
+                spec_engine.update_planner_statics(
+                    plan=spec_plan,
+                    proposal=proposal,
+                    req_num=req_num,
+                    accept_lengths_cpu=mtp_accept_len_cpu,
+                )
 
         event_pack.notify_pre_post_handle()
         if timelog is not None and timelog.active:

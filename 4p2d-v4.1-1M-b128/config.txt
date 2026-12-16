@@ -1,7 +1,7 @@
 export MODEL_DIR="${MODEL_DIR:-/mnt/vqa/hongjiawei/delivery/sensenova-flash-763b-v56-all-step927-fp8-b128}"
 export MTP_DRAFT_MODEL_DIR="${MTP_DRAFT_MODEL_DIR:-/mnt/openrouter/model-weights/DeepSeek-V4.1-Flash-1017-FP8}"
-export CONFIG_SERVER_IP="${CONFIG_SERVER_IP:-10.119.26.73}"
-export CONFIG_SERVER_PORT="${CONFIG_SERVER_PORT:-60088}"
+export PD_MASTER_IP="${PD_MASTER_IP:-10.119.26.73}"
+export PD_MASTER_PORT="${PD_MASTER_PORT:-60011}"
 export LIGHTLLM_TOKEN_HASH_LIST_SIZE=4096
 export LIGHTLLM_MODEL_INFER_RECURSION_LIMIT=5000
 export LIGHTLLM_ANTHROPIC_ENABLE_PDF_PARSING=1
@@ -11,7 +11,9 @@ export LIGHTLLM_LOG_LEVEL=info
 export PD_MASTER_MODE=4p2d
 export MAX_REQ_TOTAL_LEN=1048576
 
-ulimit -Sn 1048576
+if [[ "${LIGHTLLM_PRINT_ARGV:-0}" != 1 ]]; then
+    ulimit -Sn 1048576
+fi
 export PATH=/opt/conda/bin:$PATH
 export LOADWORKER=16
 export OMP_NUM_THREADS=4
@@ -21,9 +23,46 @@ export UCX_IB_ALLOC=mmap,heap
 export EP_NCCL_ROOT_DIR=/opt/conda/lib/python3.10/site-packages/nvidia/nccl
 export LD_LIBRARY_PATH="$EP_NCCL_ROOT_DIR/lib:/opt/conda/lib/python3.10/site-packages/nvidia/nvshmem/lib:${LD_LIBRARY_PATH:-}"
 
-PD_MASTER_PORTS=(62211 62212 62213 62214)
+# Use the shared H100 cache when mounted. An explicit override wins.
+shared_triton_dir=/mnt/openrouter/wanzihao/triton-cache/sm90-triton3.6.0-dsv41-3fbcc2
+if [[ -z ${TRITON_CACHE_DIR:-} && -d $shared_triton_dir && -f $shared_triton_dir.sha256.json ]]; then
+    export TRITON_CACHE_DIR="$shared_triton_dir"
+fi
+unset shared_triton_dir
+
 PREFILL_HOSTS=(10.119.26.73 10.119.26.50)
 DECODE_HOST=10.119.26.58
 SOURCE_DIR="${SOURCE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)}"
-export PYTHONPATH="$SOURCE_DIR${DEPS_DIR:+:$DEPS_DIR}${PYTHONPATH:+:$PYTHONPATH}"
-cd "$SOURCE_DIR"
+export SOURCE_DIR
+export DEPS_DIR="${DEPS_DIR:-/root/wz-4p2d-1m-ded6f288-1208/deps}"
+export PYTHONPATH="$SOURCE_DIR:$DEPS_DIR"
+export PYTHONDONTWRITEBYTECODE=1
+export LIGHTLLM_RUN_ID="${LIGHTLLM_RUN_ID:-4p2d-v41-1m-b128}"
+export RUN_DIR="${RUN_DIR:-/root/lightllm-swarm/runs/$LIGHTLLM_RUN_ID/$LIGHTLLM_EXPERIMENT_ROLE}"
+export LOG_DIR="$RUN_DIR/service"
+export DISK_CACHE_DIR="${DISK_CACHE_DIR:-/root/.cache/lightllm-pd-runs/$LIGHTLLM_RUN_ID/$LIGHTLLM_EXPERIMENT_ROLE}"
+
+# Same H100 runtime as the benchmark. P and D use different FlashInfer trees.
+if [[ "$LIGHTLLM_EXPERIMENT_ROLE" != M0 ]]; then
+    GIN_ROOT="${GIN_ROOT:-/root/lightllm-swarm/fi-gin-1215}"
+    export FLASHINFER_MOE_EP_GIN_NODE_DEDUP=off
+    export LIGHTLLM_GIN_TRACE=1
+    export NCCL_HOME="$GIN_ROOT/nccl/nvidia/nccl"
+    export EP_NCCL_ROOT_DIR="$NCCL_HOME"
+    export LIGHTLLM_FLASHINFER_GIN=1
+    export LD_LIBRARY_PATH="$NCCL_HOME/lib:$LD_LIBRARY_PATH"
+    export PYTHONPATH="$GIN_ROOT/runtime:$GIN_ROOT/runtime/nvidia_cutlass_dsl/dsl_packages:$GIN_ROOT/back:$GIN_ROOT/nccl:$PYTHONPATH"
+fi
+
+if [[ "${LIGHTLLM_PRINT_ARGV:-0}" != 1 ]]; then
+    mkdir -p "$LOG_DIR"
+    cd "$SOURCE_DIR"
+fi
+
+run_lightllm() {
+    if [[ "${LIGHTLLM_PRINT_ARGV:-0}" == 1 ]]; then
+        printf '%s\0' python -m "$@"
+    else
+        exec -a python /opt/conda/bin/python -m "$@"
+    fi
+}
