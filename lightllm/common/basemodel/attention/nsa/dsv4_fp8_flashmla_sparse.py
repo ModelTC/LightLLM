@@ -395,5 +395,8 @@ class _DecodeAttState(BaseDecodeAttState):
 DSV4_NSA_BACKENDS = {
     "fp8kv_dsa": {
         "flashmla_sparse": "nsa.dsv4_fp8_flashmla_sparse:DeepseekV4FlashMlaFp8SparseAttBackend",
-    }
+    },
+    "fp4kv_dsa": {
+        "flashmla_sparse": "nsa.dsv4_fp8_flashmla_sparse:DeepseekV4FlashMlaFp8SparseAttBackend",
+    },
 }

@@ -382,6 +382,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             swa_kv_buffer=swa,
             swa_page_token_num=state.config.page_token_size,
             req_to_swa=state.get_layer_view(logical_layer_id=self.layer_num_),
+            kv_layout=state.config.kv_layout,
         )
 
     def _get_qkv(

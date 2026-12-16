@@ -43,20 +43,52 @@ class CompressedAttentionConfig:
     tp_rank: int = 0
     # 当前模型 TP 组的 rank 数，只描述复制关系，不影响单个 rank 的存储字节数。
     tp_world_size: int = 1
+    # 压缩 KV 编码格式:
+    # - "v4": 584 B/entry block-split (448 B FP8 + 128 B BF16 RoPE, 8 B UE8M0 group64 scales)
+    # - "v41": 528 B/entry block-split (512 B FP8 incl. RoPE, 16 B UE8M0 group32 scales)
+    # - "v41_new": 528 B/entry interleaved ([512 B FP8 | 16 B UE8M0])
+    # - "v41_fp4": 288 B/entry block-split (256 B packed E2M1 FP4, 32 B E4M3 group16 scales)
+    # - "v41_fp4_new": 288 B/entry interleaved (FlashMLA SM100/SM103 native [256 B E2M1 | 32 B E4M3])
+    kv_layout: str = "v4"
+
+    @property
+    def is_interleaved(self) -> bool:
+        return self.kv_layout in ("v41_new", "v41_fp4_new")
+
+    @property
+    def is_fp4(self) -> bool:
+        return self.kv_layout in ("v41_fp4", "v41_fp4_new")
+
+    @property
+    def kv_data_bytes(self) -> int:
+        if self.is_fp4:
+            return self.kv_dim // 2
+        if self.kv_layout in ("v41", "v41_new"):
+            return self.kv_dim
+        return self.kv_dim + self.rope_dim
 
     @property
     def kv_entry_bytes(self) -> int:
         """单条压缩 KV 的数据与 scale 字节数，不包含块末尾 padding 或 indexer。"""
+        if self.is_fp4:
+            return self.kv_dim // 2 + self.kv_dim // 16
+        if self.kv_layout in ("v41", "v41_new"):
+            return self.kv_dim + self.kv_dim // 32
         scale_count = (self.kv_dim - self.rope_dim) // 64
         return self.kv_dim + self.rope_dim + (scale_count + 7) // 8 * 8
 
     @property
+    def page_align_bytes(self) -> int:
+        if self.is_interleaved:
+            return self.kv_entry_bytes
+        return self.kv_data_bytes
+
+    @property
     def kv_block_bytes(self) -> int:
-        """块内 KV 数据及 E8M0 scale 区的字节跨度，包含数据行对齐，不包含 indexer。"""
+        """块内 KV 数据及 scale 区的字节跨度，包含 TMA 行对齐，不包含 indexer。"""
         entries = self.block_token_size // self.compress_ratio
-        # FP8 占一字节，BF16 RoPE 占两字节；每条目的 scale 区补齐到八字节。
-        data_bytes = self.kv_dim + self.rope_dim
-        return (entries * self.kv_entry_bytes + data_bytes - 1) // data_bytes * data_bytes
+        align = self.page_align_bytes
+        return (entries * self.kv_entry_bytes + align - 1) // align * align
 
     @property
     def token_slot_bytes(self) -> int:
@@ -65,8 +97,8 @@ class CompressedAttentionConfig:
         if self.indexer_dim:
             entries = self.block_token_size // self.compress_ratio
             block_bytes += entries * (self.indexer_dim + torch.float32.itemsize)
-        # 块既要能均摊到原始 token 索引域，也要保留 packed KV 数据行的对齐。
-        alignment = lcm(self.block_token_size, self.kv_dim + self.rope_dim)
+        # 块既要能均摊到原始 token 索引域，也要保留 packed KV 数据行/TMA 的对齐。
+        alignment = lcm(self.block_token_size, self.page_align_bytes)
         return (block_bytes + alignment - 1) // alignment * alignment // self.block_token_size
 
     def get_attention_view(self, packed_kv: torch.Tensor) -> torch.Tensor:
@@ -80,6 +112,13 @@ class CompressedAttentionConfig:
         )
 
     def __post_init__(self) -> None:
+        assert self.kv_layout in (
+            "v4",
+            "v41",
+            "v41_new",
+            "v41_fp4",
+            "v41_fp4_new",
+        ), f"unsupported compressed kv_layout: {self.kv_layout}"
         assert (
             self.compress_ratio > 0 and self.block_token_size > 0 and self.block_token_size % self.compress_ratio == 0
         )

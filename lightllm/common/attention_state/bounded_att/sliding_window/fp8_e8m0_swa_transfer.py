@@ -59,6 +59,7 @@ def copy_swa_window(
         PAGE_TOKENS=config.page_token_size,
         PAGE_UNITS=page_bytes // elem_bytes,
         ELEM_BYTES=elem_bytes,
+        IS_INTERLEAVED=config.is_interleaved,
         WRITE=write,
         BLOCK=1024,
         num_warps=4,
@@ -80,6 +81,7 @@ def _copy_swa_window(
     PAGE_TOKENS: tl.constexpr,
     PAGE_UNITS: tl.constexpr,
     ELEM_BYTES: tl.constexpr,
+    IS_INTERLEAVED: tl.constexpr,
     WRITE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -103,12 +105,15 @@ def _copy_swa_window(
         position = window_start + window
         slot = position % RING_TOKENS
 
-        # 阶段二：SWA 每页先存全部 KV 数据，再存全部 scale，末尾保留物理 padding。
-        packed_offset = slot // PAGE_TOKENS * PAGE_UNITS + tl.where(
-            unit < KV_DATA_UNITS,
-            slot % PAGE_TOKENS * KV_DATA_UNITS + unit,
-            PAGE_TOKENS * KV_DATA_UNITS + slot % PAGE_TOKENS * (KV_UNITS - KV_DATA_UNITS) + unit - KV_DATA_UNITS,
-        )
+        if IS_INTERLEAVED:
+            packed_offset = slot // PAGE_TOKENS * PAGE_UNITS + (slot % PAGE_TOKENS) * KV_UNITS + unit
+        else:
+            # 阶段二：SWA 每页先存全部 KV 数据，再存全部 scale，末尾保留物理 padding。
+            packed_offset = slot // PAGE_TOKENS * PAGE_UNITS + tl.where(
+                unit < KV_DATA_UNITS,
+                slot % PAGE_TOKENS * KV_DATA_UNITS + unit,
+                PAGE_TOKENS * KV_DATA_UNITS + slot % PAGE_TOKENS * (KV_UNITS - KV_DATA_UNITS) + unit - KV_DATA_UNITS,
+            )
         local_offset = layer * tl.cast(LOCAL_LAYER_STRIDE, tl.int64) + packed_offset
         external_offset = (
             layer * tl.cast(EXTERNAL_STRIDES[0], tl.int64)

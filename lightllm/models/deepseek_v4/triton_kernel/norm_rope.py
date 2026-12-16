@@ -164,6 +164,86 @@ def _kv_norm_rope_to_swa_kernel(
         tl.store(rope_ptr, rope, mask=(groups[:, None] == 7) & valid_slot)
 
 
+
+@triton.jit
+def _kv_norm_rope_to_swa_v41_kernel(
+    kv,
+    kv_norm_weight,
+    freqs_cis,
+    position_ids,
+    swa_write_slots,
+    swa_runtime_write_slots,
+    swa_kv_buffer,
+    req_to_swa,
+    kv_stride,
+    EPS: tl.constexpr,
+    SWA_PAGE_TOKEN_NUM: tl.constexpr,
+    PAGE_BYTES: tl.constexpr,
+    WRITE_SWA_RUNTIME: tl.constexpr,
+    BF16_ROUNDING: tl.constexpr,
+    IS_INTERLEAVED: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """V4.1 SM100/SM103 528B FP8 SWA store: all 512 dims (incl. RoPE) as E4M3 + 16 UE8M0 group32 scales."""
+    row = tl.program_id(0)
+    dim = tl.arange(0, 512)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    x = tl.load(kv + row * kv_stride + dim).to(tl.float32)
+    w = tl.load(kv_norm_weight + dim).to(tl.float32)
+    norm = (
+        1 / tl.sqrt(tl.sum(x * x, axis=0) / 512 + EPS) if BF16_ROUNDING else tl.rsqrt(tl.sum(x * x, axis=0) / 512 + EPS)
+    )
+    x = x * norm * w
+    if BF16_ROUNDING:
+        x = x.to(tl.bfloat16).to(tl.float32)
+    real, imag = tl.split(tl.reshape(x, (256, 2)))
+    pair = tl.arange(0, 256)
+    is_rope = pair >= 224
+    pos = tl.load(position_ids + row)
+    freq_ptr = freqs_cis + pos * 64 + (pair - 224) * 2
+    cos = tl.load(freq_ptr, mask=is_rope, other=1.0)
+    sin = tl.load(freq_ptr + 1, mask=is_rope, other=0.0)
+    rotated = tl.reshape(tl.join(real * cos - imag * sin, real * sin + imag * cos), (512,))
+    if BF16_ROUNDING:
+        rotated = rotated.to(tl.bfloat16).to(tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    groups = tl.arange(0, 16)
+    cols = tl.arange(0, 32)
+    grouped = tl.reshape(rotated, (16, 32))
+    scale = tl.maximum(tl.max(tl.abs(grouped), axis=1) / 448.0, 1e-4)
+    bits = scale.to(tl.uint32, bitcast=True)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.uint32)
+    inv_scale = ((254 - exponent) << 23).to(tl.float32, bitcast=True)
+    quantized = tl.clamp(grouped * inv_scale[:, None], -448.0, 448.0)
+    for destination in tl.static_range(2 if WRITE_SWA_RUNTIME else 1):
+        slot = tl.load(swa_write_slots + row) if destination == 0 else tl.load(swa_runtime_write_slots + row)
+        slot = slot.to(tl.int64)
+        valid_slot = True if destination == 0 else slot >= 0
+        page, offset = slot // SWA_PAGE_TOKEN_NUM, slot % SWA_PAGE_TOKEN_NUM
+        buffer = swa_kv_buffer if destination == 0 else req_to_swa
+        if IS_INTERLEAVED:
+            base = page * PAGE_BYTES + offset * 528
+            tl.store(
+                buffer.to(tl.pointer_type(tl.float8e4nv)) + base + groups[:, None] * 32 + cols[None, :],
+                quantized,
+                mask=valid_slot,
+            )
+            tl.store(buffer + base + 512 + groups, exponent.to(tl.uint8), mask=valid_slot)
+        else:
+            value_base = page * PAGE_BYTES + offset * 512
+            tl.store(
+                buffer.to(tl.pointer_type(tl.float8e4nv)) + value_base + groups[:, None] * 32 + cols[None, :],
+                quantized,
+                mask=valid_slot,
+            )
+            tl.store(
+                buffer + page * PAGE_BYTES + SWA_PAGE_TOKEN_NUM * 512 + offset * 16 + groups,
+                exponent.to(tl.uint8),
+                mask=valid_slot,
+            )
+
 @triton.jit
 def _indexer_rope_hadamard_quant_kernel(
     q_input,
@@ -244,6 +324,7 @@ def fused_kv_norm_rope_to_swa(
     swa_runtime_write_slots=None,
     req_to_swa=None,
     bf16_rounding=False,
+    kv_layout="v4",
 ):
     """将 BF16 KV [T, 512] 归一化、旋转并写入 packed SWA。
 
@@ -261,25 +342,47 @@ def fused_kv_norm_rope_to_swa(
         else:
             num_warps = 1 if kv.shape[0] >= 512 else 8
         flat = swa_kv_buffer.view(-1)
-        _kv_norm_rope_to_swa_kernel[(kv.shape[0],)](
-            kv,
-            kv_norm_weight,
-            torch.view_as_real(freqs_cis).flatten(-2),
-            position_ids,
-            swa_write_slots,
-            swa_runtime_write_slots,
-            flat,
-            req_to_swa,
-            kv.stride(0),
-            EPS=float(eps),
-            SWA_PAGE_TOKEN_NUM=swa_page_token_num,
-            PAGE_BYTES=swa_kv_buffer.shape[-1],
-            WRITE_SWA_RUNTIME=swa_runtime_write_slots is not None,
-            BF16_ROUNDING=bf16_rounding,
-            num_warps=num_warps,
-            num_stages=1,
-            **get_pdl_launch_kwargs(kv.device),
-        )
+        if kv_layout in ("v41", "v41_new"):
+            _kv_norm_rope_to_swa_v41_kernel[(kv.shape[0],)](
+                kv,
+                kv_norm_weight,
+                torch.view_as_real(freqs_cis).flatten(-2),
+                position_ids,
+                swa_write_slots,
+                swa_runtime_write_slots,
+                flat,
+                req_to_swa,
+                kv.stride(0),
+                EPS=float(eps),
+                SWA_PAGE_TOKEN_NUM=swa_page_token_num,
+                PAGE_BYTES=swa_kv_buffer.shape[-1],
+                WRITE_SWA_RUNTIME=swa_runtime_write_slots is not None,
+                BF16_ROUNDING=bf16_rounding,
+                IS_INTERLEAVED=(kv_layout == "v41_new"),
+                num_warps=num_warps,
+                num_stages=1,
+                **get_pdl_launch_kwargs(kv.device),
+            )
+        else:
+            _kv_norm_rope_to_swa_kernel[(kv.shape[0],)](
+                kv,
+                kv_norm_weight,
+                torch.view_as_real(freqs_cis).flatten(-2),
+                position_ids,
+                swa_write_slots,
+                swa_runtime_write_slots,
+                flat,
+                req_to_swa,
+                kv.stride(0),
+                EPS=float(eps),
+                SWA_PAGE_TOKEN_NUM=swa_page_token_num,
+                PAGE_BYTES=swa_kv_buffer.shape[-1],
+                WRITE_SWA_RUNTIME=swa_runtime_write_slots is not None,
+                BF16_ROUNDING=bf16_rounding,
+                num_warps=num_warps,
+                num_stages=1,
+                **get_pdl_launch_kwargs(kv.device),
+            )
 
 
 @torch.no_grad()

@@ -154,7 +154,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         )
         from .config import create_attention_config
 
-        assert args.llm_kv_type in ("None", "fp8kv_dsa"), f"unsupported V4 KV encoding: {args.llm_kv_type}"
+        assert args.llm_kv_type in ("None", "fp8kv_dsa", "fp4kv_dsa"), f"unsupported V4 KV encoding: {args.llm_kv_type}"
         config = create_attention_config(
             model_config=model_config,
             model_logical_layer_ids=model_logical_layer_ids,
@@ -191,7 +191,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             create_window_compressor_state,
             create_sliding_window_state,
         )
-        from .config import create_attention_config, create_swa_config
+        from .config import create_attention_config, create_swa_config, resolve_dsv41_kv_layouts
 
         config = create_attention_config(
             model_config=model_config,
@@ -201,7 +201,13 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         )
         states = [
             create_sliding_window_state(
-                config=create_swa_config(model_config, model_logical_layer_ids, tp_rank, tp_world_size),
+                config=create_swa_config(
+                    model_config,
+                    model_logical_layer_ids,
+                    tp_rank,
+                    tp_world_size,
+                    kv_layout=resolve_dsv41_kv_layouts(args.llm_kv_type)[0],
+                ),
                 request_capacity=request_capacity,
                 mtp_step=args.mtp_step,
                 device=device,
@@ -241,14 +247,16 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         return states
 
     def prepare_attention_states(self) -> None:
-        from .config import create_swa_config
+        from .config import create_swa_config, resolve_dsv41_kv_layouts
 
         super().prepare_attention_states()
+        swa_layout, _ = resolve_dsv41_kv_layouts(getattr(get_env_start_args(), "llm_kv_type", "None"))
         swa_config = create_swa_config(
             self.config,
             tuple(layer.layer_num_ for layer in self.layers_infer),
             self.tp_rank_,
             self.tp_world_size_,
+            kv_layout=swa_layout,
         )
         # 在统一容量规划前预留长 prefill 的 SWA 临时区，避免 KV 分配挤占计算所需空间。
         DeepseekV4FlashMlaFp8SparseAttBackend.get_swa_prefill_workspace(self, swa_config)
@@ -275,8 +283,8 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         if args.llm_kv_type == "None":
             args.llm_kv_type = "fp8kv_dsa"
         # TODO: 支持其他 kv type
-        if args.llm_kv_type != "fp8kv_dsa":
-            raise RuntimeError("DeepSeek-V4 requires llm_kv_type=fp8kv_dsa for packed FlashMLA sparse attention")
+        if args.llm_kv_type not in ("fp8kv_dsa", "fp4kv_dsa"):
+            raise RuntimeError("DeepSeek-V4 requires llm_kv_type in (fp8kv_dsa, fp4kv_dsa) for packed FlashMLA sparse attention")
         self.prefill_att_backend = get_nsa_prefill_att_backend_class(index=0, backend_map=DSV4_NSA_BACKENDS)(model=self)
         self.decode_att_backend = get_nsa_decode_att_backend_class(index=0, backend_map=DSV4_NSA_BACKENDS)(model=self)
 

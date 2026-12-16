@@ -55,12 +55,29 @@ class DSV4AttentionConfig:
         )
 
 
+def resolve_dsv41_kv_layouts(llm_kv_type: str | None) -> tuple[str, str]:
+    """Resolve (swa_layout, compressed_layout) for DeepSeek-V4.1.
+
+    - fp8kv_dsa / None: legacy V4 584B block-split FP8+BF16 RoPE.
+    - fp4kv_dsa: SM100/SM103 Blackwell native V4.1 layouts:
+        SWA = 528B FP8 (v41_new interleaved by default, or v41 block-split if LIGHTLLM_DSV41_KV_INTERLEAVED=0),
+        Compressed = 288B E2M1/E4M3 FP4 (v41_fp4_new interleaved by default, or v41_fp4 block-split).
+    """
+    import os
+
+    if llm_kv_type == "fp4kv_dsa":
+        interleaved = os.getenv("LIGHTLLM_DSV41_KV_INTERLEAVED", "1").strip().lower() not in ("0", "false", "no", "off")
+        return ("v41_new", "v41_fp4_new") if interleaved else ("v41", "v41_fp4")
+    return ("v4", "v4")
+
+
 def create_swa_config(
     model_config: dict[str, object],
     model_logical_layer_ids: tuple[int, ...],
     tp_rank: int = 0,
     tp_world_size: int = 1,
     checkpoint_layer_count: int | None = None,
+    kv_layout: str = "v4",
 ) -> FP8E8M0SlidingWindowConfig:
     return FP8E8M0SlidingWindowConfig(
         logical_layer_ids=model_logical_layer_ids,
@@ -70,6 +87,7 @@ def create_swa_config(
         tp_rank=tp_rank,
         tp_world_size=tp_world_size,
         checkpoint_layer_count=checkpoint_layer_count,
+        kv_layout=kv_layout,
     )
 
 

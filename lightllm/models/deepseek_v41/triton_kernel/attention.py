@@ -197,21 +197,190 @@ def _rotate_and_cache_compressed_kv_kernel(
     )
 
 
-def rotate_and_cache_compressed_kv(
-    kv, freqs_cis, full_kv_slots, position_ids, compressed_kv_cache, compression_ratio, compressed_page_size
-):
-    """Apply RoPE and write FP8 NoPE and BF16 RoPE fields to the Hopper FlashMLA cache."""
-    _rotate_and_cache_compressed_kv_kernel[(kv.shape[0],)](
-        kv,
-        torch.view_as_real(freqs_cis).flatten(-2),
-        full_kv_slots,
-        position_ids,
-        compressed_kv_cache,
-        compression_ratio,
-        compressed_page_size,
-        compressed_kv_cache.stride(0),
-        enable_fp_fusion=False,
+
+
+@triton.jit
+def _f32_to_e2m1_code(x):
+    """Exact bit-for-bit match to PTX `cvt.rn.satfinite.e2m1x2.f32` (ties-to-even, +-6 sat, keeps sign bit)."""
+    sign = ((x.to(tl.uint32, bitcast=True) >> 31) << 3).to(tl.uint8)
+    a = tl.abs(x)
+    code = (
+        (a > 0.25).to(tl.uint8)
+        + (a >= 0.75).to(tl.uint8)
+        + (a > 1.25).to(tl.uint8)
+        + (a >= 1.75).to(tl.uint8)
+        + (a > 2.5).to(tl.uint8)
+        + (a >= 3.5).to(tl.uint8)
+        + (a > 5.0).to(tl.uint8)
     )
+    return sign | code
+
+
+@triton.jit
+def _rotate_and_cache_compressed_kv_v41_fp4_kernel(
+    kv,
+    rope_cos_sin,
+    full_kv_slots,
+    position_ids,
+    compressed_kv_cache,
+    COMPRESSION_RATIO: tl.constexpr,
+    COMPRESSED_PAGE_SIZE: tl.constexpr,
+    CACHE_PAGE_STRIDE_BYTES: tl.constexpr,
+    IS_INTERLEAVED: tl.constexpr,
+):
+    """V4.1 SM100/SM103 288B FP4 compressed KV store: 256B packed E2M1 + 32B E4M3 group16 scales."""
+    KV_DIM: tl.constexpr = 512
+    NOPE_DIM: tl.constexpr = 448
+    ROPE_DIM: tl.constexpr = 64
+
+    token_row = tl.program_id(0)
+    position_id = tl.load(position_ids + token_row)
+    if (position_id + 1) % COMPRESSION_RATIO != 0:
+        return
+    compressed_slot = tl.load(full_kv_slots + token_row).to(tl.int64) // COMPRESSION_RATIO
+    page_id, page_slot = compressed_slot // COMPRESSED_PAGE_SIZE, compressed_slot % COMPRESSED_PAGE_SIZE
+    complex_pair_indices = tl.arange(0, KV_DIM // 2)
+    kv_real = tl.load(kv + token_row * KV_DIM + complex_pair_indices * 2).to(tl.float32)
+    kv_imag = tl.load(kv + token_row * KV_DIM + complex_pair_indices * 2 + 1).to(tl.float32)
+    rope_frequency = (
+        rope_cos_sin + (position_id - COMPRESSION_RATIO + 1) * ROPE_DIM + (complex_pair_indices - NOPE_DIM // 2) * 2
+    )
+    cos = tl.load(rope_frequency, complex_pair_indices >= NOPE_DIM // 2, 1.0)
+    sin = tl.load(rope_frequency + 1, complex_pair_indices >= NOPE_DIM // 2, 0.0)
+    rotated_kv = tl.reshape(tl.join(kv_real * cos - kv_imag * sin, kv_real * sin + kv_imag * cos), (KV_DIM,))
+    rotated_kv = rotated_kv.to(tl.bfloat16).to(tl.float32)
+
+    grouped = tl.reshape(rotated_kv, (32, 16))
+    amax = tl.max(tl.abs(grouped), axis=1)
+    scale_f8 = tl.minimum(tl.maximum(tl.div_rn(amax, 6.0), 2.0**-9), 448.0).to(tl.float8e4nv)
+    scale_f32 = scale_f8.to(tl.float32)
+    norm = tl.div_rn(grouped, scale_f32[:, None])
+    even, odd = tl.split(tl.reshape(norm, (32, 8, 2)))
+    packed = _f32_to_e2m1_code(even) | (_f32_to_e2m1_code(odd) << 4)
+
+    g_idx = tl.arange(0, 32)
+    b_idx = tl.arange(0, 8)
+    cache_page = compressed_kv_cache + page_id * CACHE_PAGE_STRIDE_BYTES
+    if IS_INTERLEAVED:
+        base = cache_page + page_slot * 288
+        tl.store(base + g_idx[:, None] * 8 + b_idx[None, :], packed)
+        tl.store((base + 256).to(tl.pointer_type(tl.float8e4nv)) + g_idx, scale_f8)
+    else:
+        tl.store(cache_page + page_slot * 256 + g_idx[:, None] * 8 + b_idx[None, :], packed)
+        tl.store(
+            (cache_page + COMPRESSED_PAGE_SIZE * 256 + page_slot * 32).to(tl.pointer_type(tl.float8e4nv)) + g_idx,
+            scale_f8,
+        )
+
+
+@triton.jit
+def _rotate_and_cache_compressed_kv_v41_fp8_kernel(
+    kv,
+    rope_cos_sin,
+    full_kv_slots,
+    position_ids,
+    compressed_kv_cache,
+    COMPRESSION_RATIO: tl.constexpr,
+    COMPRESSED_PAGE_SIZE: tl.constexpr,
+    CACHE_PAGE_STRIDE_BYTES: tl.constexpr,
+    IS_INTERLEAVED: tl.constexpr,
+):
+    """V4.1 SM100/SM103 528B FP8 compressed KV store: 512B E4M3 + 16B UE8M0 group32 scales."""
+    KV_DIM: tl.constexpr = 512
+    NOPE_DIM: tl.constexpr = 448
+    ROPE_DIM: tl.constexpr = 64
+
+    token_row = tl.program_id(0)
+    position_id = tl.load(position_ids + token_row)
+    if (position_id + 1) % COMPRESSION_RATIO != 0:
+        return
+    compressed_slot = tl.load(full_kv_slots + token_row).to(tl.int64) // COMPRESSION_RATIO
+    page_id, page_slot = compressed_slot // COMPRESSED_PAGE_SIZE, compressed_slot % COMPRESSED_PAGE_SIZE
+    complex_pair_indices = tl.arange(0, KV_DIM // 2)
+    kv_real = tl.load(kv + token_row * KV_DIM + complex_pair_indices * 2).to(tl.float32)
+    kv_imag = tl.load(kv + token_row * KV_DIM + complex_pair_indices * 2 + 1).to(tl.float32)
+    rope_frequency = (
+        rope_cos_sin + (position_id - COMPRESSION_RATIO + 1) * ROPE_DIM + (complex_pair_indices - NOPE_DIM // 2) * 2
+    )
+    cos = tl.load(rope_frequency, complex_pair_indices >= NOPE_DIM // 2, 1.0)
+    sin = tl.load(rope_frequency + 1, complex_pair_indices >= NOPE_DIM // 2, 0.0)
+    rotated_kv = tl.reshape(tl.join(kv_real * cos - kv_imag * sin, kv_real * sin + kv_imag * cos), (KV_DIM,))
+    rotated_kv = rotated_kv.to(tl.bfloat16).to(tl.float32)
+
+    groups = tl.arange(0, 16)
+    cols = tl.arange(0, 32)
+    grouped = tl.reshape(rotated_kv, (16, 32))
+    scale = tl.maximum(tl.max(tl.abs(grouped), axis=1) / 448.0, 1e-4)
+    bits = scale.to(tl.uint32, bitcast=True)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.uint32)
+    inv_scale = ((254 - exponent) << 23).to(tl.float32, bitcast=True)
+    quantized = tl.clamp(grouped * inv_scale[:, None], -448.0, 448.0)
+
+    cache_page = compressed_kv_cache + page_id * CACHE_PAGE_STRIDE_BYTES
+    if IS_INTERLEAVED:
+        base = cache_page + page_slot * 528
+        tl.store(base.to(tl.pointer_type(tl.float8e4nv)) + groups[:, None] * 32 + cols[None, :], quantized)
+        tl.store(base + 512 + groups, exponent.to(tl.uint8))
+    else:
+        tl.store(
+            (cache_page + page_slot * 512).to(tl.pointer_type(tl.float8e4nv)) + groups[:, None] * 32 + cols[None, :],
+            quantized,
+        )
+        tl.store(cache_page + COMPRESSED_PAGE_SIZE * 512 + page_slot * 16 + groups, exponent.to(tl.uint8))
+
+
+def rotate_and_cache_compressed_kv(
+    kv,
+    freqs_cis,
+    full_kv_slots,
+    position_ids,
+    compressed_kv_cache,
+    compression_ratio,
+    compressed_page_size,
+    kv_layout="v4",
+):
+    """Apply RoPE and write packed KV to FlashMLA cache (V4 584B FP8, V4.1 528B FP8, or V4.1 288B FP4)."""
+    if kv.shape[0] == 0:
+        return
+    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+    if kv_layout in ("v41_fp4", "v41_fp4_new"):
+        _rotate_and_cache_compressed_kv_v41_fp4_kernel[(kv.shape[0],)](
+            kv,
+            freqs_real,
+            full_kv_slots,
+            position_ids,
+            compressed_kv_cache,
+            compression_ratio,
+            compressed_page_size,
+            compressed_kv_cache.stride(0),
+            IS_INTERLEAVED=(kv_layout == "v41_fp4_new"),
+            enable_fp_fusion=False,
+        )
+    elif kv_layout in ("v41", "v41_new"):
+        _rotate_and_cache_compressed_kv_v41_fp8_kernel[(kv.shape[0],)](
+            kv,
+            freqs_real,
+            full_kv_slots,
+            position_ids,
+            compressed_kv_cache,
+            compression_ratio,
+            compressed_page_size,
+            compressed_kv_cache.stride(0),
+            IS_INTERLEAVED=(kv_layout == "v41_new"),
+            enable_fp_fusion=False,
+        )
+    else:
+        _rotate_and_cache_compressed_kv_kernel[(kv.shape[0],)](
+            kv,
+            freqs_real,
+            full_kv_slots,
+            position_ids,
+            compressed_kv_cache,
+            compression_ratio,
+            compressed_page_size,
+            compressed_kv_cache.stride(0),
+            enable_fp_fusion=False,
+        )
 
 
 @triton.jit

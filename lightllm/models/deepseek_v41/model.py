@@ -10,7 +10,7 @@ from transformers import PreTrainedTokenizerFast
 
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.utils.log_utils import init_logger
-from lightllm.models.deepseek_v4.config import create_swa_config
+from lightllm.models.deepseek_v4.config import create_swa_config, resolve_dsv41_kv_layouts
 from lightllm.common.basemodel.batch_objs import ModelMtpOutputCollector
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
 from lightllm.common.basemodel.triton_kernel.mhc import hc_contract, hc_post
@@ -171,10 +171,13 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             create_compressed_att_state,
         )
 
-        assert args.llm_kv_type in ("None", "fp8kv_dsa"), f"unsupported V4.1 KV encoding: {args.llm_kv_type}"
+        assert args.llm_kv_type in ("None", "fp8kv_dsa", "fp4kv_dsa"), f"unsupported V4.1 KV encoding: {args.llm_kv_type}"
+        _, compressed_layout = resolve_dsv41_kv_layouts(args.llm_kv_type)
         return [
             create_compressed_att_state(config=config, page_size=args.page_size, device="meta")
-            for config in create_compressed_configs(model_config, model_logical_layer_ids, tp_rank, tp_world_size)
+            for config in create_compressed_configs(
+                model_config, model_logical_layer_ids, tp_rank, tp_world_size, kv_layout=compressed_layout
+            )
         ]
 
     @classmethod
@@ -215,12 +218,14 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
                 )
             else:
                 checkpoint_layer_count = max(kv_source_layer_ids)
+        swa_layout, _ = resolve_dsv41_kv_layouts(args.llm_kv_type)
         swa_config = create_swa_config(
             model_config,
             model_logical_layer_ids,
             tp_rank,
             tp_world_size,
             checkpoint_layer_count=checkpoint_layer_count,
+            kv_layout=swa_layout,
         )
         compressor_configs = create_compressor_configs(model_config, model_logical_layer_ids, tp_rank, tp_world_size)
         states = [

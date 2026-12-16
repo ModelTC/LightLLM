@@ -95,6 +95,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             swa_page_token_num=state.config.page_token_size,
             req_to_swa=state.get_layer_view(logical_layer_id=self.layer_num_),
             bf16_rounding=True,
+            kv_layout=state.config.kv_layout,
         )
 
     def _project_q(self, q_lora, infer_state, layer_weight):
@@ -320,6 +321,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         self.index_infer.write_indexer_k(
             latent, infer_state, layer_weight, mem_index=mem_index, position_ids=position_ids
         )
+        compressed_cfg = infer_state.get_compressed_kv_state(self.layer_num_).config
         rotate_and_cache_compressed_kv(
             latent,
             self.freqs_cis,
@@ -327,5 +329,6 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             position_ids,
             infer_state.get_compressed_kv_view(self.layer_num_).kv,
             ratio,
-            infer_state.get_compressed_kv_state(self.layer_num_).config.block_token_size // ratio,
+            compressed_cfg.block_token_size // ratio,
+            kv_layout=compressed_cfg.kv_layout,
         )

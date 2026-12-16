@@ -23,6 +23,7 @@ def create_compressed_configs(
     model_logical_layer_ids: tuple[int, ...],
     tp_rank: int = 0,
     tp_world_size: int = 1,
+    kv_layout: str = "v4",
 ) -> tuple[CompressedAttentionConfig, ...]:
     layer_ratios = _validated_layer_ratios(model_config, model_logical_layer_ids, tp_rank, tp_world_size)
     kv_source_layers = set(model_config["kv_source_layer_ids"])
@@ -46,6 +47,7 @@ def create_compressed_configs(
             indexer_dim=model_config["index_head_dim"],
             tp_rank=tp_rank,
             tp_world_size=tp_world_size,
+            kv_layout=kv_layout,
         )
         for ratio, groups in groups_by_ratio.items()
         if groups

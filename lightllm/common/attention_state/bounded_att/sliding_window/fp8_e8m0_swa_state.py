@@ -53,6 +53,15 @@ class FP8E8M0SlidingWindowConfig:
     tp_world_size: int = 1
     # 可选仅在大小页 / CPU 快照中保存前 N 个逻辑层（如 V4.1 YoCo 仅保存 encoder SWA 层）。
     checkpoint_layer_count: int | None = None
+    # KV 编码格式:
+    # - "v4": 584 B/token block-split (448 B FP8 + 128 B BF16 RoPE, 8 B UE8M0 group64 scales)
+    # - "v41": 528 B/token block-split (512 B FP8 incl. RoPE, 16 B UE8M0 group32 scales)
+    # - "v41_new": 528 B/token interleaved (FlashMLA SM100/SM103 native [512 B FP8 | 16 B UE8M0])
+    kv_layout: str = "v4"
+
+    @property
+    def is_interleaved(self) -> bool:
+        return self.kv_layout == "v41_new"
 
     @property
     def effective_checkpoint_layer_count(self) -> int:
@@ -60,29 +69,43 @@ class FP8E8M0SlidingWindowConfig:
 
     @property
     def kv_data_bytes(self) -> int:
+        if self.kv_layout in ("v41", "v41_new"):
+            return self.kv_dim
         return self.kv_dim + self.rope_dim
 
     @property
     def kv_bytes(self) -> int:
+        if self.kv_layout in ("v41", "v41_new"):
+            return self.kv_dim + self.kv_dim // 32
         scales = (self.kv_dim - self.rope_dim) // 64
         return self.kv_data_bytes + (scales + 7) // 8 * 8
 
+    @property
+    def page_align_bytes(self) -> int:
+        if self.kv_layout == "v41_new":
+            return self.kv_bytes
+        return self.kv_data_bytes
+
     def get_packed_kv_bytes(self, token_count: int) -> int:
         """返回 packed 页字节数，包含数据行对齐。"""
-        return (token_count * self.kv_bytes + self.kv_data_bytes - 1) // self.kv_data_bytes * self.kv_data_bytes
+        align = self.page_align_bytes
+        return (token_count * self.kv_bytes + align - 1) // align * align
 
     def get_attention_view(self, packed_kv: torch.Tensor) -> torch.Tensor:
         """将运行态或 workspace 解释为 [page, token, head, byte]，不复制或重排数据。"""
         pages = packed_kv.view(-1, self.get_packed_kv_bytes(self.page_token_size))
-        # Preserve packed page stride even when pages.shape[0] == 1 (SM100 FlashMLA TMA requires stride(0) % 576 == 0).
+        # Preserve physical page stride even when pages.shape[0] == 1 (SM100 FlashMLA TMA alignment).
         return pages.as_strided(
             (pages.shape[0], self.page_token_size, 1, self.kv_bytes),
             (pages.stride(0), self.kv_bytes, self.kv_bytes, 1),
         )
 
     def __post_init__(self) -> None:
+        assert self.kv_layout in ("v4", "v41", "v41_new"), f"unsupported SWA kv_layout: {self.kv_layout}"
         assert self.window_size > 0 and self.page_token_size > 0
         assert self.kv_dim > self.rope_dim >= 0 and (self.kv_dim - self.rope_dim) % 64 == 0
+        if self.kv_layout in ("v41", "v41_new"):
+            assert self.kv_dim % 32 == 0
         assert self.logical_layer_ids and len(set(self.logical_layer_ids)) == len(self.logical_layer_ids)
         assert 0 <= self.tp_rank < self.tp_world_size
         assert 0 <= self.effective_checkpoint_layer_count <= len(self.logical_layer_ids)
