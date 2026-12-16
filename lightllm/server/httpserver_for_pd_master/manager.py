@@ -8,7 +8,7 @@ import ujson as json
 import pickle
 import httpx
 import numpy as np
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from contextvars import copy_context
@@ -42,6 +42,7 @@ from lightllm.utils.envs_utils import (
 )
 from lightllm.utils.shm_port_args import get_shm_port_args
 from lightllm.utils.websocket_utils import websocket_message_exceeds_limit
+from .async_utils import await_cancellation_safe
 from .pd_normal_master import HttpPdNormalManagerHelper
 from .pd_pf_master import HttpPdPrefillFirstManagerHelper
 from .pd_selector import PDSelectionExtraInfo, create_selector
@@ -544,6 +545,13 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
     async def _merge_choice_generators(self, generators):
         """Merge independent n=1 PD generators into one multi-choice stream."""
+        if len(generators) == 1:
+            async with aclosing(self._forward_single_choice(generators[0])) as stream:
+                async for result in stream:
+                    yield result
+            return
+
+        # This queue is unbounded. Publishing cannot block on capacity.
         result_queue = asyncio.Queue()
         generator_done = object()
 
@@ -551,11 +559,11 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             try:
                 async with aclosing(generator):
                     async for result in generator:
-                        await result_queue.put(result)
+                        result_queue.put_nowait(result)
 
-                await result_queue.put(generator_done)
+                result_queue.put_nowait(generator_done)
             except BaseException as error:
-                await result_queue.put(error)
+                result_queue.put_nowait(error)
 
         tasks = [asyncio.create_task(forward_results(generator)) for generator in generators]
         remaining_generators = len(tasks)
@@ -573,6 +581,45 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _forward_single_choice(self, generator):
+        """Keep the choice progressing while the HTTP consumer writes a response."""
+        pending = deque()
+        ready = asyncio.Event()
+        done = object()
+
+        def publish(item):
+            pending.append(item)
+            if len(pending) == 1:
+                ready.set()
+
+        async def forward():
+            try:
+                async with aclosing(generator):
+                    async for result in generator:
+                        publish(result)
+            except BaseException as error:
+                publish(error)
+            else:
+                publish(done)
+
+        task = asyncio.create_task(forward())
+        try:
+            while True:
+                await ready.wait()
+                while pending:
+                    result = pending.popleft()
+                    if result is done:
+                        return
+                    if isinstance(result, BaseException):
+                        raise result
+                    yield result
+                ready.clear()
+        finally:
+            if not task.done():
+                task.cancel()
+                # forward() already catches producer errors. Wait for its cleanup through repeated cancellations.
+                await await_cancellation_safe(task)
 
     async def _wait_for_event_or_disconnect(
         self,
