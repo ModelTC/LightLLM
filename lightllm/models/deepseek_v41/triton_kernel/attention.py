@@ -700,6 +700,51 @@ def _should_use_prefill_topk(vllm_ops, num_rows: int, *, page_rows=None) -> bool
     return page_rows is not None or num_rows > 128
 
 
+_FI_TOPK_ROW_STATES = {}
+_FI_TOPK_ZERO_OFFSETS = {}
+_FI_TOPK_MOD = None
+
+
+def _run_flashinfer_decode_topk(logits, lengths, out_indices, topk: int) -> bool:
+    global _FI_TOPK_MOD
+    if (
+        logits.dtype != torch.float32
+        or logits.shape[1] < 12288
+        or logits.stride(1) != 1
+        or out_indices.dtype != torch.int32
+        or not out_indices.is_contiguous()
+    ):
+        return False
+    if os.getenv("LIGHTLLM_DISABLE_FI_DECODE_TOPK", "0") == "1":
+        return False
+    if _FI_TOPK_MOD is None:
+        from flashinfer.topk import get_topk_module
+        _FI_TOPK_MOD = get_topk_module()
+    dev = logits.device
+    num_rows = logits.shape[0]
+    rs = _FI_TOPK_ROW_STATES.get(dev)
+    if rs is None:
+        rs = torch.zeros(1024 * 1024, dtype=torch.uint8, device=dev)
+        _FI_TOPK_ROW_STATES[dev] = rs
+    z = _FI_TOPK_ZERO_OFFSETS.get(dev)
+    if z is None or z.shape[0] < num_rows:
+        z = torch.zeros(max(num_rows, 4096), dtype=torch.int32, device=dev)
+        _FI_TOPK_ZERO_OFFSETS[dev] = z
+    lens_i32 = lengths if (lengths.dtype == torch.int32 and lengths.is_contiguous()) else lengths.to(dtype=torch.int32).contiguous()
+    _FI_TOPK_MOD.radix_topk_ragged_transform(
+        logits,
+        out_indices,
+        z[:num_rows],
+        lens_i32,
+        rs,
+        topk,
+        False,
+        0,
+        False,
+    )
+    return True
+
+
 def _run_vllm_top_k_per_row(vllm_ops, logits, lengths, out_indices, topk: int, *, page_rows=None) -> None:
     num_rows = logits.shape[0]
     if num_rows == 0:
@@ -722,6 +767,8 @@ def _run_vllm_top_k_per_row(vllm_ops, logits, lengths, out_indices, topk: int, *
             topk,
         )
     else:
+        if _run_flashinfer_decode_topk(logits, lengths, out_indices, topk):
+            return
         vllm_ops.top_k_per_row_decode(
             logits,
             1,

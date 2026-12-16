@@ -61,9 +61,17 @@ def use_sm103_nvls_trtllm_moe(
         return False
     if getattr(quant_method, "method_name", None) != "fp4fp8-b32-deepgemm":
         return False
-    if num_experts is not None and int(num_experts) != 384:
-        return False
-    if topk is not None and int(topk) != 6:
+    if num_experts is not None:
+        ne = int(num_experts)
+        if ne == 384:
+            if topk is not None and int(topk) != 6:
+                return False
+        elif ne == 128 and not is_prefill:
+            if topk is not None and int(topk) != 3:
+                return False
+        else:
+            return False
+    elif topk is not None and int(topk) not in (3, 6):
         return False
     group = getattr(dist_group_manager, "deepep_group", None)
     if group is None or dist.get_world_size(group) != 4:
@@ -100,7 +108,8 @@ def get_or_create_nvls_trtllm_buffer(
     rank = dist.get_rank(group)
     assert world == 4, f"NVLS TRTLLM-Gen MoE currently requires EP world_size=4, got {world}"
 
-    key = (id(group), int(max_tokens_per_rank), int(hidden), int(topk))
+    topk = max(int(topk), 6)
+    key = (id(group), int(max_tokens_per_rank), int(hidden), topk)
     buf = _NVLS_BUFFERS.get(key)
     if buf is not None:
         return buf
@@ -290,7 +299,10 @@ def nvls_trtllm_moe_impl(
     else:
         m_tot = num_tokens * world
         row_offset = rank * num_tokens
-        tune_max = 1536 if m_tot <= 1536 else 66560
+        if int(num_experts) == 128:
+            tune_max = 1024
+        else:
+            tune_max = 1536 if m_tot <= 1536 else 66560
     sf_off = buf["sf_off"]
     topk_off = buf["topk_off"]
     s0, s1, s2, s3 = buf["sig_ptrs"]
@@ -319,6 +331,28 @@ def nvls_trtllm_moe_impl(
         mod.p2p_mc_ag_push_off(
             q_fp8,
             moe_sf,
+            topk_ids_c,
+            topk_w_c,
+            num_tokens,
+            rank,
+            row_offset,
+            buf["ag_mc_ptrs"][slot],
+            sf_off,
+            topk_off,
+            s0,
+            s1,
+            s2,
+            s3,
+            buf["ag_counter"],
+            buf["ag_epoch"],
+        )
+    elif is_prefill and num_tokens >= 512 and hidden_states.dtype == torch.bfloat16:
+        import flashinfer
+        x_c = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+        q_fi, sf_fi = flashinfer.mxfp8_quantize(x_c, is_sf_swizzled_layout=False)
+        mod.p2p_mc_ag_push_off(
+            q_fi,
+            sf_fi,
             topk_ids_c,
             topk_w_c,
             num_tokens,

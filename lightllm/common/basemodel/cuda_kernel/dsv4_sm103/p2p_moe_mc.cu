@@ -33,14 +33,14 @@ __device__ __forceinline__ uint4 multimem_ld_reduce_add_bf16x8(const void* mc_pt
     return out;
 }
 
-// Pre-quantized NVLS Multicast AG Push (zero quant overhead when mhc_post_combine_norm_sm103 provides x_fp8 + moe_sf!)
+// Pre-quantized NVLS Multicast AG Push (supports arbitrary topk & row_offset)
 template <typename IdxT>
 __global__ void p2p_mc_ag_push_kernel(
     const uint8_t* __restrict__ x_local,       // [M, 5120]
     const uint8_t* __restrict__ sf_local,      // [M, 160]
-    const IdxT* __restrict__ topk_ids,         // [M, 6] int32 or int64
-    const float* __restrict__ topk_weights,    // [M, 6] float32
-    int M, int rank, int64_t row_offset,
+    const IdxT* __restrict__ topk_ids,         // [M, topk] int32 or int64
+    const float* __restrict__ topk_weights,    // [M, topk] float32
+    int M, int topk, int rank, int64_t row_offset,
     uint64_t mc_buf,
     int64_t sf_off, int64_t topk_off,
     uint64_t sig0, uint64_t sig1, uint64_t sig2, uint64_t sig3,
@@ -54,7 +54,19 @@ __global__ void p2p_mc_ag_push_kernel(
     int64_t x_dst_off = row_offset * 5120;
     const uint4* x_src = reinterpret_cast<const uint4*>(x_local);
     uint8_t* x_mc_dst = reinterpret_cast<uint8_t*>(mc_buf + x_dst_off);
-    for (int i = tid; i < total_x_vec; i += stride) {
+    int i = tid;
+    int stride4 = stride * 4;
+    for (; i + stride * 3 < total_x_vec; i += stride4) {
+        uint4 v0 = x_src[i];
+        uint4 v1 = x_src[i + stride];
+        uint4 v2 = x_src[i + stride * 2];
+        uint4 v3 = x_src[i + stride * 3];
+        multimem_st_v4_f32(x_mc_dst + (int64_t)i * 16, v0);
+        multimem_st_v4_f32(x_mc_dst + (int64_t)(i + stride) * 16, v1);
+        multimem_st_v4_f32(x_mc_dst + (int64_t)(i + stride * 2) * 16, v2);
+        multimem_st_v4_f32(x_mc_dst + (int64_t)(i + stride * 3) * 16, v3);
+    }
+    for (; i < total_x_vec; i += stride) {
         multimem_st_v4_f32(x_mc_dst + (int64_t)i * 16, x_src[i]);
     }
 
@@ -62,19 +74,19 @@ __global__ void p2p_mc_ag_push_kernel(
     int64_t sf_dst_off = sf_off + row_offset * 160;
     const uint4* sf_src = reinterpret_cast<const uint4*>(sf_local);
     uint8_t* sf_mc_dst = reinterpret_cast<uint8_t*>(mc_buf + sf_dst_off);
-    for (int i = tid; i < total_sf_vec; i += stride) {
-        multimem_st_v4_f32(sf_mc_dst + (int64_t)i * 16, sf_src[i]);
+    for (int j = tid; j < total_sf_vec; j += stride) {
+        multimem_st_v4_f32(sf_mc_dst + (int64_t)j * 16, sf_src[j]);
     }
 
-    int total_tk = M * 6;
-    int64_t tk_dst_off = topk_off + row_offset * 24;
+    int total_tk = M * topk;
+    int64_t tk_dst_off = topk_off + row_offset * (int64_t)topk * 4;
     uint32_t* tk_mc_dst = reinterpret_cast<uint32_t*>(mc_buf + tk_dst_off);
-    for (int i = tid; i < total_tk; i += stride) {
-        uint32_t id = static_cast<uint32_t>(topk_ids[i]);
-        __nv_bfloat16 w_bf16 = __float2bfloat16_rn(topk_weights[i]);
+    for (int j = tid; j < total_tk; j += stride) {
+        uint32_t id = static_cast<uint32_t>(topk_ids[j]);
+        __nv_bfloat16 w_bf16 = __float2bfloat16_rn(topk_weights[j]);
         uint16_t w_bits = *reinterpret_cast<uint16_t*>(&w_bf16);
         uint32_t packed = (id << 16) | static_cast<uint32_t>(w_bits);
-        multimem_st_b32(tk_mc_dst + i, packed);
+        multimem_st_b32(tk_mc_dst + j, packed);
     }
 
     __threadfence_system();
@@ -97,14 +109,13 @@ __global__ void p2p_mc_ag_push_kernel(
     }
 }
 
-// Fused BF16->MXFP8 quantize + NVLS Multicast AG Push (for layers without _sm103_moe_sf, e.g. Layer 0 / Engram)
-// Each warp processes 8 groups of 32 elements (4 threads per group of 32 = 8 bf16 per thread!)
+// Fused BF16->MXFP8 quantize + NVLS Multicast AG Push (supports arbitrary topk & row_offset)
 template <typename IdxT>
 __global__ void p2p_mc_ag_quant_push_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,  // [M, 5120]
-    const IdxT* __restrict__ topk_ids,         // [M, 6]
-    const float* __restrict__ topk_weights,    // [M, 6]
-    int M, int rank, int64_t row_offset,
+    const IdxT* __restrict__ topk_ids,         // [M, topk]
+    const float* __restrict__ topk_weights,    // [M, topk]
+    int M, int topk, int rank, int64_t row_offset,
     uint64_t mc_buf,
     int64_t sf_off, int64_t topk_off,
     uint64_t sig0, uint64_t sig1, uint64_t sig2, uint64_t sig3,
@@ -114,8 +125,6 @@ __global__ void p2p_mc_ag_quant_push_kernel(
     int stride = gridDim.x * blockDim.x;
     uint32_t epoch = *epoch_ptr;
 
-    // 4 threads collaborate on 1 group of 32 elements (each thread loads 1 uint4 = 8 bf16)
-    // Total groups = M * 160; total thread-items = M * 640
     int total_items = M * 640;
     int64_t x_dst_off = row_offset * 5120;
     int64_t sf_dst_off = sf_off + row_offset * 160;
@@ -123,10 +132,7 @@ __global__ void p2p_mc_ag_quant_push_kernel(
     uint8_t* x_mc_dst = reinterpret_cast<uint8_t*>(mc_buf + x_dst_off);
     uint8_t* sf_mc_dst = reinterpret_cast<uint8_t*>(mc_buf + sf_dst_off);
 
-    // Process in multiples of 16 threads (4 groups = 4 bytes of sf -> 1 multimem.st.b32!)
-    // Since stride = gridDim.x * 256 is a multiple of 16, all 16 threads in each half-warp stay in lockstep!
     int lane = threadIdx.x & 31;
-    int sub = lane & 3;
     int total_aligned = ((total_items + 15) / 16) * 16;
     for (int i = tid; i < total_aligned; i += stride) {
         if (i < total_items) {
@@ -139,7 +145,6 @@ __global__ void p2p_mc_ag_quant_push_kernel(
                 f[k] = __bfloat1622float2(b2[k]);
                 amax = fmaxf(amax, fmaxf(fabsf(f[k].x), fabsf(f[k].y)));
             }
-            // Reduce amax across 4 threads in the group (XOR 1, XOR 2)
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
             amax = fmaxf(amax, 1.0e-10f);
@@ -158,14 +163,12 @@ __global__ void p2p_mc_ag_quant_push_kernel(
             }
             uint32_t w0 = static_cast<uint32_t>(p8[0]) | (static_cast<uint32_t>(p8[1]) << 16);
             uint32_t w1 = static_cast<uint32_t>(p8[2]) | (static_cast<uint32_t>(p8[3]) << 16);
-            // Each pair of consecutive threads writes 16 bytes -> just do 2x b32 or combine via shfl!
             uint32_t p_w0 = __shfl_down_sync(0xffffffff, w0, 1);
             uint32_t p_w1 = __shfl_down_sync(0xffffffff, w1, 1);
             if ((lane & 1) == 0) {
                 uint4 out16 = make_uint4(w0, w1, p_w0, p_w1);
                 multimem_st_v4_f32(x_mc_dst + (int64_t)i * 8, out16);
             }
-            // Pack 4 consecutive groups' exponents (lanes 0, 4, 8, 12 in each 16-lane chunk) into 1 uint32!
             uint32_t e1 = __shfl_down_sync(0xffffffff, exp, 4);
             uint32_t e2 = __shfl_down_sync(0xffffffff, exp, 8);
             uint32_t e3 = __shfl_down_sync(0xffffffff, exp, 12);
@@ -177,8 +180,8 @@ __global__ void p2p_mc_ag_quant_push_kernel(
         }
     }
 
-    int total_tk = M * 6;
-    int64_t tk_dst_off = topk_off + row_offset * 24;
+    int total_tk = M * topk;
+    int64_t tk_dst_off = topk_off + row_offset * (int64_t)topk * 4;
     uint32_t* tk_mc_dst = reinterpret_cast<uint32_t*>(mc_buf + tk_dst_off);
     for (int i = tid; i < total_tk; i += stride) {
         uint32_t id = static_cast<uint32_t>(topk_ids[i]);
@@ -242,12 +245,47 @@ __global__ void p2p_mc_rs_bf16_kernel(
     int total_vec = M * 640;
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     int stride = gridDim.x * blockDim.x;
+    int stride4 = stride * 4;
+    int i = tid;
     if (sh_src == nullptr) {
-        for (int i = tid; i < total_vec; i += stride) {
+        for (; i + stride * 3 < total_vec; i += stride4) {
+            uint4 r0 = multimem_ld_reduce_add_bf16x8(mc_src + (int64_t)i * 16);
+            uint4 r1 = multimem_ld_reduce_add_bf16x8(mc_src + (int64_t)(i + stride) * 16);
+            uint4 r2 = multimem_ld_reduce_add_bf16x8(mc_src + (int64_t)(i + stride * 2) * 16);
+            uint4 r3 = multimem_ld_reduce_add_bf16x8(mc_src + (int64_t)(i + stride * 3) * 16);
+            dst[i] = r0;
+            dst[i + stride] = r1;
+            dst[i + stride * 2] = r2;
+            dst[i + stride * 3] = r3;
+        }
+        for (; i < total_vec; i += stride) {
             dst[i] = multimem_ld_reduce_add_bf16x8(mc_src + (int64_t)i * 16);
         }
     } else {
-        for (int i = tid; i < total_vec; i += stride) {
+        for (; i + stride * 3 < total_vec; i += stride4) {
+            uint4 r0 = multimem_ld_reduce_add_bf16x8(mc_src + (int64_t)i * 16);
+            uint4 r1 = multimem_ld_reduce_add_bf16x8(mc_src + (int64_t)(i + stride) * 16);
+            uint4 r2 = multimem_ld_reduce_add_bf16x8(mc_src + (int64_t)(i + stride * 2) * 16);
+            uint4 r3 = multimem_ld_reduce_add_bf16x8(mc_src + (int64_t)(i + stride * 3) * 16);
+            uint4 s0 = sh_src[i];
+            uint4 s1 = sh_src[i + stride];
+            uint4 s2 = sh_src[i + stride * 2];
+            uint4 s3 = sh_src[i + stride * 3];
+            uint4* ra[4] = {&r0, &r1, &r2, &r3};
+            uint4* sa[4] = {&s0, &s1, &s2, &s3};
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                __nv_bfloat162* r = reinterpret_cast<__nv_bfloat162*>(ra[u]);
+                __nv_bfloat162* s = reinterpret_cast<__nv_bfloat162*>(sa[u]);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) r[k] = __hadd2(r[k], s[k]);
+            }
+            dst[i] = r0;
+            dst[i + stride] = r1;
+            dst[i + stride * 2] = r2;
+            dst[i + stride * 3] = r3;
+        }
+        for (; i < total_vec; i += stride) {
             uint4 red = multimem_ld_reduce_add_bf16x8(mc_src + (int64_t)i * 16);
             uint4 sh  = sh_src[i];
             __nv_bfloat162* r = reinterpret_cast<__nv_bfloat162*>(&red);
@@ -269,6 +307,35 @@ __global__ void p2p_mc_rs_bf16_kernel(
     }
 }
 
+void p2p_mc_ag_push_off_k(
+    torch::Tensor x_local, torch::Tensor sf_local,
+    torch::Tensor topk_ids, torch::Tensor topk_weights,
+    int64_t M, int64_t topk, int64_t rank, int64_t row_offset, int64_t mc_buf,
+    int64_t sf_off, int64_t topk_off,
+    int64_t s0, int64_t s1, int64_t s2, int64_t s3,
+    torch::Tensor counter, torch::Tensor epoch)
+{
+    int threads = (M >= 512) ? 512 : 256;
+    int blocks = std::min((int)((M * 320 + threads - 1) / threads), 148);
+    if (blocks < 1) blocks = 1;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (topk_ids.scalar_type() == torch::kInt64) {
+        p2p_mc_ag_push_kernel<int64_t><<<blocks, threads, 0, stream>>>(
+            (const uint8_t*)x_local.data_ptr(), (const uint8_t*)sf_local.data_ptr(),
+            (const int64_t*)topk_ids.data_ptr(), (const float*)topk_weights.data_ptr(),
+            (int)M, (int)topk, (int)rank, row_offset, (uint64_t)mc_buf, sf_off, topk_off,
+            (uint64_t)s0, (uint64_t)s1, (uint64_t)s2, (uint64_t)s3,
+            (uint32_t*)counter.data_ptr(), (uint32_t*)epoch.data_ptr());
+    } else {
+        p2p_mc_ag_push_kernel<int32_t><<<blocks, threads, 0, stream>>>(
+            (const uint8_t*)x_local.data_ptr(), (const uint8_t*)sf_local.data_ptr(),
+            (const int32_t*)topk_ids.data_ptr(), (const float*)topk_weights.data_ptr(),
+            (int)M, (int)topk, (int)rank, row_offset, (uint64_t)mc_buf, sf_off, topk_off,
+            (uint64_t)s0, (uint64_t)s1, (uint64_t)s2, (uint64_t)s3,
+            (uint32_t*)counter.data_ptr(), (uint32_t*)epoch.data_ptr());
+    }
+}
+
 void p2p_mc_ag_push_off(
     torch::Tensor x_local, torch::Tensor sf_local,
     torch::Tensor topk_ids, torch::Tensor topk_weights,
@@ -277,24 +344,7 @@ void p2p_mc_ag_push_off(
     int64_t s0, int64_t s1, int64_t s2, int64_t s3,
     torch::Tensor counter, torch::Tensor epoch)
 {
-    int blocks = std::min((int)((M * 320 + 255) / 256), 148);
-    if (blocks < 1) blocks = 1;
-    auto stream = at::cuda::getCurrentCUDAStream();
-    if (topk_ids.scalar_type() == torch::kInt64) {
-        p2p_mc_ag_push_kernel<int64_t><<<blocks, 256, 0, stream>>>(
-            (const uint8_t*)x_local.data_ptr(), (const uint8_t*)sf_local.data_ptr(),
-            (const int64_t*)topk_ids.data_ptr(), (const float*)topk_weights.data_ptr(),
-            (int)M, (int)rank, row_offset, (uint64_t)mc_buf, sf_off, topk_off,
-            (uint64_t)s0, (uint64_t)s1, (uint64_t)s2, (uint64_t)s3,
-            (uint32_t*)counter.data_ptr(), (uint32_t*)epoch.data_ptr());
-    } else {
-        p2p_mc_ag_push_kernel<int32_t><<<blocks, 256, 0, stream>>>(
-            (const uint8_t*)x_local.data_ptr(), (const uint8_t*)sf_local.data_ptr(),
-            (const int32_t*)topk_ids.data_ptr(), (const float*)topk_weights.data_ptr(),
-            (int)M, (int)rank, row_offset, (uint64_t)mc_buf, sf_off, topk_off,
-            (uint64_t)s0, (uint64_t)s1, (uint64_t)s2, (uint64_t)s3,
-            (uint32_t*)counter.data_ptr(), (uint32_t*)epoch.data_ptr());
-    }
+    p2p_mc_ag_push_off_k(x_local, sf_local, topk_ids, topk_weights, M, topk_ids.size(1), rank, row_offset, mc_buf, sf_off, topk_off, s0, s1, s2, s3, counter, epoch);
 }
 
 void p2p_mc_ag_push(
@@ -305,7 +355,36 @@ void p2p_mc_ag_push(
     int64_t s0, int64_t s1, int64_t s2, int64_t s3,
     torch::Tensor counter, torch::Tensor epoch)
 {
-    p2p_mc_ag_push_off(x_local, sf_local, topk_ids, topk_weights, M, rank, rank * M, mc_buf, sf_off, topk_off, s0, s1, s2, s3, counter, epoch);
+    p2p_mc_ag_push_off_k(x_local, sf_local, topk_ids, topk_weights, M, topk_ids.size(1), rank, rank * M, mc_buf, sf_off, topk_off, s0, s1, s2, s3, counter, epoch);
+}
+
+void p2p_mc_ag_quant_push_off_k(
+    torch::Tensor x_bf16,
+    torch::Tensor topk_ids, torch::Tensor topk_weights,
+    int64_t M, int64_t topk, int64_t rank, int64_t row_offset, int64_t mc_buf,
+    int64_t sf_off, int64_t topk_off,
+    int64_t s0, int64_t s1, int64_t s2, int64_t s3,
+    torch::Tensor counter, torch::Tensor epoch)
+{
+    int threads = (M >= 512) ? 512 : 256;
+    int blocks = std::min((int)((M * 640 + threads - 1) / threads), 148);
+    if (blocks < 1) blocks = 1;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (topk_ids.scalar_type() == torch::kInt64) {
+        p2p_mc_ag_quant_push_kernel<int64_t><<<blocks, threads, 0, stream>>>(
+            (const __nv_bfloat16*)x_bf16.data_ptr(),
+            (const int64_t*)topk_ids.data_ptr(), (const float*)topk_weights.data_ptr(),
+            (int)M, (int)topk, (int)rank, row_offset, (uint64_t)mc_buf, sf_off, topk_off,
+            (uint64_t)s0, (uint64_t)s1, (uint64_t)s2, (uint64_t)s3,
+            (uint32_t*)counter.data_ptr(), (uint32_t*)epoch.data_ptr());
+    } else {
+        p2p_mc_ag_quant_push_kernel<int32_t><<<blocks, threads, 0, stream>>>(
+            (const __nv_bfloat16*)x_bf16.data_ptr(),
+            (const int32_t*)topk_ids.data_ptr(), (const float*)topk_weights.data_ptr(),
+            (int)M, (int)topk, (int)rank, row_offset, (uint64_t)mc_buf, sf_off, topk_off,
+            (uint64_t)s0, (uint64_t)s1, (uint64_t)s2, (uint64_t)s3,
+            (uint32_t*)counter.data_ptr(), (uint32_t*)epoch.data_ptr());
+    }
 }
 
 void p2p_mc_ag_quant_push_off(
@@ -316,24 +395,7 @@ void p2p_mc_ag_quant_push_off(
     int64_t s0, int64_t s1, int64_t s2, int64_t s3,
     torch::Tensor counter, torch::Tensor epoch)
 {
-    int blocks = std::min((int)((M * 640 + 255) / 256), 148);
-    if (blocks < 1) blocks = 1;
-    auto stream = at::cuda::getCurrentCUDAStream();
-    if (topk_ids.scalar_type() == torch::kInt64) {
-        p2p_mc_ag_quant_push_kernel<int64_t><<<blocks, 256, 0, stream>>>(
-            (const __nv_bfloat16*)x_bf16.data_ptr(),
-            (const int64_t*)topk_ids.data_ptr(), (const float*)topk_weights.data_ptr(),
-            (int)M, (int)rank, row_offset, (uint64_t)mc_buf, sf_off, topk_off,
-            (uint64_t)s0, (uint64_t)s1, (uint64_t)s2, (uint64_t)s3,
-            (uint32_t*)counter.data_ptr(), (uint32_t*)epoch.data_ptr());
-    } else {
-        p2p_mc_ag_quant_push_kernel<int32_t><<<blocks, 256, 0, stream>>>(
-            (const __nv_bfloat16*)x_bf16.data_ptr(),
-            (const int32_t*)topk_ids.data_ptr(), (const float*)topk_weights.data_ptr(),
-            (int)M, (int)rank, row_offset, (uint64_t)mc_buf, sf_off, topk_off,
-            (uint64_t)s0, (uint64_t)s1, (uint64_t)s2, (uint64_t)s3,
-            (uint32_t*)counter.data_ptr(), (uint32_t*)epoch.data_ptr());
-    }
+    p2p_mc_ag_quant_push_off_k(x_bf16, topk_ids, topk_weights, M, topk_ids.size(1), rank, row_offset, mc_buf, sf_off, topk_off, s0, s1, s2, s3, counter, epoch);
 }
 
 void p2p_mc_ag_quant_push(
@@ -344,7 +406,7 @@ void p2p_mc_ag_quant_push(
     int64_t s0, int64_t s1, int64_t s2, int64_t s3,
     torch::Tensor counter, torch::Tensor epoch)
 {
-    p2p_mc_ag_quant_push_off(x_bf16, topk_ids, topk_weights, M, rank, rank * M, mc_buf, sf_off, topk_off, s0, s1, s2, s3, counter, epoch);
+    p2p_mc_ag_quant_push_off_k(x_bf16, topk_ids, topk_weights, M, topk_ids.size(1), rank, rank * M, mc_buf, sf_off, topk_off, s0, s1, s2, s3, counter, epoch);
 }
 
 void p2p_mc_rs_bf16_off(
@@ -353,13 +415,14 @@ void p2p_mc_rs_bf16_off(
     int64_t s0, int64_t s1, int64_t s2, int64_t s3,
     torch::Tensor counter, torch::Tensor epoch)
 {
-    int blocks = std::min((int)((M * 640 + 255) / 256), 148);
+    int threads = (M >= 512) ? 512 : 256;
+    int blocks = std::min((int)((M * 640 + threads - 1) / threads), 148);
     if (blocks < 1) blocks = 1;
     auto stream = at::cuda::getCurrentCUDAStream();
     const __nv_bfloat16* sh_ptr = (shared.has_value() && shared.value().defined())
         ? (const __nv_bfloat16*)shared.value().data_ptr()
         : nullptr;
-    p2p_mc_rs_bf16_kernel<<<blocks, 256, 0, stream>>>(
+    p2p_mc_rs_bf16_kernel<<<blocks, threads, 0, stream>>>(
         (__nv_bfloat16*)out.data_ptr(), sh_ptr,
         (int)M, (int)rank, row_offset, (uint64_t)mc_buf,
         (uint64_t)s0, (uint64_t)s1, (uint64_t)s2, (uint64_t)s3,
