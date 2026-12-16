@@ -23,6 +23,7 @@ from lightllm.common.basemodel.triton_kernel.fused_moe.deepep_expanded_layout_ke
 from lightllm.utils.envs_utils import get_env_use_ue8m0_scales
 from lightllm.utils.device_utils import is_hopper
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
+from .decode_fp8 import DECODE_BLOCK_M, compact_decode_gemm
 
 logger = init_logger(__name__)
 
@@ -156,11 +157,12 @@ def decode_masked_group_gemm(
     alpha: Optional[float] = None,
     limit: Optional[float] = None,
     clamp_up_add_one: bool = True,
+    compact_decode: bool = False,
 ):
     """在 ElasticBuffer 的 expert 连续布局上执行两次 decode grouped GEMM。
 
     ``recv_x`` 的容量按最坏情况固定，便于 CUDA Graph 重放；GPU 上的
-    ``expert_token_psum`` 给出每个 expert 的有效结束位置，DeepGEMM 和中间
+    ``expert_token_psum`` 给出每个 expert 的有效结束位置，两次 GEMM 和中间
     SwiGLU 只处理这些位置覆盖的行，不需要把计数同步回 CPU。
     """
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
@@ -169,15 +171,22 @@ def decode_masked_group_gemm(
     intermediate_size = intermediate_twice // 2
     block_size = 128
 
+    def grouped_gemm(inputs, weights, output):
+        if compact_decode:
+            assert expert_alignment == DECODE_BLOCK_M
+            compact_decode_gemm(inputs, weights, output, expert_token_psum)
+        else:
+            deepgemm_grouped_fp8_nt_contiguous(
+                inputs,
+                weights,
+                output,
+                expert_token_psum,
+                use_psum_layout=True,
+                expected_m_for_psum_layout=expected_m,
+            )
+
     gemm_out_a = torch.empty((max_rows, intermediate_twice), device=recv_x[0].device, dtype=dtype)
-    deepgemm_grouped_fp8_nt_contiguous(
-        recv_x,
-        (w1, w1_scale),
-        gemm_out_a,
-        expert_token_psum,
-        use_psum_layout=True,
-        expected_m_for_psum_layout=expected_m,
-    )
+    grouped_gemm(recv_x, (w1, w1_scale), gemm_out_a)
 
     qsilu_out = torch.empty((max_rows, intermediate_size), dtype=w1.dtype, device=recv_x[0].device)
     scale_storage = torch.empty(
@@ -200,14 +209,7 @@ def decode_masked_group_gemm(
     del gemm_out_a
 
     gemm_out_b = torch.empty((max_rows, hidden_size), device=recv_x[0].device, dtype=dtype)
-    deepgemm_grouped_fp8_nt_contiguous(
-        (qsilu_out, qsilu_out_scale),
-        (w2, w2_scale),
-        gemm_out_b,
-        expert_token_psum,
-        use_psum_layout=True,
-        expected_m_for_psum_layout=expected_m,
-    )
+    grouped_gemm((qsilu_out, qsilu_out_scale), (w2, w2_scale), gemm_out_b)
     return gemm_out_b
 
 
