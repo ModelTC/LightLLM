@@ -56,6 +56,10 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
         self.has_weight_scale = True
         self.has_weight_zero_point = False
 
+        from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import try_fuse_swiglu_fp8
+
+        self._try_fuse_swiglu_fp8 = try_fuse_swiglu_fp8
+
     @property
     def method_name(self):
         return "fp8w8a8-b128-deepgemm"
@@ -120,6 +124,26 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
             out = alloc_func((m, n), dtype=input_tensor.dtype, device=input_tensor.device)
         _deepgemm_fp8_nt((qinput_tensor, input_scale), (qweight, weight_scale), out)
         return out
+
+    def try_quantize_swiglu(self, input, weight_dtype, *, limit, alpha, clamp_up_add_one, alloc_func):
+        """Return a prequantized activation when this DeepGEMM layout supports fusion."""
+        fused = self._try_fuse_swiglu_fp8(
+            input,
+            self.block_size,
+            weight_dtype,
+            limit=limit,
+            alpha=alpha,
+            use_ue8m0_scales=self.use_ue8m0_scales,
+            use_packed_ue8m0=self.use_packed_ue8m0,
+            clamp_up_add_one=clamp_up_add_one,
+            is_ep=False,
+            alloc_func=alloc_func,
+        )
+        if fused is None:
+            return None
+        activation, scale = fused
+        activation.scale = scale
+        return activation
 
     def _create_weight(
         self, out_dims: Union[int, List[int]], in_dim: int, dtype: torch.dtype, device_id: int, num_experts: int = 1

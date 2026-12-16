@@ -16,10 +16,7 @@ from lightllm.common.attention.backend.backends.sparse_mla.nope import (
     NopeSparseMLAPrefillAttInputs,
 )
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
-from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
-    silu_and_mul_fwd,
-    silu_and_mul_quant_fp8,
-)
+from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.common.basemodel.triton_kernel.fused_moe.topk_select import select_experts
 from lightllm.common.basemodel.triton_kernel.mhc import (
     hc_contract,
@@ -132,23 +129,20 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         input = input.view(-1, self.embed_dim_)
         up_gate_out = layer_weight.gate_up_proj.mm(input)
         quant_method = layer_weight.down_proj.quant_method
-        if (
-            getattr(quant_method, "use_ue8m0_scales", False)
-            and not getattr(quant_method, "use_packed_ue8m0", False)
-            and up_gate_out.dtype == torch.bfloat16
-        ):
-            activated, scale = silu_and_mul_quant_fp8(
-                input=up_gate_out,
-                group_size=quant_method.block_size,
-                dtype=layer_weight.down_proj.mm_param.weight.dtype,
+        quantize_swiglu = getattr(quant_method, "try_quantize_swiglu", None)
+        if quantize_swiglu is not None:
+            activated = quantize_swiglu(
+                up_gate_out,
+                layer_weight.down_proj.mm_param.weight.dtype,
                 limit=self.swiglu_limit,
                 alpha=1.0,
+                clamp_up_add_one=False,
                 alloc_func=self.alloc_tensor,
             )
-            activated.scale = scale
-            del up_gate_out
-            out = self.alloc_tensor(shape=(input.size(0), self.embed_dim_), dtype=input.dtype)
-            return layer_weight.down_proj.mm(input_tensor=activated, out=out)
+            if activated is not None:
+                del up_gate_out
+                out = self.alloc_tensor(shape=(input.size(0), self.embed_dim_), dtype=input.dtype)
+                return layer_weight.down_proj.mm(input_tensor=activated, out=out)
         ffn1_out = self.alloc_tensor((input.size(0), up_gate_out.size(1) // 2), input.dtype)
         silu_and_mul_fwd(
             up_gate_out,

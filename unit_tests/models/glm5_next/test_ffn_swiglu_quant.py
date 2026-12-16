@@ -1,10 +1,10 @@
-from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from lightllm.common.basemodel.layer_weights.meta_weights.mm_weight.mm_weight import MMWeightTpl
+from lightllm.common.basemodel.triton_kernel.fused_moe import moe_silu_and_mul as activation
 from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import per_token_group_quant_fp8
 from lightllm.common.basemodel.triton_kernel.quantization.fp8w8a8_block_quant_kernel import weight_quant
 from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
@@ -33,7 +33,9 @@ def make_weight(values: torch.Tensor, quantized: bool, ue8m0: bool) -> MMWeightT
     return owner
 
 
-@pytest.mark.parametrize("rows,intermediate", [(1, 256), (7, 2048), (33, 2048), (256, 2048), (129, 12288)])
+@pytest.mark.parametrize(
+    "rows,intermediate", [(1, 256), (7, 2048), (33, 2048), (127, 1408), (256, 2048), (511, 3072), (129, 12288)]
+)
 @pytest.mark.parametrize("quantized,ue8m0", [(True, True), (True, False), (False, False)])
 def test_ffn_matches_main_and_preserves_quantization(
     rows: int, intermediate: int, quantized: bool, ue8m0: bool, monkeypatch: pytest.MonkeyPatch
@@ -41,6 +43,18 @@ def test_ffn_matches_main_and_preserves_quantization(
     torch.manual_seed(seed=5512 + rows)
     hidden = 256
     x = torch.randn(size=(rows, hidden), device="cuda", dtype=torch.bfloat16) * 8
+    # Observe one dispatch, even if the autotuner warms several cached configurations.
+    seen = []
+    select = activation.try_fuse_swiglu_fp8
+
+    def capture(*args, **kwargs):
+        fused = select(*args, **kwargs)
+        if fused is not None:
+            q, scale = fused
+            seen.append((q.clone(), scale.clone()))
+        return fused
+
+    monkeypatch.setattr(activation, "try_fuse_swiglu_fp8", capture)
     gate_up = make_weight(
         values=torch.randn(size=(2 * intermediate, hidden), device="cuda", dtype=x.dtype) * 0.1,
         quantized=quantized,
@@ -58,29 +72,19 @@ def test_ffn_matches_main_and_preserves_quantization(
     activated = torch.empty(size=(rows, intermediate), device=x.device, dtype=x.dtype)
     glm.silu_and_mul_fwd(input=projected, output=activated, limit=10.0, alpha=1.0, clamp_up_add_one=False)
     expected = down.mm(input_tensor=activated)
-    seen = []
-    fused = glm.silu_and_mul_quant_fp8
-
-    def capture(
-        input: torch.Tensor, group_size: int, dtype: torch.dtype, limit: float, alpha: float, alloc_func: Callable
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        q, s = fused(input=input, group_size=group_size, dtype=dtype, limit=limit, alpha=alpha, alloc_func=alloc_func)
-        seen.append((q.clone(), s.clone()))
-        return q, s
-
-    monkeypatch.setattr(target=glm, name="silu_and_mul_quant_fp8", value=capture)
     actual = layer._ffn_tp(input=x, infer_state=None, layer_weight=weights)
     torch.testing.assert_close(actual=actual, expected=expected, atol=0, rtol=0)
-    assert len(seen) == int(quantized and ue8m0)
+    assert len(seen) == int(quantized)
     if seen:
         q, s = per_token_group_quant_fp8(
-            x=activated, group_size=128, column_major_scales=True, scale_tma_aligned=True, use_ue8m0_scales=True
+            x=activated, group_size=128, column_major_scales=True, scale_tma_aligned=True, use_ue8m0_scales=ue8m0
         )
         torch.testing.assert_close(actual=seen[0][0].view(torch.uint8), expected=q.view(torch.uint8), atol=0, rtol=0)
         torch.testing.assert_close(actual=seen[0][1], expected=s, atol=0, rtol=0)
 
 
-def test_ffn_cuda_graph_reads_changed_inputs() -> None:
+@pytest.mark.parametrize("ue8m0", [True, False])
+def test_ffn_cuda_graph_reads_changed_inputs(ue8m0) -> None:
     torch.manual_seed(seed=5513)
     hidden, intermediate, rows = 256, 2048, 7
     x = torch.randn(size=(rows, hidden), device="cuda", dtype=torch.bfloat16)
@@ -90,12 +94,12 @@ def test_ffn_cuda_graph_reads_changed_inputs() -> None:
         gate_up_proj=make_weight(
             values=torch.randn(size=(2 * intermediate, hidden), device="cuda", dtype=x.dtype) * 0.1,
             quantized=True,
-            ue8m0=True,
+            ue8m0=ue8m0,
         ),
         down_proj=make_weight(
             values=torch.randn(size=(hidden, intermediate), device="cuda", dtype=x.dtype) * 0.05,
             quantized=True,
-            ue8m0=True,
+            ue8m0=ue8m0,
         ),
     )
     layer._ffn_tp(input=x, infer_state=None, layer_weight=weights)
