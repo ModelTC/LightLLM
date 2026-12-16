@@ -79,9 +79,11 @@ def _ensure_autotune_loaded() -> None:
     try:
         from flashinfer.autotuner import AutoTuner
 
-        if os.path.isfile(_AUTOTUNE_CACHE_PATH):
-            AutoTuner.get().load_configs(_AUTOTUNE_CACHE_PATH)
-            logger.info("Loaded FlashInfer TRTLLM-Gen MoE autotune cache from %s", _AUTOTUNE_CACHE_PATH)
+        for path in _AUTOTUNE_CACHE_PATH.split(":"):
+            path = path.strip()
+            if path and os.path.isfile(path):
+                AutoTuner.get().load_configs(path)
+                logger.info("Loaded FlashInfer TRTLLM-Gen MoE autotune cache from %s", path)
     except Exception as exc:
         logger.warning("Failed to load FlashInfer autotune cache %s: %s", _AUTOTUNE_CACHE_PATH, exc)
 
@@ -288,7 +290,7 @@ def nvls_trtllm_moe_impl(
     else:
         m_tot = num_tokens * world
         row_offset = rank * num_tokens
-        tune_max = 1536
+        tune_max = 1536 if m_tot <= 1536 else 66560
     sf_off = buf["sf_off"]
     topk_off = buf["topk_off"]
     s0, s1, s2, s3 = buf["sig_ptrs"]
