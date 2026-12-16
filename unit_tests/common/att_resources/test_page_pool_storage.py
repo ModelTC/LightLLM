@@ -140,7 +140,7 @@ def test_pinned_page_pool_survives_queue_on_another_gpu(
     pointers = [tensor.data_ptr() for tensor in tensors]
     for tensor in tensors:
         values = torch.arange(tensor.numel(), device="cuda", dtype=tensor.dtype).reshape(tensor.shape)
-        tensor.copy_(values, non_blocking=True)
+        copy_bounded_att_tensors([(values, tensor)])
     torch.cuda.synchronize()
     # 创建端也允许重复调用，不得重复注册或复制存储。
     pool.register_pin_memory()
@@ -177,7 +177,8 @@ def _read_page_pool_on_other_gpu(queue: Queue, result: Queue) -> None:
     states = []
     for tensor, ptr, before in zip(tensors, pointers, was_pinned):
         assert tensor.data_ptr() == ptr
-        values = tensor.to(device="cuda", non_blocking=True)
+        values = torch.empty_like(tensor, device="cuda")
+        copy_bounded_att_tensors([(tensor, values)])
         torch.cuda.synchronize()
         expected = torch.arange(tensor.numel(), device="cuda", dtype=tensor.dtype).reshape(tensor.shape)
         assert torch.equal(values, expected)

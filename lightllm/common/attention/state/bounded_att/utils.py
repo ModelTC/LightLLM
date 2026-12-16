@@ -30,6 +30,11 @@ def create_page_pool_tensor(
     CPU 页池在启用 DP fetch 时直接使用共享 Storage，避免普通 pinned Tensor
     经 Queue 导出时重新分配共享存储、复制整块页池，并丢失原地址的 CUDA 注册。
     接收进程仍需为自己的共享映射地址注册 CUDA；注册状态不随 Tensor 传递。
+
+    私有和共享 CPU 锁页池都可能分段注册。即使 Tensor 连续且 is_pinned() 为 True，
+    单个槽位也可能跨越多个 CUDA 注册区间。直接用 copy_() 或 .to("cuda") 搬运
+    跨段数据可能触发 cudaErrorInvalidValue。页池与 GPU 之间请使用
+    copy_bounded_att_tensors 或直接访问映射内存的专用内核。
     """
     device = torch.device(device)
     pin_memory = pin_memory and device.type == "cpu"
