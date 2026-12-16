@@ -702,6 +702,7 @@ def _should_use_prefill_topk(vllm_ops, num_rows: int, *, page_rows=None) -> bool
 
 _FI_TOPK_ROW_STATES = {}
 _FI_TOPK_ZERO_OFFSETS = {}
+_FI_TOPK_OV_BUFS = {}
 _FI_TOPK_MOD = None
 
 
@@ -721,26 +722,63 @@ def _run_flashinfer_decode_topk(logits, lengths, out_indices, topk: int) -> bool
         from flashinfer.topk import get_topk_module
         _FI_TOPK_MOD = get_topk_module()
     dev = logits.device
-    num_rows = logits.shape[0]
-    rs = _FI_TOPK_ROW_STATES.get(dev)
-    if rs is None:
-        rs = torch.zeros(1024 * 1024, dtype=torch.uint8, device=dev)
-        _FI_TOPK_ROW_STATES[dev] = rs
+    num_rows, cols = logits.shape
+    capturing = torch.cuda.is_current_stream_capturing()
     z = _FI_TOPK_ZERO_OFFSETS.get(dev)
     if z is None or z.shape[0] < num_rows:
-        z = torch.zeros(max(num_rows, 4096), dtype=torch.int32, device=dev)
-        _FI_TOPK_ZERO_OFFSETS[dev] = z
+        z_new = torch.zeros(max(num_rows, 4096), dtype=torch.int32, device=dev)
+        if not capturing:
+            _FI_TOPK_ZERO_OFFSETS[dev] = z_new
+        z = z_new
     lens_i32 = lengths if (lengths.dtype == torch.int32 and lengths.is_contiguous()) else lengths.to(dtype=torch.int32).contiguous()
-    _FI_TOPK_MOD.radix_topk_ragged_transform(
+    if logits.is_contiguous():
+        rs = _FI_TOPK_ROW_STATES.get(dev)
+        if rs is None:
+            rs_new = torch.zeros(1024 * 1024, dtype=torch.uint8, device=dev)
+            if not capturing:
+                _FI_TOPK_ROW_STATES[dev] = rs_new
+            rs = rs_new
+        _FI_TOPK_MOD.radix_topk_ragged_transform(
+            logits,
+            out_indices,
+            z[:num_rows],
+            lens_i32,
+            rs,
+            topk,
+            False,
+            0,
+            False,
+        )
+        return True
+    # Non-contiguous stride (e.g. sliced [:, :capacity]): use SM103 cluster topK when overflow fits <= 256 MB.
+    from flashinfer.topk import get_fast_topk_clusters, get_num_cached_for_topk
+    nc = get_fast_topk_clusters(num_rows)
+    ov_cols = 4 * (cols // nc) * nc
+    ov_elems = num_rows * ov_cols
+    if ov_cols <= 0 or ov_elems > 67108864:  # > 256 MB int32 -> fallback to vllm
+        return False
+    ov_flat = _FI_TOPK_OV_BUFS.get(dev)
+    if ov_flat is None or ov_flat.numel() < ov_elems:
+        if capturing:
+            ov = torch.empty((num_rows, ov_cols), dtype=torch.int32, device=dev)
+        else:
+            ov_flat = torch.empty(max(ov_elems, 67108864), dtype=torch.int32, device=dev)
+            _FI_TOPK_OV_BUFS[dev] = ov_flat
+            ov = ov_flat[:ov_elems].view(num_rows, ov_cols)
+    else:
+        ov = ov_flat[:ov_elems].view(num_rows, ov_cols)
+    num_cached = get_num_cached_for_topk(dev, topk)
+    _FI_TOPK_MOD.fast_topk_clusters_exact_ragged_transform(
         logits,
         out_indices,
-        z[:num_rows],
         lens_i32,
-        rs,
+        z[:num_rows],
+        None,
+        ov,
         topk,
-        False,
-        0,
-        False,
+        num_cached,
+        nc,
+        True,
     )
     return True
 
