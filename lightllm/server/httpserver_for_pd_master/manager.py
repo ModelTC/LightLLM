@@ -48,6 +48,12 @@ from .pd_selector import PDSelectionExtraInfo, create_selector
 logger = init_logger(__name__)
 
 
+# TOKEN_PACKS from older Decode nodes are allowed to contain arbitrarily many
+# entries.  Bound the time spent transferring their entries into per-request
+# queues so the sole Master event loop can continue receiving all PD sockets.
+PD_MASTER_TOKEN_PACK_YIELD_ITEMS = 256
+
+
 class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirstManagerHelper, object):
     def __init__(
         self,
@@ -769,6 +775,42 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def put_to_handle_queue(self, obj):
         await self.infos_queues.put(obj)
 
+    async def _handle_token_packs(self, token_list, node_load_info, token_items_since_yield: int) -> int:
+        """Move a Decode packet into request queues without monopolizing the loop.
+
+        ``token_items_since_yield`` is carried across packets from one queue
+        drain.  This keeps legacy large packets and many small packets equally
+        fair, while ordinary packets below the budget have no extra yield.
+        """
+        self.pd_manager.update_node_load_info(node_load_info)
+
+        start = 0
+        while start < len(token_list):
+            # Do not add a scheduling hop to a packet that merely reaches the
+            # budget.  Yield immediately before the next token work instead;
+            # this makes the ordinary <=256-entry path identical to today.
+            if token_items_since_yield == PD_MASTER_TOKEN_PACK_YIELD_ITEMS:
+                await asyncio.sleep(0)
+                token_items_since_yield = 0
+            remaining_until_yield = PD_MASTER_TOKEN_PACK_YIELD_ITEMS - token_items_since_yield
+            end = min(start + remaining_until_yield, len(token_list))
+            # The ordinary packet path keeps the original list.  A legacy
+            # oversized packet copies at most one bounded batch of references.
+            batch = token_list if start == 0 and end == len(token_list) else token_list[start:end]
+            for sub_req_id, text, metadata, finish_status in batch:
+                group_req_id = convert_sub_id_to_group_id(sub_req_id)
+                req_status: Optional[ReqStatus] = self.req_id_to_out_inf.get(group_req_id)
+                if req_status is None:
+                    continue
+                async with req_status.lock:
+                    req_status.out_token_info_list.append((sub_req_id, text, metadata, finish_status))
+                    req_status.event.set()
+
+            token_items_since_yield += end - start
+            start = end
+
+        return token_items_since_yield
+
     async def handle_loop(self):
         self.infos_queues = AsyncQueue()
         asyncio.create_task(self.timer_log())
@@ -782,23 +824,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
         while True:
             objs = await self.infos_queues.wait_to_get_all_data()
+            token_items_since_yield = 0
 
             try:
                 for obj in objs:
                     if obj[0] == ObjType.TOKEN_PACKS:
                         token_list, node_load_info = obj[1], obj[2]
-                        self.pd_manager.update_node_load_info(node_load_info)
-
-                        for sub_req_id, text, metadata, finish_status in token_list:
-                            finish_status: FinishStatus = finish_status
-                            group_req_id = convert_sub_id_to_group_id(sub_req_id)
-                            try:
-                                req_status: ReqStatus = self.req_id_to_out_inf[group_req_id]
-                                async with req_status.lock:
-                                    req_status.out_token_info_list.append((sub_req_id, text, metadata, finish_status))
-                                    req_status.event.set()
-                            except:
-                                pass
+                        token_items_since_yield = await self._handle_token_packs(
+                            token_list, node_load_info, token_items_since_yield
+                        )
                     elif obj[0] == ObjType.PD_PF_PREFILL_PROMPT_IDS:
                         self.record_pf_prefill_prompt_ids(reported=obj[1])
                     elif obj[0] == ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS:
@@ -839,6 +873,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             await req_status.set_error(error_info, is_server_busy=True)
                     else:
                         logger.error(f"recevie error obj {obj}")
+            except asyncio.CancelledError:
+                raise
             except BaseException as e:
                 logger.exception(str(e))
         return
