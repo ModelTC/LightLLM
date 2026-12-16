@@ -165,14 +165,14 @@ def test_indexer_rope_hadamard_quant_and_preallocated_outputs(batch, heads):
     torch.testing.assert_close(got_weights, weights.float().unsqueeze(-1) * 0.01 * scale, rtol=4e-6, atol=1e-8)
 
 
-def router_reference(logits, factor, bias, tokens, table, image_bias, image_start):
+def router_reference(logits, factor, bias, tokens, table, image_bias, image_start, k):
     scores = torch.sqrt(logits.clamp_min(0) + torch.log(1 + torch.exp(-logits.abs())))
     scores = torch.nan_to_num(scores, nan=0)
     selection = scores + (bias if bias is not None else 0)
     if image_bias is not None:
         image = tokens >= image_start
         selection = torch.where(image[:, None], scores + image_bias, selection)
-    indices = selection.argsort(dim=-1, descending=True, stable=True)[:, :6]
+    indices = selection.argsort(dim=-1, descending=True, stable=True)[:, :k]
     if table is not None:
         hash_ids = table[tokens.clamp_max(table.shape[0] - 1)]
         if image_bias is None:
@@ -184,10 +184,10 @@ def router_reference(logits, factor, bias, tokens, table, image_bias, image_star
     return weights * factor / torch.where(total > 0, total, 1), indices
 
 
-@pytest.mark.parametrize("experts", [256, 384])
+@pytest.mark.parametrize("experts,k", [(128, 3), (256, 6), (384, 6)])
 @pytest.mark.parametrize("mode", ["bias", "hash", "vision", "hash_vision"])
 @pytest.mark.parametrize("rows,distribution", [(1, "normal"), (513, "normal"), (17, "ties"), (513, "underflow")])
-def test_router_modes_scaling_ties_and_underflow(experts, mode, rows, distribution):
+def test_router_modes_scaling_ties_and_underflow(experts, k, mode, rows, distribution):
     torch.manual_seed(23)
     logits = torch.randn(rows, experts, device="cuda")
     bias = torch.randn(experts, device="cuda") * 0.1
@@ -200,16 +200,29 @@ def test_router_modes_scaling_ties_and_underflow(experts, mode, rows, distributi
     elif distribution == "underflow":
         logits.fill_(-100)
     tokens = torch.randint(0, 32, (rows,), device="cuda")
-    table = torch.stack([torch.randperm(experts, device="cuda")[:6] for _ in range(32)]) if "hash" in mode else None
+    table = torch.stack([torch.randperm(experts, device="cuda")[:k] for _ in range(32)]) if "hash" in mode else None
     if image_bias is not None:
         tokens[::2] = 100_000 + torch.arange(0, rows, 2, device="cuda")
     correction = None if table is not None else bias
-    weights = torch.empty(rows, 6, device="cuda")
-    indices = torch.empty(rows, 6, device="cuda", dtype=torch.int64)
+    # A six-column store into a three-column draft output must not reach the next allocation.
+    weight_buf = torch.full((2, rows, k), -1.0, device="cuda")
+    index_buf = torch.full((2, rows, k), -1, device="cuda", dtype=torch.int64)
+    weights, indices = weight_buf[0], index_buf[0]
     topk_softplus_sqrt.topk_softplus_sqrt(weights, indices, logits, 2.5, correction, tokens, table, image_bias, 32)
-    ref_weights, ref_indices = router_reference(logits, 2.5, correction, tokens, table, image_bias, 32)
+    assert (weight_buf[1] == -1).all() and (index_buf[1] == -1).all()
+    ref_weights, ref_indices = router_reference(logits, 2.5, correction, tokens, table, image_bias, 32, k)
     torch.testing.assert_close(indices, ref_indices, rtol=0, atol=0)
     torch.testing.assert_close(weights, ref_weights, rtol=5e-6, atol=1e-6)
+
+
+def test_router_rejects_mismatched_columns():
+    logits = torch.empty(1, 128, device="cuda")
+    weights = torch.empty(1, 3, device="cuda")
+    indices = torch.empty(1, 6, device="cuda", dtype=torch.int64)
+    with pytest.raises(ValueError, match="router outputs"):
+        topk_softplus_sqrt.topk_softplus_sqrt(weights, indices, logits, 2.5)
+    with pytest.raises(ValueError, match="hash routing table"):
+        topk_softplus_sqrt.topk_softplus_sqrt(weights, indices[:, :3], logits, 2.5, tid2eid=indices)
 
 
 def assert_topk(scores, lengths, pages, out, raw, page_size):
