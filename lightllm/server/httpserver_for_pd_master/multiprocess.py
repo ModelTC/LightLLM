@@ -181,6 +181,7 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         "    option clitcpka",
         "    option forwardfor",
         "    no option http-buffer-request",
+        "    option http-no-delay",
         "    retries 1",
         "    option redispatch",
         "    retry-on conn-failure",
