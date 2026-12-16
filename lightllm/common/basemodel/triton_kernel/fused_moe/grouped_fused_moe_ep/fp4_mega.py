@@ -226,15 +226,38 @@ def mega_moe_impl(
     max_chunk = int(buffer.num_max_tokens_per_rank)
     output = torch.empty_like(hidden_states)
 
+    from lightllm.common.basemodel.cuda_kernel.dsv4_sm103 import (
+        is_dsv4_sm103_available,
+        mega_moe_pre_dispatch_32,
+    )
+
+    use_fused_pre = (
+        is_dsv4_sm103_available()
+        and quant_method.block_size == 32
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+    )
+
     if num_tokens <= max_chunk:
-        quant_to_fp8_packed_ue8m0_into(
-            hidden_states,
-            buffer.x[:num_tokens],
-            buffer.x_sf[:num_tokens],
-            gran_k=quant_method.block_size,
-        )
-        buffer.topk_idx[:num_tokens].copy_(topk_ids)
-        buffer.topk_weights[:num_tokens].copy_(topk_weights)
+        if use_fused_pre:
+            mega_moe_pre_dispatch_32(
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                buffer.x,
+                buffer.x_sf,
+                buffer.topk_idx,
+                buffer.topk_weights,
+            )
+        else:
+            quant_to_fp8_packed_ue8m0_into(
+                hidden_states,
+                buffer.x[:num_tokens],
+                buffer.x_sf[:num_tokens],
+                gran_k=quant_method.block_size,
+            )
+            buffer.topk_idx[:num_tokens].copy_(topk_ids)
+            buffer.topk_weights[:num_tokens].copy_(topk_weights)
         deep_gemm.fp8_fp4_mega_moe(
             output,
             l1_weights,
@@ -248,14 +271,25 @@ def mega_moe_impl(
     for start in range(0, num_tokens, max_chunk):
         end = min(start + max_chunk, num_tokens)
         n = end - start
-        quant_to_fp8_packed_ue8m0_into(
-            hidden_states[start:end],
-            buffer.x[:n],
-            buffer.x_sf[:n],
-            gran_k=quant_method.block_size,
-        )
-        buffer.topk_idx[:n].copy_(topk_ids[start:end])
-        buffer.topk_weights[:n].copy_(topk_weights[start:end])
+        if use_fused_pre:
+            mega_moe_pre_dispatch_32(
+                hidden_states[start:end],
+                topk_ids[start:end],
+                topk_weights[start:end],
+                buffer.x,
+                buffer.x_sf,
+                buffer.topk_idx,
+                buffer.topk_weights,
+            )
+        else:
+            quant_to_fp8_packed_ue8m0_into(
+                hidden_states[start:end],
+                buffer.x[:n],
+                buffer.x_sf[:n],
+                gran_k=quant_method.block_size,
+            )
+            buffer.topk_idx[:n].copy_(topk_ids[start:end])
+            buffer.topk_weights[:n].copy_(topk_weights[start:end])
         deep_gemm.fp8_fp4_mega_moe(
             output[start:end],
             l1_weights,

@@ -907,6 +907,69 @@ def hc_post_pre_norm(
     """
     tokens = layer_output.shape[0]
     assert streams == 4
+    if (
+        previous_pre is not None
+        and 1 <= tokens <= 1024
+        and layer_output.shape[1] == 5120
+        and layer_output.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and norm_weight.dtype == torch.bfloat16
+        and layer_output.is_contiguous()
+        and residual.is_contiguous()
+        and residual_mix.is_contiguous()
+        and post_mix.is_contiguous()
+        and previous_pre.is_contiguous()
+        and norm_weight.is_contiguous()
+    ):
+        from lightllm.common.basemodel.cuda_kernel.dsv4_sm103 import (
+            is_dsv4_sm103_available,
+            mhc_post_combine_norm_sm103,
+        )
+
+        if is_dsv4_sm103_available():
+            hidden = 5120
+            updated = torch.empty((tokens, streams * hidden), dtype=layer_output.dtype, device=layer_output.device)
+            layer_input = torch.empty((tokens, hidden), dtype=layer_output.dtype, device=layer_output.device)
+            mhc_post_combine_norm_sm103(
+                layer_output,
+                residual.view(tokens, streams, hidden),
+                post_mix,
+                residual_mix,
+                previous_pre,
+                norm_weight,
+                updated.view(tokens, streams, hidden),
+                layer_input,
+                norm_eps,
+            )
+            gemm_partial, sqrsum_partial = _project_pre_norm_inputs(updated, fn, streams)
+            n_splits = gemm_partial.shape[0]
+            next_post = torch.empty((tokens, streams), dtype=torch.float32, device=layer_output.device)
+            next_residual_mix = torch.empty((tokens, streams, streams), dtype=torch.float32, device=layer_output.device)
+            next_pre = torch.empty_like(previous_pre)
+            _hc_sinkhorn_only_kernel[(tokens,)](
+                gemm_partial,
+                sqrsum_partial,
+                scale,
+                base,
+                next_post,
+                next_residual_mix,
+                next_pre,
+                gemm_stride_s=gemm_partial.stride(0),
+                gemm_stride_m=gemm_partial.stride(1),
+                sqrsum_stride_s=sqrsum_partial.stride(0),
+                sqrsum_stride_m=sqrsum_partial.stride(1),
+                FLATTENED_HIDDEN=streams * hidden,
+                RMS_EPS=rms_eps,
+                STREAMS=streams,
+                HC_EPS=hc_eps,
+                POST_MULTIPLIER=post_multiplier,
+                SINKHORN_ITERS=sinkhorn_iters,
+                N_SPLITS=n_splits,
+                BLOCK_SPLITS=triton.next_power_of_2(n_splits),
+                num_warps=1,
+            )
+            return layer_input, updated, next_residual_mix, next_post, next_pre
+
     # Tuned H200 mhc_post_pre_norm_decode beats separate hc_post + DeepGEMM up to 16 rows
     # (0.0113ms vs 0.0145ms at T=16); large prefill batches (>=2048) fuse post + shifted norm.
     fused_token_limit = 16

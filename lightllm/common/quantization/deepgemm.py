@@ -14,6 +14,13 @@ try:
     import deep_gemm
 
     HAS_DEEPGEMM = True
+    if (
+        hasattr(deep_gemm, "set_pdl")
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] >= 10
+        and os.getenv("LIGHTLLM_DISABLE_DEEPGEMM_PDL", "0").strip().lower() not in ("1", "true", "yes", "on")
+    ):
+        deep_gemm.set_pdl(True)
 except ImportError:
     HAS_DEEPGEMM = False
 

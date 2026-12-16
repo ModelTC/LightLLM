@@ -423,9 +423,49 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
 
     def _get_o(self, o, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
         # o: [T, tp_q_head_num_, head_dim_] after inverse rope -> grouped low-rank O -> [T, embed_dim_]
+        T = o.shape[0]
+        use_sm103_wo_a = (
+            not infer_state.is_prefill
+            and not layer_weight.o_proj_use_mm
+            and 1 <= T <= 64
+            and self.tp_groups in (2, 4, 8)
+            and self.head_dim_ == 512
+            and self.qk_rope_head_dim == 64
+            and self.freqs_cis is not None
+            and o.dtype == torch.bfloat16
+            and layer_weight.wo_a_.weight.shape[1] == 4096
+            and layer_weight.wo_a_.weight.shape[2] == 1024
+        )
+        if use_sm103_wo_a:
+            from lightllm.common.basemodel.cuda_kernel.dsv4_sm103 import (
+                is_dsv4_sm103_available,
+                wo_a_fused_bf16,
+            )
+
+            if is_dsv4_sm103_available():
+                w_nk = getattr(layer_weight.wo_a_, "_sm103_wo_a_nk", None)
+                freqs_f32 = getattr(self, "_sm103_freqs_cis_f32", None)
+                if w_nk is None and not torch.cuda.is_current_stream_capturing():
+                    w_nk = layer_weight.wo_a_.weight.transpose(1, 2).contiguous()
+                    layer_weight.wo_a_._sm103_wo_a_nk = w_nk
+                if freqs_f32 is None and not torch.cuda.is_current_stream_capturing():
+                    freqs_f32 = torch.view_as_real(self.freqs_cis).reshape(-1, 64).contiguous()
+                    self._sm103_freqs_cis_f32 = freqs_f32
+                if w_nk is not None and freqs_f32 is not None and o.is_contiguous():
+                    o_out = self.alloc_tensor((T, self.tp_groups * 1024), dtype=o.dtype)
+                    o = wo_a_fused_bf16(
+                        o.view(T, self.tp_groups, 4096),
+                        w_nk,
+                        freqs_f32,
+                        infer_state.position_ids,
+                        out=o_out,
+                    )
+                    o = layer_weight.wo_b_.mm(o)
+                    if getattr(self, "attn_tp_world_size_", None) == 1 and getattr(self, "tp_world_size_", 1) > 1:
+                        return o
+                    return self._tpsp_reduce(input=o, infer_state=infer_state)
         position_cos, position_sin = self._select_rope(infer_state)
         inverse_rotary_emb(o[..., -self.qk_rope_head_dim :], position_cos, position_sin)
-        T = o.shape[0]
         if layer_weight.o_proj_use_mm:
             o = layer_weight.wo_a_.mm(o.reshape(T, -1))  # [T, o_lora]
         else:
