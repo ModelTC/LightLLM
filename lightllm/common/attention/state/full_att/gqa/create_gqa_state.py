@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Literal
 
 import torch
 
 from .gqa_state import GQAAttentionConfig, GQAFullAttentionState
 from .group_quantized_state import GroupQuantizedAttentionConfig, GroupQuantizedFullAttentionState
+from .nvfp4_state import NVFP4AttentionConfig, NVFP4FullAttentionState
 from .static_fp8_state import StaticFP8AttentionConfig, StaticFP8FullAttentionState
 
 
 def create_gqa_state(
     config: GQAAttentionConfig,
-    kv_type: Literal["None", "int4kv", "int8kv", "fp8kv_spt", "fp8kv_sph"] = "None",
+    kv_type: Literal["None", "int4kv", "int8kv", "fp8kv_spt", "fp8kv_sph", "nvfp4kv"] = "None",
     page_size: int = 1,
     device: str | torch.device = "cuda",
     group_size: int = 8,
@@ -26,6 +28,8 @@ def create_gqa_state(
     """
     if kv_type == "None":
         return GQAFullAttentionState(layout_config=config, page_size=page_size, device=device)
+    if kv_type == "nvfp4kv":
+        return NVFP4FullAttentionState(NVFP4AttentionConfig(**asdict(config)), page_size=page_size, device=device)
     if kv_type in ("int4kv", "int8kv"):
         quant_config = GroupQuantizedAttentionConfig(
             logical_layer_groups=config.logical_layer_groups,
