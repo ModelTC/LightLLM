@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import pickle
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Union
 
 from fastapi import Request
@@ -14,9 +15,19 @@ from lightllm.server.core.objs import FinishStatus, SamplingParams
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PDUpKVStatus, PD_Client_Obj
 from lightllm.utils.error_utils import ClientDisconnected, RequestStopped, ServerBusyError
+from lightllm.utils.websocket_utils import websocket_message_exceeds_limit
 
 if TYPE_CHECKING:
     from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster, ReqStatus
+
+
+@dataclass(frozen=True)
+class PDTextPrompt:
+    """Initial text and reusable tokens owned by the PD Master."""
+
+    text: str
+    token_ids: list[int]
+    tokenizer_signature: str
 
 
 class HttpPdNormalManagerHelper:
@@ -26,7 +37,7 @@ class HttpPdNormalManagerHelper:
         self: HttpServerManagerForPDMaster,
         p_node: PD_Client_Obj,
         d_node: PD_Client_Obj,
-        prompt: Union[str, List[int]],
+        prompt: Union[str, List[int], PDTextPrompt],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -48,9 +59,21 @@ class HttpPdNormalManagerHelper:
 
         old_max_new_tokens = sampling_params.max_new_tokens
         sampling_params.max_new_tokens = 1
-        prefill_payload = pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params)))
+        prefill_payload = None
+        if isinstance(prompt, PDTextPrompt):
+            capability = p_node.get_text_prompt_capability(p_websocket)
+            if capability is not None and prompt.tokenizer_signature == capability.tokenizer_signature:
+                prefill_payload = pickle.dumps((ObjType.REQ, (prompt.token_ids, sampling_params, multimodal_params)))
+                if len(prefill_payload) > capability.max_message_size or websocket_message_exceeds_limit(
+                    payload=prefill_payload
+                ):
+                    prefill_payload = None
+            prompt = prompt.text
+        if prefill_payload is None:
+            prefill_payload = pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params)))
         self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
         await p_websocket.send_bytes(prefill_payload)
+        del prefill_payload
 
         try:
             try:

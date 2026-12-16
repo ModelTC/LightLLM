@@ -15,7 +15,7 @@ from contextvars import copy_context
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 from typing import Union, List, Tuple, Dict, Optional
 from lightllm.server.core.objs import FinishStatus
-from ..pd_io_struct import PD_Client_Obj, PDUpKVStatus, ObjType
+from ..pd_io_struct import PD_Client_Obj, PDUpKVStatus, ObjType, PDPrefillTextCapability
 from lightllm.server.core.objs import SamplingParams, StartArgs
 from ..multimodal_params import MultimodalParams
 from ..tokenizer import get_tokenizer
@@ -41,7 +41,7 @@ from lightllm.utils.envs_utils import (
 )
 from lightllm.utils.shm_port_args import get_shm_port_args
 from lightllm.utils.websocket_utils import websocket_message_exceeds_limit
-from .pd_normal_master import HttpPdNormalManagerHelper
+from .pd_normal_master import HttpPdNormalManagerHelper, PDTextPrompt
 from .pd_pf_master import HttpPdPrefillFirstManagerHelper
 from .pd_selector import PDSelectionExtraInfo, create_selector
 
@@ -88,6 +88,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         self.disable_pd_cache_high_priority = args.disable_pd_cache_high_priority
 
         self.tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
+        self.pd_text_tokenizer_signature = getattr(self.tokenizer, "pd_text_tokenizer_signature", None)
         self.output_grammar_compiler = create_output_grammar_compiler(args, self.tokenizer)
 
         self.first_time_costs = MovingAverage()
@@ -148,6 +149,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def _async_count_tokens(
         self, prompt: str, multimodal_params: MultimodalParams, sampling_params: SamplingParams
     ) -> int:
+        return await self._run_tokenizer(self.tokens, prompt, multimodal_params, sampling_params)
+
+    async def _run_tokenizer(self, func, *args):
         pool = getattr(self, "_tokenizer_pool", None)
         if pool is None:
             # 每个 PD Master worker 独立限制分词并行度，避免长输入占满事件循环的默认线程池。
@@ -156,9 +160,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 thread_name_prefix="pd-tokenizer",
             )
             self._tokenizer_pool = pool
-        return await asyncio.get_running_loop().run_in_executor(
-            pool, copy_context().run, self.tokens, prompt, multimodal_params, sampling_params
-        )
+        return await asyncio.get_running_loop().run_in_executor(pool, copy_context().run, func, *args)
 
     def tokens(self, prompt, multimodal_params, sampling_params: SamplingParams, kwargs=None):
         kwargs = {"add_special_tokens": sampling_params.add_special_tokens, **(kwargs or {})}
@@ -227,6 +229,23 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         finally:
             self.running_request_count -= 1
 
+    async def _prepare_prompt(
+        self, prompt: str, multimodal_params: MultimodalParams, sampling_params: SamplingParams
+    ) -> tuple[int, str | PDTextPrompt]:
+        signature = getattr(self, "pd_text_tokenizer_signature", None)
+        if signature is None or self.args.pd_prefill_first or multimodal_params.images or multimodal_params.audios:
+            return await self._async_count_tokens(prompt, multimodal_params, sampling_params), prompt
+
+        from lightllm.server.httpserver.manager import HttpServerManager
+
+        HttpServerManager.validate_prompt_char_limit(prompt, self.max_req_total_len)
+        count, token_ids = await self._run_tokenizer(
+            self.tokenizer.encode_pd_text_prompt, prompt, sampling_params.add_special_tokens
+        )
+        if token_ids is None:
+            return count, prompt
+        return count, PDTextPrompt(prompt, token_ids, signature)
+
     async def _generate_choices(
         self,
         prompt: Union[str, List[int]],
@@ -237,12 +256,11 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         assert isinstance(prompt, str), "prompt must be str"
         start_time = time.time()
         await multimodal_params.verify_and_preload(request)
-        # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
-        # sampling_params 的参数进行修正。
-        input_token_num = await self._async_count_tokens(prompt, multimodal_params, sampling_params)
+        from lightllm.server.httpserver.manager import HttpServerManager
+
+        input_token_num, prepared_prompt = await self._prepare_prompt(prompt, multimodal_params, sampling_params)
         # Length validation only checks emptiness and len(); no token list is needed.
         fake_prompt_ids = range(input_token_num)
-        from lightllm.server.httpserver.manager import HttpServerManager
 
         await HttpServerManager._check_and_repair_length(
             self, prompt_ids=fake_prompt_ids, sampling_params=sampling_params
@@ -266,7 +284,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             choice_sampling_params.best_of = 1
             generators.append(
                 self._generate_one(
-                    prompt,
+                    prepared_prompt,
                     choice_sampling_params,
                     multimodal_params,
                     request,
@@ -275,6 +293,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     input_token_num,
                 )
             )
+        del prepared_prompt
 
         request_finished_successfully = True
         async with aclosing(self._merge_choice_generators(generators)) as generator:
@@ -289,7 +308,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
     async def _generate_one(
         self,
-        prompt: str,
+        prompt: str | PDTextPrompt,
         origin_sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -314,7 +333,10 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 )
                 async with aclosing(generator):
                     async for result in generator:
-                        has_yielded_result = True
+                        if not has_yielded_result:
+                            has_yielded_result = True
+                            if isinstance(prompt, PDTextPrompt):
+                                prompt = prompt.text
                         yield result
                 return
             except ServerBusyError:
@@ -343,7 +365,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
     async def _generate_one_attempt(
         self,
-        prompt: str,
+        prompt: str | PDTextPrompt,
         origin_sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -357,6 +379,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         它不处理重试。若节点返回 ``ServerBusyError``，异常会在本次清理完成后交给
         ``_generate_one``，由外层决定是否重新选择节点并发起下一次尝试。
         """
+        initial_prompt = prompt
+        if isinstance(prompt, PDTextPrompt):
+            prompt = prompt.text
         block_group_request_id = origin_request_id
         p_node = None
         d_node = None
@@ -455,12 +480,13 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     p_node,
                     d_node,
                     start_time,
-                    block_prompt,
+                    initial_prompt if segment_index == 0 else block_prompt,
                     sampling_params,
                     multimodal_params,
                     request,
                     origin_request_id,
                 )
+                initial_prompt = prompt
                 raw_finish_status = FinishStatus()
                 async for sub_req_id, request_output, metadata, raw_finish_status in results_generator:
                     # 应用侧匹配到 stop 后，stop_request 会移除该子请求 ID。
@@ -625,7 +651,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         p_node: PD_Client_Obj,
         d_node: PD_Client_Obj,
         start_time: float,
-        prompt: str,
+        prompt: str | PDTextPrompt,
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -663,6 +689,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     request=request,
                     origin_request_id=origin_request_id,
                 )
+            del prompt
             async for sub_req_id, out_str, metadata, finish_status in token_stream:
                 if await request.is_disconnected():
                     raise ClientDisconnected(
@@ -1016,6 +1043,11 @@ class PDManager:
             self.selector.update_nodes(self.prefill_nodes, self.decode_nodes)
 
         node.sub_connections[connection_id] = websocket
+        capability = PDPrefillTextCapability.from_registration(pd_client.start_args.get("pd_text_prompt"))
+        if capability is None:
+            node.text_prompt_capabilities.pop(connection_id, None)
+        else:
+            node.text_prompt_capabilities[connection_id] = capability
         logger.info(
             f"mode: {node.mode} url: {node.client_ip_port} dp_index: {node.dp_index} "
             f"connection_id: {connection_id} registed"
@@ -1029,6 +1061,7 @@ class PDManager:
             for connection_id, current in list(pd_client.sub_connections.items()):
                 if current is websocket:
                     pd_client.sub_connections.pop(connection_id, None)
+                    pd_client.text_prompt_capabilities.pop(connection_id, None)
                     removed_connection_id = connection_id
                     break
             if pd_client.sub_connections:
