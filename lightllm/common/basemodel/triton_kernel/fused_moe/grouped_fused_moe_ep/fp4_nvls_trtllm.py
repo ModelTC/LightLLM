@@ -55,7 +55,7 @@ def use_sm103_nvls_trtllm_moe(
 ) -> bool:
     if not is_nvls_trtllm_moe_enabled():
         return False
-    if is_prefill and getattr(w13, "_nvls_trtllm_state", None) is None:
+    if w13 is not None and getattr(w13, "_nvls_trtllm_state", None) is None:
         return False
     if quant_method is None or not is_sm100_gpu():
         return False
@@ -221,6 +221,8 @@ def nvls_trtllm_moe_impl(
     num_experts: int = 384,
     activation_clamp: Optional[float] = 10.0,
     shared_out: Optional[torch.Tensor] = None,
+    is_prefill: bool = False,
+    infer_state: Any = None,
 ) -> torch.Tensor:
     from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 
@@ -237,9 +239,18 @@ def nvls_trtllm_moe_impl(
     num_local_experts = state["num_local_experts"]
     topk = int(topk_ids.shape[1])
 
-    max_cap = int(os.getenv("LIGHTLLM_MEGA_MOE_MAX_TOKENS", "384"))
+    if is_prefill:
+        max_cap = int(
+            os.getenv(
+                "LIGHTLLM_PREFILL_TRTLLM_NVLS_MAX_TOKENS",
+                os.getenv("NUM_MAX_DISPATCH_TOKENS_PER_RANK_PREFILL", "16640"),
+            )
+            or "16640"
+        )
+    else:
+        max_cap = int(os.getenv("LIGHTLLM_MEGA_MOE_MAX_TOKENS", "384") or "384")
     if max_cap <= 0:
-        max_cap = 384
+        max_cap = 16640 if is_prefill else 384
     buf = get_or_create_nvls_trtllm_buffer(max_tokens_per_rank=max_cap, hidden=hidden, topk=topk)
     assert num_tokens <= buf["max_tokens_per_rank"], (
         f"NVLS TRTLLM-Gen MoE num_tokens={num_tokens} > max_tokens_per_rank={buf[max_tokens_per_rank]}"
@@ -248,7 +259,36 @@ def nvls_trtllm_moe_impl(
     rank = buf["rank"]
     world = buf["world"]
     slot = int(layer_idx) & 1
-    m_tot = num_tokens * world
+    if is_prefill:
+        phase = 1 if int(layer_idx) >= 20 else 0
+        counts = None
+        if infer_state is not None:
+            cache = getattr(infer_state, "_nvls_prefill_dp_counts", None)
+            if cache is not None:
+                counts = cache.get(phase)
+        if counts is None:
+            sync_group = getattr(dist_group_manager, "nvls_dp_sync_group", None)
+            assert sync_group is not None, "Prefill NVLS TRTLLM-Gen MoE requires nvls_dp_sync_group"
+            local_t = torch.tensor([num_tokens], dtype=torch.int64)
+            gathered = [torch.empty(1, dtype=torch.int64) for _ in range(world)]
+            dist.all_gather(gathered, local_t, group=sync_group)
+            counts = [int(t.item()) for t in gathered]
+            if infer_state is not None:
+                cache = getattr(infer_state, "_nvls_prefill_dp_counts", None)
+                if cache is None:
+                    cache = {}
+                    infer_state._nvls_prefill_dp_counts = cache
+                cache[phase] = counts
+        assert counts[rank] == num_tokens, f"NVLS Prefill rank={rank} count mismatch {counts[rank]} vs {num_tokens}"
+        m_tot = sum(counts)
+        if m_tot == 0:
+            return shared_out if shared_out is not None else torch.empty_like(hidden_states)
+        row_offset = sum(counts[:rank])
+        tune_max = 66560
+    else:
+        m_tot = num_tokens * world
+        row_offset = rank * num_tokens
+        tune_max = 1536
     sf_off = buf["sf_off"]
     topk_off = buf["topk_off"]
     s0, s1, s2, s3 = buf["sig_ptrs"]
@@ -274,13 +314,14 @@ def nvls_trtllm_moe_impl(
         and q_fp8.is_contiguous()
         and moe_sf.is_contiguous()
     ):
-        mod.p2p_mc_ag_push(
+        mod.p2p_mc_ag_push_off(
             q_fp8,
             moe_sf,
             topk_ids_c,
             topk_w_c,
             num_tokens,
             rank,
+            row_offset,
             buf["ag_mc_ptrs"][slot],
             sf_off,
             topk_off,
@@ -293,12 +334,13 @@ def nvls_trtllm_moe_impl(
         )
     else:
         x_c = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
-        mod.p2p_mc_ag_quant_push(
+        mod.p2p_mc_ag_quant_push_off(
             x_c,
             topk_ids_c,
             topk_w_c,
             num_tokens,
             rank,
+            row_offset,
             buf["ag_mc_ptrs"][slot],
             sf_off,
             topk_off,
@@ -347,18 +389,19 @@ def nvls_trtllm_moe_impl(
         3,
         None,
         rs_view,
-        tune_max_num_tokens=1536,
+        tune_max_num_tokens=tune_max,
     )
 
     output = torch.empty_like(hidden_states)
     sh_c = None
     if shared_out is not None:
         sh_c = shared_out if shared_out.is_contiguous() else shared_out.contiguous()
-    mod.p2p_mc_rs_bf16(
+    mod.p2p_mc_rs_bf16_off(
         output,
         sh_c,
         num_tokens,
         rank,
+        row_offset,
         buf["rs_mc_ptrs"][slot],
         s0,
         s1,

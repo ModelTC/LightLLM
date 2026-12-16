@@ -510,6 +510,28 @@ class DistributeGroupManager:
                     hidden=self.ll_hidden,
                     moe_intermediate_size=moe_intermediate_size,
                 )
+        else:
+            from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_nvls_trtllm import (
+                get_or_create_nvls_trtllm_buffer,
+                is_nvls_trtllm_moe_enabled,
+            )
+
+            if (
+                getattr(args, "run_mode", None) == "prefill"
+                and is_nvls_trtllm_moe_enabled()
+                and global_world_size == 4
+                and int(self.ll_num_experts) == 384
+                and int(num_experts_per_tok) == 6
+            ):
+                p_cap = int(
+                    os.getenv("LIGHTLLM_PREFILL_TRTLLM_NVLS_MAX_TOKENS", str(self.ll_num_tokens))
+                    or str(self.ll_num_tokens)
+                )
+                get_or_create_nvls_trtllm_buffer(
+                    max_tokens_per_rank=p_cap,
+                    hidden=int(self.ll_hidden),
+                    topk=int(num_experts_per_tok),
+                )
         logger.info(
             "Initialize DeepEP MoE buffers: elastic=True, mega_moe=%s, "
             "num_max_dispatch_tokens_per_rank=%s, ll_num_experts=%s, expert_quant_method_names=%s",

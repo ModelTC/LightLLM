@@ -818,6 +818,32 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         logical_topk_ids=None,
     ):
         experts = layer_weight.experts
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_nvls_trtllm import (
+            nvls_trtllm_moe_impl,
+            use_sm103_nvls_trtllm_moe,
+        )
+
+        if use_sm103_nvls_trtllm_moe(
+            getattr(experts, "quant_method", None),
+            is_prefill=bool(infer_state.is_prefill),
+            num_experts=layer_weight.n_routed_experts,
+            topk=self.num_experts_per_tok,
+            w13=getattr(experts, "w13", None),
+        ):
+            shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight)
+            return nvls_trtllm_moe_impl(
+                x,
+                experts.w13,
+                experts.w2,
+                topk_weights,
+                topk_indices,
+                layer_idx=self.layer_num_,
+                num_experts=layer_weight.n_routed_experts,
+                activation_clamp=self.swiglu_limit,
+                shared_out=shared,
+                is_prefill=bool(infer_state.is_prefill),
+                infer_state=infer_state,
+            )
         if use_sm100_mega_moe(getattr(experts, "quant_method", None)):
             return self._ffn_mega_moe(x, infer_state, layer_weight, topk_weights, topk_indices)
         split_kwargs = {}

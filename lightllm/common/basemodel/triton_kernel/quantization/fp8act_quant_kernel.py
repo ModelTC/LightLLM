@@ -282,6 +282,13 @@ def rmsnorm_quant_mxfp8(x, weight, eps, quant_eps, alloc_func):
     return normalized, quant, scale
 
 
+try:
+    from flashinfer import mxfp8_quantize as _fi_mxfp8_quantize
+    _HAS_FI_MXFP8 = True
+except Exception:
+    _fi_mxfp8_quantize = None
+    _HAS_FI_MXFP8 = False
+
 def per_token_group_quant_fp8(
     x: torch.Tensor,
     group_size: int,
@@ -293,6 +300,23 @@ def per_token_group_quant_fp8(
     use_ue8m0_scales: bool = False,
     use_packed_ue8m0: bool = False,
 ):
+    if (
+        _HAS_FI_MXFP8
+        and use_ue8m0_scales
+        and use_packed_ue8m0
+        and group_size == 32
+        and dtype == torch.float8_e4m3fn
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.shape[0] >= 512
+        and (x.shape[1] % 128) == 0
+    ):
+        x_c = x if x.is_contiguous() else x.contiguous()
+        q_out, s_u8 = _fi_mxfp8_quantize(x_c, is_sf_swizzled_layout=False)
+        x_s = _alloc_packed_ue8m0_scales(x_c, 32, alloc_func)
+        x_s.copy_(s_u8.view(x_c.shape[0], x_c.shape[1] // 32).view(torch.int32))
+        return q_out, x_s
+
     x_q = alloc_func(x.shape, dtype=dtype, device=x.device)
     if use_packed_ue8m0:
         x_s = _alloc_packed_ue8m0_scales(x, group_size, alloc_func)

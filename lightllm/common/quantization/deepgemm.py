@@ -365,16 +365,16 @@ class DeepGEMMFP8FP4B32QuantizationMethod(DeepGEMMBaseQuantizationMethod):
             prepare_nvls_trtllm_weights,
         )
 
-        if os.getenv("LIGHTLLM_PREFILL_DISABLE_MEGA_MOE", "0").strip().lower() in ("1", "true", "yes", "on"):
-            return
         if (
-            getattr(args, "run_mode", None) == "decode"
+            getattr(args, "run_mode", None) in ("decode", "prefill")
             and is_nvls_trtllm_moe_enabled()
             and getattr(args, "tp", 0) == 4
             and int(moe_weight.w13.weight.shape[0]) == 96
             and int(moe_weight.w13.weight.shape[1]) == 4608
         ):
             prepare_nvls_trtllm_weights(moe_weight.w13, moe_weight.w2)
+            return
+        if os.getenv("LIGHTLLM_PREFILL_DISABLE_MEGA_MOE", "0").strip().lower() in ("1", "true", "yes", "on"):
             return
 
         from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_mega import (
