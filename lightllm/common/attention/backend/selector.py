@@ -40,6 +40,7 @@ from .backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBa
 from .backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
 from .backends.gqa.gqa_intxkv.triton_prefill import TritonQuantGQAPrefillBackend
 from .backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
+from .backends.mla.nvfp4 import NVFP4MLAAttConfig, NVFP4MLADecodeBackend, NVFP4MLAPrefillBackend
 from .backends.mla.fa3_decode import FA3MLADecodeBackend
 from .backends.mla.fa3_prefill import FA3MLAPrefillBackend
 from .backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
@@ -47,6 +48,7 @@ from .backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
 from .backends.mla.triton_decode import TritonMLADecodeBackend
 from .backends.mla.triton_prefill import TritonMLAPrefillBackend
 from .backends.sparse_mla.nope import NopeSparseMLAAttConfig
+from .backends.sparse_mla.nope.nvfp4 import NVFP4NopeDecodeBackend, NVFP4NopePrefillBackend
 from .backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
 from .backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
 from .backends.sparse_mla.nope.flashmla_decode import NopeFP8SparseMLADecodeBackend
@@ -181,6 +183,12 @@ _REGISTRY: dict[type, Family] = {
         prefill_auto_priority=("fa3", "flashinfer", "triton"),
         decode_auto_priority=(),
     ),
+    NVFP4MLAAttConfig: Family(
+        "mla",
+        {"prefill": {"triton": (NVFP4MLAPrefillBackend,)}, "decode": {"triton": (NVFP4MLADecodeBackend,)}},
+        prefill_auto_priority=("triton",),
+        decode_auto_priority=("triton",),
+    ),
     MLADecodeAttConfig: Family(
         "mla",
         {
@@ -216,17 +224,21 @@ _REGISTRY: dict[type, Family] = {
         {
             "prefill": {
                 "flashmla": (NopeFlashMLASparsePrefillBackend,),
-                "fa3": (NopeFA3SparseMLAPrefillBackend,),
+                "fa3": (NopeFA3SparseMLAPrefillBackend, NVFP4NopePrefillBackend),
                 "flashmla_sparse": (NopeFlashMLASparsePrefillBackend, NopeFA3SparseMLAPrefillBackend),
             },
             "decode": {
                 "flashmla": (NopeFP8SparseMLADecodeBackend,),
-                "fa3": (NopeFA3SparseMLADecodeBackend,),
+                "fa3": (NopeFA3SparseMLADecodeBackend, NVFP4NopeDecodeBackend),
                 "flashmla_sparse": (NopeFA3SparseMLADecodeBackend, NopeFP8SparseMLADecodeBackend),
             },
         },
-        prefill_auto_priority=("flashmla_sparse", "flashmla", "fa3"),
-        decode_auto_priority=("flashmla_sparse", "fa3", "flashmla"),
+        prefill_auto_priority=lambda att_config: ("fa3",)
+        if att_config.kv_cache_format == "nvfp4_block16"
+        else ("flashmla_sparse", "flashmla", "fa3"),
+        decode_auto_priority=lambda att_config: ("fa3",)
+        if att_config.kv_cache_format == "nvfp4_block16"
+        else ("flashmla_sparse", "fa3", "flashmla"),
     ),
     # CxSWA：x 是 compress_ratio。命令行用 cx_swa.prefill / cx_swa.decode。
     CxSWAAttConfig: Family(

@@ -102,7 +102,9 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             kv_lora_rank=self.kv_lora_rank,
             softmax_scale=self.softmax_scale,
             dtype=model.data_type,
-            kv_cache_format="fp8_group64_e8m0" if model.args.llm_kv_type == "fp8kv_dsa" else "bf16",
+            kv_cache_format={"fp8kv_dsa": "fp8_group64_e8m0", "nvfp4kv": "nvfp4_block16"}.get(
+                model.args.llm_kv_type, "bf16"
+            ),
             topk=self.network_config_["index_topk"],
             kpool=self.network_config_["index_kpool"],
         )
@@ -346,6 +348,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             q_lora=infer_state.get_topk_indices_params["q_lora"],
             infer_state=infer_state,
             layer_weight=layer_weight,
+            return_logical=False,
         )
         del infer_state.get_topk_indices_params
         kv_state = infer_state.att_state_manager.get_state(

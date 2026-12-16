@@ -28,9 +28,9 @@ class NopeSparseMLAAttConfig:
         require_positive(self, "num_heads", "kv_lora_rank", "kpool")
         if self.topk is not None:
             require_positive(self, "topk")
-        if self.kv_cache_format not in ("bf16", "fp8_group64_e8m0"):
+        if self.kv_cache_format not in ("bf16", "fp8_group64_e8m0", "nvfp4_block16"):
             raise ValueError(
-                f"kv_cache_format must be one of ('bf16', 'fp8_group64_e8m0'), got {self.kv_cache_format!r}"
+                "kv_cache_format must be bf16, fp8_group64_e8m0, or nvfp4_block16, " f"got {self.kv_cache_format!r}"
             )
 
 

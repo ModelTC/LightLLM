@@ -25,3 +25,5 @@ FA3 prefill 暂时解码所需 KV，工作区超过 256 MiB 时使用 Triton 分
 当前支持 head_dim 为 16、32、64、128、256 的 Llama/Qwen GQA/MHA/MQA，
 以及 Qwen 混合模型的 full-attention 层。支持 CUDA Graph、前缀缓存、滑动窗口
 和 MTP block decode。此入口用于普通 GQA 层。
+
+普通 DeepSeek/GLM MLA 和 GLM-5.3 Flash 稀疏 MLA 也支持 NVFP4。详见 :doc:`fp8_kv_quantization`。
