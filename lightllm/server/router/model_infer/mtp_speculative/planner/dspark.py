@@ -37,12 +37,9 @@ class DSparkPlanner(BaseMtpPlanner):
         req_num = len(decode_reqs)
         full_batch_size = origin_batch_size
         dynamic_batch_size = full_batch_size
-        delayed_batch_size = self._pop_delayed_batch_size(
-            req_num=req_num,
-            max_batch_size=full_batch_size,
-        )
+        delayed_batch_size = self.consume_verify_history()
         if delayed_batch_size is not None:
-            dynamic_batch_size = delayed_batch_size
+            dynamic_batch_size = min(max(delayed_batch_size, req_num), full_batch_size)
 
         return SpecDecodePlan(
             origin_batch_size=origin_batch_size,
@@ -50,6 +47,17 @@ class DSparkPlanner(BaseMtpPlanner):
             draft_step=self.max_draft_step,
             pre_draft_step=self.max_draft_step,
         )
+
+    def plan_next_queued(self, req_num: int, *, current_has_proposal: bool) -> SpecDecodePlan:
+        # At submission the current round has not published its proposal yet.
+        # The newest published capacity is the two-round-delayed estimate for
+        # the successor. A veto leaves the normal planner's history untouched.
+        full_batch_size = req_num * (self.max_draft_step + 1)
+        pending = self._pending_verify_batch_sizes
+        size = full_batch_size
+        if current_has_proposal and pending:
+            size = min(max(pending[-1], req_num), full_batch_size)
+        return SpecDecodePlan(full_batch_size, size, self.max_draft_step, self.max_draft_step)
 
     def update_statics(
         self,
@@ -115,11 +123,11 @@ class DSparkPlanner(BaseMtpPlanner):
         )
         self._pending_verify_batch_sizes.append(dynamic_batch_size)
 
-    def _pop_delayed_batch_size(self, req_num: int, max_batch_size: int) -> Optional[int]:
+    def consume_verify_history(self) -> Optional[int]:
+        """Advance one round, including when an already-issued target has no live requests."""
         if len(self._pending_verify_batch_sizes) < 2:
             return None
-        predicted_batch_size = int(self._pending_verify_batch_sizes.popleft())
-        return min(max(predicted_batch_size, int(req_num)), int(max_batch_size))
+        return int(self._pending_verify_batch_sizes.popleft())
 
     def _select_dynamic_batch_size_from_survival_scores(
         self,

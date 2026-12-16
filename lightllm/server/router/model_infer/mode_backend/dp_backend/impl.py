@@ -19,8 +19,9 @@ from lightllm.server.router.model_infer.mode_backend.pre import (
 from lightllm.server.router.model_infer.mode_backend.overlap_events import OverlapEventPack
 from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
+from lightllm.server.router.model_infer.pin_mem_manager import AsyncPinnedCpuTensor, g_pin_mem_manager
 from lightllm.server.router.model_infer.mtp_speculative.engine import SpecEngine
+from lightllm.server.router.model_infer.mtp_speculative.planner.base import SpecDecodePlan
 from lightllm.server.router.model_infer.mtp_speculative.dp_overlap_engine import DPOverlapSpecEngine
 from lightllm.server.router.model_infer.mtp_speculative import utils as mtp_utils
 from .control_state import DPControlState
@@ -33,6 +34,14 @@ class QueuedDSparkTarget:
     model_output: ModelOutput
     timing_events: Optional[dict[str, torch.cuda.Event]]
     timing_start: Optional[float]
+    spec_plan: Optional[SpecDecodePlan] = None
+    selected_row_mask_cpu: Optional[AsyncPinnedCpuTensor] = None
+    run_reqs: Optional[List[InferReq]] = None
+
+    def is_live(self, req: InferReq) -> bool:
+        return not (
+            req.infer_aborted or req.finish_status.is_finished() or (self.spec_plan is not None and req.filter_mark)
+        )
 
 
 class DPChunkedPrefillBackend(ModeBackend):
@@ -72,6 +81,7 @@ class DPChunkedPrefillBackend(ModeBackend):
 
         self.classed_req_strict_prefill = False
         self.queue_dspark_target = False
+        self.queue_dynamic_dspark_target = False
         self.queued_dspark_target: Optional[QueuedDSparkTarget] = None
         return
 
@@ -100,26 +110,27 @@ class DPChunkedPrefillBackend(ModeBackend):
         self.decode_draft_engine = (
             self.dp_overlap_spec_engine if self.enable_decode_microbatch_overlap else self.spec_engine
         )
-        if (
-            self.run_mode == "decode"
-            and self.args.mtp_mode == "dspark"
-            and not self.args.mtp_dynamic_verify
-            and not self.enable_decode_microbatch_overlap
-            and os.getenv("LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET") == "1"
-        ):
-            self._enable_dspark_target_queue()
+        if self.run_mode == "decode" and self.args.mtp_mode == "dspark" and not self.enable_decode_microbatch_overlap:
+            queue_flag = (
+                "LIGHTLLM_DSPARK_QUEUE_NEXT_DYNAMIC_TARGET"
+                if self.args.mtp_dynamic_verify
+                else "LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET"
+            )
+            if os.getenv(queue_flag) == "1":
+                self._enable_dspark_target_queue(dynamic=self.args.mtp_dynamic_verify)
         return
 
-    def _enable_dspark_target_queue(self):
+    def _enable_dspark_target_queue(self, *, dynamic: bool = False):
         from lightllm.models.deepseek_v41.model import DeepseekV41TpPartModel
 
-        if self.args.mtp_mode != "dspark" or self.args.mtp_dynamic_verify:
-            raise ValueError("Early target submission requires fixed DSpark verify")
+        if self.args.mtp_mode != "dspark" or bool(self.args.mtp_dynamic_verify) != dynamic:
+            raise ValueError("Early target submission requires the matching DSpark verify mode")
         if not isinstance(self.model, DeepseekV41TpPartModel) or self.model.graph is None:
             raise ValueError("Early target submission requires DeepSeek-V4.1 CUDA graphs")
         if self.args.enable_prefill_eplb or self.args.enable_prefill_decode_mixed:
             raise ValueError("Early target submission requires separate prefill and fixed expert placement")
         self.queue_dspark_target = True
+        self.queue_dynamic_dspark_target = dynamic
         self.dspark_eos_ids = torch.tensor(self.eos_id, dtype=torch.int64, device="cuda")
 
     def _init_reqs(self, reqs: List[Tuple]):
@@ -223,9 +234,21 @@ class DPChunkedPrefillBackend(ModeBackend):
                     leased_req_indices=leased_req_indices,
                 )
 
-                reservations, local_queue_veto = (
-                    self._plan_next_dspark_kv(decode_reqs) if self.queue_dspark_target else (None, None)
-                )
+                next_spec_plan = None
+                if self.queue_dynamic_dspark_target:
+                    current_has_proposal = (
+                        bool(decode_reqs)
+                        if queued_target is None
+                        else any(queued_target.is_live(req) for req in queued_target.requests)
+                    )
+                    next_spec_plan = self.spec_engine.planner.plan_next_queued(
+                        len(decode_reqs), current_has_proposal=current_has_proposal
+                    )
+                    reservations, local_queue_veto = self._plan_next_dspark_kv(decode_reqs, next_spec_plan)
+                else:
+                    reservations, local_queue_veto = (
+                        self._plan_next_dspark_kv(decode_reqs) if self.queue_dspark_target else (None, None)
+                    )
                 has_prefill, has_decode, allow_early_target = self._dp_all_reduce_req_presence(
                     prefill_reqs=prefill_reqs, decode_reqs=decode_reqs, allow_early_target=reservations is not None
                 )
@@ -247,6 +270,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                     for req, tokens in zip(decode_reqs, reservations):
                         if tokens:
                             self._alloc_req_kv_mem(req, tokens, no_blcoking_copy=True)
+                next_plan_kwargs = {"next_spec_plan": next_spec_plan} if queue_next and next_spec_plan else {}
                 if queued_target is not None:
                     # Consume the same pending graph on every rank. A prefill
                     # decision or shutdown prevents issuing its successor.
@@ -254,7 +278,9 @@ class DPChunkedPrefillBackend(ModeBackend):
                     next_reqs = decode_reqs if queue_next else None
                     g_infer_context.get_overlap_stream().wait_stream(torch.cuda.current_stream())
                     pending_reqs = self._compact_queued_dspark_target(queued_target)
-                    self.decode_mtp(event_pack, pending_reqs, queued_target=queued_target, next_reqs=next_reqs)
+                    self.decode_mtp(
+                        event_pack, pending_reqs, queued_target=queued_target, next_reqs=next_reqs, **next_plan_kwargs
+                    )
                     continue
 
                 if stop:
@@ -286,7 +312,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                     # 防止后续的推理流程读取到显存中可能存在错误的数据。
                     g_infer_context.get_overlap_stream().wait_stream(torch.cuda.current_stream())
                     if queue_next:
-                        self.decode_mtp(event_pack, decode_reqs, next_reqs=decode_reqs)
+                        self.decode_mtp(event_pack, decode_reqs, next_reqs=decode_reqs, **next_plan_kwargs)
                     else:
                         self.decode(event_pack=event_pack, decode_reqs=decode_reqs)
                     continue
@@ -606,12 +632,21 @@ class DPChunkedPrefillBackend(ModeBackend):
             event_pack.notify_pre_post_handle()
         return
 
-    def _plan_next_dspark_kv(self, decode_reqs: List[InferReq]) -> tuple[Optional[List[int]], Optional[str]]:
+    def _plan_next_dspark_kv(
+        self, decode_reqs: List[InferReq], next_spec_plan: Optional[SpecDecodePlan] = None
+    ) -> tuple[Optional[List[int]], Optional[str]]:
         """Return the extra KV reservation for two rounds or the reason this rank vetoed it."""
         width = self.args.mtp_step + 1
         graph = self.model.graph
-        rows = self.model._align_decode_batch_size(max(1, len(decode_reqs) * width))
+        target_rows = len(decode_reqs) * width if next_spec_plan is None else next_spec_plan.dynamic_batch_size
+        rows = self.model._align_decode_batch_size(max(1, target_rows))
+        # Reserve by request, before the GPU has selected rows. The width
+        # bound covers the prior accept, next target, and next draft block.
         reserve = 2 * width + self.draft_models[0].block_size
+        if next_spec_plan is not None:
+            # The next control pass still budgets a full two-width decode
+            # window at the advanced KV position while this request is leased.
+            reserve = max(reserve, 3 * width)
         max_kv_len = 2
         allocations = []
         if self.extra_post_req_handle_func is not None:
@@ -621,6 +656,20 @@ class DPChunkedPrefillBackend(ModeBackend):
                 return None, "verify_width"
             if req.stop_sequences:
                 return None, "stop_sequences"
+            # A queued target runs before grammar publication, but sampling
+            # waits for the commit and removes finished rows. V4 PD decode
+            # publishes at most the separate prompt checkpoint on release.
+            if (
+                next_spec_plan is not None
+                and req.output_constraint is not None
+                and not (
+                    self.run_mode == "decode"
+                    and self.is_deepseek_v4
+                    and g_infer_context.is_hybrid_att_model
+                    and req.hybrid_cache_len <= req.cur_kv_len
+                )
+            ):
+                return None, "output_constraint"
             # Two accepts, then every row in the second DSpark proposal. The
             # scheduled round already reserved two target widths.
             kv_end = req.cur_kv_len + reserve
@@ -643,6 +692,8 @@ class DPChunkedPrefillBackend(ModeBackend):
         source_groups: List[int],
         accept_len: torch.Tensor,
         sampled: torch.Tensor,
+        source_start_loc: Optional[torch.Tensor] = None,
+        next_spec_plan: Optional[SpecDecodePlan] = None,
     ) -> QueuedDSparkTarget:
         width = self.args.mtp_step + 1
         # Transfer all per-request staging metadata with one asynchronous copy.
@@ -681,12 +732,20 @@ class DPChunkedPrefillBackend(ModeBackend):
             width,
             self.model.req_manager.HOLD_REQUEST_ID,
             source_groups=sources,
+            source_start_loc=source_start_loc,
         )
         # Only a captured graph uses these host-side bounds. Attention and KV
         # writes in the graph use the exact device sequence lengths.
         if next_input.batch_size:
             next_input.max_kv_seq_len += width
         next_input.total_token_num += width * next_input.batch_size
+        selected_row_mask_cpu = None
+        if next_spec_plan is not None:
+            # Read the actual proposal scores after scatter, then keep the
+            # exact mask consumed by graph compaction for the next sampler.
+            next_input, selected_row_mask_cpu = self.spec_engine.prepare_decode_model_input(
+                next_input, len(next_reqs), next_spec_plan, hold_req_id=self.model.req_manager.HOLD_REQUEST_ID
+            )
         timing_events = None
         timing_start = None
         timelog = self.decode_timelog
@@ -701,19 +760,34 @@ class DPChunkedPrefillBackend(ModeBackend):
             output = self.model.forward(next_input)
         if timing_events is not None:
             timing_events["target_end"].record()
-        return QueuedDSparkTarget(next_reqs, next_input, output, timing_events, timing_start)
+        return QueuedDSparkTarget(
+            next_reqs, next_input, output, timing_events, timing_start, next_spec_plan, selected_row_mask_cpu
+        )
 
     def _compact_queued_dspark_target(self, queued: QueuedDSparkTarget) -> List[InferReq]:
         """Discard parked or aborted requests before sampling the queued output."""
         width = self.args.mtp_step + 1
-        live_requests = [
-            (i, req)
-            for i, req in enumerate(queued.requests)
-            if not (req.infer_aborted or req.finish_status.is_finished())
-        ]
+        live_requests = [(i, req) for i, req in enumerate(queued.requests) if queued.is_live(req)]
+        if queued.spec_plan is not None:
+            if queued.selected_row_mask_cpu is None:
+                counts = [width] * len(queued.requests)
+            else:
+                queued.selected_row_mask_cpu.wait()
+                mask = queued.selected_row_mask_cpu.tensor.tolist()
+                assert len(mask) == len(queued.requests) * width
+                counts = [sum(mask[i : i + width]) for i in range(0, len(mask), width)]
+            queued.run_reqs = [req for i, req in live_requests for _ in range(counts[i])]
+            offsets = []
+            start = 0
+            for count in counts:
+                offsets.append(start)
+                start += count
+            assert start == queued.model_input.batch_size
+            rows = [offsets[i] + pos for i, _ in live_requests for pos in range(counts[i])]
+        else:
+            rows = [i * width + pos for i, _ in live_requests for pos in range(width)]
         if len(live_requests) == len(queued.requests):
             return queued.requests
-        rows = [i * width + pos for i, _ in live_requests for pos in range(width)]
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
             selected = g_pin_mem_manager.gen_from_list(
                 key="dspark_next_target_live_rows", data=rows, dtype=torch.int64
@@ -735,6 +809,8 @@ class DPChunkedPrefillBackend(ModeBackend):
             # output or collector when compacting the queued view.
             output = copy.copy(queued.model_output)
             output.logits = output.logits.index_select(0, selected)
+            if queued.spec_plan is not None and output.logits_token_ids is not None:
+                output.logits_token_ids = output.logits_token_ids.index_select(0, selected)
             output.mtp_collector = copy.copy(output.mtp_collector)
             output.mtp_collector.spec_hidden = output.mtp_collector.spec_hidden.index_select(0, selected)
             queued.model_output = output
@@ -746,6 +822,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         decode_reqs: List[InferReq],
         queued_target: Optional[QueuedDSparkTarget] = None,
         next_reqs: Optional[List[InferReq]] = None,
+        next_spec_plan: Optional[SpecDecodePlan] = None,
     ):
         """复用普通 SpecEngine 执行 DP speculative draft-and-verify。"""
 
@@ -759,7 +836,9 @@ class DPChunkedPrefillBackend(ModeBackend):
             model_input, run_reqs = prepare_decode_inputs(req_objs=decode_reqs)
         else:
             model_input = queued_target.model_input
-            run_reqs = [req for req in decode_reqs for _ in range(1 + req.mtp_step)]
+            run_reqs = queued_target.run_reqs
+            if run_reqs is None:
+                run_reqs = [req for req in decode_reqs for _ in range(1 + req.mtp_step)]
         spec_engine = self.spec_engine
         req_num = len(decode_reqs)
         if next_reqs is not None:
@@ -771,15 +850,21 @@ class DPChunkedPrefillBackend(ModeBackend):
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
             if queued_target is None and timelog is not None:
                 timelog.mark("round_start")
-            spec_plan = spec_engine.plan_decode(
-                model_input=model_input,
-                decode_reqs=decode_reqs,
-            )
-            model_input, async_selected_row_mask_cpu = spec_engine.prepare_decode_model_input(
-                model_input=model_input,
-                req_num=req_num,
-                plan=spec_plan,
-            )
+            if queued_target is not None and queued_target.spec_plan is not None:
+                # Never replan a forward already dispatched with the stored mask.
+                spec_engine.planner.consume_verify_history()
+                spec_plan = queued_target.spec_plan
+                async_selected_row_mask_cpu = None
+            else:
+                spec_plan = spec_engine.plan_decode(
+                    model_input=model_input,
+                    decode_reqs=decode_reqs,
+                )
+                model_input, async_selected_row_mask_cpu = spec_engine.prepare_decode_model_input(
+                    model_input=model_input,
+                    req_num=req_num,
+                    plan=spec_plan,
+                )
             if queued_target is None:
                 if timelog is not None:
                     timelog.mark("target_start")
@@ -887,7 +972,13 @@ class DPChunkedPrefillBackend(ModeBackend):
             sync_event.record()
             if next_reqs is not None:
                 self.queued_dspark_target = self._queue_next_dspark_target(
-                    next_input, next_reqs, source_groups, mtp_accept_len, next_token_ids
+                    next_input,
+                    next_reqs,
+                    source_groups,
+                    mtp_accept_len,
+                    next_token_ids,
+                    source_start_loc=b_req_mtp_start_loc if next_spec_plan is not None else None,
+                    next_spec_plan=next_spec_plan,
                 )
 
         if req_num > 0:

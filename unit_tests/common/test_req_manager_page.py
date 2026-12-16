@@ -802,3 +802,34 @@ def test_cache_srpt_packs_only_safe_continuations(monkeypatch, short_len, length
     backend._pre_post_handle(running, is_chuncked_mode=True)
     assert resumed.cur_kv_len == 8192 + fitted and resumed.prefill_chunk_end is None
     assert resumed.get_chuncked_input_token_len() == 16384
+
+
+@pytest.mark.parametrize("length", [4, 8])
+def test_linear_attention_frees_queued_lookahead_after_prompt_checkpoint(monkeypatch, length):
+    context = InferenceContext.__new__(InferenceContext)
+    args = SimpleNamespace(linear_att_hash_page_size=4, linear_att_page_block_num=2)
+    monkeypatch.setattr(infer_batch, "get_env_start_args", lambda: args)
+    monkeypatch.setattr(infer_batch.g_infer_context, "is_hybrid_att_model", True)
+    context.req_manager = SimpleNamespace(req_to_token_indexs=torch.arange(24, dtype=torch.int32)[None, :])
+
+    def insert(key, value, **kwargs):
+        assert key.tolist() == value.tolist() == list(range(length))
+        assert kwargs["block_state_idxs"] == ([11] if length == 4 else [None, None])
+        assert kwargs["len_to_big_page_id"] == ({} if length == 4 else {8: 12})
+        return 0, None
+
+    context.radix_cache = SimpleNamespace(insert=insert)
+    req = SimpleNamespace(
+        req_idx=0,
+        cur_kv_len=10,
+        hold_kv_len=24,
+        hybrid_cache_len=length,
+        tail_small_page_buffer_id=11 if length == 4 else None,
+        hybrid_len_to_big_page_id={} if length == 4 else {8: 12},
+        shared_kv_node=None,
+        get_input_token_ids=lambda: list(range(10)),
+        shm_req=SimpleNamespace(hybrid_token_hash_list=SimpleNamespace(get_all=lambda: [1, 2])),
+    )
+    released = []
+    context._hybrid_att_free_req(released, req)
+    assert torch.cat(released).tolist() == list(range(length, 24))

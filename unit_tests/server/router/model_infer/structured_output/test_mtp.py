@@ -286,15 +286,23 @@ def test_speculative_mask_failure_isolated_and_draft_tokens_rolled_back(compiler
         assert bad_matcher.accept_token(ord("a"))
 
 
-@pytest.mark.parametrize("dp,microbatch_side", [(False, None), (True, None), (True, 0), (True, 1)])
+@pytest.mark.parametrize(
+    "dp,microbatch_side,queued",
+    [(False, None, False), (True, None, False), (True, 0, False), (True, 1, False), (True, None, True)],
+)
 @pytest.mark.parametrize("dynamic", [False, True])
-def test_mtp_decode_handoff_compaction_and_accepted_commits(compiler, monkeypatch, dp, microbatch_side, dynamic):
+def test_mtp_decode_handoff_compaction_and_accepted_commits(
+    compiler, monkeypatch, dp, microbatch_side, dynamic, queued
+):
     from lightllm.server.router.model_infer.mode_backend.chunked_prefill import impl as chunked_impl
     from lightllm.server.router.model_infer.mode_backend.dp_backend import impl as dp_impl
 
     impl = dp_impl if dp else chunked_impl
     backend_class = dp_impl.DPChunkedPrefillBackend if dp else chunked_impl.ChunkedPrefillBackend
     backend = backend_class.__new__(backend_class)
+    backend.decode_timelog = None
+    backend.profiler = None
+    backend.queue_dspark_target = False
     backend.eos_id = [256]
     backend.is_master_in_dp = False
     backend.extra_post_req_handle_func = None
@@ -439,6 +447,43 @@ def test_mtp_decode_handoff_compaction_and_accepted_commits(compiler, monkeypatc
         notify_pre_post_handle=lambda: None,
     )
     method = backend.decode_overlap_mtp if microbatch_side is not None else backend.decode_mtp
-    method(events, [req])
+    if queued:
+        backend.queue_dspark_target = True
+        engine.planner = SimpleNamespace(consume_verify_history=lambda: None)
+        model_input, _ = compact(model_input=model_input)
+        target = dp_impl.QueuedDSparkTarget(
+            [req], model_input, forward(model_input), None, None, engine.plan_decode(), run_reqs=[req] * 3
+        )
+        handoff()
+        method(events, [req], queued_target=target)
+    else:
+        method(events, [req])
     assert order == ["forward", "handoff", "sample", "verify", "propose", "commit"]
     assert allowed([req])[0, 256]
+
+
+def test_queued_verify_uses_committed_prefix_and_live_draft_widths(compiler):
+    first, done, last = [make_req(regular_constraint=text) for text in ("abcd", "x", "yz")]
+    for req in (first, done, last):
+        init_request(compiler, req)
+    manager = make_mask_buffers([first, done, last], verify_width=6)
+    # Stage the proposal before the preceding CPU commit.
+    manager.req_to_next_token_ids_cpu[first.req_idx] = torch.tensor(list(b"bc!daa"))
+    manager.req_to_next_token_ids_cpu[last.req_idx] = torch.tensor(list(b"yz!!!!"))
+    for token in b"ab":
+        commit_token(first, token)
+    commit_token(done, ord("x"))
+    assert commit_token(done, 256)
+    commit_token(last, ord("y"))
+
+    # Compact out the middle request and ignore the unselected draft suffix.
+    live = [first] * 4 + [last] * 2
+    assert prepare_sampling_tensors(live, manager)[-1]
+    logits = torch.zeros(len(live), compiler.vocab_size)
+    apply_masks(live, logits, manager)
+    mask = torch.isfinite(logits)
+    assert [row.nonzero().flatten().tolist() for row in mask[:2]] == [[ord("c")], [ord("d")]]
+    assert mask[2:4].all()
+    assert [row.nonzero().flatten().tolist() for row in mask[4:]] == [[ord("z")], [256]]
+    assert allowed([first])[0, ord("c")] and allowed([last])[0, ord("z")]
+    assert done.output_constraint.is_terminated()

@@ -20,26 +20,31 @@ def _fwd_kernel_cumprod_scores(
     BLOCK_SIZE: tl.constexpr,
     packed_scores=None,
     PACKED_WIDTH: tl.constexpr = 0,
+    HOLD_REQ_ID: tl.constexpr = -1,
 ):
     cur_index = tl.program_id(0)
     cur_req_idx = tl.load(b_req_idx + cur_index * (max_draft_step + 1))
-    base_ptr = req_to_next_token_scores + cur_req_idx * req_to_next_token_scores_stride
-
     offset = tl.arange(0, BLOCK_SIZE)
     store_mask = offset < (max_draft_step + 1)
+    if (HOLD_REQ_ID >= 0) & (cur_req_idx == HOLD_REQ_ID):
+        # Each parked group keeps an anchor. Placeholder drafts only fill
+        # capacity after all real drafts have been selected.
+        cumulative_scores = tl.where(offset == 0, 1.0, -offset.to(tl.float32))
+    else:
+        base_ptr = req_to_next_token_scores + cur_req_idx * req_to_next_token_scores_stride
 
-    scores = tl.load(base_ptr + offset, mask=store_mask, other=0.0)
-    # offset 0 是 target sample，本轮恒接受；只有 draft 条件接受概率需要 clamp。
-    scores = tl.where(offset == 0, 1.0, scores)
-    # Clamp draft scheduling scores before converting them to prefix-survival scores.
-    # This makes each request's cumulative acceptance probabilities monotonic,
-    # so global top-k selection cannot pick a later draft row without its prefix.
-    scores = tl.where((offset != 0) & (scores >= 0.99), 0.99, scores)
-    scores = tl.where((offset != 0) & (scores <= 0.01), 0.01, scores)
+        scores = tl.load(base_ptr + offset, mask=store_mask, other=0.0)
+        # offset 0 是 target sample，本轮恒接受；只有 draft 条件接受概率需要 clamp。
+        scores = tl.where(offset == 0, 1.0, scores)
+        # Clamp draft scheduling scores before converting them to prefix-survival scores.
+        # This makes each request's cumulative acceptance probabilities monotonic,
+        # so global top-k selection cannot pick a later draft row without its prefix.
+        scores = tl.where((offset != 0) & (scores >= 0.99), 0.99, scores)
+        scores = tl.where((offset != 0) & (scores <= 0.01), 0.01, scores)
 
-    cumulative_scores = tl.cumprod(scores, axis=0)
+        cumulative_scores = tl.cumprod(scores, axis=0)
 
-    tl.store(base_ptr + offset, cumulative_scores, mask=store_mask)
+        tl.store(base_ptr + offset, cumulative_scores, mask=store_mask)
     if packed_scores is not None:
         tl.store(packed_scores + cur_index * PACKED_WIDTH + offset, cumulative_scores, offset < PACKED_WIDTH)
     return
@@ -62,6 +67,7 @@ def sample_dynamic_mtp_row_mask(
     req_to_next_token_scores: torch.Tensor,
     max_draft_step: int,
     pre_draft_step: int = None,
+    hold_req_id: int = -1,
 ) -> torch.Tensor:
     dynamic_batch_size = int(dynamic_batch_size)
     max_draft_step = int(max_draft_step)
@@ -84,6 +90,7 @@ def sample_dynamic_mtp_row_mask(
         BLOCK_SIZE=triton.next_power_of_2(max_draft_step + 1),
         packed_scores=scores,
         PACKED_WIDTH=pre_draft_step + 1,
+        HOLD_REQ_ID=hold_req_id,
         num_warps=1,
         num_stages=1,
     )
@@ -326,6 +333,7 @@ def prepare_dynamic_mtp_model_input(
     dynamic_batch_size: int,
     req_to_next_token_scores: torch.Tensor,
     pre_draft_step: Optional[int] = None,
+    hold_req_id: int = -1,
 ):
     req_num = int(req_num)
     dynamic_batch_size = int(dynamic_batch_size)
@@ -348,6 +356,7 @@ def prepare_dynamic_mtp_model_input(
         req_to_next_token_scores=req_to_next_token_scores,
         max_draft_step=max_draft_step,
         pre_draft_step=pre_draft_step,
+        hold_req_id=hold_req_id,
     )
 
     model_input = _compact_decode_model_input(

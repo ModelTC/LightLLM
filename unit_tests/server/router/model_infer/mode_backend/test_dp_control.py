@@ -189,6 +189,7 @@ def test_continuous_decode_handoff_admits_and_drains(monkeypatch):
     backend.inference_stopped = threading.Event()
     backend.classed_req_no_decode = backend.classed_req_strict_prefill = False
     backend.queue_dspark_target = backend.support_overlap = True
+    backend.queue_dynamic_dspark_target = False
     backend.queued_dspark_target = None
     backend.decode_timelog = SimpleNamespace(
         start_control=lambda: None, mark_control=lambda: None, dspark_queue_decisions={}

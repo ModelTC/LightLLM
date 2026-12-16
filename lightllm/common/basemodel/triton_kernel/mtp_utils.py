@@ -252,6 +252,7 @@ def _stage_next_dspark_target_rows(
     shared,
     radix,
     source_groups,
+    source_start_loc,
     accepted,
     sampled,
     remaining,
@@ -271,6 +272,7 @@ def _stage_next_dspark_target_rows(
     EOS_COUNT: tl.constexpr,
     BLOCK: tl.constexpr,
     REMAP: tl.constexpr,
+    COMPACT_SOURCE: tl.constexpr,
 ):
     group = tl.program_id(0)
     pos = tl.arange(0, BLOCK)
@@ -279,7 +281,11 @@ def _stage_next_dspark_target_rows(
     source = tl.load(source_groups + group) if REMAP else group
     continuing = source >= 0
     accepted_count = tl.load(accepted + source, continuing, 0)
-    tokens = tl.load(sampled + source * WIDTH + pos, in_group & continuing, -1)
+    if COMPACT_SOURCE:
+        start = tl.load(source_start_loc + source, continuing, 0)
+        tokens = tl.load(sampled + start + pos, continuing & (pos < accepted_count), -1)
+    else:
+        tokens = tl.load(sampled + source * WIDTH + pos, in_group & continuing, -1)
     is_eos = tl.full((BLOCK,), False, tl.int1)
     for i in tl.static_range(EOS_COUNT):
         is_eos |= tokens == tl.load(eos_ids + i)
@@ -308,12 +314,15 @@ def stage_next_dspark_target_rows(
     width: int,
     hold_req_id: int,
     source_groups: Optional[torch.Tensor] = None,
+    source_start_loc: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, ...]:
     """Advance continuing requests and keep the existing positions of new admissions.
 
     The first five row tensors are int32, and radix IDs and token IDs are int64.
     A source group of -1 means the request has no verification result in the
     current batch. With no mapping the two request lists are identical.
+    When the source verify was compacted, source_start_loc gives the exact
+    beginning of each source request in sampled.
     """
     rows = row_metadata[0].numel()
     if not rows:
@@ -324,6 +333,7 @@ def stage_next_dspark_target_rows(
     _stage_next_dspark_target_rows[(rows // width,)](
         *row_metadata,
         source_groups,
+        source_start_loc,
         accepted,
         sampled,
         remaining,
@@ -337,6 +347,7 @@ def stage_next_dspark_target_rows(
         eos_ids.numel(),
         triton.next_power_of_2(width),
         source_groups is not None,
+        source_start_loc is not None,
         num_warps=1,
     )
     return outputs

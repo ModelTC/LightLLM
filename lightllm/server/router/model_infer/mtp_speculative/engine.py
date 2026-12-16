@@ -73,6 +73,8 @@ class SpecEngine:
         model_input: ModelInput,
         req_num: int,
         plan: SpecDecodePlan,
+        *,
+        hold_req_id: int = -1,
     ) -> Tuple[ModelInput, Optional[AsyncPinnedCpuTensor]]:
         """Apply target verify-row compaction when the planned batch is smaller."""
 
@@ -90,6 +92,7 @@ class SpecEngine:
                 self.backend.model.req_manager.req_sampling_params_manager.req_to_next_token_scores
             ),
             pre_draft_step=plan.pre_draft_step,
+            hold_req_id=hold_req_id,
         )
         selected_row_mask_cpu = g_pin_mem_manager.async_copy_from_gpu_tensor_with_event(
             key="selected_row_mask",

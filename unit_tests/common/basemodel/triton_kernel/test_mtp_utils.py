@@ -210,3 +210,53 @@ def test_stage_next_dspark_target_remaps_current_verification(empty_current):
         (next_tokens, torch.where(live, token_table[reqs, step], 1)),
     ):
         torch.testing.assert_close(got, expected, atol=0, rtol=0)
+
+
+def test_stage_next_dspark_target_compacted_accepts_and_exits():
+    def gpu(values, dtype=torch.int32):
+        return torch.tensor(values, dtype=dtype, device="cuda")
+
+    width, hold = 4, 8
+    reqs = gpu([7, 4, 1, 3, 5]).repeat_interleave(width)
+    positions = torch.arange(width, device="cuda", dtype=torch.int32).repeat(5)
+    seq = gpu([101, 2048, 65536, 7000, 12000]).repeat_interleave(width) + positions
+    table = torch.arange(32, device="cuda", dtype=torch.int64).view(8, width) + 10
+    # Packed source widths are 2, 1, 3 and 1. EOS outside the accepted prefix,
+    # actual EOS, max-token exit, new admission and ignore-EOS are distinct.
+    inputs = (reqs, seq, positions, positions - 2, positions + 7, reqs.long())
+    outputs = mtp_utils.stage_next_dspark_target_rows(
+        inputs, gpu([1, 1, 2, 1]), gpu([7, 2, 2, 11, 12, 2, 2], torch.int64),
+        gpu([8, 8, 2, 8, 8]), gpu([True, True, True, True, False]), gpu([2], torch.int64),
+        table, width, hold,
+        source_groups=gpu([0, 1, 2, -1, 3]), source_start_loc=gpu([0, 2, 3, 6]),
+    )
+    live = gpu([True, False, False, True, True], torch.bool).repeat_interleave(width)
+    expected = (
+        torch.where(live, reqs, hold),
+        torch.where(live, seq + gpu([1, 0, 0, 0, 1]).repeat_interleave(width), 2),
+        torch.where(live, positions, 0),
+        torch.where(live, positions - 2, 0),
+        torch.where(live, positions + 7, 0),
+        torch.where(live, reqs.long(), -1),
+        torch.where(live, table[reqs, positions], 1),
+    )
+    for got, wanted in zip(outputs, expected):
+        torch.testing.assert_close(got, wanted, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("capacity", [6, 10])
+def test_dspark_dynamic_selection_keeps_hold_out_of_real_scores(capacity):
+    from lightllm.common.basemodel.triton_kernel.dynamic_mtp_utils import sample_dynamic_mtp_row_mask
+
+    reqs = torch.tensor([4, 0, 4], device="cuda", dtype=torch.int32).repeat_interleave(4)
+    scores = torch.full((5, 4), 0.75, device="cuda")
+    scores[4] = -99
+    mask = sample_dynamic_mtp_row_mask(capacity, reqs, scores, 3, hold_req_id=4).view(3, 4)
+    assert mask[:, 0].cpu().tolist() == [1, 1, 1]
+    assert mask[1].cpu().tolist() == [1, 1, 1, 1]
+    assert mask.sum().item() == capacity
+    assert (mask[:, 1:] <= mask[:, :-1]).all().item()
+    if capacity == 6:
+        assert mask.sum(dim=1).cpu().tolist() == [1, 4, 1]
+    assert scores[4].cpu().tolist() == [-99] * 4
+    assert scores[0].cpu().tolist() == [1, 0.75, 0.5625, 0.421875]
