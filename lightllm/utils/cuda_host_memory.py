@@ -27,6 +27,33 @@ def unregister_host_memory(address: int) -> None:
     torch.cuda.check_error(torch.cuda.cudart().cudaHostUnregister(address))
 
 
+# TODO(cudaHostRegister-fragmentation): 当前调用方（engram/storage.py、bounded_att/utils.py）
+# 显式传入 chunked=True 作为规避手段；后续应在解决权重加载造成的宿主机内存碎片问题后，
+# 恢复为大块整段（chunked=False）注册。
+#
+# 问题现象与根因细节：
+# 1. 现象：在 DeepSeek-V4.1（EngramHostStorage ~12.67 GB/rank、WindowPagesPool ~205 MiB/rank）
+#    或 Qwen4 MoE 启动时，整块调用 cudaHostRegister 会间歇性触发驱动状态 0x1e
+#    (NV_ERR_INVALID_ADDRESS) -> torch.cuda.CudaError: invalid argument。实测即便先在权重加载前
+#    注册 Engram 成功，权重加载完成后注册 WindowPagesPool 仍可能失败。
+# 2. 根因：hf_load_utils.load_hf_weights 通过 safetensors safe_open(mmap) 并发读取数百 GB 权重，
+#    向 Linux page cache 灌入大量 4 KiB 文件页并引发内存回收与 buddy allocator 碎片化。
+#    在 Linux 5.4（mm/gup.c get_user_pages_longterm）+ NVIDIA 580 驱动（os-mlock.c）下，
+#    单次锁页最多按 2 GiB（524,288 页）通过 kcalloc 分配物理连续的临时 VMA 指针数组
+#    （2 GiB 需 4 MiB / order-10；205 MiB 亦需 ~410 KiB / order-7）。碎片化导致内核无法满足
+#    该连续分配时，部分锁页失败被驱动映射为 invalid argument。
+# 3. 当前安全边界：目前启用 chunked=True 的两处调用均只由 Triton UVA 内核（Engram lookup 与
+#    copy_bounded_att_tensors / copy_swa_window）直接按指针读写，不走跨段 cudaMemcpy / copy_()。
+#    但分段注册存在两项维护约束：新接入方若使用 PyTorch copy_()/.to("cuda") 或 cudaMemcpy
+#    跨分段边界会报 cudaErrorInvalidValue；且多段注册在部分场景也可能增加驱动管理开销。
+# 4. 后续恢复整块注册（chunked=False）的排查方向：
+#    - 权重加载侧（lightllm/common/basemodel/layer_weights/hf_load_utils.py）：在权重读取完成后
+#      （多 rank 同步后）对权重文件调用 os.posix_fadvise(..., POSIX_FADV_DONTNEED) 释放 page cache，
+#      或探索 O_DIRECT / 顺序预读与限流加载，减少大页与高阶空闲块碎片化；
+#    - 分配时机与大页：评估在权重加载前预分配并注册不依赖显存 profiling 的固定大小 CPU 缓冲，
+#      以及评估 EngramHostStorage 中 MADV_HUGEPAGE 在碎片场景下的副作用；
+#    - 宿主机/内核侧：在 Linux 5.10+ 内核或主动 compact_memory 环境下验证整块注册稳定性后，
+#      移除调用方的 chunked=True 并保留本函数对失败日志的提示。
 def register_cpu_tensor_storage(tensor: torch.Tensor, *, chunked: bool = False) -> None:
     """锁定张量的底层存储，直到共享该存储的最后一个张量视图被释放。
 
