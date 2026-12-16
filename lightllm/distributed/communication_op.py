@@ -173,6 +173,7 @@ class DistributeGroupManager:
         self.ep_mega_moe_buffer = None
         self.ep_mega_moe_draft_buffer = None
         self.fi_gin = None
+        self.fi_gin_draft = None
         self.ep_mega_moe_mma_type = None
         self.ep_mega_moe_quant_method = None
         self.ep_triton_moe_buffer = None
@@ -249,6 +250,7 @@ class DistributeGroupManager:
         args = get_env_start_args()
         self.ep_mega_moe_draft_buffer = None
         self.fi_gin = None
+        self.fi_gin_draft = None
         enable_ep_moe = args.enable_ep_moe
         use_humming = args.ep_moe_backend == "deepep_v2_humming"
         self.ep_decode_use_v2 = args.ep_moe_backend == "deepep_v2" or use_humming
@@ -281,14 +283,6 @@ class DistributeGroupManager:
             raise ValueError(f"--ep_moe_backend {args.ep_moe_backend} requires one of {sorted(v2_methods)}")
 
         global_world_size = get_global_world_size()
-        deepep_group = dist.new_group(list(range(global_world_size)))
-        # DeepEP reuses this group's NCCL communicator via _comm_ptr(). Because the
-        # group is created without device_id, warm it up first to avoid reading a null
-        # communicator. The default process group's warmup does not cover this group.
-        dist.barrier(
-            group=deepep_group,
-            device_ids=[torch.cuda.current_device()],
-        )
         self.ll_num_tokens = prefill_num_max_dispatch_tokens_per_rank
         self.ll_decode_num_tokens = decode_num_max_dispatch_tokens_per_rank
         self.ll_hidden = hidden_size
@@ -301,6 +295,39 @@ class DistributeGroupManager:
         # EPLB's redundant rows are a prefill-only physical layout; decode
         # always routes the logical expert space.
         self.ll_decode_num_experts = n_routed_experts
+        if enable_env_vars("LIGHTLLM_FLASHINFER_GIN"):
+            if not (
+                is_sm90_gpu() and args.nnodes == 2 and global_world_size == 16 and args.tp == args.dp == 16
+                and args.run_mode in ("prefill", "decode") and args.ep_moe_backend == "deepep_v2"
+                and not args.enable_prefill_eplb and not args.enable_rl
+                and expert_quant_method_names == {FP8_MOE_QUANT_METHOD}
+                and (n_routed_experts, num_experts_per_tok, hidden_size, moe_intermediate_size) == (384, 6, 5120, 2304)
+            ):
+                raise RuntimeError(f"FI_GIN requires H100 2x8 EP16 FP8 B128 DSV41, got {expert_quant_method_names}")
+            from lightllm.common.basemodel.triton_kernel.fused_moe.flashinfer_gin import FlashInferGin
+
+            capacity = self.ll_decode_num_tokens if args.run_mode == "decode" else self.ll_num_tokens
+            if args.mtp_mode == "dspark":
+                # All executed experts now use GIN. Prefill commits draft KV only.
+                self.ep_buffer = self.ep_low_latency_buffer = self.ep_prefill_moe_workspace = None
+                self.ep_mega_moe_buffer = self.ep_mega_moe_mma_type = self.ep_mega_moe_quant_method = None
+                self.ep_triton_moe_buffer = self.ep_triton_moe_quant_method = None
+                self._set_num_sms_for_deep_gemm(0, 0)
+                self.fi_gin = FlashInferGin(capacity, args.run_mode)
+                if args.run_mode == "decode":
+                    self.fi_gin_draft = FlashInferGin(capacity, "draft")
+                logger.info("FI_GIN exclusive role=%s DeepEP buffers=0 workspace_bytes=0", args.run_mode)
+                return
+            self.fi_gin = FlashInferGin(capacity, args.run_mode)
+
+        deepep_group = dist.new_group(list(range(global_world_size)))
+        # DeepEP reuses this group's NCCL communicator via _comm_ptr(). Because the
+        # group is created without device_id, warm it up first to avoid reading a null
+        # communicator. The default process group's warmup does not cover this group.
+        dist.barrier(
+            group=deepep_group,
+            device_ids=[torch.cuda.current_device()],
+        )
         self.ep_buffer = deep_ep.ElasticBuffer(
             deepep_group,
             num_max_tokens_per_rank=(
@@ -432,20 +459,6 @@ class DistributeGroupManager:
                 hidden_size=self.ll_hidden,
                 intermediate_size=moe_intermediate_size,
             )
-
-        if enable_env_vars("LIGHTLLM_FLASHINFER_GIN"):
-            if not (
-                is_sm90_gpu() and args.nnodes == 2 and global_world_size == 16 and args.tp == args.dp == 16
-                and args.run_mode in ("prefill", "decode") and args.ep_moe_backend == "deepep_v2"
-                and not args.enable_prefill_eplb and not args.enable_rl
-                and expert_quant_method_names == {FP8_MOE_QUANT_METHOD}
-                and (n_routed_experts, num_experts_per_tok, hidden_size, moe_intermediate_size) == (384, 6, 5120, 2304)
-            ):
-                raise RuntimeError(f"FI_GIN requires H100 2x8 EP16 FP8 B128 DSV41, got {expert_quant_method_names}")
-            from lightllm.common.basemodel.triton_kernel.fused_moe.flashinfer_gin import FlashInferGin
-
-            capacity = self.ll_decode_num_tokens if args.run_mode == "decode" else self.ll_num_tokens
-            self.fi_gin = FlashInferGin(capacity, args.run_mode)
 
         if enable_mega_moe_buffer:
             if moe_intermediate_size is None:

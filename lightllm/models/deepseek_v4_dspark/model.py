@@ -263,7 +263,9 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
     def _kernel_warmup(self):
         if self.args.run_mode != "prefill":
             return
-        super()._kernel_warmup()
+        # On GIN-only P nodes no draft proposal is ever dispatched.
+        if getattr(dist_group_manager, "fi_gin", None) is None:
+            super()._kernel_warmup()
         torch.distributed.barrier()
         lengths = self.main_model.autotune_lengths()
         for input_len in lengths:

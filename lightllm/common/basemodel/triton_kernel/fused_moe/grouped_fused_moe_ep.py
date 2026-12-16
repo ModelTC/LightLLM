@@ -254,14 +254,14 @@ def _get_mega_moe_cumulative_stats(num_local_experts: int, device: torch.device,
 def prepare_ep_moe_weights(w13: Any, w2: Any, quant_method: Any):
     gin = getattr(dist_group_manager, "fi_gin", None)
     if gin is not None:
-        # DSpark has 128 experts and retains the DeepEP V2 path.
-        if w13.weight.shape[0] == 24:
-            gin.prepare(w13, w2)
-            quant_method.mega_moe_mma_type = "flashinfer_gin"
-        elif w13.weight.shape[0] == 8:
-            quant_method.mega_moe_mma_type = None
-        else:
-            raise ValueError(f"Unexpected local expert count: {w13.weight.shape}")
+        if w13.weight.shape[0] == 8:
+            gin = dist_group_manager.fi_gin_draft
+            if gin is None:
+                # Prefill only warms/executes the KV path, never a proposal.
+                quant_method.mega_moe_mma_type = None
+                return
+        gin.prepare(w13, w2)
+        quant_method.mega_moe_mma_type = "flashinfer_gin"
         return
     if dist_group_manager.ep_triton_moe_quant_method == quant_method.method_name:
         quant_method.mega_moe_mma_type = None
@@ -286,7 +286,8 @@ def mega_moe_impl(
     alloc_tensor_func: Callable = torch.empty,
 ):
     if mma_type == "flashinfer_gin":
-        return dist_group_manager.fi_gin.run(
+        gin = dist_group_manager.fi_gin_draft if w13.weight.shape[0] == 8 else dist_group_manager.fi_gin
+        return gin.run(
             hidden_states, w13, topk_ids, topk_weights, clamp_limit, alloc_tensor_func
         )
 
