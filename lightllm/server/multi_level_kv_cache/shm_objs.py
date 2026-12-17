@@ -32,6 +32,7 @@ class IntList(object):
 
     def add_item(self, value: int):
         write_index = self.arr[-1]
+        assert write_index + 1 <= self.capacity
         self.arr[write_index] = value
         self.arr[-1] += 1
         return
@@ -39,6 +40,7 @@ class IntList(object):
     def add_items(self, values: List[int]):
         write_index = self.arr[-1]
         n = len(values)
+        assert write_index + n <= self.capacity
         self.arr[write_index : write_index + n] = values
         self.arr[-1] += n
         return
