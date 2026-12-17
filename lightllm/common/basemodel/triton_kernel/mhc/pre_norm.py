@@ -11,7 +11,7 @@ import torch
 import triton
 import triton.language as tl
 
-from lightllm.common.triton_utils.autotuner import autotune
+from lightllm.common.triton_utils.autotuner import Autotuner, autotune
 
 from .configs import (
     decode_post_pre_configs,
@@ -557,6 +557,10 @@ def _hc_shifted_post_pre_norm(
             sinkhorn_iters,
         )
         return result[0], updated, *result[1:]
+    # Fence only eager warmup. Captured graphs and ordinary serving stay asynchronous.
+    check = Autotuner.is_autotune_warmup() and not torch.cuda.is_current_stream_capturing()
+    if check:
+        torch.cuda.current_stream().synchronize()  # preceding attention or MoE
     updated = torch.empty_like(residual)
     output = torch.empty_like(layer_output)
     _hc_post_norm_kernel[(tokens,)](
@@ -573,7 +577,11 @@ def _hc_shifted_post_pre_norm(
         BLOCK_H=triton.next_power_of_2(hidden),
         num_warps=run_config["post_num_warps"],
     )
+    if check:
+        torch.cuda.current_stream().synchronize()  # Triton post + RMSNorm
     gp, sp = _hc_prenorm_projection(updated, fn)
+    if check:
+        torch.cuda.current_stream().synchronize()  # DeepGEMM projection
     next_pre, post = torch.empty_like(previous_pre), torch.empty_like(post_mix)
     mix = torch.empty_like(residual_mix)
     _hc_shifted_weights_kernel[(tokens,)](

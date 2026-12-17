@@ -1,10 +1,12 @@
 # 4P2D · 1M · FP8 B128
 
-六台 H100，每台八卡。两组 Prefill 各跨两台，一组 Decode 跨两台。每组 TP16、DP16，最大上下文 1,048,576 tokens。**P 和 D 的主模型路由专家默认开启 FlashInfer CuTeDSL MegaMoE（NCCL GIN）**。D 端的 DSpark Draft 也使用 GIN，P 端仅提交 Draft KV。D 端默认启用动态 DSpark5 提前提交和异步输出。[本轮 1.7× 回放结果](#decode-otps-20261216)
+六台 H100，每台八卡。两组 Prefill 各跨两台，一组 Decode 跨两台。每组 TP16、DP16，最大上下文 1,048,576 tokens。**P 和 D 的主模型路由专家默认开启 FlashInfer CuTeDSL MegaMoE（NCCL GIN）**。D 端的 DSpark Draft 也使用 GIN，P 端仅提交 Draft KV。D 端启用动态 DSpark5、提前提交、异步输出、DP Max Free Fill 和 CUDA MPS。**当前 8 worker 配置在 2.0× 一小时回放中 TTFT P50 为 2.75 秒，OTPS P50 为 90.42。响应头超时增至 317 条。** [一小时对照](#http8-20261217)
+
+**此前 4 worker 配置的 1.7× 两轮 15 分钟回放 OTPS P50 为 93.94、93.97，TTFT P50 为 2.40、2.41 秒。** [12 月 17 日逐项实验与报告](#decode-otps-20261217)
 
 ## 启动
 
-在各机器的容器内进入本目录，每条命令单独在前台运行。先在 10.119.26.73 启动一次 Master，再启动六个 P/D 进程。同组两个 rank 需要同时在线。P 的参数依次是节点 rank 和组号。单 Master 内部启动四个 HTTP worker，共用入口 `60011`。
+先按下文在各容器指定对应角色的源码和运行名，再进入本目录，每条命令单独在前台运行。先在 10.119.26.73 启动一次 Master，再启动六个 P/D 进程。同组两个 rank 需要同时在线。P 的参数依次是节点 rank 和组号。Master、每台 P 和每台 D 各启动 8 个 HTTP worker。Master 对外共用入口 `60011`。
 
 | 角色 | 机器 IP | NCCL 主机 | 启动命令 |
 |---|---|---|---|
@@ -12,41 +14,56 @@
 | P0 | 10.119.26.73 | 10.119.26.73 | `bash launch_prefill.sh 0 1` |
 | P1 | 10.119.26.69 | 10.119.26.73 | `bash launch_prefill.sh 1 1` |
 | P2 | 10.119.26.50 | 10.119.26.50 | `bash launch_prefill.sh 0 2` |
-| P3 | 10.119.26.63 | 10.119.26.50 | `bash launch_prefill.sh 1 2` |
+| P3 | 10.119.26.66 | 10.119.26.50 | `bash launch_prefill.sh 1 2` |
 | D0 | 10.119.26.58 | 10.119.26.58 | `bash launch_decode.sh 0` |
-| D1 | 10.119.26.66 | 10.119.26.58 | `bash launch_decode.sh 1` |
+| D1 | 10.119.16.252 | 10.119.26.58 | `bash launch_decode.sh 1` |
+
+上表对应 2.0× 一小时回放。早先 1.7× 两轮 MPS 实测使用不同的节点分配，P3 为 `10.119.26.63`，D1 为 `10.119.26.66`。
 
 公共变量见 [config.txt](config.txt)，完整命令见 [Master](launch_pd_master.sh)、[Prefill](launch_prefill.sh) 和 [Decode](launch_decode.sh)。更换机器时同步修改 `PD_MASTER_IP`、`PREFILL_HOSTS` 和 `DECODE_HOST`。
 
 ### 复现版本与运行环境
 
-默认从本目录上一级加载 LightLLM。六台机器部署包含本次异步输出改动的同一份源码。若容器内脚本和源码分开挂载，设置 `SOURCE_DIR` 指向包含 `lightllm/` 的仓库根目录。以下为脚本和源码一起部署时的设置。
+**所有角色使用本目录的新版启动脚本。** 实测 Master 和 P 的源码为实验提交 `47b0f15ab`，与发布提交 `608ee880c` 的 `lightllm/` 相同。D 使用 `f26468ece` 加 mHC 预热同步补丁，对应本次发布源码。复现时保留两份源码目录，只切换 `SOURCE_DIR`。不指定时脚本使用本目录的上级目录。
+
+在 Master 和各台 P 容器中指定 `608ee880c` 的源码根目录。下面以已有实验挂载为例。
 
 ```bash
-unset SOURCE_DIR
-export LIGHTLLM_RUN_ID=4p2d-v41-1m-b128-async01
+export SOURCE_DIR=/root/lightllm-swarm/releases/47b0f15ab4aaf9e717c487c1ef16b2c685a9014e-gin-fixed-live
 ```
 
-各节点使用同一个新运行名。重启前等旧进程退出并清理该实例的 P 磁盘前缀缓存。脚本按运行名和角色隔离缓存目录，不会自动删除旧目录。保留模型权重与共享 Triton 编译缓存。
+在两台 D 容器中，从本目录使用本次发布源码。
+
+```bash
+export SOURCE_DIR="$(cd .. && pwd -P)"
+```
+
+各角色重启前确认旧进程已退出、监听端口可用。选一个新的运行名，在各终端分别设置后运行上表命令。P 的磁盘缓存按运行名和角色隔离。示例不会删除旧目录。
+
+```bash
+export LIGHTLLM_RUN_ID=4p2d-v41-1m-http8-01
+```
+
+D 在 mHC 融合计算路径的非捕获自动调优预热期间，同步当前 CUDA 流以隔开前序计算、Triton post + RMSNorm 和 DeepGEMM 投影。普通推理和抓图期间不执行这三次同步。本次启动无 CUDA 700，历史偶发故障的根因仍未确认。
 
 | 位置 | 实测配置 |
 |---|---|
 | 模型 | `v56-all-step927-fp8-b128` 主模型，`DeepSeek-V4.1-Flash-1017-FP8` Draft，动态 DSpark5，thinking effort 为 high |
-| Master | `--httpserver_workers 4`，`--running_max_req_size 512`，忙重试为 0，`LIGHTLLM_PD_RELEASE_ON_DECODE=1` |
+| Master | `--httpserver_workers 8`，每个 worker `--running_max_req_size 256`，名义合计 2,048，忙重试为 0，`LIGHTLLM_PD_RELEASE_ON_DECODE=1` |
 | P | `cache_srpt`，每次最多 8192 tokens，512 请求槽，显存比例 0.75。每台 512 GiB CPU 缓存和 5120 GiB 磁盘缓存，`legacy` 放置策略 |
-| D | `--batch_max_tokens 768`，1024 请求槽，显存比例 0.77，graph batch 上限 128，`--mtp_dynamic_verify`，异步输出，FlashInfer 采样 |
-| P 和 D | `last_chunk`，NIXL，`--ep_moe_backend deepep_v2` 与 `LIGHTLLM_FLASHINFER_GIN=1` 同时设置，固定工作区 P 8192、D 768，`FLASHINFER_MOE_EP_GIN_NODE_DEDUP=off` |
+| D | `--batch_max_tokens 768`，1024 请求槽，显存比例 0.77，graph batch 上限 128，`--mtp_dynamic_verify`，异步输出，FlashInfer 采样，DP Max Free Fill，`--enable_mps` |
+| P 和 D | 每台 8 个 worker 共享节点请求槽，`last_chunk`，NIXL，`--ep_moe_backend deepep_v2` 与 `LIGHTLLM_FLASHINFER_GIN=1` 同时设置，固定工作区 P 8192、D 768，`FLASHINFER_MOE_EP_GIN_NODE_DEDUP=off` |
 
-使用实测的 `GIN_ROOT=/root/lightllm-swarm/fi-gin-1215`，依赖 NCCL GIN、CuTeDSL 和对应的 FlashInfer 代码。P 用 `src-safe-phase/flashinfer`，D 用 `src-phase/flashinfer`。两种目录分别安装在相应的节点上。`DEPS_DIR` 默认为 `/root/wz-4p2d-1m-ded6f288-1208/deps`。换镜像或换机器时需要同时部署上述依赖。`LIGHTLLM_GIN_TRACE=1` 在各角色的 `RUN_DIR` 写入进度文件。
+使用实测的 `GIN_ROOT=/root/lightllm-swarm/fi-gin-1215`，依赖 NCCL GIN、CuTeDSL 和对应的 FlashInfer 代码。P 用 `src-safe-phase/flashinfer`，D 用 `src-phase/flashinfer`。两种目录分别安装在相应的节点上。`DEPS_DIR` 默认为 `/root/wz-4p2d-1m-ded6f288-1208/deps`。换镜像或换机器时需要同时部署上述依赖。P 保持 `LIGHTLLM_GIN_TRACE=1`，D 覆盖为 `0`。D 容器需要可用的 `nvidia-cuda-mps-control`，实测每台 8 个推理进程和 8 个 KV 接收进程接入 MPS。P 和 Master 均不开 MPS。
 
 ### 上线前检查
 
-从 P 和 D 检查公共入口和所有动态 worker 端口。四个 worker 都应返回 HTTP 200，注册数均为 4P、2D。客户端用 `http://10.119.26.73:60011`。只开放入口而无法访问内部端口时，P/D 可能无法注册。
+从 P 和 D 检查公共入口和所有动态 worker 端口。8 个 worker 都应返回 HTTP 200，注册数均为 4P、2D。客户端用 `http://10.119.26.73:60011`。只开放入口而无法访问内部端口时，P/D 可能无法注册。
 
 ```bash
 base=http://10.119.26.73
 curl --noproxy '*' -fsS "$base:60011/health"
-ports=$(curl --noproxy '*' -fsS "$base:60011/get_server_info" | python -c 'import json, sys; p=json.load(sys.stdin)["pd_master_multi_ports"]; assert len(p) == len(set(p)) == 4; print(*p)') || exit 1
+ports=$(curl --noproxy '*' -fsS "$base:60011/get_server_info" | python -c 'import json, sys; p=json.load(sys.stdin)["pd_master_multi_ports"]; assert len(p) == len(set(p)) == 8; print(*p)') || exit 1
 for port in $ports; do
     curl --noproxy '*' -fsS "$base:$port/health" || exit 1
     echo
@@ -55,11 +72,115 @@ done
 
 检查 `FI_GIN ready`、`FI_GIN launched` 和 `knobs=cache`。双机 H100 EP16 固定容量版保持 `--ep_moe_backend deepep_v2`，开启 GIN 后主模型和 D 端 Draft 都走 GIN，跳过 DeepEP 缓冲区和工作区。调优配置从 `lightllm/common/all_kernel_configs/flashinfer_gin/h100_ep16_b128.json` 自动加载。
 
+<a id="http8-20261217"></a>
+
+## 12 月 17 日 · 2.0× 一小时 HTTP worker 对照
+
+北京时间 19:15–20:15 和 21:44–22:44，各运行 3,600 秒。两次均仅 D 启用 MPS，使用相同数据集、100% 会话、种子 `w75jN`、隔离前缀、50 ms 调度间隔和 2,048 VU。三端同时从 4 增至 8 个 worker，Master 单 worker 上限从 512 减至 256。P、D 每台共享上限仍为 512、1,024。8 worker 组重启了服务并使用新 P 缓存目录。各组只测一次，无法区分各角色的独立贡献。
+
+| 指标 | [4 worker](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=7c338827-09c2-48c2-8f07-c6ee1f13d5c7) | [8 worker](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=0c5cef68-2cef-4a2e-888e-c1945fda6bb3) |
+|---|---:|---:|
+| TTFT P50 / P90 / P99（秒） | 7.43 / 15.07 / 109.21 | 2.75 / 6.61 / 98.22 |
+| 成功请求中 3 秒内出首字 | 6.95% | 58.27% |
+| OTPS P50 / 慢侧 P90 | 92.06 / 57.44 | 90.42 / 65.23 |
+| 总 TPM（万，含缓存） | 17,494.50 | 17,280.82 |
+| 缓存命中率 | 87.31% | 86.92% |
+| 已发 / 成功 / 失败 / 截止在途 | 142,521 / 141,440 / 347 / 734 | 140,700 / 139,701 / 511 / 488 |
+| 已结束请求失败率 | 0.245% | 0.364% |
+| 响应头超时 / HTTP 429 | 158 / 0 | 317 / 17 |
+| HTTP 400 / 流式服务错误 | 184 / 5 | 174 / 3 |
+| 入口及所有 Master worker 同时健康 | 237 / 240 | 240 / 240 |
+
+全程 TTFT P50 降低 63.0%，总 TPM 下降 1.2%。TTFT 只看成功请求，超时不进入分位数。总 TPM 含缓存命中。OTPS 慢侧 P90 是速度的第 10 百分位。平台报告见表头，随仓库提供[两轮汇总及分段数据](replay-http8-20261217.json)。
+
+| 分钟 | 上轮 TTFT P50 / P99（秒） | 本轮 TTFT P50 / P90 / P99（秒） | 本轮 OTPS P50 | 成功 | 响应头超时 / 429 | 段末在途 |
+|---|---:|---:|---:|---:|---:|---:|
+| 0–15 | 4.62 / 261.39 | 3.21 / 11.83 / 284.88 | 92.06 | 30,901 | 228 / 17 | 938 |
+| 15–30 | 9.82 / 194.39 | 3.06 / 7.60 / 169.44 | 89.54 | 35,833 | 89 / 0 | 493 |
+| 30–45 | 8.44 / 32.04 | 2.60 / 5.71 / 22.21 | 90.19 | 37,395 | 0 / 0 | 512 |
+| 45–60 | 7.17 / 30.62 | 2.38 / 4.44 / 14.35 | 90.25 | 35,572 | 0 / 0 | 488 |
+
+分段按请求结束时间归组。按发送时间看，8 worker 组的 317 条响应头超时（480 秒）和 17 条 HTTP 429 均来自前 15 分钟。Master 日志在同期记录了 P 节点等待 20 秒仍未进入推理，未见 Master 单 worker 触及 256 上限的报错。尚未逐条确认超时原因。截止时在途和未发请求均不计入失败。
+
+8 worker 组中，81,404 条成功请求在 3 秒内出首字，1,905 条至少等待 60 秒。后者中 1,894 条未缓存输入达到 32,768 tokens。按输入、缓存和输出 token 数唯一配对并关联请求 ID 后，在未缓存输入不超过 8,192 tokens 的匹配样本中，D 接收到 Master 记下首 token 的平均耗时从 2.53 秒降至 0.61 秒。节点接收日志仅精确到秒，该区间包含 KV 交接、计算和回传等，不能拆成单项 GPU 时间。
+
+<a id="decode-otps-20261217"></a>
+
+## 12 月 17 日 · 1.7× Decode 逐项实验
+
+**保留 DP Max Free Fill，仅两台 D 开 CUDA MPS，不限制 KV 接收进程的 SM 占用。** 同一份 `f26468ece` 在开启 MPS 后，OTPS P50 从 76.18 提高到 93.94（+23.3%），复测为 93.97。两次后 10 分钟仍有 93.30 和 93.12。总 TPM 分别提高约 1.34% 和 1.82%。未单独测关闭 Free Fill 的 MPS 组。
+
+### D 端保留设置
+
+[完整启动脚本](launch_decode.sh) 已包含以下环境变量，在 `--model_dir` 之后单独传入 `--enable_mps`。以下 1.7× 实验中三端均为 4 个 HTTP worker，Master 每 worker 限额 512。
+
+```bash
+export LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET=1
+export LIGHTLLM_DSPARK_QUEUE_NEXT_DYNAMIC_TARGET=1
+export LIGHTLLM_DSPARK_ASYNC_OUTPUT=1
+export LIGHTLLM_D_DECODE_TIMELOG_EVERY=128
+export LIGHTLLM_GIN_TRACE=0
+export LIGHTLLM_DECODE_GC_FREEZE=1
+export LIGHTLLM_ASYNC_GRAMMAR_INIT=1
+export LIGHTLLM_DSPARK_PEER_EXTRA_ROWS=8
+export LIGHTLLM_DSPARK_DP_MAX_FREE_FILL=1
+```
+
+- D 动态验证保持 `--mtp_step 5`、`--graph_grow_step_size 8`、`--mtp_dynamic_verify`。Graph 档位步长 8 与额外验证行数是两个独立参数。
+- `f26468ece` 从 deepseek41 的 `46025842f` 移植验证预算逻辑。先取各 rank 对齐 CUDA Graph 后的最大档位，再用本地可用候选填充。实测环境曾设置 `LIGHTLLM_DSPARK_PEER_EXTRA_ROWS=8`，Free Fill 会将其有效值清零，本轮脚本保留该环境变量以匹配实测清单。
+- MPS 实测两台 D 共接入 16 个推理进程和 16 个 KV 接收进程。KV 接收进程限 25% 的版本在 3,252 对请求中仅 50.68% 更快，后 10 分钟比 MPS 首测多 0.06 OTPS，TTFT P90 和 P99 上升，故不保留。
+
+### LLM Bench 结果
+
+H100 4P2D，1M，1.7×，100% 会话，种子 `w75jN`，VU 上限 2,048，各轮独立前缀，每轮 900 秒。总 TPM 含输入和输出。OTPS 慢侧 P90 为速度第 10 百分位。各行链接指向平台报告。舍弃的实验不叠加到后续保留版本。
+
+| D 端实验与提交 | OTPS P50 / 慢侧 P90 | 后 10 分钟 P50 | TTFT P50 / P90 / P99（秒） | 总 TPM（万） | 成功 / 失败 / 在途 | 结论 |
+|---|---:|---:|---:|---:|---:|---|
+| [异步输出基线](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=e343ea1f-0f21-4be1-985a-6422d00a02bf) `95a216e81` | 72.03 / 50.95 | 69.17 | 2.77 / 6.45 / 114.63 | 13,836.28 | 27674 / 34 / 486 | 历史参考 |
+| [GC 冻结、关闭 D 端 GIN 计时](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=de3cea68-35a1-4926-ae68-02d7276d775c) `17c2812ce` | 74.22 / 52.61 | 71.53 | 2.68 / 6.18 / 142.59 | 13,872.73 | 27756 / 35 / 456 | 保留组合 |
+| [再加异步语法](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=2aab54a4-e29e-4e4a-909f-69fe6c0b0eb5) `bc448a5c0` | 74.77 / 53.29 | 72.10 | 2.67 / 6.43 / 137.94 | 13,882.83 | 27759 / 34 / 465 | 保留 |
+| [DSpark 最多额外验证 8 行](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=14d54ab7-d75c-4cbd-90f5-0bb3057e4478) `59a9ec5e5` | 75.87 / 54.41 | 73.59 | 2.59 / 5.99 / 135.01 | 13,950.51 | 27843 / 34 / 463 | 后由 Free Fill 替代 |
+| [余量 8 行 + GIN 读取深度 2](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=f8eec7d6-425d-432f-b7d7-abf781a6f932) `59a9ec5e5` | 75.81 / 54.61 | 73.59 | 2.68 / 6.24 / 137.57 | 13,960.71 | 27851 / 34 / 438 | 舍弃 |
+| [余量 16 行，默认 GIN 深度](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=361fba31-8c02-4b2a-b0a7-345304696679) `59a9ec5e5` | 75.87 / 54.33 | 73.26 | 2.66 / 6.39 / 144.43 | 13,842.62 | 27747 / 35 / 452 | 舍弃 |
+| [余量 8 行复测](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=efc5c499-0047-46f9-be52-11135b3bcaa4) `59a9ec5e5` | 75.78 / 54.45 | 73.49 | 2.64 / 6.17 / 131.77 | 13,933.41 | 27830 / 34 / 452 | 对照 |
+| [8 行 + 主模型 N 轴配对](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=91af1691-519e-427e-9d75-717eafbd00dc) `926ef6585` | 74.04 / 53.06 | 71.51 | 2.69 / 6.16 / 133.78 | 13,867.15 | 27750 / 34 / 469 | 舍弃 |
+| [8 行 + 主模型簇数比例 0.90](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=e262cecd-4d00-49a4-b68e-9911064ef9c1) `4b255596a` | 74.99 / 53.91 | 72.76 | 2.59 / 6.03 / 116.98 | 13,950.77 | 27851 / 35 / 432 | 舍弃 |
+| [8 行 + 主模型 2 个分发 warp](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=3537f1f3-6749-4857-8d86-26da06fc74e7) `c6da86793` | 75.71 / 54.35 | 73.32 | 2.65 / 6.04 / 123.20 | 13,951.05 | 27854 / 35 / 453 | 舍弃 |
+| [8 行 + 每卡专家合为一组](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=6f3fd973-f68e-4469-b954-6bbfae84ad1d) `b0dcd1252` | 74.80 / 53.88 | 72.65 | 2.57 / 5.84 / 110.11 | 13,849.51 | 27679 / 35 / 474 | 舍弃 |
+| [8 行 + 复用分发 warp 回传](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=1360a7d8-4db6-4d05-86ed-efb5d5efe351) `d899e5541` | 73.71 / 52.92 | 71.03 | 2.66 / 6.28 / 131.27 | 13,885.97 | 27763 / 35 / 466 | 舍弃 |
+| [验证行上限 112](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=0341b195-59b8-4022-b264-36c9eb949fe0) `5b0b61899` | 75.23 / 54.05 | 72.62 | 2.63 / 5.98 / 122.86 | 13,887.26 | 27760 / 34 / 459 | 舍弃 |
+| [本卡图补齐](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=ddeb9d15-e606-4f12-9d04-4fc5744458bb) `fd770e4a2` | 75.72 / 54.24 | 73.29 | 2.55 / 5.76 / 109.22 | 13,945.68 | 27842 / 34 / 446 | 舍弃 |
+| [DP Max Free Fill](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=7fa66032-db6c-4ee3-85a8-75f3a9fd7f5e) `f26468ece` | 76.18 / 54.90 | 74.07 | 2.57 / 5.98 / 112.14 | 13,932.32 | 27802 / 34 / 436 | 暂保留 |
+| [仅 D 开 MPS](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=4477f0c4-338a-4a42-a66d-c2dcfcdfb641) `f26468ece` | 93.94 / 68.61 | 93.30 | 2.40 / 5.59 / 99.46 | 14,119.03 | 28088 / 34 / 372 | 保留 |
+| [MPS 复测](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=445ddfe7-886e-473e-8cbd-1df111791c3a) `f26468ece` | 93.97 / 68.79 | 93.12 | 2.41 / 5.47 / 112.56 | 14,185.30 | 28162 / 36 / 358 | 确认保留 |
+| [KV 接收进程限 25%](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=0654546a-353e-4f50-8e76-c8eef0d5e4ab) `766968ca1` | 94.19 / 68.64 | 93.36 | 2.42 / 5.77 / 125.65 | 14,119.36 | 28096 / 34 / 362 | 舍弃 |
+
+GC 冻结与关闭 GIN 计时一起测，无法拆分各自收益。异步语法单轮增益较小。固定 +8 的对照在复测后用于各项 MegaMoE 参数实验。16 行版本平台与原始记录相差 1 条成功请求，表中采用平台数值。
+
+### D 端 GPU 采样
+
+每卡跳过开头 8 个日志时间窗，按步数加权。每步产出按累计接受 token 数除以累计请求数计算。
+
+|版本|验证行数 / 请求|主模型（ms）|Draft（ms）|GPU 每步（ms）|每步产出 / 请求|
+|---|---:|---:|---:|---:|---:|
+|8 行首测|4.625|41.749|3.12|45.647|3.348|
+|8 行复测|4.565|40.566|3.088|44.296|3.337|
+|验证行上限 112|4.483|41.698|3.171|45.567|3.342|
+|本卡图补齐|4.54|40.568|3.153|44.419|3.34|
+|DP Max Free Fill|4.937|40.107|3.005|43.777|3.42|
+|仅 D 开 MPS|5.225|33.793|2.78|37.285|3.44|
+|MPS 复测|5.255|33.373|2.81|36.742|3.454|
+|KV 接收进程限 25%|5.2|33.586|2.77|37.039|3.412|
+
+Free Fill 相比 +8 复测每步产出从 3.337 增至 3.420，OTPS 仅提高 0.40。Free Fill 基础上单独开启 MPS，两轮 GPU 步耗时从 43.777 ms 降至 37.285 和 36.742 ms。对齐可比请求后，3,243 对中 89.82% 加快，复测 3,320 对中 90.54% 加快。采样支持 MPS 缩短了推理步骤，无法据此单独量化 KV 接收进程抢占时间。
+
+两次 MPS 分别失败 34 和 36 条，各含 34 条超长 JSON Schema 的 HTTP 400，复测另有 2 条 DSML 参数重复错误。首次尝试 MPS 和一次限额重试在抓图时出现 CUDA 700，另一次限额启动检查未通过，这三次均未发流。未开 MPS 也曾出现 CUDA 700。两次短回放不代表长时间稳定性或启动故障已经解决。
+
 <a id="decode-otps-20261216"></a>
 
 ## 12 月 16 日 Decode 异步输出与 1.7× 回放
 
-两台 D 执行上表中的 `launch_decode.sh` 即可。脚本已设置下列变量。验证结束后，D 用独立 CUDA 流回拷 token 和概率，与下一轮 Draft 计算重叠。首 token 仍由 Master 在 D 接管后发布。
+以下为 12 月 16 日历史配置，当前 D 脚本还包含 12 月 17 日的改动。验证结束后，D 用独立 CUDA 流回拷 token 和概率，与下一轮 Draft 计算重叠。首 token 仍由 Master 在 D 接管后发布。
 
 ```bash
 export LIGHTLLM_DSPARK_QUEUE_NEXT_DYNAMIC_TARGET=1
@@ -78,11 +199,11 @@ export LIGHTLLM_D_DECODE_TIMELOG_EVERY=128
 | [同版基线](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=1d86adbf-018c-4b32-9d52-cbc0e4c62721) | 13,769.91 | 2.81 / 7.28 / 135.52 | 71.32 / 50.34 | 81.78% | 27,579 / 34 / 515 |
 | [实测步耗时调度](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=c7332303-4b42-4cd2-906b-35e240758354) | 13,771.03 | 2.80 / 6.78 / 132.63 | 70.28 / 50.02 | 82.44% | 27,611 / 34 / 509 |
 | [逐位置置信度校准](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=49e1632f-b9d1-4b45-b0b0-8bc827bba9b9) | 13,750.13 | 2.86 / 6.86 / 154.13 | 71.61 / 50.63 | 82.43% | 27,600 / 34 / 483 |
-| [异步输出（当前默认）](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=e343ea1f-0f21-4be1-985a-6422d00a02bf) | 13,836.28 | 2.77 / 6.45 / 114.63 | 72.03 / 50.95 | 82.95% | 27,674 / 34 / 486 |
+| [异步输出（当日保留）](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=e343ea1f-0f21-4be1-985a-6422d00a02bf) | 13,836.28 | 2.77 / 6.45 / 114.63 | 72.03 / 50.95 | 82.95% | 27,674 / 34 / 486 |
 | [双机分层同步](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=2187fb6c-3b4a-406f-b8ff-0b30024e33d6) | 13,820.50 | 2.75 / 6.19 / 117.81 | 71.80 / 51.04 | 83.12% | 27,656 / 34 / 475 |
 | [异步输出 + 分层同步](http://10.9.66.47:5174/spaces/default/env/v41-58e80-msw/reports?region=ms-01-tech-cci&taskId=ca2bc341-7243-470c-a994-f0eaeade40f0) | 13,773.32 | 2.87 / 6.76 / 147.94 | 72.10 / 51.10 | 82.88% | 27,618 / 34 / 486 |
 
-- 异步输出的总 TPM 最高。叠加分层同步只多 0.07 OTPS，TTFT P99 从 114.63 秒升至 147.94 秒。本目录只启用异步输出。
+- 异步输出的总 TPM 最高。叠加分层同步只多 0.07 OTPS，TTFT P99 从 114.63 秒升至 147.94 秒。当日保留异步输出，舍弃分层同步。
 - 对齐原始请求、前缀长度差和缓存命中量，要求两轮输出均不少于 512 tokens 且长度差不超过基线的 5%。异步输出与基线共 1,425 对，52.98% 生成更快，逐对 OTPS 差值中位数为 +0.53，端到端耗时差值中位数为 −0.195 秒。
 - 六轮失败均为同一批 34 条 HTTP 400，健康检查每轮 60 次全部正常。每项只测一次，缓存命中率和完成样本有变化，小幅改善仍需复测。
 

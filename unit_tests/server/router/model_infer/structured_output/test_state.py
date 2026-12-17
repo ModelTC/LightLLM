@@ -272,6 +272,7 @@ def test_mixed_batch_partial_prefill_and_finished_requests(compiler):
     assert build_mask([active]) is None
 
 
+@pytest.mark.parametrize("defer_grammar", [False, True])
 @pytest.mark.parametrize("is_master_in_dp", [False, True])
 @pytest.mark.parametrize(
     "reasoning_end,history,first_token,expected_next",
@@ -285,7 +286,7 @@ def test_mixed_batch_partial_prefill_and_finished_requests(compiler):
     ],
 )
 def test_pd_first_token_updates_constraint_before_sampling(
-    compiler, monkeypatch, is_master_in_dp, reasoning_end, history, first_token, expected_next
+    compiler, monkeypatch, is_master_in_dp, reasoning_end, history, first_token, expected_next, defer_grammar
 ):
     from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 
@@ -322,6 +323,29 @@ def test_pd_first_token_updates_constraint_before_sampling(
     )
     monkeypatch.setattr(infer_batch.g_infer_context, "requests_mapping", {req.req_idx: req})
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(synchronize=lambda: None))
+
+    if defer_grammar:
+        from concurrent.futures import Future
+
+        from lightllm.server.router.model_infer.mode_backend.pd.decode_node_impl.decode_impl import PDDecodeNode
+
+        factory = compiler.output_constraint_state_factory
+        monkeypatch.setattr(infer_batch.g_infer_context, "output_constraint_state_factory", factory)
+        req.sampling_param.shm_param.pd_decode_allocation_policy = 2
+        req.pd_task_num, req.pd_task_failed_num = 1, 0
+        req.infer_aborted = False
+        req.output_constraint = None
+        req.pd_grammar_future = Future()
+        req.shm_req.pd_delivery_kv_bytes = 0
+        backend.is_deepseek_v4 = False
+        backend._publish_pd_first_token = MethodType(ModeBackend._publish_pd_first_token, backend)
+        ModeBackend._read_pd_trans_io_buffer_and_update_req_status(backend)
+        assert PDDecodeNode._filter_not_ready_reqs(backend, [req.req_idx]) == []
+        assert req.cur_output_len == 0 and req.pd_pending_first_token is transfer
+        req.pd_grammar_future.set_result(factory.get_grammar(req.shm_req.get_compiled_grammar()))
+        assert PDDecodeNode._filter_not_ready_reqs(backend, [req.req_idx]) == [req]
+        assert req.pd_pending_first_token is None and req.pd_grammar_future is None
+        assert PDDecodeNode._filter_not_ready_reqs(backend, [req.req_idx]) == [req]
 
     # Exercise the real PD receive handler and InferReqUpdatePack.handle()
     # before any sampling preparation can update the constraint.
@@ -403,3 +427,53 @@ def test_wrapped_tokenizer_uses_underlying_hf_tokenizer(monkeypatch):
     asyncio.run(compiler.compile("regex", "ab"))
     compiler.shutdown()
     assert received == [tokenizer]
+
+
+def test_async_decode_grammar_owns_payload_and_handles_failure(compiler, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import BoundedSemaphore, Event
+
+    factory = compiler.output_constraint_state_factory
+    req = make_req(regular_constraint="ab")
+    init_request(compiler, req)
+    req.sampling_param.shm_param.pd_decode_allocation_policy = 2
+    loader = factory.get_grammar
+    gate = Event()
+
+    def slow(payload):
+        assert gate.wait(5)
+        return loader(payload)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(factory, "_loader", pool)
+        monkeypatch.setattr(factory, "_slots", BoundedSemaphore(2))
+        monkeypatch.setattr(factory, "get_grammar", slow)
+        state, future = factory.start_decode_state(req.shm_req, req.sampling_param)
+        assert state is None and not future.done()
+        req.shm_req.get_compiled_grammar = lambda: b"corrupted"
+        gate.set()
+        future.result(timeout=5)
+        req.output_constraint = factory.create_state(req.shm_req, req.sampling_param, ready=future)
+        assert allowed([req])[0].nonzero().flatten().tolist() == [ord("a")]
+        state, bad = factory.start_decode_state(req.shm_req, req.sampling_param)
+        assert state is None and bad.exception(timeout=5)
+        assert factory.create_state(req.shm_req, req.sampling_param, ready=bad).error
+        req.sampling_param.shm_param.pd_decode_allocation_policy = 0
+        state, future = factory.start_decode_state(req.shm_req, req.sampling_param)
+        assert state.error and future is None
+
+
+def test_async_decode_abort_cancels_pending_grammar(monkeypatch):
+    from concurrent.futures import Future
+
+    from lightllm.server.router.model_infer.mode_backend.pd.decode_node_impl.decode_impl import PDDecodeNode
+
+    req = make_req(regular_constraint="ab")
+    req.pd_task_num, req.pd_task_success_num, req.pd_task_failed_num = 1, 1, 0
+    req.infer_aborted = True
+    future = req.pd_grammar_future = Future()
+    req.pd_pending_first_token = object()
+    backend = SimpleNamespace(is_master_in_dp=False, is_deepseek_v4=False)
+    monkeypatch.setattr(infer_batch.g_infer_context, "requests_mapping", {req.req_idx: req})
+    assert PDDecodeNode._filter_not_ready_reqs(backend, [req.req_idx]) == [req]
+    assert future.cancelled() and req.pd_pending_first_token is None and req.cur_output_len == 0

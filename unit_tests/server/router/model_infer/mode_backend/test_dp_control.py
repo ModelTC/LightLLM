@@ -212,7 +212,7 @@ def test_continuous_decode_handoff_admits_and_drains(monkeypatch):
         leases.append(leased_req_indices)
         return [], rosters[len(leases) - 1], 0
 
-    def presence(prefill_reqs, decode_reqs, allow_early_target):
+    def presence(prefill_reqs, decode_reqs, allow_early_target, verify_rows=0):
         backend.dp_control_tensor[2] = len(leases) >= 4
         return bool(prefill_reqs), bool(decode_reqs), allow_early_target
 
@@ -248,3 +248,87 @@ def test_continuous_decode_handoff_admits_and_drains(monkeypatch):
     assert leases == [frozenset(), {0}, {0, 1}, {1}, frozenset()]
     assert backend.queued_dspark_target is None
     assert backend.decode_timelog.dspark_queue_decisions == {"queued": 3, "shutdown": 1}
+
+
+@pytest.mark.parametrize(
+    "local,origin,peer,extra,cold,expected",
+    [
+        (80, 144, 120, 8, False, 88),
+        (80, 84, 120, 8, False, 84),
+        (80, 144, 82, 8, False, 82),
+        (80, 144, 120, 0, False, 80),
+        (80, 144, 80, 8, False, 80),
+        (80, 144, 120, 8, True, 80),
+        (0, 0, 120, 8, False, 0),
+    ],
+)
+def test_queued_peer_slack_is_bounded(local, origin, peer, extra, cold, expected):
+    from lightllm.server.router.model_infer.mode_backend.dp_backend.impl import DPChunkedPrefillBackend
+    from lightllm.server.router.model_infer.mtp_speculative.planner.base import SpecDecodePlan
+
+    graph = SimpleNamespace(max_batch_size=768, need_capture=lambda n: cold)
+    backend = SimpleNamespace(
+        model=SimpleNamespace(graph=graph, _align_decode_batch_size=lambda n: n),
+        dp_control_tensor=[0, peer, 0, 0],
+        dspark_peer_extra_rows=extra,
+    )
+    old = SpecDecodePlan(origin, local, 5, 5)
+    new = DPChunkedPrefillBackend._fill_peer_capacity(backend, old)
+    assert old.dynamic_batch_size == local
+    assert new == SpecDecodePlan(origin, expected, 5, 5)
+
+
+def test_decode_presence_also_reports_peer_max(monkeypatch):
+    backend = ModeBackend.__new__(ModeBackend)
+    backend.dp_control_tensor = torch.zeros(4, dtype=torch.int32)
+    backend.shutdown_requested = threading.Event()
+
+    def reduce(tensor, op, group, async_op):
+        assert op == torch.distributed.ReduceOp.MAX
+        assert tensor.tolist() == [0, 64, 0, 0]
+        tensor[1] = 112
+
+    monkeypatch.setattr(base_backend_module, "all_reduce", reduce)
+    monkeypatch.setattr(base_backend_module.dist_group_manager, "dp_control_group", object())
+    assert backend._dp_all_reduce_req_presence([], [object()], True, verify_rows=64) == (False, True, True)
+    assert backend.dp_control_tensor[1] == 112
+
+
+@pytest.mark.parametrize(
+    "n,local,peer,sent,expected",
+    [
+        (25, 119, 120, 120, 120),
+        (25, 105, 120, 112, 120),
+        (25, 98, 120, 104, 120),
+        (25, 90, 120, 90, 120),
+        (18, 105, 120, 112, 108),
+        (25, 90, 200, 90, 128),
+        (0, 0, 120, 0, 0),
+    ],
+)
+def test_graph_max_fill_queued(monkeypatch, n, local, peer, sent, expected):
+    from lightllm.server.router.model_infer.mtp_speculative.planner.dspark import DSparkPlanner
+
+    group = object()
+    graph = SimpleNamespace(infer_cost_ms_by_batch_size={i: float(i) for i in [90, 96, 104, 112, 120, 128]})
+    draft = SimpleNamespace(block_size=5, graph=None, get_mtp_kv_commit_infer_costs=lambda: {})
+    backend = SimpleNamespace(
+        model=SimpleNamespace(graph=graph), draft_models=[draft], max_draft_step=5, dp_control_group=group
+    )
+    monkeypatch.setenv("LIGHTLLM_DSPARK_DP_MAX_FREE_FILL", "1")
+    calls = []
+
+    def reduce(tensor, op, group):
+        assert group is backend.dp_control_group
+        assert op == torch.distributed.ReduceOp.MAX
+        calls.append(tensor.item())
+        tensor[0] = peer
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    planner = DSparkPlanner(backend)
+    planner._pending_verify_batch_sizes.append(local)
+    result = planner.plan_next_queued(n, current_has_proposal=True)
+    assert calls == [sent]
+    assert result.dynamic_batch_size == expected
+    assert result.origin_batch_size == n * 6
+    assert planner._pending_verify_batch_sizes[-1] == local

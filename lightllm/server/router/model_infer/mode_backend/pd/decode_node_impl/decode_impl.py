@@ -88,6 +88,24 @@ class PDDecodeNode(ChunkedPrefillBackend):
             if req_obj.pd_task_num != (req_obj.pd_task_failed_num + req_obj.pd_task_success_num):
                 continue
 
+            future = getattr(req_obj, "pd_grammar_future", None)
+            if future is not None:
+                if req_obj.infer_aborted or req_obj.pd_task_failed_num:
+                    future.cancel()
+                    req_obj.pd_pending_first_token = None
+                elif not future.done():
+                    continue
+                else:
+                    factory = g_infer_context.output_constraint_state_factory
+                    req_obj.output_constraint = factory.create_state(
+                        req_obj.shm_req, req_obj.sampling_param, ready=future
+                    )
+                    receipt = req_obj.pd_pending_first_token
+                    assert receipt is not None
+                    req_obj.pd_pending_first_token = None
+                    self._publish_pd_first_token(req_obj, receipt)
+                req_obj.pd_grammar_future = None
+
             if self.is_master_in_dp and req_obj.shm_req.pd_delivery_kv_bytes >= 0:
                 req_obj.shm_req.pd_delivery_kv_bytes = -1
 

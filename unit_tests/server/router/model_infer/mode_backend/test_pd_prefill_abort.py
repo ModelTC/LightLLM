@@ -132,6 +132,7 @@ def test_prefill_infer_sends_abort_at_most_six_times(monkeypatch):
 @pytest.mark.parametrize("abort_while_waiting", [False, True])
 def test_prefill_capacity_pause_waits_for_pending_pd_tasks(monkeypatch, success_num, failed_num, abort_while_waiting):
     req = SimpleNamespace(
+        req_idx=0,
         req_id=123,
         infer_aborted=False,
         pd_task_num=2,

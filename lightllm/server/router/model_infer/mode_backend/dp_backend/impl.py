@@ -2,7 +2,7 @@ import copy
 import os
 import torch
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import time
 from typing import List, Optional, Tuple
 from lightllm.common.basemodel.triton_kernel.mtp_utils import gen_b_req_mtp_start_loc, stage_next_dspark_target_rows
@@ -83,6 +83,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         self.queue_dspark_target = False
         self.dspark_output_stream = None
         self.queue_dynamic_dspark_target = False
+        self.dspark_peer_extra_rows = 0
         self.queued_dspark_target: Optional[QueuedDSparkTarget] = None
         return
 
@@ -132,6 +133,13 @@ class DPChunkedPrefillBackend(ModeBackend):
             raise ValueError("Early target submission requires separate prefill and fixed expert placement")
         self.queue_dspark_target = True
         self.queue_dynamic_dspark_target = dynamic
+        if dynamic:
+            self.dspark_peer_extra_rows = int(os.getenv("LIGHTLLM_DSPARK_PEER_EXTRA_ROWS", "0"))
+            if os.getenv("LIGHTLLM_DSPARK_DP_MAX_FREE_FILL") == "1":
+                # The upstream planner already synchronized its final graph size.
+                self.dspark_peer_extra_rows = 0
+            if self.dspark_peer_extra_rows < 0:
+                raise ValueError("LIGHTLLM_DSPARK_PEER_EXTRA_ROWS must be nonnegative")
         if dynamic and os.getenv("LIGHTLLM_DSPARK_ASYNC_OUTPUT") == "1":
             self.dspark_output_stream = torch.cuda.Stream()
         self.dspark_eos_ids = torch.tensor(self.eos_id, dtype=torch.int64, device="cuda")
@@ -252,8 +260,12 @@ class DPChunkedPrefillBackend(ModeBackend):
                     reservations, local_queue_veto = (
                         self._plan_next_dspark_kv(decode_reqs) if self.queue_dspark_target else (None, None)
                     )
+                fill_peer = next_spec_plan is not None and getattr(self, "dspark_peer_extra_rows", 0)
                 has_prefill, has_decode, allow_early_target = self._dp_all_reduce_req_presence(
-                    prefill_reqs=prefill_reqs, decode_reqs=decode_reqs, allow_early_target=reservations is not None
+                    prefill_reqs=prefill_reqs,
+                    decode_reqs=decode_reqs,
+                    allow_early_target=reservations is not None,
+                    verify_rows=next_spec_plan.dynamic_batch_size if fill_peer else 0,
                 )
 
                 stop = bool(self.dp_control_tensor[2])
@@ -270,6 +282,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                     counts = timelog.dspark_queue_decisions
                     counts[decision] = counts.get(decision, 0) + 1
                 if queue_next:
+                    if fill_peer:
+                        next_spec_plan = self._fill_peer_capacity(next_spec_plan)
                     for req, tokens in zip(decode_reqs, reservations):
                         if tokens:
                             self._alloc_req_kv_mem(req, tokens, no_blcoking_copy=True)
@@ -634,6 +648,21 @@ class DPChunkedPrefillBackend(ModeBackend):
             event_pack.notify_forward_and_wait_post_handle()
             event_pack.notify_pre_post_handle()
         return
+
+    def _fill_peer_capacity(self, plan: SpecDecodePlan) -> SpecDecodePlan:
+        """Spend limited spare rows on the same proposal, never grow the largest DP plan."""
+        local = plan.dynamic_batch_size
+        peer = int(self.dp_control_tensor[1])
+        rows = min(plan.origin_batch_size, peer, local + self.dspark_peer_extra_rows)
+        if rows <= local:
+            return plan
+        # KV was reserved for the full width before the collective, not for
+        # the local top-k. Never introduce a new graph during queued replay.
+        graph = self.model.graph
+        aligned = self.model._align_decode_batch_size(rows)
+        if aligned > graph.max_batch_size or graph.need_capture(aligned):
+            return plan
+        return replace(plan, dynamic_batch_size=rows)
 
     def _plan_next_dspark_kv(
         self, decode_reqs: List[InferReq], next_spec_plan: Optional[SpecDecodePlan] = None

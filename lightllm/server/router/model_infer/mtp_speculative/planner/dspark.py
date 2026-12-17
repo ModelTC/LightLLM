@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import os
 from collections import deque
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 import numpy as np
+import torch
+import torch.distributed as dist
+
+from lightllm.distributed.communication_op import dist_group_manager
 
 from lightllm.server.router.model_infer.mtp_speculative.planner.base import (
     BaseMtpPlanner,
@@ -33,6 +38,78 @@ class DSparkPlanner(BaseMtpPlanner):
         self._register_cuda_graph_costs()
         self._pending_verify_batch_sizes = deque(maxlen=2)
 
+        self.enable_dp_max_free_fill = os.getenv("LIGHTLLM_DSPARK_DP_MAX_FREE_FILL", "0") == "1"
+        self.dp_sync_algorithm = "disable"
+        if (
+            getattr(backend, "run_mode", None) == "decode"
+            and os.getenv("LIGHTLLM_DSPARK_QUEUE_NEXT_DYNAMIC_TARGET") == "1"
+        ):
+            self._validate_dp_sync_config()
+
+    def _validate_dp_sync_config(self) -> None:
+        """Ensure all DP ranks agree on planner sync / free-fill / target-queue flags to prevent collective mismatch."""
+        group = self._get_dp_control_group()
+        if group is None or not dist.is_initialized() or not isinstance(group, dist.ProcessGroup):
+            return
+        algo_code = {"disable": 0, "simple": 1, "complex": 2}.get(self.dp_sync_algorithm, 0)
+        free_fill_flag = 1 if self.enable_dp_max_free_fill else 0
+        queue_flag = (
+            1
+            if (
+                bool(getattr(self.backend, "queue_dspark_target", False))
+                or os.getenv("LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET") == "1"
+            )
+            else 0
+        )
+        mode_code = (algo_code * 2 + free_fill_flag) * 2 + queue_flag
+        bounds = torch.tensor([-mode_code, mode_code], dtype=torch.int32, device="cpu")
+        dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=group)
+        if int(-bounds[0].item()) != int(bounds[1].item()):
+            raise ValueError(
+                "Inconsistent DSpark DP planner flags across ranks "
+                f"(dp_sync_algorithm={self.dp_sync_algorithm!r}, "
+                f"enable_dp_max_free_fill={self.enable_dp_max_free_fill}, "
+                f"queue_dspark_target={bool(queue_flag)}); "
+                "all DP ranks must use identical LIGHTLLM_DSPARK_DP_SYNC_ALGO, "
+                "LIGHTLLM_DSPARK_DP_MAX_FREE_FILL, and LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET settings."
+            )
+
+    def _get_dp_control_group(self):
+        group = getattr(self.backend, "dp_control_group", None)
+        if group is not None:
+            return group
+        return dist_group_manager.dp_control_group
+
+    def _should_dp_max_free_fill(self) -> bool:
+        return (
+            bool(getattr(self, "enable_dp_max_free_fill", False))
+            and self.dp_sync_algorithm == "disable"
+            and self._get_dp_control_group() is not None
+        )
+
+    def _snap_to_graph_bucket(self, batch_size: int) -> int:
+        batch_size = int(batch_size)
+        table = self.target_infer_costs.infer_cost_ms_table
+        if len(table) > 0:
+            max_graph = int(table.peekitem(-1)[0])
+            if batch_size <= max_graph:
+                idx = table.bisect_left(batch_size)
+                return int(table.peekitem(idx)[0])
+        return batch_size
+
+    def _get_max_graph_batch_size(self) -> Optional[int]:
+        target_graph = getattr(getattr(self.backend, "model", None), "graph", None)
+        if target_graph is None or len(self.target_infer_costs.infer_cost_ms_table) == 0:
+            return None
+        return int(self.target_infer_costs.infer_cost_ms_table.peekitem(-1)[0])
+
+    @staticmethod
+    def _dp_sync_max_free_fill(*, group, local_bucket: int) -> int:
+        """Return Q_max = max_r bucket(q_r) across DP ranks so lighter ranks fill spare capacity."""
+        q_max = torch.tensor([int(local_bucket)], dtype=torch.int32, device="cpu")
+        dist.all_reduce(q_max, op=dist.ReduceOp.MAX, group=group)
+        return int(q_max[0].item())
+
     def plan(self, decode_reqs: List, origin_batch_size: int) -> SpecDecodePlan:
         req_num = len(decode_reqs)
         full_batch_size = origin_batch_size
@@ -57,7 +134,27 @@ class DSparkPlanner(BaseMtpPlanner):
         size = full_batch_size
         if current_has_proposal and pending:
             size = min(max(pending[-1], req_num), full_batch_size)
+        # Only the queued scheduling pass runs once on every DP rank, including
+        # idle ranks. A fallback plan() may be local and must not synchronize.
+        if getattr(self, "enable_dp_max_free_fill", False):
+            size = self._fill_graph_budget(req_num, full_batch_size, size)
         return SpecDecodePlan(full_batch_size, size, self.max_draft_step, self.max_draft_step)
+
+    def _fill_graph_budget(self, req_num: int, full_batch_size: int, dynamic_batch_size: int) -> int:
+        if self._should_dp_max_free_fill():
+            local_bucket = self._snap_to_graph_bucket(dynamic_batch_size) if req_num > 0 else 0
+            q_max = self._dp_sync_max_free_fill(
+                group=self._get_dp_control_group(),
+                local_bucket=local_bucket,
+            )
+            if req_num > 0 and q_max > dynamic_batch_size:
+                fill_cap = full_batch_size
+                max_graph = self._get_max_graph_batch_size()
+                if max_graph is not None and req_num <= max_graph < fill_cap:
+                    fill_cap = max_graph
+                dynamic_batch_size = min(max(int(q_max), int(dynamic_batch_size), req_num), fill_cap)
+
+        return dynamic_batch_size
 
     def update_statics(
         self,

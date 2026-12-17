@@ -5,14 +5,21 @@ export LIGHTLLM_EXPERIMENT_ROLE="D$1"
 source "$(dirname -- "${BASH_SOURCE[0]}")/config.txt"
 export NCCL_HOST="$DECODE_HOST"
 export NODE_RANK=$1
+export LIGHTLLM_DSPARK_QUEUE_NEXT_TARGET=1
 export LIGHTLLM_DSPARK_QUEUE_NEXT_DYNAMIC_TARGET=1
 export LIGHTLLM_DSPARK_ASYNC_OUTPUT="${LIGHTLLM_DSPARK_ASYNC_OUTPUT:-1}"
 export LIGHTLLM_D_DECODE_TIMELOG_EVERY="${LIGHTLLM_D_DECODE_TIMELOG_EVERY:-128}"
 export PYTORCH_CUDA_ALLOC_CONF=graph_capture_record_stream_reuse:True
 export NUM_MAX_DISPATCH_TOKENS_PER_RANK_DECODE=768
 export LIGHTLLM_FLASHINFER_MOE_TREE="$GIN_ROOT/src-phase/flashinfer"
+export LIGHTLLM_GIN_TRACE=0
+export LIGHTLLM_DECODE_GC_FREEZE=1
+export LIGHTLLM_ASYNC_GRAMMAR_INIT=1
+export LIGHTLLM_DSPARK_PEER_EXTRA_ROWS=8
+export LIGHTLLM_DSPARK_DP_MAX_FREE_FILL=1
 run_lightllm lightllm.server.api_server \
     --model_dir "$MODEL_DIR" \
+    --enable_mps \
     --run_mode decode \
     --pd_trans_mode nixl \
     --tp 16 \
@@ -22,7 +29,7 @@ run_lightllm lightllm.server.api_server \
     --port 8121 \
     --pd_master_ip "$PD_MASTER_IP" \
     --pd_master_port "$PD_MASTER_PORT" \
-    --httpserver_workers 4 \
+    --httpserver_workers 8 \
     --batch_max_tokens 768 \
     --running_max_req_size 1024 \
     --mem_fraction 0.77 \

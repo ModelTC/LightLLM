@@ -19,7 +19,7 @@ run_lightllm lightllm.server.api_server \
     --port 8019 \
     --pd_master_ip "$PD_MASTER_IP" \
     --pd_master_port "$PD_MASTER_PORT" \
-    --httpserver_workers 4 \
+    --httpserver_workers 8 \
     --batch_max_tokens 8192 \
     --chunked_prefill_size 8192 \
     --mem_fraction 0.75 \

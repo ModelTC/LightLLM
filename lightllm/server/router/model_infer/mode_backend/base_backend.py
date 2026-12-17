@@ -7,6 +7,7 @@ import threading
 import torch.distributed as dist
 from typing import List, Tuple, Callable, Optional, Union
 from transformers.configuration_utils import PretrainedConfig
+from lightllm.utils.decode_gc import freeze_decode_heap
 from lightllm.utils.infer_utils import set_random_seed
 from lightllm.utils.log_utils import init_logger
 from lightllm.models import get_draft_model_class, get_model
@@ -303,6 +304,11 @@ class ModeBackend:
         if self.args.mtp_mode is not None:
             # Draft weights and graphs must coexist with the target's prefill peak.
             self.model._check_max_len_infer()
+
+        # Freeze after both models and graphs are ready, before accepting requests.
+        frozen = freeze_decode_heap(self.run_mode)
+        if frozen:
+            self.logger.info(f"decode_gc_freeze rank={get_global_rank()} frozen_objects={frozen}")
 
         # 启动infer_loop_thread, 启动两个线程进行推理，对于具备双batch推理折叠得场景
         # 可以降低 cpu overhead，大幅提升gpu得使用率。
@@ -616,25 +622,30 @@ class ModeBackend:
                                 # The state/token receipt can arrive before an earlier KV page fails.
                                 if req.pd_task_success_num != req.pd_task_num or req.infer_aborted:
                                     continue
+                                if getattr(req, "pd_grammar_future", None) is not None:
+                                    # Decode admission retries once the immutable grammar is ready.
+                                    continue
                                 token_receipt = req.pd_pending_first_token
                                 assert token_receipt is not None
                                 req.pd_pending_first_token = None
                             if token_receipt.first_gen_token_id is not None:
-                                assert req.cur_output_len == 0
-                                req.cur_output_len += 1
-                                req_to_next_token_ids = (
-                                    self.model.req_manager.req_sampling_params_manager.req_to_next_token_ids
-                                )
-                                # to do 这个地方是否需要加流同步
-                                req_to_next_token_ids[req.req_idx, 0:1].fill_(token_receipt.first_gen_token_id)
-                                torch.cuda.current_stream().synchronize()
-                                InferReqUpdatePack(req_obj=req, output_len=req.cur_output_len).handle(
-                                    next_token_id=token_receipt.first_gen_token_id,
-                                    next_token_logprob=token_receipt.first_gen_token_logprob,
-                                    next_token_rank=-1,
-                                    eos_ids=self.eos_id,
-                                    is_master_in_dp=self.is_master_in_dp,
-                                )
+                                ModeBackend._publish_pd_first_token(self, req, token_receipt)
+        return
+
+    def _publish_pd_first_token(self, req: InferReq, token_receipt: PDChunckedTransTaskRet):
+        assert req.cur_output_len == 0
+        req.cur_output_len += 1
+        req_to_next_token_ids = self.model.req_manager.req_sampling_params_manager.req_to_next_token_ids
+        # to do 这个地方是否需要加流同步
+        req_to_next_token_ids[req.req_idx, 0:1].fill_(token_receipt.first_gen_token_id)
+        torch.cuda.current_stream().synchronize()
+        InferReqUpdatePack(req_obj=req, output_len=req.cur_output_len).handle(
+            next_token_id=token_receipt.first_gen_token_id,
+            next_token_logprob=token_receipt.first_gen_token_logprob,
+            next_token_rank=-1,
+            eos_ids=self.eos_id,
+            is_master_in_dp=self.is_master_in_dp,
+        )
         return
 
     # 一些可以复用的通用功能函数
@@ -1092,7 +1103,11 @@ class ModeBackend:
         return next_token_ids, next_token_ids_cpu, next_token_logprobs_cpu, next_token_ranks_cpu
 
     def _dp_all_reduce_req_presence(
-        self, prefill_reqs: List[InferReq], decode_reqs: List[InferReq], allow_early_target: bool
+        self,
+        prefill_reqs: List[InferReq],
+        decode_reqs: List[InferReq],
+        allow_early_target: bool,
+        verify_rows: int = 0,
     ) -> tuple[bool, bool, bool]:
         """
         Return whether any DP rank has prefill or decode requests.
@@ -1103,7 +1118,9 @@ class ModeBackend:
         to the host every decode step.
         """
         self.dp_control_tensor[0] = bool(prefill_reqs)
-        self.dp_control_tensor[1] = bool(decode_reqs)
+        # MAX already carries global decode presence. A positive row count also
+        # advertises the busiest queued target without a second collective.
+        self.dp_control_tensor[1] = (verify_rows or 1) if decode_reqs else 0
         self.dp_control_tensor[2] = self.shutdown_requested.is_set()
         self.dp_control_tensor[3] = not allow_early_target
         all_reduce(

@@ -13,8 +13,8 @@ run_lightllm lightllm.server.api_server \
     --pd_trans_mode nixl \
     --host 0.0.0.0 \
     --port "$PD_MASTER_PORT" \
-    --httpserver_workers 4 \
-    --running_max_req_size 512 \
+    --httpserver_workers 8 \
+    --running_max_req_size 256 \
     --max_req_total_len "$MAX_REQ_TOTAL_LEN" \
     --model_name DeepSeek-V4.1-Flash-FP8 \
     --pd_decode_allocation_policy last_chunk

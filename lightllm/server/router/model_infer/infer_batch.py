@@ -1,4 +1,5 @@
 import enum
+import os
 import torch
 import torch.distributed as dist
 import numpy as np
@@ -95,6 +96,12 @@ class InferenceContext:
             tokenizer=tokenizer,
             vocab_size=self.vocab_size,
             eos_ids=self.args.eos_id,
+            # No readiness collective is required with a single TP lane per DP rank.
+            async_decode=(
+                os.getenv("LIGHTLLM_ASYNC_GRAMMAR_INIT") == "1"
+                and self.args.run_mode == "decode"
+                and self.args.tp == self.args.dp
+            ),
         )
 
     def init_cpu_embed_cache_client(self):
@@ -666,10 +673,13 @@ class InferReq:
         self.shm_req.link_logprobs_shm_array()
         self.sampling_param: InferSamplingParams = InferSamplingParams(self.shm_req, self.vocab_size)
         self.output_constraint: Optional[ConstraintState] = None
+        self.pd_grammar_future = None
         state_factory = g_infer_context.output_constraint_state_factory
         # 只为归属当前 DP 组的生成请求创建约束状态；跨 DP 缓存共享的临时请求保持 None。
         if state_factory is not None and self.dp_rank_in_node == g_infer_context.backend.dp_rank_in_node:
-            self.output_constraint = state_factory.create_state(self.shm_req, self.sampling_param)
+            self.output_constraint, self.pd_grammar_future = state_factory.start_decode_state(
+                self.shm_req, self.sampling_param
+            )
 
         # 更新 pd 分离模式下， prefill 节点需要开始传输的起始位置
         if self.sampling_param.pd_decode_node is not None:
