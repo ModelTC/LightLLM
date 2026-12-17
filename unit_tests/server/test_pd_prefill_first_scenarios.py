@@ -22,7 +22,7 @@ from lightllm.server.core.objs.pd_kv_trans_params import PDKVTransParamObj
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo
 from lightllm.server.router.manager import RouterManager
-from lightllm.server.router.model_infer.infer_batch import g_infer_context
+from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.server.router.model_infer.mode_backend import base_backend
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.server.router.model_infer.mode_backend.pd.decode_node_impl.decode_impl import PDDecodeNode
@@ -269,7 +269,8 @@ def test_prefill_overlap_skips_completed_prompt_before_post_handle(monkeypatch, 
     backend._report_prefill_first_last_chunk = Mock()
     backend.prefill_queue_strategy = SimpleNamespace(reorder=lambda reqs, **_: reqs)
 
-    finished_prompt = _req(req_id=1, input_len=4, cur_kv_len=3)
+    finished_prompt = InferReq.__new__(InferReq)
+    finished_prompt.__dict__.update(vars(_req(req_id=1, input_len=4, cur_kv_len=3)))
     pending_tail = _req(req_id=2, input_len=4, cur_kv_len=3)
     for req in (finished_prompt, pending_tail):
         req.filter_mark = req.wait_pause = req.paused = False

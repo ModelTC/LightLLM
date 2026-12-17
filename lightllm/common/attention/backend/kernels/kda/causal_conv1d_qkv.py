@@ -52,6 +52,7 @@ def _conv_qkv_kernel(
     dim_idx = tl.arange(0, head_dim)
     channel_idx = head_idx * head_dim + dim_idx
     seq_len = tl.load(query_start_loc + seq_id + 1) - seq_start
+    seq_start = seq_start.to(tl.int64)
     cache_idx = tl.load(cache_indices + seq_id)
     has_history = tl.load(cache_seqlens + seq_id) > 0
     mask = token_idx[:, None] < seq_len

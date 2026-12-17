@@ -21,6 +21,15 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
         self.classed_req_no_decode = True
         self.pd_prefill_chunked_handle_func = self._prefill_chuncked_handle_func
 
+    @property
+    def allow_prefill_chunk_capping(self) -> bool:
+        return not (self.disable_chunked_prefill or self.support_overlap)
+
+    def _plan_prefill(self, req: InferReq, token_budget: int, kv_budget: int):
+        if self.allow_prefill_chunk_capping:
+            return req.plan_chunked_prefill(token_budget, kv_budget)
+        return ModeBackend._plan_prefill(self, req, token_budget, kv_budget)
+
     def init_custom(self):
         assert kv_trans_use_p2p()
         if self.dp_world_size > 1:

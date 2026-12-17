@@ -48,9 +48,11 @@ def req(
     return request
 
 
-def strategy(name="default", processed_prefill_tokens=0):
+def strategy(name="default", processed_prefill_tokens=0, run_mode="normal", disable_chunked_prefill=False):
     backend = ModeBackend.__new__(ModeBackend)
-    backend.args = SimpleNamespace(prefill_queue_strategy=name)
+    backend.args = SimpleNamespace(prefill_queue_strategy=name, run_mode=run_mode)
+    backend.allow_prefill_chunk_capping = run_mode == "prefill" and not disable_chunked_prefill
+    backend.disable_chunked_prefill = disable_chunked_prefill
     backend.processed_prefill_tokens = processed_prefill_tokens
     return create_prefill_queue_strategy(backend)
 
@@ -277,6 +279,57 @@ def test_promote_shortest_moves_only_one_normal_request_and_preserves_other_orde
         third_normal,
         fourth_normal,
     ]
+
+
+def test_promote_shortest_pd_chunked_guard_prioritizes_unadvanced_fifo_head_after_one_bypass():
+    policy = strategy("promote_shortest", run_mode="prefill")
+    head = req(1, 100)
+    first_short = req(2, 1)
+    assert policy.reorder([head, first_short], no_decode=True) == [first_short, head]
+
+    next_short = req(3, 1)
+    assert policy.reorder([head, next_short], no_decode=True) == [head, next_short]
+
+
+def test_promote_shortest_pd_chunked_guard_resets_when_fifo_head_progresses_or_changes():
+    policy = strategy("promote_shortest", run_mode="prefill")
+    head = req(1, 100)
+    policy.reorder([head, req(2, 1)], no_decode=True)
+    head.cur_kv_len = 8
+    progressed_short = req(3, 1)
+    assert policy.reorder([head, progressed_short], no_decode=True) == [progressed_short, head]
+
+    policy = strategy("promote_shortest", run_mode="prefill")
+    policy.reorder([head, req(2, 1)], no_decode=True)
+    changed_head = req(4, 100)
+    changed_short = req(5, 1)
+    assert policy.reorder([changed_head, changed_short], no_decode=True) == [changed_short, changed_head]
+
+
+def test_promote_shortest_pd_chunked_guard_keeps_high_priority_order_and_is_pd_prefill_scoped():
+    policy = strategy("promote_shortest", run_mode="prefill")
+    first_high = req(10, 10, priority=-1)
+    second_high = req(11, 10, priority=-2)
+    head = req(1, 100)
+    first_short = req(2, 1)
+    assert policy.reorder([first_high, second_high, head, first_short], no_decode=True) == [
+        first_high,
+        second_high,
+        first_short,
+        head,
+    ]
+    next_short = req(3, 1)
+    assert policy.reorder([first_high, second_high, head, next_short], no_decode=True) == [
+        first_high,
+        second_high,
+        head,
+        next_short,
+    ]
+
+    normal_policy = strategy("promote_shortest", run_mode="normal")
+    assert normal_policy.reorder([head, first_short], no_decode=True) == [first_short, head]
+    normal_next_short = req(3, 1)
+    assert normal_policy.reorder([head, normal_next_short], no_decode=True) == [normal_next_short, head]
 
 
 def test_hrrn_prioritizes_short_work_for_equally_aged_requests():

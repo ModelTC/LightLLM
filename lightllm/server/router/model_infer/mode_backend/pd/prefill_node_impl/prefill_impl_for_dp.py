@@ -10,6 +10,9 @@ logger = init_logger(__name__)
 
 
 class PDDPChunkedForPrefillNode(DPChunkedPrefillBackend):
+    allow_prefill_chunk_capping = PDChunkedPrefillForPrefillNode.allow_prefill_chunk_capping
+    _plan_prefill = PDChunkedPrefillForPrefillNode._plan_prefill
+
     def __init__(self, info_queue: mp.Queue) -> None:
         super().__init__()
         self.support_overlap = get_env_start_args().enable_prefill_overlap
