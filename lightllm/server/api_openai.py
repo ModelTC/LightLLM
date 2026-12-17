@@ -13,7 +13,16 @@ from anyio import CancelScope
 
 from lightllm.server.reasoning_parser import ReasoningParser
 
-from .function_call_parser import TOOLS_TAG_LIST, FunctionCallParser, ToolCallItem
+from .function_call_parser import (
+    DSML_TOOL_CALL_PARSERS,
+    TOOLS_TAG_LIST,
+    DeepSeekV41Detector,
+    FunctionCallParser,
+    NoToolsDsmlLeakGuard,
+    ToolCallItem,
+    is_ban_dsml_without_tools_enabled,
+    is_guard_dsml_without_tools_enabled,
+)
 from .build_prompt import build_prompt, init_tokenizer
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
@@ -274,10 +283,21 @@ def _process_reasoning_stream(
     token_id = metadata.get("id")
     if token_id is not None:
         parser.update_reasoning_token_count(int(token_id), delta)
-    return parser.parse_stream_chunk(delta)
+    parse_token_id = int(token_id) if token_id is not None else None
+    return parser.parse_stream_chunk(delta, token_id=parse_token_id)
 
 
-def _process_tools_stream(index: int, delta: str, parser_dict: Dict, request: ChatCompletionRequest, *, ordered=False):
+def _process_tools_stream(
+    index: int,
+    delta: str,
+    parser_dict: Dict,
+    request: ChatCompletionRequest,
+    *,
+    ordered=False,
+    token_id=None,
+    starts_in_tool_calls=False,
+    text_only=False,
+):
     from .api_http import g_objs
 
     if index not in parser_dict:
@@ -286,13 +306,27 @@ def _process_tools_stream(index: int, delta: str, parser_dict: Dict, request: Ch
         parser_dict[index] = FunctionCallParser(
             tools=request.tools,
             tool_call_parser=tool_parser,
+            starts_in_tool_calls=starts_in_tool_calls,
+            # Keep progressive arguments for callers that supply text-only canonical
+            # chunks. Token-aware calls use the recovery parser and emit valid JSON.
+            incremental_arguments=text_only and delta.lstrip().startswith("<｜DSML｜ calls>"),
         )
     parser = parser_dict[index]
 
     if ordered:
-        result = parser.parse_stream_result(delta)
+        result = parser.parse_stream_result(delta, token_id=token_id)
+        if (
+            delta
+            and isinstance(parser.detector, DeepSeekV41Detector)
+            and parser.detector.current_tool_name_sent
+            and not result.calls
+            and not result.normal_text
+        ):
+            # Preserve the existing SSE keepalive behavior while the recovery
+            # parser buffers arguments until the invocation can be finalized.
+            return [ToolCallItem(tool_index=parser.detector.current_tool_id, parameters="")]
         return result.events if result.events is not None else [result.normal_text, *result.calls]
-    return parser.parse_stream_chunk(delta)
+    return parser.parse_stream_chunk(delta, token_id=token_id)
 
 
 def _split_tool_argument_delta(arguments: Optional[str]) -> List[str]:
@@ -383,6 +417,21 @@ def _select_chat_template_tools(request: ChatCompletionRequest) -> Optional[List
     return tools
 
 
+def _get_dsml_ban_token_id(tool_parser: str) -> Optional[int]:
+    if tool_parser not in DSML_TOOL_CALL_PARSERS or not is_ban_dsml_without_tools_enabled():
+        return None
+    try:
+        from lightllm.utils.config_utils import get_token_id
+
+        dsml_id = get_token_id("｜DSML｜")
+        think_end_id = get_token_id("</think>")
+    except Exception:
+        return None
+    if dsml_id is None or dsml_id < 0 or dsml_id == think_end_id:
+        return None
+    return int(dsml_id)
+
+
 async def chat_completions_impl(
     request: ChatCompletionRequest,
     raw_request: Request,
@@ -460,6 +509,22 @@ async def chat_completions_impl(
                 request, g_objs.httpserver_manager.tokenizer
             )
 
+    tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
+    has_active_tools = request.tool_choice != "none" and bool(request.tools)
+    starts_in_tool_calls = (
+        has_active_tools
+        and tool_parser == "deepseekv41"
+        and isinstance(prompt, str)
+        and prompt.endswith("<｜DSML｜ calls>\n")
+    )
+    use_no_tools_dsml_guard = (
+        not has_active_tools and tool_parser in DSML_TOOL_CALL_PARSERS and is_guard_dsml_without_tools_enabled()
+    )
+    if not has_active_tools:
+        dsml_ban_token_id = _get_dsml_ban_token_id(tool_parser)
+        if dsml_ban_token_id is not None:
+            sampling_params_dict["logit_bias"] = {dsml_ban_token_id: -100.0}
+
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=g_objs.httpserver_manager.tokenizer, **sampling_params_dict)
     # Chat completions don't expose output-token logprobs. PD nodes use this
@@ -473,7 +538,7 @@ async def chat_completions_impl(
 
     # Non-streaming case
     if not request.stream:
-        reasoning_parser = get_env_start_args().reasoning_parser
+        reasoning_parser = None if starts_in_tool_calls else get_env_start_args().reasoning_parser
         request_enable_reasoning = _is_force_thinking_mode(request) if reasoning_parser else False
         final_output_dict = collections.defaultdict(list)
         count_output_tokens_dict = collections.defaultdict(lambda: 0)
@@ -537,17 +602,24 @@ async def chat_completions_impl(
                     text = (reasoning_text or "") + (text or "")
                     reasoning_text = None
 
+            if use_no_tools_dsml_guard:
+                text = NoToolsDsmlLeakGuard().strip_text(text)
+
             # Handle tool_calls parsing
             tool_calls = None
-            tool_choice = request.tool_choice
             tools = request.tools
-            if tool_choice != "none" and any([i in text for i in TOOLS_TAG_LIST]):
+            if has_active_tools and (tool_parser == "deepseekv41" or any(i in text for i in TOOLS_TAG_LIST)):
                 try:
                     # 为 tool_call_parser 提供默认值
                     tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
                     parser = FunctionCallParser(tools, tool_parser)
-                    text, call_info_list = parser.parse_non_stream(text)
-                    tool_calls = []
+                    tool_text = text
+                    if starts_in_tool_calls and not parser.has_tool_call(tool_text):
+                        tool_text = "<｜DSML｜ calls>\n" + tool_text
+                    text, call_info_list = parser.parse_non_stream(tool_text)
+                    if starts_in_tool_calls and not call_info_list:
+                        text = text.removeprefix("<｜DSML｜ calls>\n")
+                    tool_calls = [] if call_info_list else None
                     history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
                     for call_info in call_info_list:
                         tool_id = _process_tool_call_id(tool_parser, call_info, history_tool_calls_cnt)
@@ -658,6 +730,8 @@ async def chat_completions_impl(
         has_emitted_tool_calls: Dict[int, bool] = collections.defaultdict(bool)
         has_emitted_first_chunk: Dict[int, bool] = collections.defaultdict(bool)
         stream_tool_call_ids: Dict[Tuple[int, int], str] = {}
+        dsml_guard_dict: Dict[int, NoToolsDsmlLeakGuard] = {}
+        tool_arguments_seen = set()
         tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
         history_tool_calls_cnt = _get_history_tool_calls_cnt(request) if tool_parser == "kimi_k2" else 0
         from .httpserver.req_id_generator_server import convert_sub_id_to_group_id
@@ -703,7 +777,7 @@ async def chat_completions_impl(
                 )
 
             # Handle reasoning content
-            if get_env_start_args().reasoning_parser:
+            if get_env_start_args().reasoning_parser and not starts_in_tool_calls:
                 reasoning_text, delta = _process_reasoning_stream(
                     choice_index, delta, reasoning_parser_dict, metadata, request
                 )
@@ -721,13 +795,28 @@ async def chat_completions_impl(
                     else:
                         delta = reasoning_text + (delta or "")
 
-            if request.tool_choice != "none" and request.tools:
+            if has_active_tools:
+                # Token IDs describe only the original generated piece. When the
+                # reasoning parser joins buffered fragments, feed it as text.
+                delta = delta or ""
+                token_id = metadata.get("id") if delta == request_output else None
+                if token_id is not None:
+                    token_id = int(token_id)
+                if "｜DSML｜" in delta and delta != "｜DSML｜":
+                    token_id = None
                 events = _process_tools_stream(
-                    index=choice_index, delta=delta, parser_dict=parser_dict, request=request, ordered=True
+                    index=choice_index,
+                    delta=delta,
+                    parser_dict=parser_dict,
+                    request=request,
+                    ordered=True,
+                    token_id=token_id,
+                    starts_in_tool_calls=starts_in_tool_calls,
+                    text_only=metadata.get("id") is None,
                 )
                 if is_normal_stop and tool_parser == "deepseekv41":
-                    _, tails = parser_dict[choice_index].flush()
-                    events.extend(tails)
+                    tail = parser_dict[choice_index].flush_result()
+                    events.extend(tail.events if tail.events is not None else [*tail.calls, tail.normal_text])
                 for call_item in events:
                     if isinstance(call_item, str):
                         if call_item and (call_item.strip() or not has_emitted_tool_calls[sub_req_id]):
@@ -761,6 +850,8 @@ async def chat_completions_impl(
 
                     stream_index = getattr(call_item, "tool_index", None)
                     id_key = (choice_index, stream_index)
+                    if call_item.parameters:
+                        tool_arguments_seen.add(id_key)
                     if call_item.name:
                         if id_key not in stream_tool_call_ids:
                             stream_tool_call_ids[id_key] = _process_tool_call_id(
@@ -841,6 +932,13 @@ async def chat_completions_impl(
                         )
                         append_sse_chunk(f"data: {_serialize_sse_chunk(chunk, _choice_nulls)}\n\n")
             else:
+                if use_no_tools_dsml_guard:
+                    guard = dsml_guard_dict.get(choice_index)
+                    if guard is None:
+                        guard = dsml_guard_dict[choice_index] = NoToolsDsmlLeakGuard()
+                    delta = guard.feed(delta or "")
+                    if current_finish_reason is not None:
+                        delta += guard.flush()
                 if delta:
                     # If this is the final token, merge content with finish_reason
                     if current_finish_reason is not None:
@@ -869,7 +967,19 @@ async def chat_completions_impl(
             # Emit a per-choice final chunk with finish_reason (for tool_calls path
             # or when no delta was emitted alongside finish_reason).
             if current_finish_reason is not None:
-                if has_emitted_tool_calls[sub_req_id] and current_finish_reason == "stop":
+                if is_normal_stop and has_active_tools:
+                    for choice, index in stream_tool_call_ids:
+                        if choice != choice_index or (choice, index) in tool_arguments_seen:
+                            continue
+                        missing_args = ToolCall(index=index, function=FunctionResponse(arguments="{}"))
+                        choice_data = ChatCompletionStreamResponseChoice(
+                            index=choice_index, delta=DeltaMessage(tool_calls=[missing_args]), finish_reason=None
+                        )
+                        chunk = ChatCompletionStreamResponse(
+                            id=chat_completion_id, created=created_time, choices=[choice_data], model=request.model
+                        )
+                        append_sse_chunk(f"data: {_serialize_sse_chunk(chunk, _choice_nulls)}\n\n")
+                if has_emitted_tool_calls[sub_req_id] and current_finish_reason == "stop" and is_normal_stop:
                     current_finish_reason = "tool_calls"
                 append_sse_chunk(
                     make_chat_sse_chunk(

@@ -182,11 +182,17 @@ def test_v41_flush_preserves_completed_parameters_once():
     assert parser.flush() == ("", [])
 
 
-@pytest.mark.parametrize("suffix", [f"<{DSML} para", f'<{DSML} parameter name="id" string="true">partial'])
-def test_v41_flush_does_not_invent_missing_parameters(suffix):
+@pytest.mark.parametrize(
+    "suffix,expected",
+    [(f"<{DSML} para", {}), (f'<{DSML} parameter name="id" string="true">partial', {"id": "partial"})],
+)
+def test_v41_normal_stop_recovers_only_recognized_parameters(suffix, expected):
     parser = FunctionCallParser(TOOLS, "deepseekv41")
     parser.parse_stream_chunk(f'<{DSML} calls><{DSML} invoke name="missing">' + suffix)
-    assert parser.flush() == ("", [])
+    normal, calls = parser.flush()
+    assert not normal
+    assert len(calls) == 1
+    assert json.loads(calls[0].parameters) == expected
 
 
 def test_v41_strict_mode_does_not_flush_rejected_tool(monkeypatch):
@@ -195,3 +201,75 @@ def test_v41_strict_mode_does_not_flush_rejected_tool(monkeypatch):
     _, heads = parser.parse_stream_chunk(f'<{DSML} calls><{DSML} invoke name="missing">')
     assert not heads
     assert parser.flush() == ("", [])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_v41_duplicate_parameters_keep_the_last_value(stream):
+    text = (
+        f'<{DSML} calls><{DSML} invoke name="ping">'
+        f'<{DSML} parameter name="count" string="false">1</{DSML} parameter>'
+        f'<{DSML} parameter name="count" string="false">2</{DSML} parameter>'
+        f"</{DSML} invoke></{DSML} calls>"
+    )
+    parser = FunctionCallParser(TOOLS, "deepseekv41")
+    if stream:
+        calls = []
+        for char in text:
+            _, deltas = parser.parse_stream_chunk(char)
+            calls.extend(deltas)
+        _, tails = parser.flush()
+        calls.extend(tails)
+    else:
+        _, calls = parser.parse_non_stream(text)
+    raw = "".join(call.parameters for call in calls)
+    assert json.loads(raw) == {"count": 2}
+    assert raw.count('"count"') == 1
+
+
+def test_v41_no_tools_guard_suppresses_incomplete_raw_marker():
+    from lightllm.server.function_call_parser import NoToolsDsmlLeakGuard
+
+    guard = NoToolsDsmlLeakGuard()
+    assert guard.feed("visible\n<") == "visible"
+    assert guard.feed(DSML) == ""
+    assert guard.flush() == ""
+    assert guard.suppressed
+
+
+def test_v41_token_aware_buffering_keeps_stream_alive(monkeypatch):
+    from lightllm.server import api_http, api_openai
+
+    monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(args=StartArgs(tool_call_parser="deepseekv41")))
+    token_map = {"</think>": THINK_END_ID, DSML: DSML_ID}
+    monkeypatch.setattr("lightllm.utils.config_utils.get_token_id", lambda token: token_map.get(token))
+    request = ChatCompletionRequest(model="v41", messages=[], tools=TOOLS)
+    parsers = {}
+
+    def feed(token_id, text):
+        return api_openai._process_tools_stream(0, text, parsers, request, ordered=True, token_id=token_id)
+
+    feed(1, "<")
+    feed(DSML_ID, DSML)
+    feed(2, " calls><")
+    feed(DSML_ID, DSML)
+    heads = feed(3, ' invoke name="ping"><')
+    assert len(heads) == 1 and heads[0].name == "ping"
+    feed(DSML_ID, DSML)
+    keepalive = feed(4, ' parameter name="text" string="true">partial')
+    assert len(keepalive) == 1 and keepalive[0].parameters == ""
+    assert keepalive[0].tool_index == heads[0].tool_index
+
+
+def test_v41_non_stream_prompt_already_opened_tool_block(monkeypatch):
+    pieces = [
+        (1, f'<{DSML} invoke name="ping">'),
+        (2, f'<{DSML} parameter name="id" string="false">42</{DSML} parameter>'),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    monkeypatch.setattr(api_openai, "build_prompt", AsyncMock(return_value=f"<{DSML} calls>\n"))
+    request = ChatCompletionRequest(model="v41", messages=[], tools=TOOLS, tool_choice="required")
+    response = asyncio.run(api_openai.chat_completions_impl(request, None))
+    assert response.choices[0].finish_reason == "tool_calls"
+    call = response.choices[0].message.tool_calls[0].function
+    assert call.name == "ping"
+    assert json.loads(call.arguments) == {"id": 42}

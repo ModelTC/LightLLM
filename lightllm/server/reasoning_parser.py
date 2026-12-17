@@ -592,7 +592,7 @@ class BaseReasoningFormatDetector:
         think_end_token: str,
         force_reasoning: bool = False,
         stream_reasoning: bool = True,
-        tool_start_token: Optional[str] = None,
+        tool_start_token: Optional[str | tuple[str, ...]] = None,
     ):
         self.think_start_token = think_start_token
         self.think_end_token = think_end_token
@@ -607,12 +607,21 @@ class BaseReasoningFormatDetector:
     def _find_tool_start(self, text: str, at_line_start: bool = True) -> int:
         if self.tool_start_token is None:
             return -1
-        index = text.find(self.tool_start_token)
-        while index != -1:
-            if (index == 0 and at_line_start) or (index > 0 and text[index - 1] == "\n"):
-                return index
-            index = text.find(self.tool_start_token, index + 1)
-        return -1
+        matches = []
+        for token in self.tool_start_tokens:
+            index = text.find(token)
+            while index != -1:
+                if (index == 0 and at_line_start) or (index > 0 and text[index - 1] == "\n"):
+                    matches.append(index)
+                    break
+                index = text.find(token, index + 1)
+        return min(matches, default=-1)
+
+    @property
+    def tool_start_tokens(self) -> tuple[str, ...]:
+        if isinstance(self.tool_start_token, str):
+            return (self.tool_start_token,)
+        return self.tool_start_token or ()
 
     @property
     def grammar_start_token(self) -> str:
@@ -732,7 +741,7 @@ class BaseReasoningFormatDetector:
         if not self.stripped_think_start:
             tokens.append(self.think_start_token)
         if self._in_reasoning and self.tool_start_token is not None:
-            tokens.append(self.tool_start_token)
+            tokens.extend(self.tool_start_tokens)
         holdback = 0
         for token in tokens:
             for length in range(min(len(current_text), len(token) - 1), 0, -1):
@@ -809,7 +818,15 @@ class Qwen3Detector(BaseReasoningFormatDetector):
 
 
 class DeepSeekV4ReasoningDetector(BaseReasoningFormatDetector):
-    """A line-start DSML tool block can end V4 reasoning without </think>."""
+    """A line-start DSML tool block can end V4/V4.1 reasoning without </think>.
+
+    Supports optional token-ID-aware delimiter recognition (matching deepseek-recipe):
+    when ``token_id`` is provided and the tokenizer exposes distinct special token IDs
+    for ``</think>`` and ``｜DSML｜``, plain tokens that merely spell those markers are
+    preserved as literal text instead of ending reasoning or starting tool calls.
+    """
+
+    _DSML_TOKEN = "｜DSML｜"
 
     def __init__(self, stream_reasoning: bool = True, force_reasoning: bool = False):
         super().__init__(
@@ -817,8 +834,153 @@ class DeepSeekV4ReasoningDetector(BaseReasoningFormatDetector):
             "</think>",
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
-            tool_start_token="<｜DSML｜tool_calls>",
+            tool_start_token=("<｜DSML｜tool_calls>", "<｜DSML｜ calls>", "<｜DSML｜calls>", "<｜DSML｜ tool_calls>"),
         )
+        try:
+            self._think_end_token_id = get_token_id(self.think_end_token)
+            self._dsml_token_id = get_token_id(self._DSML_TOKEN)
+        except Exception:
+            self._think_end_token_id = None
+            self._dsml_token_id = None
+        self._token_id_capable = (
+            self._think_end_token_id is not None
+            and self._dsml_token_id is not None
+            and self._think_end_token_id != self._dsml_token_id
+        )
+        # Offsets in self._buffer corresponding to genuine special token IDs.
+        self._special_think_end_offsets: set[int] = set()
+        self._special_dsml_offsets: set[int] = set()
+        self._using_token_ids: bool = False
+
+    def _shift_special_offsets(self, advance: int) -> None:
+        if advance <= 0:
+            return
+        if self._special_think_end_offsets:
+            self._special_think_end_offsets = {
+                off - advance for off in self._special_think_end_offsets if off >= advance
+            }
+        if self._special_dsml_offsets:
+            self._special_dsml_offsets = {off - advance for off in self._special_dsml_offsets if off >= advance}
+
+    def _clear_special_offsets(self) -> None:
+        self._special_think_end_offsets.clear()
+        self._special_dsml_offsets.clear()
+
+    def _find_valid_think_end(self, text: str) -> int:
+        if not self._using_token_ids:
+            return text.find(self.think_end_token)
+        idx = text.find(self.think_end_token)
+        while idx != -1:
+            if idx in self._special_think_end_offsets:
+                return idx
+            idx = text.find(self.think_end_token, idx + 1)
+        return -1
+
+    def _find_valid_tool_start(self, text: str, at_line_start: bool = True) -> int:
+        if not self._using_token_ids:
+            return self._find_tool_start(text, at_line_start)
+        earliest = -1
+        for token in self.tool_start_tokens:
+            index = text.find(token)
+            while index != -1:
+                # All V4/V4.1 tool openers start with "<｜DSML｜", so ｜DSML｜ is at index + 1.
+                if ((index == 0 and at_line_start) or (index > 0 and text[index - 1] == "\n")) and (
+                    index + 1
+                ) in self._special_dsml_offsets:
+                    if earliest == -1 or index < earliest:
+                        earliest = index
+                    break
+                index = text.find(token, index + 1)
+        return earliest
+
+    def detect_and_parse(self, text: str) -> StreamingParseResult:
+        res = super().detect_and_parse(text)
+        if res.reasoning_text:
+            res.reasoning_text = res.reasoning_text.rstrip("\n")
+        return res
+
+    def flush(self) -> StreamingParseResult:
+        self._clear_special_offsets()
+        return super().flush()
+
+    def parse_streaming_increment(self, new_text: str, token_id: Optional[int] = None) -> StreamingParseResult:
+        if self.stripped_think_start and not self._in_reasoning and not self._buffer:
+            return StreamingParseResult(normal_text=new_text)
+        buf_offset = len(self._buffer)
+        if token_id is not None and self._token_id_capable:
+            self._using_token_ids = True
+            if token_id == self._think_end_token_id and new_text == self.think_end_token:
+                self._special_think_end_offsets.add(buf_offset)
+            elif token_id == self._dsml_token_id and new_text == self._DSML_TOKEN:
+                self._special_dsml_offsets.add(buf_offset)
+
+        self._buffer += new_text
+        current_text = self._buffer
+
+        strip_start = not self.stripped_think_start and self.think_start_token in current_text
+        strip_start = strip_start and current_text.lstrip().startswith(self.think_start_token)
+        if strip_start:
+            stripped = current_text.lstrip()
+            leading_ws = len(current_text) - len(stripped)
+            current_text = stripped.removeprefix(self.think_start_token)
+            self._shift_special_offsets(leading_ws + len(self.think_start_token))
+            self.stripped_think_start = True
+            self._in_reasoning = True
+            self._reasoning_line_start = True
+
+        end_idx = self._find_valid_think_end(current_text) if self._in_reasoning else -1
+        tool_idx = self._find_valid_tool_start(current_text, self._reasoning_line_start) if self._in_reasoning else -1
+        if self._in_reasoning and tool_idx != -1 and (end_idx == -1 or tool_idx < end_idx):
+            self._buffer = ""
+            self._clear_special_offsets()
+            self._in_reasoning = False
+            self.stripped_think_start = True
+            return StreamingParseResult(
+                reasoning_text=current_text[:tool_idx].rstrip(),
+                normal_text=current_text[tool_idx:],
+            )
+
+        if self._in_reasoning and end_idx != -1:
+            reasoning_text = current_text[:end_idx]
+            self._buffer = ""
+            self._clear_special_offsets()
+            self._in_reasoning = False
+            self.stripped_think_start = True
+            normal_text = current_text[end_idx + len(self.think_end_token) :]
+            return StreamingParseResult(normal_text=normal_text, reasoning_text=reasoning_text.rstrip())
+
+        # Hold only the suffix that could complete a delimiter in the next chunk.
+        tokens = [self.think_end_token] if self._in_reasoning else []
+        if not self.stripped_think_start:
+            tokens.append(self.think_start_token)
+        if self._in_reasoning and self.tool_start_tokens:
+            tokens.extend(self.tool_start_tokens)
+        holdback = 0
+        for token in tokens:
+            for length in range(min(len(current_text), len(token) - 1), 0, -1):
+                if current_text.endswith(token[:length]):
+                    holdback = max(holdback, length)
+                    break
+
+        emit_end = len(current_text) - holdback
+        # While in reasoning, also hold back trailing newlines immediately before the
+        # holdback window (deepseek-recipe NewlinesAndMarker semantics) so a newline
+        # directly preceding </think> or an implicit <｜DSML｜ calls> block is stripped
+        # cleanly rather than leaking into reasoning_text.
+        if self._in_reasoning:
+            while emit_end > 0 and current_text[emit_end - 1] == "\n":
+                emit_end -= 1
+
+        self._buffer = current_text[emit_end:]
+        self._shift_special_offsets(emit_end)
+        emitted = current_text[:emit_end]
+        if self._in_reasoning:
+            if emitted:
+                self._reasoning_line_start = emitted.endswith("\n")
+            return StreamingParseResult(reasoning_text=emitted)
+        if emitted.strip():
+            self.stripped_think_start = True
+        return StreamingParseResult(normal_text=emitted)
 
 
 class KimiDetector(BaseReasoningFormatDetector):
@@ -1029,7 +1191,17 @@ class ReasoningParser:
         self.reasoning_tokens = 0
         reasoning_enabled = self.detector._in_reasoning or requested_force_reasoning is True
         self._counting_reasoning = reasoning_enabled and model_type.lower() != "minimax-append-think"
-        self._think_end_token_id = get_token_id(self.detector.think_end_token)
+        try:
+            self._think_end_token_id = get_token_id(self.detector.think_end_token)
+            self._dsml_token_id = get_token_id("｜DSML｜") if self.detector.tool_start_tokens else None
+        except Exception:
+            self._think_end_token_id = None
+            self._dsml_token_id = None
+        self._token_id_dsml_capable = (
+            self._think_end_token_id is not None
+            and self._dsml_token_id is not None
+            and self._think_end_token_id != self._dsml_token_id
+        )
         # Keep only enough token spans to locate the beginning of an implicit
         # tool delimiter, including when its text spans several generated tokens.
         self._tool_token_window = deque()
@@ -1043,13 +1215,26 @@ class ReasoningParser:
         if token_id == self._think_end_token_id:
             self._counting_reasoning = False
         else:
-            if self.detector.tool_start_token is not None and token_text:
-                self._tool_token_window.append((token_text, self.reasoning_tokens))
-                window = "".join(part for part, _ in self._tool_token_window)
+            if self.detector.tool_start_tokens and token_text:
+                is_dsml_special = self._token_id_dsml_capable and token_id == self._dsml_token_id
+                self._tool_token_window.append((token_text, self.reasoning_tokens, is_dsml_special))
+                window = "".join(part for part, _, _ in self._tool_token_window)
                 boundary = self.detector._find_tool_start(window, self._tool_window_line_start)
+                if boundary != -1 and self._token_id_dsml_capable:
+                    # Verify that the ｜DSML｜ inside the matched opener came from the genuine DSML token ID.
+                    dsml_offset = boundary + 1
+                    cur = 0
+                    matched_special = False
+                    for part, _, sp in self._tool_token_window:
+                        if cur == dsml_offset and sp and part == "｜DSML｜":
+                            matched_special = True
+                            break
+                        cur += len(part)
+                    if not matched_special:
+                        boundary = -1
                 if boundary != -1:
                     offset = 0
-                    for part, count_before in self._tool_token_window:
+                    for part, count_before, _ in self._tool_token_window:
                         if offset + len(part) > boundary:
                             self.reasoning_tokens = count_before
                             self._counting_reasoning = False
@@ -1057,9 +1242,10 @@ class ReasoningParser:
                             return
                         offset += len(part)
                 remaining = len(window)
+                max_tool_token_len = max(len(t) for t in self.detector.tool_start_tokens)
                 while len(self._tool_token_window) > 1:
-                    part, _ = self._tool_token_window[0]
-                    if remaining - len(part) < len(self.detector.tool_start_token) + 1:
+                    part, _, _ = self._tool_token_window[0]
+                    if remaining - len(part) < max_tool_token_len + 1:
                         break
                     self._tool_token_window.popleft()
                     remaining -= len(part)
@@ -1072,9 +1258,14 @@ class ReasoningParser:
         ret = self.detector.detect_and_parse(full_text)
         return ret.reasoning_text, ret.normal_text
 
-    def parse_stream_chunk(self, chunk_text: str) -> Tuple[Optional[str], Optional[str]]:
+    def parse_stream_chunk(
+        self, chunk_text: str, token_id: Optional[int] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Streaming call: incremental parsing"""
-        ret = self.detector.parse_streaming_increment(chunk_text)
+        if isinstance(self.detector, DeepSeekV4ReasoningDetector):
+            ret = self.detector.parse_streaming_increment(chunk_text, token_id=token_id)
+        else:
+            ret = self.detector.parse_streaming_increment(chunk_text)
         return ret.reasoning_text, ret.normal_text
 
     def flush(self) -> Tuple[Optional[str], Optional[str]]:
