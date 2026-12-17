@@ -238,6 +238,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         if self.c4_indexer_metadata is not None:
             return self.c4_indexer_metadata
         import deep_gemm
+        from lightllm.common.basemodel.cuda_kernel.dsv4_sm103 import get_paged_mqa_logits_metadata_sm103
         from .triton_kernel.build_c4_indexer_page_table import build_c4_indexer_page_table
 
         valid_len = ((self.position_ids + 1) // 4).to(torch.int32)
@@ -265,7 +266,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
             rows_per_chunk = max(1, C4_PREFILL_LOGITS_BUDGET_BYTES // (aligned_c4_cap * 4))
         num_sms = deep_gemm.get_num_sms()
         schedulers = tuple(
-            deep_gemm.get_paged_mqa_logits_metadata(ctx_lens[start : start + rows_per_chunk], page_size, num_sms)
+            get_paged_mqa_logits_metadata_sm103(ctx_lens[start : start + rows_per_chunk], page_size, num_sms)
             for start in range(0, self.position_ids.numel(), rows_per_chunk)
         )
         self.c4_indexer_metadata = C4IndexerMetadata(

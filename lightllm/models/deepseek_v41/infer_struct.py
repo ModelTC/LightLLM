@@ -891,6 +891,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         ):
             return self.indexer_metadata
         import deep_gemm
+        from lightllm.common.basemodel.cuda_kernel.dsv4_sm103 import get_paged_mqa_logits_metadata_sm103
 
         hold_req_id = self.req_manager.HOLD_REQUEST_ID
         num_rows = int(self.position_ids.numel())
@@ -950,7 +951,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             )
             num_sms = deep_gemm.get_num_sms()
             schedulers = tuple(
-                deep_gemm.get_paged_mqa_logits_metadata(
+                get_paged_mqa_logits_metadata_sm103(
                     context_lengths[start : start + rows_per_chunk], page_size, num_sms
                 )
                 for start in range(0, num_rows, rows_per_chunk)
@@ -993,7 +994,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
             if not request_pages:
                 num_sms = deep_gemm.get_num_sms()
                 schedulers = tuple(
-                    deep_gemm.get_paged_mqa_logits_metadata(
+                    get_paged_mqa_logits_metadata_sm103(
                         context_lengths[start : start + rows_per_chunk], page_size, num_sms
                     )
                     for start in range(0, num_rows, rows_per_chunk)

@@ -156,3 +156,41 @@ def mega_moe_pre_dispatch_32(
         float(topk_weight_scale),
         None,
     )
+
+
+_PAGED_MQA_WS_CACHE: dict[int, torch.Tensor] = {}
+
+
+def get_paged_mqa_logits_metadata_sm103(
+    context_lens: torch.Tensor,
+    block_kv: int,
+    num_sms: int,
+) -> torch.Tensor:
+    """Drop-in zero-JIT SM100/SM103 replacement for deep_gemm.get_paged_mqa_logits_metadata."""
+    import deep_gemm
+
+    is_1d_or_n1 = context_lens.ndim == 1 or (context_lens.ndim == 2 and context_lens.shape[1] == 1)
+    if (
+        block_kv == 64
+        and is_1d_or_n1
+        and context_lens.dtype == torch.int32
+        and context_lens.is_cuda
+        and 1 <= num_sms <= 1024
+        and context_lens.shape[0] > 0
+    ):
+        mod = _load_module()
+        if mod is not None and hasattr(mod, "paged_mqa_metadata"):
+            lens_1d = context_lens.reshape(-1)
+            if not lens_1d.is_contiguous():
+                lens_1d = lens_1d.contiguous()
+            B = int(lens_1d.shape[0])
+            req_ws = max(1, B + (B + 4095) // 4096)
+            dev_idx = lens_1d.device.index if lens_1d.device.index is not None else torch.cuda.current_device()
+            ws = _PAGED_MQA_WS_CACHE.get(dev_idx)
+            if ws is None or ws.numel() < req_ws:
+                ws = torch.empty((max(req_ws, 16384 + 8),), dtype=torch.int32, device=lens_1d.device)
+                _PAGED_MQA_WS_CACHE[dev_idx] = ws
+            meta = torch.empty((num_sms + 1, 2), dtype=torch.int32, device=lens_1d.device)
+            mod.paged_mqa_metadata(lens_1d, meta, ws)
+            return meta
+    return deep_gemm.get_paged_mqa_logits_metadata(context_lens, block_kv, num_sms)

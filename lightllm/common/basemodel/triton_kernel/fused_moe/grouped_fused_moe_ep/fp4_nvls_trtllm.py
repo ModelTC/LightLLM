@@ -167,7 +167,11 @@ def prepare_nvls_trtllm_weights(w13: Any, w2: Any) -> Dict[str, Any]:
         return state
 
     _ensure_autotune_loaded()
-    from flashinfer import reorder_rows_for_gated_act_gemm, shuffle_matrix_a, shuffle_matrix_sf_a
+    from flashinfer import block_scale_interleave, reorder_rows_for_gated_act_gemm
+    from flashinfer.quantization.fp4_quantization import (
+        get_shuffle_matrix_a_row_indices,
+        get_shuffle_matrix_sf_a_row_indices,
+    )
 
     w13_q_raw, w13_sf_raw = w13.weight, w13.weight_scale
     w2_q_raw, w2_sf_raw = w2.weight, w2.weight_scale
@@ -186,18 +190,31 @@ def prepare_nvls_trtllm_weights(w13: Any, w2: Any) -> Dict[str, Any]:
     w13_ug = torch.cat([w13_q[:, inter:, :], w13_q[:, :inter, :]], dim=1).contiguous()
     w13_sf_ug = torch.cat([w13_sf[:, inter:, :], w13_sf[:, :inter, :]], dim=1).contiguous()
 
-    w13_shuf = torch.empty_like(w13_ug)
-    w13_sf_shuf = torch.empty_like(w13_sf_ug)
-    w2_shuf = torch.empty_like(w2_q)
-    w2_sf_shuf = torch.empty_like(w2_sf)
+    perm_cache = getattr(prepare_nvls_trtllm_weights, "_perm_cache", None)
+    if perm_cache is None:
+        perm_cache = {}
+        prepare_nvls_trtllm_weights._perm_cache = perm_cache
+    perm_key = (device, inter, hidden)
+    perms = perm_cache.get(perm_key)
+    if perms is None:
+        ar_13 = torch.arange(2 * inter, dtype=torch.int64, device=device).unsqueeze(1)
+        reord_13 = reorder_rows_for_gated_act_gemm(ar_13).squeeze(1)
+        idx_w13 = reord_13[get_shuffle_matrix_a_row_indices(w13_ug[0], 128).to(device)]
+        idx_w13_sf = reord_13[get_shuffle_matrix_sf_a_row_indices(w13_sf_ug[0], 128).to(device)]
+        idx_w2 = get_shuffle_matrix_a_row_indices(w2_q[0], 128).to(device)
+        idx_w2_sf = get_shuffle_matrix_sf_a_row_indices(w2_sf[0], 128).to(device)
+        perms = (idx_w13, idx_w13_sf, idx_w2, idx_w2_sf)
+        perm_cache[perm_key] = perms
+    idx_w13, idx_w13_sf, idx_w2, idx_w2_sf = perms
 
-    for e in range(num_local_experts):
-        w13_shuf[e] = shuffle_matrix_a(reorder_rows_for_gated_act_gemm(w13_ug[e]), 128)
-        w13_sf_shuf[e] = shuffle_matrix_sf_a(
-            reorder_rows_for_gated_act_gemm(w13_sf_ug[e]), 128
-        ).view(2 * inter, hidden // 32)
-        w2_shuf[e] = shuffle_matrix_a(w2_q[e], 128)
-        w2_sf_shuf[e] = shuffle_matrix_sf_a(w2_sf[e], 128).view(hidden, inter // 32)
+    w13_shuf = w13_ug.index_select(1, idx_w13)
+    w13_sf_shuf = block_scale_interleave(w13_sf_ug.index_select(1, idx_w13_sf)).view(
+        num_local_experts, 2 * inter, hidden // 32
+    )
+    w2_shuf = w2_q.index_select(1, idx_w2)
+    w2_sf_shuf = block_scale_interleave(w2_sf.index_select(1, idx_w2_sf)).view(
+        num_local_experts, hidden, inter // 32
+    )
 
     del w13_ug, w13_sf_ug
 
@@ -259,12 +276,12 @@ def nvls_trtllm_moe_impl(
             or "16640"
         )
     else:
-        max_cap = int(os.getenv("LIGHTLLM_MEGA_MOE_MAX_TOKENS", "384") or "384")
+        max_cap = int(os.getenv("LIGHTLLM_MEGA_MOE_MAX_TOKENS", "640") or "640")
     if max_cap <= 0:
-        max_cap = 16640 if is_prefill else 384
+        max_cap = 16640 if is_prefill else 640
     buf = get_or_create_nvls_trtllm_buffer(max_tokens_per_rank=max_cap, hidden=hidden, topk=topk)
     assert num_tokens <= buf["max_tokens_per_rank"], (
-        f"NVLS TRTLLM-Gen MoE num_tokens={num_tokens} > max_tokens_per_rank={buf[max_tokens_per_rank]}"
+        f"NVLS TRTLLM-Gen MoE num_tokens={num_tokens} > max_tokens_per_rank={buf['max_tokens_per_rank']}"
     )
 
     rank = buf["rank"]

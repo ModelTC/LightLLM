@@ -260,10 +260,11 @@ class DistributeGroupManager:
             if not args.disable_flashinfer_allreduce:
                 group.init_flashinfer_reduce()
             self.groups.append(group)
-        if getattr(args, "dp", 1) > 1:
-            global_world_size = get_global_world_size()
-            self.dp_control_group = dist.new_group(ranks=list(range(global_world_size)), backend="gloo")
+        global_world_size = get_global_world_size()
+        if global_world_size > 1:
             self.nvls_dp_sync_group = dist.new_group(ranks=list(range(global_world_size)), backend="gloo")
+        if getattr(args, "dp", 1) > 1:
+            self.dp_control_group = dist.new_group(ranks=list(range(global_world_size)), backend="gloo")
             nnodes = int(getattr(args, "nnodes", 1) or 1)
             node_world_size = get_node_world_size()
             if nnodes > 1 and node_world_size > 0 and global_world_size == nnodes * node_world_size:
