@@ -9,6 +9,8 @@ from lightllm.server.core.objs.py_sampling_params import SamplingParams as PySam
 from lightllm.server.router.model_infer.structured_output.state import ConstraintState
 from lightllm.server.router.model_infer.structured_output.state_factory import OutputConstraintStateFactory
 
+DSML_OPENER = "\uff5cDSML\uff5c"
+
 
 def make_state(compiler, budget, marker=b"]>", grammar=None):
     params = ConstraintOutParams()
@@ -326,3 +328,98 @@ def test_unbudgeted_request_does_not_inspect_budget_configuration(monkeypatch):
     params.init(None)
     asyncio.run(params.verify_cpu_async(None))
     configuration.assert_not_called()
+
+
+def test_implicit_dsml_reasoning_exit_for_budget_only(compiler):
+    dsml_token = ord("<")
+    params = ConstraintOutParams()
+    params.initialize(None, "", "", "", list(b"]>"), thinking_token_budget=3)
+    state = ConstraintState.from_grammar(None, params, implicit_reasoning_exit_token_ids=(dsml_token,))
+
+    # Commit one thinking token, then emit the implicit DSML opener before the budget is reached.
+    state.commit(ord("a"))
+    assert state.in_reasoning is True
+    assert state.reasoning_tokens == 1
+
+    # Speculative MTP rollback: drafting the opener must not permanently exit reasoning.
+    mask = next_tokens(state, [dsml_token, ord("x"), ord("y"), ord("z")])
+    assert mask.all()
+    assert state.in_reasoning is True
+    assert state.reasoning_tokens == 1
+
+    # Committing the opener exits reasoning permanently; later tokens are not masked by the budget.
+    state.commit(dsml_token)
+    assert state.in_reasoning is False
+    for tok in b"tool_call_body_longer_than_budget":
+        assert next_tokens(state).all()
+        state.commit(tok)
+    assert state.error is None
+
+    # An exhausted budget still forces the explicit reasoning end before the implicit opener.
+    state2 = ConstraintState.from_grammar(None, params, implicit_reasoning_exit_token_ids=(dsml_token,))
+    for tok in b"abc":
+        state2.commit(tok)
+    assert next_tokens(state2)[0].nonzero().flatten().tolist() == [ord("]")]
+    assert state2._accept_token(dsml_token) is False
+
+    # Grammar-constrained requests do not exit reasoning implicitly through the opener.
+    payload = asyncio.run(compiler.compile("regex", "ab"))
+    compiled = compiler.output_constraint_state_factory.get_grammar(payload)
+    state_grammar = ConstraintState.from_grammar(compiled, params, implicit_reasoning_exit_token_ids=(dsml_token,))
+    state_grammar.commit(dsml_token)
+    assert state_grammar.in_reasoning is True
+
+
+def test_pd_replay_and_infer_batch_resolve_dsml_implicit_exit(monkeypatch):
+    from unittest.mock import patch
+    from lightllm.server.router.model_infer import infer_batch as ib_mod
+
+    dsml_token = 42
+    factory = OutputConstraintStateFactory(
+        tokenizer=None,
+        vocab_size=257,
+        eos_ids=[256],
+        implicit_reasoning_exit_token_ids=(dsml_token,),
+    )
+    params = ConstraintOutParams()
+    params.initialize(None, "", "", "", list(b"]>"), thinking_token_budget=2)
+    params.pd_previous_output_len = 2
+    shm_req = SimpleNamespace(
+        input_len=4,
+        shm_prompt_ids=SimpleNamespace(arr=[1, 2, ord("x"), dsml_token]),
+        get_compiled_grammar=lambda: None,
+    )
+    sampling_params = SimpleNamespace(shm_param=SimpleNamespace(constraint_out_params=params))
+    state = factory.create_state(shm_req, sampling_params)
+    assert state is not None
+    assert state.error is None
+    assert state.in_reasoning is False
+
+    # Resolve the opener only for deepseek-v4, not for other reasoning parsers.
+    fake_tok = SimpleNamespace(
+        unk_token_id=0,
+        convert_tokens_to_ids=lambda tok: 128825 if tok == DSML_OPENER else 0,
+    )
+    ctx = ib_mod.InferenceContext.__new__(ib_mod.InferenceContext)
+    ctx.vocab_size = 129280
+    ctx.args = SimpleNamespace(
+        output_constraint_mode=None,
+        reasoning_parser="deepseek-v4",
+        model_dir="/fake",
+        tokenizer_mode="fast",
+        trust_remote_code=False,
+        eos_id=[1],
+    )
+    with (
+        patch.object(ib_mod, "enable_thinking_budget", return_value=True),
+        patch("lightllm.server.tokenizer.get_tokenizer", return_value=fake_tok),
+    ):
+        fac_v4 = ctx._init_output_constraint_state_factory()
+    assert fac_v4 is not None
+    assert fac_v4.implicit_reasoning_exit_token_ids == (128825,)
+
+    ctx.args.reasoning_parser = "deepseek-r1"
+    with patch.object(ib_mod, "enable_thinking_budget", return_value=True):
+        fac_r1 = ctx._init_output_constraint_state_factory()
+    assert fac_r1 is not None
+    assert fac_r1.implicit_reasoning_exit_token_ids == ()

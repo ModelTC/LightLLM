@@ -23,6 +23,8 @@ class ConstraintState:
     matcher: Optional["GrammarMatcher"]
     thinking_token_budget: int = -1
     reasoning_end_token_ids: Tuple[int, ...] = ()
+    # DeepSeek V4 starts a tool call with this DSML opener without an explicit reasoning end.
+    implicit_reasoning_exit_token_ids: Tuple[int, ...] = ()
 
     # 运行时的阶段、错误、匹配后缀和计数。
     in_reasoning: bool = False
@@ -33,7 +35,12 @@ class ConstraintState:
     _grammar_steps: int = field(default=0, init=False)
 
     @classmethod
-    def from_grammar(cls, grammar: Optional["CompiledGrammar"], params: "ConstraintOutParams") -> "ConstraintState":
+    def from_grammar(
+        cls,
+        grammar: Optional["CompiledGrammar"],
+        params: "ConstraintOutParams",
+        implicit_reasoning_exit_token_ids: Sequence[int] = (),
+    ) -> "ConstraintState":
         matcher = None
         if grammar is not None:
             import xgrammar as xgr
@@ -44,6 +51,7 @@ class ConstraintState:
             matcher=matcher,
             in_reasoning=bool(reasoning_end_token_ids),
             reasoning_end_token_ids=reasoning_end_token_ids,
+            implicit_reasoning_exit_token_ids=tuple(implicit_reasoning_exit_token_ids),
             thinking_token_budget=params.thinking_token_budget,
         )
 
@@ -120,7 +128,9 @@ class ConstraintState:
                     return False
                 self.reasoning_tokens += 1
                 self.reasoning_tail = (self.reasoning_tail + (token_id,))[-len(self.reasoning_end_token_ids) :]
-                if self.reasoning_tail == self.reasoning_end_token_ids:
+                if self.reasoning_tail == self.reasoning_end_token_ids or (
+                    self.matcher is None and forced_token is None and token_id in self.implicit_reasoning_exit_token_ids
+                ):
                     self.in_reasoning = False
                 # 思考内容和结束标记只推进 reasoning 状态，不进入 grammar matcher。
                 return True

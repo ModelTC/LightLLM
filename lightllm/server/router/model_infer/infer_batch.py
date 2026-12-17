@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_DEEPSEEK_V4_DSML_OPENER = "\uff5cDSML\uff5c"
+
 
 @dataclass
 class InferenceContext:
@@ -89,18 +91,28 @@ class InferenceContext:
         from lightllm.server.router.model_infer.structured_output.state_factory import OutputConstraintStateFactory
 
         tokenizer = None
-        if use_xgrammar:
+        reasoning_parser = getattr(self.args, "reasoning_parser", None)
+        need_dsml_exit_token = reasoning_parser == "deepseek-v4"
+        if use_xgrammar or need_dsml_exit_token:
             from lightllm.server.tokenizer import get_tokenizer
 
             # HTTP workers already compiled the grammar. Inference needs only the
-            # shared tokenizer information to deserialize their artifacts.
+            # shared tokenizer information to deserialize artifacts or resolve the
+            # DeepSeek V4 DSML opener token.
             tokenizer = get_tokenizer(
                 self.args.model_dir, self.args.tokenizer_mode, trust_remote_code=self.args.trust_remote_code
             )
+        implicit_reasoning_exit_token_ids = ()
+        if need_dsml_exit_token and tokenizer is not None:
+            dsml_id = tokenizer.convert_tokens_to_ids(_DEEPSEEK_V4_DSML_OPENER)
+            unk_id = getattr(tokenizer, "unk_token_id", None)
+            if isinstance(dsml_id, int) and 0 <= dsml_id < self.vocab_size and dsml_id != unk_id:
+                implicit_reasoning_exit_token_ids = (dsml_id,)
         return OutputConstraintStateFactory(
-            tokenizer=tokenizer,
+            tokenizer=tokenizer if use_xgrammar else None,
             vocab_size=self.vocab_size,
             eos_ids=self.args.eos_id,
+            implicit_reasoning_exit_token_ids=implicit_reasoning_exit_token_ids,
         )
 
     def init_cpu_embed_cache_client(self):
