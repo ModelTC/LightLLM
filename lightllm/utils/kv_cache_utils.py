@@ -23,7 +23,8 @@ from lightllm.utils.dist_utils import get_current_device_id
 logger = init_logger(__name__)
 
 
-def compute_token_list_hash(tokens: List[int] | np.ndarray, cpu_cache_token_page_size: int) -> List[int]:
+def compute_token_list_hash(tokens: np.ndarray, cpu_cache_token_page_size: int) -> List[int]:
+    assert isinstance(tokens, np.ndarray) and tokens.dtype == np.int64 and tokens.ndim == 1
     if len(tokens) == 0:
         return []
 
@@ -38,7 +39,7 @@ def compute_token_list_hash(tokens: List[int] | np.ndarray, cpu_cache_token_page
     hsum = xxhash.xxh3_128()
     usable_len = calcu_num * cpu_cache_token_page_size
 
-    if isinstance(tokens, np.ndarray) and tokens.dtype in (np.int64, np.uint64) and tokens.flags.c_contiguous:
+    if tokens.flags.c_contiguous:
         tokens_u64 = tokens[:usable_len].view(np.uint64)
     else:
         tokens_u64 = np.ascontiguousarray(tokens[:usable_len], dtype=np.uint64)

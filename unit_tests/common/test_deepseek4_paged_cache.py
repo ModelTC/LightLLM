@@ -1301,7 +1301,7 @@ def test_hybrid_radix_hit_fork_pause_abort_and_eviction(cache, monkeypatch, hash
         req.cache_tiers = {CacheTier.GPU}
         req.sampling_param = SimpleNamespace(disable_prompt_cache=False)
         req.prompt_selected_logprobs = SimpleNamespace(copy_capture_slots_if_needed=lambda **kwargs: None)
-        tokens = list(range(total_len))
+        tokens = np.arange(total_len, dtype=np.int64)
         hashes = compute_token_list_hash(tokens, hash_page_size)
         req.shm_req = SimpleNamespace(
             input_len=total_len,

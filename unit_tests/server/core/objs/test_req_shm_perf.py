@@ -185,14 +185,21 @@ def test_req_shm_numpy_write_and_round_trip():
 
 
 def test_compute_token_list_hash_parity():
-    tokens_list = list(range(1025))
-    tokens_np = np.asarray(tokens_list, dtype=np.int64)
+    tokens_np = np.arange(1025, dtype=np.int64)
     tokens_strided = np.arange(2050, dtype=np.int64)[::2]
+    tokens_strided_contig = np.ascontiguousarray(tokens_strided)
 
-    h_list = compute_token_list_hash(tokens_list, 256)
     h_np = compute_token_list_hash(tokens_np, 256)
     h_strided = compute_token_list_hash(tokens_strided, 256)
 
-    assert len(h_list) == 4
-    assert h_list == h_np
-    assert compute_token_list_hash(tokens_strided.tolist(), 256) == h_strided
+    assert len(h_np) == 4
+    assert compute_token_list_hash(tokens_strided_contig, 256) == h_strided
+
+    for bad_tokens in (
+        [1, 2, 3],
+        np.array([1, 2, 3], dtype=np.uint64),
+        np.array([1, 2, 3], dtype=np.int32),
+        np.zeros((1, 4), dtype=np.int64),
+    ):
+        with pytest.raises(AssertionError):
+            compute_token_list_hash(bad_tokens, 2)
