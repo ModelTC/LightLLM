@@ -9,6 +9,30 @@ from lightllm.utils.config_utils import get_generation_config_dict
 
 MAX_SEED = (1 << 63) - 1
 
+# Optional sampling fields with a non-null default. OpenAI clients may send null for these to mean "not set",
+# so null is treated like an omitted field: the declared or generation-config default applies instead of
+# None reaching SamplingParams, which cannot store it.
+_NULL_AS_OMITTED_SAMPLING_FIELDS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "n",
+        "best_of",
+        "presence_penalty",
+        "frequency_penalty",
+        "do_sample",
+        "top_k",
+        "repetition_penalty",
+        "ignore_eos",
+    }
+)
+
+
+def _drop_null_sampling_fields(data: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        key: value for key, value in data.items() if value is not None or key not in _NULL_AS_OMITTED_SAMPLING_FIELDS
+    }
+
 
 class ImageURL(BaseModel):
     url: str
@@ -200,7 +224,9 @@ class CompletionRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def apply_loaded_defaults(cls, data: Any):
-        """Apply loaded default values if field is not provided."""
+        """Apply loaded default values if field is not provided. A null sampling field counts as not provided."""
+        if isinstance(data, dict):
+            data = _drop_null_sampling_fields(data)
         if isinstance(data, dict) and cls._loaded_defaults:
             for key, value in cls._loaded_defaults.items():
                 if key not in data:
@@ -292,7 +318,9 @@ class ChatCompletionRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def apply_loaded_defaults(cls, data: Any):
-        """Apply loaded default values if field is not provided."""
+        """Apply loaded default values if field is not provided. A null sampling field counts as not provided."""
+        if isinstance(data, dict):
+            data = _drop_null_sampling_fields(data)
         if isinstance(data, dict) and cls._loaded_defaults:
             for key, value in cls._loaded_defaults.items():
                 if key not in data:
