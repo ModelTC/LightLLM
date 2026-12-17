@@ -973,3 +973,465 @@ def test_large_100kb_streaming_invoke_stays_linear_time(monkeypatch):
     elapsed_plain = time.monotonic() - t1
     assert json.loads("".join(d.parameters for d in deltas)) == {"content": "".join(payload_chunks)}
     assert elapsed_plain < 2.0
+
+
+def test_plain_bpe_dsml_opener_codex_exec_command_parses_in_stream(monkeypatch):
+    # Reproduces Codex Desktop leak where the model emits canonical <｜DSML｜ calls>
+    # using plain BPE tokens (28217='｜', 10525='DS', 7398='ML', 28217='｜') instead of
+    # added token 128825 ('｜DSML｜').
+    def plain_dsml():
+        return [(28217, "｜"), (10525, "DS"), (7398, "ML"), (28217, "｜")]
+
+    exec_tools = [
+        Tool.model_validate(
+            {
+                "type": "function",
+                "function": {
+                    "name": "exec_command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "cmd": {"type": "string"},
+                            "workdir": {"type": "string"},
+                            "sandbox_permissions": {"type": "string"},
+                            "justification": {"type": "string"},
+                            "prefix_rule": {"type": "array"},
+                        },
+                    },
+                },
+            }
+        )
+    ]
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "\n\n<"),
+        *plain_dsml(),
+        (2, " calls>\n<"),
+        *plain_dsml(),
+        (3, ' invoke name="exec_command">\n<'),
+        *plain_dsml(),
+        (4, ' parameter name="cmd" string="true">cat SKILL.md</'),
+        *plain_dsml(),
+        (5, " parameter>\n<"),
+        *plain_dsml(),
+        (6, ' parameter name="workdir" string="true">/tmp/q27</'),
+        *plain_dsml(),
+        (7, " parameter>\n<"),
+        *plain_dsml(),
+        (8, ' parameter name="sandbox_permissions" string="true">require_escalated</'),
+        *plain_dsml(),
+        (9, " parameter>\n<"),
+        *plain_dsml(),
+        (10, ' parameter name="justification" string="true">Read skill</'),
+        *plain_dsml(),
+        (11, " parameter>\n<"),
+        *plain_dsml(),
+        (12, ' parameter name="prefix_rule" string="false">["cat", "SKILL.md"]</'),
+        *plain_dsml(),
+        (13, " parameter>\n</"),
+        *plain_dsml(),
+        (14, " invoke>\n</"),
+        *plain_dsml(),
+        (15, " calls>"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "analyze resume"}],
+        tools=exec_tools,
+        tool_choice="auto",
+        stream=True,
+    )
+    finish, content, calls = _collect_chat_stream(req)
+    assert finish == "tool_calls"
+    assert not content.strip()
+    assert len(calls) == 1
+    assert calls[0]["name"] == "exec_command"
+    assert json.loads(calls[0]["arguments"]) == {
+        "cmd": "cat SKILL.md",
+        "workdir": "/tmp/q27",
+        "sandbox_permissions": "require_escalated",
+        "justification": "Read skill",
+        "prefix_rule": ["cat", "SKILL.md"],
+    }
+
+
+def test_plain_bpe_dsml_opener_in_markdown_code_fence_stays_prose(monkeypatch):
+    plain_id = 55555
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "Example:\n``"),
+        (2, "`xml\n<"),
+        (plain_id, DSML),
+        (3, " calls>\n<"),
+        (plain_id, DSML),
+        (4, ' invoke name="ping"></'),
+        (plain_id, DSML),
+        (5, " invoke>\n</"),
+        (plain_id, DSML),
+        (6, " calls>\n```\n"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "show syntax"}],
+        tools=TOOLS,
+        tool_choice="auto",
+        stream=True,
+    )
+    finish, content, calls = _collect_chat_stream(req)
+    assert finish == "stop"
+    assert calls == []
+    assert f"<{DSML} calls>" in content
+    assert 'invoke name="ping"' in content
+
+
+def test_plain_bpe_dsml_opener_with_unknown_tool_or_prose_stays_prose(monkeypatch):
+    plain_id = 55555
+    # 1. Line-start plain-BPE DSML with an unregistered example tool name stays prose.
+    pieces_unknown = [
+        (THINK_END_ID, "</think>"),
+        (1, "Syntax:\n<"),
+        (plain_id, DSML),
+        (2, " calls>\n<"),
+        (plain_id, DSML),
+        (3, ' invoke name="example_tool"></'),
+        (plain_id, DSML),
+        (4, " invoke>\n</"),
+        (plain_id, DSML),
+        (5, " calls>"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces_unknown)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "show syntax"}],
+        tools=TOOLS,
+        tool_choice="auto",
+        stream=True,
+    )
+    finish, content, calls = _collect_chat_stream(req)
+    assert finish == "stop"
+    assert calls == []
+    assert 'invoke name="example_tool"' in content
+
+    # 2. Line-start plain-BPE <｜DSML｜ calls> followed by prose (not an invoke) stays prose.
+    pieces_prose = [
+        (THINK_END_ID, "</think>"),
+        (1, "\n<"),
+        (plain_id, DSML),
+        (2, " calls> is the opening wrapper."),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces_prose)
+    finish2, content2, calls2 = _collect_chat_stream(req)
+    assert finish2 == "stop"
+    assert calls2 == []
+    assert content2 == f"\n<{DSML} calls> is the opening wrapper."
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    "wrapper,sep,param_attr,raw_val,expected_val",
+    [
+        ("calls", "", ' string="true"', "ok", "ok"),
+        ("calls", "  ", ' string="true"', "ok", "ok"),
+        ("tool_calls", " ", "", "42", 42),
+    ],
+    ids=["no_space", "double_space", "tool_calls_optional_string_attr"],
+)
+def test_v41_dsml_whitespace_and_wrapper_variants(monkeypatch, stream, wrapper, sep, param_attr, raw_val, expected_val):
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "\n\n<"),
+        (DSML_ID, DSML),
+        (2, f"{sep}{wrapper}>\n<"),
+        (DSML_ID, DSML),
+        (3, f'{sep}invoke name="ping">\n<'),
+        (DSML_ID, DSML),
+        (4, f'{sep}parameter name="x"{param_attr}>{raw_val}</'),
+        (DSML_ID, DSML),
+        (5, f"{sep}parameter>\n</"),
+        (DSML_ID, DSML),
+        (6, f"{sep}invoke>\n</"),
+        (DSML_ID, DSML),
+        (7, f"{sep}{wrapper}>"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "ping"}],
+        tools=TOOLS,
+        tool_choice="auto",
+        stream=stream,
+    )
+    if stream:
+        finish, content, calls = _collect_chat_stream(req)
+    else:
+        resp = asyncio.run(api_openai.chat_completions_impl(req, None))
+        ch = resp.choices[0]
+        finish, content = ch.finish_reason, ch.message.content
+        calls = [tc.function.model_dump() for tc in ch.message.tool_calls or []]
+    assert finish == "tool_calls"
+    assert not content.strip()
+    assert len(calls) == 1
+    assert calls[0]["name"] == "ping"
+    assert json.loads(calls[0]["arguments"]) == {"x": expected_val}
+
+
+def test_v41_non_stream_recovers_unclosed_invoke_and_missing_space(monkeypatch):
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "\n<"),
+        (DSML_ID, DSML),
+        (2, "calls>\n<"),
+        (DSML_ID, DSML),
+        (3, 'invoke name="WebFetch">\n<'),
+        (DSML_ID, DSML),
+        (4, 'parameter name="url" string="true">https://example.com</parameter>\n'),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "fetch"}],
+        tools=TOOLS,
+        tool_choice="auto",
+        stream=False,
+    )
+    resp = asyncio.run(api_openai.chat_completions_impl(req, None))
+    ch = resp.choices[0]
+    assert ch.finish_reason == "tool_calls"
+    assert ch.message.content == ""
+    assert len(ch.message.tool_calls) == 1
+    assert ch.message.tool_calls[0].function.name == "WebFetch"
+    assert json.loads(ch.message.tool_calls[0].function.arguments) == {"url": "https://example.com"}
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("opener_tail", ["calls>", " tool_calls>"], ids=["no_space_calls", "spaced_tool_calls"])
+def test_reasoning_parser_exits_on_v41_dsml_variants_without_think_end(monkeypatch, stream, opener_tail):
+    pieces = [
+        (10, "plan step\n"),
+        (11, "<"),
+        (DSML_ID, DSML),
+        (12, f"{opener_tail}\n<"),
+        (DSML_ID, DSML),
+        (13, ' invoke name="ping"></'),
+        (DSML_ID, DSML),
+        (14, " invoke>\n</"),
+        (DSML_ID, DSML),
+        (15, opener_tail),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "ping"}],
+        tools=TOOLS,
+        tool_choice="auto",
+        stream=stream,
+    )
+    if stream:
+        finish, content, calls = _collect_chat_stream(req)
+    else:
+        resp = asyncio.run(api_openai.chat_completions_impl(req, None))
+        ch = resp.choices[0]
+        finish, content = ch.finish_reason, ch.message.content
+        assert ch.message.reasoning == "plan step"
+        calls = [tc.function.model_dump() for tc in ch.message.tool_calls or []]
+    assert finish == "tool_calls"
+    assert not content.strip()
+    assert len(calls) == 1
+    assert calls[0]["name"] == "ping"
+    assert json.loads(calls[0]["arguments"]) == {}
+
+
+@pytest.mark.parametrize(
+    "tools_arg,tool_choice,env_val,expected_banned",
+    [
+        (None, "auto", None, []),
+        (None, "auto", "1", [DSML_ID]),
+        ([], "auto", "1", [DSML_ID]),
+        (TOOLS, "none", "1", [DSML_ID]),
+        (TOOLS, "auto", "1", []),
+        (None, "auto", "0", []),
+    ],
+    ids=[
+        "default_off",
+        "opt_in_no_tools",
+        "opt_in_empty_tools",
+        "opt_in_tool_choice_none",
+        "opt_in_with_tools",
+        "explicit_disabled",
+    ],
+)
+def test_no_tools_bans_dsml_special_token_in_sampling_params(
+    monkeypatch, tools_arg, tool_choice, env_val, expected_banned
+):
+    if env_val is None:
+        monkeypatch.delenv("LIGHTLLM_BAN_DSML_WITHOUT_TOOLS", raising=False)
+    else:
+        monkeypatch.setenv("LIGHTLLM_BAN_DSML_WITHOUT_TOOLS", env_val)
+
+    captured = {}
+    token_map = {"</think>": THINK_END_ID, DSML: DSML_ID}
+    monkeypatch.setattr("lightllm.server.reasoning_parser.get_token_id", lambda t: token_map.get(t))
+    monkeypatch.setattr("lightllm.utils.config_utils.get_token_id", lambda t: token_map.get(t))
+
+    async def generate(prompt, sampling_params, multimodal_params, request=None):
+        captured["invalid_token_ids"] = sampling_params.invalid_token_ids.to_list()
+        yield 0, "ok", {"id": 1, "prompt_tokens": 5}, FinishStatus(FinishStatus.FINISHED_STOP)
+
+    args = StartArgs(reasoning_parser="deepseek-v4", tool_call_parser="deepseekv41")
+    manager = SimpleNamespace(tokenizer=None, output_grammar_compiler=None, generate=generate)
+    monkeypatch.setattr(api_openai, "get_env_start_args", lambda: args)
+    monkeypatch.setattr(api_openai, "build_prompt", AsyncMock(return_value="prompt"))
+    monkeypatch.setattr(build_prompt, "tokenizer_supports_force_thinking", lambda: True)
+    monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(args=args, httpserver_manager=manager))
+
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=tools_arg,
+        tool_choice=tool_choice,
+        stream=False,
+    )
+    asyncio.run(api_openai.chat_completions_impl(req, None))
+    assert captured["invalid_token_ids"] == expected_banned
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    "tools_arg,tool_choice",
+    [(None, "auto"), ([], "auto"), (TOOLS, "none")],
+    ids=["no_tools", "empty_tools", "tool_choice_none"],
+)
+def test_no_tools_dsml_leak_guard_suppresses_zip_case_and_emits_fallback(
+    monkeypatch, stream, tools_arg, tool_choice
+):
+    from lightllm.server.function_call_parser import DEFAULT_NO_TOOLS_DSML_FALLBACK_TEXT
+
+    monkeypatch.delenv("LIGHTLLM_GUARD_DSML_WITHOUT_TOOLS", raising=False)
+    monkeypatch.delenv("LIGHTLLM_NO_TOOLS_DSML_FALLBACK_TEXT", raising=False)
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "\n\n<"),
+        (28217, "｜"),
+        (10525, "DS"),
+        (7398, "ML"),
+        (28217, "｜"),
+        (2, " calls>\n<"),
+        (28217, "｜"),
+        (10525, "DS"),
+        (7398, "ML"),
+        (28217, "｜"),
+        (3, ' invoke name="workspace_shell">\n<'),
+        (28217, "｜"),
+        (10525, "DS"),
+        (7398, "ML"),
+        (28217, "｜"),
+        (4, ' parameter name="command" string="true">date -u; curl weather</'),
+        (28217, "｜"),
+        (10525, "DS"),
+        (7398, "ML"),
+        (28217, "｜"),
+        (5, " parameter>\n</"),
+        (28217, "｜"),
+        (10525, "DS"),
+        (7398, "ML"),
+        (28217, "｜"),
+        (6, " invoke>\n</"),
+        (28217, "｜"),
+        (10525, "DS"),
+        (7398, "ML"),
+        (28217, "｜"),
+        (7, " calls>"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "大庆天气"}],
+        tools=tools_arg,
+        tool_choice=tool_choice,
+        stream=stream,
+    )
+    if stream:
+        finish, content, calls = _collect_chat_stream(req)
+    else:
+        resp = asyncio.run(api_openai.chat_completions_impl(req, None))
+        ch = resp.choices[0]
+        finish, content = ch.finish_reason, ch.message.content
+        calls = [tc.function.model_dump() for tc in ch.message.tool_calls or []]
+    assert finish == "stop"
+    assert calls == []
+    assert "DSML" not in content
+    assert content == DEFAULT_NO_TOOLS_DSML_FALLBACK_TEXT
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_no_tools_dsml_leak_guard_keeps_preamble_and_drops_unclosed_dsml(monkeypatch, stream):
+    monkeypatch.delenv("LIGHTLLM_GUARD_DSML_WITHOUT_TOOLS", raising=False)
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "我目前无法直接联网查天气。"),
+        (2, "\n\n<"),
+        (28217, "｜"),
+        (10525, "DS"),
+        (7398, "ML"),
+        (28217, "｜"),
+        (3, ' calls>\n<｜DSML｜ invoke name="workspace_shell">truncated'),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "大庆天气"}],
+        tools=None,
+        stream=stream,
+    )
+    if stream:
+        finish, content, calls = _collect_chat_stream(req)
+    else:
+        resp = asyncio.run(api_openai.chat_completions_impl(req, None))
+        ch = resp.choices[0]
+        finish, content = ch.finish_reason, ch.message.content
+        calls = [tc.function.model_dump() for tc in ch.message.tool_calls or []]
+    assert finish == "stop"
+    assert calls == []
+    assert "DSML" not in content
+    assert content == "我目前无法直接联网查天气。"
+
+
+def test_no_tools_dsml_leak_guard_preserves_normal_html_and_respects_env(monkeypatch):
+    # Normal angle-bracket content is untouched.
+    pieces_html = [
+        (THINK_END_ID, "</think>"),
+        (1, "Check <div>a < b</div> and <workspace>ok</workspace>."),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces_html)
+    req = ChatCompletionRequest(model="v41", messages=[{"role": "user", "content": "html"}], stream=True)
+    finish, content, calls = _collect_chat_stream(req)
+    assert finish == "stop"
+    assert calls == []
+    assert content == "Check <div>a < b</div> and <workspace>ok</workspace>."
+
+    # Custom fallback text and disable flag are honored.
+    pieces_dsml = [
+        (THINK_END_ID, "</think>"),
+        (1, f'<{DSML} calls><{DSML} invoke name="workspace_shell"></{DSML} invoke></{DSML} calls>'),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces_dsml)
+    monkeypatch.setenv("LIGHTLLM_NO_TOOLS_DSML_FALLBACK_TEXT", "custom fallback")
+    _, content_custom, _ = _collect_chat_stream(req)
+    assert content_custom == "custom fallback"
+
+    monkeypatch.setenv("LIGHTLLM_GUARD_DSML_WITHOUT_TOOLS", "0")
+    _, content_raw, _ = _collect_chat_stream(req)
+    assert f"<{DSML} calls>" in content_raw

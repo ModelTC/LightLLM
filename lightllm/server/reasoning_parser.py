@@ -835,7 +835,7 @@ class DeepSeekV4ReasoningDetector(BaseReasoningFormatDetector):
             "</think>",
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
-            tool_start_token=("<｜DSML｜tool_calls>", "<｜DSML｜ calls>"),
+            tool_start_token=("<｜DSML｜tool_calls>", "<｜DSML｜ calls>", "<｜DSML｜calls>", "<｜DSML｜ tool_calls>"),
         )
         try:
             self._think_end_token_id = get_token_id(self.think_end_token)

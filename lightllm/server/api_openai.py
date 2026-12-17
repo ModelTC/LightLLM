@@ -11,7 +11,15 @@ import uuid
 from lightllm.server.reasoning_parser import ReasoningParser
 
 from .chat_logprob_buffer import ChatLogprobBuffer
-from .function_call_parser import TOOLS_TAG_LIST, FunctionCallParser, ToolCallItem
+from .function_call_parser import (
+    DSML_TOOL_CALL_PARSERS,
+    TOOLS_TAG_LIST,
+    FunctionCallParser,
+    NoToolsDsmlLeakGuard,
+    ToolCallItem,
+    is_ban_dsml_without_tools_enabled,
+    is_guard_dsml_without_tools_enabled,
+)
 from .build_prompt import build_prompt, init_tokenizer
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
@@ -460,6 +468,21 @@ def _build_multimodal_params(request: ChatCompletionRequest) -> MultimodalParams
     return MultimodalParams(**multimodal_params_dict)
 
 
+def _get_dsml_ban_token_id(tool_parser: str) -> Optional[int]:
+    if tool_parser not in DSML_TOOL_CALL_PARSERS or not is_ban_dsml_without_tools_enabled():
+        return None
+    try:
+        from lightllm.utils.config_utils import get_token_id
+
+        dsml_id = get_token_id("｜DSML｜")
+        think_end_id = get_token_id("</think>")
+    except Exception:
+        return None
+    if dsml_id is None or dsml_id < 0 or dsml_id == think_end_id:
+        return None
+    return int(dsml_id)
+
+
 def _select_chat_template_tools(request: ChatCompletionRequest) -> Optional[List[dict]]:
     """Select the tool schemas exposed to the model's chat template."""
     tools = None
@@ -571,6 +594,13 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
             sampling_params_dict["guided_reasoning_end"] = reasoning_end
             sampling_params_dict["thinking_token_budget"] = request.thinking_token_budget
 
+    tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
+    has_active_tools = request.tool_choice != "none" and bool(request.tools)
+    if not has_active_tools:
+        dsml_ban_token_id = _get_dsml_ban_token_id(tool_parser)
+        if dsml_ban_token_id is not None:
+            sampling_params_dict["logit_bias"] = {dsml_ban_token_id: -100.0}
+
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=g_objs.httpserver_manager.tokenizer, **sampling_params_dict)
     await sampling_params.verify_cpu_async(g_objs.httpserver_manager.output_grammar_compiler)
@@ -674,11 +704,9 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
             tool_calls = None
             tool_choice = request.tool_choice
             tools = request.tools
-            starts_in_tool_calls = isinstance(prompt, str) and prompt.endswith("<｜DSML｜ calls>\n")
-            if tool_choice != "none" and (starts_in_tool_calls or any([i in text for i in TOOLS_TAG_LIST])):
+            starts_in_tool_calls = has_active_tools and isinstance(prompt, str) and prompt.endswith("<｜DSML｜ calls>\n")
+            if has_active_tools and (starts_in_tool_calls or any([i in text for i in TOOLS_TAG_LIST])):
                 try:
-                    # 为 tool_call_parser 提供默认值
-                    tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
                     parser = FunctionCallParser(tools, tool_parser, starts_in_tool_calls=starts_in_tool_calls)
                     parse_text = (
                         "<｜DSML｜ calls>\n" + text
@@ -704,6 +732,13 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                         HTTPStatus.BAD_REQUEST,
                         "Failed to parse fc related info to json format!",
                     )
+            elif (
+                not has_active_tools
+                and tool_parser in DSML_TOOL_CALL_PARSERS
+                and is_guard_dsml_without_tools_enabled()
+                and text
+            ):
+                text = NoToolsDsmlLeakGuard().strip_text(text)
             if tool_calls and finish_reason == "stop":
                 finish_reason = "tool_calls"
             choice_logprobs = None
@@ -765,8 +800,11 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         completion_tokens = 0
         cached_tokens: Optional[int] = None
         reasoning_parser_name = get_env_start_args().reasoning_parser
-        tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
-        has_tools = request.tool_choice != "none" and bool(request.tools)
+        has_tools = has_active_tools
+        use_no_tools_dsml_guard = (
+            (not has_tools) and (tool_parser in DSML_TOOL_CALL_PARSERS) and is_guard_dsml_without_tools_enabled()
+        )
+        dsml_guard_dict: Dict[int, NoToolsDsmlLeakGuard] = {}
         starts_in_tool_calls = has_tools and isinstance(prompt, str) and prompt.endswith("<｜DSML｜ calls>\n")
         history_tool_calls_cnt = _get_history_tool_calls_cnt(request) if has_tools else 0
         model_name = request.model
@@ -961,6 +999,24 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
 
                         for chunk_dict in _iter_tool_call_chunks(choice_index, sub_req_id, call_item):
                             yield chunk_dict
+            elif use_no_tools_dsml_guard:
+                if delta:
+                    guard = dsml_guard_dict.get(choice_index)
+                    if guard is None:
+                        guard = NoToolsDsmlLeakGuard(hold_leading_whitespace=logprob_buffers is None)
+                        dsml_guard_dict[choice_index] = guard
+                    safe_delta = guard.feed(delta)
+                    if safe_delta:
+                        content_logprobs = logprob_buffer.content_logprobs() if logprob_buffer is not None else None
+                        yield _build_chat_stream_chunk_dict(
+                            chat_completion_id=chat_completion_id,
+                            created_time=created_time,
+                            model=model_name,
+                            choice_index=choice_index,
+                            delta={"content": safe_delta},
+                            choice_nulls=_choice_nulls,
+                            logprobs=content_logprobs,
+                        )
             else:
                 if delta:
                     content_logprobs = logprob_buffer.content_logprobs() if logprob_buffer is not None else None
@@ -1047,6 +1103,25 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                                 for call_item in r_calls:
                                     for chunk_dict in _iter_tool_call_chunks(choice_index, sub_req_id, call_item):
                                         yield chunk_dict
+                            elif use_no_tools_dsml_guard:
+                                guard = dsml_guard_dict.get(choice_index)
+                                if guard is None:
+                                    guard = NoToolsDsmlLeakGuard(hold_leading_whitespace=logprob_buffers is None)
+                                    dsml_guard_dict[choice_index] = guard
+                                safe_flush_text = guard.feed(flush_text)
+                                if safe_flush_text:
+                                    flush_logprobs = (
+                                        logprob_buffer.content_logprobs() if logprob_buffer is not None else None
+                                    )
+                                    yield _build_chat_stream_chunk_dict(
+                                        chat_completion_id=chat_completion_id,
+                                        created_time=created_time,
+                                        model=model_name,
+                                        choice_index=choice_index,
+                                        delta={"content": safe_flush_text},
+                                        choice_nulls=_choice_nulls,
+                                        logprobs=flush_logprobs,
+                                    )
                             else:
                                 flush_logprobs = (
                                     logprob_buffer.content_logprobs() if logprob_buffer is not None else None
@@ -1060,6 +1135,23 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                                     choice_nulls=_choice_nulls,
                                     logprobs=flush_logprobs,
                                 )
+                if use_no_tools_dsml_guard:
+                    guard = dsml_guard_dict.get(choice_index)
+                    if guard is not None:
+                        guard_flush = guard.flush()
+                        if guard_flush:
+                            flush_logprobs = (
+                                logprob_buffer.content_logprobs() if logprob_buffer is not None else None
+                            )
+                            yield _build_chat_stream_chunk_dict(
+                                chat_completion_id=chat_completion_id,
+                                created_time=created_time,
+                                model=model_name,
+                                choice_index=choice_index,
+                                delta={"content": guard_flush},
+                                choice_nulls=_choice_nulls,
+                                logprobs=flush_logprobs,
+                            )
                 if has_tools and is_normal_stop:
                     fc_parser = parser_dict.get(choice_index)
                     fc_flush_normal = ""
@@ -1223,6 +1315,13 @@ async def completions_impl(request: CompletionRequest, raw_request: Request) -> 
                 sampling_params_dict["guided_json"] = json.dumps(obj.json_schema)
         elif request.response_format.type == "json_object":
             sampling_params_dict["guided_grammar"] = "json"
+
+    tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
+    has_active_tools = request.tool_choice != "none" and bool(request.tools)
+    if not has_active_tools:
+        dsml_ban_token_id = _get_dsml_ban_token_id(tool_parser)
+        if dsml_ban_token_id is not None:
+            sampling_params_dict["logit_bias"] = {dsml_ban_token_id: -100.0}
 
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=g_objs.httpserver_manager.tokenizer, **sampling_params_dict)
