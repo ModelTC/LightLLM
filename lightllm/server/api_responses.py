@@ -72,6 +72,8 @@ def _input_items_to_messages(items: List[Any]) -> List[Dict[str, Any]]:
             raise ValueError("input items must be objects")
         itype = item.get("type")
         if itype in ("function_call", "custom_tool_call"):
+            if item.get("namespace"):
+                raise ValueError("namespaced tool calls are not supported")
             if assistant_message is None:
                 assistant_message = {"role": "assistant", "content": ""}
                 messages.append(assistant_message)

@@ -435,3 +435,27 @@ def test_custom_tool_call_parallel_with_function_call_and_multimodal_output():
         ],
     }
     ChatCompletionRequest(**request)
+
+
+@pytest.mark.parametrize(
+    ("item_type", "extra"),
+    [
+        ("function_call", {"arguments": '{"cmd":"ls"}'}),
+        ("custom_tool_call", {"input": "*** Begin Patch\n*** End Patch\n"}),
+    ],
+)
+def test_namespaced_tool_call_is_rejected(item_type, extra):
+    with pytest.raises(ValueError, match="namespaced tool calls are not supported"):
+        _responses_to_chat_request(
+            {
+                "input": [
+                    {
+                        "type": item_type,
+                        "call_id": "call_1",
+                        "name": "apply_patch",
+                        "namespace": "repo_a",
+                        **extra,
+                    }
+                ]
+            }
+        )
