@@ -298,8 +298,8 @@ class MultiLevelKvCacheModule(object):
                     req.cpu_cache_offload_task_status = InferReq._CpuCacheTaskStatus.FINISHED
                     return None
 
+                self.cpu_cache_client.lock.acquire_sleep1ms()
                 try:
-                    self.cpu_cache_client.lock.acquire_sleep1ms()
                     page_list, ready_list = self.cpu_cache_client.allocate_pages(
                         token_hash_list[:move_block_size],
                         disk_offload_enable=disk_offload_enable,
@@ -429,15 +429,17 @@ class MultiLevelKvCacheModule(object):
             move_token_nums = [task.move_token_num for task in trans_ok_tasks]
             if self.backend.is_master_in_dp:
                 self.cpu_cache_client.lock.acquire_sleep1ms()
-                # 分组update，避免不同请求的page交叉，导致disk cache hash不一致
-                for task, pages, move_token_num in zip(trans_ok_tasks, page_array_list, move_token_nums):
-                    self.cpu_cache_client.update_pages_status_to_ready(
-                        page_list=pages,
-                        deref=True,
-                        disk_offload_enable=CacheTier.DISK in task.req_obj.cache_tiers,
-                        token_num_in_page_list=move_token_num,
-                    )
-                self.cpu_cache_client.lock.release()
+                try:
+                    # 分组update，避免不同请求的page交叉，导致disk cache hash不一致
+                    for task, pages, move_token_num in zip(trans_ok_tasks, page_array_list, move_token_nums):
+                        self.cpu_cache_client.update_pages_status_to_ready(
+                            page_list=pages,
+                            deref=True,
+                            disk_offload_enable=CacheTier.DISK in task.req_obj.cache_tiers,
+                            token_num_in_page_list=move_token_num,
+                        )
+                finally:
+                    self.cpu_cache_client.lock.release()
             for task in trans_ok_tasks:
                 task.req_obj.cpu_cache_offload_task_status = InferReq._CpuCacheTaskStatus.FINISHED
         return
