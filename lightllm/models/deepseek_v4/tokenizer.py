@@ -6,7 +6,7 @@ import os
 import numpy as np
 
 from lightllm.common.basemodel.multimodal_tokenizer import expand_token_spans
-from lightllm.server.tokenizer import encode_to_numpy, validate_int64_token_array
+from lightllm.server.tokenizer import encode_to_numpy
 
 
 class DeepSeekV4Tokenizer:
@@ -63,8 +63,9 @@ class DeepSeekV4Tokenizer:
         return self.expand_multimodal_token_ids(prompt_ids=origin_ids, multimodal_params=multimodal_params)
 
     def expand_multimodal_token_ids(self, prompt_ids: np.ndarray, multimodal_params=None) -> np.ndarray:
-        """在已编码的一维整型 ``np.ndarray`` 中按对齐规则替换图像占位 token。"""
-        origin_ids = validate_int64_token_array(prompt_ids=prompt_ids)
+        """在已编码的一维 ``np.int64`` ``np.ndarray`` 中按对齐规则替换图像占位 token。"""
+        assert isinstance(prompt_ids, np.ndarray)
+        origin_ids = prompt_ids
 
         images = [] if multimodal_params is None else multimodal_params.images
         if not images:

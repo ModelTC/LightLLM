@@ -47,12 +47,14 @@ def test_req_init_validates_dictionary_params():
 
 
 def test_req_init_requires_1d_int64_ndarray():
-    with pytest.raises(AssertionError, match="1D int64 np.ndarray"):
-        Req().init(1, [1, 2, 3], {"max_new_tokens": 1}, None)
-    with pytest.raises(AssertionError, match="1D int64 np.ndarray"):
-        Req().init(1, np.array([1, 2, 3], dtype=np.int32), {"max_new_tokens": 1}, None)
-    with pytest.raises(AssertionError, match="1D int64 np.ndarray"):
-        Req().init(1, np.array([[1, 2]], dtype=np.int64), {"max_new_tokens": 1}, None)
+    for bad_prompt_ids in (
+        [1, 2, 3],
+        np.array([1, 2, 3], dtype=np.int32),
+        np.array([[1, 2]], dtype=np.int64),
+        np.empty(0, dtype=np.int64),
+    ):
+        with pytest.raises(AssertionError):
+            Req().init(1, bad_prompt_ids, {"max_new_tokens": 1}, None)
 
 
 def test_create_prompt_ids_shm_array(req):

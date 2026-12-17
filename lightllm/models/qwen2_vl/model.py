@@ -11,7 +11,7 @@ from lightllm.models.qwen2_vl.layer_infer.transformer_layer_infer import Qwen2VL
 from .vision_process import smart_resize
 from lightllm.models.qwen2.model import Qwen2TpPartModel
 import os
-from lightllm.server.tokenizer import encode_to_numpy, validate_int64_token_array
+from lightllm.server.tokenizer import encode_to_numpy
 from lightllm.utils.error_utils import InvalidRequestError
 from .layer_weights.pre_and_post_layer_weight import Qwen2VLPreAndPostLayerWeight
 from .layer_weights.transformer_layer_weight import Qwen2VLTransformerLayerWeight
@@ -63,8 +63,9 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
     def expand_multimodal_token_ids(
         self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
     ) -> np.ndarray:
-        """在已编码的一维整型 ``np.ndarray`` 中校验并替换图像占位区间为虚拟 token ID。"""
-        origin_ids = validate_int64_token_array(prompt_ids=prompt_ids)
+        """在已编码的一维 ``np.int64`` ``np.ndarray`` 中校验并替换图像占位区间为虚拟 token ID。"""
+        assert isinstance(prompt_ids, np.ndarray)
+        origin_ids = prompt_ids
         image_spans = self._find_image_spans(token_ids=origin_ids)
 
         if multimodal_params is not None and len(multimodal_params.images) != len(image_spans):

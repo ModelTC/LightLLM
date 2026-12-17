@@ -190,12 +190,3 @@ def encode_to_numpy(tokenizer: Any, prompt: str, multimodal_params: Any = None, 
     else:
         token_ids = tokenizer.encode(prompt, multimodal_params, **kwargs)
     return np.ascontiguousarray(token_ids, dtype=np.int64)
-
-
-def validate_int64_token_array(prompt_ids: np.ndarray) -> np.ndarray:
-    """校验输入为一维整型 ``np.ndarray``，统一返回连续一维 ``np.int64`` 数组。"""
-    if not isinstance(prompt_ids, np.ndarray):
-        raise ValueError(f"Unsupported prompt_ids type: {type(prompt_ids)}")
-    if prompt_ids.ndim != 1 or (prompt_ids.size > 0 and not np.issubdtype(prompt_ids.dtype, np.integer)):
-        raise ValueError(f"Unsupported np.ndarray prompt_ids: shape={prompt_ids.shape}, dtype={prompt_ids.dtype}")
-    return np.ascontiguousarray(prompt_ids, dtype=np.int64)

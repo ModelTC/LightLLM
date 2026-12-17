@@ -65,7 +65,7 @@ def test_non_str_encode_and_non_array_expand_rejected(tokenizer):
         tokenizer.encode([1, 10, 12, 11], None)
     with pytest.raises(ValueError, match="Unsupported prompt type"):
         tokenizer.encode(np.array([1, 10, 12, 11], dtype=np.int64), None)
-    with pytest.raises(ValueError, match="Unsupported prompt_ids type"):
+    with pytest.raises(AssertionError):
         tokenizer.expand_multimodal_token_ids([1, 10, 12, 11], None)
 
 

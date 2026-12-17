@@ -170,9 +170,8 @@ class Req(ctypes.Structure):
         tokenizer: Any,
         chunked_prefill_size: int = 0,
     ):
-        assert (
-            isinstance(prompt_ids, np.ndarray) and prompt_ids.dtype == np.int64 and prompt_ids.ndim == 1
-        ), f"prompt_ids must be a 1D int64 np.ndarray, got {type(prompt_ids)}"
+        assert isinstance(prompt_ids, np.ndarray) and prompt_ids.dtype == np.int64
+        assert prompt_ids.ndim == 1 and len(prompt_ids) >= 1
         # 只是为了有更好的编码辅助类型提示
         self.index_in_shm_mem: int = self.index_in_shm_mem
         self.ref_count: int = self.ref_count

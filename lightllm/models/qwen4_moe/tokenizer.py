@@ -1,7 +1,7 @@
 import numpy as np
 from transformers import PreTrainedTokenizerBase
 
-from lightllm.server.tokenizer import encode_to_numpy, validate_int64_token_array
+from lightllm.server.tokenizer import encode_to_numpy
 
 
 class Qwen4MoeTokenizer:
@@ -53,9 +53,10 @@ class Qwen4MoeTokenizer:
         return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs)
 
     def expand_multimodal_token_ids(self, prompt_ids: np.ndarray, multimodal_params=None) -> np.ndarray:
-        """为已分词的一维整型 ``np.ndarray`` 插入多媒体虚拟 token ID。"""
+        """为已分词的一维 ``np.int64`` ``np.ndarray`` 插入多媒体虚拟 token ID。"""
+        assert isinstance(prompt_ids, np.ndarray)
         if self._vision_tokenizer is not None:
             return self._vision_tokenizer.expand_multimodal_token_ids(
                 prompt_ids=prompt_ids, multimodal_params=multimodal_params
             )
-        return validate_int64_token_array(prompt_ids=prompt_ids)
+        return prompt_ids

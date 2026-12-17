@@ -1,7 +1,7 @@
 import os
 import json
 import numpy as np
-from lightllm.server.tokenizer import encode_to_numpy, validate_int64_token_array
+from lightllm.server.tokenizer import encode_to_numpy
 from lightllm.common.build_utils import repair_config
 from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
 from lightllm.models.qwen3_vl.layer_infer.pre_layer_infer import Qwen3VLMultimodalPreLayerInfer
@@ -108,8 +108,9 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
     def expand_multimodal_token_ids(
         self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
     ) -> np.ndarray:
-        """在已编码的一维整型 ``np.ndarray`` 中将 ``<img></img>`` 占位替换为图像虚拟 token ID。"""
-        origin_ids = validate_int64_token_array(prompt_ids=prompt_ids)
+        """在已编码的一维 ``np.int64`` ``np.ndarray`` 中将 ``<img></img>`` 占位替换为图像虚拟 token ID。"""
+        assert isinstance(prompt_ids, np.ndarray)
+        origin_ids = prompt_ids
         if multimodal_params is None:
             return origin_ids
 
