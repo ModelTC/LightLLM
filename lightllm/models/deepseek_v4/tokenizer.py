@@ -3,6 +3,11 @@ import importlib.util
 import json
 import os
 
+import numpy as np
+
+from lightllm.common.basemodel.multimodal_tokenizer import expand_token_spans
+from lightllm.server.tokenizer import encode_to_numpy, validate_int64_token_array
+
 
 class DeepSeekV4Tokenizer:
     """Tokenizer wrapper for DeepSeek-V4's Python prompt encoding."""
@@ -24,6 +29,11 @@ class DeepSeekV4Tokenizer:
 
     def __getattr__(self, name):
         return getattr(self.tokenizer, name)
+
+    @property
+    def fast_text_tokenizer(self):
+        """无视觉分支时可直接透传底层快速分词器进行纯文本加速。"""
+        return None if self.has_vision else self.tokenizer
 
     def get_added_vocab(self):
         if self._added_vocab is None:
@@ -48,36 +58,35 @@ class DeepSeekV4Tokenizer:
         )
         return token_num
 
-    def encode(self, prompt, multimodal_params=None, **kwargs):
-        if isinstance(prompt, str):
-            origin_ids = self.tokenizer.encode(prompt, **kwargs)
-        elif isinstance(prompt, list):
-            origin_ids = prompt
-        else:
-            raise ValueError(f"Unsupported prompt type: {type(prompt)}")
+    def encode(self, prompt: str, multimodal_params=None, **kwargs) -> np.ndarray:
+        origin_ids = encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs)
+        return self.expand_multimodal_token_ids(prompt_ids=origin_ids, multimodal_params=multimodal_params)
+
+    def expand_multimodal_token_ids(self, prompt_ids: np.ndarray, multimodal_params=None) -> np.ndarray:
+        """在已编码的一维整型 ``np.ndarray`` 中按对齐规则替换图像占位 token。"""
+        origin_ids = validate_int64_token_array(prompt_ids=prompt_ids)
 
         images = [] if multimodal_params is None else multimodal_params.images
         if not images:
             return origin_ids
 
-        placeholder_count = sum(token_id == self.image_token_id for token_id in origin_ids)
-        if placeholder_count != len(images):
-            raise ValueError(f"invalid image placeholder count: {placeholder_count} vs {len(images)}")
+        placeholder_indices = np.flatnonzero(origin_ids == self.image_token_id)
+        if placeholder_indices.size != len(images):
+            raise ValueError(f"invalid image placeholder count: {placeholder_indices.size} vs {len(images)}")
 
-        input_ids = []
-        image_index = 0
-        for token_id in origin_ids:
-            if token_id != self.image_token_id:
-                input_ids.append(token_id)
-                continue
+        replacements = []
+        src = 0
+        dst = 0
+        for image, pos in zip(images, placeholder_indices.tolist()):
+            dst += pos - src
+            image.start_idx = dst
+            cache_skip = dst % self.image_token_alignment
+            rep_len = max(0, image.token_num - cache_skip)
+            replacements.append((pos, pos + 1, image.token_id + cache_skip, rep_len))
+            dst += rep_len
+            src = pos + 1
 
-            image = images[image_index]
-            image.start_idx = len(input_ids)
-            cache_skip = image.start_idx % self.image_token_alignment
-            input_ids.extend(range(image.token_id + cache_skip, image.token_id + image.token_num))
-            image_index += 1
-
-        return input_ids
+        return expand_token_spans(origin_ids=origin_ids, replacements=replacements)
 
     def decode(self, token_ids, **kwargs):
         if self.has_vision:

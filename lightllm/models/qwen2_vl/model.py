@@ -1,6 +1,6 @@
 import json
 import numpy as np
-from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer
+from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer, expand_token_spans
 from lightllm.models.qwen_vl.layer_infer.pre_layer_infer import LlamaMultimodalPreLayerInfer
 from lightllm.server.multimodal_params import AudioItem, MultimodalParams, ImageItem
 from lightllm.server.core.objs import SamplingParams
@@ -11,7 +11,7 @@ from lightllm.models.qwen2_vl.layer_infer.transformer_layer_infer import Qwen2VL
 from .vision_process import smart_resize
 from lightllm.models.qwen2.model import Qwen2TpPartModel
 import os
-from typing import Union, List
+from lightllm.server.tokenizer import encode_to_numpy, validate_int64_token_array
 from lightllm.utils.error_utils import InvalidRequestError
 from .layer_weights.pre_and_post_layer_weight import Qwen2VLPreAndPostLayerWeight
 from .layer_weights.transformer_layer_weight import Qwen2VLTransformerLayerWeight
@@ -56,51 +56,60 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
     def get_audio_token_length(self, audio: AudioItem):
         raise NotImplementedError
 
-    def encode(self, prompt: Union[str, List[int]], multimodal_params: MultimodalParams = None, **kwargs):
-        if isinstance(prompt, str):
-            origin_ids = self.tokenizer.encode(prompt, **kwargs)
-        elif isinstance(prompt, list):
-            origin_ids = prompt
-        else:
-            raise ValueError(f"Unsupported prompt type: {type(prompt)}")
+    def encode(self, prompt: str, multimodal_params: MultimodalParams = None, **kwargs) -> np.ndarray:
+        origin_ids = encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs)
+        return self.expand_multimodal_token_ids(prompt_ids=origin_ids, multimodal_params=multimodal_params)
 
-        image_spans = self._find_image_spans(origin_ids)
+    def expand_multimodal_token_ids(
+        self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
+    ) -> np.ndarray:
+        """在已编码的一维整型 ``np.ndarray`` 中校验并替换图像占位区间为虚拟 token ID。"""
+        origin_ids = validate_int64_token_array(prompt_ids=prompt_ids)
+        image_spans = self._find_image_spans(token_ids=origin_ids)
 
         if multimodal_params is not None and len(multimodal_params.images) != len(image_spans):
             raise InvalidRequestError(
                 f"invalid image tag num: {len(multimodal_params.images)} images vs {len(image_spans)} tags"
             )
 
-        input_ids = []
+        if not image_spans:
+            return origin_ids
+
+        replacements = []
         offset = 0
+        dst = 0
         for image_id, (start, end) in enumerate(image_spans):
-            input_ids.extend(origin_ids[offset : start + 1])
+            # 保留 origin_ids[offset : start + 1]（含 image_start_id），将 [start + 1 : end] 替换为图像占位段
+            dst += start + 1 - offset
             if multimodal_params is not None:
                 image = multimodal_params.images[image_id]
-                image.start_idx = len(input_ids)
-                input_ids.extend(range(image.token_id, image.token_id + image.token_num))
-            input_ids.append(self.image_end_id)
-            offset = end + 1
-        input_ids.extend(origin_ids[offset:])
-        return input_ids
+                image.start_idx = dst
+                replacements.append((start + 1, end, image.token_id, image.token_num))
+                dst += image.token_num
+            else:
+                replacements.append((start + 1, end, 0, 0))
+            offset = end
+        return expand_token_spans(origin_ids=origin_ids, replacements=replacements)
 
-    def _find_image_spans(self, token_ids):
+    def _find_image_spans(self, token_ids: np.ndarray):
+        starts = np.flatnonzero(token_ids == self.image_start_id)
+        if starts.size == 0:
+            return []
+        ends = np.flatnonzero(token_ids == self.image_end_id)
         spans = []
         offset = 0
-        while True:
-            try:
-                start = token_ids.index(self.image_start_id, offset)
-            except ValueError:
-                return spans
-            try:
-                end = token_ids.index(self.image_end_id, start + 1)
-            except ValueError:
-                raise InvalidRequestError("invalid image token sequence") from None
-            for index in range(start + 1, end):
-                if token_ids[index] != self.image_token_id:
-                    raise InvalidRequestError("invalid image token sequence")
+        for start in starts.tolist():
+            if start < offset:
+                continue
+            end_pos = int(np.searchsorted(ends, start + 1, side="left"))
+            if end_pos >= ends.size:
+                raise InvalidRequestError("invalid image token sequence")
+            end = int(ends[end_pos])
+            if end > start + 1 and not np.all(token_ids[start + 1 : end] == self.image_token_id):
+                raise InvalidRequestError("invalid image token sequence")
             spans.append((start, end))
             offset = end + 1
+        return spans
 
 
 class Qwen2VLTpPartModel(Qwen2TpPartModel):

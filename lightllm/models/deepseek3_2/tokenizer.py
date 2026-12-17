@@ -22,6 +22,11 @@ class DeepSeekV32Tokenizer:
     def __getattr__(self, name):
         return getattr(self.tokenizer, name)
 
+    @property
+    def fast_text_tokenizer(self):
+        """纯文本编码直接透传底层快速分词器，供加速路径使用。"""
+        return self.tokenizer
+
     def get_added_vocab(self):
         if self._added_vocab is None:
             self._added_vocab = self.tokenizer.get_added_vocab()

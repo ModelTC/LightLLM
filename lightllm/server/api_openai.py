@@ -218,7 +218,7 @@ def _get_guided_reasoning_end(request: ChatCompletionRequest, tokenizer) -> List
     parser_name = get_env_start_args().reasoning_parser
     detector = ReasoningParser.DetectorMap[parser_name.lower()]()
     token_ids = tokenizer.encode(detector.grammar_start_token, add_special_tokens=False)
-    return token_ids
+    return [int(x) for x in token_ids]
 
 
 def _process_reasoning_stream(

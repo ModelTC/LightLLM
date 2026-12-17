@@ -57,20 +57,29 @@ def test_master_counts_prompt_tokens_and_prefill_preserves_output_ids(multimodal
     manager.vocab_size = 4
     manager._alloc_multimodal_resources = AsyncMock()
     # P expands media placeholders in the supplied IDs without text tokenization.
-    manager.tokenizer = SimpleNamespace(encode=Mock(side_effect=lambda ids, *_args, **_kwargs: [2 ** 32] + ids))
+    manager.tokenizer = SimpleNamespace(
+        expand_multimodal_token_ids=Mock(
+            side_effect=lambda prompt_ids, multimodal_params=None: np.concatenate(
+                (np.array([2 ** 32], dtype=np.int64), prompt_ids)
+            )
+        )
+    )
     params.constraint_out_params.pd_previous_output_len = 1
-    continuation_ids = pickle.loads(pickle.dumps(prompt_ids + [1]))
+    continuation_ids = pickle.loads(pickle.dumps(np.asarray(prompt_ids + [1], dtype=np.int64)))
     result = asyncio.run(manager._encode(continuation_ids, resources, params))
 
     assert tokenizer.encode("Pa", add_special_tokens=False).ids == [2]
-    assert result == ([2 ** 32] if multimodal else []) + prompt_ids + [1]
+    assert result.tolist() == ([2 ** 32] if multimodal else []) + prompt_ids + [1]
     if multimodal:
-        manager.tokenizer.encode.assert_called_once_with(
-            continuation_ids, resources, add_special_tokens=add_special_tokens
-        )
+        manager.tokenizer.expand_multimodal_token_ids.assert_called_once()
+        called_args, called_kwargs = manager.tokenizer.expand_multimodal_token_ids.call_args
+        assert called_args == ()
+        assert isinstance(called_kwargs["prompt_ids"], np.ndarray) and called_kwargs["prompt_ids"].dtype == np.int64
+        assert called_kwargs["prompt_ids"].tolist() == continuation_ids.tolist()
+        assert called_kwargs["multimodal_params"] is resources
         manager._alloc_multimodal_resources.assert_awaited_once_with(resources, params)
     else:
-        manager.tokenizer.encode.assert_not_called()
+        manager.tokenizer.expand_multimodal_token_ids.assert_not_called()
         manager._alloc_multimodal_resources.assert_not_awaited()
 
 
@@ -99,14 +108,14 @@ def test_multimodal_continuation_expands_images_without_retokenizing(tokenizer_c
     manager._alloc_multimodal_resources = AsyncMock()
     history = [2, 3]
     params.constraint_out_params.pd_previous_output_len = len(history)
-    encoded = asyncio.run(manager._encode(prompt_ids + history, resources, params))
-    assert encoded == [10, 1000, 1001, 11] * image_count + [1] + history
+    encoded = asyncio.run(manager._encode(np.asarray(prompt_ids + history, dtype=np.int64), resources, params))
+    assert encoded.tolist() == [10, 1000, 1001, 11] * image_count + [1] + history
     assert token_count + len(history) == len(encoded)
     assert [image.start_idx for image in images] == [4 * index + 1 for index in range(image_count)]
 
     # D receives P's expanded IDs and must preserve them, including the history suffix.
     manager.pd_mode = NodeRole.D
-    assert asyncio.run(manager._encode(encoded, resources, params)) == encoded
+    assert np.array_equal(asyncio.run(manager._encode(encoded, resources, params)), encoded)
     tokenizer.tokenizer.encode.assert_called_once_with("prompt", add_special_tokens=params.add_special_tokens)
     manager._alloc_multimodal_resources.assert_awaited_once_with(resources, params)
     assert master.tokens("prompt", resources, params) == token_count

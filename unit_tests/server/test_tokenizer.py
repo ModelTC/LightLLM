@@ -199,3 +199,58 @@ def test_selected_tokenizer_wrapper_is_loaded(monkeypatch, config, module_name, 
     args, kwargs = constructor.call_args
     assert (args[0] if args else kwargs["tokenizer"]) is base_tokenizer
     assert (args[1] if len(args) > 1 else kwargs["model_cfg"]) is config.get("thinker_config", config)
+
+
+def test_encode_to_numpy_and_expand_multimodal_token_ids():
+    import numpy as np
+    from lightllm.common.basemodel.multimodal_tokenizer import expand_token_spans
+    from lightllm.models.deepseek_v4.tokenizer import DeepSeekV4Tokenizer
+    from lightllm.models.qwen4_moe.tokenizer import Qwen4MoeTokenizer
+    from lightllm.server.tokenizer import encode_to_numpy, validate_int64_token_array
+
+    # encode_to_numpy 仅接受 str，非 str 直接报错
+    mock_tok = SimpleNamespace(encode=Mock(return_value=[10, 20]))
+    arr_from_str = encode_to_numpy(tokenizer=mock_tok, prompt="hi", add_special_tokens=False)
+    assert isinstance(arr_from_str, np.ndarray) and arr_from_str.dtype == np.int64
+    assert arr_from_str.tolist() == [10, 20]
+    mock_tok.encode.assert_called_once_with("hi", add_special_tokens=False)
+    with pytest.raises(ValueError, match="Unsupported prompt type"):
+        encode_to_numpy(tokenizer=mock_tok, prompt=np.array([1, 2], dtype=np.int64))
+    with pytest.raises(ValueError, match="Unsupported prompt type"):
+        encode_to_numpy(tokenizer=mock_tok, prompt=[1, 2])
+
+    # validate_int64_token_array 仅接受一维整型 np.ndarray
+    arr_from_i32 = validate_int64_token_array(prompt_ids=np.array([1, 2, 3], dtype=np.int32))
+    assert arr_from_i32.dtype == np.int64 and arr_from_i32.tolist() == [1, 2, 3]
+    with pytest.raises(ValueError, match="Unsupported prompt_ids type"):
+        validate_int64_token_array(prompt_ids=[1, 2, 3])
+    with pytest.raises(ValueError, match="Unsupported np.ndarray prompt_ids"):
+        validate_int64_token_array(prompt_ids=np.array([[1, 2]], dtype=np.int64))
+    with pytest.raises(ValueError, match="Unsupported np.ndarray prompt_ids"):
+        validate_int64_token_array(prompt_ids=np.array([1.5, 2.5]))
+
+    expanded = expand_token_spans(
+        origin_ids=np.array([1, 9, 2, 9, 3], dtype=np.int64),
+        replacements=[(1, 2, 100, 2), (3, 4, 200, 3)],
+    )
+    assert expanded.dtype == np.int64 and expanded.tolist() == [1, 100, 101, 2, 200, 201, 202, 3]
+
+    # DeepSeekV4Tokenizer：encode 仅接受 str，expand_multimodal_token_ids 独立处理 np.ndarray
+    dsv4 = DeepSeekV4Tokenizer(
+        SimpleNamespace(convert_tokens_to_ids=lambda _: 99, encode=Mock(return_value=[5, 6])), "/u"
+    )
+    assert dsv4.encode("ab").tolist() == [5, 6]
+    assert dsv4.expand_multimodal_token_ids(prompt_ids=np.array([5, 6], dtype=np.int64)).tolist() == [5, 6]
+    with pytest.raises(ValueError, match="Unsupported prompt type"):
+        dsv4.encode(np.array([5, 6], dtype=np.int64))
+    with pytest.raises(ValueError, match="Unsupported prompt_ids type"):
+        dsv4.expand_multimodal_token_ids(prompt_ids=[5, 6])
+
+    # Qwen4MoeTokenizer（纯文本路径）：encode 仅接受 str，expand_multimodal_token_ids 校验并透传 np.ndarray
+    qwen4 = Qwen4MoeTokenizer(SimpleNamespace(encode=Mock(return_value=[7, 8])), "", {})
+    out_str = qwen4.encode("cd", add_special_tokens=False)
+    out_arr = qwen4.expand_multimodal_token_ids(prompt_ids=np.array([7, 8], dtype=np.int64))
+    assert isinstance(out_str, np.ndarray) and out_str.dtype == np.int64 and out_str.tolist() == [7, 8]
+    assert isinstance(out_arr, np.ndarray) and out_arr.dtype == np.int64 and out_arr.tolist() == [7, 8]
+    with pytest.raises(ValueError, match="Unsupported prompt type"):
+        qwen4.encode([7, 8])

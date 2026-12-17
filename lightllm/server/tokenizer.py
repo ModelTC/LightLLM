@@ -16,11 +16,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Union
+from typing import Any, Union
 
+import numpy as np
 from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 from transformers.configuration_utils import PretrainedConfig
 from lightllm.utils.log_utils import init_logger
+from .fast_tokenizer import get_fast_tokenizer_accelerator
 
 logger = init_logger(__name__)
 
@@ -159,3 +161,41 @@ def get_tokenizer(
         tokenizer = NeoChatTokenizer(tokenizer, model_cfg, weight_dir=tokenizer_name)
 
     return tokenizer
+
+
+def encode_to_numpy(tokenizer: Any, prompt: str, multimodal_params: Any = None, **kwargs) -> np.ndarray:
+    """编码文本 ``prompt``（仅支持 ``str``）并返回连续一维 ``np.int64`` 数组。
+
+    对于仅含标准 ``add_special_tokens`` 参数的纯文本编码，优先尝试
+    ``FastTokenizerAccelerator``（分段 LRU 缓存 + 多核分块并行）；否则回退到
+    ``tokenizer.encode`` 并统一规整为连续 ``np.int64`` 数组。
+    """
+    if not isinstance(prompt, str):
+        raise ValueError(f"Unsupported prompt type: {type(prompt)}")
+
+    # 1. 纯文本且仅携带标准 add_special_tokens 参数时，优先走快分词器加速路径
+    can_use_fast_accel = multimodal_params is None and kwargs.keys() <= {"add_special_tokens"}
+    accel = get_fast_tokenizer_accelerator(tokenizer=tokenizer) if can_use_fast_accel else None
+    if accel is not None:
+        fast_ids = accel.encode_to_numpy(
+            prompt=prompt,
+            add_special_tokens=kwargs.get("add_special_tokens", True),
+        )
+        if fast_ids is not None:
+            return fast_ids
+
+    # 2. 回退标准分词器编码，并统一规整为连续一维 np.int64 数组（若已是则零拷贝透传）
+    if multimodal_params is None:
+        token_ids = tokenizer.encode(prompt, **kwargs)
+    else:
+        token_ids = tokenizer.encode(prompt, multimodal_params, **kwargs)
+    return np.ascontiguousarray(token_ids, dtype=np.int64)
+
+
+def validate_int64_token_array(prompt_ids: np.ndarray) -> np.ndarray:
+    """校验输入为一维整型 ``np.ndarray``，统一返回连续一维 ``np.int64`` 数组。"""
+    if not isinstance(prompt_ids, np.ndarray):
+        raise ValueError(f"Unsupported prompt_ids type: {type(prompt_ids)}")
+    if prompt_ids.ndim != 1 or (prompt_ids.size > 0 and not np.issubdtype(prompt_ids.dtype, np.integer)):
+        raise ValueError(f"Unsupported np.ndarray prompt_ids: shape={prompt_ids.shape}, dtype={prompt_ids.dtype}")
+    return np.ascontiguousarray(prompt_ids, dtype=np.int64)

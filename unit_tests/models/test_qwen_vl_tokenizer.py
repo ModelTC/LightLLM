@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from lightllm.models.qwen2_vl.model import QWen2VLTokenizer
@@ -20,8 +21,10 @@ def tokenizer(request):
 
 def test_image_expansion(tokenizer):
     images = [SimpleNamespace(token_id=100, token_num=2), SimpleNamespace(token_id=200, token_num=3)]
-    prompt = [1, 10, 12, 11, 2, 10, 11, 3]
-    assert tokenizer.encode(prompt, SimpleNamespace(images=images)) == [
+    prompt = np.array([1, 10, 12, 11, 2, 10, 11, 3], dtype=np.int64)
+    expanded = tokenizer.expand_multimodal_token_ids(prompt, SimpleNamespace(images=images))
+    assert isinstance(expanded, np.ndarray) and expanded.dtype == np.int64
+    assert expanded.tolist() == [
         1,
         10,
         100,
@@ -36,15 +39,17 @@ def test_image_expansion(tokenizer):
         3,
     ]
     assert [image.start_idx for image in images] == [2, 7]
-    assert prompt == [1, 10, 12, 11, 2, 10, 11, 3]
-    assert tokenizer.encode(prompt, None) == [1, 10, 11, 2, 10, 11, 3]
+    assert prompt.tolist() == [1, 10, 12, 11, 2, 10, 11, 3]
+    stripped = tokenizer.expand_multimodal_token_ids(prompt, None)
+    assert isinstance(stripped, np.ndarray) and stripped.dtype == np.int64
+    assert stripped.tolist() == [1, 10, 11, 2, 10, 11, 3]
 
 
 @pytest.mark.parametrize("prompt,image_count", [([10, 12, 11], 0), ([10, 11, 10, 11], 1), ([1], 1)])
 def test_image_count_mismatch(tokenizer, prompt, image_count):
     images = [SimpleNamespace(token_id=100, token_num=2) for _ in range(image_count)]
     with pytest.raises(InvalidRequestError, match="invalid image tag num"):
-        tokenizer.encode(prompt, SimpleNamespace(images=images))
+        tokenizer.expand_multimodal_token_ids(np.array(prompt, dtype=np.int64), SimpleNamespace(images=images))
     assert all(not hasattr(image, "start_idx") for image in images)
 
 
@@ -52,18 +57,44 @@ def test_image_count_mismatch(tokenizer, prompt, image_count):
 @pytest.mark.parametrize("params", [None, SimpleNamespace(images=[])])
 def test_invalid_image_sequence(tokenizer, prompt, params):
     with pytest.raises(InvalidRequestError, match="image"):
-        tokenizer.encode(prompt, params)
+        tokenizer.expand_multimodal_token_ids(np.array(prompt, dtype=np.int64), params)
+
+
+def test_non_str_encode_and_non_array_expand_rejected(tokenizer):
+    with pytest.raises(ValueError, match="Unsupported prompt type"):
+        tokenizer.encode([1, 10, 12, 11], None)
+    with pytest.raises(ValueError, match="Unsupported prompt type"):
+        tokenizer.encode(np.array([1, 10, 12, 11], dtype=np.int64), None)
+    with pytest.raises(ValueError, match="Unsupported prompt_ids type"):
+        tokenizer.expand_multimodal_token_ids([1, 10, 12, 11], None)
 
 
 def test_text_and_encode_options(tokenizer):
     tokenizer.tokenizer.encode.return_value = [1, 12, 2]
-    assert tokenizer.encode("text", SimpleNamespace(images=[]), add_special_tokens=False) == [1, 12, 2]
+    encoded = tokenizer.encode("text", SimpleNamespace(images=[]), add_special_tokens=False)
+    assert isinstance(encoded, np.ndarray) and encoded.dtype == np.int64
+    assert encoded.tolist() == [1, 12, 2]
     tokenizer.tokenizer.encode.assert_called_once_with("text", add_special_tokens=False)
 
 
 def test_unpaired_image_end_tokens(tokenizer):
-    assert tokenizer.encode([1, 11, 2], SimpleNamespace(images=[])) == [1, 11, 2]
+    assert tokenizer.expand_multimodal_token_ids(
+        np.array([1, 11, 2], dtype=np.int64), SimpleNamespace(images=[])
+    ).tolist() == [1, 11, 2]
     images = [SimpleNamespace(token_id=100, token_num=2), SimpleNamespace(token_id=200, token_num=1)]
-    prompt = [11, 1, 10, 12, 11, 11, 2, 10, 11, 11]
-    assert tokenizer.encode(prompt, SimpleNamespace(images=images)) == [11, 1, 10, 100, 101, 11, 11, 2, 10, 200, 11, 11]
-    assert tokenizer.encode(prompt, None) == [11, 1, 10, 11, 11, 2, 10, 11, 11]
+    prompt = np.array([11, 1, 10, 12, 11, 11, 2, 10, 11, 11], dtype=np.int64)
+    assert tokenizer.expand_multimodal_token_ids(prompt, SimpleNamespace(images=images)).tolist() == [
+        11,
+        1,
+        10,
+        100,
+        101,
+        11,
+        11,
+        2,
+        10,
+        200,
+        11,
+        11,
+    ]
+    assert tokenizer.expand_multimodal_token_ids(prompt, None).tolist() == [11, 1, 10, 11, 11, 2, 10, 11, 11]

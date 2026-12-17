@@ -1,4 +1,7 @@
+import numpy as np
 from transformers import PreTrainedTokenizerBase
+
+from lightllm.server.tokenizer import encode_to_numpy, validate_int64_token_array
 
 
 class Qwen4MoeTokenizer:
@@ -25,6 +28,11 @@ class Qwen4MoeTokenizer:
         # The shared template check handles thinking support for custom Jinja templates.
         return not self.tokenizer.chat_template
 
+    @property
+    def fast_text_tokenizer(self):
+        """纯文本模型可直接透传底层快速分词器进行文本编码加速。"""
+        return self.tokenizer if self._vision_tokenizer is None else None
+
     def __getattr__(self, name):
         return getattr(self._vision_tokenizer or self.tokenizer, name)
 
@@ -39,9 +47,15 @@ class Qwen4MoeTokenizer:
         # Keep control-token strings in user text literal by encoding the message segments directly.
         return self.tokenizer.apply_chat_template(*args, tokenize=True, **kwargs)
 
-    def encode(self, prompt: str | list[int], multimodal_params=None, **kwargs):
+    def encode(self, prompt: str, multimodal_params=None, **kwargs) -> np.ndarray:
         if self._vision_tokenizer is not None:
-            return self._vision_tokenizer.encode(prompt, multimodal_params, **kwargs)
-        if isinstance(prompt, str):
-            return self.tokenizer.encode(prompt, **kwargs)
-        return list(prompt)
+            return self._vision_tokenizer.encode(prompt=prompt, multimodal_params=multimodal_params, **kwargs)
+        return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs)
+
+    def expand_multimodal_token_ids(self, prompt_ids: np.ndarray, multimodal_params=None) -> np.ndarray:
+        """为已分词的一维整型 ``np.ndarray`` 插入多媒体虚拟 token ID。"""
+        if self._vision_tokenizer is not None:
+            return self._vision_tokenizer.expand_multimodal_token_ids(
+                prompt_ids=prompt_ids, multimodal_params=multimodal_params
+            )
+        return validate_int64_token_array(prompt_ids=prompt_ids)

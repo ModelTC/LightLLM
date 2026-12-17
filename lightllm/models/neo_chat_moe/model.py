@@ -1,5 +1,7 @@
 import os
 import json
+import numpy as np
+from lightllm.server.tokenizer import encode_to_numpy, validate_int64_token_array
 from lightllm.common.build_utils import repair_config
 from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
 from lightllm.models.qwen3_vl.layer_infer.pre_layer_infer import Qwen3VLMultimodalPreLayerInfer
@@ -16,7 +18,7 @@ from lightllm.models.neo_chat_moe.layer_infer.transformer_layer_infer import Neo
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.neo_chat_moe.layer_weights.transformer_layer_weight import NeoChatMOETransformerLayerWeight
 from lightllm.models.neo_chat_moe.layer_weights.pre_and_post_layer_weight import NeoChatMOEPreAndPostLayerWeight
-from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer
+from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer, expand_token_spans
 from lightllm.models.neo_chat_moe.infer_struct import NeoChatInferStateInfo
 
 IMG_START_TOKEN = "<img>"
@@ -89,42 +91,49 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
         return token_num
 
     # only change the impl of the encode func:
-    def encode(self, prompt, multimodal_params: MultimodalParams = None, **kwargs):
+    def encode(self, prompt: str, multimodal_params: MultimodalParams = None, **kwargs) -> np.ndarray:
         # TEXT<image>TEXT<image>TEXT --> TEXT<img></img>TEXT<img></img>TEXT
         image_tokens = IMG_START_TOKEN + IMG_END_TOKEN
+        add_special_tokens = kwargs.get("add_special_tokens", True)
         if multimodal_params is None:
-            add_special_tokens = kwargs.get("add_special_tokens", True)
-            return self.tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
+            return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, add_special_tokens=add_special_tokens)
+        if not isinstance(prompt, str):
+            raise ValueError(f"Unsupported prompt type: {type(prompt)}")
         image_count = len(multimodal_params.images)
         if not kwargs.get("already_tokenized", False):
             prompt = prompt.replace(IMG_TOKEN, image_tokens, image_count)
-            origin_ids = self.tokenizer.encode(prompt, add_special_tokens=kwargs["add_special_tokens"])
-        else:
-            origin_ids = prompt
+        origin_ids = encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, add_special_tokens=add_special_tokens)
+        return self.expand_multimodal_token_ids(prompt_ids=origin_ids, multimodal_params=multimodal_params)
+
+    def expand_multimodal_token_ids(
+        self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
+    ) -> np.ndarray:
+        """在已编码的一维整型 ``np.ndarray`` 中将 ``<img></img>`` 占位替换为图像虚拟 token ID。"""
+        origin_ids = validate_int64_token_array(prompt_ids=prompt_ids)
+        if multimodal_params is None:
+            return origin_ids
+
         # <img></img> --> <img>id,id+1...id+num</img>
-        input_ids = []
+        starts = np.flatnonzero(origin_ids == self.image_start_id)
+        replacements = []
         image_id = 0
-        start_idx = 0
-        while True:
-            try:
-                start_idx = origin_ids.index(self.image_start_id)
-                if start_idx + 1 >= len(origin_ids):
-                    break
-                if origin_ids[start_idx + 1] == self.image_end_id:
-                    input_ids.extend(origin_ids[: start_idx + 1])
-                    token_id = multimodal_params.images[image_id].token_id
-                    token_num = multimodal_params.images[image_id].token_num
-                    multimodal_params.images[image_id].start_idx = len(input_ids)
-                    input_ids.extend(range(token_id, token_id + token_num))
-                    input_ids.append(self.image_end_id)
-                    origin_ids = origin_ids[start_idx + 2 :]
-                    image_id += 1
-                else:
-                    raise ValueError("image token error")
-            except ValueError:
+        offset = 0
+        dst = 0
+        for start in starts.tolist():
+            if start < offset:
+                continue
+            if start + 1 >= origin_ids.size:
                 break
-        input_ids.extend(origin_ids)
-        return input_ids
+            if origin_ids[start + 1] != self.image_end_id:
+                raise ValueError("image token error")
+            dst += start + 1 - offset
+            image = multimodal_params.images[image_id]
+            image.start_idx = dst
+            replacements.append((start + 1, start + 1, image.token_id, image.token_num))
+            dst += image.token_num
+            image_id += 1
+            offset = start + 1
+        return expand_token_spans(origin_ids=origin_ids, replacements=replacements)
 
     def _build_t2i_query(self, msg, thinking_content=""):
         prompt = self.tokenizer.apply_chat_template(

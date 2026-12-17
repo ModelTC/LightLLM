@@ -160,9 +160,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             pool, copy_context().run, self.tokens, prompt, multimodal_params, sampling_params
         )
 
-    def tokens(self, prompt, multimodal_params, sampling_params: SamplingParams, kwargs=None):
+    def tokens(
+        self,
+        prompt: Union[str, List[int], np.ndarray],
+        multimodal_params: MultimodalParams,
+        sampling_params: SamplingParams,
+        kwargs: Optional[Dict] = None,
+    ) -> int:
         kwargs = {"add_special_tokens": sampling_params.add_special_tokens, **(kwargs or {})}
-        prompt_ids = self.tokenizer.encode(prompt, None, **kwargs)
+        prompt_ids = self.tokenizer.encode(prompt, None, **kwargs) if isinstance(prompt, str) else prompt
         image_tokens = 0
         audio_tokens = 0
         audio_count = 0

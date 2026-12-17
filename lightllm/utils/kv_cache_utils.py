@@ -27,22 +27,27 @@ def compute_token_list_hash(tokens: List[int] | np.ndarray, cpu_cache_token_page
     if len(tokens) == 0:
         return []
 
-    chunks_hash_value = []
-    hsum = xxhash.xxh3_128()
-
     # 计算每个分块的哈希值, 但是输入token需要少一个，因为
     # 如果计算所有的token，会导致输入input_len 命中全长的
     # cpu cache, 导致prefill 过程无法有输入来导出下一个输出。
     calcu_num = (len(tokens) - 1) // cpu_cache_token_page_size
+    if calcu_num <= 0:
+        return []
 
-    for i in range(calcu_num):
-        start_index = i * cpu_cache_token_page_size
-        end_index = (i + 1) * cpu_cache_token_page_size
-        chunk = tokens[start_index:end_index]
-        chunk_np = np.array(chunk, dtype=np.uint64)
-        hsum.update(chunk_np.tobytes())
-        hash_value = hsum.intdigest()
-        chunks_hash_value.append(hash_value)
+    chunks_hash_value = []
+    hsum = xxhash.xxh3_128()
+    usable_len = calcu_num * cpu_cache_token_page_size
+
+    if isinstance(tokens, np.ndarray) and tokens.dtype in (np.int64, np.uint64) and tokens.flags.c_contiguous:
+        tokens_u64 = tokens[:usable_len].view(np.uint64)
+    else:
+        tokens_u64 = np.ascontiguousarray(tokens[:usable_len], dtype=np.uint64)
+
+    mv = memoryview(tokens_u64).cast("B")
+    stride_bytes = cpu_cache_token_page_size * 8
+    for offset in range(0, usable_len * 8, stride_bytes):
+        hsum.update(mv[offset : offset + stride_bytes])
+        chunks_hash_value.append(hsum.intdigest())
 
     return chunks_hash_value
 

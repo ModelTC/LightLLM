@@ -2094,11 +2094,13 @@ def test_image_metadata_and_embeddings_preserve_canonical_cache(cache, prefix_le
             canonical_length,
             0,
         )
-    input_ids = tokenizer.encode([7] * prefix_len + [99, 99, 8, 99, 8], params)
+    input_ids = tokenizer.expand_multimodal_token_ids(
+        np.array([7] * prefix_len + [99, 99, 8, 99, 8], dtype=np.int64), params
+    )
     spans = get_mm_input_spans(input_ids, params.to_dict())
     expected_left, expected_right = [0] * len(input_ids), [0] * len(input_ids)
     for start, end in spans:
-        image_start = input_ids.index(token_base + 3, start, end)
+        image_start = int(np.flatnonzero(input_ids[start:end] == token_base + 3)[0]) + start
         expected_left[image_start:end] = range(end - image_start)
         expected_right[image_start:end] = range(end - image_start - 1, -1, -1)
 

@@ -2,6 +2,7 @@ import copy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from lightllm.models.deepseek_v4.tokenizer import DeepSeekV4Tokenizer
@@ -46,13 +47,16 @@ def test_mixed_content_preserves_image_order_and_expands_placeholders(tokenizer,
     ]
     original = copy.deepcopy(messages)
     prompt = tokenizer.apply_chat_template(messages=messages, tokenize=tokenize)
-    if not tokenize:
-        assert f"before{IMAGE_TOKEN}between{IMAGE_TOKEN}after" in prompt
     images = [SimpleNamespace(token_id=1000, token_num=13), SimpleNamespace(token_id=2000, token_num=17)]
-    ids = tokenizer.encode(prompt, SimpleNamespace(images=images))
+    if tokenize:
+        ids = tokenizer.expand_multimodal_token_ids(np.asarray(prompt, dtype=np.int64), SimpleNamespace(images=images))
+    else:
+        assert f"before{IMAGE_TOKEN}between{IMAGE_TOKEN}after" in prompt
+        ids = tokenizer.encode(prompt, SimpleNamespace(images=images))
+    assert isinstance(ids, np.ndarray) and ids.dtype == np.int64
     for image in images:
         expected = list(range(image.token_id + image.start_idx % 4, image.token_id + image.token_num))
-        assert ids[image.start_idx : image.start_idx + len(expected)] == expected
+        assert ids[image.start_idx : image.start_idx + len(expected)].tolist() == expected
     assert images[0].start_idx < images[1].start_idx
     assert 99 not in ids
     assert messages == original
