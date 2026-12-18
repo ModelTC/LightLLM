@@ -306,3 +306,59 @@ def test_prefer_fit_accounts_for_resident_kv_even_when_prefill_work_is_zero(pref
     new = req(-1, 9, 0)
     balancer.assign_reqs_to_dp(SimpleNamespace(reqs=[req(0, 89, 89), req(1, 30, 10)]), [[new]])
     assert new.sample_params.suggested_dp_index == expected
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("host_saves_compute", 0),
+        ("host_still_needs_capacity", 1),
+        ("short_uses_next_step", 0),
+        ("long_uses_whole_backlog", 1),
+        ("backfill_needs_space_now", 1),
+        ("unmodified", 1),
+        ("first_group_charged", 0),
+    ],
+)
+def test_chunk_cost_ranking_never_discounts_kv(monkeypatch, case, expected):
+    monkeypatch.setenv("LIGHTLLM_PD_CHUNK_COST", "0" if case == "unmodified" else "1")
+    monkeypatch.setenv("LIGHTLLM_PD_PREFER_FIT", "1")
+
+    def req(n, host=0, dp=-1):
+        return SimpleNamespace(
+            input_len=n,
+            sample_params=SimpleNamespace(suggested_dp_index=dp, disable_prompt_cache=True),
+            shm_prompt_ids=np.arange(n),
+            get_prompt_ids_numpy=lambda: np.arange(n),
+            shm_cur_kv_len=0,
+            get_host_cache_match_len=lambda: host,
+            get_tuple_tokens=lambda *args: (n, 1),
+        )
+
+    args = SimpleNamespace(
+        enable_cpu_cache=True, prefill_queue_strategy="cache_srpt", diverse_mode=False, chunked_prefill_size=10
+    )
+    waiting = [[req(70, 68)], [req(15)]]
+    running = []
+    new = req(7)
+    if case == "host_still_needs_capacity":
+        new = req(30, 28)
+    if case in ("short_uses_next_step", "long_uses_whole_backlog"):
+        running = [req(60, dp=0), req(12, dp=1), req(12, dp=1)]
+        waiting = [[], []]
+        new = req(23 if case == "long_uses_whole_backlog" else 7)
+    if case == "backfill_needs_space_now":
+        running = [req(94, dp=0), req(14, dp=1), req(14, dp=1)]
+        waiting = [[req(22)], [req(80)]]
+    groups = [[new]]
+    if case == "first_group_charged":
+        waiting = [[req(84, 79)], []]
+        groups.insert(0, [req(94)])
+    queues = [
+        SimpleNamespace(waiting_req_list=w, running_max_req_size=8, max_total_tokens=100, args=args, extend=w.extend)
+        for w in waiting
+    ]
+    balancer = DpCacheAwareBalancer(2, queues, "prefill")
+    balancer.assign_reqs_to_dp(SimpleNamespace(reqs=running), groups)
+    assert new.sample_params.suggested_dp_index == expected
+    assert not groups

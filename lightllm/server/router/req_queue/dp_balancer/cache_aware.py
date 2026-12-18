@@ -107,6 +107,7 @@ class DpCacheAwareBalancer(DpBalancer):
         self.run_mode = run_mode
         self.config = config or DpCacheAwareConfig()
         self.prefer_fit = os.getenv("LIGHTLLM_PD_PREFER_FIT") == "1"
+        self.cost_aware = os.getenv("LIGHTLLM_PD_CHUNK_COST") == "1"
         self.prefix_cache = TokenPrefixCache(
             block_size=self.config.block_size,
             max_entries=self.config.max_cache_entries,
@@ -119,6 +120,17 @@ class DpCacheAwareBalancer(DpBalancer):
 
         prefill = self.run_mode == "prefill"
         all_dp_indexes = range(self.dp_size_in_node)
+        chunk = 0
+        if prefill and self.prefer_fit and self.cost_aware:
+            args = self.inner_queues[0].args
+            if args.enable_cpu_cache and args.prefill_queue_strategy == "cache_srpt" and not args.diverse_mode:
+                chunk = args.chunked_prefill_size
+
+        def waiting_work(req):
+            # Host hits save prefill work, never GPU token capacity. Only read page
+            # boundaries before dispatch. Running requests can release these refs.
+            return max(1, req.input_len - req.get_host_cache_match_len()) if chunk else req.input_len
+
         # This is a placement hint only. Admission still checks the real queue.
         remaining = None
         if prefill and self.prefer_fit:
@@ -128,16 +140,26 @@ class DpCacheAwareBalancer(DpBalancer):
                 for q in self.inner_queues
             ]
         if prefill:
-            # Queued requests have not matched real KV yet; dispatch history is only a routing hint.
-            total_load_per_dp = [sum(req.input_len for req in queue.waiting_req_list) for queue in self.inner_queues]
+            total_load_per_dp = [sum(waiting_work(req) for req in q.waiting_req_list) for q in self.inner_queues]
+            if chunk:
+                # Long continuations compete for one chunk in the next step.
+                # Track that cost separately from the whole backlog.
+                next_load = [sum(min(chunk, waiting_work(r)) for r in q.waiting_req_list) for q in self.inner_queues]
+                immediate = [q.max_total_tokens for q in self.inner_queues]
             free_req_slots = [queue.running_max_req_size - len(queue.waiting_req_list) for queue in self.inner_queues]
             if current_batch is not None:
                 for req in current_batch.reqs:
                     dp_index = req.sample_params.suggested_dp_index
-                    total_load_per_dp[dp_index] += max(0, req.input_len - req.shm_cur_kv_len)
+                    work = max(0, req.input_len - req.shm_cur_kv_len)
+                    total_load_per_dp[dp_index] += work
+                    if chunk:
+                        next_load[dp_index] += min(chunk, work)
                     free_req_slots[dp_index] -= 1
                     if remaining is not None:
-                        remaining[dp_index] -= sum(req.get_tuple_tokens(True, 0))
+                        reserved = sum(req.get_tuple_tokens(True, 0))
+                        remaining[dp_index] -= reserved
+                        if chunk:
+                            immediate[dp_index] -= reserved
         else:
             current_load_per_dp = [0 for _ in range(self.dp_size_in_node)]
             if current_batch is not None:
@@ -150,14 +172,22 @@ class DpCacheAwareBalancer(DpBalancer):
         for req_group in reqs_waiting_for_dp_index:
             first_req = req_group[0]
             group_size = len(req_group)
-            group_load = sum(req.input_len for req in req_group) if prefill else group_size
+            group_load = sum(waiting_work(req) for req in req_group) if prefill else group_size
+            short = chunk and group_size == 1 and group_load <= chunk
+            ranking = next_load if short else total_load_per_dp
             dp_indexes = all_dp_indexes
             if prefill:
                 # Prefer ranks that can admit the whole group. Queue by token load if all ranks are full.
                 dp_indexes = [dp for dp in all_dp_indexes if free_req_slots[dp] >= group_size] or all_dp_indexes
             if remaining is not None:
                 required = sum(sum(r.get_tuple_tokens(True, 0)) for r in req_group)
-                dp_indexes = [dp for dp in dp_indexes if remaining[dp] > required] or dp_indexes
+                fits = [dp for dp in dp_indexes if remaining[dp] > required]
+                if not fits and short:
+                    # A queued long prompt can consume all projected headroom.
+                    # Prefer a rank with room now. Only the queue may bypass a
+                    # blocked request, and it enforces the existing age/priority rules.
+                    fits = [dp for dp in dp_indexes if immediate[dp] > required]
+                dp_indexes = fits or dp_indexes
             linked_prompt_ids = False
             if not hasattr(first_req, "shm_prompt_ids"):
                 first_req.link_prompt_ids_shm_array()
@@ -177,21 +207,21 @@ class DpCacheAwareBalancer(DpBalancer):
                 if match_rate > self.config.cache_threshold and matched_dp_index in dp_indexes:
                     cache_dp_index = matched_dp_index
 
-            idle_dp_indexes = [dp for dp in dp_indexes if total_load_per_dp[dp] == 0]
+            idle_dp_indexes = [dp for dp in dp_indexes if ranking[dp] == 0]
             if idle_dp_indexes:
                 if cache_dp_index in idle_dp_indexes:
                     selected_dp_index = cache_dp_index
                 else:
                     selected_dp_index = random.choice(idle_dp_indexes)
             else:
-                min_load = min(total_load_per_dp[dp] for dp in dp_indexes)
-                least_loaded_dp_indexes = [dp for dp in dp_indexes if total_load_per_dp[dp] == min_load]
+                min_load = min(ranking[dp] for dp in dp_indexes)
+                least_loaded_dp_indexes = [dp for dp in dp_indexes if ranking[dp] == min_load]
                 least_loaded_dp_index = random.choice(least_loaded_dp_indexes)
                 if cache_dp_index is None:
                     selected_dp_index = least_loaded_dp_index
                 else:
-                    cache_projected_load = total_load_per_dp[cache_dp_index] + group_load
-                    least_projected_load = total_load_per_dp[least_loaded_dp_index] + group_load
+                    cache_projected_load = ranking[cache_dp_index] + group_load
+                    least_projected_load = ranking[least_loaded_dp_index] + group_load
                     if cache_projected_load > least_projected_load * self.config.balance_rel_threshold:
                         selected_dp_index = least_loaded_dp_index
                     else:
@@ -205,6 +235,9 @@ class DpCacheAwareBalancer(DpBalancer):
                 free_req_slots[selected_dp_index] -= group_size
                 if remaining is not None:
                     remaining[selected_dp_index] -= required
+                    if chunk:
+                        immediate[selected_dp_index] -= required
+                        next_load[selected_dp_index] += sum(min(chunk, waiting_work(r)) for r in req_group)
             insert_start_index = 0
             if cache_dp_index == selected_dp_index:
                 insert_start_index = (matched_token_count + self.config.block_size - 1) // self.config.block_size
