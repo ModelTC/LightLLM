@@ -20,6 +20,7 @@ from lightllm.models.neo_chat_moe.layer_weights.transformer_layer_weight import 
 from lightllm.models.neo_chat_moe.layer_weights.pre_and_post_layer_weight import NeoChatMOEPreAndPostLayerWeight
 from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer
 from lightllm.models.neo_chat_moe.infer_struct import NeoChatInferStateInfo
+from lightllm.utils.error_utils import InvalidRequestError
 
 IMG_START_TOKEN = "<img>"
 IMG_END_TOKEN = "</img>"
@@ -121,35 +122,27 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
         - 输出 ``expanded_ids``：``[1, 10, 1000, 1001, 1002, 11, 2]``
         """
         assert isinstance(prompt_ids, np.ndarray)
-        if multimodal_params is None:
+        images = () if multimodal_params is None else getattr(multimodal_params, "images", ())
+
+        # 阶段 1：扫描并校验全部成对的 <img></img>，在修改任何 start_idx 之前核对数量一致
+        insert_positions = self._find_image_insert_positions(token_ids=prompt_ids)
+        if len(images) != len(insert_positions):
+            raise InvalidRequestError(f"invalid image tag num: {len(images)} images vs {len(insert_positions)} tags")
+        if not insert_positions:
             return prompt_ids
 
-        # 阶段 1：扫描所有 image_start_id，校验其紧邻 image_end_id 并规划插入点与 image.start_idx
-        start_tag_positions = np.flatnonzero(prompt_ids == self.image_start_id)
+        # 阶段 2：按顺序计算每张图的插入偏移 image.start_idx，同时统计展开后的总长度
         insert_plans = []
-        image_idx = 0
         read_pos = 0
         write_pos = 0
-        for start_tag_pos in start_tag_positions.tolist():
-            if start_tag_pos < read_pos:
-                continue
-            if start_tag_pos + 1 >= prompt_ids.size:
-                break
-            if prompt_ids[start_tag_pos + 1] != self.image_end_id:
-                raise ValueError("image token error")
-            insert_pos = start_tag_pos + 1
+        for image, insert_pos in zip(images, insert_positions):
             write_pos += insert_pos - read_pos
-            image = multimodal_params.images[image_idx]
             image.start_idx = write_pos
             insert_plans.append((insert_pos, image.token_id, image.token_num))
             write_pos += image.token_num
-            image_idx += 1
             read_pos = insert_pos
 
-        if not insert_plans:
-            return prompt_ids.copy()
-
-        # 阶段 2：一次性预分配目标数组，依次拷贝前置文本（含 <img>）、插入虚拟图像 ID、拷贝末尾剩余文本
+        # 阶段 3：一次性预分配目标数组，依次拷贝前置文本（含 <img>）、插入虚拟图像 ID、拷贝末尾剩余文本
         total_len = write_pos + (prompt_ids.size - read_pos)
         expanded_ids = np.empty(total_len, dtype=np.int64)
         read_pos = 0
@@ -170,6 +163,23 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
         if tail_len > 0:
             expanded_ids[write_pos : write_pos + tail_len] = prompt_ids[read_pos:]
         return expanded_ids
+
+    def _find_image_insert_positions(self, token_ids: np.ndarray):
+        """扫描所有成对的 ``<img></img>``，返回每个 ``</img>`` 的下标作为虚拟图像 ID 插入点。"""
+        start_tag_positions = np.flatnonzero(token_ids == self.image_start_id)
+        insert_positions = []
+        scan_pos = 0
+        for start_tag_pos in start_tag_positions.tolist():
+            if start_tag_pos < scan_pos:
+                continue
+            # 末尾孤立的 <img>（例如 t2i query 尾部追加的起始标签）不视为图像占位对
+            if start_tag_pos + 1 >= token_ids.size:
+                break
+            if token_ids[start_tag_pos + 1] != self.image_end_id:
+                raise InvalidRequestError("invalid image token sequence")
+            insert_positions.append(start_tag_pos + 1)
+            scan_pos = start_tag_pos + 2
+        return insert_positions
 
     def _build_t2i_query(self, msg, thinking_content=""):
         prompt = self.tokenizer.apply_chat_template(

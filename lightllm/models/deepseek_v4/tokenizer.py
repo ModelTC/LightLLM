@@ -6,6 +6,7 @@ import os
 import numpy as np
 
 from lightllm.server.tokenizer import encode_to_numpy
+from lightllm.utils.error_utils import InvalidRequestError
 
 
 class DeepSeekV4Tokenizer:
@@ -81,15 +82,18 @@ class DeepSeekV4Tokenizer:
           ``ID:  [7, 7, 1002(PAD), 1003(START), 1004(图), 1005(END), 8]``（图像主体 1004 恰好对齐到下标 4）
         """
         assert isinstance(prompt_ids, np.ndarray)
-
-        images = [] if multimodal_params is None else multimodal_params.images
-        if not images:
+        images = () if multimodal_params is None else getattr(multimodal_params, "images", ())
+        if images and not self.has_vision:
+            raise InvalidRequestError("image input is not supported when vision is disabled")
+        if not self.has_vision:
             return prompt_ids
 
         # 阶段 1：定位全部图像占位符并校验数量一致
         placeholder_positions = np.flatnonzero(prompt_ids == self.image_token_id)
         if placeholder_positions.size != len(images):
-            raise ValueError(f"invalid image placeholder count: {placeholder_positions.size} vs {len(images)}")
+            raise InvalidRequestError(f"invalid image placeholder count: {placeholder_positions.size} vs {len(images)}")
+        if not images:
+            return prompt_ids
 
         # 阶段 2：按顺序计算每张图的展开偏移 image.start_idx 与实际替换区间，同时统计最终总长度
         expand_plans = []

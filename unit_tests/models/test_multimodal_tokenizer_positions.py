@@ -6,9 +6,11 @@ import pytest
 
 from lightllm.models.gemma3.model import Gemma3Tokenizer
 from lightllm.models.internvl.model import InternvlTokenizer
+from lightllm.models.neo_chat_moe.model import NeoChatTokenizer
 from lightllm.models.qwen3_omni_moe_thinker.model import QWen3OmniTokenizer
 from lightllm.models.qwen_vl.model import QWenVLTokenizer
 from lightllm.server.multimodal_params import MultimodalParams
+from lightllm.utils.error_utils import InvalidRequestError
 from lightllm.utils.multimodal_chunk_utils import get_mm_input_spans
 
 
@@ -101,3 +103,59 @@ def test_qwen3_omni_expand_multimodal_token_ids_expands_audio_and_image():
     assert expanded.tolist() == [1, 20, 200, 201, 21, 2, 10, 100, 101, 102, 11, 3]
     assert [audio.start_idx for audio in params.audios] == [2]
     assert [image.start_idx for image in params.images] == [7]
+
+
+@pytest.mark.parametrize(
+    "origin_ids,images,audios,match",
+    [
+        ([1, 20, 21, 2, 20, 21], [], [(200, 2)], "invalid audio tag num"),
+        ([1, 20, 21], [], [(200, 2), (300, 2)], "invalid audio tag num"),
+        ([1, 20, 22, 21], [], [], "invalid audio tag num"),
+        ([1, 10, 11, 2, 10, 11], [(100, 2)], [], "invalid image tag num"),
+        ([1, 10, 11], [(100, 2), (200, 2)], [], "invalid image tag num"),
+        ([1, 10, 12, 11], [], [], "invalid image tag num"),
+    ],
+)
+def test_qwen3_omni_expand_multimodal_token_ids_validates_counts(origin_ids, images, audios, match):
+    tokenizer = make_tokenizer(QWen3OmniTokenizer, origin_ids)
+    params = make_params(images=images, audios=audios)
+    with pytest.raises(InvalidRequestError, match=match):
+        tokenizer.expand_multimodal_token_ids(prompt_ids=np.array(origin_ids, dtype=np.int64), multimodal_params=params)
+    assert all(item.start_idx is None for item in params.images + params.audios)
+
+
+def test_qwen3_omni_expand_multimodal_token_ids_rejects_tags_without_params():
+    tokenizer = make_tokenizer(QWen3OmniTokenizer, [1, 20, 21, 2])
+    with pytest.raises(InvalidRequestError, match="invalid audio tag num"):
+        tokenizer.expand_multimodal_token_ids(
+            prompt_ids=np.array([1, 20, 21, 2], dtype=np.int64), multimodal_params=None
+        )
+    assert tokenizer.expand_multimodal_token_ids(
+        prompt_ids=np.array([1, 2, 3], dtype=np.int64), multimodal_params=None
+    ).tolist() == [1, 2, 3]
+
+
+def test_neo_chat_expand_multimodal_token_ids_validates_counts_and_trailing_start():
+    tokenizer = make_tokenizer(NeoChatTokenizer, [])
+    # 末尾孤立的 <img>（t2i 场景）保留且不计入占位对
+    trailing = np.array([1, 10, 11, 2, 10], dtype=np.int64)
+    params = make_params(images=[(100, 2)])
+    expanded = tokenizer.expand_multimodal_token_ids(prompt_ids=trailing, multimodal_params=params)
+    assert expanded.tolist() == [1, 10, 100, 101, 11, 2, 10]
+    assert params.images[0].start_idx == 2
+
+    # 标签多于图片、图片多于标签、无图却含标签均应报错且不修改 start_idx
+    for ids, images in (
+        ([1, 10, 11, 10, 11], [(100, 2)]),
+        ([1, 10, 11], [(100, 2), (200, 2)]),
+        ([1, 10, 11], []),
+    ):
+        bad_params = make_params(images=images)
+        with pytest.raises(InvalidRequestError, match="invalid image tag num"):
+            tokenizer.expand_multimodal_token_ids(
+                prompt_ids=np.array(ids, dtype=np.int64), multimodal_params=bad_params
+            )
+        assert all(img.start_idx is None for img in bad_params.images)
+
+    with pytest.raises(InvalidRequestError, match="invalid image tag num"):
+        tokenizer.expand_multimodal_token_ids(prompt_ids=np.array([1, 10, 11], dtype=np.int64), multimodal_params=None)

@@ -80,7 +80,13 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
         assert isinstance(prompt_ids, np.ndarray)
 
         # 阶段 1：扫描并校验所有成对的 [image_start_id, ..., image_end_id] 区间，核对图像数量
-        image_spans = self._find_image_spans(token_ids=prompt_ids)
+        image_spans = self._find_tagged_spans(
+            token_ids=prompt_ids,
+            start_id=self.image_start_id,
+            end_id=self.image_end_id,
+            pad_id=self.image_token_id,
+            modality="image",
+        )
         if multimodal_params is not None and len(multimodal_params.images) != len(image_spans):
             raise InvalidRequestError(
                 f"invalid image tag num: {len(multimodal_params.images)} images vs {len(image_spans)} tags"
@@ -128,24 +134,32 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
             expanded_ids[write_pos : write_pos + tail_len] = prompt_ids[read_pos:]
         return expanded_ids
 
-    def _find_image_spans(self, token_ids: np.ndarray):
-        starts = np.flatnonzero(token_ids == self.image_start_id)
-        if starts.size == 0:
+    def _find_tagged_spans(
+        self,
+        token_ids: np.ndarray,
+        start_id: int,
+        end_id: int,
+        pad_id: int,
+        modality: str = "image",
+    ):
+        """扫描并校验全部 ``[start_id, pad_id..., end_id]`` 区间，返回 ``(start_pos, end_pos)`` 列表。"""
+        start_positions = np.flatnonzero(token_ids == start_id)
+        if start_positions.size == 0:
             return []
-        ends = np.flatnonzero(token_ids == self.image_end_id)
+        end_positions = np.flatnonzero(token_ids == end_id)
         spans = []
-        offset = 0
-        for start in starts.tolist():
-            if start < offset:
+        scan_pos = 0
+        for start_pos in start_positions.tolist():
+            if start_pos < scan_pos:
                 continue
-            end_pos = int(np.searchsorted(ends, start + 1, side="left"))
-            if end_pos >= ends.size:
-                raise InvalidRequestError("invalid image token sequence")
-            end = int(ends[end_pos])
-            if end > start + 1 and not np.all(token_ids[start + 1 : end] == self.image_token_id):
-                raise InvalidRequestError("invalid image token sequence")
-            spans.append((start, end))
-            offset = end + 1
+            end_idx = int(np.searchsorted(end_positions, start_pos + 1, side="left"))
+            if end_idx >= end_positions.size:
+                raise InvalidRequestError(f"invalid {modality} token sequence")
+            end_pos = int(end_positions[end_idx])
+            if end_pos > start_pos + 1 and not np.all(token_ids[start_pos + 1 : end_pos] == pad_id):
+                raise InvalidRequestError(f"invalid {modality} token sequence")
+            spans.append((start_pos, end_pos))
+            scan_pos = end_pos + 1
         return spans
 
 

@@ -2,6 +2,7 @@ import numpy as np
 from transformers import PreTrainedTokenizerBase
 
 from lightllm.server.tokenizer import encode_to_numpy
+from lightllm.utils.error_utils import InvalidRequestError
 
 
 class Qwen4MoeTokenizer:
@@ -54,4 +55,7 @@ class Qwen4MoeTokenizer:
             return self._vision_tokenizer.expand_multimodal_token_ids(
                 prompt_ids=prompt_ids, multimodal_params=multimodal_params
             )
+        images = () if multimodal_params is None else getattr(multimodal_params, "images", ())
+        if images:
+            raise InvalidRequestError("image input is not supported when vision is disabled")
         return prompt_ids
