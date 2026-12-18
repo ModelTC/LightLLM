@@ -39,12 +39,35 @@ class TestDetokenization(unittest.TestCase):
         )
         return DecodeReq(req)
 
-    def decode_stream(self, decode_req, output_ids):
+    def decode_stream(self, decode_req, output_ids, eos_ids=()):
         pieces = []
         for token_id in output_ids:
             decode_req.output_ids.append(token_id)
-            pieces.append(decode_token(self.tokenizer, decode_req, token_id, []))
+            pieces.append(decode_token(self.tokenizer, decode_req, token_id, eos_ids))
         return pieces
+
+    def test_suppressed_eos_does_not_leak_into_next_chunk(self):
+        prompt_ids = self.tokenizer.encode("prompt", add_special_tokens=False)
+        eos_id = self.tokenizer.convert_tokens_to_ids("<image>")
+        output_ids = (
+            self.tokenizer.encode("hello", add_special_tokens=False)
+            + [eos_id]
+            + self.tokenizer.encode(" world", add_special_tokens=False)
+        )
+        decode_req = self.make_decode_req(prompt_ids, output_ids, skip_special_tokens=False)
+        self.assertEqual("".join(self.decode_stream(decode_req, output_ids, [eos_id])), "hello world")
+
+    def test_printed_eos_keeps_decoding_the_next_chunk(self):
+        prompt_ids = self.tokenizer.encode("prompt", add_special_tokens=False)
+        eos_id = self.tokenizer.convert_tokens_to_ids("<image>")
+        output_ids = (
+            self.tokenizer.encode("hello", add_special_tokens=False)
+            + [eos_id]
+            + self.tokenizer.encode(" world", add_special_tokens=False)
+        )
+        decode_req = self.make_decode_req(prompt_ids, output_ids, print_eos_token=True, skip_special_tokens=False)
+        expected = self.tokenizer.decode(output_ids, skip_special_tokens=False)
+        self.assertEqual("".join(self.decode_stream(decode_req, output_ids, [eos_id])), expected)
 
     def test_init_leaves_long_prompt_in_shared_memory(self):
         prompt_len = 128_000

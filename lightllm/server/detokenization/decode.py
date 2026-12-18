@@ -14,6 +14,9 @@ def decode_token(
 
     is_eos_id = new_token_id in eos_id
     if is_eos_id and not decode_req.req.sample_params.print_eos_token:
+        # 被抑制的 EOS 也要推进解码窗口，否则它会在下一个 token 的前缀解码中重新出现。
+        decode_req.prefix_offset = decode_req.read_offset
+        decode_req.read_offset = len(decode_req.output_ids) + decode_req.input_len
         return ""
 
     prefix_tokens, read_tokens = decode_req.get_decode_tokens()
