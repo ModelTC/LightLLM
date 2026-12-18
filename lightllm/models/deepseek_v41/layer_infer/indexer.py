@@ -141,6 +141,7 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             and max(1, infer_state.total_token_num // ratio) * (self.index_head_dim + 4) <= 256 * 1024 * 1024
         )
         align_cp = False
+        align_non_cp = False
         deterministic_topk = False
         if dense and multi_req:
             cp_plan = getattr(infer_state, "cp_plan", None)
@@ -163,16 +164,29 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             else:
                 aligned_hint = getattr(infer_state, "prefill_q_len_mod4_aligned", None)
                 if block_q == 4 and aligned_hint is not None:
-                    dense = bool(aligned_hint)
+                    is_aligned = bool(aligned_hint)
                 else:
                     q_lens = getattr(infer_state, "b_q_seq_len", None)
                     if q_lens is None or (q_lens.is_cuda and torch.cuda.is_current_stream_capturing()):
-                        dense = False
+                        is_aligned = False
                     else:
                         active_indices = getattr(infer_state, "decoder_active_req_indices", None)
                         if active_indices is not None:
                             q_lens = q_lens.index_select(0, active_indices)
-                        dense = not bool(torch.any((q_lens % block_q) != 0).item())
+                        is_aligned = not bool(torch.any((q_lens % block_q) != 0).item())
+                if not is_aligned:
+                    if (
+                        not sparse
+                        and block_q > 1
+                        and x.shape[0] >= max(256, 16 * int(indexer_b_req_idx.numel()))
+                        and os.getenv("LIGHTLLM_PREFILL_DENSE_INDEXER_ALIGN", "1") != "0"
+                    ):
+                        # Pad each request in non-CP multi-req prefill to block_q boundary
+                        # (at most 3 dummy rows/req) so SM103 always uses ~2x faster dense fp8_mqa_logits.
+                        align_non_cp = True
+                        dense = True
+                    else:
+                        dense = False
         meta = infer_state.get_indexer_metadata(
             self.layer_idx_,
             capacity,
@@ -182,7 +196,7 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         )
         # Ensure dense multi-request chunking starts each chunk on a BLOCK_Q boundary.
         loop_rows_per_chunk = meta.rows_per_chunk
-        if dense and not sparse and multi_req and (align_cp or loop_rows_per_chunk < x.shape[0]):
+        if dense and not sparse and multi_req and (align_cp or align_non_cp or loop_rows_per_chunk < x.shape[0]):
             if loop_rows_per_chunk < block_q:
                 dense = False
                 meta = infer_state.get_indexer_metadata(
@@ -216,16 +230,18 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
                 capacity,
             )
         valid_lengths, page_indices = meta.valid_lengths, meta.page_rows
-        if align_cp and dense:
+        align_active = (align_cp or align_non_cp) and dense and not sparse
+        if align_active:
+            real_rows = cp_plan.local_real_tokens if align_cp else query.shape[0]
             gather, restore = _align_cp_queries(
-                page_indices, cp_plan.local_real_tokens, indexer_b_req_idx.numel(), block_q
+                page_indices, real_rows, indexer_b_req_idx.numel(), block_q
             )
             query = query.view(torch.uint8).index_select(0, gather).view(query.dtype)
             weights = weights.index_select(0, gather)
             valid_lengths = valid_lengths.index_select(0, gather)
             # HOLD rows map to batch 0 in the CP state. Keep zero valid lengths
             # but use the last real start so even the final tile has one owner.
-            page_indices = page_indices.index_select(0, gather.clamp_max(cp_plan.local_real_tokens - 1))
+            page_indices = page_indices.index_select(0, gather.clamp_max(real_rows - 1))
             original_slots, original_lengths = slots, lengths
             slots = slots.new_empty((query.shape[0], self.index_topk))
             lengths = lengths.new_empty(query.shape[0])
@@ -233,8 +249,9 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             starts = offsets[page_indices.long()]
             ends = starts + valid_lengths
         if build:
+            cand_rows = query.shape[0] if align_active else x.shape[0]
             infer_state.candidate_block_indices = torch.empty(
-                (x.shape[0], min(self.candidate_topk_blocks, capacity // 8)), dtype=torch.int32, device=x.device
+                (cand_rows, min(self.candidate_topk_blocks, capacity // 8)), dtype=torch.int32, device=x.device
             )
         for start in range(0, query.shape[0], loop_rows_per_chunk):
             rows = slice(start, min(start + loop_rows_per_chunk, query.shape[0]))
@@ -334,8 +351,10 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
             else:
                 select_paged_topk(logits, valid, pages, slots[rows], lengths[rows], candidates, page_rows=page_rows)
             del logits
-        if align_cp and dense:
+        if align_active:
             torch.index_select(slots, 0, restore, out=original_slots)
             torch.index_select(lengths, 0, restore, out=original_lengths)
             slots, lengths = original_slots, original_lengths
+            if build:
+                infer_state.candidate_block_indices = infer_state.candidate_block_indices.index_select(0, restore)
         return slots.unsqueeze(1), lengths
