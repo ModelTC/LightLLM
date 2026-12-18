@@ -95,7 +95,9 @@ def _conv_qkv_kernel(
         out_idx = ((seq_start + token_idx[:, None]) * head_num + head_id) * head_dim + dim_idx[None, :]
         tl.store(output + out_idx, y, mask)
 
-    if tile_idx == 0 and cache_idx >= 0:
+    # A cached request can have zero query tokens in a packed batch. Its
+    # existing history is still needed on the next nonempty step.
+    if tile_idx == 0 and cache_idx >= 0 and seq_len > 0:
         # Only this program reads and updates these channels' initial history.
         tl.debug_barrier()
         state_pos = tl.arange(0, 4)
@@ -111,8 +113,7 @@ def _conv_qkv_kernel(
             + cache_idx * stride_conv_state_seq
             + channel_idx[None, :] * stride_conv_state_dim
             + (input_token[:, None] + 3) * stride_conv_state_tok,
-            # Match SGL: empty requests clear history, including warm requests.
-            state_mask & (input_token[:, None] < 0) & has_history & (seq_len > 0),
+            state_mask & (input_token[:, None] < 0) & has_history,
             0,
         )
         # Finish all history reads before any lane overwrites a cached value.
