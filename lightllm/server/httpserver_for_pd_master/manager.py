@@ -190,7 +190,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             audio_count += 1
             self.tokenizer.init_audioitem_extral_params(audio, multimodal_params, sampling_params)
             audio_tokens += self.tokenizer.get_audio_token_length(audio)
-        # Image boundaries are already in prompt_ids; expansion only inserts image tokens.
+        # 粗略估算总长度（纯文本 token 数 + 多模态 token 数，可能比实际展开略多少量占位符）
         return len(prompt_ids) + image_tokens + audio_tokens + audio_count
 
     async def select_p_d_node(

@@ -288,7 +288,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
             audio_count += 1
             self.tokenizer.init_audioitem_extral_params(audio, multimodal_params, sampling_params)
             audio_tokens += self.tokenizer.get_audio_token_length(audio)
-        # Image boundaries are already in prompt_ids; expansion only inserts image tokens.
+        # 粗略估算总长度（纯文本 token 数 + 多模态 token 数，可能比实际展开略多少量占位符）
         return len(prompt_ids) + image_tokens + audio_tokens + audio_count
 
     async def loop_for_request(self):
@@ -659,9 +659,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
         sampling_params: SamplingParams,
     ) -> np.ndarray:
         # 入口统一校验：仅接受 str 或一维 np.int64 数组
-        if not isinstance(prompt, (str, np.ndarray)):
-            raise InvalidRequestError("The input prompt must be a string or a one-dimensional int64 array.")
-        if isinstance(prompt, np.ndarray) and (prompt.ndim != 1 or prompt.dtype != np.int64):
+        is_valid_array = isinstance(prompt, np.ndarray) and prompt.ndim == 1 and prompt.dtype == np.int64
+        if not isinstance(prompt, str) and not is_valid_array:
             raise InvalidRequestError("The input prompt must be a string or a one-dimensional int64 array.")
 
         # PD Decode 节点直接透传上游已展开的预分词数组（可能含虚拟多模态 token ID）
