@@ -20,6 +20,7 @@ class PDSelectionExtraInfo:
 
     estimated_cache_hit_rate: float = 0.0
     cache_last_insert_time: Optional[float] = None
+    cluster_l2_hint: Optional[str] = None
 
 
 class PDSelector:
@@ -139,7 +140,10 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
         return await self.policy.lookup_prefix(prompt)
 
     async def select_p_d_node(
-        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams,
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
         prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         self._check_available_nodes()

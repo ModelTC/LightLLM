@@ -318,6 +318,12 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
         infer_start_time = time.monotonic()
         for req in batch.reqs:
             req.infer_start_time = infer_start_time
+            admission = getattr(req, "_pd_admission", None)
+            if admission is not None:
+                selected_at, counters = admission
+                counters["dispatch_wait_us"] += round((infer_start_time - selected_at) * 1e6)
+                counters["dispatched"] += 1
+                del req._pd_admission
         reqs = [r.to_router_rpc_obj() for r in batch.reqs]
         while not self.shm_reqs_io_buffer.is_empty():
             await asyncio.sleep(0.001)

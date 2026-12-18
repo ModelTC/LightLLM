@@ -156,6 +156,8 @@ class MultiLevelKVCacheManager:
         # 超时时，放弃进行 cache page 的匹配。
         current_time = time.time()
         if current_time - start_time >= self.cpu_cache_time_out:
+            if getattr(self, "cluster_l2", None):
+                self.cluster_l2.record_entry_timeout()
             self._queue_finished_group_req(group_req_indexes)
             logger.warning(
                 f"cache matching time out {current_time - start_time}s, "
@@ -230,6 +232,7 @@ class MultiLevelKVCacheManager:
                     req.token_hash_page_len_list.get_all(),
                     finded_page_indexes,
                     budget=min(0.1, remaining),
+                    hint=getattr(group_req_indexes.multimodal_params, "cluster_l2_hint", None),
                 )
             req.cpu_cache_match_page_indexes.fill(finded_page_indexes)
 

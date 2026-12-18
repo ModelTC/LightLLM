@@ -320,3 +320,24 @@ def test_cache_aware_matches_cache_only_within_idle_workers():
     selected_worker, _ = asyncio.run(policy.select_worker([other_idle_worker, busy_worker, cache_idle_worker], prompt))
 
     assert selected_worker is cache_idle_worker
+
+
+@pytest.mark.parametrize("epoch, expected", [(None, "10.0.0.1"), (21, "10.0.0.1"), (20, None)])
+def test_hint_is_for_live_remote_worker_only(epoch, expected, monkeypatch):
+    monkeypatch.setenv("LIGHTLLM_CLUSTER_L2_HINT", "1")
+    policy = _local_policy(CacheAwareConfig())
+    old = _worker("10.0.0.1:8000", dispatched_prompt_chars=2000, dispatched_req_num=2)
+    old.node_id = 21
+    idle = _worker("10.0.0.2:8001")
+    idle.node_id = 23
+    match = SimpleNamespace(
+        input_char_count=1000,
+        matched_char_count=900,
+        prefill_node=old.connection_key,
+        prefill_node_epoch=epoch,
+        last_insert_time=0,
+    )
+    selected, info = asyncio.run(policy.select_worker([old, idle], "x" * 1000, prefetched_cache=match))
+    assert selected is idle
+    assert info.estimated_cache_hit_rate == 0
+    assert info.cluster_l2_hint == expected

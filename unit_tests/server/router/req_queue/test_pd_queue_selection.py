@@ -214,3 +214,70 @@ def test_pd_prefill_bypasses_a_blocked_head_once_for_a_single_chunk(
     assert queue.waiting_req_list == expected_waiting
     assert queue.generate_new_batch(running) is None
     assert queue.generate_new_batch(None).reqs[0] is blocked
+
+
+def test_pd_bounded_backfill_keeps_capacity_and_age_guard():
+    import time
+
+    queue = PDPrefillQueue.__new__(PDPrefillQueue)
+    queue.dp_index, queue.dp_size_in_node = 0, 1
+    queue.max_total_tokens, queue.running_max_req_size = 100, 12
+    queue._bypassed_request_id = None
+    queue._bypass_age, queue._bypass_limit, queue._ADMISSION_LOOKAHEAD = 5, 4, 32
+    queue.args = SimpleNamespace(
+        prefill_queue_strategy="cache_srpt", enable_cpu_cache=True, chunked_prefill_size=8, diverse_mode=False
+    )
+    queue.is_busy = lambda: False
+    queue.filter_aborted_reqs = lambda: None
+    queue.router = SimpleNamespace(router_statics=SimpleNamespace(ema_req_out_len=1), shared_token_load=MagicMock())
+
+    def req(i, n):
+        return SimpleNamespace(
+            request_id=i,
+            input_len=n,
+            router_arrival_time=time.monotonic(),
+            sample_params=SimpleNamespace(suggested_dp_index=0, high_priority_request=False),
+            get_host_cache_match_len=lambda: 0,
+            get_tuple_tokens=lambda *args: (n, 0),
+        )
+
+    head = req(1, 65)
+    queue.waiting_req_list = [head] + [req(i, 50) for i in range(2, 12)] + [req(i, 5) for i in range(12, 18)]
+    running = [req(0, 70)]
+    for count in range(4):
+        batch = queue.generate_new_batch(Batch(1, running, dp_size_in_node=1))
+        assert [r.request_id for r in batch.reqs] == [12 + count]
+        running += batch.reqs
+    assert queue.generate_new_batch(Batch(1, running, dp_size_in_node=1)) is None
+    queue._bypass_count = 0
+    head.router_arrival_time -= 6
+    assert queue.generate_new_batch(Batch(1, running, dp_size_in_node=1)) is None
+    assert queue.generate_new_batch(None).reqs[0] is head
+
+
+def test_admission_wait_reasons_exclusive_and_no_load_side_effects():
+    from collections import Counter
+
+    q = PDPrefillQueue.__new__(PDPrefillQueue)
+    q.router = SimpleNamespace(router_statics=SimpleNamespace(ema_req_out_len=1), shared_token_load=MagicMock())
+    q.args = SimpleNamespace(chunked_prefill_size=8)
+    q._sample_time = 0
+    q._stats, q._waiting = Counter(), Counter()
+    q.max_total_tokens, q.running_max_req_size = 100, 8
+    q.is_busy = lambda: False
+
+    def request(n):
+        return SimpleNamespace(input_len=n, get_host_cache_match_len=lambda: 0, get_tuple_tokens=lambda *args: (n, 0))
+
+    q.waiting_req_list = [request(20), request(10), request(5)]
+    q._sample_wait(3, 80)
+    q._charge_wait(0.1)
+    q._sample_wait(8, 80)
+    q._charge_wait(0.3)
+    assert q._stats == {
+        "own_kv_wait_us": 100000,
+        "fits_long_wait_us": 100000,
+        "fits_one_chunk_wait_us": 100000,
+        "slot_wait_us": 600000,
+    }
+    assert not q.router.shared_token_load.mock_calls

@@ -175,7 +175,10 @@ class HttpServerManagerForPDMaster:
         return len(prompt_ids) + image_tokens + audio_tokens + audio_count
 
     async def select_p_d_node(
-        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams,
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
         prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         if prefetched_cache is not None:
@@ -236,8 +239,7 @@ class HttpServerManagerForPDMaster:
     def _can_forward_ids(self, p_node):
         args = getattr(p_node, "start_args", None) or {}
         return args.get("supports_pure_text_pretokenized_forward", False) and all(
-            args.get(key) == getattr(self.args, key)
-            for key in ("model_dir", "tokenizer_mode", "trust_remote_code")
+            args.get(key) == getattr(self.args, key) for key in ("model_dir", "tokenizer_mode", "trust_remote_code")
         )
 
     async def _generate_choices(
@@ -422,6 +424,9 @@ class HttpServerManagerForPDMaster:
                 pending_prefill_load_chars = len(prompt)
                 await self.pd_node_stats.add_dispatched_info(p_node=p_node, chars=pending_prefill_load_chars, req_num=1)
 
+            # The request-local media envelope travels unchanged to the CPU cache manager.
+            if multimodal_params is not None and os.getenv("LIGHTLLM_CLUSTER_L2_HINT") == "1":
+                multimodal_params.cluster_l2_hint = getattr(selection_extra_info, "cluster_l2_hint", None)
             cache_age_seconds = None
             if selection_extra_info.cache_last_insert_time is not None:
                 cache_age_seconds = max(0.0, time.monotonic() - selection_extra_info.cache_last_insert_time)
@@ -1459,7 +1464,10 @@ class PDManager:
         return
 
     async def select_p_d_node(
-        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams,
+        self,
+        prompt: Union[str, List[int]],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
         prefetched_cache=None,
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         if not self.prefill_nodes or not self.decode_nodes:

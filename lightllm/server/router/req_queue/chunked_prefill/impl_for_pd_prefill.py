@@ -1,19 +1,34 @@
+import os
+import time
 import uuid
+from collections import Counter
 from typing import Tuple
 from ...batch import Batch, Req
 from lightllm.server.router.req_queue.base_queue import BaseQueue
 from lightllm.utils.log_utils import init_logger
-
 
 logger = init_logger(__name__)
 
 
 class PDPrefillQueue(BaseQueue):
     _ADMISSION_LOOKAHEAD = 8
+    _bypass_limit = 1
+    _bypass_age = 0.0
+    _bypass_count = 0
+    _stats = None
 
     def __init__(self, args, router, dp_index, dp_size_in_node) -> None:
         super().__init__(args, router, dp_index, dp_size_in_node)
         self._bypassed_request_id = None
+        if os.getenv("LIGHTLLM_PD_BOUNDED_BACKFILL") == "1":
+            self._ADMISSION_LOOKAHEAD = 32
+            self._bypass_limit = 4
+            self._bypass_age = 5.0
+        if os.getenv("LIGHTLLM_PD_ADMISSION_STATS") == "1":
+            self._stats = Counter()
+            self._waiting = Counter()
+            self._sample_time = time.monotonic()
+            self._next_stats = time.monotonic() + 30
         logger.info(
             "PD prefill requests normally generate only one output token; "
             "estimate peak KV usage by summing each request's a_len + b_len, "
@@ -54,16 +69,71 @@ class PDPrefillQueue(BaseQueue):
 
         return estimated_peak_token_num
 
-    # @calculate_time(show=True, min_cost_ms=10)
+    def _observe(self, event, count=1):
+        if self._stats is not None:
+            self._stats[event] += count
+
+    def _charge_wait(self, now):
+        # Integral of post-admission queue depth. This is sampled time, not a
+        # counterfactual latency saving. Aborts between ticks can add one tick.
+        elapsed_us = round((now - self._sample_time) * 1e6)
+        for cause, count in self._waiting.items():
+            self._stats[cause] += elapsed_us * count
+        self._waiting.clear()
+        self._sample_time = now
+
+    def _sample_wait(self, count, peak):
+        if not self.waiting_req_list:
+            return
+        if count >= self.running_max_req_size:
+            self._waiting["slot_wait_us"] = len(self.waiting_req_list)
+            return
+        # get_tuple_tokens has no admission side effects. Never use
+        # _can_add_new_req for diagnostic probes; it updates shared load.
+        busy = self.is_busy()
+        remaining = self.max_total_tokens - peak
+        for req in self.waiting_req_list:
+            need = sum(req.get_tuple_tokens(busy, self.router.router_statics.ema_req_out_len))
+            if need >= remaining:
+                self._waiting["own_kv_wait_us"] += 1
+            elif req.input_len - req.get_host_cache_match_len() <= self.args.chunked_prefill_size:
+                self._waiting["fits_one_chunk_wait_us"] += 1
+            else:
+                self._waiting["fits_long_wait_us"] += 1
+
+    def _can_bypass(self, head):
+        if head.sample_params.high_priority_request:
+            self._observe("priority_head")
+            return False
+        if self._bypassed_request_id != head.request_id:
+            self._bypassed_request_id = head.request_id
+            self._bypass_count = 0
+        if self._bypass_count >= self._bypass_limit:
+            self._observe("limit_reached")
+            return False
+        if self._bypass_age and time.monotonic() - head.router_arrival_time >= self._bypass_age:
+            self._observe("age_guard")
+            return False
+        return True
+
     def generate_new_batch(self, current_batch: Batch):
         # 即使调度容量已满，也要先清理 abort 请求，避免继续占用共享请求槽位。
         self.filter_aborted_reqs()
+        if self._stats is not None:
+            self._charge_wait(time.monotonic())
+        if self._stats is not None and time.monotonic() >= self._next_stats:
+            logger.info("PD admission dp=%d interval_counts=%s", self.dp_index, dict(self._stats))
+            self._stats.clear()
+            self._next_stats = time.monotonic() + 30
         if not self.waiting_req_list:
             return None
 
         # 如果当前已经被调度的请求数量超过了上限，直接不调度新的请求了。
         exist_req_num = self.get_batch_dp_req_size(current_batch)
         if exist_req_num >= self.running_max_req_size:
+            self._observe("req_limit")
+            if self._stats is not None:
+                self._sample_wait(exist_req_num, 0)
             return None
 
         estimated_peak_token_num = self._caclu_batch_estimated_peak_token_num(current_batch)
@@ -74,6 +144,7 @@ class PDPrefillQueue(BaseQueue):
         for req in waiting_queue:
             ok_insert, next_peak, next_count = self._can_add_new_req(req, estimated_peak_token_num, batch_req_num)
             if not ok_insert:
+                self._observe("req_limit" if batch_req_num >= self.running_max_req_size else "kv_limit")
                 break
             estimated_peak_token_num, batch_req_num = next_peak, next_count
             can_run_list.append(req)
@@ -87,22 +158,36 @@ class PDPrefillQueue(BaseQueue):
             and not self.args.diverse_mode
         ):
             blocked = waiting_queue[first_waiting]
-            if not blocked.sample_params.high_priority_request and blocked.request_id != self._bypassed_request_id:
-                # Each blocked head can yield once to a request with at most one chunk of prefill work.
+            if self._can_bypass(blocked):
+                # At most one backfill per scheduling iteration. Always recheck capacity.
                 search_end = min(first_waiting + 1 + self._ADMISSION_LOOKAHEAD, len(waiting_queue))
                 for index in range(first_waiting + 1, search_end):
                     req = waiting_queue[index]
                     host_len = req.get_host_cache_match_len()
                     if req.input_len - host_len > self.args.chunked_prefill_size:
                         continue
-                    ok_insert, _, _ = self._can_add_new_req(req, estimated_peak_token_num, batch_req_num)
+                    ok_insert, next_peak, next_count = self._can_add_new_req(
+                        req, estimated_peak_token_num, batch_req_num
+                    )
                     if ok_insert:
-                        self._bypassed_request_id = blocked.request_id
+                        estimated_peak_token_num, batch_req_num = next_peak, next_count
+                        self._bypass_count += 1
+                        self._observe("backfill")
                         can_run_list.append(waiting_queue.pop(index))
                         break
 
         self.waiting_req_list = waiting_queue[first_waiting:]
+        if self._stats is not None:
+            self._sample_wait(batch_req_num, estimated_peak_token_num)
         if can_run_list:
+            if self._stats is not None:
+                now = time.monotonic()
+                self._observe("selected", len(can_run_list))
+                for req in can_run_list:
+                    req._pd_admission = (now, self._stats)
+                    wait = now - req.router_arrival_time
+                    self._observe("wait_ms", round(1000 * wait))
+                    self._observe("wait_ge_10s" if wait >= 10 else "wait_ge_1s" if wait >= 1 else "wait_lt_1s")
             return Batch(uuid.uuid4().int, can_run_list, dp_size_in_node=self.dp_size_in_node)
         return None
 

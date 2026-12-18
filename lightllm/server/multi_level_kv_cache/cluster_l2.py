@@ -5,13 +5,14 @@ Only metadata travels on the control connection.
 One exporter per DP node serves the node-shared index. READs target a bounded
 registered snapshot, never a reusable live slab address. A reader must receive
 the final acknowledgement *after* local DMA completion before publishing any
-bytes. A disconnected or timed-out reader can therefore never commit a torn
-page, even when its export window is immediately recycled.
+bytes. If completion cannot be confirmed the exposed window stays isolated.
 """
+
 from __future__ import annotations
 
 import base64
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from queue import Empty, LifoQueue
 import concurrent.futures
 import contextlib
 import hashlib
@@ -42,6 +43,16 @@ class ClusterConfig:
     port: int = 18579
     timeout: float = 15.0
     batch: int = 4
+    windows: int = 1
+    continuous: bool = False
+    max_pages: int = 16
+    hints: bool = False
+
+    def __post_init__(self):
+        if self.windows not in (1, 4, 8) or self.max_pages not in (16, 32, 64):
+            raise ValueError("Invalid Cluster L2 window count or page cap")
+        if not 0 < self.batch <= self.max_pages or self.timeout <= 0:
+            raise ValueError("Invalid Cluster L2 batch or timeout")
 
     @classmethod
     def from_env(cls):
@@ -54,7 +65,16 @@ class ClusterConfig:
         ns = os.environ["LIGHTLLM_CLUSTER_L2_NAMESPACE"].strip()
         if len(secret) < 32 or not ns:
             raise ValueError("Cluster L2 requires a unique checkpoint namespace and >=32-byte secret")
-        return cls(nodes, ns, secret, int(os.getenv("LIGHTLLM_CLUSTER_L2_PORT", "18579")))
+        return cls(
+            nodes,
+            ns,
+            secret,
+            int(os.getenv("LIGHTLLM_CLUSTER_L2_PORT", "18579")),
+            windows=int(os.getenv("LIGHTLLM_CLUSTER_L2_WINDOWS", "1")),
+            continuous=os.getenv("LIGHTLLM_CLUSTER_L2_CONTINUOUS") == "1",
+            max_pages=int(os.getenv("LIGHTLLM_CLUSTER_L2_MAX_PAGES", "16")),
+            hints=os.getenv("LIGHTLLM_CLUSTER_L2_HINT") == "1",
+        )
 
     def send(self, sock, message):
         data = json.dumps(message, separators=(",", ":")).encode()
@@ -106,6 +126,8 @@ class NixlWindow:
         self.reg = self.agent.register_memory([(self.address, size, 0, "")], "DRAM")
         self.metadata = base64.b64encode(self.agent.get_agent_metadata()).decode()
         self.peers = {}
+        self.pending = None
+        self.transport_timeout = 15.0
 
     def read(self, host, reply, size):
         name = reply["agent"]
@@ -121,15 +143,17 @@ class NixlWindow:
         local = self.agent.get_xfer_descs([(self.address, size, 0)], "DRAM")
         remote = self.agent.get_xfer_descs([(reply["addr"], size, 0)], "DRAM")
         handle = self.agent.initialize_xfer("READ", local, remote, name)
-        try:
-            state = self.agent.transfer(handle)
-            while state == "PROC":
-                time.sleep(0.0001)
-                state = self.agent.check_xfer_state(handle)
-            if state != "DONE":
-                raise IOError("NIXL READ failed")
-        finally:
-            self.agent.release_xfer_handle(handle)
+        # Unknown state must keep descriptors, handle and registration alive.
+        self.pending = (handle, local, remote)
+        limit = time.monotonic() + self.transport_timeout
+        state = self.agent.transfer(handle)
+        while state == "PROC" and time.monotonic() < limit:
+            time.sleep(0.0001)
+            state = self.agent.check_xfer_state(handle)
+        if state != "DONE":
+            raise IOError(f"NIXL READ did not confirm completion: {state}")
+        self.agent.release_xfer_handle(handle)
+        self.pending = None
 
     def close(self):
         for name in self.peers.values():
@@ -174,8 +198,13 @@ class _Server(socketserver.ThreadingTCPServer):
             self.capacity.release()
 
 
+# A transport failure can outlive the manager. Do not deregister or free a
+# buffer still exposed to DMA. Recovery for unconfirmed operations is restart.
+_QUARANTINED = []
+
+
 class CpuClusterL2:
-    """One bounded reader and one snapshot exporter per P cache manager."""
+    """Exclusive leases on independent registered reader and snapshot windows."""
 
     @classmethod
     def from_env(cls, args, client):
@@ -226,10 +255,16 @@ class CpuClusterL2:
         self.layout = hashlib.sha256(json.dumps(["v41-host-1", layout, self.size], sort_keys=True).encode()).hexdigest()
         self._text_keys = OrderedDict()
         self._text_lock = threading.Lock()
-        self._export_lock = threading.Lock()
-        self._gate = threading.BoundedSemaphore(1)
-        self._io = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="cluster-read")
-        self.imported = self.exported = self.busy = self.timeouts = 0
+        self._readers = LifoQueue(config.windows)
+        self._exports = LifoQueue(config.windows)
+        self._io = concurrent.futures.ThreadPoolExecutor(config.windows, thread_name_prefix="cluster-read")
+        self._probes = concurrent.futures.ThreadPoolExecutor(
+            min(32, len(self.peers) * config.windows), thread_name_prefix="cluster-probe"
+        )
+        self._stats_lock = threading.Lock()
+        self.stats = Counter()
+        self._next_log = time.monotonic() + 30
+        self._closing = threading.Event()
         self._server = _Server(self)
         self.ready = threading.Event()
         if background:
@@ -240,31 +275,97 @@ class CpuClusterL2:
 
     def _start(self, window_type):
         try:
-            self._export = window_type(self.size * self.config.batch)
-            self._export.buffer.fill(0)
-            self._reader = window_type(self.size * self.config.batch)
+            for _ in range(self.config.windows):
+                export = window_type(self.size * self.config.batch)
+                self._exports.put(export)
+                export.buffer.fill(0)
+                reader = window_type(self.size * self.config.batch)
+                if isinstance(reader, NixlWindow):
+                    reader.transport_timeout = self.config.timeout
+                self._readers.put(reader)
             self._thread = threading.Thread(target=self._server.serve_forever, args=(0.1,), daemon=True)
             self._thread.start()
         except Exception:
             logger.exception("Cluster L2 initialization failed, continuing with local cache")
             self._server.server_close()
-            for name in ("_reader", "_export"):
-                if hasattr(self, name):
-                    getattr(self, name).close()
+            self._drain()
             return
         self.ready.set()
         logger.info("Cluster L2 ready on %s", self.node)
 
     def close(self):
+        self._closing.set()
         self._io.shutdown(wait=True)
-        if not self.ready.is_set():
-            return
-        self.ready.clear()
-        self._server.shutdown()
-        self._thread.join()
-        self._server.server_close()
-        self._reader.close()
-        self._export.close()
+        self._probes.shutdown(wait=True)
+        if self.ready.is_set():
+            self.ready.clear()
+            self._server.shutdown()
+            self._thread.join()
+            self._server.server_close()
+        self._drain()
+        self._count("close", force=True)
+
+    def record_entry_timeout(self):
+        self._count("manager_entry_timeout")
+
+    @property
+    def imported(self):
+        return self.stats["imported"]
+
+    @property
+    def exported(self):
+        return self.stats["exported"]
+
+    @property
+    def busy(self):
+        return self.stats["busy"]
+
+    @property
+    def timeouts(self):
+        return self.stats["timeouts"]
+
+    def _drain(self):
+        for pool in (self._readers, self._exports):
+            while True:
+                try:
+                    window = pool.get_nowait()
+                except Empty:
+                    break
+                window.close()
+
+    def _count(self, key, n=1, *, force=False):
+        with self._stats_lock:
+            self.stats[key] += n
+            now = time.monotonic()
+            if not force and now < self._next_log:
+                return
+            self._next_log = now + 30
+            summary = dict(self.stats)
+        logger.info("Cluster L2 cumulative %s", json.dumps(summary, sort_keys=True))
+
+    def _latency(self, stage, start):
+        ms = (time.monotonic() - start) * 1000
+        bucket = next((n for n in (1, 5, 10, 25, 50, 100, 500) if ms <= n), "inf")
+        self._count(f"{stage}_ms_bin_{bucket}")
+
+    def _quarantine(self, window, role):
+        _QUARANTINED.append(window)
+        key = f"{role}_quarantined"
+        self._count(key, force=True)
+        logger.error(
+            "Cluster L2 %s isolated %d/%d windows, falling back to local when exhausted",
+            role,
+            self.stats[key],
+            self.config.windows,
+        )
+
+    def _release_reader(self, reader):
+        if getattr(reader, "pending", None) is not None:
+            self._quarantine(reader, "reader")
+        elif self._closing.is_set():
+            reader.close()
+        else:
+            self._readers.put_nowait(reader)
 
     @contextlib.contextmanager
     def _locked(self):
@@ -274,7 +375,7 @@ class CpuClusterL2:
         finally:
             self.client.lock.release()
 
-    def _snapshot(self, keys):
+    def _snapshot(self, keys, window):
         pins = []
         try:
             with self._locked():
@@ -284,7 +385,7 @@ class CpuClusterL2:
                         return False
                     pins.append(slot)
             for i, slot in enumerate(pins):
-                self._export.buffer[i * self.size : (i + 1) * self.size] = self.pages[slot]
+                window.buffer[i * self.size : (i + 1) * self.size] = self.pages[slot]
             return True
         finally:
             with self._locked():
@@ -306,116 +407,301 @@ class CpuClusterL2:
 
     def serve(self, sock):
         cfg = self.config
-        msg = cfg.recv(sock)
-        keys = msg["keys"]
-        if (
-            msg["ns"] != cfg.namespace
-            or msg["layout"] != self.layout
-            or not isinstance(keys, list)
-            or not 0 < len(keys) <= cfg.batch
-            or any(type(k) is not int or not 0 <= k < 2 ** 128 for k in keys)
-        ):
-            return
-        reply = dict(nonce=msg["nonce"], layout=self.layout)
-        with self._text_lock:
-            allowed = next((i for i, key in enumerate(keys) if key not in self._text_keys), len(keys))
-        if msg["op"] == "probe":
-            count = 0
-            with self._locked():
-                for key in keys[:allowed]:
-                    index = self.client.page_hash_dict.get(key)
-                    if index is None or not self.client.page_items.linked_items[index].is_data_ready():
-                        break
-                    count += 1
-            cfg.send(sock, dict(**reply, count=count))
-            return
-        if msg["op"] != "read" or allowed != len(keys) or not self._export_lock.acquire(False):
-            cfg.send(sock, dict(**reply, ok=False))
-            return
-        try:
-            if not self._snapshot(keys):
+        while True:
+            msg = cfg.recv(sock)
+            keys = msg["keys"]
+            probe = msg["op"] == "probe"
+            if (
+                msg["ns"] != cfg.namespace
+                or msg["layout"] != self.layout
+                or not isinstance(keys, list)
+                or not 0 < len(keys) <= (65 if probe else cfg.batch)
+                or any(type(k) is not int or not 0 <= k < 2 ** 128 for k in keys)
+            ):
+                return
+            reply = dict(nonce=msg["nonce"], layout=self.layout)
+            with self._text_lock:
+                allowed = next((i for i, key in enumerate(keys) if key not in self._text_keys), len(keys))
+            if probe:
+                count = 0
+                with self._locked():
+                    for key in keys[:allowed]:
+                        index = self.client.page_hash_dict.get(key)
+                        if index is None or not self.client.page_items.linked_items[index].is_data_ready():
+                            break
+                        count += 1
+                cfg.send(sock, dict(**reply, count=count))
+                return
+            if msg["op"] != "read" or allowed != len(keys):
                 cfg.send(sock, dict(**reply, ok=False))
                 return
-            ticket = secrets.token_hex(16)
-            window = self._export
-            cfg.send(
-                sock,
-                dict(**reply, ok=True, ticket=ticket, agent=window.name, addr=window.address, meta=window.metadata),
-            )
-            if cfg.recv(sock) == {"read": ticket}:
-                cfg.send(sock, {"commit": ticket})
-                self.exported += len(keys)
-                logger.info("Cluster L2 exported %d CPU pages", len(keys))
-        finally:
-            self._export_lock.release()
-
-    def _fetch(self, keys, deadline):
-        cfg = self.config
-        best, peer = 0, None
-        for host in self.peers:
-            if time.monotonic() >= deadline:
-                return 0
             try:
-                with cfg.request(host, "probe", keys, layout=self.layout) as (_, reply):
-                    if reply["layout"] == self.layout and best < reply["count"] <= len(keys):
-                        best, peer = reply["count"], host
-                        if best == len(keys):
-                            break
-            except (OSError, EOFError, ValueError, KeyError):
-                continue
-        if not best or time.monotonic() >= deadline:
+                window = self._exports.get_nowait()
+            except Empty:
+                self._count("export_busy")
+                cfg.send(sock, dict(**reply, ok=False, busy=True))
+                return
+            exposed = False
+            stream = cfg.continuous and msg.get("stream") is True
+            try:
+                start = time.monotonic()
+                if not self._snapshot(keys, window):
+                    self._count("snapshot_miss")
+                    cfg.send(sock, dict(**reply, ok=False))
+                    return
+                self._latency("snapshot", start)
+                ticket = secrets.token_hex(16)
+                exposed = True
+                cfg.send(
+                    sock,
+                    dict(
+                        **reply,
+                        ok=True,
+                        ticket=ticket,
+                        agent=window.name,
+                        addr=window.address,
+                        meta=window.metadata,
+                        stream=stream,
+                    ),
+                )
+                if cfg.recv(sock) != {"read": ticket}:
+                    return
+                exposed = False
+                # The read ACK confirms completion. Make this window available
+                # before granting the reader permission to continue.
+            finally:
+                if exposed:
+                    self._quarantine(window, "export")
+                else:
+                    self._exports.put_nowait(window)
+            cfg.send(sock, {"commit": ticket})
+            self._count("exported", len(keys))
+            logger.info("Cluster L2 exported %d CPU pages", len(keys))
+            if not stream:
+                return
+
+    def _probe(self, host, keys, deadline):
+        start = time.monotonic()
+        if start >= deadline:
             return 0
-        with cfg.request(peer, "read", keys[:best], layout=self.layout) as (sock, reply):
+        self._count("probes")
+        try:
+            with self.config.request(host, "probe", keys, layout=self.layout) as (_, reply):
+                count = reply["count"]
+                if reply["layout"] == self.layout and type(count) is int and 0 < count <= len(keys):
+                    return count
+        except socket.timeout:
+            self._count("probe_timeout")
+            return None
+        except (OSError, EOFError, ValueError, KeyError, TypeError):
+            self._count("probe_error")
+        finally:
+            self._latency("probe", start)
+        return 0
+
+    def _candidates(self, keys, deadline, hint, skip):
+        hosts = [h for h in self.peers if h != skip]
+        retry = []
+        if hint in hosts:
+            self._count("hint_probes")
+            hosts.remove(hint)
+            count = self._probe(hint, keys, deadline)
+            if count:
+                self._count("hint_hits")
+                yield hint, count
+            elif count is None:
+                retry.append(hint)
+        if self.config.continuous:
+            probes = {self._probes.submit(self._probe, h, keys, deadline): h for h in hosts}
+            # Every submitted job has a bounded socket timeout. Do not accumulate
+            # stale probes across requests when a peer is down.
+            results = []
+            for f in concurrent.futures.as_completed(probes):
+                n = f.result()
+                if n:
+                    results.append((probes[f], n))
+                elif n is None:
+                    retry.append(probes[f])
+            yield from sorted(results, key=lambda item: -item[1])
+            # A missed 15 ms probe is not a negative cache lookup. Only if
+            # every alternative failed, retry one timed-out peer once.
+            if retry and time.monotonic() + 0.015 < deadline:
+                self._count("probe_retry")
+                n = self._probe(retry[0], keys, deadline)
+                if n:
+                    yield retry[0], n
+        else:
+            # Preserve serial, first-full-match lookup for the baseline.
+            matches = []
+            for host in hosts:
+                n = self._probe(host, keys, deadline)
+                if n == len(keys):
+                    yield host, n
+                elif n:
+                    matches.append((host, n))
+            yield from sorted(matches, key=lambda item: -item[1])
+
+    @contextlib.contextmanager
+    def _read_request(self, peer, keys, stream):
+        cfg = self.config
+        if stream is None:
+            with cfg.request(peer, "read", keys, layout=self.layout, stream=cfg.continuous) as result:
+                yield result
+        else:
+            nonce = secrets.token_hex(16)
+            cfg.send(stream, dict(ns=cfg.namespace, nonce=nonce, op="read", keys=keys, layout=self.layout, stream=True))
+            reply = cfg.recv(stream)
+            if reply["nonce"] != nonce:
+                raise ValueError("Unexpected L2 stream response")
+            yield stream, reply
+
+    def _read_prefix(self, reader, peer, keys, deadline, cursor):
+        cfg = self.config
+        part = keys[: cfg.batch]
+        start = time.monotonic()
+        self._count("reads")
+        with self._read_request(peer, part, cursor.get("sock")) as (sock, reply):
             if not reply["ok"] or reply["layout"] != self.layout:
+                self._count("remote_busy" if reply.get("busy") else "remote_miss")
                 return 0
-            self._reader.read(peer, reply, best * self.size)
+            dma = time.monotonic()
+            reader.read(peer, reply, len(part) * self.size)
+            self._latency("dma", dma)
             cfg.send(sock, {"read": reply["ticket"]})
             if cfg.recv(sock) != {"commit": reply["ticket"]}:
+                self._count("commit_error")
                 return 0
-            logger.info("Cluster L2 received %d pages from %s", best, peer)
-            return best
+            self._latency("read", start)
+            self._count("received", len(part))
+            logger.info("Cluster L2 received %d pages from %s", len(part), peer)
+            if len(keys) > len(part) and time.monotonic() < deadline:
+                cursor.update(peer=peer, remaining=len(keys) - len(part))
+                if reply.get("stream") and "sock" not in cursor:
+                    # Preserve the established control connection across batches.
+                    cursor["sock"] = sock.dup()
+                    cursor["sock"].settimeout(cfg.timeout)
+            return len(part)
 
-    def extend(self, hashes, ends, pages, budget=0.1):
+    @staticmethod
+    def _reset(cursor):
+        sock = cursor.get("sock")
+        cursor.clear()
+        if sock is not None:
+            sock.close()
+
+    def _fetch(self, reader, keys, deadline, cursor, hint, at_cap):
+        previous = cursor.get("peer")
+
+        def candidates():
+            if previous:
+                yield previous, cursor["remaining"]
+            yield from self._candidates(keys, deadline, hint, previous)
+
+        for peer, length in candidates():
+            if time.monotonic() >= deadline:
+                break
+            if at_cap and length == len(keys):
+                self._count("probe_beyond_cap")
+            try:
+                n = self._read_prefix(reader, peer, keys[: min(length, len(keys) - int(at_cap))], deadline, cursor)
+                if n:
+                    if length <= n or (at_cap and n == len(keys) - 1):
+                        self._reset(cursor)
+                    return n
+            except (OSError, EOFError, KeyError, ValueError, TypeError, RuntimeError):
+                self._count("read_error")
+                if getattr(reader, "pending", None) is not None:
+                    raise
+            self._reset(cursor)
+            self._count("peer_rejected")
+            if not (self.config.continuous or self.config.windows > 1 or hint):
+                break
+        return 0
+
+    def _late(self, reader, cursor, future):
+        try:
+            if not future.cancelled():
+                self._count("late_pages", future.result())
+        except Exception:
+            self._count("late_errors")
+        finally:
+            self._reset(cursor)
+            self._release_reader(reader)
+
+    def extend(self, hashes, ends, pages, budget=0.1, hint=None):
         """Append held slots for contiguous full pages only. Late IO cannot publish."""
-        if not self.ready.is_set():
+        if not self.ready.is_set() or self._closing.is_set():
             return
-        start = len(pages)
-        end = start
-        while end < min(len(hashes), start + 16) and ends[end] == (end + 1) * 8192:
+        start = end = len(pages)
+        cfg = self.config
+        while end < min(len(hashes), start + cfg.max_pages) and ends[end] == (end + 1) * 8192:
             end += 1
-        if start == end or budget <= 0:
+        if start == end:
             return
-        if not self._gate.acquire(False):
-            self.busy += 1
+        self._count("eligible")
+        if budget <= 0:
+            self._count("budget_exhausted")
             return
-        deadline = time.monotonic() + budget
+        if not cfg.hints or hint not in self.peers:
+            hint = None
+        else:
+            self._count("hint_eligible")
+        try:
+            reader = self._readers.get_nowait()
+        except Empty:
+            self._count("busy")
+            return
+        begin = time.monotonic()
+        deadline = begin + budget
         release = True
+        cursor = {}
+        outcomes = Counter()
+        beyond = cfg.continuous and end < len(hashes) and ends[end] == (end + 1) * 8192
         try:
             while len(pages) < end and time.monotonic() < deadline:
-                keys = hashes[len(pages) : min(end, len(pages) + self.config.batch)]
-                future = self._io.submit(self._fetch, keys, deadline)
+                stop = end + int(beyond) if cfg.continuous else min(end, len(pages) + cfg.batch)
+                keys = list(hashes[len(pages) : stop])
+                future = self._io.submit(self._fetch, reader, keys, deadline, cursor, hint, beyond)
                 try:
                     count = future.result(timeout=max(0, deadline - time.monotonic()))
                 except concurrent.futures.TimeoutError:
-                    self.timeouts += 1
+                    self._count("timeouts")
                     release = False
-                    future.add_done_callback(lambda _: self._gate.release())
+                    future.add_done_callback(lambda f: self._late(reader, cursor, f))
                     return
+                hint = None
                 if not count:
                     return
                 for i, key in enumerate(keys[:count]):
                     if time.monotonic() >= deadline:
+                        self._count("expired_before_import", count - i)
                         return
-                    buf = self._reader.buffer[i * self.size : (i + 1) * self.size]
-                    slot = self.client.import_ready_page(key, buf)
+                    buf = reader.buffer[i * self.size : (i + 1) * self.size]
+                    copy_start = time.monotonic()
+                    try:
+                        slot = self.client.import_ready_page(key, buf, outcomes=outcomes)
+                    except Exception:
+                        self._count("import_exception_pages", count - i)
+                        raise
+                    self._latency("import", copy_start)
                     if slot is None:
+                        self._count("discarded_tail", count - i - 1)
                         return
                     pages.append(slot)
-                    self.imported += 1
         except Exception:
+            self._count("errors")
             logger.warning("Cluster L2 read failed, retaining matched prefix", exc_info=True)
         finally:
             if release:
-                self._gate.release()
-            if len(pages) > start:
-                logger.info("Cluster L2 matched %d additional CPU pages", len(pages) - start)
+                self._reset(cursor)
+                self._release_reader(reader)
+            for reason, value in outcomes.items():
+                self._count(reason, value)
+            self._latency("extend", begin)
+            added = len(pages) - start
+            if added:
+                self._count("imported", added)
+                self._count("new_tokens", (added - outcomes["local_ready"] - outcomes["concurrent_ready"]) * 8192)
+                if added == cfg.max_pages:
+                    self._count("at_cap")
+                logger.info("Cluster L2 matched %d additional CPU pages", added)

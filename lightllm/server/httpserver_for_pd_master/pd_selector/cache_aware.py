@@ -19,6 +19,7 @@ PD Master 的 cache-aware prefill 选点策略。
 
 from __future__ import annotations
 
+import os
 import random
 from dataclasses import dataclass
 from typing import List, Optional
@@ -161,6 +162,11 @@ class CacheAwarePolicy:
                 estimated_cache_hit_rate=cache_match.matched_char_count / cache_match.input_char_count,
                 cache_last_insert_time=cache_match.last_insert_time,
             )
+        elif cache_worker is not None and os.getenv("LIGHTLLM_CLUSTER_L2_HINT") == "1":
+            # _get_cache_worker checked the live connection key and epoch (if provided).
+            # The local tree has no epoch. Readers still verify the full hash chain.
+            endpoint = getattr(cache_worker, "client_ip_port", "")
+            selection_extra_info.cluster_l2_hint = endpoint.rpartition(":")[0].strip("[]") or None
         return selected_worker, selection_extra_info
 
     @staticmethod

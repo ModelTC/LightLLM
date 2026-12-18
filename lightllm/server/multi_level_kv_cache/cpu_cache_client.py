@@ -93,7 +93,7 @@ class CpuKvCacheClient(object):
             self.page_hash_dict.put(hash_key, index)
         return index
 
-    def import_ready_page(self, key: int, data) -> Optional[int]:
+    def import_ready_page(self, key: int, data, *, outcomes=None) -> Optional[int]:
         """Publish a complete remote page, returning one held reference or None.
 
         A private slot is invisible to concurrent disk/GPU writers until the copy
@@ -102,11 +102,16 @@ class CpuKvCacheClient(object):
         self.lock.acquire_sleep1ms()
         try:
             if self.page_hash_dict.get(key) is not None:
-                return self.query_one_page(key)[0]
+                slot = self.query_one_page(key)[0]
+                if outcomes is not None:
+                    outcomes["local_ready" if slot is not None else "local_loading"] += 1
+                return slot
             index = self._take_free_page(False)
         finally:
             self.lock.release()
         if index is None:
+            if outcomes is not None:
+                outcomes["no_free_page"] += 1
             return None
 
         copied = False
@@ -127,6 +132,8 @@ class CpuKvCacheClient(object):
                     self.page_items.add_item_to_head(index)
                     if copied:
                         index = self.query_one_page(key)[0]
+                        if outcomes is not None:
+                            outcomes["concurrent_ready" if index is not None else "concurrent_loading"] += 1
             finally:
                 self.lock.release()
         return index
