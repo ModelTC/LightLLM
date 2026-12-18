@@ -46,6 +46,14 @@ def _content_parts_to_chat(parts: List[Any]) -> List[Dict[str, Any]]:
     return chat_parts
 
 
+def _text_only_parts_to_string(parts: List[Dict[str, Any]]) -> Any:
+    """Chat templates of text-only models (Qwen3, DeepSeek-V3, ...) treat content as a string and fail on a
+    list or render it empty, so text-only content is passed as one string. Lists with media stay lists."""
+    if all(part["type"] == "text" for part in parts):
+        return "\n".join(part["text"] for part in parts)
+    return parts
+
+
 def _reasoning_item_text(item: Dict[str, Any]) -> str:
     for field in ("content", "summary"):
         parts = item.get(field)
@@ -86,7 +94,7 @@ def _input_items_to_messages(items: List[Any]) -> List[Dict[str, Any]]:
             assistant_message = None
             output = item.get("output")
             if isinstance(output, list):
-                output = _content_parts_to_chat(output)
+                output = _text_only_parts_to_string(_content_parts_to_chat(output))
             elif not isinstance(output, str):
                 output = json.dumps(output, ensure_ascii=False)
             messages.append({"role": "tool", "tool_call_id": item.get("call_id"), "content": output})
@@ -103,7 +111,7 @@ def _input_items_to_messages(items: List[Any]) -> List[Dict[str, Any]]:
                 role = "system"
             content = item.get("content")
             if isinstance(content, list):
-                content = _content_parts_to_chat(content)
+                content = _text_only_parts_to_string(_content_parts_to_chat(content))
             if role == "assistant" and assistant_message is not None:
                 assistant_message["content"] = content if content is not None else ""
             else:
