@@ -163,20 +163,16 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
 
     def _find_image_insert_positions(self, token_ids: np.ndarray):
         """扫描所有成对的 ``<img></img>``，返回每个 ``</img>`` 的下标作为虚拟图像 ID 插入点。"""
-        start_tag_positions = np.flatnonzero(token_ids == self.image_start_id)
-        insert_positions = []
-        scan_pos = 0
-        for start_tag_pos in start_tag_positions.tolist():
-            if start_tag_pos < scan_pos:
-                continue
-            # 末尾孤立的 <img>（例如 t2i query 尾部追加的起始标签）不视为图像占位对
-            if start_tag_pos + 1 >= token_ids.size:
-                break
-            if token_ids[start_tag_pos + 1] != self.image_end_id:
-                raise InvalidRequestError("invalid image token sequence")
-            insert_positions.append(start_tag_pos + 1)
-            scan_pos = start_tag_pos + 2
-        return insert_positions
+        start_positions = np.flatnonzero(token_ids == self.image_start_id)
+        # 末尾孤立的 <img>（例如 t2i query 尾部追加的起始标签）不视为图像占位对
+        if start_positions.size > 0 and start_positions[-1] == token_ids.size - 1:
+            start_positions = start_positions[:-1]
+        if start_positions.size == 0:
+            return []
+        insert_positions = start_positions + 1
+        if not np.all(token_ids[insert_positions] == self.image_end_id):
+            raise InvalidRequestError("invalid image token sequence")
+        return insert_positions.tolist()
 
     def _build_t2i_query(self, msg, thinking_content=""):
         prompt = self.tokenizer.apply_chat_template(

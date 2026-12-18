@@ -221,16 +221,12 @@ class InternvlTokenizer(BaseMultiModalTokenizer):
     def _find_adjacent_tag_insert_positions(token_ids: np.ndarray, start_id: int, end_id: int, modality: str):
         """扫描所有紧邻的 ``[start_id, end_id]``，返回每个 ``end_id`` 的下标作为插入点。"""
         start_positions = np.flatnonzero(token_ids == start_id)
-        insert_positions = []
-        scan_pos = 0
-        for start_pos in start_positions.tolist():
-            if start_pos < scan_pos:
-                continue
-            if start_pos + 1 >= token_ids.size or token_ids[start_pos + 1] != end_id:
-                raise InvalidRequestError(f"invalid {modality} token sequence")
-            insert_positions.append(start_pos + 1)
-            scan_pos = start_pos + 2
-        return insert_positions
+        if start_positions.size == 0:
+            return []
+        insert_positions = start_positions + 1
+        if insert_positions[-1] >= token_ids.size or not np.all(token_ids[insert_positions] == end_id):
+            raise InvalidRequestError(f"invalid {modality} token sequence")
+        return insert_positions.tolist()
 
 
 class InternVLPhi3TpPartModel(Phi3TpPartModel):
