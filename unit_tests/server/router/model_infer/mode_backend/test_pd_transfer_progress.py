@@ -178,6 +178,62 @@ def test_started_transfer_keeps_real_per_page_timeout(monkeypatch):
     assert not module.waiting_dict
 
 
+@pytest.mark.parametrize("reason", ["abort", "timeout", "peer"])
+def test_cancel_before_page_assignment(monkeypatch, reason):
+    monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _: None)
+    task = make_task(1, 0)
+    task.shared_time_out_mark = decode_trans_process._SharedTimeOutMark()
+    module = make_module(task)
+    remote = make_task(1, 0)
+    remote.write_stage = "request"
+    module.transporter.get_new_notifs = lambda: {"prefill": [pickle.dumps(remote)]}
+    module.transporter.send_write_ready_task_to_prefill_node = Mock()
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_check_tasks_time_out", Mock(side_effect=_StopLoop))
+        with pytest.raises(_StopLoop):
+            module.accept_peer_task_loop()
+        if reason == "peer":
+            remote.error_info = "cancelled"
+            with pytest.raises(_StopLoop):
+                module.accept_peer_task_loop()
+    if reason == "abort":
+        module._abort(task.request_id)
+    elif reason == "timeout":
+        task.shared_time_out_mark.time_out = Mock(return_value=True)
+        module._check_tasks_time_out()
+    assert module.failed_queue.get_nowait() is task
+    assert module.failed_queue.empty()
+    assert not module.waiting_dict
+    following = make_task(2, 0)
+    module.waiting_dict[following.get_key()] = following
+    module.page_index_queue = _SequenceQueue(7)
+    module.page_index_queue.put = module.page_index_queue.values.append
+    module.request_page_task_queue = _SequenceQueue(module.request_page_task_queue.get_nowait(), following)
+    with pytest.raises(_StopLoop):
+        module.request_page_loop()
+    module.transporter.send_write_ready_task_to_prefill_node.assert_called_once_with(trans_task=following)
+    assert task.dst_page_index is None
+    assert following.dst_page_index == 7
+    assert module.waiting_dict == {following.get_key(): following}
+
+
+def test_request_page_loop_assigns_page_to_waiting_task(monkeypatch):
+    monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _: None)
+    task = make_task(1, 0)
+    task.shared_time_out_mark = decode_trans_process._SharedTimeOutMark()
+    task._queued_for_page = True
+    module = make_module(task)
+    module.transporter.send_write_ready_task_to_prefill_node = Mock()
+    module.request_page_task_queue = _SequenceQueue(task)
+    module.page_index_queue = _SequenceQueue(5)
+    with pytest.raises(_StopLoop):
+        module.request_page_loop()
+    module.transporter.send_write_ready_task_to_prefill_node.assert_called_once_with(trans_task=task)
+    assert task.dst_page_index == 5
+    assert not task._queued_for_page
+    assert module.waiting_dict == {task.get_key(): task}
+
+
 @pytest.mark.parametrize("mode", ["nixl", "nccl"])
 def test_failed_page_reuse_after_ready_timeout(monkeypatch, mode):
     monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _: None)
@@ -187,6 +243,7 @@ def test_failed_page_reuse_after_ready_timeout(monkeypatch, mode):
     task = make_task(1, 0)
     task.shared_time_out_mark = decode_trans_process._SharedTimeOutMark()
     task.transfer_time_out_secs = -1
+    module.waiting_dict[task.get_key()] = task
     module.request_page_task_queue = _SequenceQueue(task)
     module.page_index_queue = _SequenceQueue(0)
 
