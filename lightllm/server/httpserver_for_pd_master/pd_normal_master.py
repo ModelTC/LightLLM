@@ -47,8 +47,11 @@ class HttpPdNormalManagerHelper:
         prefill_prompt_ids_event = req_status.prefill_prompt_ids_event
 
         old_max_new_tokens = sampling_params.max_new_tokens
+        sampling_params.pd_decode_continues = old_max_new_tokens > 1
         sampling_params.max_new_tokens = 1
         prefill_payload = pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params)))
+        sampling_params.max_new_tokens = old_max_new_tokens
+        sampling_params.pd_decode_continues = False
         self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
         await p_websocket.send_bytes(prefill_payload)
 
@@ -70,7 +73,6 @@ class HttpPdNormalManagerHelper:
             prompt_ids = prefill_prompt_ids_event.prompt_ids
             logger.debug(f"group_request_id: {group_request_id} get prefill prompt ids len {len(prompt_ids)}")
 
-            sampling_params.max_new_tokens = old_max_new_tokens
             decode_payload = pickle.dumps((ObjType.REQ, (prompt_ids, sampling_params, MultimodalParams())))
             self._reject_oversized_control_message(payload=decode_payload, group_request_id=group_request_id)
             await d_websocket.send_bytes(decode_payload)

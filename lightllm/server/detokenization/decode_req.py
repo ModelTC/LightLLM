@@ -35,9 +35,17 @@ class DecodeReq:
         read_tokens = self.req.shm_prompt_ids.arr[self.prefix_offset : self.input_len + len(self.output_ids)].tolist()
         return prefix_tokens, read_tokens
 
-    def can_set_release_mark(self):
+    def is_final_token(self) -> bool:
         return (
             self.req.finish_status.is_finished()
-            and self.req.candetoken_out_len == len(self.output_ids)
             and self.req.finish_token_index == self.input_len + len(self.output_ids) - 1
         )
+
+    def should_flush(self) -> bool:
+        if not self.is_final_token():
+            return False
+        status = self.req.finish_status
+        return status.is_stopped() or (status.is_finished_length() and not self.req.sample_params.pd_decode_continues)
+
+    def can_set_release_mark(self):
+        return self.is_final_token() and self.req.candetoken_out_len == len(self.output_ids)

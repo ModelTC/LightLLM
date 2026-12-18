@@ -368,6 +368,8 @@ class SamplingParams(ctypes.Structure):
         ("output_top_logprobs", ctypes.c_int),
         # PD 分离的 Prefill 先推理模式。由 Master 下发，默认关闭，走原来的握手。
         ("pd_prefill_first", ctypes.c_bool),
+        # 仅发给 Prefill：首 token 触发的长度限制不代表生成结束。
+        ("pd_decode_continues", ctypes.c_bool),
     ]
 
     _do_sample: bool = False
@@ -403,6 +405,7 @@ class SamplingParams(ctypes.Structure):
         self.infer_high_priority = 0
         self.pd_node_resource_wait_timeout_seconds = -1
         self.pd_prefill_first = False
+        self.pd_decode_continues = False
         self.suggested_dp_index = kwargs.get("suggested_dp_index", -1)
 
         self.skip_special_tokens = kwargs.get("skip_special_tokens", SKIP_SPECIAL_TOKENS)
