@@ -45,6 +45,9 @@ TOOLS_TAG_LIST = [
     "<｜DSML｜calls>",
     "<｜DSML｜ tool_calls>",
     "<｜DSML｜",
+    "<|DSML|",
+    "<｜DSML|",
+    "<|DSML｜",
 ]
 
 
@@ -2038,26 +2041,26 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         self._fence_len: int = 0
         self._line_prefix: str = ""
 
-        _raw_de = re.escape(self._RAW_DSML_TOKEN)
+        _dsml_pat = r"[｜|]DSML[｜|]"
         self._raw_open_prefix = f"<{self._RAW_DSML_TOKEN}"
         self._raw_close_prefix = f"</{self._RAW_DSML_TOKEN}"
-        self._bot_open_regex = re.compile(rf"<{_raw_de}\s*(?:calls|tool_calls)\s*>")
-        self._eot_close_regex = re.compile(rf"</{_raw_de}\s*(?:calls|tool_calls)\s*>")
-        self._invoke_open_regex = re.compile(rf'<{_raw_de}\s*invoke\s+name="([^"]+)"\s*>')
-        self._invoke_close_regex = re.compile(rf"</{_raw_de}\s*invoke\s*>")
+        self._bot_open_regex = re.compile(rf"<{_dsml_pat}\s*(?:calls|tool_calls)\s*>")
+        self._eot_close_regex = re.compile(rf"</{_dsml_pat}\s*(?:calls|tool_calls)\s*>")
+        self._invoke_open_regex = re.compile(rf'<{_dsml_pat}\s*invoke\s+name="([^"]+)"\s*>')
+        self._invoke_close_regex = re.compile(rf"</{_dsml_pat}\s*invoke\s*>")
         self._param_open_regex = re.compile(
-            rf'<{_raw_de}\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>'
+            rf'<{_dsml_pat}\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>'
         )
-        self._param_close_regex = re.compile(rf"</{_raw_de}\s*parameter\s*>")
+        self._param_close_regex = re.compile(rf"</{_dsml_pat}\s*parameter\s*>")
         # Fallback close patterns used only when finalizing an already-opened invoke
         # (at </｜DSML｜ calls>, next <｜DSML｜ invoke>, or normal EOS flush) if no
         # special-token closing tag exists.
-        self._fallback_invoke_end_regex = re.compile(rf"</(?:{_raw_de}\s*)?invoke\s*>")
-        self._fallback_param_end_regex = re.compile(rf"</(?:{_raw_de}\s*)?parameter\s*>")
-        self._fallback_calls_end_regex = re.compile(rf"</(?:{_raw_de}\s*)?(?:calls|tool_calls)\s*>")
+        self._fallback_invoke_end_regex = re.compile(rf"</(?:{_dsml_pat}\s*)?invoke\s*>")
+        self._fallback_param_end_regex = re.compile(rf"</(?:{_dsml_pat}\s*)?parameter\s*>")
+        self._fallback_calls_end_regex = re.compile(rf"</(?:{_dsml_pat}\s*)?(?:calls|tool_calls)\s*>")
 
     def has_tool_call(self, text: str) -> bool:
-        return self._bot_open_regex.search(text) is not None
+        return self._bot_open_regex.search(text) is not None or self._invoke_open_regex.search(text) is not None
 
     def _use_strict_dsml_offsets(self) -> bool:
         return self._track_dsml_offsets and not self._plain_bpe_block
@@ -2131,26 +2134,42 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         )
         return at_line_start, in_code_fence
 
+    @staticmethod
+    def _matches_dsml_open_prefix(suffix: str) -> int:
+        """If ``suffix`` starts with ``<｜DSML｜`` or ``<|DSML|`` return prefix len (7);
+        if ``suffix`` is a proper prefix of one return -1; else 0."""
+        for raw_open in ("<｜DSML｜", "<|DSML|", "<｜DSML|", "<|DSML｜"):
+            if len(suffix) <= len(raw_open):
+                if raw_open.startswith(suffix):
+                    return -1
+            elif suffix.startswith(raw_open):
+                return len(raw_open)
+        return 0
+
     def _ends_with_partial_bot_open(self, text: str) -> int:
         if not text:
             return 0
-        raw_open = self._raw_open_prefix
-        raw_len = len(raw_open)
-        scan_from = max(0, len(text) - 32)
+        scan_from = max(0, len(text) - 256)
         pos = text.find("<", scan_from)
         while pos != -1:
             suffix = text[pos:]
-            if len(suffix) <= raw_len:
-                if raw_open.startswith(suffix):
-                    return len(suffix)
-            elif suffix.startswith(raw_open):
-                tail = suffix[raw_len:].lstrip(" \t")
+            pref = self._matches_dsml_open_prefix(suffix)
+            if pref == -1:
+                return len(suffix)
+            if pref > 0:
+                tail = suffix[pref:].lstrip(" \t")
                 if not tail:
                     return len(suffix)
                 for kw in ("calls", "tool_calls"):
                     if kw.startswith(tail):
                         return len(suffix)
                     if tail.startswith(kw) and not tail[len(kw) :].strip(" \t"):
+                        return len(suffix)
+                if "invoke".startswith(tail):
+                    return len(suffix)
+                if tail.startswith("invoke"):
+                    after_kw = tail[len("invoke") :]
+                    if not after_kw or (after_kw[0].isspace() and ">" not in after_kw):
                         return len(suffix)
             pos = text.find("<", pos + 1)
         return 0
@@ -2160,13 +2179,12 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
             return True
         if len(rest) >= 256:
             return False
-        raw_open = self._raw_open_prefix
-        raw_len = len(raw_open)
-        if len(rest) <= raw_len:
-            return raw_open.startswith(rest)
-        if not rest.startswith(raw_open):
+        pref = self._matches_dsml_open_prefix(rest)
+        if pref == -1:
+            return True
+        if pref == 0:
             return False
-        tail = rest[raw_len:].lstrip(" \t")
+        tail = rest[pref:].lstrip(" \t")
         if not tail:
             return True
         if "invoke".startswith(tail):
@@ -2219,16 +2237,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         limit = len(text) if end_pos is None else end_pos
         use_strict = self._use_strict_dsml_offsets() if strict_offsets is None else strict_offsets
         if not use_strict:
-            search_pos = start_pos
-            while search_pos < limit:
-                idx = text.find(prefix, search_pos, limit)
-                if idx == -1:
-                    return None
-                match = pattern.match(text, idx, limit)
-                if match is not None:
-                    return match
-                search_pos = idx + 1
-            return None
+            return pattern.search(text, start_pos, limit)
         for off in sorted(self._special_dsml_offsets):
             pos = off - dsml_rel_offset
             if pos < start_pos:
@@ -2253,17 +2262,8 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         limit = len(text) if end_pos is None else end_pos
         if not self._use_strict_dsml_offsets():
             last = None
-            search_pos = start_pos
-            while search_pos < limit:
-                idx = text.find(prefix, search_pos, limit)
-                if idx == -1:
-                    break
-                match = pattern.match(text, idx, limit)
-                if match is not None:
-                    last = match
-                    search_pos = match.end()
-                else:
-                    search_pos = idx + 1
+            for match in pattern.finditer(text, start_pos, limit):
+                last = match
             return last
         for off in sorted(self._special_dsml_offsets, reverse=True):
             pos = off - dsml_rel_offset
@@ -2300,7 +2300,9 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
             end_pos,
         )
 
-    def _find_valid_invoke_open(self, text: str, start_pos: int = 0, end_pos: Optional[int] = None):
+    def _find_valid_invoke_open(
+        self, text: str, start_pos: int = 0, end_pos: Optional[int] = None, *, strict_offsets: Optional[bool] = None
+    ):
         return self._find_valid_regex_match(
             self._invoke_open_regex,
             self._raw_open_prefix,
@@ -2308,6 +2310,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
             text,
             start_pos,
             end_pos,
+            strict_offsets=strict_offsets,
         )
 
     def _find_valid_invoke_close(self, text: str, start_pos: int = 0, end_pos: Optional[int] = None):
@@ -2501,6 +2504,19 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
             search_pos = m.end()
         return None
 
+    def _find_eligible_plain_invoke_open(self, text: str, limit: int, tool_indices: Dict[str, int]):
+        search_pos = 0
+        while search_pos < limit:
+            m = self._find_valid_invoke_open(text, search_pos, limit, strict_offsets=False)
+            if m is None:
+                return None
+            if m.group(1) in tool_indices:
+                at_line_start, in_code_fence = self._prose_state_after(text[: m.start()])
+                if at_line_start and not in_code_fence:
+                    return m
+            search_pos = m.end()
+        return None
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool], token_id: Optional[int] = None
     ) -> StreamingParseResult:
@@ -2533,16 +2549,36 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                     self._special_dsml_offsets.clear()
                     break
                 if self._track_dsml_offsets:
-                    special_m = self._find_valid_bot_open(self._buffer, strict_offsets=True)
+                    special_bot_m = self._find_valid_bot_open(self._buffer, strict_offsets=True)
+                    special_inv_m = self._find_valid_invoke_open(self._buffer, strict_offsets=True)
+                    if special_bot_m is not None and (
+                        special_inv_m is None or special_bot_m.start() <= special_inv_m.start()
+                    ):
+                        special_kind, special_m = "bot", special_bot_m
+                    elif special_inv_m is not None:
+                        special_kind, special_m = "invoke", special_inv_m
+                    else:
+                        special_kind, special_m = "", None
                     plain_limit = special_m.start() if special_m is not None else len(self._buffer)
-                    plain_m = self._find_eligible_plain_bot_open(self._buffer, plain_limit)
-                    if plain_m is not None:
-                        if plain_m.start() > 0:
-                            prefix = self._buffer[: plain_m.start()]
+                    plain_bot_m = self._find_eligible_plain_bot_open(self._buffer, plain_limit)
+                    plain_inv_m = self._find_eligible_plain_invoke_open(self._buffer, plain_limit, tool_indices)
+                    if plain_inv_m is not None and (
+                        plain_bot_m is None or plain_inv_m.start() < plain_bot_m.start()
+                    ):
+                        if plain_inv_m.start() > 0:
+                            prefix = self._buffer[: plain_inv_m.start()]
                             normal_parts.append(prefix)
                             self._record_emitted_normal(prefix)
-                            self._advance_buffer(plain_m.start())
-                        bot_len = plain_m.end() - plain_m.start()
+                            self._advance_buffer(plain_inv_m.start())
+                        self._in_function_calls = True
+                        self._plain_bpe_block = True
+                    elif plain_bot_m is not None:
+                        if plain_bot_m.start() > 0:
+                            prefix = self._buffer[: plain_bot_m.start()]
+                            normal_parts.append(prefix)
+                            self._record_emitted_normal(prefix)
+                            self._advance_buffer(plain_bot_m.start())
+                        bot_len = plain_bot_m.end() - plain_bot_m.start()
                         after = self._buffer[bot_len:]
                         rest = after.lstrip()
                         inv_m = self._invoke_open_regex.match(rest)
@@ -2570,7 +2606,10 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                             prefix = self._buffer[: special_m.start()]
                             normal_parts.append(prefix)
                             self._record_emitted_normal(prefix)
-                        self._advance_buffer(special_m.end())
+                        if special_kind == "bot":
+                            self._advance_buffer(special_m.end())
+                        else:
+                            self._advance_buffer(special_m.start())
                         self._in_function_calls = True
                         self._plain_bpe_block = False
                     else:
@@ -2584,7 +2623,8 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                         break
                 else:
                     open_m = self._find_valid_bot_open(self._buffer, strict_offsets=False)
-                    if open_m is None:
+                    bare_inv_m = self._find_valid_invoke_open(self._buffer, strict_offsets=False)
+                    if open_m is None and bare_inv_m is None:
                         partial = self._ends_with_partial_bot_open(self._buffer)
                         emit_len = len(self._buffer) - partial
                         if emit_len:
@@ -2593,11 +2633,18 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                             self._record_emitted_normal(emitted)
                         self._advance_buffer(emit_len)
                         break
-                    if open_m.start() > 0:
-                        prefix = self._buffer[: open_m.start()]
-                        normal_parts.append(prefix)
-                        self._record_emitted_normal(prefix)
-                    self._advance_buffer(open_m.end())
+                    if open_m is not None and (bare_inv_m is None or open_m.start() <= bare_inv_m.start()):
+                        if open_m.start() > 0:
+                            prefix = self._buffer[: open_m.start()]
+                            normal_parts.append(prefix)
+                            self._record_emitted_normal(prefix)
+                        self._advance_buffer(open_m.end())
+                    else:
+                        if bare_inv_m.start() > 0:
+                            prefix = self._buffer[: bare_inv_m.start()]
+                            normal_parts.append(prefix)
+                            self._record_emitted_normal(prefix)
+                        self._advance_buffer(bare_inv_m.start())
                     self._in_function_calls = True
                     self._plain_bpe_block = False
 
@@ -2814,12 +2861,17 @@ class NoToolsDsmlLeakGuard:
     """
 
     _RAW_DSML = "｜DSML｜"
-    _RAW_OPEN_PREFIX = "<｜DSML｜"
     _OPEN_RE = re.compile(
-        r'<｜DSML｜\s*(?:calls|tool_calls|function_calls|invoke(?:\s+name="[^"]*")?)\s*>'
+        r"<\s*[｜|]DSML[｜|]\s*(?:calls|tool_calls|function_calls|invoke(?:\s+[^>]*)?)\s*>"
     )
-    _CALLS_CLOSE_RE = re.compile(r"</(?:｜DSML｜\s*)?(?:calls|tool_calls|function_calls)\s*>")
-    _INVOKE_CLOSE_RE = re.compile(r"</(?:｜DSML｜\s*)?(?:invoke|calls|tool_calls|function_calls)\s*>")
+    _ORPHAN_PARAM_OPEN_RE = re.compile(r"<\s*[｜|]DSML[｜|]\s*parameter(?:\s+[^>]*)?\s*>")
+    _ORPHAN_CLOSE_RE = re.compile(
+        r"</\s*[｜|]DSML[｜|]\s*(?:calls|tool_calls|function_calls|invoke|parameter)\s*>"
+    )
+    _CALLS_CLOSE_RE = re.compile(r"</(?:[｜|]DSML[｜|]\s*)?(?:calls|tool_calls|function_calls)\s*>")
+    _INVOKE_CLOSE_RE = re.compile(r"</(?:[｜|]DSML[｜|]\s*)?(?:invoke|calls|tool_calls|function_calls)\s*>")
+    _PARAM_CLOSE_RE = re.compile(r"</(?:[｜|]DSML[｜|]\s*)?parameter\s*>")
+    _TRUNCATED_OPEN_RE = re.compile(r"</?\s*[｜|]DSML(?:[｜|][^>]*)?$")
 
     def __init__(self, *, fallback_text: Optional[str] = None, hold_leading_whitespace: bool = True):
         self._fallback_text = get_no_tools_dsml_fallback_text() if fallback_text is None else fallback_text
@@ -2834,32 +2886,71 @@ class NoToolsDsmlLeakGuard:
     def _ends_with_partial_open(cls, text: str) -> int:
         if not text:
             return 0
-        raw_open = cls._RAW_OPEN_PREFIX
-        raw_len = len(raw_open)
-        scan_from = max(0, len(text) - 128)
+        best = 0
+        scan_from = max(0, len(text) - 160)
         pos = text.find("<", scan_from)
         while pos != -1:
             suffix = text[pos:]
-            if len(suffix) <= raw_len:
-                if raw_open.startswith(suffix):
-                    return len(suffix)
-            elif suffix.startswith(raw_open):
-                tail = suffix[raw_len:].lstrip(" \t")
-                if not tail:
-                    return len(suffix)
-                for kw in ("calls", "tool_calls", "function_calls"):
-                    if kw.startswith(tail):
-                        return len(suffix)
-                    if tail.startswith(kw) and not tail[len(kw) :].strip(" \t"):
-                        return len(suffix)
-                if "invoke".startswith(tail):
-                    return len(suffix)
-                if tail.startswith("invoke"):
-                    after_kw = tail[len("invoke") :]
-                    if not after_kw or (after_kw[0].isspace() and ">" not in after_kw):
-                        return len(suffix)
+            after_lt = suffix[1:]
+            if after_lt.startswith("/"):
+                after_lt = after_lt[1:]
+            after_ws = after_lt.lstrip(" \t\r\n")
+            if not after_ws:
+                if len(suffix) <= 8:
+                    best = max(best, len(suffix))
+            else:
+                matched_partial = False
+                for tok in ("｜DSML｜", "|DSML|", "｜DSML|", "|DSML｜"):
+                    if len(after_ws) <= len(tok):
+                        if tok.startswith(after_ws):
+                            best = max(best, len(suffix))
+                            matched_partial = True
+                            break
+                    elif after_ws.startswith(tok):
+                        tail = after_ws[len(tok) :].lstrip(" \t\r\n")
+                        if not tail:
+                            best = max(best, len(suffix))
+                            matched_partial = True
+                            break
+                        for kw in ("calls", "tool_calls", "function_calls"):
+                            if kw.startswith(tail) or (tail.startswith(kw) and not tail[len(kw) :].strip()):
+                                best = max(best, len(suffix))
+                                matched_partial = True
+                                break
+                        if matched_partial:
+                            break
+                        for kw in ("invoke", "parameter"):
+                            if kw.startswith(tail):
+                                best = max(best, len(suffix))
+                                matched_partial = True
+                                break
+                            if tail.startswith(kw):
+                                after_kw = tail[len(kw) :]
+                                if not after_kw or (after_kw[0].isspace() and ">" not in after_kw):
+                                    best = max(best, len(suffix))
+                                    matched_partial = True
+                                    break
+                        break
+                if matched_partial:
+                    break
             pos = text.find("<", pos + 1)
-        return 0
+
+        # Also hold a partial bare full-width `｜DSML｜` token prefix (at most 5 chars).
+        raw = cls._RAW_DSML
+        for n in range(min(len(raw) - 1, len(text)), 0, -1):
+            if raw.startswith(text[-n:]):
+                best = max(best, n)
+                break
+        return best
+
+    def _emit_prefix_before_match(self, prefix: str, out_parts: List[str]) -> None:
+        if not prefix:
+            return
+        cleaned = prefix.rstrip("\n")
+        if cleaned and (self.emitted_visible_content or cleaned.strip()):
+            if cleaned.strip():
+                self.emitted_visible_content = True
+            out_parts.append(cleaned)
 
     def feed(self, chunk: str) -> str:
         if not chunk:
@@ -2868,6 +2959,7 @@ class NoToolsDsmlLeakGuard:
             not self._in_dsml
             and not self._buffer
             and "<" not in chunk
+            and "｜" not in chunk
             and (self.emitted_visible_content or not self._hold_leading_whitespace or bool(chunk.strip()))
         ):
             if chunk.strip():
@@ -2885,26 +2977,74 @@ class NoToolsDsmlLeakGuard:
                     and len(self._buffer) <= 16
                 ):
                     break
-                if "<" not in self._buffer:
+                if "<" not in self._buffer and "｜" not in self._buffer:
                     if self._buffer.strip():
                         self.emitted_visible_content = True
                     out_parts.append(self._buffer)
                     self._buffer = ""
                     break
+
+                candidates = []
                 open_m = self._OPEN_RE.search(self._buffer)
                 if open_m is not None:
-                    prefix = self._buffer[: open_m.start()]
-                    if prefix:
-                        cleaned = prefix.rstrip("\n")
-                        if cleaned and (self.emitted_visible_content or cleaned.strip()):
-                            if cleaned.strip():
-                                self.emitted_visible_content = True
-                            out_parts.append(cleaned)
-                    self._in_dsml = True
+                    candidates.append((open_m.start(), 0, "open", open_m))
+                param_m = self._ORPHAN_PARAM_OPEN_RE.search(self._buffer)
+                if param_m is not None:
+                    candidates.append((param_m.start(), 1, "param", param_m))
+                close_m = self._ORPHAN_CLOSE_RE.search(self._buffer)
+                if close_m is not None:
+                    candidates.append((close_m.start(), 2, "orphan_close", close_m))
+                raw_idx = self._buffer.find(self._RAW_DSML)
+                if raw_idx != -1:
+                    candidates.append((raw_idx, 3, "bare_dsml", None))
+
+                if candidates:
+                    candidates.sort(key=lambda item: (item[0], item[1]))
+                    start, _, kind, match = candidates[0]
+                    if kind == "open":
+                        self._emit_prefix_before_match(self._buffer[:start], out_parts)
+                        self._in_dsml = True
+                        self.suppressed = True
+                        self._block_kind = "invoke" if "invoke" in match.group(0) else "calls"
+                        self._buffer = self._buffer[match.end() :]
+                        continue
+                    if kind == "param":
+                        self._emit_prefix_before_match(self._buffer[:start], out_parts)
+                        self._in_dsml = True
+                        self.suppressed = True
+                        self._block_kind = "parameter"
+                        self._buffer = self._buffer[match.end() :]
+                        continue
+                    if kind == "orphan_close":
+                        self._emit_prefix_before_match(self._buffer[:start], out_parts)
+                        self.suppressed = True
+                        self._buffer = self._buffer[match.end() :]
+                        continue
+                    # bare_dsml: hold if it is inside a partial `<｜DSML｜...` opener still arriving.
+                    partial = self._ends_with_partial_open(self._buffer)
+                    if partial > 0 and start >= len(self._buffer) - partial:
+                        emit_len = len(self._buffer) - partial
+                        if self._hold_leading_whitespace:
+                            while emit_len > 0 and self._buffer[emit_len - 1] == "\n":
+                                emit_len -= 1
+                        if emit_len > 0:
+                            emitted = self._buffer[:emit_len]
+                            if not (
+                                self._hold_leading_whitespace
+                                and not self.emitted_visible_content
+                                and not emitted.strip()
+                                and len(self._buffer) <= 48
+                            ):
+                                if emitted.strip():
+                                    self.emitted_visible_content = True
+                                out_parts.append(emitted)
+                                self._buffer = self._buffer[emit_len:]
+                        break
+                    self._emit_prefix_before_match(self._buffer[:start], out_parts)
                     self.suppressed = True
-                    self._block_kind = "invoke" if "invoke" in open_m.group(0) else "calls"
-                    self._buffer = self._buffer[open_m.end() :]
+                    self._buffer = self._buffer[start + len(self._RAW_DSML) :]
                     continue
+
                 partial = self._ends_with_partial_open(self._buffer)
                 emit_len = len(self._buffer) - partial
                 if partial > 0 and self._hold_leading_whitespace:
@@ -2925,7 +3065,12 @@ class NoToolsDsmlLeakGuard:
                     self._buffer = self._buffer[emit_len:]
                 break
 
-            close_re = self._INVOKE_CLOSE_RE if self._block_kind == "invoke" else self._CALLS_CLOSE_RE
+            if self._block_kind == "parameter":
+                close_re = self._PARAM_CLOSE_RE
+            elif self._block_kind == "invoke":
+                close_re = self._INVOKE_CLOSE_RE
+            else:
+                close_re = self._CALLS_CLOSE_RE
             close_m = close_re.search(self._buffer)
             if close_m is not None:
                 self._in_dsml = False
@@ -2945,12 +3090,23 @@ class NoToolsDsmlLeakGuard:
             self._in_dsml = False
             self._block_kind = ""
         elif self._buffer:
-            if self._buffer.strip():
-                self.emitted_visible_content = True
-                out_parts.append(self._buffer)
-            elif not self.suppressed or self.emitted_visible_content:
-                out_parts.append(self._buffer)
-            self._buffer = ""
+            trunc_m = self._TRUNCATED_OPEN_RE.search(self._buffer)
+            if trunc_m is not None:
+                self._emit_prefix_before_match(self._buffer[: trunc_m.start()], out_parts)
+                self.suppressed = True
+                self._buffer = ""
+            elif self._RAW_DSML in self._buffer:
+                cleaned = self._buffer.replace(self._RAW_DSML, "")
+                self.suppressed = True
+                self._emit_prefix_before_match(cleaned, out_parts)
+                self._buffer = ""
+            else:
+                if self._buffer.strip():
+                    self.emitted_visible_content = True
+                    out_parts.append(self._buffer)
+                elif not self.suppressed or self.emitted_visible_content:
+                    out_parts.append(self._buffer)
+                self._buffer = ""
 
         if self.suppressed:
             logger.warning("Suppressed raw DSML tool-call markup on request without active tools")

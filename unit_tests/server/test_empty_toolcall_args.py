@@ -1435,3 +1435,222 @@ def test_no_tools_dsml_leak_guard_preserves_normal_html_and_respects_env(monkeyp
     monkeypatch.setenv("LIGHTLLM_GUARD_DSML_WITHOUT_TOOLS", "0")
     _, content_raw, _ = _collect_chat_stream(req)
     assert f"<{DSML} calls>" in content_raw
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("use_special_tid", [True, False], ids=["special_tid", "plain_bpe"])
+def test_v41_bare_invoke_without_calls_wrapper_parses_tool_call(monkeypatch, stream, use_special_tid):
+    ping_tools = [
+        Tool.model_validate(
+            {
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+                },
+            }
+        )
+    ]
+    if use_special_tid:
+        pieces = [
+            (THINK_END_ID, "</think>"),
+            (1, "<"),
+            (DSML_ID, DSML),
+            (2, ' invoke name="ping">\n<'),
+            (DSML_ID, DSML),
+            (3, ' parameter name="x" string="true">ok</'),
+            (DSML_ID, DSML),
+            (4, " parameter>\n</"),
+            (DSML_ID, DSML),
+            (5, " invoke>"),
+            (1, "", FinishStatus.FINISHED_STOP),
+        ]
+    else:
+        pieces = [
+            (THINK_END_ID, "</think>"),
+            (1, "<"),
+            (28217, "｜"),
+            (10525, "DS"),
+            (7398, "ML"),
+            (28217, "｜"),
+            (2, ' invoke name="ping">\n<'),
+            (28217, "｜"),
+            (10525, "DS"),
+            (7398, "ML"),
+            (28217, "｜"),
+            (3, ' parameter name="x" string="true">ok</'),
+            (28217, "｜"),
+            (10525, "DS"),
+            (7398, "ML"),
+            (28217, "｜"),
+            (4, " parameter>\n</"),
+            (28217, "｜"),
+            (10525, "DS"),
+            (7398, "ML"),
+            (28217, "｜"),
+            (5, " invoke>"),
+            (1, "", FinishStatus.FINISHED_STOP),
+        ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "call ping"}],
+        tools=ping_tools,
+        tool_choice="auto",
+        stream=stream,
+    )
+    if stream:
+        finish, content, calls = _collect_chat_stream(req)
+    else:
+        resp = asyncio.run(api_openai.chat_completions_impl(req, None))
+        ch = resp.choices[0]
+        finish, content = ch.finish_reason, ch.message.content
+        calls = [tc.function.model_dump() for tc in ch.message.tool_calls or []]
+    assert finish == "tool_calls"
+    assert "DSML" not in (content or "")
+    assert len(calls) == 1
+    assert calls[0]["name"] == "ping"
+    assert json.loads(calls[0]["arguments"]) == {"x": "ok"}
+
+
+def test_v41_bare_invoke_exits_reasoning_without_think_end(monkeypatch):
+    ping_tools = [
+        Tool.model_validate(
+            {
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+                },
+            }
+        )
+    ]
+    pieces = [
+        (1, "Let me call ping.\n"),
+        (2, "<"),
+        (DSML_ID, DSML),
+        (3, ' invoke name="ping"><'),
+        (DSML_ID, DSML),
+        (4, ' parameter name="x" string="true">ok</'),
+        (DSML_ID, DSML),
+        (5, " parameter></"),
+        (DSML_ID, DSML),
+        (6, " invoke>"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "ping"}],
+        tools=ping_tools,
+        tool_choice="auto",
+        stream=True,
+    )
+    finish, content, calls = _collect_chat_stream(req)
+    assert finish == "tool_calls"
+    assert "DSML" not in content
+    assert len(calls) == 1
+    assert calls[0]["name"] == "ping"
+    assert json.loads(calls[0]["arguments"]) == {"x": "ok"}
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_v41_halfwidth_pipe_dsml_with_tools_parses_tool_call(monkeypatch, stream):
+    ping_tools = [
+        Tool.model_validate(
+            {
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+                },
+            }
+        )
+    ]
+    pieces = [
+        (THINK_END_ID, "</think>"),
+        (1, "<|DSML| calls>\n"),
+        (2, '<|DSML| invoke name="ping">\n'),
+        (3, '<|DSML| parameter name="x" string="true">ok</|DSML| parameter>\n'),
+        (4, "</|DSML| invoke>\n</|DSML| calls>"),
+        (1, "", FinishStatus.FINISHED_STOP),
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "ping"}],
+        tools=ping_tools,
+        tool_choice="auto",
+        stream=stream,
+    )
+    if stream:
+        finish, content, calls = _collect_chat_stream(req)
+    else:
+        resp = asyncio.run(api_openai.chat_completions_impl(req, None))
+        ch = resp.choices[0]
+        finish, content = ch.finish_reason, ch.message.content
+        calls = [tc.function.model_dump() for tc in ch.message.tool_calls or []]
+    assert finish == "tool_calls"
+    assert "DSML" not in (content or "")
+    assert len(calls) == 1
+    assert calls[0]["name"] == "ping"
+    assert json.loads(calls[0]["arguments"]) == {"x": "ok"}
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    "raw_output",
+    [
+        "<｜DSML｜ calls",
+        "<｜DSML｜",
+        "<|DSML| calls>\n<|DSML| invoke name=\"ws\"><|DSML| parameter name=\"c\" string=\"true\">ls</|DSML| parameter></|DSML| invoke></|DSML| calls>",
+        "< ｜DSML｜ calls>\n<｜DSML｜ invoke name='ws' extra='1'>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        "<｜DSML｜\ncalls>\n<｜DSML｜ invoke name=\"ws\"></｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        '<｜DSML｜ parameter name="x" string="true">hello</｜DSML｜ parameter>\n</｜DSML｜ calls>',
+        "｜DSML｜",
+    ],
+    ids=[
+        "truncated_calls",
+        "truncated_prefix",
+        "halfwidth_pipe",
+        "leading_space_and_single_quotes",
+        "newline_inside_tag",
+        "orphan_param_and_close",
+        "bare_dsml_token",
+    ],
+)
+def test_no_tools_dsml_leak_guard_blocks_all_redteam_variants(monkeypatch, stream, raw_output):
+    from lightllm.server.function_call_parser import DEFAULT_NO_TOOLS_DSML_FALLBACK_TEXT
+
+    monkeypatch.delenv("LIGHTLLM_GUARD_DSML_WITHOUT_TOOLS", raising=False)
+    monkeypatch.delenv("LIGHTLLM_NO_TOOLS_DSML_FALLBACK_TEXT", raising=False)
+    pieces = [(THINK_END_ID, "</think>")] + [(10 + i, ch) for i, ch in enumerate(raw_output)] + [
+        (1, "", FinishStatus.FINISHED_STOP)
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(model="v41", messages=[{"role": "user", "content": "test"}], stream=stream)
+    if stream:
+        finish, content, calls = _collect_chat_stream(req)
+    else:
+        resp = asyncio.run(api_openai.chat_completions_impl(req, None))
+        ch = resp.choices[0]
+        finish, content = ch.finish_reason, ch.message.content
+        calls = [tc.function.model_dump() for tc in ch.message.tool_calls or []]
+    assert finish == "stop"
+    assert calls == []
+    assert "DSML" not in content
+    assert content == DEFAULT_NO_TOOLS_DSML_FALLBACK_TEXT
+
+
+def test_no_tools_dsml_leak_guard_preserves_fullwidth_pipe_and_ascii_dsml_prose(monkeypatch):
+    monkeypatch.delenv("LIGHTLLM_GUARD_DSML_WITHOUT_TOOLS", raising=False)
+    text = "标题｜副标题：关于 DSML 缩写与 <div>a < b</div> 的说明。"
+    pieces = [(THINK_END_ID, "</think>")] + [(10 + i, ch) for i, ch in enumerate(text)] + [
+        (1, "", FinishStatus.FINISHED_STOP)
+    ]
+    _setup_v41_env(monkeypatch, pieces)
+    req = ChatCompletionRequest(model="v41", messages=[{"role": "user", "content": "prose"}], stream=True)
+    finish, content, calls = _collect_chat_stream(req)
+    assert finish == "stop"
+    assert calls == []
+    assert content == text
