@@ -133,6 +133,8 @@ def _anthropic_to_chat_request(anthropic_body: Dict[str, Any]) -> Tuple[Dict[str
         anthropic_body["extra_body"] = extra_body
 
     _replace_anthropic_pdf_documents(anthropic_body)
+    _replace_anthropic_text_documents(anthropic_body)
+    _keep_untranslatable_tool_results(anthropic_body)
     tool_result_image_urls = _tool_result_image_urls(anthropic_body)
     openai_request, tool_name_mapping = adapter.translate_anthropic_to_openai(anthropic_body)
 
@@ -148,6 +150,12 @@ def _anthropic_to_chat_request(anthropic_body: Dict[str, Any]) -> Tuple[Dict[str
             openai_dict["max_tokens"] = anthropic_body["max_tokens"]
 
     _restore_tool_result_image_urls(openai_dict, tool_result_image_urls)
+    _join_text_only_content(openai_dict)
+
+    # LiteLLM keeps Anthropic's ``stop_sequences`` name, but ChatCompletionRequest reads ``stop``.
+    stop_sequences = openai_dict.pop("stop_sequences", None)
+    if stop_sequences and "stop" not in openai_dict:
+        openai_dict["stop"] = stop_sequences
 
     # Forward LightLLM-specific fields nested under ``extra_body`` (OpenAI SDK
     # convention) so clients hitting /v1/messages can reach ChatCompletionRequest
@@ -168,6 +176,87 @@ def _anthropic_to_chat_request(anthropic_body: Dict[str, Any]) -> Tuple[Dict[str
         openai_dict.pop(key, None)
 
     return openai_dict, tool_name_mapping
+
+
+def _replace_anthropic_text_documents(anthropic_body: Dict[str, Any]) -> None:
+    """Pass text and content documents to the model as text blocks.
+
+    LiteLLM only translates documents it can turn into an image URL and drops the others without a trace.
+    """
+    for message in anthropic_body.get("messages") or []:
+        if isinstance(message, dict):
+            _replace_text_documents_in_content(message.get("content"))
+
+
+def _replace_text_documents_in_content(value: Any) -> None:
+    if not isinstance(value, list):
+        return
+    new_items = []
+    for item in value:
+        parts = _text_document_parts(item)
+        if parts is None:
+            if isinstance(item, dict) and item.get("type") == "tool_result":
+                _replace_text_documents_in_content(item.get("content"))
+            new_items.append(item)
+        else:
+            new_items.extend(parts)
+    value[:] = new_items
+
+
+def _text_document_parts(block: Any) -> list[Dict[str, Any]] | None:
+    if not isinstance(block, dict) or block.get("type") != "document" or not isinstance(block.get("source"), dict):
+        return None
+    source = block["source"]
+    if source.get("type") == "text" and isinstance(source.get("data"), str):
+        parts = [{"type": "text", "text": source["data"]}]
+    elif source.get("type") == "content" and isinstance(source.get("content"), str):
+        parts = [{"type": "text", "text": source["content"]}]
+    elif source.get("type") == "content" and isinstance(source.get("content"), list):
+        parts = [part for part in source["content"] if isinstance(part, dict) and part.get("type") in ("text", "image")]
+    else:
+        return None
+    header = "\n".join(block[key] for key in ("title", "context") if isinstance(block.get(key), str) and block[key])
+    if header:
+        parts.insert(0, {"type": "text", "text": header})
+    return parts
+
+
+def _keep_untranslatable_tool_results(anthropic_body: Dict[str, Any]) -> None:
+    """LiteLLM emits no tool message for a tool_result list without text or images (e.g. an empty list),
+    which leaves the assistant's tool call unanswered. Send such results as empty text instead."""
+    for message in anthropic_body.get("messages") or []:
+        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+            continue
+        for block in message["content"]:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "tool_result"
+                and isinstance(block.get("content"), list)
+                and not any(
+                    isinstance(item, str) or (isinstance(item, dict) and item.get("type") in ("text", "image"))
+                    for item in block["content"]
+                )
+            ):
+                block["content"] = ""
+
+
+def _join_text_only_content(openai_dict: Dict[str, Any]) -> None:
+    """LiteLLM keeps Anthropic text blocks as content parts. Chat templates of text-only models (Qwen3,
+    DeepSeek-V3, ...) treat content as a string and fail on a list or render it empty, so text-only
+    content is passed as one string."""
+    for message in openai_dict.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if (
+            isinstance(content, list)
+            and content
+            and all(
+                isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+                for part in content
+            )
+        ):
+            message["content"] = "\n".join(part["text"] for part in content)
 
 
 def _restore_tool_result_image_urls(openai_dict: Dict[str, Any], tool_result_image_urls: Dict[str, set[str]]) -> None:
