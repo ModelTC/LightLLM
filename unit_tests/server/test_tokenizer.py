@@ -203,7 +203,6 @@ def test_selected_tokenizer_wrapper_is_loaded(monkeypatch, config, module_name, 
 
 def test_encode_to_numpy_and_expand_multimodal_token_ids():
     import numpy as np
-    from lightllm.common.basemodel.multimodal_tokenizer import expand_token_spans
     from lightllm.models.deepseek_v4.tokenizer import DeepSeekV4Tokenizer
     from lightllm.models.qwen4_moe.tokenizer import Qwen4MoeTokenizer
     from lightllm.server.tokenizer import encode_to_numpy
@@ -218,12 +217,6 @@ def test_encode_to_numpy_and_expand_multimodal_token_ids():
         encode_to_numpy(tokenizer=mock_tok, prompt=np.array([1, 2], dtype=np.int64))
     with pytest.raises(ValueError, match="Unsupported prompt type"):
         encode_to_numpy(tokenizer=mock_tok, prompt=[1, 2])
-
-    expanded = expand_token_spans(
-        origin_ids=np.array([1, 9, 2, 9, 3], dtype=np.int64),
-        replacements=[(1, 2, 100, 2), (3, 4, 200, 3)],
-    )
-    assert expanded.dtype == np.int64 and expanded.tolist() == [1, 100, 101, 2, 200, 201, 202, 3]
 
     # DeepSeekV4Tokenizer：encode 仅接受 str，expand_multimodal_token_ids 仅接受一维 int64 np.ndarray
     dsv4 = DeepSeekV4Tokenizer(

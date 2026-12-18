@@ -18,7 +18,7 @@ from lightllm.models.neo_chat_moe.layer_infer.transformer_layer_infer import Neo
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.neo_chat_moe.layer_weights.transformer_layer_weight import NeoChatMOETransformerLayerWeight
 from lightllm.models.neo_chat_moe.layer_weights.pre_and_post_layer_weight import NeoChatMOEPreAndPostLayerWeight
-from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer, expand_token_spans
+from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer
 from lightllm.models.neo_chat_moe.infer_struct import NeoChatInferStateInfo
 
 IMG_START_TOKEN = "<img>"
@@ -134,7 +134,25 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
             dst += image.token_num
             image_id += 1
             offset = start + 1
-        return expand_token_spans(origin_ids=origin_ids, replacements=replacements)
+        if not replacements:
+            return origin_ids.copy()
+
+        out = np.empty(dst + (origin_ids.size - offset), dtype=np.int64)
+        src = 0
+        dst = 0
+        for start, end, token_id, token_num in replacements:
+            prefix_len = start - src
+            if prefix_len > 0:
+                out[dst : dst + prefix_len] = origin_ids[src:start]
+                dst += prefix_len
+            if token_num > 0:
+                out[dst : dst + token_num] = np.arange(token_id, token_id + token_num, dtype=np.int64)
+                dst += token_num
+            src = end
+        tail_len = origin_ids.size - src
+        if tail_len > 0:
+            out[dst : dst + tail_len] = origin_ids[src:]
+        return out
 
     def _build_t2i_query(self, msg, thinking_content=""):
         prompt = self.tokenizer.apply_chat_template(

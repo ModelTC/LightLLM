@@ -1,6 +1,6 @@
 import json
 import numpy as np
-from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer, expand_token_spans
+from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer
 from lightllm.models.qwen_vl.layer_infer.pre_layer_infer import LlamaMultimodalPreLayerInfer
 from lightllm.server.multimodal_params import AudioItem, MultimodalParams, ImageItem
 from lightllm.server.core.objs import SamplingParams
@@ -90,7 +90,22 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
             else:
                 replacements.append((start + 1, end, 0, 0))
             offset = end
-        return expand_token_spans(origin_ids=origin_ids, replacements=replacements)
+        out = np.empty(dst + (origin_ids.size - offset), dtype=np.int64)
+        src = 0
+        dst = 0
+        for start, end, token_id, token_num in replacements:
+            prefix_len = start - src
+            if prefix_len > 0:
+                out[dst : dst + prefix_len] = origin_ids[src:start]
+                dst += prefix_len
+            if token_num > 0:
+                out[dst : dst + token_num] = np.arange(token_id, token_id + token_num, dtype=np.int64)
+                dst += token_num
+            src = end
+        tail_len = origin_ids.size - src
+        if tail_len > 0:
+            out[dst : dst + tail_len] = origin_ids[src:]
+        return out
 
     def _find_image_spans(self, token_ids: np.ndarray):
         starts = np.flatnonzero(token_ids == self.image_start_id)

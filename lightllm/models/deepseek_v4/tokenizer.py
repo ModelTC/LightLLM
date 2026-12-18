@@ -5,7 +5,6 @@ import os
 
 import numpy as np
 
-from lightllm.common.basemodel.multimodal_tokenizer import expand_token_spans
 from lightllm.server.tokenizer import encode_to_numpy
 
 
@@ -87,7 +86,22 @@ class DeepSeekV4Tokenizer:
             dst += rep_len
             src = pos + 1
 
-        return expand_token_spans(origin_ids=origin_ids, replacements=replacements)
+        out = np.empty(dst + (origin_ids.size - src), dtype=np.int64)
+        src = 0
+        dst = 0
+        for start, end, token_id, rep_len in replacements:
+            prefix_len = start - src
+            if prefix_len > 0:
+                out[dst : dst + prefix_len] = origin_ids[src:start]
+                dst += prefix_len
+            if rep_len > 0:
+                out[dst : dst + rep_len] = np.arange(token_id, token_id + rep_len, dtype=np.int64)
+                dst += rep_len
+            src = end
+        tail_len = origin_ids.size - src
+        if tail_len > 0:
+            out[dst : dst + tail_len] = origin_ids[src:]
+        return out
 
     def decode(self, token_ids, **kwargs):
         if self.has_vision:

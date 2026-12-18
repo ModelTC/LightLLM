@@ -26,7 +26,6 @@ Methods:
 """
 
 from abc import ABC, abstractmethod
-from typing import Sequence, Tuple
 import numpy as np
 from lightllm.server.core.objs.sampling_params import SamplingParams
 from lightllm.server.multimodal_params import AudioItem, ImageItem, MultimodalParams
@@ -71,30 +70,3 @@ class BaseMultiModalTokenizer(ABC):
     @abstractmethod
     def get_audio_token_length(self, audio: AudioItem):
         pass
-
-
-def expand_token_spans(
-    origin_ids: np.ndarray,
-    replacements: Sequence[Tuple[int, int, int, int]],
-) -> np.ndarray:
-    """按 ``(replace_start, replace_end, token_id, token_num)`` 展开占位区间并返回新 ``np.int64`` 数组。"""
-    if not replacements:
-        return origin_ids.copy()
-
-    total_len = origin_ids.size + sum(token_num - (end - start) for start, end, _, token_num in replacements)
-    out = np.empty(total_len, dtype=np.int64)
-    src = 0
-    dst = 0
-    for start, end, token_id, token_num in replacements:
-        prefix_len = start - src
-        if prefix_len > 0:
-            out[dst : dst + prefix_len] = origin_ids[src:start]
-            dst += prefix_len
-        if token_num > 0:
-            out[dst : dst + token_num] = np.arange(token_id, token_id + token_num, dtype=np.int64)
-            dst += token_num
-        src = end
-    tail_len = origin_ids.size - src
-    if tail_len > 0:
-        out[dst : dst + tail_len] = origin_ids[src:]
-    return out
