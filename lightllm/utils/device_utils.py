@@ -17,13 +17,9 @@ def is_tesla():
 
 
 @lru_cache(maxsize=None)
-def is_hopper():
-    return (
-        "H100" in torch.cuda.get_device_name(0)
-        or "H200" in torch.cuda.get_device_name(0)
-        or "H800" in torch.cuda.get_device_name(0)
-        or "Hopper" in torch.cuda.get_device_name(0)
-    )
+def is_hopper(device: int | torch.device = 0):
+    name = torch.cuda.get_device_name(device)
+    return any(model in name for model in ("H100", "H200", "H800", "Hopper"))
 
 
 @lru_cache(maxsize=None)
