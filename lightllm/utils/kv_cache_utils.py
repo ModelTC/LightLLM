@@ -23,27 +23,24 @@ from lightllm.utils.dist_utils import get_current_device_id
 logger = init_logger(__name__)
 
 
-def compute_token_list_hash(tokens: List[int] | np.ndarray, cpu_cache_token_page_size: int) -> List[int]:
-    if len(tokens) == 0:
+def compute_token_list_hash(tokens: np.ndarray, cpu_cache_token_page_size: int) -> List[int]:
+    assert isinstance(tokens, np.ndarray) and tokens.dtype == np.int64 and tokens.ndim == 1
+
+    # 预留最后 1 个 token，避免全长命中 CPU cache 导致 prefill 无输入来生成下一个 token
+    calcu_num = (len(tokens) - 1) // cpu_cache_token_page_size
+    if calcu_num <= 0:
         return []
 
-    chunks_hash_value = []
+    usable_len = calcu_num * cpu_cache_token_page_size
+    usable_tokens = tokens[:usable_len] if tokens.flags.c_contiguous else np.ascontiguousarray(tokens[:usable_len])
+    tokens_bytes = memoryview(usable_tokens).cast("B")
+    page_bytes = cpu_cache_token_page_size * tokens.itemsize
+
     hsum = xxhash.xxh3_128()
-
-    # 计算每个分块的哈希值, 但是输入token需要少一个，因为
-    # 如果计算所有的token，会导致输入input_len 命中全长的
-    # cpu cache, 导致prefill 过程无法有输入来导出下一个输出。
-    calcu_num = (len(tokens) - 1) // cpu_cache_token_page_size
-
-    for i in range(calcu_num):
-        start_index = i * cpu_cache_token_page_size
-        end_index = (i + 1) * cpu_cache_token_page_size
-        chunk = tokens[start_index:end_index]
-        chunk_np = np.array(chunk, dtype=np.uint64)
-        hsum.update(chunk_np.tobytes())
-        hash_value = hsum.intdigest()
-        chunks_hash_value.append(hash_value)
-
+    chunks_hash_value = []
+    for offset in range(0, len(tokens_bytes), page_bytes):
+        hsum.update(tokens_bytes[offset : offset + page_bytes])
+        chunks_hash_value.append(hsum.intdigest())
     return chunks_hash_value
 
 

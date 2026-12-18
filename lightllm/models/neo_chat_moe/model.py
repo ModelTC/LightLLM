@@ -1,5 +1,7 @@
 import os
 import json
+import numpy as np
+from lightllm.server.tokenizer import encode_to_numpy
 from lightllm.common.build_utils import repair_config
 from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
 from lightllm.models.qwen3_vl.layer_infer.pre_layer_infer import Qwen3VLMultimodalPreLayerInfer
@@ -18,6 +20,7 @@ from lightllm.models.neo_chat_moe.layer_weights.transformer_layer_weight import 
 from lightllm.models.neo_chat_moe.layer_weights.pre_and_post_layer_weight import NeoChatMOEPreAndPostLayerWeight
 from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer
 from lightllm.models.neo_chat_moe.infer_struct import NeoChatInferStateInfo
+from lightllm.utils.error_utils import InvalidRequestError
 
 IMG_START_TOKEN = "<img>"
 IMG_END_TOKEN = "</img>"
@@ -89,42 +92,87 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
         return token_num
 
     # only change the impl of the encode func:
-    def encode(self, prompt, multimodal_params: MultimodalParams = None, **kwargs):
+    def encode(self, prompt: str, **kwargs) -> np.ndarray:
         # TEXT<image>TEXT<image>TEXT --> TEXT<img></img>TEXT<img></img>TEXT
-        image_tokens = IMG_START_TOKEN + IMG_END_TOKEN
+        if not isinstance(prompt, str):
+            raise ValueError(f"Unsupported prompt type: {type(prompt)}")
+        add_special_tokens = kwargs.get("add_special_tokens", True)
+        prompt = prompt.replace(IMG_TOKEN, IMG_START_TOKEN + IMG_END_TOKEN)
+        return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, add_special_tokens=add_special_tokens)
+
+    def expand_multimodal_token_ids(
+        self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
+    ) -> np.ndarray:
+        """在已编码文本的相邻 ``<img></img>`` 标签之间插入连续的虚拟图像 token ID。
+
+        多模态 token 格式：
+        - ``encode()`` 阶段已将文本中的 ``<image>`` 替换为紧邻的空标签对 ``<img></img>``，
+          对应编码后的相邻 ID 对 ``[image_start_id, image_end_id]``（中间无额外 pad token）。
+        - 展开时保留左右标签 ``image_start_id`` 与 ``image_end_id``，在两者之间（``start_tag_pos + 1``）
+          直接插入 ``[image.token_id, image.token_id + image.token_num)``。
+
+        样例（假设 ``image_start_id=10, image_end_id=11``，图片 ``token_id=1000, token_num=3``）：
+        - 输入 ``prompt_ids``：``[1, 10, 11, 2]``
+        - 匹配 ``[10, 11]`` 于下标 1 → 插入点 ``insert_pos = 2``，回填 ``image.start_idx = 2``
+        - 输出 ``expanded_ids``：``[1, 10, 1000, 1001, 1002, 11, 2]``
+        """
+        assert isinstance(prompt_ids, np.ndarray)
         if multimodal_params is None:
-            add_special_tokens = kwargs.get("add_special_tokens", True)
-            return self.tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
-        image_count = len(multimodal_params.images)
-        if not kwargs.get("already_tokenized", False):
-            prompt = prompt.replace(IMG_TOKEN, image_tokens, image_count)
-            origin_ids = self.tokenizer.encode(prompt, add_special_tokens=kwargs["add_special_tokens"])
-        else:
-            origin_ids = prompt
-        # <img></img> --> <img>id,id+1...id+num</img>
-        input_ids = []
-        image_id = 0
-        start_idx = 0
-        while True:
-            try:
-                start_idx = origin_ids.index(self.image_start_id)
-                if start_idx + 1 >= len(origin_ids):
-                    break
-                if origin_ids[start_idx + 1] == self.image_end_id:
-                    input_ids.extend(origin_ids[: start_idx + 1])
-                    token_id = multimodal_params.images[image_id].token_id
-                    token_num = multimodal_params.images[image_id].token_num
-                    multimodal_params.images[image_id].start_idx = len(input_ids)
-                    input_ids.extend(range(token_id, token_id + token_num))
-                    input_ids.append(self.image_end_id)
-                    origin_ids = origin_ids[start_idx + 2 :]
-                    image_id += 1
-                else:
-                    raise ValueError("image token error")
-            except ValueError:
-                break
-        input_ids.extend(origin_ids)
-        return input_ids
+            return prompt_ids
+        images = getattr(multimodal_params, "images", ())
+
+        # 阶段 1：扫描并校验全部成对的 <img></img>，在修改任何 start_idx 之前核对数量一致
+        insert_positions = self._find_image_insert_positions(token_ids=prompt_ids)
+        if len(images) != len(insert_positions):
+            raise InvalidRequestError(f"invalid image tag num: {len(images)} images vs {len(insert_positions)} tags")
+        if not insert_positions:
+            return prompt_ids
+
+        # 阶段 2：按顺序计算每张图的插入偏移 image.start_idx，同时统计展开后的总长度
+        insert_plans = []
+        read_pos = 0
+        write_pos = 0
+        for image, insert_pos in zip(images, insert_positions):
+            write_pos += insert_pos - read_pos
+            image.start_idx = write_pos
+            insert_plans.append((insert_pos, image.token_id, image.token_num))
+            write_pos += image.token_num
+            read_pos = insert_pos
+
+        # 阶段 3：一次性预分配目标数组，依次拷贝前置文本（含 <img>）、插入虚拟图像 ID、拷贝末尾剩余文本
+        total_len = write_pos + (prompt_ids.size - read_pos)
+        expanded_ids = np.empty(total_len, dtype=np.int64)
+        read_pos = 0
+        write_pos = 0
+        for insert_pos, virtual_start_id, virtual_len in insert_plans:
+            text_len = insert_pos - read_pos
+            if text_len > 0:
+                expanded_ids[write_pos : write_pos + text_len] = prompt_ids[read_pos:insert_pos]
+                write_pos += text_len
+            if virtual_len > 0:
+                expanded_ids[write_pos : write_pos + virtual_len] = np.arange(
+                    virtual_start_id, virtual_start_id + virtual_len, dtype=np.int64
+                )
+                write_pos += virtual_len
+            read_pos = insert_pos
+
+        tail_len = prompt_ids.size - read_pos
+        if tail_len > 0:
+            expanded_ids[write_pos : write_pos + tail_len] = prompt_ids[read_pos:]
+        return expanded_ids
+
+    def _find_image_insert_positions(self, token_ids: np.ndarray):
+        """扫描所有成对的 ``<img></img>``，返回每个 ``</img>`` 的下标作为虚拟图像 ID 插入点。"""
+        start_positions = np.flatnonzero(token_ids == self.image_start_id)
+        # 末尾孤立的 <img>（例如 t2i query 尾部追加的起始标签）不视为图像占位对
+        if start_positions.size > 0 and start_positions[-1] == token_ids.size - 1:
+            start_positions = start_positions[:-1]
+        if start_positions.size == 0:
+            return []
+        insert_positions = start_positions + 1
+        if not np.all(token_ids[insert_positions] == self.image_end_id):
+            raise InvalidRequestError("invalid image token sequence")
+        return insert_positions.tolist()
 
     def _build_t2i_query(self, msg, thinking_content=""):
         prompt = self.tokenizer.apply_chat_template(

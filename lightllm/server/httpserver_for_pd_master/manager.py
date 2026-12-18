@@ -18,7 +18,7 @@ from lightllm.server.core.objs import FinishStatus
 from ..pd_io_struct import PD_Client_Obj, PDUpKVStatus, ObjType
 from lightllm.server.core.objs import SamplingParams, StartArgs
 from ..multimodal_params import MultimodalParams
-from ..tokenizer import get_tokenizer
+from ..tokenizer import encode_to_numpy, get_tokenizer
 from ..httpserver.req_id_generator_client import ReqIDGenerator
 from ..httpserver.req_id_generator_server import convert_sub_id_to_group_id
 from fastapi import Request
@@ -160,9 +160,17 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             pool, copy_context().run, self.tokens, prompt, multimodal_params, sampling_params
         )
 
-    def tokens(self, prompt, multimodal_params, sampling_params: SamplingParams, kwargs=None):
+    def tokens(
+        self,
+        prompt: Union[str, List[int], np.ndarray],
+        multimodal_params: MultimodalParams,
+        sampling_params: SamplingParams,
+        kwargs: Optional[Dict] = None,
+    ) -> int:
         kwargs = {"add_special_tokens": sampling_params.add_special_tokens, **(kwargs or {})}
-        prompt_ids = self.tokenizer.encode(prompt, None, **kwargs)
+        prompt_ids = (
+            encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs) if isinstance(prompt, str) else prompt
+        )
         image_tokens = 0
         audio_tokens = 0
         audio_count = 0
@@ -182,7 +190,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             audio_count += 1
             self.tokenizer.init_audioitem_extral_params(audio, multimodal_params, sampling_params)
             audio_tokens += self.tokenizer.get_audio_token_length(audio)
-        # Image boundaries are already in prompt_ids; expansion only inserts image tokens.
+        # 粗略估算总长度（纯文本 token 数 + 多模态 token 数，可能比实际展开略多少量占位符）
         return len(prompt_ids) + image_tokens + audio_tokens + audio_count
 
     async def select_p_d_node(

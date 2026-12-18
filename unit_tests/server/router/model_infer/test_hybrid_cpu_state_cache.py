@@ -7,6 +7,7 @@ from collections import deque
 from queue import Queue
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -84,7 +85,7 @@ def test_decode_cpu_pages_restore_main_and_draft_kv_without_bounded_snapshots(
     client = cpu_cache_factory(CpuKVCacheMeta(2, operator.get_page_bytes()))
     # 较长源请求可写出两页；目标请求恰到 N-1，在初始化末尾退成一页。
     source_shm_req = local_req_memory()
-    source_shm_req.init(1, list(range(258)), {"max_new_tokens": 1}, None)
+    source_shm_req.init(1, np.arange(258, dtype=np.int64), {"max_new_tokens": 1}, None)
     req = SimpleNamespace(
         req_idx=0,
         cur_kv_len=256,
@@ -113,7 +114,7 @@ def test_decode_cpu_pages_restore_main_and_draft_kv_without_bounded_snapshots(
     assert len(original_pages) == 2
     client.update_pages_status_to_ready(original_pages, deref=True)
     req.shm_req = local_req_memory()
-    req.shm_req.init(1, list(range(257)), {"max_new_tokens": 1}, None)
+    req.shm_req.init(1, np.arange(257, dtype=np.int64), {"max_new_tokens": 1}, None)
     req.shm_req.sample_params.pd_prefill_first = prefill_first
     matcher = MultiLevelKVCacheManager.__new__(MultiLevelKVCacheManager)
     matcher.args = SimpleNamespace(diverse_mode=False)

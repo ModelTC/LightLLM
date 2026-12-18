@@ -44,8 +44,8 @@ class ReasoningStateMachine:
         self.state = self.State.CONTENT
         if detector._in_reasoning:
             self.state = self.State.REASONING
-        self._start_ids = tokenizer.encode(detector.think_start_token, add_special_tokens=False)
-        self._end_ids = tokenizer.encode(detector.think_end_token, add_special_tokens=False)
+        self._start_ids = [int(x) for x in tokenizer.encode(detector.think_start_token, add_special_tokens=False)]
+        self._end_ids = [int(x) for x in tokenizer.encode(detector.think_end_token, add_special_tokens=False)]
         assert self._start_ids and self._end_ids, "Reasoning delimiters must encode to non-empty token sequences"
         window_size = max(len(self._start_ids), len(self._end_ids))
         self._recent_ids = deque(tail_prompt_ids[-window_size:], maxlen=window_size)

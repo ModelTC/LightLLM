@@ -1301,7 +1301,7 @@ def test_hybrid_radix_hit_fork_pause_abort_and_eviction(cache, monkeypatch, hash
         req.cache_tiers = {CacheTier.GPU}
         req.sampling_param = SimpleNamespace(disable_prompt_cache=False)
         req.prompt_selected_logprobs = SimpleNamespace(copy_capture_slots_if_needed=lambda **kwargs: None)
-        tokens = list(range(total_len))
+        tokens = np.arange(total_len, dtype=np.int64)
         hashes = compute_token_list_hash(tokens, hash_page_size)
         req.shm_req = SimpleNamespace(
             input_len=total_len,
@@ -2094,11 +2094,13 @@ def test_image_metadata_and_embeddings_preserve_canonical_cache(cache, prefix_le
             canonical_length,
             0,
         )
-    input_ids = tokenizer.encode([7] * prefix_len + [99, 99, 8, 99, 8], params)
+    input_ids = tokenizer.expand_multimodal_token_ids(
+        np.array([7] * prefix_len + [99, 99, 8, 99, 8], dtype=np.int64), params
+    )
     spans = get_mm_input_spans(input_ids, params.to_dict())
     expected_left, expected_right = [0] * len(input_ids), [0] * len(input_ids)
     for start, end in spans:
-        image_start = input_ids.index(token_base + 3, start, end)
+        image_start = int(np.flatnonzero(input_ids[start:end] == token_base + 3)[0]) + start
         expected_left[image_start:end] = range(end - image_start)
         expected_right[image_start:end] = range(end - image_start - 1, -1, -1)
 

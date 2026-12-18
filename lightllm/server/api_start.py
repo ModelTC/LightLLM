@@ -552,9 +552,9 @@ def pd_master_start(args: StartArgs):
     if args.run_mode != "pd_master":
         return
 
-    # PD Master 仅做单条 prompt 分词并由专用线程池控制并发；关闭 tokenizers 的 rayon 线程池，
-    # 避免按宿主机核数拉起大量多余 OS 线程。
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    # PD Master 由专用线程池控制请求级分词并发；默认关闭 tokenizers 的 rayon 线程池，
+    # 避免按宿主机核数拉起大量多余 OS 线程；保留外部显式配置入口（建议配合 RAYON_NUM_THREADS 限流）。
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
     auto_set_max_req_total_len(args)
     auto_set_response_parsers(args)

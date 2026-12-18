@@ -9,8 +9,11 @@ Attributes:
                functionality.
 
 Methods:
-    encode(prompt, multimodal_params: MultimodalParams = None, **kwargs):
-        Abstract method to encode a given prompt with optional multimodal parameters.
+    encode(prompt: str, **kwargs):
+        Abstract method to encode a text prompt into token IDs without multimodal expansion.
+
+    expand_multimodal_token_ids(prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None) -> np.ndarray:
+        Abstract method to validate and expand multimodal placeholder tokens in a 1D int64 token array.
     
     init_imageitem_extral_params(img: ImageItem, multi_params: MultimodalParams, sampling_params: SamplingParams):
         Abstract method to initialize extra parameters for an image item in the context of multimodal processing.
@@ -26,6 +29,7 @@ Methods:
 """
 
 from abc import ABC, abstractmethod
+import numpy as np
 from lightllm.server.core.objs.sampling_params import SamplingParams
 from lightllm.server.multimodal_params import AudioItem, ImageItem, MultimodalParams
 
@@ -41,7 +45,14 @@ class BaseMultiModalTokenizer(ABC):
         return getattr(self.tokenizer, name)
 
     @abstractmethod
-    def encode(self, prompt, multimodal_params: MultimodalParams = None, **kwargs):
+    def encode(self, prompt: str, **kwargs):
+        pass
+
+    @abstractmethod
+    def expand_multimodal_token_ids(
+        self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
+    ) -> np.ndarray:
+        """在已分词的一维 ``np.ndarray`` 中校验并插入多媒体虚拟 token ID。"""
         pass
 
     @abstractmethod

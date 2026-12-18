@@ -76,7 +76,7 @@ class ReqFinalTokenMetadata:
                 shm.unlink()
 
         return {
-            "prompt_token_ids": [int(x) for x in self.req.shm_prompt_ids.arr[: self.req.input_len]],
+            "prompt_token_ids": self.req.shm_prompt_ids.arr[: self.req.input_len].tolist(),
             "prompt_logprobs": self._build_prompt_logprobs_response(
                 tokenizer=tokenizer,
                 packed_prompt_ids=packed_prompt_ids,
