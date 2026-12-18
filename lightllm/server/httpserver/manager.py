@@ -690,7 +690,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
         # 这里的校验对多模态不是很充分, to do
         if all(map(isinstance, prompt, repeat(int))):
             if not self.enable_multimodal and self.pd_mode.is_P_or_NORMAL():
-                if all(e < self.vocab_size for e in prompt):
+                if all(0 <= e < self.vocab_size for e in prompt):
                     return prompt
                 else:
                     raise InvalidRequestError("The input contains token IDs outside the model vocabulary.")
