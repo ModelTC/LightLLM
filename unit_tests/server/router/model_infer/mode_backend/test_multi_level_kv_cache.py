@@ -427,6 +427,53 @@ def _load_module(monkeypatch, *, sync, master=True, world=1):
     return module, req, events
 
 
+def test_offload_does_not_release_unacquired_lock(monkeypatch):
+    module, req, events = _load_module(monkeypatch, sync=False)
+    module.get_cpu_offload_stream = lambda: None
+    req.cache_tiers = (CacheTier.CPU,)
+    req.cur_kv_len = 256
+    req.shm_req.token_hash_list = SimpleNamespace(get_all=lambda: [11, 22])
+
+    def interrupt_acquire():
+        raise InterruptedError("lock interrupted")
+
+    module.cpu_cache_client.lock.acquire_sleep1ms = interrupt_acquire
+    with pytest.raises(InterruptedError, match="lock interrupted"):
+        module.write_req_to_cpu(req)
+    assert events == []
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_offload_releases_lock_after_page_update(monkeypatch, fail):
+    module, req, events = _load_module(monkeypatch, sync=False)
+    req.cache_tiers = (CacheTier.CPU, CacheTier.DISK)
+    req.cpu_cache_offload_task_status = multi_level_kv_cache_impl.InferReq._CpuCacheTaskStatus.RUNNING
+    task = multi_level_kv_cache_impl.OffloadTask(
+        move_token_num=256,
+        page_indexes=torch.tensor([3, 4], dtype=torch.int32),
+        page_readies=torch.tensor([False, False]),
+        req_obj=req,
+        sync_event=SimpleNamespace(query=lambda: True),
+    )
+    module.offload_tasks = deque([task])
+    monkeypatch.setattr(multi_level_kv_cache_impl.dist, "broadcast_object_list", lambda *args, **kwargs: None)
+
+    def update(page_list, deref, disk_offload_enable, token_num_in_page_list):
+        events.append(("update", page_list, deref, disk_offload_enable, token_num_in_page_list))
+        if fail:
+            raise ValueError("offload queue full")
+
+    module.cpu_cache_client.update_pages_status_to_ready = update
+    if fail:
+        with pytest.raises(ValueError, match="offload queue full"):
+            module.update_cpu_cache_offload_task_states()
+        assert req.cpu_cache_offload_task_status.is_running()
+    else:
+        module.update_cpu_cache_offload_task_states()
+        assert req.cpu_cache_offload_task_status.is_finished()
+    assert events == ["lock", ("update", [3, 4], True, True, 256), "unlock"]
+
+
 @pytest.mark.parametrize(
     "run_mode,configured,gpu_prefix,expected_load",
     [
