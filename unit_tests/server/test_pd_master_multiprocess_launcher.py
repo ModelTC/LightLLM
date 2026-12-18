@@ -402,10 +402,9 @@ def test_launcher_uses_process_manager_before_releasing_runtime_and_ports(monkey
         assert config_check.call_args.args[0][0:3] == ["/bundled/haproxy", "-c", "-f"]
 
 
-def test_pd_master_launch_forces_tokenizers_parallelism_false(monkeypatch, tmp_path):
+def test_pd_master_launch_defaults_tokenizers_parallelism_false_and_preserves_override(monkeypatch, tmp_path):
     from lightllm.server import api_start
 
-    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "true")
     seen_env = []
     manager = SimpleNamespace(
         processes=[],
@@ -431,10 +430,12 @@ def test_pd_master_launch_forces_tokenizers_parallelism_false(monkeypatch, tmp_p
     monkeypatch.setattr(multiprocess.psutil, "Process", Mock(return_value=object()))
     monkeypatch.setattr(multiprocess.subprocess, "Popen", Mock(return_value=Mock(pid=3103)))
 
+    monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
     multiprocess.start_multiprocess_pd_master(_args(), ports=_ports(close=Mock()), haproxy_binary="/bundled/haproxy")
-    assert seen_env == ["false"]
-
     monkeypatch.setenv("TOKENIZERS_PARALLELISM", "true")
+    multiprocess.start_multiprocess_pd_master(_args(), ports=_ports(close=Mock()), haproxy_binary="/bundled/haproxy")
+    assert seen_env == ["false", "true"]
+
     monkeypatch.setattr(api_start, "_validate_pd_features", Mock())
     monkeypatch.setattr(api_start, "_set_envs_and_config", Mock())
     monkeypatch.setattr(api_start, "set_unique_server_name", Mock())
@@ -450,5 +451,8 @@ def test_pd_master_launch_forces_tokenizers_parallelism_false(monkeypatch, tmp_p
         lambda cmd: seen_env.append(os.environ.get("TOKENIZERS_PARALLELISM")) or Mock(pid=3104),
     )
 
+    monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
     api_start.pd_master_start(_args(httpserver_workers=1))
-    assert seen_env == ["false", "false"]
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "true")
+    api_start.pd_master_start(_args(httpserver_workers=1))
+    assert seen_env == ["false", "true", "false", "true"]

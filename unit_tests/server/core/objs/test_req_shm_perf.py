@@ -108,6 +108,13 @@ def test_http_encode_numpy_and_validation():
     with pytest.raises(InvalidRequestError, match="outside the model vocabulary"):
         asyncio.run(manager._encode(np.array([-1, 1], dtype=np.int64), None, params))
 
+    # 多模态模式下预分词输入同样必须先校验基础词表范围（防止负 ID 击穿 detokenizer 或越界伪造缓存 ID）
+    manager.enable_multimodal = True
+    for bad_ids in (np.array([-100, 1], dtype=np.int64), np.array([1, 99999999], dtype=np.int64)):
+        with pytest.raises(InvalidRequestError, match="outside the model vocabulary"):
+            asyncio.run(manager._encode(bad_ids, SimpleNamespace(images=[], audios=[]), params))
+    manager.enable_multimodal = False
+
     # _generate 入口仅校验并接收 str、list[int] 和 np.ndarray；list 直接原地转为 np.ndarray 后传入 _encode
     captured_prompts = []
 

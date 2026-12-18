@@ -103,6 +103,7 @@ def test_multimodal_continuation_expands_images_without_retokenizing(tokenizer_c
     manager = object.__new__(HttpServerManager)
     manager.enable_multimodal = True
     manager.pd_mode = NodeRole.P
+    manager.vocab_size = 100
     manager.tokenizer = tokenizer
     manager.args = master.args
     manager._alloc_multimodal_resources = AsyncMock()

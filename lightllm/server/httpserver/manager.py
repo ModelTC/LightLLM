@@ -685,8 +685,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
             )
         else:
             prompt_ids = prompt
-            # TODO: 多模态预分词路径后续也应校验基础词表范围
-            if not self.enable_multimodal and prompt_ids.size > 0:
+            # 预分词输入在多模态展开前均应位于模型基础词表范围内，防止负 ID 触发 detokenizer 崩溃或越界伪造缓存 ID
+            if prompt_ids.size > 0:
                 if int(prompt_ids.min()) < 0 or int(prompt_ids.max()) >= self.vocab_size:
                     raise InvalidRequestError("The input contains token IDs outside the model vocabulary.")
 

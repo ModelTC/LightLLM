@@ -97,6 +97,7 @@ def test_native_image_placeholder_expands_to_virtual_token_ids(native_tokenizer,
 
     manager = HttpServerManager.__new__(HttpServerManager)
     manager.tokenizer, manager.pd_mode, manager.enable_multimodal = tokenizer, NodeRole.NORMAL, True
+    manager.vocab_size = len(native_tokenizer.tokenizer)
     manager.args = SimpleNamespace(max_image_token_count=4)
     manager._alloc_multimodal_resources = allocate
     sampling_params = SamplingParams()
