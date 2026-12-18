@@ -19,8 +19,8 @@ import ujson as json
 from http import HTTPStatus
 from PIL import Image
 import multiprocessing as mp
-from typing import Any, AsyncGenerator, Optional, Union, List, Dict, Tuple
-from typing import Callable
+from functools import cache
+from typing import Any, AsyncGenerator, Callable, Optional, Union, List, Dict, Tuple
 from lightllm.server import TokenLoad
 from fastapi import BackgroundTasks, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response, JSONResponse
@@ -140,7 +140,7 @@ def _serialize_sse_chunk(chunk, choice_nulls=(), response_nulls=(), logprobs: Op
 def _process_tool_call_id(
     tool_call_parser,
     call_item: ToolCallItem,
-    history_tool_calls_cnt: int,
+    count_history_tool_calls: Callable[[], int],
 ) -> str:
     """Process for generating a new and unique `tool_call_id`"""
     if tool_call_parser != "kimi_k2":
@@ -153,6 +153,7 @@ def _process_tool_call_id(
         # SGLang sets call_item.tool_index to the *local* position inside that message.
         # Therefore, the index must be corrected by using
         # `history_tool_calls_cnt + call_item.tool_index` to ensure globally unique and properly ordered.
+        history_tool_calls_cnt = count_history_tool_calls()
         tool_call_id = f"functions.{call_item.name}:{history_tool_calls_cnt + call_item.tool_index}"
         logger.debug(
             f"Process tool call idx, parser: {tool_call_parser}, \
@@ -339,6 +340,10 @@ def _select_chat_template_tools(request: ChatCompletionRequest) -> Optional[List
 
 
 async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Request) -> Response:
+    @cache
+    def count_history_tool_calls() -> int:
+        return _get_history_tool_calls_cnt(request)
+
     from .api_http import g_objs
 
     if request.logit_bias is not None:
@@ -533,9 +538,8 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     parser = FunctionCallParser(tools, tool_parser)
                     text, call_info_list = parser.parse_non_stream(text)
                     tool_calls = []
-                    history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
                     for call_info in call_info_list:
-                        tool_id = _process_tool_call_id(tool_parser, call_info, history_tool_calls_cnt)
+                        tool_id = _process_tool_call_id(tool_parser, call_info, count_history_tool_calls)
                         tool_calls.append(
                             ToolCall(
                                 id=tool_id,
@@ -595,6 +599,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
     _first_choice_nulls = ("logprobs", "finish_reason")
     _final_choice_nulls = ("logprobs", "token_ids", "stop_reason")
     _first_resp_nulls = ("prompt_token_ids",)
+    stream_tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
 
     # Streaming case
     async def stream_results() -> AsyncGenerator[bytes, None]:
@@ -686,7 +691,6 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     yield f"data: {_serialize_sse_chunk(chunk, _choice_nulls, logprobs=choice_logprobs)}\n\n"
 
                 # 2) if we found calls, we output them as separate chunk(s)
-                history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
                 fc_parser = parser_dict[choice_index]
                 for call_item in calls:
                     has_emitted_tool_calls[sub_req_id] = True
@@ -709,13 +713,13 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                             remaining_call = expected_call.replace(actual_call, "", 1)
                             call_item.parameters = remaining_call
 
-                    tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
+                    tool_parser = stream_tool_parser
                     stream_index = getattr(call_item, "tool_index", None)
                     id_key = (choice_index, stream_index)
                     if call_item.name:
                         if id_key not in stream_tool_call_ids:
                             stream_tool_call_ids[id_key] = _process_tool_call_id(
-                                tool_parser, call_item, history_tool_calls_cnt
+                                tool_parser, call_item, count_history_tool_calls
                             )
                         tool_call_id = stream_tool_call_ids[id_key]
                         function_name = call_item.name
