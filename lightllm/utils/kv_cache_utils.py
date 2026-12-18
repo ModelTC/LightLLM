@@ -25,31 +25,22 @@ logger = init_logger(__name__)
 
 def compute_token_list_hash(tokens: np.ndarray, cpu_cache_token_page_size: int) -> List[int]:
     assert isinstance(tokens, np.ndarray) and tokens.dtype == np.int64 and tokens.ndim == 1
-    if len(tokens) == 0:
-        return []
 
-    # 计算每个分块的哈希值, 但是输入token需要少一个，因为
-    # 如果计算所有的token，会导致输入input_len 命中全长的
-    # cpu cache, 导致prefill 过程无法有输入来导出下一个输出。
+    # 预留最后 1 个 token，避免全长命中 CPU cache 导致 prefill 无输入来生成下一个 token
     calcu_num = (len(tokens) - 1) // cpu_cache_token_page_size
     if calcu_num <= 0:
         return []
 
-    chunks_hash_value = []
-    hsum = xxhash.xxh3_128()
     usable_len = calcu_num * cpu_cache_token_page_size
+    usable_tokens = tokens[:usable_len] if tokens.flags.c_contiguous else np.ascontiguousarray(tokens[:usable_len])
+    tokens_bytes = memoryview(usable_tokens).cast("B")
+    page_bytes = cpu_cache_token_page_size * tokens.itemsize
 
-    if tokens.flags.c_contiguous:
-        tokens_u64 = tokens[:usable_len].view(np.uint64)
-    else:
-        tokens_u64 = np.ascontiguousarray(tokens[:usable_len], dtype=np.uint64)
-
-    mv = memoryview(tokens_u64).cast("B")
-    stride_bytes = cpu_cache_token_page_size * 8
-    for offset in range(0, usable_len * 8, stride_bytes):
-        hsum.update(mv[offset : offset + stride_bytes])
+    hsum = xxhash.xxh3_128()
+    chunks_hash_value = []
+    for offset in range(0, len(tokens_bytes), page_bytes):
+        hsum.update(tokens_bytes[offset : offset + page_bytes])
         chunks_hash_value.append(hsum.intdigest())
-
     return chunks_hash_value
 
 
