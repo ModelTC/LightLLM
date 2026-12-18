@@ -127,6 +127,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         self.pd_mode: NodeRole = NodeRole(self.args.run_mode)
         assert self.pd_mode in [NodeRole.NORMAL, NodeRole.P, NodeRole.D]
+        if self.pd_mode.is_P():
+            self.pd_text_tokenizer_signature = getattr(self.tokenizer, "pd_text_tokenizer_signature", None)
         self.id_gen = ReqIDGenerator()
         self.first_time_costs = MovingAverage()
         self.per_token_costs = MovingAverage()
@@ -641,6 +643,15 @@ class HttpServerManager(HttpRlManagerHelper, object):
         )
         return
 
+    @staticmethod
+    def validate_prompt_char_limit(prompt: str, max_req_total_len: int) -> None:
+        max_prompt_chars = max_req_total_len * 8
+        if len(prompt) > max_prompt_chars:
+            raise InvalidRequestError(
+                f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
+                "the request is rejected before tokenization."
+            )
+
     async def _encode(
         self,
         prompt: Union[str, Sequence[int], np.ndarray],
@@ -648,15 +659,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
         sampling_params: SamplingParams,
     ):
         if isinstance(prompt, str):
-            # pre-verify prompt length
-            # The average character length per token is always less than 8
-            # TODO: automatically calculate the average character length per token
-            max_prompt_chars = self.max_req_total_len * 8
-            if len(prompt) > max_prompt_chars:
-                raise InvalidRequestError(
-                    f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
-                    f"the request is rejected before tokenization."
-                )
+            HttpServerManager.validate_prompt_char_limit(prompt, self.max_req_total_len)
 
             if self.enable_multimodal:
                 multimodal_params.verify_resource_limits()

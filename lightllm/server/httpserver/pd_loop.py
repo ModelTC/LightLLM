@@ -97,11 +97,12 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
         generation_tasks: Dict[int, asyncio.Task] = {}
         try:
             uri = f"ws://{pd_master_obj.host_ip_port}/pd_register"
+            max_message_size = get_lightllm_websocket_max_message_size()
             async with websockets.connect(
                 uri,
                 # Compression runs on the event loop and stalls heartbeats for large prompts.
                 compression=None,
-                max_size=get_lightllm_websocket_max_message_size(),
+                max_size=max_message_size,
                 write_limit=PD_WEBSOCKET_WRITE_LIMIT,
                 max_queue=(2048 * 1024, 2048 * 1023),  # 关键修改
                 # 下方应用层心跳已负责存活检测，禁用协议层 keepalive，避免繁忙连接被误断。
@@ -113,6 +114,12 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
 
                 args_dict = vars(manager.args).copy()
                 args_dict["host"] = manager.host_ip
+                tokenizer_signature = getattr(manager, "pd_text_tokenizer_signature", None)
+                if tokenizer_signature is not None:
+                    args_dict["pd_text_prompt"] = {
+                        "tokenizer_signature": tokenizer_signature,
+                        "max_message_size": max_message_size,
+                    }
                 # 发送注册信息
                 regist_json = {
                     "node_id": manager.args.pd_node_id,

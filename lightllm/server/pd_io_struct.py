@@ -93,6 +93,21 @@ class _PD_Client_RunStatus:
     total_token_usage_rate: float = 0.0  # pd 节点上的 token 使用率
 
 
+@dataclass(frozen=True)
+class PDPrefillTextCapability:
+    tokenizer_signature: str
+    max_message_size: int
+
+    @classmethod
+    def from_registration(cls, value: object) -> Optional["PDPrefillTextCapability"]:
+        if isinstance(value, dict):
+            signature = value.get("tokenizer_signature")
+            limit = value.get("max_message_size")
+            if isinstance(signature, str) and signature and type(limit) is int and limit > 0:
+                return cls(signature, limit)
+        return None
+
+
 @dataclass
 class PD_Client_Obj:
     node_id: int
@@ -108,6 +123,7 @@ class PD_Client_Obj:
     dp_index: Optional[int] = None
     # connection_id -> 该 httpserver worker 到本 Master 的存活 websocket。断开后从这里 pop 掉。
     sub_connections: Dict[Optional[str], object] = field(default_factory=dict)
+    text_prompt_capabilities: Dict[Optional[str], PDPrefillTextCapability] = field(default_factory=dict)
 
     @staticmethod
     def make_connection_key(client_ip_port: str, dp_index: Optional[int]) -> str:
@@ -132,6 +148,12 @@ class PD_Client_Obj:
         if not self.sub_connections:
             return None
         return random.choice(list(self.sub_connections.values()))
+
+    def get_text_prompt_capability(self, websocket) -> Optional[PDPrefillTextCapability]:
+        for connection_id, connection in self.sub_connections.items():
+            if connection is websocket:
+                return self.text_prompt_capabilities.get(connection_id)
+        return None
 
 
 @dataclass
