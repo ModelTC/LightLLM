@@ -18,7 +18,7 @@
    所有分段编码阶段统一使用 ``add_special_tokens=False``，最后在整串首尾一次性补回探针确认
    的固定 BOS/EOS 前后缀；若存在复杂上下文相关模板则自动回退原生 ``tokenizer.encode``。
 
-整体类层次按“核心编排器 -> 各职责组件 -> 底层工具”自顶向下组织：
+整体类层次按“核心编排器 -> 各职责组件”自顶向下组织：
 - ``FastTokenizerAccelerator``：总编排器与实例复用入口（``get_or_create``），串联切段、缓存、批量编码与前后缀拼接；
 - ``AddedTokenSegmenter``：严格等价的安全 added-token 扫描与切段器；
 - ``_SegmentLRUCache``：按字节总量与条数双重淘汰的线程安全分段 LRU 缓存；
@@ -92,7 +92,7 @@ class FastTokenizerAccelerator:
         """
         if _DISABLE_ACCEL:
             return None
-        if not _is_plain_fast_tokenizer(tokenizer=tokenizer) or getattr(tokenizer, "split_special_tokens", False):
+        if not cls._is_plain_fast_tokenizer(tokenizer=tokenizer) or getattr(tokenizer, "split_special_tokens", False):
             return None
 
         with cls._instances_lock:
@@ -139,12 +139,15 @@ class FastTokenizerAccelerator:
             )
 
         parts: List[np.ndarray] = []
-        if add_special_tokens and len(self._post_spec.prefix_ids):
+        if add_special_tokens and self._post_spec.prefix_ids.size > 0:
             parts.append(self._post_spec.prefix_ids)
-        parts.extend(arr for arr in cached_arrays if arr is not None and len(arr))
-        if add_special_tokens and len(self._post_spec.suffix_ids):
+        for arr in cached_arrays:
+            assert arr is not None
+            if arr.size > 0:
+                parts.append(arr)
+        if add_special_tokens and self._post_spec.suffix_ids.size > 0:
             parts.append(self._post_spec.suffix_ids)
-        return _concat_int64_parts(parts=parts)
+        return self._concat_int64_parts(parts=parts)
 
     def _can_accelerate(self, add_special_tokens: bool) -> bool:
         """检查当前编码选项是否满足与原生 ``encode`` 严格等价的前置条件。"""
@@ -181,6 +184,41 @@ class FastTokenizerAccelerator:
             if len(seg_text) >= _MIN_SEGMENT_CHARS:
                 to_cache.append((seg_text, seg_arr))
         self.cache.put_many(items=to_cache)
+
+    @staticmethod
+    def _is_plain_fast_tokenizer(tokenizer: Any) -> bool:
+        """判断是否为未覆写 ``encode`` / ``_encode_plus`` 的原生 HuggingFace 快速分词器。
+
+        除 ``PreTrainedTokenizerFast`` 外，还兼容 ``Qwen2TokenizerFast`` 等基于
+        ``TokenizersBackend`` 的模型快速分词器子类；若子类或实例自定义覆写了编码方法，
+        则返回 ``False`` 安全回退原生路径。
+        """
+        tok_cls = type(tokenizer)
+        tok_dict = getattr(tokenizer, "__dict__", {})
+        return (
+            isinstance(tokenizer, _FastTokenizerBase)
+            and "encode" not in tok_dict
+            and "_encode_plus" not in tok_dict
+            and tok_cls.encode is PreTrainedTokenizerBase.encode
+            and tok_cls._encode_plus is _FastTokenizerBase._encode_plus
+            and isinstance(getattr(tokenizer, "_tokenizer", None), RustTokenizer)
+        )
+
+    @staticmethod
+    def _concat_int64_parts(parts: List[np.ndarray]) -> np.ndarray:
+        """将多个一维 ``np.int64`` 分段数组拼接为独立的连续 ``np.int64`` 数组。"""
+        if not parts:
+            return np.empty(0, dtype=np.int64)
+        if len(parts) == 1:
+            # 复制一份返回，避免调用方持有或原地修改缓存中保存的同一数组引用
+            return parts[0].copy()
+        out = np.empty(sum(len(part) for part in parts), dtype=np.int64)
+        pos = 0
+        for part in parts:
+            plen = len(part)
+            np.copyto(out[pos : pos + plen], part)
+            pos += plen
+        return out
 
 
 class AddedTokenSegmenter:
@@ -479,38 +517,3 @@ class _PostProcessorSpec:
             suffix_ids=np.asarray(ref_suffix or [], dtype=np.int64),
             supported=True,
         )
-
-
-def _is_plain_fast_tokenizer(tokenizer: Any) -> bool:
-    """判断是否为未覆写 ``encode`` / ``_encode_plus`` 的原生 HuggingFace 快速分词器。
-
-    除 ``PreTrainedTokenizerFast`` 外，还兼容 ``Qwen2TokenizerFast`` 等基于
-    ``TokenizersBackend`` 的模型快速分词器子类；若子类或实例自定义覆写了编码方法，
-    则返回 ``False`` 安全回退原生路径。
-    """
-    tok_cls = type(tokenizer)
-    tok_dict = getattr(tokenizer, "__dict__", {})
-    return (
-        isinstance(tokenizer, _FastTokenizerBase)
-        and "encode" not in tok_dict
-        and "_encode_plus" not in tok_dict
-        and tok_cls.encode is PreTrainedTokenizerBase.encode
-        and tok_cls._encode_plus is _FastTokenizerBase._encode_plus
-        and isinstance(getattr(tokenizer, "_tokenizer", None), RustTokenizer)
-    )
-
-
-def _concat_int64_parts(parts: List[np.ndarray]) -> np.ndarray:
-    """将多个一维 ``np.int64`` 分段数组拼接为独立的连续 ``np.int64`` 数组。"""
-    if not parts:
-        return np.empty(0, dtype=np.int64)
-    if len(parts) == 1:
-        # 复制一份返回，避免调用方持有或原地修改缓存中保存的同一数组引用
-        return parts[0].copy()
-    out = np.empty(sum(len(part) for part in parts), dtype=np.int64)
-    pos = 0
-    for part in parts:
-        plen = len(part)
-        np.copyto(out[pos : pos + plen], part)
-        pos += plen
-    return out
