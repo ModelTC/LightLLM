@@ -664,7 +664,11 @@ class HttpServerManager(HttpRlManagerHelper, object):
         if isinstance(prompt, np.ndarray) and (prompt.ndim != 1 or prompt.dtype != np.int64):
             raise InvalidRequestError("The input prompt must be a string or a one-dimensional int64 array.")
 
-        # 场景 1：文本 str 输入，校验长度后按单/多模态执行分词编码
+        # PD Decode 节点直接透传上游已展开的预分词数组（可能含虚拟多模态 token ID）
+        if self.pd_mode.is_D() and isinstance(prompt, np.ndarray):
+            return prompt
+
+        # 阶段 1：统一获取一维 int64 文本 token 数组
         if isinstance(prompt, str):
             # 预先校验字符长度，单 token 平均字符数通常小于 8
             # TODO: 根据词表自动估算平均每 token 字符数
@@ -674,55 +678,35 @@ class HttpServerManager(HttpRlManagerHelper, object):
                     f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
                     f"the request is rejected before tokenization."
                 )
+            prompt_ids = await asyncio.to_thread(
+                encode_to_numpy,
+                tokenizer=self.tokenizer,
+                prompt=prompt,
+                add_special_tokens=sampling_params.add_special_tokens,
+            )
+        else:
+            prompt_ids = prompt
+            # TODO: 多模态预分词路径后续也应校验基础词表范围
+            if not self.enable_multimodal and prompt_ids.size > 0:
+                if int(prompt_ids.min()) < 0 or int(prompt_ids.max()) >= self.vocab_size:
+                    raise InvalidRequestError("The input contains token IDs outside the model vocabulary.")
 
-            if self.enable_multimodal:
-                multimodal_params.verify_resource_limits()
-                await self._alloc_multimodal_resources(multimodal_params, sampling_params)
-                prompt_ids = await asyncio.to_thread(
-                    encode_to_numpy,
-                    tokenizer=self.tokenizer,
-                    prompt=prompt,
-                    multimodal_params=multimodal_params,
-                    add_special_tokens=sampling_params.add_special_tokens,
-                )
-            else:
-                prompt_ids = await asyncio.to_thread(
-                    encode_to_numpy,
-                    tokenizer=self.tokenizer,
-                    prompt=prompt,
-                    add_special_tokens=sampling_params.add_special_tokens,
-                )
-
-            if self.args.detail_log:
-                logger.debug(
-                    f"req_id: {sampling_params.group_request_id} prompt: {prompt}\n"
-                    f"samplingparmas: {sampling_params.to_dict()}\n"
-                    f"token_ids: {prompt_ids}"
-                )
-            return prompt_ids
-
-        # 场景 2：PD Decode 节点接收上游传入的预分词一维 int64 数组，直接透传
-        if self.pd_mode.is_D():
-            return prompt
-
-        # 场景 3：非多模态 P / NORMAL 节点接收预分词数组，校验词表边界后直接返回
-        if not self.enable_multimodal and self.pd_mode.is_P_or_NORMAL():
-            if prompt.size > 0 and (int(prompt.min()) < 0 or int(prompt.max()) >= self.vocab_size):
-                raise InvalidRequestError("The input contains token IDs outside the model vocabulary.")
-            return prompt
-
-        # 场景 4：多模态 P / NORMAL 节点接收预分词数组，分配多模态资源并插入多媒体占位 token
-        # 这里的校验对多模态不是很充分, to do
+        # 阶段 2：多模态模式下分配资源并扩展虚拟 token ID（唯一扩展入口）
         if self.enable_multimodal and self.pd_mode.is_P_or_NORMAL():
             multimodal_params.verify_resource_limits()
             await self._alloc_multimodal_resources(multimodal_params, sampling_params)
-            return self.tokenizer.expand_multimodal_token_ids(
-                prompt_ids=prompt,
+            prompt_ids = self.tokenizer.expand_multimodal_token_ids(
+                prompt_ids=prompt_ids,
                 multimodal_params=multimodal_params,
             )
 
-        # 其余模式兜底：直接返回已校验的预分词数组
-        return prompt
+        if isinstance(prompt, str) and self.args.detail_log:
+            logger.debug(
+                f"req_id: {sampling_params.group_request_id} prompt: {prompt}\n"
+                f"samplingparmas: {sampling_params.to_dict()}\n"
+                f"token_ids: {prompt_ids}"
+            )
+        return prompt_ids
 
     def get_real_supported_max_req_total_len(self):
         # 得到系统真正能支持的最大长度，同时收到启动参数中模型支持长度的限制，也收到token容量的限制。

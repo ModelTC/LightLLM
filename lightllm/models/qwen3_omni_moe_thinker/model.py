@@ -83,9 +83,10 @@ class QWen3OmniTokenizer(QWen3VLTokenizer):
         output_lengths = ((feat_lengths - 1) // 2 + 1 - 1) // 2 + 1 + (_mel_len // 100) * 13
         return output_lengths
 
-    def encode(self, prompt, multimodal_params: MultimodalParams = None, **kwargs):
-        origin_ids = np.asarray(self._encode_prompt_text(prompt), dtype=np.int64)
-        return self.expand_multimodal_token_ids(prompt_ids=origin_ids, multimodal_params=multimodal_params).tolist()
+    def encode(self, prompt: str, **kwargs) -> np.ndarray:
+        if not isinstance(prompt, str):
+            raise ValueError(f"Unsupported prompt type: {type(prompt)}")
+        return np.ascontiguousarray(self._encode_prompt_text(prompt), dtype=np.int64)
 
     def expand_multimodal_token_ids(
         self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
@@ -103,8 +104,10 @@ class QWen3OmniTokenizer(QWen3VLTokenizer):
           回填 ``audio.start_idx = 2``、``image.start_idx = 7``。
         """
         assert isinstance(prompt_ids, np.ndarray)
-        audios = () if multimodal_params is None else getattr(multimodal_params, "audios", ())
-        images = () if multimodal_params is None else getattr(multimodal_params, "images", ())
+        if multimodal_params is None:
+            return prompt_ids
+        audios = getattr(multimodal_params, "audios", ())
+        images = getattr(multimodal_params, "images", ())
 
         # 阶段 1：分别扫描音频与图像标签区间，并在修改任何 start_idx 之前校验数量一致
         audio_spans = self._find_tagged_spans(

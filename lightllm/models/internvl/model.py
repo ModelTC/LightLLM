@@ -1,9 +1,12 @@
 import os
 import json
+import numpy as np
 from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer
 from lightllm.common.build_utils import repair_config
 from lightllm.server.core.objs import SamplingParams
 from lightllm.server.multimodal_params import AudioItem, MultimodalParams, ImageItem
+from lightllm.server.tokenizer import encode_to_numpy
+from lightllm.utils.error_utils import InvalidRequestError
 from lightllm.models.internlm2.model import Internlm2TpPartModel
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.phi3.model import Phi3TpPartModel
@@ -127,79 +130,108 @@ class InternvlTokenizer(BaseMultiModalTokenizer):
         return audio_token_num
 
     # only change the impl of the encode func:
-    def encode(self, prompt, multimodal_params: MultimodalParams = None, **kwargs):
+    def encode(self, prompt: str, **kwargs) -> np.ndarray:
         # TEXT<image>TEXT<image>TEXT --> TEXT<img></img>TEXT<img></img>TEXT
-        image_tokens = IMG_START_TOKEN + IMG_END_TOKEN
+        if not isinstance(prompt, str):
+            raise ValueError(f"Unsupported prompt type: {type(prompt)}")
+        add_special_tokens = kwargs.get("add_special_tokens", True)
+        prompt = prompt.replace(IMG_TOKEN, IMG_START_TOKEN + IMG_END_TOKEN)
+        return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, add_special_tokens=add_special_tokens)
+
+    def expand_multimodal_token_ids(
+        self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
+    ) -> np.ndarray:
+        """校验并在已编码文本的相邻 ``<img></img>`` 与 ``<audio></audio>`` 标签对之间插入虚拟 token ID。
+
+        多模态 token 格式：
+        - 图像占位对为紧邻的 ``[image_start_id, image_end_id]``；
+        - 音频占位对为紧邻的 ``[audio_start_id, audio_end_id]``；
+        - 展开时保留左右起止标签，在单次扫描中按出现顺序同步插入两类虚拟 ID 并直接回填最终 ``start_idx``。
+        """
+        assert isinstance(prompt_ids, np.ndarray)
         if multimodal_params is None:
-            add_special_tokens = kwargs.get("add_special_tokens", True)
-            return self.tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
-        image_count = len(multimodal_params.images)
-        prompt = prompt.replace(IMG_TOKEN, image_tokens, image_count)
+            return prompt_ids
+        images = getattr(multimodal_params, "images", ())
+        audios = getattr(multimodal_params, "audios", ())
 
-        origin_ids = self.tokenizer.encode(prompt, add_special_tokens=kwargs["add_special_tokens"])
-        # <img></img> --> <img>id,id+1...id+num</img>
-        input_ids = []
-        image_id = 0
-        start_idx = 0
-        while True:
-            try:
-                start_idx = origin_ids.index(self.image_start_id, start_idx)
-                if start_idx + 1 >= len(origin_ids):
-                    break
-                if origin_ids[start_idx + 1] == self.image_end_id:
-                    input_ids.extend(origin_ids[: start_idx + 1])
-                    token_id = multimodal_params.images[image_id].token_id
-                    token_num = multimodal_params.images[image_id].token_num
-                    multimodal_params.images[image_id].start_idx = len(input_ids)
-                    input_ids.extend(range(token_id, token_id + token_num))
-                    input_ids.append(self.image_end_id)
-                    origin_ids = origin_ids[start_idx + 2 :]
-                    start_idx = 0
-                    image_id += 1
-                else:
-                    raise ValueError("image token error")
-            except ValueError:
-                break
-        if multimodal_params:
-            image_cnt = len(multimodal_params.images)
-            if image_cnt != image_id:
-                raise ValueError(image_cnt == image_id, f"invalid image tag num: {image_cnt} vs {image_id}!")
-        input_ids.extend(origin_ids[start_idx:])
+        # 阶段 1：分别扫描图像与音频占位对，在修改任何 start_idx 之前校验数量一致
+        image_insert_positions = self._find_adjacent_tag_insert_positions(
+            token_ids=prompt_ids,
+            start_id=self.image_start_id,
+            end_id=self.image_end_id,
+            modality="image",
+        )
+        if len(images) != len(image_insert_positions):
+            raise InvalidRequestError(
+                f"invalid image tag num: {len(images)} images vs {len(image_insert_positions)} tags"
+            )
 
-        # audio
-        origin_ids = input_ids
-        input_ids = []
-        audio_id = 0
-        start_idx = 0
-        while True:
-            try:
-                start_idx = origin_ids.index(self.audio_start_id, start_idx)
-                if start_idx + 1 >= len(origin_ids):
-                    break
-                if origin_ids[start_idx + 1] == self.audio_end_id:
-                    input_ids.extend(origin_ids[: start_idx + 1])
-                    token_id = multimodal_params.audios[audio_id].token_id
-                    token_num = multimodal_params.audios[audio_id].token_num
-                    multimodal_params.audios[audio_id].start_idx = len(input_ids)
-                    # Audio expansion shifts the image positions recorded in the first pass.
-                    for image in multimodal_params.images:
-                        if image.start_idx >= len(input_ids):
-                            image.start_idx += token_num
-                    input_ids.extend(range(token_id, token_id + token_num))
-                    input_ids.append(self.audio_end_id)
-                    origin_ids = origin_ids[start_idx + 2 :]
-                    start_idx = 0
-                    audio_id += 1
-                else:
-                    raise ValueError("audio token error")
-            except ValueError:
-                break
-        if multimodal_params:
-            audio_cnt = len(multimodal_params.audios)
-            if audio_cnt != audio_id:
-                raise ValueError(audio_cnt == audio_id, f"invalid audio tag num: {audio_cnt} vs {audio_id}!")
-        input_ids.extend(origin_ids[start_idx:])
-        return input_ids
+        audio_insert_positions = self._find_adjacent_tag_insert_positions(
+            token_ids=prompt_ids,
+            start_id=self.audio_start_id,
+            end_id=self.audio_end_id,
+            modality="audio",
+        )
+        if len(audios) != len(audio_insert_positions):
+            raise InvalidRequestError(
+                f"invalid audio tag num: {len(audios)} audios vs {len(audio_insert_positions)} tags"
+            )
+
+        if not image_insert_positions and not audio_insert_positions:
+            return prompt_ids
+
+        # 阶段 2：将两类插入点按位置排序，单遍规划替换并直接计算最终 start_idx
+        media_inserts = [(pos, img) for pos, img in zip(image_insert_positions, images)] + [
+            (pos, audio) for pos, audio in zip(audio_insert_positions, audios)
+        ]
+        media_inserts.sort(key=lambda item: item[0])
+
+        insert_plans = []
+        read_pos = 0
+        write_pos = 0
+        for insert_pos, media_item in media_inserts:
+            write_pos += insert_pos - read_pos
+            media_item.start_idx = write_pos
+            insert_plans.append((insert_pos, media_item.token_id, media_item.token_num))
+            write_pos += media_item.token_num
+            read_pos = insert_pos
+
+        # 阶段 3：一次性预分配目标数组，依次拷贝文本（含起止标签）、插入虚拟 ID、拷贝末尾文本
+        total_len = write_pos + (prompt_ids.size - read_pos)
+        expanded_ids = np.empty(total_len, dtype=np.int64)
+        read_pos = 0
+        write_pos = 0
+        for insert_pos, virtual_start_id, virtual_len in insert_plans:
+            text_len = insert_pos - read_pos
+            if text_len > 0:
+                expanded_ids[write_pos : write_pos + text_len] = prompt_ids[read_pos:insert_pos]
+                write_pos += text_len
+            if virtual_len > 0:
+                expanded_ids[write_pos : write_pos + virtual_len] = np.arange(
+                    virtual_start_id, virtual_start_id + virtual_len, dtype=np.int64
+                )
+                write_pos += virtual_len
+            read_pos = insert_pos
+
+        tail_len = prompt_ids.size - read_pos
+        if tail_len > 0:
+            expanded_ids[write_pos : write_pos + tail_len] = prompt_ids[read_pos:]
+        return expanded_ids
+
+    @staticmethod
+    def _find_adjacent_tag_insert_positions(token_ids: np.ndarray, start_id: int, end_id: int, modality: str):
+        """扫描所有紧邻的 ``[start_id, end_id]``，返回每个 ``end_id`` 的下标作为插入点。"""
+        start_positions = np.flatnonzero(token_ids == start_id)
+        insert_positions = []
+        scan_pos = 0
+        for start_pos in start_positions.tolist():
+            if start_pos < scan_pos:
+                continue
+            if start_pos + 1 >= token_ids.size or token_ids[start_pos + 1] != end_id:
+                raise InvalidRequestError(f"invalid {modality} token sequence")
+            insert_positions.append(start_pos + 1)
+            scan_pos = start_pos + 2
+        return insert_positions
 
 
 class InternVLPhi3TpPartModel(Phi3TpPartModel):

@@ -40,9 +40,8 @@ def test_image_expansion(tokenizer):
     ]
     assert [image.start_idx for image in images] == [2, 7]
     assert prompt.tolist() == [1, 10, 12, 11, 2, 10, 11, 3]
-    stripped = tokenizer.expand_multimodal_token_ids(prompt, None)
-    assert isinstance(stripped, np.ndarray) and stripped.dtype == np.int64
-    assert stripped.tolist() == [1, 10, 11, 2, 10, 11, 3]
+    passthrough = tokenizer.expand_multimodal_token_ids(prompt, None)
+    assert passthrough is prompt
 
 
 @pytest.mark.parametrize("prompt,image_count", [([10, 12, 11], 0), ([10, 11, 10, 11], 1), ([1], 1)])
@@ -54,27 +53,36 @@ def test_image_count_mismatch(tokenizer, prompt, image_count):
 
 
 @pytest.mark.parametrize("prompt", [[10], [10, 12], [10, 1, 11], [10, 10, 11]])
-@pytest.mark.parametrize("params", [None, SimpleNamespace(images=[])])
-def test_invalid_image_sequence(tokenizer, prompt, params):
+def test_invalid_image_sequence(tokenizer, prompt):
     with pytest.raises(InvalidRequestError, match="image"):
-        tokenizer.expand_multimodal_token_ids(np.array(prompt, dtype=np.int64), params)
+        tokenizer.expand_multimodal_token_ids(np.array(prompt, dtype=np.int64), SimpleNamespace(images=[]))
 
 
 def test_non_str_encode_and_non_array_expand_rejected(tokenizer):
     with pytest.raises(ValueError, match="Unsupported prompt type"):
-        tokenizer.encode([1, 10, 12, 11], None)
+        tokenizer.encode([1, 10, 12, 11])
     with pytest.raises(ValueError, match="Unsupported prompt type"):
-        tokenizer.encode(np.array([1, 10, 12, 11], dtype=np.int64), None)
+        tokenizer.encode(np.array([1, 10, 12, 11], dtype=np.int64))
     with pytest.raises(AssertionError):
         tokenizer.expand_multimodal_token_ids([1, 10, 12, 11], None)
 
 
 def test_text_and_encode_options(tokenizer):
     tokenizer.tokenizer.encode.return_value = [1, 12, 2]
-    encoded = tokenizer.encode("text", SimpleNamespace(images=[]), add_special_tokens=False)
+    encoded = tokenizer.encode("text", add_special_tokens=False)
     assert isinstance(encoded, np.ndarray) and encoded.dtype == np.int64
     assert encoded.tolist() == [1, 12, 2]
     tokenizer.tokenizer.encode.assert_called_once_with("text", add_special_tokens=False)
+    expanded = tokenizer.expand_multimodal_token_ids(prompt_ids=encoded, multimodal_params=SimpleNamespace(images=[]))
+    assert expanded.tolist() == [1, 12, 2]
+
+
+def test_encode_without_multimodal_params_skips_multimodal_checks(tokenizer):
+    # 例如 stop_seq_match 截断 prompt 尾部或 /tokens 计长度时，不传 multimodal_params 不应触发多模态标签校验
+    tokenizer.tokenizer.encode.return_value = [1, 10, 12]
+    encoded = tokenizer.encode("truncated_tail", add_special_tokens=False)
+    assert isinstance(encoded, np.ndarray) and encoded.dtype == np.int64
+    assert encoded.tolist() == [1, 10, 12]
 
 
 def test_unpaired_image_end_tokens(tokenizer):
@@ -97,4 +105,4 @@ def test_unpaired_image_end_tokens(tokenizer):
         11,
         11,
     ]
-    assert tokenizer.expand_multimodal_token_ids(prompt, None).tolist() == [11, 1, 10, 11, 11, 2, 10, 11, 11]
+    assert tokenizer.expand_multimodal_token_ids(prompt, None) is prompt

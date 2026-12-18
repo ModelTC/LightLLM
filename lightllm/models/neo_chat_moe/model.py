@@ -92,18 +92,13 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
         return token_num
 
     # only change the impl of the encode func:
-    def encode(self, prompt: str, multimodal_params: MultimodalParams = None, **kwargs) -> np.ndarray:
+    def encode(self, prompt: str, **kwargs) -> np.ndarray:
         # TEXT<image>TEXT<image>TEXT --> TEXT<img></img>TEXT<img></img>TEXT
-        image_tokens = IMG_START_TOKEN + IMG_END_TOKEN
-        add_special_tokens = kwargs.get("add_special_tokens", True)
-        if multimodal_params is None:
-            return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, add_special_tokens=add_special_tokens)
         if not isinstance(prompt, str):
             raise ValueError(f"Unsupported prompt type: {type(prompt)}")
-        image_count = len(multimodal_params.images)
-        prompt = prompt.replace(IMG_TOKEN, image_tokens, image_count)
-        origin_ids = encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, add_special_tokens=add_special_tokens)
-        return self.expand_multimodal_token_ids(prompt_ids=origin_ids, multimodal_params=multimodal_params)
+        add_special_tokens = kwargs.get("add_special_tokens", True)
+        prompt = prompt.replace(IMG_TOKEN, IMG_START_TOKEN + IMG_END_TOKEN)
+        return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, add_special_tokens=add_special_tokens)
 
     def expand_multimodal_token_ids(
         self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
@@ -122,7 +117,9 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
         - 输出 ``expanded_ids``：``[1, 10, 1000, 1001, 1002, 11, 2]``
         """
         assert isinstance(prompt_ids, np.ndarray)
-        images = () if multimodal_params is None else getattr(multimodal_params, "images", ())
+        if multimodal_params is None:
+            return prompt_ids
+        images = getattr(multimodal_params, "images", ())
 
         # 阶段 1：扫描并校验全部成对的 <img></img>，在修改任何 start_idx 之前核对数量一致
         insert_positions = self._find_image_insert_positions(token_ids=prompt_ids)

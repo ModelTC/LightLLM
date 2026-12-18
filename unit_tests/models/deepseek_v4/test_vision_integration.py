@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -32,15 +33,15 @@ def test_tokenizer_uses_position_dependent_canonical_suffix(prefix_len):
     params = MultimodalParams(images=[{"type": "url", "data": "unused"}])
     image = params.images[0]
     image.token_id, image.token_num = 100_000, 13
-    prompt = [7] * prefix_len + [99, 8]
+    prompt = np.asarray([7] * prefix_len + [99, 8], dtype=np.int64)
 
-    result = tokenizer.encode(prompt, params)
+    result = tokenizer.expand_multimodal_token_ids(prompt_ids=prompt, multimodal_params=params)
 
     cache_skip = prefix_len % 4
-    assert result == [7] * prefix_len + list(range(image.token_id + cache_skip, image.token_id + 13)) + [8]
+    assert result.tolist() == [7] * prefix_len + list(range(image.token_id + cache_skip, image.token_id + 13)) + [8]
     assert image.start_idx == prefix_len
     image_end = prefix_len + image.token_num - cache_skip
-    assert result[image.start_idx : image_end] == list(
+    assert result[image.start_idx : image_end].tolist() == list(
         range(image.token_id + cache_skip, image.token_id + image.token_num)
     )
 

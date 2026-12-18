@@ -53,9 +53,8 @@ class DeepSeekV4Tokenizer:
         )
         return token_num
 
-    def encode(self, prompt: str, multimodal_params=None, **kwargs) -> np.ndarray:
-        origin_ids = encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs)
-        return self.expand_multimodal_token_ids(prompt_ids=origin_ids, multimodal_params=multimodal_params)
+    def encode(self, prompt: str, **kwargs) -> np.ndarray:
+        return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs)
 
     def expand_multimodal_token_ids(self, prompt_ids: np.ndarray, multimodal_params=None) -> np.ndarray:
         """将已编码文本中的图像占位 token 展开为连续的虚拟图像 token ID。
@@ -82,7 +81,9 @@ class DeepSeekV4Tokenizer:
           ``ID:  [7, 7, 1002(PAD), 1003(START), 1004(图), 1005(END), 8]``（图像主体 1004 恰好对齐到下标 4）
         """
         assert isinstance(prompt_ids, np.ndarray)
-        images = () if multimodal_params is None else getattr(multimodal_params, "images", ())
+        if multimodal_params is None:
+            return prompt_ids
+        images = getattr(multimodal_params, "images", ())
         if images and not self.has_vision:
             raise InvalidRequestError("image input is not supported when vision is disabled")
         if not self.has_vision:

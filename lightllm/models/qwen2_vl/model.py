@@ -56,9 +56,8 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
     def get_audio_token_length(self, audio: AudioItem):
         raise NotImplementedError
 
-    def encode(self, prompt: str, multimodal_params: MultimodalParams = None, **kwargs) -> np.ndarray:
-        origin_ids = encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs)
-        return self.expand_multimodal_token_ids(prompt_ids=origin_ids, multimodal_params=multimodal_params)
+    def encode(self, prompt: str, **kwargs) -> np.ndarray:
+        return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs)
 
     def expand_multimodal_token_ids(
         self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
@@ -69,15 +68,18 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
         - 文本中每张图像由成对起止标签包裹 0 个或多个占位符组成：
           ``[image_start_id, image_token_id..., image_end_id]``
           （对应 ``<|vision_start|><|image_pad|>...<|vision_end|>``）。
-        - 展开时保留左右边界标签 ``image_start_id`` 与 ``image_end_id``，仅替换二者之间的内容：
-          - 有 ``multimodal_params``：替换为 ``[image.token_id, image.token_id + image.token_num)``；
-          - 无 ``multimodal_params``：剥除中间占位符（保留空标签对 ``[image_start_id, image_end_id]``）。
+        - 当 ``multimodal_params is None`` 时直接原样返回 ``prompt_ids``；
+          否则保留左右边界标签 ``image_start_id`` 与 ``image_end_id``，将中间内容替换为
+          ``[image.token_id, image.token_id + image.token_num)``。
 
         样例（假设 ``image_start_id=10, image_token_id=12, image_end_id=11``，图片 ``token_id=100, token_num=3``）：
-        - 有图像输入 ``[1, 10, 12, 12, 11, 2]`` → ``image.start_idx = 2``，输出 ``[1, 10, 100, 101, 102, 11, 2]``；
-        - 无图像输入 ``[1, 10, 12, 11, 2]`` → 剥除中间占位，输出 ``[1, 10, 11, 2]``。
+        - 输入 ``[1, 10, 12, 12, 11, 2]`` → ``image.start_idx = 2``，输出 ``[1, 10, 100, 101, 102, 11, 2]``。
         """
         assert isinstance(prompt_ids, np.ndarray)
+        if multimodal_params is None:
+            return prompt_ids
+
+        images = getattr(multimodal_params, "images", ())
 
         # 阶段 1：扫描并校验所有成对的 [image_start_id, ..., image_end_id] 区间，核对图像数量
         image_spans = self._find_tagged_spans(
@@ -87,28 +89,22 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
             pad_id=self.image_token_id,
             modality="image",
         )
-        if multimodal_params is not None and len(multimodal_params.images) != len(image_spans):
-            raise InvalidRequestError(
-                f"invalid image tag num: {len(multimodal_params.images)} images vs {len(image_spans)} tags"
-            )
+        if len(images) != len(image_spans):
+            raise InvalidRequestError(f"invalid image tag num: {len(images)} images vs {len(image_spans)} tags")
         if not image_spans:
             return prompt_ids
 
-        # 阶段 2：规划每个标签内部区间 [replace_start, replace_end) 的虚拟 ID 替换，回填 image.start_idx
+        # 阶段 2：规划每个标签内部区间 [replace_start, end_tag_pos) 的虚拟 ID 替换，回填 image.start_idx
         expand_plans = []
         read_pos = 0
         write_pos = 0
-        for image_idx, (start_tag_pos, end_tag_pos) in enumerate(image_spans):
+        for image, (start_tag_pos, end_tag_pos) in zip(images, image_spans):
             replace_start = start_tag_pos + 1
             # 保留 prompt_ids[read_pos : replace_start]（含左侧 image_start_id 标签）
             write_pos += replace_start - read_pos
-            if multimodal_params is not None:
-                image = multimodal_params.images[image_idx]
-                image.start_idx = write_pos
-                expand_plans.append((replace_start, end_tag_pos, image.token_id, image.token_num))
-                write_pos += image.token_num
-            else:
-                expand_plans.append((replace_start, end_tag_pos, 0, 0))
+            image.start_idx = write_pos
+            expand_plans.append((replace_start, end_tag_pos, image.token_id, image.token_num))
+            write_pos += image.token_num
             # 跳过原占位内容，从右侧 image_end_id 位置继续读取
             read_pos = end_tag_pos
 

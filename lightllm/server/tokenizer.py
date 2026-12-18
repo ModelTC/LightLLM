@@ -163,8 +163,8 @@ def get_tokenizer(
     return tokenizer
 
 
-def encode_to_numpy(tokenizer: Any, prompt: str, multimodal_params: Any = None, **kwargs) -> np.ndarray:
-    """编码文本 ``prompt``（仅支持 ``str``）并返回连续一维 ``np.int64`` 数组。
+def encode_to_numpy(tokenizer: Any, prompt: str, **kwargs) -> np.ndarray:
+    """纯文本编码 ``prompt``（仅支持 ``str``）并返回连续一维 ``np.int64`` 数组。
 
     对于仅含标准 ``add_special_tokens`` 参数的纯文本编码，优先尝试
     ``FastTokenizerAccelerator``（安全 special token 分段 + 分段 LRU 缓存 + 多段批量并行）；
@@ -173,8 +173,8 @@ def encode_to_numpy(tokenizer: Any, prompt: str, multimodal_params: Any = None, 
     if not isinstance(prompt, str):
         raise ValueError(f"Unsupported prompt type: {type(prompt)}")
 
-    # 1. 纯文本且仅携带标准 add_special_tokens 参数时，优先走快分词器加速路径
-    can_use_fast_accel = multimodal_params is None and kwargs.keys() <= {"add_special_tokens"}
+    # 1. 仅携带标准 add_special_tokens 参数时，优先走快分词器加速路径
+    can_use_fast_accel = kwargs.keys() <= {"add_special_tokens"}
     accel = FastTokenizerAccelerator.get_or_create(tokenizer=tokenizer) if can_use_fast_accel else None
     if accel is not None:
         fast_ids = accel.encode_to_numpy(
@@ -185,8 +185,5 @@ def encode_to_numpy(tokenizer: Any, prompt: str, multimodal_params: Any = None, 
             return fast_ids
 
     # 2. 回退标准分词器编码，并统一规整为连续一维 np.int64 数组（若已是则零拷贝透传）
-    if multimodal_params is None:
-        token_ids = tokenizer.encode(prompt, **kwargs)
-    else:
-        token_ids = tokenizer.encode(prompt, multimodal_params, **kwargs)
+    token_ids = tokenizer.encode(prompt, **kwargs)
     return np.ascontiguousarray(token_ids, dtype=np.int64)

@@ -231,7 +231,9 @@ def test_checkpoint_image_prompt_expansion_matches_reference(reference):
     vocab_size = config["text_config"]["vocab_size"]
     image = SimpleNamespace(image_h=480, image_w=640, token_id=vocab_size + 1000)
     image.token_num = tokenizer.get_image_token_length(image)
-    actual = tokenizer.encode(prompt, SimpleNamespace(images=[image]))
+    actual = tokenizer.expand_multimodal_token_ids(
+        prompt_ids=tokenizer.encode(prompt), multimodal_params=SimpleNamespace(images=[image])
+    )
     assert image.start_idx == images[0].start
     assert image.token_num == images[0].types.numel()
     assert [config["image_token_id"] if token >= vocab_size else token for token in actual] == expected_ids

@@ -34,7 +34,7 @@ def test_image_canvas_and_token_expansion(tmp_path, width, height, canvas):
     assert image.start_idx == 2
     assert image.grid_thwd[-1] == 0
     assert tokenizer.expand_multimodal_token_ids(np.array([1, 2, 3], dtype=np.int64)).tolist() == [1, 2, 3]
-    assert tokenizer.expand_multimodal_token_ids(np.array([100, 102, 101], dtype=np.int64)).tolist() == [100, 101]
+    assert tokenizer.expand_multimodal_token_ids(np.array([100, 102, 101], dtype=np.int64)).tolist() == [100, 102, 101]
 
 
 def test_image_patch_order_temporal_repeat_and_black_padding():

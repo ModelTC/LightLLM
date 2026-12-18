@@ -53,7 +53,10 @@ def test_mixed_content_preserves_image_order_and_expands_placeholders(tokenizer,
         ids = tokenizer.expand_multimodal_token_ids(np.asarray(prompt, dtype=np.int64), SimpleNamespace(images=images))
     else:
         assert f"before{IMAGE_TOKEN}between{IMAGE_TOKEN}after" in prompt
-        ids = tokenizer.encode(prompt, SimpleNamespace(images=images))
+        origin_ids = tokenizer.encode(prompt)
+        ids = tokenizer.expand_multimodal_token_ids(
+            prompt_ids=origin_ids, multimodal_params=SimpleNamespace(images=images)
+        )
     assert isinstance(ids, np.ndarray) and ids.dtype == np.int64
     for image in images:
         expected = list(range(image.token_id + image.start_idx % 4, image.token_id + image.token_num))
@@ -159,14 +162,9 @@ def test_expand_multimodal_token_ids_rejects_placeholder_count_mismatch(tokenize
     assert all(not hasattr(image, "start_idx") for image in images)
 
 
-def test_expand_multimodal_token_ids_rejects_placeholder_when_params_none(tokenizer):
-    with pytest.raises(InvalidRequestError, match="invalid image placeholder count"):
-        tokenizer.expand_multimodal_token_ids(
-            prompt_ids=np.array([7, 99, 7], dtype=np.int64),
-            multimodal_params=None,
-        )
-    plain = np.array([7, 7, 7], dtype=np.int64)
-    assert tokenizer.expand_multimodal_token_ids(prompt_ids=plain, multimodal_params=None) is plain
+def test_expand_multimodal_token_ids_passthrough_when_params_none(tokenizer):
+    raw = np.array([7, 99, 7], dtype=np.int64)
+    assert tokenizer.expand_multimodal_token_ids(prompt_ids=raw, multimodal_params=None) is raw
 
 
 def test_expand_multimodal_token_ids_rejects_images_when_vision_disabled(tmp_path):
@@ -178,3 +176,9 @@ def test_expand_multimodal_token_ids_rejects_images_when_vision_disabled(tmp_pat
             prompt_ids=plain,
             multimodal_params=SimpleNamespace(images=[SimpleNamespace(token_id=1000, token_num=6)]),
         )
+
+
+def test_encode_without_multimodal_params_skips_placeholder_validation(tokenizer):
+    encoded = tokenizer.encode(f"ab{IMAGE_TOKEN}c", add_special_tokens=False)
+    assert isinstance(encoded, np.ndarray) and encoded.dtype == np.int64
+    assert encoded.tolist() == [7, 7, 99, 7]

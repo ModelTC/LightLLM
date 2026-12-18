@@ -110,7 +110,8 @@ def test_multimodal_continuation_expands_images_without_retokenizing(tokenizer_c
     params.constraint_out_params.pd_previous_output_len = len(history)
     encoded = asyncio.run(manager._encode(np.asarray(prompt_ids + history, dtype=np.int64), resources, params))
     assert encoded.tolist() == [10, 1000, 1001, 11] * image_count + [1] + history
-    assert token_count + len(history) == len(encoded)
+    # tokens() 走纯文本编码不剥除每张图 1 个占位 token，因此保守多计 image_count 个 token
+    assert token_count + len(history) == len(encoded) + image_count
     assert [image.start_idx for image in images] == [4 * index + 1 for index in range(image_count)]
 
     # D receives P's expanded IDs and must preserve them, including the history suffix.
