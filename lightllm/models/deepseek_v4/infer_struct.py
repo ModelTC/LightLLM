@@ -3,6 +3,7 @@ import functools
 from typing import Literal
 
 import torch
+from lightllm.common.attention.paged_mqa import guarded_paged_mqa_lengths
 from lightllm.common.basemodel import InferStateInfo
 from lightllm.common.attention.state.bounded_att import FP8E8M0SlidingWindowState, WindowCompressorState
 from lightllm.common.attention.state.full_att.compressed_att.compressed_att_state import (
@@ -223,7 +224,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         from .triton_kernel.build_c4_indexer_page_table import build_c4_indexer_page_table
 
         valid_len = ((self.position_ids + 1) // 4).to(torch.int32)
-        ctx_lens = valid_len.clamp_min(1).view(-1, 1)
+        ctx_lens = guarded_paged_mqa_lengths(valid_len, minimum=1)
         torch.clamp(valid_len, min=1, max=self.dsv4_c4_indices.shape[1], out=self.dsv4_c4_lengths)
         page_table = build_c4_indexer_page_table(
             self.dsv4_sparse_req_idx,
