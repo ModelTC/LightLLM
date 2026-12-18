@@ -281,3 +281,28 @@ def test_admission_wait_reasons_exclusive_and_no_load_side_effects():
         "slot_wait_us": 600000,
     }
     assert not q.router.shared_token_load.mock_calls
+
+
+@pytest.mark.parametrize("prefer,expected", [(False, 0), (True, 1)])
+def test_prefer_fit_accounts_for_resident_kv_even_when_prefill_work_is_zero(prefer, expected):
+    def req(dp, n, matched):
+        return SimpleNamespace(
+            input_len=n,
+            shm_cur_kv_len=matched,
+            sample_params=SimpleNamespace(suggested_dp_index=dp, disable_prompt_cache=True),
+            shm_prompt_ids=np.arange(n),
+            get_prompt_ids_numpy=lambda: np.arange(n),
+            get_tuple_tokens=lambda *args: (n, 1),
+        )
+
+    queues = []
+    for _ in range(2):
+        w = []
+        queues.append(
+            SimpleNamespace(waiting_req_list=w, running_max_req_size=4, max_total_tokens=100, extend=w.extend)
+        )
+    balancer = DpCacheAwareBalancer(2, queues, "prefill")
+    balancer.prefer_fit = prefer
+    new = req(-1, 9, 0)
+    balancer.assign_reqs_to_dp(SimpleNamespace(reqs=[req(0, 89, 89), req(1, 30, 10)]), [[new]])
+    assert new.sample_params.suggested_dp_index == expected

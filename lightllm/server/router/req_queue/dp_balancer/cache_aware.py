@@ -7,6 +7,7 @@ cache correctness. Prefill load uses remaining prompt tokens; other modes count 
 
 from __future__ import annotations
 
+import os
 import random
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -105,6 +106,7 @@ class DpCacheAwareBalancer(DpBalancer):
         super().__init__(dp_size_in_node, inner_queues)
         self.run_mode = run_mode
         self.config = config or DpCacheAwareConfig()
+        self.prefer_fit = os.getenv("LIGHTLLM_PD_PREFER_FIT") == "1"
         self.prefix_cache = TokenPrefixCache(
             block_size=self.config.block_size,
             max_entries=self.config.max_cache_entries,
@@ -117,6 +119,14 @@ class DpCacheAwareBalancer(DpBalancer):
 
         prefill = self.run_mode == "prefill"
         all_dp_indexes = range(self.dp_size_in_node)
+        # This is a placement hint only. Admission still checks the real queue.
+        remaining = None
+        if prefill and self.prefer_fit:
+            # Conservative busy estimate includes queued work, pages and MTP reserve.
+            remaining = [
+                q.max_total_tokens - sum(sum(r.get_tuple_tokens(True, 0)) for r in q.waiting_req_list)
+                for q in self.inner_queues
+            ]
         if prefill:
             # Queued requests have not matched real KV yet; dispatch history is only a routing hint.
             total_load_per_dp = [sum(req.input_len for req in queue.waiting_req_list) for queue in self.inner_queues]
@@ -126,6 +136,8 @@ class DpCacheAwareBalancer(DpBalancer):
                     dp_index = req.sample_params.suggested_dp_index
                     total_load_per_dp[dp_index] += max(0, req.input_len - req.shm_cur_kv_len)
                     free_req_slots[dp_index] -= 1
+                    if remaining is not None:
+                        remaining[dp_index] -= sum(req.get_tuple_tokens(True, 0))
         else:
             current_load_per_dp = [0 for _ in range(self.dp_size_in_node)]
             if current_batch is not None:
@@ -143,6 +155,9 @@ class DpCacheAwareBalancer(DpBalancer):
             if prefill:
                 # Prefer ranks that can admit the whole group. Queue by token load if all ranks are full.
                 dp_indexes = [dp for dp in all_dp_indexes if free_req_slots[dp] >= group_size] or all_dp_indexes
+            if remaining is not None:
+                required = sum(sum(r.get_tuple_tokens(True, 0)) for r in req_group)
+                dp_indexes = [dp for dp in dp_indexes if remaining[dp] > required] or dp_indexes
             linked_prompt_ids = False
             if not hasattr(first_req, "shm_prompt_ids"):
                 first_req.link_prompt_ids_shm_array()
@@ -188,6 +203,8 @@ class DpCacheAwareBalancer(DpBalancer):
             total_load_per_dp[selected_dp_index] += group_load
             if prefill:
                 free_req_slots[selected_dp_index] -= group_size
+                if remaining is not None:
+                    remaining[selected_dp_index] -= required
             insert_start_index = 0
             if cache_dp_index == selected_dp_index:
                 insert_start_index = (matched_token_count + self.config.block_size - 1) // self.config.block_size
