@@ -181,10 +181,9 @@ class InternvlTokenizer(BaseMultiModalTokenizer):
             return prompt_ids
 
         # 阶段 2：将两类插入点按位置排序，单遍规划替换并直接计算最终 start_idx
-        media_inserts = [(pos, img) for pos, img in zip(image_insert_positions, images)] + [
-            (pos, audio) for pos, audio in zip(audio_insert_positions, audios)
-        ]
-        media_inserts.sort(key=lambda item: item[0])
+        image_entries = [(pos, img) for pos, img in zip(image_insert_positions, images)]
+        audio_entries = [(pos, audio) for pos, audio in zip(audio_insert_positions, audios)]
+        media_inserts = sorted(image_entries + audio_entries, key=lambda item: item[0])
 
         insert_plans = []
         read_pos = 0

@@ -134,10 +134,9 @@ class QWen3OmniTokenizer(QWen3VLTokenizer):
             return prompt_ids
 
         # 阶段 2：将音频与图像区间按起始位置统一排序，单遍规划替换区间并直接算出最终 start_idx
-        media_spans = [(start_pos, end_pos, audio) for (start_pos, end_pos), audio in zip(audio_spans, audios)] + [
-            (start_pos, end_pos, image) for (start_pos, end_pos), image in zip(image_spans, images)
-        ]
-        media_spans.sort(key=lambda item: item[0])
+        audio_entries = [(start_pos, end_pos, audio) for (start_pos, end_pos), audio in zip(audio_spans, audios)]
+        image_entries = [(start_pos, end_pos, image) for (start_pos, end_pos), image in zip(image_spans, images)]
+        media_spans = sorted(audio_entries + image_entries, key=lambda item: item[0])
 
         expand_plans = []
         read_pos = 0
