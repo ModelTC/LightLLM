@@ -156,7 +156,7 @@ class CompletionRequest(BaseModel):
     include_stop_str_in_output: bool = False
     presence_penalty: Optional[float] = 0.0
     frequency_penalty: Optional[float] = 0.0
-    best_of: Optional[int] = 1
+    best_of: Optional[int] = None
     logit_bias: Optional[Dict[str, float]] = None
     user: Optional[str] = None
     response_format: Optional[ResponseFormat] = Field(
