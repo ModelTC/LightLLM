@@ -28,7 +28,7 @@ def l2norm_fwd_kernel1(
     BD: tl.constexpr,
     eps,
 ):
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     x += i_t * D
     y += i_t * D
     # Compute mean and variance
@@ -64,16 +64,17 @@ def l2norm_fwd_kernel(
 
 
 @triton.jit
-def l2norm_fwd_kernel2(X, Y, eps, M, N: tl.constexpr, MBLOCK: tl.constexpr):
-    xoffset = tl.program_id(0) * MBLOCK
+def l2norm_fwd_kernel2(X, Y, eps, M, N: tl.constexpr, BN: tl.constexpr, MBLOCK: tl.constexpr):
+    xoffset = tl.program_id(0).to(tl.int64) * MBLOCK
     row_idx = xoffset + tl.arange(0, MBLOCK)[:, None]
-    xmask = row_idx < M
-    rindex = tl.arange(0, N)[None, :]
-    xs = tl.load(X + (rindex + N * row_idx), xmask).to(tl.float32)
-    square = tl.broadcast_to(xs * xs, [MBLOCK, N])
-    square_sum = tl.sum(tl.where(xmask, square, 0), 1)[:, None]
+    rindex = tl.arange(0, BN)[None, :]
+    mask = (row_idx < M) & (rindex < N)
+    offsets = rindex + N * row_idx
+    xs = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
+    square = xs * xs
+    square_sum = tl.sum(tl.where(mask, square, 0.0), axis=1)[:, None]
     rsqrt = tl.rsqrt(square_sum + eps)
-    tl.store(Y + (rindex + N * row_idx), xs * rsqrt, xmask)
+    tl.store(Y + offsets, (xs * rsqrt).to(Y.dtype.element_ty), mask=mask)
 
 
 def _get_l2norm_kernel1_configs():
@@ -161,6 +162,7 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | N
             eps,
             T,
             D,
+            BD,
             MBLOCK,
         )
     else:
