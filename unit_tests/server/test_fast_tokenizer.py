@@ -36,7 +36,7 @@ def test_encode_to_numpy_multiturn_and_long_chunk_exact_parity(add_special_token
     tok = _make_bytelevel_chat_tokenizer()
     turns = [
         "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n",
-        "<|im_start|>user\n" + ("Hello world! 你好世界 🚀\r\n  def foo(x):\n    return x + 1\n" * 600) + "<|im_end|>\n",
+        "<|im_start|>user\n" + ("Hello world! 你好世界 🚀\r\n  def foo(x):\n    return x + 1\n" * 700) + "<|im_end|>\n",
         "<|im_start|>assistant\n" + ("café naïve résumé 日本語テスト\n\n" * 500) + "<|im_end|>\n",
         "<|im_start|>user\nFollow up question?<|im_end|>\n<|im_start|>assistant\n",
     ]
@@ -85,7 +85,7 @@ def test_encode_to_numpy_metaspace_schemes_exact_parity(scheme):
     backend.pre_tokenizer = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme=scheme)
     tok = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>")
 
-    long_body = ("hello world " * 2000).strip()
+    long_body = ("hello world " * 3000).strip()
     prompt = f"<|im_start|>user {long_body}<|im_end|><|im_start|>hello world<|im_end|>"
     expected = tok.encode(prompt, add_special_tokens=False)
     actual = encode_to_numpy(tok, prompt, add_special_tokens=False)
@@ -191,3 +191,22 @@ def test_qwen4_and_fast_tokenizer_subclass_support(monkeypatch):
     )
     assert fast_tokenizer.get_fast_tokenizer_accelerator(tokenizer=qwen4_vl) is None
     assert qwen4_vl.encode(prompt=prompt, add_special_tokens=False).tolist() == expected
+
+
+def test_parallel_chunk_splitter_respects_min_chars_and_max_chunks(monkeypatch):
+    tok = _make_bytelevel_chat_tokenizer()
+    splitter = fast_tokenizer.ParallelChunkSplitter(backend=tok._tokenizer)
+    text = "hello world " * 600  # 7200 chars
+
+    monkeypatch.setattr(fast_tokenizer, "_CHUNK_MIN_CHARS", 1000)
+    monkeypatch.setattr(fast_tokenizer, "_MAX_CHUNKS", 4)
+    assert splitter.num_chunks_for(seg_len=500) == 1
+    assert splitter.num_chunks_for(seg_len=1999) == 1
+    assert splitter.num_chunks_for(seg_len=2000) == 2
+    assert splitter.num_chunks_for(seg_len=len(text)) == 4
+    chunks = splitter.split(segment=text)
+    assert len(chunks) == 4
+    assert "".join(chunks) == text
+
+    monkeypatch.setattr(fast_tokenizer, "_MAX_CHUNKS", 1)
+    assert splitter.split(segment=text) == [text]

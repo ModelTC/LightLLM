@@ -49,12 +49,10 @@ except ImportError:
 _DEFAULT_CACHE_MB = int(os.getenv("LIGHTLLM_TOKENIZER_CACHE_MB", "256"))
 # 分段 LRU 缓存最大条目数，避免大量短片段导致哈希表膨胀
 _DEFAULT_CACHE_MAX_ENTRIES = int(os.getenv("LIGHTLLM_TOKENIZER_CACHE_MAX_ENTRIES", "4096"))
-# 触发多核分块的最小段落字符数（过短时单核直接编码更快，避免切块探测开销）
-_CHUNK_MIN_CHARS = int(os.getenv("LIGHTLLM_TOKENIZER_CHUNK_MIN_CHARS", "16384"))
-# 每块目标字符数，控制单块粒度平衡调度开销与多核负载均衡
-_TARGET_CHUNK_CHARS = int(os.getenv("LIGHTLLM_TOKENIZER_TARGET_CHUNK_CHARS", "32768"))
+# 多核分块的单块最小字符数（单段至少达到 2 倍该值才触发切块，避免短文本切块探测开销）
+_CHUNK_MIN_CHARS = max(1, int(os.getenv("LIGHTLLM_TOKENIZER_CHUNK_MIN_CHARS", "16384")))
 # 单段最多切分的并行块数，默认按 CPU 核数在 [8, 64] 范围内自适应
-_MAX_CHUNKS = int(os.getenv("LIGHTLLM_TOKENIZER_MAX_CHUNKS", str(min(64, max(8, os.cpu_count() or 8)))))
+_MAX_CHUNKS = max(1, int(os.getenv("LIGHTLLM_TOKENIZER_MAX_CHUNKS", str(min(64, max(8, os.cpu_count() or 8))))))
 # 全局紧急开关：置为 1/TRUE/ON 时强制回退原生 tokenizer.encode
 _DISABLE_ACCEL = os.getenv("LIGHTLLM_DISABLE_FAST_TOKENIZER_ACCEL", "0").upper() in ("1", "TRUE", "ON")
 
@@ -146,8 +144,12 @@ class FastTokenizerAccelerator:
             return np.empty(0, dtype=np.int64)
 
         segments = self.segmenter.split(text=prompt)
-        # 未触发多段切分、未达分块长度阈值且缓存未启用时，直接回退单次原调用避免额外调度
-        if len(segments) == 1 and len(prompt) < _CHUNK_MIN_CHARS and not self.cache.enabled:
+        # 未触发多段切分、未启用缓存且达不到多核分块条件时，直接回退单次原调用避免额外调度
+        if (
+            len(segments) == 1
+            and not self.cache.enabled
+            and self.chunk_splitter.num_chunks_for(seg_len=len(prompt)) <= 1
+        ):
             return None
 
         cached_arrays = self.cache.get_many(keys=segments)
@@ -360,18 +362,20 @@ class ParallelChunkSplitter:
                 return True
         return False
 
+    def num_chunks_for(self, seg_len: int) -> int:
+        """按单块最小字符数与最大块数上限计算目标并行块数（至少为 1）。"""
+        if self.backend.pre_tokenizer is None or _CHUNK_MIN_CHARS <= 0 or _MAX_CHUNKS <= 1:
+            return 1
+        return max(1, min(_MAX_CHUNKS, seg_len // _CHUNK_MIN_CHARS))
+
     def split(self, segment: str) -> List[str]:
         """将超长文本段切分为多个安全并行块；未达阈值或无可用切点时返回原段。"""
-        pre_tok = self.backend.pre_tokenizer
         seg_len = len(segment)
-        if pre_tok is None or seg_len < _CHUNK_MIN_CHARS:
-            return [segment]
-
-        num_chunks = min(_MAX_CHUNKS, max(2, seg_len // _TARGET_CHUNK_CHARS))
+        num_chunks = self.num_chunks_for(seg_len=seg_len)
         if num_chunks <= 1:
             return [segment]
 
-        candidates = self._select_candidates(segment=segment, pre_tok=pre_tok, num_chunks=num_chunks)
+        candidates = self._select_candidates(segment=segment, pre_tok=self.backend.pre_tokenizer, num_chunks=num_chunks)
         if not candidates:
             return [segment]
 
