@@ -76,14 +76,7 @@ class Gemma4Tokenizer(BaseMultiModalTokenizer):
         images = getattr(multimodal_params, "images", ())
 
         # 阶段 1：定位全部连续的 image_token_index 占位段，核对图像数量一致
-        is_image_placeholder = prompt_ids == self.image_token_index
-        if np.any(is_image_placeholder):
-            padded = np.concatenate(([False], is_image_placeholder, [False]))
-            diff = np.diff(padded.astype(np.int8))
-            placeholder_runs = list(zip(np.flatnonzero(diff == 1).tolist(), np.flatnonzero(diff == -1).tolist()))
-        else:
-            placeholder_runs = []
-
+        placeholder_runs = self._find_placeholder_runs(token_ids=prompt_ids)
         if len(images) != len(placeholder_runs):
             raise InvalidRequestError(f"invalid image tag num: {len(images)} images vs {len(placeholder_runs)} tags")
         if not placeholder_runs:
@@ -132,3 +125,22 @@ class Gemma4Tokenizer(BaseMultiModalTokenizer):
         if tail_len > 0:
             expanded_ids[write_pos : write_pos + tail_len] = prompt_ids[read_pos:]
         return expanded_ids
+
+    def _find_placeholder_runs(self, token_ids: np.ndarray):
+        """查找所有连续的 ``image_token_index`` 占位段，返回半开区间 ``(run_start, run_end)`` 列表。
+
+        原理：在布尔掩码首尾各补一个 ``False`` 后做一阶差分，``+1`` 对应每段起点，``-1`` 对应每段终点。
+
+        样例（假设 ``image_token_index=12``）：
+        - 输入 ``token_ids``：``[1, 12, 12, 2, 12]``
+        - ``is_placeholder``：``[False, True, True, False, True]``
+        - ``padded``：``[False, False, True, True, False, True, False]``
+        - ``diff``：``[0, +1, 0, -1, +1, -1]``（``+1`` 在下标 ``1, 4``；``-1`` 在下标 ``3, 5``）
+        - 输出：``[(1, 3), (4, 5)]``
+        """
+        is_placeholder = token_ids == self.image_token_index
+        if not np.any(is_placeholder):
+            return []
+        padded = np.concatenate(([False], is_placeholder, [False]))
+        diff = np.diff(padded.astype(np.int8))
+        return list(zip(np.flatnonzero(diff == 1).tolist(), np.flatnonzero(diff == -1).tolist()))
