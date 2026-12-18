@@ -171,12 +171,12 @@ def test_qwen4_and_fast_tokenizer_subclass_support(monkeypatch):
         bos_token="<bos>",
         eos_token="<eos>",
     )
-    assert fast_tokenizer.get_fast_tokenizer_accelerator(tokenizer=qwen_like) is not None
-    assert fast_tokenizer.get_fast_tokenizer_accelerator(tokenizer=custom_tok) is None
+    assert fast_tokenizer.FastTokenizerAccelerator.get_or_create(tokenizer=qwen_like) is not None
+    assert fast_tokenizer.FastTokenizerAccelerator.get_or_create(tokenizer=custom_tok) is None
 
     # Qwen4 纯文本路径支持 FastTokenizerAccelerator
     qwen4_text = Qwen4MoeTokenizer(qwen_like, model_path="", model_cfg={})
-    assert fast_tokenizer.get_fast_tokenizer_accelerator(tokenizer=qwen4_text) is not None
+    assert fast_tokenizer.FastTokenizerAccelerator.get_or_create(tokenizer=qwen4_text) is not None
     prompt = "<|im_start|>user\n" + ("hello world! " * 300) + "<|im_end|>\n"
     expected = base_tok.encode(prompt, add_special_tokens=False)
     assert encode_to_numpy(tokenizer=qwen4_text, prompt=prompt, add_special_tokens=False).tolist() == expected
@@ -189,7 +189,7 @@ def test_qwen4_and_fast_tokenizer_subclass_support(monkeypatch):
         model_path="",
         model_cfg={"vision_config": {}, "vision_start_token_id": 1, "image_token_id": 2, "vision_end_token_id": 3},
     )
-    assert fast_tokenizer.get_fast_tokenizer_accelerator(tokenizer=qwen4_vl) is None
+    assert fast_tokenizer.FastTokenizerAccelerator.get_or_create(tokenizer=qwen4_vl) is None
     assert qwen4_vl.encode(prompt=prompt, add_special_tokens=False).tolist() == expected
 
 

@@ -22,7 +22,7 @@ import numpy as np
 from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 from transformers.configuration_utils import PretrainedConfig
 from lightllm.utils.log_utils import init_logger
-from .fast_tokenizer import get_fast_tokenizer_accelerator
+from .fast_tokenizer import FastTokenizerAccelerator
 
 logger = init_logger(__name__)
 
@@ -175,7 +175,7 @@ def encode_to_numpy(tokenizer: Any, prompt: str, multimodal_params: Any = None, 
 
     # 1. 纯文本且仅携带标准 add_special_tokens 参数时，优先走快分词器加速路径
     can_use_fast_accel = multimodal_params is None and kwargs.keys() <= {"add_special_tokens"}
-    accel = get_fast_tokenizer_accelerator(tokenizer=tokenizer) if can_use_fast_accel else None
+    accel = FastTokenizerAccelerator.get_or_create(tokenizer=tokenizer) if can_use_fast_accel else None
     if accel is not None:
         fast_ids = accel.encode_to_numpy(
             prompt=prompt,

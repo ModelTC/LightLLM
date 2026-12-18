@@ -18,9 +18,8 @@
    所有分段编码阶段统一使用 ``add_special_tokens=False``，最后在整串首尾一次性补回探针确认
    的固定 BOS/EOS 前后缀；若存在复杂上下文相关模板则自动回退原生 ``tokenizer.encode``。
 
-整体类层次按“外层入口 -> 核心编排器 -> 各职责组件 -> 底层工具”自顶向下组织：
-- ``get_fast_tokenizer_accelerator``：统一入口与实例复用缓存；
-- ``FastTokenizerAccelerator``：总编排器，串联切段、缓存读写、批量编码与前后缀拼接；
+整体类层次按“核心编排器 -> 各职责组件 -> 底层工具”自顶向下组织：
+- ``FastTokenizerAccelerator``：总编排器与实例复用入口（``get_or_create``），串联切段、缓存、批量编码与前后缀拼接；
 - ``AddedTokenSegmenter``：严格等价的安全 added-token 扫描与切段器；
 - ``_SegmentLRUCache``：按字节总量与条数双重淘汰的线程安全分段 LRU 缓存；
 - ``_PostProcessorSpec``：全局 BOS/EOS 前后缀探测结果封装，复杂模板自动回退原生路径。
@@ -58,31 +57,6 @@ _MAX_SCAN_ADDED_TOKENS = 2048
 # 全局紧急开关：置为 1/TRUE/ON 时强制回退原生 tokenizer.encode
 _DISABLE_ACCEL = os.getenv("LIGHTLLM_DISABLE_FAST_TOKENIZER_ACCEL", "0").upper() in ("1", "TRUE", "ON")
 
-# 弱引用映射：随 tokenizer 对象生命周期自动回收对应加速器，避免热重载或单测内存泄漏
-_ACCEL_CACHE: "weakref.WeakKeyDictionary[Any, FastTokenizerAccelerator]" = weakref.WeakKeyDictionary()
-_ACCEL_CACHE_LOCK = threading.Lock()
-
-
-def get_fast_tokenizer_accelerator(tokenizer: Any) -> Optional["FastTokenizerAccelerator"]:
-    """获取或延迟构建 ``tokenizer`` 对应的加速器实例。
-
-    仅加速底层为未覆写 ``encode`` 的原生 ``PreTrainedTokenizerFast``，且要求未启用
-    ``split_special_tokens=True``（该模式下 added token 可能被二次拆词，不满足切段独立性）。
-    模型封装类可通过声明 ``fast_text_tokenizer`` 属性显式暴露内部快分词器。
-    """
-    if _DISABLE_ACCEL:
-        return None
-    fast_tok = _unwrap_text_fast_tokenizer(tokenizer=tokenizer)
-    if fast_tok is None or getattr(fast_tok, "split_special_tokens", False):
-        return None
-
-    with _ACCEL_CACHE_LOCK:
-        accel = _ACCEL_CACHE.get(fast_tok)
-        if accel is None:
-            accel = FastTokenizerAccelerator(tokenizer=fast_tok)
-            _ACCEL_CACHE[fast_tok] = accel
-        return accel
-
 
 class FastTokenizerAccelerator:
     """多轮对话与重复前缀快速编码编排器。
@@ -94,18 +68,42 @@ class FastTokenizerAccelerator:
     4. 将全部未命中段打包调用 Rust ``encode_batch_fast``（多段并行编码）；
     5. 回填 LRU 缓存后，按 ``add_special_tokens`` 拼接全局前后缀并输出连续 ``np.int64`` 数组。
 
-    端到端样例（以 2 轮 Chat 对话 + ``<bos>`` 前缀为例）：
+    端到端样例（以多轮长对话 + ``<bos>`` 前缀、每轮正文达到最小段长为例）：
     - 输入 ``prompt``：
-      ``"<|im_start|>user\\nHi<|im_end|>\\n<|im_start|>assistant\\nHello!<|im_end|>"``
-    - ``AddedTokenSegmenter.split`` 切为 4 段：
-      ``["<|im_start|>user\\nHi", "<|im_end|>\\n", "<|im_start|>assistant\\nHello!", "<|im_end|>"]``
-    - 若第 1~3 段此前已编码过，``_SegmentLRUCache`` 直接命中，仅将第 4 段送入 ``encode_batch_fast``；
-    - ``_PostProcessorSpec.affixes(True)`` 给出 ``prefix=[<bos>]``、``suffix=[]``；
-    - 最终拼接：``[<bos>] + cache[段1] + cache[段2] + cache[段3] + new[段4]``。
+      ``"<|im_start|>user\\n<长文本1><|im_end|>\\n<|im_start|>assistant\\n<长文本2><|im_end|>\\n..."``
+    - ``AddedTokenSegmenter.split`` 按最小段长切分并自动合并 ``"<|im_end|>\\n"`` 微碎段：
+      ``["<|im_start|>user\\n<长文本1>", "<|im_end|>\\n<|im_start|>assistant\\n<长文本2>", ...]``
+    - 若前面历史段此前已编码过，``_SegmentLRUCache`` 直接命中，仅将末尾新增段送入 ``encode_batch_fast``；
+    - ``_PostProcessorSpec`` 给出固定全局前后缀 ``prefix_ids=[<bos>]``、``suffix_ids=[]``；
+    - 最终拼接：``[<bos>] + cache[历史段...] + new[末尾新段]``。
     """
 
+    # 弱引用映射：随 tokenizer 对象生命周期自动回收对应加速器，避免热重载或单测内存泄漏
+    _instances: "weakref.WeakKeyDictionary[Any, FastTokenizerAccelerator]" = weakref.WeakKeyDictionary()
+    _instances_lock = threading.Lock()
+
+    @classmethod
+    def get_or_create(cls, tokenizer: Any) -> Optional["FastTokenizerAccelerator"]:
+        """获取或延迟构建 ``tokenizer`` 对应的加速器实例。
+
+        仅加速底层为未覆写 ``encode`` 的原生 ``PreTrainedTokenizerFast``，且要求未启用
+        ``split_special_tokens=True``（该模式下 added token 可能被二次拆词，不满足切段独立性）。
+        模型封装类可通过声明 ``fast_text_tokenizer`` 属性显式暴露内部快分词器。
+        """
+        if _DISABLE_ACCEL:
+            return None
+        fast_tok = _unwrap_text_fast_tokenizer(tokenizer=tokenizer)
+        if fast_tok is None or getattr(fast_tok, "split_special_tokens", False):
+            return None
+
+        with cls._instances_lock:
+            accel = cls._instances.get(fast_tok)
+            if accel is None:
+                accel = cls(tokenizer=fast_tok)
+                cls._instances[fast_tok] = accel
+            return accel
+
     def __init__(self, tokenizer: PreTrainedTokenizerFast):
-        self.tokenizer = tokenizer
         self.backend: RustTokenizer = tokenizer._tokenizer
         self.cache = _SegmentLRUCache(
             max_bytes=_DEFAULT_CACHE_MB * 1024 * 1024,
@@ -117,21 +115,6 @@ class FastTokenizerAccelerator:
             sample_added_tok=self.segmenter.sample_token,
         )
 
-    def _can_accelerate(self, add_special_tokens: bool) -> bool:
-        """检查当前编码选项是否满足与原生 ``encode`` 严格等价的前置条件。"""
-        if _DISABLE_ACCEL:
-            return False
-        # 若开启了自动截断、填充或把特殊 token 当普通文本切分，跨段无法保证等价
-        if (
-            self.backend.padding is not None
-            or self.backend.truncation is not None
-            or self.backend.encode_special_tokens
-        ):
-            return False
-        if add_special_tokens and not self._post_spec.supported:
-            return False
-        return True
-
     def encode_to_numpy(self, prompt: str, add_special_tokens: bool = True) -> Optional[np.ndarray]:
         """执行加速编码并返回连续一维 ``np.int64`` 数组；不适用时返回 ``None`` 回退原路径。"""
         if not self._can_accelerate(add_special_tokens=add_special_tokens):
@@ -139,7 +122,7 @@ class FastTokenizerAccelerator:
 
         if not prompt:
             # 空文本的 post_processor（例如是否仍补 BOS/EOS）交由 HF 原逻辑处理以保证完全一致
-            if add_special_tokens and self._post_spec.has_affixes:
+            if add_special_tokens and (len(self._post_spec.prefix_ids) or len(self._post_spec.suffix_ids)):
                 return None
             return np.empty(0, dtype=np.int64)
 
@@ -158,9 +141,28 @@ class FastTokenizerAccelerator:
                 cached_arrays=cached_arrays,
             )
 
-        prefix, suffix = self._post_spec.affixes(add_special_tokens=add_special_tokens)
-        parts: List[np.ndarray] = [p for p in (prefix, *cached_arrays, suffix) if len(p)]  # type: ignore[arg-type]
+        parts: List[np.ndarray] = []
+        if add_special_tokens and len(self._post_spec.prefix_ids):
+            parts.append(self._post_spec.prefix_ids)
+        parts.extend(arr for arr in cached_arrays if arr is not None and len(arr))
+        if add_special_tokens and len(self._post_spec.suffix_ids):
+            parts.append(self._post_spec.suffix_ids)
         return _concat_int64_parts(parts=parts)
+
+    def _can_accelerate(self, add_special_tokens: bool) -> bool:
+        """检查当前编码选项是否满足与原生 ``encode`` 严格等价的前置条件。"""
+        if _DISABLE_ACCEL:
+            return False
+        # 若开启了自动截断、填充或把特殊 token 当普通文本切分，跨段无法保证等价
+        if (
+            self.backend.padding is not None
+            or self.backend.truncation is not None
+            or self.backend.encode_special_tokens
+        ):
+            return False
+        if add_special_tokens and not self._post_spec.supported:
+            return False
+        return True
 
     def _encode_missed_segments(
         self,
@@ -324,7 +326,9 @@ class AddedTokenSegmenter:
 
             is_plain = not added.lstrip and not added.rstrip and not added.single_word
             if is_plain:
-                if len(content) >= 3 and cls._is_safe_leading_char(ch=content[0]):
+                # 首字符须既非空白又非词字符（如 '<'、'['），与切分后的串尾边界语义一致
+                lead = content[0]
+                if len(content) >= 3 and not lead.isspace() and not lead.isalnum() and lead != "_":
                     safe_candidates.append(content)
             else:
                 unsafe_raw_tokens.append(content)
@@ -346,11 +350,6 @@ class AddedTokenSegmenter:
             if full_ids != left_ids + right_ids:
                 return False
         return True
-
-    @staticmethod
-    def _is_safe_leading_char(ch: str) -> bool:
-        """首字符须既非空白又非词字符（如 ``<``、``[``），与切分后的串尾边界语义一致。"""
-        return not ch.isspace() and not ch.isalnum() and ch != "_"
 
     @staticmethod
     def _has_any_overlap(a: str, b: str) -> bool:
@@ -443,16 +442,6 @@ class _PostProcessorSpec:
     prefix_ids: np.ndarray
     suffix_ids: np.ndarray
     supported: bool
-
-    @property
-    def has_affixes(self) -> bool:
-        return len(self.prefix_ids) > 0 or len(self.suffix_ids) > 0
-
-    def affixes(self, add_special_tokens: bool) -> Tuple[np.ndarray, np.ndarray]:
-        if not add_special_tokens:
-            empty = np.empty(0, dtype=np.int64)
-            return empty, empty
-        return self.prefix_ids, self.suffix_ids
 
     @classmethod
     def probe(cls, backend: RustTokenizer, sample_added_tok: Optional[str]) -> "_PostProcessorSpec":
