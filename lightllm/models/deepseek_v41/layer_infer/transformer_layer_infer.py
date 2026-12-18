@@ -1,3 +1,4 @@
+import os
 import torch
 
 from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
@@ -297,6 +298,37 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             and infer_state.input_ids.shape[0] <= get_engram_prefill_prefetch_max_rows()
         ):
             infer_state.prefetch_engram(*self.next_engram)
+        if os.getenv("LIGHTLLM_PROFILE_LAYER_BREAKDOWN", "0") == "1" and x.shape[0] >= 4096 and x.device.index == 0:
+            _evs = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+            _evs[0].record()
+            x = self.context_attention_forward(x, infer_state, layer_weight)
+            _evs[1].record()
+            x, residual, res_mix, post_mix, ffn_pre = self._hc_ffn_in(
+                x, residual, res_mix, post_mix, attn_pre, layer_weight
+            )
+            _evs[2].record()
+            x = self._ffn(x, infer_state, layer_weight)
+            _evs[3].record()
+            _out = self._hc_ffn_out(x, residual, res_mix, post_mix, ffn_pre)
+            _evs[4].record()
+            _acc = getattr(infer_state, "_prof_layer_evs", None)
+            if _acc is None:
+                _acc = []
+                infer_state._prof_layer_evs = _acc
+            _acc.append((self.layer_num_, x.shape[0], _evs))
+            if (self.layer_num_ == 19 and infer_state.skip_decoder) or self.layer_num_ == 39:
+                torch.cuda.synchronize()
+                att_ms = sum(e[0].elapsed_time(e[1]) for _, _, e in _acc)
+                hcf_ms = sum(e[1].elapsed_time(e[2]) for _, _, e in _acc)
+                ffn_ms = sum(e[2].elapsed_time(e[3]) for _, _, e in _acc)
+                hco_ms = sum(e[3].elapsed_time(e[4]) for _, _, e in _acc)
+                tot_ms = sum(e[0].elapsed_time(e[4]) for _, _, e in _acc)
+                print(
+                    f"[PROF_PREFILL] layers={len(_acc)} T={_acc[0][1]} skip={infer_state.skip_decoder} "
+                    f"tot={tot_ms:.2f}ms attn={att_ms:.2f}ms hc_ffn_in={hcf_ms:.2f}ms ffn={ffn_ms:.2f}ms hc_out={hco_ms:.2f}ms",
+                    flush=True,
+                )
+            return _out
         x = self.context_attention_forward(x, infer_state, layer_weight)
         x, residual, res_mix, post_mix, ffn_pre = self._hc_ffn_in(
             x, residual, res_mix, post_mix, attn_pre, layer_weight

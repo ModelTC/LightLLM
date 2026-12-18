@@ -741,8 +741,6 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             )
             main_stream.wait_event(ev_done)
             return routed.add_(shared)
-        # Mega MoE / NVLS TRTLLM-Gen fuses combine, so the shared expert runs before the routed experts.
-        shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight)
         from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_nvls_trtllm import (
             nvls_trtllm_moe_impl,
             use_sm103_nvls_trtllm_moe,
@@ -756,6 +754,34 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             topk=self.num_experts_per_tok,
             w13=getattr(experts, "w13", None),
         ):
+            if os.getenv("LIGHTLLM_NVLS_SE_OVERLAP", "0").strip() != "0":
+                main_stream = torch.cuda.current_stream(x.device)
+                se_stream, ev_fork, ev_done = self._get_se_overlap_state(x.device)
+                ev_fork.record(main_stream)
+                se_stream.wait_event(ev_fork)
+                x.record_stream(se_stream)
+                q_in = getattr(x, "_sm103_fp8_q", None)
+                if q_in is not None:
+                    q_in.record_stream(se_stream)
+                    if getattr(q_in, "scale", None) is not None:
+                        q_in.scale.record_stream(se_stream)
+                with torch.cuda.stream(se_stream):
+                    shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight, use_custom_tm=False)
+                    ev_done.record(se_stream)
+                shared.record_stream(main_stream)
+                return nvls_trtllm_moe_impl(
+                    x,
+                    experts.w13,
+                    experts.w2,
+                    topk_weights,
+                    topk_indices,
+                    layer_idx=self.layer_num_,
+                    num_experts=layer_weight.n_routed_experts,
+                    activation_clamp=self.swiglu_limit,
+                    shared_out=shared,
+                    shared_ready_event=ev_done,
+                )
+            shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight)
             return nvls_trtllm_moe_impl(
                 x,
                 experts.w13,
@@ -767,6 +793,8 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
                 activation_clamp=self.swiglu_limit,
                 shared_out=shared,
             )
+        # Mega MoE fuses combine, so the shared expert runs before the routed experts.
+        shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight)
         routed = experts.experts_with_topk(
             input_tensor=x,
             topk_weights=topk_weights,
@@ -830,6 +858,36 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             topk=self.num_experts_per_tok,
             w13=getattr(experts, "w13", None),
         ):
+            import os as _os
+            if _os.getenv("LIGHTLLM_NVLS_SE_OVERLAP", "0").strip() != "0":
+                main_stream = torch.cuda.current_stream(x.device)
+                se_stream, ev_fork, ev_done = self._get_se_overlap_state(x.device)
+                ev_fork.record(main_stream)
+                se_stream.wait_event(ev_fork)
+                x.record_stream(se_stream)
+                q_in = getattr(x, "_sm103_fp8_q", None)
+                if q_in is not None:
+                    q_in.record_stream(se_stream)
+                    if getattr(q_in, "scale", None) is not None:
+                        q_in.scale.record_stream(se_stream)
+                with torch.cuda.stream(se_stream):
+                    shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight, use_custom_tm=False)
+                    ev_done.record(se_stream)
+                shared.record_stream(main_stream)
+                return nvls_trtllm_moe_impl(
+                    x,
+                    experts.w13,
+                    experts.w2,
+                    topk_weights,
+                    topk_indices,
+                    layer_idx=self.layer_num_,
+                    num_experts=layer_weight.n_routed_experts,
+                    activation_clamp=self.swiglu_limit,
+                    shared_out=shared,
+                    is_prefill=bool(infer_state.is_prefill),
+                    infer_state=infer_state,
+                    shared_ready_event=ev_done,
+                )
             shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight)
             return nvls_trtllm_moe_impl(
                 x,

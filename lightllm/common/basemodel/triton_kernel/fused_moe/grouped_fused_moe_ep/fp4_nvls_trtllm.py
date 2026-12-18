@@ -251,6 +251,7 @@ def nvls_trtllm_moe_impl(
     shared_out: Optional[torch.Tensor] = None,
     is_prefill: bool = False,
     infer_state: Any = None,
+    shared_ready_event: Optional[torch.cuda.Event] = None,
 ) -> torch.Tensor:
     from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 
@@ -446,6 +447,8 @@ def nvls_trtllm_moe_impl(
     )
 
     output = torch.empty_like(hidden_states)
+    if shared_ready_event is not None:
+        torch.cuda.current_stream(hidden_states.device).wait_event(shared_ready_event)
     sh_c = None
     if shared_out is not None:
         sh_c = shared_out if shared_out.is_contiguous() else shared_out.contiguous()
