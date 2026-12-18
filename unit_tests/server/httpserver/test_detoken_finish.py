@@ -35,24 +35,28 @@ def test_http_scan_ignores_empty_drain_but_propagates_socket_errors():
 
 
 @pytest.mark.parametrize(
-    "role, workers, groups, finished, expected",
+    "role, workers, groups, finished, prompt_logprobs, routed_experts, expected",
     [
-        (NodeRole.NORMAL, 4, 9, True, ["a", "b"]),
-        (NodeRole.NORMAL, 4, 1, True, ["a", "b"]),
-        (NodeRole.NORMAL, 4, 9, False, ["a", "b"]),
-        (NodeRole.NORMAL, 1, 9, True, ["a"]),
-        (NodeRole.P, 4, 9, True, ["a"]),
-        (NodeRole.D, 2, 9, True, ["a", "b"]),
-        (NodeRole.D, 4, 9, False, ["a", "b"]),
-        (NodeRole.D, 1, 9, True, ["a"]),
+        (NodeRole.NORMAL, 4, 9, True, -1, False, ["a", "b"]),
+        (NodeRole.NORMAL, 4, 1, True, -1, False, ["a", "b"]),
+        (NodeRole.NORMAL, 4, 9, False, -1, False, ["a", "b"]),
+        (NodeRole.NORMAL, 1, 9, True, -1, False, ["a", "b"]),
+        (NodeRole.NORMAL, 1, 9, True, 0, False, ["a"]),
+        (NodeRole.NORMAL, 1, 9, True, -1, True, ["a"]),
+        (NodeRole.P, 4, 9, True, -1, False, ["a"]),
+        (NodeRole.D, 2, 9, True, -1, False, ["a", "b"]),
+        (NodeRole.D, 4, 9, False, -1, False, ["a", "b"]),
+        (NodeRole.D, 1, 9, True, -1, False, ["a", "b"]),
     ],
 )
-def test_http_scan_keeps_stream_order(monkeypatch, role, workers, groups, finished, expected):
+def test_http_scan_keeps_stream_order(
+    monkeypatch, role, workers, groups, finished, prompt_logprobs, routed_experts, expected
+):
     async def run():
         manager = HttpServerManager.__new__(HttpServerManager)
         manager.args = SimpleNamespace(
             use_reward_model=False,
-            enable_return_routed_experts=False,
+            enable_return_routed_experts=routed_experts,
             detokenization_workers=workers,
             use_dp_split_mode_connect_pd_master=False,
         )
@@ -71,6 +75,7 @@ def test_http_scan_keeps_stream_order(monkeypatch, role, workers, groups, finish
             req = Req()
             req.request_id = req.group_req_id = i
             req.input_len = 1
+            req.sample_params.prompt_logprobs = prompt_logprobs
             req.shm_prompt_ids = SimpleNamespace(arr=np.array([0, 1, 2]))
             req.shm_logprobs = SimpleNamespace(arr=np.zeros(3, dtype=[("logprob", np.float32)]))
             req.get_output_logprobs_metadata = Mock(return_value={})

@@ -1,14 +1,14 @@
 import asyncio
 import random
 from collections import deque
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import numpy as np
 
 from lightllm.server.core.objs import StopStrMatchMode, FinishStatus, SamplingParams, Req
-from lightllm.server.core.objs.out_token_circlequeue import CircularQueue
+from lightllm.server.core.objs.out_token_circlequeue import CircularQueue, LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
 from lightllm.server.detokenization.decode_req import DecodeReq
 from lightllm.server.detokenization.manager import DeTokenizationManager
 from lightllm.server.httpserver.stop_seq_match import (
@@ -19,6 +19,7 @@ from lightllm.server.httpserver.stop_seq_match import (
     wrap_stop_match_stream,
 )
 from lightllm.server.httpserver.manager import HttpServerManager
+from lightllm.server.pd_io_struct import NodeRole
 from lightllm.server.router.model_infer import infer_batch
 from lightllm.server.httpserver.req_id_generator_server import convert_sub_id_to_group_id
 
@@ -67,7 +68,7 @@ def _drain_ready_tokens(buffer):
 
 
 def _req(tokens, finish=FinishStatus.NO_FINISH, params=None, request_id=80):
-    return SimpleNamespace(
+    req = SimpleNamespace(
         request_id=request_id,
         group_req_id=80,
         input_len=2,
@@ -91,6 +92,8 @@ def _req(tokens, finish=FinishStatus.NO_FINISH, params=None, request_id=80):
         get_output_logprobs_metadata=lambda *args: {},
         merge_final_token_metadata=AsyncMock(),
     )
+    req.needs_final_token_metadata = MethodType(Req.needs_final_token_metadata, req)
+    return req
 
 
 def _http_manager():
@@ -103,16 +106,17 @@ def _http_manager():
         reasoning_parser=None,
         detokenization_workers=1,
     )
-    manager.pd_mode = SimpleNamespace(is_normal=lambda: True)
+    manager.pd_mode = NodeRole.NORMAL
     manager.is_multinode_tp_slave = False
     manager.req_id_to_out_inf = {}
     return manager
 
 
-async def _read_http_tokens(manager, req):
+async def _read_http_tokens(manager, req, reqs=None):
     """运行一轮实际 HTTP 读取循环，随后停止循环并取出打包结果。"""
+    reqs = [req] if reqs is None else reqs
     status = SimpleNamespace(
-        group_req_objs=SimpleNamespace(shm_req_objs=[req]),
+        group_req_objs=SimpleNamespace(shm_req_objs=reqs),
         out_token_info_list=[],
         lock=asyncio.Lock(),
         event=asyncio.Event(),
@@ -120,7 +124,6 @@ async def _read_http_tokens(manager, req):
     previous_requests = manager.req_id_to_out_inf
     manager.req_id_to_out_inf = {convert_sub_id_to_group_id(req.request_id): status}
     manager.recycle_resource_loop = AsyncMock()
-    manager.pd_mode.is_P_or_D = lambda: False
     manager.zmq_recv_socket = SimpleNamespace(recv_pyobj=AsyncMock(side_effect=[None, StopAsyncIteration()]))
     try:
         with pytest.raises(StopAsyncIteration):
@@ -654,7 +657,6 @@ def test_http_stop_drains_detokenization_before_release(monkeypatch, include, em
 def test_http_uses_request_finish_index():
     async def run():
         manager = _http_manager()
-        manager.pd_mode = SimpleNamespace(is_normal=lambda: False)
         req = _req([10, 11, 12], FinishStatus.FINISHED_ABORTED)
         req.out_tokens_queue.push("hello", 2, False, 1)
         first = await _read_http_tokens(manager, req)
@@ -665,6 +667,61 @@ def test_http_uses_request_finish_index():
         assert last[0][2]["id"] is None
         assert last[0][3].status == FinishStatus.FINISHED_ABORTED
         req.merge_final_token_metadata.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_http_snapshot_drains_a_wrapped_ring_once():
+    queue_size = LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
+    if queue_size < 4:
+        pytest.skip("Wrapping a non-full queue with room for another token requires at least four slots")
+
+    async def run():
+        manager = _http_manager()
+        req = _req(list(range(10, 12 + queue_size)))
+        for index in range(queue_size - 1):
+            req.out_tokens_queue.push(f"t{index}", 2 + index, False, index + 1)
+        # Refill across the ring boundary, leaving capacity for a new token.
+        for _ in range(3):
+            req.out_tokens_queue.pop_no_ret()
+        for index in range(queue_size - 1, queue_size + 1):
+            req.out_tokens_queue.push(f"t{index}", 2 + index, False, index + 1)
+        assert len(req.out_tokens_queue) == queue_size - 2
+        assert not req.out_tokens_queue.is_full()
+
+        late_index = queue_size + 1
+
+        def get_logprobs(src_index, _tokenizer):
+            if src_index == 5:
+                req.out_tokens_queue.push(f"t{late_index}", 2 + late_index, False, late_index + 1)
+            return {}
+
+        req.get_output_logprobs_metadata = get_logprobs
+        forwarded = await _read_http_tokens(manager, req)
+        assert [entry[1] for entry in forwarded] == [f"t{index}" for index in range(3, queue_size + 1)]
+        assert len(req.out_tokens_queue) == 1
+        assert [entry[1] for entry in await _read_http_tokens(manager, req)] == [f"t{late_index}"]
+
+    asyncio.run(run())
+
+
+def test_http_snapshot_preserves_multichoice_finish_metadata():
+    async def run():
+        manager = _http_manager()
+        params = _params()
+        params.n = params.best_of = 2
+        first = _req([10], FinishStatus.FINISHED_STOP, params=params, request_id=80)
+        second = _req([20], FinishStatus.FINISHED_LENGTH, params=params, request_id=81)
+        first.out_tokens_queue.push("a", 2, False, 1)
+        second.out_tokens_queue.push("b", 2, False, 1)
+
+        forwarded = await _read_http_tokens(manager, first, [first, second])
+        assert [(entry[0], entry[1], entry[3].get_finish_reason()) for entry in forwarded] == [
+            (80, "a", "stop"),
+            (81, "b", "length"),
+        ]
+        assert first.merge_final_token_metadata.await_count == 1
+        assert second.merge_final_token_metadata.await_count == 1
 
     asyncio.run(run())
 

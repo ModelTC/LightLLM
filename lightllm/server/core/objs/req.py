@@ -381,6 +381,9 @@ class Req(ctypes.Structure):
                 shm_array.detach_shm()
                 delattr(self, attr_name)
 
+    def needs_final_token_metadata(self, enable_return_routed_experts: bool) -> bool:
+        return self.sample_params.prompt_logprobs >= 0 or enable_return_routed_experts
+
     async def merge_final_token_metadata(
         self,
         metadata: Dict[str, Any],
@@ -394,8 +397,7 @@ class Req(ctypes.Structure):
         不改动 ``metadata``（仅打 warning）。
         """
         # 阶段 1：判断本请求是否需要 final token metadata。
-        need_prompt_logprobs = self.sample_params.prompt_logprobs >= 0
-        if not (need_prompt_logprobs or enable_return_routed_experts):
+        if not self.needs_final_token_metadata(enable_return_routed_experts):
             return
 
         # 阶段 2：等待 Infer 写完 metadata 并释放。
@@ -415,7 +417,7 @@ class Req(ctypes.Structure):
             return
 
         # 阶段 4：按需合并进 HTTP 输出 metadata。
-        if need_prompt_logprobs:
+        if self.sample_params.prompt_logprobs >= 0:
             metadata["prompt_logprobs"] = meta["prompt_logprobs"]
             metadata["prompt_token_ids"] = meta["prompt_token_ids"]
         if meta.get("routed_experts") is not None:
