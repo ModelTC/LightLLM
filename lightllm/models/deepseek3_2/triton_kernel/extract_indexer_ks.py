@@ -32,7 +32,7 @@ def _fwd_kernel_extract_indexer_ks(
     origin_cur_req_index = tl.program_id(0)
     cur_req_index = (origin_cur_req_index + 1) * (mtp_step + 1) - 1
     token_start_index = tl.program_id(1)
-    cur_req_idx = tl.load(b_req_idx + cur_req_index)
+    cur_req_idx = tl.load(b_req_idx + cur_req_index).to(tl.int64)
     cur_seq_len = tl.load(b_seq_len + cur_req_index)
     offs_d = tl.arange(0, BLOCK_DMODEL)
     b_seq_len = tl.load(

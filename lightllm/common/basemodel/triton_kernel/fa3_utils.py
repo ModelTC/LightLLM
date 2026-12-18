@@ -23,7 +23,7 @@ def page_table_copy_kernel(
 ):
     cur_batch = tl.program_id(axis=0)
     cur_block = tl.program_id(axis=1)
-    cur_req_idx = tl.load(b_req_idx + cur_batch * b_req_idx_stride_0)
+    cur_req_idx = tl.load(b_req_idx + cur_batch * b_req_idx_stride_0).to(tl.int64)
 
     page_offsets = cur_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     page_mask = page_offsets < max_page_num

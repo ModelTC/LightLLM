@@ -121,7 +121,7 @@ def _fwd_kernel_flash_decode_diverse_stage2(
     offs_d_scale = tl.arange(0, NUM_GROUPS)
     cur_batch_shared_len = tl.load(b_shared_seq_len + cur_batch)
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
-    cur_batch_req_idx = tl.load(B_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(B_req_idx + cur_batch).to(tl.int64)
     cur_batch_start_index = seq_start_block * BLOCK_SEQ + cur_batch_shared_len
     cur_batch_end_index = tl.minimum(cur_batch_seq_len, cur_batch_start_index + BLOCK_SEQ)
     store_seq_block = seq_start_block + tl.cdiv(cur_batch_shared_len, BLOCK_SEQ)
