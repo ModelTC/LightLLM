@@ -109,8 +109,10 @@ class DiskCacheWorker:
 
     def _gather_offload_payloads(self) -> List[List[_PagePayload]]:
         self.cpu_cache_client.lock.acquire_sleep1ms()
-        grouped_indexes = self.cpu_cache_client.get_pages_to_offloading()
-        self.cpu_cache_client.lock.release()
+        try:
+            grouped_indexes = self.cpu_cache_client.get_pages_to_offloading()
+        finally:
+            self.cpu_cache_client.lock.release()
 
         payload_groups: List[List[_PagePayload]] = []
         if not grouped_indexes:
@@ -155,8 +157,10 @@ class DiskCacheWorker:
             # 立即释放已经在disk cache中的页面
             if task.page_already_list:
                 self.cpu_cache_client.lock.acquire_sleep1ms()
-                self.cpu_cache_client.deref_pages(page_list=task.page_already_list)
-                self.cpu_cache_client.lock.release()
+                try:
+                    self.cpu_cache_client.deref_pages(page_list=task.page_already_list)
+                finally:
+                    self.cpu_cache_client.lock.release()
 
             self._wait_task(task, "data_safe")
 
@@ -164,12 +168,16 @@ class DiskCacheWorker:
             remining_indexes = list(set(page_indexes) - set(task.page_already_list))
             if remining_indexes:
                 self.cpu_cache_client.lock.acquire_sleep1ms()
-                self.cpu_cache_client.deref_pages(page_list=remining_indexes)
-                self.cpu_cache_client.lock.release()
+                try:
+                    self.cpu_cache_client.deref_pages(page_list=remining_indexes)
+                finally:
+                    self.cpu_cache_client.lock.release()
         else:
             self.cpu_cache_client.lock.acquire_sleep1ms()
-            self.cpu_cache_client.deref_pages(page_list=page_indexes)
-            self.cpu_cache_client.lock.release()
+            try:
+                self.cpu_cache_client.deref_pages(page_list=page_indexes)
+            finally:
+                self.cpu_cache_client.lock.release()
 
     def query_loadable_pages(self, hashs: List[int], start_pos: int) -> int:
         """
