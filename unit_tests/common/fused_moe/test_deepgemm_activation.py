@@ -13,7 +13,9 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.parametrize("is_prefill", [False, True])
 @pytest.mark.parametrize("use_ue8m0_scales", [False, True])
-@pytest.mark.parametrize("alpha,limit,add_one", [(None, None, True), (1.0, 10.0, False), (1.702, 7.0, True)])
+@pytest.mark.parametrize(
+    "alpha,limit,add_one", [(None, None, True), (1.0, 10.0, False), (1.702, 7.0, False), (1.702, 7.0, True)]
+)
 def test_grouped_gemm_activation_matches_reference(monkeypatch, is_prefill, use_ue8m0_scales, alpha, limit, add_one):
     monkeypatch.setenv("LIGHTLLM_USE_UE8M0_SCALES", "0")
     monkeypatch.delenv("LIGHTLLM_USE_UE8M0_SCALES")
