@@ -51,6 +51,8 @@ except ImportError:
 _DEFAULT_CACHE_MB = int(os.getenv("LIGHTLLM_TOKENIZER_CACHE_MB", "256"))
 # 分段 LRU 缓存最大条目数，避免大量短片段导致哈希表膨胀
 _DEFAULT_CACHE_MAX_ENTRIES = int(os.getenv("LIGHTLLM_TOKENIZER_CACHE_MAX_ENTRIES", "4096"))
+# 分段切分的最小字符长度（默认 16K 字符 ≈ 4K token），合并过短片段避免微碎段刷爆 LRU 条目
+_MIN_SEGMENT_CHARS = max(1, int(os.getenv("LIGHTLLM_TOKENIZER_MIN_SEGMENT_CHARS", "16384")))
 # 扫描正则允许包含的 added token 上限，防止极端词表构造超大正则拖慢扫描
 _MAX_SCAN_ADDED_TOKENS = 2048
 # 全局紧急开关：置为 1/TRUE/ON 时强制回退原生 tokenizer.encode
@@ -182,31 +184,168 @@ class FastTokenizerAccelerator:
 class AddedTokenSegmenter:
     """100% 严格等价的安全 added/special token 切段器。
 
-    严格等价保证（对齐 HuggingFace ``AddedVocabulary::extract_and_normalize`` 底层语义）：
+    核心思想：
+    将输入文本在安全 special/added token 的**起始位置之前**切开，例如：
+    ``"hello<|im_start|>world<|im_end|>hello"``
+    -> ``["hello", "<|im_start|>world", "<|im_end|>hello"]``。
+    多轮对话续轮时历史轮次对应的段文本完全不变，可直接命中 LRU 缓存。
+
+    为什么天然兼容 ``▁`` / ``Ġ`` 句首前缀补充（无需单独做前缀探测）：
+    - ``Metaspace(prepend_scheme="first")``：HF 仅对整串第 0 槽文本补 ``▁``。切在 special token
+      之前时，第 1..N 段均以 ``Special`` 节点占第 0 槽，其后正文处于第 1 槽，不会误补 ``▁``
+      （反例：若把 ``<|im_start|>`` 单独拆出成 ``["hello", "<|im_start|>", "world"]``，则
+      ``"world"`` 会误补 ``▁`` 变成 ``"▁world"``，破坏等价性）。
+    - ``Metaspace(prepend_scheme="always")`` / ``ByteLevel(add_prefix_space=True)`` /
+      ``Normalizer=Prepend("▁")``：HF 整串本就会在切出 special token 后对每个正文片段各自补前缀，
+      因此切段前后行为完全一致。
+
+    严格等价的 4 条保证（对齐 HF ``AddedVocabulary::extract_and_normalize``）：
     1. **全量 ``LeftmostLongest`` 消费扫描**：
-       HF 底层在进入 ``normalizer`` 与 ``pre_tokenizer`` 之前，先用包含全部 ``normalized=False``
-       added token 的 Aho-Corasick（最左最长匹配）自动机扫描原文。
-       因此本类把全部 ``normalized=False`` token（含短 token 及不安全 token）按长度降序编入同一个
-       ``_scan_regex`` 同步消费，仅在匹配到安全切分 token 时才记录切点，防止短 token 或不安全 token
-       被后续交错 token 从中间劈开（如 ``"<|"`` 与 ``"|im|"`` 在 ``"<|im|>"`` 上的交错竞争）。
-    2. **安全切分 token 的严格过滤**：
-       - ``lstrip=False``、``rstrip=False``、``single_word=False``、``normalized=False``；
-       - 长度 ``>= 3``（避免单字符把正文切碎）；
-       - 首字符既非空白又非词字符（如 ``<|im_start|>``、``[INST]``、``<s>`` 以 ``<`` / ``[`` 开头），
-         确保紧邻其前的 ``single_word=True`` token 看到非词边界（与切分后的串尾 EOF 完全等价），
-         且紧邻其前的 ``rstrip=True`` token 不会跨界吞掉切分 token 首字符；
-       - 与所有不安全 ``normalized=False`` token 无任何包含或首尾交错重叠。
-    3. **只在 token 起始位置之前切断**：
-       例如 ``"hello<|im_start|>world"`` 切为 ``["hello", "<|im_start|>world"]``，而不是把
-       ``<|im_start|>`` 单独拆出。这样在 ``Metaspace(prepend_scheme='first')`` 下，后一段由
-       ``<|im_start|>`` 占据第 0 槽，``"world"`` 不会误触发串首补 ``▁``，与整串编码严格一致。
-    4. **初始化等价性探针**：
-       构造时对代表性切分 token 实测 ``encode(L + R) == encode(L) + encode(R)``，若遇任何非常规
-       normalizer / pre-tokenizer 破坏可分性则自动关闭切段，退回原生单段路径。
+       HF 底层先用包含全部 ``normalized=False`` token 的 Aho-Corasick（最左最长）扫描原文。
+       本类把全部 ``normalized=False`` token（含短 token 及不安全 token）按长度降序编入同一个
+       ``_scan_regex`` 同步消费；仅命中安全切分集合时落刀，其余消费跳过不切分。
+       Demo：词表含 ``"<|"``（长 2）与 ``"|im|"``（长 4），原文 ``"<|im|>"`` 时 ``"<|"`` 先被消费，
+       跳过 ``"|im|"`` 而不切碎，结果与 HF 整串 ``['<|', 'i', 'm', '|', '>']`` 完全一致。
+    2. **安全切分 token 严格准入**：
+       要求 ``lstrip=rstrip=single_word=normalized=False``、长度 ``>= 3``、且首字符既非空白又非词字符
+       （如 ``<|im_start|>``、``[INST]``、``<s>`` 以 ``<`` / ``[`` 开头）。
+       Demo：若词表含 ``single_word=True`` 的 ``"def"``，原文 ``"defabc"`` 中 ``'a'`` 为词字符会使
+       ``"def"`` 匹配失败；但 ``"def<|im|>"`` 中 ``'<'`` 为非词字符，与切分后的串尾 EOF 语义等价。
+    3. **排除与不安全 token 的任意重叠**：
+       不仅排除包含关系，还排除首尾交错重叠（如 ``lstrip=True`` 的 ``"<|a"`` 与 ``"a|>"`` 在
+       ``"  <|a|>"`` 上竞争），并防 ``single_word`` 拒匹配引发的连锁错位。
+    4. **初始化等价性探针兜底**：
+       对代表性切分 token 实测 3 组 ``encode(L + R) == encode(L) + encode(R)``，若遇任何非常规
+       normalizer / pre-tokenizer 破坏可分性，直接关闭切段并回退原生单段编码。
     """
 
-    def __init__(self, backend: RustTokenizer):
-        self._scan_regex, self._safe_split_tokens, self.sample_token = self._build_safe_matcher(backend=backend)
+    def __init__(self, backend: RustTokenizer, min_segment_chars: Optional[int] = None):
+        scan_regex, safe_split_tokens, sample_token = self._build_safe_matcher(backend=backend)
+        # 全量 normalized=False added token 按长串优先编译的扫描正则（模拟 HF LeftmostLongest 消费）；None 表示禁用切段
+        self._scan_regex: Optional[re.Pattern] = scan_regex
+        # 允许落刀切分的安全 token 白名单；_scan_regex 命中但不在此集合内的短/不安全 token 仅消费跳过不切分
+        self._safe_split_tokens: FrozenSet[str] = safe_split_tokens
+        # 代表性安全切分 token（最长者），供外部 _PostProcessorSpec.probe 构造含 special token 的前后缀探针
+        self.sample_token: Optional[str] = sample_token
+        # 可选覆盖 _MIN_SEGMENT_CHARS 的最小段长；为 None 时读取环境变量默认阈值
+        self._min_segment_chars: Optional[int] = min_segment_chars
+
+    def split(self, text: str) -> List[str]:
+        """将输入文本切分为多个可独立编码、且拼接结果与整串编码 100% 严格等价的子段。
+
+        执行流程：
+        1. 若文本长度小于最小段长阈值（默认 ``LIGHTLLM_TOKENIZER_MIN_SEGMENT_CHARS=16384``）或无安全切分正则，
+           直接返回 ``[text]``，跳过正则扫描开销；
+        2. 按 ``LeftmostLongest`` 顺序扫描全部 ``normalized=False`` added token：
+           - 命中短 token 或不安全 token：消费跳过不落刀，防止切碎原有匹配；
+           - 命中安全切分 token：仅当距上一落刀点满足 ``pos - last_cut >= min_chars`` 时在 ``pos`` 前切分。
+
+        为什么贪心最小段长同时保证粒度与多轮缓存命中率：
+        - 自动把 ``"<|im_end|>\\n"``（11 字符）等微碎段并入下一轮，防止密集特殊 token 刷爆 LRU 条目上限；
+        - 落刀条件只依赖当前位置左侧的历史文本，因此多轮对话在末尾追加新 turn 时，前面所有历史段的切分
+          边界严格保持不变，历史段 100% 命中 ``_SegmentLRUCache``。
+
+        Demo（假设 ``min_chars = 16``）：
+        - 输入：``"<|im_start|>user\\nhello world!<|im_end|>\\n<|im_start|>assistant\\nok"``
+        - ``pos=0``（``<|im_start|>``）：``0 - 0 < 16`` 不切；
+        - ``pos=28``（``<|im_end|>``）：``28 - 0 >= 16`` 落刀，``last_cut=28``；
+        - ``pos=39``（``<|im_start|>``）：``39 - 28 = 11 < 16`` 不切，与 ``"<|im_end|>\\n"`` 合并；
+        - 输出：``["<|im_start|>user\\nhello world!", "<|im_end|>\\n<|im_start|>assistant\\nok"]``。
+        """
+        min_chars = max(1, _MIN_SEGMENT_CHARS if self._min_segment_chars is None else self._min_segment_chars)
+        if self._scan_regex is None or len(text) < min_chars:
+            return [text]
+
+        cut_positions = [0]
+        last_cut = 0
+        safe_tokens = self._safe_split_tokens
+        for match in self._scan_regex.finditer(text):
+            if match.group() not in safe_tokens:
+                # 命中短 token 或不安全 added token：消费跳过但不切分，避免破坏其匹配完整性
+                continue
+            pos = match.start()
+            if pos - last_cut >= min_chars:
+                cut_positions.append(pos)
+                last_cut = pos
+
+        if len(cut_positions) == 1:
+            return [text]
+        cut_positions.append(len(text))
+        return [text[cut_positions[i] : cut_positions[i + 1]] for i in range(len(cut_positions) - 1)]
+
+    @classmethod
+    def _build_safe_matcher(cls, backend: RustTokenizer) -> Tuple[Optional[re.Pattern], FrozenSet[str], Optional[str]]:
+        """构建全量消费扫描正则与安全切分 token 集合；不满足安全条件时返回空配置禁用切段。"""
+        all_raw_tokens, safe_candidates, unsafe_raw_tokens = cls._collect_raw_added_tokens(backend=backend)
+        if not safe_candidates or len(all_raw_tokens) > _MAX_SCAN_ADDED_TOKENS:
+            return None, frozenset(), None
+
+        if unsafe_raw_tokens:
+            # 排除与不安全 token 存在包含或任意首尾交错重叠的候选，防御 single_word 拒匹配等连锁边界效应
+            safe_candidates = [
+                cand
+                for cand in safe_candidates
+                if not any(cls._has_any_overlap(a=cand, b=unsafe) for unsafe in unsafe_raw_tokens)
+            ]
+
+        safe_split_list = sorted(set(safe_candidates), key=len, reverse=True)
+        if not safe_split_list:
+            return None, frozenset(), None
+
+        sample_token = safe_split_list[0]
+        if not cls._verify_split_equivalence(backend=backend, split_tok=sample_token):
+            return None, frozenset(), None
+
+        # 全量 normalized=False token 按长串优先编入扫描正则，严格复刻 Aho-Corasick LeftmostLongest 顺序
+        scan_tokens = sorted(all_raw_tokens, key=len, reverse=True)
+        scan_regex = re.compile("|".join(re.escape(tok) for tok in scan_tokens))
+        return scan_regex, frozenset(safe_split_list), sample_token
+
+    @classmethod
+    def _collect_raw_added_tokens(cls, backend: RustTokenizer) -> Tuple[List[str], List[str], List[str]]:
+        """遍历词表中全部 ``normalized=False`` added token，分类为全量集合、安全候选与不安全集合。"""
+        decoder = backend.get_added_tokens_decoder()
+        if not decoder:
+            return [], [], []
+
+        all_raw_tokens: List[str] = []
+        safe_candidates: List[str] = []
+        unsafe_raw_tokens: List[str] = []
+        seen_raw = set()
+
+        for added in decoder.values():
+            content = added.content
+            if not content or added.normalized:
+                # normalized=True 的 token 在第一轮切分之后才于各子段内部独立匹配，不参与第一轮原文竞争
+                continue
+            if content not in seen_raw:
+                seen_raw.add(content)
+                all_raw_tokens.append(content)
+
+            is_plain = not added.lstrip and not added.rstrip and not added.single_word
+            if is_plain:
+                if len(content) >= 3 and cls._is_safe_leading_char(ch=content[0]):
+                    safe_candidates.append(content)
+            else:
+                unsafe_raw_tokens.append(content)
+
+        return all_raw_tokens, safe_candidates, unsafe_raw_tokens
+
+    @staticmethod
+    def _verify_split_equivalence(backend: RustTokenizer, split_tok: str) -> bool:
+        """用典型探针实测在 ``split_tok`` 前切断是否与整串编码逐 token 严格一致。"""
+        probe_pairs = (
+            ("hello", f"{split_tok}world"),
+            ("hello ", f"{split_tok} world"),
+            (f"{split_tok}hello", f"{split_tok}world"),
+        )
+        for left, right in probe_pairs:
+            full_ids = backend.encode(left + right, add_special_tokens=False).ids
+            left_ids = backend.encode(left, add_special_tokens=False).ids
+            right_ids = backend.encode(right, add_special_tokens=False).ids
+            if full_ids != left_ids + right_ids:
+                return False
+        return True
 
     @staticmethod
     def _is_safe_leading_char(ch: str) -> bool:
@@ -223,91 +362,6 @@ class AddedTokenSegmenter:
             if a.endswith(b[:k]) or b.endswith(a[:k]):
                 return True
         return False
-
-    @staticmethod
-    def _verify_split_equivalence(backend: RustTokenizer, split_tok: str) -> bool:
-        """用典型探针实测在 ``split_tok`` 前切断是否与整串编码逐 token 严格一致。"""
-        for left, right in (
-            ("hello", f"{split_tok}world"),
-            ("hello ", f"{split_tok} world"),
-            (f"{split_tok}hello", f"{split_tok}world"),
-        ):
-            full_ids = backend.encode(left + right, add_special_tokens=False).ids
-            left_ids = backend.encode(left, add_special_tokens=False).ids
-            right_ids = backend.encode(right, add_special_tokens=False).ids
-            if full_ids != left_ids + right_ids:
-                return False
-        return True
-
-    @classmethod
-    def _build_safe_matcher(cls, backend: RustTokenizer) -> Tuple[Optional[re.Pattern], FrozenSet[str], Optional[str]]:
-        decoder = backend.get_added_tokens_decoder()
-        if not decoder:
-            return None, frozenset(), None
-
-        all_raw_contents: List[str] = []
-        safe_candidates: List[str] = []
-        unsafe_raw_contents: List[str] = []
-        seen_raw = set()
-
-        for added in decoder.values():
-            content = added.content
-            if not content or added.normalized:
-                # normalized=True 的 token 在第一轮切分之后才于各子段内部独立匹配，不参与第一轮原文竞争
-                continue
-            if content not in seen_raw:
-                seen_raw.add(content)
-                all_raw_contents.append(content)
-            if not added.lstrip and not added.rstrip and not added.single_word:
-                if len(content) >= 3 and cls._is_safe_leading_char(ch=content[0]):
-                    safe_candidates.append(content)
-            else:
-                unsafe_raw_contents.append(content)
-
-        if not safe_candidates or len(all_raw_contents) > _MAX_SCAN_ADDED_TOKENS:
-            return None, frozenset(), None
-
-        if unsafe_raw_contents:
-            # 排除与不安全 token 存在包含或任意首尾交错重叠的候选，防御 single_word 拒匹配等连锁边界效应
-            safe_candidates = [
-                cand
-                for cand in safe_candidates
-                if not any(cls._has_any_overlap(a=cand, b=unsafe) for unsafe in unsafe_raw_contents)
-            ]
-
-        safe_split_list = sorted(set(safe_candidates), key=len, reverse=True)
-        if not safe_split_list:
-            return None, frozenset(), None
-
-        sample_token = safe_split_list[0]
-        if not cls._verify_split_equivalence(backend=backend, split_tok=sample_token):
-            return None, frozenset(), None
-
-        # 全量 normalized=False token 按长串优先编入扫描正则，严格复刻 Aho-Corasick LeftmostLongest 顺序
-        scan_tokens = sorted(all_raw_contents, key=len, reverse=True)
-        scan_regex = re.compile("|".join(re.escape(tok) for tok in scan_tokens))
-        return scan_regex, frozenset(safe_split_list), sample_token
-
-    def split(self, text: str) -> List[str]:
-        """按最左最长顺序扫描原文，仅在安全 added token 起始位置之前切分；无切点时返回 ``[text]``。"""
-        if self._scan_regex is None or not text:
-            return [text]
-
-        cuts = [0]
-        last = 0
-        safe_tokens = self._safe_split_tokens
-        for match in self._scan_regex.finditer(text):
-            if match.group() not in safe_tokens:
-                # 命中短 token 或不安全 added token：消费跳过但不切分，避免破坏其匹配完整性
-                continue
-            pos = match.start()
-            if pos > last:
-                cuts.append(pos)
-                last = pos
-        if len(cuts) == 1:
-            return [text]
-        cuts.append(len(text))
-        return [text[cuts[i] : cuts[i + 1]] for i in range(len(cuts) - 1)]
 
 
 class _SegmentLRUCache:

@@ -237,7 +237,7 @@ def test_added_token_segmenter_exact_equivalence_traps():
     )
     backend_sw.pre_tokenizer = pre_tokenizers.Split("", "isolated")
     tok_sw = PreTrainedTokenizerFast(tokenizer_object=backend_sw, unk_token="<unk>")
-    seg_sw = fast_tokenizer.AddedTokenSegmenter(backend=backend_sw)
+    seg_sw = fast_tokenizer.AddedTokenSegmenter(backend=backend_sw, min_segment_chars=1)
     assert seg_sw.split("defabc") == ["defabc"]
     assert seg_sw.split("def<|im|>abc") == ["def", "<|im|>abc"]
     for text in ("defabc", "def<|im|>abc", "abc<|im|>def"):
@@ -256,3 +256,28 @@ def test_added_token_segmenter_exact_equivalence_traps():
     assert encode_to_numpy(tok_norm, sample, add_special_tokens=False).tolist() == tok_norm.encode(
         sample, add_special_tokens=False
     )
+
+
+def test_added_token_segmenter_min_segment_chars_and_prefix_invariance(monkeypatch):
+    tok = _make_bytelevel_chat_tokenizer()
+    segmenter = fast_tokenizer.AddedTokenSegmenter(backend=tok._tokenizer)
+
+    # 1. 短文本低于默认最小段长（16K）时直接返回单段
+    short_prompt = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nok<|im_end|>\n"
+    assert segmenter.split(short_prompt) == [short_prompt]
+
+    # 2. 贪心最小段长合并 <|im_end|>\n 微碎段，且末尾追加新 turn 时历史切点严格不变
+    monkeypatch.setattr(fast_tokenizer, "_MIN_SEGMENT_CHARS", 64)
+    turn1 = "<|im_start|>user\n" + ("hello world " * 8) + "<|im_end|>\n"
+    turn2 = "<|im_start|>assistant\n" + ("answer text " * 8) + "<|im_end|>\n"
+    turn3 = "<|im_start|>user\n" + ("follow up " * 8) + "<|im_end|>\n<|im_start|>assistant\n"
+
+    segs_before = segmenter.split(turn1 + turn2)
+    segs_after = segmenter.split(turn1 + turn2 + turn3)
+    assert len(segs_before) == 3  # turn1 正文 + (<|im_end|>\n + turn2 正文) + 末尾 <|im_end|>\n
+    assert segs_after[: len(segs_before) - 1] == segs_before[:-1]
+    assert "".join(segs_after) == turn1 + turn2 + turn3
+
+    # 3. 合并微碎段后编码结果仍与原生 tokenizer.encode 严格等价
+    prompt = turn1 + turn2 + turn3
+    assert encode_to_numpy(tok, prompt, add_special_tokens=True).tolist() == tok.encode(prompt, add_special_tokens=True)
